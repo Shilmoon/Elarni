@@ -40,16 +40,32 @@ pub struct CompiledProfile {
     pub(crate) prefix: String,
 }
 
-/// A server's identity for failover deduplication: its tag-stripped standing outbound plus the
 /// Canonical effective DNS-host view for a physical outbound: captures exact-key entries
 /// (including literal IPs, domain aliases, and blocked answers like `#3` or `[]`) along the
 /// alias chain starting from the outbound's hostnames, plus all pattern-based host keys
 /// (`domain:`, `regexp:`, `keyword:`, `geosite:`, `ext:`, ...) whenever the outbound dials a
 /// hostname. Empty for IP-literal outbounds.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct OutboundDnsView {
-    pub(crate) exact: BTreeMap<String, Vec<Value>>,
-    pub(crate) patterns: BTreeMap<String, Value>,
+#[derive(Clone, Default, Eq, PartialEq)]
+pub struct OutboundDnsView {
+    pub exact: BTreeMap<String, Vec<Value>>,
+    pub patterns: BTreeMap<String, Value>,
+}
+
+impl OutboundDnsView {
+    pub fn is_empty(&self) -> bool {
+        self.exact.is_empty() && self.patterns.is_empty()
+    }
+}
+
+impl std::fmt::Debug for OutboundDnsView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "OutboundDnsView(exact={}, patterns={})",
+            self.exact.len(),
+            self.patterns.len()
+        )
+    }
 }
 
 /// Server identity for failover deduplication: the standing outbound (without tag) paired with
@@ -190,6 +206,9 @@ pub(crate) struct Tunnel {
     /// `same_routes` candidates.
     pub(crate) own_rules: OwnRules,
     pub(crate) preferred_ip: Option<PreferredIp>,
+    /// Compile-scoped outbound ownership registry tracking permanently reserved primary/Recovery
+    /// tags, placed outbounds, full effective configurations, endpoints, and logical owners.
+    pub(crate) registry: crate::outbound_registry::OutboundRegistry,
 }
 
 /// What the core's failover (libXray's failover.go) is started with: the balancer that holds the
@@ -513,12 +532,34 @@ pub(crate) const FAILOVER_HOSTS_KEY: &str = "elarniFailoverHosts";
 
 /// What went to the first outbound goes to a balancer that selects only it; the core's failover
 /// overrides that selection with a server that stands in. A provider's balancer may have the name.
+///
+/// Enforces F1 by rewriting ONLY default-owned rules (`classify_rule_ownership`), leaving
+/// Per-App, PolicyFixed, PolicyGroup, and explicit non-default rules untouched.
 pub(crate) fn lead_to_balancer(
     rules: &mut [Value],
     routing: &mut serde_json::Map<String, Value>,
     first: &str,
     prefix: &str,
+    registry: Option<&crate::outbound_registry::OutboundRegistry>,
 ) -> Result<String, CompileError> {
+    lead_to_balancer_scoped(rules, routing, first, prefix, |_, rule| {
+        crate::outbound_registry::classify_rule_ownership(rule, registry).allows_recovery_rewrite()
+    })
+}
+
+/// Ownership-scoped variant of [`lead_to_balancer`] that rewrites `outboundTag == first` to the
+/// Recovery failover balancer ONLY for rules where `is_default_owned(index, rule)` returns `true`
+/// (F1).
+pub(crate) fn lead_to_balancer_scoped<F>(
+    rules: &mut [Value],
+    routing: &mut serde_json::Map<String, Value>,
+    first: &str,
+    prefix: &str,
+    is_default_owned: F,
+) -> Result<String, CompileError>
+where
+    F: Fn(usize, &Value) -> bool,
+{
     let balancers = routing.entry("balancers").or_insert_with(|| json!([]));
     if balancers.is_null() {
         *balancers = json!([]);
@@ -531,8 +572,9 @@ pub(crate) fn lead_to_balancer(
     {
         balancer.push('-');
     }
-    for rule in rules.iter_mut() {
+    for (index, rule) in rules.iter_mut().enumerate() {
         if rule["outboundTag"] == first
+            && is_default_owned(index, rule)
             && let Some(rule) = rule.as_object_mut()
         {
             rule.remove("outboundTag");
@@ -850,22 +892,80 @@ pub(crate) fn compile_tunnel(
         }
         hosts
     };
+    let effective_preferred_ip = preferred_ip.unwrap_or(PreferredIp::Automatic);
+    let tunnel_dns_hosts_value = Value::Object(tunnel_dns_hosts.clone());
+    // Compile-scoped OutboundRegistry (F1 & F4): permanently reserves the primary first outbound
+    // and all Recovery members while tracking provider outbounds, helpers, and Per-App targets.
+    // Provider balancer/observatory wildcards are expanded to `elarni-exact:` below before helpers
+    // are added, so we seed the namespace with occupied provider tags and strings here and sync
+    // the expanded config namespace before placing Per-App targets.
+    let mut provider_ns =
+        crate::outbound_registry::ProviderNamespace::from_config_ignoring_wildcards(&profile);
+    for tag in &tags {
+        provider_ns.add_occupied(tag.clone());
+    }
+    let mut registry = crate::outbound_registry::OutboundRegistry::new(prefix.clone(), provider_ns)
+        .map_err(|_| CompileError::InvalidOutbound)?;
+    let first_endpoints = profile_endpoints(&json!({
+        "outbounds": [&outbounds[0]],
+        "dns": {"hosts": &tunnel_dns_hosts_value},
+    }))
+    .unwrap_or_default();
+    let first_dns_view = outbound_dns_view(&first_endpoints, 0, &tunnel_dns_hosts_value);
+    let first_effective = crate::outbound_registry::EffectiveOutboundConfig::new(
+        outbounds[0].clone(),
+        effective_preferred_ip,
+        first_dns_view.clone(),
+        BTreeMap::new(),
+    )
+    .map_err(|_| CompileError::InvalidOutbound)?;
+    let first_placed_eps = crate::outbound_registry::extract_placed_endpoints(
+        &outbounds[0],
+        Some(0),
+        &tunnel_dns_hosts_value,
+    );
+    registry
+        .reserve_primary(
+            first_tag.as_str().unwrap().to_owned(),
+            first_effective,
+            first_placed_eps,
+        )
+        .map_err(|_| CompileError::InvalidOutbound)?;
+    for (idx, outbound) in outbounds.iter().enumerate().skip(1) {
+        let tag = outbound["tag"].as_str().unwrap().to_owned();
+        let is_client = outbound["protocol"]
+            .as_str()
+            .is_some_and(is_client_protocol);
+        let provider_eps = profile_endpoints(&json!({
+            "outbounds": [outbound],
+            "dns": {"hosts": &tunnel_dns_hosts_value},
+        }))
+        .unwrap_or_default();
+        let provider_dns_view = outbound_dns_view(&provider_eps, 0, &tunnel_dns_hosts_value);
+        let provider_eff = crate::outbound_registry::EffectiveOutboundConfig::new(
+            outbound.clone(),
+            if is_client {
+                effective_preferred_ip
+            } else {
+                PreferredIp::Automatic
+            },
+            provider_dns_view,
+            BTreeMap::new(),
+        )
+        .map_err(|_| CompileError::InvalidOutbound)?;
+        let placed_eps = crate::outbound_registry::extract_placed_endpoints(
+            outbound,
+            Some(idx),
+            &tunnel_dns_hosts_value,
+        );
+        registry
+            .register_provider_outbound(tag, provider_eff, placed_eps)
+            .map_err(|_| CompileError::InvalidOutbound)?;
+    }
     if led {
         let mut first = outbounds[0].clone();
         first.as_object_mut().unwrap().remove("tag");
-        let first_endpoints = profile_endpoints(&json!({
-            "outbounds": [&outbounds[0]],
-            "dns": {"hosts": &tunnel_dns_hosts},
-        }))
-        .unwrap_or_default();
-        known.push((
-            first,
-            outbound_dns_view(
-                &first_endpoints,
-                0,
-                &Value::Object(tunnel_dns_hosts.clone()),
-            ),
-        ));
+        known.push((first, first_dns_view));
         for (index, server) in runtime.failover_servers.iter().enumerate() {
             if failover_members.len() == FAILOVER_SERVERS {
                 break;
@@ -895,24 +995,32 @@ pub(crate) fn compile_tunnel(
             if known.contains(&identity) {
                 continue;
             }
-            // Named after its settings without their secrets, as a per-app server is: the running
-            // tunnel takes a routing change only while every outbound keeps its tag and settings.
-            let named = format!(
-                "{prefix}failover-{:016x}",
-                crate::compiler::fnv1a_64(
-                    crate::compiler::per_app_name_settings(&outbound)
-                        .to_string()
-                        .as_bytes()
-                )
+            let backup_bootstrap: BTreeMap<String, Vec<String>> = hosts.iter().cloned().collect();
+            let backup_effective = crate::outbound_registry::EffectiveOutboundConfig::new(
+                outbound.clone(),
+                effective_preferred_ip,
+                identity.1.clone(),
+                backup_bootstrap,
+            )
+            .map_err(|_| CompileError::InvalidOutbound)?;
+            let backup_placed_eps = crate::outbound_registry::extract_placed_endpoints(
+                &outbound,
+                Some(outbounds.len()),
+                &merged_value,
             );
-            let tag = std::iter::once(named.clone())
-                .chain((1..).map(|suffix| format!("{named}-{suffix}")))
-                .find(|tag| {
-                    failover_members
-                        .iter()
-                        .all(|member: &ProfileFailoverMember| &member.tag != tag)
-                })
-                .unwrap();
+            // Permanently reserve the Recovery member tag under `{prefix}failover-<16-hex>` (F1 & F4).
+            let tag = registry
+                .place_recovery_with_naming_base(
+                    backup_effective,
+                    &outbound,
+                    crate::outbound_registry::LogicalOwner::RecoveryMember {
+                        server_index: Some(index),
+                        candidate_index: None,
+                        rule_set: None,
+                    },
+                    backup_placed_eps,
+                )
+                .map_err(|_| CompileError::InvalidOutbound)?;
             known.push(identity);
             if !hosts.is_empty() {
                 let hosts = hosts
@@ -961,6 +1069,12 @@ pub(crate) fn compile_tunnel(
                 }
                 Err(error) => return Err(error),
             }
+        }
+    }
+    // Keep the compile-scoped registry synchronized with post-fingerprint/fragmentation/mux outbounds.
+    for outbound in &outbounds {
+        if let Some(tag) = outbound["tag"].as_str() {
+            let _ = registry.update_effective_outbound(tag, outbound.clone());
         }
     }
     let proxy_tag = format!("{prefix}proxy");
@@ -1071,13 +1185,13 @@ pub(crate) fn compile_tunnel(
         .collect();
     for rule in &mut provider_rules {
         let rule = rule.as_object_mut().ok_or(CompileError::InvalidRoute)?;
-        // Elarni's per-app rules own their names: Xray refuses a config with two rules of one
-        // tag, and a provider's rule under such a name would be shown as a per-app decision.
-        if let Some(tag) = rule
-            .get("ruleTag")
-            .and_then(Value::as_str)
-            .filter(|tag| tag.starts_with(crate::compiler::PER_APP_RULE_PREFIX))
-        {
+        // Elarni's per-app and policy rules own their names: Xray refuses a config with two rules
+        // of one tag, and a provider's rule under such a name would spoof an Elarni decision or
+        // bypass default-owned Recovery rewrites.
+        if let Some(tag) = rule.get("ruleTag").and_then(Value::as_str).filter(|tag| {
+            tag.starts_with(crate::compiler::PER_APP_RULE_PREFIX)
+                || tag.starts_with(crate::outbound_registry::POLICY_RULE_PREFIX)
+        }) {
             let mut renamed = format!("provider-{tag}");
             while !rule_tags.insert(renamed.clone()) {
                 renamed.push('-');
@@ -1221,7 +1335,8 @@ pub(crate) fn compile_tunnel(
         None
     } else {
         let first = first_tag.as_str().unwrap().to_owned();
-        let balancer = lead_to_balancer(&mut rules, routing_object, &first, &prefix)?;
+        let balancer =
+            lead_to_balancer(&mut rules, routing_object, &first, &prefix, Some(&registry))?;
         failover_members.insert(
             0,
             ProfileFailoverMember {
@@ -1366,7 +1481,68 @@ pub(crate) fn compile_tunnel(
         }
     }
     crate::compiler::close_with_app(&mut owned);
-    crate::compiler::apply_per_app_routing(&mut owned, runtime, &prefix)?;
+    // Register finalized helper outbounds and refresh final DNS views/endpoints before placing
+    // Per-App outbounds into the same compile-scoped registry.
+    registry.sync_namespace_from_config(&owned);
+    let final_endpoints = profile_endpoints(&owned).unwrap_or_default();
+    let final_dns_hosts = &owned["dns"]["hosts"];
+    if let Some(final_outbounds) = owned["outbounds"].as_array() {
+        for (idx, outbound) in final_outbounds.iter().enumerate() {
+            let Some(tag) = outbound["tag"].as_str() else {
+                continue;
+            };
+            let dns_view = outbound_dns_view(&final_endpoints, idx, final_dns_hosts);
+            let placed_eps = crate::outbound_registry::extract_placed_endpoints(
+                outbound,
+                Some(idx),
+                final_dns_hosts,
+            );
+            match registry.entry(tag).map(|entry| entry.domain) {
+                None => {
+                    let effective = crate::outbound_registry::EffectiveOutboundConfig::new(
+                        outbound.clone(),
+                        PreferredIp::Automatic,
+                        dns_view,
+                        BTreeMap::new(),
+                    )
+                    .map_err(|_| CompileError::InvalidOutbound)?;
+                    let kind =
+                        crate::outbound_registry::classify_helper_kind(tag, outbound, &prefix);
+                    registry
+                        .register_helper_with_tag(tag.to_owned(), effective, kind, placed_eps)
+                        .map_err(|_| CompileError::InvalidOutbound)?;
+                }
+                Some(crate::outbound_registry::OwnershipDomain::Provider) => {
+                    let is_client = outbound["protocol"]
+                        .as_str()
+                        .is_some_and(is_client_protocol);
+                    let effective = crate::outbound_registry::EffectiveOutboundConfig::new(
+                        outbound.clone(),
+                        if is_client {
+                            effective_preferred_ip
+                        } else {
+                            PreferredIp::Automatic
+                        },
+                        dns_view,
+                        BTreeMap::new(),
+                    )
+                    .map_err(|_| CompileError::InvalidOutbound)?;
+                    let _ = registry.update_entry_effective(tag, effective, placed_eps);
+                }
+                Some(crate::outbound_registry::OwnershipDomain::DefaultPrimary) => {
+                    let _ = registry.set_endpoints(tag, placed_eps);
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    crate::compiler::apply_per_app_routing_with_registry(
+        &mut owned,
+        &outbound_runtime,
+        &prefix,
+        cfg!(windows),
+        Some(&mut registry),
+    )?;
     crate::compiler::block_tun_own_subnets(&mut owned, &format!("{prefix}block"), backend);
     Ok(Tunnel {
         config: owned,
@@ -1377,6 +1553,7 @@ pub(crate) fn compile_tunnel(
         servers: known,
         own_rules: profile_own_rules,
         preferred_ip,
+        registry,
     })
 }
 

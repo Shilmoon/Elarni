@@ -6,6 +6,7 @@ pub mod dns_names;
 pub mod ffi;
 pub mod geodata;
 pub mod model;
+pub mod outbound_registry;
 pub mod parser;
 pub mod policy;
 pub mod policy_budget;
@@ -59,3 +60,6 @@ mod dns_lookups_tests;
 
 #[cfg(test)]
 mod policy_tests;
+
+#[cfg(test)]
+mod outbound_registry_tests;

@@ -1512,64 +1512,7 @@ pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
 /// What stands for a secret in the settings a per-app target's outbound is named after.
 pub(crate) const PER_APP_NAME_PLACEHOLDER: &str = "elarni-secret";
 
-/// Keys whose values a per-app target's outbound is named without. Outbound tags show in core
-/// logs and in the connections data, and a hash over a password would let anyone who knows the
-/// rest of the outbound test guesses of it offline. Matched at any depth (`vnext`, `servers`,
-/// `users` and `peers` lists, stream settings) and in any case, as Xray reads keys:
-/// - VLESS and VMess `id`, VLESS `encryption` (its ML-KEM keys) and `seed`, mKCP `seed`;
-/// - Trojan, Shadowsocks, TUIC and ShadowQUIC `password`, TUIC `uuid`, ShadowQUIC `username`,
-///   SOCKS and HTTP `user` and `pass`, Hysteria `auth`, a finalmask's `password`;
-/// - WireGuard and AmneziaWG `secretKey`, a peer's `publicKey` and `preSharedKey`;
-/// - REALITY `password` (once `publicKey`), `shortId` and `mldsa65Verify`, a TLS client
-///   certificate's `key`;
-/// - a user's `email`, which names the account, and `privateKey`, `mldsa65Seed`, `psk`, `token`
-///   and `secrets` wherever an outbound carries them.
-const PER_APP_NAME_SECRETS: [&str; 21] = [
-    "auth",
-    "email",
-    "encryption",
-    "id",
-    "key",
-    "mldsa65seed",
-    "mldsa65verify",
-    "pass",
-    "password",
-    "presharedkey",
-    "privatekey",
-    "psk",
-    "publickey",
-    "secretkey",
-    "secrets",
-    "seed",
-    "shortid",
-    "token",
-    "user",
-    "username",
-    "uuid",
-];
-
-/// An outbound with the value of every key in PER_APP_NAME_SECRETS replaced by
-/// PER_APP_NAME_PLACEHOLDER: what its tag is a hash of.
-pub(crate) fn per_app_name_settings(outbound: &Value) -> Value {
-    match outbound {
-        Value::Object(object) => Value::Object(
-            object
-                .iter()
-                .map(|(key, value)| {
-                    let secret = PER_APP_NAME_SECRETS.contains(&key.to_ascii_lowercase().as_str());
-                    let value = if secret {
-                        json!(PER_APP_NAME_PLACEHOLDER)
-                    } else {
-                        per_app_name_settings(value)
-                    };
-                    (key.clone(), value)
-                })
-                .collect(),
-        ),
-        Value::Array(items) => Value::Array(items.iter().map(per_app_name_settings).collect()),
-        other => other.clone(),
-    }
-}
+pub use crate::outbound_registry::sanitized_outbound_name_settings as per_app_name_settings;
 
 /// `prefix` names this config's own direct and block outbounds.
 pub(crate) fn apply_per_app_routing(
@@ -1589,7 +1532,25 @@ pub(crate) fn apply_per_app_routing_on(
     prefix: &str,
     windows: bool,
 ) -> Result<(), CompileError> {
+    apply_per_app_routing_with_registry(config, runtime, prefix, windows, None)
+}
+
+/// Applies per-app process gating and places per-app server/local-proxy outbounds through the
+/// compile-scoped [`OutboundRegistry`], enforcing F1 (never reusing primary or Recovery tags) and
+/// F4 (sanitized-settings hash naming, provider namespace/wildcard checks, and full-config
+/// deduplication within [`OwnershipDomain::PerApp`]).
+pub(crate) fn apply_per_app_routing_with_registry(
+    config: &mut Value,
+    runtime: &RuntimeOptions,
+    prefix: &str,
+    windows: bool,
+    registry: Option<&mut crate::outbound_registry::OutboundRegistry>,
+) -> Result<(), CompileError> {
     use crate::model::PerAppMode;
+    use crate::outbound_registry::{
+        EffectiveOutboundConfig, HelperOwnerKind, MAX_COLLISION_SUFFIXES, OutboundRegistry,
+        extract_placed_endpoints,
+    };
     if runtime.per_app_processes.len() > 256
         || runtime.per_app_processes.iter().any(|name| {
             name.is_empty()
@@ -1635,13 +1596,34 @@ pub(crate) fn apply_per_app_routing_on(
     if runtime.per_app_processes.is_empty() {
         return Err(CompileError::InvalidRoute);
     }
+    let mut owned_registry;
+    let registry = match registry {
+        Some(existing) => {
+            existing.sync_namespace_from_config(config);
+            existing
+        }
+        None => {
+            owned_registry = OutboundRegistry::from_compiled_config_with_options(
+                config,
+                prefix,
+                runtime.preferred_ip,
+                &[],
+            )
+            .map_err(|_| CompileError::InvalidOutbound)?;
+            &mut owned_registry
+        }
+    };
     // Re-enter the existing policy after matching the originating process. This
     // retains provider balancers, app overrides, DNS capture and local listeners.
-    let serialized = config.to_string();
-    let reentry = (0..)
+    let reentry = (0..=MAX_COLLISION_SUFFIXES)
         .map(|index| format!("elarni-apps-{index}"))
-        .find(|tag| !serialized.contains(&format!("\"{tag}\"")))
-        .unwrap();
+        .find(|tag| {
+            registry.namespace().is_available(tag)
+                && !registry.is_reserved(tag)
+                && registry.entry(tag).is_none()
+        })
+        .ok_or(CompileError::InvalidRoute)?;
+    registry.namespace_mut().add_occupied(reentry.clone());
     let rules = config["routing"]["rules"]
         .as_array_mut()
         .ok_or(CompileError::InvalidRoute)?;
@@ -1661,11 +1643,18 @@ pub(crate) fn apply_per_app_routing_on(
         PerAppMode::ProxyOnly => (reentry.as_str(), direct_tag.as_str()),
         PerAppMode::Off => unreachable!(),
     };
-    // Each target's outbound tag. A server or proxy is named after its settings without their
-    // secrets (per_app_name_settings), not its place in the targets: the running tunnel takes a
-    // per-app change without a restart only while every outbound it keeps has the tag and
-    // settings it had (libXray's reload.go routingDiff).
-    let mut extra = Vec::new();
+    let existing_outbound_tags: BTreeSet<String> = config["outbounds"]
+        .as_array()
+        .ok_or(CompileError::InvalidOutbound)?
+        .iter()
+        .filter_map(|outbound| outbound["tag"].as_str().map(str::to_owned))
+        .collect();
+    let dns_hosts = config["dns"]["hosts"].clone();
+    // Each target's outbound tag is allocated through `OutboundRegistry` under `OwnershipDomain::PerApp`:
+    // named after sanitized public settings (`fnv1a_64`), never reusing primary/Recovery tags (F1),
+    // avoiding provider tags and wildcard selectors (F4), and deduplicating only on full effective
+    // configuration match within `PerApp`.
+    let mut extra: BTreeMap<String, Value> = BTreeMap::new();
     let mut tags: BTreeMap<&str, String> = BTreeMap::new();
     for item in &runtime.per_app_targets {
         let tag = match item.target.as_str() {
@@ -1677,38 +1666,30 @@ pub(crate) fn apply_per_app_routing_on(
                     "server" => per_app_server_outbound(item.server.as_ref().unwrap(), runtime)?,
                     _ => per_app_proxy_outbound(item.proxy.as_ref().unwrap(), config)?,
                 };
-                let found = extra
-                    .iter()
-                    .find(|(_, existing): &&(String, Value)| *existing == outbound);
-                match found {
-                    Some((tag, _)) => tag.clone(),
-                    None => {
-                        // The JSON text has its keys in order (serde_json without preserve_order).
-                        let named = format!(
-                            "{prefix}app-{:016x}",
-                            fnv1a_64(per_app_name_settings(&outbound).to_string().as_bytes())
-                        );
-                        // A name the config holds, or a hash another target's settings share
-                        // (two outbounds that differ only in their secrets), takes the first
-                        // free suffix in the targets' order, so two outbounds never share a tag.
-                        let tag = std::iter::once(named.clone())
-                            .chain((1..).map(|index| format!("{named}-{index}")))
-                            .find(|tag| {
-                                !serialized.contains(&format!("\"{tag}\""))
-                                    && extra.iter().all(|(used, _)| used != tag)
-                            })
-                            .unwrap();
-                        // Kept without its tag: the next app's target is compared with it.
-                        extra.push((tag.clone(), outbound));
-                        tag
-                    }
+                let synthetic = json!({"outbounds": [&outbound], "dns": {"hosts": &dns_hosts}});
+                let eps = crate::profile::profile_endpoints(&synthetic).unwrap_or_default();
+                let dns_view = crate::profile::outbound_dns_view(&eps, 0, &dns_hosts);
+                let placed_eps = extract_placed_endpoints(&outbound, None, &dns_hosts);
+                let effective = EffectiveOutboundConfig::new(
+                    outbound.clone(),
+                    runtime.preferred_ip,
+                    dns_view,
+                    BTreeMap::new(),
+                )
+                .map_err(|_| CompileError::InvalidOutbound)?;
+                let tag = registry
+                    .place_per_app(effective, item.process.clone(), placed_eps)
+                    .map_err(|_| CompileError::InvalidRoute)?;
+                if !existing_outbound_tags.contains(&tag) {
+                    extra.entry(tag.clone()).or_insert(outbound);
                 }
+                tag
             }
         };
         tags.insert(&item.process, tag);
     }
-    // In the order of their tags, whatever the order of the targets.
-    extra.sort_by(|(left, _), (right, _)| left.cmp(right));
+    // In the order of their tags, whatever the order of the targets (BTreeMap is tag-sorted).
+    let extra: Vec<(String, Value)> = extra.into_iter().collect();
     // The router takes the first rule that matches, so the more specific rule comes first,
     // whatever the order of the list and of the targets. First the rules that match a program by
     // itself (its name, path or folder), then the "children:" rules, which match it through what
@@ -1787,12 +1768,24 @@ pub(crate) fn apply_per_app_routing_on(
     let outbounds = config["outbounds"]
         .as_array_mut()
         .ok_or(CompileError::InvalidOutbound)?;
-    outbounds.extend(extra.into_iter().map(|(tag, mut outbound)| {
+    let base_index = outbounds.len();
+    for (offset, (tag, mut outbound)) in extra.into_iter().enumerate() {
+        let placed_eps = extract_placed_endpoints(&outbound, Some(base_index + offset), &dns_hosts);
+        let _ = registry.set_endpoints(&tag, placed_eps);
         outbound["tag"] = json!(tag);
-        outbound
-    }));
-    outbounds
-        .push(json!({"tag":reentry, "protocol":"loopback", "settings":{"inboundTag":reentry}}));
+        outbounds.push(outbound);
+    }
+    let reentry_outbound =
+        json!({"tag": reentry, "protocol": "loopback", "settings": {"inboundTag": reentry}});
+    if let Ok(effective) = EffectiveOutboundConfig::from_outbound(reentry_outbound.clone()) {
+        let _ = registry.register_helper_with_tag(
+            reentry.clone(),
+            effective,
+            HelperOwnerKind::PerAppReentry,
+            Vec::new(),
+        );
+    }
+    outbounds.push(reentry_outbound);
     Ok(())
 }
 

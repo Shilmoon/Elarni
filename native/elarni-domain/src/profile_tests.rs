@@ -6851,3 +6851,231 @@ fn wildcard_view_keeps_canonical_exact_targets_distinct() {
         assert_ne!(view("127.0.0.2"), view("127.0.0.3"));
     }
 }
+
+// F1 & F4 end-to-end: Per-App targets pointing at the exact same physical server as the primary
+// first outbound or a Recovery backup never reuse the primary tag or any Recovery member tag —
+// including inside backup rule sets — and only default-owned rules are rewritten to failover.
+#[test]
+fn per_app_targets_never_reuse_primary_or_recovery_tags_including_in_backup_rule_sets() {
+    let server_a = node("proxy", "a.example.com");
+    let server_b = node("backup-b", "b.example.com");
+    let own_routes: RouteModel = serde_json::from_value(json!({
+        "rules": [{"action": "direct", "domains": ["full:one.test"], "ips": []}],
+        "dnsServers": ["1.1.1.1"],
+        "fallbackAction": "proxy"
+    }))
+    .unwrap();
+    let backup_routes = json!({
+        "rules": [{"action": "direct", "domains": ["full:two.test"], "ips": []}],
+        "dnsServers": ["8.8.8.8"],
+        "fallbackAction": "proxy"
+    });
+    let runtime: RuntimeOptions = serde_json::from_value(json!({
+        "perAppMode": "bypass",
+        "perAppProcesses": ["telegram", "steam"],
+        "perAppTargets": [
+            {"process": "telegram", "target": "server", "server": server_a},
+            {"process": "steam", "target": "server", "server": server_b}
+        ],
+        "failoverCandidates": [
+            {"server": server_b, "routes": backup_routes}
+        ]
+    }))
+    .unwrap();
+
+    let compiled = compile_profile(
+        json!({"outbounds": [server_a]}),
+        Some(&own_routes),
+        1080,
+        PacketBackend::XrayTun,
+        1500,
+        &runtime,
+        None,
+    )
+    .unwrap();
+    assert!(compiled.left_out.is_empty(), "{:?}", compiled.left_out);
+    let failover = compiled.failover.expect("failover must be active");
+    assert_eq!(failover.balancer, "elarni-failover");
+    assert_eq!(failover.members.len(), 2);
+    let primary_tag = &failover.members[0].tag;
+    let recovery_b_tag = &failover.members[1].tag;
+    assert_eq!(primary_tag, "proxy");
+    assert!(
+        recovery_b_tag.starts_with("elarni-failover-"),
+        "{recovery_b_tag}"
+    );
+
+    let config: Value = serde_json::from_slice(&compiled.config).unwrap();
+    let sets = config["elarniRuleSets"]["sets"]
+        .as_array()
+        .expect("candidate B must materialize a backup rule set");
+    assert_eq!(sets.len(), 1);
+
+    // Check BOTH primary routing rules AND candidate B's backup rule set:
+    for (label, rules) in [
+        ("primary", config["routing"]["rules"].as_array().unwrap()),
+        ("backup", sets[0]["routing"]["rules"].as_array().unwrap()),
+    ] {
+        let telegram_rule = rules
+            .iter()
+            .find(|r| {
+                r["process"]
+                    .as_array()
+                    .is_some_and(|p| p.iter().any(|item| item == "telegram"))
+            })
+            .unwrap_or_else(|| panic!("missing telegram per-app rule in {label}"));
+        let steam_rule = rules
+            .iter()
+            .find(|r| {
+                r["process"]
+                    .as_array()
+                    .is_some_and(|p| p.iter().any(|item| item == "steam"))
+            })
+            .unwrap_or_else(|| panic!("missing steam per-app rule in {label}"));
+
+        // Per-App rules are NEVER rewritten to the Recovery balancerTag.
+        assert!(
+            telegram_rule.get("balancerTag").is_none(),
+            "{label}: {telegram_rule}"
+        );
+        assert!(
+            steam_rule.get("balancerTag").is_none(),
+            "{label}: {steam_rule}"
+        );
+
+        let telegram_tag = telegram_rule["outboundTag"].as_str().unwrap();
+        let steam_tag = steam_rule["outboundTag"].as_str().unwrap();
+
+        // Neither Per-App target reuses primary_tag or recovery_b_tag (F1).
+        assert!(
+            telegram_tag.starts_with("elarni-app-"),
+            "{label}: {telegram_tag}"
+        );
+        assert!(steam_tag.starts_with("elarni-app-"), "{label}: {steam_tag}");
+        assert_ne!(telegram_tag, primary_tag);
+        assert_ne!(telegram_tag, recovery_b_tag);
+        assert_ne!(steam_tag, primary_tag);
+        assert_ne!(steam_tag, recovery_b_tag);
+        assert_ne!(telegram_tag, steam_tag);
+
+        // The overlay fallback re-enters provider routing via `elarni-proxy`, and the final
+        // default-owned fallback rule IS rewritten to the Recovery `balancerTag`.
+        let fallback = rules
+            .iter()
+            .rfind(|r| r["fallback"] == json!(true))
+            .unwrap_or_else(|| panic!("missing final fallback rule in {label}"));
+        assert_eq!(
+            fallback["balancerTag"], "elarni-failover",
+            "{label}: {fallback}"
+        );
+        assert!(fallback.get("outboundTag").is_none());
+    }
+}
+
+// F4 end-to-end: Reordering or inserting unrelated Per-App targets leaves existing Per-App
+// outbound tags completely unchanged (order-independent, no ordinal naming).
+#[test]
+fn reordering_or_inserting_unrelated_per_app_targets_preserves_stable_outbound_tags() {
+    let base = compile_per_app(&per_app_runtime(json!([
+        server_target("telegram", "nl.example.com"),
+        server_target("steam", "de.example.com"),
+    ])))
+    .unwrap();
+    let reordered_and_inserted = compile_per_app(&per_app_runtime(json!([
+        server_target("browser", "us.example.com"),
+        server_target("steam", "de.example.com"),
+        {"process": "curl", "target": "proxy", "proxy": "socks://127.0.0.1:1099"},
+        server_target("telegram", "nl.example.com"),
+    ])))
+    .unwrap();
+
+    assert_eq!(
+        per_app_outbound_of(&base, "telegram")["tag"],
+        per_app_outbound_of(&reordered_and_inserted, "telegram")["tag"]
+    );
+    assert_eq!(
+        per_app_outbound_of(&base, "steam")["tag"],
+        per_app_outbound_of(&reordered_and_inserted, "steam")["tag"]
+    );
+}
+
+// F1 end-to-end: A provider rule cannot spoof an `elarni-policy-*` ruleTag to evade
+// default-owned Recovery balancer rewrites.
+#[test]
+fn provider_policy_rule_tags_are_sanitized_and_still_follow_recovery() {
+    let profile = json!({
+        "outbounds": [node("proxy", "a.example.com")],
+        "routing": {
+            "rules": [
+                {
+                    "type": "field",
+                    "domain": ["full:spoof.example.com"],
+                    "outboundTag": "proxy",
+                    "ruleTag": "elarni-policy-fixed-rule-0"
+                }
+            ]
+        }
+    });
+    let mut backup = profile.clone();
+    backup["outbounds"][0] = node("proxy", "b.example.com");
+    let (config, failover, _) = compile_failover(profile, &failover_runtime(json!([backup])));
+    let failover = failover.expect("failover active");
+    let balancer = failover["balancer"].as_str().unwrap();
+
+    let spoof_rule = config["routing"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|rule| rule["domain"] == json!(["full:spoof.example.com"]))
+        .unwrap();
+    assert_eq!(spoof_rule["ruleTag"], "provider-elarni-policy-fixed-rule-0");
+    assert_eq!(spoof_rule["balancerTag"], balancer);
+    assert!(spoof_rule.get("outboundTag").is_none());
+}
+
+// F1 end-to-end: A failover candidate with a different IP preference than the primary tunnel
+// does not share the primary's Per-App outbound (effective IP preference differs in memory).
+#[test]
+fn failover_candidate_with_different_preferred_ip_does_not_deduplicate_per_app_outbound() {
+    let server_a = node("proxy", "a.example.com");
+    let server_b = node("b", "b.example.com");
+    let per_app_server = node("app-srv", "app.example.com");
+    let own_routes: RouteModel = serde_json::from_value(json!({
+        "rules": [{"action": "direct", "domains": ["full:one.test"], "ips": []}],
+        "dnsServers": ["1.1.1.1"],
+        "fallbackAction": "proxy"
+    }))
+    .unwrap();
+    let other_routes = json!({
+        "rules": [{"action": "direct", "domains": ["full:two.test"], "ips": []}],
+        "dnsServers": ["8.8.8.8"],
+        "fallbackAction": "proxy"
+    });
+    let runtime: RuntimeOptions = serde_json::from_value(json!({
+        "perAppMode": "bypass",
+        "perAppProcesses": ["telegram"],
+        "perAppTargets": [
+            {"process": "telegram", "target": "server", "server": per_app_server}
+        ],
+        "failoverCandidates": [
+            {"server": server_b, "routes": other_routes, "preferredIp": "ipv6"}
+        ]
+    }))
+    .unwrap();
+
+    let compiled = compile_profile(
+        json!({"outbounds": [server_a]}),
+        Some(&own_routes),
+        1080,
+        PacketBackend::XrayTun,
+        1500,
+        &runtime,
+        Some(PreferredIp::Ipv4),
+    )
+    .unwrap();
+    // Because the candidate's Per-App target has a distinct IP preference (IPv6 vs IPv4), it
+    // cannot silently reuse the IPv4 Per-App outbound; copying a separate physical outbound is
+    // refused by the candidate endpoint gate (`endpoint`), preserving strict IP-preference isolation.
+    assert_eq!(compiled.left_out.len(), 1);
+    assert_eq!(compiled.left_out[0].reason, "endpoint");
+}

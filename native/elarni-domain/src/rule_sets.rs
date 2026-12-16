@@ -19,8 +19,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::compiler::{CompileError, fnv1a_64, per_app_name_settings};
+use crate::compiler::CompileError;
 use crate::model::{FailoverBudget, FailoverCandidate, PreferredIp, RouteModel};
+use crate::outbound_registry::{
+    EffectiveOutboundConfig, LogicalOwner, OutboundRegistry, OutboundRegistryError,
+    OwnershipDomain, RuleReferenceOwnership, classify_rule_object_ownership,
+    extract_placed_endpoints,
+};
 use crate::policy_budget::{
     BudgetDimension, check_failover_config_budget, checked_add_serialized_json_bytes,
 };
@@ -77,6 +82,9 @@ struct Combined {
     servers: Vec<ServerIdentity>,
     /// Total serialized bytes of newly materialized rule sets so far.
     rule_set_bytes: usize,
+    /// Compile-scoped outbound ownership registry carried across primary + backup rule sets
+    /// (F1: permanently reserves primary and Recovery tags; F4: full effective-config dedup).
+    registry: OutboundRegistry,
 }
 
 /// The tunnel with the candidates that can stand in for its first outbound, what the core's
@@ -111,6 +119,7 @@ where
         failover: tunnel.failover,
         servers: tunnel.servers,
         rule_set_bytes: 0,
+        registry: tunnel.registry,
     };
     let mut left_out = Vec::new();
     for (place, candidate) in candidates.iter().enumerate() {
@@ -197,15 +206,18 @@ impl Combined {
         let balancer = next.lead(own)?;
         let own_dns_hosts = &self.config["dns"]["hosts"];
         let its_dns_hosts = &its.config["dns"]["hosts"];
+        let its_preferred_ip = its.preferred_ip.unwrap_or(PreferredIp::Automatic);
         // The outbounds its rules lead to, and those its server dials through.
         let mut placed = Placed {
             outbounds: next.config["outbounds"].as_array_mut().ok_or("invalid")?,
+            registry: &mut next.registry,
             its: &its.config["outbounds"],
+            its_registry: &its.registry,
             own_endpoints: &own_endpoints,
             its_endpoints: &its_endpoints,
             own_dns_hosts,
             its_dns_hosts,
-            prefix: &own.prefix,
+            its_preferred_ip,
             renamed: BTreeMap::new(),
             dns_outbounds: Map::new(),
             copies: BTreeSet::new(),
@@ -224,18 +236,22 @@ impl Combined {
             let tag = rule
                 .get("outboundTag")
                 .and_then(Value::as_str)
-                .ok_or("invalid")?;
-            if tag == its.first {
+                .ok_or("invalid")?
+                .to_owned();
+            // F1: rewrite ONLY default-owned references to the Recovery balancer; never rewrite
+            // Per-App, PolicyFixed, PolicyGroup, or explicit non-default rules.
+            let ownership = classify_rule_object_ownership(rule, Some(&its.registry));
+            if tag == its.first && ownership.allows_recovery_rewrite() {
                 rule.remove("outboundTag");
                 rule.insert("balancerTag".into(), json!(balancer));
             } else {
-                let name = placed.place(tag, 0)?;
+                let name = placed.place(&tag, ownership, 0)?;
                 rule.insert("outboundTag".into(), json!(name));
             }
         }
         let mut member = its.config["outbounds"][0].clone();
         for dependency in outbound_dependencies(&its.config["outbounds"][0]) {
-            placed.place(dependency, 0)?;
+            placed.place(dependency, RuleReferenceOwnership::Default, 0)?;
         }
         rename_dependencies(&mut member, &placed.renamed);
         // Check geodata references in effective outbounds used by the candidate (e.g. a DNS
@@ -257,23 +273,32 @@ impl Combined {
         {
             return Err("geofiles");
         }
-        // Named after its settings without their secrets, as a server of the tunnel's own
-        // rules is: the running tunnel takes a routing change only while every outbound keeps
-        // its tag and settings.
-        let named = format!(
-            "{}failover-{:016x}",
-            own.prefix,
-            fnv1a_64(per_app_name_settings(&identity.0).to_string().as_bytes())
-        );
-        let tag = std::iter::once(named.clone())
-            .chain((1..).map(|suffix| format!("{named}-{suffix}")))
-            .find(|tag| {
-                placed
-                    .outbounds
-                    .iter()
-                    .all(|outbound| outbound["tag"] != tag.as_str())
-            })
-            .unwrap();
+        // Permanently reserve the Recovery member tag via `OutboundRegistry` (F1 & F4), named
+        // after its sanitized settings without secrets so live reloads preserve tags/settings.
+        let member_bootstrap: BTreeMap<String, Vec<String>> =
+            own_hosts(&its_endpoints, 0).into_iter().collect();
+        let member_effective = EffectiveOutboundConfig::new(
+            member.clone(),
+            its_preferred_ip,
+            identity.1.clone(),
+            member_bootstrap,
+        )
+        .map_err(|_| "invalid")?;
+        let member_placed_eps =
+            extract_placed_endpoints(&member, Some(placed.outbounds.len()), its_dns_hosts);
+        let tag = placed
+            .registry
+            .place_recovery_with_naming_base(
+                member_effective,
+                &identity.0,
+                LogicalOwner::RecoveryMember {
+                    server_index: None,
+                    candidate_index: Some(place),
+                    rule_set: None,
+                },
+                member_placed_eps,
+            )
+            .map_err(registry_error_to_reason)?;
         member["tag"] = json!(tag);
         placed.outbounds.push(member);
         let Placed {
@@ -423,6 +448,7 @@ impl Combined {
     }
 
     /// The failover balancer of the tunnel's own rules, made when no server stood in yet.
+    /// Scopes rewrites strictly to default-owned rules via `self.registry` (F1).
     fn lead(&mut self, own: &Own) -> Result<String, &'static str> {
         if let Some(failover) = &self.failover {
             return Ok(failover.balancer.clone());
@@ -431,8 +457,14 @@ impl Combined {
         let Some(Value::Array(mut rules)) = routing.remove("rules") else {
             return Err("invalid");
         };
-        let balancer = lead_to_balancer(&mut rules, routing, &own.first, &own.prefix)
-            .map_err(|_| "invalid")?;
+        let balancer = lead_to_balancer(
+            &mut rules,
+            routing,
+            &own.first,
+            &own.prefix,
+            Some(&self.registry),
+        )
+        .map_err(|_| "invalid")?;
         routing.insert("rules".into(), Value::Array(rules));
         self.failover = Some(ProfileFailover {
             balancer: balancer.clone(),
@@ -447,17 +479,28 @@ impl Combined {
     }
 }
 
+fn registry_error_to_reason(err: OutboundRegistryError) -> &'static str {
+    match err {
+        OutboundRegistryError::BudgetExceeded(_) => "budget",
+        _ => "invalid",
+    }
+}
+
 /// The outbounds of a candidate's own tunnel as the running tunnel holds them.
 struct Placed<'a> {
     /// The running tunnel's outbounds.
     outbounds: &'a mut Vec<Value>,
-    /// The candidate's own tunnel's.
+    /// The running tunnel's compile-scoped outbound ownership registry.
+    registry: &'a mut OutboundRegistry,
+    /// The candidate's own tunnel's outbounds.
     its: &'a Value,
+    /// The candidate's own tunnel's outbound ownership registry.
+    its_registry: &'a OutboundRegistry,
     own_endpoints: &'a [ProfileEndpoint],
     its_endpoints: &'a [ProfileEndpoint],
     own_dns_hosts: &'a Value,
     its_dns_hosts: &'a Value,
-    prefix: &'a str,
+    its_preferred_ip: PreferredIp,
     /// The tag each of its outbounds has in the running tunnel.
     renamed: BTreeMap<String, String>,
     /// The settings of its DNS outbounds that differ from the tunnel's, by their tags.
@@ -496,11 +539,17 @@ impl Placed<'_> {
     }
 
     /// The tag in the running tunnel of the candidate's outbound `tag`: the tunnel's own
-    /// outbound of that tag when the two are the same and dial through the same outbounds, or a
-    /// copy named after its content, which the rule sets that need the same one share. A DNS
-    /// outbound is never copied: the tunnel's answers for every rule set, with each one's
-    /// settings.
-    fn place(&mut self, tag: &str, depth: usize) -> Result<String, &'static str> {
+    /// non-reserved, compatible-domain outbound of that tag when their full effective settings
+    /// (including DNS view and dialers) match, or a copy placed through [`OutboundRegistry`] that
+    /// compatible rule sets share. Never reuses permanently reserved `DefaultPrimary` or
+    /// `Recovery` tags (F1). A DNS outbound is never copied: the tunnel's answers for every rule
+    /// set, with each one's settings.
+    fn place(
+        &mut self,
+        tag: &str,
+        ownership: RuleReferenceOwnership,
+        depth: usize,
+    ) -> Result<String, &'static str> {
         if let Some(name) = self.renamed.get(tag) {
             return Ok(name.clone());
         }
@@ -521,29 +570,67 @@ impl Placed<'_> {
             .map(str::to_owned)
             .collect();
         for dependency in dependencies {
-            self.place(&dependency, depth + 1)?;
+            self.place(&dependency, RuleReferenceOwnership::Default, depth + 1)?;
         }
         // One that dials through a copy differs from the tunnel's own by its dialer's name.
         rename_dependencies(&mut outbound, &self.renamed);
         let is_dns = outbound["protocol"] == "dns";
+        let source_domain = match self.its_registry.entry(tag).map(|entry| entry.domain) {
+            Some(OwnershipDomain::DefaultPrimary | OwnershipDomain::Recovery) => match ownership {
+                RuleReferenceOwnership::PerApp => OwnershipDomain::PerApp,
+                RuleReferenceOwnership::PolicyFixed => OwnershipDomain::PolicyFixed,
+                RuleReferenceOwnership::PolicyGroup => OwnershipDomain::PolicyGroup,
+                RuleReferenceOwnership::Default | RuleReferenceOwnership::ExplicitNonDefault => {
+                    OwnershipDomain::Helper
+                }
+            },
+            Some(domain) => domain,
+            None => OwnershipDomain::Helper,
+        };
+        let eff_ip = if matches!(
+            source_domain,
+            OwnershipDomain::PerApp | OwnershipDomain::PolicyFixed | OwnershipDomain::PolicyGroup
+        ) {
+            self.its_preferred_ip
+        } else {
+            PreferredIp::Automatic
+        };
+        let its_dns_view = outbound_dns_view(self.its_endpoints, its_index, self.its_dns_hosts);
+        let its_effective =
+            EffectiveOutboundConfig::new(outbound.clone(), eff_ip, its_dns_view, BTreeMap::new())
+                .map_err(|_| "invalid")?;
+
         if let Some((held_index, held)) = self
             .outbounds
             .iter()
             .enumerate()
             .find(|(_, held)| held["tag"] == tag)
         {
-            if *held == outbound && self.same_helper_endpoints(held_index, its_index) {
-                self.renamed.insert(tag.to_owned(), tag.to_owned());
-                return Ok(tag.to_owned());
-            }
-            let rest = |outbound: &Value| {
-                let mut rest = outbound.clone();
-                rest.as_object_mut().map(|rest| rest.remove("settings"));
-                rest
-            };
-            if is_dns && rest(held) == rest(&outbound) {
-                self.dns_outbounds
-                    .insert(tag.to_owned(), outbound["settings"].take());
+            if is_dns {
+                if !self.registry.is_reserved(tag) {
+                    if *held == outbound && self.same_helper_endpoints(held_index, its_index) {
+                        self.renamed.insert(tag.to_owned(), tag.to_owned());
+                        return Ok(tag.to_owned());
+                    }
+                    let rest = |outbound: &Value| {
+                        let mut rest = outbound.clone();
+                        rest.as_object_mut().map(|rest| rest.remove("settings"));
+                        rest
+                    };
+                    if rest(held) == rest(&outbound) {
+                        self.dns_outbounds
+                            .insert(tag.to_owned(), outbound["settings"].take());
+                        self.renamed.insert(tag.to_owned(), tag.to_owned());
+                        return Ok(tag.to_owned());
+                    }
+                }
+            } else if self
+                .registry
+                .find_reusable_by_tag(tag, source_domain, &its_effective)
+                .is_some()
+                && *held == outbound
+                && self.same_helper_endpoints(held_index, its_index)
+            {
                 self.renamed.insert(tag.to_owned(), tag.to_owned());
                 return Ok(tag.to_owned());
             }
@@ -551,34 +638,35 @@ impl Placed<'_> {
         if is_dns {
             return Err("dnsOutbound");
         }
-        outbound.as_object_mut().ok_or("invalid")?.remove("tag");
-        let named = format!(
-            "{}set-{:016x}",
-            self.prefix,
-            fnv1a_64(per_app_name_settings(&outbound).to_string().as_bytes())
-        );
-        // Two outbounds that differ only in their secrets share the hash: the first free suffix.
-        let mut name = named.clone();
-        let mut suffix: usize = 0;
-        let shared = loop {
-            match self
-                .outbounds
-                .iter()
-                .find(|held| held["tag"] == name.as_str())
-            {
-                None => break false,
-                Some(held) => {
-                    let mut content = held.clone();
-                    content.as_object_mut().map(|content| content.remove("tag"));
-                    if content == outbound {
-                        break true;
-                    }
-                }
-            }
-            suffix = suffix.checked_add(1).ok_or("invalid")?;
-            name = format!("{named}-{suffix}");
+
+        let placed_eps =
+            extract_placed_endpoints(&outbound, Some(self.outbounds.len()), self.its_dns_hosts);
+        let name = match source_domain {
+            OwnershipDomain::PerApp => self
+                .registry
+                .place_per_app(its_effective, format!("rule-set:{tag}"), placed_eps)
+                .map_err(registry_error_to_reason)?,
+            OwnershipDomain::PolicyFixed => self
+                .registry
+                .place_policy_fixed(its_effective, format!("rule-set:{tag}"), 0, placed_eps)
+                .map_err(registry_error_to_reason)?,
+            OwnershipDomain::PolicyGroup => self
+                .registry
+                .place_policy_group_member(its_effective, 0, 0, 0, placed_eps)
+                .map_err(registry_error_to_reason)?,
+            OwnershipDomain::Helper
+            | OwnershipDomain::Provider
+            | OwnershipDomain::DefaultPrimary
+            | OwnershipDomain::Recovery => self
+                .registry
+                .place_rule_set_helper(its_effective, placed_eps)
+                .map_err(registry_error_to_reason)?,
         };
-        if !shared {
+        let already_materialized = self
+            .outbounds
+            .iter()
+            .any(|held| held["tag"] == name.as_str());
+        if !already_materialized {
             outbound["tag"] = json!(name);
             self.outbounds.push(outbound);
             self.copies.insert(name.clone());
