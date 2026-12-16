@@ -339,6 +339,32 @@ pub struct PolicyBudgetReport {
     pub policy_groups: u64,
 }
 
+/// Per-group preparation status emitted beside a re-prepared [`PolicyManifest`] (Plan §2.2 F2,
+/// §2.4 F3, §4.3 PR 11).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyGroupPreparationStatus {
+    pub slot: u32,
+    pub balancer: String,
+    pub strategy: PolicyGroupStrategy,
+    pub total_members: usize,
+    pub prepared_members: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_selected: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_prepared: Option<bool>,
+    pub closed: bool,
+}
+
+/// Extracts `blockTag` from a compiled config's top-level `elarniPolicy` marker when present.
+pub(crate) fn policy_marker_block_tag(config: &Value) -> Option<&str> {
+    let root = config.as_object()?;
+    let marker = folded_entry(root, "elarnipolicy")?.as_object()?;
+    folded_entry(marker, "blocktag")
+        .and_then(Value::as_str)
+        .filter(|tag| !tag.is_empty())
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawPolicyBudgetReport {
@@ -697,6 +723,110 @@ impl PolicyManifest {
         }
 
         Ok(())
+    }
+
+    /// Re-prepares this manifest against a final prepared Xray config (`config` / `config_bytes`)
+    /// after endpoint resolution, blackholing of failed outbounds (`failed`), and rule-set cleanup:
+    /// - updates every group member's `prepared` bit from the live prepared outbounds,
+    /// - clears `selected` on any `select` group whose chosen member became unprepared (matching
+    ///   Go `validatePolicyManifestStructure` and keeping the group fail-closed on `blockTag`),
+    /// - drops only failed Recovery rule sets removed from `elarniRuleSets`,
+    /// - recomputes `configDigest` over `config_bytes`,
+    /// - enforces `MAX_POLICY_MANIFEST_BYTES` and self-validates via [`Self::validate_against_config`].
+    pub(crate) fn reprepare_against_config(
+        &self,
+        config: &Value,
+        config_bytes: &[u8],
+        failed: &BTreeSet<String>,
+    ) -> Result<(Self, Vec<PolicyGroupPreparationStatus>, Vec<u32>), PolicyManifestError> {
+        let mut live_outbounds: BTreeMap<&str, &str> = BTreeMap::new();
+        if let Some(items) = config.get("outbounds").and_then(Value::as_array) {
+            for item in items {
+                if let (Some(tag), Some(proto)) = (
+                    item.get("tag").and_then(Value::as_str),
+                    item.get("protocol").and_then(Value::as_str),
+                ) && !tag.is_empty()
+                {
+                    live_outbounds.insert(tag, proto);
+                }
+            }
+        }
+        let mut surviving_sets: BTreeSet<&str> = BTreeSet::new();
+        if let Some(sets) = config
+            .get(crate::rule_sets::RULE_SETS_KEY)
+            .and_then(|section| section.get("sets"))
+            .and_then(Value::as_array)
+        {
+            for set in sets {
+                if let Some(name) = set
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    surviving_sets.insert(name);
+                }
+            }
+        }
+
+        let mut next = self.clone();
+        next.required_rule_sets
+            .retain(|name| surviving_sets.contains(name.as_str()));
+
+        let mut group_statuses = Vec::with_capacity(next.groups.len());
+        let mut closed_groups = Vec::new();
+        for group in &mut next.groups {
+            let requested_selected = group.selected;
+            let mut prepared_members = 0usize;
+            for member in &mut group.members {
+                let is_prepared = !failed.contains(&member.tag)
+                    && live_outbounds
+                        .get(member.tag.as_str())
+                        .is_some_and(|proto| is_client_protocol(proto));
+                member.prepared = is_prepared;
+                if is_prepared {
+                    prepared_members += 1;
+                }
+            }
+            let selected_prepared = if group.strategy == PolicyGroupStrategy::Select {
+                requested_selected.map(|idx| {
+                    group
+                        .members
+                        .get(idx as usize)
+                        .is_some_and(|member| member.prepared)
+                })
+            } else {
+                None
+            };
+            if selected_prepared == Some(false) {
+                group.selected = None;
+            }
+            let closed = prepared_members == 0
+                || (group.strategy == PolicyGroupStrategy::Select
+                    && selected_prepared != Some(true));
+            if closed {
+                closed_groups.push(group.slot);
+            }
+            group_statuses.push(PolicyGroupPreparationStatus {
+                slot: group.slot,
+                balancer: group.balancer.clone(),
+                strategy: group.strategy,
+                total_members: group.members.len(),
+                prepared_members,
+                requested_selected,
+                selected_prepared,
+                closed,
+            });
+        }
+        closed_groups.sort_unstable();
+        closed_groups.dedup();
+        next.config_digest = sha256_hex(config_bytes);
+        crate::policy_budget::check_policy_manifest_size(&next).map_err(|_| {
+            PolicyManifestError::Oversized {
+                max: MAX_POLICY_MANIFEST_BYTES,
+            }
+        })?;
+        next.validate_against_config(config_bytes)?;
+        Ok((next, group_statuses, closed_groups))
     }
 }
 

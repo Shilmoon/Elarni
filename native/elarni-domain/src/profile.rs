@@ -15,7 +15,48 @@ use crate::model::{
     PacketBackend, PreferredIp, ProfileDnsMode, RouteModel, RouteModelV2, RuntimeOptions,
 };
 
+pub use crate::policy_manifest::PolicyGroupPreparationStatus;
 pub use crate::rule_sets::FailoverLeftOut;
+
+/// Logical responsibility domain that owns an outbound / endpoint path (Plan §2.2 F1/F2,
+/// §2.4 F3, §4.3 PR 11). Matches [`crate::outbound_registry::OwnershipDomain`] wire names.
+#[derive(
+    Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum EndpointOwnerKind {
+    #[default]
+    DefaultPrimary,
+    Provider,
+    Recovery,
+    PerApp,
+    PolicyFixed,
+    PolicyGroup,
+    Helper,
+}
+
+impl EndpointOwnerKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DefaultPrimary => "defaultPrimary",
+            Self::Provider => "provider",
+            Self::Recovery => "recovery",
+            Self::PerApp => "perApp",
+            Self::PolicyFixed => "policyFixed",
+            Self::PolicyGroup => "policyGroup",
+            Self::Helper => "helper",
+        }
+    }
+}
+
+/// Identifies one `(group, member)` slot pair in a [`crate::policy_manifest::PolicyManifest`]
+/// that owns a shared physical endpoint.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyGroupMemberRef {
+    pub group: u32,
+    pub member: u32,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -29,6 +70,105 @@ pub struct ProfileEndpoint {
     pub supports_tcp_probe: bool,
     pub addresses: Vec<String>,
     pub domain_strategy: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub outbound_tag: String,
+    #[serde(default)]
+    pub owner_kind: EndpointOwnerKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_slots: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_slots: Vec<PolicyGroupMemberRef>,
+}
+
+/// Optional authoritative ownership context supplied to [`profile_endpoints_with_context`].
+#[derive(Default)]
+pub struct EndpointContext<'a> {
+    pub policy_manifest: Option<&'a crate::policy_manifest::PolicyManifest>,
+    pub failover: Option<&'a ProfileFailover>,
+    pub raw_config_bytes: Option<&'a [u8]>,
+}
+
+/// Per-endpoint preparation status emitted by [`prepare_config_with_manifest`] and
+/// [`evaluate_prepare_config`] (Plan §2.4 F3, §3.5, §4.3 PR 11).
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EndpointPreparationStatus {
+    Prepared,
+    Failed,
+    ClosedByDependency,
+    Skipped,
+}
+
+/// Per-path endpoint outcome returned by preparation (F3).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EndpointPreparationOutcome {
+    pub address_path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub outbound_tag: String,
+    pub host: String,
+    pub port: u16,
+    pub physical: bool,
+    pub owner_kind: EndpointOwnerKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_slots: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_slots: Vec<PolicyGroupMemberRef>,
+    pub status: EndpointPreparationStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_address: Option<String>,
+    pub pinned: bool,
+    pub domain_strategy: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub static_addresses: Vec<String>,
+}
+
+/// Strict responsibility-based readiness evaluation for a prepared configuration (F2).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreparationReadiness {
+    pub requires_default_proxy: bool,
+    pub default_ready: bool,
+    pub primary_usable: bool,
+    pub recovery_required: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usable_recovery_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_recovery_tag: Option<String>,
+    pub explicit_direct_fallback: bool,
+    pub prepared_policy_groups: usize,
+    pub total_policy_groups: usize,
+}
+
+/// Optional policy/recovery controls passed to [`prepare_config_with_manifest`] and
+/// [`evaluate_prepare_config`].
+#[derive(Default)]
+pub struct PrepareOptions<'a> {
+    pub policy_manifest: Option<&'a crate::policy_manifest::PolicyManifest>,
+    pub failover: Option<&'a ProfileFailover>,
+    /// When `true` and primary Default Proxy fails, promote the first compatible prepared
+    /// Recovery replacement into the failover balancer (and `elarniRuleSets.start` if it owns a
+    /// rule set). Legacy v1 `prepare_config` leaves this `false` unless `elarniRuleSets.start`
+    /// or the failover balancer already selects a surviving Recovery member.
+    pub allow_recovery_fallback: bool,
+    pub raw_config_bytes: Option<&'a [u8]>,
+}
+
+/// Full F2/F3 preparation result returned by [`prepare_config_with_manifest`] and
+/// [`evaluate_prepare_config`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreparedConfigReport {
+    pub config: Value,
+    pub config_bytes: Vec<u8>,
+    pub policy_manifest: Option<crate::policy_manifest::PolicyManifest>,
+    pub path_outcomes: Vec<EndpointPreparationOutcome>,
+    pub readiness: PreparationReadiness,
+    pub closed_outbounds: Vec<String>,
+    pub closed_groups: Vec<u32>,
+    pub group_statuses: Vec<PolicyGroupPreparationStatus>,
+    pub preparation_digest: String,
 }
 
 pub struct CompiledProfile {
@@ -322,24 +462,26 @@ impl Tunnel {
 /// What the core's failover (libXray's failover.go) is started with: the balancer that holds the
 /// server in use, and the servers' outbounds in the order they are tried, the profile's first
 /// outbound first.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProfileFailover {
     pub balancer: String,
     pub members: Vec<ProfileFailoverMember>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProfileFailoverMember {
     pub tag: String,
     /// The server's place in RuntimeOptions::failover_servers, or in failover_candidates; neither
     /// for the first outbound.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<usize>,
     /// The rule set the tunnel runs under on this server (the config's "elarniRuleSets"); none
     /// for the tunnel's own rules.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set: Option<String>,
 }
 
@@ -1064,7 +1206,6 @@ fn compile_profile_internal(
         let next_retained = registry.retained_snapshot();
         (config, failover, left_out, next_retained, reconciliation)
     };
-    let endpoints = profile_endpoints(&config)?;
     let config_bytes = serde_json::to_vec(&config).map_err(|_| CompileError::InvalidOutbound)?;
     let (policy_manifest, budget) = match policy_draft {
         Some(draft) => {
@@ -1075,6 +1216,16 @@ fn compile_profile_internal(
         }
         None => (None, None),
     };
+    let (endpoints, _) = profile_endpoints_internal(
+        &config,
+        false,
+        &EndpointContext {
+            policy_manifest: policy_manifest.as_ref(),
+            failover: failover.as_ref(),
+            raw_config_bytes: Some(&config_bytes),
+        },
+        false,
+    )?;
     Ok(CompiledProfileReconciled {
         profile: CompiledProfile {
             config: config_bytes,
@@ -2633,6 +2784,24 @@ pub(crate) fn outbound_dependencies(outbound: &Value) -> Vec<&str> {
     result
 }
 
+/// Returns all outbound dependency edges, including any unmigrated `proxySettings.tag`
+/// (honoring WireGuard's `transportLayer: true` requirement, matching `migrate_removed_keys`).
+pub(crate) fn outbound_dependencies_all(outbound: &Value) -> Vec<&str> {
+    let mut result = outbound_dependencies(outbound);
+    if let Some(proxy) = outbound.get("proxySettings")
+        && let Some(tag) = nonempty_tag(proxy.get("tag"))
+    {
+        let wg_plain = matches!(
+            outbound.get("protocol").and_then(Value::as_str),
+            Some("wireguard" | "amneziawg")
+        ) && proxy.get("transportLayer") != Some(&Value::Bool(true));
+        if !wg_plain && !result.contains(&tag) {
+            result.push(tag);
+        }
+    }
+    result
+}
+
 fn is_physical_dependency(
     tag: Option<&str>,
     outbounds: &[Value],
@@ -2663,19 +2832,397 @@ fn is_physical_dependency(
 }
 
 pub fn profile_endpoints(config: &Value) -> Result<Vec<ProfileEndpoint>, CompileError> {
-    profile_endpoints_internal(config, false).map(|(endpoints, _)| endpoints)
+    profile_endpoints_internal(config, false, &EndpointContext::default(), false)
+        .map(|(endpoints, _)| endpoints)
 }
 
 pub fn profile_endpoints_with_lanes(
     config: &Value,
 ) -> Result<(Vec<ProfileEndpoint>, Vec<String>), CompileError> {
-    profile_endpoints_internal(config, true)
+    profile_endpoints_internal(config, true, &EndpointContext::default(), false)
+}
+
+/// Enumerates profile endpoints and probe lanes enriched with authoritative ownership metadata
+/// (outbound tag, owner kind, and policy group/member slots when `context.policy_manifest` is
+/// present). Validates `context.policy_manifest` against `config` when provided.
+pub fn profile_endpoints_with_context(
+    config: &Value,
+    context: &EndpointContext<'_>,
+) -> Result<(Vec<ProfileEndpoint>, Vec<String>), CompileError> {
+    profile_endpoints_internal(config, true, context, true)
+}
+
+fn validate_context_manifest(
+    config: &Value,
+    manifest: &crate::policy_manifest::PolicyManifest,
+    raw_config_bytes: Option<&[u8]>,
+) -> Result<(), CompileError> {
+    let owned_bytes;
+    let bytes = match raw_config_bytes {
+        Some(raw) => raw,
+        None => {
+            owned_bytes = serde_json::to_vec(config).map_err(|_| CompileError::InvalidOutbound)?;
+            &owned_bytes
+        }
+    };
+    manifest
+        .validate_against_config(bytes)
+        .map_err(|_| CompileError::InvalidPolicy("policyManifest"))
+}
+
+fn json_array(value: &Value) -> &[Value] {
+    value.as_array().map_or(&[], Vec::as_slice)
+}
+
+fn tagged_outbounds(outbounds: &[Value]) -> BTreeMap<&str, &Value> {
+    outbounds
+        .iter()
+        .filter_map(|ob| nonempty_tag(ob.get("tag")).map(|t| (t, ob)))
+        .collect()
+}
+
+fn find_balancer<'a>(config: &'a Value, tag: &str) -> Option<&'a Value> {
+    json_array(&config["routing"]["balancers"])
+        .iter()
+        .find(|bal| bal["tag"].as_str() == Some(tag))
+}
+
+fn strip_elarni_namespace(tag: &str) -> Option<&str> {
+    if let Some(rest) = tag.strip_prefix("elarni-") {
+        return Some(rest);
+    }
+    if let Some((digits, rest)) = tag.strip_prefix("elarni").and_then(|s| s.split_once('-'))
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some(rest);
+    }
+    let bytes = tag.as_bytes();
+    (bytes.len() > 9 && bytes[0].is_ascii_alphanumeric() && tag[1..].starts_with("-elarni-"))
+        .then(|| &tag[9..])
+}
+
+fn is_elarni_role_tag(tag: &str, role_segment: &str) -> bool {
+    strip_elarni_namespace(tag)
+        .and_then(|rest| rest.strip_prefix(role_segment))
+        .is_some_and(|id| {
+            let (head, tail) = id.split_once('-').map_or((id, None), |(h, t)| (h, Some(t)));
+            !head.is_empty()
+                && head.bytes().all(|b| b.is_ascii_hexdigit())
+                && tail.is_none_or(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
+fn is_elarni_failover_balancer_tag(tag: &str) -> bool {
+    strip_elarni_namespace(tag)
+        .and_then(|rest| rest.strip_prefix("failover"))
+        .is_some_and(|suffix| suffix.bytes().all(|b| b == b'-'))
+}
+
+fn is_elarni_helper_name(tag: &str) -> bool {
+    let Some(rest) = strip_elarni_namespace(tag) else {
+        return false;
+    };
+    matches!(
+        rest,
+        "direct"
+            | "block"
+            | "dns"
+            | "dns-forward"
+            | "proxy"
+            | "dns-proxy"
+            | "fragment"
+            | "policy-block"
+    ) || rest.starts_with("dns-bootstrap-")
+        || rest.starts_with("fragment-")
+        || rest.starts_with("apps-")
+        || rest.starts_with("policy-block-")
+        || rest.starts_with(crate::outbound_registry::RULE_SET_HELPER_ROLE_SEGMENT)
+        || rest.starts_with(crate::outbound_registry::POLICY_HELPER_ROLE_SEGMENT)
+}
+
+fn outbound_has_host_redirect(outbound: &Value) -> bool {
+    outbound["protocol"] == "freedom"
+        && outbound
+            .pointer("/settings/redirect")
+            .and_then(Value::as_str)
+            .is_some_and(|r| !r.is_empty() && !r.starts_with(':'))
+}
+
+struct OutboundOwnershipMap {
+    by_index: Vec<EndpointOwnerKind>,
+    by_tag: BTreeMap<String, EndpointOwnerKind>,
+    group_membership: BTreeMap<String, (Vec<u32>, Vec<PolicyGroupMemberRef>)>,
+    managed_policy_balancers: BTreeSet<String>,
+    failover_balancer_tag: Option<String>,
+    policy_block_tag: Option<String>,
+    recovery_order: Vec<String>,
+}
+
+fn all_routing_sections(config: &Value) -> Vec<&Value> {
+    let mut sections = vec![&config["routing"]];
+    sections.extend(
+        json_array(&config[crate::rule_sets::RULE_SETS_KEY]["sets"])
+            .iter()
+            .map(|set| &set["routing"]),
+    );
+    sections
+}
+
+impl OutboundOwnershipMap {
+    fn from_config(
+        config: &Value,
+        policy_manifest: Option<&crate::policy_manifest::PolicyManifest>,
+        failover: Option<&ProfileFailover>,
+    ) -> Self {
+        let outbounds = json_array(&config["outbounds"]);
+        let first_tag = outbounds.first().and_then(|ob| nonempty_tag(ob.get("tag")));
+        let policy_block_tag = policy_manifest
+            .map(|m| m.block_tag.clone())
+            .or_else(|| crate::policy_manifest::policy_marker_block_tag(config).map(str::to_owned));
+        let routing_sections = all_routing_sections(config);
+
+        let mut managed_policy_balancers = BTreeSet::new();
+        let mut group_sets: BTreeMap<String, (BTreeSet<u32>, BTreeSet<PolicyGroupMemberRef>)> =
+            BTreeMap::new();
+        let mut insert_member = |tag: &str, group: u32, member: u32| {
+            let entry = group_sets.entry(tag.to_owned()).or_default();
+            entry.0.insert(group);
+            entry.1.insert(PolicyGroupMemberRef { group, member });
+        };
+        if let Some(manifest) = policy_manifest {
+            for group in &manifest.groups {
+                managed_policy_balancers.insert(group.balancer.clone());
+                for member in &group.members {
+                    insert_member(&member.tag, group.slot, member.slot);
+                }
+            }
+            for owner in &manifest.owners {
+                insert_member(&owner.tag, owner.group, owner.member);
+            }
+        } else {
+            let block_tags: BTreeSet<&str> = outbounds
+                .iter()
+                .filter(|ob| ob["protocol"] == "blackhole")
+                .filter_map(|ob| ob["tag"].as_str())
+                .collect();
+            let has_marker = config
+                .get(crate::policy_manifest::POLICY_MARKER_KEY)
+                .is_some();
+            for section in &routing_sections {
+                for bal in json_array(&section["balancers"]) {
+                    let Some(tag) = nonempty_tag(bal.get("tag"))
+                        .filter(|t| crate::policy_manifest::has_policy_prefix_fold(t))
+                    else {
+                        continue;
+                    };
+                    let managed = match &policy_block_tag {
+                        Some(bt) => {
+                            crate::policy_manifest::is_valid_managed_balancer_object(bal, bt)
+                        }
+                        None if has_marker => matches!(
+                            json_array(&bal["selector"]),
+                            [only] if only
+                                .as_str()
+                                .and_then(|s| s.strip_prefix(crate::policy_manifest::EXACT_SELECTOR_PREFIX))
+                                .is_some_and(|bt| block_tags.contains(bt))
+                        ),
+                        None => false,
+                    };
+                    if managed {
+                        managed_policy_balancers.insert(tag.to_owned());
+                    }
+                }
+            }
+        }
+
+        let routing_balancers: BTreeSet<&str> = json_array(&config["routing"]["balancers"])
+            .iter()
+            .filter_map(|bal| nonempty_tag(bal.get("tag")))
+            .collect();
+        let valid_fb = |tag: &str| {
+            !tag.is_empty()
+                && !managed_policy_balancers.contains(tag)
+                && routing_balancers.contains(tag)
+        };
+        let failover_balancer_tag = failover
+            .map(|f| f.balancer.as_str())
+            .filter(|t| valid_fb(t))
+            .or_else(|| {
+                config[crate::rule_sets::RULE_SETS_KEY]["start"]["balancer"]
+                    .as_str()
+                    .filter(|t| valid_fb(t))
+            })
+            .or_else(|| {
+                routing_balancers
+                    .iter()
+                    .copied()
+                    .find(|tag| valid_fb(tag) && is_elarni_failover_balancer_tag(tag))
+            })
+            .map(str::to_owned);
+
+        let (mut per_app_rules, mut fixed_rules, mut group_rules) =
+            (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        for section in &routing_sections {
+            for rule in json_array(&section["rules"]) {
+                let (Some(rt), Some(ot)) = (
+                    rule["ruleTag"].as_str(),
+                    nonempty_tag(rule.get("outboundTag")),
+                ) else {
+                    continue;
+                };
+                if rt.starts_with("elarni-per-app-listed-") {
+                    per_app_rules.insert(ot.to_owned());
+                } else if rt.starts_with(crate::outbound_registry::POLICY_FIXED_RULE_PREFIX) {
+                    fixed_rules.insert(ot.to_owned());
+                } else if rt.starts_with(crate::outbound_registry::POLICY_GROUP_RULE_PREFIX) {
+                    group_rules.insert(ot.to_owned());
+                }
+            }
+        }
+
+        let mut recovery_tags = BTreeSet::new();
+        let mut recovery_order = Vec::new();
+        let mut add_recovery = |tag: &str| {
+            if !tag.is_empty() && Some(tag) != first_tag && recovery_tags.insert(tag.to_owned()) {
+                recovery_order.push(tag.to_owned());
+            }
+        };
+        for member in failover.iter().flat_map(|f| &f.members) {
+            add_recovery(&member.tag);
+        }
+        if let Some(member) = config[crate::rule_sets::RULE_SETS_KEY]["start"]["member"].as_str() {
+            add_recovery(member);
+        }
+        for set in json_array(&config[crate::rule_sets::RULE_SETS_KEY]["sets"]) {
+            for member in json_array(&set["members"]).iter().filter_map(Value::as_str) {
+                add_recovery(member);
+            }
+        }
+        for tag in config[FAILOVER_HOSTS_KEY]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(k, _)| k)
+        {
+            add_recovery(tag);
+        }
+        if let Some(bal) = failover_balancer_tag
+            .as_deref()
+            .and_then(|tag| find_balancer(config, tag))
+        {
+            if let Some(fallback) = bal["fallbackTag"].as_str() {
+                add_recovery(fallback);
+            }
+            for sel in json_array(&bal["selector"])
+                .iter()
+                .filter_map(Value::as_str)
+            {
+                for tag in outbounds.iter().filter_map(|ob| ob["tag"].as_str()) {
+                    if selector_matches(tag, sel) {
+                        add_recovery(tag);
+                    }
+                }
+            }
+        }
+
+        let mut by_index = Vec::with_capacity(outbounds.len());
+        let mut by_tag = BTreeMap::new();
+        for (index, outbound) in outbounds.iter().enumerate() {
+            let tag = outbound["tag"].as_str().unwrap_or("");
+            let proto = outbound["protocol"].as_str().unwrap_or("");
+            let is_client = is_client_protocol(proto);
+            let is_policy_block = !tag.is_empty() && policy_block_tag.as_deref() == Some(tag);
+            let non_block = !tag.is_empty() && !is_policy_block;
+            let kind = if index == 0 {
+                EndpointOwnerKind::DefaultPrimary
+            } else if !tag.is_empty()
+                && (group_sets.contains_key(tag)
+                    || (policy_manifest.is_none()
+                        && non_block
+                        && (is_elarni_role_tag(
+                            tag,
+                            crate::outbound_registry::POLICY_GROUP_ROLE_SEGMENT,
+                        ) || (group_rules.contains(tag) && is_client))))
+            {
+                EndpointOwnerKind::PolicyGroup
+            } else if non_block
+                && (is_elarni_role_tag(tag, crate::outbound_registry::POLICY_FIXED_ROLE_SEGMENT)
+                    || (fixed_rules.contains(tag) && (is_client || !is_elarni_helper_name(tag))))
+            {
+                EndpointOwnerKind::PolicyFixed
+            } else if non_block
+                && (is_elarni_role_tag(tag, crate::outbound_registry::PER_APP_ROLE_SEGMENT)
+                    || (per_app_rules.contains(tag) && is_client && !is_elarni_helper_name(tag)))
+            {
+                EndpointOwnerKind::PerApp
+            } else if non_block
+                && (recovery_tags.contains(tag)
+                    || is_elarni_role_tag(tag, crate::outbound_registry::RECOVERY_ROLE_SEGMENT))
+            {
+                if recovery_tags.insert(tag.to_owned()) {
+                    recovery_order.push(tag.to_owned());
+                }
+                EndpointOwnerKind::Recovery
+            } else if is_policy_block
+                || is_elarni_helper_name(tag)
+                || matches!(proto, "dns" | "loopback" | "blackhole")
+                || (proto == "freedom"
+                    && !outbound_has_host_redirect(outbound)
+                    && outbound_dependencies_all(outbound).is_empty())
+            {
+                EndpointOwnerKind::Helper
+            } else {
+                EndpointOwnerKind::Provider
+            };
+            by_index.push(kind);
+            if !tag.is_empty() {
+                by_tag.insert(tag.to_owned(), kind);
+            }
+        }
+
+        let group_membership = group_sets
+            .into_iter()
+            .map(|(tag, (g, m))| (tag, (g.into_iter().collect(), m.into_iter().collect())))
+            .collect();
+        Self {
+            by_index,
+            by_tag,
+            group_membership,
+            managed_policy_balancers,
+            failover_balancer_tag,
+            policy_block_tag,
+            recovery_order,
+        }
+    }
+
+    fn kind_at(&self, index: usize) -> EndpointOwnerKind {
+        self.by_index
+            .get(index)
+            .copied()
+            .unwrap_or(EndpointOwnerKind::Provider)
+    }
+
+    fn kind_of(&self, tag: &str) -> Option<EndpointOwnerKind> {
+        self.by_tag.get(tag).copied()
+    }
+
+    fn group_refs(&self, tag: &str) -> (Vec<u32>, Vec<PolicyGroupMemberRef>) {
+        self.group_membership.get(tag).cloned().unwrap_or_default()
+    }
 }
 
 fn profile_endpoints_internal<'a>(
     config: &'a Value,
     include_lanes: bool,
+    context: &EndpointContext<'_>,
+    validate_manifest: bool,
 ) -> Result<(Vec<ProfileEndpoint>, Vec<String>), CompileError> {
+    if validate_manifest && let Some(manifest) = context.policy_manifest {
+        validate_context_manifest(config, manifest, context.raw_config_bytes)?;
+    }
+    let ownership =
+        OutboundOwnershipMap::from_config(config, context.policy_manifest, context.failover);
     // The migration rewrites outbounds only, so the routing rules are not copied.
     let dns_hosts = &config["dns"]["hosts"];
     let rule_sets = &config[crate::rule_sets::RULE_SETS_KEY]["sets"];
@@ -2741,6 +3288,10 @@ fn profile_endpoints_internal<'a>(
                 supports_tcp_probe: false,
                 addresses: Vec::new(),
                 domain_strategy: String::new(),
+                outbound_tag: String::new(),
+                owner_kind: EndpointOwnerKind::DefaultPrimary,
+                group_slots: Vec::new(),
+                member_slots: Vec::new(),
             });
         } else if matches!(
             outbound["protocol"].as_str(),
@@ -2784,6 +3335,10 @@ fn profile_endpoints_internal<'a>(
                     supports_tcp_probe: false,
                     addresses: Vec::new(),
                     domain_strategy: String::new(),
+                    outbound_tag: String::new(),
+                    owner_kind: EndpointOwnerKind::DefaultPrimary,
+                    group_slots: Vec::new(),
+                    member_slots: Vec::new(),
                 });
             }
         } else {
@@ -2885,6 +3440,14 @@ fn profile_endpoints_internal<'a>(
             .and_then(|value| value.parse::<usize>().ok())
             .ok_or(CompileError::InvalidOutbound)?;
         let outbound = &outbounds[index];
+        let outbound_tag = outbound["tag"].as_str().unwrap_or("");
+        endpoint.outbound_tag = outbound_tag.to_owned();
+        endpoint.owner_kind = ownership.kind_at(index);
+        if !outbound_tag.is_empty() {
+            let (group_slots, member_slots) = ownership.group_refs(outbound_tag);
+            endpoint.group_slots = group_slots;
+            endpoint.member_slots = member_slots;
+        }
         let hosts = set_hosts
             .iter()
             .find(|(members, _)| {
@@ -3157,11 +3720,21 @@ pub fn pin_config(
 }
 
 fn pin_selected_config(
-    mut config: Value,
+    config: Value,
     resolved: &BTreeMap<String, String>,
     only: Option<&BTreeSet<String>>,
 ) -> Result<Value, CompileError> {
+    pin_selected_config_tracking(config, resolved, only, false).map(|(config, _)| config)
+}
+
+fn pin_selected_config_tracking(
+    mut config: Value,
+    resolved: &BTreeMap<String, String>,
+    only: Option<&BTreeSet<String>>,
+    best_effort: bool,
+) -> Result<(Value, BTreeMap<String, String>), CompileError> {
     migrate_removed_keys(&mut config)?;
+    let mut pinned = BTreeMap::new();
     for endpoint in profile_endpoints(&config)?
         .into_iter()
         .filter(|endpoint| endpoint.physical)
@@ -3175,21 +3748,25 @@ fn pin_selected_config(
         // WG resolves its outer peer during device startup, and a dial strategy
         // resolves through Xray's DNS, which the tunnel may route through this
         // same server. Reuse the physical lookup so neither becomes a bootstrap
-        // dependency.
+        // dependency. Check `address_path` before falling back to `host`.
         if only.is_some_and(|hosts| {
-            !hosts.contains(&endpoint.host) && !hosts.contains(&endpoint.address_path)
+            !hosts.contains(&endpoint.address_path) && !hosts.contains(&endpoint.host)
         }) && !matches!(protocol, Some("wireguard" | "amneziawg"))
             && endpoint.domain_strategy.eq_ignore_ascii_case("AsIs")
         {
             continue;
         }
-        let address = resolved
+        let parsed = resolved
             .get(&endpoint.address_path)
             .or_else(|| resolved.get(&endpoint.host))
             .map(String::as_str)
             .unwrap_or(&endpoint.host)
-            .parse::<std::net::IpAddr>()
-            .map_err(|_| CompileError::InvalidOutbound)?;
+            .parse::<std::net::IpAddr>();
+        let address = match parsed {
+            Ok(address) => address,
+            Err(_) if best_effort => continue,
+            Err(_) => return Err(CompileError::InvalidOutbound),
+        };
         if let Some(path) = &endpoint.stream_path {
             let stream = config
                 .pointer_mut(path)
@@ -3275,61 +3852,473 @@ fn pin_selected_config(
         let value = config
             .pointer_mut(&endpoint.address_path)
             .ok_or(CompileError::InvalidOutbound)?;
+        let address_string = address.to_string();
         *value = if endpoint.endpoint_string {
             json!(std::net::SocketAddr::new(address, endpoint.port).to_string())
         } else {
-            json!(address.to_string())
+            json!(address_string)
         };
+        pinned.insert(endpoint.address_path, address_string);
     }
-    Ok(config)
+    Ok((config, pinned))
+}
+
+fn outbound_index_from_path(address_path: &str) -> Result<usize, CompileError> {
+    address_path
+        .split('/')
+        .nth(2)
+        .and_then(|value| value.parse::<usize>().ok())
+        .ok_or(CompileError::InvalidOutbound)
+}
+
+fn resolve_endpoint_ip(
+    endpoint: &ProfileEndpoint,
+    resolved: &BTreeMap<String, String>,
+) -> Option<String> {
+    resolved
+        .get(&endpoint.address_path)
+        .or_else(|| resolved.get(&endpoint.host))
+        .map(String::as_str)
+        .or(Some(endpoint.host.as_str()))
+        .and_then(|raw| raw.parse::<IpAddr>().ok())
+        .map(|ip| ip.to_string())
+}
+
+fn is_internal_only_inbound_rule(rule: &Value) -> bool {
+    let Some(inbounds) = rule.get("inboundTag").and_then(Value::as_array) else {
+        return false;
+    };
+    !inbounds.is_empty()
+        && inbounds.iter().all(|tag| {
+            tag.as_str().is_some_and(|t| {
+                t == "elarni-dns-client"
+                    || strip_elarni_namespace(t)
+                        .is_some_and(|rest| rest == "dns-client" || rest == "dns-reentry")
+            })
+        })
+}
+
+fn has_explicit_direct_catchall(config: &Value, failed: &BTreeSet<String>) -> bool {
+    let direct_tags: BTreeSet<&str> = json_array(&config["outbounds"])
+        .iter()
+        .filter(|ob| {
+            ob["protocol"] == "freedom"
+                && !outbound_has_host_redirect(ob)
+                && outbound_dependencies_all(ob).is_empty()
+        })
+        .filter_map(|ob| ob["tag"].as_str())
+        .filter(|tag| !failed.contains(*tag))
+        .collect();
+    json_array(&config["routing"]["rules"]).iter().any(|rule| {
+        rule["outboundTag"]
+            .as_str()
+            .is_some_and(|tag| direct_tags.contains(tag))
+            && rule["network"] == "tcp,udp"
+            && !is_internal_only_inbound_rule(rule)
+            // Any other matcher leaves the remaining traffic on the closed path.
+            && rule.as_object().is_some_and(|obj| {
+                obj.keys().all(|k| {
+                    matches!(
+                        k.as_str(),
+                        "type" | "network" | "inboundTag" | "outboundTag" | "ruleTag" | "fallback"
+                    )
+                })
+            })
+    })
+}
+
+fn is_default_responsibility_owner(kind: EndpointOwnerKind) -> bool {
+    matches!(
+        kind,
+        EndpointOwnerKind::DefaultPrimary | EndpointOwnerKind::Provider
+    )
+}
+
+fn default_graph_has_live_client<'a>(
+    config: &'a Value,
+    ownership: &OutboundOwnershipMap,
+    failed: &BTreeSet<String>,
+) -> bool {
+    let outbounds = json_array(&config["outbounds"]);
+    let Some(first) = outbounds.first() else {
+        return false;
+    };
+    if first["tag"].as_str().unwrap_or("").is_empty() {
+        return first["protocol"].as_str().is_some_and(is_client_protocol);
+    }
+    let by_tag = tagged_outbounds(outbounds);
+    let balancers_by_tag: BTreeMap<&'a str, &'a Value> =
+        json_array(&config["routing"]["balancers"])
+            .iter()
+            .filter_map(|bal| bal["tag"].as_str().map(|tag| (tag, bal)))
+            .collect();
+
+    let (mut visited, mut stack): (BTreeSet<&'a str>, Vec<&'a str>) = (BTreeSet::new(), Vec::new());
+    let mut enqueue_default = |tag: &str| {
+        if !failed.contains(tag)
+            && ownership
+                .kind_of(tag)
+                .is_some_and(is_default_responsibility_owner)
+            && let Some((&canonical, _)) = by_tag.get_key_value(tag)
+            && visited.insert(canonical)
+        {
+            stack.push(canonical);
+        }
+    };
+    if let Some(first_tag) = first["tag"].as_str() {
+        enqueue_default(first_tag);
+    }
+    let mut seen_balancers: BTreeSet<&'a str> = BTreeSet::new();
+    for rule in json_array(&config["routing"]["rules"]) {
+        if !crate::outbound_registry::classify_rule_ownership(rule, None).allows_recovery_rewrite()
+        {
+            continue;
+        }
+        if let Some(tag) = nonempty_tag(rule.get("outboundTag")) {
+            enqueue_default(tag);
+        }
+        if let Some(bal_tag) = nonempty_tag(rule.get("balancerTag"))
+            && !ownership.managed_policy_balancers.contains(bal_tag)
+            && ownership.failover_balancer_tag.as_deref() != Some(bal_tag)
+            && seen_balancers.insert(bal_tag)
+            && let Some(bal) = balancers_by_tag.get(bal_tag)
+        {
+            if let Some(fallback) = nonempty_tag(bal.get("fallbackTag")) {
+                enqueue_default(fallback);
+            }
+            for sel in json_array(&bal["selector"])
+                .iter()
+                .filter_map(Value::as_str)
+            {
+                if let Some(exact) = sel.strip_prefix(crate::policy_manifest::EXACT_SELECTOR_PREFIX)
+                {
+                    enqueue_default(exact);
+                } else {
+                    for &tag in by_tag.range(sel..).map(|(k, _)| k) {
+                        if !tag.starts_with(sel) {
+                            break;
+                        }
+                        enqueue_default(tag);
+                    }
+                }
+            }
+        }
+    }
+
+    while let Some(tag) = stack.pop() {
+        let Some(ob) = by_tag.get(tag) else {
+            continue;
+        };
+        if ob["protocol"].as_str().is_some_and(is_client_protocol) {
+            return true;
+        }
+        for dep in outbound_dependencies_all(ob) {
+            if failed.contains(dep)
+                || ownership.kind_of(dep).is_some_and(|k| {
+                    matches!(
+                        k,
+                        EndpointOwnerKind::Recovery
+                            | EndpointOwnerKind::PerApp
+                            | EndpointOwnerKind::PolicyFixed
+                            | EndpointOwnerKind::PolicyGroup
+                    )
+                })
+            {
+                continue;
+            }
+            if let Some((&canonical, _)) = by_tag.get_key_value(dep)
+                && visited.insert(canonical)
+            {
+                stack.push(canonical);
+            }
+        }
+    }
+    false
+}
+
+fn outbound_reaches_live_client(
+    root: &str,
+    by_tag: &BTreeMap<&str, &Value>,
+    failed: &BTreeSet<String>,
+) -> bool {
+    let (mut visited, mut stack, mut saw_client) = (BTreeSet::new(), vec![root], false);
+    while let Some(tag) = stack.pop() {
+        if failed.contains(tag) {
+            return false;
+        }
+        if !visited.insert(tag) {
+            continue;
+        }
+        let Some(ob) = by_tag.get(tag) else {
+            return false;
+        };
+        saw_client |= ob["protocol"].as_str().is_some_and(is_client_protocol);
+        for dep in outbound_dependencies_all(ob) {
+            if failed.contains(dep) {
+                return false;
+            }
+            stack.push(dep);
+        }
+    }
+    saw_client
+}
+
+fn rule_set_member_map(config: &Value) -> BTreeMap<String, String> {
+    json_array(&config[crate::rule_sets::RULE_SETS_KEY]["sets"])
+        .iter()
+        .filter_map(|set| {
+            let name = nonempty_tag(set.get("name"))?;
+            Some(
+                json_array(&set["members"])
+                    .iter()
+                    .filter_map(|m| nonempty_tag(Some(m)).map(|t| (t.to_owned(), name.to_owned()))),
+            )
+        })
+        .flatten()
+        .collect()
+}
+
+fn collect_usable_recovery_tags(
+    config: &Value,
+    ownership: &OutboundOwnershipMap,
+    original_rule_sets: &BTreeMap<String, String>,
+    surviving_rule_sets: &BTreeMap<String, String>,
+    failed: &BTreeSet<String>,
+) -> Vec<String> {
+    let Some(fb_tag) = ownership.failover_balancer_tag.as_deref() else {
+        return Vec::new();
+    };
+    let routed = all_routing_sections(config).into_iter().any(|section| {
+        json_array(&section["rules"]).iter().any(|rule| {
+            rule["balancerTag"].as_str() == Some(fb_tag)
+                && crate::outbound_registry::classify_rule_ownership(rule, None)
+                    .allows_recovery_rewrite()
+        })
+    });
+    if !routed {
+        return Vec::new();
+    }
+    let by_tag = tagged_outbounds(json_array(&config["outbounds"]));
+    ownership
+        .recovery_order
+        .iter()
+        .filter(|tag| {
+            !failed.contains(*tag)
+                && ownership.kind_of(tag) == Some(EndpointOwnerKind::Recovery)
+                && ownership.policy_block_tag.as_deref() != Some(tag.as_str())
+                && original_rule_sets
+                    .get(*tag)
+                    .is_none_or(|orig| surviving_rule_sets.get(*tag) == Some(orig))
+                && outbound_reaches_live_client(tag, &by_tag, failed)
+        })
+        .cloned()
+        .collect()
+}
+
+fn select_recovery_replacement(
+    config: &Value,
+    ownership: &OutboundOwnershipMap,
+    usable_recovery_tags: &[String],
+    surviving_rule_sets: &BTreeMap<String, String>,
+    allow_recovery_fallback: bool,
+) -> Option<String> {
+    let fb_tag = ownership
+        .failover_balancer_tag
+        .as_deref()
+        .filter(|_| !usable_recovery_tags.is_empty())?;
+    let usable_set: BTreeSet<&str> = usable_recovery_tags.iter().map(String::as_str).collect();
+
+    // 1. Respect an already-selected surviving `elarniRuleSets.start` replacement.
+    if let Some(start) = config
+        .pointer(&format!("/{}/start", crate::rule_sets::RULE_SETS_KEY))
+        .and_then(Value::as_object)
+        && start.get("balancer").and_then(Value::as_str) == Some(fb_tag)
+        && let Some(member) = start
+            .get("member")
+            .and_then(Value::as_str)
+            .filter(|m| usable_set.contains(m))
+        && start.get("set").and_then(Value::as_str).unwrap_or("")
+            == surviving_rule_sets
+                .get(member)
+                .map(String::as_str)
+                .unwrap_or("")
+    {
+        return Some(member.to_owned());
+    }
+
+    // 2. Respect a surviving Recovery member already selected in the failover balancer itself.
+    if let Some(bal) = find_balancer(config, fb_tag) {
+        if let Some(found) = json_array(&bal["selector"])
+            .iter()
+            .filter_map(Value::as_str)
+            .find_map(|sel| {
+                usable_recovery_tags
+                    .iter()
+                    .find(|t| selector_matches(t, sel))
+            })
+        {
+            return Some(found.clone());
+        }
+        if let Some(fallback) = bal["fallbackTag"]
+            .as_str()
+            .filter(|tag| usable_set.contains(tag))
+        {
+            return Some(fallback.to_owned());
+        }
+    }
+
+    // 3. Otherwise promote the first compatible prepared Recovery backup when allowed.
+    allow_recovery_fallback
+        .then(|| usable_recovery_tags.first().cloned())
+        .flatten()
+}
+
+fn compute_preparation_digest(
+    path_outcomes: &[EndpointPreparationOutcome],
+    readiness: &PreparationReadiness,
+    closed_outbounds: &[String],
+    closed_groups: &[u32],
+    group_statuses: &[PolicyGroupPreparationStatus],
+    manifest: Option<&crate::policy_manifest::PolicyManifest>,
+) -> String {
+    let prepared_groups: Option<Vec<Value>> = manifest.map(|m| {
+        m.groups
+            .iter()
+            .map(|g| {
+                json!({
+                    "slot": g.slot,
+                    "balancer": g.balancer,
+                    "selected": g.selected,
+                    "members": g.members.iter().map(|mem| json!({
+                        "slot": mem.slot,
+                        "tag": mem.tag,
+                        "prepared": mem.prepared,
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect()
+    });
+    let canonical = json!({
+        "v": 1,
+        "pathOutcomes": path_outcomes,
+        "readiness": readiness,
+        "closedOutbounds": closed_outbounds,
+        "closedGroups": closed_groups,
+        "groupStatuses": group_statuses,
+        "preparedGroups": prepared_groups,
+        "requiredRuleSets": manifest.map(|m| &m.required_rule_sets),
+    });
+    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+    crate::catalog::sha256_hex(&bytes)
 }
 
 // Unresolvable physical hops cannot safely be left to resolve after the tunnel
 // captures DNS. Keep their tags as closed routes and remove them from pools.
 pub fn prepare_config(
-    mut config: Value,
+    config: Value,
     resolved: &BTreeMap<String, String>,
     unavailable: &BTreeSet<String>,
     pin: bool,
     pin_hosts: &BTreeSet<String>,
 ) -> Result<Value, CompileError> {
+    prepare_config_with_manifest(
+        config,
+        resolved,
+        unavailable,
+        pin,
+        pin_hosts,
+        &PrepareOptions::default(),
+    )
+    .map(|report| report.config)
+}
+
+/// Prepares a compiled Xray configuration with strict F2 responsibility-based readiness and F3
+/// per-path outcome, closed-group, re-prepared `PolicyManifest`, and secret-free
+/// `preparationDigest` reporting. Fails closed (`Err(CompileError::InvalidOutbound)`) when
+/// `readiness.default_ready` is `false`.
+pub fn prepare_config_with_manifest(
+    config: Value,
+    resolved: &BTreeMap<String, String>,
+    unavailable: &BTreeSet<String>,
+    pin: bool,
+    pin_hosts: &BTreeSet<String>,
+    options: &PrepareOptions<'_>,
+) -> Result<PreparedConfigReport, CompileError> {
+    let report = evaluate_prepare_config(config, resolved, unavailable, pin, pin_hosts, options)?;
+    if !report.readiness.default_ready {
+        return Err(CompileError::InvalidOutbound);
+    }
+    Ok(report)
+}
+
+/// Evaluates endpoint preparation, F2 responsibility readiness, and F3 outcomes/manifest without
+/// discarding the diagnostic report when `readiness.default_ready` is `false`.
+pub fn evaluate_prepare_config(
+    mut config: Value,
+    resolved: &BTreeMap<String, String>,
+    unavailable: &BTreeSet<String>,
+    pin: bool,
+    pin_hosts: &BTreeSet<String>,
+    options: &PrepareOptions<'_>,
+) -> Result<PreparedConfigReport, CompileError> {
+    if let Some(manifest) = options.policy_manifest {
+        validate_context_manifest(&config, manifest, options.raw_config_bytes)?;
+    }
     migrate_removed_keys(&mut config)?;
-    let endpoints = profile_endpoints(&config)?;
-    let mut failed = BTreeSet::new();
-    for endpoint in endpoints.iter().filter(|endpoint| {
-        endpoint.physical
-            && (unavailable.contains(&endpoint.host)
-                || unavailable.contains(&endpoint.address_path))
-    }) {
-        let index = endpoint
-            .address_path
-            .split('/')
-            .nth(2)
-            .and_then(|value| value.parse::<usize>().ok())
-            .ok_or(CompileError::InvalidOutbound)?;
-        failed.insert(
-            config["outbounds"][index]["tag"]
+    let (endpoints, _) = profile_endpoints_internal(
+        &config,
+        false,
+        &EndpointContext {
+            policy_manifest: options.policy_manifest,
+            failover: options.failover,
+            raw_config_bytes: None,
+        },
+        false,
+    )?;
+    let ownership =
+        OutboundOwnershipMap::from_config(&config, options.policy_manifest, options.failover);
+    let original_rule_sets = rule_set_member_map(&config);
+    let pre_has_default_client =
+        default_graph_has_live_client(&config, &ownership, &BTreeSet::new());
+
+    // Per-path precedence: explicit path unavailability > explicit path resolution >
+    // host-level unavailability, so two outbounds sharing a hostname resolve/fail independently.
+    let mut directly_failed_paths = BTreeSet::new();
+    let mut directly_failed_outbounds = BTreeSet::new();
+    for endpoint in endpoints.iter().filter(|endpoint| endpoint.physical) {
+        let path_unavailable = unavailable.contains(&endpoint.address_path);
+        let path_resolved = resolved.contains_key(&endpoint.address_path);
+        let host_unavailable = unavailable.contains(&endpoint.host);
+        if path_unavailable || (!path_resolved && host_unavailable) {
+            directly_failed_paths.insert(endpoint.address_path.clone());
+            let index = outbound_index_from_path(&endpoint.address_path)?;
+            let tag = config["outbounds"][index]["tag"]
                 .as_str()
                 .ok_or(CompileError::InvalidOutbound)?
-                .to_owned(),
-        );
+                .to_owned();
+            directly_failed_outbounds.insert(tag);
+        }
     }
+
+    let mut failed = directly_failed_outbounds;
+    let mut dependency_failed = BTreeSet::new();
     let outbounds = config["outbounds"]
         .as_array_mut()
         .ok_or(CompileError::InvalidOutbound)?;
     loop {
         let old_count = failed.len();
         for outbound in outbounds.iter() {
-            if outbound_dependencies(outbound)
+            if outbound_dependencies_all(outbound)
                 .iter()
                 .any(|tag| failed.contains(*tag))
             {
-                failed.insert(
-                    outbound["tag"]
-                        .as_str()
-                        .ok_or(CompileError::InvalidOutbound)?
-                        .to_owned(),
-                );
+                let tag = outbound["tag"]
+                    .as_str()
+                    .ok_or(CompileError::InvalidOutbound)?
+                    .to_owned();
+                if failed.insert(tag.clone()) {
+                    dependency_failed.insert(tag);
+                }
             }
         }
         if failed.len() == old_count {
@@ -3344,6 +4333,53 @@ pub fn prepare_config(
             *outbound = json!({"tag": outbound["tag"], "protocol": "blackhole", "settings": {}});
         }
     }
+
+    if !failed.is_empty() {
+        cleanup_failed_rule_sets(&mut config, &failed, &ownership.managed_policy_balancers);
+    }
+
+    let surviving_rule_sets = rule_set_member_map(&config);
+    let explicit_direct_fallback = has_explicit_direct_catchall(&config, &failed);
+    let requires_default_proxy = options
+        .policy_manifest
+        .map(|manifest| manifest.requires_default_proxy)
+        .unwrap_or(pre_has_default_client && !explicit_direct_fallback);
+    let primary_usable = default_graph_has_live_client(&config, &ownership, &failed);
+    let usable_recovery_tags = collect_usable_recovery_tags(
+        &config,
+        &ownership,
+        &original_rule_sets,
+        &surviving_rule_sets,
+        &failed,
+    );
+    let recovery_required = requires_default_proxy && !primary_usable;
+    let selected_recovery_tag = if recovery_required {
+        select_recovery_replacement(
+            &config,
+            &ownership,
+            &usable_recovery_tags,
+            &surviving_rule_sets,
+            options.allow_recovery_fallback,
+        )
+    } else {
+        None
+    };
+    if let (Some(chosen), Some(fb_tag)) = (
+        selected_recovery_tag.as_ref(),
+        ownership.failover_balancer_tag.as_ref(),
+    ) && let Some(set_name) = surviving_rule_sets.get(chosen)
+        && let Some(section) = config
+            .get_mut(crate::rule_sets::RULE_SETS_KEY)
+            .and_then(Value::as_object_mut)
+    {
+        section.insert(
+            "start".to_owned(),
+            json!({"balancer": fb_tag, "member": chosen, "set": set_name}),
+        );
+    }
+    let default_ready =
+        !requires_default_proxy || primary_usable || selected_recovery_tag.is_some();
+
     if !failed.is_empty() {
         let mut empty_pools = BTreeMap::new();
         if let Some(balancers) = config["routing"]
@@ -3351,6 +4387,12 @@ pub fn prepare_config(
             .and_then(Value::as_array_mut)
         {
             for balancer in balancers.iter_mut() {
+                let balancer_tag = balancer["tag"].as_str().unwrap_or("").to_owned();
+                // Managed policy balancers keep their exact fail-closed blackhole selector
+                // `["elarni-exact:<blockTag>"]` and are never pruned or rewritten here.
+                if ownership.managed_policy_balancers.contains(&balancer_tag) {
+                    continue;
+                }
                 let selectors = balancer["selector"]
                     .as_array_mut()
                     .ok_or(CompileError::InvalidRoute)?;
@@ -3365,6 +4407,15 @@ pub fn prepare_config(
                     })
                 });
                 if selectors.is_empty() {
+                    if ownership.failover_balancer_tag.as_deref() == Some(balancer_tag.as_str())
+                        && let Some(ref chosen) = selected_recovery_tag
+                    {
+                        selectors.push(json!(format!(
+                            "{}{chosen}",
+                            crate::policy_manifest::EXACT_SELECTOR_PREFIX
+                        )));
+                        continue;
+                    }
                     // A surviving explicit fallback still serves an empty pool.
                     let fallback = balancer["fallbackTag"]
                         .as_str()
@@ -3412,96 +4463,19 @@ pub fn prepare_config(
                 });
             }
         }
-        cleanup_failed_rule_sets(&mut config, &failed);
-        // Do not report a usable tunnel when its only client path is closed. A
-        // client counts only if routing reaches it: a rule, a balancer or the default.
-        let outbounds = config["outbounds"].as_array().unwrap();
-        let rules: Vec<&Value> = config["routing"]["rules"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .collect();
-        let mut routed: BTreeSet<&str> = rules
-            .iter()
-            .filter_map(|rule| rule["outboundTag"].as_str())
-            .chain(
-                outbounds
-                    .first()
-                    .and_then(|outbound| outbound["tag"].as_str()),
-            )
-            .collect();
-        for balancer in config["routing"]["balancers"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
-            if !rules
-                .iter()
-                .any(|rule| rule["balancerTag"] == balancer["tag"])
-            {
-                continue;
-            }
-            routed.extend(balancer["fallbackTag"].as_str());
-            for selector in balancer["selector"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-            {
-                routed.extend(
-                    outbounds
-                        .iter()
-                        .filter_map(|outbound| outbound["tag"].as_str())
-                        .filter(|tag| selector_matches(tag, selector)),
-                );
-            }
-        }
-        let usable_client = outbounds.iter().any(|outbound| {
-            outbound["protocol"]
-                .as_str()
-                .is_some_and(is_client_protocol)
-                && outbound["tag"]
-                    .as_str()
-                    .is_some_and(|tag| routed.contains(tag))
-        });
-        let direct_tags: BTreeSet<&str> = outbounds
-            .iter()
-            .filter(|outbound| outbound["protocol"] == "freedom")
-            .filter_map(|outbound| outbound["tag"].as_str())
-            .collect();
-        let explicit_direct = config["routing"]["rules"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|rule| {
-                rule["outboundTag"]
-                    .as_str()
-                    .is_some_and(|tag| direct_tags.contains(tag))
-                    && rule["network"] == "tcp,udp"
-                    // Any other matcher leaves the remaining traffic on the closed path.
-                    && rule.as_object().is_some_and(|rule| {
-                        rule.keys().all(|key| {
-                            matches!(
-                                key.as_str(),
-                                "type" | "network" | "inboundTag" | "outboundTag" | "ruleTag"
-                            )
-                        })
-                    })
-            });
-        if !usable_client && !explicit_direct {
-            return Err(CompileError::InvalidOutbound);
-        }
     }
-    let mut config = if pin {
-        pin_config(config, resolved)?
+
+    let best_effort_pin = !default_ready;
+    let (mut config, pinned_map) = if pin {
+        pin_selected_config_tracking(config, resolved, None, best_effort_pin)?
     } else {
-        let static_hosts = endpoints
+        let static_hosts: BTreeSet<String> = endpoints
             .iter()
             .filter(|endpoint| !endpoint.addresses.is_empty())
             .map(|endpoint| endpoint.address_path.clone())
             .chain(pin_hosts.iter().cloned())
             .collect();
-        pin_selected_config(config, resolved, Some(&static_hosts))?
+        pin_selected_config_tracking(config, resolved, Some(&static_hosts), best_effort_pin)?
     };
     // Internal per-outbound host and strategy maps were read with the endpoints; the core never sees them.
     if let Some(root) = config.as_object_mut() {
@@ -3509,7 +4483,111 @@ pub fn prepare_config(
         root.remove(POLICY_HOSTS_KEY);
         root.remove(POLICY_STRATEGIES_KEY);
     }
-    Ok(config)
+
+    let path_outcomes: Vec<EndpointPreparationOutcome> = endpoints
+        .iter()
+        .map(|ep| {
+            let (status, reason, resolved_address, pinned) =
+                if directly_failed_paths.contains(&ep.address_path) {
+                    (
+                        EndpointPreparationStatus::Failed,
+                        Some("unavailable".to_owned()),
+                        None,
+                        false,
+                    )
+                } else if !ep.outbound_tag.is_empty() && failed.contains(&ep.outbound_tag) {
+                    let why = if dependency_failed.contains(&ep.outbound_tag) {
+                        "dependencyUnavailable"
+                    } else {
+                        "siblingEndpointUnavailable"
+                    };
+                    (
+                        EndpointPreparationStatus::ClosedByDependency,
+                        Some(why.to_owned()),
+                        None,
+                        false,
+                    )
+                } else if !ep.physical {
+                    (
+                        EndpointPreparationStatus::Skipped,
+                        Some("nonPhysical".to_owned()),
+                        None,
+                        false,
+                    )
+                } else {
+                    let pinned_ip = pinned_map.get(&ep.address_path).cloned();
+                    let is_pinned = pinned_ip.is_some();
+                    let resolved_ip = pinned_ip.or_else(|| resolve_endpoint_ip(ep, resolved));
+                    (
+                        EndpointPreparationStatus::Prepared,
+                        None,
+                        resolved_ip,
+                        is_pinned,
+                    )
+                };
+            EndpointPreparationOutcome {
+                address_path: ep.address_path.clone(),
+                outbound_tag: ep.outbound_tag.clone(),
+                host: ep.host.clone(),
+                port: ep.port,
+                physical: ep.physical,
+                owner_kind: ep.owner_kind,
+                group_slots: ep.group_slots.clone(),
+                member_slots: ep.member_slots.clone(),
+                status,
+                reason,
+                resolved_address,
+                pinned,
+                domain_strategy: ep.domain_strategy.clone(),
+                static_addresses: ep.addresses.clone(),
+            }
+        })
+        .collect();
+
+    let config_bytes = serde_json::to_vec(&config).map_err(|_| CompileError::InvalidOutbound)?;
+    let (policy_manifest, group_statuses, closed_groups) = match options.policy_manifest {
+        Some(manifest) => {
+            let (reprepared, statuses, closed) = manifest
+                .reprepare_against_config(&config, &config_bytes, &failed)
+                .map_err(|_| CompileError::InvalidPolicy("policyManifest"))?;
+            (Some(reprepared), statuses, closed)
+        }
+        None => (None, Vec::new(), Vec::new()),
+    };
+    let total_policy_groups = group_statuses.len();
+    let prepared_policy_groups = group_statuses.iter().filter(|g| !g.closed).count();
+    let readiness = PreparationReadiness {
+        requires_default_proxy,
+        default_ready,
+        primary_usable,
+        recovery_required,
+        usable_recovery_tags,
+        selected_recovery_tag,
+        explicit_direct_fallback,
+        prepared_policy_groups,
+        total_policy_groups,
+    };
+    let closed_outbounds: Vec<String> = failed.into_iter().collect();
+    let preparation_digest = compute_preparation_digest(
+        &path_outcomes,
+        &readiness,
+        &closed_outbounds,
+        &closed_groups,
+        &group_statuses,
+        policy_manifest.as_ref(),
+    );
+
+    Ok(PreparedConfigReport {
+        config,
+        config_bytes,
+        policy_manifest,
+        path_outcomes,
+        readiness,
+        closed_outbounds,
+        closed_groups,
+        group_statuses,
+        preparation_digest,
+    })
 }
 
 fn append_endpoint(
@@ -3541,6 +4619,10 @@ fn append_endpoint(
         supports_tcp_probe: false,
         addresses: Vec::new(),
         domain_strategy: String::new(),
+        outbound_tag: String::new(),
+        owner_kind: EndpointOwnerKind::DefaultPrimary,
+        group_slots: Vec::new(),
+        member_slots: Vec::new(),
     });
     Ok(())
 }
@@ -4316,7 +5398,11 @@ fn effective_dns_proxy(profile: &Value, outbounds: &[Value], led: bool) -> Optio
         .or_else(|| outbounds.iter().find_map(client_of))
 }
 
-fn cleanup_failed_rule_sets(config: &mut Value, failed: &BTreeSet<String>) {
+fn cleanup_failed_rule_sets(
+    config: &mut Value,
+    failed: &BTreeSet<String>,
+    managed_policy_balancers: &BTreeSet<String>,
+) {
     let Some(section) = config
         .get_mut(crate::rule_sets::RULE_SETS_KEY)
         .and_then(Value::as_object_mut)
@@ -4344,6 +5430,12 @@ fn cleanup_failed_rule_sets(config: &mut Value, failed: &BTreeSet<String>) {
                 .and_then(Value::as_array_mut)
             {
                 for balancer in balancers {
+                    if balancer["tag"]
+                        .as_str()
+                        .is_some_and(|tag| managed_policy_balancers.contains(tag))
+                    {
+                        continue;
+                    }
                     if let Some(selectors) =
                         balancer.get_mut("selector").and_then(Value::as_array_mut)
                     {

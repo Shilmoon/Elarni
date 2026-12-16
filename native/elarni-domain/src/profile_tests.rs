@@ -11704,3 +11704,1355 @@ mod policy_group_manifest_tests {
         ));
     }
 }
+
+mod endpoint_ownership_readiness_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use serde_json::{Value, json};
+
+    use crate::catalog::sha256_hex;
+    use crate::compiler::CompileError;
+    use crate::model::{
+        DeviceClass, EffectiveRouteOrigin, EffectiveRuleV2, EffectiveTarget, FailoverCandidate,
+        FailoverServer, PacketBackend, PerAppMode, PerAppTarget, PolicyGroupRuntime,
+        PolicyRoutingRuntime, PolicyServerTarget, PreferredIp, RouteAction, RouteDomainStrategy,
+        RouteModelV2, RuntimeOptions,
+    };
+    use crate::policy::PolicyGroupStrategy;
+    use crate::profile::{
+        EndpointContext, EndpointOwnerKind, EndpointPreparationStatus, PolicyGroupMemberRef,
+        PrepareOptions, compile_profile, compile_profile_v2, evaluate_prepare_config,
+        prepare_config, prepare_config_with_manifest, profile_endpoints,
+        profile_endpoints_with_context,
+    };
+
+    fn vless(tag: &str, host: &str, uuid: &str) -> Value {
+        json!({
+            "tag": tag,
+            "protocol": "vless",
+            "settings": {
+                "address": host,
+                "port": 443,
+                "id": uuid,
+                "encryption": "none"
+            },
+            "streamSettings": {
+                "network": "raw",
+                "security": "tls",
+                "tlsSettings": {"serverName": host}
+            }
+        })
+    }
+
+    fn rule(slot: u32, target: EffectiveTarget, domains: &[&str]) -> EffectiveRuleV2 {
+        EffectiveRuleV2 {
+            id: format!("r-{slot}"),
+            target,
+            domains: domains.iter().map(|s| (*s).to_owned()).collect(),
+            ips: vec![],
+            origin: EffectiveRouteOrigin::Custom { index: slot },
+        }
+    }
+
+    fn routes_v2(rules: Vec<EffectiveRuleV2>, fallback: Option<RouteAction>) -> RouteModelV2 {
+        RouteModelV2 {
+            version: 2,
+            rules,
+            dns_servers: vec!["1.1.1.1".into()],
+            static_hosts: BTreeMap::new(),
+            fallback_action: fallback,
+            domain_strategy: Some(RouteDomainStrategy::IpIfNonMatch),
+            fake_dns: false,
+            dns_policy: None,
+        }
+    }
+
+    fn srv(slot: u32, outbound: Value, preferred_ip: Option<PreferredIp>) -> PolicyServerTarget {
+        PolicyServerTarget {
+            slot,
+            server: json!({"outbounds": [outbound]}),
+            preferred_ip,
+            dns_hosts: BTreeMap::new(),
+        }
+    }
+
+    fn policy_runtime(
+        servers: Vec<PolicyServerTarget>,
+        groups: Vec<PolicyGroupRuntime>,
+    ) -> RuntimeOptions {
+        RuntimeOptions {
+            policy_routing: Some(PolicyRoutingRuntime {
+                version: 1,
+                budget_class: DeviceClass::Desktop,
+                revision: Some(11),
+                servers,
+                groups,
+            }),
+            ..RuntimeOptions::default()
+        }
+    }
+
+    fn by_tag<'a>(config: &'a Value, tag: &str) -> &'a Value {
+        config["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|ob| ob["tag"] == tag)
+            .unwrap_or_else(|| panic!("missing outbound {tag}"))
+    }
+
+    #[test]
+    fn endpoint_ownership_metadata_classifies_all_roles_and_group_slots() {
+        let primary = json!({"outbounds": [vless("main-a", "a.own.test", "00000000-0000-4000-8000-000000000001")]});
+        let fixed_srv = vless(
+            "fixed-b",
+            "fixed.own.test",
+            "00000000-0000-4000-8000-000000000002",
+        );
+        let grp_m0 = vless(
+            "grp-m0",
+            "m0.own.test",
+            "00000000-0000-4000-8000-000000000003",
+        );
+        let grp_m1 = vless(
+            "grp-m1",
+            "m1.own.test",
+            "00000000-0000-4000-8000-000000000004",
+        );
+        let rec_srv = vless(
+            "rec-r",
+            "rec.own.test",
+            "00000000-0000-4000-8000-000000000005",
+        );
+        let app_srv = vless(
+            "app-p",
+            "app.own.test",
+            "00000000-0000-4000-8000-000000000006",
+        );
+
+        let v2 = routes_v2(
+            vec![
+                rule(0, EffectiveTarget::Server { slot: 0 }, &["full:fixed.site"]),
+                rule(1, EffectiveTarget::Group { slot: 0 }, &["full:g0.site"]),
+                rule(2, EffectiveTarget::Group { slot: 1 }, &["full:g1.site"]),
+            ],
+            Some(RouteAction::Proxy),
+        );
+        let mut rt = policy_runtime(
+            vec![
+                srv(0, fixed_srv, None),
+                srv(1, grp_m0, None),
+                srv(2, grp_m1, None),
+            ],
+            vec![
+                PolicyGroupRuntime {
+                    slot: 0,
+                    strategy: PolicyGroupStrategy::Select,
+                    members: vec![1, 2],
+                    selected: Some(0),
+                },
+                PolicyGroupRuntime {
+                    slot: 1,
+                    strategy: PolicyGroupStrategy::Fallback,
+                    members: vec![1], // shared member slot 1 across both group 0 and group 1
+                    selected: None,
+                },
+            ],
+        );
+        rt.failover_servers = vec![FailoverServer(rec_srv)];
+        rt.per_app_mode = PerAppMode::Bypass;
+        rt.per_app_processes = vec!["firefox".into()];
+        rt.per_app_targets = vec![PerAppTarget {
+            process: "firefox".into(),
+            target: "server".into(),
+            server: Some(app_srv),
+            proxy: None,
+        }];
+
+        let compiled =
+            compile_profile_v2(primary, &v2, 1080, PacketBackend::XrayTun, 1500, &rt, None)
+                .expect("compile mixed ownership profile");
+        let manifest = compiled.policy_manifest.as_ref().unwrap();
+        let cfg: Value = serde_json::from_slice(&compiled.config).unwrap();
+
+        let (ctx_endpoints, _) = profile_endpoints_with_context(
+            &cfg,
+            &EndpointContext {
+                policy_manifest: Some(manifest),
+                failover: compiled.failover.as_ref(),
+                raw_config_bytes: Some(&compiled.config),
+            },
+        )
+        .expect("profile_endpoints_with_context");
+        assert_eq!(ctx_endpoints, compiled.endpoints);
+
+        let find = |host: &str| {
+            ctx_endpoints
+                .iter()
+                .find(|ep| ep.host == host)
+                .unwrap_or_else(|| panic!("missing endpoint for {host}"))
+        };
+        assert_eq!(find("a.own.test").outbound_tag, "main-a");
+        assert_eq!(
+            find("a.own.test").owner_kind,
+            EndpointOwnerKind::DefaultPrimary
+        );
+        assert!(find("a.own.test").group_slots.is_empty());
+
+        assert_eq!(find("rec.own.test").owner_kind, EndpointOwnerKind::Recovery);
+        assert_eq!(find("app.own.test").owner_kind, EndpointOwnerKind::PerApp);
+        assert_eq!(
+            find("fixed.own.test").owner_kind,
+            EndpointOwnerKind::PolicyFixed
+        );
+
+        let m0 = find("m0.own.test");
+        assert_eq!(m0.owner_kind, EndpointOwnerKind::PolicyGroup);
+        assert_eq!(m0.group_slots, vec![0, 1]);
+        assert_eq!(
+            m0.member_slots,
+            vec![
+                PolicyGroupMemberRef {
+                    group: 0,
+                    member: 0
+                },
+                PolicyGroupMemberRef {
+                    group: 1,
+                    member: 0
+                },
+            ]
+        );
+        let m1 = find("m1.own.test");
+        assert_eq!(m1.owner_kind, EndpointOwnerKind::PolicyGroup);
+        assert_eq!(m1.group_slots, vec![0]);
+        assert_eq!(
+            m1.member_slots,
+            vec![PolicyGroupMemberRef {
+                group: 0,
+                member: 1
+            }]
+        );
+
+        // Legacy profile_endpoints without manifest still classifies every domain accurately.
+        let plain = profile_endpoints(&cfg).expect("plain profile_endpoints");
+        let find_plain = |host: &str| plain.iter().find(|ep| ep.host == host).unwrap();
+        assert_eq!(
+            find_plain("a.own.test").owner_kind,
+            EndpointOwnerKind::DefaultPrimary
+        );
+        assert_eq!(
+            find_plain("rec.own.test").owner_kind,
+            EndpointOwnerKind::Recovery
+        );
+        assert_eq!(
+            find_plain("app.own.test").owner_kind,
+            EndpointOwnerKind::PerApp
+        );
+        assert_eq!(
+            find_plain("fixed.own.test").owner_kind,
+            EndpointOwnerKind::PolicyFixed
+        );
+        assert_eq!(
+            find_plain("m0.own.test").owner_kind,
+            EndpointOwnerKind::PolicyGroup
+        );
+
+        // Tampered manifest digest is rejected fail-closed.
+        let mut bad_manifest = manifest.clone();
+        bad_manifest.config_digest = "0".repeat(64);
+        assert!(
+            profile_endpoints_with_context(
+                &cfg,
+                &EndpointContext {
+                    policy_manifest: Some(&bad_manifest),
+                    failover: None,
+                    raw_config_bytes: Some(&compiled.config),
+                },
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn f2_main_unresolved_fails_despite_healthy_fixed_per_app_or_policy_group() {
+        let primary = json!({"outbounds": [vless("main-a", "main-a.f2.test", "00000000-0000-4000-8000-000000000011")]});
+        let secondary_b = vless(
+            "sec-b",
+            "sec-b.f2.test",
+            "00000000-0000-4000-8000-000000000012",
+        );
+
+        // 1. Healthy PolicyFixed target B cannot satisfy Default Proxy readiness.
+        let v2_fixed = routes_v2(
+            vec![rule(
+                0,
+                EffectiveTarget::Server { slot: 0 },
+                &["full:office.test"],
+            )],
+            Some(RouteAction::Proxy),
+        );
+        let rt_fixed = policy_runtime(vec![srv(0, secondary_b.clone(), None)], vec![]);
+        let c_fixed = compile_profile_v2(
+            primary.clone(),
+            &v2_fixed,
+            1080,
+            PacketBackend::XrayTun,
+            1500,
+            &rt_fixed,
+            None,
+        )
+        .unwrap();
+        let cfg_fixed: Value = serde_json::from_slice(&c_fixed.config).unwrap();
+        let manifest_fixed = c_fixed.policy_manifest.as_ref().unwrap();
+        let resolved_b = BTreeMap::from([("sec-b.f2.test".into(), "198.51.100.2".into())]);
+        let unavail_a = BTreeSet::from(["main-a.f2.test".into()]);
+
+        assert_eq!(
+            prepare_config(
+                cfg_fixed.clone(),
+                &resolved_b,
+                &unavail_a,
+                true,
+                &BTreeSet::new()
+            ),
+            Err(CompileError::InvalidOutbound)
+        );
+        let opts_fixed = PrepareOptions {
+            policy_manifest: Some(manifest_fixed),
+            failover: None,
+            allow_recovery_fallback: true,
+            raw_config_bytes: Some(&c_fixed.config),
+        };
+        assert_eq!(
+            prepare_config_with_manifest(
+                cfg_fixed.clone(),
+                &resolved_b,
+                &unavail_a,
+                true,
+                &BTreeSet::new(),
+                &opts_fixed,
+            ),
+            Err(CompileError::InvalidOutbound)
+        );
+        let diag = evaluate_prepare_config(
+            cfg_fixed,
+            &resolved_b,
+            &unavail_a,
+            true,
+            &BTreeSet::new(),
+            &opts_fixed,
+        )
+        .unwrap();
+        assert!(diag.readiness.requires_default_proxy);
+        assert!(!diag.readiness.default_ready);
+        assert!(!diag.readiness.primary_usable);
+        assert!(diag.readiness.recovery_required);
+        assert!(diag.readiness.usable_recovery_tags.is_empty());
+        assert_eq!(diag.closed_outbounds, vec!["main-a"]);
+        assert!(diag.path_outcomes.iter().any(|o| {
+            o.host == "main-a.f2.test"
+                && o.owner_kind == EndpointOwnerKind::DefaultPrimary
+                && o.status == EndpointPreparationStatus::Failed
+        }));
+        assert!(diag.path_outcomes.iter().any(|o| {
+            o.host == "sec-b.f2.test"
+                && o.owner_kind == EndpointOwnerKind::PolicyFixed
+                && o.status == EndpointPreparationStatus::Prepared
+                && o.resolved_address.as_deref() == Some("198.51.100.2")
+        }));
+
+        // 2. Healthy Per-App server B cannot satisfy Default Proxy readiness.
+        let rt_app = RuntimeOptions {
+            per_app_mode: PerAppMode::Bypass,
+            per_app_processes: vec!["curl".into()],
+            per_app_targets: vec![PerAppTarget {
+                process: "curl".into(),
+                target: "server".into(),
+                server: Some(secondary_b.clone()),
+                proxy: None,
+            }],
+            ..RuntimeOptions::default()
+        };
+        let c_app = compile_profile(
+            primary.clone(),
+            None,
+            1080,
+            PacketBackend::XrayTun,
+            1500,
+            &rt_app,
+            None,
+        )
+        .unwrap();
+        let cfg_app: Value = serde_json::from_slice(&c_app.config).unwrap();
+        assert_eq!(
+            prepare_config(
+                cfg_app.clone(),
+                &resolved_b,
+                &unavail_a,
+                true,
+                &BTreeSet::new()
+            ),
+            Err(CompileError::InvalidOutbound)
+        );
+        let diag_app = evaluate_prepare_config(
+            cfg_app,
+            &resolved_b,
+            &unavail_a,
+            true,
+            &BTreeSet::new(),
+            &PrepareOptions::default(),
+        )
+        .unwrap();
+        assert!(diag_app.readiness.requires_default_proxy);
+        assert!(!diag_app.readiness.default_ready);
+        assert!(!diag_app.readiness.primary_usable);
+
+        // 3. Healthy PolicyGroup member B cannot satisfy Default Proxy readiness.
+        let v2_grp = routes_v2(
+            vec![rule(
+                0,
+                EffectiveTarget::Group { slot: 0 },
+                &["full:media.test"],
+            )],
+            Some(RouteAction::Proxy),
+        );
+        let rt_grp = policy_runtime(
+            vec![srv(0, secondary_b, None)],
+            vec![PolicyGroupRuntime {
+                slot: 0,
+                strategy: PolicyGroupStrategy::Fallback,
+                members: vec![0],
+                selected: None,
+            }],
+        );
+        let c_grp = compile_profile_v2(
+            primary,
+            &v2_grp,
+            1080,
+            PacketBackend::XrayTun,
+            1500,
+            &rt_grp,
+            None,
+        )
+        .unwrap();
+        let cfg_grp: Value = serde_json::from_slice(&c_grp.config).unwrap();
+        let manifest_grp = c_grp.policy_manifest.as_ref().unwrap();
+        let opts_grp = PrepareOptions {
+            policy_manifest: Some(manifest_grp),
+            failover: None,
+            allow_recovery_fallback: true,
+            raw_config_bytes: Some(&c_grp.config),
+        };
+        assert_eq!(
+            prepare_config_with_manifest(
+                cfg_grp.clone(),
+                &resolved_b,
+                &unavail_a,
+                true,
+                &BTreeSet::new(),
+                &opts_grp,
+            ),
+            Err(CompileError::InvalidOutbound)
+        );
+        let diag_grp = evaluate_prepare_config(
+            cfg_grp,
+            &resolved_b,
+            &unavail_a,
+            true,
+            &BTreeSet::new(),
+            &opts_grp,
+        )
+        .unwrap();
+        assert!(!diag_grp.readiness.default_ready);
+        assert_eq!(diag_grp.readiness.prepared_policy_groups, 1);
+        assert_eq!(diag_grp.readiness.total_policy_groups, 1);
+    }
+
+    #[test]
+    fn f2_main_unresolved_succeeds_with_compatible_prepared_recovery_backup() {
+        let primary = json!({"outbounds": [vless("main-a", "a.rec.test", "00000000-0000-4000-8000-000000000021")]});
+        let grp_mem = vless("g0", "g0.rec.test", "00000000-0000-4000-8000-000000000022");
+        let rec_r1 = vless("r1", "r1.rec.test", "00000000-0000-4000-8000-000000000023");
+        let rec_r2 = vless("r2", "r2.rec.test", "00000000-0000-4000-8000-000000000024");
+        let v2 = routes_v2(
+            vec![rule(
+                0,
+                EffectiveTarget::Group { slot: 0 },
+                &["full:grp.test"],
+            )],
+            Some(RouteAction::Proxy),
+        );
+
+        // 1. Recovery backup sharing tunnel rules (`failover_servers`) takes over cleanly.
+        let mut rt_srv = policy_runtime(
+            vec![srv(0, grp_mem.clone(), None)],
+            vec![PolicyGroupRuntime {
+                slot: 0,
+                strategy: PolicyGroupStrategy::Select,
+                members: vec![0],
+                selected: Some(0),
+            }],
+        );
+        rt_srv.failover_servers = vec![FailoverServer(rec_r1.clone())];
+        let c_srv = compile_profile_v2(
+            primary.clone(),
+            &v2,
+            1080,
+            PacketBackend::XrayTun,
+            1500,
+            &rt_srv,
+            None,
+        )
+        .unwrap();
+        let cfg_srv: Value = serde_json::from_slice(&c_srv.config).unwrap();
+        let manifest_srv = c_srv.policy_manifest.as_ref().unwrap();
+        let r1_tag = c_srv.failover.as_ref().unwrap().members[1].tag.clone();
+        let report_srv = prepare_config_with_manifest(
+            cfg_srv,
+            &BTreeMap::from([
+                ("g0.rec.test".into(), "198.51.100.10".into()),
+                ("r1.rec.test".into(), "198.51.100.20".into()),
+            ]),
+            &BTreeSet::from(["a.rec.test".into()]),
+            true,
+            &BTreeSet::new(),
+            &PrepareOptions {
+                policy_manifest: Some(manifest_srv),
+                failover: c_srv.failover.as_ref(),
+                allow_recovery_fallback: true,
+                raw_config_bytes: Some(&c_srv.config),
+            },
+        )
+        .expect("compatible Recovery backup must satisfy readiness");
+        assert!(report_srv.readiness.requires_default_proxy);
+        assert!(report_srv.readiness.default_ready);
+        assert!(!report_srv.readiness.primary_usable);
+        assert!(report_srv.readiness.recovery_required);
+        assert_eq!(
+            report_srv.readiness.usable_recovery_tags,
+            vec![r1_tag.clone()]
+        );
+        assert_eq!(
+            report_srv.readiness.selected_recovery_tag.as_deref(),
+            Some(r1_tag.as_str())
+        );
+        assert_eq!(
+            by_tag(&report_srv.config, "main-a")["protocol"],
+            "blackhole"
+        );
+        assert_eq!(
+            by_tag(&report_srv.config, &r1_tag)["settings"]["address"],
+            "198.51.100.20"
+        );
+        let fb_bal = report_srv.config["routing"]["balancers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["tag"] == "elarni-failover")
+            .expect("failover balancer preserved");
+        assert_eq!(
+            fb_bal["selector"],
+            json!([format!("elarni-exact:{r1_tag}")])
+        );
+        let rep_manifest = report_srv.policy_manifest.as_ref().unwrap();
+        assert_eq!(
+            rep_manifest.config_digest,
+            sha256_hex(&report_srv.config_bytes)
+        );
+        rep_manifest
+            .validate_against_config(&report_srv.config_bytes)
+            .expect("re-prepared manifest with promoted Recovery must validate");
+
+        // 2. Recovery candidates in rule sets: failed R1 drops elarni-rules-1 while surviving R2
+        //    takes over via elarniRuleSets.start and elarni-rules-2 stays in requiredRuleSets.
+        let mut rt_cands = policy_runtime(
+            vec![srv(0, grp_mem, None)],
+            vec![PolicyGroupRuntime {
+                slot: 0,
+                strategy: PolicyGroupStrategy::Select,
+                members: vec![0],
+                selected: Some(0),
+            }],
+        );
+        rt_cands.failover_candidates = vec![
+            FailoverCandidate {
+                server: rec_r1,
+                routes: None,
+                routes_v2: None,
+                same_routes: true,
+                preferred_ip: Some(PreferredIp::Ipv4),
+                same_geofiles: true,
+            },
+            FailoverCandidate {
+                server: rec_r2,
+                routes: None,
+                routes_v2: None,
+                same_routes: true,
+                preferred_ip: Some(PreferredIp::Ipv6),
+                same_geofiles: true,
+            },
+        ];
+        let c_cands = compile_profile_v2(
+            primary,
+            &v2,
+            1080,
+            PacketBackend::XrayTun,
+            1500,
+            &rt_cands,
+            None,
+        )
+        .unwrap();
+        let cfg_cands: Value = serde_json::from_slice(&c_cands.config).unwrap();
+        let manifest_cands = c_cands.policy_manifest.as_ref().unwrap();
+        assert_eq!(
+            manifest_cands.required_rule_sets,
+            vec!["elarni-rules-1", "elarni-rules-2"]
+        );
+        let r2_tag = c_cands.failover.as_ref().unwrap().members[2].tag.clone();
+        let report_cands = prepare_config_with_manifest(
+            cfg_cands.clone(),
+            &BTreeMap::from([
+                ("g0.rec.test".into(), "198.51.100.10".into()),
+                ("r2.rec.test".into(), "2001:db8::2".into()),
+            ]),
+            &BTreeSet::from(["a.rec.test".into(), "r1.rec.test".into()]),
+            true,
+            &BTreeSet::new(),
+            &PrepareOptions {
+                policy_manifest: Some(manifest_cands),
+                failover: c_cands.failover.as_ref(),
+                allow_recovery_fallback: true,
+                raw_config_bytes: Some(&c_cands.config),
+            },
+        )
+        .expect("surviving rule-set Recovery R2 must satisfy readiness");
+        assert_eq!(
+            report_cands.readiness.usable_recovery_tags,
+            vec![r2_tag.clone()]
+        );
+        assert_eq!(
+            report_cands.readiness.selected_recovery_tag.as_deref(),
+            Some(r2_tag.as_str())
+        );
+        assert_eq!(
+            report_cands.config["elarniRuleSets"]["start"],
+            json!({"balancer": "elarni-failover", "member": r2_tag, "set": "elarni-rules-2"})
+        );
+        let rep_cands_manifest = report_cands.policy_manifest.as_ref().unwrap();
+        assert_eq!(
+            rep_cands_manifest.required_rule_sets,
+            vec!["elarni-rules-2"]
+        );
+        rep_cands_manifest
+            .validate_against_config(&report_cands.config_bytes)
+            .expect("re-prepared manifest with pruned rule set and start must validate");
+
+        // 3. When ALL Recovery backups also fail, readiness fails closed despite healthy group member.
+        assert_eq!(
+            prepare_config_with_manifest(
+                cfg_cands,
+                &BTreeMap::from([("g0.rec.test".into(), "198.51.100.10".into())]),
+                &BTreeSet::from([
+                    "a.rec.test".into(),
+                    "r1.rec.test".into(),
+                    "r2.rec.test".into(),
+                ]),
+                true,
+                &BTreeSet::new(),
+                &PrepareOptions {
+                    policy_manifest: Some(manifest_cands),
+                    failover: c_cands.failover.as_ref(),
+                    allow_recovery_fallback: true,
+                    raw_config_bytes: Some(&c_cands.config),
+                },
+            ),
+            Err(CompileError::InvalidOutbound)
+        );
+    }
+
+    #[test]
+    fn f2_healthy_main_closes_failed_fixed_and_groups_and_reprepares_valid_manifest() {
+        let primary = json!({"outbounds": [vless("main-a", "a.mix.test", "00000000-0000-4000-8000-000000000031")]});
+        let fixed_b = vless(
+            "fixed-b",
+            "fixed.mix.test",
+            "00000000-0000-4000-8000-000000000032",
+        );
+        let m0 = vless("m0", "m0.mix.test", "00000000-0000-4000-8000-000000000033");
+        let m1 = vless("m1", "m1.mix.test", "00000000-0000-4000-8000-000000000034");
+        let v2 = routes_v2(
+            vec![
+                rule(0, EffectiveTarget::Server { slot: 0 }, &["full:fixed.test"]),
+                rule(1, EffectiveTarget::Group { slot: 0 }, &["full:g0.test"]),
+                rule(2, EffectiveTarget::Group { slot: 1 }, &["full:g1.test"]),
+                rule(3, EffectiveTarget::Group { slot: 2 }, &["full:g2.test"]),
+            ],
+            Some(RouteAction::Proxy),
+        );
+        let rt = policy_runtime(
+            vec![srv(0, fixed_b, None), srv(1, m0, None), srv(2, m1, None)],
+            vec![
+                // Select group 0: selected member 0 (m0) fails while member 1 (m1) survives -> closed, selected cleared!
+                PolicyGroupRuntime {
+                    slot: 0,
+                    strategy: PolicyGroupStrategy::Select,
+                    members: vec![1, 2],
+                    selected: Some(0),
+                },
+                // Fallback group 1: only member m0 fails -> 0 prepared members -> closed!
+                PolicyGroupRuntime {
+                    slot: 1,
+                    strategy: PolicyGroupStrategy::Fallback,
+                    members: vec![1],
+                    selected: None,
+                },
+                // UrlTest group 2: m0 fails, m1 survives -> remains open!
+                PolicyGroupRuntime {
+                    slot: 2,
+                    strategy: PolicyGroupStrategy::UrlTest,
+                    members: vec![1, 2],
+                    selected: None,
+                },
+            ],
+        );
+        let compiled =
+            compile_profile_v2(primary, &v2, 1080, PacketBackend::XrayTun, 1500, &rt, None)
+                .unwrap();
+        let cfg: Value = serde_json::from_slice(&compiled.config).unwrap();
+        let manifest = compiled.policy_manifest.as_ref().unwrap();
+
+        let report = prepare_config_with_manifest(
+            cfg,
+            &BTreeMap::from([
+                ("a.mix.test".into(), "198.51.100.1".into()),
+                ("m1.mix.test".into(), "198.51.100.4".into()),
+            ]),
+            &BTreeSet::from(["fixed.mix.test".into(), "m0.mix.test".into()]),
+            true,
+            &BTreeSet::new(),
+            &PrepareOptions {
+                policy_manifest: Some(manifest),
+                failover: None,
+                allow_recovery_fallback: true,
+                raw_config_bytes: Some(&compiled.config),
+            },
+        )
+        .expect("healthy main A survives failed optional fixed target and group members");
+
+        assert!(report.readiness.default_ready);
+        assert!(report.readiness.primary_usable);
+        assert!(!report.readiness.recovery_required);
+        assert_eq!(report.readiness.prepared_policy_groups, 1);
+        assert_eq!(report.readiness.total_policy_groups, 3);
+        assert_eq!(report.closed_groups, vec![0, 1]);
+        assert_eq!(report.group_statuses[0].prepared_members, 1);
+        assert_eq!(report.group_statuses[0].requested_selected, Some(0));
+        assert_eq!(report.group_statuses[0].selected_prepared, Some(false));
+        assert!(report.group_statuses[0].closed);
+        assert_eq!(report.group_statuses[1].prepared_members, 0);
+        assert!(report.group_statuses[1].closed);
+        assert_eq!(report.group_statuses[2].prepared_members, 1);
+        assert!(!report.group_statuses[2].closed);
+
+        let rep_manifest = report.policy_manifest.as_ref().unwrap();
+        assert!(!rep_manifest.groups[0].members[0].prepared);
+        assert!(rep_manifest.groups[0].members[1].prepared);
+        assert_eq!(rep_manifest.groups[0].selected, None);
+        assert!(!rep_manifest.groups[1].members[0].prepared);
+        assert!(!rep_manifest.groups[2].members[0].prepared);
+        assert!(rep_manifest.groups[2].members[1].prepared);
+        assert_eq!(rep_manifest.config_digest, sha256_hex(&report.config_bytes));
+        rep_manifest
+            .validate_against_config(&report.config_bytes)
+            .expect("re-prepared manifest must pass independent validation");
+    }
+
+    #[test]
+    fn f2_direct_fallback_vs_incidental_direct_and_group_only_placeholder_selectors() {
+        let client_primary = json!({"outbounds": [vless("main-a", "a.dir.test", "00000000-0000-4000-8000-000000000041")]});
+        let m0 = vless("m0", "m0.dir.test", "00000000-0000-4000-8000-000000000042");
+        let m1 = vless("m1", "m1.dir.test", "00000000-0000-4000-8000-000000000043");
+
+        // 1. Incidental Direct rule with Proxy fallback does NOT exempt dead main A.
+        let incidental_v2 = routes_v2(
+            vec![
+                rule(0, EffectiveTarget::Direct, &["full:local.test"]),
+                rule(1, EffectiveTarget::Group { slot: 0 }, &["full:g.test"]),
+            ],
+            Some(RouteAction::Proxy),
+        );
+        let rt_one = policy_runtime(
+            vec![srv(0, m0.clone(), None)],
+            vec![PolicyGroupRuntime {
+                slot: 0,
+                strategy: PolicyGroupStrategy::Fallback,
+                members: vec![0],
+                selected: None,
+            }],
+        );
+        let c_inc = compile_profile_v2(
+            client_primary.clone(),
+            &incidental_v2,
+            1080,
+            PacketBackend::XrayTun,
+            1500,
+            &rt_one,
+            None,
+        )
+        .unwrap();
+        let cfg_inc: Value = serde_json::from_slice(&c_inc.config).unwrap();
+        assert!(
+            c_inc
+                .policy_manifest
+                .as_ref()
+                .unwrap()
+                .requires_default_proxy
+        );
+        assert_eq!(
+            prepare_config(
+                cfg_inc.clone(),
+                &BTreeMap::from([("m0.dir.test".into(), "198.51.100.2".into())]),
+                &BTreeSet::from(["a.dir.test".into()]),
+                true,
+                &BTreeSet::new(),
+            ),
+            Err(CompileError::InvalidOutbound)
+        );
+        assert_eq!(
+            prepare_config_with_manifest(
+                cfg_inc,
+                &BTreeMap::from([("m0.dir.test".into(), "198.51.100.2".into())]),
+                &BTreeSet::from(["a.dir.test".into()]),
+                true,
+                &BTreeSet::new(),
+                &PrepareOptions {
+                    policy_manifest: c_inc.policy_manifest.as_ref(),
+                    failover: None,
+                    allow_recovery_fallback: true,
+                    raw_config_bytes: Some(&c_inc.config),
+                },
+            ),
+            Err(CompileError::InvalidOutbound)
+        );
+
+        // 2. Intentional explicit Direct fallback preserves readiness even if unused main A fails.
+        let explicit_dir_v2 = routes_v2(
+            vec![rule(
+                0,
+                EffectiveTarget::Group { slot: 0 },
+                &["full:g.test"],
+            )],
+            Some(RouteAction::Direct),
+        );
+        let c_dir = compile_profile_v2(
+            client_primary,
+            &explicit_dir_v2,
+            1080,
+            PacketBackend::XrayTun,
+            1500,
+            &rt_one,
+            None,
+        )
+        .unwrap();
+        let cfg_dir: Value = serde_json::from_slice(&c_dir.config).unwrap();
+        let r_dir = prepare_config_with_manifest(
+            cfg_dir,
+            &BTreeMap::from([("m0.dir.test".into(), "198.51.100.2".into())]),
+            &BTreeSet::from(["a.dir.test".into()]),
+            true,
+            &BTreeSet::new(),
+            &PrepareOptions {
+                policy_manifest: c_dir.policy_manifest.as_ref(),
+                failover: None,
+                allow_recovery_fallback: true,
+                raw_config_bytes: Some(&c_dir.config),
+            },
+        )
+        .expect("explicit Direct fallback remains ready");
+        assert!(!r_dir.readiness.requires_default_proxy);
+        assert!(r_dir.readiness.explicit_direct_fallback);
+        assert!(r_dir.readiness.default_ready);
+        assert_eq!(r_dir.readiness.prepared_policy_groups, 1);
+
+        // 3. Group-only profile with unchained freedom primary and placeholder blackhole selectors.
+        let freedom_primary =
+            json!({"outbounds": [{"tag": "direct-first", "protocol": "freedom", "settings": {}}]});
+        let group_only_v2 = routes_v2(
+            vec![
+                rule(0, EffectiveTarget::Group { slot: 0 }, &["full:g0.test"]),
+                rule(1, EffectiveTarget::Group { slot: 1 }, &["full:g1.test"]),
+            ],
+            Some(RouteAction::Proxy),
+        );
+        let rt_two = policy_runtime(
+            vec![srv(0, m0, None), srv(1, m1, None)],
+            vec![
+                PolicyGroupRuntime {
+                    slot: 0,
+                    strategy: PolicyGroupStrategy::Fallback,
+                    members: vec![0],
+                    selected: None,
+                },
+                PolicyGroupRuntime {
+                    slot: 1,
+                    strategy: PolicyGroupStrategy::UrlTest,
+                    members: vec![1],
+                    selected: None,
+                },
+            ],
+        );
+        let c_go = compile_profile_v2(
+            freedom_primary,
+            &group_only_v2,
+            1080,
+            PacketBackend::XrayTun,
+            1500,
+            &rt_two,
+            None,
+        )
+        .unwrap();
+        let cfg_go: Value = serde_json::from_slice(&c_go.config).unwrap();
+        let manifest_go = c_go.policy_manifest.as_ref().unwrap();
+        assert!(!manifest_go.requires_default_proxy);
+        let r_go = prepare_config_with_manifest(
+            cfg_go,
+            &BTreeMap::from([("m0.dir.test".into(), "198.51.100.10".into())]),
+            &BTreeSet::from(["m1.dir.test".into()]),
+            true,
+            &BTreeSet::new(),
+            &PrepareOptions {
+                policy_manifest: Some(manifest_go),
+                failover: None,
+                allow_recovery_fallback: true,
+                raw_config_bytes: Some(&c_go.config),
+            },
+        )
+        .expect("group-only freedom profile evaluates group readiness from manifest");
+        assert!(!r_go.readiness.requires_default_proxy);
+        assert!(r_go.readiness.default_ready);
+        assert_eq!(r_go.readiness.prepared_policy_groups, 1);
+        assert_eq!(r_go.readiness.total_policy_groups, 2);
+        assert_eq!(r_go.closed_groups, vec![1]);
+        // Both managed policy balancers retain their exact blackhole placeholder selector!
+        let balancers = r_go.config["routing"]["balancers"].as_array().unwrap();
+        assert_eq!(balancers.len(), 2);
+        for bal in balancers {
+            assert_eq!(
+                bal["selector"],
+                json!([format!("elarni-exact:{}", manifest_go.block_tag)])
+            );
+        }
+        r_go.policy_manifest
+            .as_ref()
+            .unwrap()
+            .validate_against_config(&r_go.config_bytes)
+            .expect("re-prepared group-only manifest valid");
+    }
+
+    #[test]
+    fn f2_transitive_chain_propagation_closes_all_dependants_and_marks_outcomes() {
+        // Multi-hop chain covering proxySettings.tag, dialerProxy, and xhttp downloadSettings.
+        let mut hop_mid = vless(
+            "hop-mid",
+            "mid.chain.test",
+            "00000000-0000-4000-8000-000000000051",
+        );
+        hop_mid["streamSettings"]["network"] = json!("xhttp");
+        hop_mid["streamSettings"]["xhttpSettings"] = json!({
+            "downloadSettings": {
+                "address": "dl.chain.test",
+                "port": 443,
+                "sockopt": {"dialerProxy": "hop-leaf"}
+            }
+        });
+        let mut top = vless(
+            "top-proxy",
+            "top.chain.test",
+            "00000000-0000-4000-8000-000000000052",
+        );
+        top["proxySettings"] = json!({"tag": "hop-mid"});
+        let leaf = vless(
+            "hop-leaf",
+            "leaf.chain.test",
+            "00000000-0000-4000-8000-000000000053",
+        );
+
+        let cfg = json!({
+            "outbounds": [top, hop_mid, leaf],
+            "routing": {"rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "top-proxy"}]}
+        });
+
+        let diag = evaluate_prepare_config(
+            cfg.clone(),
+            &BTreeMap::from([("mid.chain.test".into(), "198.51.100.5".into())]),
+            &BTreeSet::from(["leaf.chain.test".into()]),
+            true,
+            &BTreeSet::new(),
+            &PrepareOptions::default(),
+        )
+        .unwrap();
+        assert!(!diag.readiness.default_ready);
+        assert_eq!(
+            diag.closed_outbounds,
+            vec!["hop-leaf", "hop-mid", "top-proxy"]
+        );
+        assert_eq!(by_tag(&diag.config, "hop-leaf")["protocol"], "blackhole");
+        assert_eq!(by_tag(&diag.config, "hop-mid")["protocol"], "blackhole");
+        assert_eq!(by_tag(&diag.config, "top-proxy")["protocol"], "blackhole");
+
+        let status_for = |host: &str| {
+            diag.path_outcomes
+                .iter()
+                .find(|o| o.host == host)
+                .unwrap()
+                .status
+        };
+        assert_eq!(
+            status_for("leaf.chain.test"),
+            EndpointPreparationStatus::Failed
+        );
+        assert_eq!(
+            status_for("mid.chain.test"),
+            EndpointPreparationStatus::ClosedByDependency
+        );
+        assert_eq!(
+            status_for("dl.chain.test"),
+            EndpointPreparationStatus::ClosedByDependency
+        );
+        assert_eq!(
+            status_for("top.chain.test"),
+            EndpointPreparationStatus::ClosedByDependency
+        );
+
+        // When leaf succeeds, non-physical inner hops report `Skipped` and physical endpoints `Prepared`.
+        let ok = prepare_config_with_manifest(
+            cfg,
+            &BTreeMap::from([
+                ("mid.chain.test".into(), "198.51.100.5".into()),
+                ("leaf.chain.test".into(), "198.51.100.6".into()),
+            ]),
+            &BTreeSet::new(),
+            true,
+            &BTreeSet::new(),
+            &PrepareOptions::default(),
+        )
+        .expect("healthy chain prepares");
+        assert!(ok.readiness.default_ready);
+        assert!(ok.readiness.primary_usable);
+        assert!(ok.closed_outbounds.is_empty());
+        assert_eq!(
+            ok.path_outcomes
+                .iter()
+                .find(|o| o.host == "top.chain.test")
+                .unwrap()
+                .status,
+            EndpointPreparationStatus::Skipped
+        );
+        assert_eq!(
+            ok.path_outcomes
+                .iter()
+                .find(|o| o.host == "leaf.chain.test")
+                .unwrap()
+                .status,
+            EndpointPreparationStatus::Prepared
+        );
+
+        // Also cover tlsSettings.echSockopt.dialerProxy closing a physical outbound by dependency.
+        let mut ech_outer = vless(
+            "ech-outer",
+            "outer.ech.test",
+            "00000000-0000-4000-8000-000000000054",
+        );
+        ech_outer["streamSettings"]["tlsSettings"]["echSockopt"] =
+            json!({"dialerProxy": "ech-hop"});
+        let ech_hop = vless(
+            "ech-hop",
+            "hop.ech.test",
+            "00000000-0000-4000-8000-000000000055",
+        );
+        let ech_cfg = json!({"outbounds": [ech_outer, ech_hop]});
+        let ech_diag = evaluate_prepare_config(
+            ech_cfg,
+            &BTreeMap::from([("outer.ech.test".into(), "198.51.100.7".into())]),
+            &BTreeSet::from(["hop.ech.test".into()]),
+            true,
+            &BTreeSet::new(),
+            &PrepareOptions::default(),
+        )
+        .unwrap();
+        assert!(!ech_diag.readiness.default_ready);
+        assert_eq!(ech_diag.closed_outbounds, vec!["ech-hop", "ech-outer"]);
+        assert_eq!(
+            ech_diag
+                .path_outcomes
+                .iter()
+                .find(|o| o.host == "outer.ech.test")
+                .unwrap()
+                .status,
+            EndpointPreparationStatus::ClosedByDependency
+        );
+    }
+
+    #[test]
+    fn per_path_same_hostname_different_mappings_pin_and_fail_independently() {
+        let primary = json!({
+            "dns": {"hosts": {"edge.shared.test": "198.51.100.1"}},
+            "outbounds": [vless("main-a", "edge.shared.test", "00000000-0000-4000-8000-000000000061")]
+        });
+        let fixed_same_host = PolicyServerTarget {
+            slot: 0,
+            server: json!({
+                "dns": {"hosts": {"edge.shared.test": "198.51.100.2"}},
+                "outbounds": [vless("fixed-b", "edge.shared.test", "00000000-0000-4000-8000-000000000062")]
+            }),
+            preferred_ip: Some(PreferredIp::Ipv4),
+            dns_hosts: BTreeMap::new(),
+        };
+        let v2 = routes_v2(
+            vec![rule(
+                0,
+                EffectiveTarget::Server { slot: 0 },
+                &["full:office.test"],
+            )],
+            Some(RouteAction::Proxy),
+        );
+        let rt = policy_runtime(vec![fixed_same_host], vec![]);
+        let compiled =
+            compile_profile_v2(primary, &v2, 1080, PacketBackend::XrayTun, 1500, &rt, None)
+                .unwrap();
+        let cfg: Value = serde_json::from_slice(&compiled.config).unwrap();
+        let manifest = compiled.policy_manifest.as_ref().unwrap();
+        let ep_a = compiled
+            .endpoints
+            .iter()
+            .find(|e| e.owner_kind == EndpointOwnerKind::DefaultPrimary)
+            .unwrap();
+        let ep_b = compiled
+            .endpoints
+            .iter()
+            .find(|e| e.owner_kind == EndpointOwnerKind::PolicyFixed)
+            .unwrap();
+        assert_eq!(ep_a.host, "edge.shared.test");
+        assert_eq!(ep_b.host, "edge.shared.test");
+        assert_ne!(ep_a.address_path, ep_b.address_path);
+        assert_eq!(ep_a.addresses, vec!["198.51.100.1"]);
+        assert_eq!(ep_b.addresses, vec!["198.51.100.2"]);
+
+        let opts = PrepareOptions {
+            policy_manifest: Some(manifest),
+            failover: None,
+            allow_recovery_fallback: true,
+            raw_config_bytes: Some(&compiled.config),
+        };
+
+        // 1. Independent per-path pinning to distinct IPs.
+        let both_pinned = prepare_config_with_manifest(
+            cfg.clone(),
+            &BTreeMap::from([
+                (ep_a.address_path.clone(), "198.51.100.1".into()),
+                (ep_b.address_path.clone(), "198.51.100.2".into()),
+            ]),
+            &BTreeSet::new(),
+            true,
+            &BTreeSet::new(),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(
+            both_pinned.config.pointer(&ep_a.address_path),
+            Some(&json!("198.51.100.1"))
+        );
+        assert_eq!(
+            both_pinned.config.pointer(&ep_b.address_path),
+            Some(&json!("198.51.100.2"))
+        );
+
+        // 2. Failing only path B closes ONLY B while keeping path A pinned and live.
+        let b_failed = prepare_config_with_manifest(
+            cfg.clone(),
+            &BTreeMap::from([(ep_a.address_path.clone(), "198.51.100.1".into())]),
+            &BTreeSet::from([ep_b.address_path.clone()]),
+            true,
+            &BTreeSet::new(),
+            &opts,
+        )
+        .unwrap();
+        assert!(b_failed.readiness.default_ready);
+        assert_eq!(
+            b_failed.config.pointer(&ep_a.address_path),
+            Some(&json!("198.51.100.1"))
+        );
+        assert_eq!(
+            by_tag(&b_failed.config, &ep_b.outbound_tag)["protocol"],
+            "blackhole"
+        );
+        assert_eq!(b_failed.closed_outbounds, vec![ep_b.outbound_tag.clone()]);
+
+        // 3. Explicit per-path resolution for A beats coarse host-level unavailability for shared host!
+        let coarse_unavail = prepare_config_with_manifest(
+            cfg,
+            &BTreeMap::from([(ep_a.address_path.clone(), "198.51.100.1".into())]),
+            &BTreeSet::from(["edge.shared.test".into()]),
+            true,
+            &BTreeSet::new(),
+            &opts,
+        )
+        .unwrap();
+        assert!(coarse_unavail.readiness.default_ready);
+        assert_eq!(
+            coarse_unavail.config.pointer(&ep_a.address_path),
+            Some(&json!("198.51.100.1"))
+        );
+        assert_eq!(
+            by_tag(&coarse_unavail.config, &ep_b.outbound_tag)["protocol"],
+            "blackhole"
+        );
+
+        // 4. Per-path pin_hosts with pin=false pins ONLY the matching path.
+        let plain_cfg = json!({
+            "outbounds": [
+                vless("first", "edge.shared.test", "00000000-0000-4000-8000-000000000063"),
+                vless("second", "edge.shared.test", "00000000-0000-4000-8000-000000000064")
+            ]
+        });
+        let selective = prepare_config_with_manifest(
+            plain_cfg,
+            &BTreeMap::from([
+                (
+                    "/outbounds/0/settings/address".into(),
+                    "198.51.100.11".into(),
+                ),
+                (
+                    "/outbounds/1/settings/address".into(),
+                    "198.51.100.22".into(),
+                ),
+            ]),
+            &BTreeSet::new(),
+            false,
+            &BTreeSet::from(["/outbounds/0/settings/address".into()]),
+            &PrepareOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            selective.config["outbounds"][0]["settings"]["address"],
+            "198.51.100.11"
+        );
+        assert_eq!(
+            selective.config["outbounds"][1]["settings"]["address"],
+            "edge.shared.test"
+        );
+        assert!(selective.path_outcomes[0].pinned);
+        assert!(!selective.path_outcomes[1].pinned);
+        assert_eq!(
+            selective.path_outcomes[1].resolved_address.as_deref(),
+            Some("198.51.100.22")
+        );
+    }
+
+    #[test]
+    fn f3_repreparation_from_immutable_original_restores_member_and_changes_digest_even_with_same_ip_union()
+     {
+        let primary = json!({"outbounds": [vless("main-a", "a.f3.test", "00000000-0000-4000-8000-000000000071")]});
+        let member_b = vless("mem-b", "b.f3.test", "00000000-0000-4000-8000-000000000072");
+        let v2 = routes_v2(
+            vec![
+                rule(0, EffectiveTarget::Group { slot: 0 }, &["full:manual.test"]),
+                rule(1, EffectiveTarget::Group { slot: 1 }, &["full:auto.test"]),
+            ],
+            Some(RouteAction::Proxy),
+        );
+        let rt = policy_runtime(
+            vec![srv(0, member_b, None)],
+            vec![
+                PolicyGroupRuntime {
+                    slot: 0,
+                    strategy: PolicyGroupStrategy::Select,
+                    members: vec![0],
+                    selected: Some(0),
+                },
+                PolicyGroupRuntime {
+                    slot: 1,
+                    strategy: PolicyGroupStrategy::Fallback,
+                    members: vec![0],
+                    selected: None,
+                },
+            ],
+        );
+        let compiled =
+            compile_profile_v2(primary, &v2, 1080, PacketBackend::XrayTun, 1500, &rt, None)
+                .unwrap();
+        let immutable_cfg: Value = serde_json::from_slice(&compiled.config).unwrap();
+        let immutable_manifest = compiled.policy_manifest.as_ref().unwrap();
+        let member_tag = immutable_manifest.groups[0].members[0].tag.clone();
+        let opts = PrepareOptions {
+            policy_manifest: Some(immutable_manifest),
+            failover: None,
+            allow_recovery_fallback: true,
+            raw_config_bytes: Some(&compiled.config),
+        };
+
+        // Run 1: A resolves to 198.51.100.1, B unavailable (address union = {198.51.100.1}).
+        let run1 = prepare_config_with_manifest(
+            immutable_cfg.clone(),
+            &BTreeMap::from([("a.f3.test".into(), "198.51.100.1".into())]),
+            &BTreeSet::from(["b.f3.test".into()]),
+            true,
+            &BTreeSet::new(),
+            &opts,
+        )
+        .expect("run 1 prepares with B closed");
+        assert_eq!(by_tag(&run1.config, &member_tag)["protocol"], "blackhole");
+        assert_eq!(run1.closed_groups, vec![0, 1]);
+        let m1 = run1.policy_manifest.as_ref().unwrap();
+        assert!(!m1.groups[0].members[0].prepared);
+        assert_eq!(m1.groups[0].selected, None);
+        assert!(!m1.groups[1].members[0].prepared);
+        m1.validate_against_config(&run1.config_bytes).unwrap();
+
+        // Run 2: Re-prepare the SAME immutable config when B recovers to the EXACT SAME IP
+        // 198.51.100.1 (address union is STILL {198.51.100.1}, F3 #5!).
+        let run2 = prepare_config_with_manifest(
+            immutable_cfg.clone(),
+            &BTreeMap::from([
+                ("a.f3.test".into(), "198.51.100.1".into()),
+                ("b.f3.test".into(), "198.51.100.1".into()),
+            ]),
+            &BTreeSet::new(),
+            true,
+            &BTreeSet::new(),
+            &opts,
+        )
+        .expect("run 2 restores B from immutable original");
+        assert_eq!(by_tag(&run2.config, &member_tag)["protocol"], "vless");
+        assert_eq!(
+            by_tag(&run2.config, &member_tag)["settings"]["address"],
+            "198.51.100.1"
+        );
+        assert!(run2.closed_groups.is_empty());
+        assert!(run2.closed_outbounds.is_empty());
+        let m2 = run2.policy_manifest.as_ref().unwrap();
+        assert!(m2.groups[0].members[0].prepared);
+        assert_eq!(m2.groups[0].selected, Some(0));
+        assert!(m2.groups[1].members[0].prepared);
+        m2.validate_against_config(&run2.config_bytes).unwrap();
+
+        // Digests must differ between Run 1 and Run 2 despite identical IP union, and be deterministic.
+        assert_ne!(run1.preparation_digest, run2.preparation_digest);
+        assert_ne!(m1.config_digest, m2.config_digest);
+        assert_eq!(run2.preparation_digest.len(), 64);
+
+        let run3 = prepare_config_with_manifest(
+            immutable_cfg,
+            &BTreeMap::from([
+                ("a.f3.test".into(), "198.51.100.1".into()),
+                ("b.f3.test".into(), "198.51.100.1".into()),
+            ]),
+            &BTreeSet::new(),
+            true,
+            &BTreeSet::new(),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(run2.preparation_digest, run3.preparation_digest);
+    }
+}

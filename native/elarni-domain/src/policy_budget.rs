@@ -1528,6 +1528,17 @@ pub fn check_ffi_response_size(len: usize) -> Result<(), BudgetError> {
     Ok(())
 }
 
+/// Checked serialized `PolicyManifest` byte size admission (`<= 1 MiB`) without allocating.
+pub(crate) fn check_policy_manifest_size<T: Serialize + ?Sized>(
+    manifest: &T,
+) -> Result<u64, BudgetError> {
+    serialized_json_len_within(
+        manifest,
+        crate::policy_manifest::MAX_POLICY_MANIFEST_BYTES as u64,
+        BudgetDimension::FfiResponseBytes,
+    )
+}
+
 /// Extracts reachable fixed policy servers (preserving rule multiplicity) and reachable shared
 /// groups from a [`RoutingPolicy`], [`PolicyCatalogContext`], and managed list states.
 ///

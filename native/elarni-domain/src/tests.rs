@@ -3635,3 +3635,317 @@ fn ffi_compile_profile_recovery_rule_set_composition_and_v1_compat() {
     assert_eq!(v1_body["failoverLeftOut"], json!([]));
     assert_eq!(v1_body["failover"]["members"][1]["set"], "elarni-rules-1");
 }
+
+#[test]
+fn ffi_profile_endpoints_and_prepare_config_f2_f3_roundtrip_and_v1_compat() {
+    use crate::policy_manifest::PolicyManifest;
+
+    let handle = FfiHandle::new();
+    let vless = |tag: &str, host: &str, id: &str| {
+        json!({
+            "tag": tag,
+            "protocol": "vless",
+            "settings": {"address": host, "port": 443, "id": id, "encryption": "none"},
+            "streamSettings": {"network": "raw", "security": "tls", "tlsSettings": {"serverName": host}}
+        })
+    };
+    let primary = vless(
+        "main-a",
+        "a.ffi.test",
+        "00000000-0000-4000-8000-000000000081",
+    );
+    let fixed_srv = vless(
+        "fixed-b",
+        "fixed.ffi.test",
+        "00000000-0000-4000-8000-000000000082",
+    );
+    let grp_srv = vless(
+        "grp-c",
+        "grp.ffi.test",
+        "00000000-0000-4000-8000-000000000083",
+    );
+    let rec_srv = vless(
+        "rec-r",
+        "rec.ffi.test",
+        "00000000-0000-4000-8000-000000000084",
+    );
+
+    // 1. Compile v2 profile with fixed server, select group, and Recovery rule-set candidate.
+    let compile_req = json!({
+        "schemaVersion": 1,
+        "operation": "compileProfile",
+        "payload": {
+            "policyVersion": 1,
+            "profile": {"outbounds": [primary.clone()]},
+            "routesV2": {
+                "version": 2,
+                "rules": [
+                    {
+                        "id": "r-fixed",
+                        "target": {"kind": "server", "slot": 0},
+                        "domains": ["full:office.ffi.test"],
+                        "ips": [],
+                        "origin": {"kind": "custom", "index": 0}
+                    },
+                    {
+                        "id": "r-grp",
+                        "target": {"kind": "group", "slot": 0},
+                        "domains": ["full:media.ffi.test"],
+                        "ips": [],
+                        "origin": {"kind": "custom", "index": 1}
+                    }
+                ],
+                "dnsServers": ["1.1.1.1"],
+                "fallbackAction": "proxy"
+            },
+            "socksPort": 1080,
+            "runtime": {
+                "policyRouting": {
+                    "version": 1,
+                    "budgetClass": "desktop",
+                    "revision": 77,
+                    "servers": [
+                        {"slot": 0, "server": fixed_srv},
+                        {"slot": 1, "server": grp_srv}
+                    ],
+                    "groups": [{
+                        "slot": 0,
+                        "strategy": "select",
+                        "members": [1],
+                        "selected": 0
+                    }]
+                },
+                "failoverCandidates": [{
+                    "server": rec_srv,
+                    "sameRoutes": true,
+                    "preferredIp": "ipv6",
+                    "sameGeofiles": true
+                }]
+            }
+        }
+    });
+    let (st, rep) = handle.request(compile_req.to_string().as_bytes());
+    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
+    let compiled = rep.unwrap();
+    let config_utf8 = compiled["configUtf8"].as_str().unwrap().to_owned();
+    let manifest_val = compiled["policyManifest"].clone();
+    let failover_val = compiled["failover"].clone();
+    let rec_tag = failover_val["members"][1]["tag"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 2. profileEndpoints with configUtf8 + policyManifest + failover returns ownership & slots.
+    let ep_req = json!({
+        "schemaVersion": 1,
+        "operation": "profileEndpoints",
+        "payload": {
+            "configUtf8": config_utf8,
+            "policyManifest": manifest_val,
+            "failover": failover_val
+        }
+    });
+    let (st, rep) = handle.request(ep_req.to_string().as_bytes());
+    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
+    let ep_body = rep.unwrap();
+    let eps = ep_body["endpoints"].as_array().unwrap();
+    let find_ep = |host: &str| eps.iter().find(|e| e["host"] == host).unwrap();
+    assert_eq!(find_ep("a.ffi.test")["ownerKind"], "defaultPrimary");
+    assert_eq!(find_ep("a.ffi.test")["outboundTag"], "main-a");
+    assert_eq!(find_ep("fixed.ffi.test")["ownerKind"], "policyFixed");
+    assert_eq!(find_ep("rec.ffi.test")["ownerKind"], "recovery");
+    assert_eq!(find_ep("grp.ffi.test")["ownerKind"], "policyGroup");
+    assert_eq!(find_ep("grp.ffi.test")["groupSlots"], json!([0]));
+    assert_eq!(
+        find_ep("grp.ffi.test")["memberSlots"],
+        json!([{"group": 0, "member": 0}])
+    );
+
+    // 3. Invalid / tampered manifest or unsupported version fails strictly on profileEndpoints.
+    let mut bad_digest = manifest_val.clone();
+    bad_digest["configDigest"] = json!("f".repeat(64));
+    let (st, rep) = handle.request(
+        json!({
+            "schemaVersion": 1,
+            "operation": "profileEndpoints",
+            "payload": {"configUtf8": config_utf8, "policyManifest": bad_digest}
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(st, ELARNI_STATUS_INVALID_ARGUMENT);
+    assert_eq!(rep.unwrap()["code"], "policy_invalid");
+
+    let mut bad_ver = manifest_val.clone();
+    bad_ver["version"] = json!(9);
+    let (st, rep) = handle.request(
+        json!({
+            "schemaVersion": 1,
+            "operation": "profileEndpoints",
+            "payload": {"configUtf8": config_utf8, "policyManifest": bad_ver}
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(st, ELARNI_STATUS_UNSUPPORTED_VERSION);
+    assert_eq!(rep.unwrap()["policyVersionMax"], 1);
+
+    let dup_manifest_req = format!(
+        r#"{{"schemaVersion":1,"operation":"prepareConfig","payload":{{"configUtf8":{},"policyManifest":{{"version":1,"version":1}}}}}}"#,
+        serde_json::to_string(&config_utf8).unwrap()
+    );
+    let (st, rep) = handle.request(dup_manifest_req.as_bytes());
+    assert_eq!(st, ELARNI_STATUS_INVALID_ARGUMENT);
+    assert_eq!(rep.unwrap()["code"], "policy_invalid");
+
+    // 4. prepareConfig: healthy A + failed group member -> closes group 0, returns valid manifest + digest D1.
+    let prep1_req = json!({
+        "schemaVersion": 1,
+        "operation": "prepareConfig",
+        "payload": {
+            "configUtf8": config_utf8,
+            "policyManifest": manifest_val,
+            "failover": failover_val,
+            "resolved": {
+                "a.ffi.test": "198.51.100.1",
+                "fixed.ffi.test": "198.51.100.2",
+                "rec.ffi.test": "2001:db8::4"
+            },
+            "unavailable": ["grp.ffi.test"],
+            "pin": true
+        }
+    });
+    let (st, rep) = handle.request(prep1_req.to_string().as_bytes());
+    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
+    let p1 = rep.unwrap();
+    let p1_utf8 = p1["configUtf8"].as_str().unwrap();
+    assert_eq!(serde_json::to_string(&p1["config"]).unwrap(), p1_utf8);
+    let m1 = PolicyManifest::from_json_bytes(&serde_json::to_vec(&p1["policyManifest"]).unwrap())
+        .expect("decode re-prepared manifest 1");
+    assert_eq!(
+        m1.config_digest,
+        crate::catalog::sha256_hex(p1_utf8.as_bytes())
+    );
+    m1.validate_against_config(p1_utf8.as_bytes())
+        .expect("valid manifest 1");
+    assert!(!m1.groups[0].members[0].prepared);
+    assert_eq!(m1.groups[0].selected, None);
+    assert_eq!(p1["closedGroups"], json!([0]));
+    assert_eq!(p1["readiness"]["defaultReady"], true);
+    assert_eq!(p1["readiness"]["primaryUsable"], true);
+    assert_eq!(p1["readiness"]["preparedPolicyGroups"], 0);
+    let d1 = p1["preparationDigest"].as_str().unwrap().to_owned();
+
+    // 5. Re-prepare original immutable configUtf8 with grp.ffi.test recovered to 198.51.100.1
+    //    (same address union as p1!) -> restores group 0 and yields distinct preparationDigest D2 != D1.
+    let prep2_req = json!({
+        "schemaVersion": 1,
+        "operation": "prepareConfig",
+        "payload": {
+            "configUtf8": config_utf8,
+            "policyManifest": manifest_val,
+            "failover": failover_val,
+            "resolved": {
+                "a.ffi.test": "198.51.100.1",
+                "fixed.ffi.test": "198.51.100.2",
+                "grp.ffi.test": "198.51.100.1",
+                "rec.ffi.test": "2001:db8::4"
+            },
+            "unavailable": [],
+            "pin": true
+        }
+    });
+    let (st, rep) = handle.request(prep2_req.to_string().as_bytes());
+    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
+    let p2 = rep.unwrap();
+    let p2_utf8 = p2["configUtf8"].as_str().unwrap();
+    let m2 = PolicyManifest::from_json_bytes(&serde_json::to_vec(&p2["policyManifest"]).unwrap())
+        .expect("decode re-prepared manifest 2");
+    m2.validate_against_config(p2_utf8.as_bytes())
+        .expect("valid manifest 2");
+    assert!(m2.groups[0].members[0].prepared);
+    assert_eq!(m2.groups[0].selected, Some(0));
+    assert_eq!(p2["closedGroups"], json!([]));
+    assert_eq!(p2["readiness"]["preparedPolicyGroups"], 1);
+    let d2 = p2["preparationDigest"].as_str().unwrap().to_owned();
+    assert_ne!(d1, d2);
+
+    // 6. Primary A fails + compatible Recovery backup R survives -> succeeds with recoveryRequired=true.
+    let prep_rec_req = json!({
+        "schemaVersion": 1,
+        "operation": "prepareConfig",
+        "payload": {
+            "configUtf8": config_utf8,
+            "policyManifest": manifest_val,
+            "failover": failover_val,
+            "resolved": {
+                "fixed.ffi.test": "198.51.100.2",
+                "grp.ffi.test": "198.51.100.3",
+                "rec.ffi.test": "2001:db8::4"
+            },
+            "unavailable": ["a.ffi.test"],
+            "pin": true
+        }
+    });
+    let (st, rep) = handle.request(prep_rec_req.to_string().as_bytes());
+    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
+    let pr = rep.unwrap();
+    assert_eq!(pr["readiness"]["defaultReady"], true);
+    assert_eq!(pr["readiness"]["primaryUsable"], false);
+    assert_eq!(pr["readiness"]["recoveryRequired"], true);
+    assert_eq!(pr["readiness"]["usableRecoveryTags"], json!([rec_tag]));
+    let mr = PolicyManifest::from_json_bytes(&serde_json::to_vec(&pr["policyManifest"]).unwrap())
+        .expect("decode recovery manifest");
+    mr.validate_against_config(pr["configUtf8"].as_str().unwrap().as_bytes())
+        .expect("valid recovery manifest");
+
+    // 7. Primary A AND Recovery R both fail while fixed + group are healthy -> fails closed!
+    let prep_fail_req = json!({
+        "schemaVersion": 1,
+        "operation": "prepareConfig",
+        "payload": {
+            "configUtf8": config_utf8,
+            "policyManifest": manifest_val,
+            "failover": failover_val,
+            "resolved": {
+                "fixed.ffi.test": "198.51.100.2",
+                "grp.ffi.test": "198.51.100.3"
+            },
+            "unavailable": ["a.ffi.test", "rec.ffi.test"],
+            "pin": true
+        }
+    });
+    let (st, rep) = handle.request(prep_fail_req.to_string().as_bytes());
+    assert_eq!(st, ELARNI_STATUS_COMPILE_ERROR);
+    let pf = rep.unwrap();
+    assert_eq!(pf["code"], "connection_failed");
+    assert_eq!(pf["readiness"]["defaultReady"], false);
+    assert_eq!(pf["readiness"]["requiresDefaultProxy"], true);
+    assert_eq!(pf["readiness"]["primaryUsable"], false);
+    assert!(pf["preparationDigest"].is_string());
+
+    // 8. Legacy v1 prepareConfig without policyManifest remains 100% backward compatible.
+    let v1_prep = json!({
+        "schemaVersion": 1,
+        "operation": "prepareConfig",
+        "payload": {
+            "config": {"outbounds": [primary]},
+            "resolved": {"a.ffi.test": "198.51.100.9"},
+            "unavailable": [],
+            "pin": true
+        }
+    });
+    let (st, rep) = handle.request(v1_prep.to_string().as_bytes());
+    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
+    let v1_body = rep.unwrap();
+    assert_eq!(v1_body["schemaVersion"], 1);
+    assert_eq!(
+        v1_body["config"]["outbounds"][0]["settings"]["address"],
+        "198.51.100.9"
+    );
+    assert!(v1_body.get("policyManifest").is_none());
+    assert!(v1_body.get("configUtf8").is_none());
+    assert_eq!(v1_body["readiness"]["defaultReady"], true);
+    assert_eq!(v1_body["readiness"]["primaryUsable"], true);
+    assert!(v1_body["preparationDigest"].is_string());
+}

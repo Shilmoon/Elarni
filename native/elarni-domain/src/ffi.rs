@@ -491,58 +491,7 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
             }
         }
         "profileEndpoints" | "prepareConfig" => {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Payload {
-                config: Value,
-                #[serde(default)]
-                resolved: std::collections::BTreeMap<String, String>,
-                #[serde(default)]
-                unavailable: std::collections::BTreeSet<String>,
-                #[serde(default)]
-                pin: bool,
-                #[serde(default, rename = "pinHosts")]
-                pin_hosts: std::collections::BTreeSet<String>,
-            }
-            let Ok(payload) = serde_json::from_value::<Payload>(envelope.payload) else {
-                return (
-                    ELARNI_STATUS_INVALID_ARGUMENT,
-                    json!({"error": "invalid endpoint payload"}),
-                );
-            };
-            if envelope.operation == "profileEndpoints" {
-                match crate::profile::profile_endpoints_with_lanes(&payload.config) {
-                    Ok((endpoints, probe_lanes)) => (
-                        ELARNI_STATUS_OK,
-                        json!({
-                            "schemaVersion": 1,
-                            "endpoints": endpoints,
-                            "probeLanes": probe_lanes,
-                        }),
-                    ),
-                    Err(error) => (
-                        compile_error_status(&error),
-                        json!({"error": error.to_string()}),
-                    ),
-                }
-            } else {
-                match crate::profile::prepare_config(
-                    payload.config,
-                    &payload.resolved,
-                    &payload.unavailable,
-                    payload.pin,
-                    &payload.pin_hosts,
-                ) {
-                    Ok(config) => (
-                        ELARNI_STATUS_OK,
-                        json!({"schemaVersion": 1, "config": config}),
-                    ),
-                    Err(error) => (
-                        compile_error_status(&error),
-                        json!({"error": error.to_string()}),
-                    ),
-                }
-            }
+            handle_endpoint_operation(request, &envelope.operation, envelope.payload)
         }
         "parseManagedDomains" => {
             #[derive(Deserialize)]
@@ -885,6 +834,208 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
         _ => (
             ELARNI_STATUS_INVALID_ARGUMENT,
             json!({"error": "unknown operation"}),
+        ),
+    }
+}
+
+fn policy_manifest_error_response(
+    error: crate::policy_manifest::PolicyManifestError,
+) -> (ElarniStatus, Value) {
+    match error {
+        crate::policy_manifest::PolicyManifestError::UnsupportedVersion(ver) => {
+            policy_unsupported_version_response("policyManifest.version", ver)
+        }
+        crate::policy_manifest::PolicyManifestError::Oversized { max } => (
+            ELARNI_STATUS_INVALID_ARGUMENT,
+            json!({
+                "code": crate::policy::PolicyErrorCode::PolicyBudgetExceeded.as_str(),
+                "dimension": "policyManifestBytes",
+                "allowed": max,
+                "error": error.to_string(),
+            }),
+        ),
+        other => policy_invalid_response(&other.to_string()),
+    }
+}
+
+fn handle_endpoint_operation(
+    raw_request: &[u8],
+    operation: &str,
+    payload: Value,
+) -> (ElarniStatus, Value) {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct EndpointPayload {
+        #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+        config: Option<Value>,
+        #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+        config_utf8: Option<String>,
+        #[serde(default)]
+        resolved: std::collections::BTreeMap<String, String>,
+        #[serde(default)]
+        unavailable: std::collections::BTreeSet<String>,
+        #[serde(default)]
+        pin: bool,
+        #[serde(default)]
+        pin_hosts: std::collections::BTreeSet<String>,
+        #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+        policy_manifest: Option<Value>,
+        #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+        failover: Option<crate::profile::ProfileFailover>,
+        #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+        allow_recovery_fallback: Option<bool>,
+    }
+
+    let has_manifest_field = payload
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("policyManifest"));
+    let invalid_payload = |msg: &str| {
+        if has_manifest_field {
+            policy_invalid_response(msg)
+        } else {
+            (ELARNI_STATUS_INVALID_ARGUMENT, json!({"error": msg}))
+        }
+    };
+    if has_manifest_field
+        && serde_json::from_slice::<TypedRequestEnvelope<crate::policy::UniqueJsonValue>>(
+            raw_request,
+        )
+        .is_err()
+    {
+        return invalid_payload("invalid endpoint payload");
+    }
+    let Ok(payload) = serde_json::from_value::<EndpointPayload>(payload) else {
+        return invalid_payload("invalid endpoint payload");
+    };
+
+    let (config, owned_raw_bytes): (Value, Option<Vec<u8>>) =
+        match (payload.config, payload.config_utf8) {
+            (Some(config), None) => (config, None),
+            (None, Some(config_utf8)) => {
+                let parsed = if payload.policy_manifest.is_some() {
+                    serde_json::from_str::<crate::policy::UniqueJsonValue>(&config_utf8)
+                        .map(|unique| unique.0)
+                } else {
+                    serde_json::from_str::<Value>(&config_utf8)
+                };
+                let Ok(config) = parsed else {
+                    return invalid_payload("invalid configUtf8 payload");
+                };
+                (config, Some(config_utf8.into_bytes()))
+            }
+            _ => return invalid_payload("invalid endpoint payload"),
+        };
+
+    let manifest = if let Some(raw_manifest) = payload.policy_manifest {
+        if crate::policy_budget::check_policy_manifest_size(&raw_manifest).is_err() {
+            return policy_manifest_error_response(
+                crate::policy_manifest::PolicyManifestError::Oversized {
+                    max: crate::policy_manifest::MAX_POLICY_MANIFEST_BYTES,
+                },
+            );
+        }
+        let Ok(manifest_bytes) = serde_json::to_vec(&raw_manifest) else {
+            return policy_invalid_response("malformed policy manifest JSON");
+        };
+        let decoded = match crate::policy_manifest::PolicyManifest::from_json_bytes(&manifest_bytes)
+        {
+            Ok(decoded) => decoded,
+            Err(error) => return policy_manifest_error_response(error),
+        };
+        let validation_bytes;
+        let bytes_ref = match owned_raw_bytes.as_deref() {
+            Some(bytes) => bytes,
+            None => {
+                let Ok(serialized) = serde_json::to_vec(&config) else {
+                    return policy_invalid_response("invalid compiled config JSON");
+                };
+                validation_bytes = serialized;
+                &validation_bytes
+            }
+        };
+        if let Err(error) = decoded.validate_against_config(bytes_ref) {
+            return policy_manifest_error_response(error);
+        }
+        Some(decoded)
+    } else {
+        None
+    };
+
+    if operation == "profileEndpoints" {
+        let context = crate::profile::EndpointContext {
+            policy_manifest: manifest.as_ref(),
+            failover: payload.failover.as_ref(),
+            raw_config_bytes: owned_raw_bytes.as_deref(),
+        };
+        return match crate::profile::profile_endpoints_with_context(&config, &context) {
+            Ok((endpoints, probe_lanes)) => (
+                ELARNI_STATUS_OK,
+                json!({
+                    "schemaVersion": 1,
+                    "endpoints": endpoints,
+                    "probeLanes": probe_lanes,
+                }),
+            ),
+            Err(error) => (
+                compile_error_status(&error),
+                json!({"error": error.to_string()}),
+            ),
+        };
+    }
+
+    let allow_recovery_fallback = payload
+        .allow_recovery_fallback
+        .unwrap_or(manifest.is_some() || payload.failover.is_some());
+    let options = crate::profile::PrepareOptions {
+        policy_manifest: manifest.as_ref(),
+        failover: payload.failover.as_ref(),
+        allow_recovery_fallback,
+        raw_config_bytes: owned_raw_bytes.as_deref(),
+    };
+    match crate::profile::evaluate_prepare_config(
+        config,
+        &payload.resolved,
+        &payload.unavailable,
+        payload.pin,
+        &payload.pin_hosts,
+        &options,
+    ) {
+        Ok(report) if !report.readiness.default_ready => {
+            let mut body = json!({
+                "error": CompileError::InvalidOutbound.to_string(),
+                "code": crate::policy::PolicyErrorCode::ConnectionFailed.as_str(),
+                "readiness": report.readiness,
+                "pathOutcomes": report.path_outcomes,
+                "closedOutbounds": report.closed_outbounds,
+                "closedGroups": report.closed_groups,
+                "preparationDigest": report.preparation_digest,
+            });
+            if manifest.is_some() {
+                body["groupStatuses"] = json!(report.group_statuses);
+            }
+            (ELARNI_STATUS_COMPILE_ERROR, body)
+        }
+        Ok(report) => {
+            let mut body = json!({
+                "schemaVersion": 1,
+                "config": report.config,
+                "readiness": report.readiness,
+                "pathOutcomes": report.path_outcomes,
+                "closedOutbounds": report.closed_outbounds,
+                "closedGroups": report.closed_groups,
+                "preparationDigest": report.preparation_digest,
+            });
+            if let Some(reprepared) = report.policy_manifest {
+                body["policyManifest"] = json!(reprepared);
+                body["configUtf8"] = json!(String::from_utf8_lossy(&report.config_bytes));
+                body["groupStatuses"] = json!(report.group_statuses);
+            }
+            (ELARNI_STATUS_OK, body)
+        }
+        Err(error) if manifest.is_some() => policy_compile_error_response(&error),
+        Err(error) => (
+            compile_error_status(&error),
+            json!({"error": error.to_string()}),
         ),
     }
 }
