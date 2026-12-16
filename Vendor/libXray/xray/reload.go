@@ -715,6 +715,9 @@ func ReloadRoutingWithPolicy(configJSON string, manifestRaw json.RawMessage, exp
 	if coreProbeScheduler != nil {
 		coreProbeScheduler.UpdateConfigDescriptorsVersioned(configJSON, coreConfigSeq)
 	}
+	if corePolicyFallback != nil {
+		corePolicyFallback.onReloadLocked(nextSession, postSnap, manager)
+	}
 	replacedGate = &PerAppGate{rules: tunnelRules, rest: tunnelRest}
 	tunnelRules, tunnelRest = perAppGate(configJSON)
 	if perAppRulesChanged(running, configJSON) {

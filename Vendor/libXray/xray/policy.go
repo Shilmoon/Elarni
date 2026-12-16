@@ -1872,6 +1872,10 @@ func buildPolicyGroupsSnapshotFromRouter(session *PolicySession, snap routing.Po
 	if session == nil || snap == nil || !snap.HasPolicies() || manager == nil {
 		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: no active policy session", ErrPolicySessionChanged)
 	}
+	var fallback *policyFallbackController
+	if corePolicyFallback != nil && corePolicyFallback.sessionID == session.sessionID {
+		fallback = corePolicyFallback
+	}
 	groups := make([]PolicyGroupStatus, len(session.manifest.Groups))
 	for i, g := range session.manifest.Groups {
 		choice, hasChoice := snap.PolicySelection(g.Balancer)
@@ -1893,25 +1897,60 @@ func buildPolicyGroupsSnapshotFromRouter(session *PolicySession, snap routing.Po
 				}
 			}
 		}
+		var (
+			overlay    policyFallbackGroupOverlay
+			hasOverlay bool
+		)
+		if g.Strategy == PolicyStrategyFallback && fallback != nil {
+			overlay, hasOverlay = fallback.overlayForGroup(g.Slot)
+		}
 		members := make([]PolicyMemberStatus, len(g.Members))
 		for j, m := range g.Members {
+			var ms PolicyMemberStatus
 			switch {
 			case activeSlot != nil && *activeSlot == m.Slot:
-				members[j] = PolicyMemberStatus{Slot: m.Slot, State: PolicyMemberStateActive}
+				ms = PolicyMemberStatus{Slot: m.Slot, State: PolicyMemberStateActive}
 			case live[j]:
-				members[j] = PolicyMemberStatus{Slot: m.Slot, State: PolicyMemberStateAvailable}
+				if hasOverlay && j < len(overlay.members) && overlay.members[j].failed {
+					reason := overlay.members[j].reason
+					if reason == "" {
+						reason = "unavailable"
+					}
+					ms = PolicyMemberStatus{Slot: m.Slot, State: PolicyMemberStateUnavailable, Reason: reason}
+				} else {
+					ms = PolicyMemberStatus{Slot: m.Slot, State: PolicyMemberStateAvailable}
+				}
 			default:
 				reason := "unavailable"
 				if !m.Prepared {
 					reason = "unprepared"
 				}
-				members[j] = PolicyMemberStatus{Slot: m.Slot, State: PolicyMemberStateUnavailable, Reason: reason}
+				ms = PolicyMemberStatus{Slot: m.Slot, State: PolicyMemberStateUnavailable, Reason: reason}
 			}
+			if hasOverlay && j < len(overlay.members) && overlay.members[j].hasSample && live[j] {
+				lat := overlay.members[j].latencyMs
+				age := overlay.now.Sub(overlay.members[j].sampledAt).Milliseconds()
+				if age < 0 {
+					age = 0
+				}
+				ms.LatencyMs = &lat
+				ms.SampleAgeMs = &age
+			}
+			members[j] = ms
 		}
 		state := PolicyGroupStateBlocked
 		reason := ""
 		if activeSlot != nil {
 			state = PolicyGroupStateReady
+			if g.Strategy == PolicyStrategyFallback && hasOverlay {
+				for j := 0; j < *activeSlot && j < len(live); j++ {
+					if live[j] {
+						state = PolicyGroupStateDegraded
+						reason = "higher_priority_unavailable"
+						break
+					}
+				}
+			}
 		} else {
 			switch {
 			case len(g.Members) == 0:
@@ -1920,6 +1959,11 @@ func buildPolicyGroupsSnapshotFromRouter(session *PolicySession, snap routing.Po
 				reason = "member_unavailable"
 			case !anyLive:
 				reason = "no_available_members"
+			case hasOverlay && overlay.checking:
+				state = PolicyGroupStateChecking
+				reason = ""
+			case hasOverlay && overlay.exhausted:
+				reason = "all_members_failed"
 			default:
 				reason = "unselected"
 			}
@@ -2244,17 +2288,18 @@ func hasPolicyPrefixFold(tag string) bool {
 // PolicyMemberProbeRequest configures a single core-owned probe of a prepared policy group
 // member through the session's shared ProbeScheduler (internal hook for fallback and url-test).
 type PolicyMemberProbeRequest struct {
-	GroupSlot      int
-	MemberSlot     int
-	TargetURL      string
-	ProbeType      ProbeType
-	Priority       ProbePriority
-	NetworkTimeout time.Duration
-	MaxQueueWait   time.Duration
-	TransferLimits nodep.TransferLimits
-	DNSView        string
-	BypassCache    bool
-	BypassCoalesce bool
+	GroupSlot               int
+	MemberSlot              int
+	TargetURL               string
+	ProbeType               ProbeType
+	Priority                ProbePriority
+	NetworkTimeout          time.Duration
+	MaxQueueWait            time.Duration
+	TransferLimits          nodep.TransferLimits
+	DNSView                 string
+	ExpectNetworkGeneration *uint64
+	BypassCache             bool
+	BypassCoalesce          bool
 }
 
 func activePolicyDNSViewLocked(server *core.Instance, pol *PolicySession, callerHint string) string {
@@ -2282,6 +2327,10 @@ func activePolicyDNSViewLocked(server *core.Instance, pol *PolicySession, caller
 // for an installed prepared policy group member through the core's shared ProbeScheduler.
 // It performs no strategy selection or ranking; callers evaluate the returned ProbeResult.
 func ProbePolicyMember(ctx context.Context, req PolicyMemberProbeRequest) (ProbeResult, error) {
+	return probePolicyMember(ctx, nil, req)
+}
+
+func probePolicyMember(ctx context.Context, schedOverride *ProbeScheduler, req PolicyMemberProbeRequest) (ProbeResult, error) {
 	if req.ProbeType == "" {
 		req.ProbeType = ProbeTypeOrdinary
 	}
@@ -2296,7 +2345,10 @@ func ProbePolicyMember(ctx context.Context, req PolicyMemberProbeRequest) (Probe
 	coreServerMu.Lock()
 	server := coreServer
 	pol := corePolicy
-	sched := coreProbeScheduler
+	sched := schedOverride
+	if sched == nil {
+		sched = coreProbeScheduler
+	}
 	cfg := runningConfig
 	if server == nil || !server.IsHealthy() || pol == nil || sched == nil {
 		coreServerMu.Unlock()
@@ -2354,12 +2406,13 @@ func ProbePolicyMember(ctx context.Context, req PolicyMemberProbeRequest) (Probe
 	}
 
 	probeReq := ProbeRequest{
-		Keys:           keys,
-		OutboundTag:    expectedTag,
-		Priority:       req.Priority,
-		NetworkTimeout: netTimeout,
-		MaxQueueWait:   req.MaxQueueWait,
-		TrackDialStart: true,
+		Keys:                    keys,
+		OutboundTag:             expectedTag,
+		Priority:                req.Priority,
+		NetworkTimeout:          netTimeout,
+		MaxQueueWait:            req.MaxQueueWait,
+		ExpectNetworkGeneration: req.ExpectNetworkGeneration,
+		TrackDialStart:          true,
 		Compat: ProbeCompatibility{
 			EffectiveServerIdentity: desc.EffectiveServerIdentity,
 			DNSView:                 authoritativeDNSView,

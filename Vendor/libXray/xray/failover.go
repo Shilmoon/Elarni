@@ -445,6 +445,7 @@ func ReadFailover() (status FailoverStatus, running bool) {
 func FailoverNetworkChanged() {
 	coreServerMu.Lock()
 	f := coreFailover
+	fb := corePolicyFallback
 	sched := coreProbeScheduler
 	coreServerMu.Unlock()
 	if f != nil {
@@ -455,6 +456,9 @@ func FailoverNetworkChanged() {
 	}
 	if sched != nil {
 		sched.NotifyNetworkChanged()
+	}
+	if fb != nil {
+		fb.notifyNetworkChanged(sched)
 	}
 }
 

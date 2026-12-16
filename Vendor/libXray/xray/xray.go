@@ -225,13 +225,14 @@ func runXrayFromJSON(configJSON string, manifestRaw json.RawMessage, hasManifest
 	}
 	pathUnsub := internet.OnSocketPathChange(func() {
 		scheduler.SyncNetworkGeneration(internet.PathGeneration())
+		notifyPolicyFallbackNetworkChanged()
 	})
 	rules, rest := perAppGate(configJSON)
 
 	coreServerMu.Lock()
 	coreConfigSeq++
 	scheduler.UpdateConfigDescriptorsVersioned(configJSON, coreConfigSeq)
-	coreServer, coreRuleSets, corePolicy = server, sets, policy
+	coreServer, coreRuleSets, corePolicy, corePolicyFallback = server, sets, policy, nil
 	coreSessionID, coreProbeScheduler, coreProbePathUnsub = sessionID, scheduler, pathUnsub
 	// A tun that is gone ends the core for the apps: they are told rather than left to ask.
 	server.OnInboundFailure(coreChanged)
@@ -287,9 +288,11 @@ func StopXray() error {
 	}
 	server := coreServer
 	selector := coreFailover
+	fallback := corePolicyFallback
 	scheduler := coreProbeScheduler
 	pathUnsub := coreProbePathUnsub
 	coreFailover = nil
+	corePolicyFallback = nil
 	coreProbeScheduler, coreProbePathUnsub, coreSessionID = nil, nil, ""
 	coreServer, coreRuleSets, corePolicy, tunnelRules, keptOpened, runningConfig, replacedGate = nil, nil, nil, nil, nil, "", nil
 	coreServerMu.Unlock()
@@ -300,6 +303,7 @@ func StopXray() error {
 	if pathUnsub != nil {
 		pathUnsub()
 	}
+	fallback.stop()
 	selector.stop()
 	scheduler.Stop()
 	err := server.Close()
