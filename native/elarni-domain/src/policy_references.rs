@@ -4064,6 +4064,16 @@ fn valid_happ_string_list(
     Some(out)
 }
 
+fn is_ip_addr_with_optional_zone(s: &str) -> bool {
+    if s.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    if let Some((addr, zone)) = s.split_once('%') {
+        return !zone.is_empty() && addr.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    false
+}
+
 fn validate_and_project_happ_profile(
     profile: &Value,
 ) -> Result<(Value, ManagedSourcesContext), PolicyError> {
@@ -4083,7 +4093,7 @@ fn validate_and_project_happ_profile(
     let site_ok = |s: &str| {
         !s.is_empty() && s.len() <= 512 && !s.chars().any(|c| c.is_whitespace() || c.is_control())
     };
-    let dns_site_ok = |s: &str| site_ok(s) && !s.contains('/') && s.parse::<IpAddr>().is_err();
+    let dns_site_ok = |s: &str| site_ok(s) && !s.contains('/') && !is_ip_addr_with_optional_zone(s);
     let check_str = |v: &Value, pred: &dyn Fn(&str) -> bool| -> Result<Value, PolicyError> {
         v.as_str()
             .filter(|s| pred(s))
@@ -4139,9 +4149,14 @@ fn validate_and_project_happ_profile(
                 }
                 Value::Array(proj)
             }
-            "Name" => check_str(val, &|s| {
-                !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control)
-            })?,
+            "Name" => {
+                if val.is_null() {
+                    continue;
+                }
+                check_str(val, &|s| {
+                    !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control)
+                })?
+            }
             "GlobalProxy" | "FakeDNS" | "UseChunkFiles" => {
                 Value::String(valid_happ_text_bool(val).ok_or_else(err)?.to_owned())
             }
@@ -4165,6 +4180,7 @@ fn validate_and_project_happ_profile(
                 check_str(val, &|s| s.is_empty() || valid_happ_url(s, false))?
             }
             "LastUpdated" => match val {
+                Value::Null => continue,
                 Value::String(s) if s.len() <= 128 && !s.chars().any(char::is_control) => {
                     Value::String(s.clone())
                 }
@@ -4315,6 +4331,9 @@ fn validate_and_project_happ_profile(
         }
         out.insert("DnsLookups".to_owned(), Value::Object(pl));
     }
+    if out.is_empty() {
+        return Err(err());
+    }
     if total_targets > crate::routing::MAX_ROUTING_TARGETS {
         return Err(PolicyError::InvalidField("rules"));
     }
@@ -4322,85 +4341,96 @@ fn validate_and_project_happ_profile(
 }
 
 // Closed Xray client node config schema (byte-identical table shared with Go xraySchemaTable).
+// Every field carries an explicit value type tag; there is no untyped fallback.
 const XRAY_SCHEMA_TABLE: &str = "\
-top|remarks name outbounds inbounds dns routing observatory burstObservatory policy stats fakeDns fakedns elarniGroups|routing:O:routing dns:O:dns observatory:O:obs burstObservatory:O:bobs policy:O:policy stats:E fakeDns:F:fakeDns fakedns:F:fakeDns inbounds:A64:inbound
-outbound|protocol tag settings streamSettings mux targetStrategy sendThrough|streamSettings:O:stream mux:O:mux
-mux|enabled concurrency xudpConcurrency xudpProxyUDP443|
-stream|network security tlsSettings realitySettings tcpSettings rawSettings kcpSettings wsSettings grpcSettings httpupgradeSettings splithttpSettings xhttpSettings hysteriaSettings masqueSettings xdriveSettings sockopt finalmask address port method|tlsSettings:O:tls realitySettings:O:reality sockopt:O:sockopt wsSettings:O:ws httpupgradeSettings:O:httpup grpcSettings:O:grpc tcpSettings:O:tcp rawSettings:O:tcp kcpSettings:O:kcp xhttpSettings:O:xhttp splithttpSettings:O:xhttp hysteriaSettings:O:hysteria masqueSettings:O:masque xdriveSettings:O:xdrive finalmask:O:finalmask
-tls|allowInsecure alpn certificates cipherSuites curvePreferences disableSystemRoot echConfigList echServerKeys echSockopt enableSessionResumption fingerprint masterKeyLog maxVersion minVersion pinnedPeerCertSha256 rejectUnknownSni serverName useSystemCA verifyPeerCertByName|certificates:A:tlsCert echSockopt:O:sockopt
-tlsCert|buildChain certificate certificateFile key keyFile ocspStapling oneTimeLoading usage|
-reality|dest fingerprint limitFallbackDownload limitFallbackUpload masterKeyLog maxClientVer maxTimeDiff minClientVer mldsa65Seed mldsa65Verify password privateKey publicKey serverName serverNames shortId shortIds show spiderX target type xver|
-sockopt|acceptProxyProtocol addressPortStrategy customSockopt dialerProxy domainStrategy happyEyeballs interface mark penetrate tcpCongestion tcpFastOpen tcpKeepAliveIdle tcpKeepAliveInterval tcpMaxSeg tcpMptcp tcpUserTimeout tcpWindowClamp tproxy trustedXForwardedFor v6only|happyEyeballs:O:happyEye customSockopt:A:customSO
-happyEye|interleave maxConcurrentTry prioritizeIPv6 tryDelayMs|
-customSO|level network opt system type value|
-ws|acceptProxyProtocol headers heartbeatPeriod host path|headers:M
-httpup|acceptProxyProtocol headers host path|headers:M
-grpc|authority health_check_timeout idle_timeout initial_windows_size multiMode permit_without_stream serviceName user_agent|
-tcp|acceptProxyProtocol header|header:O:tcpHdr
-tcpHdr|type request response|request:O:tcpReq response:O:tcpResp
-tcpReq|version method path headers|headers:M
-tcpResp|version status reason headers|headers:M
-kcp|cwndMultiplier downlinkCapacity header maxSendingWindow mtu seed tti uplinkCapacity|header:O:kcpHdr
-kcpHdr|type domain|
-xhttp|downloadSettings extra h2Params headers host mode noGRPCHeader noSSEHeader path scMaxBufferedPosts scMaxEachPostBytes scMinPostsIntervalMs scStreamUpServerSecs seqKey seqPlacement serverMaxHeaderBytes sessionIDKey sessionIDLength sessionIDPlacement sessionIDTable uplinkChunkSize uplinkDataKey uplinkDataPlacement uplinkHTTPMethod xPaddingBytes xPaddingHeader xPaddingKey xPaddingMethod xPaddingObfsMode xPaddingPlacement xmux|headers:M xmux:O:xmux downloadSettings:O:stream extra:O:xhttp
-xmux|cMaxReuseTimes hKeepAlivePeriod hMaxRequestTimes hMaxReusableSecs maxConcurrency maxConnections|
-hysteria|auth masquerade udpIdleTimeout version up down udphop initStreamReceiveWindow maxStreamReceiveWindow initConnectionReceiveWindow maxConnectionReceiveWindow maxIdleTimeout keepAlivePeriod disablePathMTUDiscovery|masquerade:O:masq udphop:O:udphop
-masq|type dir url rewriteHost xForwarded insecure content headers statusCode|headers:M
-udphop|mode interval remoteIPs remotePorts|
-masque|headers host pass path user warp xmux|headers:M warp:O:warp xmux:O:xmux
-warp|privateKey publicKey address|
-xdrive|concurrency eagerWindowMs flushIntervalMs holeTimeoutMs maxPollIntervalMs pollIntervalMs remoteFolder s3 secrets segmentBytes service sessionTtlSeconds template xmux|s3:O:s3 xmux:O:xmux
-s3|endpoint region bucket pathStyle|
-finalmask|tcp udp quicParams|tcp:A:maskItem udp:A:maskItem quicParams:O:quic
-maskItem|type settings|settings:O:maskSet
-maskSet|blockedSourceIPs allowedSourceIPs delay rand randRange capture type reuse transform packet clients servers errors packets length lengths delays maxSplit reset noise script mode client server header value password packetSize ascii customTable custom_table customTables custom_tables paddingMin padding_min paddingMax padding_max domains resolvers extraPoll hostname profiles dgram ips url stunServers tlsConfig ipMode portMapping interval remoteIPs remotePorts|
-quic|congestion debug bbrProfile brutalUp brutalDown brutalDisableLossCompensation initStreamReceiveWindow maxStreamReceiveWindow initConnectionReceiveWindow maxConnectionReceiveWindow maxIdleTimeout keepAlivePeriod disablePathMTUDiscovery disableChromeParrot disableGSO maxIncomingStreams disableStatelessReset|
-routing|domainStrategy domainMatcher rules balancers|rules:A:rule balancers:A:balancer
-rule|type domain domains ip port sourcePort localPort network source sourceIP localIP user vlessRoute inboundTag protocol attrs outboundTag balancerTag ruleTag process localOS|attrs:M
-balancer|tag selector fallbackTag strategy|strategy:O:balStrat
-balStrat|type settings|settings:O:balSet
-balSet|costs baselines expected maxRTT tolerance|costs:A:balCost
-balCost|regexp match value|
-dns|hosts servers clientIp queryStrategy disableCache disableFallback disableFallbackIfMatch useSystemHosts tag enableParallelQuery serveStale serveExpiredTTL|hosts:M servers:S:dnsSrv
-dnsSrv|address port domains expectIPs expectedIPs unexpectedIPs skipFallback clientIp queryStrategy tag disableCache finalQuery timeoutMs systemLookup|
-obs|subjectSelector probeURL probeInterval enableConcurrency|
-bobs|subjectSelector pingConfig|pingConfig:O:pingCfg
-pingCfg|destination connectivity interval sampling timeout httpMethod|
-policy|levels system|levels:L:polLvl system:O:polSys
-polLvl|handshake connIdle uplinkOnly downlinkOnly statsUserUplink statsUserDownlink statsUserOnline bufferSize|
-polSys|statsInboundUplink statsInboundDownlink statsOutboundUplink statsOutboundDownlink|
-fakeDns|ipPool poolSize|
-inbound|tag listen port protocol settings streamSettings sniffing allocate|settings:O:inSet streamSettings:O:stream sniffing:O:sniff allocate:O:alloc
-inSet|auth accounts users udp ip userLevel allowTransparent address port network followRedirect udpSocketFlows|accounts:A:account users:A:users
-account|user pass|
-sniff|enabled destOverride domainsExcluded ipsExcluded metadataOnly routeOnly|
-alloc|strategy refresh concurrency|
-users|id encryption flow level email seed testpre testseed security experiments alterId user pass|
-p_freedom|targetStrategy domainStrategy redirect userLevel fragment noise noises proxyProtocol ipsBlocked finalRules|fragment:O:n_fragment noise:F:n_noise noises:A:n_noise finalRules:A:n_finalRules
-p_direct|targetStrategy domainStrategy redirect userLevel fragment noise noises proxyProtocol ipsBlocked finalRules|fragment:O:n_fragment noise:F:n_noise noises:A:n_noise finalRules:A:n_finalRules
-p_blackhole|response|response:O:n_response
-p_block|response|response:O:n_response
-p_loopback|inboundTag|
-p_dns|network address port userLevel nonIPQuery blockTypes|
-p_socks|servers address port level email user pass|servers:A:n_servers
-p_http|servers address port level email user pass headers|servers:A:n_servers headers:M
-p_vless|vnext address port level email id flow seed encryption testpre testseed|vnext:A:n_vnext
-p_vmess|vnext address port level email id security experiments|vnext:A:n_vnext
-p_trojan|servers address port level email password flow|servers:A:n_servers
-p_shadowsocks|servers address port level email method password network|servers:A:n_servers
-p_wireguard|secretKey address peers mtu reserved domainStrategy noKernelTun keepAlive keepAliveRange|peers:A:n_peers
-p_amneziawg|secretKey address peers mtu reserved domainStrategy noKernelTun keepAlive keepAliveRange amnezia|peers:A:n_peers amnezia:O:n_amnezia
-p_hysteria|address port version auth level email|
-p_tuic|address port uuid password congestionControl udpRelayMode zeroRttHandshake heartbeat|
-p_shadowquic|address port username password serverName alpn congestionControl zeroRtt udpOverStream initialMtu minMtu|
-n_vnext|address port users|users:A:users
-n_servers|address port users password flow level email method uot UoTVersion ivCheck|users:A:users
-n_peers|publicKey preSharedKey endpoint keepAlive keepAliveRange allowedIPs reserved|
-n_response|type customResponseData|
-n_fragment|packets length interval maxSplit|
-n_noise|type packet delay applyTo|
-n_finalRules|action network port ip delay logLevel blockDelay|
-n_amnezia|jc jmin jmax s1 s2 s3 s4 h1 h2 h3 h4 i1 i2 i3 i4 i5|";
+top|remarks:s name:s log:O:log outbounds:X inbounds:A64:inbound dns:O:dns routing:O:routing observatory:O:obs burstObservatory:O:bobs policy:O:policy stats:E fakeDns:F:fakeDns fakedns:F:fakeDns elarniGroups:X
+log|access:s error:s loglevel:s logLevel:s dnsLog:b maskAddress:s
+outbound|protocol:s tag:s settings:X streamSettings:O:stream mux:O:mux targetStrategy:s sendThrough:s
+mux|enabled:b concurrency:n xudpConcurrency:n xudpProxyUDP443:s
+stream|network:s security:s tlsSettings:O:tls realitySettings:O:reality tcpSettings:O:tcp rawSettings:O:tcp kcpSettings:O:kcp wsSettings:O:ws grpcSettings:O:grpc httpupgradeSettings:O:httpup splithttpSettings:O:xhttp xhttpSettings:O:xhttp hysteriaSettings:O:hysteria masqueSettings:O:masque xdriveSettings:O:xdrive sockopt:O:sockopt finalmask:O:finalmask address:s port:ns method:s
+tls|allowInsecure:b alpn:sa certificates:A:tlsCert cipherSuites:s curvePreferences:sa disableSystemRoot:b echConfigList:s echServerKeys:s echSockopt:O:sockopt enableSessionResumption:b fingerprint:s masterKeyLog:s maxVersion:s minVersion:s pinnedPeerCertSha256:s rejectUnknownSni:b serverName:s useSystemCA:b verifyPeerCertByName:ss
+tlsCert|buildChain:b certificate:sa certificateFile:s key:sa keyFile:s ocspStapling:n oneTimeLoading:b usage:s
+reality|dest:ns fingerprint:s limitFallbackDownload:O:limitFb limitFallbackUpload:O:limitFb masterKeyLog:s maxClientVer:s maxTimeDiff:n minClientVer:s mldsa65Seed:s mldsa65Verify:s password:s privateKey:s publicKey:s serverName:s serverNames:sa shortId:s shortIds:sa show:b spiderX:s target:ns type:s xver:n
+limitFb|afterBytes:n bytesPerSec:n burstBytesPerSec:n
+sockopt|acceptProxyProtocol:b addressPortStrategy:s customSockopt:A:customSO dialerProxy:s domainStrategy:s happyEyeballs:O:happyEye interface:s mark:n penetrate:b tcpCongestion:s tcpFastOpen:bn tcpKeepAliveIdle:n tcpKeepAliveInterval:n tcpMaxSeg:n tcpMptcp:b tcpUserTimeout:n tcpWindowClamp:n tproxy:s trustedXForwardedFor:sa v6only:b
+happyEye|interleave:n maxConcurrentTry:n prioritizeIPv6:b tryDelayMs:n
+customSO|level:s network:s opt:s system:s type:s value:s
+ws|acceptProxyProtocol:b headers:M heartbeatPeriod:n host:s path:s
+httpup|acceptProxyProtocol:b headers:M host:s path:s
+grpc|authority:s health_check_timeout:n idle_timeout:n initial_windows_size:n multiMode:b permit_without_stream:b serviceName:s user_agent:s
+tcp|acceptProxyProtocol:b header:O:tcpHdr
+tcpHdr|type:s request:O:tcpReq response:O:tcpResp
+tcpReq|version:s method:s path:sa headers:M
+tcpResp|version:s status:s reason:s headers:M
+kcp|cwndMultiplier:n downlinkCapacity:n header:O:kcpHdr maxSendingWindow:n mtu:n seed:s tti:n uplinkCapacity:n
+kcpHdr|type:s domain:s
+xhttp|downloadSettings:O:stream extra:O:xhttp h2Params:O:h2Params headers:M host:s mode:s noGRPCHeader:b noSSEHeader:b path:s scMaxBufferedPosts:n scMaxEachPostBytes:ns scMinPostsIntervalMs:ns scStreamUpServerSecs:ns seqKey:s seqPlacement:s serverMaxHeaderBytes:n sessionIDKey:s sessionIDLength:ns sessionIDPlacement:s sessionIDTable:s uplinkChunkSize:ns uplinkDataKey:s uplinkDataPlacement:s uplinkHTTPMethod:s xPaddingBytes:ns xPaddingHeader:s xPaddingKey:s xPaddingMethod:s xPaddingObfsMode:b xPaddingPlacement:s xmux:O:xmux
+h2Params|AllowHTTP:b MaxConcurrentStreams:n MaxDecoderHeaderTableSize:n MaxEncoderHeaderTableSize:n MaxReadFrameSize:n MaxReceiveBufferPerConnection:n MaxReceiveBufferPerStream:n SendPingTimeout:n PingTimeout:n WriteByteTimeout:n PermitProhibitedCipherSuites:b StrictMaxConcurrentStreams:b
+xmux|cMaxReuseTimes:ns hKeepAlivePeriod:n hMaxRequestTimes:ns hMaxReusableSecs:ns maxConcurrency:ns maxConnections:ns
+hysteria|auth:s masquerade:O:masq udpIdleTimeout:ns version:n up:s down:s udphop:O:udphop initStreamReceiveWindow:n maxStreamReceiveWindow:n initConnectionReceiveWindow:n maxConnectionReceiveWindow:n maxIdleTimeout:n keepAlivePeriod:n disablePathMTUDiscovery:b
+masq|type:s dir:s url:s rewriteHost:b xForwarded:b insecure:b content:s headers:M statusCode:n
+udphop|mode:s interval:ns remoteIPs:sa remotePorts:ns
+masque|headers:M host:s pass:s path:s user:s warp:O:warp xmux:O:xmux
+warp|privateKey:s publicKey:s address:ss
+xdrive|concurrency:n eagerWindowMs:n flushIntervalMs:n holeTimeoutMs:n maxPollIntervalMs:n pollIntervalMs:n remoteFolder:s s3:O:s3 secrets:sa segmentBytes:n service:s sessionTtlSeconds:n template:s xmux:O:xmux
+s3|endpoint:s region:s bucket:s pathStyle:b
+finalmask|tcp:A:maskItem udp:A:maskItem quicParams:O:quic
+maskItem|type:s settings:O:maskSet
+maskSet|blockedSourceIPs:sa allowedSourceIPs:sa delay:ns rand:ns randRange:ns capture:s type:s reuse:s transform:O:fmXform packet:s clients:AA:fmItem servers:AA:fmItem errors:AA:fmItem packets:s length:ns lengths:nsa delays:nsa maxSplit:ns reset:ns noise:A:fmNoise script:s mode:s client:A:fmItem server:A:fmItem header:s value:s password:s packetSize:ns ascii:s customTable:s custom_table:s customTables:sa custom_tables:sa paddingMin:n padding_min:n paddingMax:n padding_max:n domains:A:fmDom resolvers:A:fmRes extraPoll:n hostname:s profiles:A:fmProf dgram:b ips:sa url:s stunServers:sa tlsConfig:O:tls ipMode:s interval:ns remoteIPs:sa remotePorts:ns
+fmItem|delay:ns rand:n randRange:ns capture:s type:s reuse:s transform:O:fmXform packet:s
+fmXform|op:s args:A:fmArg
+fmArg|type:s bytes:s u64:n reuse:s metadata:s transform:O:fmXform
+fmNoise|delay:ns rand:ns randRange:ns type:s packet:s
+fmDom|names:sa lenLimit:n labelLimit:n types:na edns0:n
+fmRes|addrs:sa worker:n tlsConfig:O:tls quicConfig:O:quic
+fmProf|username:s uuid:s texturesValue:s texturesSignature:s
+quic|congestion:s debug:b bbrProfile:s brutalUp:s brutalDown:s brutalDisableLossCompensation:b initStreamReceiveWindow:n maxStreamReceiveWindow:n initConnectionReceiveWindow:n maxConnectionReceiveWindow:n maxIdleTimeout:n keepAlivePeriod:n disablePathMTUDiscovery:b disableChromeParrot:b disableGSO:b maxIncomingStreams:n disableStatelessReset:b
+routing|domainStrategy:s domainMatcher:s rules:A:rule balancers:A:balancer
+rule|type:s domain:ss domains:ss ip:ss port:ns sourcePort:ns localPort:ns network:ss source:ss sourceIP:ss localIP:ss user:ss vlessRoute:ns inboundTag:ss protocol:ss attrs:Ms outboundTag:s balancerTag:s ruleTag:s process:ss localOS:ss fallback:b
+balancer|tag:s selector:sa fallbackTag:s strategy:O:balStrat
+balStrat|type:s settings:O:balSet
+balSet|costs:A:balCost baselines:sa expected:n maxRTT:s tolerance:n
+balCost|regexp:b match:s value:n
+dns|hosts:M servers:S:dnsSrv clientIp:s queryStrategy:s disableCache:b disableFallback:b disableFallbackIfMatch:b useSystemHosts:b tag:s enableParallelQuery:b serveStale:b serveExpiredTTL:n
+dnsSrv|address:s port:n domains:sa expectIPs:sa expectedIPs:sa unexpectedIPs:sa skipFallback:b clientIp:s queryStrategy:s tag:s disableCache:b finalQuery:b timeoutMs:n systemLookup:b
+obs|subjectSelector:sa probeURL:s probeInterval:s enableConcurrency:b
+bobs|subjectSelector:sa pingConfig:O:pingCfg
+pingCfg|destination:s connectivity:s interval:s sampling:n timeout:s httpMethod:s
+policy|levels:L:polLvl system:O:polSys
+polLvl|handshake:n connIdle:n uplinkOnly:n downlinkOnly:n statsUserUplink:b statsUserDownlink:b statsUserOnline:b bufferSize:n
+polSys|statsInboundUplink:b statsInboundDownlink:b statsOutboundUplink:b statsOutboundDownlink:b
+fakeDns|ipPool:s poolSize:n
+inbound|tag:s listen:s port:ns protocol:s settings:O:inSet streamSettings:O:stream sniffing:O:sniff allocate:O:alloc
+inSet|auth:s accounts:A:account users:A:users udp:b ip:s userLevel:n allowTransparent:b address:s port:ns network:ss followRedirect:b udpSocketFlows:n
+account|user:s pass:s
+sniff|enabled:b destOverride:sa domainsExcluded:sa ipsExcluded:sa metadataOnly:b routeOnly:b
+alloc|strategy:s refresh:n concurrency:n
+users|id:s encryption:s flow:s level:n email:s seed:s testpre:n testseed:na security:s experiments:s alterId:n user:s pass:s
+p_freedom|targetStrategy:s domainStrategy:s redirect:s userLevel:n fragment:O:n_fragment noise:F:n_noise noises:A:n_noise proxyProtocol:n ipsBlocked:ss finalRules:A:n_finalRules
+p_direct|targetStrategy:s domainStrategy:s redirect:s userLevel:n fragment:O:n_fragment noise:F:n_noise noises:A:n_noise proxyProtocol:n ipsBlocked:ss finalRules:A:n_finalRules
+p_blackhole|response:O:n_response
+p_block|response:O:n_response
+p_loopback|inboundTag:s
+p_dns|network:s address:s port:n userLevel:n nonIPQuery:s blockTypes:na
+p_socks|servers:A:n_servers address:s port:n level:n email:s user:s pass:s
+p_http|servers:A:n_servers address:s port:n level:n email:s user:s pass:s headers:M
+p_vless|vnext:A:n_vnext address:s port:n level:n email:s id:s flow:s seed:s encryption:s testpre:n testseed:na
+p_vmess|vnext:A:n_vnext address:s port:n level:n email:s id:s security:s experiments:s
+p_trojan|servers:A:n_servers address:s port:n level:n email:s password:s flow:s
+p_shadowsocks|servers:A:n_servers address:s port:n level:n email:s method:s password:s network:s
+p_wireguard|secretKey:s address:ss peers:A:n_peers mtu:n reserved:na domainStrategy:s noKernelTun:b keepAlive:n keepAliveRange:nsa
+p_amneziawg|secretKey:s address:ss peers:A:n_peers mtu:n reserved:na domainStrategy:s noKernelTun:b keepAlive:n keepAliveRange:nsa amnezia:O:n_amnezia
+p_hysteria|address:s port:n version:n auth:s level:n email:s
+p_tuic|address:s port:n uuid:s password:s congestionControl:s udpRelayMode:s zeroRttHandshake:b heartbeat:n
+p_shadowquic|address:s port:n username:s password:s serverName:s alpn:sa congestionControl:s zeroRtt:b udpOverStream:b initialMtu:n minMtu:n
+n_vnext|address:s port:n users:A:users
+n_servers|address:s port:n users:A:users password:s flow:s level:n email:s method:s uot:b UoTVersion:n ivCheck:b
+n_peers|publicKey:s preSharedKey:s endpoint:s keepAlive:n keepAliveRange:nsa allowedIPs:sa reserved:na
+n_response|type:s customResponseData:s
+n_fragment|packets:s length:ns interval:ns maxSplit:ns
+n_noise|type:s packet:s delay:ns applyTo:s
+n_finalRules|action:s network:ss port:ns ip:ss delay:ns logLevel:s blockDelay:ns
+n_amnezia|jc:n jmin:n jmax:n s1:n s2:n s3:n s4:n h1:ns h2:ns h3:ns h4:ns i1:s i2:s i3:s i4:s i5:s";
 
 fn has_word(words: &str, needle: &str) -> bool {
     words.split_ascii_whitespace().any(|w| w == needle)
@@ -4410,11 +4440,16 @@ fn closed_keys(obj: &Map<String, Value>, words: &str) -> bool {
     obj.keys().all(|k| has_word(words, k))
 }
 
-fn xray_schema(name: &str) -> Option<(&'static str, &'static str)> {
+fn xray_schema(name: &str) -> Option<&'static str> {
     XRAY_SCHEMA_TABLE.lines().find_map(|line| {
-        let mut parts = line.split('|');
-        (parts.next()? == name).then(|| (parts.next().unwrap_or(""), parts.next().unwrap_or("")))
+        let (schema_name, fields) = line.split_once('|')?;
+        (schema_name == name).then_some(fields)
     })
+}
+
+fn check_str_map(v: &Value) -> bool {
+    v.as_object()
+        .is_some_and(|m| m.values().all(Value::is_string))
 }
 
 fn check_str_or_arr_map(v: &Value) -> bool {
@@ -4427,29 +4462,64 @@ fn check_str_or_arr_map(v: &Value) -> bool {
     })
 }
 
+fn is_ascii_digit_key(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_num_or_str(v: &Value) -> bool {
+    v.is_string() || v.is_number()
+}
+
 fn check_xray_schema(v: &Value, name: &str, depth: usize) -> bool {
     if depth > 10 {
         return false;
     }
-    let (Some(m), Some((keys, subs))) = (v.as_object(), xray_schema(name)) else {
+    let (Some(m), Some(fields)) = (v.as_object(), xray_schema(name)) else {
         return false;
     };
     for (k, val) in m {
-        if !has_word(keys, k) {
-            return false;
-        }
-        let Some(spec) = subs.split_ascii_whitespace().find_map(|p| {
-            let (f, rest) = p.split_once(':')?;
+        let Some(spec) = fields.split_ascii_whitespace().find_map(|entry| {
+            let (f, rest) = entry.split_once(':')?;
             (f == k).then_some(rest)
         }) else {
-            continue;
+            return false;
         };
         let (kind, target) = spec.split_once(':').unwrap_or((spec, ""));
         let ok = match kind {
+            "X" => true,
+            "s" => val.is_string(),
+            "b" => val.is_boolean(),
+            "n" => val.is_number(),
+            "bn" => val.is_boolean() || val.is_number(),
+            "ns" => is_num_or_str(val),
+            "sa" => val
+                .as_array()
+                .is_some_and(|a| a.iter().all(Value::is_string)),
+            "ss" => {
+                val.is_string()
+                    || val
+                        .as_array()
+                        .is_some_and(|a| a.iter().all(Value::is_string))
+            }
+            "na" => val
+                .as_array()
+                .is_some_and(|a| a.iter().all(Value::is_number)),
+            "nsa" => {
+                is_num_or_str(val) || val.as_array().is_some_and(|a| a.iter().all(is_num_or_str))
+            }
             "O" => check_xray_schema(val, target, depth + 1),
             "A" | "A64" => val.as_array().is_some_and(|a| {
                 (kind != "A64" || a.len() <= 64)
                     && a.iter().all(|e| check_xray_schema(e, target, depth + 1))
+            }),
+            "AA" => val.as_array().is_some_and(|outer| {
+                outer.iter().all(|row| {
+                    row.as_array().is_some_and(|inner| {
+                        inner
+                            .iter()
+                            .all(|e| check_xray_schema(e, target, depth + 1))
+                    })
+                })
             }),
             "F" => match val {
                 Value::Array(a) => a.iter().all(|e| check_xray_schema(e, target, depth + 1)),
@@ -4460,10 +4530,12 @@ fn check_xray_schema(v: &Value, name: &str, depth: usize) -> bool {
                     .all(|e| e.is_string() || check_xray_schema(e, target, depth + 1))
             }),
             "L" => val.as_object().is_some_and(|lm| {
-                lm.values()
-                    .all(|lv| check_xray_schema(lv, target, depth + 1))
+                lm.iter().all(|(lk, lv)| {
+                    is_ascii_digit_key(lk) && check_xray_schema(lv, target, depth + 1)
+                })
             }),
             "M" => check_str_or_arr_map(val),
+            "Ms" => check_str_map(val),
             "E" => val.as_object().is_some_and(Map::is_empty),
             _ => false,
         };

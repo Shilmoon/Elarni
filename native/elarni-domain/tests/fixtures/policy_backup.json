@@ -184,11 +184,11 @@
   "expectedNormalized": {
     "version": 2,
     "subscriptions": [
-      {"id": "sub-eligible", "name": "Eligible Remote", "url": "https://eligible.invalid/feed", "fetchOptions": {"refreshHours": "12", "userAgent": "ElarniFixture/1.0"}, "nodes": [
+      {"id": "sub-eligible", "name": "Eligible Remote", "url": "https://eligible.invalid/feed", "nodes": [
         {"id": "node-eu-1", "name": "EU-1", "format": "xrayProfile", "config": {"outbounds": [{"protocol": "freedom", "tag": "proxy"}]}, "ipPreference": "ipv6", "providerName": "Provider-EU-1", "favorite": true},
         {"id": "node-eu-2", "name": "EU-2", "format": "xrayProfile", "config": {"outbounds": [{"protocol": "freedom", "tag": "proxy"}]}},
         {"id": "node-tg", "name": "Telegram-Relay", "format": "telegram", "config": {"url": "tg://proxy?port=443&secret=000102030405060708090a0b0c0d0e0f&server=proxy.invalid"}}
-      ], "hiddenNodes": [
+      ], "fetchOptions": {"refreshHours": "12", "userAgent": "ElarniFixture/1.0"}, "hiddenNodes": [
         {"id": "node-hidden-ok", "name": "Hidden-EU", "format": "xrayProfile", "config": {"outbounds": [{"protocol": "freedom", "tag": "proxy"}]}}
       ]},
       {"id": "sub-local", "name": "Local Manual", "nodes": [
@@ -196,10 +196,10 @@
       ]}
     ],
     "routes": [
-      {"id": "route-retained", "providerSubscriptionId": "sub-eligible", "providerProfile": {"RouteOrder": "block-direct-proxy"}, "enabled": true, "edited": true, "profile": {"RouteOrder": "block-direct-proxy", "ManagedSources": [
+      {"id": "route-retained", "profile": {"ManagedSources": [
         {"destination": "proxy", "id": "managed-media", "matchMode": "subdomains", "url": "https://lists.invalid/media.txt"},
         {"destination": "dns", "id": "managed-dns", "matchMode": "exact", "url": "https://lists.invalid/dns.txt"}
-      ]}, "policy": {"version": 1, "rules": [
+      ], "RouteOrder": "block-direct-proxy"}, "providerProfile": {"RouteOrder": "block-direct-proxy"}, "providerSubscriptionId": "sub-eligible", "enabled": true, "edited": true, "policy": {"version": 1, "rules": [
         {"kind": "builtin", "action": "block"},
         {"kind": "custom", "id": "rule-fixed-excl", "domains": ["domain:excluded.invalid"], "ips": [], "target": {"kind": "unavailable", "reason": "excluded"}},
         {"kind": "custom", "id": "rule-fixed-ok", "domains": ["domain:ok.invalid"], "ips": ["198.51.100.0/24"], "target": {"kind": "server", "server": {"subscriptionId": "sub-eligible", "nodeId": "node-eu-1"}}},
@@ -258,6 +258,14 @@
     {"name": "unknown field inside xray outbound", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[{\"id\":\"n-1\",\"name\":\"N\",\"format\":\"xrayProfile\",\"config\":{\"outbounds\":[{\"protocol\":\"freedom\",\"tag\":\"proxy\",\"leaked\":\"LEAKED_OUTBOUND\"}]}}]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
     {"name": "unknown field inside xray outbound settings", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[{\"id\":\"n-1\",\"name\":\"N\",\"format\":\"xrayProfile\",\"config\":{\"outbounds\":[{\"protocol\":\"freedom\",\"tag\":\"proxy\",\"settings\":{\"leaked\":\"LEAKED_SETTINGS\"}}]}}]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
     {"name": "unknown field inside xray streamSettings", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[{\"id\":\"n-1\",\"name\":\"N\",\"format\":\"xrayProfile\",\"config\":{\"outbounds\":[{\"protocol\":\"freedom\",\"tag\":\"proxy\",\"streamSettings\":{\"leaked\":\"LEAKED_STREAM\"}}]}}]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "object sentinel in routing.rules[].domain", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[{\"id\":\"n-1\",\"name\":\"N\",\"format\":\"xrayProfile\",\"config\":{\"outbounds\":[{\"protocol\":\"freedom\",\"tag\":\"proxy\"}],\"routing\":{\"rules\":[{\"type\":\"field\",\"domain\":{\"leak\":\"tok-hide-999\"},\"outboundTag\":\"proxy\"}]}}}]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "array object sentinel in routing.rules[].domain", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[{\"id\":\"n-1\",\"name\":\"N\",\"format\":\"xrayProfile\",\"config\":{\"outbounds\":[{\"protocol\":\"freedom\",\"tag\":\"proxy\"}],\"routing\":{\"rules\":[{\"type\":\"field\",\"domain\":[{\"leak\":\"tok-hide-999\"}],\"outboundTag\":\"proxy\"}]}}}]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "object sentinel in inbounds[].settings.udp", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[{\"id\":\"n-1\",\"name\":\"N\",\"format\":\"xrayProfile\",\"config\":{\"inbounds\":[{\"protocol\":\"socks\",\"port\":1080,\"settings\":{\"udp\":{\"leak\":\"tok-hide-999\"}}}],\"outbounds\":[{\"protocol\":\"freedom\",\"tag\":\"proxy\"}]}}]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "string sentinel in inbounds[].settings.udp", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[{\"id\":\"n-1\",\"name\":\"N\",\"format\":\"xrayProfile\",\"config\":{\"inbounds\":[{\"protocol\":\"socks\",\"port\":1080,\"settings\":{\"udp\":\"tok-hide-999\"}}],\"outbounds\":[{\"protocol\":\"freedom\",\"tag\":\"proxy\"}]}}]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "object sentinel in xhttpSettings.h2Params", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[{\"id\":\"n-1\",\"name\":\"N\",\"format\":\"xrayProfile\",\"config\":{\"outbounds\":[{\"protocol\":\"freedom\",\"tag\":\"proxy\",\"streamSettings\":{\"network\":\"xhttp\",\"xhttpSettings\":{\"h2Params\":{\"leak\":\"tok-hide-999\"}}}}]}}]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "IPv6 zone-ID Happ DomesticDNSDomains", "json": "{\"version\":2,\"subscriptions\":[],\"routes\":[{\"id\":\"r-1\",\"profile\":{\"RouteOrder\":\"block-proxy-direct\",\"DomesticDNSDomains\":[\"fe80::1%en0\"]},\"enabled\":true,\"edited\":false}],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "IPv6 zone-ID Happ DnsLookups resolver Domains", "json": "{\"version\":2,\"subscriptions\":[],\"routes\":[{\"id\":\"r-1\",\"profile\":{\"RouteOrder\":\"block-proxy-direct\",\"DnsLookups\":{\"Version\":1,\"Resolvers\":[{\"Type\":\"DoU\",\"IP\":\"1.1.1.1\"},{\"Type\":\"DoU\",\"IP\":\"9.9.9.9\",\"Domains\":[\"fe80::1%en0\"]}]}},\"enabled\":true,\"edited\":false}],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "all-null Happ profile Name and LastUpdated", "json": "{\"version\":2,\"subscriptions\":[],\"routes\":[{\"id\":\"r-1\",\"profile\":{\"Name\":null,\"LastUpdated\":null},\"enabled\":true,\"edited\":false}],\"assignments\":{},\"policyGroups\":[]}"},
     {"name": "null outbound element in xray config", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[{\"id\":\"n-1\",\"name\":\"N\",\"format\":\"xrayProfile\",\"config\":{\"outbounds\":[null]}}]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
     {"name": "unrecognized outbound protocol in xray config", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[{\"id\":\"n-1\",\"name\":\"N\",\"format\":\"xrayProfile\",\"config\":{\"protocol\":\"unrecognized\"}}]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
     {"name": "empty telegram proxy query", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[{\"id\":\"n-tg\",\"name\":\"TG\",\"format\":\"telegram\",\"config\":{\"url\":\"tg://proxy?\"}}]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},

@@ -243,7 +243,10 @@ func TestCatalogBackupV2FixtureSanitizeSealInspectAndRemap(t *testing.T) {
 	if strings.Contains(plainText, "totalExcludedSources") {
 		t.Fatal("exclusion counts must stay outside encrypted payload")
 	}
-	// Cross-language parity: Go's sealed plaintext matches expectedNormalized byte-semantically.
+	if strings.Contains(plainText, `\u0026`) {
+		t.Fatalf("decrypted plaintext unexpectedly HTML-escaped '&': %s", plainText)
+	}
+	// Cross-language byte-for-byte parity: Go's sealed plaintext matches expectedNormalized exactly.
 	var gotNorm, wantNorm any
 	if err := json.Unmarshal(plainBytes, &gotNorm); err != nil {
 		t.Fatalf("unmarshal plaintext: %v", err)
@@ -253,6 +256,16 @@ func TestCatalogBackupV2FixtureSanitizeSealInspectAndRemap(t *testing.T) {
 	}
 	if !reflect.DeepEqual(gotNorm, wantNorm) {
 		t.Fatalf("Go normalized catalog differs from expectedNormalized:\ngot:  %s\nwant: %s", plainBytes, f.ExpectedNormalized)
+	}
+	if len(plainBytes) != 3281 {
+		t.Fatalf("Go normalized plaintext length = %d, want 3281 (matching Rust exact byte output)", len(plainBytes))
+	}
+	var compactWant bytes.Buffer
+	if err := json.Compact(&compactWant, f.ExpectedNormalized); err != nil {
+		t.Fatalf("compact expectedNormalized: %v", err)
+	}
+	if !bytes.Equal(plainBytes, compactWant.Bytes()) {
+		t.Fatalf("Go normalized bytes differ from expectedNormalized bytes:\ngot (%d):  %s\nwant (%d): %s", len(plainBytes), plainBytes, compactWant.Len(), compactWant.Bytes())
 	}
 
 	// OpenCatalogBackupV2 and OpenCatalogBackupAny both open and validate v2.
@@ -610,5 +623,26 @@ func TestCatalogBackupV2ReviewRegressions(t *testing.T) {
 	}
 	if _, err := RemapCatalogBackupV2(nearMax, BackupOptions{}, nil); err == nil {
 		t.Fatalf("RemapCatalogBackupV2 accepted catalog whose remapped output exceeds 8 MiB")
+	}
+
+	// R2 regressions under #1: decode_routing profiles with null Name/LastUpdated and Xray log.logLevel/loglevel.
+	nullAndLog := json.RawMessage(`{"version":2,"subscriptions":[{"id":"s1","name":"S","nodes":[{"id":"n1","name":"N1","format":"xrayProfile","config":{"log":{"logLevel":"warning"},"outbounds":[{"protocol":"freedom","tag":"proxy"}]}},{"id":"n2","name":"N2","format":"xrayProfile","config":{"log":{"loglevel":"none"},"outbounds":[{"protocol":"freedom","tag":"proxy"}]}}]}],"routes":[{"id":"r1","profile":{"Name":null,"LastUpdated":null,"RouteOrder":"block-proxy-direct","GlobalProxy":"true","DomainStrategy":"AsIs","FakeDNS":"false","UseChunkFiles":"true","RemoteDNSType":"DoH","RemoteDNSDomain":"","RemoteDNSIP":"","RemoteDns":"","DomesticDNSType":"DoH","DomesticDNSDomain":"","DomesticDNSIP":"","DomesticDns":"","Geoipurl":"","Geositeurl":"","DnsHosts":{},"DirectSites":[],"DirectIp":[],"ProxySites":[],"ProxyIp":[],"BlockSites":[],"BlockIp":[]},"enabled":true,"edited":false}],"assignments":{},"policyGroups":[]}`)
+	sealedNullLog, err := SealCatalogBackupV2(nullAndLog, password, BackupOptions{})
+	if err != nil {
+		t.Fatalf("null Name/LastUpdated + log.logLevel failed seal: %v", err)
+	}
+	openedNullLog, err := OpenCatalogBackupV2(sealedNullLog.Text, password, BackupOptions{})
+	if err != nil {
+		t.Fatalf("null Name/LastUpdated + log.logLevel failed open: %v", err)
+	}
+	if _, hasName := openedNullLog.Routes[0].Profile["Name"]; hasName {
+		t.Fatalf("null Name should be omitted from normalized profile: %+v", openedNullLog.Routes[0].Profile)
+	}
+	if _, hasLU := openedNullLog.Routes[0].Profile["LastUpdated"]; hasLU {
+		t.Fatalf("null LastUpdated should be omitted from normalized profile: %+v", openedNullLog.Routes[0].Profile)
+	}
+	badLog := json.RawMessage(`{"version":2,"subscriptions":[{"id":"s1","name":"S","nodes":[{"id":"n1","name":"N","format":"xrayProfile","config":{"log":{"logLevel":{"leak":"tok-hide-999"}},"outbounds":[{"protocol":"freedom","tag":"proxy"}]}}]}],"routes":[],"assignments":{},"policyGroups":[]}`)
+	if _, err := ValidateCatalogBackupV2(badLog, BackupOptions{}); err == nil {
+		t.Fatal("object inside log.logLevel unexpectedly accepted")
 	}
 }

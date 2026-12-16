@@ -515,6 +515,27 @@ func encodeInvokeResponse(data any, err error) string {
 	return string(raw)
 }
 
+func encodeInvokeResponseNoEscape(data any, err error) string {
+	response := invokeResponse{Data: data}
+	if err != nil {
+		response.Success = false
+		response.Err = err.Error()
+	} else {
+		response.Success = true
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(&response); err != nil {
+		return `{"success":false,"data":null,"error":"failed to encode response"}`
+	}
+	raw := bytes.TrimSuffix(buf.Bytes(), []byte{'\n'})
+	if len(raw) > maxInvokeJSONBytes {
+		return encodeInvokeFailure(invokeJSONSizeLimitMessage("response"))
+	}
+	return string(raw)
+}
+
 func invokeJSONSizeLimitMessage(kind string) string {
 	return fmt.Sprintf(
 		"invoke %s exceeds the %d MiB size limit",
@@ -1897,33 +1918,33 @@ func invokeCatalogBackupV2(method LibXrayMethod, payload json.RawMessage) string
 	}
 	replyV2 := func(cat *share.CatalogBackupV2) string {
 		if !remapIDs {
-			return encodeInvokeResponse(map[string]any{"version": 2, "catalog": cat}, nil)
+			return encodeInvokeResponseNoEscape(map[string]any{"version": 2, "catalog": cat}, nil)
 		}
 		restored, err := share.RemapCatalogBackupV2(cat, opts, nil)
 		if err != nil {
-			return encodeInvokeResponse(nil, sanitizeBackupInvokeErr(err))
+			return encodeInvokeResponseNoEscape(nil, sanitizeBackupInvokeErr(err))
 		}
-		return encodeInvokeResponse(map[string]any{"version": 2, "catalog": restored.Catalog, "remap": restored.Remap, "repair": restored.Repair}, nil)
+		return encodeInvokeResponseNoEscape(map[string]any{"version": 2, "catalog": restored.Catalog, "remap": restored.Remap, "repair": restored.Repair}, nil)
 	}
 	switch method {
 	case LibXrayMethodSanitizeCatalogBackupV2:
 		if !hasCatalog {
-			return encodeInvokeResponse(nil, share.ErrInvalidBackup)
+			return encodeInvokeResponseNoEscape(nil, share.ErrInvalidBackup)
 		}
 		res, err := share.SanitizeCatalogBackupV2(catalogSpan, opts)
 		if err != nil {
-			return encodeInvokeResponse(nil, sanitizeBackupInvokeErr(err))
+			return encodeInvokeResponseNoEscape(nil, sanitizeBackupInvokeErr(err))
 		}
-		return encodeInvokeResponse(map[string]any{"version": 2, "catalog": res.Catalog, "excluded": res.Excluded}, nil)
+		return encodeInvokeResponseNoEscape(map[string]any{"version": 2, "catalog": res.Catalog, "excluded": res.Excluded}, nil)
 	case LibXrayMethodSealCatalogBackupV2:
 		if !hasCatalog || !hasPass {
-			return encodeInvokeResponse(nil, share.ErrInvalidBackup)
+			return encodeInvokeResponseNoEscape(nil, share.ErrInvalidBackup)
 		}
 		res, err := share.ExportCatalogBackupV2(catalogSpan, password, opts)
 		if err != nil {
-			return encodeInvokeResponse(nil, sanitizeBackupInvokeErr(err))
+			return encodeInvokeResponseNoEscape(nil, sanitizeBackupInvokeErr(err))
 		}
-		return encodeInvokeResponse(res, nil)
+		return encodeInvokeResponseNoEscape(res, nil)
 	case LibXrayMethodOpenCatalogBackupV2:
 		if !hasText || !hasPass {
 			return encodeInvokeResponse(nil, share.ErrInvalidBackup)

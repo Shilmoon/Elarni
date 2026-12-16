@@ -364,6 +364,27 @@ pub unsafe extern "C" fn elarni_request(
 }
 
 fn execute(request: &[u8]) -> (ElarniStatus, Value) {
+    if let Some((os, oe)) = find_json_field_span(request, "operation")
+        && let Ok(op) = serde_json::from_slice::<String>(&request[os..oe])
+        && matches!(
+            op.as_str(),
+            "sanitizeCatalogBackupV2" | "validateCatalogBackupV2"
+        )
+        && let Some((vs, ve)) = find_json_field_span(request, "schemaVersion")
+        && let Ok(ver) = serde_json::from_slice::<u32>(&request[vs..ve])
+    {
+        if !(ELARNI_SCHEMA_MIN..=ELARNI_SCHEMA_MAX).contains(&ver) {
+            return (
+                ELARNI_STATUS_UNSUPPORTED_VERSION,
+                json!({
+                    "error": "unsupported schema version",
+                    "schemaMin": ELARNI_SCHEMA_MIN,
+                    "schemaMax": ELARNI_SCHEMA_MAX
+                }),
+            );
+        }
+        return handle_backup_v2_operation(request, &op);
+    }
     let envelope: RequestEnvelope = match serde_json::from_slice(request) {
         Ok(envelope) => envelope,
         Err(_) => {
@@ -945,10 +966,41 @@ fn find_json_field_span(raw: &[u8], target: &str) -> Option<(usize, usize)> {
     }
 }
 
+fn max_json_field_len(raw: &[u8], target: &str) -> Option<usize> {
+    let mut p = skip_ws(raw, 0);
+    if raw.get(p) != Some(&b'{') {
+        return None;
+    }
+    p = skip_ws(raw, p + 1);
+    if raw.get(p) == Some(&b'}') {
+        return None;
+    }
+    let mut max_len: Option<usize> = None;
+    loop {
+        let ke = scan_str(raw, p)?;
+        let key: String = serde_json::from_slice(&raw[p..ke]).ok()?;
+        p = skip_ws(raw, ke);
+        if raw.get(p) != Some(&b':') {
+            return None;
+        }
+        let vs = skip_ws(raw, p + 1);
+        let ve = scan_val(raw, vs, 0)?;
+        if key == target {
+            let len = ve - vs;
+            max_len = Some(max_len.map_or(len, |cur| cur.max(len)));
+        }
+        p = skip_ws(raw, ve);
+        match *raw.get(p)? {
+            b',' => p = skip_ws(raw, p + 1),
+            b'}' => return max_len,
+            _ => return None,
+        }
+    }
+}
+
 fn raw_payload_catalog_len(raw_request: &[u8]) -> Option<usize> {
     let (ps, pe) = find_json_field_span(raw_request, "payload")?;
-    let (cs, ce) = find_json_field_span(&raw_request[ps..pe], "catalog")?;
-    Some(ce - cs)
+    max_json_field_len(&raw_request[ps..pe], "catalog")
 }
 
 fn handle_backup_v2_operation(raw_request: &[u8], operation: &str) -> (ElarniStatus, Value) {

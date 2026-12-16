@@ -12111,11 +12111,64 @@ mod backup_v2_tests {
             serialized.contains("\"Manual Blocked\"") && !serialized.contains("  Manual Blocked  ")
         );
         assert!(!serialized.contains("totalExcludedSources"));
-        // Cross-language parity: Rust normalized catalog matches expectedNormalized identically to Go
-        // (including canonicalized Telegram proxy query parameters).
+        // Cross-language byte-for-byte parity: Rust normalized catalog matches the exact raw
+        // expectedNormalized compact bytes in policy_backup.json (3,281 bytes, identical to Go).
         assert_eq!(
             serde_json::to_value(&sanitized.catalog).unwrap(),
             f.expected_normalized
+        );
+        let raw_fixture_text = include_str!("../tests/fixtures/policy_backup.json");
+        let start = raw_fixture_text.find("\"expectedNormalized\":").unwrap()
+            + "\"expectedNormalized\":".len();
+        let after = &raw_fixture_text[start..];
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut esc = false;
+        let mut started = false;
+        let mut raw_expected_compact = String::new();
+        for ch in after.chars() {
+            if !started {
+                if ch.is_ascii_whitespace() {
+                    continue;
+                }
+                started = true;
+            }
+            if in_str {
+                raw_expected_compact.push(ch);
+                if esc {
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == '"' {
+                    in_str = false;
+                }
+            } else if !ch.is_ascii_whitespace() {
+                raw_expected_compact.push(ch);
+                match ch {
+                    '"' => in_str = true,
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(
+            serialized, raw_expected_compact,
+            "Rust normalized bytes drifted from expectedNormalized exact bytes"
+        );
+        assert_eq!(
+            serialized.len(),
+            3281,
+            "Rust normalized byte count drifted from Go parity: {serialized}"
+        );
+        assert!(
+            !serialized.contains(r"\u0026")
+                && serialized.contains("tg://proxy?port=443&secret=000102030405060708090a0b0c0d0e0f&server=proxy.invalid")
         );
 
         // Redacted Debug leaks zero sentinels or URLs.
@@ -12331,6 +12384,69 @@ mod backup_v2_tests {
         let (over_st, over_body) = ffi_call_raw(&over_8m);
         assert_eq!(over_st, ELARNI_STATUS_INVALID_ARGUMENT);
         assert_eq!(over_body["dimension"], "backupBytes");
+
+        // R2 Finding #5: oversized catalog containing `1e400` must hit `backupBytes` BEFORE
+        // serde_json deserializes the request envelope into Value (both validate and sanitize).
+        for op in ["validateCatalogBackupV2", "sanitizeCatalogBackupV2"] {
+            let prefix = br#"{"version":2,"big":1e400,"subscriptions":[],"routes":[],"assignments":{},"policyGroups":[]"#;
+            let cat_len = 8 * 1024 * 1024 + 1;
+            let pad = cat_len - prefix.len() - 1;
+            let mut req = Vec::with_capacity(cat_len + 128);
+            req.extend_from_slice(
+                format!(r#"{{"schemaVersion":1,"operation":"{op}","payload":{{"catalog":"#)
+                    .as_bytes(),
+            );
+            req.extend_from_slice(prefix);
+            req.resize(req.len() + pad, b' ');
+            req.extend_from_slice(b"}}}");
+            let (st_big, body_big) = ffi_call_raw(&req);
+            assert_eq!(st_big, ELARNI_STATUS_INVALID_ARGUMENT, "{op}: {body_big}");
+            assert_eq!(
+                body_big["code"], "policy_budget_exceeded",
+                "{op}: {body_big}"
+            );
+            assert_eq!(body_big["dimension"], "backupBytes", "{op}: {body_big}");
+        }
+
+        // R2 regressions under #1: profile emitted by Elarni's own `decode_routing` (with null
+        // Name and LastUpdated) and Xray node configs with `log.logLevel` / `log.loglevel` pass.
+        let crate::routing::RoutingImport::Add {
+            profile: decoded_profile,
+            ..
+        } = crate::routing::decode_routing(r#"{"RouteOrder":"block-proxy-direct"}"#)
+            .expect("decode_routing minimal")
+        else {
+            panic!("expected RoutingImport::Add");
+        };
+        let decoded_val = serde_json::to_value(&decoded_profile).unwrap();
+        assert!(decoded_val["Name"].is_null() && decoded_val["LastUpdated"].is_null());
+        let with_decoded_and_log = serde_json::to_vec(&json!({
+            "version": 2,
+            "subscriptions": [{
+                "id": "s1",
+                "name": "S",
+                "nodes": [
+                    {"id": "n1", "name": "N1", "format": "xrayProfile", "config": {"log": {"logLevel": "warning"}, "outbounds": [{"protocol": "freedom", "tag": "proxy"}]}},
+                    {"id": "n2", "name": "N2", "format": "xrayProfile", "config": {"log": {"loglevel": "none"}, "outbounds": [{"protocol": "freedom", "tag": "proxy"}]}}
+                ]
+            }],
+            "routes": [{
+                "id": "r1",
+                "profile": decoded_val,
+                "enabled": true,
+                "edited": false
+            }],
+            "assignments": {},
+            "policyGroups": []
+        }))
+        .unwrap();
+        let validated_nl = parse_backup_catalog_v2(&with_decoded_and_log, 0)
+            .expect("decode_routing null Name/LastUpdated + log.logLevel should pass");
+        assert!(validated_nl.routes[0].profile.get("Name").is_none());
+        assert!(validated_nl.routes[0].profile.get("LastUpdated").is_none());
+        assert!(parse_and_sanitize_backup_v2(&with_decoded_and_log, 0).is_ok());
+        let bad_log = br#"{"version":2,"subscriptions":[{"id":"s1","name":"S","nodes":[{"id":"n1","name":"N","format":"xrayProfile","config":{"log":{"logLevel":{"leak":"tok-hide-999"}},"outbounds":[{"protocol":"freedom","tag":"proxy"}]}}]}],"routes":[],"assignments":{},"policyGroups":[]}"#;
+        assert!(parse_backup_catalog_v2(bad_log, 0).is_err());
 
         // Rust FFI sanitizeCatalogBackupV2 + validateCatalogBackupV2 (remapIds, folded outer/inner keys, bad cap, >8 MiB).
         let f = load_fixture();
