@@ -54,6 +54,10 @@ struct DesktopHost {
   gpointer apps_job = nullptr;
   guint apps_idle = 0;
   std::string icon;
+  // The tray icon's look Dart chose; busy alternates the off and connected icons every 600 ms.
+  std::string tray_look;
+  guint tray_blink = 0;
+  bool tray_blink_on = false;
   std::vector<std::string> links;
   // A quit request has been sent to Dart (from the tray's Quit, Ctrl+Q, or a close without a tray)
   // and has not been cancelled yet; extra closes while Dart is confirming are ignored.
@@ -106,6 +110,25 @@ const char* tray_state(const char* state) {
       {"connected, transfers cut off", "подключено, передача обрывается"}};
   const auto found = russian.find(state);
   return russian_interface() && found != russian.end() ? found->second : state;
+}
+// The tray icon file, beside elarni.png, for a look Dart sends; nullptr for an unknown one. Busy starts on off.
+const char* tray_icon_file(const char* look) {
+  static const std::map<std::string, const char*> files = {{"on", "elarni.png"}, {"off", "elarni-tray-off.png"},
+      {"busy", "elarni-tray-off.png"}, {"warning", "elarni-tray-warning.png"}, {"failed", "elarni-tray-failed.png"}};
+  const auto found = files.find(look);
+  return found == files.end() ? nullptr : found->second;
+}
+void show_tray_icon(DesktopHost* host, const char* look, const char* description) {
+  g_autofree char* directory = g_path_get_dirname(host->icon.c_str());
+  g_autofree char* path = g_build_filename(directory, tray_icon_file(look), nullptr);
+  app_indicator_set_icon_full(host->indicator, path, description);
+}
+gboolean blink_tray(gpointer data) {
+  auto* host = static_cast<DesktopHost*>(data);
+  host->tray_blink_on = !host->tray_blink_on;
+  g_autofree char* description = g_strdup(app_indicator_get_icon_desc(host->indicator));
+  show_tray_icon(host, host->tray_blink_on ? "on" : "off", description);
+  return G_SOURCE_CONTINUE;
 }
 void fail(FlMethodCall* call, const char* code) {
   fl_method_call_respond_error(call, code, nullptr, nullptr, nullptr);
@@ -900,7 +923,16 @@ void desktop_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
     success(call);
   } else if (method == "setStatus") {
     const char* state = text_field(args, "state", 32);
-    if (!state || !*state || strspn(state, "abcdefghijklmnopqrstuvwxyz, ") != strlen(state)) { fail(call, "invalid_request"); return; }
+    const char* look = text_field(args, "icon", 8);
+    if (!state || !*state || strspn(state, "abcdefghijklmnopqrstuvwxyz, ") != strlen(state) || !look || !tray_icon_file(look)) {
+      fail(call, "invalid_request"); return;
+    }
+    if (host->tray_look != look) {
+      host->tray_look = look;
+      host->tray_blink_on = false;
+      if (host->tray_blink) g_source_remove(host->tray_blink);
+      host->tray_blink = strcmp(look, "busy") == 0 ? g_timeout_add(600, blink_tray, host) : 0;
+    }
     auto* connect = field(args, "canConnect", FL_VALUE_TYPE_BOOL);
     auto* disconnect = field(args, "canDisconnect", FL_VALUE_TYPE_BOOL);
     gtk_widget_set_sensitive(host->connect, connect && fl_value_get_bool(connect));
@@ -913,7 +945,7 @@ void desktop_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
     }
     std::string title = std::string("Elarni - ") + tray_state(state);
     app_indicator_set_title(host->indicator, title.c_str());
-    app_indicator_set_icon_full(host->indicator, host->icon.c_str(), title.c_str());
+    show_tray_icon(host, host->tray_blink_on ? "on" : look, title.c_str());
     // Most status-icon hosts show neither title; the menu's first line does, as on Windows.
     gtk_menu_item_set_label(GTK_MENU_ITEM(host->state), title.c_str());
     success(call);
@@ -1161,6 +1193,7 @@ void desktop_host_free(DesktopHost* host) {
   g_action_map_remove_action(G_ACTION_MAP(host->app), "preferences");
   if (host->sleep_subscription) g_dbus_connection_signal_unsubscribe(host->system_bus, host->sleep_subscription);
   g_clear_object(&host->system_bus);
+  if (host->tray_blink) g_source_remove(host->tray_blink);
   app_indicator_set_status(host->indicator, APP_INDICATOR_STATUS_PASSIVE);
   g_clear_object(&host->indicator);
   gtk_widget_destroy(host->menu);

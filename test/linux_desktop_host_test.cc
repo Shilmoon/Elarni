@@ -103,6 +103,10 @@ int main(int argc, char** argv) {
   assert(russian_interface());
   assert(strcmp(tray_state("connected, no traffic"), "подключено, нет трафика") == 0);
   assert(strcmp(tray_state("unknown"), "unknown") == 0);
+  // The tray icon for each look Dart sends; busy starts on the off icon, and no other look is drawn.
+  assert(strcmp(tray_icon_file("on"), "elarni.png") == 0 && strcmp(tray_icon_file("off"), "elarni-tray-off.png") == 0 &&
+      strcmp(tray_icon_file("busy"), "elarni-tray-off.png") == 0 && strcmp(tray_icon_file("warning"), "elarni-tray-warning.png") == 0 &&
+      strcmp(tray_icon_file("failed"), "elarni-tray-failed.png") == 0 && !tray_icon_file("problem") && !tray_icon_file(""));
   // Until the app reports the language it resolved, which Settings can choose.
   chosen_russian = 0;
   assert(!russian_interface() && strcmp(tray_label(1), "Connect") == 0);

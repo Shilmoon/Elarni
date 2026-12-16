@@ -39,6 +39,7 @@
 		33CC10F32044A3C60003C045 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 33CC10F22044A3C60003C045 /* Assets.xcassets */; };
 		33CC10F62044A3C60003C045 /* MainMenu.xib in Resources */ = {isa = PBXBuildFile; fileRef = 33CC10F42044A3C60003C045 /* MainMenu.xib */; };
 		33CC11132044BFA00003C045 /* MainFlutterWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 33CC11122044BFA00003C045 /* MainFlutterWindow.swift */; };
+		A10000000000000000000041 /* MenuBarMark.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000040 /* MenuBarMark.swift */; };
 		5788328730458F52008AC279 /* NetworkExtension.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 5788328630458F51008AC279 /* NetworkExtension.framework */; };
 		5788328F30458F52008AC279 /* ElarniPacketTunnel.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 5788328530458F51008AC279 /* ElarniPacketTunnel.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		78A318202AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage in Frameworks */ = {isa = PBXBuildFile; productRef = 78A3181F2AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage */; };
@@ -127,6 +128,7 @@
 		33CC10F52044A3C60003C045 /* Base */ = {isa = PBXFileReference; lastKnownFileType = file.xib; name = Base; path = Base.lproj/MainMenu.xib; sourceTree = "<group>"; };
 		33CC10F72044A3C60003C045 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = Info.plist; path = Runner/Info.plist; sourceTree = "<group>"; };
 		33CC11122044BFA00003C045 /* MainFlutterWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainFlutterWindow.swift; sourceTree = "<group>"; };
+		A10000000000000000000040 /* MenuBarMark.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarMark.swift; sourceTree = "<group>"; };
 		33CEB47222A05771004F2AC0 /* Flutter-Debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = "Flutter-Debug.xcconfig"; sourceTree = "<group>"; };
 		33CEB47422A05771004F2AC0 /* Flutter-Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = "Flutter-Release.xcconfig"; sourceTree = "<group>"; };
 		33CEB47722A0578A004F2AC0 /* Flutter-Generated.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = "Flutter-Generated.xcconfig"; path = "ephemeral/Flutter-Generated.xcconfig"; sourceTree = "<group>"; };
@@ -263,6 +265,7 @@
 				33CC10F02044A3C60003C045 /* AppDelegate.swift */,
 				D10913010000000000000002 /* DiagnosticLog.swift */,
 				33CC11122044BFA00003C045 /* MainFlutterWindow.swift */,
+				A10000000000000000000040 /* MenuBarMark.swift */,
 				A10000000000000000000001 /* TunnelMethodChannel.swift */,
 				A10000000000000000000020 /* TunnelMethodChannel+Manager.swift */,
 				A10000000000000000000022 /* TunnelMethodChannel+Probes.swift */,
@@ -539,6 +542,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				33CC11132044BFA00003C045 /* MainFlutterWindow.swift in Sources */,
+				A10000000000000000000041 /* MenuBarMark.swift in Sources */,
 				33CC10F12044A3C60003C045 /* AppDelegate.swift in Sources */,
 				D10913010000000000000001 /* DiagnosticLog.swift in Sources */,
 				A10000000000000000000002 /* TunnelMethodChannel.swift in Sources */,

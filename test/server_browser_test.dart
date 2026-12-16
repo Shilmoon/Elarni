@@ -831,9 +831,12 @@ void main() {
       'state polling continues when desktop preferences are unreadable on ${windows ? 'Windows' : 'macOS'}',
       (tester) async {
         final messenger = tester.binding.defaultBinaryMessenger;
+        final icons = <Object?>[];
         messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
           call,
         ) async {
+          if (call.method == 'setStatus')
+            icons.add((call.arguments as Map)['icon']);
           // An unknown accent fails validation; the native host still answers.
           return call.method == 'getPreferences'
               ? '{"accent":"unknown"}'
@@ -862,6 +865,13 @@ void main() {
         await tester.pump(const Duration(seconds: 5));
         await tester.pumpAndSettle();
         expect(control.stateReads, greaterThan(stateReads));
+        // The tray icon follows the connection without the preferences: it
+        // must not stay on the look the host starts with.
+        expect(icons.last, 'off');
+        control.phase = 'connected';
+        await tester.pump(const Duration(seconds: 10));
+        await tester.pumpAndSettle();
+        expect(icons.last, 'on');
         expect(tester.takeException(), isNull);
         await tester.pumpWidget(const SizedBox());
       },

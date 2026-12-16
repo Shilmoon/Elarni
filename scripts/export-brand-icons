@@ -9,6 +9,12 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 BRAND = ROOT / 'assets/branding'
+# Windows and Linux tray tiles by look: (design/palette.json key, color). On is the app icon itself.
+TRAY_TILES = {
+    'off': ('colors.secondary.light', '626A7C'),
+    'warning': ('colors.warning.light', '854D0E'),
+    'failed': ('colors.danger.light', '991B1B'),
+}
 
 
 def resize(source, output, size):
@@ -16,13 +22,33 @@ def resize(source, output, size):
                    check=True, stdout=subprocess.DEVNULL)
 
 
+def write_ico(path, entries):
+    """ICO container with PNG payloads: retain source alpha, no artwork editing."""
+    offset = 6 + 16 * len(entries)
+    directory = bytearray(struct.pack('<HHH', 0, 1, len(entries)))
+    payload = bytearray()
+    for size, data in entries:
+        dimension = 0 if size == 256 else size
+        directory.extend(struct.pack('<BBBBHHII', dimension, dimension, 0, 0, 1, 32, len(data), offset))
+        payload.extend(data)
+        offset += len(data)
+    path.write_bytes(directory + payload)
+
+
+def build_tray_tool(directory):
+    """The menu bar mark's drawing (macos/Runner/MenuBarMark.swift) with the tray tile writer and its check."""
+    tool = directory / 'tray-icons'
+    subprocess.run(['swiftc', '-O', str(ROOT / 'macos/Runner/MenuBarMark.swift'),
+                    str(ROOT / 'scripts/tray-icons/main.swift'), '-o', str(tool)], check=True)
+    return tool
+
+
 def main():
     if not shutil.which('sips'):
         raise SystemExit('Run this export on macOS with the built-in sips tool.')
     icon = BRAND / 'elarni-app-icon.png'
-    mark = BRAND / 'elarni-mark.png'
-    if not icon.is_file() or not mark.is_file():
-        raise SystemExit('Both production masters in assets/branding are required.')
+    if not icon.is_file():
+        raise SystemExit('The production icon master assets/branding/elarni-app-icon.png is required.')
     catalog = ROOT / 'macos/Runner/Assets.xcassets'
     with tempfile.TemporaryDirectory(prefix='elarni-icons-') as temporary:
         output = Path(temporary)
@@ -45,28 +71,20 @@ def main():
         shutil.copyfile(output / '512.png', ROOT / 'linux/elarni.png')
         # Android's adaptive icon insets this to the launcher's visible 72 of 108 dp (ic_launcher.xml).
         resize(icon, ROOT / 'android/app/src/main/res/drawable-nodpi/elarni_icon.png', 432)
-        # ICO container with PNG payloads: retain source alpha, no artwork editing.
-        entries = [(size, (output / f'{size}.png').read_bytes()) for size in sizes if size <= 256]
-        offset = 6 + 16 * len(entries)
-        directory = bytearray(struct.pack('<HHH', 0, 1, len(entries)))
-        payload = bytearray()
-        for size, data in entries:
-            dimension = 0 if size == 256 else size
-            directory.extend(struct.pack('<BBBBHHII', dimension, dimension, 0, 0, 1, 32, len(data), offset))
-            payload.extend(data)
-            offset += len(data)
-        (ROOT / 'windows/runner/resources/app_icon.ico').write_bytes(directory + payload)
-    menu = catalog / 'ElarniMenuMark.imageset'
-    menu.mkdir(exist_ok=True)
-    for size, scale in ((18, '1x'), (36, '2x')):
-        resize(mark, menu / f'elarni-menu-{scale}.png', size)
-    (menu / 'Contents.json').write_text(json.dumps({
-        'images': [{'idiom': 'mac', 'scale': scale, 'filename': f'elarni-menu-{scale}.png'}
-                   for scale in ('1x', '2x')],
-        'info': {'author': 'xcode', 'version': 1},
-        'properties': {'template-rendering-intent': 'template'},
-    }, indent=2) + '\n')
-    print('Exported 7 macOS app sizes, 2 menu sizes, 9 Windows ICO sizes, the Linux and Android icons, and 4 iOS icons.')
+        windows = [size for size in sizes if size <= 256]
+        write_ico(ROOT / 'windows/runner/resources/app_icon.ico',
+                  [(size, (output / f'{size}.png').read_bytes()) for size in windows])
+        # The tray's other looks: the app icon's tile in a palette color, drawn at the master's size.
+        subprocess.run([str(build_tray_tool(output)), 'tiles', str(icon), str(output),
+                        *(f'{look}={color}' for look, (_, color) in TRAY_TILES.items())], check=True)
+        for look in TRAY_TILES:
+            for size in windows:
+                resize(output / f'{look}.png', output / f'{look}-{size}.png', size)
+            write_ico(ROOT / f'windows/runner/resources/tray_{look}.ico',
+                      [(size, (output / f'{look}-{size}.png').read_bytes()) for size in windows])
+            resize(output / f'{look}.png', ROOT / f'linux/elarni-tray-{look}.png', 128)
+    print('Exported 7 macOS app sizes, 9 Windows ICO sizes, 3 Windows and 3 Linux tray icons, '
+          'the Linux and Android icons, and 4 iOS icons.')
 
 
 if __name__ == '__main__':

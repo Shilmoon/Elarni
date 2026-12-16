@@ -245,6 +245,7 @@ Future<void> exercise() async {
   );
   await desktop.invokeMethod<void>('setStatus', {
     'state': 'disconnected',
+    'icon': 'off',
     'canConnect': true,
     'canDisconnect': false,
   });
