@@ -24,7 +24,7 @@ type shareTransportFields struct {
 	GrpcMultiMode   bool
 	XHTTPMode       string
 	ExtraJSON       string // SplitHTTP extra (URL only)
-	FMJSON          string // serialized FinalMask (URL only)
+	FMJSON          string // serialized FinalMask (URL only, read by linkFinalMask)
 }
 
 func transportFieldsFromURLQuery(q url.Values) shareTransportFields {
@@ -45,7 +45,6 @@ func transportFieldsFromURLQuery(q url.Values) shareTransportFields {
 		GrpcMultiMode:   q.Get("mode") == "multi",
 		XHTTPMode:       q.Get("mode"),
 		ExtraJSON:       q.Get("extra"),
-		FMJSON:          q.Get("fm"),
 	}
 }
 
@@ -157,6 +156,9 @@ func buildStreamFromTransportFields(t shareTransportFields) (*conf.StreamConfig,
 	}
 
 	if t.FMJSON != "" {
+		if _, err := strictFinalMask(t.FMJSON); err != nil {
+			return nil, err
+		}
 		var finalMask *conf.FinalMask
 		if err := json.Unmarshal([]byte(t.FMJSON), &finalMask); err != nil {
 			return nil, err

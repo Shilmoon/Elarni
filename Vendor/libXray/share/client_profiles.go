@@ -535,20 +535,31 @@ func importClientProfiles(text string) (*ClientImport, error) {
 				skipped.addLink(line, fmt.Errorf("invalid client link on line %d", index+1))
 				continue
 			}
-			outbound, err := (xrayShareLink{link: u, rawText: line}).outbound()
+			// The bounded XDNS form keeps the link's mask as sent, which a typed outbound cannot.
+			xdns := u.Scheme == "vless" && linkAsksXDNS(u)
+			var outbound *conf.OutboundDetourConfig
+			var raw []byte
+			var name string
+			if xdns {
+				raw, name, err = xdnsLinkProfile(u)
+			} else {
+				outbound, err = (xrayShareLink{link: u, rawText: line}).outbound()
+			}
 			if err != nil {
 				skipped.addLink(line, fmt.Errorf("invalid or unsupported client link on line %d", index+1))
 				continue
 			}
-			// The link's own name (TUIC and ShadowQUIC keep it in the tag); an unnamed link is
-			// named in the shared naming step, not after its protocol alone.
-			name := outbound.Tag
-			if outbound.SendThrough != nil && *outbound.SendThrough != "" {
-				name = *outbound.SendThrough
+			if !xdns {
+				// The link's own name (TUIC and ShadowQUIC keep it in the tag); an unnamed link is
+				// named in the shared naming step, not after its protocol alone.
+				name = outbound.Tag
+				if outbound.SendThrough != nil && *outbound.SendThrough != "" {
+					name = *outbound.SendThrough
+				}
+				outbound.SendThrough = nil // URI remarks are metadata, never a bind address.
+				outbound.Tag = "proxy"
+				raw, err = json.Marshal(map[string]any{"outbounds": []conf.OutboundDetourConfig{*outbound}})
 			}
-			outbound.SendThrough = nil // URI remarks are metadata, never a bind address.
-			outbound.Tag = "proxy"
-			raw, err := json.Marshal(map[string]any{"outbounds": []conf.OutboundDetourConfig{*outbound}})
 			notice := false
 			if err == nil {
 				notice, err = checkClientProfile(raw)

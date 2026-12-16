@@ -29,6 +29,10 @@ func (proxy xrayShareLink) streamSettings(link *url.URL) (*conf.StreamConfig, er
 	query := link.Query()
 
 	fields := transportFieldsFromURLQuery(query)
+	var err error
+	if fields.FMJSON, _, err = linkFinalMask(link.RawQuery, query); err != nil {
+		return nil, err
+	}
 	streamSettings, err := buildStreamFromTransportFields(fields)
 	if err != nil {
 		return nil, err
