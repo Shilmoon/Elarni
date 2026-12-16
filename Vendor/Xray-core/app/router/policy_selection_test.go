@@ -1377,9 +1377,9 @@ func TestConcurrentRemoveAndAddHandlerPublishesBothF5Transitions(t *testing.T) {
 		removeDone <- ohm.RemoveHandler(context.Background(), "node-b")
 	}()
 
-	// Wait deterministically until RemoveHandler has deleted node-b, released m.access,
-	// and blocked inside ReconcilePolicyAvailability waiting on r.mu.
-	waitGoroutineMutexWait := func(desc string, frames ...string) {
+	// Wait deterministically until a goroutine is parked specifically on a sync.Mutex.Lock
+	// whose direct non-runtime/non-sync caller frame is directCaller (and optional ancestor frames exist).
+	waitGoroutineMutexWait := func(desc, directCaller string, ancestors ...string) {
 		t.Helper()
 		deadline := time.Now().Add(5 * time.Second)
 		buf := make([]byte, 64*1024)
@@ -1390,12 +1390,30 @@ func TestConcurrentRemoveAndAddHandlerPublishesBothF5Transitions(t *testing.T) {
 				n = runtime.Stack(buf, true)
 			}
 			for _, g := range strings.Split(string(buf[:n]), "\n\n") {
-				if !strings.Contains(g, "[sync.Mutex.Lock") && !strings.Contains(g, "sync.(*Mutex).Lock") {
+				lines := strings.Split(g, "\n")
+				if len(lines) < 3 || !strings.Contains(lines[0], "[sync.Mutex.Lock") {
+					continue
+				}
+				// Find the first function frame outside runtime/sync/internal/sync: that is the
+				// direct caller parked on sync.Mutex.Lock.
+				caller := ""
+				for i := 1; i < len(lines); i += 2 {
+					fn := lines[i]
+					if strings.HasPrefix(fn, "runtime.") ||
+						strings.HasPrefix(fn, "sync.") ||
+						strings.HasPrefix(fn, "internal/sync.") ||
+						strings.HasPrefix(fn, "\t") {
+						continue
+					}
+					caller = fn
+					break
+				}
+				if !strings.Contains(caller, directCaller) {
 					continue
 				}
 				matched := true
-				for _, frame := range frames {
-					if !strings.Contains(g, frame) {
+				for _, anc := range ancestors {
+					if !strings.Contains(g, anc) {
 						matched = false
 						break
 					}
@@ -1405,12 +1423,16 @@ func TestConcurrentRemoveAndAddHandlerPublishesBothF5Transitions(t *testing.T) {
 				}
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("timed out waiting for %s to block on mutex", desc)
+				t.Fatalf("timed out waiting for %s to park on mutex\nstacks:\n%s", desc, string(buf[:n]))
 			}
 			runtime.Gosched()
 		}
 	}
-	waitGoroutineMutexWait("RemoveHandler reconciliation on r.mu", "(*Manager).RemoveHandler", "(*Router).ReconcilePolicyAvailability")
+	waitGoroutineMutexWait(
+		"RemoveHandler reconciliation parked on r.mu",
+		"(*Router).ReconcilePolicyAvailability(",
+		"(*Manager).RemoveHandler(",
+	)
 	if ohm.GetHandler("node-b") != nil {
 		t.Fatal("RemoveHandler had not deleted node-b before reconciliation")
 	}
@@ -1430,8 +1452,8 @@ func TestConcurrentRemoveAndAddHandlerPublishesBothF5Transitions(t *testing.T) {
 	}()
 	<-addEntered
 
-	// Wait deterministically until AddHandler is actively contended on mutateMu (never relying on sleep).
-	waitGoroutineMutexWait("AddHandler on mutateMu", "(*Manager).AddHandler")
+	// Wait deterministically until AddHandler is parked directly on m.mutateMu.Lock (never relying on sleep).
+	waitGoroutineMutexWait("AddHandler parked on mutateMu", "(*Manager).AddHandler(")
 	if ohm.GetHandler("node-b") != nil {
 		t.Fatal("AddHandler overtook RemoveHandler before reconciliation completed")
 	}
