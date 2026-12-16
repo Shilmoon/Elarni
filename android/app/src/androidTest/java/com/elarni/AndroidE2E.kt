@@ -1361,7 +1361,10 @@ class AndroidE2E {
         // Server IDs belong to this device, so a profile carries every other target.
         val export = JSONObject(call("exportPerApp").getString("text"))
         assertEquals(2, export.getInt("version"))
-        assertEquals(obj(blocked to "block", proxied to "proxy:socks5://127.0.0.1:1080").toString(), export.getJSONObject("targets").toString())
+        assertEquals(
+            mapOf(blocked to "block", proxied to "proxy:socks5://127.0.0.1:1080"),
+            export.getJSONObject("targets").let { targets -> targets.keys().asSequence().associateWith { targets.getString(it) } },
+        )
         save(JSONObject())
         call("importPerApp", obj("text" to export.toString()))
         assertEquals(setOf(blocked, proxied), snapshot().settings.getJSONObject("perAppTargets").keys().asSequence().toSet())
