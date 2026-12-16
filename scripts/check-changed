@@ -85,6 +85,9 @@ def select(paths):
                 hits.add('go')
             if not path.startswith(('native/elarni-packet-bridge/', 'Vendor/tun2proxy/')):
                 hits.add('windows')
+            # Shared domain contract fixtures are replayed by Flutter tests too.
+            if path.startswith('native/elarni-domain/tests/fixtures/'):
+                hits.add('flutter')
         if path.startswith(('lib/', 'bin/')) or path in ('pubspec.yaml', 'pubspec.lock', 'analysis_options.yaml'):
             hits |= {'flutter', 'windows'}
         if path.startswith('test/'):
