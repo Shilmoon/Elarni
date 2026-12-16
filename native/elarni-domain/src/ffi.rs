@@ -891,47 +891,86 @@ fn scan_str(raw: &[u8], mut p: usize) -> Option<usize> {
     None
 }
 
-fn scan_val(raw: &[u8], p: usize, depth: usize) -> Option<usize> {
-    if depth > 128 {
-        return None;
-    }
-    let p = skip_ws(raw, p);
-    match *raw.get(p)? {
-        b'"' => scan_str(raw, p),
-        b'{' | b'[' => {
-            let (is_obj, close) = if raw[p] == b'{' {
-                (true, b'}')
-            } else {
-                (false, b']')
-            };
-            let mut q = skip_ws(raw, p + 1);
-            if raw.get(q) == Some(&close) {
-                return Some(q + 1);
+fn scan_val(raw: &[u8], start: usize) -> Option<usize> {
+    let mut p = skip_ws(raw, start);
+    let mut stack: Vec<u8> = Vec::new();
+    loop {
+        match *raw.get(p)? {
+            b'"' => {
+                p = scan_str(raw, p)?;
             }
-            loop {
-                if is_obj {
-                    q = skip_ws(raw, scan_str(raw, q)?);
-                    if raw.get(q) != Some(&b':') {
+            b'{' => {
+                p = skip_ws(raw, p + 1);
+                if raw.get(p) == Some(&b'}') {
+                    p += 1;
+                } else {
+                    stack.push(b'}');
+                    p = skip_ws(raw, scan_str(raw, p)?);
+                    if raw.get(p) != Some(&b':') {
                         return None;
                     }
+                    p = skip_ws(raw, p + 1);
+                    continue;
+                }
+            }
+            b'[' => {
+                p = skip_ws(raw, p + 1);
+                if raw.get(p) == Some(&b']') {
+                    p += 1;
+                } else {
+                    stack.push(b']');
+                    continue;
+                }
+            }
+            b'}' | b']' | b',' | b':' => return None,
+            _ => {
+                let mut q = p;
+                while q < raw.len()
+                    && !matches!(
+                        raw[q],
+                        b' ' | b'\t'
+                            | b'\r'
+                            | b'\n'
+                            | b','
+                            | b'}'
+                            | b']'
+                            | b':'
+                            | b'"'
+                            | b'{'
+                            | b'['
+                    )
+                {
                     q += 1;
                 }
-                q = skip_ws(raw, scan_val(raw, q, depth + 1)?);
-                match *raw.get(q)? {
-                    b',' => q = skip_ws(raw, q + 1),
-                    b if b == close => return Some(q + 1),
-                    _ => return None,
+                if q == p {
+                    return None;
                 }
+                p = q;
             }
         }
-        _ => {
-            let mut q = p;
-            while q < raw.len()
-                && !matches!(raw[q], b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']')
-            {
-                q += 1;
+        loop {
+            let Some(&close) = stack.last() else {
+                return Some(p);
+            };
+            p = skip_ws(raw, p);
+            match *raw.get(p)? {
+                b',' => {
+                    p = skip_ws(raw, p + 1);
+                    if close == b'}' {
+                        p = skip_ws(raw, scan_str(raw, p)?);
+                        if raw.get(p) != Some(&b':') {
+                            return None;
+                        }
+                        p = skip_ws(raw, p + 1);
+                    }
+                    break;
+                }
+                b if b == close => {
+                    stack.pop();
+                    p += 1;
+                }
+                _ => return None,
             }
-            (q > p).then_some(q)
         }
     }
 }
@@ -953,7 +992,7 @@ fn find_json_field_span(raw: &[u8], target: &str) -> Option<(usize, usize)> {
             return None;
         }
         let vs = skip_ws(raw, p + 1);
-        let ve = scan_val(raw, vs, 0)?;
+        let ve = scan_val(raw, vs)?;
         if key == target {
             return Some((vs, ve));
         }
@@ -984,7 +1023,7 @@ fn max_json_field_len(raw: &[u8], target: &str) -> Option<usize> {
             return None;
         }
         let vs = skip_ws(raw, p + 1);
-        let ve = scan_val(raw, vs, 0)?;
+        let ve = scan_val(raw, vs)?;
         if key == target {
             let len = ve - vs;
             max_len = Some(max_len.map_or(len, |cur| cur.max(len)));

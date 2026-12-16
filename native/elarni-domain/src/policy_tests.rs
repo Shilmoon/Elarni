@@ -12408,6 +12408,54 @@ mod backup_v2_tests {
             assert_eq!(body_big["dimension"], "backupBytes", "{op}: {body_big}");
         }
 
+        // Verify-1 P2: deeply nested (>128) oversized catalog containing `1e400` must STILL hit
+        // `policy_budget_exceeded` (`backupBytes`) for both operations AND both envelope orders
+        // (operation-first and payload-first).
+        let deep_open = "[".repeat(130);
+        let deep_close = "]".repeat(130);
+        let deep_prefix = format!(
+            r#"{{"version":2,"big":1e400,"deep":{deep_open}1{deep_close},"subscriptions":[],"routes":[],"assignments":{{}},"policyGroups":[]"#
+        );
+        let cat_len = 8 * 1024 * 1024 + 1;
+        let deep_pad = cat_len - deep_prefix.len() - 1;
+        let mut deep_catalog = Vec::with_capacity(cat_len);
+        deep_catalog.extend_from_slice(deep_prefix.as_bytes());
+        deep_catalog.resize(deep_catalog.len() + deep_pad, b' ');
+        deep_catalog.push(b'}');
+        assert_eq!(deep_catalog.len(), cat_len);
+        for op in ["validateCatalogBackupV2", "sanitizeCatalogBackupV2"] {
+            for payload_first in [false, true] {
+                let mut req = Vec::with_capacity(cat_len + 128);
+                if payload_first {
+                    req.extend_from_slice(br#"{"payload":{"catalog":"#);
+                    req.extend_from_slice(&deep_catalog);
+                    req.extend_from_slice(
+                        format!(r#"}},"operation":"{op}","schemaVersion":1}}"#).as_bytes(),
+                    );
+                } else {
+                    req.extend_from_slice(
+                        format!(r#"{{"schemaVersion":1,"operation":"{op}","payload":{{"catalog":"#)
+                            .as_bytes(),
+                    );
+                    req.extend_from_slice(&deep_catalog);
+                    req.extend_from_slice(b"}}");
+                }
+                let (st_deep, body_deep) = ffi_call_raw(&req);
+                assert_eq!(
+                    st_deep, ELARNI_STATUS_INVALID_ARGUMENT,
+                    "{op} payload_first={payload_first}: {body_deep}"
+                );
+                assert_eq!(
+                    body_deep["code"], "policy_budget_exceeded",
+                    "{op} payload_first={payload_first}: {body_deep}"
+                );
+                assert_eq!(
+                    body_deep["dimension"], "backupBytes",
+                    "{op} payload_first={payload_first}: {body_deep}"
+                );
+            }
+        }
+
         // R2 regressions under #1: profile emitted by Elarni's own `decode_routing` (with null
         // Name and LastUpdated) and Xray node configs with `log.logLevel` / `log.loglevel` pass.
         let crate::routing::RoutingImport::Add {
