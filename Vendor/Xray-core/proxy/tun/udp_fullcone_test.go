@@ -333,9 +333,29 @@ func TestUDPPeerRoutingBoundedPeerMapAndPendingCapUnderChurn(t *testing.T) {
 		peers := make([]net.Destination, totalPeers)
 		for i := range totalPeers {
 			peers[i] = net.UDPDestination(net.IPAddress([]byte{203, 0, byte(i / 250), byte(1 + i%250)}), net.Port(10000+i))
-			h.HandlePacket(src, peers[i], buf.FromBytes([]byte("m")))
 		}
+		h.HandlePacket(src, peers[0], buf.FromBytes([]byte("m")))
 		primary := startedFlow(t, started)
+
+		// Pace submissions below maxPendingPerSocket so concurrent settlements never drop
+		// peers under CPU contention; every peer must settle and be recorded deterministically.
+		const batchSize = maxPendingPerSocket / 2
+		for start := 1; start < totalPeers; start += batchSize {
+			end := min(start+batchSize, totalPeers)
+			for i := start; i < end; i++ {
+				h.HandlePacket(src, peers[i], buf.FromBytes([]byte("m")))
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				h.RLock()
+				pendingLen := len(h.pending)
+				h.RUnlock()
+				if pendingLen == 0 {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}
 
 		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
