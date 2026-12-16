@@ -19,7 +19,16 @@ const (
 	TunDNS4     = "198.51.100.253"
 	TunGateway6 = "fd76:6f75:7465::2/126"
 	TunDNS6     = "fd76:6f75:7465::1"
+
+	// MaxTunnelConfigBytes and MaxTunnelOutbounds enforce the Plan §2.2 common
+	// absolute ceilings both before and after platform TUN DNS helper insertion.
+	MaxTunnelConfigBytes = 8 * 1024 * 1024
+	MaxTunnelOutbounds   = 1024
 )
+
+// ErrTunnelBudgetExceeded reports that a policy tunnel config exceeded
+// MaxTunnelOutbounds or MaxTunnelConfigBytes after TUN DNS helper insertion.
+var ErrTunnelBudgetExceeded = errors.New("policy_budget_exceeded")
 
 // jsonKey folds a key the way encoding/json matches field names, which also
 // treats U+017F (long s) as s and U+212A (Kelvin sign) as k.
@@ -63,7 +72,7 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 	for i, p := range routes {
 		routeStrings[i] = p.String()
 	}
-	if len(raw) == 0 || len(raw) > 8*1024*1024 || adapter == "" {
+	if len(raw) == 0 || len(raw) > MaxTunnelConfigBytes || adapter == "" {
 		return nil, invalid
 	}
 	decoded, err := decodeStrictJSON(raw)
@@ -128,7 +137,13 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 		return nil, invalid
 	}
 	outbounds, ok := config["outbounds"].([]any)
-	if !ok || len(outbounds) == 0 || len(outbounds) > 1024 {
+	if !ok || len(outbounds) == 0 {
+		return nil, invalid
+	}
+	if len(outbounds) > MaxTunnelOutbounds {
+		if hasPolicy {
+			return nil, ErrTunnelBudgetExceeded
+		}
 		return nil, invalid
 	}
 	protocols := map[string]bool{"vless": true, "vmess": true, "shadowsocks": true, "trojan": true, "socks": true, "http": true,
@@ -334,12 +349,19 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 		}
 		return settings
 	}
-	config["outbounds"] = append(outbounds,
+	finalOutbounds := append(outbounds,
 		map[string]any{"tag": "elarni-windows-dns-forward", "protocol": "loopback", "settings": map[string]any{"inboundTag": dnsTag}},
 		// Linux renames the last outbound, so the DNS outbound stays last.
 		map[string]any{"tag": "elarni-windows-dns", "protocol": "dns",
 			"streamSettings": map[string]any{"sockopt": map[string]any{"dialerProxy": "elarni-windows-dns-forward"}},
 			"settings":       tunDNS(dnsServersVal, checkIPv6)})
+	if len(finalOutbounds) > MaxTunnelOutbounds {
+		if hasPolicy {
+			return nil, ErrTunnelBudgetExceeded
+		}
+		return nil, invalid
+	}
+	config["outbounds"] = finalOutbounds
 	routing, ok := config["routing"].(map[string]any)
 	if !ok {
 		routing = map[string]any{}
@@ -437,7 +459,17 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 			setRouting["rules"] = append([]any{tunDNSRule()}, setRules...)
 		}
 	}
-	return json.Marshal(config)
+	marshaled, err := json.Marshal(config)
+	if err != nil {
+		return nil, invalid
+	}
+	if len(marshaled) > MaxTunnelConfigBytes {
+		if hasPolicy {
+			return nil, ErrTunnelBudgetExceeded
+		}
+		return nil, invalid
+	}
+	return marshaled, nil
 }
 
 // dnsForwardTarget picks the first of Xray's DNS servers that has an IP address: a plain

@@ -241,16 +241,40 @@ final class DesktopCatalog {
 
   /// What a compile of one server reads: that server alone in its
   /// subscription, the routing profile assigned to it, and this catalog's
-  /// other values with [overrides] in their place. The server, the profile and
-  /// those values are this catalog's own objects, so the result is only read.
-  DesktopCatalog only(String nodeId, CatalogMap overrides) {
-    for (final Map source in data['subscriptions'] as List? ?? const []) {
+  /// other values with [overrides] in their place. When
+  /// [includePolicyDependencies] is true (default), minimal cross-source
+  /// visible nodes and reachable policy groups referenced by the assigned
+  /// enabled policy are retained so compilation succeeds without deep copying
+  /// unrelated nodes; when false (standalone probe cores), policy state is
+  /// stripped so the probed server compiles cleanly without policy markers.
+  DesktopCatalog only(
+    String nodeId,
+    CatalogMap overrides, {
+    bool includePolicyDependencies = true,
+  }) {
+    final allSources = data['subscriptions'] as List? ?? const [];
+    final allProfiles = data['profiles'] as List? ?? const [];
+    for (final Map source in allSources) {
       for (final Map node in source['nodes'] as List? ?? const []) {
         if (node['id'] != nodeId) continue;
-        final route = (data['assignments'] as Map?)?[source['id']];
-        return DesktopCatalog(
-          {
+        final sourceId = source['id'];
+        final routeId = (data['assignments'] as Map?)?[sourceId];
+        Map? matchedProfile;
+        for (final Map profile in allProfiles) {
+          if (profile['id'] == routeId) {
+            matchedProfile = profile;
+            break;
+          }
+        }
+        if (!includePolicyDependencies) {
+          final strippedProfile = matchedProfile == null
+              ? null
+              : matchedProfile['policy'] is Map
+              ? (catalogMap(matchedProfile)..remove('policy'))
+              : matchedProfile;
+          final sliced = <String, Object?>{
             ...data,
+            'version': catalogVersionV1,
             'subscriptions': [
               {
                 ...catalogMap(source),
@@ -258,10 +282,89 @@ final class DesktopCatalog {
                 'hiddenNodes': const <Object?>[],
               },
             ],
-            'profiles': [
-              for (final Map profile in data['profiles'] as List? ?? const [])
-                if (profile['id'] == route) profile,
-            ],
+            'profiles': [if (strippedProfile != null) strippedProfile],
+            ...overrides,
+          };
+          sliced.remove('policyGroups');
+          sliced.remove('policyBindings');
+          return DesktopCatalog(
+            sliced,
+            native,
+            domain,
+            clock: clock,
+            policyGroupImportVersion: policyGroupImportVersion,
+          );
+        }
+        final keptSubscriptions = <CatalogMap>[];
+        final keptGroupIds = <String>{};
+        final neededNodesBySource = <Object?, Set<Object?>>{
+          sourceId: {nodeId},
+        };
+        if (matchedProfile != null &&
+            matchedProfile['enabled'] == true &&
+            matchedProfile['policy'] is Map) {
+          final rawPolicy = matchedProfile['policy'] as Map;
+          final allGroups = data['policyGroups'] as List? ?? const [];
+          final groupById = <String, Map>{
+            for (final g in allGroups)
+              if (g is Map && g['id'] is String) g['id']! as String: g,
+          };
+          void keepServerRef(Object? ref) {
+            if (ref is Map &&
+                ref['subscriptionId'] != null &&
+                ref['nodeId'] != null) {
+              (neededNodesBySource[ref['subscriptionId']] ??= <Object?>{}).add(
+                ref['nodeId'],
+              );
+            }
+          }
+
+          for (final rule in rawPolicy['rules'] as List? ?? const []) {
+            if (rule is! Map || rule['target'] is! Map) continue;
+            final target = rule['target'] as Map;
+            if (target['kind'] == 'server') {
+              keepServerRef(target['server']);
+            } else if (target['kind'] == 'group' &&
+                target['groupId'] is String) {
+              final gid = target['groupId']! as String;
+              if (keptGroupIds.add(gid)) {
+                final group = groupById[gid];
+                if (group != null) {
+                  for (final member in group['members'] as List? ?? const []) {
+                    if (member is Map) keepServerRef(member['server']);
+                  }
+                }
+              }
+            }
+          }
+        }
+        for (final Map candidateSource in allSources) {
+          final sid = candidateSource['id'];
+          final needed = neededNodesBySource[sid];
+          if (needed == null) continue;
+          final keptNodes = <Object?>[
+            for (final Map item in candidateSource['nodes'] as List? ?? const [])
+              if (needed.contains(item['id'])) item,
+          ];
+          if (keptNodes.isEmpty) continue;
+          keptSubscriptions.add({
+            ...catalogMap(candidateSource),
+            'nodes': keptNodes,
+            'hiddenNodes': const <Object?>[],
+          });
+        }
+        final keptGroups = keptGroupIds.isEmpty
+            ? null
+            : [
+                for (final g in data['policyGroups'] as List? ?? const [])
+                  if (g is Map && keptGroupIds.contains(g['id'])) g,
+              ];
+        return DesktopCatalog(
+          {
+            ...data,
+            'subscriptions': keptSubscriptions,
+            'profiles': [if (matchedProfile != null) matchedProfile],
+            if (keptGroups != null) 'policyGroups': keptGroups,
             ...overrides,
           },
           native,
@@ -272,6 +375,98 @@ final class DesktopCatalog {
       }
     }
     throw desktopError('invalid_profile');
+  }
+
+  /// Helper descriptors modeling the DNS outbounds, rules, and platform
+  /// inbounds appended by `WindowsTunnelConfig` (and `linuxTunnelConfig`) so
+  /// post-TUN-DNS `routingPolicyBudget` rechecks match elevated TUN insertion.
+  static List<CatalogMap> desktopTunBudgetHelpers(
+    CatalogMap preparedConfig, {
+    required bool linux,
+  }) {
+    final dnsRuleInboundTags = linux
+        ? const ['elarni-tun', 'elarni-linux-dns0', 'elarni-linux-dns1']
+        : const ['elarni-tun'];
+    final dnsOutboundTag = linux ? 'elarni-linux-dns' : 'elarni-windows-dns';
+    final dnsHelperPayload = <Object?>[
+      const {
+        'tag': 'elarni-windows-dns-forward',
+        'protocol': 'dns',
+        'settings': {'nonIPQuery': 'skip'},
+      },
+      {
+        'tag': dnsOutboundTag,
+        'protocol': 'dns',
+        'settings': {'nonIPQuery': 'skip'},
+      },
+      {
+        'type': 'field',
+        'inboundTag': dnsRuleInboundTags,
+        'ip': const ['198.51.100.254', 'fd76:6f75:7465::2'],
+        'port': '53',
+        'network': 'tcp,udp',
+        'outboundTag': dnsOutboundTag,
+      },
+    ];
+    final ruleSets = preparedConfig['elarniRuleSets'];
+    if (ruleSets is Map && ruleSets['sets'] is List) {
+      for (final _ in ruleSets['sets'] as List) {
+        dnsHelperPayload.add({
+          'dnsOutbounds': {
+            dnsOutboundTag: {'nonIPQuery': 'skip'},
+          },
+          'rule': {
+            'type': 'field',
+            'inboundTag': dnsRuleInboundTags,
+            'ip': const ['198.51.100.254', 'fd76:6f75:7465::2'],
+            'port': '53',
+            'network': 'tcp,udp',
+            'outboundTag': dnsOutboundTag,
+          },
+        });
+      }
+    }
+    final dnsBytes = utf8.encode(jsonEncode(dnsHelperPayload)).length;
+    final helpers = <CatalogMap>[
+      {
+        'kind': 'dns',
+        'outbounds': 2,
+        'payload': {'kind': 'measuredBytes', 'bytes': dnsBytes},
+      },
+    ];
+    if (linux) {
+      const linuxInbounds = [
+        {
+          'tag': 'elarni-linux-dns0',
+          'protocol': 'dokodemo-door',
+          'listen': '127.0.0.1',
+          'port': 5353,
+          'settings': {
+            'address': '198.51.100.254',
+            'port': 53,
+            'network': 'tcp,udp',
+          },
+        },
+        {
+          'tag': 'elarni-linux-dns1',
+          'protocol': 'dokodemo-door',
+          'listen': '::1',
+          'port': 5353,
+          'settings': {
+            'address': '198.51.100.254',
+            'port': 53,
+            'network': 'tcp,udp',
+          },
+        },
+      ];
+      final linuxBytes = utf8.encode(jsonEncode(linuxInbounds)).length;
+      helpers.add({
+        'kind': 'platform',
+        'outbounds': 0,
+        'payload': {'kind': 'measuredBytes', 'bytes': linuxBytes},
+      });
+    }
+    return helpers;
   }
 
   String? _backupExclusionReason(CatalogMap source) {

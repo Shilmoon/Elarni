@@ -5838,6 +5838,126 @@ void main() {
       expect(targets['hidden.exe'], 'routing');
     });
   });
+
+  test('DesktopCatalog.only retains minimal cross-source policy dependencies and strips for probes', () {
+    final full = DesktopCatalog(
+      {
+        ...DesktopCatalog.empty(),
+        'version': 2,
+        'revision': 3,
+        'selectedNodeId': 'n1',
+        'subscriptions': [
+          {
+            'id': 'sub1',
+            'name': 'Sub 1',
+            'nodes': [
+              {'id': 'n1', 'format': 'xrayProfile', 'config': {'outbounds': [{'tag': 'p1'}]}},
+              {'id': 'n1-unused', 'format': 'xrayProfile', 'config': {'outbounds': [{'tag': 'u1'}]}},
+            ],
+            'hiddenNodes': [
+              {'id': 'n1-hidden', 'format': 'xrayProfile', 'config': {'outbounds': [{'tag': 'h1'}]}},
+            ],
+          },
+          {
+            'id': 'sub2',
+            'name': 'Sub 2',
+            'nodes': [
+              {'id': 'n2', 'format': 'xrayProfile', 'config': {'outbounds': [{'tag': 'p2'}]}},
+              {'id': 'n2-unused', 'format': 'xrayProfile', 'config': {'outbounds': [{'tag': 'u2'}]}},
+            ],
+            'hiddenNodes': [
+              {'id': 'n2-hidden', 'format': 'xrayProfile', 'config': {'outbounds': [{'tag': 'h2'}]}},
+            ],
+          },
+          {
+            'id': 'sub3-unrelated',
+            'name': 'Sub 3',
+            'nodes': [
+              {'id': 'n3', 'format': 'xrayProfile', 'config': {'outbounds': [{'tag': 'p3'}]}},
+            ],
+          },
+        ],
+        'profiles': [
+          {
+            'id': 'route1',
+            'name': 'Policy Route',
+            'enabled': true,
+            'profile': {'Name': 'Policy Route'},
+            'routeModel': {'rules': const []},
+            'policy': {
+              'version': 1,
+              'rules': [
+                {
+                  'kind': 'custom',
+                  'id': 'r1',
+                  'domains': ['full:example.com'],
+                  'target': {'kind': 'group', 'groupId': 'g1'},
+                },
+              ],
+            },
+          },
+        ],
+        'assignments': {'sub1': 'route1'},
+        'policyGroups': [
+          {
+            'id': 'g1',
+            'name': 'Group 1',
+            'strategy': 'select',
+            'selectedMemberId': 'm1',
+            'members': [
+              {'id': 'm1', 'server': {'subscriptionId': 'sub2', 'nodeId': 'n2'}},
+            ],
+          },
+          {
+            'id': 'g2-unused',
+            'name': 'Unused',
+            'strategy': 'select',
+            'selectedMemberId': 'm2',
+            'members': [
+              {'id': 'm2', 'server': {'subscriptionId': 'sub3-unrelated', 'nodeId': 'n3'}},
+            ],
+          },
+        ],
+      },
+      (_, _) async => {},
+      (_, _) => {},
+    );
+
+    // Default (includePolicyDependencies: true): keeps only n1 + referenced n2 and g1; zero hidden/unused nodes.
+    final withDeps = full.only('n1', const {});
+    final depSubs = catalogList(withDeps.data['subscriptions']);
+    expect(depSubs.map((s) => s['id']).toList(), ['sub1', 'sub2']);
+    expect(catalogList(depSubs[0]['nodes']).map((n) => n['id']).toList(), ['n1']);
+    expect(depSubs[0]['hiddenNodes'], isEmpty);
+    expect(catalogList(depSubs[1]['nodes']).map((n) => n['id']).toList(), ['n2']);
+    expect(depSubs[1]['hiddenNodes'], isEmpty);
+    expect(catalogList(withDeps.data['policyGroups']).map((g) => g['id']).toList(), ['g1']);
+
+    // Standalone probe core (includePolicyDependencies: false): strips policy and cross-source groups.
+    final probeOnly = full.only('n1', const {}, includePolicyDependencies: false);
+    expect(probeOnly.data['version'], 1);
+    expect(probeOnly.data.containsKey('policyGroups'), isFalse);
+    final probeSubs = catalogList(probeOnly.data['subscriptions']);
+    expect(probeSubs.map((s) => s['id']).toList(), ['sub1']);
+    final probeProfile = catalogList(probeOnly.data['profiles']).single;
+    expect(probeProfile.containsKey('policy'), isFalse);
+
+    // Post-TUN-DNS budget helpers model Windows (dns=2) and Linux (dns=2 + platform dokodemo-door).
+    final winHelpers = DesktopCatalog.desktopTunBudgetHelpers(
+      {'outbounds': const [], 'elarniRuleSets': {'sets': [const {}]}},
+      linux: false,
+    );
+    expect(winHelpers, hasLength(1));
+    expect(winHelpers.single['kind'], 'dns');
+    expect(winHelpers.single['outbounds'], 2);
+    final linuxHelpers = DesktopCatalog.desktopTunBudgetHelpers(
+      {'outbounds': const [], 'elarniRuleSets': {'sets': [const {}]}},
+      linux: true,
+    );
+    expect(linuxHelpers.map((h) => h['kind']).toList(), ['dns', 'platform']);
+    expect(linuxHelpers[0]['outbounds'], 2);
+    expect(linuxHelpers[1]['outbounds'], 0);
+  });
 }
 
 final class _PolicyFakeCore implements Process {

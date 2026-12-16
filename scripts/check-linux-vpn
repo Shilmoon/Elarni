@@ -5,6 +5,7 @@ import base64
 from contextlib import ExitStack
 import concurrent.futures
 import copy
+import hashlib
 import http.client
 import http.server
 import ipaddress
@@ -513,10 +514,37 @@ def isolated_main(core, selected, protocol='vless'):
                         {'type':'field','network':'tcp,udp','outboundTag':'direct','ruleTag':'elarni-per-app-other'}]}
             # The router a reload hands its rules to exists only when the configuration has a routing section.
             if case == 'per-app-reload': current['routing'] = {'rules': []}
-            if case=='session-limits':
-                current['stats']={}
-                current['policy']={'levels':{'0':{'connIdle':1}},'system':{'statsInboundUplink':True,'statsInboundDownlink':True}}
-            options = {'configJSON':json.dumps(current),'routePolicy':routes,'reuseSession':True,'streamMetrics':True,'memoryLimitMB':64}
+            if case == 'policy-ipc':
+                def build_policy_bundle(rev):
+                    cfg = copy.deepcopy(config)
+                    m0 = copy.deepcopy(cfg['outbounds'][0]); m0['tag'] = 'elarni-policy-s0'
+                    m1 = copy.deepcopy(cfg['outbounds'][0]); m1['tag'] = 'elarni-policy-s1'
+                    cfg['outbounds'].extend([m0, m1, {'tag': 'elarni-policy-block', 'protocol': 'blackhole', 'settings': {'response': {'type': 'none'}}}])
+                    cfg['routing'] = {
+                        'balancers': [{'tag': 'elarni-policy-g0', 'selector': ['elarni-exact:elarni-policy-block']}],
+                        'rules': [{'type': 'field', 'ip': [TARGET4 + '/32'], 'balancerTag': 'elarni-policy-g0', 'ruleTag': 'elarni-policy-r0'}],
+                    }
+                    cfg['elarniPolicy'] = {'version': 1, 'revision': rev, 'blockTag': 'elarni-policy-block'}
+                    cfg_text = json.dumps(cfg)
+                    manifest = {
+                        'version': 1, 'revision': rev,
+                        'configDigest': hashlib.sha256(cfg_text.encode('utf-8')).hexdigest(),
+                        'blockTag': 'elarni-policy-block', 'requiresDefaultProxy': True,
+                        'groups': [{'slot': 0, 'balancer': 'elarni-policy-g0', 'strategy': 'select', 'selected': 0,
+                            'members': [{'slot': 0, 'tag': 'elarni-policy-s0', 'prepared': True}, {'slot': 1, 'tag': 'elarni-policy-s1', 'prepared': True}]}],
+                        'rules': [{'slot': 0, 'tags': ['elarni-policy-r0'], 'group': 0}],
+                        'owners': [{'tag': 'elarni-policy-s0', 'group': 0, 'member': 0}, {'tag': 'elarni-policy-s1', 'group': 0, 'member': 1}],
+                    }
+                    return cfg_text, manifest
+                policy_cfg_1, policy_manifest_1 = build_policy_bundle(1)
+                # Marker without manifest must fail closed before supervisor/worker start.
+                owner.request('runVPN', {'configJSON': policy_cfg_1, 'routePolicy': routes, 'reuseSession': True, 'streamMetrics': True, 'memoryLimitMB': 64}, success=False)
+                options = {'configJSON': policy_cfg_1, 'policyManifest': policy_manifest_1, 'routePolicy': routes, 'reuseSession': True, 'streamMetrics': True, 'memoryLimitMB': 64}
+            else:
+                if case=='session-limits':
+                    current['stats']={}
+                    current['policy']={'levels':{'0':{'connIdle':1}},'system':{'statsInboundUplink':True,'statsInboundDownlink':True}}
+                options = {'configJSON':json.dumps(current),'routePolicy':routes,'reuseSession':True,'streamMetrics':True,'memoryLimitMB':64}
             if case=='session-limits': options.update(tcpMaxConnections=1,udpMaxConnections=1)
             if case == 'startup-cancel':
                 owner.send('runVPN', options); owner.close(); wait_clean()
@@ -663,6 +691,29 @@ def isolated_main(core, selected, protocol='vless'):
                 assert resource_state()['links'] == [ready['adapter']], 'The reload replaced the tunnel'
                 for address in (TARGET4, TARGET6):
                     check_http(address); check_udp(address)
+            if case == 'policy-ipc':
+                pol_session = ready['session']
+                assert pol_session, 'Missing policy session ID in Linux runVPN ready reply'
+                snap = owner.request('readPolicyGroups', {})
+                assert snap['session'] == pol_session and snap['revision'] == 1 and snap['groups'][0]['active'] == 0, json.dumps(snap)
+                gen0 = snap['groups'][0]['generation']
+                sel_payload = {'session': pol_session, 'revision': 1, 'expectedGroupGeneration': gen0, 'requestId': 'linux-ipc-switch-1', 'group': 0, 'member': 1}
+                switched = owner.request('selectPolicyMember', sel_payload)
+                assert switched['groups'][0]['active'] == 1, json.dumps(switched)
+                replayed = owner.request('selectPolicyMember', sel_payload)
+                assert replayed['groups'][0]['active'] == 1, json.dumps(replayed)
+                owner.request('selectPolicyMember', {**sel_payload, 'requestId': 'linux-ipc-stale-1', 'member': 0}, success=False)
+                policy_cfg_2, policy_manifest_2 = build_policy_bundle(2)
+                reloaded = owner.request('reloadVPN', dict(options, configJSON=policy_cfg_2, policyManifest=policy_manifest_2, policySession=pol_session, expectedRevision=1))
+                assert reloaded['revision'] == 2 and reloaded['groups'][0]['active'] == 1 and resource_state()['links'] == [ready['adapter']], json.dumps(reloaded)
+                owner.request('reloadVPN', {'configJSON': json.dumps(config), 'routePolicy': routes, 'reuseSession': True, 'streamMetrics': True, 'memoryLimitMB': 64}, success=False)
+                permit = owner.request('reserveProbeStart', {'session': pol_session, 'networkGeneration': ready.get('networkGeneration', 0),
+                    'target': {'group': 0, 'member': 1}, 'priority': 'normal', 'ttlMs': 10000, 'maxQueueWaitMs': 500})
+                assert permit.get('permitId'), json.dumps(permit)
+                released = owner.request('releaseProbeStart', {'session': pol_session, 'permitId': permit['permitId']})
+                assert released.get('released') is True, json.dumps(released)
+                for address in (TARGET4, TARGET6):
+                    check_http(address); check_udp(address)
             if case == 'enforcement':
                 check_http(TARGET4, interface='rvclient', allowed=False)
                 check_http(TARGET6, interface='rvclient', allowed=False)
@@ -800,7 +851,7 @@ def isolated_main(core, selected, protocol='vless'):
 if __name__ == '__main__':
     from check_report import record_check
     record_check(ROOT)
-    cases=['graceful','reconnect','dns-kept-socket','startup-cancel','include-all','enforcement','exclusions','per-app-path','per-app-name','per-app-folder','per-app-case','per-app-only-selected','per-app-only-other','per-app-only-kept','per-app-reload','session-limits','physical-probes','worker-death','supervisor-death','launcher-death','block-worker-death','block-launcher-death']
+    cases=['graceful','reconnect','dns-kept-socket','startup-cancel','include-all','enforcement','exclusions','per-app-path','per-app-name','per-app-folder','per-app-case','per-app-only-selected','per-app-only-other','per-app-only-kept','per-app-reload','policy-ipc','session-limits','physical-probes','worker-death','supervisor-death','launcher-death','block-worker-death','block-launcher-death']
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--core',type=Path,default=ROOT/'build/linux/x64/release/bundle/elarni-core')
     parser.add_argument('--case',choices=cases,action='append')

@@ -126,6 +126,25 @@ extension _ProxyProbes on DesktopProxy {
         _state == 'connected' &&
         catalog.settings.xrayTunEnabled)
       throw desktopError('unavailableProbePath');
+    final needsPermit = protocol != 'icmp';
+    Future<void> Function()? releasePermit;
+    if (needsPermit) {
+      releasePermit = await _acquireExternalProbePermit(
+        catalog,
+        id,
+        automatic: automatic,
+        generation: generation,
+        manualProbe: manualProbe,
+        deadline: deadline,
+        timeout: limit,
+      );
+      // Queue waiting time is excluded from the probe's network timeout.
+      if (probeClock == null) {
+        clock
+          ..reset()
+          ..start();
+      }
+    }
     int? reserved;
     try {
       int latency;
@@ -222,27 +241,37 @@ extension _ProxyProbes on DesktopProxy {
           // borrow this listener while the probe runs.
           final username = desktopID(), password = desktopID();
           // A bulk test runs this for every server: the probe reads the
-          // catalog's server in place instead of copying the catalog.
-          final probe = catalog.only(id, {
-            'selectedNodeId': id,
-            'inboundCredentials': {'username': username, 'password': password},
-            'settings': catalog.settings
-                .copyWith(
-                  xrayTunEnabled: false,
-                  systemProxyEnabled: false,
-                  perAppMode: 'off',
-                  socksPort: port,
-                  httpInboundEnabled: false,
-                  allowLAN: false,
-                  inboundAuthEnabled: true,
-                  // The VPN blocks DNS outside the tunnel, so the probe core
-                  // dials the address the app resolved through it.
-                  resolveServer:
-                      catalog.settings.resolveServer ||
-                      _state == 'connected' && catalog.settings.xrayTunEnabled,
-                )
-                .toMap(),
-          });
+          // catalog's server in place instead of copying the catalog. Policy
+          // markers are stripped so the standalone probe core tests the target
+          // server directly and passes ValidateClientFileAccess.
+          final probe = catalog.only(
+            id,
+            {
+              'selectedNodeId': id,
+              'inboundCredentials': {
+                'username': username,
+                'password': password,
+              },
+              'settings': catalog.settings
+                  .copyWith(
+                    xrayTunEnabled: false,
+                    systemProxyEnabled: false,
+                    perAppMode: 'off',
+                    socksPort: port,
+                    httpInboundEnabled: false,
+                    allowLAN: false,
+                    inboundAuthEnabled: true,
+                    // The VPN blocks DNS outside the tunnel, so the probe core
+                    // dials the address the app resolved through it.
+                    resolveServer:
+                        catalog.settings.resolveServer ||
+                        _state == 'connected' &&
+                            catalog.settings.xrayTunEnabled,
+                  )
+                  .toMap(),
+            },
+            includePolicyDependencies: false,
+          );
           payload.addAll(DesktopProxy._runtimeAssets(probe));
           payload['configJSON'] = await _prepareConfig(
             probe,
@@ -293,7 +322,15 @@ extension _ProxyProbes on DesktopProxy {
       };
     } on Object catch (error) {
       if (error is PlatformException &&
-          {'unsupported_ping_method', 'deadline'}.contains(error.code)) {
+          const {
+            'unsupported_ping_method',
+            'deadline',
+            'probe_queue_timeout',
+            'probe_rate_limited',
+            'probe_cancelled',
+            'probe_network_changed',
+            'probe_scheduler_closed',
+          }.contains(error.code)) {
         _checkGeneration(generation, manualProbe);
         rethrow;
       }
@@ -306,7 +343,220 @@ extension _ProxyProbes on DesktopProxy {
       );
     } finally {
       if (reserved != null) _probePorts.remove(reserved);
+      if (releasePermit != null) await releasePermit();
     }
+  }
+
+  static const int _maxDesktopSessionProbes = 8;
+  static const int _maxPerKeyExternalProbes = 2;
+
+  List<String> _normalizedExternalProbeKeys(
+    DesktopCatalog catalog,
+    String nodeId,
+  ) {
+    final raw = catalog.probeLanes(catalog.node(nodeId));
+    final out = <String>[];
+    final seen = <String>{};
+    for (final item in raw) {
+      final key = item.trim().toLowerCase();
+      if (key.isEmpty ||
+          utf8.encode(key).length > 253 ||
+          key.contains('://') ||
+          RegExp(r'[\s\x00-\x1f\x7f]').hasMatch(key)) {
+        continue;
+      }
+      if (seen.add(key)) {
+        out.add(key);
+        if (out.length >= 16) break;
+      }
+    }
+    return out;
+  }
+
+  CatalogMap? _externalProbeTarget(
+    DesktopCatalog catalog,
+    String nodeId,
+    List<String> keys,
+  ) {
+    for (final info in _runningPolicySlotMap.values) {
+      for (final entry in info.memberNodes.entries) {
+        if (entry.value == nodeId) {
+          return {'group': info.slot, 'member': entry.key};
+        }
+      }
+    }
+    if (nodeId == catalog.selected && _corePrimaryOutboundTag != null) {
+      return {'outboundTag': _corePrimaryOutboundTag};
+    }
+    if (_coreNeutralOutboundTag != null && keys.isNotEmpty) {
+      return {'outboundTag': _coreNeutralOutboundTag};
+    }
+    if (_corePrimaryOutboundTag != null) {
+      return {'outboundTag': _corePrimaryOutboundTag};
+    }
+    return null;
+  }
+
+  // Coordinates external DesktopProxy probe concurrency both locally (max 8
+  // session / max 2 per overlapping host or SNI key) and across processes
+  // through the running core's reserveProbeStart / releaseProbeStart IPC.
+  // Queue waiting time is excluded from the probe's network timeout, and
+  // scheduler errors never count as server failure evidence.
+  Future<Future<void> Function()> _acquireExternalProbePermit(
+    DesktopCatalog catalog,
+    String nodeId, {
+    required bool automatic,
+    required int generation,
+    int? manualProbe,
+    double? deadline,
+    required Duration timeout,
+  }) async {
+    final keys = _normalizedExternalProbeKeys(catalog, nodeId);
+    final queueDeadline = DateTime.now().add(const Duration(seconds: 30));
+    bool canAcquireLocal() {
+      if (_externalProbeActive >= _maxDesktopSessionProbes) return false;
+      for (final k in keys) {
+        if ((_externalProbeKeyCounts[k] ?? 0) >= _maxPerKeyExternalProbes) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    while (!canAcquireLocal()) {
+      _checkGeneration(generation, manualProbe);
+      if (deadline != null && _now >= deadline) {
+        throw desktopError('deadline');
+      }
+      final left = queueDeadline.difference(DateTime.now());
+      if (left <= Duration.zero) {
+        throw desktopError('probe_queue_timeout');
+      }
+      final waiter = Completer<void>();
+      _externalProbeWaiters.add(waiter);
+      void cancelWait() {
+        if (!waiter.isCompleted) waiter.complete();
+      }
+      if (manualProbe != null) _manualProbeCancels.add(cancelWait);
+      try {
+        await waiter.future.timeout(
+          left < const Duration(milliseconds: 250)
+              ? left
+              : const Duration(milliseconds: 250),
+        );
+      } on TimeoutException {
+        _externalProbeWaiters.remove(waiter);
+      } finally {
+        if (manualProbe != null) _manualProbeCancels.remove(cancelWait);
+      }
+    }
+    _checkGeneration(generation, manualProbe);
+    _externalProbeActive++;
+    for (final k in keys) {
+      _externalProbeKeyCounts[k] = (_externalProbeKeyCounts[k] ?? 0) + 1;
+    }
+    void releaseLocal() {
+      if (_externalProbeActive > 0) _externalProbeActive--;
+      for (final k in keys) {
+        final next = (_externalProbeKeyCounts[k] ?? 1) - 1;
+        if (next <= 0) {
+          _externalProbeKeyCounts.remove(k);
+        } else {
+          _externalProbeKeyCounts[k] = next;
+        }
+      }
+      final waiters = _externalProbeWaiters.toList();
+      _externalProbeWaiters.clear();
+      for (final w in waiters) {
+        if (!w.isCompleted) w.complete();
+      }
+    }
+
+    String? coreSession;
+    String? permitId;
+    try {
+      final session = _coreSessionId;
+      final target = session == null
+          ? null
+          : _externalProbeTarget(catalog, nodeId, keys);
+      if (_state == 'connected' && session != null && target != null) {
+        final ttlMs = (timeout.inMilliseconds + 10000).clamp(5000, 120000);
+        final priority = automatic ? 'background' : 'normal';
+        final useExtraKeys =
+            target['group'] == null &&
+            target['outboundTag'] != _corePrimaryOutboundTag &&
+            keys.isNotEmpty;
+        for (;;) {
+          _checkGeneration(generation, manualProbe);
+          if (deadline != null && _now >= deadline) {
+            throw desktopError('deadline');
+          }
+          if (_state != 'connected' || _coreSessionId != session) {
+            break;
+          }
+          final leftMs = queueDeadline.difference(DateTime.now()).inMilliseconds;
+          if (leftMs <= 0) throw desktopError('probe_queue_timeout');
+          // Keep each reserveProbeStart slice short so releaseProbeStart and
+          // session control commands never deadlock behind a queued waiter.
+          final sliceMs = min(100, leftMs);
+          try {
+            final res = await _reserveProbeStartLive({
+              'session': session,
+              'networkGeneration': _coreNetworkGeneration,
+              'target': target,
+              if (useExtraKeys) 'keys': keys,
+              'priority': priority,
+              'ttlMs': ttlMs,
+              'maxQueueWaitMs': sliceMs,
+            });
+            if (res['permitId'] case final String id when id.isNotEmpty) {
+              coreSession = session;
+              permitId = id;
+            }
+            break;
+          } on PlatformException catch (error) {
+            if (error.code == 'probe_queue_timeout' ||
+                error.code == 'probe_rate_limited') {
+              if (DateTime.now().isAfter(queueDeadline)) {
+                rethrow;
+              }
+              await Future<void>.delayed(const Duration(milliseconds: 50));
+              continue;
+            }
+            if (error.code == 'probe_network_changed') {
+              // Refresh against latest network generation once if still connected.
+              if (_state == 'connected' && _coreSessionId == session) {
+                continue;
+              }
+              rethrow;
+            }
+            if (error.code == 'policy_session_changed' ||
+                error.code == 'probe_scheduler_closed' ||
+                error.code == 'policy_invalid') {
+              // Core stopped or does not expose the target; local cap still applies.
+              break;
+            }
+            rethrow;
+          }
+        }
+      }
+    } on Object {
+      releaseLocal();
+      rethrow;
+    }
+
+    var released = false;
+    return () async {
+      if (released) return;
+      released = true;
+      try {
+        if (coreSession != null && permitId != null) {
+          await _releaseProbeStartLive(coreSession, permitId);
+        }
+      } finally {
+        releaseLocal();
+      }
+    };
   }
 
   Future<int> _directTcpConnect(InternetAddress address, int port, Duration timeout, int generation, int? manualProbe) async {
@@ -392,10 +642,15 @@ extension _ProxyProbes on DesktopProxy {
     }
 
     final target = () async {
-      final config = await _compile(catalog, node);
+      final compiled = await _compileFull(catalog, node);
+      final config = compiled.raw;
       final endpoint = catalogList(
         (await _domainOffCall('profileEndpoints', {
-          'config': jsonDecode(config),
+          if (compiled.policyManifest != null) ...{
+            'configUtf8': config,
+            'policyManifest': compiled.policyManifest,
+          } else
+            'config': jsonDecode(config),
         }))['endpoints'],
       ).where((e) => e['physical'] == true).firstOrNull;
       if (endpoint == null) throw desktopError('invalid_profile');
@@ -493,15 +748,18 @@ extension _ProxyProbes on DesktopProxy {
     }
     // The VPN answers this app's lookups, with Fake DNS addresses that lead
     // nowhere outside it; the core asks a real resolver instead.
+    final useCustomLookup = !identical(_lookupHostFn, InternetAddress.lookup);
     final found =
-        _state == 'connected' && _catalog?.settings.xrayTunEnabled == true
+        !useCustomLookup &&
+            _state == 'connected' &&
+            _catalog?.settings.xrayTunEnabled == true
         ? [
             for (final address
                 in (await _native('lookupHost', {'host': host}, manualProbe: manualProbe))['addresses']!
                     as List)
               InternetAddress(address as String),
           ]
-        : await InternetAddress.lookup(
+        : await _lookupHostFn(
             host,
           ).timeout(const Duration(seconds: 5));
     if (found.isNotEmpty) {
@@ -518,15 +776,21 @@ extension _ProxyProbes on DesktopProxy {
   Future<void> _rememberAddresses(DesktopCatalog catalog) async {
     try {
       final node = catalog.node(catalog.selected!);
-      // With the backups the next tunnel's core may move to.
-      final config = catalogMap(
-        jsonDecode(
-          (await _compileTunnel(catalog, node, _coreBackups(catalog))).raw,
-        ),
+      // With the backups and policy targets the next tunnel's core may dial.
+      final compiled = await _compileTunnel(
+        catalog,
+        node,
+        _coreBackups(catalog),
       );
+      final config = catalogMap(jsonDecode(compiled.raw));
       final endpoints = catalogList(
-        (await DesktopProxy._domainOff(domainPath, 'profileEndpoints', {
-          'config': config,
+        (await _domainOffCall('profileEndpoints', {
+          if (compiled.policyManifest != null) ...{
+            'configUtf8': compiled.raw,
+            'policyManifest': compiled.policyManifest,
+            if (compiled.failover != null) 'failover': compiled.failover,
+          } else
+            'config': config,
         }))['endpoints'],
       ).where((e) => e['physical'] == true).toList();
       final (:mappings, :failed) = await _endpointMappings(
@@ -542,6 +806,7 @@ extension _ProxyProbes on DesktopProxy {
               endpoint,
               DesktopProxy._nodeSettings(catalog, node),
               mapping: mappings[endpoint['addressPath']],
+              optional: true,
             ).then<void>((_) {}, onError: (Object _) {}),
         // A dead tunnel answers nothing; the restart must not wait for it.
       ]).timeout(const Duration(seconds: 3));

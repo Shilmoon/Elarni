@@ -226,17 +226,33 @@ func linuxTunnelConfig(raw []byte, network linuxNetwork, policy *share.WindowsRo
 	if json.Unmarshal(validated, &config) != nil {
 		return nil, errors.New("invalid_vpn_config")
 	}
+	hasPolicy := config["elarniPolicy"] != nil
 	outbounds := config["outbounds"].([]any)
 	for i, entry := range outbounds {
 		outbound := entry.(map[string]any)
 		if outbound["tag"] == "elarni-linux-dns" {
 			return nil, errors.New("invalid_vpn_config")
 		}
+		if ps, _ := outbound["proxySettings"].(map[string]any); ps != nil && ps["tag"] == "elarni-linux-dns" {
+			return nil, errors.New("invalid_vpn_config")
+		}
+		if ss, _ := outbound["streamSettings"].(map[string]any); ss != nil {
+			if so, _ := ss["sockopt"].(map[string]any); so != nil && so["dialerProxy"] == "elarni-linux-dns" {
+				return nil, errors.New("invalid_vpn_config")
+			}
+		}
 		if i == len(outbounds)-1 {
 			outbound["tag"] = "elarni-linux-dns"
 		}
 	}
 	inbounds := config["inbounds"].([]any)
+	for _, entry := range inbounds {
+		if inbound, _ := entry.(map[string]any); inbound != nil {
+			if tag, _ := inbound["tag"].(string); tag == "elarni-linux-dns0" || tag == "elarni-linux-dns1" {
+				return nil, errors.New("invalid_vpn_config")
+			}
+		}
+	}
 	settings := inbounds[0].(map[string]any)["settings"].(map[string]any)
 	settings["autoSystemRoutingTable"] = []string{} // Only the owned policy table captures traffic.
 	dnsAddresses := []string{"127.0.0.1", "::1"}
@@ -260,7 +276,29 @@ func linuxTunnelConfig(raw []byte, network linuxNetwork, policy *share.WindowsRo
 			"port": network.DNSPort, "settings": map[string]any{"address": share.TunDNS4, "port": 53, "network": "tcp,udp"}})
 	}
 	config["inbounds"] = inbounds
-	rules := config["routing"].(map[string]any)["rules"].([]any)
+	routing := config["routing"].(map[string]any)
+	rules := routing["rules"].([]any)
+	for _, entry := range rules[1:] {
+		if rule, _ := entry.(map[string]any); rule != nil && rule["outboundTag"] == "elarni-linux-dns" {
+			return nil, errors.New("invalid_vpn_config")
+		}
+	}
+	if balancers, _ := routing["balancers"].([]any); balancers != nil {
+		for _, entry := range balancers {
+			if b, _ := entry.(map[string]any); b != nil {
+				if b["fallbackTag"] == "elarni-linux-dns" {
+					return nil, errors.New("invalid_vpn_config")
+				}
+				if selectors, _ := b["selector"].([]any); selectors != nil {
+					for _, sel := range selectors {
+						if s, _ := sel.(string); s != "" && strings.HasPrefix("elarni-linux-dns", s) {
+							return nil, errors.New("invalid_vpn_config")
+						}
+					}
+				}
+			}
+		}
+	}
 	dnsRule := rules[0].(map[string]any)
 	dnsRule["outboundTag"] = "elarni-linux-dns"
 	dnsRule["inboundTag"] = dnsTags
@@ -276,12 +314,35 @@ func linuxTunnelConfig(raw []byte, network linuxNetwork, policy *share.WindowsRo
 			}
 			its["elarni-linux-dns"] = its["elarni-windows-dns"]
 			delete(its, "elarni-windows-dns")
-			setRule := set["routing"].(map[string]any)["rules"].([]any)[0].(map[string]any)
+			setRules := set["routing"].(map[string]any)["rules"].([]any)
+			for _, ruleEntry := range setRules[1:] {
+				if rule, _ := ruleEntry.(map[string]any); rule != nil && rule["outboundTag"] == "elarni-linux-dns" {
+					return nil, errors.New("invalid_vpn_config")
+				}
+			}
+			setRule := setRules[0].(map[string]any)
 			setRule["outboundTag"] = "elarni-linux-dns"
 			setRule["inboundTag"] = dnsTags
 		}
 	}
-	return json.Marshal(config)
+	// Recheck outbound count and serialized byte budgets after Linux TUN DNS insertion.
+	if len(outbounds) > share.MaxTunnelOutbounds {
+		if hasPolicy {
+			return nil, share.ErrTunnelBudgetExceeded
+		}
+		return nil, errors.New("invalid_vpn_config")
+	}
+	encoded, err := json.Marshal(config)
+	if err != nil {
+		return nil, errors.New("invalid_vpn_config")
+	}
+	if len(encoded) > share.MaxTunnelConfigBytes {
+		if hasPolicy {
+			return nil, share.ErrTunnelBudgetExceeded
+		}
+		return nil, errors.New("invalid_vpn_config")
+	}
+	return encoded, nil
 }
 
 var errLinuxFirewallUnavailable = errors.New("vpn_firewall_unavailable")

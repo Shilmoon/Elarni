@@ -3,6 +3,8 @@ package share
 import (
 	"encoding/binary"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"reflect"
@@ -1395,4 +1397,74 @@ func TestWindowsTunnelConfigPolicyAndElevationInvariants(t *testing.T) {
 			t.Fatalf("TXT reply = id %d rcode %v answers %d, want empty NOERROR", ans.ID, ans.RCode, len(ans.Answers))
 		}
 	})
+}
+
+func TestWindowsTunnelConfigPostTunDNSBudgetRecheck(t *testing.T) {
+	makeCfg := func(outboundCount int, withPolicy bool, extraPad int) []byte {
+		outbounds := make([]any, 0, outboundCount)
+		for i := range outboundCount {
+			tag := fmt.Sprintf("out-%d", i)
+			if withPolicy && i == 0 {
+				tag = "elarni-policy-block"
+			}
+			outbounds = append(outbounds, map[string]any{
+				"tag":      tag,
+				"protocol": "blackhole",
+			})
+		}
+		cfg := map[string]any{
+			"inbounds": []any{
+				map[string]any{"protocol": "tun", "settings": map[string]any{}},
+				map[string]any{"protocol": "socks", "listen": "127.0.0.1", "port": float64(10890)},
+			},
+			"outbounds": outbounds,
+		}
+		if withPolicy {
+			cfg["elarniPolicy"] = map[string]any{"version": 1, "revision": 1, "blockTag": "elarni-policy-block"}
+		}
+		if extraPad > 0 {
+			ruleTag := "out-0"
+			if withPolicy {
+				ruleTag = "elarni-policy-block"
+			}
+			cfg["routing"] = map[string]any{
+				"rules": []any{
+					map[string]any{"type": "field", "domain": []any{strings.Repeat("a", extraPad)}, "outboundTag": ruleTag},
+				},
+			}
+		}
+		raw, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	// 1022 caller outbounds + 2 inserted TUN DNS outbounds == MaxTunnelOutbounds (1024): allowed.
+	if _, err := WindowsTunnelConfig(makeCfg(MaxTunnelOutbounds-2, true, 0), "elarni-fixture"); err != nil {
+		t.Fatalf("1022 outbounds + 2 TUN DNS rejected: %v", err)
+	}
+	// 1023 caller outbounds + 2 inserted TUN DNS outbounds == 1025 > 1024: policy_budget_exceeded.
+	if _, err := WindowsTunnelConfig(makeCfg(MaxTunnelOutbounds-1, true, 0), "elarni-fixture"); !errors.Is(err, ErrTunnelBudgetExceeded) {
+		t.Fatalf("policy 1023 outbounds err = %v, want ErrTunnelBudgetExceeded", err)
+	}
+	// Legacy config hitting the same post-TUN-DNS outbound cap stays invalid_vpn_config.
+	if _, err := WindowsTunnelConfig(makeCfg(MaxTunnelOutbounds-1, false, 0), "elarni-fixture"); err == nil || err.Error() != "invalid_vpn_config" {
+		t.Fatalf("legacy 1023 outbounds err = %v, want invalid_vpn_config", err)
+	}
+	// Serialized size under 8 MiB before TUN DNS insertion that crosses MaxTunnelConfigBytes
+	// after TUN DNS helper insertion fails closed with ErrTunnelBudgetExceeded / invalid_vpn_config.
+	policyNearCap := makeCfg(2, true, MaxTunnelConfigBytes-512)
+	if len(policyNearCap) > MaxTunnelConfigBytes {
+		t.Fatalf("test fixture already exceeds MaxTunnelConfigBytes before TUN insertion: %d", len(policyNearCap))
+	}
+	if _, err := WindowsTunnelConfig(policyNearCap, "elarni-fixture"); !errors.Is(err, ErrTunnelBudgetExceeded) {
+		t.Fatalf("policy oversized post-TUN-DNS err = %v, want ErrTunnelBudgetExceeded", err)
+	}
+	legacyNearCap := makeCfg(2, false, MaxTunnelConfigBytes-512)
+	if len(legacyNearCap) > MaxTunnelConfigBytes {
+		t.Fatalf("legacy fixture already exceeds MaxTunnelConfigBytes before TUN insertion: %d", len(legacyNearCap))
+	}
+	if _, err := WindowsTunnelConfig(legacyNearCap, "elarni-fixture"); err == nil || err.Error() != "invalid_vpn_config" {
+		t.Fatalf("legacy oversized post-TUN-DNS err = %v, want invalid_vpn_config", err)
+	}
 }

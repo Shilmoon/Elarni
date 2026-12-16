@@ -665,7 +665,7 @@ func TestVPNStartForgetsTheLastTunnelsFailoverStatus(t *testing.T) {
 func TestReloadWithOtherFailoverServersNeedsARestart(t *testing.T) {
 	for name, next := range map[string]*xray.FailoverSpec{"another list": testFailoverSpec("a", "c"), "none": nil} {
 		running := vpnCommand{vpnHandshake: vpnHandshake{Version: 1, Config: testVPNConfig, Failover: testFailoverSpec("a", "b")}}
-		err := reloadVPNTunnel(&running, vpnCommand{vpnHandshake: vpnHandshake{Version: 1, Action: "reload", Config: testVPNConfig, Failover: next}}, "elarni-test")
+		_, err := reloadVPNTunnel(&running, vpnCommand{vpnHandshake: vpnHandshake{Version: 1, Action: "reload", Config: testVPNConfig, Failover: next}}, "elarni-test")
 		if !errors.Is(err, xray.ErrRestartNeeded) || reloadCode(err) != "vpn_reload_restart" {
 			t.Errorf("a reload with %s: %v", name, err)
 		}
@@ -797,4 +797,38 @@ func TestPreStartGuardOrderingAndFailureLifecycle(t *testing.T) {
 			t.Fatalf("abandoned registered hook: err=%v called=%d installed=%v", err, called, pre.guard.installed)
 		}
 	})
+}
+
+func TestWindowsVPNPolicyCommandAndRequestValidation(t *testing.T) {
+	// Valid control command passes readVPNCommand; disallowed method, assets, or config fail closed.
+	var goodBuf bytes.Buffer
+	if err := writeFrame(&goodBuf, vpnHandshake{Version: 1, Action: "control", Method: "readPolicyGroups", Payload: json.RawMessage(`{}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if cmd, err := readVPNCommand(&goodBuf); err != nil || cmd.Action != "control" || cmd.Method != "readPolicyGroups" {
+		t.Fatalf("valid control readVPNCommand = %+v, %v", cmd, err)
+	}
+	for name, bad := range map[string]vpnHandshake{
+		"disallowed method":   {Version: 1, Action: "control", Method: "importClientProfiles", Payload: json.RawMessage(`{}`)},
+		"control with config": {Version: 1, Action: "control", Method: "readPolicyGroups", Config: testVPNConfig},
+		"control with assets": {Version: 1, Action: "control", Method: "readPolicyGroups", Assets: map[string]int{"geoip.dat": 1}},
+		"oversized payload":   {Version: 1, Action: "control", Method: "selectPolicyMember", Payload: json.RawMessage(`"` + strings.Repeat("a", maxControlPayloadBytes+1) + `"`)},
+		"start with method":   {Version: 1, Action: "", Method: "readPolicyGroups", Config: testVPNConfig},
+	} {
+		var buf bytes.Buffer
+		_ = writeFrame(&buf, bad)
+		if _, err := readVPNCommand(&buf); err == nil {
+			t.Errorf("%s: accepted invalid VPN control command", name)
+		}
+	}
+	// Policy-marked VPN start without manifest fails closed before elevation.
+	markedCfg, _ := json.Marshal(map[string]any{
+		"inbounds":     []any{map[string]any{"protocol": "tun"}, map[string]any{"protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
+		"outbounds":    []any{map[string]any{"tag": "elarni-policy-block", "protocol": "blackhole"}},
+		"elarniPolicy": map[string]any{"version": 1, "revision": 1, "blockTag": "elarni-policy-block"},
+	})
+	payload, _ := json.Marshal(map[string]any{"configJSON": string(markedCfg)})
+	if _, err := readVPNRequest(payload); err == nil || err.Error() != "policy_invalid" {
+		t.Fatalf("readVPNRequest without policyManifest = %v, want policy_invalid", err)
+	}
 }

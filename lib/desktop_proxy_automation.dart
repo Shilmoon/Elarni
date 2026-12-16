@@ -248,7 +248,352 @@ extension _ProxyAutomation on DesktopProxy {
     // names; gone while the next start runs, and after Disconnect.
     if (_listenerFailure case final failure?)
       'listener': {'port': failure.port, 'reason': failure.reason},
+    if (_state == 'connected' && _policyGroupsSnapshot != null)
+      'policyGroups': _translatePolicyGroupsSnapshot(_policyGroupsSnapshot!),
   };
+
+  // F3 background retry backoff + protected repair for existing policy members
+  // that failed DNS resolution at startup on a stable network. Never mutates
+  // catalog membership, never resurrects removed/superseded members, and
+  // cancels/invalidates obsolete completions on network move, session
+  // stop/restart, or catalog revision change.
+  Future<void> _policyRepairTick() async {
+    final repair = _policyRepair;
+    if (_disposed ||
+        _policyRepairBusy ||
+        repair == null ||
+        repair.unresolvedPaths.isEmpty ||
+        _state != 'connected' ||
+        _operation != null ||
+        _disconnecting != null ||
+        _catalog == null ||
+        _storageLost ||
+        _automation.sleeping ||
+        _now < repair.nextRetryAt) {
+      return;
+    }
+    final token = _policyRepairToken;
+    final sessionId = repair.sessionId;
+    final generation = repair.generation;
+    final pathEpoch = repair.pathEpoch;
+    final catalog = _catalog!;
+    bool isObsolete() =>
+        _disposed ||
+        _state != 'connected' ||
+        _policyRepair != repair ||
+        _policyRepairToken != token ||
+        _coreSessionId != sessionId ||
+        _generation != generation ||
+        _pathEpoch != pathEpoch ||
+        _catalog == null ||
+        !_ProxyCatalog._policyMembershipMatchesCatalog(repair, _catalog!);
+
+    if (isObsolete()) {
+      if (_policyRepair == repair) _policyRepair = null;
+      return;
+    }
+    _policyRepairBusy = true;
+    try {
+      final newlyResolved = <String, String>{};
+      final paths = repair.unresolvedPaths.toList();
+      final fallbackNode = catalog.findNodeById(repair.server) != null
+          ? catalog.node(repair.server)
+          : null;
+      if (fallbackNode == null) {
+        if (_policyRepair == repair) _policyRepair = null;
+        return;
+      }
+      await Future.wait([
+        for (final path in paths)
+          () async {
+            final endpoint = repair.endpointMeta[path];
+            if (endpoint == null) return;
+            final nodeId = repair.endpointNodeIds[path];
+            final targetNode =
+                nodeId != null && catalog.findNodeById(nodeId) != null
+                ? catalog.node(nodeId)
+                : fallbackNode;
+            try {
+              final addrs = await _endpointAddresses(
+                endpoint,
+                DesktopProxy._nodeSettings(catalog, targetNode),
+                mapping: repair.endpointMappings[path],
+                optional: true,
+              );
+              if (addrs.isNotEmpty) newlyResolved[path] = addrs.first.address;
+            } on Object {
+              // Still unresolved; keep on backoff.
+            }
+          }(),
+      ]);
+      if (isObsolete()) return;
+      if (newlyResolved.isEmpty) {
+        repair.failures++;
+        final baseSec = _policyRepairBaseBackoff.inMilliseconds / 1000;
+        final maxSec = max(baseSec, 300.0);
+        final shift = min(repair.failures, 4);
+        final delay = min(maxSec, baseSec * (1 << shift));
+        repair.nextRetryAt = _now + delay;
+        return;
+      }
+      // Rebuild prepared config + manifest from the immutable compiled raw
+      // config/manifest so already-resolved endpoints stay untouched.
+      final nextResolved = <String, String>{
+        ...repair.resolvedEndpoints,
+        ...newlyResolved,
+      };
+      final remainingUnresolved = repair.unresolvedPaths.difference(
+        newlyResolved.keys.toSet(),
+      );
+      final stillUnavailable = <String>[
+        ...repair.staticUnavailable,
+        ...remainingUnresolved,
+      ];
+      final prepared = await _domainOffCall('prepareConfig', {
+        'configUtf8': repair.rawConfig,
+        'policyManifest': repair.rawManifest,
+        if (repair.failoverCompiled != null)
+          'failover': repair.failoverCompiled,
+        'resolved': nextResolved,
+        'unavailable': stillUnavailable,
+        'pin': catalog.settings.resolveServer,
+        'pinHosts': {
+          for (final entry in repair.endpointMeta.entries)
+            if (repair.endpointMappings.containsKey(entry.key))
+              entry.value['host'],
+        }.toList(),
+      });
+      if (isObsolete()) return;
+      if (prepared['readiness'] case final Map readiness
+          when readiness['defaultReady'] == false) {
+        return;
+      }
+      final nextDigest = prepared['preparationDigest'] as String? ?? '';
+      if (nextDigest.isNotEmpty && nextDigest == repair.preparedDigest) {
+        repair.resolvedEndpoints
+          ..clear()
+          ..addAll(nextResolved);
+        repair.unresolvedPaths
+          ..clear()
+          ..addAll(remainingUnresolved);
+        if (repair.unresolvedPaths.isEmpty) _policyRepair = null;
+        return;
+      }
+      if (prepared['configUtf8'] is! String ||
+          prepared['policyManifest'] is! Map) {
+        return;
+      }
+      final nextConfigMap = catalogMap(
+        jsonDecode(prepared['configUtf8']! as String),
+      );
+      final nextManifest = catalogMap(prepared['policyManifest']);
+      final currentRev =
+          (_policyGroupsSnapshot?['revision'] as num?)?.toInt() ??
+          repair.revision;
+      final nextRev = max(
+        currentRev + 1,
+        ((nextManifest['revision'] as num?)?.toInt() ?? 0) + 1,
+      );
+      if (nextConfigMap['elarniPolicy'] is Map) {
+        final marker = catalogMap(nextConfigMap['elarniPolicy']);
+        marker['revision'] = nextRev;
+        nextConfigMap['elarniPolicy'] = marker;
+      }
+      final nextConfigUtf8 = jsonEncode(nextConfigMap);
+      nextManifest['revision'] = nextRev;
+      nextManifest['configDigest'] = sha256
+          .convert(utf8.encode(nextConfigUtf8))
+          .toString();
+      if (catalog.settings.xrayTunEnabled) {
+        await _recheckPostTunBudget(nextConfigUtf8, nextConfigMap);
+      }
+      if (isObsolete()) return;
+      // Acquire operation slot so reload / fallback core switch never races
+      // with user edits or disconnect.
+      if (_operation != null || _disconnecting != null) {
+        repair.nextRetryAt = _now + 1;
+        return;
+      }
+      final done = _operation = Completer<void>();
+      try {
+        if (isObsolete()) return;
+        final readyForRepair = (
+          config: nextConfigUtf8,
+          server: repair.server,
+          backups: repair.backups,
+          failover: repair.backups.isEmpty
+              ? null
+              : DesktopAutomation.corePlan(
+                  prepared: nextConfigMap,
+                  compiled: repair.failoverCompiled,
+                  selected: repair.server,
+                  backups: repair.backups,
+                  targets: catalogList(
+                    catalogMap(catalog.data['automation'])['targets'],
+                  ),
+                  transfers: _transferTargets,
+                ),
+          policyManifest: nextManifest,
+          policyFallback: null,
+          policyLatency: null,
+          policySlotMap: repair.slotMap,
+          policyServerNodes: repair.serverNodes,
+          primaryTag: _corePrimaryOutboundTag,
+          neutralTag: _coreNeutralOutboundTag,
+          repairSeed: null,
+        );
+        var applied = false;
+        try {
+          final snap = await _applyPolicyReloadLive(
+            catalog: catalog,
+            ready: readyForRepair,
+            session: sessionId,
+            expectedRevision: currentRev,
+          );
+          if (isObsolete()) return;
+          _runningPolicyManifest = nextManifest;
+          if (snap.containsKey('groups')) {
+            _policyGroupsSnapshot = snap;
+            _runningPolicyRevision =
+                (snap['revision'] as num?)?.toInt() ?? nextRev;
+          } else {
+            _runningPolicyRevision = nextRev;
+          }
+          repair.revision = _runningPolicyRevision ?? nextRev;
+          repair.resolvedEndpoints
+            ..clear()
+            ..addAll(nextResolved);
+          repair.unresolvedPaths
+            ..clear()
+            ..addAll(remainingUnresolved);
+          repair.preparedDigest = nextDigest;
+          repair.failures = 0;
+          if (repair.unresolvedPaths.isEmpty) {
+            _policyRepair = null;
+          } else {
+            repair.nextRetryAt =
+                _now + _policyRepairBaseBackoff.inMilliseconds / 1000;
+          }
+          applied = true;
+        } on PlatformException catch (error) {
+          if (error.code != 'vpn_reload_restart') {
+            repair.failures++;
+            final baseSec = _policyRepairBaseBackoff.inMilliseconds / 1000;
+            final delay = min(max(baseSec, 300.0), baseSec * (1 << min(repair.failures, 4)));
+            repair.nextRetryAt = _now + delay;
+            return;
+          }
+        }
+        if (!applied && !isObsolete()) {
+          // Reload refused as restart-needed (never relax routingDiff): fall
+          // back to a protected core switch with pre-stop validateConfig and
+          // Kill Switch hold, rolling back cleanly if startup fails.
+          final validation = await _native('validateConfig', {
+            'configJSON': nextConfigUtf8,
+            'policyManifest': nextManifest,
+            ...DesktopProxy._runtimeAssets(catalog),
+          });
+          if (validation['valid'] != true || isObsolete()) return;
+          final hold = catalog.settings.xrayTunEnabled;
+          await _stopProcess(hold: hold);
+          if (_disposed || _generation != generation) return;
+          try {
+            await _start(catalog, generation, prepared: readyForRepair);
+            if (remainingUnresolved.isNotEmpty && _coreSessionId != null) {
+              _policyRepair = _PolicyRepairState(
+                sessionId: _coreSessionId!,
+                revision: _runningPolicyRevision ?? nextRev,
+                pathEpoch: _pathEpoch,
+                generation: generation,
+                server: repair.server,
+                backups: repair.backups,
+                rawConfig: repair.rawConfig,
+                rawManifest: repair.rawManifest,
+                failoverCompiled: repair.failoverCompiled,
+                resolvedEndpoints: nextResolved,
+                unresolvedPaths: remainingUnresolved,
+                staticUnavailable: repair.staticUnavailable,
+                endpointMeta: repair.endpointMeta,
+                endpointMappings: repair.endpointMappings,
+                endpointNodeIds: repair.endpointNodeIds,
+                slotMap: repair.slotMap,
+                serverNodes: repair.serverNodes,
+                preparedDigest: nextDigest,
+                nextRetryAt:
+                    _now + _policyRepairBaseBackoff.inMilliseconds / 1000,
+              );
+            }
+            applied = true;
+          } on Object {
+            await _stopProcess(hold: hold);
+            if (!_disposed && _generation == generation) {
+              try {
+                await _start(catalog, generation);
+              } on Object {
+                _state = 'failed';
+              }
+            }
+          }
+        }
+        if (applied && _state == 'connected' && _coreSessionId != null) {
+          // Trigger ordinary eligibility check on recovered automatic groups.
+          final recoveredGroups = <int>{};
+          for (final path in newlyResolved.keys) {
+            final meta = repair.endpointMeta[path];
+            if (meta?['memberSlots'] case final List slots) {
+              for (final item in slots) {
+                if (item is Map && item['group'] is num) {
+                  recoveredGroups.add((item['group']! as num).toInt());
+                }
+              }
+            }
+          }
+          final bySlot = {
+            for (final info in _runningPolicySlotMap.values) info.slot: info,
+          };
+          final activeSession = _coreSessionId!;
+          final activeRev =
+              (_policyGroupsSnapshot?['revision'] as num?)?.toInt() ??
+              _runningPolicyRevision ??
+              0;
+          for (final gSlot in recoveredGroups) {
+            final info = bySlot[gSlot];
+            if (info == null ||
+                (info.strategy != 'fallback' && info.strategy != 'url-test')) {
+              continue;
+            }
+            try {
+              final checked = await _checkPolicyGroupLive(
+                session: activeSession,
+                revision: activeRev,
+                groupSlot: gSlot,
+              );
+              _policyGroupsSnapshot = checked;
+            } on Object {
+              // Background controllers continue probing on their schedule.
+            }
+          }
+          if (!_disposed) _stateListener?.call();
+        }
+      } finally {
+        _operation = null;
+        done.complete();
+      }
+    } on Object {
+      if (_policyRepair == repair) {
+        repair.failures++;
+        final baseSec = _policyRepairBaseBackoff.inMilliseconds / 1000;
+        final delay = min(
+          max(baseSec, 300.0),
+          baseSec * (1 << min(repair.failures, 4)),
+        );
+        repair.nextRetryAt = _now + delay;
+      }
+    } finally {
+      _policyRepairBusy = false;
+      _scheduleAutomation();
+    }
+  }
 
   // Whether the running core changes servers by itself and still has one to
   // try. Then it is the one that leaves a failed server, at once and without

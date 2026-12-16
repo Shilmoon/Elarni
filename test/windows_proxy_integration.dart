@@ -13494,4 +13494,102 @@ child.stdin.close(); child.wait(timeout=10)
     addTearDown(missingLib.dispose);
     await expectLater(missingLib.control.routingLists(), codeIs('native_unavailable'));
   });
+
+  test('long-lived proxy policy IPC switches live manual group without core restart and survives helper crash', () async {
+    final port = Uri.parse(profile).port;
+    final subA = (await backend.control.importClientProfiles(
+      content: 'vless://$userID@127.0.0.1:$port?encryption=none&security=none&type=tcp#Primary',
+    )).snapshot.subscriptions.single;
+    final primaryId = subA.nodes.single.id;
+    final subB = (await backend.control.importClientProfiles(
+      content:
+          'vless://$userID@127.0.0.1:$port?encryption=none&security=none&type=tcp#MemberA\n'
+          'vless://$userID@127.0.0.1:$port?encryption=none&security=none&type=tcp#MemberB',
+    )).snapshot.subscriptions.last;
+    final memAId = subB.nodes[0].id;
+    final memBId = subB.nodes[1].id;
+    await backend.control.selectNode(primaryId);
+
+    final createdGroup = await backend.request('createPolicyGroup', {
+      'name': 'Live Group',
+      'strategy': 'select',
+      'members': [
+        {'id': 'mA', 'server': {'subscriptionId': subB.id, 'nodeId': memAId}},
+        {'id': 'mB', 'server': {'subscriptionId': subB.id, 'nodeId': memBId}},
+      ],
+      'selectedMemberId': 'mA',
+    });
+    final groupId = catalogMap(createdGroup['group'])['id']! as String;
+    final routes = await backend.control.importRouting(
+      jsonEncode({
+        'Name': 'Live Policy',
+        'RouteOrder': 'block-direct-proxy',
+        'RemoteDNSType': 'DoU',
+        'RemoteDNSIP': '1.1.1.1',
+        'DomesticDNSType': 'DoU',
+        'DomesticDNSIP': '8.8.8.8',
+      }),
+    );
+    final routeId = routes.profiles.single.id;
+    await backend.request('updateRoutingPolicy', {
+      'id': routeId,
+      'policy': {
+        'version': 1,
+        'rules': [
+          {'kind': 'builtin', 'action': 'block'},
+          {'kind': 'builtin', 'action': 'direct'},
+          {'kind': 'builtin', 'action': 'proxy'},
+          {
+            'kind': 'custom',
+            'id': 'rule-live',
+            'domains': ['full:policy.example'],
+            'target': {'kind': 'group', 'groupId': groupId},
+          },
+        ],
+      },
+    });
+    await backend.control.assignRoutingProfile(subA.id, routeId);
+
+    coreMethods = <String>[];
+    await backend.control.connect();
+    final runCountAfterConnect = coreMethods!.where((m) => m == 'runXrayFromJson').length;
+    expect(runCountAfterConnect, 1);
+
+    final initialSnap = await backend.request('readPolicyGroups');
+    expect(initialSnap['active'], isTrue);
+    expect('$initialSnap', isNot(contains('elarni-policy-')));
+    expect(catalogList(initialSnap['groups']).single['activeMemberId'], 'mA');
+
+    // Live manual selection uses IPC without relaunching elarni-core.
+    await backend.request('selectPolicyMember', {'id': groupId, 'memberId': 'mB'});
+    expect(coreMethods!.where((m) => m == 'runXrayFromJson').length, runCountAfterConnect);
+    expect(coreMethods, contains('selectPolicyMember'));
+    final switchedSnap = await backend.request('readPolicyGroups');
+    expect(catalogList(switchedSnap['groups']).single['activeMemberId'], 'mB');
+
+    // External probe goes through live session reserveProbeStart/releaseProbeStart.
+    final ping = await backend.request('pingNode', {
+      'nodeId': memBId,
+      'protocol': 'proxy',
+      'url': 'http://127.0.0.1:${target.port}/fixture',
+      'method': 'GET',
+      'mode': 'default',
+      'timeout': 5,
+    });
+    expect(ping['status'], 'success');
+    expect(coreMethods, contains('reserveProbeStart'));
+    expect(coreMethods, contains('releaseProbeStart'));
+
+    // Killing the helper transitions cleanly to failed and clears live policy session.
+    lastProcess!.kill();
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect((await backend.request('state'))['state'], 'failed');
+    expect((await backend.request('readPolicyGroups'))['active'], isFalse);
+
+    // Reconnect restores the saved member B choice on the fresh session.
+    await backend.control.connect();
+    final restoredSnap = await backend.request('readPolicyGroups');
+    expect(restoredSnap['active'], isTrue);
+    expect(catalogList(restoredSnap['groups']).single['activeMemberId'], 'mB');
+  });
 }

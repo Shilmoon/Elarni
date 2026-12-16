@@ -51,12 +51,19 @@ type vpnRequest struct {
 	RoutePolicy       *share.WindowsRoutePolicy `json:"routePolicy"`
 	RecordDiagnostics bool                      `json:"recordDiagnostics"`
 	// The servers the core changes between by itself (failover.go); none without it.
-	Failover *xray.FailoverSpec `json:"failover,omitempty"`
+	Failover         *xray.FailoverSpec       `json:"failover,omitempty"`
+	PolicyManifest   json.RawMessage          `json:"policyManifest,omitempty"`
+	PolicyFallback   *xray.PolicyFallbackSpec `json:"policyFallback,omitempty"`
+	PolicyLatency    *xray.PolicyLatencySpec  `json:"policyLatency,omitempty"`
+	PolicySession    string                   `json:"policySession,omitempty"`
+	ExpectedRevision uint64                   `json:"expectedRevision,omitempty"`
 }
 type linuxCommand struct {
-	// start, stop and reload come from the broker; pause goes only from the supervisor to its
+	// start, stop, reload and control come from the broker; pause goes only from the supervisor to its
 	// worker, whose firewall keeper then stops, before the supervisor removes the firewall.
-	Action string `json:"action"`
+	Action  string          `json:"action"`
+	Method  string          `json:"method,omitempty"`
+	Payload json.RawMessage `json:"payload,omitempty"`
 	// Hold marks a stop the app follows with another start: with Block traffic without
 	// VPN the kill switch stays in place between the two tunnels.
 	Hold bool `json:"hold,omitempty"`
@@ -112,6 +119,11 @@ type linuxReply struct {
 	PathGeneration *uint64 `json:"pathGeneration,omitempty"`
 	// "ready" is the VPN service's first frame on a connection it admitted (service_linux.go).
 	Service string `json:"service,omitempty"`
+	// Policy runtime identity, snapshot updates, and in-session control replies.
+	Session           string                     `json:"session,omitempty"`
+	NetworkGeneration *uint64                    `json:"networkGeneration,omitempty"`
+	Policy            *xray.PolicyGroupsSnapshot `json:"policy,omitempty"`
+	Data              json.RawMessage            `json:"data,omitempty"`
 }
 
 // linuxChild is a root supervisor: a pkexec process, or a connection to one the VPN service started.
@@ -166,7 +178,18 @@ func linuxWriteFrame(writer io.Writer, value any) error {
 }
 func linuxReadCommand(reader io.Reader) (linuxCommand, error) {
 	var command linuxCommand
-	if linuxReadFrame(reader, &command) != nil || (command.Action != "start" && command.Action != "stop" && command.Action != "reload" && command.Action != "pause") || len(command.AssetSizes) > 2 {
+	if linuxReadFrame(reader, &command) != nil || (command.Action != "start" && command.Action != "stop" && command.Action != "reload" && command.Action != "pause" && command.Action != "control") || len(command.AssetSizes) > 2 {
+		return command, errors.New("invalid_request")
+	}
+	if command.Action == "control" {
+		if !slices.Contains(vpnControlMethods, command.Method) || len(command.Payload) > maxControlPayloadBytes ||
+			len(command.AssetSizes) > 0 || command.Request.Config != "" || len(bytes.TrimSpace(command.Request.PolicyManifest)) > 0 {
+			return command, errors.New("invalid_request")
+		}
+		command.assets = map[string][]byte{}
+		return command, nil
+	}
+	if command.Method != "" || len(command.Payload) > 0 {
 		return command, errors.New("invalid_request")
 	}
 	command.assets = map[string][]byte{}
@@ -207,8 +230,17 @@ func validLinuxRequest(request vpnRequest) error {
 	if err := validLinuxLimits(request); err != nil {
 		return err
 	}
-	_, err := linuxTunnelConfig([]byte(request.Config), linuxNetwork{Name: "rvvalidate", DNSPort: 5353}, request.RoutePolicy)
-	return err
+	hasManifest := len(bytes.TrimSpace(request.PolicyManifest)) > 0 && !bytes.Equal(bytes.TrimSpace(request.PolicyManifest), []byte("null"))
+	if err := validatePolicySpecs(hasManifest, request.PolicyFallback, request.PolicyLatency); err != nil {
+		return errors.New(tunnelConfigErrorCode(err))
+	}
+	_, _, err := prepareTunnelConfigWithPolicy(request.Config, request.PolicyManifest, func(raw []byte) ([]byte, error) {
+		return linuxTunnelConfig(raw, linuxNetwork{Name: "rvvalidate", DNSPort: 5353}, request.RoutePolicy)
+	})
+	if err != nil {
+		return errors.New(tunnelConfigErrorCode(err))
+	}
+	return nil
 }
 
 // validLinuxLimits checks what building the tunnel config does not.
@@ -272,9 +304,10 @@ func (child *linuxChild) read(output io.Reader, shut func(), finish func() error
 		if linuxReadFrame(output, &reply) != nil {
 			break
 		}
-		// Metrics, log lines, connections, the failover's status, the path generation and a tunnel loss are events,
-		// not replies.
-		if reply.Metrics != nil || len(reply.Logs) > 0 || reply.Connections != nil || reply.Failover != nil || reply.Lost || reply.PathGeneration != nil {
+		// Metrics, log lines, connections, the failover's status, policy updates, the path generation
+		// and a tunnel loss are events, not replies.
+		policyPush := reply.Policy != nil && !reply.Ready && reply.Error == "" && len(reply.Data) == 0
+		if reply.Metrics != nil || len(reply.Logs) > 0 || reply.Connections != nil || reply.Failover != nil || reply.Lost || reply.PathGeneration != nil || policyPush {
 			if reply.Lost {
 				child.up.Store(false)
 			}
@@ -352,7 +385,13 @@ func (child *linuxChild) request(command linuxCommand, timeout time.Duration) (l
 			return linuxReply{}, errors.New("vpn_failed")
 		}
 		if !reply.Ready {
-			// Typed stage codes from the root helper never carry config or paths.
+			// Typed stage and policy codes from the root helper never carry config or paths.
+			if code := policyErrorFromText(reply.Error); code != "" {
+				return reply, errors.New(code)
+			}
+			if reply.Error == "invalid_vpn_config" {
+				return reply, errors.New(reply.Error)
+			}
 			if strings.HasPrefix(reply.Error, "vpn_") && len(reply.Error) < 96 {
 				return reply, errors.New(reply.Error)
 			}
@@ -441,6 +480,9 @@ func startVPN(payload json.RawMessage) (any, error) {
 			if reply.Failover != nil || reply.Lost {
 				relayFailover(reply.Failover)
 			}
+			if reply.Policy != nil || reply.Lost {
+				relayPolicy(reply.Policy)
+			}
 		}
 	}
 	linuxBroker.Lock()
@@ -472,6 +514,7 @@ func startVPN(payload json.RawMessage) (any, error) {
 	linuxBroker.Unlock()
 	// The last tunnel's selector went with it.
 	relayFailover(nil)
+	relayPolicy(nil)
 	reply, err := child.request(linuxCommand{Action: "start", Request: request, assets: assets}, 110*time.Second)
 	if err != nil {
 		// A supervisor that answered failed only this tunnel and waits for the next connect.
@@ -485,7 +528,20 @@ func startVPN(payload json.RawMessage) (any, error) {
 		}
 		return nil, err
 	}
-	return map[string]any{"adapter": reply.Adapter, "helperPid": reply.PID}, nil
+	if reply.Policy != nil {
+		relayPolicy(reply.Policy)
+	}
+	result := map[string]any{"adapter": reply.Adapter, "helperPid": reply.PID}
+	if reply.Session != "" {
+		result["session"] = reply.Session
+	}
+	if reply.NetworkGeneration != nil {
+		result["networkGeneration"] = *reply.NetworkGeneration
+	}
+	if reply.Policy != nil {
+		result["policy"] = reply.Policy
+	}
+	return result, nil
 }
 
 // reloadVPN hands the running tunnel another configuration. vpn_reload_restart says the tunnel
@@ -505,7 +561,7 @@ func reloadVPN(payload json.RawMessage) (any, error) {
 		return nil, errors.New(reloadCode(xray.ErrRestartNeeded))
 	}
 	reply, err := child.request(linuxCommand{Action: "reload", Request: request}, reloadWait+10*time.Second)
-	if err != nil && strings.HasPrefix(err.Error(), "vpn_reload_") {
+	if err != nil && (strings.HasPrefix(err.Error(), "vpn_reload_") || policyErrorFromText(err.Error()) != "") {
 		// The supervisor answered, with no tunnel to reload: it lives on for the next start.
 		return nil, err
 	}
@@ -515,9 +571,55 @@ func reloadVPN(payload json.RawMessage) (any, error) {
 		return nil, errors.New("vpn_failed")
 	}
 	if reply.Error != "" {
+		if code := policyErrorFromText(reply.Error); code != "" {
+			return nil, errors.New(code)
+		}
 		return nil, errors.New(reply.Error)
 	}
+	if reply.Policy != nil {
+		relayPolicy(reply.Policy)
+		return reply.Policy, nil
+	}
 	return map[string]any{}, nil
+}
+
+// controlVPN runs one allowlisted in-session policy, probe-scheduler, or read command through
+// the supervisor to the active root worker without recreating the TUN or policy routing.
+func controlVPN(method string, payload json.RawMessage) (any, error) {
+	if !slices.Contains(vpnControlMethods, method) || len(payload) > maxControlPayloadBytes {
+		return nil, errors.New("policy_invalid")
+	}
+	linuxBroker.Lock()
+	child := linuxBroker.child
+	linuxBroker.Unlock()
+	if child == nil || !child.up.Load() {
+		return nil, errors.New("policy_session_changed")
+	}
+	wait := 8 * time.Second
+	switch method {
+	case "reserveProbeStart":
+		wait = xray.MaxExternalQueueWait + 5*time.Second
+	case "checkPolicyGroup":
+		wait = reloadWait
+	}
+	reply, err := child.request(linuxCommand{Action: "control", Method: method, Payload: payload}, wait)
+	if err != nil {
+		if code := policyErrorFromText(err.Error()); code != "" {
+			return nil, errors.New(code)
+		}
+		_ = platformStop()
+		return nil, errors.New("vpn_failed")
+	}
+	if reply.Error != "" {
+		if code := policyErrorFromText(reply.Error); code != "" {
+			return nil, errors.New(code)
+		}
+		return nil, errors.New("policy_invalid")
+	}
+	if len(reply.Data) == 0 {
+		return map[string]any{}, nil
+	}
+	return reply.Data, nil
 }
 
 func stopVPN(payload json.RawMessage) (any, error) {
@@ -604,6 +706,7 @@ func platformStop() error {
 	linuxBroker.path = nil
 	linuxBroker.Unlock()
 	relayFailover(nil)
+	relayPolicy(nil)
 	if child != nil {
 		return child.stop()
 	}
@@ -953,19 +1056,51 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 				}
 				continue
 			}
+			if command.Action == "control" {
+				if !slices.Contains(vpnControlMethods, command.Method) || len(command.Payload) > maxControlPayloadBytes {
+					_ = send(linuxReply{Error: "invalid_vpn_request"})
+					return 1
+				}
+				reply := linuxReply{Error: "policy_session_changed"}
+				if worker != nil {
+					reply = linuxReply{Ready: true, Adapter: network.Name, PID: os.Getpid()}
+					wait := 6 * time.Second
+					switch command.Method {
+					case "reserveProbeStart":
+						wait = xray.MaxExternalQueueWait + 3*time.Second
+					case "checkPolicyGroup":
+						wait = reloadWait
+					}
+					if answer, err := worker.request(linuxCommand{Action: "control", Method: command.Method, Payload: command.Payload}, wait); err != nil {
+						if code := policyErrorFromText(err.Error()); code != "" {
+							reply.Error = code
+						} else {
+							reply.Error = "policy_session_changed"
+						}
+					} else {
+						reply.Data = answer.Data
+						reply.Error = answer.Error
+					}
+				}
+				if send(reply) != nil {
+					return 1
+				}
+				continue
+			}
 			if command.Action == "reload" {
 				// Answered as a running tunnel when one runs: a refused reload changed nothing.
 				// Without one there is nothing to reload, and the app starts a tunnel.
 				reply := linuxReply{Error: reloadCode(xray.ErrRestartNeeded)}
 				if worker != nil {
 					reply = linuxReply{Ready: true, Adapter: network.Name, PID: os.Getpid()}
-					if validLinuxRequest(command.Request) != nil {
-						reply.Error = reloadCode(nil)
+					if err := validLinuxRequest(command.Request); err != nil {
+						reply.Error = reloadPolicyErrorCode(err)
 					} else if answer, err := worker.request(linuxCommand{Action: "reload", Request: command.Request, Network: network}, reloadWait); err != nil {
 						// A worker that does not answer is stopped by the request, and reported lost.
-						reply.Error = reloadCode(nil)
+						reply.Error = reloadPolicyErrorCode(err)
 					} else {
 						reply.Error = answer.Error
+						reply.Policy = answer.Policy
 					}
 				}
 				if send(reply) != nil {
@@ -1012,20 +1147,33 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 					reply.Error = "vpn_worker_failed"
 				} else {
 					starting = true
-					started := make(chan error, 1)
+					type workerStartResult struct {
+						reply linuxReply
+						err   error
+					}
+					started := make(chan workerStartResult, 1)
 					go func(child *linuxChild, command linuxCommand) {
-						_, err := child.request(command, 40*time.Second)
-						started <- err
+						answer, err := child.request(command, 40*time.Second)
+						started <- workerStartResult{reply: answer, err: err}
 					}(worker, command)
 					select {
 					case <-ctx.Done():
 						return 0
 					case <-closed:
 						return 0
-					case err := <-started:
+					case result := <-started:
 						starting = false
-						if err == nil {
-							reply = linuxReply{Ready: true, Adapter: network.Name, PID: os.Getpid()}
+						if result.err == nil {
+							reply = linuxReply{
+								Ready:             true,
+								Adapter:           network.Name,
+								PID:               os.Getpid(),
+								Session:           result.reply.Session,
+								NetworkGeneration: result.reply.NetworkGeneration,
+								Policy:            result.reply.Policy,
+							}
+						} else if code := policyErrorFromText(result.err.Error()); code != "" {
+							reply.Error = code
 						}
 					}
 				}
@@ -1067,31 +1215,55 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 
 // reloadLinuxTunnel gives the running tunnel the next configuration's routing. Everything else the
 // tunnel was started with must be the same: its network, routes and limits stay as they are.
-func reloadLinuxTunnel(running *linuxCommand, next linuxCommand) error {
-	strip := func(request *vpnRequest) { request.Config, request.ReuseSession = "", false }
-	if next.Network != running.Network || !sameSession(running.Request, next.Request, strip) {
-		return xray.ErrRestartNeeded
+func reloadLinuxTunnel(running *linuxCommand, next linuxCommand) (*xray.PolicyGroupsSnapshot, error) {
+	strip := func(request *vpnRequest) {
+		request.Config, request.ReuseSession = "", false
+		request.PolicyManifest, request.PolicySession, request.ExpectedRevision = nil, "", 0
 	}
-	// Config-only VPN reload applies strictly to legacy (non-policy) sessions; policy sessions
-	// require manifest-paired ReloadRoutingWithPolicy and fail closed here until desktop policy IPC lands.
+	if next.Network != running.Network || !sameSession(running.Request, next.Request, strip) {
+		return nil, xray.ErrRestartNeeded
+	}
+	hasManifest := len(bytes.TrimSpace(next.Request.PolicyManifest)) > 0 && !bytes.Equal(bytes.TrimSpace(next.Request.PolicyManifest), []byte("null"))
+	if hasManifest {
+		if xray.ActivePolicySession() == nil {
+			return nil, xray.ErrRestartNeeded
+		}
+		config, reboundManifest, err := prepareTunnelConfigWithPolicy(next.Request.Config, next.Request.PolicyManifest, func(raw []byte) ([]byte, error) {
+			return linuxTunnelConfig(raw, running.Network, next.Request.RoutePolicy)
+		})
+		if err != nil {
+			return nil, err
+		}
+		snap, err := xray.ReloadRoutingWithPolicy(string(config), reboundManifest, next.Request.PolicySession, next.Request.ExpectedRevision)
+		if err != nil {
+			return nil, err
+		}
+		running.Request.Config = next.Request.Config
+		running.Request.PolicyManifest = next.Request.PolicyManifest
+		if running.Request.RecordDiagnostics && running.Owner >= 0 {
+			recordRuntimeConfig(next.Request.Config, next.Request.MemoryLimitMB, next.Request.TCPMaxConnections, next.Request.UDPMaxConnections, true)
+		}
+		return &snap, nil
+	}
+	// Config-only VPN reload applies strictly to legacy (non-policy) sessions.
 	if xray.ActivePolicySession() != nil {
-		return xray.ErrPolicyManifestRequired
+		return nil, xray.ErrPolicyManifestRequired
 	}
 	if marked, err := xray.HasPolicyMarker(next.Request.Config); err == nil && marked {
-		return xray.ErrPolicyManifestRequired
+		return nil, xray.ErrPolicyManifestRequired
 	}
 	config, err := linuxTunnelConfig([]byte(next.Request.Config), running.Network, next.Request.RoutePolicy)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := xray.ReloadRouting(string(config)); err != nil {
-		return err
+		return nil, err
 	}
 	running.Request.Config = next.Request.Config
 	if running.Request.RecordDiagnostics && running.Owner >= 0 {
 		recordRuntimeConfig(next.Request.Config, next.Request.MemoryLimitMB, next.Request.TCPMaxConnections, next.Request.UDPMaxConnections, true)
 	}
-	return nil
+	return nil, nil
 }
 
 func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code int) {
@@ -1157,8 +1329,16 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	if links, read := readLinuxLinks(); followOthers && read {
 		dns.others = linuxOtherVPNLinks(links, network.Name)
 	}
-	config, err := linuxTunnelConfig([]byte(command.Request.Config), network, command.Request.RoutePolicy)
+	hasManifest := len(bytes.TrimSpace(command.Request.PolicyManifest)) > 0 && !bytes.Equal(bytes.TrimSpace(command.Request.PolicyManifest), []byte("null"))
+	if err := validatePolicySpecs(hasManifest, command.Request.PolicyFallback, command.Request.PolicyLatency); err != nil {
+		_ = linuxWriteFrame(output, linuxReply{Ready: false, Error: tunnelConfigErrorCode(err)})
+		return 1
+	}
+	config, reboundManifest, err := prepareTunnelConfigWithPolicy(command.Request.Config, command.Request.PolicyManifest, func(raw []byte) ([]byte, error) {
+		return linuxTunnelConfig(raw, network, command.Request.RoutePolicy)
+	})
 	if err != nil {
+		_ = linuxWriteFrame(output, linuxReply{Ready: false, Error: tunnelConfigErrorCode(err)})
 		return 1
 	}
 	tun.SetSessionLimits(command.Request.TCPMaxConnections, command.Request.UDPMaxConnections)
@@ -1169,7 +1349,13 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	xray.SetMemoryLimit(limit)
 	logCursor := xray.LastLogSeq()
 	started := make(chan error, 1)
-	go func() { started <- xray.RunXrayFromJSON(string(config)) }()
+	go func() {
+		if len(reboundManifest) > 0 {
+			started <- xray.RunXrayFromJSONWithPolicy(string(config), reboundManifest)
+			return
+		}
+		started <- xray.RunXrayFromJSON(string(config))
+	}()
 	select {
 	case <-ctx.Done():
 		return 1
@@ -1177,6 +1363,9 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 		return 1
 	case err := <-started:
 		if err != nil {
+			if code := policyErrorCode(err); code != "" {
+				_ = linuxWriteFrame(output, linuxReply{Ready: false, Error: code})
+			}
 			return 1
 		}
 	case <-time.After(30 * time.Second):
@@ -1219,7 +1408,20 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	// The path generation last sent to the supervisor, which passes it on to the app.
 	var pathSent bool
 	var pathLast uint64
-	if linuxWriteFrame(output, linuxReply{Ready: true}) != nil {
+	if err := startPolicyControllers(command.Request.PolicyFallback, command.Request.PolicyLatency, command.Request.Failover); err != nil {
+		_ = linuxWriteFrame(output, linuxReply{Ready: false, Error: policyErrorCode(err)})
+		return 1
+	}
+	gen := internet.PathGeneration()
+	readyReply := linuxReply{
+		Ready:             true,
+		Session:           xray.ActiveCoreSessionID(),
+		NetworkGeneration: &gen,
+	}
+	if snap, err := xray.ReadPolicyGroups(); err == nil {
+		readyReply.Policy = &snap
+	}
+	if linuxWriteFrame(output, readyReply) != nil {
 		return 1
 	}
 	// A listed app's connections opened before the tunnel are not routed per app. With KeepOlder
@@ -1248,6 +1450,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	var gate metricsGate
 	var connections connectionsCursor
 	var failover failoverCursor
+	var policy policyCursor
 	// A reload keeps the route policy (sameSession), so the firewall it put back is the same.
 	firewall := firewallKeeper{check: network.firewallCheck(command.Request.RoutePolicy),
 		restore: func() error { return network.restoreFirewall(command.Request.RoutePolicy, dns) },
@@ -1274,13 +1477,32 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 				}
 				continue
 			}
+			if next.Action == "control" {
+				if !slices.Contains(vpnControlMethods, next.Method) {
+					return 1
+				}
+				reply := linuxReply{Ready: true}
+				data, err, _ := handleLocalSessionControl(next.Method, next.Payload)
+				if err != nil {
+					reply.Error = controlErrorCode(next.Method, err)
+				} else if encoded, merr := json.Marshal(data); merr != nil {
+					reply.Error = "policy_invalid"
+				} else {
+					reply.Data = encoded
+				}
+				if linuxWriteFrame(output, reply) != nil {
+					return 1
+				}
+				continue
+			}
 			if next.Action != "reload" {
 				return 0
 			}
 			reply := linuxReply{Ready: true}
-			if err := reloadLinuxTunnel(&command, next); err != nil {
-				reply.Error = reloadCode(err)
+			if snap, err := reloadLinuxTunnel(&command, next); err != nil {
+				reply.Error = reloadPolicyErrorCode(err)
 			} else {
+				reply.Policy = snap
 				// As at the start, for the apps the change put into the tunnel: they have
 				// connections outside it. The other apps' are left as they are.
 				go moveOpenedConnections(moveCtx, routed, cut, keep, xray.ReplacedPerAppGate())
@@ -1333,10 +1555,11 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 				reply.Connections = connections.read()
 			}
 			reply.Failover = failover.read()
+			reply.Policy = policy.read()
 			if generation := internet.PathGeneration(); !pathSent || generation != pathLast {
 				reply.PathGeneration, pathSent, pathLast = &generation, true, generation
 			}
-			if (reply.Metrics != nil || reply.Logs != nil || reply.Connections != nil || reply.Failover != nil || reply.PathGeneration != nil) && linuxWriteFrame(output, reply) != nil {
+			if (reply.Metrics != nil || reply.Logs != nil || reply.Connections != nil || reply.Failover != nil || reply.Policy != nil || reply.PathGeneration != nil) && linuxWriteFrame(output, reply) != nil {
 				return 1
 			}
 		}

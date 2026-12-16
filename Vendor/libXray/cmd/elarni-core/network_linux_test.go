@@ -2441,3 +2441,60 @@ func TestLinuxResetProbeAgreesWithAReset(t *testing.T) {
 	}
 	t.Logf("connections can be reset here: %t", resets)
 }
+
+func TestLinuxTunnelConfigPostTunDNSBudgetAndReservedTags(t *testing.T) {
+	network := linuxNetwork{Name: "rv0123456789ab", DNSPort: 35123}
+	makeCfg := func(outboundCount int, withPolicy bool) []byte {
+		outbounds := make([]any, 0, outboundCount)
+		for i := range outboundCount {
+			tag := fmt.Sprintf("out-%d", i)
+			if withPolicy && i == 0 {
+				tag = "elarni-policy-block"
+			}
+			outbounds = append(outbounds, map[string]any{"tag": tag, "protocol": "blackhole"})
+		}
+		cfg := map[string]any{
+			"inbounds":  []any{map[string]any{"tag": "elarni-tun", "protocol": "tun", "settings": map[string]any{}}, map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
+			"outbounds": outbounds,
+			"dns":       map[string]any{"servers": []string{"localhost"}},
+		}
+		if withPolicy {
+			cfg["elarniPolicy"] = map[string]any{"version": 1, "revision": 1, "blockTag": "elarni-policy-block"}
+		}
+		raw, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	if _, err := linuxTunnelConfig(makeCfg(share.MaxTunnelOutbounds-2, true), network, nil); err != nil {
+		t.Fatalf("1022 outbounds + 2 Linux TUN DNS rejected: %v", err)
+	}
+	if _, err := linuxTunnelConfig(makeCfg(share.MaxTunnelOutbounds-1, true), network, nil); !errors.Is(err, share.ErrTunnelBudgetExceeded) {
+		t.Fatalf("policy 1023 outbounds err = %v, want ErrTunnelBudgetExceeded", err)
+	}
+	// Reserved Linux DNS inbound/outbound references must be rejected.
+	for name, cfg := range map[string]map[string]any{
+		"reserved inbound tag": {
+			"inbounds":  []any{map[string]any{"tag": "elarni-tun", "protocol": "tun"}, map[string]any{"tag": "elarni-linux-dns0", "protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
+			"outbounds": []any{map[string]any{"tag": "direct", "protocol": "freedom"}},
+		},
+		"reserved rule outbound": {
+			"inbounds":  []any{map[string]any{"tag": "elarni-tun", "protocol": "tun"}, map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
+			"outbounds": []any{map[string]any{"tag": "direct", "protocol": "freedom"}},
+			"routing":   map[string]any{"rules": []any{map[string]any{"type": "field", "network": "tcp", "outboundTag": "elarni-linux-dns"}}},
+		},
+		"reserved dialerProxy": {
+			"inbounds": []any{map[string]any{"tag": "elarni-tun", "protocol": "tun"}, map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
+			"outbounds": []any{map[string]any{
+				"tag": "proxy", "protocol": "freedom",
+				"streamSettings": map[string]any{"sockopt": map[string]any{"dialerProxy": "elarni-linux-dns"}},
+			}},
+		},
+	} {
+		raw, _ := json.Marshal(cfg)
+		if _, err := linuxTunnelConfig(raw, network, nil); err == nil {
+			t.Errorf("%s: accepted forbidden elarni-linux-dns reference", name)
+		}
+	}
+}

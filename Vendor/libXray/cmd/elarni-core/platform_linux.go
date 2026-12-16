@@ -103,6 +103,12 @@ func platformRequest(method string, payload json.RawMessage) (any, error, bool) 
 	case "stopVPN":
 		data, err := stopVPN(payload)
 		return data, err, true
+	case "readPolicyGroups", "selectPolicyMember", "checkPolicyGroup", "reserveProbeStart", "releaseProbeStart", "readConnections", "readFailover":
+		if platformTunnelUp() {
+			data, err := controlVPN(method, payload)
+			return data, err, true
+		}
+		return nil, nil, false
 	case "otherVPNNames":
 		return map[string]any{"names": otherVPNNames()}, nil, true
 	case "otherVPNs":
