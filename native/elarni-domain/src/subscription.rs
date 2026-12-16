@@ -1300,3 +1300,330 @@ pub fn managed_refresh_schedule(
         }
     }
 }
+
+/// Xray outbound protocols for which `Vendor/libXray/share/generate_share.go` writes a share link.
+pub(crate) const LINKABLE_PROTOCOLS: [&str; 9] = [
+    "vless",
+    "vmess",
+    "trojan",
+    "shadowsocks",
+    "socks",
+    "http",
+    "hysteria",
+    "tuic",
+    "shadowquic",
+];
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SourceSummary {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub is_local: bool,
+    #[serde(default)]
+    pub metadata_hide_url: Option<bool>,
+    #[serde(default)]
+    pub has_hidden_node: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NodeSummary {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub format: String,
+    #[serde(default)]
+    pub hide_url: bool,
+    #[serde(default)]
+    pub outbound_count: Option<u32>,
+    #[serde(default)]
+    pub protocol: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ShareSubscriptionRequest {
+    source: SourceSummary,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ShareNodeRequest {
+    source: SourceSummary,
+    node: NodeSummary,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NodeConfigRequest {
+    source: SourceSummary,
+    node: NodeSummary,
+    #[serde(default)]
+    format_first: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ShareLinksRequest {
+    source: SourceSummary,
+    nodes: Vec<NodeSummary>,
+    #[serde(default)]
+    check_linkable: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LinkableNodesRequest {
+    nodes: Vec<NodeSummary>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BackupEligibilityRequest {
+    sources: Vec<SourceSummary>,
+    #[serde(default)]
+    route_provider_ids: Vec<Option<String>>,
+}
+
+fn has_linkable_protocol(node: &NodeSummary) -> bool {
+    node.protocol
+        .as_deref()
+        .is_some_and(|protocol| LINKABLE_PROTOCOLS.contains(&protocol))
+}
+
+fn is_linkable(node: &NodeSummary) -> bool {
+    !node.hide_url
+        && (node.format == "telegram"
+            || (node.outbound_count == Some(1) && has_linkable_protocol(node)))
+}
+
+fn validate_object_fields(map: &serde_json::Map<String, Value>) -> Result<(), SubscriptionError> {
+    for key in ["source", "node"] {
+        if let Some(value) = map.get(key)
+            && !value.is_object()
+        {
+            return Err(SubscriptionError::Invalid("object expected"));
+        }
+    }
+    for key in ["sources", "nodes"] {
+        if let Some(value) = map.get(key) {
+            let Some(items) = value.as_array() else {
+                return Err(SubscriptionError::Invalid("array expected"));
+            };
+            if items.iter().any(|item| !item.is_object()) {
+                return Err(SubscriptionError::Invalid("object expected"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Evaluates sharing, configuration-view, local share-link and backup eligibility once for every
+/// app, taking only non-secret summaries and rejecting positional JSON arrays or object-shaped
+/// action values.
+pub fn sharing_eligibility(payload: Value) -> Result<Value, SubscriptionError> {
+    let Value::Object(mut map) = payload else {
+        return Err(SubscriptionError::Invalid("payload"));
+    };
+    let Some(Value::String(action)) = map.remove("action") else {
+        return Err(SubscriptionError::Invalid("action"));
+    };
+    validate_object_fields(&map)?;
+    let rest = Value::Object(map);
+    match action.as_str() {
+        "shareSubscription" => {
+            let request: ShareSubscriptionRequest = serde_json::from_value(rest)
+                .map_err(|_| SubscriptionError::Invalid("shareSubscription"))?;
+            let reason = if request.source.metadata_hide_url == Some(true) {
+                Some("sharing_disabled")
+            } else if !request.source.is_local && request.source.metadata_hide_url.is_none() {
+                Some("sharing_refresh_required")
+            } else if request.source.is_local {
+                Some("invalid_profile")
+            } else {
+                None
+            };
+            Ok(json!({
+                "schemaVersion": 1,
+                "allowed": reason.is_none(),
+                "reason": reason,
+            }))
+        }
+        "shareNode" => {
+            let request: ShareNodeRequest = serde_json::from_value(rest)
+                .map_err(|_| SubscriptionError::Invalid("shareNode"))?;
+            let reason = if request.source.metadata_hide_url == Some(true) {
+                Some("sharing_disabled")
+            } else if !request.source.is_local && request.source.metadata_hide_url.is_none() {
+                Some("sharing_refresh_required")
+            } else if request.node.hide_url {
+                Some("sharing_disabled")
+            } else {
+                None
+            };
+            Ok(json!({
+                "schemaVersion": 1,
+                "allowed": reason.is_none(),
+                "reason": reason,
+            }))
+        }
+        "nodeConfig" => {
+            let request: NodeConfigRequest = serde_json::from_value(rest)
+                .map_err(|_| SubscriptionError::Invalid("nodeConfig"))?;
+            let reason = if request.format_first && request.node.format != "xrayProfile" {
+                Some("unsupported_profile")
+            } else if request.source.metadata_hide_url == Some(true) || request.node.hide_url {
+                Some("sharing_disabled")
+            } else if !request.source.is_local && request.source.metadata_hide_url.is_none() {
+                Some("sharing_refresh_required")
+            } else if !request.format_first && request.node.format != "xrayProfile" {
+                Some("unsupported_profile")
+            } else {
+                None
+            };
+            Ok(json!({
+                "schemaVersion": 1,
+                "allowed": reason.is_none(),
+                "reason": reason,
+            }))
+        }
+        "shareLinks" => {
+            let request: ShareLinksRequest = serde_json::from_value(rest)
+                .map_err(|_| SubscriptionError::Invalid("shareLinks"))?;
+            if !request.source.is_local {
+                return Ok(json!({
+                    "schemaVersion": 1,
+                    "allowed": false,
+                    "reason": "invalid_profile",
+                    "nodeId": null,
+                    "nodeName": null,
+                    "linkableIds": [],
+                }));
+            }
+            if request.source.metadata_hide_url == Some(true) {
+                return Ok(json!({
+                    "schemaVersion": 1,
+                    "allowed": false,
+                    "reason": "sharing_disabled",
+                    "nodeId": null,
+                    "nodeName": null,
+                    "linkableIds": [],
+                }));
+            }
+            let linkable_ids: Vec<&str> = request
+                .nodes
+                .iter()
+                .filter(|node| is_linkable(node))
+                .map(|node| node.id.as_str())
+                .collect();
+            if request.nodes.is_empty() {
+                return Ok(json!({
+                    "schemaVersion": 1,
+                    "allowed": false,
+                    "reason": "invalid_profile",
+                    "nodeId": null,
+                    "nodeName": null,
+                    "linkableIds": [],
+                }));
+            }
+            for node in &request.nodes {
+                if node.hide_url {
+                    return Ok(json!({
+                        "schemaVersion": 1,
+                        "allowed": false,
+                        "reason": "sharing_disabled",
+                        "nodeId": node.id,
+                        "nodeName": node.name,
+                        "linkableIds": linkable_ids,
+                    }));
+                }
+                if node.format != "telegram"
+                    && (node.outbound_count != Some(1)
+                        || (request.check_linkable && !has_linkable_protocol(node)))
+                {
+                    return Ok(json!({
+                        "schemaVersion": 1,
+                        "allowed": false,
+                        "reason": "no_share_link",
+                        "nodeId": node.id,
+                        "nodeName": node.name,
+                        "linkableIds": linkable_ids,
+                    }));
+                }
+            }
+            Ok(json!({
+                "schemaVersion": 1,
+                "allowed": true,
+                "reason": null,
+                "nodeId": null,
+                "nodeName": null,
+                "linkableIds": linkable_ids,
+            }))
+        }
+        "linkableNodes" => {
+            let request: LinkableNodesRequest = serde_json::from_value(rest)
+                .map_err(|_| SubscriptionError::Invalid("linkableNodes"))?;
+            let linkable_ids: Vec<&str> = request
+                .nodes
+                .iter()
+                .filter(|node| is_linkable(node))
+                .map(|node| node.id.as_str())
+                .collect();
+            Ok(json!({
+                "schemaVersion": 1,
+                "linkableIds": linkable_ids,
+            }))
+        }
+        "backup" => {
+            let request: BackupEligibilityRequest =
+                serde_json::from_value(rest).map_err(|_| SubscriptionError::Invalid("backup"))?;
+            let mut included_ids: Vec<&str> = Vec::new();
+            let mut excluded_ids: HashSet<&str> = HashSet::new();
+            let mut excluded: Vec<(&str, &str, &'static str)> = Vec::new();
+            for source in &request.sources {
+                let reason = if source.metadata_hide_url == Some(true) || source.has_hidden_node {
+                    Some("sharing_disabled")
+                } else if !source.is_local && source.metadata_hide_url.is_none() {
+                    Some("sharing_refresh_required")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    excluded_ids.insert(source.id.as_str());
+                    excluded.push((source.id.as_str(), source.name.as_str(), reason));
+                } else {
+                    included_ids.push(source.id.as_str());
+                }
+            }
+            let kept_routes = request
+                .route_provider_ids
+                .iter()
+                .filter(|provider_id| {
+                    !provider_id
+                        .as_deref()
+                        .is_some_and(|id| !id.is_empty() && excluded_ids.contains(id))
+                })
+                .count();
+            let empty_refusal =
+                if !excluded.is_empty() && included_ids.is_empty() && kept_routes == 0 {
+                    Some(excluded[0].2)
+                } else {
+                    None
+                };
+            let excluded_json: Vec<Value> = excluded
+                .into_iter()
+                .map(|(id, name, reason)| json!({"id": id, "name": name, "reason": reason}))
+                .collect();
+            Ok(json!({
+                "schemaVersion": 1,
+                "allowed": empty_refusal.is_none(),
+                "reason": empty_refusal,
+                "includedIds": included_ids,
+                "excluded": excluded_json,
+            }))
+        }
+        _ => Err(SubscriptionError::Invalid("action")),
+    }
+}

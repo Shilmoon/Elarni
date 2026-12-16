@@ -22,7 +22,11 @@ data class ValidatedFetchOptions(
 /** Value catalog: every editor works on a copy; only Repository publishes it.
  *  A [snapshot] is a published copy that nothing edits, such as the one the screens read many times in a frame:
  *  it reads its lists and settings once. */
-class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
+class Catalog(
+    val data: JSONObject,
+    private val snapshot: Boolean = false,
+    private val domain: (String, JSONObject) -> JSONObject = Native::domain,
+) {
     private val read = if (snapshot) java.util.concurrent.ConcurrentHashMap<String, Any>() else null
     @Suppress("UNCHECKED_CAST")
     private fun <T : Any> once(name: String, value: () -> T): T = if (read == null) value() else read.getOrPut(name, value) as T
@@ -57,7 +61,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         val moved = Catalog.routeInstead(value, ids)
         if (moved !== value) data.put("settings", moved)
     }
-    fun copy() = Catalog(data.copy())
+    fun copy() = Catalog(data.copy(), domain = domain)
     fun source(id: String) = sources.firstOrNull { it.string("id") == id } ?: throw AppFailure("not_found")
     fun nodeOrNull(id: String): JSONObject? = if (read != null) once("nodeIndex") { nodes.associateBy { it.string("id") } }[id] else nodes.firstOrNull { it.string("id") == id }
     fun node(id: String) = nodeOrNull(id) ?: throw AppFailure("not_found")
@@ -729,27 +733,37 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             }
         }
     }
-    fun share(id: String, subscription: Boolean): JSONObject {
+    fun share(
+        id: String,
+        subscription: Boolean,
+        domain: (String, JSONObject) -> JSONObject = this.domain,
+        qr: (String) -> JSONObject = { Native.call("clientQR", obj("text" to it)).put("text", it) },
+    ): JSONObject {
         val source = if (subscription) source(id) else sourceFor(id)
-        if (source.mapObject("metadata").optBoolean("hideURL")) throw AppFailure("sharing_disabled")
-        if (source.has("url") && !source.mapObject("metadata").has("hideURL")) throw AppFailure("sharing_refresh_required")
-        val text = if (subscription) source.string("shareLink", source.string("url")) else {
+        val text = if (subscription) {
+            val reply = sharingEligibility(obj("action" to "shareSubscription", "source" to sharingSourceSummary(source)), domain)
+            if (!reply.optBoolean("allowed")) {
+                val reason = reply.string("reason")
+                throw AppFailure(if (reason == "invalid_profile") "unsupported_profile" else reason)
+            }
+            source.string("shareLink", source.string("url"))
+        } else {
             val node = node(id)
-            if (node.optBoolean("hideURL")) throw AppFailure("sharing_disabled")
+            val reply = sharingEligibility(obj("action" to "shareNode", "source" to sharingSourceSummary(source), "node" to sharingNodeSummary(node)), domain)
+            if (!reply.optBoolean("allowed")) throw AppFailure(reply.string("reason"))
             if (node.string("format") == "telegram") node.mapObject("config").getString("url") else node.getJSONObject("config").copy().put("remarks", node.getString("name")).toString(2)
         }
         if (text.isEmpty()) throw AppFailure("unsupported_profile")
-        return Native.call("clientQR", obj("text" to text)).put("text", text)
+        return qr(text)
     }
     /** Why a server's stored configuration may not be shown, as sharing it may not; null when it may. */
-    fun configRefusal(id: String): String? {
+    fun configRefusal(id: String, domain: (String, JSONObject) -> JSONObject = this.domain): String? {
         val node = node(id); val source = sourceFor(id)
-        return when {
-            node.string("format") != "xrayProfile" -> "unsupported_profile"
-            node.optBoolean("hideURL") || source.mapObject("metadata").optBoolean("hideURL") -> "sharing_disabled"
-            source.has("url") && !source.mapObject("metadata").has("hideURL") -> "sharing_refresh_required"
-            else -> null
-        }
+        val reply = sharingEligibility(
+            obj("action" to "nodeConfig", "source" to sharingSourceSummary(source), "node" to sharingNodeSummary(node), "formatFirst" to true),
+            domain,
+        )
+        return if (reply.optBoolean("allowed")) null else reply.string("reason")
     }
     /** As on the desktop, a hand edit must still read as one Xray server; the provider's next refresh replaces it like any other change.
      *  Applying it compiles it, and a changed configuration is a new revision, whose tests and last success are not yet known. */
@@ -761,45 +775,68 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         val config = profile?.takeIf { it.string("format") == "xrayProfile" }?.optJSONObject("config") ?: throw AppFailure("unsupported_profile")
         if (canonical(config) != canonical(node.getJSONObject("config"))) node.put("config", config).put("configurationRevision", newId())
     }
+    /** IDs among [nodes] that have a share link, evaluated in one batched domain call. */
+    fun linkableIds(nodes: List<JSONObject>, domain: (String, JSONObject) -> JSONObject = this.domain): Set<String> {
+        if (nodes.isEmpty()) return emptySet()
+        val reply = sharingEligibility(
+            obj("action" to "linkableNodes", "nodes" to JSONArray(nodes.map(::sharingNodeSummary))),
+            domain,
+        )
+        return reply.strings("linkableIds").toSet()
+    }
     /** A profile with several outbounds has no share link; it is shared from its own page. */
-    // Nor do the protocols libXray share/generate_share.go writes no link for, such as WireGuard. For a server
-    // whose link would lose settings, the converter returns no link either, but its JSON, which [shareLinks] refuses.
-    fun linkable(node: JSONObject) = node.string("format") == "telegram" || node.mapObject("config").objects("outbounds").singleOrNull()
-        ?.string("protocol") in setOf("vless", "vmess", "trojan", "shadowsocks", "socks", "http", "hysteria", "tuic", "shadowquic")
+    fun linkable(node: JSONObject): Boolean = node.string("id") in linkableIds(listOf(node))
     /** Servers of a local group, which has no subscription link, as share links in group order. */
-    fun shareLinks(ids: List<String>): JSONObject {
+    fun shareLinks(
+        ids: List<String>,
+        domain: (String, JSONObject) -> JSONObject = this.domain,
+        convert: (JSONObject) -> String = { outbound ->
+            Native.call("convertXrayJsonToShareLinks", obj("xrayJson" to obj("outbounds" to JSONArray(listOf(outbound))).toString())).getString("links")
+        },
+        qr: (String) -> JSONObject = { Native.call("clientQR", obj("text" to it)).put("text", it) },
+    ): JSONObject {
         if (ids.isEmpty()) throw AppFailure("invalid_input")
-        val text = ids.joinToString("\n") { id ->
-            val node = node(id)
-            if (node.optBoolean("hideURL") || sourceFor(id).mapObject("metadata").optBoolean("hideURL")) throw AppFailure("sharing_disabled")
-            if (!linkable(node)) throw AppFailure("no_share_link")
+        val nodes = ids.map(::node)
+        val source = sourceFor(ids.first())
+        if (ids.drop(1).any { sourceFor(it).string("id") != source.string("id") }) throw AppFailure("invalid_input")
+        val reply = sharingEligibility(
+            obj("action" to "shareLinks", "source" to sharingSourceSummary(source), "nodes" to JSONArray(nodes.map(::sharingNodeSummary)), "checkLinkable" to true),
+            domain,
+        )
+        if (!reply.optBoolean("allowed")) {
+            val reason = reply.string("reason")
+            throw AppFailure(if (reason == "invalid_profile") "invalid_input" else reason)
+        }
+        val text = nodes.joinToString("\n") { node ->
             if (node.string("format") == "telegram") node.mapObject("config").getString("url")
             else {
                 // The link takes its name from the outbound tag.
                 val outbound = node.mapObject("config").objects("outbounds").single().copy().put("tag", node.getString("name"))
-                Native.call("convertXrayJsonToShareLinks", obj("xrayJson" to obj("outbounds" to JSONArray(listOf(outbound))).toString())).getString("links")
-                    .also { if (it.startsWith("{")) throw AppFailure("no_share_link") }
+                convert(outbound).also { if (it.startsWith("{")) throw AppFailure("no_share_link") }
             }
         }
-        return Native.call("clientQR", obj("text" to text)).put("text", text)
+        return qr(text)
     }
     /** The backup [Backup.document], without the subscriptions a backup may not hold, which [Backup.excluded] names with the reason: their
      *  provider forbids sharing (sharing_disabled), or they were downloaded and never refreshed, so whether it allows it is unknown
      *  (sharing_refresh_required). Nothing of such a subscription is saved: not its servers, its provider's routing profiles, or the
      *  assignments and selection that point at them. As on the desktop, when that leaves nothing to save the first refusal stands. */
-    fun backup(): Backup {
-        val excluded = mutableListOf<JSONObject>(); val left = mutableSetOf<String>()
-        val included = sources.filter { source ->
-            val reason = when {
-                source.mapObject("metadata").optBoolean("hideURL") || source.objects("nodes").any { it.optBoolean("hideURL") } -> "sharing_disabled"
-                source.has("url") && !source.mapObject("metadata").has("hideURL") -> "sharing_refresh_required"
-                else -> null
-            }
-            if (reason != null) { left.add(source.string("id")); excluded.add(obj("name" to source.string("name"), "reason" to reason)) }
-            reason == null
-        }
+    fun backup(domain: (String, JSONObject) -> JSONObject = this.domain): Backup {
+        val reply = sharingEligibility(
+            obj(
+                "action" to "backup",
+                "sources" to JSONArray(sources.map(::sharingSourceSummary)),
+                "routeProviderIds" to JSONArray(routes.map { it.string("providerSubscriptionId").ifEmpty { null } ?: JSONObject.NULL }),
+            ),
+            domain,
+        )
+        if (!reply.optBoolean("allowed")) throw AppFailure(reply.string("reason"))
+        val includedIds = reply.strings("includedIds").toSet()
+        val excludedItems = reply.objects("excluded")
+        val left = excludedItems.map { it.string("id") }.toSet()
+        val excluded = excludedItems.map { obj("name" to it.string("name"), "reason" to it.string("reason")) }
+        val included = sources.filter { it.string("id") in includedIds }
         val kept = routes.filter { it.string("providerSubscriptionId") !in left }
-        if (included.isEmpty() && kept.isEmpty()) excluded.firstOrNull()?.let { throw AppFailure(it.getString("reason")) }
         val keptRoutes = kept.map { it.string("id") }.toSet()
         fun pick(source: JSONObject, keys: List<String>) = JSONObject().apply { keys.forEach { if (source.has(it) && !source.isNull(it)) put(it, source.get(it)) } }
         val nodeKeys = listOf("id", "name", "providerName", "format", "config", "groupOverrides", "ipPreference", "favorite")
@@ -868,6 +905,44 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         }
         private fun sha256(text: String) = java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray())
             .joinToString("") { "%02x".format(it.toInt() and 255) }
+        internal fun sharingSourceSummary(source: JSONObject): JSONObject {
+            val metadata = source.mapObject("metadata")
+            val hideUrl = if (metadata.has("hideURL") && !metadata.isNull("hideURL")) metadata.optBoolean("hideURL") else null
+            return obj(
+                "id" to source.string("id"),
+                "name" to source.string("name"),
+                "isLocal" to (!source.has("url") || source.isNull("url")),
+                "metadataHideUrl" to hideUrl,
+                "hasHiddenNode" to source.objects("nodes").any { it.optBoolean("hideURL") },
+            )
+        }
+        internal fun sharingNodeSummary(node: JSONObject): JSONObject {
+            val format = node.string("format")
+            var outboundCount: Int? = null
+            var protocol: String? = null
+            if (format != "telegram") {
+                val config = node.optJSONObject("config")
+                if (config != null) {
+                    val outbounds = config.objects("outbounds")
+                    outboundCount = outbounds.size
+                    if (outboundCount == 1) {
+                        protocol = outbounds.single().string("protocol").ifEmpty { null }
+                    }
+                }
+            }
+            return obj(
+                "id" to node.string("id"),
+                "name" to node.string("name"),
+                "format" to format,
+                "hideUrl" to node.optBoolean("hideURL"),
+                "outboundCount" to outboundCount,
+                "protocol" to protocol,
+            )
+        }
+        fun sharingEligibility(
+            payload: JSONObject,
+            domain: (String, JSONObject) -> JSONObject = Native::domain,
+        ): JSONObject = domain("sharingEligibility", payload)
         /**
          * The lanes a probe of [node] uses: the hosts the device dials (the physical endpoints profileEndpoints names: a
          * chain's first hop, each WireGuard peer, any static dns.hosts IP, never an interface address) and the SNI each

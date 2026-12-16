@@ -541,21 +541,29 @@ extension _ProxyCommands on DesktopProxy {
                 ).any((node) => node['id'] == id),
                 orElse: () => throw desktopError('not_found'),
               );
-        if (catalogMap(source['metadata'] ?? {})['hideURL'] == true)
-          throw desktopError('sharing_disabled');
-        if (source['url'] != null &&
-            catalogMap(source['metadata'] ?? {})['hideURL'] == null)
-          throw desktopError('sharing_refresh_required');
+        final sourceSummary = DesktopCatalog.sharingSourceSummary(source);
         String text;
         if (subscription) {
-          if (source['url'] == null) throw desktopError('invalid_profile');
+          final eligibility = _catalog!.sharingEligibility({
+            'action': 'shareSubscription',
+            'source': sourceSummary,
+          });
+          if (eligibility['allowed'] != true) {
+            throw desktopError(eligibility['reason']! as String);
+          }
           text = (source['shareLink'] ?? source['url'])! as String;
         } else {
           final node = _catalog!.node(id);
-          if (node['hideURL'] == true) throw desktopError('sharing_disabled');
+          final eligibility = _catalog!.sharingEligibility({
+            'action': method == 'nodeConfig' ? 'nodeConfig' : 'shareNode',
+            'source': sourceSummary,
+            'node': DesktopCatalog.sharingNodeSummary(node),
+            if (method == 'nodeConfig') 'formatFirst': false,
+          });
+          if (eligibility['allowed'] != true) {
+            throw desktopError(eligibility['reason']! as String);
+          }
           if (method == 'nodeConfig') {
-            if (node['format'] != 'xrayProfile')
-              throw desktopError('unsupported_profile');
             return {'config': node['config']};
           }
           if (node['format'] == 'telegram') {
@@ -578,17 +586,37 @@ extension _ProxyCommands on DesktopProxy {
         if (ids is! List || ids.any((id) => id is! String))
           throw desktopError('invalid_request');
         final source = _catalog!.source(args['subscriptionId']! as String);
-        if (source['url'] != null) throw desktopError('invalid_profile');
-        if (catalogMap(source['metadata'] ?? {})['hideURL'] == true)
-          throw desktopError('sharing_disabled');
         final nodes = [
           for (final node in catalogList(source['nodes']))
             if (ids.contains(node['id'])) node,
         ];
-        if (nodes.isEmpty) throw desktopError('invalid_profile');
+        final eligibility = _catalog!.sharingEligibility({
+          'action': 'shareLinks',
+          'source': DesktopCatalog.sharingSourceSummary(source),
+          'nodes': [
+            for (final node in nodes) DesktopCatalog.sharingNodeSummary(node),
+          ],
+          'checkLinkable': true,
+        });
+        final refusedNodeId = eligibility['nodeId'] as String?;
+        final refusedReason = eligibility['reason'] as String?;
+        if (eligibility['allowed'] != true && refusedNodeId == null) {
+          throw desktopError(refusedReason!);
+        }
         final links = <String>[];
         for (final node in nodes) {
-          if (node['hideURL'] == true) throw desktopError('sharing_disabled');
+          if (refusedNodeId != null && node['id'] == refusedNodeId) {
+            if (refusedReason == 'no_share_link') {
+              final name = eligibility['nodeName'] as String? ?? '';
+              // The window words this in its language, with the name it is given.
+              throw PlatformException(
+                code: 'no_share_link',
+                message: '$name has no share link. Share it from its own page.',
+                details: name,
+              );
+            }
+            throw desktopError(refusedReason!);
+          }
           if (node['format'] == 'telegram') {
             links.add(catalogMap(node['config'])['url']! as String);
             continue;
@@ -600,11 +628,9 @@ extension _ProxyCommands on DesktopProxy {
             message: '$name has no share link. Share it from its own page.',
             details: name,
           );
-          // A profile with several outbounds has no link.
           final outbounds = catalogList(
             catalogMap(node['config'])['outbounds'],
           );
-          if (outbounds.length != 1) throw none;
           final CatalogMap converted;
           try {
             converted = await _native('convertXrayJsonToShareLinks', {

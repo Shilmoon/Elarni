@@ -1621,10 +1621,21 @@ private fun nameValidationError(text: String): String? = nameValidationErrorRes(
         dismissButton = { TextButton({ deleting = false }) { Text(tr(R.string.cancel)) } })
 }
 
+/** Explanation shown in ShareServersSheet when some servers in [source] are omitted from [linkableIds]; null when none are omitted. */
+internal fun shareServersNotice(source: JSONObject, linkableIds: Set<String>): Int? {
+    val omitted = source.objects("nodes").filter { it.string("id") !in linkableIds }
+    if (omitted.isEmpty()) return null
+    val sharingDisabled = source.mapObject("metadata").optBoolean("hideURL") || omitted.all { it.optBoolean("hideURL") }
+    return if (sharingDisabled) R.string.the_provider_disabled_sharing_for_this else R.string.profiles_with_several_outbounds_are_shared
+}
+
 // A local group has no subscription link, so it shares the links of the servers chosen here.
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable private fun ShareServersSheet(catalog: Catalog, source: JSONObject, activity: MainActivity, busy: Boolean, dismiss: () -> Unit) {
-    val nodes = source.objects("nodes").filter(catalog::linkable)
+    val allNodes = source.objects("nodes")
+    val linkable = remember(catalog, source) { catalog.linkableIds(allNodes) }
+    val nodes = allNodes.filter { it.string("id") in linkable }
+    val notice = shareServersNotice(source, linkable)
     var chosen by rememberSaveable(source.string("id")) { mutableStateOf(nodes.map { it.string("id") }) }
     val ids = nodes.map { it.string("id") }.filter { it in chosen }
     ModalBottomSheet(onDismissRequest = dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
@@ -1632,7 +1643,7 @@ private fun nameValidationError(text: String): String? = nameValidationErrorRes(
             Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(tr(R.string.share_servers), style = MaterialTheme.typography.headlineSmall)
                 // Only says why some servers are missing from the list.
-                if (nodes.size < source.objects("nodes").size) Text(tr(R.string.profiles_with_several_outbounds_are_shared).trim(),
+                if (notice != null) Text(tr(notice).trim(),
                     style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 nodes.forEach { node ->
                     val nodeId = node.string("id")

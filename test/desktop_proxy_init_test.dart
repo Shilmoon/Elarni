@@ -9,6 +9,8 @@ import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/system_proxy.dart';
 import 'package:elarni/tunnel_channel.dart';
 
+import 'support/subscription_domain.dart';
+
 // An OS setting that is either the user's own or a port Elarni pointed it at.
 final class _FakeOS implements SystemProxy {
   ProxySettings current = {'user': 'pac'};
@@ -951,6 +953,17 @@ void main() {
               server('lossy', 'Lossy', ['vless']),
             ],
           },
+          // A mixed local group where a lossy single-outbound server precedes a multi-outbound server.
+          {
+            'id': 'mixed',
+            'name': 'Mixed profiles',
+            'status': 'ready',
+            'format': 'source',
+            'nodes': [
+              server('lossyFirst', 'Lossy', ['vless']),
+              server('chainSecond', 'Chain', ['socks', 'socks']),
+            ],
+          },
           // A hidden import keeps its own local group.
           {
             'id': 'hidden',
@@ -977,6 +990,9 @@ void main() {
       final proxy = DesktopProxy(
         corePath: 'unused-core',
         domainPath: 'unused-domain',
+        domainSync: (operation, payload) =>
+            subscriptionDomain(operation, payload) ??
+            (throw StateError(operation)),
         catalogIO: (_, _) async => {
           'revision': 'r',
           'catalog': {'version': 1, 'committed': committed},
@@ -1034,6 +1050,14 @@ void main() {
       await expectLater(
         proxy.control.shareLinks('local', ['lossy']),
         refused('no_share_link', 'Lossy'),
+      );
+      await expectLater(
+        proxy.control.shareLinks('mixed', ['lossyFirst', 'chainSecond']),
+        refused('no_share_link', 'Lossy'),
+      );
+      await expectLater(
+        proxy.control.shareLinks('local', ['chain', 'lossy']),
+        refused('no_share_link', 'Chain'),
       );
       await expectLater(
         proxy.control.shareLinks('hidden', ['secret']),
