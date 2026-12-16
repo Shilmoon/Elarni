@@ -232,6 +232,11 @@ pub fn dns_compose(req: DnsComposeRequest) -> Result<Value, &'static str> {
     let (mut issues, mut hosts_map, mut normalized_system) = (Vec::new(), None, None);
     if unsup {
         push(&mut issues, "unsupportedDnsLookups", None, None);
+        if req.deduplicate_system
+            && let Some(names) = &system
+        {
+            normalized_system = check_system(names, true, &mut issues);
+        }
     } else {
         check_resolvers(&placed, &ids, req.custom_dns, &mut issues);
         if req.custom_dns && raw_lists && ids.is_empty() {

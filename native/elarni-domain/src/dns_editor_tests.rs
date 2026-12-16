@@ -774,6 +774,12 @@ fn preview_patch_and_deduplicate_system_opt_in_extensions() {
         json!({"code": "invalidSystemName", "rowIndex": 1, "value": "a.*.lan"})
     );
     assert_eq!(r["normalizedSystem"], json!(["one.lan", "two.lan"]));
+    let r = call(json!({"original": {}, "rows": one, "system": [], "deduplicateSystem": false}));
+    assert!(
+        issue_codes(&r).contains("emptySystemNames")
+            && ISSUE_CODES.contains(&"emptySystemNames")
+            && r.get("normalizedSystem").is_none()
+    );
     let r = call(json!({"original": {}, "rows": one, "system": [], "deduplicateSystem": true}));
     assert!(issue_codes(&r).contains("emptySystemNames") && r["normalizedSystem"] == json!([]));
 
@@ -796,4 +802,34 @@ fn preview_patch_and_deduplicate_system_opt_in_extensions() {
         call(json!({"original": {}, "rows": one, "system": over_limit, "deduplicateSystem": true}));
     assert_eq!(r["ok"], false);
     assert!(issue_codes(&r).contains("tooManySystemNames"));
+
+    // 8. deduplicateSystem: true with unsupported: true emits normalizedSystem while keeping patches empty.
+    let unsup_orig =
+        json!({"DnsLookups": {"Version": 2, "Resolvers": [{"Type": "DoU", "IP": "1.1.1.1"}]}});
+    for (system, want_norm, extra_code) in [
+        (
+            json!(["*.internal.lan", "*.Internal.LAN."]),
+            json!(["*.internal.lan"]),
+            None,
+        ),
+        (
+            json!(["one.lan", "a.*.lan", "ONE.LAN."]),
+            json!(["one.lan"]),
+            Some("invalidSystemName"),
+        ),
+        (json!([]), json!([]), Some("emptySystemNames")),
+    ] {
+        let r = call(json!({
+            "original": unsup_orig, "rows": one, "unsupported": true,
+            "previewPatch": true, "deduplicateSystem": true, "system": system,
+        }));
+        assert_eq!(
+            (&r["ok"], &r["set"], &r["remove"], &r["normalizedSystem"]),
+            (&json!(false), &json!({}), &json!([]), &want_norm)
+        );
+        assert!(r.get("previewSet").is_none() && r.get("previewRemove").is_none());
+        let c = issue_codes(&r);
+        assert!(c.contains("unsupportedDnsLookups"));
+        assert!(extra_code.map_or(c.len() == 1, |code| c.contains(code)));
+    }
 }
