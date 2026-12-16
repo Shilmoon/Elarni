@@ -2,6 +2,7 @@ package conf
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"strings"
@@ -10,7 +11,9 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/log"
+	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/infra/conf/cfgcommon/duration"
+	"github.com/xtls/xray-core/transport/internet/finalmask/xdns"
 )
 
 func TestR2XDriveDisabledAtConfigBoundary(t *testing.T) {
@@ -336,6 +339,36 @@ func TestXDNSBuildLogsNoTunnelSuffix(t *testing.T) {
 	for _, line := range logged {
 		if strings.Contains(line, "suffix-canary") {
 			t.Errorf("logged the tunnel suffix: %q", line)
+		}
+	}
+}
+
+func TestXDNSProviderSettings(t *testing.T) {
+	for _, test := range []struct {
+		rate, size int
+		ok         bool
+	}{{750, 16384, true}, {22, 1232, true}, {0, 1232, false}, {1001, 1232, false}, {100, 16385, false}, {100, 66048, false}} {
+		raw := fmt.Sprintf(`{"domains":[{"names":["test.example"],"types":[16],"edns0":%d}],"queriesPerSecond":%d,"resolvers":[{"addrs":["udp://192.0.2.53:53","udp://192.0.2.54:53"]}]}`, test.size, test.rate)
+		var cfg XDNS
+		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		built, err := cfg.Build()
+		if (err == nil) != test.ok {
+			t.Errorf("%+v: %v", test, err)
+			continue
+		}
+		if err != nil {
+			continue
+		}
+		// The engine receives a serialized typed message, not the JSON reader.
+		decoded, err := serial.ToTypedMessage(built).GetInstance()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := decoded.(*xdns.Config)
+		if int(got.QueriesPerSecond) != test.rate || len(got.Resolvers) != 2 || len(got.Domains) != 1 || int(got.Domains[0].Edns0) != test.size {
+			t.Errorf("lost settings for %+v: %v", test, got)
 		}
 	}
 }

@@ -48,6 +48,9 @@ func NewServer(c *Config, raw net.PacketConn) (net.PacketConn, error) {
 	}
 	domains := make([]*Domain, 0, len(c.Domains))
 	for i := range c.Domains {
+		if c.Domains[i].Edns0 < 0 || c.Domains[i].Edns0 > MaxEDNS0 {
+			return nil, errors.New("xdns: invalid edns0")
+		}
 		types := make([]uint16, 0, len(c.Domains[i].Types))
 		for j := range c.Domains[i].Types {
 			types = append(types, uint16(c.Domains[i].Types[j]))
@@ -139,9 +142,7 @@ func (c *xdnsServer) read(buf []byte, addr net.Addr) {
 		if edns0 < 512 {
 			edns0 = 512
 		}
-		if edns0 > 4096 {
-			edns0 = 4096
-		}
+		edns0 = min(edns0, MaxEDNS0)
 	}
 	errors.LogDebug(context.Background(), addr, " edns0 ", edns0, " buf ", len(buf), " ", msg.Questions[0].Type)
 
@@ -268,8 +269,8 @@ func (c *xdnsServer) send() {
 
 	timer := time.NewTimer(maxResponseDelay)
 	timer.Stop()
-	var buf [4096]byte
-	var data [4096]byte
+	var buf [MaxEDNS0]byte
+	var data [MaxEDNS0]byte
 	var nextRec *Rec
 	for {
 		rec := nextRec

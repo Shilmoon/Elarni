@@ -759,8 +759,8 @@ func TestClientCloseEndsATurnAWorkerWaitsFor(t *testing.T) {
 			clock := &testClock{t: time.Now()}
 			a := newAccount(paced(100, 1), clock.now)
 			// a question of another client has just left: the next turn is 10 ms on, and the clock stands still
-			a.depart("test:0")
-			a.wrote("test:0")
+			a.depart("test:0", nil)
+			a.wrote("test:0", nil)
 			c := newTestClient(a, domain, 0, resolver)
 			defer c.Close()
 			if _, err := c.WriteTo([]byte("waits"), nil); err != nil {

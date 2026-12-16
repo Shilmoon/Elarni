@@ -124,7 +124,7 @@ func (r *UDPResolver) recv(conn net.PacketConn, udpAddr *net.UDPAddr) {
 
 	// the placeholder address of a dialerProxy stream, which has one peer already
 	anySource := udpAddr.Port == 0 && udpAddr.IP.IsUnspecified()
-	var buf [4096]byte
+	var buf [MaxEDNS0 + 1]byte
 	for {
 		n, addr, err := conn.ReadFrom(buf[:])
 		if err != nil {
@@ -134,11 +134,15 @@ func (r *UDPResolver) recv(conn net.PacketConn, udpAddr *net.UDPAddr) {
 		if from, ok := addr.(*net.UDPAddr); !anySource && (!ok || from.Port != udpAddr.Port || !from.IP.Equal(udpAddr.IP)) {
 			continue
 		}
-		p := pool4K.Get().([]byte)
+		if n > MaxEDNS0 {
+			continue
+		}
+		pool := answerPool(n)
+		p := pool.Get().([]byte)
 		copy(p, buf[:n])
 		select {
 		case <-r.closeCh:
-			pool4K.Put(p[:cap(p)])
+			pool.Put(p[:cap(p)])
 		case r.readCh <- p[:n]:
 		}
 	}
@@ -162,8 +166,10 @@ func (r *UDPResolver) Addr() *net.UDPAddr {
 func (r *UDPResolver) Read(p []byte) (n int, err error) {
 	packet, ok := <-r.readCh
 	if ok {
-		n = copy(p, packet)
-		pool4K.Put(packet[:cap(packet)])
+		if len(packet) <= len(p) {
+			n = copy(p, packet)
+		}
+		answerPool(cap(packet)).Put(packet[:cap(packet)])
 		return n, nil
 	}
 	return 0, io.ErrClosedPipe

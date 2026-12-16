@@ -43,10 +43,10 @@ func one(a *account, c *xdnsClient, cl class) bool {
 // leaves has a queued question to endpoint leave as soon as the account lets it, as a pacer that is never
 // late does and a write that takes no time, and returns how long after the start of the account that is.
 func leaves(a *account, clock *testClock, endpoint string) time.Duration {
-	for wait := a.depart(endpoint); wait > 0; wait = a.depart(endpoint) {
+	for wait := a.depart(endpoint, nil); wait > 0; wait = a.depart(endpoint, nil) {
 		clock.advance(wait)
 	}
-	a.wrote(endpoint)
+	a.wrote(endpoint, nil)
 	return clock.now().Sub(accountStart)
 }
 
@@ -250,8 +250,8 @@ func TestAccountNeverCountsBelowZero(t *testing.T) {
 	a.release(resolverA, 2)
 	a.release(resolverA, 5)
 	a.release(resolverB, 1)
-	a.unqueue(resolverA, 5)
-	a.unqueue(resolverB, 1)
+	a.unqueue(resolverA, 5, nil)
+	a.unqueue(resolverB, 1, nil)
 	a.dismiss()
 	if s := a.stats(); s.queued != 0 || s.inFlight != 0 || s.released != 3 || s.clients != 0 {
 		t.Fatalf("%+v, want nothing queued or unanswered, 3 released and no clients", s)
@@ -293,16 +293,16 @@ func TestAccountAdmitsClientsUpToItsCap(t *testing.T) {
 		return &net.PacketConnWrapper{PacketConn: &inertPacketConn{done: make(chan struct{})}, Dest: &net.UDPAddr{IP: net.IP{192, 0, 2, 53}, Port: 53}}, nil
 	}}
 	config := ownershipConfig("192.0.2.53:53")
-	first, err := newClientOn(a, config, dialer)
+	first, err := newClientOn(a, config.newMask(), dialer)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := newClientOn(a, config, dialer)
+	second, err := newClientOn(a, config.newMask(), dialer)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer second.Close()
-	if _, err := newClientOn(a, config, dialer); !errors.Is(err, errTooManyClients) || dials.Load() != 2 {
+	if _, err := newClientOn(a, config.newMask(), dialer); !errors.Is(err, errTooManyClients) || dials.Load() != 2 {
 		t.Fatalf("a third client: %v after %d dials, want %v after 2", err, dials.Load(), errTooManyClients)
 	}
 	first.Close()
@@ -312,11 +312,11 @@ func TestAccountAdmitsClientsUpToItsCap(t *testing.T) {
 	}
 	// a client that fails to start gives its place back
 	fail = true
-	if _, err := newClientOn(a, config, dialer); err == nil || errors.Is(err, errTooManyClients) {
+	if _, err := newClientOn(a, config.newMask(), dialer); err == nil || errors.Is(err, errTooManyClients) {
 		t.Fatalf("a client without a socket: %v", err)
 	}
 	fail = false
-	third, err := newClientOn(a, config, dialer)
+	third, err := newClientOn(a, config.newMask(), dialer)
 	if err != nil {
 		t.Fatalf("a client after a Close and a failed start: %v", err)
 	}
@@ -352,8 +352,8 @@ func TestAccountBoundsEveryInterval(t *testing.T) {
 				clock.advance(time.Duration(r.Intn(5)) * time.Second)
 			}
 			// the pacer comes when it comes, and sends what may leave then
-			for len(queue) > 0 && a.depart(queue[0]) == 0 {
-				a.wrote(queue[0])
+			for len(queue) > 0 && a.depart(queue[0], nil) == 0 {
+				a.wrote(queue[0], nil)
 				left[""] = append(left[""], clock.now())
 				left[queue[0]] = append(left[queue[0]], clock.now())
 				a.release(queue[0], 1)
@@ -383,8 +383,8 @@ func TestLateDeparturesGrowNoBacklog(t *testing.T) {
 	wake := 0
 	for ms := 0; ms < 60_000; ms++ {
 		now := clock.now()
-		if len(admitted) > 0 && ms >= wake && a.depart(resolverA) == 0 {
-			a.wrote(resolverA)
+		if len(admitted) > 0 && ms >= wake && a.depart(resolverA, nil) == 0 {
+			a.wrote(resolverA, nil)
 			if waited := now.Sub(admitted[0]); waited >= pendingTTL {
 				t.Fatalf("after %d ms a question left %v after it was admitted: it had expired", ms, waited)
 			}
@@ -414,7 +414,7 @@ func TestAccountKeepsTheSlowestRateItAccepts(t *testing.T) {
 	}
 	a, _ := testAccount(hourly)
 	c := reserver(resolverA)
-	if !one(a, c, control) || !one(a, c, control) || a.depart(resolverA) != 0 || a.depart(resolverA) != time.Hour {
+	if !one(a, c, control) || !one(a, c, control) || a.depart(resolverA, nil) != 0 || a.depart(resolverA, nil) != time.Hour {
 		t.Fatal("at one question an hour two questions are not admitted, or do not leave an hour apart")
 	}
 	for _, rate := range []float64{math.Nextafter(1.0/3600, 0), 0.0001} {

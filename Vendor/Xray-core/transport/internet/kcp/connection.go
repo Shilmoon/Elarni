@@ -12,6 +12,7 @@ import (
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
+	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/common/signal/semaphore"
 )
@@ -203,8 +204,28 @@ type Connection struct {
 	pingUpdater *Updater
 }
 
+func (config *Config) dialMTU(writer io.Writer) (uint32, error) {
+	// A refused segment is retried at its original size. Limit outbound
+	// data and ACKs before splitting, keeping the configured windows (Elarni).
+	mtu := config.Mtu
+	if udp, ok := writer.(*xnet.PacketConnWrapper); ok {
+		if path, ok := udp.PacketConn.(interface{ MaxKCPPacketSize() int }); ok {
+			size := path.MaxKCPPacketSize()
+			if size <= DataSegmentOverhead {
+				return 0, errors.New("query budget leaves no room for mKCP payload")
+			}
+			mtu = min(mtu, uint32(size))
+		}
+	}
+	return mtu, nil
+}
+
 // NewConnection create a new KCP connection between local and remote.
 func NewConnection(meta ConnMetadata, writer io.Writer, closer io.Closer, config *Config) *Connection {
+	return newConnection(meta, writer, closer, config, config.Mtu)
+}
+
+func newConnection(meta ConnMetadata, writer io.Writer, closer io.Closer, config *Config, mtu uint32) *Connection {
 	errors.LogInfo(context.Background(), "#", meta.Conversation, " creating connection to ", meta.RemoteAddr)
 
 	conn := &Connection{
@@ -215,7 +236,7 @@ func NewConnection(meta ConnMetadata, writer io.Writer, closer io.Closer, config
 		dataOutput: signal.NewNotifier(),
 		Config:     config,
 		output:     NewRetryableWriter(NewSegmentWriter(writer)),
-		mss:        config.Mtu - DataSegmentOverhead,
+		mss:        mtu - DataSegmentOverhead,
 		roundTrip: &RoundTripInfo{
 			rto:    100,
 			minRtt: config.Tti,
