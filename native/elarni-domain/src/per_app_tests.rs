@@ -159,6 +159,36 @@ fn golden_cases() -> Vec<(&'static str, Value)> {
             }),
         ),
         (
+            "proxy: dot-segment path normalized to root still rejected",
+            json!({
+                "op": "validateProxy",
+                "text": "http://localhost:8000/abc/..",
+                "socksPort": 10890,
+                "httpPort": 10891,
+                "httpInboundEnabled": false,
+            }),
+        ),
+        (
+            "proxy: empty userinfo marker rejected",
+            json!({
+                "op": "validateProxy",
+                "text": "socks5://@localhost:1080",
+                "socksPort": 10890,
+                "httpPort": 10891,
+                "httpInboundEnabled": false,
+            }),
+        ),
+        (
+            "proxy: port above 65535 rejected",
+            json!({
+                "op": "validateProxy",
+                "text": "http://localhost:65536",
+                "socksPort": 10890,
+                "httpPort": 10891,
+                "httpInboundEnabled": false,
+            }),
+        ),
+        (
             "proxy: valid trimmed socks localhost uppercase",
             json!({
                 "op": "validateProxy",
@@ -1003,6 +1033,9 @@ fn compiler_and_per_app_proxy_parity() {
         ("http://127.0.0.1:0", false, false),
         ("socks5://user:pass@127.0.0.1:1080", false, false),
         ("http://127.0.0.1:8080/path", false, false),
+        ("http://localhost:8000/abc/..", false, false),
+        ("socks5://@localhost:1080", false, false),
+        ("http://localhost:65536", false, false),
         ("http://127.0.0.1:8080?x=1", false, false),
         ("http://127.0.0.1:8080#frag", false, false),
         ("socks5://127.0.0.1:\n1080", false, false),
@@ -1107,7 +1140,6 @@ fn compiler_and_per_app_process_rule_parity() {
             "processes": [rule],
             "targets": {},
             "xrayTunEnabled": true,
-            "checkPlatformRules": false,
         }));
         assert_eq!(status, ELARNI_STATUS_OK, "{rule:?}");
         assert_eq!(reply["ok"], json!(expected_ok), "{rule:?}: {reply}");

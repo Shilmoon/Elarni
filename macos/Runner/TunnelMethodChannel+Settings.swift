@@ -332,6 +332,29 @@ struct AppTunnelSettings: Codable, Equatable {
     // Migrate the former 40–50 MiB-only setting: it forces continuous GC on desktop workloads, and
     // the extension runs plans saved with it unlimited. A new choice in that range is refused below.
     if base == nil, (40...50).contains(memoryLimitMB) { memoryLimitMB = 0 }
+    // Migrate inactive legacy per-app rules (e.g. Windows `service:BITS` saved under `perAppMode == "off"`
+    // before platform rule validation tightened) without resetting unrelated settings or changing active routing.
+    if base == nil, (perAppMode ?? "off") == "off", let existing = perAppProcesses, !existing.isEmpty {
+      let kept = existing.filter { rule in
+        guard let reply = try? Self.perAppDomainRequest([
+          "op": "validateSettings",
+          "platform": "macos",
+          "mode": "off",
+          "processes": [rule],
+          "targets": [:],
+          "xrayTunEnabled": xrayTunEnabled,
+          "socksPort": socksPort,
+          "httpPort": httpPort,
+          "httpInboundEnabled": httpInboundEnabled,
+        ]) else { return true }
+        return (reply["ok"] as? Bool) == true
+      }
+      if kept.count != existing.count {
+        let keptSet = Set(kept)
+        perAppProcesses = kept
+        perAppTargets = perAppTargets.filter { keptSet.contains($0.key) }
+      }
+    }
     includedRoutes = included
     excludedRoutes = excluded
     try validate(requireEffectiveRoutes: base != nil)

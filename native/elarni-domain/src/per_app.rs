@@ -65,6 +65,15 @@ pub fn parse_per_app_proxy(text: &str) -> Result<ParsedPerAppProxy, ProxyProblem
     {
         return Err(ProxyProblem::Scheme);
     }
+    // Capture raw authority and path/query/fragment before `Url::parse` normalizes
+    // dot-segments (e.g. `/abc/..` -> `/`) or drops empty userinfo (`@host`).
+    let (raw_authority, raw_tail) = trimmed
+        .split_once("://")
+        .map(|(_, rest)| match rest.find(['/', '?', '#']) {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        })
+        .ok_or(ProxyProblem::Scheme)?;
     let url = url::Url::parse(trimmed).map_err(|_| ProxyProblem::Scheme)?;
     let protocol = match url.scheme() {
         "socks" | "socks5" => "socks",
@@ -88,7 +97,9 @@ pub fn parse_per_app_proxy(text: &str) -> Result<ParsedPerAppProxy, ProxyProblem
         .ok_or(ProxyProblem::NoPort)?;
     if !url.username().is_empty()
         || url.password().is_some()
+        || raw_authority.contains('@')
         || !matches!(url.path(), "" | "/")
+        || !matches!(raw_tail, "" | "/")
         || url.query().is_some()
         || url.fragment().is_some()
     {
@@ -273,8 +284,6 @@ pub struct ValidateSettingsRequest {
     pub self_package: Option<String>,
     #[serde(default)]
     pub clean: bool,
-    #[serde(default = "default_true")]
-    pub check_platform_rules: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -366,14 +375,36 @@ pub fn validate_settings(request: &ValidateSettingsRequest) -> ValidateSettingsR
                 cleaned_targets,
             );
         }
-        if request.check_platform_rules {
-            let path = rule_path(process);
-            if platform != PerAppPlatform::Linux
-                && (path.starts_with("flatpak:") || path.starts_with("appimage:"))
-            {
+        let path = rule_path(process);
+        if platform != PerAppPlatform::Linux
+            && (path.starts_with("flatpak:") || path.starts_with("appimage:"))
+        {
+            let rule = process.clone();
+            return fail(
+                "linuxRule",
+                Some(rule),
+                Vec::new(),
+                cleaned_mode,
+                cleaned_processes,
+                cleaned_targets,
+            );
+        }
+        if platform != PerAppPlatform::Windows && path.starts_with("service:") {
+            let rule = process.clone();
+            return fail(
+                "serviceRule",
+                Some(rule),
+                Vec::new(),
+                cleaned_mode,
+                cleaned_processes,
+                cleaned_targets,
+            );
+        }
+        if platform == PerAppPlatform::Android {
+            if !request.clean && request.self_package.as_deref() == Some(process.as_str()) {
                 let rule = process.clone();
                 return fail(
-                    "linuxRule",
+                    "ownApp",
                     Some(rule),
                     Vec::new(),
                     cleaned_mode,
@@ -381,10 +412,10 @@ pub fn validate_settings(request: &ValidateSettingsRequest) -> ValidateSettingsR
                     cleaned_targets,
                 );
             }
-            if platform != PerAppPlatform::Windows && path.starts_with("service:") {
+            if !is_valid_android_package(process) {
                 let rule = process.clone();
                 return fail(
-                    "serviceRule",
+                    "androidPackages",
                     Some(rule),
                     Vec::new(),
                     cleaned_mode,
@@ -392,63 +423,39 @@ pub fn validate_settings(request: &ValidateSettingsRequest) -> ValidateSettingsR
                     cleaned_targets,
                 );
             }
-            if platform == PerAppPlatform::Android {
-                if !request.clean && request.self_package.as_deref() == Some(process.as_str()) {
-                    let rule = process.clone();
-                    return fail(
-                        "ownApp",
-                        Some(rule),
-                        Vec::new(),
-                        cleaned_mode,
-                        cleaned_processes,
-                        cleaned_targets,
-                    );
-                }
-                if !is_valid_android_package(process) {
-                    let rule = process.clone();
-                    return fail(
-                        "androidPackages",
-                        Some(rule),
-                        Vec::new(),
-                        cleaned_mode,
-                        cleaned_processes,
-                        cleaned_targets,
-                    );
-                }
-            }
-            if platform != PerAppPlatform::Windows && is_windows_path(path) {
-                let rule = process.clone();
-                return fail(
-                    "windowsPath",
-                    Some(rule),
-                    Vec::new(),
-                    cleaned_mode,
-                    cleaned_processes,
-                    cleaned_targets,
-                );
-            }
-            if platform == PerAppPlatform::Linux && has_macos_app_bundle_segment(path) {
-                let rule = process.clone();
-                return fail(
-                    "macBundle",
-                    Some(rule),
-                    Vec::new(),
-                    cleaned_mode,
-                    cleaned_processes,
-                    cleaned_targets,
-                );
-            }
-            if platform == PerAppPlatform::Windows && is_unix_path(path) {
-                let rule = process.clone();
-                return fail(
-                    "unixPath",
-                    Some(rule),
-                    Vec::new(),
-                    cleaned_mode,
-                    cleaned_processes,
-                    cleaned_targets,
-                );
-            }
+        }
+        if platform != PerAppPlatform::Windows && is_windows_path(path) {
+            let rule = process.clone();
+            return fail(
+                "windowsPath",
+                Some(rule),
+                Vec::new(),
+                cleaned_mode,
+                cleaned_processes,
+                cleaned_targets,
+            );
+        }
+        if platform == PerAppPlatform::Linux && has_macos_app_bundle_segment(path) {
+            let rule = process.clone();
+            return fail(
+                "macBundle",
+                Some(rule),
+                Vec::new(),
+                cleaned_mode,
+                cleaned_processes,
+                cleaned_targets,
+            );
+        }
+        if platform == PerAppPlatform::Windows && is_unix_path(path) {
+            let rule = process.clone();
+            return fail(
+                "unixPath",
+                Some(rule),
+                Vec::new(),
+                cleaned_mode,
+                cleaned_processes,
+                cleaned_targets,
+            );
         }
     }
 
@@ -728,7 +735,6 @@ pub fn decode_profile(request: &DecodeProfileRequest) -> DecodeProfileResponse {
         edited: false,
         self_package: request.self_package.clone(),
         clean: request.clean,
-        check_platform_rules: true,
     });
     if !validation.ok {
         return DecodeProfileResponse {
@@ -819,7 +825,6 @@ pub fn encode_profile(request: &EncodeProfileRequest) -> EncodeProfileResponse {
         edited: false,
         self_package: None,
         clean: false,
-        check_platform_rules: true,
     });
     if !validation.ok && !(request.allow_empty && validation.cause == Some("empty")) {
         return EncodeProfileResponse {

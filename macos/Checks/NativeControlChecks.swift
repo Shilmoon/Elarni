@@ -626,6 +626,37 @@ struct NativeControlChecks {
       } catch RunnerTunnelError.invalidSettings {}
     }
 
+    // Legacy inactive foreign rules saved under perAppMode == "off" migrate cleanly on store load
+    // without resetting unrelated settings (custom listener port, failure protection), while new
+    // edits using the same rule stay strictly rejected.
+    let suiteName = "elarni.check.per-app-migration.\(UUID().uuidString)"
+    guard let migrationDefaults = UserDefaults(suiteName: suiteName) else {
+      throw Failure(message: "could not create migration UserDefaults suite")
+    }
+    defer { migrationDefaults.removePersistentDomain(forName: suiteName) }
+    var legacyPayload = AppTunnelSettings.defaults.planMap
+    legacyPayload["socksPort"] = 10_999
+    legacyPayload["protectOnFailure"] = true
+    legacyPayload["perAppMode"] = "off"
+    legacyPayload["perAppProcesses"] = ["service:BITS", "/Applications/Example.app/"]
+    legacyPayload["perAppTargets"] = ["service:BITS": "block", "/Applications/Example.app/": "direct"]
+    migrationDefaults.set(try JSONSerialization.data(withJSONObject: legacyPayload), forKey: "ElarniTunnelSettingsV1")
+    let migratedStore = TunnelSettingsStore(defaults: migrationDefaults)
+    guard migratedStore.current.socksPort == 10_999,
+          migratedStore.current.protectOnFailure == true,
+          migratedStore.current.perAppMode == "off",
+          migratedStore.current.perAppProcesses == ["/Applications/Example.app/"],
+          migratedStore.current.perAppTargets == ["/Applications/Example.app/": "direct"] else {
+      throw Failure(message: "legacy per-app migration lost unrelated settings: \(migratedStore.current)")
+    }
+    do {
+      _ = try AppTunnelSettings(
+        arguments: ["perAppMode": "off", "perAppProcesses": ["service:BITS"]],
+        base: migratedStore.current
+      )
+      throw Failure(message: "new edit accepted foreign service:BITS rule")
+    } catch RunnerTunnelError.invalidSettings {}
+
     var ownPortSettings = AppTunnelSettings.defaults
     ownPortSettings.xrayTunEnabled = true
     ownPortSettings.httpInboundEnabled = true

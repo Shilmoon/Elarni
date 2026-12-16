@@ -262,13 +262,36 @@ class PerAppRoutingTest {
             }
             expectRejected("proxyProblem") { PerAppList.proxyProblem("socks5://127.0.0.1:1080", baseSettings, badDomain) }
             expectRejected("problem") { PerAppList.problem(listOf("com.a.app"), "com.elarni.debug", badDomain) }
-            expectRejected("clean") { PerAppList.clean(JSONObject(baseSettings.toString()), "com.elarni.debug", badDomain) }
             expectRejected("refusal") { PerAppList.refusal(JSONObject(baseSettings.toString()), "com.elarni.debug", badDomain) }
             expectRejected("profile") { PerAppList.profile("{}", baseSettings, "com.elarni.debug", badDomain) }
             expectRejected("encodeProfile") { PerAppList.encodeProfile("bypass", listOf("com.a.app"), JSONObject(), domain = badDomain) }
             expectRejected("routeInstead") { Catalog.routeInstead(JSONObject(baseSettings.toString()), listOf("s1"), badDomain) }
             expectRejected("restoreTargets") { Catalog.restoreTargets(obj("com.a.app" to "node:s1"), emptyMap(), emptyList(), emptyList(), { null }, domain = badDomain) }
         }
+    }
+
+    @Test fun exportDraftRejects257PackagesWithoutThrowingOrOpeningPicker() {
+        val packages256 = (1..256).map { "com.example.app$it" }
+        var pickerOpened = false
+        val ok256 = PerAppList.exportDraft("bypass", packages256, emptyMap(), "com.elarni.debug", ::perAppTestDomain)
+        assertTrue("256 packages should export cleanly", ok256 is PerAppList.DraftExport.Ready)
+
+        // Adding a 257th package via installed apps or recent connections must refuse cleanly without throwing.
+        val packages257 = packages256 + "com.example.app257"
+        val refused257 = PerAppList.exportDraft("bypass", packages257, emptyMap(), "com.elarni.debug", ::perAppTestDomain)
+        if (refused257 is PerAppList.DraftExport.Ready) pickerOpened = true
+        assertFalse("Oversized 257-package draft must not open file picker", pickerOpened)
+        assertEquals(PerAppList.DraftExport.Refused(PerAppList.TooMany, null), refused257)
+
+        // Encoder-level refusal (e.g. invalid target) is also caught without throwing.
+        val refusedTarget = PerAppList.exportDraft(
+            "bypass",
+            listOf("com.example.app1"),
+            mapOf("com.example.app1" to "proxy:https://127.0.0.1:1080"),
+            "com.elarni.debug",
+            ::perAppTestDomain,
+        )
+        assertEquals(PerAppList.DraftExport.Refused(null, "invalid_per_app"), refusedTarget)
     }
 
     @Test fun testStandInMatchesEveryGoldenFixtureCase() {
@@ -323,16 +346,22 @@ private fun testIsLoopback(host: String): Boolean {
 
 private fun testParseProxy(text: String): Triple<String?, Triple<String, String, Int>?, Boolean> {
     val trimmed = text.trim()
+    val schemeSep = trimmed.indexOf("://")
+    if (schemeSep < 0) return Triple("scheme", null, false)
+    val rest = trimmed.substring(schemeSep + 3)
+    val tailIdx = rest.indexOfFirst { it == '/' || it == '?' || it == '#' }
+    val rawAuthority = if (tailIdx < 0) rest else rest.substring(0, tailIdx)
+    val rawTail = if (tailIdx < 0) "" else rest.substring(tailIdx)
     val uri = runCatching { URI(trimmed) }.getOrNull()
     val scheme = uri?.scheme?.lowercase()
-    if (uri == null || scheme !in setOf("socks", "socks5", "http") || uri.host == null && !trimmed.contains("[::1]")) {
+    if (uri == null || scheme !in setOf("socks", "socks5", "http") || uri.port > 65535 || uri.host == null && !trimmed.contains("[::1]")) {
         return Triple("scheme", null, false)
     }
     val rawHost = uri.host?.lowercase()?.removeSurrounding("[", "]") ?: return Triple("scheme", null, false)
     val host = if (rawHost == "localhost") "127.0.0.1" else if (testIsLoopback(rawHost)) rawHost else return Triple("notLocal", null, false)
     val port = if (uri.port == -1 && scheme == "http") 80 else uri.port
     if (port !in 1..65535) return Triple("noPort", null, false)
-    if (uri.rawUserInfo != null || uri.rawPath !in setOf("", "/") || uri.rawQuery != null || uri.rawFragment != null) {
+    if (uri.rawUserInfo != null || rawAuthority.contains('@') || uri.rawPath !in setOf("", "/") || rawTail !in setOf("", "/") || uri.rawQuery != null || uri.rawFragment != null) {
         return Triple("extra", null, false)
     }
     val protocol = if (scheme == "http") "http" else "socks"
@@ -375,7 +404,6 @@ private fun testValidateSettings(payload: JSONObject): JSONObject {
     val rawTargets = payload.optJSONObject("targets") ?: JSONObject()
     val self = if (payload.has("selfPackage") && !payload.isNull("selfPackage")) payload.getString("selfPackage") else null
     val clean = payload.optBoolean("clean", false)
-    val checkPlatformRules = payload.optBoolean("checkPlatformRules", true)
     val xrayTun = payload.optBoolean("xrayTunEnabled", true)
     val edited = payload.optBoolean("edited", false)
 
@@ -404,8 +432,8 @@ private fun testValidateSettings(payload: JSONObject): JSONObject {
         if (!testValidProcess(rule)) return fail("rule", rule)
         if (platform == "android") {
             if (!clean && self != null && rule == self) return fail("ownApp", rule)
-            if (checkPlatformRules && !testAndroidPkg.matches(rule)) return fail("androidPackages", rule)
-        } else if (checkPlatformRules) {
+            if (!testAndroidPkg.matches(rule)) return fail("androidPackages", rule)
+        } else {
             val path = testRulePath(rule)
             if (platform != "linux" && (path.startsWith("flatpak:") || path.startsWith("appimage:"))) return fail("linuxRule", rule)
             if (platform != "windows" && path.startsWith("service:")) return fail("serviceRule", rule)

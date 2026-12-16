@@ -1022,7 +1022,6 @@ extension _ProxyCatalog on DesktopProxy {
           'socksPort': settings.socksPort,
           'httpPort': settings.httpPort,
           'httpInboundEnabled': settings.httpInboundEnabled,
-          'checkPlatformRules': false,
         });
       } on PlatformException catch (error) {
         if (error.code == 'native_unavailable') rethrow;

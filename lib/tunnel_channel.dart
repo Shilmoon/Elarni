@@ -1600,8 +1600,20 @@ final class TunnelSettings {
   /// (scheme, notLocal, noPort, extra, ownPort), or null. The core takes
   /// SOCKS5 or HTTP on this device without a login.
   static String? perAppProxyError(String text, TunnelSettings settings) {
-    final uri = Uri.tryParse(text.trim());
-    if (uri == null || !{'socks', 'socks5', 'http'}.contains(uri.scheme)) {
+    final trimmed = text.trim();
+    if (trimmed.isEmpty || RegExp(r'[\x00-\x20\x7f]').hasMatch(trimmed)) {
+      return 'scheme';
+    }
+    final schemeEnd = trimmed.indexOf('://');
+    if (schemeEnd < 0) return 'scheme';
+    final rest = trimmed.substring(schemeEnd + 3);
+    final tailIndex = rest.indexOf(RegExp(r'[/?#]'));
+    final rawAuthority = tailIndex < 0 ? rest : rest.substring(0, tailIndex);
+    final rawTail = tailIndex < 0 ? '' : rest.substring(tailIndex);
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null ||
+        !{'socks', 'socks5', 'http'}.contains(uri.scheme) ||
+        uri.port > 65535) {
       return 'scheme';
     }
     if (uri.host != 'localhost' &&
@@ -1611,7 +1623,9 @@ final class TunnelSettings {
     // HTTP defaults to port 80; SOCKS has no default.
     if (uri.port == 0) return 'noPort';
     if (uri.userInfo.isNotEmpty ||
+        rawAuthority.contains('@') ||
         !{'', '/'}.contains(uri.path) ||
+        !{'', '/'}.contains(rawTail) ||
         uri.hasQuery ||
         uri.hasFragment) {
       return 'extra';

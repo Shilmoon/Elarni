@@ -6013,7 +6013,15 @@ void main() {
             },
             platformIO: (_, _) async => {},
             domainSync: (op, req) {
-              if (op == 'perAppRouting') return response;
+              if (op == 'perAppRouting') {
+                expect(req['op'], 'validateSettings', reason: name);
+                expect(req['platform'], platform, reason: name);
+                expect(req.containsKey('checkPlatformRules'), isFalse, reason: name);
+                expect(req['mode'], mode, reason: name);
+                expect(req['processes'], processes, reason: name);
+                expect(req['targets'], targets, reason: name);
+                return response;
+              }
               throw StateError(op);
             },
           );

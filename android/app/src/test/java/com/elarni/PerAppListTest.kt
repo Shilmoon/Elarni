@@ -8,13 +8,13 @@ import org.junit.Test
 class PerAppListTest {
     private val self = "com.elarni.debug"
     private fun stored(processes: List<String>, targets: Map<String, String>) =
-        JSONObject().put("perAppMode", "bypass").put("perAppProcesses", JSONArray(processes)).put("perAppTargets", JSONObject(targets))
+        settings("perAppMode" to "bypass", "perAppProcesses" to JSONArray(processes), "perAppTargets" to JSONObject(targets))
     private fun targets(value: JSONObject) = value.getJSONObject("perAppTargets").let { map -> map.keys().asSequence().associateWith(map::getString) }
 
     // A package listed twice gave the editor two rows with one key, and the list crashed the app each time it opened.
     @Test fun aStoredListKeepsEachPackageOnceWhereItWasFirstListed() {
         val value = stored(listOf("com.x.gone", "org.b.app", "com.x.gone", "com.c.app", "org.b.app"), mapOf("com.x.gone" to "block", "com.c.app" to "direct"))
-        PerAppList.clean(value, self, ::perAppTestDomain)
+        assertNull(PerAppList.refusal(value, self, ::perAppTestDomain))
         assertEquals(listOf("com.x.gone", "org.b.app", "com.c.app"), value.strings("perAppProcesses"))
         assertEquals("A repeated app keeps its target", mapOf("com.x.gone" to "block", "com.c.app" to "direct"), targets(value))
         assertEquals("bypass", value.getString("perAppMode"))
@@ -23,11 +23,11 @@ class PerAppListTest {
     // Elarni never routes itself by app; a stored list that names it opens without it.
     @Test fun aStoredListDropsElarniItselfWithItsTarget() {
         val value = stored(listOf(self, "org.b.app", self), mapOf(self to "direct", "org.b.app" to "block"))
-        PerAppList.clean(value, self, ::perAppTestDomain)
+        assertNull(PerAppList.refusal(value, self, ::perAppTestDomain))
         assertEquals(listOf("org.b.app"), value.strings("perAppProcesses"))
         assertEquals(mapOf("org.b.app" to "block"), targets(value))
         val release = stored(listOf("com.elarni"), emptyMap())
-        PerAppList.clean(release, self, ::perAppTestDomain)
+        assertNull(PerAppList.refusal(release, self, ::perAppTestDomain))
         assertEquals("The release build is another app to the debug build", listOf("com.elarni"), release.strings("perAppProcesses"))
     }
 
@@ -42,10 +42,10 @@ class PerAppListTest {
             assertEquals(mode, emptyMap<String, String>(), targets(value))
         }
         val off = stored(listOf(self), emptyMap()).put("perAppMode", "off")
-        PerAppList.clean(off, self, ::perAppTestDomain)
+        assertNull(PerAppList.refusal(off, self, ::perAppTestDomain))
         assertEquals("off", off.getString("perAppMode"))
         val repeated = stored(listOf("org.b.app", "org.b.app"), emptyMap())
-        PerAppList.clean(repeated, self, ::perAppTestDomain)
+        assertNull(PerAppList.refusal(repeated, self, ::perAppTestDomain))
         assertEquals("Another app keeps the mode", "bypass", repeated.getString("perAppMode"))
         // A list that was empty before cleaning is still refused: the user turned a mode on with no app.
         assertEquals("per_app_needs_app", PerAppList.refusal(settings("perAppProcesses" to JSONArray()), self, ::perAppTestDomain))

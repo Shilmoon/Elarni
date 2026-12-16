@@ -96,32 +96,26 @@ object PerAppList {
             else -> NotAPackage(reply.optString("rule"))
         }
     }
-    /**
-     * A stored list as normalization keeps it, before [problem] checks it: each package once, where it was first listed,
-     * and without [self], whose target goes with it. A package listed twice gave the editor two rows with one key. A list
-     * of Elarni alone, which earlier versions stored, leaves an active mode with no app: per-app routing turns off rather
-     * than the settings, and with them every server, failing to load.
-     */
-    fun clean(settings: JSONObject, self: String, domain: (String, JSONObject) -> JSONObject = Native::domain) {
-        val mode = settings.opt("perAppMode") as? String ?: ""
-        val listed = settings.strings("perAppProcesses")
-        val rawTargets = settings.opt("perAppTargets") as? JSONObject
-        val targetPayload = JSONObject().apply {
-            rawTargets?.keys()?.forEach { key -> (rawTargets.opt(key) as? String)?.let { put(key, it) } }
+    /** Outcome of preparing a draft profile for export without throwing from UI handlers. */
+    sealed interface DraftExport {
+        data class Ready(val json: String) : DraftExport
+        data class Refused(val problem: Problem?, val code: String?) : DraftExport
+    }
+    /** Validates and encodes a draft profile for export; never throws [AppFailure] to callers. */
+    fun exportDraft(
+        mode: String,
+        packages: List<String>,
+        targets: Map<String, String>,
+        self: String,
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+    ): DraftExport {
+        problem(packages, self, domain)?.let { return DraftExport.Refused(it, null) }
+        val filtered = JSONObject(targets.filterKeys { it in packages })
+        return try {
+            DraftExport.Ready(encodeProfile(mode, packages, filtered, allowEmpty = true, domain = domain))
+        } catch (failure: AppFailure) {
+            DraftExport.Refused(null, failure.code)
         }
-        val reply = domainCall(domain, obj(
-            "op" to "validateSettings",
-            "platform" to "android",
-            "mode" to mode,
-            "processes" to JSONArray(listed),
-            "targets" to targetPayload,
-            "xrayTunEnabled" to true,
-            "selfPackage" to self,
-            "clean" to true,
-        ))
-        settings.put("perAppProcesses", reply.optJSONArray("cleanedProcesses") ?: JSONArray())
-        (reply.opt("cleanedMode") as? String)?.takeIf { it.isNotEmpty() }?.let { settings.put("perAppMode", it) }
-        if (rawTargets != null) settings.put("perAppTargets", reply.optJSONObject("cleanedTargets") ?: JSONObject())
     }
     /** Whether the app's [name] or [packageName] holds the search [query]; spaces around it do not count. */
     fun matches(name: String, packageName: String, query: String) = query.trim().let { name.contains(it, true) || packageName.contains(it, true) }
