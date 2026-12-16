@@ -1660,17 +1660,13 @@ struct ConfigStructureState {
 
 impl ConfigStructureState {
     fn from_empty_base(outbounds_count: u64) -> Self {
-        let mut top_level_keys = BTreeSet::new();
-        if outbounds_count > 0 {
-            top_level_keys.insert("outbounds".to_owned());
-        }
         Self {
-            has_root_keys: outbounds_count > 0,
-            has_outbounds_key: Some(outbounds_count > 0),
+            has_root_keys: false,
+            has_outbounds_key: Some(false),
             outbounds_count,
             has_rule_sets_key: Some(false),
             rule_sets_count: 0,
-            top_level_keys: Some(top_level_keys),
+            top_level_keys: Some(BTreeSet::new()),
             opaque_field: "baseConfig",
         }
     }

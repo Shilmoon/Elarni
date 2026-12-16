@@ -9892,6 +9892,71 @@ mod pr06_policy_budget_tests {
             evaluate_policy_budget(&req_assembled_zero),
             Err(PolicyError::InvalidField("assembledConfig"))
         );
+
+        // Omitted `baseConfig` with positive `baseOutbounds` MUST still charge empty-container
+        // bytes (`{"outbounds":[...]}` = 16 bytes) across helper, policy-server, and optional
+        // Recovery insertions.
+        let big_ob_target = (1024 * 1024) - 1; // 1,048,575 bytes
+        let probe_big = json!({"tag": "big", "pad": ""});
+        let probe_overhead = serde_json::to_vec(&probe_big).unwrap().len();
+        let big_ob = json!({"tag": "big", "pad": "x".repeat(big_ob_target - probe_overhead)});
+        assert_eq!(serde_json::to_vec(&big_ob).unwrap().len(), big_ob_target);
+        let expected_with_container = (big_ob_target + 16) as u64; // 1,048,591 bytes
+
+        // 1. Materialized helper
+        let mut req_h = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        req_h.base_outbounds = Some(1);
+        req_h.helpers.push(BudgetHelper {
+            kind: BudgetHelperKind::Dns,
+            payload: Some(BudgetPayload::from_json(big_ob.clone())),
+            ..Default::default()
+        });
+        assert_rejected(
+            &req_h,
+            BudgetDimension::FinalConfigBytes,
+            Some(expected_with_container),
+            cap,
+            false,
+        );
+
+        // 2. Materialized policy server
+        let mut req_s = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        req_s.base_outbounds = Some(1);
+        req_s.policy_servers.push(PolicyServerBudgetItem {
+            server: srv("s1", "n1"),
+            config: None,
+            physical_endpoints: 1,
+            outbounds: None,
+            compiled_outbound: Some(BudgetPayload::from_json(big_ob.clone())),
+        });
+        assert_rejected(
+            &req_s,
+            BudgetDimension::FinalConfigBytes,
+            Some(expected_with_container),
+            cap,
+            false,
+        );
+
+        // 3. Optional Recovery candidate
+        let mut req_r = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        req_r.base_outbounds = Some(1);
+        req_r
+            .recovery_candidates
+            .push(RecoveryCandidateBudgetInput {
+                id: Some("rec-big".into()),
+                outbound_payload: Some(BudgetPayload::from_json(big_ob)),
+                ..Default::default()
+            });
+        let resp_r = evaluate_policy_budget(&req_r).expect("optional recovery exclusion");
+        assert!(resp_r.admitted);
+        assert!(resp_r.admitted_recovery_candidates.is_empty());
+        assert_eq!(resp_r.left_out.len(), 1);
+        assert_eq!(
+            resp_r.left_out[0].dimension,
+            BudgetDimension::FinalConfigBytes
+        );
+        assert_eq!(resp_r.left_out[0].actual, Some(expected_with_container));
+        assert_eq!(resp_r.left_out[0].allowed, cap);
     }
 
     #[test]
