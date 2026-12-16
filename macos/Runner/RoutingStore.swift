@@ -585,6 +585,123 @@ final class RoutingStore {
     return result
   }
 
+  /// Serialized byte size of the effective `RouteModelV2` projected from `profile`, `legacyModel`,
+  /// `policy`, and `managedLists` for Rust `routingPolicyBudget` admission (Plan §2.2/§3.1).
+  static func effectiveRouteModelBytes(
+    profile: [String: Any],
+    legacyModel: [String: Any],
+    policy: RoutingPolicyDocument,
+    managedLists: [String: [String: Any]]
+  ) throws -> UInt64 {
+    let rawLegacyRules = legacyModel["rules"] as? [[String: Any]] ?? []
+    let rawSources = profile["ManagedSources"] as? [[String: Any]] ?? []
+    var mergedManagedTailCount = 0
+    for src in rawSources {
+      guard src["destination"] as? String != "dns",
+            let sid = src["id"] as? String,
+            let state = managedLists[sid],
+            state["state"] as? String == "ready",
+            let domains = state["domains"] as? [Any], !domains.isEmpty else { continue }
+      mergedManagedTailCount += 1
+    }
+    let builtinLegacyRules = mergedManagedTailCount > 0 && mergedManagedTailCount <= rawLegacyRules.count
+      ? Array(rawLegacyRules.dropLast(mergedManagedTailCount))
+      : rawLegacyRules
+    var builtinByAction: [String: [[String: Any]]] = [:]
+    for rule in builtinLegacyRules {
+      guard let action = rule["action"] as? String else { continue }
+      builtinByAction[action, default: []].append(rule)
+    }
+    func encodeTarget(_ target: PolicyTarget) -> [String: Any] {
+      switch target {
+      case .block: return ["kind": "block"]
+      case .proxy: return ["kind": "proxy"]
+      case .direct: return ["kind": "direct"]
+      case .server(let ref):
+        return ["kind": "server", "server": ["subscriptionId": ref.subscriptionId, "nodeId": ref.nodeId]]
+      case .group(let gid):
+        return ["kind": "group", "groupId": gid]
+      case .unavailable(let reason):
+        return ["kind": "unavailable", "reason": reason.rawValue]
+      }
+    }
+    var effectiveRules: [[String: Any]] = []
+    for (idx, rule) in policy.rules.enumerated() {
+      switch rule {
+      case .builtin(let action):
+        let matching = builtinByAction[action] ?? []
+        var domains: [Any] = []
+        var ips: [Any] = []
+        for entry in matching {
+          domains.append(contentsOf: entry["domains"] as? [Any] ?? [])
+          ips.append(contentsOf: entry["ips"] as? [Any] ?? [])
+        }
+        if !domains.isEmpty || !ips.isEmpty {
+          effectiveRules.append([
+            "id": "builtin:\(action)",
+            "target": ["kind": action],
+            "domains": domains,
+            "ips": ips,
+            "origin": ["kind": "builtin", "action": action, "index": idx],
+          ])
+        }
+      case .custom(let id, let domains, let ips, let target):
+        effectiveRules.append([
+          "id": id,
+          "target": encodeTarget(target),
+          "domains": domains,
+          "ips": ips,
+          "origin": ["kind": "custom", "ruleId": id, "index": idx],
+        ])
+      case .managed(let sid, let target):
+        if let state = managedLists[sid],
+           state["state"] as? String == "ready",
+           let domains = state["domains"] as? [Any], !domains.isEmpty {
+          effectiveRules.append([
+            "id": "managed:\(sid)",
+            "target": encodeTarget(target),
+            "domains": domains,
+            "ips": [Any](),
+            "origin": ["kind": "managed", "sourceId": sid, "index": idx],
+          ])
+        }
+      }
+    }
+    var routeModelV2: [String: Any] = [
+      "version": 2,
+      "rules": effectiveRules,
+      "fallbackAction": (profile["GlobalProxy"] as? String) == "false" ? "direct" : "proxy",
+      "domainStrategy": (profile["DomainStrategy"] as? String) ?? "IPIfNonMatch",
+    ]
+    for key in ["dnsServers", "dnsPolicy", "staticHosts", "fakeDns"] {
+      if let value = legacyModel[key], !(value is NSNull) {
+        routeModelV2[key] = value
+      }
+    }
+    let data = try JSONSerialization.data(withJSONObject: routeModelV2, options: [.sortedKeys])
+    return UInt64(data.count)
+  }
+
+  func effectiveRouteModelBytes(
+    profileID: String,
+    policy: RoutingPolicyDocument,
+    managedLists: [String: [String: Any]]
+  ) throws -> UInt64 {
+    guard let record = catalog.profiles.first(where: { $0.id == profileID }) else {
+      throw RoutingStoreError.notFound
+    }
+    guard let profile = try JSONSerialization.jsonObject(with: record.workingProfile) as? [String: Any],
+          let legacyModel = try JSONSerialization.jsonObject(with: record.routeModel) as? [String: Any] else {
+      throw RoutingStoreError.invalidCatalog
+    }
+    return try Self.effectiveRouteModelBytes(
+      profile: profile,
+      legacyModel: legacyModel,
+      policy: policy,
+      managedLists: managedLists
+    )
+  }
+
   func impactProfilesSnapshot() throws -> [[String: Any]] {
     var rows: [[String: Any]] = []
     for record in catalog.profiles {
@@ -2716,11 +2833,21 @@ enum RoutingDomainDecoder {
       if jsonContainsKey(obj, matching: matchesForged) { return true }
     }
     func textHasForgedYAML(_ text: String) -> Bool {
-      for line in text.split(whereSeparator: \.isNewline) {
+      let unescaped = decodeUnicodeEscapes(text)
+      for line in unescaped.split(whereSeparator: \.isNewline) {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.hasPrefix("#"), let colon = trimmed.firstIndex(of: ":") else { continue }
-        let rawKey = trimmed[..<colon].trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
-        if matchesForged(foldPolicyKey(rawKey)) { return true }
+        guard !trimmed.hasPrefix("#") else { continue }
+        if let colon = trimmed.firstIndex(of: ":") {
+          let rawKey = trimmed[..<colon].trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
+          if matchesForged(foldPolicyKey(rawKey)) { return true }
+        }
+        let lowered = foldPolicyKey(trimmed)
+        if lowered.range(
+          of: #"(^|[,\{\s\-])['"]?(policygroupimportversion|policy_group_import_version|allowbuiltinprobesubstitution|elarnipolicy|policymanifest)['"]?\s*:"#,
+          options: .regularExpression
+        ) != nil {
+          return true
+        }
       }
       return false
     }
@@ -2732,20 +2859,74 @@ enum RoutingDomainDecoder {
     return false
   }
 
+  private static func decodeUnicodeEscapes(_ text: String) -> String {
+    guard text.contains("\\u") || text.contains("\\U") else { return text }
+    var out = ""
+    out.reserveCapacity(text.count)
+    var i = text.startIndex
+    while i < text.endIndex {
+      let ch = text[i]
+      let next = text.index(after: i)
+      if ch == "\\", next < text.endIndex, text[next] == "u" {
+        let hexStart = text.index(after: next)
+        if let hexEnd = text.index(hexStart, offsetBy: 4, limitedBy: text.endIndex),
+           let code = UInt32(text[hexStart..<hexEnd], radix: 16),
+           let scalar = UnicodeScalar(code) {
+          out.unicodeScalars.append(scalar)
+          i = hexEnd
+          continue
+        }
+      }
+      out.append(ch)
+      i = next
+    }
+    return out
+  }
+
   static func containsDisabledClashGroupsYAML(_ content: String) -> Bool {
+    let autoTypes: Set<String> = ["url-test", "fallback", "load-balance", "relay"]
+    func inspectJSON(_ obj: Any) -> Bool {
+      guard let dict = obj as? [String: Any] else { return false }
+      for (key, value) in dict {
+        let folded = foldPolicyKey(key)
+        if folded == "proxy-providers" || folded == "rule-providers" { return true }
+        if folded == "proxy-groups", let groups = value as? [[String: Any]] {
+          for group in groups {
+            for (gk, gv) in group where foldPolicyKey(gk) == "type" {
+              if let s = gv as? String, autoTypes.contains(foldPolicyKey(s)) { return true }
+            }
+          }
+        }
+      }
+      return false
+    }
     func inspect(_ text: String) -> Bool {
+      if let obj = try? JSONSerialization.jsonObject(with: Data(text.utf8)), inspectJSON(obj) {
+        return true
+      }
+      let unescaped = decodeUnicodeEscapes(text)
       var hasProxyGroups = false
       var hasAutoType = false
-      for line in text.split(whereSeparator: \.isNewline) {
+      for line in unescaped.split(whereSeparator: \.isNewline) {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         guard !trimmed.hasPrefix("#") else { continue }
         let lowered = foldPolicyKey(trimmed)
-        if lowered.hasPrefix("proxy-providers:") || lowered.hasPrefix("rule-providers:") {
+        if lowered.range(
+          of: #"(^|[,\{\s\-])['"]?(proxy-providers|rule-providers)['"]?\s*:"#,
+          options: .regularExpression
+        ) != nil {
           return true
         }
-        if lowered.hasPrefix("proxy-groups:") { hasProxyGroups = true }
-        if lowered.range(of: #"(^|[,\{\s\-])type\s*:\s*['"]?(url-test|fallback|load-balance|relay)['"]?(\s|$|,|\})"#,
-                         options: .regularExpression) != nil {
+        if lowered.range(
+          of: #"(^|[,\{\s\-])['"]?proxy-groups['"]?\s*:"#,
+          options: .regularExpression
+        ) != nil {
+          hasProxyGroups = true
+        }
+        if lowered.range(
+          of: #"(^|[,\{\s\-])['"]?type['"]?\s*:\s*['"]?(url-test|fallback|load-balance|relay)['"]?(\s|$|,|\}|#)"#,
+          options: .regularExpression
+        ) != nil {
           hasAutoType = true
         }
       }

@@ -7223,6 +7223,84 @@ final class ElarniTests: XCTestCase {
     try pinReopened.reclaimRetiredSecrets()
     XCTAssertNil(pinFix.secrets[pinnedRef])
   }
+
+  @MainActor
+  func testPR29Verify2F7ClashAndRevisionFixes() async throws {
+    let fixture = try CatalogFixture(); defer { fixture.remove() }
+    let store = try fixture.store()
+    var clock = Date(timeIntervalSince1970: 1_800_000_000)
+    store.now = { clock }
+    let vlessA = "vless://11111111-1111-4000-8000-000000000001@198.51.100.11:443?encryption=none&security=tls&sni=ios-v2.example.invalid&type=tcp#IosA"
+    var feedBody = vlessA
+    let server = try IOSAssetFixtureServer { _ in .data(Data(feedBody.utf8)) }
+    defer { server.stop() }
+    let subID = try store.register(urlText: "http://127.0.0.1:\(server.port)/ios-f7")
+    var op = try await store.refresh(id: subID)
+    for _ in 0..<6 { guard let c = op.warning?.challenge else { break }; op = try await store.refresh(id: subID, challenge: c) }
+
+    // 1. Overdue refresh hitting quoted YAML `"type": "url-test"` performs zero writes + sets in-memory backoff.
+    clock = clock.addingTimeInterval(24 * 3600)
+    XCTAssertEqual(store.dueSubscriptions(), [subID])
+    let subURL = fixture.directory.appendingPathComponent("subscriptions-v1.json")
+    let bytesBefore = try Data(contentsOf: subURL)
+    let revBefore = store.coordinatedRevision
+    feedBody = """
+    proxies:
+      - name: p1
+        type: ss
+        server: 198.51.100.40
+        port: 443
+        cipher: aes-128-gcm
+        password: test
+    "proxy-groups":
+      - name: AutoQuoted
+        "type": "url-test"
+        proxies: [p1]
+    """
+    do {
+      _ = try await store.refresh(id: subID, interactive: false)
+      XCTFail("quoted automatic Clash feed succeeded on iOS")
+    } catch SubscriptionError.incompatibleProfile {}
+    XCTAssertEqual(try Data(contentsOf: subURL), bytesBefore)
+    XCTAssertEqual(store.coordinatedRevision, revBefore)
+    XCTAssertTrue(store.dueSubscriptions().isEmpty)
+    let nextDue = try XCTUnwrap(store.nextRefreshDate())
+    XCTAssertGreaterThanOrEqual(nextDue.timeIntervalSince(clock), 300)
+
+    // 2. Malformed manual `select` with unknown field (`unsupported Clash group field`) is NOT F7 and records refresh_failed.
+    clock = nextDue.addingTimeInterval(1)
+    feedBody = """
+    proxies:
+      - name: p1
+        type: ss
+        server: 198.51.100.40
+        port: 443
+        cipher: aes-128-gcm
+        password: test
+    proxy-groups:
+      - name: ManualBad
+        type: select
+        proxies: [p1]
+        unknownExtraField: 123
+    """
+    do {
+      _ = try await store.refresh(id: subID, interactive: false)
+      XCTFail("malformed manual select feed succeeded on iOS")
+    } catch SubscriptionError.incompatibleProfile {}
+    let subSnap = (store.snapshot()["subscriptions"] as? [[String: Any]])?.first { $0["id"] as? String == subID }
+    XCTAssertEqual(subSnap?["status"] as? String, "refresh_failed")
+
+    // 3. Active routing publication (as used by IOSAppModel.commitRouting) never double-bumps past targetRevision.
+    let baseRev = store.coordinatedRevision
+    let routeJSON = #"{"Name":"IosTx","GlobalProxy":"true","RouteOrder":"block-proxy-direct"}"#
+    try store.beginRoutingPublication()
+    _ = try store.routing.create(routeJSON)
+    XCTAssertEqual(store.coordinatedRevision, baseRev)
+    XCTAssertEqual(store.routing.currentRevision, baseRev + 1)
+    try store.finishRoutingPublication()
+    XCTAssertEqual(store.coordinatedRevision, baseRev + 1)
+    XCTAssertEqual(store.routing.currentRevision, baseRev + 1)
+  }
 }
 
 // A geosite.dat holding one category of domain rules.

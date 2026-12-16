@@ -443,18 +443,24 @@ final class SubscriptionStore {
   }
 
   private func syncCoordinatedRevisionFromRouting(_ rev: UInt64) throws {
-    coordinatedRevision = max(coordinatedRevision, rev)
-    if transaction == nil {
-      try saveCatalog(coordinatedTarget: coordinatedRevision)
-    }
+    guard transaction == nil else { return }
+    let target = max(coordinatedRevision, rev)
+    try saveCatalog(coordinatedTarget: target)
   }
 
   func commitRoutingRevision() throws {
     guard transaction == nil else { return }
     let target = max(coordinatedRevision + 1, routing.currentRevision)
-    coordinatedRevision = target
-    try routing.persistCoordinatedRevision(target)
-    try saveCatalog(coordinatedTarget: target)
+    let previousCoordinated = coordinatedRevision
+    let previousRoutingCheckpoint = try routing.checkpoint()
+    do {
+      try routing.persistCoordinatedRevision(target)
+      try saveCatalog(coordinatedTarget: target)
+    } catch {
+      coordinatedRevision = previousCoordinated
+      try? routing.restore(previousRoutingCheckpoint)
+      throw error
+    }
   }
 
   /// True while any legacy `xrayProfile` node still has `serverRouting == nil` due to a
@@ -1492,14 +1498,21 @@ final class SubscriptionStore {
 
   func finishRoutingPublication() throws {
     guard var marker = transaction, marker.selection != true else { throw SubscriptionError.invalidState }
-    let target = max(coordinatedRevision + 1, routing.currentRevision, marker.targetRevision ?? 0)
-    coordinatedRevision = target
-    if (routing.onDiskRevision() ?? 0) < target {
-      try routing.persistCoordinatedRevision(target)
-    } else {
-      routing.setCoordinatedRevision(target)
+    let target = marker.targetRevision ?? max(coordinatedRevision + 1, routing.currentRevision)
+    let previousCoordinated = coordinatedRevision
+    let previousRoutingCheckpoint = try routing.checkpoint()
+    do {
+      if (routing.onDiskRevision() ?? 0) < target {
+        try routing.persistCoordinatedRevision(target)
+      } else {
+        routing.setCoordinatedRevision(target)
+      }
+      try saveCatalog(coordinatedTarget: target)
+    } catch {
+      coordinatedRevision = previousCoordinated
+      try? routing.restore(previousRoutingCheckpoint)
+      throw error
     }
-    try saveCatalog(coordinatedTarget: target)
     marker.phase = "acknowledged"
     marker.committedSubscriptionsDigest = Self.fileDigest(catalogURL)
     marker.committedRoutingDigest = routing.catalogFileDigest()
@@ -2570,9 +2583,14 @@ final class SubscriptionStore {
       if let rawProfile = entry["profile"] as? [String: Any],
          let rawData = try? JSONSerialization.data(withJSONObject: rawProfile),
          let decoded = try? RoutingDomainDecoder.decode(String(decoding: rawData, as: UTF8.self), keepSystemDns: true),
-         let model = decoded.routeModel,
-         let modelData = try? JSONSerialization.data(withJSONObject: model, options: [.sortedKeys]) {
-        routeModelBytes = UInt64(modelData.count)
+         let normalizedProfile = decoded.profile,
+         let model = decoded.routeModel {
+        routeModelBytes = try RoutingStore.effectiveRouteModelBytes(
+          profile: normalizedProfile,
+          legacyModel: model,
+          policy: policy,
+          managedLists: [:]
+        )
       }
       try enforcePolicyBudget(
         policy: policy,
@@ -3067,12 +3085,14 @@ final class SubscriptionStore {
 
   private static func isF7CapabilityRefusalDetail(_ detail: String) -> Bool {
     let lower = detail.lowercased()
-    if lower.contains("unsupported clash group") ||
-       lower.contains("clash automatic group") ||
+    if lower.contains("clash automatic group") ||
        lower.contains("invalid or unsupported elarnigroups") ||
        lower.contains("unsupported policygroupimportversion") ||
        lower.contains("clash_probe_url_consent_required") ||
-       lower.contains("automatic group") {
+       lower.contains("automatic group") ||
+       lower.contains("unsupported clash group field interval") ||
+       lower.contains("unsupported clash group field tolerance") ||
+       lower.contains("unsupported clash group field url") {
       return true
     }
     let topPrefix = "unsupported clash top-level field "
@@ -3146,7 +3166,7 @@ final class SubscriptionStore {
         RoutingDomainDecoder.containsAutomaticElarniGroupsJSON($0) ||
         RoutingDomainDecoder.containsDisabledClashGroupsYAML($0)
       } ?? false
-      if Self.isF7CapabilityRefusalDetail(detail) || (category == "clash" && rawHasF7) {
+      if Self.isF7CapabilityRefusalDetail(detail) || ((category == "clash" || detail.contains("Clash")) && rawHasF7) {
         throw Self.capabilityRefusal()
       }
       let message: String
@@ -4000,11 +4020,11 @@ final class SubscriptionStore {
     validated: [String: Any]
   ) throws {
     let managedLists = try routing.managedListStates(profileID: profileID)
-    var routeModelBytes: UInt64? = nil
-    if let model = validated["routeModelV2"] ?? validated["effectiveRouteModel"],
-       let data = try? JSONSerialization.data(withJSONObject: model, options: [.sortedKeys]) {
-      routeModelBytes = UInt64(data.count)
-    }
+    let routeModelBytes = try routing.effectiveRouteModelBytes(
+      profileID: profileID,
+      policy: policy,
+      managedLists: managedLists
+    )
     let groupsByID = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
     var refs = Set(policy.referencedServers)
     for gid in policy.referencedGroupIDs {
@@ -4310,6 +4330,8 @@ final class SubscriptionStore {
   }
 
   private func saveCatalog(coordinatedTarget: UInt64? = nil, bumpCoordinated: Bool = true) throws {
+    let previousCoordinated = coordinatedRevision
+    let previousCatalogRevision = catalog.catalogRevision
     if let coordinatedTarget {
       coordinatedRevision = max(coordinatedRevision, coordinatedTarget)
       if coordinatedRevision > 0 { catalog.catalogRevision = coordinatedRevision }
@@ -4317,8 +4339,14 @@ final class SubscriptionStore {
       coordinatedRevision += 1
       catalog.catalogRevision = coordinatedRevision
     }
-    let data = try JSONEncoder().encode(catalog)
-    try data.write(to: catalogURL, options: [.atomic])
+    do {
+      let data = try JSONEncoder().encode(catalog)
+      try data.write(to: catalogURL, options: [.atomic])
+    } catch {
+      coordinatedRevision = previousCoordinated
+      catalog.catalogRevision = previousCatalogRevision
+      throw error
+    }
     catalogRevision &+= 1
     routing.setCoordinatedRevision(coordinatedRevision)
   }

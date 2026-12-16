@@ -4272,22 +4272,124 @@ struct SubscriptionChecks {
       let nextDue = try expectNonNil(f7Store.nextRefreshDate(), "missing nextRefreshDate after F7 refusal")
       try expect(nextDue >= f7Clock.addingTimeInterval(300), "in-memory F7 backoff delay too short: \(nextDue.timeIntervalSince(f7Clock))")
 
-      // Unrelated malformed Clash feed (not F7 automatic group / forged cap) still records refresh_failed normally.
+      // Verify-2 #8a: Quoted YAML key `"type": "url-test"` is also classified as F7 (zero writes + backoff).
       f7Clock = nextDue.addingTimeInterval(1)
+      let subBytesBeforeQuoted = try Data(contentsOf: f7Dir.appendingPathComponent("subscriptions-v1.json"))
+      let revBeforeQuoted = f7Store.coordinatedRevision
       nextFeedBody = """
       proxies:
-        - name: broken
-          type: vless
+        - name: p1
+          type: ss
           server: 198.51.100.40
-          port: not-a-port
+          port: 443
+          cipher: aes-128-gcm
+          password: test
+      "proxy-groups":
+        - name: AutoQuoted
+          "type": "url-test"
+          proxies: [p1]
       """
       do {
         _ = try await f7Store.refresh(id: f7Sub, interactive: false)
-        throw Failure(message: "malformed Clash feed succeeded")
+        throw Failure(message: "quoted automatic Clash feed succeeded")
       } catch SubscriptionError.incompatibleProfile {}
-      let afterMalformed = (f7Store.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == f7Sub }!
+      try expect(try Data(contentsOf: f7Dir.appendingPathComponent("subscriptions-v1.json")) == subBytesBeforeQuoted &&
+                 f7Store.coordinatedRevision == revBeforeQuoted,
+        "quoted automatic Clash F7 refusal mutated store or revision")
+      let nextDueQuoted = try expectNonNil(f7Store.nextRefreshDate(), "missing nextRefreshDate after quoted F7 refusal")
+      try expect(nextDueQuoted >= f7Clock.addingTimeInterval(1800), "second F7 refusal did not escalate backoff")
+
+      // Verify-2 #8b: Malformed manual `select` group with an unknown field is NOT F7 and records refresh_failed.
+      f7Clock = nextDueQuoted.addingTimeInterval(1)
+      nextFeedBody = """
+      proxies:
+        - name: p1
+          type: ss
+          server: 198.51.100.40
+          port: 443
+          cipher: aes-128-gcm
+          password: test
+      proxy-groups:
+        - name: ManualBad
+          type: select
+          proxies: [p1]
+          unknownExtraField: 123
+      """
+      do {
+        _ = try await f7Store.refresh(id: f7Sub, interactive: false)
+        throw Failure(message: "malformed manual select Clash feed succeeded")
+      } catch SubscriptionError.incompatibleProfile {}
+      let afterBadSelect = (f7Store.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == f7Sub }!
+      try expect(afterBadSelect["status"] as? String == "refresh_failed",
+        "malformed manual select with unknown field did not record refresh_failed (got \(afterBadSelect["status"] ?? "nil"))")
+
+      // Unrelated malformed Clash proxy feed still records refresh_failed normally.
+      let afterMalformed = afterBadSelect
       try expect(afterMalformed["status"] as? String == "refresh_failed",
         "unrelated malformed Clash feed did not record refresh_failed (got \(afterMalformed["status"] ?? "nil"))")
+
+      // Verify-2 #4a: Failed catalog write during routing revision sync restores BOTH in-memory revisions and disk.
+      let failRevDir = dir.appendingPathComponent("r2-fail-rev-\(UUID().uuidString)")
+      let failRevSecrets = MemorySecrets()
+      let failRevStore = try openStore(at: failRevDir, secrets: failRevSecrets)
+      _ = try failRevStore.routing.create(profileV1JSON)
+      let savedRev = failRevStore.coordinatedRevision
+      let failSubURL = failRevDir.appendingPathComponent("subscriptions-v1.json")
+      let savedSubData = try Data(contentsOf: failSubURL)
+      try FileManager.default.removeItem(at: failSubURL)
+      try FileManager.default.createDirectory(at: failSubURL, withIntermediateDirectories: true)
+      do {
+        _ = try failRevStore.routing.create(profileV1JSON)
+        throw Failure(message: "routing.create succeeded when subscriptions-v1.json was unwritable")
+      } catch {}
+      try expect(failRevStore.coordinatedRevision == savedRev && failRevStore.routing.currentRevision == savedRev,
+        "failed catalog write leaked in-memory revision: coord=\(failRevStore.coordinatedRevision), routing=\(failRevStore.routing.currentRevision), expected=\(savedRev)")
+      try FileManager.default.removeItem(at: failSubURL)
+      try savedSubData.write(to: failSubURL, options: [.atomic])
+      let failRevReloaded = try openStore(at: failRevDir, secrets: failRevSecrets)
+      try expect(failRevReloaded.coordinatedRevision == savedRev && failRevReloaded.routing.currentRevision == savedRev,
+        "failed catalog write leaked on-disk revision")
+
+      // Verify-2 #4b: Active routing publication never double-bumps past marker.targetRevision.
+      let txRevDir = dir.appendingPathComponent("r2-tx-rev-\(UUID().uuidString)")
+      let txRevSecrets = MemorySecrets()
+      let txRevStore = try openStore(at: txRevDir, secrets: txRevSecrets)
+      let txBaseRev = txRevStore.coordinatedRevision
+      try txRevStore.beginRoutingPublication()
+      _ = try txRevStore.routing.create(profileV1JSON)
+      try expect(txRevStore.coordinatedRevision == txBaseRev,
+        "routing mutation inside active transaction prematurely advanced coordinatedRevision")
+      try expect(txRevStore.routing.currentRevision == txBaseRev + 1,
+        "routing mutation inside active transaction exceeded targetRevision")
+      try txRevStore.finishRoutingPublication()
+      try expect(txRevStore.coordinatedRevision == txBaseRev + 1 && txRevStore.routing.currentRevision == txBaseRev + 1,
+        "finishRoutingPublication double-bumped revision: coord=\(txRevStore.coordinatedRevision), routing=\(txRevStore.routing.currentRevision), expected=\(txBaseRev + 1)")
+
+      // Verify-2 #6: updateRoutingPolicy measures effectiveRouteModelBytes and enforces iOS 2 MiB cap.
+      let bigModelDir = dir.appendingPathComponent("r2-big-model-\(UUID().uuidString)")
+      let bigModelSecrets = MemorySecrets()
+      let bigModelStore = try openStore(at: bigModelDir, secrets: bigModelSecrets, policyGroupsEnabled: true)
+      bigModelStore.budgetDeviceClass = "ios"
+      let bigSub = try await bigModelStore.registerProfiles(vlessA)
+      _ = try await bigModelStore.refresh(id: bigSub)
+      let bigNodes = nodeIDs(in: bigModelStore, subID: bigSub)
+      let bigProfile = try bigModelStore.routing.create(profileV1JSON)
+      // ~200 bytes per valid domain × 12,000 = ~2.4 MiB (> iOS 2 MiB effectiveRouteModelBytes cap, well under 12 MiB FFI cap).
+      let label50 = String(repeating: "a", count: 50)
+      let padDomains = (0..<12_000).map { String(format: "domain:d%05d.%@.%@.%@.example.invalid", $0, label50, label50, label50) }
+      let bigPolicy = RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-big", domains: padDomains, ips: [], target: .server(PolicyServerRef(subscriptionId: bigSub, nodeId: bigNodes[0]))),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ])
+      do {
+        _ = try bigModelStore.updateRoutingPolicy(profileID: bigProfile, policy: bigPolicy, expectedRevision: bigModelStore.coordinatedRevision)
+        throw Failure(message: "over-2MiB effectiveRouteModel policy was admitted on iOS")
+      } catch RoutingStoreError.policy(let err) {
+        try expect(err.code == "policy_budget_exceeded" && err.dimension == "effectiveRouteModelBytes" && err.allowed == 2_097_152,
+          "expected effectiveRouteModelBytes budget error, got \(err)")
+      }
     }
 
     return count
