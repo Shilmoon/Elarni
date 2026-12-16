@@ -2831,7 +2831,7 @@ pub(crate) fn validate_provider_policy(value: &Value) -> Result<(), CompileError
     validate_provider_policy_in(value, "")
 }
 
-fn validate_provider_policy_profile(profile: &Value) -> Result<(), CompileError> {
+pub(crate) fn validate_provider_policy_profile(profile: &Value) -> Result<(), CompileError> {
     let Some(root) = profile.as_object() else {
         return Err(CompileError::InvalidOutbound);
     };
