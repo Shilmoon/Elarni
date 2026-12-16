@@ -1,0 +1,516 @@
+use std::collections::HashSet;
+
+use serde_json::{Value, json};
+
+use crate::cidr::{
+    CidrPrefix, MAX_ROUTE_ENTRIES, RoutePlatform, has_uncovered_cidr, subtract_cidrs,
+    subtract_cidrs_capped,
+};
+use crate::ffi::{
+    ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ElarniBuffer, ElarniStatus,
+    elarni_buffer_free, elarni_handle_free, elarni_handle_new, elarni_request,
+};
+
+const ROUTE_PLANS_FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/route_plans.json"
+);
+const FIXTURE_ABOUT: &str = "Golden cases for routePlan v1 and canonical CIDR parsing across Windows, Linux, macOS, iOS, and Android. Regenerate with ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain route_plan_fixture.";
+
+fn call_ffi(operation: &str, payload: Value) -> (ElarniStatus, Value) {
+    let request =
+        json!({"schemaVersion": 1, "operation": operation, "payload": payload}).to_string();
+    let handle = elarni_handle_new();
+    let mut output = ElarniBuffer::default();
+    unsafe {
+        let status = elarni_request(handle, request.as_ptr(), request.len(), &mut output);
+        let reply = std::slice::from_raw_parts(output.data, output.len).to_vec();
+        elarni_buffer_free(output);
+        elarni_handle_free(handle);
+        (status, serde_json::from_slice(&reply).unwrap())
+    }
+}
+
+fn req(platform: &str, inc: &[&str], exc: &[&str], flags: &[(&str, bool)]) -> Value {
+    let mut obj = json!({"platform": platform, "includedRoutes": inc, "excludedRoutes": exc});
+    for &(key, val) in flags {
+        obj[key] = json!(val);
+    }
+    obj
+}
+
+fn cidr_check_cases() -> Vec<(&'static str, Option<&'static str>)> {
+    vec![
+        ("0.0.0.0/0", Some("0.0.0.0/0")),
+        ("255.255.255.255/0", Some("0.0.0.0/0")),
+        ("10.1.2.3/8", Some("10.0.0.0/8")),
+        ("172.31.255.255/12", Some("172.16.0.0/12")),
+        ("198.51.100.254/30", Some("198.51.100.252/30")),
+        ("192.168.1.42/32", Some("192.168.1.42/32")),
+        ("::/0", Some("::/0")),
+        ("ffff:ffff::/0", Some("::/0")),
+        ("::1/128", Some("::1/128")),
+        (
+            "2001:0db8:0000:0000:0000:0000:0000:0001/32",
+            Some("2001:db8::/32"),
+        ),
+        ("2001:db8:0:0:1::1/64", Some("2001:db8::/64")),
+        ("fcff:ffff:ffff:ffff::1/7", Some("fc00::/7")),
+        ("fd76:6f75:7465::2/126", Some("fd76:6f75:7465::/126")),
+        ("::ffff:192.0.2.1/128", None),
+        ("::ffff:0:0/96", None),
+        ("::ffff:192.0.2.1/24", None),
+        ("10.0.0.0/33", None),
+        ("2001:db8::/129", None),
+        ("10.0.0.0/-1", None),
+        ("10.0.0.0/+8", None),
+        ("10.0.0.0/08", None),
+        ("10.0.0.0", None),
+        ("10.0.0.0/", None),
+        ("/8", None),
+        ("10.0.0.0/8/16", None),
+        ("example.com/24", None),
+        ("", None),
+        ("fe80::1%en0/64", None),
+        ("10.0.0.0 /8", None),
+        (" 10.0.0.0/8 ", None),
+        ("10.0.0.0/abc", None),
+    ]
+}
+
+fn plan_fixture_cases() -> Vec<(&'static str, Value)> {
+    let all = &["0.0.0.0/0", "::/0"];
+    let ten = &["10.0.0.0/8"];
+    let split = &["10.0.0.0/9", "10.128.0.0/9"];
+    let over_limit: Vec<String> = (0..=MAX_ROUTE_ENTRIES)
+        .map(|i| format!("10.0.0.{i}/32"))
+        .collect();
+    // 36 distinct IPv6 /128 exclusions split ::/0 past Android's 4096-prefix cap.
+    let android_overflow: Vec<String> = (1u16..=36)
+        .map(|i| format!("{:04x}::1/128", i << 8))
+        .collect();
+
+    vec![
+        // Windows
+        (
+            "windows: default dual-stack excludes discovery",
+            req("windows", all, &[], &[]),
+        ),
+        (
+            "windows: blockWithoutVpn keeps discovery and captures all",
+            req("windows", ten, &[], &[("blockWithoutVpn", true)]),
+        ),
+        (
+            "windows: ipv4-only custom omits ipv6 required ranges",
+            req("windows", ten, &[], &[]),
+        ),
+        (
+            "windows: dual-stack custom with ipv6 fully excluded",
+            req(
+                "windows",
+                &["10.0.0.0/8", "2001:db8::/32"],
+                &["2001:db8::/32"],
+                &[],
+            ),
+        ),
+        (
+            "windows: exclusions overlapping fakedns and tunnel dns protected",
+            req(
+                "windows",
+                all,
+                &[
+                    "198.18.0.0/15",
+                    "fc00::/7",
+                    "198.51.100.0/24",
+                    "fd76:6f75:7465::/64",
+                ],
+                &[],
+            ),
+        ),
+        (
+            "windows: partial split subtraction with enforceRoutes",
+            req(
+                "windows",
+                &["10.0.0.0/8", "2001:db8::/32"],
+                &["10.1.0.0/16", "2001:db8:1::/48"],
+                &[("enforceRoutes", true)],
+            ),
+        ),
+        (
+            "windows: hideVpnIcon excludes 0.0.0.0/8 and ::/128",
+            req("windows", all, &[], &[("hideVpnIcon", true)]),
+        ),
+        (
+            "windows: hideVpnIcon alone fully excludes 0.0.0.0/8",
+            req("windows", &["0.0.0.0/8"], &[], &[("hideVpnIcon", true)]),
+        ),
+        (
+            "windows: fully excluded exact match",
+            req("windows", ten, ten, &[]),
+        ),
+        (
+            "windows: fully excluded by split halves",
+            req("windows", ten, split, &[]),
+        ),
+        (
+            "windows: enforceRoutes rejects /0 default",
+            req("windows", &["0.0.0.0/0"], &[], &[("enforceRoutes", true)]),
+        ),
+        (
+            "windows: enforceRoutes rejects includeAllNetworks",
+            req(
+                "windows",
+                ten,
+                &[],
+                &[("includeAllNetworks", true), ("enforceRoutes", true)],
+            ),
+        ),
+        (
+            "windows: enforceRoutes rejects blockWithoutVpn",
+            req(
+                "windows",
+                ten,
+                &[],
+                &[("blockWithoutVpn", true), ("enforceRoutes", true)],
+            ),
+        ),
+        (
+            "windows: empty includedRoutes rejected without capture-all",
+            req("windows", &[], &[], &[]),
+        ),
+        (
+            "windows: invalid CIDR rejected",
+            req("windows", &["10.0.0.0/33"], &[], &[]),
+        ),
+        (
+            "windows: canonicalizes host bits and deduplicates",
+            req(
+                "windows",
+                &["10.1.2.3/8", "10.9.9.9/8"],
+                &["10.1.2.3/16"],
+                &[],
+            ),
+        ),
+        (
+            "windows: tooManyRoutes over 64 rejected",
+            json!({"platform": "windows", "includedRoutes": over_limit, "excludedRoutes": []}),
+        ),
+        // Linux
+        (
+            "linux: default dual-stack excludes discovery",
+            req("linux", all, &[], &[]),
+        ),
+        (
+            "linux: hideVpnIcon ignored on linux",
+            req("linux", all, &[], &[("hideVpnIcon", true)]),
+        ),
+        (
+            "linux: hideVpnIcon does not drop 0.0.0.0/8 include",
+            req("linux", &["0.0.0.0/8"], &[], &[("hideVpnIcon", true)]),
+        ),
+        (
+            "linux: blockWithoutVpn keeps discovery",
+            req("linux", ten, &[], &[("blockWithoutVpn", true)]),
+        ),
+        (
+            "linux: partial split subtraction with enforceRoutes",
+            req("linux", ten, &["10.1.0.0/16"], &[("enforceRoutes", true)]),
+        ),
+        // macOS
+        (
+            "macos: default dual-stack excludes discovery",
+            req("macos", all, &[], &[]),
+        ),
+        (
+            "macos: includeAllNetworks keeps discovery",
+            req("macos", all, &[], &[("includeAllNetworks", true)]),
+        ),
+        (
+            "macos: ipv4-only custom omits ipv6 required ranges",
+            req("macos", ten, &[], &[]),
+        ),
+        (
+            "macos: dual-stack custom with ipv6 fully excluded",
+            req(
+                "macos",
+                &["10.0.0.0/8", "2001:db8::/32"],
+                &["2001:db8::/32"],
+                &[],
+            ),
+        ),
+        (
+            "macos: exclusions overlapping fakedns and dns protected",
+            req(
+                "macos",
+                all,
+                &["198.18.0.0/15", "fc00::/7", "2001:2::/32"],
+                &[],
+            ),
+        ),
+        (
+            "macos: hideVpnIcon excludes 0.0.0.0/8 and ::/128",
+            req("macos", all, &[], &[("hideVpnIcon", true)]),
+        ),
+        (
+            "macos: enforceRoutes rejects /0",
+            req("macos", &["0.0.0.0/0"], &[], &[("enforceRoutes", true)]),
+        ),
+        (
+            "macos: includeAllNetworks with ipv4-only include captures ipv6",
+            req("macos", ten, &[], &[("includeAllNetworks", true)]),
+        ),
+        // iOS
+        (
+            "ios: default dual-stack excludes discovery",
+            req("ios", all, &[], &[]),
+        ),
+        (
+            "ios: includeAllNetworks keeps discovery",
+            req("ios", all, &[], &[("includeAllNetworks", true)]),
+        ),
+        (
+            "ios: ipv4-only custom omits ipv6 required ranges",
+            req("ios", ten, &[], &[]),
+        ),
+        (
+            "ios: exclusions overlapping fakedns and dns protected",
+            req("ios", all, &["198.18.0.0/15", "fc00::/7"], &[]),
+        ),
+        (
+            "ios: hideVpnIcon excludes 0.0.0.0/8 and ::/128",
+            req("ios", all, &[], &[("hideVpnIcon", true)]),
+        ),
+        (
+            "ios: fully excluded routes rejected",
+            req("ios", ten, split, &[]),
+        ),
+        // Android
+        (
+            "android: default dual-stack excludes discovery",
+            req("android", all, &[], &[]),
+        ),
+        (
+            "android: keepDiscovery lockdown keeps discovery while preview excludes loopback",
+            req("android", all, &[], &[("keepDiscovery", true)]),
+        ),
+        (
+            "android: includeAllNetworks expands to dual-stack",
+            req(
+                "android",
+                ten,
+                &["10.1.0.0/16"],
+                &[("includeAllNetworks", true)],
+            ),
+        ),
+        (
+            "android: ipv4-only custom omits ipv6 required ranges",
+            req("android", ten, &[], &[]),
+        ),
+        (
+            "android: exclusions overlapping fakedns and tunnel dns protected",
+            req(
+                "android",
+                all,
+                &["10.0.0.0/8", "198.18.0.0/15", "198.51.100.0/24", "fc00::/7"],
+                &[],
+            ),
+        ),
+        (
+            "android: partial split subtraction",
+            req("android", ten, &["10.1.0.0/16"], &[]),
+        ),
+        (
+            "android: loopback-only include rejected as noEffectiveRoutes",
+            req("android", &["127.0.0.0/8"], &[], &[]),
+        ),
+        (
+            "android: 0.0.0.0/0 excludes loopback in preview",
+            req("android", &["0.0.0.0/0"], &[], &[]),
+        ),
+        (
+            "android: 0.0.0.0/0 minus 126.0.0.0/8 drops 127.0.0.0/8 loopback sibling",
+            req("android", &["0.0.0.0/0"], &["126.0.0.0/8"], &[]),
+        ),
+        (
+            "android: discovery-only ipv6 include drops ipv6 required ranges",
+            req("android", &["10.0.0.0/8", "ff00::/8"], &[], &[]),
+        ),
+        (
+            "android: discovery-only ipv6 alone rejected as noEffectiveRoutes",
+            req("android", &["ff00::/8"], &[], &[]),
+        ),
+        (
+            "android: fully excluded by split halves",
+            req("android", ten, split, &[]),
+        ),
+        (
+            "android: tooManyExpandedRoutes over 4096 rejected",
+            json!({"platform": "android", "includedRoutes": ["::/0"], "excludedRoutes": android_overflow}),
+        ),
+    ]
+}
+
+fn format_fixture(about: &str, cidr_checks: &[Value], cases: &[Value]) -> String {
+    let mut out = format!(
+        "{{\n \"about\": {},\n \"cidrChecks\": [\n",
+        serde_json::to_string(about).unwrap()
+    );
+    for (i, item) in cidr_checks.iter().enumerate() {
+        out.push_str("  ");
+        out.push_str(&serde_json::to_string(item).unwrap());
+        out.push_str(if i + 1 < cidr_checks.len() {
+            ",\n"
+        } else {
+            "\n"
+        });
+    }
+    out.push_str(" ],\n \"cases\": [\n");
+    for (i, item) in cases.iter().enumerate() {
+        out.push_str("  ");
+        out.push_str(&serde_json::to_string(item).unwrap());
+        out.push_str(if i + 1 < cases.len() { ",\n" } else { "\n" });
+    }
+    out.push_str(" ]\n}\n");
+    out
+}
+
+#[test]
+fn cidr_algebra_exact_subtraction_and_coverage() {
+    let base = CidrPrefix::parse("10.0.0.0/8").unwrap();
+    let hole = CidrPrefix::parse("10.1.0.0/16").unwrap();
+    let pieces = base.subtract(hole);
+    assert_eq!(pieces.len(), 8);
+    for (i, &a) in pieces.iter().enumerate() {
+        assert!(base.covers(a) && !a.overlaps(hole));
+        for &b in &pieces[i + 1..] {
+            assert!(!a.overlaps(b));
+        }
+    }
+    assert_eq!(subtract_cidrs(&[base], &pieces), vec![hole]);
+    assert!(has_uncovered_cidr(&[base], &[hole]));
+    assert!(!has_uncovered_cidr(
+        &[base],
+        &[
+            CidrPrefix::parse("10.0.0.0/9").unwrap(),
+            CidrPrefix::parse("10.128.0.0/9").unwrap(),
+        ]
+    ));
+    assert!(subtract_cidrs_capped(&[base], &[hole], 7).is_none());
+    assert_eq!(subtract_cidrs_capped(&[base], &[hole], 8).unwrap().len(), 8);
+
+    // Android also drops IPv4-mapped IPv6 prefixes synthesized by subtraction (::ffff:0:0/96).
+    let (status, reply) = call_ffi(
+        "routePlan",
+        req("android", &["::/0"], &["::fffe:0:0/96"], &[]),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK);
+    let installed = reply["installed"].as_array().unwrap();
+    assert!(
+        !installed
+            .iter()
+            .any(|v| v.as_str().unwrap().starts_with("::ffff:")),
+        "android must filter synthesized IPv4-mapped IPv6 sibling"
+    );
+}
+
+#[test]
+fn ffi_rejects_malformed_route_plan_payloads() {
+    for payload in [
+        json!(null),
+        json!([]),
+        json!("windows"),
+        json!({}),
+        json!({"platform": "freebsd", "includedRoutes": ["10.0.0.0/8"]}),
+        json!({"platform": "windows"}),
+        json!({"platform": "windows", "includedRoutes": [123]}),
+        json!({"platform": "windows", "includedRoutes": ["10.0.0.0/8"], "excludedRoutes": [null]}),
+        json!({"platform": "windows", "includedRoutes": ["10.0.0.0/8"], "unknownField": true}),
+        json!({"platform": "windows", "includedRoutes": ["10.0.0.0/8"], "hideVpnIcon": "yes"}),
+    ] {
+        let (status, reply) = call_ffi("routePlan", payload.clone());
+        assert_eq!(
+            status, ELARNI_STATUS_INVALID_ARGUMENT,
+            "expected INVALID_ARGUMENT for {payload}, got {status}: {reply}"
+        );
+    }
+}
+
+#[test]
+fn route_plan_fixture_matches_the_library() {
+    let mut expected_cidr_checks = Vec::new();
+    let mut seen_inputs = HashSet::new();
+    for (input, want) in cidr_check_cases() {
+        assert!(seen_inputs.insert(input), "duplicate cidrCheck: {input}");
+        let parsed = CidrPrefix::parse(input).map(|p| p.to_string());
+        assert_eq!(parsed.as_deref(), want, "cidrCheck '{input}'");
+        expected_cidr_checks.push(json!({"input": input, "canonical": parsed}));
+    }
+    assert!(expected_cidr_checks.len() >= 20);
+
+    let mut expected_cases = Vec::new();
+    let mut seen_names = HashSet::new();
+    let mut seen_payloads = HashSet::new();
+    let mut platforms = HashSet::new();
+    let mut errors = HashSet::new();
+
+    for (name, payload) in plan_fixture_cases() {
+        assert!(seen_names.insert(name), "duplicate fixture case: {name}");
+        assert!(
+            seen_payloads.insert(serde_json::to_string(&payload).unwrap()),
+            "duplicate payload in fixture: {name}"
+        );
+        let platform: RoutePlatform = serde_json::from_value(payload["platform"].clone()).unwrap();
+        platforms.insert(format!("{platform:?}"));
+
+        let (status, response) = call_ffi("routePlan", payload.clone());
+        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {response}");
+        assert_eq!(response["schemaVersion"], 1, "{name}");
+        if let Some(err) = response["error"].as_str() {
+            errors.insert(err.to_owned());
+        }
+        expected_cases.push(json!({"name": name, "payload": payload, "response": response}));
+    }
+
+    assert_eq!(platforms.len(), 5, "all 5 platforms must be covered");
+    for required_error in [
+        "invalidCidr",
+        "emptyIncludedRoutes",
+        "tooManyRoutes",
+        "invalidRouteEnforcement",
+        "noEffectiveRoutes",
+        "tooManyExpandedRoutes",
+    ] {
+        assert!(
+            errors.contains(required_error),
+            "missing error case in fixture: {required_error}"
+        );
+    }
+
+    let expected_text = format_fixture(FIXTURE_ABOUT, &expected_cidr_checks, &expected_cases);
+    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
+        std::fs::write(ROUTE_PLANS_FIXTURE, &expected_text).unwrap();
+    }
+
+    let committed_text = std::fs::read_to_string(ROUTE_PLANS_FIXTURE).expect(
+        "missing fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain route_plan_fixture",
+    );
+    let committed: Value = serde_json::from_str(&committed_text).unwrap();
+    assert_eq!(
+        committed["cidrChecks"].as_array().unwrap(),
+        &expected_cidr_checks
+    );
+    let committed_cases = committed["cases"].as_array().unwrap();
+    assert_eq!(committed_cases.len(), expected_cases.len());
+    for (committed_case, expected_case) in committed_cases.iter().zip(&expected_cases) {
+        let name = expected_case["name"].as_str().unwrap();
+        assert_eq!(committed_case, expected_case, "stale fixture case '{name}'");
+        let (status, actual) = call_ffi("routePlan", committed_case["payload"].clone());
+        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {actual}");
+        assert_eq!(actual, committed_case["response"], "{name}");
+    }
+    assert_eq!(
+        committed_text.replace("\r\n", "\n"),
+        expected_text,
+        "stale fixture formatting: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain route_plan_fixture"
+    );
+}

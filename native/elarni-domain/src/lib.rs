@@ -1,4 +1,5 @@
 pub mod catalog;
+pub mod cidr;
 pub mod client_input;
 pub mod compiler;
 mod direct_sources;
@@ -40,6 +41,9 @@ mod routing_explain_tests;
 
 #[cfg(test)]
 mod subscription_tests;
+
+#[cfg(test)]
+mod cidr_tests;
 
 #[cfg(test)]
 mod client_input_tests;

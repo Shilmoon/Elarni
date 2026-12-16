@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- For contributors: `elarni-domain` gains pure CIDR parsing, binary prefix subtraction, and the `routePlan` v1 FFI operation (`native/elarni-domain/src/cidr.rs`), pinned by `native/elarni-domain/tests/fixtures/route_plans.json` and cross-checked without switching runtime callers against Dart, Android Kotlin, macOS/iOS Swift (`TunnelSettingsFactory`, `RoutingNetworkRoutes`, `AppTunnelSettings`), and Go `WindowsRoutes` (exact `netipx.IPSet` equivalence).
 - For contributors: Android routing asset preparation and retirement (`RoutingAssets.kt`) now delegate to the shared `libXray` `invoke` handlers (`prepareRoutingAssets` and `retireRoutingAssets`), removing the Kotlin staging/hashing copy and `ReduceAndroidGeoFile`.
 - For contributors: QR image and camera luma decoding (`DecodeQRImage`, `DecodeQRLuma`) is shared in `Vendor/libXray/share` across the desktop helper and Android instead of being duplicated in each entry point.
 - For contributors: the retired Dart routing modules are gone (`rule_check.dart`, `geodata.dart`, `profile_lists.dart`, `idna_nfc.dart`, their tests, and the legacy `RoutingRules`/`ruleLabel`/`ruleName` helpers in `routing_overview.dart`); routing explain and geodata indexing live in Rust `elarni-domain`, covered by `routing_explain_tests.rs`, `geodata_tests.rs` and `test/routing_explain_test.dart`.

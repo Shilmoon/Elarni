@@ -1,9 +1,14 @@
 package share
 
 import (
+	"encoding/json"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
+
+	"go4.org/netipx"
 )
 
 func TestWindowsRoutesRespectBothFamiliesAndExclusions(t *testing.T) {
@@ -248,5 +253,142 @@ func TestWindowsRoutesLeaveDiscoveryOnTheLocalNetwork(t *testing.T) {
 		if !covered(routes, ip) {
 			t.Fatalf("block traffic without VPN leaves %s outside the tunnel: %v", ip, routes)
 		}
+	}
+}
+
+func TestWindowsRoutesMatchesRustRoutePlanFixture(t *testing.T) {
+	fixturePath := filepath.Join("..", "..", "..", "native", "elarni-domain", "tests", "fixtures", "route_plans.json")
+	raw, err := os.ReadFile(fixturePath)
+	if err != nil {
+		t.Fatalf("read fixture %s: %v", fixturePath, err)
+	}
+	var fixture struct {
+		CidrChecks []struct {
+			Input     string  `json:"input"`
+			Canonical *string `json:"canonical"`
+		} `json:"cidrChecks"`
+		Cases []struct {
+			Name    string `json:"name"`
+			Payload struct {
+				Platform           string   `json:"platform"`
+				IncludedRoutes     []string `json:"includedRoutes"`
+				ExcludedRoutes     []string `json:"excludedRoutes"`
+				IncludeAllNetworks bool     `json:"includeAllNetworks"`
+				BlockWithoutVpn    bool     `json:"blockWithoutVpn"`
+				HideVpnIcon        bool     `json:"hideVpnIcon"`
+				EnforceRoutes      bool     `json:"enforceRoutes"`
+			} `json:"payload"`
+			Response struct {
+				Ok                bool     `json:"ok"`
+				Error             *string  `json:"error"`
+				CanonicalIncluded []string `json:"canonicalIncluded"`
+				CanonicalExcluded []string `json:"canonicalExcluded"`
+				RoutesIpv6        bool     `json:"routesIpv6"`
+				Installed         []string `json:"installed"`
+			} `json:"response"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatalf("unmarshal fixture: %v", err)
+	}
+	if len(fixture.CidrChecks) < 20 {
+		t.Fatalf("expected >= 20 cidrChecks, got %d", len(fixture.CidrChecks))
+	}
+
+	// 1. Canonical CIDR parsing parity against netip.ParsePrefix + !Is4In6() + Masked().
+	for _, check := range fixture.CidrChecks {
+		p, err := netip.ParsePrefix(check.Input)
+		valid := err == nil && !p.Addr().Is4In6()
+		if check.Canonical == nil {
+			if valid {
+				t.Errorf("cidrCheck %q: Go accepted %s, Rust rejected", check.Input, p.Masked())
+			}
+			continue
+		}
+		if !valid {
+			t.Errorf("cidrCheck %q: Go rejected (err=%v), Rust expected %q", check.Input, err, *check.Canonical)
+			continue
+		}
+		if got := p.Masked().String(); got != *check.Canonical {
+			t.Errorf("cidrCheck %q: got %q, want %q", check.Input, got, *check.Canonical)
+		}
+	}
+
+	buildSet := func(prefixes []netip.Prefix) *netipx.IPSet {
+		var builder netipx.IPSetBuilder
+		for _, p := range prefixes {
+			builder.AddPrefix(p)
+		}
+		set, err := builder.IPSet()
+		if err != nil {
+			t.Fatalf("IPSet build failed: %v", err)
+		}
+		return set
+	}
+
+	// 2. Exact IP address-set equivalence for all Windows and Linux plan cases.
+	checkedWindows, checkedLinux := 0, 0
+	for _, tc := range fixture.Cases {
+		platform := tc.Payload.Platform
+		if platform != "windows" && platform != "linux" {
+			continue
+		}
+		if platform == "windows" {
+			checkedWindows++
+		} else {
+			checkedLinux++
+		}
+		// Linux callers strip HideVPNIcon via cmd/elarni-core/network_linux.go:linuxPolicy
+		// before invoking share.WindowsRoutes.
+		hideIcon := tc.Payload.HideVpnIcon && platform == "windows"
+		policy := &WindowsRoutePolicy{
+			IncludedRoutes:     tc.Payload.IncludedRoutes,
+			ExcludedRoutes:     tc.Payload.ExcludedRoutes,
+			IncludeAllNetworks: tc.Payload.IncludeAllNetworks,
+			BlockWithoutVPN:    tc.Payload.BlockWithoutVpn,
+			HideVPNIcon:        hideIcon,
+			EnforceRoutes:      tc.Payload.EnforceRoutes,
+		}
+
+		if !tc.Response.Ok {
+			routes, err := WindowsRoutes(policy)
+			if err == nil || err.Error() != "invalid_routes" {
+				t.Errorf("%s: got (%v, %v), want invalid_routes", tc.Name, routes, err)
+			}
+			continue
+		}
+
+		// Privileged WindowsRoutes requires pre-canonicalized input (p == p.Masked()).
+		// When a fixture tests Rust host-bit masking, assert WindowsRoutes rejects raw input
+		// and matches Rust's exact address set on the canonicalized input.
+		if !slices.Equal(tc.Payload.IncludedRoutes, tc.Response.CanonicalIncluded) ||
+			!slices.Equal(tc.Payload.ExcludedRoutes, tc.Response.CanonicalExcluded) {
+			if _, err := WindowsRoutes(policy); err == nil {
+				t.Errorf("%s: WindowsRoutes accepted non-canonical input", tc.Name)
+			}
+			policy.IncludedRoutes = tc.Response.CanonicalIncluded
+			policy.ExcludedRoutes = tc.Response.CanonicalExcluded
+		}
+
+		gotRoutes, err := WindowsRoutes(policy)
+		if err != nil {
+			t.Fatalf("%s: WindowsRoutes failed: %v", tc.Name, err)
+		}
+		wantRoutes := make([]netip.Prefix, 0, len(tc.Response.Installed))
+		for _, s := range tc.Response.Installed {
+			wantRoutes = append(wantRoutes, netip.MustParsePrefix(s))
+		}
+		gotSet := buildSet(gotRoutes)
+		wantSet := buildSet(wantRoutes)
+		if !gotSet.Equal(wantSet) {
+			t.Errorf("%s: IPSet mismatch:\n  go:   %v\n  rust: %v", tc.Name, gotSet.Prefixes(), wantSet.Prefixes())
+		}
+		gotIPv6 := slices.ContainsFunc(gotRoutes, func(p netip.Prefix) bool { return p.Addr().Is6() })
+		if gotIPv6 != tc.Response.RoutesIpv6 {
+			t.Errorf("%s: routesIpv6 got %v, want %v", tc.Name, gotIPv6, tc.Response.RoutesIpv6)
+		}
+	}
+	if checkedWindows < 10 || checkedLinux < 5 {
+		t.Fatalf("expected >= 10 windows and >= 5 linux cases, got %d windows / %d linux", checkedWindows, checkedLinux)
 	}
 }
