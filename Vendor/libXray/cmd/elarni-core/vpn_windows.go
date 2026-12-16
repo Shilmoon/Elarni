@@ -964,6 +964,14 @@ func reloadVPNTunnel(running *vpnCommand, next vpnCommand, adapter string) error
 	if !sameSession(running.vpnHandshake, next.vpnHandshake, strip) {
 		return xray.ErrRestartNeeded
 	}
+	// Config-only VPN reload applies strictly to legacy (non-policy) sessions; policy sessions
+	// require manifest-paired ReloadRoutingWithPolicy and fail closed here until desktop policy IPC lands.
+	if xray.ActivePolicySession() != nil {
+		return xray.ErrPolicyManifestRequired
+	}
+	if marked, err := xray.HasPolicyMarker(next.Config); err == nil && marked {
+		return xray.ErrPolicyManifestRequired
+	}
 	config, err := share.WindowsTunnelConfig([]byte(next.Config), adapter, next.RoutePolicy)
 	if err != nil {
 		return err

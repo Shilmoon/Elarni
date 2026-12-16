@@ -1,0 +1,401 @@
+package libXray
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"unsafe"
+
+	"github.com/xtls/libxray/xray"
+)
+
+func invokePolicyCallRaw(t *testing.T, raw string) (invokeResponse, json.RawMessage) {
+	t.Helper()
+	out := Invoke(raw)
+	var wire struct {
+		Success bool            `json:"success"`
+		Data    json.RawMessage `json:"data"`
+		Err     string          `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(out), &wire); err != nil {
+		t.Fatalf("invalid invoke response %q: %v", out, err)
+	}
+	return invokeResponse{Success: wire.Success, Err: wire.Err}, wire.Data
+}
+
+func invokePolicyCall(t *testing.T, method string, payload any) (invokeResponse, json.RawMessage) {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{"apiVersion": 1, "method": method, "payload": payload})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return invokePolicyCallRaw(t, string(body))
+}
+
+func makeInvokePolicyFixture(rev uint64, extraOutbounds []any, extraRules []any) (string, []byte) {
+	outbounds := []any{
+		map[string]any{"tag": "primary-secret-label", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": 18080, "user": "secret-user", "pass": "super-secret-pass"}},
+		map[string]any{"tag": "elarni-policy-block", "protocol": "blackhole", "settings": map[string]any{}},
+		map[string]any{"tag": "elarni-policy-client-alpha-secret", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": 18081, "user": "u-alpha", "pass": "p-alpha-secret"}},
+		map[string]any{"tag": "elarni-policy-client-beta-secret", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": 18082, "user": "u-beta", "pass": "p-beta-secret"}},
+		map[string]any{"tag": "elarni-policy-unprepared-secret", "protocol": "blackhole", "settings": map[string]any{}},
+	}
+	outbounds = append(outbounds, extraOutbounds...)
+	rules := append([]any{}, extraRules...)
+	rules = append(rules,
+		map[string]any{"type": "field", "ruleTag": "elarni-rule-media", "domain": []string{"full:media.secret.example"}, "balancerTag": "elarni-policy-media-group"},
+		map[string]any{"type": "field", "ruleTag": "elarni-rule-auto", "domain": []string{"full:auto.secret.example"}, "balancerTag": "elarni-policy-auto-group"},
+	)
+	cfg := map[string]any{
+		"log":          map[string]any{"loglevel": "none"},
+		"elarniPolicy": map[string]any{"version": 1, "revision": rev, "blockTag": "elarni-policy-block"},
+		"outbounds":    outbounds,
+		"routing": map[string]any{
+			"domainStrategy": "AsIs",
+			"balancers": []any{
+				map[string]any{"tag": "elarni-policy-media-group", "selector": []string{"elarni-exact:elarni-policy-block"}},
+				map[string]any{"tag": "elarni-policy-auto-group", "selector": []string{"elarni-exact:elarni-policy-block"}},
+			},
+			"rules": rules,
+		},
+	}
+	cfgBytes, _ := json.Marshal(cfg)
+	sum := sha256.Sum256(cfgBytes)
+	manifest := map[string]any{
+		"version":              1,
+		"revision":             rev,
+		"configDigest":         hex.EncodeToString(sum[:]),
+		"blockTag":             "elarni-policy-block",
+		"requiresDefaultProxy": true,
+		"groups": []any{
+			map[string]any{
+				"slot": 0, "balancer": "elarni-policy-media-group", "strategy": "select", "selected": 0,
+				"members": []any{
+					map[string]any{"slot": 0, "tag": "elarni-policy-client-alpha-secret", "prepared": true},
+					map[string]any{"slot": 1, "tag": "elarni-policy-client-beta-secret", "prepared": true},
+					map[string]any{"slot": 2, "tag": "elarni-policy-unprepared-secret", "prepared": false},
+				},
+			},
+			map[string]any{
+				"slot": 1, "balancer": "elarni-policy-auto-group", "strategy": "url-test",
+				"members": []any{
+					map[string]any{"slot": 0, "tag": "elarni-policy-client-alpha-secret", "prepared": true},
+				},
+			},
+		},
+		"rules": []any{
+			map[string]any{"slot": 0, "tags": []string{"elarni-rule-media"}, "group": 0},
+			map[string]any{"slot": 1, "tags": []string{"elarni-rule-auto"}, "group": 1},
+		},
+		"owners": []any{
+			map[string]any{"tag": "elarni-policy-client-alpha-secret", "group": 0, "member": 0},
+			map[string]any{"tag": "elarni-policy-client-beta-secret", "group": 0, "member": 1},
+			map[string]any{"tag": "elarni-policy-client-alpha-secret", "group": 1, "member": 0},
+		},
+	}
+	manifestBytes, _ := json.Marshal(manifest)
+	return string(cfgBytes), manifestBytes
+}
+
+func TestInvokePolicyCapabilitiesReadSelectAndReload(t *testing.T) {
+	t.Cleanup(func() { _ = xray.StopXray() })
+
+	// 1. policyCapabilities accepts omitted, null, or empty object and returns exact closed keys.
+	for name, raw := range map[string]string{
+		"omitted": `{"apiVersion":1,"method":"policyCapabilities"}`,
+		"null":    `{"apiVersion":1,"method":"policyCapabilities","payload":null}`,
+		"empty":   `{"apiVersion":1,"method":"policyCapabilities","payload":{}}`,
+	} {
+		resp, data := invokePolicyCallRaw(t, raw)
+		if !resp.Success {
+			t.Fatalf("policyCapabilities (%s) failed: %+v", name, resp)
+		}
+		var obj map[string]int
+		if err := json.Unmarshal(data, &obj); err != nil {
+			t.Fatalf("policyCapabilities (%s) bad data %s: %v", name, data, err)
+		}
+		want := map[string]int{"manifest": 1, "selection": 1, "reload": 1, "dns": 0, "clashGroupImport": 0}
+		if len(obj) != len(want) {
+			t.Fatalf("policyCapabilities (%s) keys = %v, want %v", name, obj, want)
+		}
+		for k, v := range want {
+			if obj[k] != v {
+				t.Fatalf("policyCapabilities (%s)[%q] = %d, want %d", name, k, obj[k], v)
+			}
+		}
+	}
+	for name, raw := range map[string]string{
+		"unknown field": `{"apiVersion":1,"method":"policyCapabilities","payload":{"extra":1}}`,
+		"array":         `{"apiVersion":1,"method":"policyCapabilities","payload":[]}`,
+		"bad version":   `{"apiVersion":2,"method":"policyCapabilities"}`,
+	} {
+		if resp, _ := invokePolicyCallRaw(t, raw); resp.Success {
+			t.Fatalf("policyCapabilities (%s) unexpectedly succeeded", name)
+		}
+	}
+
+	// 2. readPolicyGroups fails cleanly when stopped and rejects unknown payload keys.
+	if resp, _ := invokePolicyCallRaw(t, `{"apiVersion":1,"method":"readPolicyGroups"}`); resp.Success || !strings.Contains(resp.Err, "policy_session_changed") {
+		t.Fatalf("readPolicyGroups while stopped = %+v, want policy_session_changed", resp)
+	}
+	if resp, _ := invokePolicyCallRaw(t, `{"apiVersion":1,"method":"readPolicyGroups","payload":{"extra":true}}`); resp.Success || !strings.Contains(resp.Err, "policy_invalid") {
+		t.Fatalf("readPolicyGroups unknown payload = %+v, want policy_invalid", resp)
+	}
+
+	// Start policy core via Invoke.
+	cfg10, manifest10 := makeInvokePolicyFixture(10, nil, nil)
+	startResp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
+		"configJSON":     cfg10,
+		"policyManifest": json.RawMessage(manifest10),
+	})
+	if !startResp.Success {
+		t.Fatalf("runXrayFromJson with policyManifest failed: %+v", startResp)
+	}
+
+	// 3. readPolicyGroups returns status without leaking raw tags, labels, credentials, or hostnames.
+	readResp, readData := invokePolicyCall(t, "readPolicyGroups", map[string]any{})
+	if !readResp.Success {
+		t.Fatalf("readPolicyGroups failed: %+v", readResp)
+	}
+	for _, secret := range []string{
+		"elarni-policy-", "primary-secret", "secret-user", "super-secret-pass",
+		"u-alpha", "p-alpha", "u-beta", "p-beta", "127.0.0.1", "media.secret.example", "elarni-rule-",
+	} {
+		if strings.Contains(string(readData), secret) {
+			t.Fatalf("readPolicyGroups JSON leaked %q: %s", secret, readData)
+		}
+	}
+	var snap xray.PolicyGroupsSnapshot
+	if err := json.Unmarshal(readData, &snap); err != nil {
+		t.Fatalf("unmarshal readPolicyGroups data: %v", err)
+	}
+	if snap.Session == "" || snap.Revision != 10 || len(snap.Groups) != 2 ||
+		snap.Groups[0].State != xray.PolicyGroupStateReady || snap.Groups[0].Active == nil || *snap.Groups[0].Active != 0 ||
+		snap.Groups[1].State != xray.PolicyGroupStateBlocked || snap.Groups[1].Active != nil {
+		t.Fatalf("unexpected readPolicyGroups snapshot: %+v", snap)
+	}
+
+	// 4. selectPolicyMember strict closed-JSON rejections.
+	badSelects := map[string]string{
+		"null payload":       `{"apiVersion":1,"method":"selectPolicyMember","payload":null}`,
+		"array payload":      `{"apiVersion":1,"method":"selectPolicyMember","payload":[]}`,
+		"unknown key":        fmt.Sprintf(`{"apiVersion":1,"method":"selectPolicyMember","payload":{"session":%q,"revision":10,"expectedGroupGeneration":1,"requestId":"r1","group":0,"member":1,"extra":1}}`, snap.Session),
+		"duplicate key":      fmt.Sprintf(`{"apiVersion":1,"method":"selectPolicyMember","payload":{"session":%q,"session":%q,"revision":10,"expectedGroupGeneration":1,"requestId":"r1","group":0,"member":1}}`, snap.Session, snap.Session),
+		"folded ASCII key":   fmt.Sprintf(`{"apiVersion":1,"method":"selectPolicyMember","payload":{"Session":%q,"revision":10,"expectedGroupGeneration":1,"requestId":"r1","group":0,"member":1}}`, snap.Session),
+		"folded Unicode key": fmt.Sprintf(`{"apiVersion":1,"method":"selectPolicyMember","payload":{"\u017fession":%q,"revision":10,"expectedGroupGeneration":1,"requestId":"r1","group":0,"member":1}}`, snap.Session),
+		"explicit null":      fmt.Sprintf(`{"apiVersion":1,"method":"selectPolicyMember","payload":{"session":%q,"revision":10,"expectedGroupGeneration":1,"requestId":"r1","group":0,"member":null}}`, snap.Session),
+		"missing requestId":  fmt.Sprintf(`{"apiVersion":1,"method":"selectPolicyMember","payload":{"session":%q,"revision":10,"expectedGroupGeneration":1,"group":0,"member":1}}`, snap.Session),
+		"negative member":    fmt.Sprintf(`{"apiVersion":1,"method":"selectPolicyMember","payload":{"session":%q,"revision":10,"expectedGroupGeneration":1,"requestId":"r1","group":0,"member":-1}}`, snap.Session),
+		"float revision":     fmt.Sprintf(`{"apiVersion":1,"method":"selectPolicyMember","payload":{"session":%q,"revision":10.0,"expectedGroupGeneration":1,"requestId":"r1","group":0,"member":1}}`, snap.Session),
+		"string group":       fmt.Sprintf(`{"apiVersion":1,"method":"selectPolicyMember","payload":{"session":%q,"revision":10,"expectedGroupGeneration":1,"requestId":"r1","group":"0","member":1}}`, snap.Session),
+		"empty requestId":    fmt.Sprintf(`{"apiVersion":1,"method":"selectPolicyMember","payload":{"session":%q,"revision":10,"expectedGroupGeneration":1,"requestId":"","group":0,"member":1}}`, snap.Session),
+		"oversized reqId":    fmt.Sprintf(`{"apiVersion":1,"method":"selectPolicyMember","payload":{"session":%q,"revision":10,"expectedGroupGeneration":1,"requestId":%q,"group":0,"member":1}}`, snap.Session, strings.Repeat("a", xray.MaxPolicyRequestIDBytes+1)),
+	}
+	for name, raw := range badSelects {
+		if resp, _ := invokePolicyCallRaw(t, raw); resp.Success || !strings.Contains(resp.Err, "policy_invalid") {
+			t.Errorf("bad selectPolicyMember (%s) = %+v, want policy_invalid", name, resp)
+		}
+	}
+
+	// 5. selectPolicyMember live switch + lost-ack replay + different-payload refusal via Invoke.
+	sel1Payload := map[string]any{
+		"session": snap.Session, "revision": 10, "expectedGroupGeneration": 1,
+		"requestId": "invoke-req-1", "group": 0, "member": 1,
+	}
+	sel1Resp, sel1Data := invokePolicyCall(t, "selectPolicyMember", sel1Payload)
+	if !sel1Resp.Success {
+		t.Fatalf("selectPolicyMember failed: %+v", sel1Resp)
+	}
+	var ack1 xray.PolicyGroupsSnapshot
+	if err := json.Unmarshal(sel1Data, &ack1); err != nil {
+		t.Fatal(err)
+	}
+	if ack1.Groups[0].Active == nil || *ack1.Groups[0].Active != 1 || ack1.Groups[0].Generation != 2 {
+		t.Fatalf("unexpected selectPolicyMember result: %+v", ack1.Groups[0])
+	}
+	// Advance to member 0 (generation 3), then replay invoke-req-1.
+	sel2Resp, _ := invokePolicyCall(t, "selectPolicyMember", map[string]any{
+		"session": snap.Session, "revision": 10, "expectedGroupGeneration": 2,
+		"requestId": "invoke-req-2", "group": 0, "member": 0,
+	})
+	if !sel2Resp.Success {
+		t.Fatalf("second selectPolicyMember failed: %+v", sel2Resp)
+	}
+	replayResp, replayData := invokePolicyCall(t, "selectPolicyMember", sel1Payload)
+	if !replayResp.Success {
+		t.Fatalf("lost-ack replay via Invoke failed: %+v", replayResp)
+	}
+	var replaySnap xray.PolicyGroupsSnapshot
+	if err := json.Unmarshal(replayData, &replaySnap); err != nil {
+		t.Fatal(err)
+	}
+	if replaySnap.Groups[0].Generation != 2 || replaySnap.Groups[0].Active == nil || *replaySnap.Groups[0].Active != 1 {
+		t.Fatalf("lost-ack replay returned wrong snapshot: %+v", replaySnap.Groups[0])
+	}
+	// Reusing invoke-req-1 with a different payload must fail with policy_invalid.
+	dupBadResp, _ := invokePolicyCall(t, "selectPolicyMember", map[string]any{
+		"session": snap.Session, "revision": 10, "expectedGroupGeneration": 1,
+		"requestId": "invoke-req-1", "group": 0, "member": 0,
+	})
+	if dupBadResp.Success || !strings.Contains(dupBadResp.Err, "policy_invalid") {
+		t.Fatalf("duplicate requestId with different payload = %+v, want policy_invalid", dupBadResp)
+	}
+	// Automatic group (slot 1, url-test) rejects manual selection with policy_strategy_unsupported.
+	autoResp, _ := invokePolicyCall(t, "selectPolicyMember", map[string]any{
+		"session": snap.Session, "revision": 10, "expectedGroupGeneration": 1,
+		"requestId": "invoke-req-auto", "group": 1, "member": 0,
+	})
+	if autoResp.Success || !strings.Contains(autoResp.Err, "policy_strategy_unsupported") {
+		t.Fatalf("manual selection on url-test = %+v, want policy_strategy_unsupported", autoResp)
+	}
+
+	// Switch back to member 1 (generation 3 -> 4), then reload via reloadRoutingWithPolicy adding
+	// a Per-App outbound and verify live choice 1 survives reload!
+	if resp, _ := invokePolicyCall(t, "selectPolicyMember", map[string]any{
+		"session": snap.Session, "revision": 10, "expectedGroupGeneration": 3,
+		"requestId": "invoke-req-3", "group": 0, "member": 1,
+	}); !resp.Success {
+		t.Fatalf("third selectPolicyMember failed: %+v", resp)
+	}
+
+	cfg11, manifest11 := makeInvokePolicyFixture(11,
+		[]any{map[string]any{"tag": "elarni-app-invoke", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": 18090}}},
+		[]any{map[string]any{"type": "field", "ruleTag": "elarni-per-app-listed-0", "domain": []string{"full:app.example"}, "outboundTag": "elarni-app-invoke"}},
+	)
+	reloadResp, reloadData := invokePolicyCall(t, "reloadRoutingWithPolicy", map[string]any{
+		"configJSON":       cfg11,
+		"policyManifest":   json.RawMessage(manifest11),
+		"session":          snap.Session,
+		"expectedRevision": 10,
+	})
+	if !reloadResp.Success {
+		t.Fatalf("reloadRoutingWithPolicy via Invoke failed: %+v", reloadResp)
+	}
+	var reloaded xray.PolicyGroupsSnapshot
+	if err := json.Unmarshal(reloadData, &reloaded); err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Session != snap.Session || reloaded.Revision != 11 || reloaded.Groups[0].Active == nil || *reloaded.Groups[0].Active != 1 {
+		t.Fatalf("unexpected reloadRoutingWithPolicy snapshot: %+v", reloaded)
+	}
+
+	// Strict closed-JSON rejections for reloadRoutingWithPolicy.
+	badReloads := map[string]string{
+		"null payload":      `{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":null}`,
+		"null manifest":     fmt.Sprintf(`{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":{"configJSON":%q,"policyManifest":null,"session":%q,"expectedRevision":11}}`, cfg11, snap.Session),
+		"unknown field":     fmt.Sprintf(`{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":{"configJSON":%q,"policyManifest":%s,"session":%q,"expectedRevision":11,"extra":1}}`, cfg11, manifest11, snap.Session),
+		"duplicate field":   fmt.Sprintf(`{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":{"configJSON":%q,"policyManifest":%s,"session":%q,"session":%q,"expectedRevision":11}}`, cfg11, manifest11, snap.Session, snap.Session),
+		"folded field":      fmt.Sprintf(`{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":{"configJSON":%q,"PolicyManifest":%s,"session":%q,"expectedRevision":11}}`, cfg11, manifest11, snap.Session),
+		"missing revision":  fmt.Sprintf(`{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":{"configJSON":%q,"policyManifest":%s,"session":%q}}`, cfg11, manifest11, snap.Session),
+		"float revision":    fmt.Sprintf(`{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":{"configJSON":%q,"policyManifest":%s,"session":%q,"expectedRevision":11.5}}`, cfg11, manifest11, snap.Session),
+		"negative revision": fmt.Sprintf(`{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":{"configJSON":%q,"policyManifest":%s,"session":%q,"expectedRevision":-1}}`, cfg11, manifest11, snap.Session),
+	}
+	for name, raw := range badReloads {
+		if resp, _ := invokePolicyCallRaw(t, raw); resp.Success || !strings.Contains(resp.Err, "policy_invalid") {
+			t.Errorf("bad reloadRoutingWithPolicy (%s) = %+v, want policy_invalid", name, resp)
+		}
+	}
+	if _, err := decodeReloadRoutingWithPolicyPayload([]byte(`{"configJSON":"{}","policyManifest":{},"session":"s","expectedRevision":1}{}`)); !errors.Is(err, xray.ErrPolicyInvalid) {
+		t.Fatalf("trailing token in reloadRoutingWithPolicy = %v, want ErrPolicyInvalid", err)
+	}
+}
+
+func TestInvokeReloadRoutingWithPolicyManifestSizeBoundary(t *testing.T) {
+	t.Cleanup(func() { _ = xray.StopXray() })
+
+	cfg10, manifest10 := makeInvokePolicyFixture(10, nil, nil)
+	if resp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
+		"configJSON": cfg10, "policyManifest": json.RawMessage(manifest10),
+	}); !resp.Success {
+		t.Fatalf("startup failed: %+v", resp)
+	}
+	sess := xray.ActivePolicySession()
+	if sess == nil {
+		t.Fatal("expected active session")
+	}
+
+	cfg11, baseManifest := makeInvokePolicyFixture(11, nil, nil)
+	padManifest := func(targetLen int) []byte {
+		pad := targetLen - len(baseManifest)
+		if pad < 0 {
+			t.Fatalf("base manifest %d exceeds targetLen %d", len(baseManifest), targetLen)
+		}
+		out := make([]byte, 0, targetLen)
+		out = append(out, baseManifest[:len(baseManifest)-1]...)
+		out = append(out, bytes.Repeat([]byte(" "), pad)...)
+		out = append(out, '}')
+		return out
+	}
+	buildPayload := func(manifest []byte) []byte {
+		cfgQuoted, _ := json.Marshal(cfg11)
+		sessQuoted, _ := json.Marshal(sess.SessionID())
+		var buf bytes.Buffer
+		buf.Grow(len(cfgQuoted) + len(manifest) + 96)
+		buf.WriteString(`{"configJSON":`)
+		buf.Write(cfgQuoted)
+		buf.WriteString(`,"policyManifest":`)
+		buf.Write(manifest)
+		buf.WriteString(`,"session":`)
+		buf.Write(sessQuoted)
+		buf.WriteString(`,"expectedRevision":10}`)
+		return buf.Bytes()
+	}
+
+	// 1. Exact MaxPolicyManifestBytes slices zero-copy and succeeds end-to-end via Invoke.
+	exactPayload := buildPayload(padManifest(xray.MaxPolicyManifestBytes))
+	req, err := decodeReloadRoutingWithPolicyPayload(exactPayload)
+	if err != nil || len(req.PolicyManifest) != xray.MaxPolicyManifestBytes {
+		t.Fatalf("exact boundary decode = (len=%d, err=%v)", len(req.PolicyManifest), err)
+	}
+	pStart := uintptr(unsafe.Pointer(&exactPayload[0]))
+	pEnd := pStart + uintptr(len(exactPayload))
+	mStart := uintptr(unsafe.Pointer(&req.PolicyManifest[0]))
+	if mStart < pStart || mStart >= pEnd {
+		t.Fatal("reloadRoutingWithPolicy copied policyManifest instead of slicing zero-copy")
+	}
+	exactResp, _ := invokePolicyCallRaw(t, `{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":`+string(exactPayload)+`}`)
+	if !exactResp.Success {
+		t.Fatalf("exact MaxPolicyManifestBytes reload failed: %+v", exactResp)
+	}
+
+	// 2. MaxPolicyManifestBytes + 1 rejected before decoding with ErrPolicyManifestOversized.
+	overOne := buildPayload(padManifest(xray.MaxPolicyManifestBytes + 1))
+	if _, err := decodeReloadRoutingWithPolicyPayload(overOne); !errors.Is(err, xray.ErrPolicyManifestOversized) {
+		t.Fatalf("MaxPolicyManifestBytes+1 decode = %v, want ErrPolicyManifestOversized", err)
+	}
+	if resp, _ := invokePolicyCallRaw(t, `{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":`+string(overOne)+`}`); resp.Success || !strings.Contains(resp.Err, "policy_manifest_oversized") {
+		t.Fatalf("MaxPolicyManifestBytes+1 Invoke = %+v, want policy_manifest_oversized", resp)
+	}
+
+	// 3. Multi-MiB policyManifest aborts during bounded zero-copy scan with constant allocations.
+	multiMiBFirst := make([]byte, 0, 4*1024*1024+128)
+	multiMiBFirst = append(multiMiBFirst, `{"policyManifest":{"version":1,"pad":"`...)
+	multiMiBFirst = append(multiMiBFirst, bytes.Repeat([]byte("a"), 4*1024*1024)...)
+	multiMiBFirst = append(multiMiBFirst, `"},"configJSON":"{}","session":"s","expectedRevision":11}`...)
+	if _, err := decodeReloadRoutingWithPolicyPayload(multiMiBFirst); !errors.Is(err, xray.ErrPolicyManifestOversized) {
+		t.Fatalf("multi-MiB (manifest first) decode = %v, want ErrPolicyManifestOversized", err)
+	}
+	if allocs := testing.AllocsPerRun(5, func() {
+		_, _ = decodeReloadRoutingWithPolicyPayload(multiMiBFirst)
+	}); allocs > 16 {
+		t.Fatalf("multi-MiB oversized manifest (first) triggered %v allocations (expected <= 16)", allocs)
+	}
+
+	multiMiBLast := make([]byte, 0, 4*1024*1024+128)
+	multiMiBLast = append(multiMiBLast, `{"configJSON":"{}","session":"s","expectedRevision":11,"policyManifest":{"version":1,"pad":"`...)
+	multiMiBLast = append(multiMiBLast, bytes.Repeat([]byte("a"), 4*1024*1024)...)
+	multiMiBLast = append(multiMiBLast, `"}}`...)
+	if _, err := decodeReloadRoutingWithPolicyPayload(multiMiBLast); !errors.Is(err, xray.ErrPolicyManifestOversized) {
+		t.Fatalf("multi-MiB (manifest last) decode = %v, want ErrPolicyManifestOversized", err)
+	}
+	if allocs := testing.AllocsPerRun(5, func() {
+		_, _ = decodeReloadRoutingWithPolicyPayload(multiMiBLast)
+	}); allocs > 32 {
+		t.Fatalf("multi-MiB oversized manifest (last) triggered %v allocations (expected <= 32)", allocs)
+	}
+}

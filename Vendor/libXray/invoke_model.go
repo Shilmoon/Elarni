@@ -47,6 +47,10 @@ const (
 	LibXrayMethodMoveOpenedConnections       LibXrayMethod = "moveOpenedConnections"
 	LibXrayMethodSocketPathChanged           LibXrayMethod = "socketPathChanged"
 	LibXrayMethodReadFailover                LibXrayMethod = "readFailover"
+	LibXrayMethodPolicyCapabilities          LibXrayMethod = "policyCapabilities"
+	LibXrayMethodReadPolicyGroups            LibXrayMethod = "readPolicyGroups"
+	LibXrayMethodSelectPolicyMember          LibXrayMethod = "selectPolicyMember"
+	LibXrayMethodReloadRoutingWithPolicy     LibXrayMethod = "reloadRoutingWithPolicy"
 )
 
 type LibXrayInvokeRequest struct {
@@ -172,6 +176,15 @@ type RunXrayFromJSONRequest struct {
 	// PolicyManifest is the trusted compiled policy manifest to validate and install
 	// strictly before opening listeners (xray/policy.go). Omit when no policy is active.
 	PolicyManifest json.RawMessage `json:"policyManifest,omitempty"`
+}
+
+// ReloadRoutingWithPolicyRequest carries a compiled config, its paired PolicyManifest, and the
+// expected active policy session and revision for an atomic live routing reload.
+type ReloadRoutingWithPolicyRequest struct {
+	ConfigJSON       string          `json:"configJSON"`
+	PolicyManifest   json.RawMessage `json:"policyManifest"`
+	Session          string          `json:"session"`
+	ExpectedRevision uint64          `json:"expectedRevision"`
 }
 
 // ReadFailoverResponse is the selector of the running core; Running is false without one.

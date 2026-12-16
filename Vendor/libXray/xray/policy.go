@@ -43,6 +43,12 @@ const (
 	maxPolicyRules            = 4096
 	maxPolicyOwners           = 4096
 	maxPolicyRequiredRuleSets = 64
+
+	// MaxPolicyRequestIDBytes bounds requestId length for idempotent policy commands.
+	MaxPolicyRequestIDBytes     = 128
+	maxPolicySessionIDBytes     = 128
+	maxPolicySelectPayloadBytes = 16 * 1024
+	maxPolicyReplayEntries      = 256
 )
 
 var (
@@ -56,7 +62,95 @@ var (
 	ErrPolicyManifestVersion = errors.New("policy_manifest_unsupported_version")
 	// ErrPolicyInstallFailed indicates installing validated policy groups into the core failed.
 	ErrPolicyInstallFailed = errors.New("policy_install_failed")
+	// ErrPolicySessionChanged indicates no active policy session is running or the session ID differs.
+	ErrPolicySessionChanged = errors.New("policy_session_changed")
+	// ErrPolicyRevisionConflict indicates the installed revision or group generation does not match.
+	ErrPolicyRevisionConflict = errors.New("policy_revision_conflict")
+	// ErrPolicyStrategyUnsupported indicates manual selection was attempted on a non-select group.
+	ErrPolicyStrategyUnsupported = errors.New("policy_strategy_unsupported")
+	// ErrPolicyMemberUnavailable indicates the requested policy member is unprepared or has no live handler.
+	ErrPolicyMemberUnavailable = errors.New("policy_member_unavailable")
 )
+
+// PolicyCapabilities declares the policy runtime features supported by this libXray build.
+type PolicyCapabilities struct {
+	Manifest         int `json:"manifest"`
+	Selection        int `json:"selection"`
+	Reload           int `json:"reload"`
+	DNS              int `json:"dns"`
+	ClashGroupImport int `json:"clashGroupImport"`
+}
+
+// CurrentPolicyCapabilities returns the closed capability vector for this libXray build.
+// Unimplemented features remain 0 so hosts never negotiate unsupported behavior.
+func CurrentPolicyCapabilities() PolicyCapabilities {
+	return PolicyCapabilities{
+		Manifest:         PolicyManifestVersion,
+		Selection:        1,
+		Reload:           1,
+		DNS:              0,
+		ClashGroupImport: 0,
+	}
+}
+
+// PolicyGroupState describes a policy group's runtime availability state.
+type PolicyGroupState string
+
+const (
+	PolicyGroupStateInactive PolicyGroupState = "inactive"
+	PolicyGroupStateChecking PolicyGroupState = "checking"
+	PolicyGroupStateReady    PolicyGroupState = "ready"
+	PolicyGroupStateDegraded PolicyGroupState = "degraded"
+	PolicyGroupStateBlocked  PolicyGroupState = "blocked"
+)
+
+// PolicyMemberState describes a policy member's runtime availability state.
+type PolicyMemberState string
+
+const (
+	PolicyMemberStateAvailable   PolicyMemberState = "available"
+	PolicyMemberStateActive      PolicyMemberState = "active"
+	PolicyMemberStateUnavailable PolicyMemberState = "unavailable"
+)
+
+// PolicyGroupsSnapshot is the public, tag- and secret-free runtime status of all installed
+// policy groups for the active core session.
+type PolicyGroupsSnapshot struct {
+	Session        string              `json:"session"`
+	Revision       uint64              `json:"revision"`
+	PolicySequence uint64              `json:"policySequence"`
+	Groups         []PolicyGroupStatus `json:"groups"`
+}
+
+// PolicyGroupStatus is the public, slot-indexed status of one managed policy group.
+type PolicyGroupStatus struct {
+	Slot       int                  `json:"slot"`
+	Generation uint64               `json:"generation"`
+	Strategy   PolicyStrategy       `json:"strategy"`
+	State      PolicyGroupState     `json:"state"`
+	Active     *int                 `json:"active,omitempty"`
+	Reason     string               `json:"reason,omitempty"`
+	Members    []PolicyMemberStatus `json:"members"`
+}
+
+// PolicyMemberStatus is the public, slot-indexed status of one member inside a policy group.
+type PolicyMemberStatus struct {
+	Slot        int               `json:"slot"`
+	State       PolicyMemberState `json:"state"`
+	Reason      string            `json:"reason,omitempty"`
+	LatencyMs   *int64            `json:"latencyMs,omitempty"`
+	SampleAgeMs *int64            `json:"sampleAgeMs,omitempty"`
+}
+
+// PolicySelectRequest names one idempotent manual live selection command.
+type PolicySelectRequest struct {
+	Session                 string `json:"session"`
+	Revision                uint64 `json:"revision"`
+	ExpectedGroupGeneration uint64 `json:"expectedGroupGeneration"`
+	RequestID               string `json:"requestId"`
+	Group                   int    `json:"group"`
+	Member                  int    `json:"member"`
+}
 
 // PolicyStrategy is a managed policy group's selection strategy.
 type PolicyStrategy string
@@ -111,7 +205,9 @@ type PolicyOwner struct {
 	Member int    `json:"member"`
 }
 
-// PolicySession holds the immutable installed policy manifest state for one running core session.
+// PolicySession holds the installed policy manifest state for one running core session.
+// All manifest/index fields are immutable after creation; replay is exclusively accessed
+// while holding coreServerMu and is released automatically when StopXray clears corePolicy.
 type PolicySession struct {
 	sessionID        string
 	manifest         PolicyManifest
@@ -119,10 +215,106 @@ type PolicySession struct {
 	memberTags       map[string]struct{}
 	ruleSlotByTag    map[string]int
 	ownersByTag      map[string][]PolicyOwner
+	replay           *policyReplayCache
 }
 
 // corePolicy holds the running core's installed PolicySession under coreServerMu.
 var corePolicy *PolicySession
+
+type policySelectKey struct {
+	revision                uint64
+	expectedGroupGeneration uint64
+	group                   int
+	member                  int
+}
+
+type policyReplayEntry struct {
+	key      policySelectKey
+	snapshot PolicyGroupsSnapshot
+}
+
+type policyReplayCache struct {
+	limit   int
+	order   []string
+	entries map[string]policyReplayEntry
+}
+
+func newPolicyReplayCache(limit int) *policyReplayCache {
+	if limit <= 0 {
+		limit = maxPolicyReplayEntries
+	}
+	return &policyReplayCache{
+		limit:   limit,
+		order:   make([]string, 0, limit),
+		entries: make(map[string]policyReplayEntry, limit),
+	}
+}
+
+func (c *policyReplayCache) lookup(requestID string, key policySelectKey) (PolicyGroupsSnapshot, bool, bool) {
+	if c == nil {
+		return PolicyGroupsSnapshot{}, false, false
+	}
+	entry, ok := c.entries[requestID]
+	if !ok {
+		return PolicyGroupsSnapshot{}, false, false
+	}
+	if entry.key != key {
+		return PolicyGroupsSnapshot{}, true, false
+	}
+	return entry.snapshot.clone(), true, true
+}
+
+func (c *policyReplayCache) record(requestID string, key policySelectKey, snapshot PolicyGroupsSnapshot) {
+	if c == nil {
+		return
+	}
+	if _, exists := c.entries[requestID]; exists {
+		return
+	}
+	if len(c.order) >= c.limit {
+		oldest := c.order[0]
+		delete(c.entries, oldest)
+		copy(c.order, c.order[1:])
+		c.order[len(c.order)-1] = requestID
+	} else {
+		c.order = append(c.order, requestID)
+	}
+	c.entries[requestID] = policyReplayEntry{
+		key:      key,
+		snapshot: snapshot.clone(),
+	}
+}
+
+func (s PolicyGroupsSnapshot) clone() PolicyGroupsSnapshot {
+	out := s
+	if s.Groups != nil {
+		out.Groups = make([]PolicyGroupStatus, len(s.Groups))
+		for i, g := range s.Groups {
+			gc := g
+			if g.Active != nil {
+				v := *g.Active
+				gc.Active = &v
+			}
+			if g.Members != nil {
+				gc.Members = make([]PolicyMemberStatus, len(g.Members))
+				for j, m := range g.Members {
+					mc := m
+					if m.LatencyMs != nil {
+						v := *m.LatencyMs
+						mc.LatencyMs = &v
+					}
+					if m.SampleAgeMs != nil {
+						v := *m.SampleAgeMs
+						mc.SampleAgeMs = &v
+					}
+					gc.Members[j] = mc
+				}
+			}
+			out.Groups[i] = gc
+		}
+	}
+	return out
+}
 
 // ActivePolicySession returns the running core's immutable PolicySession, or nil when stopped
 // or running a legacy session without policies.
@@ -257,7 +449,14 @@ func (m PolicyManifest) clone() PolicyManifest {
 func newPolicySession(manifest *PolicyManifest) *PolicySession {
 	id := make([]byte, 8)
 	_, _ = rand.Read(id)
+	return newPolicySessionWithID(hex.EncodeToString(id), manifest, newPolicyReplayCache(maxPolicyReplayEntries))
+}
+
+func newPolicySessionWithID(sessionID string, manifest *PolicyManifest, replay *policyReplayCache) *PolicySession {
 	cloned := manifest.clone()
+	if replay == nil {
+		replay = newPolicyReplayCache(maxPolicyReplayEntries)
+	}
 	groupsByBalancer := make(map[string]int, len(cloned.Groups))
 	memberTags := make(map[string]struct{})
 	for _, g := range cloned.Groups {
@@ -277,9 +476,10 @@ func newPolicySession(manifest *PolicyManifest) *PolicySession {
 		ownersByTag[o.Tag] = append(ownersByTag[o.Tag], o)
 	}
 	return &PolicySession{
-		sessionID: hex.EncodeToString(id), manifest: cloned,
+		sessionID: sessionID, manifest: cloned,
 		groupsByBalancer: groupsByBalancer, memberTags: memberTags,
 		ruleSlotByTag: ruleSlotByTag, ownersByTag: ownersByTag,
+		replay: replay,
 	}
 }
 
@@ -1218,6 +1418,325 @@ func isForbiddenPolicyMemberHandler(h outbound.Handler) bool {
 	default:
 		return false
 	}
+}
+
+func isUsablePolicyMemberHandler(h outbound.Handler) bool {
+	return h != nil && !isForbiddenPolicyMemberHandler(h)
+}
+
+// DecodePolicySelectRequest strictly decodes a closed selectPolicyMember JSON payload.
+func DecodePolicySelectRequest(raw json.RawMessage) (PolicySelectRequest, error) {
+	if len(raw) > maxPolicySelectPayloadBytes {
+		return PolicySelectRequest{}, fmt.Errorf("%w: selectPolicyMember payload exceeds %d bytes", ErrPolicyInvalid, maxPolicySelectPayloadBytes)
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return PolicySelectRequest{}, fmt.Errorf("%w: selectPolicyMember payload must be a JSON object", ErrPolicyInvalid)
+	}
+	rootVal, err := share.DecodeStrictJSONNumbers(trimmed)
+	if err != nil {
+		return PolicySelectRequest{}, fmt.Errorf("%w: %v", ErrPolicyInvalid, err)
+	}
+	root, ok := rootVal.(map[string]any)
+	if !ok {
+		return PolicySelectRequest{}, fmt.Errorf("%w: selectPolicyMember payload must be a JSON object", ErrPolicyInvalid)
+	}
+	if err := checkClosedKeys(root,
+		[]string{"session", "revision", "expectedGroupGeneration", "requestId", "group", "member"},
+		nil, "selectPolicyMember"); err != nil {
+		return PolicySelectRequest{}, err
+	}
+	var req PolicySelectRequest
+	if req.Session, err = strictValidTag(root["session"], "session"); err != nil {
+		return PolicySelectRequest{}, err
+	}
+	if req.Revision, err = strictUint64(root["revision"], "revision"); err != nil {
+		return PolicySelectRequest{}, err
+	}
+	if req.ExpectedGroupGeneration, err = strictUint64(root["expectedGroupGeneration"], "expectedGroupGeneration"); err != nil {
+		return PolicySelectRequest{}, err
+	}
+	if req.RequestID, err = strictValidTag(root["requestId"], "requestId"); err != nil {
+		return PolicySelectRequest{}, err
+	}
+	if req.Group, err = strictNonNegInt(root["group"], "group"); err != nil {
+		return PolicySelectRequest{}, err
+	}
+	if req.Member, err = strictNonNegInt(root["member"], "member"); err != nil {
+		return PolicySelectRequest{}, err
+	}
+	if err := validatePolicySelectRequest(req); err != nil {
+		return PolicySelectRequest{}, err
+	}
+	return req, nil
+}
+
+func validatePolicySelectRequest(req PolicySelectRequest) error {
+	if req.Session == "" || len(req.Session) > maxPolicySessionIDBytes || strings.IndexFunc(req.Session, unicode.IsControl) >= 0 {
+		return fmt.Errorf("%w: invalid session", ErrPolicyInvalid)
+	}
+	if req.RequestID == "" || strings.TrimSpace(req.RequestID) == "" || len(req.RequestID) > MaxPolicyRequestIDBytes || strings.IndexFunc(req.RequestID, unicode.IsControl) >= 0 {
+		return fmt.Errorf("%w: invalid requestId", ErrPolicyInvalid)
+	}
+	if req.Group < 0 || req.Member < 0 {
+		return fmt.Errorf("%w: negative policy slot", ErrPolicyInvalid)
+	}
+	return nil
+}
+
+// ReadPolicyGroups returns a read-only, tag- and secret-free snapshot of the running core's
+// installed policy groups, deriving active choices and generations directly from Router.Snapshot()
+// and verifying live handler availability in outbound.Manager.
+func ReadPolicyGroups() (PolicyGroupsSnapshot, error) {
+	coreServerMu.Lock()
+	defer coreServerMu.Unlock()
+	if coreServer == nil || !coreServer.IsHealthy() || corePolicy == nil {
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: no active policy session", ErrPolicySessionChanged)
+	}
+	routes, ok := coreServer.GetFeature(routing.RouterType()).(*router.Router)
+	manager, managed := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	if !ok || routes == nil || !managed || manager == nil {
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: policy router unavailable", ErrPolicySessionChanged)
+	}
+	return buildPolicyGroupsSnapshotFromRouter(corePolicy, routes.Snapshot(), manager)
+}
+
+// SelectPolicyMember applies an idempotent live manual selection to a prepared member of a
+// select-strategy policy group without invoking global Select, flushing DNS globally, or
+// recreating listeners.
+func SelectPolicyMember(req PolicySelectRequest) (PolicyGroupsSnapshot, error) {
+	if err := validatePolicySelectRequest(req); err != nil {
+		return PolicyGroupsSnapshot{}, err
+	}
+	coreServerMu.Lock()
+	defer coreServerMu.Unlock()
+	if coreServer == nil || !coreServer.IsHealthy() || corePolicy == nil || corePolicy.sessionID != req.Session {
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: active policy session does not match", ErrPolicySessionChanged)
+	}
+	if req.Revision != corePolicy.manifest.Revision {
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: manifest revision mismatch", ErrPolicyRevisionConflict)
+	}
+	key := policySelectKey{
+		revision:                req.Revision,
+		expectedGroupGeneration: req.ExpectedGroupGeneration,
+		group:                   req.Group,
+		member:                  req.Member,
+	}
+	if cached, found, matched := corePolicy.replay.lookup(req.RequestID, key); found {
+		if !matched {
+			return PolicyGroupsSnapshot{}, fmt.Errorf("%w: requestId reused with different payload", ErrPolicyInvalid)
+		}
+		return cached, nil
+	}
+	if req.Group < 0 || req.Group >= len(corePolicy.manifest.Groups) {
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: group slot %d out of bounds", ErrPolicyInvalid, req.Group)
+	}
+	group := corePolicy.manifest.Groups[req.Group]
+	if group.Strategy != PolicyStrategySelect {
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: group %d strategy %s does not accept manual selection", ErrPolicyStrategyUnsupported, req.Group, group.Strategy)
+	}
+	if req.Member < 0 || req.Member >= len(group.Members) {
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: member slot %d out of bounds for group %d", ErrPolicyInvalid, req.Member, req.Group)
+	}
+	routes, ok := coreServer.GetFeature(routing.RouterType()).(*router.Router)
+	manager, managed := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	if !ok || routes == nil || !managed || manager == nil {
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: policy router unavailable", ErrPolicySessionChanged)
+	}
+	member := group.Members[req.Member]
+	if !member.Prepared || !isUsablePolicyMemberHandler(manager.GetHandler(member.Tag)) {
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: group %d member %d is unavailable", ErrPolicyMemberUnavailable, req.Group, req.Member)
+	}
+	curGen, found := routes.GroupGeneration(group.Balancer)
+	if !found {
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: group %d is not installed", ErrPolicySessionChanged, req.Group)
+	}
+	if req.ExpectedGroupGeneration != curGen {
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: group %d generation mismatch", ErrPolicyRevisionConflict, req.Group)
+	}
+	beforeSeq := routes.PolicySequence()
+	routerSnap, err := routes.UpdatePolicySelections([]router.PolicySelectionUpdate{{
+		Balancer:           group.Balancer,
+		Member:             member.Tag,
+		ExpectedGeneration: req.ExpectedGroupGeneration,
+	}})
+	if err != nil {
+		if strings.Contains(err.Error(), "stale generation") {
+			return PolicyGroupsSnapshot{}, fmt.Errorf("%w: group %d generation mismatch", ErrPolicyRevisionConflict, req.Group)
+		}
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: group %d selection failed", ErrPolicyInvalid, req.Group)
+	}
+	snapshot, err := buildPolicyGroupsSnapshotFromRouter(corePolicy, routerSnap, manager)
+	if err != nil {
+		return PolicyGroupsSnapshot{}, err
+	}
+	if corePolicy.replay == nil {
+		corePolicy.replay = newPolicyReplayCache(maxPolicyReplayEntries)
+	}
+	corePolicy.replay.record(req.RequestID, key, snapshot)
+	if routerSnap.PolicySequence() != beforeSeq {
+		policyChanged()
+	}
+	return snapshot, nil
+}
+
+func buildPolicyGroupsSnapshotFromRouter(session *PolicySession, snap routing.PolicyPinned, manager outbound.Manager) (PolicyGroupsSnapshot, error) {
+	if session == nil || snap == nil || !snap.HasPolicies() || manager == nil {
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: no active policy session", ErrPolicySessionChanged)
+	}
+	groups := make([]PolicyGroupStatus, len(session.manifest.Groups))
+	for i, g := range session.manifest.Groups {
+		choice, hasChoice := snap.PolicySelection(g.Balancer)
+		live := make([]bool, len(g.Members))
+		anyLive := false
+		for j, m := range g.Members {
+			if m.Prepared && isUsablePolicyMemberHandler(manager.GetHandler(m.Tag)) {
+				live[j] = true
+				anyLive = true
+			}
+		}
+		var activeSlot *int
+		if hasChoice && choice.Member != "" && choice.EffectiveTag == choice.Member {
+			for j, m := range g.Members {
+				if m.Tag == choice.Member && live[j] {
+					slot := m.Slot
+					activeSlot = &slot
+					break
+				}
+			}
+		}
+		members := make([]PolicyMemberStatus, len(g.Members))
+		for j, m := range g.Members {
+			switch {
+			case activeSlot != nil && *activeSlot == m.Slot:
+				members[j] = PolicyMemberStatus{Slot: m.Slot, State: PolicyMemberStateActive}
+			case live[j]:
+				members[j] = PolicyMemberStatus{Slot: m.Slot, State: PolicyMemberStateAvailable}
+			default:
+				reason := "unavailable"
+				if !m.Prepared {
+					reason = "unprepared"
+				}
+				members[j] = PolicyMemberStatus{Slot: m.Slot, State: PolicyMemberStateUnavailable, Reason: reason}
+			}
+		}
+		state := PolicyGroupStateBlocked
+		reason := ""
+		if activeSlot != nil {
+			state = PolicyGroupStateReady
+		} else {
+			switch {
+			case len(g.Members) == 0:
+				reason = "empty_group"
+			case hasChoice && choice.Member != "":
+				reason = "member_unavailable"
+			case !anyLive:
+				reason = "no_available_members"
+			default:
+				reason = "unselected"
+			}
+		}
+		groups[i] = PolicyGroupStatus{
+			Slot:       g.Slot,
+			Generation: choice.Generation,
+			Strategy:   g.Strategy,
+			State:      state,
+			Active:     activeSlot,
+			Reason:     reason,
+			Members:    members,
+		}
+	}
+	return PolicyGroupsSnapshot{
+		Session:        session.sessionID,
+		Revision:       session.manifest.Revision,
+		PolicySequence: snap.PolicySequence(),
+		Groups:         groups,
+	}, nil
+}
+
+// checkPolicyManifestReloadCompatible ensures a live reload does not alter declared policy
+// group membership, strategies, balancers, blockTag, default-proxy requirement, or required rule sets.
+func checkPolicyManifestReloadCompatible(current, next *PolicyManifest) error {
+	if current == nil || next == nil {
+		return ErrRestartNeeded
+	}
+	if current.BlockTag != next.BlockTag ||
+		current.RequiresDefaultProxy != next.RequiresDefaultProxy ||
+		!slices.Equal(current.RequiredRuleSets, next.RequiredRuleSets) ||
+		len(current.Groups) != len(next.Groups) {
+		return ErrRestartNeeded
+	}
+	for i, cg := range current.Groups {
+		ng := next.Groups[i]
+		if cg.Slot != ng.Slot || cg.Balancer != ng.Balancer || cg.Strategy != ng.Strategy || len(cg.Members) != len(ng.Members) {
+			return ErrRestartNeeded
+		}
+		for j, cm := range cg.Members {
+			nm := ng.Members[j]
+			if cm.Slot != nm.Slot || cm.Tag != nm.Tag {
+				return ErrRestartNeeded
+			}
+		}
+	}
+	return nil
+}
+
+// validatePolicyReloadScopes enforces that every required rule set and every installed rule set
+// in held carries all declared policy balancers and protected rules of nextManifest.
+func validatePolicyReloadScopes(held *ruleSets, graph *compiledPolicyGraph, manifest *PolicyManifest) error {
+	declaredBalancers := make(map[string]int, len(manifest.Groups))
+	for _, g := range manifest.Groups {
+		declaredBalancers[g.Balancer] = g.Slot
+	}
+	if err := validateScopeRouting("primary", graph.baseRouting, manifest, declaredBalancers); err != nil {
+		return err
+	}
+	requiredPlaces := make(map[int]struct{}, len(manifest.RequiredRuleSets))
+	for _, req := range manifest.RequiredRuleSets {
+		place, ok := held.placeOf(req)
+		if !ok {
+			return fmt.Errorf("%w: required rule set %q is not installed in active session", ErrPolicyInvalid, req)
+		}
+		if place < 0 || place >= len(graph.ruleSets) {
+			return fmt.Errorf("%w: required rule set %q resolved to invalid index", ErrPolicyInvalid, req)
+		}
+		if err := validateScopeRouting("rule set "+req, graph.ruleSets[place].routing, manifest, declaredBalancers); err != nil {
+			return err
+		}
+		requiredPlaces[place] = struct{}{}
+	}
+	if held != nil {
+		for _, place := range held.places {
+			if _, isReq := requiredPlaces[place]; isReq || place < 0 || place >= len(graph.ruleSets) {
+				continue
+			}
+			rs := graph.ruleSets[place]
+			if err := validateScopeRouting("rule set "+rs.name, rs.routing, manifest, declaredBalancers); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// checkPolicyFailoverCompatibility verifies an incoming policy manifest and outbound diff do not
+// collide with or remove any balancer or outbound owned by an active Recovery failover controller.
+func checkPolicyFailoverCompatibility(spec *FailoverSpec, nextSession *PolicySession, removed []string) error {
+	if spec == nil {
+		return nil
+	}
+	if nextSession.OwnsBalancer(spec.Balancer) || nextSession.OwnsOutbound(spec.Balancer) || hasPolicyPrefixFold(spec.Balancer) {
+		return fmt.Errorf("%w: policy manifest collides with active failover balancer", ErrPolicyInvalid)
+	}
+	for _, tag := range spec.Members {
+		if nextSession.OwnsOutbound(tag) || nextSession.OwnsBalancer(tag) || hasPolicyPrefixFold(tag) {
+			return fmt.Errorf("%w: policy manifest collides with active failover member", ErrPolicyInvalid)
+		}
+		if slices.Contains(removed, tag) {
+			return ErrRestartNeeded
+		}
+	}
+	return nil
 }
 
 func checkClosedKeys(obj map[string]any, required, optional []string, label string) error {
