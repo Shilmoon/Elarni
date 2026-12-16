@@ -198,6 +198,8 @@ func (a *account) bucket(endpoint string) *bucket {
 	return b
 }
 
+func (l Limits) dataWait() time.Duration { return l.MaxWait * 3 / 4 }
+
 // reserve admits the n questions of one packet of c, or none of them and changes nothing. Each question goes
 // to the resolver the stock selector is at, or to the first after it that has room and where it would leave
 // within the wait of the class.
@@ -208,7 +210,7 @@ func (a *account) reserve(c *xdnsClient, n int, cl class) ([]ticket, bool) {
 	budget := lim.MaxWait
 	switch cl {
 	case data:
-		budget = lim.MaxWait * 3 / 4
+		budget = lim.dataWait()
 	case poll:
 		budget = lim.MaxWait / 4
 	}

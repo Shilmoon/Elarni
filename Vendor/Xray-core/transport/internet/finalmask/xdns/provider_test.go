@@ -173,3 +173,47 @@ func TestProviderRateAcrossClientsAndResolvers(t *testing.T) {
 	send(other, resolverB, 0)
 	send(other, resolverA, 40*time.Millisecond)
 }
+
+// A full segment must fit even when domain selection picks the smaller
+// capacity. Simulate all its departures without sleeping through the rate.
+func TestProviderSegmentFitsTheDataWindow(t *testing.T) {
+	small, err := NewDomain("longer.t.example.com", 180, 63, []uint16{TypeTXT}, 1232)
+	if err != nil {
+		t.Fatal(err)
+	}
+	large, err := NewDomain("t.example.com", 255, 63, []uint16{TypeTXT}, 1232)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ rate, questions int }{{1, 1}, {2, 2}, {4, 4}, {10, 8}, {13, 10}, {14, 11}} {
+		clock := &testClock{t: accountStart}
+		a := newProcessAccount(false, clock.now)
+		c := reserver(resolverA, resolverB)
+		c.acct = a
+		c.budget = (&Config{QueriesPerSecond: int32(tc.rate)}).newMask().queryPace(a)
+		c.domains = []*Domain{large, small}
+		size := c.MaxKCPPacketSize()
+		c.domains = []*Domain{small}
+		if err := c.enqueue(make([]byte, size), data); err != nil || len(c.queue) != tc.questions {
+			t.Fatalf("%d q/s: %d bytes in %d questions, want %d: %v", tc.rate, size, len(c.queue), tc.questions, err)
+		}
+		for i, q := range c.queue {
+			endpoint := c.endpoints[q.resolver]
+			if i > 0 {
+				wait := a.depart(endpoint, c.budget)
+				if wait < time.Second/time.Duration(tc.rate) {
+					t.Fatalf("%d q/s: next turn in %s", tc.rate, wait)
+				}
+				clock.advance(wait)
+			}
+			if wait := a.depart(endpoint, c.budget); wait != 0 {
+				t.Fatal(wait)
+			}
+			a.wrote(endpoint, c.budget)
+			a.release(endpoint, 1)
+		}
+		if clock.now().Sub(accountStart) > 750*time.Millisecond {
+			t.Fatal("data window exceeded")
+		}
+	}
+}

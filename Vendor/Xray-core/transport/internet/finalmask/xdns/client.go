@@ -187,13 +187,37 @@ func (c *xdnsClient) closed() bool {
 	}
 }
 
+const (
+	singleHeader   = 12
+	fragmentHeader = 15
+)
+
+// MaxKCPPacketSize keeps a full segment admissible on an idle resolver.
+// The first question leaves immediately. Every later one has to fit in
+// the data window, whichever domain enqueue picks (Elarni).
+func (c *xdnsClient) MaxKCPPacketSize() int {
+	c.acct.mu.Lock()
+	defer c.acct.mu.Unlock()
+	lim := c.acct.ceiling
+	interval, _ := spacing(lim.EndpointRate, 1)
+	if c.budget != nil {
+		interval = max(interval, c.budget.interval)
+	}
+	questions := min(lim.EndpointInFlight, 1+int(min(254, lim.dataWait()/interval)))
+	capacity := c.domains[0].cap
+	for _, d := range c.domains[1:] {
+		capacity = min(capacity, d.cap)
+	}
+	return max(capacity-singleHeader, questions*(capacity-fragmentHeader))
+}
+
 // enqueue has the account admit the questions of one packet, or of one poll when p is empty, and queues them
 // for the pacer. It waits for nothing: without credit for all of them it queues none and returns
 // finalmask.ErrBackpressure (Elarni).
 func (c *xdnsClient) enqueue(p []byte, cl class) error {
 	domain := c.domains[mrand.Intn(len(c.domains))]
 	qtype := domain.types[mrand.Intn(len(domain.types))]
-	single, frag := domain.cap-12, domain.cap-15
+	single, frag := domain.cap-singleHeader, domain.cap-fragmentHeader
 	n := 1
 	if len(p) > single {
 		if len(p) > 255*frag {

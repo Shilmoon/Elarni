@@ -1,14 +1,17 @@
 package kcp
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	gonet "net"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/finalmask"
@@ -164,5 +167,46 @@ func TestXDNSQueryBudgetBelongsToOneStream(t *testing.T) {
 	}
 	if stream() == stream() {
 		t.Fatal("two handlers share their provider budget")
+	}
+}
+
+// A retry sends the same data segment. Even an empty queue would reject
+// a full 1350-byte segment forever at 10 questions per second.
+func TestXDNSLowRateAdmitsFullKCPSegment(t *testing.T) {
+	resolver, err := gonet.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resolver.Close()
+	mask := serial.ToTypedMessage(&xdns.Config{
+		QueriesPerSecond: 10,
+		Domains:          []*xdns.DomainProto{{Name: "t.example.com", LenLimit: 255, LabelLimit: 63}},
+		Resolvers:        []*xdns.ResolverProto{{Type: "udp", Addr: resolver.LocalAddr().String()}},
+	})
+	settings, err := internet.ToMemoryStreamConfig(&internet.StreamConfig{ProtocolName: ProtocolName, Udpmasks: []*serial.TypedMessage{mask}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := DialKCP(context.Background(), net.TCPDestination(net.DomainAddress("vpn.invalid"), 443), settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := conn.(*Connection)
+	defer session.SetState(StateTerminated)
+	segment := NewDataSegment()
+	defer segment.Release()
+	segment.Data().Extend(int32(session.mss))
+	if err := session.output.Write(segment); err != nil {
+		t.Fatalf("full %d-byte segment refused: %v", segment.ByteSize(), err)
+	}
+	if settings.ProtocolSettings.(*Config).Mtu != 1350 || session.mss == 0 {
+		t.Fatal("configured MTU changed or segment has no payload")
+	}
+	if err := resolver.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var packet [512]byte
+	if _, _, err := resolver.ReadFrom(packet[:]); err != nil {
+		t.Fatal(err)
 	}
 }
