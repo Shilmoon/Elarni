@@ -79,6 +79,12 @@ type Domain struct {
 	lenMax int
 }
 
+// MaxQueriesPerSecond bounds the combined query rate of all resolvers (Elarni).
+const MaxQueriesPerSecond = 1000
+
+// MaxEDNS0 bounds UDP answers on the client and the authority (Elarni).
+const MaxEDNS0 = 16384
+
 func NewDomain(domain string, lenLimit int, labelLimit int, types []uint16, edns0 uint16) (*Domain, error) {
 	if strings.Contains(domain, "..") {
 		return nil, errors.New("invalid domain")
@@ -99,8 +105,8 @@ func NewDomain(domain string, lenLimit int, labelLimit int, types []uint16, edns
 			return nil, errors.New("unknown types")
 		}
 	}
-	if edns0 != 0 && (edns0 < 512 || edns0 > 4096) {
-		return nil, errors.New("edns0 != 0 && (edns0 < 512 || edns0 > 4096)")
+	if edns0 != 0 && (edns0 < 512 || edns0 > MaxEDNS0) {
+		return nil, errors.New("xdns: invalid edns0")
 	}
 
 	ascii, err := idna.ToASCII(domain)
