@@ -443,8 +443,10 @@ func (r *Router) refreshOverridesLocked() {
 }
 
 // publish makes member, reached by balancer under set, the global Recovery server in use while
-// preserving any installed policy group selections. Holds r.mu.
-func (r *Router) publish(set *ruleSet, balancer, member string) uint64 {
+// preserving any installed policy group selections. Holds r.mu; returns the previous rule set
+// name when the move leaves another rule set so the caller can retire that view's DNS contexts
+// outside r.mu.
+func (r *Router) publish(set *ruleSet, balancer, member string) (uint64, string, bool) {
 	prev := r.loadState()
 	seq := uint64(1)
 	if prev.current != nil {
@@ -457,6 +459,12 @@ func (r *Router) publish(set *ruleSet, balancer, member string) uint64 {
 	} else {
 		before, client = prev.sets[set.name].latest, set.dns
 	}
+	var leftRuleSet string
+	var leftSet bool
+	if prev.current != nil && prev.current.set != set {
+		leftRuleSet = prev.current.RuleSet()
+		leftSet = true
+	}
 	global := &selection{recoverySeq: seq, set: set, balancer: balancer, member: member}
 	next := r.buildNextStateLocked(prev, prev.ownRules, nil, global, prev.current, prev.routeGen+1, true)
 	r.state.Store(next)
@@ -467,7 +475,50 @@ func (r *Router) publish(set *ruleSet, balancer, member string) uint64 {
 			told.PathMoved()
 		}
 	}
-	return seq
+	return seq, leftRuleSet, leftSet
+}
+
+type policyDNSNotice struct {
+	group     string
+	beforeGen uint64
+}
+
+func (r *Router) policyDNSRetirersLocked() []dns.PolicyContextRetirer {
+	var out []dns.PolicyContextRetirer
+	if ret, ok := r.dns.(dns.PolicyContextRetirer); ok && ret != nil {
+		out = append(out, ret)
+	}
+	for _, set := range r.sets {
+		if ret, ok := set.dns.(dns.PolicyContextRetirer); ok && ret != nil {
+			if !slices.Contains(out, ret) {
+				out = append(out, ret)
+			}
+		}
+	}
+	return out
+}
+
+func notifyPolicyDNSRetire(retirers []dns.PolicyContextRetirer, notices []policyDNSNotice) {
+	for _, ret := range retirers {
+		for _, n := range notices {
+			ret.RetirePolicyGroup(n.group, n.beforeGen)
+		}
+	}
+}
+
+func diffPolicyDNSNotices(prev *selection, next map[string]policyChoice) []policyDNSNotice {
+	if prev == nil || !prev.hasPolicies {
+		return nil
+	}
+	var notices []policyDNSNotice
+	for tag, oldChoice := range prev.policies {
+		if newChoice, kept := next[tag]; !kept {
+			notices = append(notices, policyDNSNotice{group: tag, beforeGen: 0})
+		} else if newChoice.generation != oldChoice.generation {
+			notices = append(notices, policyDNSNotice{group: tag, beforeGen: newChoice.generation})
+		}
+	}
+	return notices
 }
 
 // pinnedOf is what the decision for ctx is made by: what the flow was pinned to where it entered
@@ -753,13 +804,18 @@ func (r *Router) commitPolicyStateLocked(prev *routerState, ownRules []*Rule, se
 // recoverySequence or calls DNS PathMoved. On error, nothing is changed.
 func (r *Router) InstallPolicyGroups(config PolicyConfig) (routing.PolicyPinned, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	prev := r.loadState()
 	policies, invalidated, err := r.buildPolicyStateLocked(prev, config, r.allBalancersLocked())
 	if err != nil {
+		r.mu.Unlock()
 		return nil, err
 	}
-	return r.commitPolicyStateLocked(prev, prev.ownRules, nil, config.Revision, config.BlockTag, policies, invalidated), nil
+	notices := diffPolicyDNSNotices(prev.current, policies)
+	retirers := r.policyDNSRetirersLocked()
+	snap := r.commitPolicyStateLocked(prev, prev.ownRules, nil, config.Revision, config.BlockTag, policies, invalidated)
+	r.mu.Unlock()
+	notifyPolicyDNSRetire(retirers, notices)
+	return snap, nil
 }
 
 // SelectPolicyGroup atomically updates one managed policy group's selected member ("" fails closed
@@ -774,13 +830,14 @@ func (r *Router) SelectPolicyGroup(balancer, member string) (routing.PolicyPinne
 // counter. Global recoverySequence and DNS PathMoved are never touched.
 func (r *Router) UpdatePolicySelections(updates []PolicySelectionUpdate) (routing.PolicyPinned, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	prev := r.loadState()
 	cur := prev.current
 	if cur == nil || !cur.hasPolicies {
+		r.mu.Unlock()
 		return nil, errors.New("no policy groups installed")
 	}
 	if len(updates) == 0 {
+		r.mu.Unlock()
 		return cur, nil
 	}
 	type memberState struct {
@@ -792,17 +849,21 @@ func (r *Router) UpdatePolicySelections(updates []PolicySelectionUpdate) (routin
 	changed := false
 	for i, upd := range updates {
 		if _, dup := seen[upd.Balancer]; dup {
+			r.mu.Unlock()
 			return nil, errors.New("duplicate update for policy group ", upd.Balancer)
 		}
 		seen[upd.Balancer] = struct{}{}
 		old, ok := cur.policies[upd.Balancer]
 		if !ok {
+			r.mu.Unlock()
 			return nil, errors.New("cannot find policy group ", upd.Balancer)
 		}
 		if upd.ExpectedGeneration != 0 && old.generation != upd.ExpectedGeneration {
+			r.mu.Unlock()
 			return nil, errors.New("stale generation for policy group ", upd.Balancer)
 		}
 		if !old.allows(upd.Member) {
+			r.mu.Unlock()
 			return nil, errors.New("member ", upd.Member, " is not allowed in policy group ", upd.Balancer)
 		}
 		avail, inc := r.policyMemberState(upd.Member)
@@ -812,9 +873,11 @@ func (r *Router) UpdatePolicySelections(updates []PolicySelectionUpdate) (routin
 		}
 	}
 	if !changed {
+		r.mu.Unlock()
 		return cur, nil
 	}
 	nextPolicies := maps.Clone(cur.policies)
+	var notices []policyDNSNotice
 	for i, upd := range updates {
 		choice := nextPolicies[upd.Balancer]
 		if choice.member != upd.Member || choice.available != states[i].avail || choice.incarnation != states[i].inc {
@@ -823,9 +886,14 @@ func (r *Router) UpdatePolicySelections(updates []PolicySelectionUpdate) (routin
 			choice.incarnation = states[i].inc
 			choice.generation++
 			nextPolicies[upd.Balancer] = choice
+			notices = append(notices, policyDNSNotice{group: upd.Balancer, beforeGen: choice.generation})
 		}
 	}
-	return r.commitPolicyStateLocked(prev, prev.ownRules, nil, cur.manifestRevision, cur.blockTag, nextPolicies, cur.invalidated), nil
+	retirers := r.policyDNSRetirersLocked()
+	snap := r.commitPolicyStateLocked(prev, prev.ownRules, nil, cur.manifestRevision, cur.blockTag, nextPolicies, cur.invalidated)
+	r.mu.Unlock()
+	notifyPolicyDNSRetire(retirers, notices)
+	return snap, nil
 }
 
 // ReconcilePolicyAvailability atomically reconciles every managed policy group's effective
@@ -842,6 +910,7 @@ func (r *Router) ReconcilePolicyAvailability() (routing.PolicyPinned, error) {
 		return nil, nil
 	}
 	var nextPolicies map[string]policyChoice
+	var notices []policyDNSNotice
 	for tag, choice := range cur.policies {
 		avail, inc := r.policyMemberState(choice.member)
 		if avail == choice.available && inc == choice.incarnation {
@@ -854,13 +923,16 @@ func (r *Router) ReconcilePolicyAvailability() (routing.PolicyPinned, error) {
 		choice.incarnation = inc
 		choice.generation++
 		nextPolicies[tag] = choice
+		notices = append(notices, policyDNSNotice{group: tag, beforeGen: choice.generation})
 	}
 	if nextPolicies == nil {
 		r.mu.Unlock()
 		return cur, nil
 	}
+	retirers := r.policyDNSRetirersLocked()
 	snap := r.commitPolicyStateLocked(prev, prev.ownRules, nil, cur.manifestRevision, cur.blockTag, nextPolicies, cur.invalidated)
 	r.mu.Unlock()
+	notifyPolicyDNSRetire(retirers, notices)
 	if hook := policyReconciled; hook != nil {
 		hook(snap)
 	}
@@ -932,23 +1004,33 @@ func (r *Router) Select(balancer, member, set string) (uint64, error) {
 		return 0, errors.New("a move names a server")
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if cur := r.loadState().current; cur != nil && cur.isManagedPolicy(balancer) {
+		r.mu.Unlock()
 		return 0, errors.New("balancer ", balancer, " is managed by policy selection")
 	}
 	var target *ruleSet
 	if set != "" {
 		if target = r.sets[set]; target == nil {
+			r.mu.Unlock()
 			return 0, errors.New("cannot find the rule set ", set)
 		}
 	}
 	chosen, found := r.balancersOf(target)[balancer]
 	if !found {
+		r.mu.Unlock()
 		return 0, errors.New("cannot find tag")
 	}
 	// The balancer is told too: it is what a reload copies and what the override is read from.
 	chosen.override.Put(member)
-	return r.publish(target, balancer, member), nil
+	retirers := r.policyDNSRetirersLocked()
+	seq, leftRuleSet, leftSet := r.publish(target, balancer, member)
+	r.mu.Unlock()
+	if leftSet {
+		for _, ret := range retirers {
+			ret.RetireRuleSet(leftRuleSet)
+		}
+	}
+	return seq, nil
 }
 
 // Selected is the last global Recovery move: its number, the rule set in use ("" for the router's
@@ -977,6 +1059,11 @@ func (r *Router) ReloadRuleSetsWithPolicy(base *Config, sets map[string]*Config,
 	if base == nil {
 		return errors.New("reload requires a base router configuration")
 	}
+	var notices []policyDNSNotice
+	var retirers []dns.PolicyContextRetirer
+	defer func() {
+		notifyPolicyDNSRetire(retirers, notices)
+	}()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.script != nil || base.Script != "" {
@@ -1072,6 +1159,8 @@ func (r *Router) ReloadRuleSetsWithPolicy(base *Config, sets map[string]*Config,
 		}
 	}
 	if policy != nil {
+		notices = diffPolicyDNSNotices(prev.current, newPolicies)
+		retirers = r.policyDNSRetirersLocked()
 		r.commitPolicyStateLocked(prev, newOwnRules, newSetRules, policy.Revision, policy.BlockTag, newPolicies, newInvalidated)
 	} else {
 		r.commitRulesReloadLocked(prev, newOwnRules, newSetRules, true)

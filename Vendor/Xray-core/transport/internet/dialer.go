@@ -143,19 +143,26 @@ func systemDialerFeatures(ctx context.Context) (dns.Client, outbound.Manager) {
 	return dns.FlowClient(ctx, dnsClient), obm
 }
 
+func lookupIPForContext(ctx context.Context, dnsClient dns.Client, domain string, option dns.IPOption) ([]net.IP, uint32, error) {
+	if cc, ok := dnsClient.(dns.ContextClient); ok {
+		return cc.LookupIPContext(ctx, domain, option)
+	}
+	return dnsClient.LookupIP(domain, option)
+}
+
 func LookupForIPContext(ctx context.Context, domain string, strategy DomainStrategy, localAddr net.Address) ([]net.IP, error) {
 	dnsClient, _ := systemDialerFeatures(ctx)
 	if dnsClient == nil {
 		return nil, errors.New("DNS client not initialized")
 	}
 
-	ips, _, err := dnsClient.LookupIP(domain, dns.IPOption{
+	ips, _, err := lookupIPForContext(ctx, dnsClient, domain, dns.IPOption{
 		IPv4Enable: (localAddr == nil && strategy.PreferIP4()) || (localAddr != nil && localAddr.Family().IsIPv4() && (strategy.PreferIP4() || strategy.FallbackIP4())),
 		IPv6Enable: (localAddr == nil && strategy.PreferIP6()) || (localAddr != nil && localAddr.Family().IsIPv6() && (strategy.PreferIP6() || strategy.FallbackIP6())),
 	})
 	{ // Resolve fallback
 		if (len(ips) == 0 || err != nil) && strategy.HasFallback() && localAddr == nil {
-			ips, _, err = dnsClient.LookupIP(domain, dns.IPOption{
+			ips, _, err = lookupIPForContext(ctx, dnsClient, domain, dns.IPOption{
 				IPv4Enable: strategy.FallbackIP4(),
 				IPv6Enable: strategy.FallbackIP6(),
 			})

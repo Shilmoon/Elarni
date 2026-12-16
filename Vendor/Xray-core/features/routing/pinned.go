@@ -247,11 +247,93 @@ func (f FlowOwnerFilter) Matches(owner FlowOwnership) bool {
 	return true
 }
 
+// DNSOwnerSlot identifies the logical owner slot within an effective DNS view and rule set
+// (Elarni F5). Superseding keys sharing a slot retire only that slot's prior DNS context,
+// leaving unrelated owners intact. Fixed-server rules include their outbound tag so two
+// distinct fixed servers never supersede each other.
+type DNSOwnerSlot struct {
+	View        string
+	RuleSet     string
+	Owner       FlowOwnerKey
+	FixedMember string
+}
+
+// DNSContextKey is the compact comparable F5 isolation key for DNS caches, resolver transports,
+// forwarded DNS upstreams, and IPv6 checks. Never key DNS state by a full Pinned snapshot pointer.
+type DNSContextKey struct {
+	View              string
+	RuleSet           string
+	Owner             FlowOwnerKey
+	Member            string
+	OwnerGeneration   uint64
+	NetworkGeneration uint64
+}
+
+// IsZero reports whether k carries no F5 DNS context identity.
+func (k DNSContextKey) IsZero() bool {
+	return k.View == "" &&
+		k.RuleSet == "" &&
+		k.Owner.IsZero() &&
+		k.Member == "" &&
+		k.OwnerGeneration == 0 &&
+		k.NetworkGeneration == 0
+}
+
+// OwnerSlot returns the logical owner slot k belongs to.
+func (k DNSContextKey) OwnerSlot() DNSOwnerSlot {
+	fixedMember := ""
+	if k.Owner.Role == FlowOwnerFixed {
+		fixedMember = k.Member
+	}
+	return DNSOwnerSlot{
+		View:        k.View,
+		RuleSet:     k.RuleSet,
+		Owner:       k.Owner,
+		FixedMember: fixedMember,
+	}
+}
+
+// PinEgress reports whether resolver connections for k must pin egress to k.Member.
+func (k DNSContextKey) PinEgress() bool {
+	return k.Member != "" && k.Owner.Role == FlowOwnerPolicyGroup
+}
+
 type (
-	pinnedKey    struct{}
-	ruleSetKey   struct{}
-	flowOwnerKey struct{}
+	pinnedKey          struct{}
+	ruleSetKey         struct{}
+	flowOwnerKey       struct{}
+	dnsContextKey      struct{}
+	dnsEgressPinnedKey struct{}
 )
+
+// ContextWithDNSContext attaches the compact F5 DNS context key to ctx.
+func ContextWithDNSContext(ctx context.Context, key DNSContextKey) context.Context {
+	return context.WithValue(ctx, dnsContextKey{}, key)
+}
+
+// DNSContextFromContext returns the compact F5 DNS context key stored on ctx, if any.
+func DNSContextFromContext(ctx context.Context) (DNSContextKey, bool) {
+	if ctx == nil {
+		return DNSContextKey{}, false
+	}
+	key, ok := ctx.Value(dnsContextKey{}).(DNSContextKey)
+	return key, ok && !key.IsZero()
+}
+
+// ContextWithDNSEgressPinned explicitly enables or disables egress pinning to DNSContextKey.Member
+// for non-policy-group DNS lookups (such as fixed server rules).
+func ContextWithDNSEgressPinned(ctx context.Context, pinned bool) context.Context {
+	return context.WithValue(ctx, dnsEgressPinnedKey{}, pinned)
+}
+
+// DNSEgressPinnedFromContext reports whether ctx explicitly requests DNS egress pinning.
+func DNSEgressPinnedFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	pinned, _ := ctx.Value(dnsEgressPinnedKey{}).(bool)
+	return pinned
+}
 
 // ContextWithFlowOwner attaches the logical flow owner key to ctx for outbound health tracking.
 func ContextWithFlowOwner(ctx context.Context, owner FlowOwnerKey) context.Context {

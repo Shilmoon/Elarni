@@ -38,9 +38,13 @@ type CacheController struct {
 	cacheCleanup  *task.Periodic
 	highWatermark int
 	requestGroup  singleflight.Group
+	ctx           context.Context
+	cancel        context.CancelFunc
+	closed        bool
 }
 
 func NewCacheController(name string, disableCache bool, serveStale bool, serveExpiredTTL uint32) *CacheController {
+	ctx, cancel := context.WithCancel(context.Background())
 	c := &CacheController{
 		name:            name,
 		disableCache:    disableCache,
@@ -48,6 +52,8 @@ func NewCacheController(name string, disableCache bool, serveStale bool, serveEx
 		serveExpiredTTL: -int32(serveExpiredTTL),
 		ips:             make(map[string]*record),
 		pub:             pubsub.NewService(),
+		ctx:             ctx,
+		cancel:          cancel,
 	}
 
 	c.cacheCleanup = &task.Periodic{
@@ -55,6 +61,47 @@ func NewCacheController(name string, disableCache bool, serveStale bool, serveEx
 		Execute:  c.CacheCleanup,
 	}
 	return c
+}
+
+// Close ends the cache controller's periodic cleanup task, cancels background refreshes,
+// and releases cached entries (Elarni F5).
+func (c *CacheController) Close() error {
+	if c == nil {
+		return nil
+	}
+	c.Lock()
+	if c.closed {
+		c.Unlock()
+		return nil
+	}
+	c.closed = true
+	c.ips = nil
+	c.dirtyips = nil
+	cancel := c.cancel
+	cleanup := c.cacheCleanup
+	c.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if cleanup != nil {
+		return cleanup.Close()
+	}
+	return nil
+}
+
+func (c *CacheController) context() context.Context {
+	if c == nil || c.ctx == nil {
+		return context.Background()
+	}
+	return c.ctx
+}
+
+func (c *CacheController) done() <-chan struct{} {
+	if c == nil || c.ctx == nil {
+		return nil
+	}
+	return c.ctx.Done()
 }
 
 // CacheCleanup clears expired items from cache
@@ -74,7 +121,7 @@ func (c *CacheController) collectExpiredKeys() ([]string, error) {
 	c.RLock()
 	defer c.RUnlock()
 
-	if len(c.ips) == 0 {
+	if c.closed || len(c.ips) == 0 {
 		return nil, errors.New("nothing to do. stopping...")
 	}
 
@@ -105,7 +152,7 @@ func (c *CacheController) writeAndShrink(expiredKeys []string) {
 	defer c.Unlock()
 
 	// double check to prevent upper call multiple cleanup tasks
-	if c.dirtyips != nil {
+	if c.closed || c.dirtyips != nil {
 		return
 	}
 
@@ -225,6 +272,9 @@ func (c *CacheController) migrate() {
 func (c *CacheController) flush(batch []migrationEntry) {
 	c.Lock()
 	defer c.Unlock()
+	if c.closed {
+		return
+	}
 
 	for _, dirty := range batch {
 		if cur := c.ips[dirty.key]; cur != nil {
@@ -262,6 +312,10 @@ func (c *CacheController) updateRecord(req *dnsRequest, rep *IPRecord) {
 	}
 
 	c.Lock()
+	if c.closed {
+		c.Unlock()
+		return
+	}
 	lockWait := time.Since(req.start) - rtt
 
 	newRec := &record{}
@@ -296,6 +350,7 @@ func (c *CacheController) updateRecord(req *dnsRequest, rep *IPRecord) {
 	}
 
 	c.ips[req.domain] = newRec
+	startCleanup := !c.serveStale || c.serveExpiredTTL != 0
 	c.Unlock()
 
 	if pubRecord != nil {
@@ -307,14 +362,22 @@ func (c *CacheController) updateRecord(req *dnsRequest, rep *IPRecord) {
 
 	errors.LogInfo(context.Background(), c.name, " got answer: ", req.domain, " ", req.reqType, " -> ", rep.IP, ", rtt: ", rtt, ", lock: ", lockWait)
 
-	if !c.serveStale || c.serveExpiredTTL != 0 {
-		common.Must(c.cacheCleanup.Start())
+	if startCleanup {
+		c.RLock()
+		closed := c.closed
+		c.RUnlock()
+		if !closed {
+			common.Must(c.cacheCleanup.Start())
+		}
 	}
 }
 
 func (c *CacheController) findRecords(domain string) *record {
 	c.RLock()
 	defer c.RUnlock()
+	if c.closed {
+		return nil
+	}
 
 	rec := c.ips[domain]
 	if rec == nil && c.dirtyips != nil {

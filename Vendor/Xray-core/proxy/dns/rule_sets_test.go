@@ -3,21 +3,35 @@ package dns
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
+	"io"
+	gonet "net"
+	"net/http"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	appdns "github.com/xtls/xray-core/app/dns"
+	"github.com/xtls/xray-core/app/dns/fakedns"
+	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/net/cnc"
+	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/pipe"
 	"golang.org/x/net/dns/dnsmessage"
+	"golang.org/x/net/http2"
 )
 
 // Elarni: an app's resolver keeps one connection to its DNS server for many queries, over minutes,
@@ -760,4 +774,917 @@ func TestScopedUpstreamEvictionDrainsInFlightAnswersAndExpiresDroppedQueries(t *
 		}
 	}
 	defaultServer.silent(t)
+}
+
+// f5ProxyStubHandler is a minimal outbound.Handler for router + proxy/dns F5 tests.
+type f5ProxyStubHandler struct{ tag string }
+
+func (h f5ProxyStubHandler) Tag() string                             { return h.tag }
+func (f5ProxyStubHandler) Dispatch(context.Context, *transport.Link) {}
+func (f5ProxyStubHandler) SenderSettings() *serial.TypedMessage      { return nil }
+func (f5ProxyStubHandler) ProxySettings() *serial.TypedMessage       { return nil }
+func (f5ProxyStubHandler) Start() error                              { return nil }
+func (f5ProxyStubHandler) Close() error                              { return nil }
+
+type f5ProxyStubManager struct {
+	handlers map[string]outbound.Handler
+	def      outbound.Handler
+}
+
+func (*f5ProxyStubManager) Type() interface{}                                    { return outbound.ManagerType() }
+func (*f5ProxyStubManager) Start() error                                         { return nil }
+func (*f5ProxyStubManager) Close() error                                         { return nil }
+func (m *f5ProxyStubManager) GetHandler(tag string) outbound.Handler             { return m.handlers[tag] }
+func (m *f5ProxyStubManager) GetDefaultHandler() outbound.Handler                { return m.def }
+func (m *f5ProxyStubManager) AddHandler(context.Context, outbound.Handler) error { return nil }
+func (m *f5ProxyStubManager) RemoveHandler(context.Context, string) error        { return nil }
+func (m *f5ProxyStubManager) ListHandlers(context.Context) []outbound.Handler {
+	out := make([]outbound.Handler, 0, len(m.handlers))
+	for _, h := range m.handlers {
+		out = append(out, h)
+	}
+	return out
+}
+
+// f5ProxyDoHDispatcher serves h2c DoH and plain UDP DNS queries per exit tag, returning distinct
+// A, AAAA, NXDOMAIN, and CNAME+A answers per exit and tracking dials and open links.
+type f5ProxyDoHDispatcher struct {
+	mu      sync.Mutex
+	dials   map[string]int
+	queries map[string]int
+	open    atomic.Int64
+}
+
+func newF5ProxyDoHDispatcher() *f5ProxyDoHDispatcher {
+	return &f5ProxyDoHDispatcher{
+		dials:   make(map[string]int),
+		queries: make(map[string]int),
+	}
+}
+
+func (*f5ProxyDoHDispatcher) Type() interface{} { return routing.DispatcherType() }
+func (*f5ProxyDoHDispatcher) Start() error      { return nil }
+func (*f5ProxyDoHDispatcher) Close() error      { return nil }
+func (*f5ProxyDoHDispatcher) DispatchLink(context.Context, net.Destination, *transport.Link) error {
+	return nil
+}
+
+func (d *f5ProxyDoHDispatcher) exitOf(ctx context.Context) string {
+	if forced := session.GetForcedOutboundTagFromContext(ctx); forced != "" {
+		return forced
+	}
+	if set, bound := routing.RuleSetFromContext(ctx); bound && set != "" {
+		return "exit-" + set
+	}
+	return "exit-default"
+}
+
+func (d *f5ProxyDoHDispatcher) dialCount(exit string) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.dials[exit]
+}
+
+func (d *f5ProxyDoHDispatcher) queryCount(exit string) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.queries[exit]
+}
+
+func f5AnswerPacket(exit string, query []byte) []byte {
+	var msg dnsmessage.Message
+	if msg.Unpack(query) != nil || len(msg.Questions) != 1 {
+		return nil
+	}
+	q := msg.Questions[0]
+	msg.Response = true
+	msg.RecursionAvailable = true
+	msg.Additionals = nil
+
+	v4ByExit := map[string][4]byte{
+		"exit-a":       {10, 1, 0, 1},
+		"exit-b":       {10, 2, 0, 2},
+		"exit-g2":      {10, 9, 0, 2},
+		"exit-g3":      {10, 3, 0, 3},
+		"exit-default": {10, 8, 0, 1},
+		"exit-backup":  {10, 7, 0, 1},
+	}
+	v6ByExit := map[string][16]byte{
+		"exit-a":       {0x2a, 0x00, 0x14, 0x50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1},
+		"exit-b":       {0x2a, 0x00, 0x14, 0x50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2},
+		"exit-g2":      {0x2a, 0x00, 0x14, 0x50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9},
+		"exit-default": {0x2a, 0x00, 0x14, 0x50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8},
+		"exit-backup":  {0x2a, 0x00, 0x14, 0x50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7},
+	}
+
+	name := q.Name.String()
+	if name == "g1-neg.test." && exit == "exit-a" {
+		msg.RCode = dnsmessage.RCodeNameError
+		out, _ := msg.Pack()
+		return out
+	}
+
+	targetName := q.Name
+	if name == "g1-cname.test." {
+		cname := dnsmessage.MustNewName("edge-" + exit + ".cdn.test.")
+		msg.Answers = append(msg.Answers, dnsmessage.Resource{
+			Header: dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeCNAME, Class: dnsmessage.ClassINET, TTL: 60},
+			Body:   &dnsmessage.CNAMEResource{CNAME: cname},
+		})
+		targetName = cname
+	}
+
+	switch q.Type {
+	case dnsmessage.TypeA:
+		ip := v4ByExit[exit]
+		if name == "g1-cname.test." {
+			ip[3] = 99
+		}
+		if name == "g1-neg.test." {
+			ip[3] = 44
+		}
+		msg.Answers = append(msg.Answers, dnsmessage.Resource{
+			Header: dnsmessage.ResourceHeader{Name: targetName, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
+			Body:   &dnsmessage.AResource{A: ip},
+		})
+	case dnsmessage.TypeAAAA:
+		ip6 := v6ByExit[exit]
+		msg.Answers = append(msg.Answers, dnsmessage.Resource{
+			Header: dnsmessage.ResourceHeader{Name: targetName, Type: dnsmessage.TypeAAAA, Class: dnsmessage.ClassINET, TTL: 60},
+			Body:   &dnsmessage.AAAAResource{AAAA: ip6},
+		})
+	case dnsmessage.TypeTXT:
+		msg.Answers = append(msg.Answers, dnsmessage.Resource{
+			Header: dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET, TTL: 60},
+			Body:   &dnsmessage.TXTResource{TXT: []string{exit}},
+		})
+	}
+	out, err := msg.Pack()
+	common.Must(err)
+	return out
+}
+
+func (d *f5ProxyDoHDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*transport.Link, error) {
+	exit := d.exitOf(ctx)
+	if exit == "elarni-block" {
+		return nil, errors.New("blocked by policy blackhole")
+	}
+	d.mu.Lock()
+	d.dials[exit]++
+	d.mu.Unlock()
+
+	upReader, upWriter := pipe.New(pipe.WithoutSizeLimit())
+	downReader, downWriter := pipe.New(pipe.WithoutSizeLimit())
+	d.open.Add(1)
+
+	if dest.Network == net.Network_UDP {
+		go func() {
+			defer d.open.Add(-1)
+			defer common.Close(downWriter)
+			for {
+				mb, err := upReader.ReadMultiBuffer()
+				if err != nil {
+					return
+				}
+				for _, b := range mb {
+					d.mu.Lock()
+					d.queries[exit]++
+					d.mu.Unlock()
+					if ans := f5AnswerPacket(exit, b.Bytes()); ans != nil {
+						reply := buf.New()
+						reply.Write(ans)
+						reply.UDP = &dest
+						_ = downWriter.WriteMultiBuffer(buf.MultiBuffer{reply})
+					}
+				}
+				buf.ReleaseMulti(mb)
+			}
+		}()
+	} else {
+		far := cnc.NewConnection(
+			cnc.ConnectionInputMulti(downWriter),
+			cnc.ConnectionOutputMulti(upReader),
+			cnc.ConnectionOnClose(downWriter),
+		)
+		go func() {
+			defer d.open.Add(-1)
+			defer far.Close()
+			(&http2.Server{}).ServeConn(far, &http2.ServeConnOpts{
+				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					query, _ := io.ReadAll(r.Body)
+					d.mu.Lock()
+					d.queries[exit]++
+					d.mu.Unlock()
+					w.Header().Set("Content-Type", "application/dns-message")
+					_, _ = w.Write(f5AnswerPacket(exit, query))
+				}),
+			})
+		}()
+	}
+	return &transport.Link{Reader: downReader, Writer: upWriter}, nil
+}
+
+// f5ForwardDialer simulates per-exit forwarded UDP resolvers (both default and scoped) using
+// in-memory pipe connections, tracking dials, open/closed counts, and optional in-flight holds.
+type f5ForwardDialer struct {
+	mu      sync.Mutex
+	dials   map[string]int
+	closed  map[string]int
+	open    atomic.Int64
+	holdKey string
+	heldCh  chan struct{}
+	release chan struct{}
+}
+
+func newF5ForwardDialer() *f5ForwardDialer {
+	return &f5ForwardDialer{
+		dials:  make(map[string]int),
+		closed: make(map[string]int),
+	}
+}
+
+func (d *f5ForwardDialer) exitOf(ctx context.Context) string {
+	if forced := session.GetForcedOutboundTagFromContext(ctx); forced != "" {
+		return forced
+	}
+	if key, ok := routing.DNSContextFromContext(ctx); ok && key.Member != "" {
+		return key.Member
+	}
+	if state, ok := routing.PinnedFromContext(ctx).(routing.Pinned); ok && state != nil && state.RuleSet() != "" {
+		return "exit-" + state.RuleSet()
+	}
+	return "exit-default"
+}
+
+func (d *f5ForwardDialer) dialCount(tag string) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.dials[tag]
+}
+
+func (d *f5ForwardDialer) closedCount(tag string) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.closed[tag]
+}
+
+func (d *f5ForwardDialer) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
+	exit := d.exitOf(ctx)
+	if exit == "elarni-block" {
+		return nil, errors.New("blocked by policy blackhole")
+	}
+	label := fmt.Sprintf("%s@%s", exit, dest.NetAddr())
+	d.mu.Lock()
+	d.dials[exit]++
+	d.dials[label]++
+	d.mu.Unlock()
+
+	clientConn, serverConn := gonet.Pipe()
+	d.open.Add(1)
+	go func() {
+		defer func() {
+			_ = serverConn.Close()
+			d.open.Add(-1)
+			d.mu.Lock()
+			d.closed[exit]++
+			d.closed[label]++
+			d.mu.Unlock()
+		}()
+		packet := make([]byte, 2048)
+		for {
+			n, err := serverConn.Read(packet)
+			if err != nil {
+				return
+			}
+			raw := append([]byte(nil), packet[:n]...)
+			var msg dnsmessage.Message
+			var qname string
+			if msg.Unpack(raw) == nil && len(msg.Questions) == 1 {
+				qname = msg.Questions[0].Name.String()
+			}
+			d.mu.Lock()
+			hold := d.holdKey != "" && d.holdKey == exit+":"+qname
+			heldCh, rel := d.heldCh, d.release
+			if hold {
+				d.holdKey = ""
+			}
+			d.mu.Unlock()
+			if hold {
+				heldCh <- struct{}{}
+				<-rel
+			}
+			if ans := f5AnswerPacket(exit, raw); ans != nil {
+				if _, err := serverConn.Write(ans); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	return stat.Connection(clientConn), nil
+}
+
+func (*f5ForwardDialer) DestIpAddress() net.IP                                     { return nil }
+func (*f5ForwardDialer) SetOutboundGateway(_ context.Context, _ *session.Outbound) {}
+
+func buildF5PolicyRouter(t *testing.T, rootDNS dns.Client, backupDNS dns.Client, withRecovery bool) (*router.Router, *f5ProxyStubManager) {
+	t.Helper()
+	tags := []string{"exit-a", "exit-b", "exit-g2", "exit-g3", "exit-default", "exit-backup", "elarni-block"}
+	mgr := &f5ProxyStubManager{handlers: make(map[string]outbound.Handler, len(tags))}
+	for _, tag := range tags {
+		mgr.handlers[tag] = f5ProxyStubHandler{tag: tag}
+	}
+	mgr.def = mgr.handlers["exit-default"]
+
+	makeRouterCfg := func(defaultBalancer string, defaultTag string) *router.Config {
+		g1Rule := common.Must2(geodata.ParseDomainRule("domain:g1.test", geodata.Domain_Domain))
+		g1Neg := common.Must2(geodata.ParseDomainRule("full:g1-neg.test", geodata.Domain_Full))
+		g1Cname := common.Must2(geodata.ParseDomainRule("full:g1-cname.test", geodata.Domain_Full))
+		g2Rule := common.Must2(geodata.ParseDomainRule("domain:g2.test", geodata.Domain_Domain))
+		g3Rule := common.Must2(geodata.ParseDomainRule("domain:g3.test", geodata.Domain_Domain))
+		defRule := common.Must2(geodata.ParseDomainRule("domain:default.test", geodata.Domain_Domain))
+
+		balancers := []*router.BalancingRule{
+			{Tag: "g1", OutboundSelector: []string{"exit-a", "exit-b"}},
+			{Tag: "g2", OutboundSelector: []string{"exit-g2"}},
+			{Tag: "g3", OutboundSelector: []string{"exit-g3"}},
+		}
+		rules := []*router.RoutingRule{
+			{Domain: []*geodata.DomainRule{g1Rule, g1Neg, g1Cname}, TargetTag: &router.RoutingRule_BalancingTag{BalancingTag: "g1"}},
+			{Domain: []*geodata.DomainRule{g2Rule}, TargetTag: &router.RoutingRule_BalancingTag{BalancingTag: "g2"}},
+			{Domain: []*geodata.DomainRule{g3Rule}, TargetTag: &router.RoutingRule_BalancingTag{BalancingTag: "g3"}},
+		}
+		if defaultBalancer != "" {
+			balancers = append(balancers, &router.BalancingRule{Tag: defaultBalancer, OutboundSelector: []string{"exit-default", "exit-backup"}})
+			rules = append(rules, &router.RoutingRule{Domain: []*geodata.DomainRule{defRule}, TargetTag: &router.RoutingRule_BalancingTag{BalancingTag: defaultBalancer}})
+		} else {
+			rules = append(rules, &router.RoutingRule{Domain: []*geodata.DomainRule{defRule}, TargetTag: &router.RoutingRule_Tag{Tag: defaultTag}})
+		}
+		return &router.Config{
+			DomainStrategy: router.Config_AsIs,
+			BalancingRule:  balancers,
+			Rule:           rules,
+		}
+	}
+
+	r := new(router.Router)
+	defBal, defTag := "", "exit-default"
+	if withRecovery {
+		defBal, defTag = "proxy", ""
+	}
+	common.Must(r.Init(context.Background(), makeRouterCfg(defBal, defTag), rootDNS, mgr, nil))
+	if withRecovery {
+		common.Must(r.InstallRuleSet("backup", makeRouterCfg("proxy", ""), backupDNS))
+	}
+	common.Must2(r.InstallPolicyGroups(router.PolicyConfig{
+		Revision: 1,
+		BlockTag: "elarni-block",
+		Groups: []router.PolicyGroupConfig{
+			{Balancer: "g1", Member: "exit-a", Members: []string{"exit-a", "exit-b"}},
+			{Balancer: "g2", Member: "exit-g2", Members: []string{"exit-g2"}},
+			{Balancer: "g3", Member: "exit-g3", Members: []string{"exit-g3"}},
+		},
+	}))
+	if withRecovery {
+		common.Must2(r.Select("proxy", "exit-backup", "backup"))
+	}
+	return r, mgr
+}
+
+func makeAppDNSForProxyTest(t *testing.T, disp routing.Dispatcher, withRecovery bool, scopedDest net.Destination) (*appdns.DNS, *appdns.DNS) {
+	t.Helper()
+	instance, err := core.New(&core.Config{})
+	common.Must(err)
+	common.Must(instance.AddFeature(disp))
+	fakeHolder, err := fakedns.NewFakeDNSHolder()
+	common.Must(err)
+	common.Must(instance.AddFeature(fakeHolder))
+
+	makeCfg := func(tag string) *appdns.Config {
+		scopedDomains := []*geodata.DomainRule{
+			common.Must2(geodata.ParseDomainRule("full:scoped.g1.test", geodata.Domain_Full)),
+			common.Must2(geodata.ParseDomainRule("full:scoped.g2.test", geodata.Domain_Full)),
+			common.Must2(geodata.ParseDomainRule("full:scoped.g3.test", geodata.Domain_Full)),
+		}
+		return &appdns.Config{
+			QueryStrategy: appdns.QueryStrategy_USE_IP,
+			Tag:           tag,
+			NameServer: []*appdns.NameServer{
+				{
+					Address: &net.Endpoint{
+						Network: net.Network_TCP,
+						Address: net.NewIPOrDomain(net.DomainAddress("h2c://192.0.2.53:443/dns-query")),
+						Port:    443,
+					},
+				},
+				{
+					Address: &net.Endpoint{
+						Network: net.Network_UDP,
+						Address: net.NewIPOrDomain(scopedDest.Address),
+						Port:    uint32(scopedDest.Port),
+					},
+					Domain:       scopedDomains,
+					SkipFallback: true,
+				},
+			},
+		}
+	}
+
+	ctx := context.WithValue(context.Background(), core.XrayKey(1), instance)
+	root, err := appdns.New(ctx, makeCfg("dns-own"))
+	common.Must(err)
+	var backup *appdns.DNS
+	if withRecovery {
+		backup, err = root.NewView("backup", makeCfg("dns-backup"))
+		common.Must(err)
+	}
+	common.Must(root.Start())
+	t.Cleanup(func() { _ = root.Close() })
+	return root, backup
+}
+
+func unpackReply(t *testing.T, raw []byte) dnsmessage.Message {
+	t.Helper()
+	var msg dnsmessage.Message
+	if err := msg.Unpack(raw); err != nil {
+		t.Fatalf("unpack DNS reply: %v", err)
+	}
+	return msg
+}
+
+func readReplyByID(t *testing.T, replies capturedWrites, wantID uint16) dnsmessage.Message {
+	t.Helper()
+	select {
+	case mb := <-replies:
+		raw := []byte(mb.String())
+		buf.ReleaseMulti(mb)
+		msg := unpackReply(t, raw)
+		if msg.ID != wantID {
+			t.Fatalf("reply ID = %d, want %d (rcode=%v)", msg.ID, wantID, msg.RCode)
+		}
+		return msg
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for reply ID %d", wantID)
+		return dnsmessage.Message{}
+	}
+}
+
+func askDomain(t *testing.T, writer *pipe.Writer, replies capturedWrites, id uint16, domain string, qType dnsmessage.Type) dnsmessage.Message {
+	t.Helper()
+	common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, namedQuery(id, domain, qType))))
+	return readReplyByID(t, replies, id)
+}
+
+func settledContextIPv6(t *testing.T, c *ipv6Check, tag string, key routing.DNSContextKey) ipv6State {
+	t.Helper()
+	ck := ipv6ContextKey{inbound: tag, ctx: key}
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
+		c.mu.Lock()
+		r := c.contextRoutes[ck]
+		if r != nil && !r.running && !r.checked.IsZero() {
+			state := r.state
+			c.mu.Unlock()
+			c.probes.Wait()
+			return state
+		}
+		c.mu.Unlock()
+	}
+	t.Fatalf("context IPv6 check did not settle for %+v", key)
+	return ipv6Unknown
+}
+
+// Elarni F5 (PR 20): end-to-end verification through proxy/dns.Handler + real Router + real
+// app/dns (both policy-only without Recovery AND with Recovery elarniRuleSets). Switches G1
+// five times with active G2 and default upstreams and IPv6 checks, proving:
+// - correct resolver egress per owner (G1, G2, default)
+// - zero unrelated active upstream eviction (forwarded & scoped)
+// - zero G2 / default IPv6 check reset
+// - zero DoH HTTP/2 reuse across exits
+// - zero stale negative (NXDOMAIN) or CNAME answers
+// - clean in-flight forwarded query drain with zero socket/context leaks
+// - fail-closed blocked group without disrupting G2 or default on the same link
+// - bounded active contexts and IPv6 state across repeated switches.
+func TestF5ProxyDNSFiveG1SwitchesWithAndWithoutRecovery(t *testing.T) {
+	for _, withRecovery := range []bool{false, true} {
+		name := "without_recovery_policy_only"
+		if withRecovery {
+			name = "with_recovery_elarni_rule_sets"
+		}
+		t.Run(name, func(t *testing.T) {
+			dohDisp := newF5ProxyDoHDispatcher()
+			scopedDest := net.UDPDestination(net.ParseAddress("192.0.2.77"), 53)
+			defaultDest := net.UDPDestination(net.ParseAddress("192.0.2.53"), 53)
+			rootDNS, backupDNS := makeAppDNSForProxyTest(t, dohDisp, withRecovery, scopedDest)
+			r, mgr := buildF5PolicyRouter(t, rootDNS, backupDNS, withRecovery)
+
+			defaultExit := "exit-default"
+			ruleSet := ""
+			if withRecovery {
+				defaultExit = "exit-backup"
+				ruleSet = "backup"
+			}
+
+			// Track per-exit IPv6 probe dials: exit-a & exit-g2 have NO IPv6; exit-b & default HAVE IPv6.
+			var v6Mu sync.Mutex
+			v6Dials := map[string]int{}
+			v6Check := newIPv6Check(
+				func(ctx context.Context, _ string, dest net.Destination) (net.Conn, error) {
+					exit := session.GetForcedOutboundTagFromContext(ctx)
+					if exit == "" {
+						exit = defaultExit
+					}
+					v6Mu.Lock()
+					v6Dials[exit]++
+					v6Mu.Unlock()
+					clientConn, serverConn := gonet.Pipe()
+					noV6 := exit == "exit-a" || exit == "exit-g2"
+					if noV6 && isIPv6(dest.Address.IP().String()) {
+						serverConn.Close()
+						return clientConn, nil
+					}
+					go func() {
+						defer serverConn.Close()
+						if _, err := serverConn.Read(make([]byte, 16384)); err == nil {
+							_, _ = serverConn.Write([]byte{22, 3, 3, 0, 1, 0})
+						}
+					}()
+					return clientConn, nil
+				},
+				routeThrough(r, mgr),
+				nil,
+				[]ipv6Service{{tcp443(testV6a), tcp443(testV4a)}},
+			)
+			v6Check.routePinned = routePinnedThrough(r, mgr)
+			v6Check.timeout = 100 * time.Millisecond
+			t.Cleanup(v6Check.close)
+
+			h := &Handler{
+				client:   rootDNS,
+				timeout:  time.Minute,
+				router:   r,
+				handlers: mgr,
+				pinner:   r,
+				ipv6:     v6Check,
+				rules: []*DNSRule{
+					{action: RuleAction_Direct, qTypes: []uint16{uint16(dnsmessage.TypeTXT)}},
+				},
+			}
+			if withRecovery {
+				common.Must(h.AddRuleSet("backup", &Config{
+					CheckIpv6: true,
+					Rule:      []*DNSRuleConfig{{Action: RuleAction_Direct, QType: []int32{int32(dnsmessage.TypeTXT)}}},
+				}))
+			}
+
+			fwdDialer := newF5ForwardDialer()
+			reader, writer := pipe.New(pipe.WithoutSizeLimit())
+			replies := make(capturedWrites, 64)
+			baseCtx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: defaultDest}})
+			baseCtx = session.ContextWithInbound(baseCtx, &session.Inbound{Tag: "tun"})
+			procDone := make(chan error, 1)
+			go func() {
+				procDone <- h.Process(r.Pin(baseCtx), &transport.Link{Reader: reader, Writer: replies}, fwdDialer)
+			}()
+			linkClosed := false
+			closeLink := func() {
+				if !linkClosed {
+					linkClosed = true
+					_ = writer.Close()
+					<-procDone
+				}
+			}
+			t.Cleanup(closeLink)
+
+			var nextID uint16 = 1
+			id := func() uint16 {
+				v := nextID
+				nextID++
+				return v
+			}
+
+			assertA := func(domain, wantIP string) {
+				t.Helper()
+				msg := askDomain(t, writer, replies, id(), domain, dnsmessage.TypeA)
+				if msg.RCode != dnsmessage.RCodeSuccess || len(msg.Answers) != 1 {
+					t.Fatalf("A %s: rcode=%v answers=%d, want %s", domain, msg.RCode, len(msg.Answers), wantIP)
+				}
+				got := net.IP(msg.Answers[0].Body.(*dnsmessage.AResource).A[:]).String()
+				if got != wantIP {
+					t.Fatalf("A %s = %s, want %s", domain, got, wantIP)
+				}
+			}
+			assertTXT := func(domain, wantExit string) {
+				t.Helper()
+				msg := askDomain(t, writer, replies, id(), domain, dnsmessage.TypeTXT)
+				if msg.RCode != dnsmessage.RCodeSuccess || len(msg.Answers) != 1 {
+					t.Fatalf("TXT %s: rcode=%v answers=%d, want %s", domain, msg.RCode, len(msg.Answers), wantExit)
+				}
+				got := msg.Answers[0].Body.(*dnsmessage.TXTResource).TXT[0]
+				if got != wantExit {
+					t.Fatalf("TXT %s = %q, want %q", domain, got, wantExit)
+				}
+			}
+
+			// 1. Warm default, G2, and G1 (exit-a) across A, AAAA, forwarded TXT, and scoped TXT.
+			wantDefIP := "10.8.0.1"
+			if withRecovery {
+				wantDefIP = "10.7.0.1"
+			}
+			assertA("default.test.", wantDefIP)
+			assertA("g2.test.", "10.9.0.2")
+			assertA("g1.test.", "10.1.0.1")
+			assertA("g1-cname.test.", "10.1.0.99")
+			if msg := askDomain(t, writer, replies, id(), "g1-neg.test.", dnsmessage.TypeA); msg.RCode != dnsmessage.RCodeNameError {
+				t.Fatalf("initial g1-neg.test on exit-a rcode = %v, want NXDOMAIN", msg.RCode)
+			}
+			assertTXT("default.test.", defaultExit)
+			assertTXT("g2.test.", "exit-g2")
+			assertTXT("scoped.g2.test.", "exit-g2")
+			assertTXT("g1.test.", "exit-a")
+			assertTXT("scoped.g1.test.", "exit-a")
+
+			// Trigger and settle IPv6 checks for default, G2, and G1(exit-a).
+			_ = askDomain(t, writer, replies, id(), "default.test.", dnsmessage.TypeAAAA)
+			if st := settled(t, v6Check, "tun"); st != ipv6Alive {
+				t.Fatalf("default IPv6 state = %v, want alive", st)
+			}
+			_ = askDomain(t, writer, replies, id(), "g2.test.", dnsmessage.TypeAAAA)
+			g2Key, _ := h.dnsContextFor(r.Repin(baseCtx), "tun", "g2.test.")
+			if st := settledContextIPv6(t, v6Check, "tun", g2Key); st != ipv6Dead {
+				t.Fatalf("G2 IPv6 state = %v, want dead", st)
+			}
+			if msg := askDomain(t, writer, replies, id(), "g2.test.", dnsmessage.TypeAAAA); len(msg.Answers) != 0 {
+				t.Fatalf("G2 AAAA after dead check had %d answers, want 0", len(msg.Answers))
+			}
+			_ = askDomain(t, writer, replies, id(), "g1.test.", dnsmessage.TypeAAAA)
+			g1KeyInit, _ := h.dnsContextFor(r.Repin(baseCtx), "tun", "g1.test.")
+			if st := settledContextIPv6(t, v6Check, "tun", g1KeyInit); st != ipv6Dead {
+				t.Fatalf("G1(exit-a) IPv6 state = %v, want dead", st)
+			}
+			if msg := askDomain(t, writer, replies, id(), "g1.test.", dnsmessage.TypeAAAA); len(msg.Answers) != 0 {
+				t.Fatalf("G1(exit-a) AAAA after dead check had %d answers, want 0", len(msg.Answers))
+			}
+
+			// Snapshot baseline counters for default and G2 before 5 rapid G1 switches.
+			defDoHDials := dohDisp.dialCount(defaultExit)
+			g2DoHDials := dohDisp.dialCount("exit-g2")
+			defFwdDials := fwdDialer.dialCount(defaultExit)
+			g2FwdDials := fwdDialer.dialCount("exit-g2")
+			v6Mu.Lock()
+			defV6Dials := v6Dials[defaultExit]
+			g2V6Dials := v6Dials["exit-g2"]
+			v6Mu.Unlock()
+
+			// 2. Switch G1 FIVE TIMES with active G2 and default upstreams!
+			switches := []string{"exit-b", "exit-a", "exit-b", "exit-a", "exit-b"}
+			for i, member := range switches {
+				common.Must2(r.SelectPolicyGroup("g1", member))
+				wantIP, wantCNAME := "10.1.0.1", "10.1.0.99"
+				wantV6 := ipv6Dead
+				if member == "exit-b" {
+					wantIP, wantCNAME = "10.2.0.2", "10.2.0.99"
+					wantV6 = ipv6Alive
+				}
+				assertA("g1.test.", wantIP)
+				assertA("g1-cname.test.", wantCNAME)
+				if member == "exit-a" {
+					if msg := askDomain(t, writer, replies, id(), "g1-neg.test.", dnsmessage.TypeA); msg.RCode != dnsmessage.RCodeNameError {
+						t.Fatalf("switch %d (%s) g1-neg.test rcode = %v, want NXDOMAIN", i+1, member, msg.RCode)
+					}
+				} else {
+					assertA("g1-neg.test.", "10.2.0.44")
+				}
+				assertTXT("g1.test.", member)
+				assertTXT("scoped.g1.test.", member)
+
+				// G1's own IPv6 state tracks the new exit!
+				_ = askDomain(t, writer, replies, id(), "g1.test.", dnsmessage.TypeAAAA)
+				g1CurKey, _ := h.dnsContextFor(r.Repin(baseCtx), "tun", "g1.test.")
+				if st := settledContextIPv6(t, v6Check, "tun", g1CurKey); st != wantV6 {
+					t.Fatalf("switch %d (%s): G1 IPv6 state = %v, want %v", i+1, member, st, wantV6)
+				}
+				msgV6 := askDomain(t, writer, replies, id(), "g1.test.", dnsmessage.TypeAAAA)
+				if (wantV6 == ipv6Dead && len(msgV6.Answers) != 0) || (wantV6 == ipv6Alive && len(msgV6.Answers) != 1) {
+					t.Fatalf("switch %d (%s): G1 AAAA answers = %d for state %v", i+1, member, len(msgV6.Answers), wantV6)
+				}
+
+				// Active G2 and default queries continue cleanly on their original upstreams & caches!
+				assertA("default.test.", wantDefIP)
+				assertA("g2.test.", "10.9.0.2")
+				assertTXT("default.test.", defaultExit)
+				assertTXT("g2.test.", "exit-g2")
+				assertTXT("scoped.g2.test.", "exit-g2")
+				if msg := askDomain(t, writer, replies, id(), "g2.test.", dnsmessage.TypeAAAA); len(msg.Answers) != 0 {
+					t.Fatalf("switch %d: G2 AAAA had %d answers, want 0 (G2 IPv6 state reset!)", i+1, len(msg.Answers))
+				}
+				if msg := askDomain(t, writer, replies, id(), "default.test.", dnsmessage.TypeAAAA); len(msg.Answers) != 1 {
+					t.Fatalf("switch %d: default AAAA had %d answers, want 1", i+1, len(msg.Answers))
+				}
+			}
+
+			// Verify ZERO DoH re-dial / eviction for default and G2, and fresh DoH dials per G1 switch.
+			if dohDisp.dialCount(defaultExit) != defDoHDials {
+				t.Fatalf("default DoH redialed during 5 G1 switches: %d -> %d", defDoHDials, dohDisp.dialCount(defaultExit))
+			}
+			if dohDisp.dialCount("exit-g2") != g2DoHDials {
+				t.Fatalf("G2 DoH redialed during 5 G1 switches: %d -> %d", g2DoHDials, dohDisp.dialCount("exit-g2"))
+			}
+			// G1 visited exit-a 3 times (init + 2 switches) and exit-b 3 times (3 switches) -> 3 + 3 distinct DoH connections.
+			if dohDisp.dialCount("exit-a") != 3 || dohDisp.dialCount("exit-b") != 3 {
+				t.Fatalf("DoH connection reuse detected across G1 exits: exit-a=%d exit-b=%d, want 3 and 3",
+					dohDisp.dialCount("exit-a"), dohDisp.dialCount("exit-b"))
+			}
+
+			// Verify ZERO eviction / close / re-dial of active default and G2 forwarded & scoped upstreams!
+			if fwdDialer.dialCount(defaultExit) != defFwdDials || fwdDialer.closedCount(defaultExit) != 0 {
+				t.Fatalf("default forwarded upstream disturbed by 5 G1 switches: dials %d->%d closed=%d",
+					defFwdDials, fwdDialer.dialCount(defaultExit), fwdDialer.closedCount(defaultExit))
+			}
+			if fwdDialer.dialCount("exit-g2") != g2FwdDials || fwdDialer.closedCount("exit-g2") != 0 {
+				t.Fatalf("G2 forwarded/scoped upstreams disturbed by 5 G1 switches: dials %d->%d closed=%d",
+					g2FwdDials, fwdDialer.dialCount("exit-g2"), fwdDialer.closedCount("exit-g2"))
+			}
+
+			// Verify ZERO G2 or default IPv6 check resets across all 5 G1 switches!
+			v6Mu.Lock()
+			defV6After := v6Dials[defaultExit]
+			g2V6After := v6Dials["exit-g2"]
+			v6Mu.Unlock()
+			if defV6After != defV6Dials {
+				t.Fatalf("default IPv6 check reset during 5 G1 switches: dials %d -> %d", defV6Dials, defV6After)
+			}
+			if g2V6After != g2V6Dials {
+				t.Fatalf("G2 IPv6 check reset during 5 G1 switches: dials %d -> %d", g2V6Dials, g2V6After)
+			}
+
+			// 3. In-flight forwarded query on G1(exit-b) drains cleanly after G1 switches to exit-a.
+			heldCh := make(chan struct{}, 1)
+			relCh := make(chan struct{})
+			fwdDialer.mu.Lock()
+			fwdDialer.holdKey = "exit-b:drain.g1.test."
+			fwdDialer.heldCh = heldCh
+			fwdDialer.release = relCh
+			fwdDialer.mu.Unlock()
+
+			heldID := id()
+			common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, namedQuery(heldID, "drain.g1.test.", dnsmessage.TypeTXT))))
+			select {
+			case <-heldCh:
+			case <-time.After(5 * time.Second):
+				t.Fatal("in-flight G1(exit-b) TXT query did not reach resolver")
+			}
+
+			// Switch G1 to exit-a while exit-b has an in-flight query; send a new query on exit-a.
+			common.Must2(r.SelectPolicyGroup("g1", "exit-a"))
+			newID := id()
+			common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, namedQuery(newID, "drain.g1.test.", dnsmessage.TypeTXT))))
+			if msg := readReplyByID(t, replies, newID); msg.Answers[0].Body.(*dnsmessage.TXTResource).TXT[0] != "exit-a" {
+				t.Fatalf("new G1 query answered by %v, want exit-a", msg.Answers)
+			}
+
+			// Release the in-flight query on retired exit-b; its answer must still reach the app.
+			close(relCh)
+			if msg := readReplyByID(t, replies, heldID); msg.Answers[0].Body.(*dnsmessage.TXTResource).TXT[0] != "exit-b" {
+				t.Fatalf("draining G1 query answered by %v, want exit-b", msg.Answers)
+			}
+
+			// 4. Blocked policy group (member="") fails closed (SERVFAIL) without disturbing G2/default.
+			common.Must2(r.SelectPolicyGroup("g1", ""))
+			if msg := askDomain(t, writer, replies, id(), "g1.test.", dnsmessage.TypeA); msg.RCode != dnsmessage.RCodeServerFailure {
+				t.Fatalf("blocked G1 A rcode = %v, want SERVFAIL", msg.RCode)
+			}
+			if msg := askDomain(t, writer, replies, id(), "g1.test.", dnsmessage.TypeTXT); msg.RCode != dnsmessage.RCodeServerFailure {
+				t.Fatalf("blocked G1 TXT rcode = %v, want SERVFAIL", msg.RCode)
+			}
+			// G2 and default still work on the exact same app DNS connection!
+			assertA("default.test.", wantDefIP)
+			assertA("g2.test.", "10.9.0.2")
+			assertTXT("default.test.", defaultExit)
+			assertTXT("g2.test.", "exit-g2")
+
+			// 5. Bounded memory / context counts across 20 additional G1 switches.
+			for i := range 20 {
+				m := "exit-a"
+				if i%2 == 1 {
+					m = "exit-b"
+				}
+				common.Must2(r.SelectPolicyGroup("g1", m))
+				assertA("g1.test.", map[string]string{"exit-a": "10.1.0.1", "exit-b": "10.2.0.2"}[m])
+				assertTXT("g1.test.", m)
+			}
+			if active, retiring := rootDNS.ActiveContextCount(), rootDNS.RetiringContextCount(); active != 3 || retiring != 0 {
+				t.Fatalf("after repeated switches (ruleSet=%q): app/dns active=%d retiring=%d, want 3 and 0", ruleSet, active, retiring)
+			}
+			v6Check.mu.Lock()
+			ctxRouteCount := len(v6Check.contextRoutes)
+			v6Check.mu.Unlock()
+			if ctxRouteCount > 2 {
+				t.Fatalf("ipv6Check contextRoutes grew unbounded: %d, want <= 2", ctxRouteCount)
+			}
+
+			// Closing link and DNS leaves zero leaked sockets.
+			closeLink()
+			common.Must(rootDNS.Close())
+			deadline := time.Now().Add(3 * time.Second)
+			for (fwdDialer.open.Load() != 0 || dohDisp.open.Load() != 0) && time.Now().Before(deadline) {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if fwdDialer.open.Load() != 0 || dohDisp.open.Load() != 0 {
+				t.Fatalf("leaked sockets after close: forwarded=%d doh=%d", fwdDialer.open.Load(), dohDisp.open.Load())
+			}
+		})
+	}
+}
+
+// Elarni F5 (PR 20): exhausting active context/upstream caps on proxy/dns fails closed with
+// SERVFAIL for the new owner without reusing or evicting existing active owners (G1, G2) or
+// tearing down their shared DNS connection.
+func TestF5ProxyDNSContextCapExhaustionFailsClosed(t *testing.T) {
+	dohDisp := newF5ProxyDoHDispatcher()
+	scopedDest := net.UDPDestination(net.ParseAddress("192.0.2.77"), 53)
+	defaultDest := net.UDPDestination(net.ParseAddress("192.0.2.53"), 53)
+	rootDNS, _ := makeAppDNSForProxyTest(t, dohDisp, false, scopedDest)
+	rootDNS.SetMaxContexts(2)
+	r, mgr := buildF5PolicyRouter(t, rootDNS, nil, false)
+
+	h := &Handler{
+		client:   rootDNS,
+		timeout:  time.Minute,
+		router:   r,
+		handlers: mgr,
+		pinner:   r,
+		rules: []*DNSRule{
+			{action: RuleAction_Direct, qTypes: []uint16{uint16(dnsmessage.TypeTXT)}},
+		},
+	}
+	h.SetMaxUpstreams(2)
+
+	fwdDialer := newF5ForwardDialer()
+	reader, writer := pipe.New(pipe.WithoutSizeLimit())
+	replies := make(capturedWrites, 32)
+	baseCtx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: defaultDest}})
+	baseCtx = session.ContextWithInbound(baseCtx, &session.Inbound{Tag: "tun"})
+	done := make(chan error, 1)
+	go func() {
+		done <- h.Process(r.Pin(baseCtx), &transport.Link{Reader: reader, Writer: replies}, fwdDialer)
+	}()
+	t.Cleanup(func() {
+		_ = writer.Close()
+		<-done
+	})
+
+	// Activate G1 and G2 (fills cap=2 for app/dns contexts, forwarded upstreams, and scoped upstreams).
+	if msg := askDomain(t, writer, replies, 1, "g1.test.", dnsmessage.TypeA); msg.RCode != dnsmessage.RCodeSuccess {
+		t.Fatalf("g1 A failed: %v", msg.RCode)
+	}
+	if msg := askDomain(t, writer, replies, 2, "g2.test.", dnsmessage.TypeA); msg.RCode != dnsmessage.RCodeSuccess {
+		t.Fatalf("g2 A failed: %v", msg.RCode)
+	}
+	if msg := askDomain(t, writer, replies, 3, "g1.test.", dnsmessage.TypeTXT); msg.RCode != dnsmessage.RCodeSuccess {
+		t.Fatalf("g1 TXT failed: %v", msg.RCode)
+	}
+	if msg := askDomain(t, writer, replies, 4, "g2.test.", dnsmessage.TypeTXT); msg.RCode != dnsmessage.RCodeSuccess {
+		t.Fatalf("g2 TXT failed: %v", msg.RCode)
+	}
+	if msg := askDomain(t, writer, replies, 5, "scoped.g1.test.", dnsmessage.TypeTXT); msg.RCode != dnsmessage.RCodeSuccess {
+		t.Fatalf("g1 scoped TXT failed: %v", msg.RCode)
+	}
+	if msg := askDomain(t, writer, replies, 6, "scoped.g2.test.", dnsmessage.TypeTXT); msg.RCode != dnsmessage.RCodeSuccess {
+		t.Fatalf("g2 scoped TXT failed: %v", msg.RCode)
+	}
+
+	g2DoHDials := dohDisp.dialCount("exit-g2")
+	g2FwdDials := fwdDialer.dialCount("exit-g2")
+
+	// G3 (3rd distinct owner) exceeds cap=2 on every path: must fail closed with SERVFAIL and zero dials.
+	if msg := askDomain(t, writer, replies, 7, "g3.test.", dnsmessage.TypeA); msg.RCode != dnsmessage.RCodeServerFailure {
+		t.Fatalf("g3 A over cap got rcode %v, want SERVFAIL", msg.RCode)
+	}
+	if msg := askDomain(t, writer, replies, 8, "g3.test.", dnsmessage.TypeTXT); msg.RCode != dnsmessage.RCodeServerFailure {
+		t.Fatalf("g3 TXT over cap got rcode %v, want SERVFAIL", msg.RCode)
+	}
+	if msg := askDomain(t, writer, replies, 9, "scoped.g3.test.", dnsmessage.TypeTXT); msg.RCode != dnsmessage.RCodeServerFailure {
+		t.Fatalf("g3 scoped TXT over cap got rcode %v, want SERVFAIL", msg.RCode)
+	}
+	if dohDisp.dialCount("exit-g3") != 0 || fwdDialer.dialCount("exit-g3") != 0 {
+		t.Fatalf("g3 dialed despite cap exhaustion: doh=%d fwd=%d", dohDisp.dialCount("exit-g3"), fwdDialer.dialCount("exit-g3"))
+	}
+
+	// Switching existing owner G1 STILL succeeds at cap=2 while G2 stays active and untouched!
+	common.Must2(r.SelectPolicyGroup("g1", "exit-b"))
+	if msg := askDomain(t, writer, replies, 10, "g1.test.", dnsmessage.TypeA); msg.RCode != dnsmessage.RCodeSuccess ||
+		net.IP(msg.Answers[0].Body.(*dnsmessage.AResource).A[:]).String() != "10.2.0.2" {
+		t.Fatalf("g1 switch at cap A failed: rcode=%v answers=%v", msg.RCode, msg.Answers)
+	}
+	if msg := askDomain(t, writer, replies, 11, "g1.test.", dnsmessage.TypeTXT); msg.RCode != dnsmessage.RCodeSuccess ||
+		msg.Answers[0].Body.(*dnsmessage.TXTResource).TXT[0] != "exit-b" {
+		t.Fatalf("g1 switch at cap TXT failed: rcode=%v answers=%v", msg.RCode, msg.Answers)
+	}
+	if msg := askDomain(t, writer, replies, 12, "g2.test.", dnsmessage.TypeTXT); msg.RCode != dnsmessage.RCodeSuccess ||
+		msg.Answers[0].Body.(*dnsmessage.TXTResource).TXT[0] != "exit-g2" {
+		t.Fatalf("g2 TXT after cap exhaustion failed: rcode=%v answers=%v", msg.RCode, msg.Answers)
+	}
+	if dohDisp.dialCount("exit-g2") != g2DoHDials || fwdDialer.dialCount("exit-g2") != g2FwdDials || fwdDialer.closedCount("exit-g2") != 0 {
+		t.Fatalf("g2 was evicted during cap exhaustion: doh=%d->%d fwd=%d->%d closed=%d",
+			g2DoHDials, dohDisp.dialCount("exit-g2"), g2FwdDials, fwdDialer.dialCount("exit-g2"), fwdDialer.closedCount("exit-g2"))
+	}
 }

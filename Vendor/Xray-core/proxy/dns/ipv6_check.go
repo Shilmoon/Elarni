@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"io"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -64,6 +65,8 @@ type ipv6Check struct {
 	// route names the outbound that the traffic of the inbound with this tag to dest, with name as
 	// the domain sniffed from it ("" for none), leaves by in the end; "" when routing drops it
 	route func(tag string, dest net.Destination, name string) string
+	// routePinned optionally routes under ctx's pinned snapshot instead of current mutable state.
+	routePinned func(ctx context.Context, tag string, dest net.Destination, name string) string
 	// ownRoute is, for the asker of one query, what routing does with the asker's own traffic to
 	// dest, with name sniffed from it. nil when routing cannot tell one program from another.
 	ownRoute func(from dnsAsker) func(dest net.Destination, name string) askerRoute
@@ -84,8 +87,25 @@ type ipv6Check struct {
 	probes sync.WaitGroup
 
 	mu sync.Mutex
-	// by inbound tag: routing rules tell inbounds apart
+	// by inbound tag: routing rules tell inbounds apart (default / Recovery / legacy path)
 	routes map[string]*ipv6Route
+	// Elarni F5: isolated per-context IPv6 check state (e.g. policy groups / fixed exits),
+	// scoped by compact routing.DNSContextKey so switching G1 never resets G2 or default.
+	contextRoutes    map[ipv6ContextKey]*ipv6Route
+	contextBySlot    map[ipv6SlotKey]ipv6ContextKey
+	maxContextRoutes int
+}
+
+const defaultMaxIPv6ContextRoutes = 16
+
+type ipv6SlotKey struct {
+	inbound string
+	slot    routing.DNSOwnerSlot
+}
+
+type ipv6ContextKey struct {
+	inbound string
+	ctx     routing.DNSContextKey
 }
 
 type ipv6Route struct {
@@ -95,6 +115,7 @@ type ipv6Route struct {
 	outbound string
 	checked  time.Time
 	running  bool
+	cancel   context.CancelFunc
 }
 
 // dnsAsker is who sent a DNS query, as the DNS outbound sees it. Per-app rules match the program
@@ -132,15 +153,18 @@ func noOwnRoute(net.Destination, string) askerRoute { return askerRoute{} }
 
 func newIPv6Check(dial func(context.Context, string, net.Destination) (net.Conn, error), route func(string, net.Destination, string) string, ownRoute func(dnsAsker) func(net.Destination, string) askerRoute, services []ipv6Service) *ipv6Check {
 	c := &ipv6Check{
-		dial:       dial,
-		route:      route,
-		ownRoute:   ownRoute,
-		timeout:    5 * time.Second,
-		unknownFor: 30 * time.Second,
-		deadFor:    10 * time.Minute,
-		aliveFor:   30 * time.Minute,
-		now:        time.Now,
-		routes:     make(map[string]*ipv6Route),
+		dial:             dial,
+		route:            route,
+		ownRoute:         ownRoute,
+		timeout:          5 * time.Second,
+		unknownFor:       30 * time.Second,
+		deadFor:          10 * time.Minute,
+		aliveFor:         30 * time.Minute,
+		now:              time.Now,
+		routes:           make(map[string]*ipv6Route),
+		contextRoutes:    make(map[ipv6ContextKey]*ipv6Route),
+		contextBySlot:    make(map[ipv6SlotKey]ipv6ContextKey),
+		maxContextRoutes: defaultMaxIPv6ContextRoutes,
 	}
 	for _, s := range services {
 		c.v6, c.v4 = append(c.v6, s.v6), append(c.v4, s.v4)
@@ -170,26 +194,58 @@ func routeThrough(router routing.Router, handlers outbound.Manager) func(string,
 	}
 }
 
+// routePinnedThrough asks router under ctx's pinned snapshot (without firing webhooks) so F5
+// IPv6 checks evaluate domain routes coherently with the query's snapshot.
+func routePinnedThrough(router routing.Router, handlers outbound.Manager) func(context.Context, string, net.Destination, string) string {
+	return func(ctx context.Context, tag string, dest net.Destination, name string) string {
+		if handler, _ := followRoutePinned(ctx, router, handlers, tag, net.Destination{}, nil, dest, name); handler != nil {
+			return handler.Tag()
+		}
+		return ""
+	}
+}
+
 // followRoute is routeThrough's route from the inbound with tag, with source as the connection's
 // source: the outbound it ends at, nil when routing drops it. owner, when not nil, is the program
 // that owns the connection's socket: the process rules of every hop see it, and look up nothing.
 // It also returns whether a rule with a process condition took the first decision.
 func followRoute(router routing.Router, handlers outbound.Manager, tag string, source net.Destination, owner func() (int, string, string, error), dest net.Destination, name string) (outbound.Handler, bool) {
+	return followRoutePinned(nil, router, handlers, tag, source, owner, dest, name)
+}
+
+func followRoutePinned(pinnedCtx context.Context, router routing.Router, handlers outbound.Manager, tag string, source net.Destination, owner func() (int, string, string, error), dest net.Destination, name string) (outbound.Handler, bool) {
 	ob := &session.Outbound{Target: dest}
 	content := &session.Content{}
 	if name != "" {
 		ob.RouteTarget = net.Destination{Network: dest.Network, Address: net.DomainAddress(name), Port: dest.Port}
 		content.Protocol = "tls"
 	}
+	var pinned any
+	if pinnedCtx != nil {
+		pinned = routing.PinnedFromContext(pinnedCtx)
+	}
 	byProcess := false
 	// a loopback that leads back to itself is dropped by no rule, so the hops are counted
 	for hop := range 8 {
-		ctx := &routing_session.Context{Inbound: &session.Inbound{Tag: tag, Source: source}, Outbound: ob, Content: content}
+		ctx := &routing_session.Context{Inbound: &session.Inbound{Tag: tag, Source: source}, Outbound: ob, Content: content, Pinned: pinned}
 		if owner != nil {
 			ctx.LookupProcess(owner)
 		}
+		var route routing.Route
+		var err error
+		if pinned != nil {
+			if matcher, ok := router.(interface {
+				MatchPinnedRoute(routing.Context) (routing.Route, error)
+			}); ok {
+				route, err = matcher.MatchPinnedRoute(ctx)
+			} else {
+				route, err = router.PickRoute(ctx)
+			}
+		} else {
+			route, err = router.PickRoute(ctx)
+		}
 		var handler outbound.Handler
-		if route, err := router.PickRoute(ctx); err == nil {
+		if err == nil {
 			if hop == 0 {
 				matched, ok := route.(interface{ MatchedProcess() bool }) // app/router
 				byProcess = ok && matched.MatchedProcess()
@@ -273,11 +329,49 @@ func ownRouteThrough(router routing.Router, handlers outbound.Manager, find func
 func (c *ipv6Check) close() {
 	c.cancel()
 	c.unwatch()
+	c.mu.Lock()
+	var cancels []context.CancelFunc
+	for _, r := range c.contextRoutes {
+		if r.cancel != nil {
+			cancels = append(cancels, r.cancel)
+		}
+	}
+	c.contextRoutes = nil
+	c.contextBySlot = nil
+	c.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 }
 
-// forget drops every result. A check that is running finds its route gone when it ends, so its
-// result, from the path before, is dropped too.
+// forget drops every result (physical network path changed for all exits). A check that is running
+// finds its route gone when it ends, so its result, from the path before, is dropped too.
 func (c *ipv6Check) forget() {
+	c.mu.Lock()
+	var cancels []context.CancelFunc
+	if len(c.routes) != 0 {
+		c.routes = make(map[string]*ipv6Route)
+	}
+	for _, r := range c.contextRoutes {
+		if r.cancel != nil {
+			cancels = append(cancels, r.cancel)
+		}
+	}
+	if len(c.contextRoutes) != 0 {
+		c.contextRoutes = make(map[ipv6ContextKey]*ipv6Route)
+	}
+	if len(c.contextBySlot) != 0 {
+		c.contextBySlot = make(map[ipv6SlotKey]ipv6ContextKey)
+	}
+	c.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+}
+
+// forgetDefault drops only default/Recovery route results (c.routes), preserving isolated
+// policy-group IPv6 states in c.contextRoutes (Elarni F5).
+func (c *ipv6Check) forgetDefault() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.routes) != 0 {
@@ -290,11 +384,20 @@ func (c *ipv6Check) forget() {
 // elsewhere, by the name or by the address, stays, and so does one that from, the asker, reaches
 // by a route of its own that carries IPv6 (see carries).
 func (c *ipv6Check) reachable(tag, domain string, ips []net.IP, from dnsAsker) []net.IP {
+	return c.reachableContext(nil, tag, domain, ips, from, routing.DNSContextKey{})
+}
+
+func (c *ipv6Check) reachableContext(now context.Context, tag, domain string, ips []net.IP, from dnsAsker, key routing.DNSContextKey) []net.IP {
 	// a lookup with no public IPv6 in it, every one under an IPv4 preference, starts no check
 	if !slices.ContainsFunc(ips, publicIPv6) {
 		return ips
 	}
-	dead := c.deadOutbound(tag)
+	var dead string
+	if useIsolatedIPv6Context(now, key) {
+		dead = c.deadOutboundContext(tag, key)
+	} else {
+		dead = c.deadOutbound(tag)
+	}
 	if dead == "" {
 		return ips
 	}
@@ -306,7 +409,13 @@ func (c *ipv6Check) reachable(tag, domain string, ips []net.IP, from dnsAsker) [
 	for _, ip := range ips {
 		if publicIPv6(ip) {
 			dest := net.TCPDestination(net.IPAddress(ip), 443)
-			if c.route(tag, dest, name) == dead {
+			var picked string
+			if c.routePinned != nil && now != nil {
+				picked = c.routePinned(now, tag, dest, name)
+			} else {
+				picked = c.route(tag, dest, name)
+			}
+			if picked == dead {
 				if own == nil {
 					own = c.ownRouteOf(from)
 				}
@@ -318,6 +427,23 @@ func (c *ipv6Check) reachable(tag, domain string, ips []net.IP, from dnsAsker) [
 		kept = append(kept, ip)
 	}
 	return kept
+}
+
+func useIsolatedIPv6Context(now context.Context, key routing.DNSContextKey) bool {
+	if key.IsZero() {
+		return false
+	}
+	return key.Owner.Role == routing.FlowOwnerPolicyGroup || (key.Member != "" && routing.DNSEgressPinnedFromContext(now))
+}
+
+func isStaleDNSContextKey(incoming, existing routing.DNSContextKey) bool {
+	if incoming.NetworkGeneration < existing.NetworkGeneration {
+		return true
+	}
+	if incoming.NetworkGeneration > existing.NetworkGeneration {
+		return false
+	}
+	return incoming.OwnerGeneration < existing.OwnerGeneration
 }
 
 // carries reports whether an asker's own route is known to carry public IPv6: a rule that matches
@@ -332,15 +458,26 @@ func (c *ipv6Check) carries(own askerRoute, dead string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	alive := false
-	for _, r := range c.routes {
+	checkRoute := func(r *ipv6Route) (deadFound bool) {
 		if r.outbound != own.outbound {
-			continue
+			return false
 		}
 		switch r.state {
 		case ipv6Dead:
-			return false
+			return true
 		case ipv6Alive:
 			alive = true
+		}
+		return false
+	}
+	for _, r := range c.routes {
+		if checkRoute(r) {
+			return false
+		}
+	}
+	for _, r := range c.contextRoutes {
+		if checkRoute(r) {
+			return false
 		}
 	}
 	return own.direct || alive
@@ -396,6 +533,113 @@ func (c *ipv6Check) standsFor(state ipv6State) time.Duration {
 	return c.unknownFor
 }
 
+func (c *ipv6Check) effectiveMaxContextRoutesLocked() int {
+	if c.maxContextRoutes <= 0 {
+		return defaultMaxIPv6ContextRoutes
+	}
+	return c.maxContextRoutes
+}
+
+// deadOutboundContext returns the confirmed IPv6-dead outbound for (tag, key), starting a
+// context-scoped probe when unknown or stale. Switching one owner supersedes only that owner's
+// slot; other owners and default routes are never reset.
+func (c *ipv6Check) deadOutboundContext(tag string, key routing.DNSContextKey) string {
+	ck := ipv6ContextKey{inbound: tag, ctx: key}
+	sk := ipv6SlotKey{inbound: tag, slot: key.OwnerSlot()}
+
+	c.mu.Lock()
+	if c.ctx.Err() != nil {
+		c.mu.Unlock()
+		return ""
+	}
+	if c.contextRoutes == nil {
+		c.contextRoutes = make(map[ipv6ContextKey]*ipv6Route)
+	}
+	if c.contextBySlot == nil {
+		c.contextBySlot = make(map[ipv6SlotKey]ipv6ContextKey)
+	}
+
+	var cancels []context.CancelFunc
+	if prevKey, hasPrev := c.contextBySlot[sk]; hasPrev && prevKey != ck {
+		if isStaleDNSContextKey(key, prevKey.ctx) {
+			c.mu.Unlock()
+			return ""
+		}
+		if prev := c.contextRoutes[prevKey]; prev != nil && prev.cancel != nil {
+			cancels = append(cancels, prev.cancel)
+		}
+		delete(c.contextRoutes, prevKey)
+		delete(c.contextBySlot, sk)
+	}
+	for existingKey, existingRoute := range c.contextRoutes {
+		if existingKey.ctx.NetworkGeneration < key.NetworkGeneration {
+			if existingRoute != nil && existingRoute.cancel != nil {
+				cancels = append(cancels, existingRoute.cancel)
+			}
+			delete(c.contextRoutes, existingKey)
+			existingSlot := ipv6SlotKey{inbound: existingKey.inbound, slot: existingKey.ctx.OwnerSlot()}
+			if c.contextBySlot[existingSlot] == existingKey {
+				delete(c.contextBySlot, existingSlot)
+			}
+		}
+	}
+
+	r := c.contextRoutes[ck]
+	if r == nil {
+		if len(c.contextRoutes) >= c.effectiveMaxContextRoutesLocked() {
+			c.mu.Unlock()
+			for _, cancel := range cancels {
+				cancel()
+			}
+			return ""
+		}
+		r = new(ipv6Route)
+		c.contextRoutes[ck] = r
+		c.contextBySlot[sk] = ck
+	}
+	if !r.running && (r.checked.IsZero() || c.now().Sub(r.checked) >= c.standsFor(r.state)) {
+		probeCtx, probeCancel := context.WithCancel(c.ctx)
+		r.running = true
+		r.cancel = probeCancel
+		go c.runContext(probeCtx, probeCancel, tag, key, r)
+	}
+	dead := ""
+	if r.state == ipv6Dead {
+		dead = r.outbound
+	}
+	c.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+	return dead
+}
+
+func (c *ipv6Check) runContext(probeCtx context.Context, probeCancel context.CancelFunc, tag string, key routing.DNSContextKey, r *ipv6Route) {
+	defer probeCancel()
+	via := key.Member
+	if via == "" {
+		via = c.probeRoute(tag)
+	}
+	state := ipv6Unknown
+	if via != "" {
+		dialBase := routing.ContextWithDNSContext(probeCtx, key)
+		if !key.Owner.IsZero() {
+			dialBase = routing.ContextWithFlowOwner(dialBase, key.Owner)
+		}
+		if key.PinEgress() || key.Member != "" {
+			dialBase = session.SetForcedOutboundTagToContext(dialBase, key.Member)
+		}
+		state = c.checkWith(dialBase, tag)
+	}
+	c.mu.Lock()
+	was := r.state
+	r.state, r.outbound, r.checked, r.running, r.cancel = state, via, c.now(), false, nil
+	c.mu.Unlock()
+	if was != state {
+		errors.LogInfo(context.Background(), "public IPv6 for traffic of inbound ", tag, " through ", via, " is ", state)
+	}
+}
+
 func (c *ipv6Check) run(tag string, r *ipv6Route) {
 	via := c.probeRoute(tag)
 	state := ipv6Unknown
@@ -429,17 +673,21 @@ func (c *ipv6Check) probeRoute(tag string) string {
 }
 
 func (c *ipv6Check) check(tag string) ipv6State {
+	return c.checkWith(c.ctx, tag)
+}
+
+func (c *ipv6Check) checkWith(baseCtx context.Context, tag string) ipv6State {
 	// IPv6 first: with a server that has it, the check ends here
-	if c.answers(tag, c.v6) {
+	if c.answersWith(baseCtx, tag, c.v6) {
 		return ipv6Alive
 	}
 	// only IPv4 to the same services tells a server without IPv6 from a tunnel that is down
-	if !c.answers(tag, c.v4) {
+	if !c.answersWith(baseCtx, tag, c.v4) {
 		return ipv6Unknown
 	}
 	// The route works now. IPv6 gets its second try, in case it failed above because the proxy was
 	// still connecting.
-	if c.answers(tag, c.v6) {
+	if c.answersWith(baseCtx, tag, c.v6) {
 		return ipv6Alive
 	}
 	return ipv6Dead
@@ -447,10 +695,14 @@ func (c *ipv6Check) check(tag string) ipv6State {
 
 // answers reports whether one of dests began a TLS handshake in time
 func (c *ipv6Check) answers(tag string, dests []net.Destination) bool {
-	if c.ctx.Err() != nil {
+	return c.answersWith(c.ctx, tag, dests)
+}
+
+func (c *ipv6Check) answersWith(baseCtx context.Context, tag string, dests []net.Destination) bool {
+	if baseCtx.Err() != nil {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(c.ctx, c.timeout)
+	ctx, cancel := context.WithTimeout(baseCtx, c.timeout)
 	defer cancel()
 	results := make(chan bool, len(dests))
 	for _, dest := range dests {
@@ -469,6 +721,11 @@ func (c *ipv6Check) answers(tag string, dests []net.Destination) bool {
 }
 
 func (c *ipv6Check) answered(ctx context.Context, tag string, dest net.Destination) bool {
+	if orig := session.ContentFromContext(ctx); orig != nil {
+		copied := *orig
+		copied.Attributes = maps.Clone(orig.Attributes)
+		ctx = session.ContextWithContent(ctx, &copied)
+	}
 	conn, err := c.dial(ctx, tag, dest)
 	if err != nil {
 		return false

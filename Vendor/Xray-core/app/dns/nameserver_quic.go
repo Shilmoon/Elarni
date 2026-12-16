@@ -33,6 +33,8 @@ type QUICNameServer struct {
 	destination     *net.Destination
 	connection      *quic.Conn
 	clientIP        net.IP
+	retired         retired
+	closed          bool
 }
 
 // NewQUICNameServer creates DNS-over-QUIC client object for local resolving
@@ -60,6 +62,31 @@ func NewQUICNameServer(url *url.URL, disableCache bool, serveStale bool, serveEx
 // Name implements Server.
 func (s *QUICNameServer) Name() string {
 	return s.cacheController.name
+}
+
+// retire moves new QUIC queries to a fresh connection and closes the old one after grace.
+func (s *QUICNameServer) retire(grace time.Duration) {
+	s.Lock()
+	old := s.connection
+	s.connection = nil
+	s.Unlock()
+	if old != nil {
+		s.retired.after(grace, func() { _ = old.CloseWithError(0, "") })
+	}
+}
+
+// Close implements common.Closable.
+func (s *QUICNameServer) Close() error {
+	s.Lock()
+	s.closed = true
+	old := s.connection
+	s.connection = nil
+	s.Unlock()
+	s.retired.closeNow()
+	if old != nil {
+		_ = old.CloseWithError(0, "")
+	}
+	return s.cacheController.Close()
 }
 
 // IsDisableCache implements Server.
@@ -226,6 +253,10 @@ func isActive(s *quic.Conn) bool {
 func (s *QUICNameServer) getConnection() (*quic.Conn, error) {
 	var conn *quic.Conn
 	s.RLock()
+	if s.closed {
+		s.RUnlock()
+		return nil, errors.New("quic nameserver closed")
+	}
 	conn = s.connection
 	if conn != nil && isActive(conn) {
 		s.RUnlock()
@@ -239,6 +270,9 @@ func (s *QUICNameServer) getConnection() (*quic.Conn, error) {
 
 	s.Lock()
 	defer s.Unlock()
+	if s.closed {
+		return nil, errors.New("quic nameserver closed")
+	}
 
 	var err error
 	conn, err = s.openConnection()
