@@ -12034,6 +12034,7 @@ mod backup_v2_tests {
     #[serde(rename_all = "camelCase")]
     struct Fixture {
         export_input: Value,
+        expected_normalized: Value,
         forbidden_sentinels: Vec<String>,
         expected_excluded: BackupExclusionCounts,
         reject_cases: Vec<RejectCase>,
@@ -12110,6 +12111,12 @@ mod backup_v2_tests {
             serialized.contains("\"Manual Blocked\"") && !serialized.contains("  Manual Blocked  ")
         );
         assert!(!serialized.contains("totalExcludedSources"));
+        // Cross-language parity: Rust normalized catalog matches expectedNormalized identically to Go
+        // (including canonicalized Telegram proxy query parameters).
+        assert_eq!(
+            serde_json::to_value(&sanitized.catalog).unwrap(),
+            f.expected_normalized
+        );
 
         // Redacted Debug leaks zero sentinels or URLs.
         let dbg = format!("{sanitized:?} {:?}", sanitized.catalog.subscriptions);
@@ -12228,6 +12235,19 @@ mod backup_v2_tests {
                 "parse_backup_catalog_v2 unexpectedly accepted {}",
                 tc.name
             );
+            if !matches!(
+                tc.name.as_str(),
+                "unknown field inside subscription"
+                    | "mismatched subscription shareLink"
+                    | "invalid fetchOptions httpHost"
+                    | "unused empty policy group"
+            ) {
+                assert!(
+                    parse_and_sanitize_backup_v2(tc.json.as_bytes(), 0).is_err(),
+                    "parse_and_sanitize_backup_v2 unexpectedly accepted {}",
+                    tc.name
+                );
+            }
         }
     }
 
@@ -12282,8 +12302,35 @@ mod backup_v2_tests {
         ));
 
         // Unknown derivedFromSubscriptionIds rejected during sanitization.
-        let bad_deriv = br#"{"version":2,"subscriptions":[],"routes":[{"id":"r1","profile":{},"enabled":true,"edited":false,"derivedFromSubscriptionIds":["missing"]}],"assignments":{},"policyGroups":[]}"#;
+        let bad_deriv = br#"{"version":2,"subscriptions":[],"routes":[{"id":"r1","profile":{"RouteOrder":"block-proxy-direct"},"enabled":true,"edited":false,"derivedFromSubscriptionIds":["missing"]}],"assignments":{},"policyGroups":[]}"#;
         assert!(parse_and_sanitize_backup_v2(bad_deriv, 0).is_err());
+
+        // Finding #4 parity: valid shareLink matching url + valid fetchOptions accepted; mismatched/bad rejected.
+        let good_sub = br#"{"version":2,"subscriptions":[{"id":"s1","name":"S","url":"https://eligible.invalid/feed","shareLink":"https://eligible.invalid/feed","fallbackHosts":["mirror.invalid"],"fetchOptions":{"httpHost":"front.invalid","connectAddress":"198.51.100.1","fragmentLength":"10-20","fragmentInterval":"5-10","userAgent":"Elarni/1.0","refreshHours":"24"},"nodes":[]}],"routes":[],"assignments":{},"policyGroups":[]}"#;
+        assert!(parse_backup_catalog_v2(good_sub, 0).is_ok());
+        let bad_http_frag = br#"{"version":2,"subscriptions":[{"id":"s1","name":"S","url":"http://plain.invalid/feed","fetchOptions":{"httpHost":"front.invalid"},"nodes":[]}],"routes":[],"assignments":{},"policyGroups":[]}"#;
+        assert!(parse_backup_catalog_v2(bad_http_frag, 0).is_err());
+
+        // Finding #5: exact 8 MiB raw whitespace-padded catalog boundary in Rust FFI (8,388,608 OK; 8,388,609 rejected).
+        let make_padded_ffi = |catalog_len: usize| -> Vec<u8> {
+            let prefix = br#"{"version":2,"subscriptions":[],"routes":[],"assignments":{},"policyGroups":[]"#;
+            let pad = catalog_len - prefix.len() - 1;
+            let mut req = Vec::with_capacity(catalog_len + 128);
+            req.extend_from_slice(
+                br#"{"schemaVersion":1,"operation":"validateCatalogBackupV2","payload":{"catalog":"#,
+            );
+            req.extend_from_slice(prefix);
+            req.resize(req.len() + pad, b' ');
+            req.extend_from_slice(b"}}");
+            req.push(b'}');
+            req
+        };
+        let exact_8m = make_padded_ffi(8 * 1024 * 1024);
+        assert_eq!(ffi_call_raw(&exact_8m).0, ELARNI_STATUS_OK);
+        let over_8m = make_padded_ffi(8 * 1024 * 1024 + 1);
+        let (over_st, over_body) = ffi_call_raw(&over_8m);
+        assert_eq!(over_st, ELARNI_STATUS_INVALID_ARGUMENT);
+        assert_eq!(over_body["dimension"], "backupBytes");
 
         // Rust FFI sanitizeCatalogBackupV2 + validateCatalogBackupV2 (remapIds, folded outer/inner keys, bad cap, >8 MiB).
         let f = load_fixture();

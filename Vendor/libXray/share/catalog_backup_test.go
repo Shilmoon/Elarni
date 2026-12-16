@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -188,6 +189,7 @@ func TestCatalogBackupKeepsRenamesFavoritesAndHiddenServers(t *testing.T) {
 
 type backupV2Fixture struct {
 	ExportInput        json.RawMessage       `json:"exportInput"`
+	ExpectedNormalized json.RawMessage       `json:"expectedNormalized"`
 	ForbiddenSentinels []string              `json:"forbiddenSentinels"`
 	ExpectedExcluded   BackupExclusionCounts `json:"expectedExcluded"`
 	RejectCases        []struct {
@@ -240,6 +242,17 @@ func TestCatalogBackupV2FixtureSanitizeSealInspectAndRemap(t *testing.T) {
 	}
 	if strings.Contains(plainText, "totalExcludedSources") {
 		t.Fatal("exclusion counts must stay outside encrypted payload")
+	}
+	// Cross-language parity: Go's sealed plaintext matches expectedNormalized byte-semantically.
+	var gotNorm, wantNorm any
+	if err := json.Unmarshal(plainBytes, &gotNorm); err != nil {
+		t.Fatalf("unmarshal plaintext: %v", err)
+	}
+	if err := json.Unmarshal(f.ExpectedNormalized, &wantNorm); err != nil {
+		t.Fatalf("unmarshal expectedNormalized: %v", err)
+	}
+	if !reflect.DeepEqual(gotNorm, wantNorm) {
+		t.Fatalf("Go normalized catalog differs from expectedNormalized:\ngot:  %s\nwant: %s", plainBytes, f.ExpectedNormalized)
 	}
 
 	// OpenCatalogBackupV2 and OpenCatalogBackupAny both open and validate v2.
@@ -363,13 +376,28 @@ func TestCatalogBackupV2FixtureSanitizeSealInspectAndRemap(t *testing.T) {
 	}
 
 	// Reject every malformed/closed-schema case in the golden fixture.
+	// Cases that rely on Validate-only semantics (export-only fields, unused empty group dropped by sanitize,
+	// or unconfirmed remote subscriptions excluded by sanitize) are asserted against ValidateCatalogBackupV2;
+	// all other cases (including nested unknown fields in retained profile/providerProfile/node config) must
+	// also fail SanitizeCatalogBackupV2 and SealCatalogBackupV2.
+	validateOnly := map[string]bool{
+		"unknown field inside subscription": true,
+		"mismatched subscription shareLink": true,
+		"invalid fetchOptions httpHost":     true,
+		"unused empty policy group":         true,
+	}
 	for _, tc := range f.RejectCases {
 		t.Run("reject/"+tc.Name, func(t *testing.T) {
 			if _, err := ValidateCatalogBackupV2(json.RawMessage(tc.JSON), BackupOptions{}); err == nil {
 				t.Fatalf("ValidateCatalogBackupV2 accepted %s", tc.Name)
 			}
-			if _, err := SealCatalogBackupV2(json.RawMessage(tc.JSON), password, BackupOptions{}); err == nil {
-				t.Fatalf("SealCatalogBackupV2 accepted %s", tc.Name)
+			if !validateOnly[tc.Name] {
+				if _, err := SanitizeCatalogBackupV2(json.RawMessage(tc.JSON), BackupOptions{}); err == nil {
+					t.Fatalf("SanitizeCatalogBackupV2 accepted %s", tc.Name)
+				}
+				if _, err := SealCatalogBackupV2(json.RawMessage(tc.JSON), password, BackupOptions{}); err == nil {
+					t.Fatalf("SealCatalogBackupV2 accepted %s", tc.Name)
+				}
 			}
 		})
 	}
@@ -384,10 +412,11 @@ func TestCatalogBackupV2CryptoAuthenticationAndVersionMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sealedV2, err := SealCatalogBackupV2(json.RawMessage(v2Catalog), password, BackupOptions{})
+	sealedV2Res, err := SealCatalogBackupV2(json.RawMessage(v2Catalog), password, BackupOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	sealedV2 := sealedV2Res.Text
 	// Wrong password.
 	if _, err := OpenCatalogBackupV2(sealedV2, "wrong backup v2 password", BackupOptions{}); err == nil {
 		t.Fatal("wrong password accepted for v2")
@@ -503,8 +532,83 @@ func TestCatalogBackupV2CapabilityGatingF7(t *testing.T) {
 		}
 	}
 	// Unknown derivedFromSubscriptionIds rejected during sanitization.
-	badDeriv := json.RawMessage(`{"version":2,"subscriptions":[],"routes":[{"id":"r1","profile":{},"enabled":true,"edited":false,"derivedFromSubscriptionIds":["missing-sub"]}],"assignments":{},"policyGroups":[]}`)
+	badDeriv := json.RawMessage(`{"version":2,"subscriptions":[],"routes":[{"id":"r1","profile":{"RouteOrder":"block-proxy-direct"},"enabled":true,"edited":false,"derivedFromSubscriptionIds":["missing-sub"]}],"assignments":{},"policyGroups":[]}`)
 	if _, err := SanitizeCatalogBackupV2(badDeriv, BackupOptions{}); err == nil {
 		t.Fatal("unknown derivedFromSubscriptionIds accepted")
+	}
+}
+
+func TestCatalogBackupV2ReviewRegressions(t *testing.T) {
+	const password = "synthetic backup v2 password"
+
+	// Finding #2: public SealCatalogBackupV2 unconditionally excludes unconfirmed remote sources.
+	unconfirmed := json.RawMessage(`{"version":2,"subscriptions":[{"id":"sub-unc","name":"Unconfirmed","url":"https://unconfirmed-seal.invalid/tok","nodes":[{"id":"n-u","name":"N","format":"xrayProfile","config":{"outbounds":[{"protocol":"freedom","tag":"proxy"}]}}]}],"routes":[],"assignments":{},"policyGroups":[]}`)
+	sealed, err := SealCatalogBackupV2(unconfirmed, password, BackupOptions{})
+	if err != nil {
+		t.Fatalf("SealCatalogBackupV2 failed: %v", err)
+	}
+	if sealed.Excluded == nil || sealed.Excluded.UnconfirmedSources != 1 || sealed.Excluded.TotalExcludedSources != 1 {
+		t.Fatalf("unconfirmed source not excluded by SealCatalogBackupV2: %+v", sealed.Excluded)
+	}
+	_, plain, err := openAuthenticatedBackupEnvelope(sealed.Text, password, backupVersionV2)
+	if err != nil || strings.Contains(string(plain), "unconfirmed-seal.invalid") || strings.Contains(string(plain), "sub-unc") {
+		t.Fatalf("unconfirmed source leaked into sealed plaintext: err=%v plain=%s", err, plain)
+	}
+
+	// Finding #3: empty profile/providerProfile rejected; non-empty providerProfile round-trips seal -> open.
+	emptyProv := json.RawMessage(`{"version":2,"subscriptions":[{"id":"s1","name":"S","nodes":[]}],"routes":[{"id":"r1","profile":{"RouteOrder":"block-proxy-direct"},"providerSubscriptionId":"s1","providerProfile":{},"enabled":true,"edited":false}],"assignments":{},"policyGroups":[]}`)
+	if _, err := SealCatalogBackupV2(emptyProv, password, BackupOptions{}); err == nil {
+		t.Fatal("empty providerProfile unexpectedly accepted")
+	}
+	validProv := json.RawMessage(`{"version":2,"subscriptions":[{"id":"s1","name":"S","nodes":[]}],"routes":[{"id":"r1","profile":{"RouteOrder":"block-proxy-direct"},"providerSubscriptionId":"s1","providerProfile":{"RouteOrder":"block-proxy-direct"},"enabled":true,"edited":false}],"assignments":{},"policyGroups":[]}`)
+	sealedProv, err := SealCatalogBackupV2(validProv, password, BackupOptions{})
+	if err != nil {
+		t.Fatalf("valid providerProfile seal failed: %v", err)
+	}
+	openedProv, err := OpenCatalogBackupV2(sealedProv.Text, password, BackupOptions{})
+	if err != nil || len(openedProv.Routes) != 1 || openedProv.Routes[0].ProviderProfile["RouteOrder"] != "block-proxy-direct" {
+		t.Fatalf("valid providerProfile seal->open round-trip failed: %+v %v", openedProv, err)
+	}
+
+	// Finding #5: post-remap serialized catalog exceeding 8 MiB is rejected (even when pre-remap <= 8 MiB).
+	// Build a valid catalog with 4096 short-ID nodes whose serialized JSON sits just under 8 MiB so
+	// expanding each short ID to a 36-byte UUIDv4 pushes the post-remap JSON over maxBackupBytes.
+	nodes := make([]BackupNode, 4096)
+	padCfg := map[string]any{"outbounds": []any{map[string]any{"protocol": "freedom", "tag": "proxy"}}}
+	for i := range nodes {
+		nodes[i] = BackupNode{ID: fmt.Sprintf("n%d", i), Name: strings.Repeat("x", 1024), ProviderName: strings.Repeat("y", 935), Format: "xrayProfile", Config: padCfg}
+	}
+	nearMax := &CatalogBackupV2{
+		Version:       2,
+		Subscriptions: []BackupSubscription{{ID: "s1", Name: "S", Nodes: nodes}},
+		Routes:        []BackupRouteV2{},
+		Assignments:   map[string]string{},
+		PolicyGroups:  []BackupPolicyGroup{},
+	}
+	rawNear, err := json.Marshal(nearMax)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Trim across nodes until rawNear is exactly maxBackupBytes - 10 bytes.
+	if rem := len(rawNear) - (maxBackupBytes - 10); rem > 0 {
+		for i := 0; i < len(nodes) && rem > 0; i++ {
+			pn := nearMax.Subscriptions[0].Nodes[i].ProviderName
+			if len(pn) <= 1 {
+				continue
+			}
+			cut := min(rem, len(pn)-1)
+			nearMax.Subscriptions[0].Nodes[i].ProviderName = pn[:len(pn)-cut]
+			rem -= cut
+		}
+	}
+	rawNear, _ = json.Marshal(nearMax)
+	if len(rawNear) > maxBackupBytes || len(rawNear) < maxBackupBytes-64 {
+		t.Fatalf("expected pre-remap size near 8 MiB, got %d", len(rawNear))
+	}
+	if _, err := ValidateCatalogBackupV2(rawNear, BackupOptions{}); err != nil {
+		t.Fatalf("pre-remap catalog (%d bytes) should validate: %v", len(rawNear), err)
+	}
+	if _, err := RemapCatalogBackupV2(nearMax, BackupOptions{}, nil); err == nil {
+		t.Fatalf("RemapCatalogBackupV2 accepted catalog whose remapped output exceeds 8 MiB")
 	}
 }

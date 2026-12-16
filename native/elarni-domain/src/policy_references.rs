@@ -6,9 +6,10 @@ use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
+use std::net::IpAddr;
 
 use serde::{Deserialize, Deserializer, Serialize, de};
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 
 use crate::catalog::is_valid_identity_digest;
 use crate::policy::{
@@ -3043,6 +3044,56 @@ fn parse_strict_backup_json<T: for<'de> Deserialize<'de>>(raw: &[u8]) -> Result<
     serde_json::from_slice(raw).map_err(|_| PolicyError::InvalidField("backup"))
 }
 
+fn valid_fetch_host(host: &str) -> bool {
+    if host.is_empty()
+        || host.len() > 253
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
+    {
+        return false;
+    }
+    // Host-only: reject explicit ports (unless IPv6 literal in brackets).
+    if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
+        return false;
+    }
+    let Ok(u) = url::Url::parse(&format!("https://{host}")) else {
+        return false;
+    };
+    u.port().is_none()
+        && u.username().is_empty()
+        && u.password().is_none()
+        && u.path() == "/"
+        && u.query().is_none()
+        && u.fragment().is_none()
+        && u.host_str().is_some_and(|h| h.eq_ignore_ascii_case(host))
+}
+
+fn valid_fetch_range(value: &str, low: u32, high: u32) -> bool {
+    let parts: Vec<&str> = value.split('-').collect();
+    if parts.is_empty() || parts.len() > 2 {
+        return false;
+    }
+    let parse = |s: &str| -> Option<u32> {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<u32>().ok())
+            .flatten()
+            .filter(|n| (low..=high).contains(n))
+    };
+    let Some(a) = parse(parts[0]) else {
+        return false;
+    };
+    let b = if parts.len() == 2 {
+        let Some(b) = parse(parts[1]) else {
+            return false;
+        };
+        b
+    } else {
+        a
+    };
+    b >= a
+}
+
 fn validate_backup_sub_meta(sub: &mut BackupSubscriptionV2) -> Result<(), PolicyError> {
     if sub.name.len() > MAX_BACKUP_NAME_BYTES {
         return Err(PolicyError::InvalidField("subscriptionName"));
@@ -3050,38 +3101,37 @@ fn validate_backup_sub_meta(sub: &mut BackupSubscriptionV2) -> Result<(), Policy
     if sub.url.as_deref() == Some("") {
         sub.url = None;
     }
+    let mut url_scheme: Option<String> = None;
     if let Some(u) = &sub.url {
         let parsed = url::Url::parse(u).map_err(|_| PolicyError::InvalidField("url"))?;
         if u.len() > MAX_BACKUP_URL_BYTES
+            || u.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
             || !matches!(parsed.scheme(), "http" | "https")
             || parsed.host_str().is_none()
+            || parsed.port() == Some(0)
             || !parsed.username().is_empty()
             || parsed.password().is_some()
             || parsed.fragment().is_some()
         {
             return Err(PolicyError::InvalidField("url"));
         }
+        url_scheme = Some(parsed.scheme().to_owned());
     }
     if sub.share_link.as_deref() == Some("") {
         sub.share_link = None;
     }
-    if let Some(link) = &sub.share_link
-        && (link.len() > MAX_BACKUP_URL_BYTES
-            || link.chars().any(char::is_control)
-            || sub.url.is_none())
-    {
-        return Err(PolicyError::InvalidField("shareLink"));
+    if let Some(link) = &sub.share_link {
+        let normalized = crate::client_input::normalize_client_input(link)
+            .map_err(|_| PolicyError::InvalidField("shareLink"))?;
+        if Some(normalized.text.as_str()) != sub.url.as_deref() {
+            return Err(PolicyError::InvalidField("shareLink"));
+        }
     }
     if sub.fallback_hosts.as_ref().is_some_and(Vec::is_empty) {
         sub.fallback_hosts = None;
     }
     if let Some(hosts) = &sub.fallback_hosts
-        && (hosts.len() > 16
-            || hosts.iter().any(|h| {
-                h.is_empty()
-                    || h.len() > 253
-                    || h.chars().any(|c| c.is_whitespace() || c.is_control())
-            }))
+        && (hosts.len() > 8 || hosts.iter().any(|h| !valid_fetch_host(h)))
     {
         return Err(PolicyError::InvalidField("fallbackHosts"));
     }
@@ -3089,11 +3139,28 @@ fn validate_backup_sub_meta(sub: &mut BackupSubscriptionV2) -> Result<(), Policy
         sub.fetch_options = None;
     }
     if let Some(opts) = &sub.fetch_options {
+        let (mut connect_addr, mut http_host, mut frag_len, mut frag_int) = ("", "", "", "");
         for (k, v) in opts {
             match k.as_str() {
-                "userAgent" | "connectAddress" | "httpHost" | "fragmentLength"
-                | "fragmentInterval"
-                    if !v.chars().any(char::is_control) => {}
+                "userAgent" => {
+                    if v.len() > 256 || v.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+                        return Err(PolicyError::InvalidField("fetchOptions"));
+                    }
+                }
+                "connectAddress" => {
+                    if !v.is_empty() && !valid_fetch_host(v) {
+                        return Err(PolicyError::InvalidField("fetchOptions"));
+                    }
+                    connect_addr = v.as_str();
+                }
+                "httpHost" => {
+                    if !v.is_empty() && !valid_fetch_host(v) {
+                        return Err(PolicyError::InvalidField("fetchOptions"));
+                    }
+                    http_host = v.as_str();
+                }
+                "fragmentLength" => frag_len = v.as_str(),
+                "fragmentInterval" => frag_int = v.as_str(),
                 "refreshHours"
                     if !v.is_empty()
                         && !v.starts_with('0')
@@ -3102,8 +3169,109 @@ fn validate_backup_sub_meta(sub: &mut BackupSubscriptionV2) -> Result<(), Policy
                 _ => return Err(PolicyError::InvalidField("fetchOptions")),
             }
         }
+        if !frag_len.is_empty() {
+            if !valid_fetch_range(frag_len, 1, 65535) || !valid_fetch_range(frag_int, 0, 1000) {
+                return Err(PolicyError::InvalidField("fetchOptions"));
+            }
+        } else if !frag_int.is_empty() {
+            return Err(PolicyError::InvalidField("fetchOptions"));
+        }
+        if (!connect_addr.is_empty() || !http_host.is_empty() || !frag_len.is_empty())
+            && url_scheme.as_deref().is_some_and(|s| s != "https")
+        {
+            return Err(PolicyError::InvalidField("fetchOptions"));
+        }
     }
     Ok(())
+}
+
+fn decode_hex_bytes(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for pair in s.as_bytes().as_chunks::<2>().0 {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+fn go_query_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0xf) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+fn canonical_telegram_proxy_url(text: &str) -> Option<String> {
+    if !text.starts_with("tg://proxy?") {
+        return None;
+    }
+    let u = url::Url::parse(text).ok()?;
+    if u.scheme() != "tg"
+        || u.host_str() != Some("proxy")
+        || !u.path().is_empty()
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.fragment().is_some()
+    {
+        return None;
+    }
+    let raw_query = u.query()?;
+    if raw_query.is_empty() || raw_query.contains(';') {
+        return None;
+    }
+    let mut params: BTreeMap<String, String> = BTreeMap::new();
+    for (k, v) in url::form_urlencoded::parse(raw_query.as_bytes()) {
+        if params.insert(k.into_owned(), v.into_owned()).is_some() {
+            return None;
+        }
+    }
+    if params.len() != 3 {
+        return None;
+    }
+    let server = params.get("server")?;
+    let port_raw = params.get("port")?;
+    let secret_raw = params.get("secret")?;
+    if server.is_empty()
+        || server.len() > 253
+        || server.bytes().any(|b| b" /?#@\r\n\t".contains(&b))
+    {
+        return None;
+    }
+    if port_raw.is_empty()
+        || !port_raw.bytes().all(|b| b.is_ascii_digit())
+        || port_raw.parse::<u16>().ok().is_none_or(|p| p == 0)
+    {
+        return None;
+    }
+    let secret = decode_hex_bytes(secret_raw)?;
+    let valid_secret = secret.len() == 16
+        || (secret.len() == 17 && secret[0] == 0xdd)
+        || (secret.len() > 17 && secret[0] == 0xee);
+    if !valid_secret {
+        return None;
+    }
+    Some(format!(
+        "tg://proxy?port={}&secret={}&server={}",
+        go_query_escape(port_raw),
+        go_query_escape(secret_raw),
+        go_query_escape(server)
+    ))
 }
 
 fn validate_backup_node(
@@ -3154,37 +3322,28 @@ fn validate_backup_node(
             return Err(PolicyError::InvalidField("groupOverrides"));
         }
     }
-    let Some(cfg) = (!has_duplicate_folded_keys(&node.config))
-        .then(|| node.config.as_object())
-        .flatten()
-    else {
+    if has_duplicate_folded_keys(&node.config) || !node.config.is_object() {
         return Err(PolicyError::InvalidField("config"));
-    };
+    }
     match node.format {
         BackupNodeFormat::XrayProfile => {
-            validate_elarni_groups(&node.config, cap)
-                .map_err(|_| PolicyError::InvalidField("elarniGroups"))?;
-            let has_out = cfg
-                .get("outbounds")
-                .and_then(Value::as_array)
-                .is_some_and(|a| !a.is_empty() && a.len() <= 1024);
-            let has_proto = cfg
-                .get("protocol")
-                .and_then(Value::as_str)
-                .is_some_and(|p| !p.is_empty());
-            if !has_out && !has_proto {
-                return Err(PolicyError::InvalidField("config"));
-            }
+            node.config = validate_and_project_xray_config(&node.config, cap)?;
         }
         BackupNodeFormat::Telegram => {
-            if cfg.len() != 1
-                || !cfg
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .is_some_and(|u| u.starts_with("tg://proxy?"))
-            {
+            let cfg = node
+                .config
+                .as_object()
+                .ok_or(PolicyError::InvalidField("config"))?;
+            if cfg.len() != 1 {
                 return Err(PolicyError::InvalidField("config"));
             }
+            let raw_url = cfg
+                .get("url")
+                .and_then(Value::as_str)
+                .ok_or(PolicyError::InvalidField("config"))?;
+            let canonical =
+                canonical_telegram_proxy_url(raw_url).ok_or(PolicyError::InvalidField("config"))?;
+            node.config = json!({ "url": canonical });
         }
     }
     Ok(())
@@ -3193,9 +3352,9 @@ fn validate_backup_node(
 #[allow(clippy::too_many_arguments)]
 fn validate_route_entry(
     route_id: &str,
-    profile: &Value,
+    profile: &mut Value,
     provider_sub: Option<&String>,
-    provider_profile: Option<&Value>,
+    provider_profile: Option<&mut Value>,
     policy: Option<&RoutingPolicy>,
     sub_ids: &BTreeSet<String>,
     route_ids: &mut BTreeSet<String>,
@@ -3206,66 +3365,31 @@ fn validate_route_entry(
         return Err(PolicyError::InvalidField("routeId"));
     }
     match (provider_sub, provider_profile) {
-        (Some(psub), Some(pprof))
-            if sub_ids.contains(psub) && !has_duplicate_folded_keys(pprof) && pprof.is_object() => {
+        (Some(psub), Some(pprof)) => {
+            if !sub_ids.contains(psub) {
+                return Err(PolicyError::ReferenceMissing("providerSubscriptionId"));
+            }
+            let (proj, _) = validate_and_project_happ_profile(pprof)?;
+            *pprof = proj;
         }
         (None, None) => {}
-        (Some(_), Some(_)) => return Err(PolicyError::ReferenceMissing("providerSubscriptionId")),
         _ => return Err(PolicyError::InvalidField("providerProfile")),
     }
-    let Some(obj) = (!has_duplicate_folded_keys(profile))
-        .then(|| profile.as_object())
-        .flatten()
-    else {
-        return Err(PolicyError::InvalidField("profile"));
-    };
-    let profile_order = match obj.get("RouteOrder") {
+    let (proj_profile, managed) = validate_and_project_happ_profile(profile)?;
+    *profile = proj_profile;
+    let profile_order = match profile.as_object().and_then(|o| o.get("RouteOrder")) {
         None => None,
         Some(v) => {
             let s = v.as_str().ok_or(PolicyError::InvalidField("RouteOrder"))?;
-            (!s.is_empty())
-                .then(|| {
-                    serde_json::from_value::<RouteOrder>(Value::String(s.to_owned()))
-                        .map_err(|_| PolicyError::InvalidField("RouteOrder"))
-                })
-                .transpose()?
+            Some(
+                serde_json::from_value::<RouteOrder>(Value::String(s.to_owned()))
+                    .map_err(|_| PolicyError::InvalidField("RouteOrder"))?,
+            )
         }
     };
     let Some(policy) = policy else {
         return Ok(BTreeSet::new());
     };
-    let mut managed = ManagedSourcesContext::empty();
-    if let Some(raw) = obj.get("ManagedSources") {
-        let arr = raw
-            .as_array()
-            .ok_or(PolicyError::InvalidField("ManagedSources"))?;
-        ensure_limit("managedSources", arr.len(), MAX_MANAGED_SOURCES)?;
-        let mut seen = BTreeSet::new();
-        for item in arr {
-            let entry = item
-                .as_object()
-                .ok_or(PolicyError::InvalidField("ManagedSources"))?;
-            let (Some(id), Some(dest)) = (
-                entry.get("id").and_then(Value::as_str),
-                entry.get("destination").and_then(Value::as_str),
-            ) else {
-                return Err(PolicyError::InvalidField("ManagedSources"));
-            };
-            validate_managed_source_id(id)?;
-            if !seen.insert(id) {
-                return Err(PolicyError::InvalidField("ManagedSources"));
-            }
-            match dest {
-                "block" | "direct" | "proxy" => {
-                    managed.routing_ids.insert(id.to_owned());
-                }
-                "dns" => {
-                    managed.dns_ids.insert(id.to_owned());
-                }
-                _ => return Err(PolicyError::InvalidField("ManagedSources")),
-            }
-        }
-    }
     policy.validate_in_catalog(ValidationMode::TrustedRepair, catalog, &managed)?;
     if let Some(expected) = profile_order
         && policy.route_order() != Some(expected)
@@ -3367,12 +3491,12 @@ pub fn validate_backup_catalog_v2(
         ValidationMode::TrustedRepair,
     )?;
     let mut referenced_groups = BTreeSet::new();
-    for route in &out.routes {
+    for route in &mut out.routes {
         referenced_groups.extend(validate_route_entry(
             &route.id,
-            &route.profile,
+            &mut route.profile,
             route.provider_subscription_id.as_ref(),
-            route.provider_profile.as_ref(),
+            route.provider_profile.as_mut(),
             route.policy.as_ref(),
             &sub_ids,
             &mut route_ids,
@@ -3533,11 +3657,13 @@ pub fn sanitize_backup_catalog_v2(
     )?;
     let mut excluded_routes = BTreeSet::new();
     for route in &input.routes {
+        let mut prof_copy = route.profile.clone();
+        let mut pprof_copy = route.provider_profile.clone();
         validate_route_entry(
             &route.id,
-            &route.profile,
+            &mut prof_copy,
             route.provider_subscription_id.as_ref(),
-            route.provider_profile.as_ref(),
+            pprof_copy.as_mut(),
             route.policy.as_ref(),
             &all_subs,
             &mut all_routes,
@@ -3889,4 +4015,577 @@ pub fn remap_backup_catalog_v2_fresh(
             w & 0xffff_ffff_ffff
         )
     })
+}
+
+// ---------------------------------------------------------------------------
+// Closed Happ routing profile & Xray node config validation / projection
+// ---------------------------------------------------------------------------
+
+fn valid_happ_url(raw: &str, https_only: bool) -> bool {
+    if raw.is_empty() || raw.len() > 8_192 || raw.chars().any(char::is_control) {
+        return false;
+    }
+    let Ok(u) = url::Url::parse(raw) else {
+        return false;
+    };
+    (u.scheme() == "https" || (!https_only && u.scheme() == "http"))
+        && u.host_str().is_some()
+        && u.username().is_empty()
+        && u.password().is_none()
+}
+
+fn valid_happ_text_bool(v: &Value) -> Option<&'static str> {
+    match v {
+        Value::Bool(true) => Some("true"),
+        Value::Bool(false) => Some("false"),
+        Value::String(s) if s == "true" => Some("true"),
+        Value::String(s) if s == "false" => Some("false"),
+        _ => None,
+    }
+}
+
+fn valid_happ_string_list(
+    v: &Value,
+    max_len: usize,
+    check: impl Fn(&str) -> bool,
+) -> Option<Vec<Value>> {
+    let arr = v.as_array()?;
+    if arr.len() > max_len {
+        return None;
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item.as_str()?;
+        if !check(s) {
+            return None;
+        }
+        out.push(Value::String(s.to_owned()));
+    }
+    Some(out)
+}
+
+fn validate_and_project_happ_profile(
+    profile: &Value,
+) -> Result<(Value, ManagedSourcesContext), PolicyError> {
+    let err = || PolicyError::InvalidField("profile");
+    if has_duplicate_folded_keys(profile) {
+        return Err(err());
+    }
+    let obj = profile
+        .as_object()
+        .filter(|m| !m.is_empty())
+        .ok_or_else(err)?;
+    let (mut out, mut managed, mut total_targets) = (
+        Map::with_capacity(obj.len()),
+        ManagedSourcesContext::empty(),
+        0usize,
+    );
+    let site_ok = |s: &str| {
+        !s.is_empty() && s.len() <= 512 && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+    };
+    let dns_site_ok = |s: &str| site_ok(s) && !s.contains('/') && s.parse::<IpAddr>().is_err();
+    let check_str = |v: &Value, pred: &dyn Fn(&str) -> bool| -> Result<Value, PolicyError> {
+        v.as_str()
+            .filter(|s| pred(s))
+            .map(|s| Value::String(s.to_owned()))
+            .ok_or_else(err)
+    };
+
+    for (raw_key, val) in obj {
+        let key = match raw_key.as_str() {
+            "RemoteDNSIp" => "RemoteDNSIP",
+            "DomesticDNSIp" => "DomesticDNSIP",
+            "GeoipUrl" => "Geoipurl",
+            "GeositeUrl" => "Geositeurl",
+            "FakeDns" => "FakeDNS",
+            "useChunkFiles" => "UseChunkFiles",
+            other => other,
+        };
+        if out.contains_key(key) {
+            return Err(err());
+        }
+        let projected_val = match key {
+            "ManagedSources" => {
+                let arr = val.as_array().ok_or_else(err)?;
+                ensure_limit("managedSources", arr.len(), MAX_MANAGED_SOURCES)?;
+                let (mut seen, mut proj) = (BTreeSet::new(), Vec::with_capacity(arr.len()));
+                for item in arr {
+                    let e = item.as_object().filter(|m| m.len() == 4).ok_or_else(err)?;
+                    let (Some(id), Some(u), Some(dest), Some(mode)) = (
+                        e.get("id").and_then(Value::as_str),
+                        e.get("url").and_then(Value::as_str),
+                        e.get("destination").and_then(Value::as_str),
+                        e.get("matchMode").and_then(Value::as_str),
+                    ) else {
+                        return Err(err());
+                    };
+                    validate_managed_source_id(id)?;
+                    if !seen.insert(id)
+                        || !valid_happ_url(u, false)
+                        || !matches!(mode, "exact" | "subdomains")
+                    {
+                        return Err(err());
+                    }
+                    match dest {
+                        "block" | "direct" | "proxy" => {
+                            managed.routing_ids.insert(id.to_owned());
+                        }
+                        "dns" => {
+                            managed.dns_ids.insert(id.to_owned());
+                        }
+                        _ => return Err(err()),
+                    }
+                    proj.push(json!({"id": id, "url": u, "destination": dest, "matchMode": mode}));
+                }
+                Value::Array(proj)
+            }
+            "Name" => check_str(val, &|s| {
+                !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control)
+            })?,
+            "GlobalProxy" | "FakeDNS" | "UseChunkFiles" => {
+                Value::String(valid_happ_text_bool(val).ok_or_else(err)?.to_owned())
+            }
+            "RouteOrder" => check_str(val, &|s| {
+                has_word(
+                    "block-direct-proxy block-proxy-direct direct-block-proxy direct-proxy-block proxy-block-direct proxy-direct-block",
+                    s,
+                )
+            })?,
+            "DomainStrategy" => check_str(val, &|s| {
+                matches!(s, "AsIs" | "IPIfNonMatch" | "IPOnDemand")
+            })?,
+            "RemoteDNSType" | "DomesticDNSType" => check_str(val, &|s| matches!(s, "DoH" | "DoU"))?,
+            "RemoteDNSDomain" | "DomesticDNSDomain" => {
+                check_str(val, &|s| s.is_empty() || valid_happ_url(s, true))?
+            }
+            "RemoteDNSIP" | "DomesticDNSIP" | "RemoteDns" | "DomesticDns" => {
+                check_str(val, &|s| s.is_empty() || s.parse::<IpAddr>().is_ok())?
+            }
+            "Geoipurl" | "Geositeurl" => {
+                check_str(val, &|s| s.is_empty() || valid_happ_url(s, false))?
+            }
+            "LastUpdated" => match val {
+                Value::String(s) if s.len() <= 128 && !s.chars().any(char::is_control) => {
+                    Value::String(s.clone())
+                }
+                Value::Number(n) if n.as_u64().is_some() => Value::Number(n.clone()),
+                _ => return Err(err()),
+            },
+            "DomesticDNSDomains" | "DirectSites" | "ProxySites" | "BlockSites" | "DirectIp"
+            | "ProxyIp" | "BlockIp" => {
+                let list = match key {
+                    "DomesticDNSDomains" => valid_happ_string_list(
+                        val,
+                        crate::routing::MAX_ROUTING_TARGETS,
+                        dns_site_ok,
+                    ),
+                    "DirectIp" | "ProxyIp" | "BlockIp" => {
+                        valid_happ_string_list(val, crate::routing::MAX_ROUTING_TARGETS, |s| {
+                            site_ok(s) && crate::compiler::valid_ip_target(s)
+                        })
+                    }
+                    _ => valid_happ_string_list(val, crate::routing::MAX_ROUTING_TARGETS, site_ok),
+                }
+                .ok_or_else(err)?;
+                total_targets = total_targets.saturating_add(list.len());
+                Value::Array(list)
+            }
+            "DnsHosts" => {
+                let m = val
+                    .as_object()
+                    .filter(|m| m.len() <= crate::routing::MAX_DNS_HOSTS)
+                    .ok_or_else(err)?;
+                let mut proj = Map::with_capacity(m.len());
+                for (hk, hv) in m {
+                    let ip = hv.as_str().ok_or_else(err)?;
+                    if hk.is_empty()
+                        || hk.len() > 253
+                        || hk.chars().any(|c| c.is_whitespace() || c.is_control())
+                        || ip.parse::<IpAddr>().is_err()
+                    {
+                        return Err(err());
+                    }
+                    proj.insert(hk.clone(), Value::String(ip.to_owned()));
+                }
+                Value::Object(proj)
+            }
+            "DnsLookups" => val.clone(),
+            _ => return Err(err()),
+        };
+        out.insert(key.to_owned(), projected_val);
+    }
+
+    if let Some(raw_lookups) = out.get("DnsLookups").cloned() {
+        let lm = raw_lookups
+            .as_object()
+            .filter(|m| closed_keys(m, "Version Resolvers SystemDomains"))
+            .ok_or_else(err)?;
+        if lm.get("Version").and_then(Value::as_u64) != Some(1) {
+            return Err(err());
+        }
+        let rows = lm
+            .get("Resolvers")
+            .and_then(Value::as_array)
+            .filter(|r| !r.is_empty() && r.len() <= crate::routing::MAX_DNS_LOOKUPS)
+            .ok_or_else(err)?;
+        let (mut has_default, mut named_lists, mut proj_rows) =
+            (false, BTreeSet::new(), Vec::with_capacity(rows.len()));
+        for row in rows {
+            let rm = row
+                .as_object()
+                .filter(|m| closed_keys(m, "Type Url IP Domains Lists"))
+                .ok_or_else(err)?;
+            let kind = rm.get("Type").and_then(Value::as_str).ok_or_else(err)?;
+            let url_s = match rm.get("Url") {
+                None => "",
+                Some(v) => v.as_str().ok_or_else(err)?,
+            };
+            let ip_s = match rm.get("IP") {
+                None => "",
+                Some(v) => v.as_str().ok_or_else(err)?,
+            };
+            match kind {
+                "DoH"
+                    if valid_happ_url(url_s, true)
+                        && (ip_s.is_empty() || ip_s.parse::<IpAddr>().is_ok()) => {}
+                "DoU" if ip_s.parse::<IpAddr>().is_ok() && url_s.is_empty() => {}
+                _ => return Err(err()),
+            }
+            let mut pr = Map::from_iter([("Type".to_owned(), Value::String(kind.to_owned()))]);
+            if !url_s.is_empty() {
+                pr.insert("Url".to_owned(), Value::String(url_s.to_owned()));
+            }
+            if !ip_s.is_empty() {
+                pr.insert("IP".to_owned(), Value::String(ip_s.to_owned()));
+            }
+            let has_domains = if let Some(rd) = rm.get("Domains") {
+                let doms =
+                    valid_happ_string_list(rd, crate::routing::MAX_ROUTING_TARGETS, dns_site_ok)
+                        .ok_or_else(err)?;
+                total_targets = total_targets.saturating_add(doms.len());
+                pr.insert("Domains".to_owned(), Value::Array(doms));
+                true
+            } else {
+                has_default = true;
+                false
+            };
+            if let Some(rl) = rm.get("Lists") {
+                let lists = valid_happ_string_list(rl, MAX_MANAGED_SOURCES, |id| {
+                    validate_managed_source_id(id).is_ok()
+                })
+                .ok_or_else(err)?;
+                for lid in &lists {
+                    let s = lid.as_str().unwrap_or_default();
+                    if !has_domains
+                        || !managed.dns_ids.contains(s)
+                        || !named_lists.insert(s.to_owned())
+                    {
+                        return Err(err());
+                    }
+                }
+                if !lists.is_empty() {
+                    pr.insert("Lists".to_owned(), Value::Array(lists));
+                }
+            }
+            proj_rows.push(Value::Object(pr));
+        }
+        if !has_default || named_lists != managed.dns_ids {
+            return Err(err());
+        }
+        let mut pl = Map::from_iter([
+            ("Version".to_owned(), json!(1)),
+            ("Resolvers".to_owned(), Value::Array(proj_rows)),
+        ]);
+        if let Some(rs) = lm.get("SystemDomains") {
+            let sys = valid_happ_string_list(rs, crate::routing::MAX_SYSTEM_DNS_NAMES, |n| {
+                crate::dns_names::parse_dns_name(n).is_some()
+            })
+            .filter(|v| !v.is_empty())
+            .ok_or_else(err)?;
+            let mut seen = BTreeSet::new();
+            for item in &sys {
+                let key = crate::dns_names::parse_dns_name(item.as_str().unwrap_or_default())
+                    .ok_or_else(err)?
+                    .key();
+                if !seen.insert(key) {
+                    return Err(err());
+                }
+            }
+            pl.insert("SystemDomains".to_owned(), Value::Array(sys));
+        }
+        out.insert("DnsLookups".to_owned(), Value::Object(pl));
+    }
+    if total_targets > crate::routing::MAX_ROUTING_TARGETS {
+        return Err(PolicyError::InvalidField("rules"));
+    }
+    Ok((Value::Object(out), managed))
+}
+
+// Closed Xray client node config schema (byte-identical table shared with Go xraySchemaTable).
+const XRAY_SCHEMA_TABLE: &str = "\
+top|remarks name outbounds inbounds dns routing observatory burstObservatory policy stats fakeDns fakedns elarniGroups|routing:O:routing dns:O:dns observatory:O:obs burstObservatory:O:bobs policy:O:policy stats:E fakeDns:F:fakeDns fakedns:F:fakeDns inbounds:A64:inbound
+outbound|protocol tag settings streamSettings mux targetStrategy sendThrough|streamSettings:O:stream mux:O:mux
+mux|enabled concurrency xudpConcurrency xudpProxyUDP443|
+stream|network security tlsSettings realitySettings tcpSettings rawSettings kcpSettings wsSettings grpcSettings httpupgradeSettings splithttpSettings xhttpSettings hysteriaSettings masqueSettings xdriveSettings sockopt finalmask address port method|tlsSettings:O:tls realitySettings:O:reality sockopt:O:sockopt wsSettings:O:ws httpupgradeSettings:O:httpup grpcSettings:O:grpc tcpSettings:O:tcp rawSettings:O:tcp kcpSettings:O:kcp xhttpSettings:O:xhttp splithttpSettings:O:xhttp hysteriaSettings:O:hysteria masqueSettings:O:masque xdriveSettings:O:xdrive finalmask:O:finalmask
+tls|allowInsecure alpn certificates cipherSuites curvePreferences disableSystemRoot echConfigList echServerKeys echSockopt enableSessionResumption fingerprint masterKeyLog maxVersion minVersion pinnedPeerCertSha256 rejectUnknownSni serverName useSystemCA verifyPeerCertByName|certificates:A:tlsCert echSockopt:O:sockopt
+tlsCert|buildChain certificate certificateFile key keyFile ocspStapling oneTimeLoading usage|
+reality|dest fingerprint limitFallbackDownload limitFallbackUpload masterKeyLog maxClientVer maxTimeDiff minClientVer mldsa65Seed mldsa65Verify password privateKey publicKey serverName serverNames shortId shortIds show spiderX target type xver|
+sockopt|acceptProxyProtocol addressPortStrategy customSockopt dialerProxy domainStrategy happyEyeballs interface mark penetrate tcpCongestion tcpFastOpen tcpKeepAliveIdle tcpKeepAliveInterval tcpMaxSeg tcpMptcp tcpUserTimeout tcpWindowClamp tproxy trustedXForwardedFor v6only|happyEyeballs:O:happyEye customSockopt:A:customSO
+happyEye|interleave maxConcurrentTry prioritizeIPv6 tryDelayMs|
+customSO|level network opt system type value|
+ws|acceptProxyProtocol headers heartbeatPeriod host path|headers:M
+httpup|acceptProxyProtocol headers host path|headers:M
+grpc|authority health_check_timeout idle_timeout initial_windows_size multiMode permit_without_stream serviceName user_agent|
+tcp|acceptProxyProtocol header|header:O:tcpHdr
+tcpHdr|type request response|request:O:tcpReq response:O:tcpResp
+tcpReq|version method path headers|headers:M
+tcpResp|version status reason headers|headers:M
+kcp|cwndMultiplier downlinkCapacity header maxSendingWindow mtu seed tti uplinkCapacity|header:O:kcpHdr
+kcpHdr|type domain|
+xhttp|downloadSettings extra h2Params headers host mode noGRPCHeader noSSEHeader path scMaxBufferedPosts scMaxEachPostBytes scMinPostsIntervalMs scStreamUpServerSecs seqKey seqPlacement serverMaxHeaderBytes sessionIDKey sessionIDLength sessionIDPlacement sessionIDTable uplinkChunkSize uplinkDataKey uplinkDataPlacement uplinkHTTPMethod xPaddingBytes xPaddingHeader xPaddingKey xPaddingMethod xPaddingObfsMode xPaddingPlacement xmux|headers:M xmux:O:xmux downloadSettings:O:stream extra:O:xhttp
+xmux|cMaxReuseTimes hKeepAlivePeriod hMaxRequestTimes hMaxReusableSecs maxConcurrency maxConnections|
+hysteria|auth masquerade udpIdleTimeout version up down udphop initStreamReceiveWindow maxStreamReceiveWindow initConnectionReceiveWindow maxConnectionReceiveWindow maxIdleTimeout keepAlivePeriod disablePathMTUDiscovery|masquerade:O:masq udphop:O:udphop
+masq|type dir url rewriteHost xForwarded insecure content headers statusCode|headers:M
+udphop|mode interval remoteIPs remotePorts|
+masque|headers host pass path user warp xmux|headers:M warp:O:warp xmux:O:xmux
+warp|privateKey publicKey address|
+xdrive|concurrency eagerWindowMs flushIntervalMs holeTimeoutMs maxPollIntervalMs pollIntervalMs remoteFolder s3 secrets segmentBytes service sessionTtlSeconds template xmux|s3:O:s3 xmux:O:xmux
+s3|endpoint region bucket pathStyle|
+finalmask|tcp udp quicParams|tcp:A:maskItem udp:A:maskItem quicParams:O:quic
+maskItem|type settings|settings:O:maskSet
+maskSet|blockedSourceIPs allowedSourceIPs delay rand randRange capture type reuse transform packet clients servers errors packets length lengths delays maxSplit reset noise script mode client server header value password packetSize ascii customTable custom_table customTables custom_tables paddingMin padding_min paddingMax padding_max domains resolvers extraPoll hostname profiles dgram ips url stunServers tlsConfig ipMode portMapping interval remoteIPs remotePorts|
+quic|congestion debug bbrProfile brutalUp brutalDown brutalDisableLossCompensation initStreamReceiveWindow maxStreamReceiveWindow initConnectionReceiveWindow maxConnectionReceiveWindow maxIdleTimeout keepAlivePeriod disablePathMTUDiscovery disableChromeParrot disableGSO maxIncomingStreams disableStatelessReset|
+routing|domainStrategy domainMatcher rules balancers|rules:A:rule balancers:A:balancer
+rule|type domain domains ip port sourcePort localPort network source sourceIP localIP user vlessRoute inboundTag protocol attrs outboundTag balancerTag ruleTag process localOS|attrs:M
+balancer|tag selector fallbackTag strategy|strategy:O:balStrat
+balStrat|type settings|settings:O:balSet
+balSet|costs baselines expected maxRTT tolerance|costs:A:balCost
+balCost|regexp match value|
+dns|hosts servers clientIp queryStrategy disableCache disableFallback disableFallbackIfMatch useSystemHosts tag enableParallelQuery serveStale serveExpiredTTL|hosts:M servers:S:dnsSrv
+dnsSrv|address port domains expectIPs expectedIPs unexpectedIPs skipFallback clientIp queryStrategy tag disableCache finalQuery timeoutMs systemLookup|
+obs|subjectSelector probeURL probeInterval enableConcurrency|
+bobs|subjectSelector pingConfig|pingConfig:O:pingCfg
+pingCfg|destination connectivity interval sampling timeout httpMethod|
+policy|levels system|levels:L:polLvl system:O:polSys
+polLvl|handshake connIdle uplinkOnly downlinkOnly statsUserUplink statsUserDownlink statsUserOnline bufferSize|
+polSys|statsInboundUplink statsInboundDownlink statsOutboundUplink statsOutboundDownlink|
+fakeDns|ipPool poolSize|
+inbound|tag listen port protocol settings streamSettings sniffing allocate|settings:O:inSet streamSettings:O:stream sniffing:O:sniff allocate:O:alloc
+inSet|auth accounts users udp ip userLevel allowTransparent address port network followRedirect udpSocketFlows|accounts:A:account users:A:users
+account|user pass|
+sniff|enabled destOverride domainsExcluded ipsExcluded metadataOnly routeOnly|
+alloc|strategy refresh concurrency|
+users|id encryption flow level email seed testpre testseed security experiments alterId user pass|
+p_freedom|targetStrategy domainStrategy redirect userLevel fragment noise noises proxyProtocol ipsBlocked finalRules|fragment:O:n_fragment noise:F:n_noise noises:A:n_noise finalRules:A:n_finalRules
+p_direct|targetStrategy domainStrategy redirect userLevel fragment noise noises proxyProtocol ipsBlocked finalRules|fragment:O:n_fragment noise:F:n_noise noises:A:n_noise finalRules:A:n_finalRules
+p_blackhole|response|response:O:n_response
+p_block|response|response:O:n_response
+p_loopback|inboundTag|
+p_dns|network address port userLevel nonIPQuery blockTypes|
+p_socks|servers address port level email user pass|servers:A:n_servers
+p_http|servers address port level email user pass headers|servers:A:n_servers headers:M
+p_vless|vnext address port level email id flow seed encryption testpre testseed|vnext:A:n_vnext
+p_vmess|vnext address port level email id security experiments|vnext:A:n_vnext
+p_trojan|servers address port level email password flow|servers:A:n_servers
+p_shadowsocks|servers address port level email method password network|servers:A:n_servers
+p_wireguard|secretKey address peers mtu reserved domainStrategy noKernelTun keepAlive keepAliveRange|peers:A:n_peers
+p_amneziawg|secretKey address peers mtu reserved domainStrategy noKernelTun keepAlive keepAliveRange amnezia|peers:A:n_peers amnezia:O:n_amnezia
+p_hysteria|address port version auth level email|
+p_tuic|address port uuid password congestionControl udpRelayMode zeroRttHandshake heartbeat|
+p_shadowquic|address port username password serverName alpn congestionControl zeroRtt udpOverStream initialMtu minMtu|
+n_vnext|address port users|users:A:users
+n_servers|address port users password flow level email method uot UoTVersion ivCheck|users:A:users
+n_peers|publicKey preSharedKey endpoint keepAlive keepAliveRange allowedIPs reserved|
+n_response|type customResponseData|
+n_fragment|packets length interval maxSplit|
+n_noise|type packet delay applyTo|
+n_finalRules|action network port ip delay logLevel blockDelay|
+n_amnezia|jc jmin jmax s1 s2 s3 s4 h1 h2 h3 h4 i1 i2 i3 i4 i5|";
+
+fn has_word(words: &str, needle: &str) -> bool {
+    words.split_ascii_whitespace().any(|w| w == needle)
+}
+
+fn closed_keys(obj: &Map<String, Value>, words: &str) -> bool {
+    obj.keys().all(|k| has_word(words, k))
+}
+
+fn xray_schema(name: &str) -> Option<(&'static str, &'static str)> {
+    XRAY_SCHEMA_TABLE.lines().find_map(|line| {
+        let mut parts = line.split('|');
+        (parts.next()? == name).then(|| (parts.next().unwrap_or(""), parts.next().unwrap_or("")))
+    })
+}
+
+fn check_str_or_arr_map(v: &Value) -> bool {
+    v.as_object().is_some_and(|m| {
+        m.values().all(|val| match val {
+            Value::String(_) => true,
+            Value::Array(arr) => arr.iter().all(Value::is_string),
+            _ => false,
+        })
+    })
+}
+
+fn check_xray_schema(v: &Value, name: &str, depth: usize) -> bool {
+    if depth > 10 {
+        return false;
+    }
+    let (Some(m), Some((keys, subs))) = (v.as_object(), xray_schema(name)) else {
+        return false;
+    };
+    for (k, val) in m {
+        if !has_word(keys, k) {
+            return false;
+        }
+        let Some(spec) = subs.split_ascii_whitespace().find_map(|p| {
+            let (f, rest) = p.split_once(':')?;
+            (f == k).then_some(rest)
+        }) else {
+            continue;
+        };
+        let (kind, target) = spec.split_once(':').unwrap_or((spec, ""));
+        let ok = match kind {
+            "O" => check_xray_schema(val, target, depth + 1),
+            "A" | "A64" => val.as_array().is_some_and(|a| {
+                (kind != "A64" || a.len() <= 64)
+                    && a.iter().all(|e| check_xray_schema(e, target, depth + 1))
+            }),
+            "F" => match val {
+                Value::Array(a) => a.iter().all(|e| check_xray_schema(e, target, depth + 1)),
+                _ => check_xray_schema(val, target, depth + 1),
+            },
+            "S" => val.as_array().is_some_and(|a| {
+                a.iter()
+                    .all(|e| e.is_string() || check_xray_schema(e, target, depth + 1))
+            }),
+            "L" => val.as_object().is_some_and(|lm| {
+                lm.values()
+                    .all(|lv| check_xray_schema(lv, target, depth + 1))
+            }),
+            "M" => check_str_or_arr_map(val),
+            "E" => val.as_object().is_some_and(Map::is_empty),
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn non_empty_str(obj: &Map<String, Value>, k: &str) -> bool {
+    obj.get(k)
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+}
+
+fn has_valid_addr_port(obj: &Map<String, Value>) -> bool {
+    non_empty_str(obj, "address")
+        && obj
+            .get("port")
+            .and_then(Value::as_u64)
+            .is_some_and(|p| (1..=65535).contains(&p))
+}
+
+fn check_closed_outbound_settings(proto: &str, raw: Option<&Value>) -> bool {
+    let schema_name = format!("p_{proto}");
+    if xray_schema(&schema_name).is_none() {
+        return false;
+    }
+    let Some(raw) = raw else {
+        return matches!(proto, "freedom" | "direct" | "blackhole" | "block" | "dns");
+    };
+    if !check_xray_schema(raw, &schema_name, 0) {
+        return false;
+    }
+    let Some(m) = raw.as_object() else {
+        return false;
+    };
+    let non_empty_arr = |k: &str, pred: &dyn Fn(&Map<String, Value>) -> bool| {
+        m.get(k)
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty() && a.iter().all(|x| x.as_object().is_some_and(pred)))
+    };
+    let endpoint_with = |req: &str| {
+        (has_valid_addr_port(m) && (req.is_empty() || non_empty_str(m, req)))
+            || non_empty_arr("servers", &|sm| {
+                has_valid_addr_port(sm) && (req.is_empty() || non_empty_str(sm, req))
+            })
+    };
+    match proto {
+        "freedom" | "direct" | "blackhole" | "block" | "dns" => true,
+        "loopback" => non_empty_str(m, "inboundTag"),
+        "socks" | "http" => endpoint_with(""),
+        "trojan" => endpoint_with("password"),
+        "shadowsocks" => endpoint_with("method"),
+        "vless" | "vmess" => {
+            (has_valid_addr_port(m) && non_empty_str(m, "id"))
+                || non_empty_arr("vnext", &|vm| {
+                    has_valid_addr_port(vm)
+                        && vm.get("users").and_then(Value::as_array).is_some_and(|us| {
+                            !us.is_empty()
+                                && us.iter().all(|u| {
+                                    u.as_object().is_some_and(|um| non_empty_str(um, "id"))
+                                })
+                        })
+                })
+        }
+        "wireguard" | "amneziawg" => {
+            non_empty_str(m, "secretKey")
+                && non_empty_arr("peers", &|pm| {
+                    non_empty_str(pm, "publicKey") && non_empty_str(pm, "endpoint")
+                })
+        }
+        "hysteria" | "tuic" | "shadowquic" => has_valid_addr_port(m),
+        _ => false,
+    }
+}
+
+fn validate_and_project_xray_config(raw: &Value, cap: u32) -> Result<Value, PolicyError> {
+    let orig_obj = raw.as_object().ok_or(PolicyError::InvalidField("config"))?;
+    let wrapped = if orig_obj.contains_key("protocol") && !orig_obj.contains_key("outbounds") {
+        json!({ "outbounds": [raw.clone()] })
+    } else {
+        raw.clone()
+    };
+    validate_elarni_groups(&wrapped, cap).map_err(|_| PolicyError::InvalidField("elarniGroups"))?;
+    crate::profile::validate_provider_policy_profile(&wrapped)
+        .map_err(|_| PolicyError::InvalidField("config"))?;
+    if !check_xray_schema(&wrapped, "top", 0) {
+        return Err(PolicyError::InvalidField("config"));
+    }
+    let obj = wrapped
+        .as_object()
+        .ok_or(PolicyError::InvalidField("config"))?;
+    let outbounds = obj
+        .get("outbounds")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty() && a.len() <= 1024)
+        .ok_or(PolicyError::InvalidField("config"))?;
+    for ob_val in outbounds {
+        if !check_xray_schema(ob_val, "outbound", 0) {
+            return Err(PolicyError::InvalidField("config"));
+        }
+        let ob = ob_val
+            .as_object()
+            .ok_or(PolicyError::InvalidField("config"))?;
+        let proto = ob
+            .get("protocol")
+            .and_then(Value::as_str)
+            .ok_or(PolicyError::InvalidField("config"))?;
+        if !check_closed_outbound_settings(proto, ob.get("settings")) {
+            return Err(PolicyError::InvalidField("config"));
+        }
+    }
+    for sk in ["remarks", "name"] {
+        if let Some(v) = obj.get(sk)
+            && !v.as_str().is_some_and(|s| {
+                s.len() <= MAX_BACKUP_NAME_BYTES && !s.chars().any(char::is_control)
+            })
+        {
+            return Err(PolicyError::InvalidField("config"));
+        }
+    }
+    Ok(wrapped)
 }

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -239,6 +240,12 @@ func validBackupNodeWithOptions(node *BackupNode, seen map[string]bool, opts Bac
 		cfg, ok := val.(map[string]any)
 		if err != nil || !ok {
 			return ErrInvalidBackup
+		}
+		if strictV2 {
+			cfg, err = validateAndProjectXrayConfig(cfg)
+			if err != nil {
+				return ErrInvalidBackup
+			}
 		}
 		node.Config = cfg
 	} else if strictV2 {
@@ -611,10 +618,9 @@ func SanitizeCatalogBackupV2(data json.RawMessage, opts BackupOptions) (*Sanitiz
 	return sanitizeBackupExportV2(doc, opts)
 }
 
-func SealCatalogBackupV2(data json.RawMessage, password string, opts BackupOptions) (string, error) {
-	normalized, err := ValidateCatalogBackupV2(data, opts)
-	if err != nil {
-		return "", err
+func sealNormalizedCatalogBackupV2(normalized *CatalogBackupV2, password string) (string, error) {
+	if normalized == nil {
+		return "", ErrInvalidBackup
 	}
 	plain, err := json.Marshal(normalized)
 	if err != nil {
@@ -623,16 +629,17 @@ func SealCatalogBackupV2(data json.RawMessage, password string, opts BackupOptio
 	return sealBackupBytes(plain, password, backupVersionV2)
 }
 
+// SealCatalogBackupV2 always enforces source eligibility sanitization before sealing the normalized v2 DTO.
+func SealCatalogBackupV2(data json.RawMessage, password string, opts BackupOptions) (*SealedCatalogBackupV2, error) {
+	return ExportCatalogBackupV2(data, password, opts)
+}
+
 func ExportCatalogBackupV2(data json.RawMessage, password string, opts BackupOptions) (*SealedCatalogBackupV2, error) {
 	sanitized, err := SanitizeCatalogBackupV2(data, opts)
 	if err != nil {
 		return nil, err
 	}
-	plain, err := json.Marshal(sanitized.Catalog)
-	if err != nil {
-		return nil, errors.New("backup_failed")
-	}
-	text, err := sealBackupBytes(plain, password, backupVersionV2)
+	text, err := sealNormalizedCatalogBackupV2(sanitized.Catalog, password)
 	if err != nil {
 		return nil, err
 	}
@@ -1151,7 +1158,7 @@ func validateBackupMatcher(target string, isIP bool) bool {
 		}
 		addrStr, prefixStr, hasPrefix := strings.Cut(bare, "/")
 		addr, err := netip.ParseAddr(addrStr)
-		if err != nil {
+		if err != nil || addr.Zone() != "" {
 			return false
 		}
 		if !hasPrefix {
@@ -1193,13 +1200,21 @@ func validateBackupRoutePolicy(route *BackupRouteV2, subIDs, routeIDs map[string
 		return ErrInvalidBackup
 	}
 	routeIDs[route.ID] = true
-	profileOrder, hasOrder := "", false
-	if rawOrder, ok := route.Profile["RouteOrder"]; ok {
-		s, isStr := rawOrder.(string)
-		if !isStr || (s != "" && !validRouteOrders[s]) {
+	projected, routingManaged, dnsManaged, err := validateAndProjectHappProfile(route.Profile)
+	if err != nil {
+		return ErrInvalidBackup
+	}
+	route.Profile = projected
+	if route.ProviderProfile != nil {
+		projProv, _, _, err := validateAndProjectHappProfile(route.ProviderProfile)
+		if err != nil {
 			return ErrInvalidBackup
 		}
-		profileOrder, hasOrder = s, s != ""
+		route.ProviderProfile = projProv
+	}
+	profileOrder, hasOrder := "", false
+	if s, ok := route.Profile["RouteOrder"].(string); ok && s != "" {
+		profileOrder, hasOrder = s, true
 	}
 	if route.Policy == nil {
 		return nil
@@ -1207,30 +1222,6 @@ func validateBackupRoutePolicy(route *BackupRouteV2, subIDs, routeIDs map[string
 	p := route.Policy
 	if p.Version != 1 || len(p.Rules) > maxBackupPolicyRules {
 		return ErrInvalidBackup
-	}
-	routingManaged, dnsManaged := map[string]bool{}, map[string]bool{}
-	if raw, exists := route.Profile["ManagedSources"]; exists {
-		arr, ok := raw.([]any)
-		if !ok || len(arr) > maxBackupManagedSources {
-			return ErrInvalidBackup
-		}
-		seen := make(map[string]bool, len(arr))
-		for _, item := range arr {
-			obj, ok := item.(map[string]any)
-			id, okID := obj["id"].(string)
-			dest, okDest := obj["destination"].(string)
-			if !ok || !okID || !okDest || !validManagedSourceID(id) || seen[id] {
-				return ErrInvalidBackup
-			}
-			seen[id] = true
-			if dest == "dns" {
-				dnsManaged[id] = true
-			} else if dest == "block" || dest == "direct" || dest == "proxy" {
-				routingManaged[id] = true
-			} else {
-				return ErrInvalidBackup
-			}
-		}
 	}
 	var seenBuiltins [3]bool
 	var builtinOrder []string
@@ -1371,6 +1362,10 @@ func validateNormalizedCatalogBackupV2(backup *CatalogBackupV2, opts BackupOptio
 	backup.PolicyGroups = nonNilSlice(backup.PolicyGroups)
 	if backup.Assignments == nil {
 		backup.Assignments = map[string]string{}
+	}
+	encoded, err := json.Marshal(backup)
+	if err != nil || len(encoded) > maxBackupBytes {
+		return ErrInvalidBackup
 	}
 	return nil
 }
@@ -1566,4 +1561,526 @@ func sanitizeBackupExportV2(doc *backupExportDoc, opts BackupOptions) (*Sanitize
 		return nil, err
 	}
 	return &SanitizedCatalogBackupV2{Catalog: out, Excluded: counts}, nil
+}
+
+// ---------------------------------------------------------------------------
+// Closed Happ routing profile & Xray node config validation / projection
+// ---------------------------------------------------------------------------
+
+var (
+	happAliases = map[string]string{
+		"RemoteDNSIp":   "RemoteDNSIP",
+		"DomesticDNSIp": "DomesticDNSIP",
+		"GeoipUrl":      "Geoipurl",
+		"GeositeUrl":    "Geositeurl",
+		"FakeDns":       "FakeDNS",
+		"useChunkFiles": "UseChunkFiles",
+	}
+	happManagedSpec = map[string]fieldSpec{
+		"id": {true, 'S', 0}, "url": {true, 'S', 0}, "destination": {true, 'S', 0}, "matchMode": {true, 'S', 0},
+	}
+	happDnsLookupsSpec = map[string]fieldSpec{
+		"Version": {true, 'i', 0}, "Resolvers": {true, 'a', 4}, "SystemDomains": {false, 'l', 1024},
+	}
+	happDnsRowSpec = map[string]fieldSpec{
+		"Type": {true, 'S', 0}, "Url": {false, 's', 0}, "IP": {false, 's', 0}, "Domains": {false, 'l', maxBackupPolicyMatchers}, "Lists": {false, 'l', maxBackupManagedSources},
+	}
+)
+
+func validHappURL(raw string, httpsOnly bool) bool {
+	if raw == "" || len(raw) > 8192 || strings.IndexFunc(raw, unicode.IsControl) >= 0 {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.User != nil {
+		return false
+	}
+	return u.Scheme == "https" || (!httpsOnly && u.Scheme == "http")
+}
+
+func validNoZoneIP(raw string) bool {
+	addr, err := netip.ParseAddr(raw)
+	return err == nil && addr.Zone() == ""
+}
+
+func validHappDNSSite(s string) bool {
+	if s == "" || len(s) > 512 || !utf8.ValidString(s) || strings.Contains(s, "/") ||
+		strings.IndexFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		return false
+	}
+	_, err := netip.ParseAddr(s)
+	return err != nil
+}
+
+func validHappTextBool(v any) (string, bool) {
+	switch x := v.(type) {
+	case bool:
+		if x {
+			return "true", true
+		}
+		return "false", true
+	case string:
+		if x == "true" || x == "false" {
+			return x, true
+		}
+	}
+	return "", false
+}
+
+func validHappStringList(v any, maxLen int, check func(string) bool) ([]any, bool) {
+	arr, ok := v.([]any)
+	if !ok || len(arr) > maxLen {
+		return nil, false
+	}
+	out := make([]any, len(arr))
+	for i, item := range arr {
+		s, ok := item.(string)
+		if !ok || (check != nil && !check(s)) {
+			return nil, false
+		}
+		out[i] = s
+	}
+	return out, true
+}
+
+func validHappSystemDNSName(raw string) bool {
+	if raw == "" || len(raw) > 255 || strings.IndexFunc(raw, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		return false
+	}
+	host := strings.TrimSuffix(strings.TrimPrefix(raw, "*."), ".")
+	if host == "" || strings.Contains(host, "*") || strings.Contains(host, "..") || strings.ContainsAny(host, "/:@?#") {
+		return false
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return false
+	}
+	return !strings.HasPrefix(host, ".") && !strings.HasSuffix(host, ".")
+}
+
+func validateAndProjectHappProfile(raw map[string]any) (map[string]any, map[string]bool, map[string]bool, error) {
+	if len(raw) == 0 {
+		return nil, nil, nil, ErrInvalidBackup
+	}
+	out := make(map[string]any, len(raw))
+	routingManaged, dnsManaged := map[string]bool{}, map[string]bool{}
+	totalTargets := 0
+	siteCheck := func(s string) bool {
+		return s != "" && len(s) <= 512 && utf8.ValidString(s) &&
+			strings.IndexFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) < 0
+	}
+	ipCheck := func(s string) bool { return validateBackupMatcher(s, true) }
+	checkStr := func(v any, okFn func(string) bool) (string, bool) {
+		s, ok := v.(string)
+		return s, ok && okFn(s)
+	}
+
+	for rawKey, val := range raw {
+		key := rawKey
+		if canon, ok := happAliases[rawKey]; ok {
+			key = canon
+		}
+		if _, dup := out[key]; dup {
+			return nil, nil, nil, ErrInvalidBackup
+		}
+		var ok bool
+		switch key {
+		case "ManagedSources":
+			arr, isArr := val.([]any)
+			if !isArr || len(arr) > maxBackupManagedSources {
+				return nil, nil, nil, ErrInvalidBackup
+			}
+			seen, projected := make(map[string]bool, len(arr)), make([]any, len(arr))
+			for i, item := range arr {
+				if !checkObj(item, happManagedSpec, nil) {
+					return nil, nil, nil, ErrInvalidBackup
+				}
+				m := item.(map[string]any)
+				id, u, dest, mode := m["id"].(string), m["url"].(string), m["destination"].(string), m["matchMode"].(string)
+				if !validManagedSourceID(id) || seen[id] || !validHappURL(u, false) || (mode != "exact" && mode != "subdomains") {
+					return nil, nil, nil, ErrInvalidBackup
+				}
+				seen[id] = true
+				switch dest {
+				case "block", "direct", "proxy":
+					routingManaged[id] = true
+				case "dns":
+					dnsManaged[id] = true
+				default:
+					return nil, nil, nil, ErrInvalidBackup
+				}
+				projected[i] = map[string]any{"id": id, "url": u, "destination": dest, "matchMode": mode}
+			}
+			out[key], ok = projected, true
+		case "Name":
+			out[key], ok = checkStr(val, func(s string) bool { return s != "" && len(s) <= 128 && strings.IndexFunc(s, unicode.IsControl) < 0 })
+		case "GlobalProxy", "FakeDNS", "UseChunkFiles":
+			out[key], ok = validHappTextBool(val)
+		case "RouteOrder":
+			out[key], ok = checkStr(val, func(s string) bool { return validRouteOrders[s] })
+		case "DomainStrategy":
+			out[key], ok = checkStr(val, func(s string) bool { return s == "AsIs" || s == "IPIfNonMatch" || s == "IPOnDemand" })
+		case "RemoteDNSType", "DomesticDNSType":
+			out[key], ok = checkStr(val, func(s string) bool { return s == "DoH" || s == "DoU" })
+		case "RemoteDNSDomain", "DomesticDNSDomain":
+			out[key], ok = checkStr(val, func(s string) bool { return s == "" || validHappURL(s, true) })
+		case "RemoteDNSIP", "DomesticDNSIP", "RemoteDns", "DomesticDns":
+			out[key], ok = checkStr(val, func(s string) bool { return s == "" || validNoZoneIP(s) })
+		case "Geoipurl", "Geositeurl":
+			out[key], ok = checkStr(val, func(s string) bool { return s == "" || validHappURL(s, false) })
+		case "LastUpdated":
+			switch x := val.(type) {
+			case string:
+				out[key], ok = x, len(x) <= 128 && strings.IndexFunc(x, unicode.IsControl) < 0
+			case json.Number:
+				if u, err := strconv.ParseUint(x.String(), 10, 64); err == nil {
+					out[key], ok = json.Number(strconv.FormatUint(u, 10)), true
+				}
+			}
+		case "DomesticDNSDomains", "DirectSites", "ProxySites", "BlockSites", "DirectIp", "ProxyIp", "BlockIp":
+			fn := siteCheck
+			if key == "DomesticDNSDomains" {
+				fn = validHappDNSSite
+			} else if strings.HasSuffix(key, "Ip") {
+				fn = ipCheck
+			}
+			var list []any
+			list, ok = validHappStringList(val, maxBackupPolicyMatchers, fn)
+			totalTargets += len(list)
+			out[key] = list
+		case "DnsHosts":
+			m, isMap := val.(map[string]any)
+			if isMap && len(m) <= 4096 {
+				hosts := make(map[string]any, len(m))
+				ok = true
+				for hk, hv := range m {
+					ip, isStr := hv.(string)
+					if !isStr || hk == "" || len(hk) > 253 || strings.IndexFunc(hk, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 || !validNoZoneIP(ip) {
+						ok = false
+						break
+					}
+					hosts[hk] = ip
+				}
+				out[key] = hosts
+			}
+		case "DnsLookups":
+			out[key], ok = val, checkObj(val, happDnsLookupsSpec, nil)
+		}
+		if !ok {
+			return nil, nil, nil, ErrInvalidBackup
+		}
+	}
+	if rawLookups, ok := out["DnsLookups"].(map[string]any); ok {
+		ver, _ := parseStrictJSONInt(rawLookups["Version"])
+		rows := rawLookups["Resolvers"].([]any)
+		if ver != 1 || len(rows) == 0 || len(rows) > 4 {
+			return nil, nil, nil, ErrInvalidBackup
+		}
+		hasDefault, namedLists, projRows := false, map[string]bool{}, make([]any, len(rows))
+		for i, item := range rows {
+			if !checkObj(item, happDnsRowSpec, nil) {
+				return nil, nil, nil, ErrInvalidBackup
+			}
+			rm := item.(map[string]any)
+			kind, uStr, ipStr := rm["Type"].(string), "", ""
+			if s, ok := rm["Url"].(string); ok {
+				uStr = s
+			}
+			if s, ok := rm["IP"].(string); ok {
+				ipStr = s
+			}
+			if !((kind == "DoH" && validHappURL(uStr, true) && (ipStr == "" || validNoZoneIP(ipStr))) ||
+				(kind == "DoU" && validNoZoneIP(ipStr) && uStr == "")) {
+				return nil, nil, nil, ErrInvalidBackup
+			}
+			pr := map[string]any{"Type": kind}
+			if uStr != "" {
+				pr["Url"] = uStr
+			}
+			if ipStr != "" {
+				pr["IP"] = ipStr
+			}
+			_, hasDomains := rm["Domains"]
+			if hasDomains {
+				domains, ok := validHappStringList(rm["Domains"], maxBackupPolicyMatchers, validHappDNSSite)
+				if !ok {
+					return nil, nil, nil, ErrInvalidBackup
+				}
+				totalTargets += len(domains)
+				pr["Domains"] = domains
+			} else {
+				hasDefault = true
+			}
+			if rawLists, ok := rm["Lists"]; ok {
+				lists, ok := validHappStringList(rawLists, maxBackupManagedSources, validManagedSourceID)
+				if !ok {
+					return nil, nil, nil, ErrInvalidBackup
+				}
+				for _, rawLid := range lists {
+					lid := rawLid.(string)
+					if !hasDomains || !dnsManaged[lid] || namedLists[lid] {
+						return nil, nil, nil, ErrInvalidBackup
+					}
+					namedLists[lid] = true
+				}
+				if len(lists) > 0 {
+					pr["Lists"] = lists
+				}
+			}
+			projRows[i] = pr
+		}
+		if !hasDefault || len(namedLists) != len(dnsManaged) {
+			return nil, nil, nil, ErrInvalidBackup
+		}
+		projLookups := map[string]any{"Version": json.Number("1"), "Resolvers": projRows}
+		if rawSys, ok := rawLookups["SystemDomains"]; ok {
+			sys, ok := validHappStringList(rawSys, 1024, validHappSystemDNSName)
+			if !ok || len(sys) == 0 {
+				return nil, nil, nil, ErrInvalidBackup
+			}
+			seen := map[string]bool{}
+			for _, rawS := range sys {
+				key := strings.ToLower(strings.TrimSuffix(rawS.(string), "."))
+				if seen[key] {
+					return nil, nil, nil, ErrInvalidBackup
+				}
+				seen[key] = true
+			}
+			projLookups["SystemDomains"] = sys
+		}
+		out["DnsLookups"] = projLookups
+	}
+	if totalTargets > maxBackupPolicyMatchers {
+		return nil, nil, nil, ErrInvalidBackup
+	}
+	return out, routingManaged, dnsManaged, nil
+}
+
+// Closed Xray client node config schema (byte-identical table shared with Rust).
+type xraySchemaNode struct {
+	keys map[string]bool
+	sub  map[string]string // field -> "O:<n>" | "A:<n>" | "A64:<n>" | "F:<n>" | "S:<n>" | "L:<n>" | "M" | "E"
+}
+
+func parseXraySchemas(table string) map[string]xraySchemaNode {
+	out := map[string]xraySchemaNode{}
+	for _, line := range strings.Split(strings.TrimSpace(table), "\n") {
+		parts := strings.Split(line, "|")
+		keys := map[string]bool{}
+		for _, k := range strings.Fields(parts[1]) {
+			keys[k] = true
+		}
+		var subs map[string]string
+		if len(parts) > 2 && parts[2] != "" {
+			subs = map[string]string{}
+			for _, p := range strings.Fields(parts[2]) {
+				k, spec, _ := strings.Cut(p, ":")
+				subs[k] = spec
+			}
+		}
+		out[parts[0]] = xraySchemaNode{keys: keys, sub: subs}
+	}
+	return out
+}
+
+const xraySchemaTable = `top|remarks name outbounds inbounds dns routing observatory burstObservatory policy stats fakeDns fakedns elarniGroups|routing:O:routing dns:O:dns observatory:O:obs burstObservatory:O:bobs policy:O:policy stats:E fakeDns:F:fakeDns fakedns:F:fakeDns inbounds:A64:inbound
+outbound|protocol tag settings streamSettings mux targetStrategy sendThrough|streamSettings:O:stream mux:O:mux
+mux|enabled concurrency xudpConcurrency xudpProxyUDP443|
+stream|network security tlsSettings realitySettings tcpSettings rawSettings kcpSettings wsSettings grpcSettings httpupgradeSettings splithttpSettings xhttpSettings hysteriaSettings masqueSettings xdriveSettings sockopt finalmask address port method|tlsSettings:O:tls realitySettings:O:reality sockopt:O:sockopt wsSettings:O:ws httpupgradeSettings:O:httpup grpcSettings:O:grpc tcpSettings:O:tcp rawSettings:O:tcp kcpSettings:O:kcp xhttpSettings:O:xhttp splithttpSettings:O:xhttp hysteriaSettings:O:hysteria masqueSettings:O:masque xdriveSettings:O:xdrive finalmask:O:finalmask
+tls|allowInsecure alpn certificates cipherSuites curvePreferences disableSystemRoot echConfigList echServerKeys echSockopt enableSessionResumption fingerprint masterKeyLog maxVersion minVersion pinnedPeerCertSha256 rejectUnknownSni serverName useSystemCA verifyPeerCertByName|certificates:A:tlsCert echSockopt:O:sockopt
+tlsCert|buildChain certificate certificateFile key keyFile ocspStapling oneTimeLoading usage|
+reality|dest fingerprint limitFallbackDownload limitFallbackUpload masterKeyLog maxClientVer maxTimeDiff minClientVer mldsa65Seed mldsa65Verify password privateKey publicKey serverName serverNames shortId shortIds show spiderX target type xver|
+sockopt|acceptProxyProtocol addressPortStrategy customSockopt dialerProxy domainStrategy happyEyeballs interface mark penetrate tcpCongestion tcpFastOpen tcpKeepAliveIdle tcpKeepAliveInterval tcpMaxSeg tcpMptcp tcpUserTimeout tcpWindowClamp tproxy trustedXForwardedFor v6only|happyEyeballs:O:happyEye customSockopt:A:customSO
+happyEye|interleave maxConcurrentTry prioritizeIPv6 tryDelayMs|
+customSO|level network opt system type value|
+ws|acceptProxyProtocol headers heartbeatPeriod host path|headers:M
+httpup|acceptProxyProtocol headers host path|headers:M
+grpc|authority health_check_timeout idle_timeout initial_windows_size multiMode permit_without_stream serviceName user_agent|
+tcp|acceptProxyProtocol header|header:O:tcpHdr
+tcpHdr|type request response|request:O:tcpReq response:O:tcpResp
+tcpReq|version method path headers|headers:M
+tcpResp|version status reason headers|headers:M
+kcp|cwndMultiplier downlinkCapacity header maxSendingWindow mtu seed tti uplinkCapacity|header:O:kcpHdr
+kcpHdr|type domain|
+xhttp|downloadSettings extra h2Params headers host mode noGRPCHeader noSSEHeader path scMaxBufferedPosts scMaxEachPostBytes scMinPostsIntervalMs scStreamUpServerSecs seqKey seqPlacement serverMaxHeaderBytes sessionIDKey sessionIDLength sessionIDPlacement sessionIDTable uplinkChunkSize uplinkDataKey uplinkDataPlacement uplinkHTTPMethod xPaddingBytes xPaddingHeader xPaddingKey xPaddingMethod xPaddingObfsMode xPaddingPlacement xmux|headers:M xmux:O:xmux downloadSettings:O:stream extra:O:xhttp
+xmux|cMaxReuseTimes hKeepAlivePeriod hMaxRequestTimes hMaxReusableSecs maxConcurrency maxConnections|
+hysteria|auth masquerade udpIdleTimeout version up down udphop initStreamReceiveWindow maxStreamReceiveWindow initConnectionReceiveWindow maxConnectionReceiveWindow maxIdleTimeout keepAlivePeriod disablePathMTUDiscovery|masquerade:O:masq udphop:O:udphop
+masq|type dir url rewriteHost xForwarded insecure content headers statusCode|headers:M
+udphop|mode interval remoteIPs remotePorts|
+masque|headers host pass path user warp xmux|headers:M warp:O:warp xmux:O:xmux
+warp|privateKey publicKey address|
+xdrive|concurrency eagerWindowMs flushIntervalMs holeTimeoutMs maxPollIntervalMs pollIntervalMs remoteFolder s3 secrets segmentBytes service sessionTtlSeconds template xmux|s3:O:s3 xmux:O:xmux
+s3|endpoint region bucket pathStyle|
+finalmask|tcp udp quicParams|tcp:A:maskItem udp:A:maskItem quicParams:O:quic
+maskItem|type settings|settings:O:maskSet
+maskSet|blockedSourceIPs allowedSourceIPs delay rand randRange capture type reuse transform packet clients servers errors packets length lengths delays maxSplit reset noise script mode client server header value password packetSize ascii customTable custom_table customTables custom_tables paddingMin padding_min paddingMax padding_max domains resolvers extraPoll hostname profiles dgram ips url stunServers tlsConfig ipMode portMapping interval remoteIPs remotePorts|
+quic|congestion debug bbrProfile brutalUp brutalDown brutalDisableLossCompensation initStreamReceiveWindow maxStreamReceiveWindow initConnectionReceiveWindow maxConnectionReceiveWindow maxIdleTimeout keepAlivePeriod disablePathMTUDiscovery disableChromeParrot disableGSO maxIncomingStreams disableStatelessReset|
+routing|domainStrategy domainMatcher rules balancers|rules:A:rule balancers:A:balancer
+rule|type domain domains ip port sourcePort localPort network source sourceIP localIP user vlessRoute inboundTag protocol attrs outboundTag balancerTag ruleTag process localOS|attrs:M
+balancer|tag selector fallbackTag strategy|strategy:O:balStrat
+balStrat|type settings|settings:O:balSet
+balSet|costs baselines expected maxRTT tolerance|costs:A:balCost
+balCost|regexp match value|
+dns|hosts servers clientIp queryStrategy disableCache disableFallback disableFallbackIfMatch useSystemHosts tag enableParallelQuery serveStale serveExpiredTTL|hosts:M servers:S:dnsSrv
+dnsSrv|address port domains expectIPs expectedIPs unexpectedIPs skipFallback clientIp queryStrategy tag disableCache finalQuery timeoutMs systemLookup|
+obs|subjectSelector probeURL probeInterval enableConcurrency|
+bobs|subjectSelector pingConfig|pingConfig:O:pingCfg
+pingCfg|destination connectivity interval sampling timeout httpMethod|
+policy|levels system|levels:L:polLvl system:O:polSys
+polLvl|handshake connIdle uplinkOnly downlinkOnly statsUserUplink statsUserDownlink statsUserOnline bufferSize|
+polSys|statsInboundUplink statsInboundDownlink statsOutboundUplink statsOutboundDownlink|
+fakeDns|ipPool poolSize|
+inbound|tag listen port protocol settings streamSettings sniffing allocate|settings:O:inSet streamSettings:O:stream sniffing:O:sniff allocate:O:alloc
+inSet|auth accounts users udp ip userLevel allowTransparent address port network followRedirect udpSocketFlows|accounts:A:account users:A:users
+account|user pass|
+sniff|enabled destOverride domainsExcluded ipsExcluded metadataOnly routeOnly|
+alloc|strategy refresh concurrency|
+users|id encryption flow level email seed testpre testseed security experiments alterId user pass|
+p_freedom|targetStrategy domainStrategy redirect userLevel fragment noise noises proxyProtocol ipsBlocked finalRules|fragment:O:n_fragment noise:F:n_noise noises:A:n_noise finalRules:A:n_finalRules
+p_direct|targetStrategy domainStrategy redirect userLevel fragment noise noises proxyProtocol ipsBlocked finalRules|fragment:O:n_fragment noise:F:n_noise noises:A:n_noise finalRules:A:n_finalRules
+p_blackhole|response|response:O:n_response
+p_block|response|response:O:n_response
+p_loopback|inboundTag|
+p_dns|network address port userLevel nonIPQuery blockTypes|
+p_socks|servers address port level email user pass|servers:A:n_servers
+p_http|servers address port level email user pass headers|servers:A:n_servers headers:M
+p_vless|vnext address port level email id flow seed encryption testpre testseed|vnext:A:n_vnext
+p_vmess|vnext address port level email id security experiments|vnext:A:n_vnext
+p_trojan|servers address port level email password flow|servers:A:n_servers
+p_shadowsocks|servers address port level email method password network|servers:A:n_servers
+p_wireguard|secretKey address peers mtu reserved domainStrategy noKernelTun keepAlive keepAliveRange|peers:A:n_peers
+p_amneziawg|secretKey address peers mtu reserved domainStrategy noKernelTun keepAlive keepAliveRange amnezia|peers:A:n_peers amnezia:O:n_amnezia
+p_hysteria|address port version auth level email|
+p_tuic|address port uuid password congestionControl udpRelayMode zeroRttHandshake heartbeat|
+p_shadowquic|address port username password serverName alpn congestionControl zeroRtt udpOverStream initialMtu minMtu|
+n_vnext|address port users|users:A:users
+n_servers|address port users password flow level email method uot UoTVersion ivCheck|users:A:users
+n_peers|publicKey preSharedKey endpoint keepAlive keepAliveRange allowedIPs reserved|
+n_response|type customResponseData|
+n_fragment|packets length interval maxSplit|
+n_noise|type packet delay applyTo|
+n_finalRules|action network port ip delay logLevel blockDelay|
+n_amnezia|jc jmin jmax s1 s2 s3 s4 h1 h2 h3 h4 i1 i2 i3 i4 i5|`
+
+var xraySchemas = parseXraySchemas(xraySchemaTable)
+
+func checkStrOrSliceMap(v any) bool {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return false
+	}
+	for _, val := range m {
+		switch x := val.(type) {
+		case string:
+		case []any:
+			if slices.ContainsFunc(x, func(e any) bool { _, ok := e.(string); return !ok }) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func checkXraySchema(v any, name string, depth int) bool {
+	if depth > 10 {
+		return false
+	}
+	m, ok := v.(map[string]any)
+	node, exists := xraySchemas[name]
+	if !ok || !exists {
+		return false
+	}
+	for k, val := range m {
+		if !node.keys[k] {
+			return false
+		}
+		spec, hasSub := node.sub[k]
+		if !hasSub {
+			continue
+		}
+		kind, target, _ := strings.Cut(spec, ":")
+		switch kind {
+		case "O":
+			if !checkXraySchema(val, target, depth+1) {
+				return false
+			}
+		case "A", "A64":
+			arr, ok := val.([]any)
+			if !ok || (kind == "A64" && len(arr) > 64) || slices.ContainsFunc(arr, func(e any) bool { return !checkXraySchema(e, target, depth+1) }) {
+				return false
+			}
+		case "F":
+			if arr, ok := val.([]any); ok {
+				if slices.ContainsFunc(arr, func(e any) bool { return !checkXraySchema(e, target, depth+1) }) {
+					return false
+				}
+			} else if !checkXraySchema(val, target, depth+1) {
+				return false
+			}
+		case "S":
+			arr, ok := val.([]any)
+			if !ok || slices.ContainsFunc(arr, func(e any) bool { _, s := e.(string); return !s && !checkXraySchema(e, target, depth+1) }) {
+				return false
+			}
+		case "L":
+			lm, ok := val.(map[string]any)
+			if !ok {
+				return false
+			}
+			for _, lv := range lm {
+				if !checkXraySchema(lv, target, depth+1) {
+					return false
+				}
+			}
+		case "M":
+			if !checkStrOrSliceMap(val) {
+				return false
+			}
+		case "E":
+			if sm, ok := val.(map[string]any); !ok || len(sm) != 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validateAndProjectXrayConfig(raw map[string]any) (map[string]any, error) {
+	if !checkXraySchema(raw, "top", 0) {
+		return nil, ErrInvalidBackup
+	}
+	outboundsRaw, ok := raw["outbounds"].([]any)
+	if !ok || len(outboundsRaw) == 0 || len(outboundsRaw) > 1024 {
+		return nil, ErrInvalidBackup
+	}
+	for _, obRaw := range outboundsRaw {
+		if !checkXraySchema(obRaw, "outbound", 0) {
+			return nil, ErrInvalidBackup
+		}
+		ob := obRaw.(map[string]any)
+		proto, ok := ob["protocol"].(string)
+		if !ok {
+			return nil, ErrInvalidBackup
+		}
+		if _, knownProto := xraySchemas["p_"+proto]; !knownProto {
+			return nil, ErrInvalidBackup
+		}
+		if s, has := ob["settings"]; has && !checkXraySchema(s, "p_"+proto, 0) {
+			return nil, ErrInvalidBackup
+		}
+	}
+	for _, sk := range []string{"remarks", "name"} {
+		if v, ok := raw[sk]; ok {
+			s, ok := v.(string)
+			if !ok || len(s) > 1024 || strings.IndexFunc(s, unicode.IsControl) >= 0 {
+				return nil, ErrInvalidBackup
+			}
+		}
+	}
+	projected := make(map[string]any, len(raw))
+	for k, v := range raw {
+		projected[k] = v
+	}
+	return projected, nil
 }

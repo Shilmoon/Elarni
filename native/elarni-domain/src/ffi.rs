@@ -847,12 +847,125 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
     }
 }
 
+fn skip_ws(raw: &[u8], mut p: usize) -> usize {
+    while p < raw.len() && matches!(raw[p], b' ' | b'\t' | b'\r' | b'\n') {
+        p += 1;
+    }
+    p
+}
+
+fn scan_str(raw: &[u8], mut p: usize) -> Option<usize> {
+    if raw.get(p) != Some(&b'"') {
+        return None;
+    }
+    p += 1;
+    while let Some(&b) = raw.get(p) {
+        match b {
+            b'"' => return Some(p + 1),
+            b'\\' => p += 2,
+            0..=0x1f => return None,
+            _ => p += 1,
+        }
+    }
+    None
+}
+
+fn scan_val(raw: &[u8], p: usize, depth: usize) -> Option<usize> {
+    if depth > 128 {
+        return None;
+    }
+    let p = skip_ws(raw, p);
+    match *raw.get(p)? {
+        b'"' => scan_str(raw, p),
+        b'{' | b'[' => {
+            let (is_obj, close) = if raw[p] == b'{' {
+                (true, b'}')
+            } else {
+                (false, b']')
+            };
+            let mut q = skip_ws(raw, p + 1);
+            if raw.get(q) == Some(&close) {
+                return Some(q + 1);
+            }
+            loop {
+                if is_obj {
+                    q = skip_ws(raw, scan_str(raw, q)?);
+                    if raw.get(q) != Some(&b':') {
+                        return None;
+                    }
+                    q += 1;
+                }
+                q = skip_ws(raw, scan_val(raw, q, depth + 1)?);
+                match *raw.get(q)? {
+                    b',' => q = skip_ws(raw, q + 1),
+                    b if b == close => return Some(q + 1),
+                    _ => return None,
+                }
+            }
+        }
+        _ => {
+            let mut q = p;
+            while q < raw.len()
+                && !matches!(raw[q], b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']')
+            {
+                q += 1;
+            }
+            (q > p).then_some(q)
+        }
+    }
+}
+
+fn find_json_field_span(raw: &[u8], target: &str) -> Option<(usize, usize)> {
+    let mut p = skip_ws(raw, 0);
+    if raw.get(p) != Some(&b'{') {
+        return None;
+    }
+    p = skip_ws(raw, p + 1);
+    if raw.get(p) == Some(&b'}') {
+        return None;
+    }
+    loop {
+        let ke = scan_str(raw, p)?;
+        let key: String = serde_json::from_slice(&raw[p..ke]).ok()?;
+        p = skip_ws(raw, ke);
+        if raw.get(p) != Some(&b':') {
+            return None;
+        }
+        let vs = skip_ws(raw, p + 1);
+        let ve = scan_val(raw, vs, 0)?;
+        if key == target {
+            return Some((vs, ve));
+        }
+        p = skip_ws(raw, ve);
+        match *raw.get(p)? {
+            b',' => p = skip_ws(raw, p + 1),
+            b'}' => return None,
+            _ => return None,
+        }
+    }
+}
+
+fn raw_payload_catalog_len(raw_request: &[u8]) -> Option<usize> {
+    let (ps, pe) = find_json_field_span(raw_request, "payload")?;
+    let (cs, ce) = find_json_field_span(&raw_request[ps..pe], "catalog")?;
+    Some(ce - cs)
+}
+
 fn handle_backup_v2_operation(raw_request: &[u8], operation: &str) -> (ElarniStatus, Value) {
     let max_bytes = crate::policy_references::MAX_BACKUP_BYTES;
     if raw_request.len() > max_bytes.saturating_add(4096) {
         return policy_error_response(crate::policy::PolicyError::LimitExceeded {
             field: "backupBytes",
             actual: raw_request.len(),
+            max: max_bytes,
+        });
+    }
+    if let Some(raw_cat_len) = raw_payload_catalog_len(raw_request)
+        && raw_cat_len > max_bytes
+    {
+        return policy_error_response(crate::policy::PolicyError::LimitExceeded {
+            field: "backupBytes",
+            actual: raw_cat_len,
             max: max_bytes,
         });
     }

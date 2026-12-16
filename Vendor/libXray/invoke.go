@@ -1823,7 +1823,7 @@ func invokeCatalogBackupV2(method LibXrayMethod, payload json.RawMessage) string
 		catalogSpan                  json.RawMessage
 		text, password               string
 		hasCatalog, hasText, hasPass bool
-		sanitize, remapIDs           bool
+		remapIDs                     bool
 		opts                         share.BackupOptions
 	)
 	scanString := func(pos, limit int, dst *string) (int, error) {
@@ -1869,11 +1869,6 @@ func invokeCatalogBackupV2(method LibXrayMethod, payload json.RawMessage) string
 				}
 				hasPass = true
 				return scanString(pos, 8192, &password)
-			case "sanitize":
-				if method != LibXrayMethodSealCatalogBackupV2 {
-					return pos, share.ErrInvalidBackup
-				}
-				return scanBool(pos, &sanitize)
 			case "remapIds":
 				if method != LibXrayMethodOpenCatalogBackupV2 && method != LibXrayMethodValidateCatalogBackupV2 {
 					return pos, share.ErrInvalidBackup
@@ -1924,18 +1919,11 @@ func invokeCatalogBackupV2(method LibXrayMethod, payload json.RawMessage) string
 		if !hasCatalog || !hasPass {
 			return encodeInvokeResponse(nil, share.ErrInvalidBackup)
 		}
-		if sanitize {
-			res, err := share.ExportCatalogBackupV2(catalogSpan, password, opts)
-			if err != nil {
-				return encodeInvokeResponse(nil, sanitizeBackupInvokeErr(err))
-			}
-			return encodeInvokeResponse(res, nil)
-		}
-		textOut, err := share.SealCatalogBackupV2(catalogSpan, password, opts)
+		res, err := share.ExportCatalogBackupV2(catalogSpan, password, opts)
 		if err != nil {
 			return encodeInvokeResponse(nil, sanitizeBackupInvokeErr(err))
 		}
-		return encodeInvokeResponse(&share.SealedCatalogBackupV2{Version: 2, Text: textOut}, nil)
+		return encodeInvokeResponse(res, nil)
 	case LibXrayMethodOpenCatalogBackupV2:
 		if !hasText || !hasPass {
 			return encodeInvokeResponse(nil, share.ErrInvalidBackup)

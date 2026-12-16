@@ -1742,14 +1742,28 @@ func TestInvokeCatalogBackupV2ContractAndHardening(t *testing.T) {
 		}
 	}
 
-	// 2. sealCatalogBackupV2 (sanitize: true) -> openCatalogBackupV2 (remapIds: true) + validateCatalogBackupV2.
-	resp, data = callBackup(LibXrayMethodSealCatalogBackupV2, map[string]any{"catalog": fixture.ExportInput, "password": password, "sanitize": true})
+	// 2. sealCatalogBackupV2 ALWAYS enforces source eligibility sanitization (no sanitize bypass flag).
+	resp, data = callBackup(LibXrayMethodSealCatalogBackupV2, map[string]any{"catalog": fixture.ExportInput, "password": password})
 	if !resp.Success {
-		t.Fatalf("sealCatalogBackupV2(sanitize=true) failed: %+v", resp)
+		t.Fatalf("sealCatalogBackupV2 failed: %+v", resp)
 	}
 	var sealed share.SealedCatalogBackupV2
 	if err := json.Unmarshal(data, &sealed); err != nil || sealed.Version != 2 || sealed.Excluded == nil || *sealed.Excluded != fixture.ExpectedExcluded {
 		t.Fatalf("sealCatalogBackupV2 unexpected reply: %s (%v)", data, err)
+	}
+	// Passing sanitize:false (or any sanitize flag) must be rejected; unconfirmed remote sub must always be excluded.
+	if bypassResp, _ := callBackup(LibXrayMethodSealCatalogBackupV2, map[string]any{"catalog": fixture.ExportInput, "password": password, "sanitize": false}); bypassResp.Success {
+		t.Fatalf("sealCatalogBackupV2 accepted sanitize:false bypass: %+v", bypassResp)
+	}
+	unconfirmedCat := json.RawMessage(`{"version":2,"subscriptions":[{"id":"sub-unc","name":"Unc","url":"https://unconfirmed-invoke.invalid/tok","nodes":[]}],"routes":[],"assignments":{},"policyGroups":[]}`)
+	uncResp, uncData := callBackup(LibXrayMethodSealCatalogBackupV2, map[string]any{"catalog": unconfirmedCat, "password": password})
+	var uncSealed share.SealedCatalogBackupV2
+	if !uncResp.Success || json.Unmarshal(uncData, &uncSealed) != nil || uncSealed.Excluded == nil || uncSealed.Excluded.UnconfirmedSources != 1 {
+		t.Fatalf("sealCatalogBackupV2 did not exclude unconfirmed source by default: %+v %s", uncResp, uncData)
+	}
+	openedUnc, err := share.OpenCatalogBackupV2(uncSealed.Text, password, share.BackupOptions{})
+	if err != nil || len(openedUnc.Subscriptions) != 0 {
+		t.Fatalf("unconfirmed source survived default sealCatalogBackupV2: %+v %v", openedUnc, err)
 	}
 	// Legacy v1 openCatalogBackup rejects v2 ciphertext without leaking secrets.
 	if v1Resp, _ := callBackup("openCatalogBackup", map[string]any{"text": sealed.Text, "password": password}); v1Resp.Success || strings.Contains(v1Resp.Err, password) {
