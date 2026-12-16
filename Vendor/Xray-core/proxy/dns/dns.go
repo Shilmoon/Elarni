@@ -1082,10 +1082,9 @@ func (u *scopedUpstream) completeQuery(id uint16) (int, bool) {
 		delete(u.limits, id)
 	}
 	delete(u.pending, id)
+	// Retain failedIDs entries for the lifetime of the closed upstream so multiple buffered
+	// late frames for a failed protected query ID are all discarded rather than forwarded.
 	_, alreadyFailed := u.failedIDs[id]
-	if alreadyFailed {
-		delete(u.failedIDs, id)
-	}
 	u.prunePendingLocked(scopedNow())
 	shouldClose := u.retired && !u.closed && len(u.pending) == 0 && len(u.send) == 0
 	u.mu.Unlock()

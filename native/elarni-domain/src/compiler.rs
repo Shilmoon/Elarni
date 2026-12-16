@@ -4737,14 +4737,18 @@ fn json_field_ci<'a>(value: &'a Value, canonical_lower: &str) -> Option<&'a Valu
         return Some(exact);
     }
     obj.iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(canonical_lower))
+        .find(|(k, _)| crate::policy_manifest::fold_key(k) == canonical_lower)
         .map(|(_, v)| v)
 }
 
+/// Decodes an Xray `conf.StringList` (`infra/conf/common.go:28-41`):
+/// - JSON array: elements are preserved verbatim (no comma splitting inside elements).
+/// - JSON string: split on `,` (`strings.Split(rawstr, ",")`).
+/// - Missing / null / empty array: `None` (unrestricted).
 fn xray_string_list_items(val: Option<&Value>) -> Option<Vec<&str>> {
     match val {
         None | Some(Value::Null) => None,
-        Some(Value::String(s)) => (!s.is_empty()).then(|| vec![s.as_str()]),
+        Some(Value::String(s)) => Some(s.split(',').collect()),
         Some(Value::Array(items)) => {
             if items.is_empty() {
                 None
@@ -4756,16 +4760,16 @@ fn xray_string_list_items(val: Option<&Value>) -> Option<Vec<&str>> {
     }
 }
 
+/// Matches Xray `conf.NetworkList` (`infra/conf/common.go:92-110`):
+/// - JSON string: split on `,`, each entry compared case-insensitively (`Network.Build`).
+/// - JSON array: each array element compared verbatim case-insensitively (NO comma splitting).
+/// - Missing / null / empty array: unrestricted (`true`).
 fn xray_network_covers(network: Option<&Value>, req_net: &str) -> bool {
     match network {
         None | Some(Value::Null) => true,
-        Some(Value::String(raw)) => {
-            if raw.trim().is_empty() {
-                return true;
-            }
-            raw.split(',')
-                .any(|part| part.trim().eq_ignore_ascii_case(req_net))
-        }
+        Some(Value::String(raw)) => raw
+            .split(',')
+            .any(|part| part.eq_ignore_ascii_case(req_net)),
         Some(Value::Array(items)) => {
             if items.is_empty() {
                 return true;
@@ -4773,8 +4777,7 @@ fn xray_network_covers(network: Option<&Value>, req_net: &str) -> bool {
             items
                 .iter()
                 .filter_map(Value::as_str)
-                .flat_map(|item| item.split(','))
-                .any(|part| part.trim().eq_ignore_ascii_case(req_net))
+                .any(|item| item.eq_ignore_ascii_case(req_net))
         }
         _ => false,
     }
@@ -4816,11 +4819,13 @@ fn rule_has_extra_matchers(rule: &Value) -> bool {
         "process",
         "localip",
         "localport",
+        "localos",
         "vlessroute",
     ];
     rule.as_object().is_some_and(|obj| {
         obj.iter().any(|(key, v)| {
-            EXTRA.iter().any(|extra| key.eq_ignore_ascii_case(extra))
+            let folded = crate::policy_manifest::fold_key(key);
+            EXTRA.iter().any(|extra| folded == *extra)
                 && match v {
                     Value::Null => false,
                     Value::String(s) => !s.is_empty(),
@@ -4832,13 +4837,19 @@ fn rule_has_extra_matchers(rule: &Value) -> bool {
     })
 }
 
+/// Xray `RawFieldRule` (`infra/conf/router.go:185-199`) reads `domain` and then replaces it with
+/// `domains` whenever `domains` is present and non-null.
+fn rule_domains_field(rule: &Value) -> Option<&Value> {
+    if let Some(domains) = json_field_ci(rule, "domains").filter(|v| !v.is_null()) {
+        return Some(domains);
+    }
+    json_field_ci(rule, "domain").filter(|v| !v.is_null())
+}
+
 fn rule_inbound_matches(rule: &Value, dns_tag: &str) -> bool {
-    match json_field_ci(rule, "inboundtag") {
-        None | Some(Value::Null) => true,
-        Some(Value::String(s)) => s.is_empty() || s == dns_tag,
-        Some(Value::Array(tags)) if tags.is_empty() => true,
-        Some(Value::Array(tags)) => tags.iter().any(|t| t.as_str() == Some(dns_tag)),
-        _ => false,
+    match xray_string_list_items(json_field_ci(rule, "inboundtag")) {
+        None => true,
+        Some(tags) => tags.into_iter().any(|t| t == dns_tag),
     }
 }
 
@@ -4867,7 +4878,7 @@ fn rule_ip_covers_exact(rule: &Value, req_ip: Option<&str>) -> Option<bool> {
 }
 
 fn rule_domain_covers_exact(rule: &Value, req_domain: Option<&str>) -> Option<bool> {
-    let domains = xray_string_list_items(json_field_ci(rule, "domain"))?;
+    let domains = xray_string_list_items(rule_domains_field(rule))?;
     let Some(target_dom) = req_domain else {
         return Some(false);
     };
@@ -4889,11 +4900,8 @@ fn rule_domain_covers_exact(rule: &Value, req_domain: Option<&str>) -> Option<bo
 }
 
 fn rule_explicitly_pins_dns_inbound(rule: &Value, dns_tag: &str) -> bool {
-    match json_field_ci(rule, "inboundtag") {
-        Some(Value::String(s)) => s == dns_tag,
-        Some(Value::Array(tags)) => tags.iter().any(|t| t.as_str() == Some(dns_tag)),
-        _ => false,
-    }
+    xray_string_list_items(json_field_ci(rule, "inboundtag"))
+        .is_some_and(|tags| tags.into_iter().any(|t| t == dns_tag))
 }
 
 struct DnsPinTarget<'a> {
@@ -4940,7 +4948,10 @@ fn dns_transport_covered_protected(
                     Some(false) => {
                         xray_string_list_items(json_field_ci(rule, "ip")).is_some_and(|ips| {
                             ips.into_iter().any(|e| {
-                                e.starts_with("geoip:") || e.starts_with("ext:") || e.contains('/')
+                                e.starts_with('!')
+                                    || e.starts_with("geoip:")
+                                    || e.starts_with("ext:")
+                                    || e.contains('/')
                             })
                         })
                     }
@@ -4948,11 +4959,12 @@ fn dns_transport_covered_protected(
                 let dom_may_match = match rule_domain_covers_exact(rule, target.domain) {
                     None => true,
                     Some(true) => true,
-                    Some(false) => xray_string_list_items(json_field_ci(rule, "domain"))
-                        .is_some_and(|doms| {
+                    Some(false) => {
+                        xray_string_list_items(rule_domains_field(rule)).is_some_and(|doms| {
                             doms.into_iter()
                                 .any(|e| !e.starts_with("full:") && !e.starts_with("domain:"))
-                        }),
+                        })
+                    }
                 };
                 if ip_may_match && dom_may_match {
                     return false;

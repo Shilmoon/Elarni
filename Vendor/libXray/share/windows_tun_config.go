@@ -687,8 +687,12 @@ func validateWindowsPolicyRouting(routing map[string]any, hasPolicy bool, policy
 		if hasSelector && selectorVal != nil {
 			switch sel := selectorVal.(type) {
 			case string:
-				if selectorTargetsReservedWindowsDNS(sel) {
-					return false
+				// Match Xray StringList.UnmarshalJSON (`infra/conf/common.go:37`), which splits
+				// string selectors on "," before passing each selector to outbound.Manager.Select.
+				for _, part := range strings.Split(sel, ",") {
+					if selectorTargetsReservedWindowsDNS(part) {
+						return false
+					}
 				}
 			case []any:
 				for _, entry := range sel {

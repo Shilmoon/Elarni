@@ -1218,42 +1218,118 @@ func TestProtectedDNSAsyncUpstreamFailureReturnsSERVFAILWithoutDuplicates(t *tes
 	}
 }
 
-type barrierMsgReader struct {
-	msg     *buf.Buffer
-	entered chan struct{}
-	release chan struct{}
-	read    bool
+type gatedByteReader struct {
+	mu        sync.Mutex
+	data      []byte
+	offset    int
+	entered   chan struct{}
+	release   chan struct{}
+	eofCh     chan struct{}
+	onceEnter sync.Once
+	onceEOF   sync.Once
 }
 
-func (r *barrierMsgReader) ReadMessage() (*buf.Buffer, error) {
-	if !r.read {
-		r.read = true
-		close(r.entered)
-		<-r.release
-		return r.msg, nil
+func (r *gatedByteReader) Read(p []byte) (int, error) {
+	r.onceEnter.Do(func() { close(r.entered) })
+	<-r.release
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.offset >= len(r.data) {
+		r.onceEOF.Do(func() { close(r.eofCh) })
+		return 0, io.EOF
 	}
-	return nil, io.EOF
+	n := copy(p, r.data[r.offset:])
+	r.offset += n
+	if r.offset >= len(r.data) {
+		r.onceEOF.Do(func() { close(r.eofCh) })
+	}
+	return n, nil
 }
+
+type scopedOverlapConn struct {
+	reader     *gatedByteReader
+	mu         sync.Mutex
+	firstWant  int // total TCP-framed bytes of query 101 (2 + payload)
+	written    int
+	wroteFirst chan struct{}
+	onceFirst  sync.Once
+}
+
+func (c *scopedOverlapConn) Read(p []byte) (int, error) {
+	return c.reader.Read(p)
+}
+
+func (c *scopedOverlapConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.written >= c.firstWant {
+		return 0, io.ErrClosedPipe
+	}
+	c.written += len(p)
+	if c.written >= c.firstWant {
+		c.onceFirst.Do(func() { close(c.wroteFirst) })
+	}
+	return len(p), nil
+}
+
+func (c *scopedOverlapConn) Close() error                     { return nil }
+func (c *scopedOverlapConn) LocalAddr() gonet.Addr            { return &gonet.TCPAddr{} }
+func (c *scopedOverlapConn) RemoteAddr() gonet.Addr           { return &gonet.TCPAddr{} }
+func (c *scopedOverlapConn) SetDeadline(time.Time) error      { return nil }
+func (c *scopedOverlapConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *scopedOverlapConn) SetWriteDeadline(time.Time) error { return nil }
+
+type scopedOverlapDialer struct {
+	mu     sync.Mutex
+	dialed bool
+	conn   stat.Connection
+}
+
+func (d *scopedOverlapDialer) Dial(context.Context, net.Destination) (stat.Connection, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.dialed {
+		return nil, io.ErrClosedPipe
+	}
+	d.dialed = true
+	return d.conn, nil
+}
+
+func (d *scopedOverlapDialer) DestIpAddress() net.IP                                 { return nil }
+func (d *scopedOverlapDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
 
 // Round 2 audit (Finding 8): deterministic overlapping-failure test verifying mutually exclusive
 // single-reply ownership between reader delivery (`completeQuery`) and concurrent failure handling
-// (`failClose`) for both default (`upstream`) and scoped (`scopedUpstream`) protected queries.
+// (`failClose`) for both default (`upstream`) and scoped (`Handler.Process` `pump` + `sendLoop`)
+// protected queries, including TWO buffered TCP frames for the same failed query ID.
 func TestProtectedDNSOverlappingFailureNeverDuplicatesReplies(t *testing.T) {
-	packReply := func(id uint16) *buf.Buffer {
+	packTCPFrame := func(id uint16, name string) []byte {
 		m := dnsmessage.Message{
 			Header:    dnsmessage.Header{ID: id, Response: true, RCode: dnsmessage.RCodeSuccess},
-			Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName("secret.corp.test."), Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET}},
+			Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName(name), Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET}},
 		}
 		raw, err := m.Pack()
 		if err != nil {
 			t.Fatal(err)
 		}
-		b := buf.New()
-		_, _ = b.Write(raw)
-		return b
+		frame := make([]byte, 2+len(raw))
+		binary.BigEndian.PutUint16(frame[:2], uint16(len(raw)))
+		copy(frame[2:], raw)
+		return frame
+	}
+	packQuery := func(id uint16, name string) []byte {
+		m := dnsmessage.Message{
+			Header:    dnsmessage.Header{ID: id, RecursionDesired: true},
+			Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName(name), Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET}},
+		}
+		raw, err := m.Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
 	}
 
-	t.Run("default-upstream-failClose-beats-reader", func(t *testing.T) {
+	t.Run("default-upstream-failClose-beats-reader-two-frames", func(t *testing.T) {
 		var mu sync.Mutex
 		counts := map[uint16]int{}
 		record := func(id uint16) {
@@ -1262,11 +1338,16 @@ func TestProtectedDNSOverlappingFailureNeverDuplicatesReplies(t *testing.T) {
 			mu.Unlock()
 		}
 
-		reader := &barrierMsgReader{
-			msg:     packReply(101),
+		// Two buffered TCP response frames for ID 101 through Xray's actual TCPReader.
+		twoFrames := append(packTCPFrame(101, "secret.corp.test."), packTCPFrame(101, "secret.corp.test.")...)
+		rawReader := &gatedByteReader{
+			data:    twoFrames,
 			entered: make(chan struct{}),
 			release: make(chan struct{}),
+			eofCh:   make(chan struct{}),
 		}
+		tcpReader := dns_proto.NewTCPReader(buf.NewReader(rawReader))
+
 		conn := &outboundConn{connReady: make(chan struct{}, 1)}
 		conn.connReady <- struct{}{}
 		key := upstreamKey{
@@ -1300,63 +1381,166 @@ func TestProtectedDNSOverlappingFailureNeverDuplicatesReplies(t *testing.T) {
 		readDone := make(chan struct{})
 		go func() {
 			defer close(readDone)
-			us.read(key, up, reader)
+			us.read(key, up, tcpReader)
 		}()
 
-		<-reader.entered
+		<-rawReader.entered
 		// Concurrent write failure closes up and claims both 101 and 102 for SERVFAIL.
 		pending := us.failDrop(up)
 		for _, pq := range pending {
 			record(pq.id)
 		}
-		// Now release reader with the already-read response for 101; completeQuery must drop it.
-		close(reader.release)
+		// Release BOTH buffered TCP frames for 101; failedIDs must drop both frames.
+		close(rawReader.release)
 		<-readDone
 
 		mu.Lock()
 		defer mu.Unlock()
 		if counts[101] != 1 || counts[102] != 1 {
-			t.Fatalf("default overlapping failure reply counts = %v, want map[101:1 102:1]", counts)
+			t.Fatalf("default overlapping two-frame failure reply counts = %v, want map[101:1 102:1]", counts)
 		}
 	})
 
-	t.Run("scoped-upstream-failClose-beats-reader", func(t *testing.T) {
+	t.Run("scoped-process-failClose-beats-pump-two-frames", func(t *testing.T) {
+		rules, err := buildRules(&Config{
+			Rule: []*DNSRuleConfig{
+				{Action: RuleAction_Hijack, QType: []int32{1, 28}},
+				{Action: RuleAction_Direct},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		twoFrames := append(packTCPFrame(101, "scoped.corp.test."), packTCPFrame(101, "scoped.corp.test.")...)
+		rawReader := &gatedByteReader{
+			data:    twoFrames,
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+			eofCh:   make(chan struct{}),
+		}
+		overlapConn := &scopedOverlapConn{
+			reader:     rawReader,
+			firstWant:  2 + len(packQuery(101, "scoped.corp.test.")),
+			wroteFirst: make(chan struct{}),
+		}
+		obs := &pr21SystemObserverClient{
+			scopedDest: net.TCPDestination(net.ParseAddress("192.0.2.77"), 53),
+		}
+		h := &Handler{client: obs, timeout: 5 * time.Second, rules: rules}
+		dialer := &scopedOverlapDialer{conn: overlapConn}
+
+		uplinkR, uplinkW := pipe.New()
+		downlinkR, downlinkW := pipe.New()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "elarni-tun"})
+		ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: net.TCPDestination(net.ParseAddress("192.0.2.53"), 53)}})
+		ctx = routing.ContextWithDNSContext(ctx, routing.DNSContextKey{
+			Owner:           routing.FlowOwnerKey{Role: routing.FlowOwnerPolicyGroup, PolicyGroup: "elarni-policy-group-0"},
+			Member:          "exit-a",
+			OwnerGeneration: 1,
+		})
+
+		procDone := make(chan error, 1)
+		go func() {
+			procDone <- h.Process(ctx, &transport.Link{Reader: uplinkR, Writer: downlinkW}, dialer)
+		}()
+
+		reqWriter := &dns_proto.TCPWriter{Writer: uplinkW}
+		respReader := dns_proto.NewTCPReader(downlinkR)
+		sendQ := func(id uint16) {
+			b := buf.New()
+			_, _ = b.Write(packQuery(id, "scoped.corp.test."))
+			if err := reqWriter.WriteMessage(b); err != nil {
+				t.Fatalf("WriteMessage(%d): %v", id, err)
+			}
+		}
+
+		// Query 101 writes successfully to the scoped upstream and starts pump blocked in Read.
+		sendQ(101)
+		<-overlapConn.wroteFirst
+		<-rawReader.entered
+
+		// Query 102 fails Write in sendLoop -> failClose claims BOTH 101 and 102 for SERVFAIL.
+		sendQ(102)
+
 		var mu sync.Mutex
 		counts := map[uint16]int{}
-		record := func(id uint16) {
+		readReply := func() dnsmessage.Message {
+			t.Helper()
+			ch := make(chan dnsmessage.Message, 1)
+			errCh := make(chan error, 1)
+			go func() {
+				rb, err := respReader.ReadMessage()
+				if err != nil {
+					errCh <- err
+					return
+				}
+				defer rb.Release()
+				var m dnsmessage.Message
+				if err := m.Unpack(rb.Bytes()); err != nil {
+					errCh <- err
+					return
+				}
+				ch <- m
+			}()
+			select {
+			case m := <-ch:
+				return m
+			case err := <-errCh:
+				t.Fatalf("ReadMessage failed: %v", err)
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for scoped SERVFAIL")
+			}
+			return dnsmessage.Message{}
+		}
+		for range 2 {
+			m := readReply()
+			if m.RCode != dnsmessage.RCodeServerFailure {
+				t.Fatalf("scoped failClose reply id=%d rcode=%v, want SERVFAIL", m.ID, m.RCode)
+			}
 			mu.Lock()
-			counts[id]++
+			counts[m.ID]++
 			mu.Unlock()
 		}
 
-		conn := &outboundConn{connReady: make(chan struct{}, 1)}
-		conn.connReady <- struct{}{}
-		u := &scopedUpstream{
-			conn: conn,
-			send: make(chan scopedQuery, 4),
+		// Release BOTH buffered TCP frames for 101 into the live scoped pump goroutine.
+		close(rawReader.release)
+		select {
+		case <-rawReader.eofCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("scoped pump did not drain both buffered frames to EOF")
 		}
-		b1 := buf.New()
-		b2 := buf.New()
-		if !u.enqueue(scopedQuery{msg: b1, domain: "secret.corp.test.", qType: dnsmessage.TypeTXT, id: 101, protected: true}) ||
-			!u.enqueue(scopedQuery{msg: b2, domain: "secret.corp.test.", qType: dnsmessage.TypeTXT, id: 102, protected: true}) {
-			t.Fatal("failed to enqueue scoped queries")
-		}
-		// Drain the send channel as sendLoop does.
-		(<-u.send).msg.Release()
-		(<-u.send).msg.Release()
 
-		// Simulate sendLoop write failure calling failClose before pump calls completeQuery(101).
-		pending := u.failClose()
-		for _, pq := range pending {
-			record(pq.id)
+		// Verify pump emitted ZERO duplicate replies for 101 or 102.
+		extraCh := make(chan dnsmessage.Message, 1)
+		extraDone := make(chan struct{})
+		go func() {
+			defer close(extraDone)
+			if rb, err := respReader.ReadMessage(); err == nil {
+				var m dnsmessage.Message
+				if m.Unpack(rb.Bytes()) == nil {
+					extraCh <- m
+				}
+				rb.Release()
+			}
+		}()
+		select {
+		case dup := <-extraCh:
+			t.Fatalf("scoped pump forwarded duplicate buffered reply after failClose: id=%d rcode=%v", dup.ID, dup.RCode)
+		case <-time.After(150 * time.Millisecond):
 		}
-		if _, deliver := u.completeQuery(101); deliver {
-			t.Fatal("scoped completeQuery(101) returned deliver=true after failClose already claimed 101")
-		}
+
+		_ = uplinkW.Close()
+		cancel()
+		<-procDone
+		_ = downlinkW.Close()
+		<-extraDone
+
 		mu.Lock()
 		defer mu.Unlock()
 		if counts[101] != 1 || counts[102] != 1 {
-			t.Fatalf("scoped overlapping failure reply counts = %v, want map[101:1 102:1]", counts)
+			t.Fatalf("scoped overlapping two-frame failure reply counts = %v, want map[101:1 102:1]", counts)
 		}
 	})
 

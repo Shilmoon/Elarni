@@ -535,12 +535,46 @@ fn policy_dns_pin_variants_fixture() -> Value {
             }
         })),
         "network-array-tcp": compile_case(json!({
-            "outbounds": [vless, {"tag": "direct", "protocol": "freedom", "settings": {}}],
+            "outbounds": [vless.clone(), {"tag": "direct", "protocol": "freedom", "settings": {}}],
             "dns": {"tag": "dns-main", "servers": ["192.0.2.53"]},
             "routing": {
                 "domainStrategy": "IPIfNonMatch",
                 "rules": [
                     {"type": "field", "inboundTag": ["dns-main"], "network": ["tcp"], "port": 53, "outboundTag": "proxy"},
+                    {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
+                ]
+            }
+        })),
+        "network-array-comma": compile_case(json!({
+            "outbounds": [vless.clone(), {"tag": "direct", "protocol": "freedom", "settings": {}}],
+            "dns": {"tag": "dns-main", "servers": ["192.0.2.53"]},
+            "routing": {
+                "domainStrategy": "IPIfNonMatch",
+                "rules": [
+                    {"type": "field", "inboundTag": ["dns-main"], "network": ["tcp,udp"], "port": 53, "outboundTag": "proxy"},
+                    {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
+                ]
+            }
+        })),
+        "domains-plural-restrict": compile_case(json!({
+            "outbounds": [vless.clone(), {"tag": "direct", "protocol": "freedom", "settings": {}}],
+            "dns": {"tag": "dns-main", "servers": ["192.0.2.53"]},
+            "routing": {
+                "domainStrategy": "IPIfNonMatch",
+                "rules": [
+                    {"type": "field", "inboundTag": ["dns-main"], "domains": "full:other.test", "network": "tcp,udp", "port": 53, "outboundTag": "proxy"},
+                    {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
+                ]
+            }
+        })),
+        "direct-comma-ip": compile_case(json!({
+            "outbounds": [vless, {"tag": "direct", "protocol": "freedom", "settings": {}}],
+            "dns": {"tag": "dns-main", "servers": ["192.0.2.53"]},
+            "routing": {
+                "domainStrategy": "IPIfNonMatch",
+                "rules": [
+                    {"type": "field", "ip": "192.0.2.53,192.0.2.54", "outboundTag": "direct"},
+                    {"type": "field", "inboundTag": ["dns-main"], "network": "tcp,udp", "port": 53, "outboundTag": "proxy"},
                     {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
                 ]
             }

@@ -1210,6 +1210,30 @@ func TestWindowsTunnelConfigPolicyAndElevationInvariants(t *testing.T) {
 				"selector": "elarni-exact:elarni-windows-dns-forward",
 			})
 		},
+		"ordinary balancer comma-separated string selector targets elarni-windows-dns-forward": func(cfg map[string]any) {
+			bals := cfg["routing"].(map[string]any)["balancers"].([]any)
+			cfg["routing"].(map[string]any)["balancers"] = append(bals, map[string]any{
+				"tag":      "other",
+				"selector": "unmatched,elarni-exact:elarni-windows-dns-forward",
+			})
+			r := cfg["routing"].(map[string]any)["rules"].([]any)
+			cfg["routing"].(map[string]any)["rules"] = append(r, map[string]any{"type": "field", "balancerTag": "other"})
+		},
+		"ordinary balancer comma-separated trailing empty selector matches elarni-windows-dns": func(cfg map[string]any) {
+			bals := cfg["routing"].(map[string]any)["balancers"].([]any)
+			cfg["routing"].(map[string]any)["balancers"] = append(bals, map[string]any{
+				"tag":      "other",
+				"selector": "elarni-exact:elarni-proxy,",
+			})
+		},
+		"rule set ordinary balancer comma-separated string selector targets elarni-windows-dns-forward": func(cfg map[string]any) {
+			set := cfg["elarniRuleSets"].(map[string]any)["sets"].([]any)[0].(map[string]any)
+			bals := set["routing"].(map[string]any)["balancers"].([]any)
+			set["routing"].(map[string]any)["balancers"] = append(bals, map[string]any{
+				"tag":      "other",
+				"selector": "unmatched,elarni-exact:elarni-windows-dns-forward",
+			})
+		},
 		"ordinary balancer fallbackTag targets elarni-windows-dns-forward": func(cfg map[string]any) {
 			bals := cfg["routing"].(map[string]any)["balancers"].([]any)
 			cfg["routing"].(map[string]any)["balancers"] = append(bals, map[string]any{
