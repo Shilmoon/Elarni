@@ -1,12 +1,14 @@
 //! The shared subscription cases (stage 0 of the subscription move), run through the FFI the
 //! apps call, and the rules they do not cover.
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 
 use crate::ffi::{
     ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ElarniBuffer, ElarniStatus,
     elarni_buffer_free, elarni_handle_free, elarni_handle_new, elarni_request,
 };
-use crate::subscription::{RefreshHours, refresh_hours, valid_fallback_host, valid_refresh_hours};
+use crate::subscription::{AppleFailureKind, AppleScheduleState, AppleStepAction, ManagedScheduleRequest, RefreshHours, SubscriptionError, managed_refresh_schedule, refresh_hours, valid_fallback_host, valid_refresh_hours};
 
 const SCHEDULE: &str = include_str!("../tests/fixtures/subscription_schedule.json");
 const MERGE: &str = include_str!("../tests/fixtures/subscription_merge.json");
@@ -17,6 +19,10 @@ const FETCH_OPTIONS_FIXTURE: &str = concat!(
 const FETCH_OPTIONS_ABOUT: &str = "Golden cases for subscriptionFetchOptions, refreshHours, and \
     fallbackHosts. Regenerate with ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain \
     subscription_fetch_options_fixture.";
+const MANAGED_FIXTURE: &str = concat!(
+    "/tests/fixtures/managed_refresh_schedule.json"
+const MANAGED_FIXTURE_ABOUT: &str = "Golden cases for managedRefreshSchedule (v1). Regenerate \
+with ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain managed_refresh_schedule_fixture.";
 
 fn call(operation: &str, payload: Value) -> (ElarniStatus, Value) {
     let request =
@@ -863,4 +869,331 @@ fn subscription_fetch_options_malformed_requests_and_boundaries() {
     assert_eq!(status, ELARNI_STATUS_OK, "{optional_null}");
     assert_eq!(optional_null["ok"], true, "{optional_null}");
     assert_eq!(optional_null["fallbackHosts"], json!([]), "{optional_null}");
+}
+
+
+fn call_raw(request: &str) -> (ElarniStatus, Value) {
+    let handle = elarni_handle_new();
+    let mut output = ElarniBuffer::default();
+    // The test owns the handle, the request bytes and the returned buffer.
+    unsafe {
+        let status = elarni_request(handle, request.as_ptr(), request.len(), &mut output);
+        let reply = std::slice::from_raw_parts(output.data, output.len).to_vec();
+        elarni_buffer_free(output);
+        elarni_handle_free(handle);
+        (status, serde_json::from_slice(&reply).unwrap())
+    }
+}
+
+fn format_managed_fixture(about: &str, cases: &[Value]) -> String {
+    let mut out = String::from("{\n \"about\": ");
+    out.push_str(&serde_json::to_string(about).unwrap());
+    out.push_str(",\n \"cases\": [\n");
+    for (index, case) in cases.iter().enumerate() {
+        out.push_str("  ");
+        out.push_str(&serde_json::to_string(case).unwrap());
+        if index + 1 < cases.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str(" ]\n}\n");
+    out
+}
+
+fn managed_fixture_cases() -> Vec<(String, Value)> {
+    // Each row is [name, payload]; times are anchored at 2026-01-01T00:00:00Z (1767225600.0).
+    const CASES: &str = r#"[
+        ["retryDelay cap: failures 0 treated as 1 -> 60 s", {"op":"retryDelay","failures":0,"mode":"cap"}],
+        ["retryDelay cap: omitted mode defaults to cap -> 60 s", {"op":"retryDelay","failures":1}],
+        ["retryDelay cap: failure 1 -> 60 s", {"op":"retryDelay","failures":1,"mode":"cap"}],
+        ["retryDelay cap: failure 2 -> 300 s", {"op":"retryDelay","failures":2,"mode":"cap"}],
+        ["retryDelay cap: failure 3 -> 1800 s", {"op":"retryDelay","failures":3,"mode":"cap"}],
+        ["retryDelay cap: 4th consecutive failure caps at 1800 s", {"op":"retryDelay","failures":4,"mode":"cap"}],
+        ["retryDelay cap: 9th consecutive failure stays capped at 1800 s", {"op":"retryDelay","failures":9,"mode":"cap"}],
+        ["retryDelay reset: failure 1 (retryIndex 0 -> 1) -> 60 s", {"op":"retryDelay","failures":1,"mode":"reset"}],
+        ["retryDelay reset: failure 2 (retryIndex 1 -> 2) -> 300 s", {"op":"retryDelay","failures":2,"mode":"reset"}],
+        ["retryDelay reset: failure 3 (retryIndex 2 -> 3) -> 1800 s", {"op":"retryDelay","failures":3,"mode":"reset"}],
+        ["retryDelay reset: 4th consecutive failure resets retryIndex to 0 with null delay", {"op":"retryDelay","failures":4,"mode":"reset"}],
+        ["retryDelay reset: 5th consecutive failure also resets", {"op":"retryDelay","failures":5,"mode":"reset"}],
+        ["clockCheck: null time is not due", {"op":"clockCheck","at":null,"now":1767225600.0,"longest":86400.0}],
+        ["clockCheck: past time is due", {"op":"clockCheck","at":1767225599.0,"now":1767225600.0,"longest":86400.0}],
+        ["clockCheck: exact now is due", {"op":"clockCheck","at":1767225600.0,"now":1767225600.0,"longest":86400.0}],
+        ["clockCheck: within longest interval is not due", {"op":"clockCheck","at":1767312000.0,"now":1767225600.0,"longest":86400.0}],
+        ["clockCheck: exact longest plus 3600 s grace is not due", {"op":"clockCheck","at":1767315600.0,"now":1767225600.0,"longest":86400.0}],
+        ["clockCheck: 1 s past longest plus 3600 s grace is due and clamped to now", {"op":"clockCheck","at":1767315601.0,"now":1767225600.0,"longest":86400.0}],
+        ["clockCheck: clock set back years is due and clamped to now", {"op":"clockCheck","at":1798761600.0,"now":1767225600.0,"longest":604800.0}],
+        ["interval: null uses defaultSeconds", {"op":"interval","seconds":null,"defaultSeconds":14400.0}],
+        ["interval: below 900 clamps to 900", {"op":"interval","seconds":60.0,"defaultSeconds":14400.0}],
+        ["interval: in-range value passes through", {"op":"interval","seconds":86400.0,"defaultSeconds":14400.0}],
+        ["interval: above 604800 clamps to 604800", {"op":"interval","seconds":900000.0,"defaultSeconds":14400.0}],
+        ["approvalWait: daily interval waits 7200 s when existingAt is null", {"op":"approvalWait","now":1767225600.0,"interval":86400.0,"existingAt":null}],
+        ["approvalWait: omitted interval defaults to 86400 s", {"op":"approvalWait","now":1767225600.0}],
+        ["approvalWait: short 3600 s interval caps wait at interval", {"op":"approvalWait","now":1767225600.0,"interval":3600.0,"existingAt":null}],
+        ["approvalWait: earlier existingAt is raised to now + 7200", {"op":"approvalWait","now":1767225600.0,"interval":86400.0,"existingAt":1767226000.0}],
+        ["approvalWait: later existingAt is preserved", {"op":"approvalWait","now":1767225600.0,"interval":86400.0,"existingAt":1767250000.0}],
+        ["managedOutcome: failure 1 schedules 60 s", {"op":"managedOutcome","now":1767225600.0,"interval":86400.0,"failed":true,"previousFailures":0,"existingNextAt":null,"hasApprovalRequired":false,"preserveExistingApproval":false}],
+        ["managedOutcome: failure 2 schedules 300 s", {"op":"managedOutcome","now":1767225600.0,"interval":86400.0,"failed":true,"previousFailures":1,"existingNextAt":1767225660.0,"hasApprovalRequired":false,"preserveExistingApproval":false}],
+        ["managedOutcome: failure 3 schedules 1800 s", {"op":"managedOutcome","now":1767225600.0,"interval":86400.0,"failed":true,"previousFailures":2,"existingNextAt":1767225900.0,"hasApprovalRequired":false,"preserveExistingApproval":false}],
+        ["managedOutcome: 4th consecutive failure caps at 1800 s", {"op":"managedOutcome","now":1767225600.0,"interval":86400.0,"failed":true,"previousFailures":3,"existingNextAt":1767227400.0,"hasApprovalRequired":false,"preserveExistingApproval":false}],
+        ["managedOutcome: success resets failures and schedules interval", {"op":"managedOutcome","now":1767225600.0,"interval":86400.0,"failed":false,"previousFailures":4,"existingNextAt":1767227400.0,"hasApprovalRequired":false,"preserveExistingApproval":false}],
+        ["managedOutcome: full refresh failure preserves later approval backoff", {"op":"managedOutcome","now":1767225600.0,"interval":86400.0,"failed":true,"previousFailures":0,"existingNextAt":1767232800.0,"hasApprovalRequired":true,"preserveExistingApproval":false}],
+        ["managedOutcome: sibling failure preserves earlier approval deadline when preserveExistingApproval is true", {"op":"managedOutcome","now":1767225600.0,"interval":86400.0,"failed":true,"previousFailures":1,"existingNextAt":1767225610.0,"hasApprovalRequired":true,"preserveExistingApproval":true}],
+        ["managedOutcome: clock-ahead existingNextAt past now + interval is not preserved", {"op":"managedOutcome","now":1767225600.0,"interval":86400.0,"failed":true,"previousFailures":0,"existingNextAt":1767322000.0,"hasApprovalRequired":true,"preserveExistingApproval":true}],
+        ["managedOutcome: full refresh success overrides sooner approval backoff with interval", {"op":"managedOutcome","now":1767225600.0,"interval":86400.0,"failed":false,"previousFailures":2,"existingNextAt":1767232800.0,"hasApprovalRequired":true,"preserveExistingApproval":false}],
+        ["appleStep succeeded: zero jitter clears retries, error and legacy paused", {"op":"appleStep","action":"succeeded","state":{"nextRefreshAt":1767225600.0,"retryIndex":2,"retryAt":1767225900.0,"errorCategory":"refresh","paused":true},"now":1767225600.0,"interval":86400.0,"jitter":0.0}],
+        ["appleStep succeeded: jitter above 1 clamps to +1 (+10%)", {"op":"appleStep","action":"succeeded","state":{"nextRefreshAt":1767225600.0,"retryIndex":0,"retryAt":null,"errorCategory":null,"paused":false},"now":1767225600.0,"interval":86400.0,"jitter":2.5}],
+        ["appleStep succeeded: jitter below -1 clamps to -1 (-10%)", {"op":"appleStep","action":"succeeded","state":{"nextRefreshAt":1767225600.0,"retryIndex":0,"retryAt":null,"errorCategory":null,"paused":false},"now":1767225600.0,"interval":86400.0,"jitter":-3.0}],
+        ["appleStep succeeded: null jitter defaults to 0", {"op":"appleStep","action":"succeeded","state":{"nextRefreshAt":1767225600.0,"retryIndex":0,"retryAt":null,"errorCategory":null,"paused":false},"now":1767225600.0,"interval":3600.0,"jitter":null}],
+        ["appleStep failed: failure 1 (retryIndex 0 -> 1, retryAt +60 s)", {"op":"appleStep","action":"failed","state":{"nextRefreshAt":1767225600.0,"retryIndex":0,"retryAt":null,"errorCategory":null,"paused":false},"now":1767225600.0,"interval":86400.0,"category":"refresh","failureKind":"other"}],
+        ["appleStep failed: failure 2 (retryIndex 1 -> 2, retryAt +300 s, keeps future nextRefreshAt)", {"op":"appleStep","action":"failed","state":{"nextRefreshAt":1767312000.0,"retryIndex":1,"retryAt":1767225600.0,"errorCategory":"refresh","paused":false},"now":1767225600.0,"interval":86400.0,"category":"refresh","failureKind":"other"}],
+        ["appleStep failed: failure 3 (retryIndex 2 -> 3, retryAt +1800 s)", {"op":"appleStep","action":"failed","state":{"nextRefreshAt":1767312000.0,"retryIndex":2,"retryAt":1767225600.0,"errorCategory":"refresh","paused":false},"now":1767225600.0,"interval":86400.0,"category":"refresh","failureKind":"other"}],
+        ["appleStep failed: 4th consecutive failure resets retryIndex to 0 and clears retryAt", {"op":"appleStep","action":"failed","state":{"nextRefreshAt":1767312000.0,"retryIndex":3,"retryAt":1767225600.0,"errorCategory":"refresh","paused":false},"now":1767225600.0,"interval":86400.0,"category":"refresh","failureKind":"other"}],
+        ["appleStep failed: approval waits 7200 s on daily interval, resets retryIndex and clears legacy paused", {"op":"appleStep","action":"failed","state":{"nextRefreshAt":1767226200.0,"retryIndex":2,"retryAt":null,"errorCategory":null,"paused":true},"now":1767225600.0,"interval":86400.0,"category":"authorization","failureKind":"approval"}],
+        ["appleStep failed: approval caps wait at shorter 3600 s interval", {"op":"appleStep","action":"failed","state":{"nextRefreshAt":1767225600.0,"retryIndex":0,"retryAt":null,"errorCategory":null,"paused":false},"now":1767225600.0,"interval":3600.0,"category":"authorization","failureKind":"approval"}],
+        ["appleStep failed: clock-ahead nextRefreshAt resets to now + interval", {"op":"appleStep","action":"failed","state":{"nextRefreshAt":1769817600.0,"retryIndex":0,"retryAt":null,"errorCategory":null,"paused":false},"now":1767225600.0,"interval":14400.0,"category":"refresh","failureKind":"other"}],
+        ["appleStep failed: nextRefreshAt within jittered horizon stays untouched", {"op":"appleStep","action":"failed","state":{"nextRefreshAt":1767241440.0,"retryIndex":0,"retryAt":null,"errorCategory":null,"paused":false},"now":1767225600.0,"interval":14400.0,"category":"refresh","failureKind":"other"}],
+        ["appleStep due: prefers retryAt over nextRefreshAt", {"op":"appleStep","action":"due","state":{"nextRefreshAt":1767312000.0,"retryIndex":1,"retryAt":1767225660.0,"errorCategory":"refresh","paused":false},"now":1767225600.0,"interval":86400.0}],
+        ["appleStep due: legacy paused schedule is still due at nextRefreshAt", {"op":"appleStep","action":"due","state":{"nextRefreshAt":1767229200.0,"retryIndex":0,"retryAt":null,"errorCategory":"authorization","paused":true},"now":1767225600.0,"interval":86400.0}],
+        ["appleStep due: clock-ahead schedule clamps dueAt to now", {"op":"appleStep","action":"due","state":{"nextRefreshAt":1769817600.0,"retryIndex":0,"retryAt":null,"errorCategory":"authorization","paused":true},"now":1767225600.0,"interval":86400.0}],
+        ["appleStep due: max jittered schedule within horizon is not clamped", {"op":"appleStep","action":"due","state":{"nextRefreshAt":1767320640.0,"retryIndex":0,"retryAt":null,"errorCategory":null,"paused":false},"now":1767225600.0,"interval":86400.0}]
+    ]"#;
+    serde_json::from_str(CASES).unwrap()
+}
+
+#[test]
+fn managed_refresh_schedule_fixture_matches_the_library() {
+    let mut seen_names = HashSet::new();
+    let mut seen_requests = HashSet::new();
+    let mut expected_cases = Vec::new();
+    for (name, payload) in managed_fixture_cases() {
+        assert!(
+            seen_names.insert(name.clone()),
+            "duplicate fixture case: {name}"
+        );
+        let key = serde_json::to_string(&payload).unwrap();
+        assert!(
+            seen_requests.insert(key),
+            "duplicate payload in fixture: {name}"
+        );
+        let (status, response) = call("managedRefreshSchedule", payload.clone());
+        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {response}");
+        assert_eq!(response["schemaVersion"], 1, "{name}: {response}");
+        expected_cases.push(json!({"name": name, "payload": payload, "response": response}));
+    }
+
+    // Spot-check critical semantics directly so broken math cannot silently pin wrong goldens.
+    let by_name = |target: &str| -> &Value {
+        &expected_cases
+            .iter()
+            .find(|case| case["name"] == target)
+            .unwrap()["response"]
+    };
+    assert_eq!(
+        by_name("retryDelay cap: 4th consecutive failure caps at 1800 s")["delay"],
+        json!(1800.0)
+    );
+    assert_eq!(
+        by_name("retryDelay reset: 4th consecutive failure resets retryIndex to 0 with null delay"),
+        &json!({"schemaVersion": 1, "delay": null, "nextFailures": 0, "nextRetryIndex": 0})
+    );
+    let apple_4th = &by_name(
+        "appleStep failed: 4th consecutive failure resets retryIndex to 0 and clears retryAt",
+    )["state"];
+    assert_eq!(apple_4th["retryIndex"], json!(0));
+    assert_eq!(apple_4th["retryAt"], Value::Null);
+    let clock_back =
+        by_name("clockCheck: 1 s past longest plus 3600 s grace is due and clamped to now");
+    assert_eq!(clock_back["due"], json!(true));
+    assert_eq!(clock_back["effectiveAt"], json!(1_767_225_600.0));
+
+    let expected_text = format_managed_fixture(MANAGED_FIXTURE_ABOUT, &expected_cases);
+    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
+        std::fs::write(MANAGED_FIXTURE, &expected_text).unwrap();
+    }
+
+    let committed_text = std::fs::read_to_string(MANAGED_FIXTURE).expect(
+        "missing fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain managed_refresh_schedule_fixture",
+    );
+    let committed: Value = serde_json::from_str(&committed_text).unwrap();
+    let committed_cases = committed["cases"].as_array().unwrap();
+    assert_eq!(
+        committed_cases.len(),
+        expected_cases.len(),
+        "stale fixture case count: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain managed_refresh_schedule_fixture"
+    );
+    for (committed_case, expected_case) in committed_cases.iter().zip(&expected_cases) {
+        let name = expected_case["name"].as_str().unwrap();
+        assert_eq!(
+            committed_case, expected_case,
+            "stale fixture case '{name}': run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain managed_refresh_schedule_fixture"
+        );
+        let (status, actual) = call("managedRefreshSchedule", committed_case["payload"].clone());
+        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {actual}");
+        assert_eq!(actual, committed_case["response"], "{name}");
+    }
+    assert_eq!(
+        committed_text.replace("\r\n", "\n"),
+        expected_text,
+        "stale fixture formatting: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain managed_refresh_schedule_fixture"
+    );
+}
+
+#[test]
+fn managed_refresh_schedule_is_shift_invariant() {
+    fn shift(value: &mut Value, offset: f64) {
+        for key in [
+            "now",
+            "at",
+            "effectiveAt",
+            "existingAt",
+            "retryAt",
+            "existingNextAt",
+            "nextRefreshAt",
+            "dueAt",
+        ] {
+            if let Some(time) = value.get(key).and_then(Value::as_f64) {
+                value[key] = json!(time - offset);
+            }
+        }
+        if let Some(state) = value.get_mut("state") {
+            shift(state, offset);
+        }
+    }
+
+    let committed: Value =
+        serde_json::from_str(&std::fs::read_to_string(MANAGED_FIXTURE).unwrap()).unwrap();
+    for case in committed["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let Some(offset) = case["payload"].get("now").and_then(Value::as_f64) else {
+            continue;
+        };
+        let mut payload = case["payload"].clone();
+        shift(&mut payload, offset);
+        let mut expect = case["response"].clone();
+        shift(&mut expect, offset);
+        let (status, reply) = call("managedRefreshSchedule", payload);
+        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {reply}");
+        assert_subset(name, "", &expect, &reply);
+    }
+}
+
+#[test]
+fn managed_refresh_schedule_rejects_invalid_positional_and_non_finite_payloads() {
+    for payload in [
+        // Positional JSON arrays and non-objects (top-level and nested `state` struct).
+        json!(["retryDelay", 1, "cap"]),
+        json!(["clockCheck", 100.0, 100.0, 86_400.0]),
+        json!(null),
+        json!(42),
+        json!("retryDelay"),
+        json!({"op": "appleStep", "action": "due", "state": [1000.0, 0, null, null, false], "now": 1000.0, "interval": 3600.0}),
+        json!({"op": "appleStep", "action": "due", "state": null, "now": 1000.0, "interval": 3600.0}),
+        // Unknown ops, unknown fields, object-shaped enums, missing required fields, and invalid bounds.
+        json!({"op": "unknown"}),
+        json!({"op": "retryDelay", "failures": 1, "mode": "bogus"}),
+        json!({"op": "retryDelay", "failures": 1, "mode": {"cap": null}}),
+        json!({"op": "retryDelay", "failures": 1, "extra": true}),
+        json!({"op": "retryDelay"}),
+        json!({"op": "clockCheck", "now": 100.0, "longest": -1.0}),
+        json!({"op": "clockCheck", "now": "NaN", "longest": 100.0}),
+        json!({"op": "interval", "seconds": 100.0}),
+        json!({"op": "approvalWait", "now": 100.0, "interval": -1.0}),
+        json!({"op": "managedOutcome", "now": 100.0, "interval": -1.0, "failed": true, "previousFailures": 0, "hasApprovalRequired": false, "preserveExistingApproval": false}),
+        // Missing required scheduling state fields must never silently default.
+        json!({"op": "managedOutcome", "now": 100.0, "interval": 86_400.0, "failed": true, "hasApprovalRequired": false, "preserveExistingApproval": false}),
+        json!({"op": "managedOutcome", "now": 100.0, "interval": 86_400.0, "failed": true, "previousFailures": 3, "existingNextAt": 110.0, "preserveExistingApproval": true}),
+        json!({"op": "managedOutcome", "now": 100.0, "interval": 86_400.0, "failed": true, "previousFailures": 3, "existingNextAt": 110.0, "hasApprovalRequired": true}),
+        json!({"op": "appleStep", "action": "failed", "state": {"nextRefreshAt": 100.0, "paused": false}, "now": 100.0, "interval": 3600.0, "category": "refresh", "failureKind": "other"}),
+        json!({"op": "appleStep", "action": "failed", "state": {"nextRefreshAt": 100.0, "retryIndex": 3}, "now": 100.0, "interval": 3600.0, "category": "refresh", "failureKind": "other"}),
+        json!({"op": "appleStep", "action": {"due": null}, "state": {"nextRefreshAt": 100.0, "retryIndex": 0, "paused": false}, "now": 100.0, "interval": 3600.0}),
+        json!({"op": "appleStep", "action": "failed", "state": {"nextRefreshAt": 100.0, "retryIndex": 0, "paused": false}, "now": 100.0, "interval": 3600.0, "category": "refresh", "failureKind": {"approval": null}}),
+        json!({"op": "appleStep", "action": "failed", "state": {"nextRefreshAt": 100.0, "retryIndex": 0, "paused": false}, "now": 100.0, "interval": 3600.0, "failureKind": "other"}),
+        json!({"op": "appleStep", "action": "failed", "state": {"nextRefreshAt": 100.0, "retryIndex": 0, "paused": false}, "now": 100.0, "interval": 3600.0, "category": "refresh"}),
+        json!({"op": "appleStep", "action": "due", "state": {"nextRefreshAt": 100.0, "retryIndex": 0, "paused": false, "extra": 1}, "now": 100.0, "interval": 3600.0}),
+        json!({"op": "appleStep", "action": "due", "state": {"nextRefreshAt": 100.0, "retryIndex": 0, "paused": false}, "now": 100.0, "interval": -10.0}),
+    ] {
+        let (status, reply) = call("managedRefreshSchedule", payload.clone());
+        assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{payload}: {reply}");
+    }
+    for raw in [
+        r#"{"schemaVersion":1,"operation":"managedRefreshSchedule","payload":{"op":"clockCheck","now":1e309,"longest":100}}"#,
+        r#"{"schemaVersion":1,"operation":"managedRefreshSchedule","payload":{"op":"clockCheck","at":100,"now":1e308,"longest":1e308}}"#,
+    ] {
+        let (status, reply) = call_raw(raw);
+        assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{reply}");
+    }
+    let base = AppleScheduleState {
+        next_refresh_at: 1000.0,
+        retry_index: 0,
+        retry_at: None,
+        error_category: None,
+        paused: false,
+    };
+    assert_eq!(
+        managed_refresh_schedule(ManagedScheduleRequest::ClockCheck {
+            at: Some(f64::NAN),
+            now: 1000.0,
+            longest: 86_400.0
+        }),
+        Ok(json!({"schemaVersion": 1, "due": false, "effectiveAt": null}))
+    );
+    assert_eq!(
+        managed_refresh_schedule(ManagedScheduleRequest::ClockCheck {
+            at: Some(1000.0),
+            now: f64::NAN,
+            longest: 86_400.0
+        }),
+        Err(SubscriptionError::Invalid("now"))
+    );
+    assert_eq!(
+        managed_refresh_schedule(ManagedScheduleRequest::ClockCheck {
+            at: Some(1000.0),
+            now: 1000.0,
+            longest: f64::INFINITY
+        }),
+        Err(SubscriptionError::Invalid("longest"))
+    );
+    assert_eq!(
+        managed_refresh_schedule(ManagedScheduleRequest::Interval {
+            seconds: Some(f64::NAN),
+            default_seconds: 14_400.0
+        }),
+        Ok(json!({"schemaVersion": 1, "seconds": 14_400.0}))
+    );
+    assert_eq!(
+        managed_refresh_schedule(ManagedScheduleRequest::Interval {
+            seconds: Some(1000.0),
+            default_seconds: f64::INFINITY
+        }),
+        Err(SubscriptionError::Invalid("defaultSeconds"))
+    );
+    assert_eq!(
+        managed_refresh_schedule(ManagedScheduleRequest::AppleStep {
+            action: AppleStepAction::Succeeded,
+            state: base.clone(),
+            now: 1000.0,
+            interval: 3600.0,
+            jitter: Some(f64::NAN),
+            category: None,
+            failure_kind: None,
+        })
+        .unwrap()["state"]["nextRefreshAt"],
+        json!(4600.0)
+    );
+    assert_eq!(
+        managed_refresh_schedule(ManagedScheduleRequest::AppleStep {
+            action: AppleStepAction::Failed,
+            state: AppleScheduleState {
+                next_refresh_at: f64::INFINITY,
+                ..base
+            },
+            now: 1000.0,
+            interval: 3600.0,
+            jitter: None,
+            category: Some("refresh".into()),
+            failure_kind: Some(AppleFailureKind::Other),
+        }),
+        Err(SubscriptionError::Invalid("nextRefreshAt"))
+    );
 }

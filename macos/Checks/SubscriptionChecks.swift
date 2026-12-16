@@ -839,6 +839,94 @@ struct SubscriptionChecks {
       try expect(routes.dueManagedSources().isEmpty && routes.nextManagedDate() == clockNow.addingTimeInterval(7200),
         "a list that needed approval was not retried in two hours")
     }
+    try check("managedRefreshSchedule golden fixture replays through RefreshSchedule including 4th failure reset vs cap") {
+      let fixtureURL = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        .appendingPathComponent("native/elarni-domain/tests/fixtures/managed_refresh_schedule.json")
+      let fixture = try JSONSerialization.jsonObject(with: Data(contentsOf: fixtureURL)) as! [String: Any]
+      let cases = fixture["cases"] as! [[String: Any]]
+      try expect(cases.count >= 40, "managed_refresh_schedule fixture too small")
+      func approx(_ lhs: Double?, _ rhs: Double?) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil): return true
+        case let (a?, b?): return abs(a - b) < 0.001
+        default: return false
+        }
+      }
+      var sawCapFourth = false
+      var sawResetFourth = false
+      var sawAppleFourth = false
+      for entry in cases {
+        let name = entry["name"] as! String
+        let payload = entry["payload"] as! [String: Any]
+        let expected = entry["response"] as! [String: Any]
+        let live = try RoutingDomainDecoder.request("managedRefreshSchedule", payload: payload)
+        try expect(live["schemaVersion"] as? Int == 1, "\(name): schemaVersion")
+        switch payload["op"] as! String {
+        case "retryDelay":
+          let failures = payload["failures"] as! Int
+          let mode = payload["mode"] as? String ?? "cap"
+          try expect(approx(live["delay"] as? Double, expected["delay"] as? Double), "\(name): delay")
+          if mode == "cap" && failures == 4 {
+            try expect(approx(live["delay"] as? Double, 1800), "\(name): cap 4th")
+            sawCapFourth = true
+          }
+          if mode == "reset" && failures == 4 {
+            try expect(live["delay"] is NSNull && (live["nextRetryIndex"] as? Int) == 0, "\(name): reset 4th")
+            sawResetFourth = true
+          }
+        case "interval":
+          let got = RefreshSchedule.interval(payload["seconds"] as? Double, default: payload["defaultSeconds"] as! Double)
+          try expect(approx(got, expected["seconds"] as? Double), "\(name): interval")
+        case "clockCheck":
+          let now = Date(timeIntervalSince1970: payload["now"] as! Double)
+          let at = (payload["at"] as? Double).map { Date(timeIntervalSince1970: $0) }
+          let got = RefreshSchedule.deadline(at, now: now, longest: payload["longest"] as! Double)
+          try expect(approx(got?.timeIntervalSince1970, expected["effectiveAt"] as? Double), "\(name): deadline")
+        case "appleStep":
+          let now = Date(timeIntervalSince1970: payload["now"] as! Double)
+          let interval = payload["interval"] as! Double
+          let raw = payload["state"] as! [String: Any]
+          var schedule = RefreshSchedule(
+            nextRefreshAt: Date(timeIntervalSince1970: raw["nextRefreshAt"] as! Double),
+            retryIndex: raw["retryIndex"] as? Int ?? 0,
+            retryAt: (raw["retryAt"] as? Double).map { Date(timeIntervalSince1970: $0) },
+            errorCategory: raw["errorCategory"] as? String,
+            paused: raw["paused"] as? Bool ?? false)
+          switch payload["action"] as! String {
+          case "due":
+            let got = schedule.due(now: now, interval: interval)
+            try expect(approx(got?.timeIntervalSince1970, expected["dueAt"] as? Double), "\(name): dueAt")
+          case "succeeded":
+            schedule.succeeded(now: now, interval: interval, jitter: (payload["jitter"] as? Double) ?? .nan)
+            let want = expected["state"] as! [String: Any]
+            try expect(approx(schedule.nextRefreshAt.timeIntervalSince1970, want["nextRefreshAt"] as? Double)
+              && schedule.retryIndex == (want["retryIndex"] as! Int)
+              && approx(schedule.retryAt?.timeIntervalSince1970, want["retryAt"] as? Double)
+              && schedule.errorCategory == (want["errorCategory"] as? String)
+              && schedule.paused == (want["paused"] as! Bool), "\(name): succeeded")
+          case "failed":
+            let kind: RefreshSchedule.Failure = (payload["failureKind"] as! String) == "approval" ? .approval : .other
+            schedule.failed(now: now, interval: interval, category: payload["category"] as! String, failure: kind)
+            let want = expected["state"] as! [String: Any]
+            try expect(approx(schedule.nextRefreshAt.timeIntervalSince1970, want["nextRefreshAt"] as? Double)
+              && schedule.retryIndex == (want["retryIndex"] as! Int)
+              && approx(schedule.retryAt?.timeIntervalSince1970, want["retryAt"] as? Double)
+              && schedule.errorCategory == (want["errorCategory"] as? String)
+              && schedule.paused == (want["paused"] as! Bool), "\(name): failed")
+            if (raw["retryIndex"] as? Int) == 3 && kind == .other {
+              try expect(schedule.retryIndex == 0 && schedule.retryAt == nil, "\(name): apple 4th failure reset")
+              sawAppleFourth = true
+            }
+          default: break
+          }
+        default: break
+        }
+      }
+      try expect(sawCapFourth && sawResetFourth && sawAppleFourth, "missing 4th consecutive failure parity cases")
+      try expect(RefreshSchedule.interval(.nan, default: 3600) == 3600 && RefreshSchedule.interval(.infinity, default: 3600) == 3600,
+        "non-finite interval did not fall back")
+    }
     try check("Connect downloads the lists the selected profile never downloaded, unless they wait for approval") {
       let routes = try RoutingStore(directory: directory.appendingPathComponent("managed-missing"))
       try routes.importProvider(#"{"Name":"Managed fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["full:example.com"]}"#,

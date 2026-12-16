@@ -316,6 +316,40 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                 ),
             }
         }
+        "managedRefreshSchedule" => {
+            // Guard top-level payload, nested struct fields, and string enum discriminants so
+            // serde never accepts positional JSON arrays or externally-tagged enum objects.
+            let valid_shape = envelope.payload.as_object().is_some_and(|fields| {
+                fields.get("op").is_some_and(Value::is_string)
+                    && fields.get("mode").is_none_or(Value::is_string)
+                    && fields.get("action").is_none_or(Value::is_string)
+                    && fields
+                        .get("failureKind")
+                        .is_none_or(|value| value.is_null() || value.is_string())
+                    && fields.get("state").is_none_or(Value::is_object)
+            });
+            if !valid_shape {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": "invalid managed refresh schedule payload"}),
+                );
+            }
+            let Ok(payload) = serde_json::from_value::<crate::subscription::ManagedScheduleRequest>(
+                envelope.payload,
+            ) else {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": "invalid managed refresh schedule payload"}),
+                );
+            };
+            match crate::subscription::managed_refresh_schedule(payload) {
+                Ok(reply) => (ELARNI_STATUS_OK, reply),
+                Err(error) => (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": error.to_string()}),
+                ),
+            }
+        }
         "subscriptionMerge" => {
             let Ok(payload) =
                 serde_json::from_value::<crate::subscription::MergeRequest>(envelope.payload)

@@ -21,6 +21,9 @@ const MIN_DELAY: f64 = 900.0;
 const MAX_DELAY: f64 = 604_800.0;
 const RETRY_DELAYS: [f64; 3] = [60.0, 300.0, 1800.0];
 const APPROVAL_WAIT: f64 = 7200.0;
+const CLOCK_DRIFT_GRACE: f64 = 3600.0;
+const DEFAULT_MANAGED_INTERVAL: f64 = 86_400.0;
+const APPLE_JITTER_SHARE: f64 = 0.1;
 const DEFAULT_HOURS: i64 = 4;
 /// Answers that a retry within minutes cannot change: the provider or the user must act.
 const WAIT_INTERVAL_CODES: [&str; 6] = [
@@ -187,7 +190,7 @@ pub fn schedule(request: ScheduleRequest) -> Result<Value, SubscriptionError> {
         }
         "next" => Ok(json!({"at": next_refresh(&state, interval, now)})),
         "due" => {
-            let horizon = clamp_delay(interval * 1.1) + 3600.0;
+            let horizon = clamp_delay(interval * 1.1) + CLOCK_DRIFT_GRACE;
             let due = request
                 .at
                 .is_some_and(|at| at.is_finite() && (at <= now || at > now + horizon));
@@ -1012,4 +1015,288 @@ pub fn subscription_fetch_options(
         fetch_options,
         transport_validation,
     })
+}
+
+fn default_managed_interval() -> f64 {
+    DEFAULT_MANAGED_INTERVAL
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum RetryMode {
+    #[default]
+    Cap,
+    Reset,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum AppleStepAction {
+    Succeeded,
+    Failed,
+    Due,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum AppleFailureKind {
+    Approval,
+    Other,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AppleScheduleState {
+    pub next_refresh_at: f64,
+    pub retry_index: u32,
+    #[serde(default)]
+    pub retry_at: Option<f64>,
+    #[serde(default)]
+    pub error_category: Option<String>,
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
+pub enum ManagedScheduleRequest {
+    #[serde(rename_all = "camelCase")]
+    RetryDelay {
+        failures: u32,
+        #[serde(default)]
+        mode: RetryMode,
+    },
+    #[serde(rename_all = "camelCase")]
+    ClockCheck {
+        #[serde(default)]
+        at: Option<f64>,
+        now: f64,
+        longest: f64,
+    },
+    #[serde(rename_all = "camelCase")]
+    Interval {
+        #[serde(default)]
+        seconds: Option<f64>,
+        default_seconds: f64,
+    },
+    #[serde(rename_all = "camelCase")]
+    ApprovalWait {
+        now: f64,
+        #[serde(default = "default_managed_interval")]
+        interval: f64,
+        #[serde(default)]
+        existing_at: Option<f64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    ManagedOutcome {
+        now: f64,
+        #[serde(default = "default_managed_interval")]
+        interval: f64,
+        failed: bool,
+        previous_failures: u32,
+        #[serde(default)]
+        existing_next_at: Option<f64>,
+        has_approval_required: bool,
+        preserve_existing_approval: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    AppleStep {
+        action: AppleStepAction,
+        state: AppleScheduleState,
+        now: f64,
+        interval: f64,
+        #[serde(default)]
+        jitter: Option<f64>,
+        #[serde(default)]
+        category: Option<String>,
+        #[serde(default)]
+        failure_kind: Option<AppleFailureKind>,
+    },
+}
+
+fn retry_step(failures: u32, mode: RetryMode) -> (Option<f64>, u32) {
+    match mode {
+        RetryMode::Cap => {
+            let index = (failures.saturating_sub(1) as usize).min(RETRY_DELAYS.len() - 1);
+            (Some(RETRY_DELAYS[index]), failures)
+        }
+        RetryMode::Reset => {
+            let attempt = failures.max(1) as usize;
+            if attempt <= RETRY_DELAYS.len() {
+                (Some(RETRY_DELAYS[attempt - 1]), attempt as u32)
+            } else {
+                (None, 0)
+            }
+        }
+    }
+}
+
+fn clock_check(at: Option<f64>, now: f64, longest: f64) -> (bool, Option<f64>) {
+    let Some(at) = at.filter(|at| at.is_finite()) else {
+        return (false, None);
+    };
+    if at > now + longest + CLOCK_DRIFT_GRACE {
+        (true, Some(now))
+    } else {
+        (at <= now, Some(at))
+    }
+}
+
+fn approval_wait_at(now: f64, interval: f64, existing_at: Option<f64>) -> f64 {
+    let base = now + APPROVAL_WAIT.min(interval);
+    match existing_at {
+        Some(at) if at.is_finite() && at > base => at,
+        _ => base,
+    }
+}
+
+fn require_finite(value: f64, field: &'static str) -> Result<f64, SubscriptionError> {
+    value
+        .is_finite()
+        .then_some(value)
+        .ok_or(SubscriptionError::Invalid(field))
+}
+
+fn require_span(value: f64, bound: f64, field: &'static str) -> Result<f64, SubscriptionError> {
+    (value.is_finite() && value >= 0.0 && bound.is_finite())
+        .then_some(value)
+        .ok_or(SubscriptionError::Invalid(field))
+}
+
+/// Pure scheduling transitions for managed routing lists and geodata (kept separate from
+/// [`schedule`] / `"subscriptionSchedule"`).
+pub fn managed_refresh_schedule(
+    request: ManagedScheduleRequest,
+) -> Result<Value, SubscriptionError> {
+    match request {
+        ManagedScheduleRequest::RetryDelay { failures, mode } => {
+            let (delay, next) = retry_step(failures, mode);
+            Ok(match mode {
+                RetryMode::Cap => json!({"schemaVersion": 1, "delay": delay, "nextFailures": next}),
+                RetryMode::Reset => json!({"schemaVersion": 1, "delay": delay,
+                    "nextFailures": next, "nextRetryIndex": next}),
+            })
+        }
+        ManagedScheduleRequest::ClockCheck { at, now, longest } => {
+            require_finite(now, "now")?;
+            require_span(longest, now + longest + CLOCK_DRIFT_GRACE, "longest")?;
+            let (due, effective_at) = clock_check(at, now, longest);
+            Ok(json!({"schemaVersion": 1, "due": due, "effectiveAt": effective_at}))
+        }
+        ManagedScheduleRequest::Interval {
+            seconds,
+            default_seconds,
+        } => {
+            require_finite(default_seconds, "defaultSeconds")?;
+            let resolved = seconds
+                .filter(|v| v.is_finite())
+                .map_or(default_seconds, clamp_delay);
+            Ok(json!({"schemaVersion": 1, "seconds": resolved}))
+        }
+        ManagedScheduleRequest::ApprovalWait {
+            now,
+            interval,
+            existing_at,
+        } => {
+            require_finite(now, "now")?;
+            require_span(interval, now + APPROVAL_WAIT.min(interval), "interval")?;
+            let retry_at = approval_wait_at(now, interval, existing_at);
+            Ok(json!({"schemaVersion": 1, "retryAt": retry_at}))
+        }
+        ManagedScheduleRequest::ManagedOutcome {
+            now,
+            interval,
+            failed,
+            previous_failures,
+            existing_next_at,
+            has_approval_required,
+            preserve_existing_approval,
+        } => {
+            require_finite(now, "now")?;
+            require_span(interval, now + interval, "interval")?;
+            let failures = if failed {
+                previous_failures.saturating_add(1)
+            } else {
+                0
+            };
+            let delay = if failed {
+                retry_step(failures, RetryMode::Cap).0.unwrap()
+            } else {
+                interval
+            };
+            let computed = require_finite(now + delay, "now")?;
+            let keep = has_approval_required
+                && existing_next_at.is_some_and(|prev| {
+                    prev.is_finite()
+                        && prev <= now + interval
+                        && (preserve_existing_approval || prev > computed)
+                });
+            let next_refresh_at = if keep {
+                existing_next_at.unwrap()
+            } else {
+                computed
+            };
+            Ok(json!({"schemaVersion": 1, "failures": failures, "nextRefreshAt": next_refresh_at}))
+        }
+        ManagedScheduleRequest::AppleStep {
+            action,
+            mut state,
+            now,
+            interval,
+            jitter,
+            category,
+            failure_kind,
+        } => {
+            require_finite(now, "now")?;
+            let longest = interval * (1.0 + APPLE_JITTER_SHARE);
+            require_span(interval, now + longest + CLOCK_DRIFT_GRACE, "interval")?;
+            require_finite(state.next_refresh_at, "nextRefreshAt")?;
+            if let Some(at) = state.retry_at {
+                require_finite(at, "retryAt")?;
+            }
+            match action {
+                AppleStepAction::Due => {
+                    let target = state.retry_at.unwrap_or(state.next_refresh_at);
+                    let (_, due_at) = clock_check(Some(target), now, longest);
+                    Ok(json!({"schemaVersion": 1, "dueAt": due_at}))
+                }
+                AppleStepAction::Succeeded => {
+                    let bounded = jitter
+                        .filter(|v| v.is_finite())
+                        .map_or(0.0, |v| v.clamp(-1.0, 1.0));
+                    state.next_refresh_at = now + interval * (1.0 + APPLE_JITTER_SHARE * bounded);
+                    state.retry_index = 0;
+                    state.retry_at = None;
+                    state.error_category = None;
+                    state.paused = false;
+                    Ok(json!({"schemaVersion": 1, "state": state}))
+                }
+                AppleStepAction::Failed => {
+                    let category = category.ok_or(SubscriptionError::Invalid("category"))?;
+                    let kind = failure_kind.ok_or(SubscriptionError::Invalid("failureKind"))?;
+                    if clock_check(Some(state.next_refresh_at), now, longest)
+                        .1
+                        .unwrap_or(now)
+                        <= now
+                    {
+                        state.next_refresh_at = now + interval;
+                    }
+                    state.error_category = Some(category);
+                    state.paused = false;
+                    match kind {
+                        AppleFailureKind::Approval => {
+                            state.retry_at = Some(approval_wait_at(now, interval, None));
+                            state.retry_index = 0;
+                        }
+                        AppleFailureKind::Other => {
+                            let (delay, next) =
+                                retry_step(state.retry_index.saturating_add(1), RetryMode::Reset);
+                            state.retry_at = delay.map(|s| now + s);
+                            state.retry_index = next;
+                        }
+                    }
+                    Ok(json!({"schemaVersion": 1, "state": state}))
+                }
+            }
+        }
+    }
 }

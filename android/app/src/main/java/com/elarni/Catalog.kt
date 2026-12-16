@@ -543,7 +543,8 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
     fun refreshManaged(id: String, sourceId: String = "", onlyMissing: Boolean = false, time: Double = now(),
         fetch: (String, String) -> String = { r, u -> String(Base64.decode(resource(r, u, "domains").getString("body"), Base64.DEFAULT), Charsets.UTF_8) },
         parse: (String, String) -> JSONArray = { t, m -> Native.domain("parseManagedDomains", obj("text" to t, "matchMode" to m)).getJSONArray("domains") },
-        merge: (JSONObject, JSONObject) -> JSONObject = { p, l -> Native.domain("mergeManagedRouting", obj("profile" to p, "lists" to l)).getJSONObject("routeModel") }) {
+        merge: (JSONObject, JSONObject) -> JSONObject = { p, l -> Native.domain("mergeManagedRouting", obj("profile" to p, "lists" to l)).getJSONObject("routeModel") },
+        domain: (String, JSONObject) -> JSONObject = Native::domain) {
         val route = route(id); val profile = route.getJSONObject("profile"); val all = profile.objects("ManagedSources"); val previous = route.mapObject("lists")
         val waiting = managedApprovalRequired(route).filterTo(mutableSetOf()) { url -> all.any { it.string("url") == url } }
         val sources = if (sourceId.isNotEmpty()) all.filter { it.string("id") == sourceId }
@@ -568,12 +569,24 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         route.put("managedApprovalRequired", JSONArray(waiting.sorted()))
         if (sourceId.isNotEmpty()) { if (waiting.isEmpty()) route.put("managedError", JSONObject.NULL); return }
         if (onlyMissing && error == null && waiting.isNotEmpty()) { route.put("managedError", "approval_required"); return }
-        val failures = if (error == null) 0 else route.optInt("managedFailures") + 1
-        val computed = time + if (error == null) 86400 else retryDelay(failures)
-        val existing = route.optDouble("nextManagedRefreshAt", Double.NaN)
-        val keepExisting = waiting.isNotEmpty() && !existing.isNaN() && existing <= time + 86400 && (onlyMissing || existing > computed)
-        val next = if (keepExisting) existing else computed
-        route.put("managedError", error ?: JSONObject.NULL).put("managedFailures", failures).put("nextManagedRefreshAt", next)
+        val existing = if (route.isNull("nextManagedRefreshAt")) null
+            else route.optDouble("nextManagedRefreshAt", Double.NaN).takeIf { it.isFinite() }
+        val outcome = managedRefreshSchedule(
+            obj(
+                "op" to "managedOutcome",
+                "now" to time,
+                "interval" to 86400.0,
+                "failed" to (error != null),
+                "previousFailures" to route.optInt("managedFailures").coerceAtLeast(0),
+                "existingNextAt" to existing,
+                "hasApprovalRequired" to waiting.isNotEmpty(),
+                "preserveExistingApproval" to onlyMissing,
+            ),
+            domain,
+        )
+        route.put("managedError", error ?: JSONObject.NULL)
+            .put("managedFailures", outcome.getInt("failures"))
+            .put("nextManagedRefreshAt", outcome.getDouble("nextRefreshAt"))
     }
     /** With a stored copy's [validators] (etag, lastModified) the reply may be notModified, with no body.
      *  A geofile goes to [destination] as it arrives, and the reply has its size instead of a body. */
@@ -1027,20 +1040,31 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             }
             return moved
         }
-        // Managed lists and geodata retry a failed refresh after 60, 300, then 1800 s; subscriptions follow the shared schedule.
-        fun retryDelay(failures: Int) = listOf(60, 300, 1800)[(failures - 1).coerceIn(0, 2)]
+        /** Managed-list and geodata scheduling via Rust `managedRefreshSchedule` (kept separate from `subscriptionSchedule`). */
+        fun managedRefreshSchedule(payload: JSONObject, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject {
+            val reply = domain("managedRefreshSchedule", payload)
+            if (reply.opt("schemaVersion") != 1) throw AppFailure("native_unavailable")
+            return reply
+        }
+        fun retryDelay(failures: Int, domain: (String, JSONObject) -> JSONObject = Native::domain): Int =
+            managedRefreshSchedule(obj("op" to "retryDelay", "failures" to failures.coerceAtLeast(0), "mode" to "cap"), domain)
+                .getDouble("delay").toInt()
+        fun approvalWait(time: Double, interval: Double = 86400.0, existingAt: Double? = null,
+            domain: (String, JSONObject) -> JSONObject = Native::domain): Double =
+            managedRefreshSchedule(obj("op" to "approvalWait", "now" to time, "interval" to interval,
+                "existingAt" to existingAt?.takeIf { it.isFinite() }), domain).getDouble("retryAt")
         fun managedApprovalRequired(route: JSONObject): Set<String> = route.strings("managedApprovalRequired").filter(String::isNotEmpty).toSet()
         fun missingManagedSourcesOnStart(route: JSONObject): List<String> = route.mapObject("profile").objects("ManagedSources")
             .filter { !route.mapObject("lists").has(it.string("id")) && it.string("url") !in managedApprovalRequired(route) }.map { it.string("id") }
         fun needsManagedFetchOnStart(route: JSONObject): Boolean = missingManagedSourcesOnStart(route).isNotEmpty()
         /** Records that a managed list on [route] needs user approval, preserving at least a two-hour retry backoff. */
-        fun markManagedApprovalRequired(route: JSONObject, url: String, time: Double = now()) {
+        fun markManagedApprovalRequired(route: JSONObject, url: String, time: Double = now(),
+            domain: (String, JSONObject) -> JSONObject = Native::domain) {
             val waiting = managedApprovalRequired(route).toMutableSet().apply { if (url.isNotEmpty()) add(url) }
             route.put("managedApprovalRequired", JSONArray(waiting.sorted())).put("managedError", "approval_required")
-            val retryAt = time + 7200
-            if (route.isNull("nextManagedRefreshAt") || route.optDouble("nextManagedRefreshAt") < retryAt) {
-                route.put("nextManagedRefreshAt", retryAt)
-            }
+            val existing = if (route.isNull("nextManagedRefreshAt")) null
+                else route.optDouble("nextManagedRefreshAt", Double.NaN).takeIf { it.isFinite() }
+            route.put("nextManagedRefreshAt", approvalWait(time, existingAt = existing, domain = domain))
         }
         fun clearManagedApprovalRequired(route: JSONObject, url: String) {
             val waiting = managedApprovalRequired(route).toMutableSet().apply { remove(url) }
@@ -1055,9 +1079,10 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
                 if (kept.isEmpty()) route.put("managedError", JSONObject.NULL).put("managedFailures", 0) else route.put("managedError", "approval_required")
             }
         }
-        /** Whether a refresh stored for [at] is due at [time]. [longest] is the furthest ahead its schedule writes a time; one further
-         *  away than that, and an hour for a clock corrected by minutes, was written under a clock since set back and would take years. */
-        fun refreshDue(at: Double, time: Double, longest: Double) = at <= time || at > time + longest + 3600
+        /** Whether a refresh stored for [at] is due at [time] via Rust `managedRefreshSchedule` `clockCheck`. */
+        fun refreshDue(at: Double, time: Double, longest: Double, domain: (String, JSONObject) -> JSONObject = Native::domain): Boolean =
+            managedRefreshSchedule(obj("op" to "clockCheck", "at" to at.takeIf { it.isFinite() }, "now" to time, "longest" to longest), domain)
+                .getBoolean("due")
         /** Validates subscription fetch options and fallback hosts via Rust `subscriptionFetchOptions`. */
         fun validateFetchOptions(
             options: JSONObject,

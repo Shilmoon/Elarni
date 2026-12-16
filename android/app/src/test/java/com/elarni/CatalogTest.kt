@@ -322,12 +322,13 @@ class CatalogTest {
     }
 
     @Test fun refreshWrittenUnderAClockThatWasAheadIsDue() {
+        val domain = CatalogScheduleTest.standInDomain()
         val time = 1_800_000_000.0; val interval = 4 * 3600.0; val longest = interval * 1.1
-        assertTrue("A time that has passed", Catalog.refreshDue(time - 1, time, longest))
-        assertTrue(Catalog.refreshDue(time, time, longest))
-        assertFalse("The furthest time the schedule writes", Catalog.refreshDue(time + longest, time, longest))
-        assertFalse("A clock corrected by minutes", Catalog.refreshDue(time + longest + 3600, time, longest))
-        assertTrue("Written under a clock a year ahead", Catalog.refreshDue(time + 365 * 86400, time, longest))
+        assertTrue("A time that has passed", Catalog.refreshDue(time - 1, time, longest, domain))
+        assertTrue(Catalog.refreshDue(time, time, longest, domain))
+        assertFalse("The furthest time the schedule writes", Catalog.refreshDue(time + longest, time, longest, domain))
+        assertFalse("A clock corrected by minutes", Catalog.refreshDue(time + longest + 3600, time, longest, domain))
+        assertTrue("Written under a clock a year ahead", Catalog.refreshDue(time + 365 * 86400, time, longest, domain))
     }
 
     @Test fun lastSuccessfulServerIsTheLatestCurrentSuccess() {
@@ -423,7 +424,8 @@ class CatalogTest {
     }
 
     @Test fun retryDelayAndCanonicalForm() {
-        assertEquals(listOf(60, 60, 300, 1800, 1800), listOf(0, 1, 2, 3, 9).map(Catalog::retryDelay))
+        val domain = CatalogScheduleTest.standInDomain()
+        assertEquals(listOf(60, 60, 300, 1800, 1800), listOf(0, 1, 2, 3, 9).map { Catalog.retryDelay(it, domain) })
         assertEquals(Catalog.canonical(JSONObject("""{"b":[1,{"y":2,"x":"s"}],"a":null}""")), Catalog.canonical(JSONObject("""{"a":null,"b":[1,{"x":"s","y":2}]}""")))
         assertNotEquals(Catalog.canonical(JSONArray("[1,2]")), Catalog.canonical(JSONArray("[2,1]")))
     }
@@ -497,6 +499,7 @@ class CatalogTest {
     }
 
     @Test fun managedListAwaitingApprovalIsSkippedOnStartAndClearedOnSourceChange() {
+        val domain = CatalogScheduleTest.standInDomain()
         fun source(url: String, id: String = "m1") = obj("id" to id, "url" to url, "destination" to "proxy", "matchMode" to "exact")
         val route = obj(
             "id" to "r1",
@@ -505,7 +508,7 @@ class CatalogTest {
             "nextManagedRefreshAt" to 100.0,
         )
         assertTrue("Missing managed list fetches on start", Catalog.needsManagedFetchOnStart(route))
-        Catalog.markManagedApprovalRequired(route, "https://a.example/list", time = 1000.0)
+        Catalog.markManagedApprovalRequired(route, "https://a.example/list", time = 1000.0, domain = domain)
         assertEquals("approval_required", route.string("managedError"))
         assertEquals(8200.0, route.getDouble("nextManagedRefreshAt"), 0.0)
         assertFalse("Approval-required route is skipped on start", Catalog.needsManagedFetchOnStart(route))
@@ -519,29 +522,30 @@ class CatalogTest {
         assertTrue(Catalog.needsManagedFetchOnStart(route))
 
         // Manual refresh / approval clearing approval wait and populating lists leaves nothing to fetch on start.
-        Catalog.markManagedApprovalRequired(route, "https://b.example/list", time = 1000.0)
+        Catalog.markManagedApprovalRequired(route, "https://b.example/list", time = 1000.0, domain = domain)
         Catalog.clearManagedApprovalRequired(route, "https://b.example/list")
         route.getJSONObject("lists").put("m1", JSONArray(listOf("full:a.example")))
         assertFalse(Catalog.needsManagedFetchOnStart(route))
     }
 
     @Test fun rejectingOneManagedListStillLetsConnectFetchSiblingAndPreservesBackoff() {
+        val domain = CatalogScheduleTest.standInDomain()
         fun source(id: String, url: String) = obj("id" to id, "url" to url, "destination" to "proxy", "matchMode" to "exact")
         val route = obj("id" to "r1", "profile" to obj("ManagedSources" to JSONArray(listOf(source("a", "https://a.example/list"), source("b", "https://b.example/list")))), "lists" to JSONObject(), "nextManagedRefreshAt" to 100.0)
         val catalog = Catalog(obj("profiles" to JSONArray(listOf(route))))
-        Catalog.markManagedApprovalRequired(route, "https://a.example/list", time = 1000.0)
+        Catalog.markManagedApprovalRequired(route, "https://a.example/list", time = 1000.0, domain = domain)
         assertEquals(listOf("b"), Catalog.missingManagedSourcesOnStart(route))
         val fetched = mutableListOf<String>()
-        catalog.refreshManaged("r1", onlyMissing = true, time = 1010.0, fetch = { _, u -> fetched += u; throw AppFailure("fetch_failed") }, parse = { t, _ -> JSONArray(listOf("full:$t")) }, merge = { _, l -> obj("lists" to l) })
+        catalog.refreshManaged("r1", onlyMissing = true, time = 1010.0, fetch = { _, u -> fetched += u; throw AppFailure("fetch_failed") }, parse = { t, _ -> JSONArray(listOf("full:$t")) }, merge = { _, l -> obj("lists" to l) }, domain = domain)
         assertEquals(listOf("https://b.example/list"), fetched)
         assertEquals(8200.0, route.getDouble("nextManagedRefreshAt"), 0.0)
         // A sibling failure just before the approval retry deadline must not postpone it.
         fetched.clear()
-        catalog.refreshManaged("r1", onlyMissing = true, time = 8190.0, fetch = { _, u -> fetched += u; throw AppFailure("fetch_failed") }, parse = { t, _ -> JSONArray(listOf("full:$t")) }, merge = { _, l -> obj("lists" to l) })
+        catalog.refreshManaged("r1", onlyMissing = true, time = 8190.0, fetch = { _, u -> fetched += u; throw AppFailure("fetch_failed") }, parse = { t, _ -> JSONArray(listOf("full:$t")) }, merge = { _, l -> obj("lists" to l) }, domain = domain)
         assertEquals(listOf("https://b.example/list"), fetched)
         assertEquals(8200.0, route.getDouble("nextManagedRefreshAt"), 0.0)
         fetched.clear()
-        catalog.refreshManaged("r1", onlyMissing = true, time = 8195.0, fetch = { _, u -> fetched += u; "b.example" }, parse = { t, _ -> JSONArray(listOf("full:$t")) }, merge = { _, l -> obj("lists" to l) })
+        catalog.refreshManaged("r1", onlyMissing = true, time = 8195.0, fetch = { _, u -> fetched += u; "b.example" }, parse = { t, _ -> JSONArray(listOf("full:$t")) }, merge = { _, l -> obj("lists" to l) }, domain = domain)
         assertEquals(listOf("https://b.example/list"), fetched)
         assertEquals(listOf("full:b.example"), route.mapObject("lists").strings("b"))
         assertFalse(route.mapObject("lists").has("a"))
