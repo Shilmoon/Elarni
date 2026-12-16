@@ -37,22 +37,23 @@ type connEntry struct {
 	closed atomic.Bool
 	// Elarni (moves.go): where the core notes the link's routing; the routeGeneration the link was
 	// routed under; its first destination (for port-53 and family isolation); whether first is a
-	// FakeDNS address and its cached local resolution; the destinations it carries; per-link
-	// FakeDNS/domain forward & reverse translation maps; literal peers noted on a named-first link;
-	// last activity timestamp (for LRU eviction); whether handleInput already finished; and the
-	// association's previous link. Non-atomic fields are guarded by the dispatcher's lock.
-	route     *routing_session.FlowRoute
-	move      uint64
-	first     net.Destination
-	firstFake bool
-	firstReal net.Address
-	peers     map[net.Destination]struct{}
-	real      map[net.Address]net.Address
-	fake      map[udpPeer]net.Address
-	literal   map[udpPeer]struct{}
-	lastUsed  atomic.Int64
-	ended     bool
-	former    *connEntry
+	// FakeDNS address and the authoritative remote reply IP latched when FlowRoute.Resolved() is
+	// nil; the destinations it carries; per-peer FakeDNS/domain forward & reverse translation maps;
+	// literal peers noted on a named-first link; last activity timestamp (for LRU eviction);
+	// whether handleInput already finished; and the association's previous link. Non-atomic fields
+	// are guarded by the dispatcher's lock.
+	route       *routing_session.FlowRoute
+	move        uint64
+	first       net.Destination
+	firstFake   bool
+	remoteFirst net.Address
+	peers       map[net.Destination]struct{}
+	real        map[udpPeer]net.Address
+	fake        map[udpPeer]net.Address
+	literal     map[udpPeer]struct{}
+	lastUsed    atomic.Int64
+	ended       bool
+	former      *connEntry
 }
 
 func (c *connEntry) touch() { c.lastUsed.Store(time.Now().UnixNano()) }
@@ -243,8 +244,34 @@ func (v *Dispatcher) replySource(conn *connEntry, dest, peer net.Destination) ne
 		}
 	}
 	if remoteFirst && (peer.Port == dest.Port || conn.has(net.UDPDestination(dest.Address, peer.Port))) {
+		if conn.remoteFirst != nil {
+			match := peer.Address == conn.remoteFirst
+			v.RUnlock()
+			if match {
+				peer.Address = dest.Address
+			}
+			return peer
+		}
 		v.RUnlock()
-		peer.Address = dest.Address
+		v.Lock()
+		// Recheck secondary peer maps under write lock before latching remoteFirst.
+		if orig, ok := conn.fake[p]; ok {
+			v.Unlock()
+			peer.Address = orig
+			return peer
+		}
+		if _, ok := conn.literal[p]; ok || conn.has(peer) {
+			v.Unlock()
+			return peer
+		}
+		if conn.remoteFirst == nil {
+			conn.remoteFirst = peer.Address
+		}
+		match := peer.Address == conn.remoteFirst
+		v.Unlock()
+		if match {
+			peer.Address = dest.Address
+		}
 		return peer
 	}
 	v.RUnlock()

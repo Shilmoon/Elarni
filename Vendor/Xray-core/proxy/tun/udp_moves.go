@@ -44,12 +44,28 @@ func (u *udpConnectionHandler) currentGen() uint64 {
 	return 0
 }
 
-// familiesCompatible reports whether two address families can share a single outbound UDP socket.
-// Dual-stack sockets (e.g. SOCKS5 associations) keep IPv4 and IPv6 peers on separate flows so a
-// udp4 socket never attempts to write an IPv6 datagram or vice versa.
+// familiesCompatible reports whether two known IP address families can share a single outbound UDP
+// socket. Used as a pre-filter before settlement; post-settlement admission enforces familyAllowsMerge.
 func familiesCompatible(a, b net.AddressFamily) bool {
 	if a.IsIP() && b.IsIP() {
 		return a == b
+	}
+	return true
+}
+
+// familyAllowsMerge enforces authoritative address-family separation: a named flow whose
+// authoritative outbound IP family is still unknown conservatively refuses family-sensitive
+// secondary peers (any IPv4/IPv6 literal or resolved named peer) so they split cleanly instead
+// of risking a mismatch with late FlowRoute.Resolve publication.
+func familyAllowsMerge(flowFamily, peerFamily net.AddressFamily, sameFirstAddr bool) bool {
+	if sameFirstAddr {
+		return true
+	}
+	if !flowFamily.IsIP() {
+		return !peerFamily.IsIP()
+	}
+	if peerFamily.IsIP() {
+		return flowFamily == peerFamily
 	}
 	return true
 }
@@ -59,21 +75,36 @@ func (c *udpConn) isFirstNamed() bool {
 		(c.dst.Address != nil && c.dst.Address.Family().IsDomain())
 }
 
-func (c *udpConn) resolvedFirstLocked(names *fakeNames) net.Address {
+// authoritativeFirstLocked returns the authoritative IP of the flow's first destination: for a
+// literal IP flow, c.dst.Address; for a named (FakeDNS or domain) flow, FlowRoute.Resolved() or
+// the latched remoteFirst reply IP, or nil while unknown. Caller holds names.Lock().
+func (c *udpConn) authoritativeFirstLocked(names *fakeNames) net.Address {
+	if !c.isFirstNamed() {
+		if c.dst.Address != nil && c.dst.Address.Family().IsIP() {
+			return c.dst.Address
+		}
+		return nil
+	}
 	if c.route != nil {
 		if resolved := c.route.Resolved(); resolved != nil && resolved.Family().IsIP() {
 			return resolved
 		}
 	}
-	if names != nil && names.firstReal != nil && names.firstReal.Family().IsIP() {
-		return names.firstReal
+	if names != nil && names.remoteFirst != nil && names.remoteFirst.Family().IsIP() {
+		return names.remoteFirst
 	}
 	return nil
 }
 
-// addressFamily returns the IP family of the flow's resolved endpoint when known, falling back
-// to the flow's first destination family.
+// addressFamily returns the authoritative IP family of the flow when known, or AddressFamilyDomain
+// when the flow started with a named destination whose authoritative outbound IP is not yet known.
 func (c *udpConn) addressFamily() net.AddressFamily {
+	if !c.isFirstNamed() {
+		if c.dst.Address != nil && c.dst.Address.Family().IsIP() {
+			return c.dst.Address.Family()
+		}
+		return net.AddressFamilyDomain
+	}
 	if c.route != nil {
 		if resolved := c.route.Resolved(); resolved != nil && resolved.Family().IsIP() {
 			return resolved.Family()
@@ -81,24 +112,18 @@ func (c *udpConn) addressFamily() net.AddressFamily {
 	}
 	if names := c.names.Load(); names != nil {
 		names.Lock()
-		firstReal := names.firstReal
+		remoteFirst := names.remoteFirst
 		names.Unlock()
-		if firstReal != nil && firstReal.Family().IsIP() {
-			return firstReal.Family()
+		if remoteFirst != nil && remoteFirst.Family().IsIP() {
+			return remoteFirst.Family()
 		}
-	}
-	if c.dst.Address != nil {
-		return c.dst.Address.Family()
 	}
 	return net.AddressFamilyDomain
 }
 
 func (c *udpConn) addressFamilyLocked(names *fakeNames) net.AddressFamily {
-	if resolved := c.resolvedFirstLocked(names); resolved != nil {
-		return resolved.Family()
-	}
-	if c.dst.Address != nil {
-		return c.dst.Address.Family()
+	if addr := c.authoritativeFirstLocked(names); addr != nil && addr.Family().IsIP() {
+		return addr.Family()
 	}
 	return net.AddressFamilyDomain
 }
@@ -205,7 +230,7 @@ func (c *udpConn) takeEstablishedChain(dst net.Destination, isNamed bool, b *buf
 				if dst.Address == flow.dst.Address {
 					queued, retired = flow.enqueue(b)
 				} else {
-					queued, retired = flow.enqueueFor(names, dst.Address, b)
+					queued, retired = flow.enqueueFor(names, dst, b)
 				}
 				names.Unlock()
 				return true, queued, retired
@@ -248,14 +273,15 @@ func (c *udpConn) peersFull() bool {
 
 // conflictsWithLocked reports whether admitting dst (with resolved real IP when isNamed and
 // dst.Address != c.dst.Address) onto flow c would create an ambiguous reverse source mapping
-// with c.dst or any already-admitted peer on c. Caller holds names.Lock().
+// with c.dst or any already-admitted peer on c. Uses only authoritative endpoint state
+// (FlowRoute.Resolved() or latched remoteFirst), never speculative local DNS. Caller holds names.Lock().
 func (c *udpConn) conflictsWithLocked(names *fakeNames, dst net.Destination, real net.Address, isNamed bool) bool {
 	firstIsNamed := c.isFirstNamed()
-	firstReal := c.resolvedFirstLocked(names)
+	firstAddr := c.authoritativeFirstLocked(names)
 	if isNamed {
 		if dst.Address == c.dst.Address {
-			if firstReal != nil {
-				rp := udpPeer{firstReal, dst.Port}
+			if firstAddr != nil {
+				rp := udpPeer{firstAddr, dst.Port}
 				if existing, ok := names.fake[rp]; ok && existing != dst.Address {
 					return true
 				}
@@ -271,6 +297,16 @@ func (c *udpConn) conflictsWithLocked(names *fakeNames, dst net.Destination, rea
 						return true
 					}
 				}
+				for p := range names.literal {
+					if p.port == dst.Port {
+						return true
+					}
+				}
+				for p := range names.peers {
+					if p.port == dst.Port {
+						return true
+					}
+				}
 			}
 			return false
 		}
@@ -282,11 +318,11 @@ func (c *udpConn) conflictsWithLocked(names *fakeNames, dst net.Destination, rea
 			if c.dst.Address == real && c.dst.Port == dst.Port {
 				return true
 			}
-		} else if firstReal == nil {
+		} else if firstAddr == nil {
 			if dst.Port == c.dst.Port || names.alike[udpPeer{c.dst.Address, dst.Port}] {
 				return true
 			}
-		} else if real == firstReal && (dst.Port == c.dst.Port || names.alike[udpPeer{c.dst.Address, dst.Port}]) {
+		} else if real == firstAddr && (dst.Port == c.dst.Port || names.alike[udpPeer{c.dst.Address, dst.Port}]) {
 			return true
 		}
 		if existing, ok := names.fake[rp]; ok && existing != dst.Address {
@@ -301,46 +337,15 @@ func (c *udpConn) conflictsWithLocked(names *fakeNames, dst net.Destination, rea
 		return false
 	}
 	lp := udpPeer{dst.Address, dst.Port}
-	if firstIsNamed && firstReal != nil && dst.Address == firstReal &&
-		(dst.Port == c.dst.Port || names.alike[udpPeer{c.dst.Address, dst.Port}]) {
-		return true
+	if firstIsNamed && (dst.Port == c.dst.Port || names.alike[udpPeer{c.dst.Address, dst.Port}]) {
+		if firstAddr == nil || dst.Address == firstAddr {
+			return true
+		}
 	}
 	if _, ok := names.fake[lp]; ok {
 		return true
 	}
 	return false
-}
-
-// resolveFirstReal resolves flow.dst to its real IP outside u.Lock() when FlowRoute.Resolved()
-// has not yet been populated (e.g. pipelined packets before outbound dial completes).
-func (u *udpConnectionHandler) resolveFirstReal(ctx context.Context, flow *udpConn) net.Address {
-	if flow.route != nil {
-		if resolved := flow.route.Resolved(); resolved != nil && resolved.Family().IsIP() {
-			return resolved
-		}
-	}
-	if !flow.isFirstNamed() {
-		return nil
-	}
-	if names := flow.names.Load(); names != nil {
-		names.Lock()
-		cached := names.firstReal
-		names.Unlock()
-		if cached != nil && cached.Family().IsIP() {
-			return cached
-		}
-	}
-	var resolved net.Address
-	var err error
-	if u.fake != nil && u.real != nil && u.fake(flow.dst.Address) {
-		resolved, err = u.real(ctx, flow.dst.Address)
-	} else if flow.dst.Address != nil && flow.dst.Address.Family().IsDomain() && u.realDomain != nil {
-		resolved, err = u.realDomain(ctx, flow.dst.Address, net.AddressFamilyDomain)
-	}
-	if err != nil || resolved == nil || !resolved.Family().IsIP() {
-		return nil
-	}
-	return resolved
 }
 
 func (u *udpConnectionHandler) deliverEstablishedLocked(key udpFlowKey, dst net.Destination, isNamed bool, held []*buf.Buffer) bool {
@@ -422,19 +427,22 @@ func (u *udpConnectionHandler) settlePeer(key, own udpFlowKey, src, dst net.Dest
 		}
 
 		if matched != nil {
-			firstReal := u.resolveFirstReal(ctx, matched)
 			flowFamily := matched.addressFamily()
-			if firstReal != nil && firstReal.Family().IsIP() {
-				flowFamily = firstReal.Family()
+			sameFirstAddr := dst.Address == matched.dst.Address
+
+			// If matched's authoritative family is still unknown and this is a different peer,
+			// conservatively refuse merging before performing speculative lookups.
+			if !sameFirstAddr && !flowFamily.IsIP() {
+				continue
 			}
 
 			var real net.Address
 			var err error
 			splitCandidate := false
-			if isNamed && dst.Address != matched.dst.Address {
+			if isNamed && !sameFirstAddr {
 				if names := matched.names.Load(); names != nil {
 					names.Lock()
-					real = names.real[dst.Address]
+					real = names.real[peer]
 					names.Unlock()
 				}
 				if real == nil {
@@ -469,11 +477,8 @@ func (u *udpConnectionHandler) settlePeer(key, own udpFlowKey, src, dst net.Dest
 			if real != nil && real.Family().IsIP() {
 				peerFamily = real.Family()
 			}
-			if err == nil {
-				if !familiesCompatible(flowFamily, peerFamily) ||
-					(matched.dst.Address.Family().IsDomain() && !flowFamily.IsIP() && peerFamily.IsIP()) {
-					continue
-				}
+			if err == nil && !familyAllowsMerge(flowFamily, peerFamily, sameFirstAddr) {
+				continue
 			}
 
 			u.Lock()
@@ -502,12 +507,16 @@ func (u *udpConnectionHandler) settlePeer(key, own udpFlowKey, src, dst net.Dest
 			}
 			names := matched.loadNames()
 			names.Lock()
-			if firstReal != nil && names.firstReal == nil {
-				names.firstReal = firstReal
+			if isNamed && !sameFirstAddr {
+				if existingReal := names.real[peer]; existingReal != nil {
+					real = existingReal
+					if real.Family().IsIP() {
+						peerFamily = real.Family()
+					}
+				}
 			}
 			effectiveFlowFamily := matched.addressFamilyLocked(names)
-			if !familiesCompatible(effectiveFlowFamily, peerFamily) ||
-				(matched.dst.Address.Family().IsDomain() && !effectiveFlowFamily.IsIP() && peerFamily.IsIP()) {
+			if !familyAllowsMerge(effectiveFlowFamily, peerFamily, sameFirstAddr) {
 				names.Unlock()
 				u.Unlock()
 				continue
@@ -525,11 +534,11 @@ func (u *udpConnectionHandler) settlePeer(key, own udpFlowKey, src, dst net.Dest
 			held := u.takePendingLocked(own, src, entry)
 			if isNamed {
 				names.alike[peer] = true
-				if dst.Address != matched.dst.Address && real != nil {
-					names.real[dst.Address] = real
+				if !sameFirstAddr && real != nil {
+					names.real[peer] = real
 					names.fake[udpPeer{real, dst.Port}] = dst.Address
 					for _, b := range held {
-						if queued, _ := matched.enqueueFor(names, dst.Address, b); !queued {
+						if queued, _ := matched.enqueueFor(names, dst, b); !queued {
 							b.Release()
 						}
 					}
@@ -820,7 +829,7 @@ func (c *udpConn) formerKeeps(dst net.Destination, b *buf.Buffer) (kept, queued 
 		}
 		names.Lock()
 		if _, known := names.peers[peer]; known || names.alike[peer] {
-			queued, _ = flow.enqueueFor(names, dst.Address, b)
+			queued, _ = flow.enqueueFor(names, dst, b)
 			names.Unlock()
 			return true, queued
 		}

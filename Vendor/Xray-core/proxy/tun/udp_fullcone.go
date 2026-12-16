@@ -289,12 +289,12 @@ func (c *udpConn) evict() {
 // keep their own set so they are noted even before the first name resolves and outside the fake-name cap.
 type fakeNames struct {
 	sync.Mutex
-	firstReal net.Address                 // cached local resolution of flow.dst when FlowRoute.Resolved() is nil
-	real      map[net.Address]net.Address // fake/domain address -> the address of its name
-	fake      map[udpPeer]net.Address     // that address and the port the app sent to -> the address it sent to
-	literal   map[udpPeer]struct{}        // literal address and port the app last sent to
-	alike     map[udpPeer]bool            // fake/domain address and port -> the rules send it this flow's way
-	waiting   map[udpPeer][]*buf.Buffer   // datagrams held while that is found out and the name looked up
+	remoteFirst net.Address               // authoritative remote reply IP latched when FlowRoute.Resolved() is nil
+	real        map[udpPeer]net.Address   // fake/domain peer -> the address of its name
+	fake        map[udpPeer]net.Address   // that address and the port the app sent to -> the address it sent to
+	literal     map[udpPeer]struct{}      // literal address and port the app last sent to
+	alike       map[udpPeer]bool          // fake/domain address and port -> the rules send it this flow's way
+	waiting     map[udpPeer][]*buf.Buffer // datagrams held while that is found out and the name looked up
 	// the other peers the flow talks to, and so keeps over a move of the tunnel (udp_moves.go); a new one
 	// after a move waits in waiting as a name does
 	peers map[udpPeer]struct{}
@@ -341,7 +341,7 @@ func (c *udpConn) take(dst net.Destination, b *buf.Buffer) (queued, retired, apa
 			return false, false, true
 		}
 		if isFake {
-			queued, retired = c.enqueueFor(names, dst.Address, b)
+			queued, retired = c.enqueueFor(names, dst, b)
 			return queued, retired, false
 		}
 		c.noteLiteralLocked(names, dst)
@@ -387,7 +387,7 @@ func (c *udpConn) loadNames() *fakeNames {
 		return names
 	}
 	c.names.CompareAndSwap(nil, &fakeNames{
-		real:    make(map[net.Address]net.Address),
+		real:    make(map[udpPeer]net.Address),
 		fake:    make(map[udpPeer]net.Address),
 		literal: make(map[udpPeer]struct{}),
 		alike:   make(map[udpPeer]bool),
@@ -440,6 +440,9 @@ func (c *udpConn) noteLiteralLocked(names *fakeNames, dst net.Destination) {
 	var first net.Address
 	if c.route != nil {
 		first = c.route.Resolved()
+	}
+	if first == nil && names.remoteFirst != nil && names.remoteFirst.Family().IsIP() {
+		first = names.remoteFirst
 	}
 	firstIsNamed := (c.handler.fake != nil && c.handler.fake(c.dst.Address)) ||
 		(c.dst.Address != nil && c.dst.Address.Family().IsDomain())
@@ -538,7 +541,16 @@ func (c *udpConn) settle(names *fakeNames, dst net.Destination, isFake bool) {
 	// name, and appPeer maps the answers back.
 	if dst.Address != c.dst.Address {
 		names.Lock()
-		real = names.real[dst.Address]
+		real = names.real[peer]
+		if real == nil {
+			// Legacy !checkPeers reuse: reuse an already-resolved address for another port of the same name.
+			for existingPeer, existingIP := range names.real {
+				if existingPeer.address == dst.Address && existingIP != nil {
+					real = existingIP
+					break
+				}
+			}
+		}
 		names.Unlock()
 		if real == nil {
 			real, err = c.handler.real(ctx, dst.Address)
@@ -556,25 +568,31 @@ func (c *udpConn) settle(names *fakeNames, dst net.Destination, isFake bool) {
 	}
 	names.alike[peer] = true
 	if real != nil {
-		names.real[dst.Address] = real
+		if existing := names.real[peer]; existing != nil {
+			real = existing
+		} else {
+			names.real[peer] = real
+		}
 	}
 	for _, b := range held {
-		if queued, _ := c.enqueueFor(names, dst.Address, b); !queued {
+		if queued, _ := c.enqueueFor(names, dst, b); !queued {
 			b.Release()
 		}
 	}
 }
 
-// enqueueFor queues a datagram the app sent to fake for the address of its name; names is locked.
-func (c *udpConn) enqueueFor(names *fakeNames, fake net.Address, b *buf.Buffer) (queued, retired bool) {
-	real, looked := names.real[fake]
+// enqueueFor queues a datagram the app sent to dst for the resolved address of that peer; names is locked.
+func (c *udpConn) enqueueFor(names *fakeNames, dst net.Destination, b *buf.Buffer) (queued, retired bool) {
+	real, looked := names.real[udpPeer{dst.Address, dst.Port}]
 	if !looked {
 		return c.enqueue(b)
 	}
 	sent := b.UDP
 	peer := udpPeer{real, sent.Port}
-	names.fake[peer] = fake
-	delete(names.literal, peer)
+	if !c.handler.checkPeers {
+		names.fake[peer] = dst.Address
+		delete(names.literal, peer)
+	}
 	b.UDP = &net.Destination{Network: net.Network_UDP, Address: real, Port: sent.Port}
 	if queued, retired = c.enqueue(b); retired {
 		b.UDP = sent // the datagram starts a new flow
@@ -587,8 +605,10 @@ func (c *udpConn) enqueueFor(names *fakeNames, fake net.Address, b *buf.Buffer) 
 // it is, and that host may serve the first name, other names and literal peers, each at its own port: at a
 // port the app sent to the first destination at, the reply gets the first destination's address; at a port
 // it sent to by another name or by the literal address, the address it last sent to; at any other port the
-// first destination's again, the name the app knows that host by. A reply from elsewhere gets the fake
-// address the app sent to for a name, or keeps its own.
+// first destination's again, the name the app knows that host by. When a remote proxy resolves the first
+// destination without calling FlowRoute.Resolve, the first genuine reply on the first destination's port
+// latches remoteFirst and subsequent restoration applies strictly to replies from remoteFirst so
+// same-port unsolicited peers from other IPs retain their real source address.
 func (c *udpConn) appPeer(peer net.Destination) net.Destination {
 	var first net.Address
 	if c.route != nil {
@@ -601,7 +621,11 @@ func (c *udpConn) appPeer(peer net.Destination) net.Destination {
 		(c.dst.Address != nil && c.dst.Address.Family().IsDomain())
 	remoteFirst := first == nil && firstIsNamed
 	p := udpPeer{peer.Address, peer.Port}
-	if names := c.names.Load(); names != nil {
+	names := c.names.Load()
+	if names == nil && remoteFirst {
+		names = c.loadNames()
+	}
+	if names != nil {
 		names.Lock()
 		defer names.Unlock()
 		if atFirst && (peer.Port == c.dst.Port || names.alike[udpPeer{c.dst.Address, peer.Port}]) {
@@ -616,14 +640,21 @@ func (c *udpConn) appPeer(peer net.Destination) net.Destination {
 			if _, ok := names.literal[p]; ok {
 				return peer
 			}
+			if remoteFirst {
+				if _, ok := names.peers[p]; ok {
+					return peer
+				}
+			}
 		}
 		if remoteFirst && (peer.Port == c.dst.Port || names.alike[udpPeer{c.dst.Address, peer.Port}]) {
-			peer.Address = c.dst.Address
+			if names.remoteFirst == nil {
+				names.remoteFirst = peer.Address
+			}
+			if peer.Address == names.remoteFirst {
+				peer.Address = c.dst.Address
+			}
 			return peer
 		}
-	} else if remoteFirst && peer.Port == c.dst.Port {
-		peer.Address = c.dst.Address
-		return peer
 	}
 	if atFirst {
 		peer.Address = c.dst.Address

@@ -536,6 +536,12 @@ func startRealIPReportingProxy(t *testing.T, realServerIP stdnet.IP, unsolicited
 				upkt = append(upkt, "from-peer"...)
 				_, _ = udpRelay.WriteTo(upkt, client)
 			}
+			if unsolicited != nil && string(payload) == "trigger-same-port-unsolicited" {
+				upkt := append([]byte{0, 0, 0, 1}, unsolicited.Address.IP().To4()...)
+				upkt = binary.BigEndian.AppendUint16(upkt, dstPort)
+				upkt = append(upkt, "same-port-unsolicited"...)
+				_, _ = udpRelay.WriteTo(upkt, client)
+			}
 		}
 	}()
 
@@ -670,6 +676,41 @@ func TestSocksUDPRemoteProxyRealIPReplyMapsBackToFirstFakeDNS(t *testing.T) {
 					t.Fatalf("gotFake=%v gotUnsolicited=%v, want both", gotFake, gotUnsolicited)
 				}
 
+				// An unsolicited reply from a DIFFERENT IP on the SAME port 443 must NOT be
+				// rewritten to fakeDst once remoteFirst (142.250.1.1) is latched.
+				samePortUnsolicited := net.UDPDestination(unsolicited.Address, 443)
+				app.send(t, fakeDst, "trigger-same-port-unsolicited")
+				gotFake, gotSamePortUnsolicited := false, false
+				for range 2 {
+					from, payload = app.receive(t)
+					switch {
+					case from == fakeDst && payload == "trigger-same-port-unsolicited":
+						gotFake = true
+					case from == samePortUnsolicited && payload == "same-port-unsolicited":
+						gotSamePortUnsolicited = true
+					default:
+						t.Fatalf("unexpected same-port unsolicited reply (%v, %q)", from, payload)
+					}
+				}
+				if !gotFake || !gotSamePortUnsolicited {
+					t.Fatalf("gotFake=%v gotSamePortUnsolicited=%v, want both", gotFake, gotSamePortUnsolicited)
+				}
+
+				// Sending to the remote server's colliding literal IP:port (142.250.1.1:443) must
+				// split onto its own flow so literal replies keep 142.250.1.1:443 AND subsequent
+				// fakeDst replies still restore fakeDst.
+				collidingLiteral := net.UDPDestination(net.IPAddress(realServerIP), 443)
+				app.send(t, collidingLiteral, "colliding-literal")
+				from, payload = app.receive(t)
+				if from != collidingLiteral || payload != "colliding-literal" {
+					t.Fatalf("colliding literal reply = (%v, %q), want (%v, %q)", from, payload, collidingLiteral, "colliding-literal")
+				}
+				app.send(t, fakeDst, "quic-v4-after-colliding-literal")
+				from, payload = app.receive(t)
+				if from != fakeDst || payload != "quic-v4-after-colliding-literal" {
+					t.Fatalf("fakeDst after colliding literal = (%v, %q), want (%v, %q)", from, payload, fakeDst, "quic-v4-after-colliding-literal")
+				}
+
 				// A second remotely resolved FakeDNS alias on the same port must split and keep
 				// its exact FakeDNS address without stealing replies from fakeDst.
 				aliasDst := net.UDPDestination(aliasV4, 443)
@@ -692,6 +733,144 @@ func TestSocksUDPRemoteProxyRealIPReplyMapsBackToFirstFakeDNS(t *testing.T) {
 				from, payload := app.receive(t)
 				if from != fakeDst || payload != "quic-v6" {
 					t.Fatalf("reply = (%v, %q), want (%v, %q)", from, payload, fakeDst, "quic-v6")
+				}
+
+				// Same-port unsolicited packet from another IP must keep its real IPv4 source.
+				samePortUnsolicited := net.UDPDestination(unsolicited.Address, 443)
+				app.send(t, fakeDst, "trigger-same-port-unsolicited")
+				gotFake, gotUnsolicited := false, false
+				for range 2 {
+					from, payload = app.receive(t)
+					switch {
+					case from == fakeDst && payload == "trigger-same-port-unsolicited":
+						gotFake = true
+					case from == samePortUnsolicited && payload == "same-port-unsolicited":
+						gotUnsolicited = true
+					default:
+						t.Fatalf("IPv6 FakeDNS unexpected reply (%v, %q)", from, payload)
+					}
+				}
+				if !gotFake || !gotUnsolicited {
+					t.Fatalf("IPv6 FakeDNS gotFake=%v gotUnsolicited=%v, want both", gotFake, gotUnsolicited)
+				}
+			})
+		})
+	}
+}
+
+// On a remote proxy where local DNS disagrees with remote resolution for the first FakeDNS/domain
+// name (local DNS returns 127.0.0.1 while the remote proxy resolves it to 142.250.1.1), a second
+// alias whose local DNS resolves to 142.250.1.1 must NOT trust the speculative local firstReal
+// and share the flow: it must split so follow-up replies for the first name are never stolen.
+func TestSocksUDPRemoteProxyLocalDNSDisagreementAliasSplits(t *testing.T) {
+	realServerIP := stdnet.ParseIP("142.250.1.1")
+	remotePort := startRealIPReportingProxy(t, realServerIP, nil)
+
+	modes := []struct {
+		name        string
+		socketFlows bool
+	}{
+		{name: "AppleBridge_UdpSocketFlows", socketFlows: true},
+		{name: "StandardSOCKS5_UDPDispatcher", socketFlows: false},
+	}
+
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			inboundPort := freeTCPPort(t)
+			instance, err := core.New(&core.Config{
+				App: []*serial.TypedMessage{
+					serial.ToTypedMessage(&applog.Config{}),
+					serial.ToTypedMessage(&dispatcher.Config{}),
+					serial.ToTypedMessage(&proxyman.InboundConfig{}),
+					serial.ToTypedMessage(&proxyman.OutboundConfig{}),
+					serial.ToTypedMessage(&dnsapp.Config{
+						StaticHosts: []*dnsapp.Config_HostMapping{
+							// Local DNS disagrees with remote proxy (127.0.0.1 vs remote 142.250.1.1).
+							{Domain: named(t, "first.remote.test")[0], Ip: [][]byte{stdnet.ParseIP("127.0.0.1").To4()}},
+							// Second alias resolves locally to first's actual remote endpoint!
+							{Domain: named(t, "alias.remote.test")[0], Ip: [][]byte{realServerIP.To4()}},
+						},
+					}),
+					serial.ToTypedMessage(&fakedns.FakeDnsPoolMulti{Pools: []*fakedns.FakeDnsPool{
+						{IpPool: "198.18.0.0/15", LruSize: 65535},
+					}}),
+					serial.ToTypedMessage(&router.Config{}),
+				},
+				Inbound: []*core.InboundHandlerConfig{{
+					Tag: "bridge",
+					ReceiverSettings: serial.ToTypedMessage(&proxyman.ReceiverConfig{
+						PortList: &net.PortList{Range: []*net.PortRange{net.SinglePortRange(net.Port(inboundPort))}},
+						Listen:   net.NewIPOrDomain(net.LocalHostIP),
+						SniffingSettings: &proxyman.SniffingConfig{
+							Enabled:             true,
+							DestinationOverride: []string{"fakedns", "http", "tls", "quic"},
+							RouteOnly:           true,
+						},
+					}),
+					ProxySettings: serial.ToTypedMessage(&socks.ServerConfig{AuthType: socks.AuthType_NO_AUTH, UdpEnabled: true, UdpSocketFlows: mode.socketFlows}),
+				}},
+				Outbound: []*core.OutboundHandlerConfig{{
+					Tag: "proxy",
+					SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{
+						TargetStrategy: internet.DomainStrategy_AS_IS,
+					}),
+					ProxySettings: serial.ToTypedMessage(&socks.ClientConfig{
+						Server: &protocol.ServerEndpoint{
+							Address: net.NewIPOrDomain(net.LocalHostIP),
+							Port:    uint32(remotePort),
+						},
+					}),
+				}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := instance.Start(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { instance.Close() })
+
+			server := stdnet.JoinHostPort("127.0.0.1", strconv.Itoa(inboundPort))
+			engine := instance.GetFeature((*featuredns.FakeDNSEngine)(nil)).(featuredns.FakeDNSEngine)
+			firstFake := net.UDPDestination(engine.GetFakeIPForDomain("first.remote.test")[0], 443)
+			aliasFake := net.UDPDestination(engine.GetFakeIPForDomain("alias.remote.test")[0], 443)
+
+			t.Run("FakeDNSAliases", func(t *testing.T) {
+				app := associate(t, server)
+				app.send(t, firstFake, "first-1")
+				if from, body := app.receive(t); from != firstFake || body != "first-1" {
+					t.Fatalf("first-1 = (%v, %q), want (%v, %q)", from, body, firstFake, "first-1")
+				}
+				app.send(t, aliasFake, "alias-1")
+				if from, body := app.receive(t); from != aliasFake || body != "alias-1" {
+					t.Fatalf("alias-1 = (%v, %q), want (%v, %q)", from, body, aliasFake, "alias-1")
+				}
+				// Follow-up to firstFake must NOT be stolen by aliasFake!
+				app.send(t, firstFake, "first-2")
+				if from, body := app.receive(t); from != firstFake || body != "first-2" {
+					t.Fatalf("first-2 stolen: got (%v, %q), want (%v, %q)", from, body, firstFake, "first-2")
+				}
+				app.send(t, aliasFake, "alias-2")
+				if from, body := app.receive(t); from != aliasFake || body != "alias-2" {
+					t.Fatalf("alias-2 = (%v, %q), want (%v, %q)", from, body, aliasFake, "alias-2")
+				}
+			})
+
+			t.Run("DomainDestinations", func(t *testing.T) {
+				app := associate(t, server)
+				firstDom := net.UDPDestination(net.DomainAddress("first.remote.test"), 443)
+				aliasDom := net.UDPDestination(net.DomainAddress("alias.remote.test"), 443)
+				app.send(t, firstDom, "dom-first-1")
+				if from, body := app.receive(t); from != firstDom || body != "dom-first-1" {
+					t.Fatalf("dom-first-1 = (%v, %q), want (%v, %q)", from, body, firstDom, "dom-first-1")
+				}
+				app.send(t, aliasDom, "dom-alias-1")
+				if from, body := app.receive(t); from != aliasDom || body != "dom-alias-1" {
+					t.Fatalf("dom-alias-1 = (%v, %q), want (%v, %q)", from, body, aliasDom, "dom-alias-1")
+				}
+				app.send(t, firstDom, "dom-first-2")
+				if from, body := app.receive(t); from != firstDom || body != "dom-first-2" {
+					t.Fatalf("dom-first-2 stolen: got (%v, %q), want (%v, %q)", from, body, firstDom, "dom-first-2")
 				}
 			})
 		})

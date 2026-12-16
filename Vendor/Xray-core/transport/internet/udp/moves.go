@@ -110,31 +110,54 @@ func familiesCompatible(a, b net.AddressFamily) bool {
 	return true
 }
 
+// familyAllowsMerge enforces authoritative address-family separation: a named link whose
+// authoritative outbound IP family is still unknown conservatively refuses family-sensitive
+// secondary peers (any IPv4/IPv6 literal or resolved named peer) so they split cleanly instead
+// of risking a mismatch with late FlowRoute.Resolve publication.
+func familyAllowsMerge(flowFamily, peerFamily net.AddressFamily, sameFirstAddr bool) bool {
+	if sameFirstAddr {
+		return true
+	}
+	if !flowFamily.IsIP() {
+		return !peerFamily.IsIP()
+	}
+	if peerFamily.IsIP() {
+		return flowFamily == peerFamily
+	}
+	return true
+}
+
 func (c *connEntry) isFirstNamed() bool {
 	return c.firstFake || (c.first.Address != nil && c.first.Address.Family().IsDomain())
 }
 
-// resolvedFirst returns the resolved IP of c.first when known. Caller holds v.Lock() or v.RLock().
-func (c *connEntry) resolvedFirst() net.Address {
+// authoritativeFirst returns the authoritative IP of c.first: for a literal IP link, c.first.Address;
+// for a named (FakeDNS or domain) link, FlowRoute.Resolved() or the latched remoteFirst reply IP,
+// or nil while unknown. Caller holds v.Lock() or v.RLock().
+func (c *connEntry) authoritativeFirst() net.Address {
+	if !c.isFirstNamed() {
+		if c.first.Address != nil && c.first.Address.Family().IsIP() {
+			return c.first.Address
+		}
+		return nil
+	}
 	if c.route != nil {
 		if resolved := c.route.Resolved(); resolved != nil && resolved.Family().IsIP() {
 			return resolved
 		}
 	}
-	if c.firstReal != nil && c.firstReal.Family().IsIP() {
-		return c.firstReal
+	if c.remoteFirst != nil && c.remoteFirst.Family().IsIP() {
+		return c.remoteFirst
 	}
 	return nil
 }
 
-// addressFamily returns the IP family of the link's resolved endpoint when known, falling back
-// to the link's first destination family. Caller holds v.Lock() or v.RLock().
+// addressFamily returns the authoritative IP family of the link when known, or AddressFamilyDomain
+// when the link started with a named destination whose authoritative outbound IP is not yet known.
+// Caller holds v.Lock() or v.RLock().
 func (c *connEntry) addressFamily() net.AddressFamily {
-	if resolved := c.resolvedFirst(); resolved != nil {
-		return resolved.Family()
-	}
-	if c.first.Address != nil {
-		return c.first.Address.Family()
+	if addr := c.authoritativeFirst(); addr != nil && addr.Family().IsIP() {
+		return addr.Family()
 	}
 	return net.AddressFamilyDomain
 }
@@ -177,6 +200,9 @@ func (c *connEntry) noteLiteralLocked(peer net.Destination) {
 	if c.route != nil {
 		first = c.route.Resolved()
 	}
+	if first == nil && c.remoteFirst != nil && c.remoteFirst.Family().IsIP() {
+		first = c.remoteFirst
+	}
 	if (first != nil && peer.Address != first) || (first == nil && !c.isFirstNamed()) {
 		return
 	}
@@ -201,26 +227,37 @@ func (c *connEntry) noteLiteralLocked(peer net.Destination) {
 
 // conflictsWithLocked reports whether admitting peer (with resolved real IP when isNamed and
 // peer.Address != c.first.Address) onto link c would create an ambiguous reverse source mapping
-// with c.first or any already-admitted peer on c. Caller holds v.Lock().
+// with c.first or any already-admitted peer on c. Uses only authoritative endpoint state
+// (FlowRoute.Resolved() or latched remoteFirst), never speculative local DNS. Caller holds v.Lock().
 func (c *connEntry) conflictsWithLocked(peer net.Destination, real net.Address, isNamed bool) bool {
 	firstIsNamed := c.isFirstNamed()
-	firstReal := c.resolvedFirst()
+	firstAddr := c.authoritativeFirst()
 	if isNamed {
 		if peer.Address == c.first.Address {
-			if firstReal != nil {
-				rp := udpPeer{firstReal, peer.Port}
+			if firstAddr != nil {
+				rp := udpPeer{firstAddr, peer.Port}
 				if existing, ok := c.fake[rp]; ok && existing != peer.Address {
 					return true
 				}
 				if _, ok := c.literal[rp]; ok {
 					return true
 				}
-				if c.has(net.UDPDestination(firstReal, peer.Port)) {
+				if c.has(net.UDPDestination(firstAddr, peer.Port)) {
 					return true
 				}
 			} else {
 				for p, orig := range c.fake {
 					if p.port == peer.Port && orig != peer.Address {
+						return true
+					}
+				}
+				for p := range c.literal {
+					if p.port == peer.Port {
+						return true
+					}
+				}
+				for existing := range c.peers {
+					if existing.Port == peer.Port && existing.Address != peer.Address {
 						return true
 					}
 				}
@@ -235,11 +272,11 @@ func (c *connEntry) conflictsWithLocked(peer net.Destination, real net.Address, 
 			if c.first.Address == real && c.first.Port == peer.Port {
 				return true
 			}
-		} else if firstReal == nil {
+		} else if firstAddr == nil {
 			if peer.Port == c.first.Port || c.has(net.UDPDestination(c.first.Address, peer.Port)) {
 				return true
 			}
-		} else if real == firstReal && (peer.Port == c.first.Port || c.has(net.UDPDestination(c.first.Address, peer.Port))) {
+		} else if real == firstAddr && (peer.Port == c.first.Port || c.has(net.UDPDestination(c.first.Address, peer.Port))) {
 			return true
 		}
 		if existing, ok := c.fake[rp]; ok && existing != peer.Address {
@@ -254,9 +291,10 @@ func (c *connEntry) conflictsWithLocked(peer net.Destination, real net.Address, 
 		return false
 	}
 	lp := udpPeer{peer.Address, peer.Port}
-	if firstIsNamed && firstReal != nil && peer.Address == firstReal &&
-		(peer.Port == c.first.Port || c.has(net.UDPDestination(c.first.Address, peer.Port))) {
-		return true
+	if firstIsNamed && (peer.Port == c.first.Port || c.has(net.UDPDestination(c.first.Address, peer.Port))) {
+		if firstAddr == nil || peer.Address == firstAddr {
+			return true
+		}
 	}
 	if _, ok := c.fake[lp]; ok {
 		return true
@@ -323,48 +361,16 @@ func kept(head *connEntry) *connEntry {
 // findEstablishedLocked returns the live link that already owns peer along with its translated
 // datagram destination. Caller holds v.Lock().
 func (v *Dispatcher) findEstablishedLocked(peer net.Destination) (*connEntry, net.Destination, bool) {
+	peerKey := udpPeer{peer.Address, peer.Port}
 	for link := v.conn; link != nil; link = link.former {
 		if !link.closed.Load() && !link.ended && link.has(peer) {
-			if real, translated := link.real[peer.Address]; translated {
+			if real, translated := link.real[peerKey]; translated {
 				return link, net.UDPDestination(real, peer.Port), true
 			}
 			return link, peer, true
 		}
 	}
 	return nil, net.Destination{}, false
-}
-
-// resolveFirstReal resolves link.first to its real IP outside v.Lock() when FlowRoute.Resolved()
-// has not yet been populated.
-func (v *Dispatcher) resolveFirstReal(ctx, now context.Context, link *connEntry) net.Address {
-	v.RLock()
-	if resolved := link.resolvedFirst(); resolved != nil {
-		v.RUnlock()
-		return resolved
-	}
-	first := link.first
-	firstFake := link.firstFake
-	v.RUnlock()
-
-	if firstFake {
-		domain, _ := v.lookupFakeDNS(ctx, first.Address)
-		if domain == "" {
-			return nil
-		}
-		resolved, err := v.lookupDomainIP(now, domain, familyStrategy(first.Address.Family()))
-		if err != nil || resolved == nil || !resolved.Family().IsIP() {
-			return nil
-		}
-		return resolved
-	}
-	if first.Address != nil && first.Address.Family().IsDomain() {
-		resolved, err := v.lookupDomainIP(now, first.Address.Domain(), internet.DomainStrategy_FORCE_IP)
-		if err != nil || resolved == nil || !resolved.Family().IsIP() {
-			return nil
-		}
-		return resolved
-	}
-	return nil
 }
 
 // resolveLink returns the link that carries datagrams to peer and the (possibly translated)
@@ -432,7 +438,7 @@ func (v *Dispatcher) resolveLink(ctx context.Context, dest, peer net.Destination
 			}
 			for link := v.conn; link != nil; link = link.former {
 				if !link.closed.Load() && !link.ended && linkCompatibleWithPeer(link, peer) &&
-					!(link.first.Address != nil && link.first.Address.Family().IsDomain() && !link.addressFamily().IsIP() && peer.Address != nil && peer.Address.Family().IsIP()) {
+					familyAllowsMerge(link.addressFamily(), peer.Address.Family(), peer.Address == link.first.Address) {
 					link.touch()
 					v.Unlock()
 					return link, peer, nil
@@ -516,21 +522,25 @@ func (v *Dispatcher) resolveLink(ctx context.Context, dest, peer net.Destination
 		}
 
 		if matched != nil {
-			firstReal := v.resolveFirstReal(ctx, now, matched)
+			peerKey := udpPeer{peer.Address, peer.Port}
 			v.RLock()
 			flowFamily := matched.addressFamily()
-			if firstReal != nil && firstReal.Family().IsIP() {
-				flowFamily = firstReal.Family()
-			}
 			matchedFirst := matched.first
+			sameFirstAddr := peer.Address == matchedFirst.Address
 			var real net.Address
-			if isNamed && peer.Address != matchedFirst.Address {
-				real = matched.real[peer.Address]
+			if isNamed && !sameFirstAddr {
+				real = matched.real[peerKey]
 			}
 			v.RUnlock()
 
+			// If matched's authoritative family is still unknown and this is a different peer,
+			// conservatively refuse merging before performing speculative lookups.
+			if !sameFirstAddr && !flowFamily.IsIP() {
+				continue
+			}
+
 			splitCandidate := false
-			if isNamed && peer.Address != matchedFirst.Address && real == nil {
+			if isNamed && !sameFirstAddr && real == nil {
 				if isFake {
 					if fakeDomain == "" {
 						splitCandidate = true
@@ -560,8 +570,7 @@ func (v *Dispatcher) resolveLink(ctx context.Context, dest, peer net.Destination
 			if real != nil && real.Family().IsIP() {
 				peerFamily = real.Family()
 			}
-			if !familiesCompatible(flowFamily, peerFamily) ||
-				(matchedFirst.Address != nil && matchedFirst.Address.Family().IsDomain() && !flowFamily.IsIP() && peerFamily.IsIP()) {
+			if !familyAllowsMerge(flowFamily, peerFamily, sameFirstAddr) {
 				continue
 			}
 
@@ -579,12 +588,16 @@ func (v *Dispatcher) resolveLink(ctx context.Context, dest, peer net.Destination
 				v.Unlock()
 				continue
 			}
-			if firstReal != nil && matched.firstReal == nil {
-				matched.firstReal = firstReal
+			if isNamed && !sameFirstAddr {
+				if existingReal := matched.real[peerKey]; existingReal != nil {
+					real = existingReal
+					if real.Family().IsIP() {
+						peerFamily = real.Family()
+					}
+				}
 			}
 			effectiveFlowFamily := matched.addressFamily()
-			if !familiesCompatible(effectiveFlowFamily, peerFamily) ||
-				(matched.first.Address != nil && matched.first.Address.Family().IsDomain() && !effectiveFlowFamily.IsIP() && peerFamily.IsIP()) {
+			if !familyAllowsMerge(effectiveFlowFamily, peerFamily, sameFirstAddr) {
 				v.Unlock()
 				continue
 			}
@@ -604,14 +617,14 @@ func (v *Dispatcher) resolveLink(ctx context.Context, dest, peer net.Destination
 				matched.move = gen
 			}
 			translated := peer
-			if isNamed && peer.Address != matched.first.Address && real != nil {
+			if isNamed && !sameFirstAddr && real != nil {
 				if matched.real == nil {
-					matched.real = make(map[net.Address]net.Address)
+					matched.real = make(map[udpPeer]net.Address)
 				}
 				if matched.fake == nil {
 					matched.fake = make(map[udpPeer]net.Address)
 				}
-				matched.real[peer.Address] = real
+				matched.real[peerKey] = real
 				matched.fake[udpPeer{real, peer.Port}] = peer.Address
 				translated = net.UDPDestination(real, peer.Port)
 			} else if !isNamed {

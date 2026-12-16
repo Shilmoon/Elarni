@@ -514,8 +514,10 @@ func TestUDPPeerRoutingLRUEvictionCancelsDispatchAndDiscardsBuffers(t *testing.T
 	}
 }
 
-// A domain-first flow must account for its resolved IP address family (via FlowRoute.Resolved()
-// or local DNS resolution) so IPv4-resolved domain flows split from IPv6 literal peers and vice versa.
+// A domain/FakeDNS-first flow must derive its address family strictly from authoritative outbound
+// resolution (FlowRoute.Resolved() or latched remoteFirst), never speculative local DNS: peers
+// arriving before authoritative resolution split cleanly, and once IPv4/IPv6 is published, only
+// compatible-family peers share the full-cone flow.
 func TestUDPPeerRoutingDomainFirstFlowSeparatesResolvedAddressFamily(t *testing.T) {
 	cases := []struct {
 		name         string
@@ -523,7 +525,6 @@ func TestUDPPeerRoutingDomainFirstFlowSeparatesResolvedAddressFamily(t *testing.
 		resolvedIP   string
 		sameFamPeer  net.Destination
 		otherFamPeer net.Destination
-		viaDNSOnly   bool
 	}{
 		{
 			name:         "IPv4ResolvedSplitsIPv6Literal",
@@ -539,14 +540,6 @@ func TestUDPPeerRoutingDomainFirstFlowSeparatesResolvedAddressFamily(t *testing.
 			sameFamPeer:  net.UDPDestination(net.ParseAddress("2001:db8::20"), 443),
 			otherFamPeer: net.UDPDestination(net.ParseAddress("198.51.100.20"), 443),
 		},
-		{
-			name:         "IPv4DNSBeforeResolveSplitsIPv6Literal",
-			domain:       "v4-pending.example.test",
-			resolvedIP:   "198.51.100.3",
-			sameFamPeer:  net.UDPDestination(net.ParseAddress("198.51.100.4"), 443),
-			otherFamPeer: net.UDPDestination(net.ParseAddress("2001:db8::2"), 443),
-			viaDNSOnly:   true,
-		},
 	}
 
 	for _, tc := range cases {
@@ -554,21 +547,13 @@ func TestUDPPeerRoutingDomainFirstFlowSeparatesResolvedAddressFamily(t *testing.
 			started := make(chan *udpConn, 4)
 			h := newUdpConnectionHandler(func(conn net.Conn, _ net.Destination) {
 				c := conn.(*udpConn)
-				if !tc.viaDNSOnly && c.dst.Address.Family().IsDomain() && c.route != nil {
+				if c.dst.Address.Family().IsDomain() && c.route != nil {
 					c.route.Resolve(net.ParseAddress(tc.resolvedIP))
 				}
 				started <- c
 			}, func([]byte, net.Destination, net.Destination) error { return nil })
 			h.checkPeers = true
 			h.alike = func(context.Context, *routing_session.FlowRoute, net.Destination) bool { return true }
-			if tc.viaDNSOnly {
-				h.realDomain = func(_ context.Context, addr net.Address, _ net.AddressFamily) (net.Address, error) {
-					if addr.Family().IsDomain() && addr.Domain() == tc.domain {
-						return net.ParseAddress(tc.resolvedIP), nil
-					}
-					return nil, io.EOF
-				}
-			}
 			t.Cleanup(h.Close)
 
 			src := net.UDPDestination(net.ParseAddress("10.0.0.2"), 44100)
@@ -595,5 +580,158 @@ func TestUDPPeerRoutingDomainFirstFlowSeparatesResolvedAddressFamily(t *testing.
 				t.Fatalf("split flow got %v", got)
 			}
 		})
+	}
+
+	// Regression for late outbound resolution: local DNS predicts IPv6 for the domain-first flow
+	// while FlowRoute.Resolve later publishes IPv4. Before Resolve runs, an IPv6 literal MUST split
+	// instead of trusting local DNS; once Resolve publishes IPv4, IPv4 literals share the flow.
+	t.Run("LateResolveOverridesSpeculativeIPv6DNS", func(t *testing.T) {
+		started := make(chan *udpConn, 8)
+		h := newUdpConnectionHandler(func(conn net.Conn, _ net.Destination) {
+			started <- conn.(*udpConn)
+		}, func([]byte, net.Destination, net.Destination) error { return nil })
+		h.checkPeers = true
+		h.alike = func(context.Context, *routing_session.FlowRoute, net.Destination) bool { return true }
+		h.realDomain = func(_ context.Context, addr net.Address, _ net.AddressFamily) (net.Address, error) {
+			if addr.Family().IsDomain() && addr.Domain() == "dual.example.test" {
+				return net.ParseAddress("2001:db8::1"), nil
+			}
+			return nil, io.EOF
+		}
+		t.Cleanup(h.Close)
+
+		src := net.UDPDestination(net.ParseAddress("10.0.0.2"), 44101)
+		firstDst := net.UDPDestination(net.DomainAddress("dual.example.test"), 443)
+		earlyV6 := net.UDPDestination(net.ParseAddress("2001:db8::2"), 443)
+		laterV4 := net.UDPDestination(net.ParseAddress("198.51.100.2"), 443)
+		laterV6 := net.UDPDestination(net.ParseAddress("2001:db8::3"), 443)
+
+		h.HandlePacket(src, firstDst, buf.FromBytes([]byte("first")))
+		firstFlow := startedFlow(t, started)
+		if got := sent(t, firstFlow, 1); got[0] != "first to dual.example.test:443" {
+			t.Fatalf("first flow got %v", got)
+		}
+
+		// Before FlowRoute.Resolve runs, earlyV6 must split despite local DNS predicting IPv6.
+		h.HandlePacket(src, earlyV6, buf.FromBytes([]byte("early-v6")))
+		v6Flow := startedFlow(t, started)
+		if v6Flow == firstFlow || v6Flow.dst != earlyV6 {
+			t.Fatalf("early IPv6 literal was not split before Resolve: flow dst=%v", v6Flow.dst)
+		}
+		if got := sent(t, v6Flow, 1); got[0] != "early-v6 to [2001:db8::2]:443" {
+			t.Fatalf("v6 split flow got %v", got)
+		}
+
+		// Outbound later publishes IPv4 via FlowRoute.Resolve.
+		firstFlow.route.Resolve(net.ParseAddress("198.51.100.1"))
+
+		// Compatible IPv4 literal now shares firstFlow.
+		h.HandlePacket(src, laterV4, buf.FromBytes([]byte("later-v4")))
+		if got := sent(t, firstFlow, 1); got[0] != "later-v4 to 198.51.100.2:443" {
+			t.Fatalf("post-Resolve IPv4 literal did not share domain flow: got %v", got)
+		}
+
+		// A new IPv6 literal splits (shares v6Flow, never firstFlow).
+		h.HandlePacket(src, laterV6, buf.FromBytes([]byte("later-v6")))
+		if got := sent(t, v6Flow, 1); got[0] != "later-v6 to [2001:db8::3]:443" {
+			t.Fatalf("post-Resolve IPv6 literal did not stay isolated from IPv4 domain flow: got %v", got)
+		}
+	})
+}
+
+// Concurrent resolutions of the same domain on ports 443 and 8443 returning distinct IPs
+// (192.0.2.1 and 192.0.2.2) must key forward translations by full (addr, port) so neither port
+// overwrites the other's forward or reverse mapping.
+func TestUDPPeerRoutingConcurrentCrossPortTranslationsIsolated(t *testing.T) {
+	started := make(chan *udpConn, 4)
+	h := newUdpConnectionHandler(func(conn net.Conn, _ net.Destination) {
+		started <- conn.(*udpConn)
+	}, func([]byte, net.Destination, net.Destination) error { return nil })
+	h.checkPeers = true
+	h.alike = func(context.Context, *routing_session.FlowRoute, net.Destination) bool { return true }
+
+	// Synchronize both concurrent lookups so they overlap before either commits.
+	var entered atomic.Int32
+	bothIn := make(chan struct{})
+	h.realDomain = func(_ context.Context, addr net.Address, _ net.AddressFamily) (net.Address, error) {
+		idx := entered.Add(1)
+		if idx == 2 {
+			close(bothIn)
+		} else {
+			select {
+			case <-bothIn:
+			case <-time.After(5 * time.Second):
+				return nil, io.EOF
+			}
+		}
+		if idx == 1 {
+			return net.ParseAddress("192.0.2.1"), nil
+		}
+		return net.ParseAddress("192.0.2.2"), nil
+	}
+	t.Cleanup(h.Close)
+
+	src := net.UDPDestination(net.ParseAddress("10.0.0.2"), 44200)
+	firstLiteral := net.UDPDestination(net.ParseAddress("198.51.100.1"), 5000)
+	h.HandlePacket(src, firstLiteral, buf.FromBytes([]byte("init")))
+	flow := startedFlow(t, started)
+	if got := sent(t, flow, 1); got[0] != "init to 198.51.100.1:5000" {
+		t.Fatalf("init got %v", got)
+	}
+
+	dom443 := net.UDPDestination(net.DomainAddress("multi.example.test"), 443)
+	dom8443 := net.UDPDestination(net.DomainAddress("multi.example.test"), 8443)
+
+	// Launch both ports concurrently.
+	h.HandlePacket(src, dom443, buf.FromBytes([]byte("p443-1")))
+	h.HandlePacket(src, dom8443, buf.FromBytes([]byte("p8443-1")))
+
+	firstBatch := sent(t, flow, 2)
+	resolvedByPort := map[string]string{}
+	for _, entry := range firstBatch {
+		// format: "<payload> to <ip>:<port>"
+		switch {
+		case len(entry) > 10 && entry[:10] == "p443-1 to ":
+			resolvedByPort["443"] = entry[10:]
+		case len(entry) > 11 && entry[:11] == "p8443-1 to ":
+			resolvedByPort["8443"] = entry[11:]
+		default:
+			t.Fatalf("unexpected first batch entry %q", entry)
+		}
+	}
+	if resolvedByPort["443"] == "" || resolvedByPort["8443"] == "" {
+		t.Fatalf("missing initial translated packets: %v", resolvedByPort)
+	}
+	ip443, _, _ := net.SplitHostPort(resolvedByPort["443"])
+	ip8443, _, _ := net.SplitHostPort(resolvedByPort["8443"])
+	if ip443 == ip8443 {
+		t.Fatalf("expected distinct IPs across ports 443 (%s) and 8443 (%s)", ip443, ip8443)
+	}
+
+	// Follow-up packets on both ports must keep their exact per-port translations (no overwrite!).
+	h.HandlePacket(src, dom443, buf.FromBytes([]byte("p443-2")))
+	h.HandlePacket(src, dom8443, buf.FromBytes([]byte("p8443-2")))
+	followBatch := sent(t, flow, 2)
+	for _, entry := range followBatch {
+		switch {
+		case len(entry) > 10 && entry[:10] == "p443-2 to ":
+			if got := entry[10:]; got != resolvedByPort["443"] {
+				t.Fatalf("port 443 translation overwritten: got %s, want %s", got, resolvedByPort["443"])
+			}
+		case len(entry) > 11 && entry[:11] == "p8443-2 to ":
+			if got := entry[11:]; got != resolvedByPort["8443"] {
+				t.Fatalf("port 8443 translation overwritten: got %s, want %s", got, resolvedByPort["8443"])
+			}
+		default:
+			t.Fatalf("unexpected follow-up entry %q", entry)
+		}
+	}
+
+	// Reverse mappings for both (ip, port) endpoints must restore multi.example.test:<port>.
+	if got := flow.appPeer(net.UDPDestination(net.ParseAddress(ip443), 443)); got != dom443 {
+		t.Fatalf("appPeer(%s:443) = %v, want %v", ip443, got, dom443)
+	}
+	if got := flow.appPeer(net.UDPDestination(net.ParseAddress(ip8443), 8443)); got != dom8443 {
+		t.Fatalf("appPeer(%s:8443) = %v, want %v", ip8443, got, dom8443)
 	}
 }

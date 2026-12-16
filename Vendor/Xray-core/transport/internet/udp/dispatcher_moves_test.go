@@ -1103,14 +1103,19 @@ func TestAssociationRemotelyResolvedFakeDNSRepliesIPv4AndIPv6(t *testing.T) {
 			go handleInput(ctx, v, entry, tc.fakeDst, v.callback)
 
 			realReply := net.UDPDestination(realServerIP, 443)
+			samePortUnsolicited := net.UDPDestination(unsolicited.Address, 443)
 			b1 := buf.FromBytes([]byte("remote-fake"))
 			b1.UDP = &realReply
 			b2 := buf.FromBytes([]byte("literal-443"))
 			b2.UDP = &literalPeer
 			b3 := buf.FromBytes([]byte("unsolicited"))
 			b3.UDP = &unsolicited
+			b4 := buf.FromBytes([]byte("same-port-unsolicited"))
+			b4.UDP = &samePortUnsolicited
+			b5 := buf.FromBytes([]byte("remote-fake-2"))
+			b5.UDP = &realReply
 
-			if err := downW.WriteMultiBuffer(buf.MultiBuffer{b1, b2, b3}); err != nil {
+			if err := downW.WriteMultiBuffer(buf.MultiBuffer{b1, b2, b3, b4, b5}); err != nil {
 				t.Fatal(err)
 			}
 
@@ -1121,6 +1126,8 @@ func TestAssociationRemotelyResolvedFakeDNSRepliesIPv4AndIPv6(t *testing.T) {
 				{"remote-fake", tc.fakeDst},
 				{"literal-443", literalPeer},
 				{"unsolicited", unsolicited},
+				{"same-port-unsolicited", samePortUnsolicited},
+				{"remote-fake-2", tc.fakeDst},
 			}
 			for _, w := range wants {
 				select {
@@ -1242,8 +1249,10 @@ func TestAssociationFakeDNSAliasesAndDomainsSplitOnRealEndpointCollision(t *test
 	}
 }
 
-// A domain-first link must check its resolved IP address family (via FlowRoute.Resolved() or DNS)
-// so IPv4-resolved domain links split from IPv6 literal peers and vice versa.
+// A domain-first link must derive its address family strictly from authoritative outbound
+// resolution (FlowRoute.Resolved() or latched remoteFirst), never speculative local DNS: peers
+// arriving before authoritative resolution split cleanly, and once IPv4/IPv6 is published, only
+// compatible-family peers share the link.
 func TestAssociationDomainFirstFlowSeparatesResolvedAddressFamily(t *testing.T) {
 	cases := []struct {
 		name         string
@@ -1251,7 +1260,6 @@ func TestAssociationDomainFirstFlowSeparatesResolvedAddressFamily(t *testing.T) 
 		resolvedIP   string
 		sameFamPeer  net.Destination
 		otherFamPeer net.Destination
-		viaDNSOnly   bool
 	}{
 		{
 			name:         "IPv4ResolvedSplitsIPv6Literal",
@@ -1267,14 +1275,6 @@ func TestAssociationDomainFirstFlowSeparatesResolvedAddressFamily(t *testing.T) 
 			sameFamPeer:  net.UDPDestination(net.ParseAddress("2001:db8::20"), 443),
 			otherFamPeer: net.UDPDestination(net.ParseAddress("198.51.100.20"), 443),
 		},
-		{
-			name:         "IPv4DNSBeforeResolveSplitsIPv6Literal",
-			domain:       "v4-dns.example.test",
-			resolvedIP:   "198.51.100.3",
-			sameFamPeer:  net.UDPDestination(net.ParseAddress("198.51.100.4"), 443),
-			otherFamPeer: net.UDPDestination(net.ParseAddress("2001:db8::2"), 443),
-			viaDNSOnly:   true,
-		},
 	}
 
 	for _, tc := range cases {
@@ -1287,14 +1287,6 @@ func TestAssociationDomainFirstFlowSeparatesResolvedAddressFamily(t *testing.T) 
 				replies <- packet.Payload.String()
 				packet.Payload.Release()
 			})
-			if tc.viaDNSOnly {
-				d.resolveIPFn = func(_ context.Context, domain string, _ internet.DomainStrategy) (net.Address, error) {
-					if domain == tc.domain {
-						return net.ParseAddress(tc.resolvedIP), nil
-					}
-					return nil, fmt.Errorf("unknown domain %q", domain)
-				}
-			}
 			t.Cleanup(d.RemoveRay)
 
 			firstDst := net.UDPDestination(net.DomainAddress(tc.domain), 443)
@@ -1313,11 +1305,9 @@ func TestAssociationDomainFirstFlowSeparatesResolvedAddressFamily(t *testing.T) 
 			}
 
 			firstLink := ask(firstDst)
-			if !tc.viaDNSOnly {
-				pp.mu.Lock()
-				pp.links[0].route.Resolve(net.ParseAddress(tc.resolvedIP))
-				pp.mu.Unlock()
-			}
+			pp.mu.Lock()
+			pp.links[0].route.Resolve(net.ParseAddress(tc.resolvedIP))
+			pp.mu.Unlock()
 			if got := ask(tc.sameFamPeer); got != firstLink {
 				t.Fatalf("same-family literal peer got %q, want shared %q", got, firstLink)
 			}
@@ -1326,4 +1316,224 @@ func TestAssociationDomainFirstFlowSeparatesResolvedAddressFamily(t *testing.T) 
 			}
 		})
 	}
+
+	// Regression for late outbound resolution: local DNS predicts IPv6 for the domain-first link
+	// while FlowRoute.Resolve later publishes IPv4. Before Resolve runs, an IPv6 literal MUST split
+	// instead of trusting local DNS; once Resolve publishes IPv4, IPv4 literals share the link.
+	t.Run("LateResolveOverridesSpeculativeIPv6DNS", func(t *testing.T) {
+		pp := newPolicyPeer(func(_ uint64, _ net.Destination) policyRouteDecision {
+			return policyRouteDecision{owner: "g1", exit: "exit-a"}
+		})
+		replies := make(chan string, 16)
+		d := NewDispatcher(pp, func(_ context.Context, packet *udp.Packet) {
+			replies <- packet.Payload.String()
+			packet.Payload.Release()
+		})
+		d.resolveIPFn = func(_ context.Context, domain string, _ internet.DomainStrategy) (net.Address, error) {
+			if domain == "dual.example.test" {
+				return net.ParseAddress("2001:db8::1"), nil
+			}
+			return nil, fmt.Errorf("unknown domain %q", domain)
+		}
+		t.Cleanup(d.RemoveRay)
+
+		firstDst := net.UDPDestination(net.DomainAddress("dual.example.test"), 443)
+		earlyV6 := net.UDPDestination(net.ParseAddress("2001:db8::2"), 443)
+		laterV4 := net.UDPDestination(net.ParseAddress("198.51.100.2"), 443)
+		laterV6 := net.UDPDestination(net.ParseAddress("2001:db8::3"), 443)
+
+		ask := func(dst net.Destination) string {
+			t.Helper()
+			b := buf.FromBytes([]byte("p"))
+			b.UDP = &dst
+			d.Dispatch(context.Background(), firstDst, b)
+			select {
+			case r := <-replies:
+				return r
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for %v", dst)
+				return ""
+			}
+		}
+
+		firstLink := ask(firstDst)
+		// Before FlowRoute.Resolve runs, earlyV6 must split despite local DNS predicting IPv6.
+		v6Link := ask(earlyV6)
+		if v6Link == firstLink {
+			t.Fatalf("early IPv6 literal shared unresolved domain link %q", firstLink)
+		}
+
+		// Outbound later publishes IPv4 via FlowRoute.Resolve.
+		pp.mu.Lock()
+		pp.links[0].route.Resolve(net.ParseAddress("198.51.100.1"))
+		pp.mu.Unlock()
+
+		// Compatible IPv4 literal now shares firstLink.
+		if got := ask(laterV4); got != firstLink {
+			t.Fatalf("post-Resolve IPv4 literal got %q, want shared %q", got, firstLink)
+		}
+		// New IPv6 literal must stay isolated from IPv4 firstLink.
+		if got := ask(laterV6); got == firstLink {
+			t.Fatalf("post-Resolve IPv6 literal shared IPv4 domain link %q", firstLink)
+		}
+	})
+}
+
+// Concurrent resolutions of the same domain on ports 443 and 8443 returning distinct IPs
+// (192.0.2.1 and 192.0.2.2) must key forward translations by full (addr, port) so neither port
+// overwrites the other's forward or reverse mapping.
+func TestAssociationConcurrentCrossPortTranslationsIsolated(t *testing.T) {
+	pp := newPolicyPeer(func(_ uint64, _ net.Destination) policyRouteDecision {
+		return policyRouteDecision{owner: "g1", exit: "exit-a"}
+	})
+	var mu sync.Mutex
+	seenOut := map[net.Port][]net.Address{}
+	type reply struct {
+		src  net.Destination
+		body string
+	}
+	replies := make(chan reply, 16)
+
+	// Wrap policyPeer to record the exact translated outbound b.UDP seen on link 0.
+	obs := &recordingPolicyPeer{
+		policyPeer: pp,
+		onWrite: func(dst net.Destination) {
+			mu.Lock()
+			seenOut[dst.Port] = append(seenOut[dst.Port], dst.Address)
+			mu.Unlock()
+		},
+	}
+	d := NewDispatcher(obs, func(_ context.Context, packet *udp.Packet) {
+		replies <- reply{src: packet.Source, body: packet.Payload.String()}
+		packet.Payload.Release()
+	})
+
+	var entered atomic.Int32
+	bothIn := make(chan struct{})
+	d.resolveIPFn = func(_ context.Context, domain string, _ internet.DomainStrategy) (net.Address, error) {
+		if domain != "multi.example.test" {
+			return nil, fmt.Errorf("unexpected domain %q", domain)
+		}
+		idx := entered.Add(1)
+		if idx == 2 {
+			close(bothIn)
+		} else {
+			select {
+			case <-bothIn:
+			case <-time.After(5 * time.Second):
+				return nil, fmt.Errorf("timeout waiting for concurrent lookup")
+			}
+		}
+		if idx == 1 {
+			return net.ParseAddress("192.0.2.1"), nil
+		}
+		return net.ParseAddress("192.0.2.2"), nil
+	}
+	t.Cleanup(d.RemoveRay)
+
+	firstLiteral := net.UDPDestination(net.ParseAddress("198.51.100.1"), 5000)
+	b0 := buf.FromBytes([]byte("init"))
+	b0.UDP = &firstLiteral
+	d.Dispatch(context.Background(), firstLiteral, b0)
+	r0 := <-replies
+
+	dom443 := net.UDPDestination(net.DomainAddress("multi.example.test"), 443)
+	dom8443 := net.UDPDestination(net.DomainAddress("multi.example.test"), 8443)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		b := buf.FromBytes([]byte("a"))
+		b.UDP = &dom443
+		d.Dispatch(context.Background(), firstLiteral, b)
+	}()
+	go func() {
+		defer wg.Done()
+		b := buf.FromBytes([]byte("b"))
+		b.UDP = &dom8443
+		d.Dispatch(context.Background(), firstLiteral, b)
+	}()
+	wg.Wait()
+
+	gotFirst := map[net.Destination]string{}
+	for range 2 {
+		r := <-replies
+		gotFirst[r.src] = r.body
+	}
+	if gotFirst[dom443] != r0.body || gotFirst[dom8443] != r0.body {
+		t.Fatalf("initial cross-port replies = %v, want both on %q with exact domain sources", gotFirst, r0.body)
+	}
+
+	// Follow-up packets on both ports must preserve each port's exact forward & reverse mapping.
+	for _, dst := range []net.Destination{dom443, dom8443} {
+		b := buf.FromBytes([]byte("again"))
+		b.UDP = &dst
+		d.Dispatch(context.Background(), firstLiteral, b)
+		r := <-replies
+		if r.src != dst || r.body != r0.body {
+			t.Fatalf("follow-up for %v = (%v, %q), want (%v, %q)", dst, r.src, r.body, dst, r0.body)
+		}
+	}
+
+	mu.Lock()
+	p443 := append([]net.Address(nil), seenOut[443]...)
+	p8443 := append([]net.Address(nil), seenOut[8443]...)
+	mu.Unlock()
+	if len(p443) != 2 || len(p8443) != 2 {
+		t.Fatalf("outbound packet counts: port443=%v port8443=%v, want 2 each", p443, p8443)
+	}
+	if p443[0] != p443[1] {
+		t.Fatalf("port 443 translation drifted: %v -> %v", p443[0], p443[1])
+	}
+	if p8443[0] != p8443[1] {
+		t.Fatalf("port 8443 translation drifted: %v -> %v", p8443[0], p8443[1])
+	}
+	if p443[0] == p8443[0] {
+		t.Fatalf("expected distinct IPs across ports 443 and 8443, both got %v", p443[0])
+	}
+}
+
+type recordingPolicyPeer struct {
+	*policyPeer
+	onWrite func(dst net.Destination)
+}
+
+func (r *recordingPolicyPeer) Dispatch(ctx context.Context, dest net.Destination) (*transport.Link, error) {
+	upReader, upWriter := pipe.New(pipe.WithoutSizeLimit())
+	downReader, downWriter := pipe.New(pipe.WithoutSizeLimit())
+	r.mu.Lock()
+	gen := r.routeGen
+	dec := r.decide(gen, dest)
+	idx := len(r.links)
+	pl := &policyLink{
+		index:    idx,
+		first:    dest,
+		decision: dec,
+		route:    routing_session.FlowRouteFromContext(ctx),
+		end:      func() { downWriter.Close() },
+	}
+	r.links = append(r.links, pl)
+	r.mu.Unlock()
+
+	go func() {
+		defer func() { r.ended <- idx }()
+		for {
+			mb, err := upReader.ReadMultiBuffer()
+			if err != nil {
+				return
+			}
+			for _, b := range mb {
+				if b.UDP != nil && r.onWrite != nil {
+					r.onWrite(*b.UDP)
+				}
+				reply := buf.New()
+				reply.WriteString(fmt.Sprintf("%s:%d", dec.exit, idx))
+				reply.UDP = b.UDP
+				_ = downWriter.WriteMultiBuffer(buf.MultiBuffer{reply})
+			}
+			buf.ReleaseMulti(mb)
+		}
+	}()
+	return &transport.Link{Reader: downReader, Writer: upWriter}, nil
 }
