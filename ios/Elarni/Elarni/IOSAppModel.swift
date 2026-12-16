@@ -2852,9 +2852,24 @@ final class IOSAppModel {
                 self.recovery.healthy(now: self.probeNow(), jitter: 0)
                 self.recoveryStatus = String(localized: "Recovered"); try self.saveEpisode(); return
               } catch is CancellationError { throw CancellationError() }
-              catch AutomationFailure.deadline { break }
+              catch AutomationFailure.deadline {
+                guard self.recovery.acceptCompletion(
+                  epoch: tickEpoch,
+                  now: self.probeNow(),
+                  intent: self.commands.intent == .connected,
+                  switchCountInEvent: switchesInEvent
+                ).accepted else { return }
+                break
+              }
               catch {
                 if self.store?.runtimeReconciliationRequired == true { self.recovery.expireEpisode(); try self.saveEpisode(); self.recoveryStatus = String(localized: "Recovery stopped. Disconnect to reconcile the previous connection."); return }
+                let completion = self.recovery.acceptCompletion(
+                  epoch: tickEpoch,
+                  now: self.probeNow(),
+                  intent: self.commands.intent == .connected,
+                  switchCountInEvent: switchesInEvent
+                )
+                guard completion.accepted else { return }
                 self.recovery.reject(node: candidate.id, transient: true, now: self.probeNow())
               }
             }
