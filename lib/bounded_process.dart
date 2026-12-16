@@ -94,10 +94,22 @@ Future<ProcessResult> runBoundedProcess(
   }
 }
 
-/// Resolves the Linux `ip` binary across Debian, Arch, and NixOS layouts.
-String resolveLinuxIpBinary({bool Function(String path)? exists}) =>
-    const ['/usr/sbin/ip', '/usr/bin/ip', '/sbin/ip', '/run/current-system/sw/bin/ip']
-        .firstWhere(exists ?? (path) => File(path).existsSync(), orElse: () => '/usr/sbin/ip');
+bool _isExecutableFile(String path) {
+  final stat = FileStat.statSync(path);
+  return stat.type == FileSystemEntityType.file && (stat.mode & 0x49) != 0;
+}
+
+/// Resolves the Linux `ip` binary across Debian, Arch, and NixOS layouts,
+/// checking executable permission as the former C++ runner did.
+String resolveLinuxIpBinary({
+  List<String> candidates = const [
+    '/usr/sbin/ip',
+    '/usr/bin/ip',
+    '/sbin/ip',
+    '/run/current-system/sw/bin/ip',
+  ],
+  bool Function(String path)? exists,
+}) => candidates.firstWhere(exists ?? _isExecutableFile, orElse: () => '/usr/sbin/ip');
 
 /// Reads Linux IPv4 and IPv6 route tables with a per-command timeout.
 /// When [requireBothFamilies] is false (daemon), tolerates one failing family;
@@ -132,13 +144,13 @@ Future<String> readLinuxRouteTable({
       final out = result.stdout is String ? result.stdout as String : result.stdout.toString();
       final outBytes = utf8.encode(out).length;
       if (maxBytes != null && totalBytes + outBytes > maxBytes) {
-        throw desktopError('diagnostics_failed');
+        throw ProcessOutputLimitException(ip, maxBytes);
       }
       totalBytes += outBytes;
       table.write(out);
       succeeded++;
     } on PlatformException {
-      rethrow;
+      if (requireBothFamilies) rethrow;
     } on ProcessOutputLimitException {
       throw desktopError('diagnostics_failed');
     } on Object {

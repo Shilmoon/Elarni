@@ -177,11 +177,27 @@ void main() {
             : ProcessResult(0, 1, '', 'ipv4 failed'),
       );
       expect(v6Only, 'fe80::/64 dev eth0\n');
+      final v4WhenV6ThrowsPlatformException = await readLinuxRouteTable(
+        run: (_, args) async => args.first == '-4'
+            ? ProcessResult(0, 0, 'default via 192.0.2.1 dev eth0\n', '')
+            : throw PlatformException(code: 'ipv6_unavailable'),
+      );
+      expect(v4WhenV6ThrowsPlatformException, 'default via 192.0.2.1 dev eth0\n');
       await expectLater(
         readLinuxRouteTable(run: (_, _) async => ProcessResult(0, 2, '', 'failed')),
         throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'diagnostics_failed')),
       );
     });
+
+    test('resolveLinuxIpBinary skips non-executable files and picks executable fallback', () async {
+      final temp = await Directory.systemTemp.createTemp('elarni-ip-resolve-');
+      addTearDown(() => temp.delete(recursive: true));
+      final nonExec = File('${temp.path}/non-exec-ip')..writeAsStringSync('#!/bin/sh\n');
+      final execFile = File('${temp.path}/exec-ip')..writeAsStringSync('#!/bin/sh\n');
+      await Process.run('chmod', ['0644', nonExec.path]);
+      await Process.run('chmod', ['0755', execFile.path]);
+      expect(resolveLinuxIpBinary(candidates: [nonExec.path, execFile.path]), execFile.path);
+    }, skip: Platform.isWindows);
   });
 
   group('bounded process cleanup and system_proxy parity', () {

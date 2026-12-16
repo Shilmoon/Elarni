@@ -192,7 +192,7 @@ enum DiagnosticLog {
 
     func write(name: String, values: [String: Int64], at date: Date = Date()) {
       if fd < 0 || currentSize >= fileBytes {
-        rotate(now: date)
+        rotate()
       }
       guard fd >= 0 else {
         writeFailed = true
@@ -225,12 +225,12 @@ enum DiagnosticLog {
       }
     }
 
-    private func rotate(now: Date) {
+    private func rotate() {
       close()
       sequence += 1
       currentFile = String(format: "%@-%06d.jsonl", prefix, sequence)
       currentSize = 0
-      prune(now: now)
+      prune()
       let path = directory.appendingPathComponent(currentFile).path
       fd = open(path, O_CREAT | O_EXCL | O_APPEND | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR)
     }

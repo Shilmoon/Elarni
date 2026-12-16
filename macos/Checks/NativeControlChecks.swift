@@ -6698,7 +6698,13 @@ struct NativeControlChecks {
     let rot = DiagnosticLog.HostRecorder(
       directory: rotDir, role: "host", fileBytes: 256, retainedBytes: 1024, retentionSeconds: 60, prefix: "rvdiag-rot"
     )
-    for i in 0..<24 { rot.write(name: "runtime_metrics", values: ["seq": Int64(i), "heap": Int64(i * 1024)], at: now) }
+    // First rotation removes the expired segment by age alone (total 16 B <= retainedBytes - fileBytes = 768 B).
+    rot.write(name: "runtime_metrics", values: ["seq": 0, "heap": 0], at: now)
+    guard !rot.writeFailed, !fm.fileExists(atPath: expiredSeg.path),
+          fm.fileExists(atPath: unrelated.path), (try? fm.destinationOfSymbolicLink(atPath: symlinkSeg.path)) != nil else {
+      throw Failure(message: "age pruning did not remove expired segment on first rotation")
+    }
+    for i in 1..<24 { rot.write(name: "runtime_metrics", values: ["seq": Int64(i), "heap": Int64(i * 1024)], at: now) }
     rot.close()
     let rotSegs = try fm.contentsOfDirectory(atPath: rotDir.path)
       .filter { $0.hasPrefix("rvdiag-rot-") && $0.hasSuffix(".jsonl") }.sorted()
