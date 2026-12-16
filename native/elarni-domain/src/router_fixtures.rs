@@ -568,13 +568,36 @@ fn policy_dns_pin_variants_fixture() -> Value {
             }
         })),
         "direct-comma-ip": compile_case(json!({
-            "outbounds": [vless, {"tag": "direct", "protocol": "freedom", "settings": {}}],
+            "outbounds": [vless.clone(), {"tag": "direct", "protocol": "freedom", "settings": {}}],
             "dns": {"tag": "dns-main", "servers": ["192.0.2.53"]},
             "routing": {
                 "domainStrategy": "IPIfNonMatch",
                 "rules": [
                     {"type": "field", "ip": "192.0.2.53,192.0.2.54", "outboundTag": "direct"},
                     {"type": "field", "inboundTag": ["dns-main"], "network": "tcp,udp", "port": 53, "outboundTag": "proxy"},
+                    {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
+                ]
+            }
+        })),
+        "direct-local-os": compile_case(json!({
+            "outbounds": [vless.clone(), {"tag": "direct", "protocol": "freedom", "settings": {}}],
+            "dns": {"tag": "dns-main", "servers": ["192.0.2.53"]},
+            "routing": {
+                "domainStrategy": "IPIfNonMatch",
+                "rules": [
+                    {"type": "field", "localOS": "darwin,linux,windows,ios,android", "outboundTag": "direct"},
+                    {"type": "field", "inboundTag": ["dns-main"], "network": "tcp,udp", "port": 53, "outboundTag": "proxy"},
+                    {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
+                ]
+            }
+        })),
+        "protected-empty-local-os": compile_case(json!({
+            "outbounds": [vless, {"tag": "direct", "protocol": "freedom", "settings": {}}],
+            "dns": {"tag": "dns-main", "servers": ["192.0.2.53"]},
+            "routing": {
+                "domainStrategy": "IPIfNonMatch",
+                "rules": [
+                    {"type": "field", "inboundTag": ["dns-main"], "localOS": "", "network": "tcp,udp", "port": 53, "outboundTag": "proxy"},
                     {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
                 ]
             }

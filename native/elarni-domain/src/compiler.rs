@@ -4828,9 +4828,9 @@ fn rule_has_extra_matchers(rule: &Value) -> bool {
             EXTRA.iter().any(|extra| folded == *extra)
                 && match v {
                     Value::Null => false,
-                    Value::String(s) => !s.is_empty(),
                     Value::Array(a) => !a.is_empty(),
                     Value::Object(m) => !m.is_empty(),
+                    // Xray StringList unmarshals "" into [""] (non-empty matcher that restricts the rule).
                     _ => true,
                 }
         })
@@ -4939,36 +4939,36 @@ fn dns_transport_covered_protected(
             || (target_tag.is_none()
                 && balancer_tag.is_some_and(|bal| direct_balancer_tags.contains(bal)));
         if is_direct {
-            // If a Direct rule without restrictive matchers can match this lookup before any
-            // protected pin covers it, the lookup is NOT safely covered.
-            if !rule_has_extra_matchers(rule) {
-                let ip_may_match = match rule_ip_covers_exact(rule, target.ip) {
-                    None => true,
-                    Some(true) => true,
-                    Some(false) => {
-                        xray_string_list_items(json_field_ci(rule, "ip")).is_some_and(|ips| {
-                            ips.into_iter().any(|e| {
-                                e.starts_with('!')
-                                    || e.starts_with("geoip:")
-                                    || e.starts_with("ext:")
-                                    || e.contains('/')
-                            })
+            // Treat extra matchers asymmetrically: they can never prove an earlier Direct rule
+            // is harmless (e.g. `localOS` matches the current host OS in Xray). If this Direct
+            // rule's inbound/network/port/ip/domain can match before any protected pin covers
+            // the target, the lookup is NOT safely covered.
+            let ip_may_match = match rule_ip_covers_exact(rule, target.ip) {
+                None => true,
+                Some(true) => true,
+                Some(false) => {
+                    xray_string_list_items(json_field_ci(rule, "ip")).is_some_and(|ips| {
+                        ips.into_iter().any(|e| {
+                            e.starts_with('!')
+                                || e.starts_with("geoip:")
+                                || e.starts_with("ext:")
+                                || e.contains('/')
                         })
-                    }
-                };
-                let dom_may_match = match rule_domain_covers_exact(rule, target.domain) {
-                    None => true,
-                    Some(true) => true,
-                    Some(false) => {
-                        xray_string_list_items(rule_domains_field(rule)).is_some_and(|doms| {
-                            doms.into_iter()
-                                .any(|e| !e.starts_with("full:") && !e.starts_with("domain:"))
-                        })
-                    }
-                };
-                if ip_may_match && dom_may_match {
-                    return false;
+                    })
                 }
+            };
+            let dom_may_match = match rule_domain_covers_exact(rule, target.domain) {
+                None => true,
+                Some(true) => true,
+                Some(false) => {
+                    xray_string_list_items(rule_domains_field(rule)).is_some_and(|doms| {
+                        doms.into_iter()
+                            .any(|e| !e.starts_with("full:") && !e.starts_with("domain:"))
+                    })
+                }
+            };
+            if ip_may_match && dom_may_match {
+                return false;
             }
             continue;
         }

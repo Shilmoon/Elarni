@@ -578,6 +578,8 @@ func TestCompiledPolicyInheritedDNSPinVariants(t *testing.T) {
 		{"network-array-comma", "dns-main", "192.0.2.53"},
 		{"domains-plural-restrict", "dns-main", "192.0.2.53"},
 		{"direct-comma-ip", "dns-main", "192.0.2.53"},
+		{"direct-local-os", "dns-main", "192.0.2.53"},
+		{"protected-empty-local-os", "dns-main", "192.0.2.53"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
