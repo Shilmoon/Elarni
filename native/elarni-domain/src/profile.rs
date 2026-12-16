@@ -4012,17 +4012,27 @@ fn rule_matches_inbound(rule: &Value, inbound: Option<&str>) -> bool {
 }
 
 fn collect_app_inbounds<'a>(config: &'a Value) -> Vec<Option<&'a str>> {
-    let app_inbounds: BTreeSet<&'a str> = json_array(&config["inbounds"])
-        .iter()
-        .filter(|ib| ib["protocol"].as_str() != Some("api"))
-        .filter_map(|ib| nonempty_tag(ib.get("tag")))
-        .filter(|tag| !is_internal_inbound_tag(tag))
-        .collect();
-    if app_inbounds.is_empty() {
-        vec![None]
-    } else {
-        app_inbounds.into_iter().map(Some).collect()
+    let mut has_untagged = false;
+    let mut app_inbounds: BTreeSet<&'a str> = BTreeSet::new();
+    for ib in json_array(&config["inbounds"]) {
+        if ib["protocol"].as_str() == Some("api") {
+            continue;
+        }
+        match nonempty_tag(ib.get("tag")) {
+            Some(tag) if !is_internal_inbound_tag(tag) => {
+                app_inbounds.insert(tag);
+            }
+            Some(_) => {}
+            None => {
+                has_untagged = true;
+            }
+        }
     }
+    let mut result: Vec<Option<&'a str>> = app_inbounds.into_iter().map(Some).collect();
+    if has_untagged || result.is_empty() {
+        result.push(None);
+    }
+    result
 }
 
 /// Resolves the **first** effective catch-all target in Xray rule precedence order for a single
@@ -4171,14 +4181,30 @@ fn is_default_responsibility_owner(kind: EndpointOwnerKind) -> bool {
 fn is_live_non_client_helper(
     target: &EffectiveDefaultTarget<'_>,
     ownership: &OutboundOwnershipMap,
+    by_tag: &BTreeMap<&str, &Value>,
+    first: Option<&Value>,
     failed: &BTreeSet<String>,
 ) -> bool {
-    matches!(
-        target,
-        EffectiveDefaultTarget::Outbound(tag)
-            if !failed.contains(*tag)
-                && ownership.kind_of(tag) == Some(EndpointOwnerKind::Helper)
-    )
+    let is_non_client_ob = |ob: &Value| {
+        matches!(
+            ob["protocol"].as_str(),
+            Some("blackhole" | "dns" | "loopback")
+        ) || is_live_unchained_direct(ob, failed)
+    };
+    match target {
+        EffectiveDefaultTarget::Outbound(tag) => {
+            !failed.contains(*tag)
+                && (ownership.kind_of(tag) == Some(EndpointOwnerKind::Helper)
+                    || by_tag.get(tag).is_some_and(|ob| is_non_client_ob(ob)))
+        }
+        EffectiveDefaultTarget::FirstOutbound => first.is_some_and(|ob| {
+            ob["tag"]
+                .as_str()
+                .is_none_or(|tag| tag.is_empty() || !failed.contains(tag))
+                && is_non_client_ob(ob)
+        }),
+        EffectiveDefaultTarget::Balancer(_) => false,
+    }
 }
 
 /// Resolves the effective targets responsible for serving Default Proxy traffic.
@@ -4193,6 +4219,7 @@ fn resolve_effective_proxy_service_targets<'a>(
     failed: &BTreeSet<String>,
     requires_default_proxy: bool,
 ) -> Vec<EffectiveDefaultTarget<'a>> {
+    let first = json_array(&config["outbounds"]).first();
     let ingress_inbounds = collect_app_inbounds(config);
     let mut resolved_hops = Vec::with_capacity(ingress_inbounds.len());
     let mut non_helper_targets = Vec::new();
@@ -4200,7 +4227,7 @@ fn resolve_effective_proxy_service_targets<'a>(
         let (target, final_hop) =
             resolve_effective_default_target_for_inbound(config, by_tag, failed, *ib);
         resolved_hops.push(final_hop);
-        if !is_live_non_client_helper(&target, ownership, failed) {
+        if !is_live_non_client_helper(&target, ownership, by_tag, first, failed) {
             non_helper_targets.push(target);
         }
     }
@@ -4375,6 +4402,23 @@ fn target_reaches_live_default_client<'a>(
         }
     }
     false
+}
+
+fn default_graph_has_any_live_client(
+    config: &Value,
+    ownership: &OutboundOwnershipMap,
+    failed: &BTreeSet<String>,
+) -> bool {
+    let outbounds = json_array(&config["outbounds"]);
+    let Some(first) = outbounds.first() else {
+        return false;
+    };
+    let by_tag = tagged_outbounds(outbounds);
+    let targets =
+        resolve_effective_proxy_service_targets(config, ownership, &by_tag, failed, false);
+    targets.iter().any(|target| {
+        target_reaches_live_default_client(config, ownership, &by_tag, first, failed, target)
+    })
 }
 
 fn default_graph_has_live_client(
@@ -4649,7 +4693,7 @@ pub fn evaluate_prepare_config(
         OutboundOwnershipMap::from_config(&config, options.policy_manifest, options.failover);
     let original_rule_sets = rule_set_member_map(&config);
     let pre_has_default_client =
-        default_graph_has_live_client(&config, &ownership, &BTreeSet::new(), false);
+        default_graph_has_any_live_client(&config, &ownership, &BTreeSet::new());
 
     // Per-path precedence: explicit path unavailability > explicit path resolution >
     // host-level unavailability, so two outbounds sharing a hostname resolve/fail independently.
@@ -4818,10 +4862,13 @@ pub fn evaluate_prepare_config(
                     .and_then(|tag| empty_pools.get(tag))
                     .cloned()
                 {
-                    rule.as_object_mut()
-                        .ok_or(CompileError::InvalidRoute)?
-                        .remove("balancerTag");
-                    rule["outboundTag"] = json!(target);
+                    let obj = rule.as_object_mut().ok_or(CompileError::InvalidRoute)?;
+                    obj.remove("balancerTag");
+                    // Preserve an already-effective non-empty `outboundTag` (Xray prioritizes
+                    // `outboundTag` over `balancerTag` in `parseFieldRule`).
+                    if nonempty_tag(obj.get("outboundTag")).is_none() {
+                        obj.insert("outboundTag".into(), json!(target));
+                    }
                 }
             }
         }

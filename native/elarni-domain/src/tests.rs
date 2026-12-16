@@ -4898,4 +4898,173 @@ fn ffi_pr11_round2_regressions_network_arrays_scoped_proxy_provider_balancers_an
     assert_eq!(b4["readiness"]["explicitDirectFallback"], false);
     assert_eq!(b4["readiness"]["primaryUsable"], false);
     assert_eq!(b4["readiness"]["defaultReady"], false);
+
+    // 5. P1 — Removing an empty balancer must preserve an existing non-empty `outboundTag`
+    //    (Xray `parseFieldRule` prioritizes `outboundTag` over `balancerTag`).
+    let dual_target_rule = json!({
+        "outbounds": [
+            vless("main-a", "a.r2dual.test", "64000000-0000-4000-8000-000000000001"),
+            vless("healthy-b", "b.r2dual.test", "64000000-0000-4000-8000-000000000002")
+        ],
+        "routing": {
+            "balancers": [
+                {"tag": "fb", "selector": ["elarni-exact:main-a"]}
+            ],
+            "rules": [
+                {
+                    "type": "field",
+                    "network": "tcp,udp",
+                    "outboundTag": "healthy-b",
+                    "balancerTag": "fb"
+                }
+            ]
+        }
+    });
+    let (st, rep) = handle.request(
+        json!({
+            "schemaVersion": 1,
+            "operation": "prepareConfig",
+            "payload": {
+                "config": dual_target_rule,
+                "resolved": {"b.r2dual.test": "198.51.100.42"},
+                "unavailable": ["a.r2dual.test"],
+                "pin": true
+            }
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
+    let b5 = rep.unwrap();
+    assert_eq!(b5["readiness"]["primaryUsable"], true);
+    assert_eq!(b5["readiness"]["defaultReady"], true);
+    let emitted_rule = &b5["config"]["routing"]["rules"][0];
+    assert_eq!(
+        emitted_rule["outboundTag"], "healthy-b",
+        "empty balancer cleanup must not overwrite effective outboundTag: {emitted_rule}"
+    );
+    assert!(emitted_rule.get("balancerTag").is_none());
+
+    // 6. P1 — Mixed tagged TUN + untagged SOCKS app inbounds must still evaluate untagged SOCKS.
+    let untagged_socks_cfg = json!({
+        "inbounds": [
+            {"protocol": "socks"},
+            {"tag": "elarni-tun", "protocol": "tun"}
+        ],
+        "outbounds": [
+            vless("main-a", "a.r2untag.test", "65000000-0000-4000-8000-000000000001"),
+            {"tag": "direct", "protocol": "freedom"}
+        ],
+        "routing": {
+            "rules": [
+                {
+                    "type": "field",
+                    "ruleTag": "elarni-per-app-other",
+                    "inboundTag": ["elarni-tun"],
+                    "network": "tcp,udp",
+                    "outboundTag": "direct"
+                },
+                {
+                    "type": "field",
+                    "network": "tcp,udp",
+                    "outboundTag": "main-a"
+                }
+            ]
+        }
+    });
+    let (st, rep) = handle.request(
+        json!({
+            "schemaVersion": 1,
+            "operation": "prepareConfig",
+            "payload": {
+                "config": untagged_socks_cfg,
+                "resolved": {},
+                "unavailable": ["a.r2untag.test"],
+                "pin": true
+            }
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(
+        st, ELARNI_STATUS_COMPILE_ERROR,
+        "untagged SOCKS reaching failed A must fail closed: {rep:?}"
+    );
+    let b6 = rep.unwrap();
+    assert_eq!(b6["readiness"]["explicitDirectFallback"], false);
+    assert_eq!(b6["readiness"]["primaryUsable"], false);
+    assert_eq!(b6["readiness"]["defaultReady"], false);
+
+    // 7. P1 — Direct-first outbound ordering `[Direct, A]` must still detect that SOCKS requires A.
+    let direct_first_cfg = json!({
+        "inbounds": [
+            {"tag": "elarni-socks", "protocol": "socks"},
+            {"tag": "elarni-tun", "protocol": "tun"}
+        ],
+        "outbounds": [
+            {"tag": "direct", "protocol": "freedom"},
+            vless("main-a", "a.r2dirfirst.test", "66000000-0000-4000-8000-000000000001")
+        ],
+        "routing": {
+            "rules": [
+                {
+                    "type": "field",
+                    "ruleTag": "elarni-per-app-other",
+                    "inboundTag": ["elarni-tun"],
+                    "network": "tcp,udp",
+                    "outboundTag": "direct"
+                },
+                {
+                    "type": "field",
+                    "network": "tcp,udp",
+                    "outboundTag": "main-a"
+                }
+            ]
+        }
+    });
+    let (st, rep) = handle.request(
+        json!({
+            "schemaVersion": 1,
+            "operation": "prepareConfig",
+            "payload": {
+                "config": direct_first_cfg,
+                "resolved": {},
+                "unavailable": ["a.r2dirfirst.test"],
+                "pin": true
+            }
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(
+        st, ELARNI_STATUS_COMPILE_ERROR,
+        "[Direct, A] with SOCKS reaching failed A must fail closed: {rep:?}"
+    );
+    let b7_fail = rep.unwrap();
+    assert_eq!(b7_fail["readiness"]["requiresDefaultProxy"], true);
+    assert_eq!(b7_fail["readiness"]["primaryUsable"], false);
+    assert_eq!(b7_fail["readiness"]["defaultReady"], false);
+
+    let (st, rep) = handle.request(
+        json!({
+            "schemaVersion": 1,
+            "operation": "prepareConfig",
+            "payload": {
+                "config": direct_first_cfg,
+                "resolved": {"a.r2dirfirst.test": "198.51.100.66"},
+                "unavailable": [],
+                "pin": true
+            }
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(
+        st, ELARNI_STATUS_OK,
+        "[Direct, A] with healthy A must succeed: {rep:?}"
+    );
+    let b7_ok = rep.unwrap();
+    assert_eq!(b7_ok["readiness"]["requiresDefaultProxy"], true);
+    assert_eq!(b7_ok["readiness"]["primaryUsable"], true);
+    assert_eq!(b7_ok["readiness"]["defaultReady"], true);
 }
