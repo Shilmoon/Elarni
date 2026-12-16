@@ -374,7 +374,10 @@ class CatalogTest {
     private fun backupRoute(id: String, provider: String? = null) = obj("id" to id, "profile" to obj("Name" to id), "original" to obj("Name" to id), "enabled" to true, "edited" to false)
         .apply { if (provider != null) put("providerSubscriptionId", provider) }
     private fun backupCatalog(selected: String?, sources: List<JSONObject>, routes: List<JSONObject> = emptyList(), assignments: JSONObject = JSONObject()) =
-        Catalog(obj("subscriptions" to JSONArray(sources), "profiles" to JSONArray(routes), "assignments" to assignments).apply { if (selected != null) put("selectedNodeId", selected) })
+        Catalog(
+            obj("subscriptions" to JSONArray(sources), "profiles" to JSONArray(routes), "assignments" to assignments).apply { if (selected != null) put("selectedNodeId", selected) },
+            domain = ::sharingEligibilityTestDomain,
+        )
 
     // One subscription whose provider forbids backups, or that was never updated, used to refuse the backup of everything else.
     @Test fun aBackupLeavesOutAndNamesWhatItMayNotHold() {

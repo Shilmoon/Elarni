@@ -80,6 +80,9 @@ def select(paths):
             hits |= {'go', 'windows', 'swift', 'ios'}
         if path.startswith(('native/', 'Vendor/tun2proxy/', 'Vendor/shadowquic/')) or path in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml'):
             hits |= {'rust', 'swift', 'ios'}
+            # Flutter unit tests replay shared domain fixtures directly from native/elarni-domain/tests/fixtures/.
+            if path.startswith('native/elarni-domain/tests/fixtures/'):
+                hits.add('flutter')
             # The Go outbound's tests carry traffic through the ShadowQUIC client built from these.
             if path.startswith(('native/elarni-shadowquic/', 'Vendor/shadowquic/')):
                 hits.add('go')

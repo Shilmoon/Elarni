@@ -220,6 +220,48 @@ final class DesktopCatalog {
     throw desktopError('invalid_profile');
   }
 
+  static CatalogMap sharingSourceSummary(CatalogMap source) {
+    final metadata = catalogMap(source['metadata'] ?? const {});
+    final hideUrl = metadata['hideURL'];
+    return {
+      'id': source['id']! as String,
+      'name': source['name'] as String? ?? '',
+      'isLocal': source['url'] == null,
+      'metadataHideUrl': hideUrl is bool ? hideUrl : null,
+      'hasHiddenNode': catalogList(
+        source['nodes'],
+      ).any((node) => node['hideURL'] == true),
+    };
+  }
+
+  static CatalogMap sharingNodeSummary(CatalogMap node) {
+    final format = node['format'] as String? ?? '';
+    int? outboundCount;
+    String? protocol;
+    if (format != 'telegram') {
+      final config = node['config'];
+      if (config is Map) {
+        final outbounds = catalogList(config['outbounds']);
+        outboundCount = outbounds.length;
+        if (outboundCount == 1 && outbounds.single['protocol'] is String) {
+          final value = outbounds.single['protocol']! as String;
+          if (value.isNotEmpty) protocol = value;
+        }
+      }
+    }
+    return {
+      'id': node['id']! as String,
+      'name': (node['manualName'] ?? node['name']) as String? ?? '',
+      'format': format,
+      'hideUrl': node['hideURL'] == true,
+      'outboundCount': outboundCount,
+      'protocol': protocol,
+    };
+  }
+
+  CatalogMap sharingEligibility(CatalogMap payload) =>
+      domain('sharingEligibility', payload);
+
   /// The backup [document], without the subscriptions a backup may not hold,
   /// which [excluded] names with the reason: their provider forbids sharing
   /// (`sharing_disabled`), or they were downloaded and never refreshed, so
@@ -228,32 +270,34 @@ final class DesktopCatalog {
   /// profiles, not the assignments or the selection that point at them. When
   /// that leaves nothing to save, the first refusal stands.
   ({CatalogMap document, List<CatalogMap> excluded}) backup() {
-    final included = <CatalogMap>[], excluded = <CatalogMap>[];
-    final left = <Object?>{};
-    for (final source in sources) {
-      final metadata = catalogMap(source['metadata'] ?? {});
-      final reason =
-          metadata['hideURL'] == true ||
-              catalogList(
-                source['nodes'],
-              ).any((node) => node['hideURL'] == true)
-          ? 'sharing_disabled'
-          : source['url'] != null && metadata['hideURL'] == null
-          ? 'sharing_refresh_required'
-          : null;
-      if (reason == null) {
-        included.add(source);
-      } else {
-        left.add(source['id']);
-        excluded.add({'name': source['name'], 'reason': reason});
-      }
+    final eligibility = sharingEligibility({
+      'action': 'backup',
+      'sources': [for (final source in sources) sharingSourceSummary(source)],
+      'routeProviderIds': [
+        for (final route in routes) route['providerSubscriptionId'] as String?,
+      ],
+    });
+    if (eligibility['allowed'] != true) {
+      throw desktopError(eligibility['reason']! as String);
     }
+    final includedIds = {
+      for (final id in eligibility['includedIds'] as List? ?? const [])
+        if (id is String) id,
+    };
+    final excludedItems = catalogList(eligibility['excluded']);
+    final left = {for (final item in excludedItems) item['id']};
+    final excluded = <CatalogMap>[
+      for (final item in excludedItems)
+        {'name': item['name'], 'reason': item['reason']},
+    ];
+    final included = [
+      for (final source in sources)
+        if (includedIds.contains(source['id'])) source,
+    ];
     final kept = [
       for (final route in routes)
         if (!left.contains(route['providerSubscriptionId'])) route,
     ];
-    if (excluded.isNotEmpty && included.isEmpty && kept.isEmpty)
-      throw desktopError(excluded.first['reason']! as String);
     final keptRoutes = {for (final route in kept) route['id']};
     final document = {
       'version': 1,
@@ -1321,13 +1365,15 @@ final class DesktopCatalog {
     final source = sources.firstWhere(
       (source) => catalogList(source['nodes']).any((node) => node['id'] == id),
     );
-    final metadata = catalogMap(source['metadata'] ?? {});
-    if (current['hideURL'] == true || metadata['hideURL'] == true)
-      throw desktopError('sharing_disabled');
-    if (source['url'] != null && metadata['hideURL'] == null)
-      throw desktopError('sharing_refresh_required');
-    if (current['format'] != 'xrayProfile')
-      throw desktopError('unsupported_profile');
+    final eligibility = sharingEligibility({
+      'action': 'nodeConfig',
+      'source': sharingSourceSummary(source),
+      'node': sharingNodeSummary(current),
+      'formatFirst': false,
+    });
+    if (eligibility['allowed'] != true) {
+      throw desktopError(eligibility['reason']! as String);
+    }
     final profiles = catalogList(
       (await native('importClientProfiles', {'text': content}))['profiles'],
     );

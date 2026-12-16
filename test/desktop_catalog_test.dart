@@ -207,14 +207,16 @@ void main() {
     DesktopCatalog catalogOf(CatalogMap data) => DesktopCatalog(
       {...DesktopCatalog.empty(), ...data},
       (method, payload) async => throw StateError(method),
-      (operation, payload) => switch (operation) {
-        'catalogIdentity' => {'identity': jsonEncode(payload)},
-        'decodeRouting' => {
-          'import': {'profile': jsonDecode(payload['content']! as String)},
-        },
-        'mergeManagedRouting' => {'routeModel': <String, Object?>{}},
-        _ => throw StateError(operation),
-      },
+      (operation, payload) =>
+          subscriptionDomain(operation, payload) ??
+          switch (operation) {
+            'catalogIdentity' => {'identity': jsonEncode(payload)},
+            'decodeRouting' => {
+              'import': {'profile': jsonDecode(payload['content']! as String)},
+            },
+            'mergeManagedRouting' => {'routeModel': <String, Object?>{}},
+            _ => throw StateError(operation),
+          },
     );
     Matcher refused(String code) => throwsA(
       isA<PlatformException>().having((error) => error.code, 'code', code),
@@ -396,7 +398,8 @@ void main() {
         (m, _) async => m == 'importClientProfiles'
             ? {'profiles': [{'format': 'xrayProfile', 'config': edited}]}
             : throw StateError(m),
-        (op, _) => throw StateError(op),
+        (op, payload) =>
+            subscriptionDomain(op, payload) ?? (throw StateError(op)),
       );
       await expectLater(
         catalog.replaceNodeConfig('fresh-1', '{}'),
@@ -444,10 +447,12 @@ void main() {
       final catalog = DesktopCatalog(
         data,
         (method, payload) async => throw StateError(method),
-        (operation, payload) => switch (operation) {
-          'catalogIdentity' => {'identity': jsonEncode(payload)},
-          _ => throw StateError(operation),
-        },
+        (operation, payload) =>
+            subscriptionDomain(operation, payload) ??
+            switch (operation) {
+              'catalogIdentity' => {'identity': jsonEncode(payload)},
+              _ => throw StateError(operation),
+            },
       );
       const settings = TunnelSettings(
         xrayTunEnabled: true,
@@ -602,16 +607,18 @@ void main() {
         ).toMap(),
       },
       (method, payload) async => throw StateError(method),
-      (operation, payload) => switch (operation) {
-        'catalogIdentity' => () {
-          identities++;
-          // As the core refuses a configuration it cannot read.
-          if (jsonEncode(payload).contains('broken.example'))
-            throw desktopError('invalid_routing');
-          return {'identity': jsonEncode(payload)};
-        }(),
-        _ => throw StateError(operation),
-      },
+      (operation, payload) =>
+          subscriptionDomain(operation, payload) ??
+          switch (operation) {
+            'catalogIdentity' => () {
+              identities++;
+              // As the core refuses a configuration it cannot read.
+              if (jsonEncode(payload).contains('broken.example'))
+                throw desktopError('invalid_routing');
+              return {'identity': jsonEncode(payload)};
+            }(),
+            _ => throw StateError(operation),
+          },
     );
     String restoredID(DesktopCatalog catalog, String name) =>
         [

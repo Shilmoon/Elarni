@@ -50,6 +50,7 @@ struct SubscriptionChecks {
     passed += try await externalGeodataChecks(directory: directory.appendingPathComponent("routing-external-geodata"))
     passed += try await largeGeofileChecks(directory: directory.appendingPathComponent("routing-large-geodata"))
     passed += try await routingMigrationChecks(directory: directory.appendingPathComponent("routing-migration"))
+    passed += try await sharingEligibilityChecks(directory: directory.appendingPathComponent("sharing-eligibility"))
     func check(_ name: String, _ body: () throws -> Void) throws {
       currentCheck = name
       try body()
@@ -3924,6 +3925,145 @@ struct SubscriptionChecks {
     try expect(!backupGroup.description.contains("fallback=token"), "fallback URL exposed in snapshot")
     print("PASS the provider's fallback URL serves the subscription while its main URL fails")
     return 18
+  }
+
+  static func sharingEligibilityChecks(directory: URL) async throws -> Int {
+    currentCheck = "sharingEligibility golden fixture replay"
+    let fixtureURL = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .appendingPathComponent("native/elarni-domain/tests/fixtures/sharing_eligibility.json")
+    let raw = try Data(contentsOf: fixtureURL)
+    let document = try JSONSerialization.jsonObject(with: raw) as? [String: Any]
+    guard let cases = document?["cases"] as? [[String: Any]], cases.count == 44 else {
+      throw Failure(message: "sharing_eligibility.json missing expected 44 cases")
+    }
+    for entry in cases {
+      guard let name = entry["name"] as? String,
+            let operation = entry["operation"] as? String,
+            let payload = entry["payload"] as? [String: Any],
+            let expected = entry["response"] as? [String: Any] else {
+        throw Failure(message: "malformed sharing_eligibility.json entry")
+      }
+      let actual = try RoutingDomainDecoder.request(operation, payload: payload)
+      try expect(NSDictionary(dictionary: actual).isEqual(to: expected),
+        "sharingEligibility mismatch for '\(name)': got \(actual), want \(expected)")
+    }
+    for bad in [
+      ["action": ["shareSubscription": NSNull()], "source": ["id": "s1", "isLocal": false]] as [String: Any],
+      ["action": "shareSubscription", "source": ["s1", "S1", false, NSNull(), false]],
+      ["action": "linkableNodes", "nodes": [["n1", "N1", "xrayProfile", false, 1, "vless"]]],
+    ] {
+      let reply = try RoutingDomainDecoder.requestStatus("sharingEligibility", payload: bad)
+      try expect(reply.status == ELARNI_STATUS_INVALID_ARGUMENT,
+        "sharingEligibility accepted malformed payload \(bad): status \(reply.status)")
+    }
+    print("PASS sharingEligibility replays all 44 golden fixture cases and rejects malformed payloads")
+
+    currentCheck = "sharingEligibility SubscriptionStore parity"
+    let secrets = MemorySecrets()
+    let store = try SubscriptionStore(directory: directory,
+      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.access())
+    store.publishRefresh = { candidate in
+      _ = try store.beginPublication(candidate)
+      try store.finishPublication(candidate)
+    }
+    let vless = "vless://00000000-0000-4000-8000-000000000001@192.0.2.1:443?encryption=none&security=tls&sni=example.com&type=tcp#VLESS"
+    let telegram = "tg://proxy?server=192.0.2.2&port=443&secret=000102030405060708090a0b0c0d0e0f"
+    let wireKey = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+    let wireLink = "wireguard://\(wireKey)@127.0.0.1:51820?publickey=\(wireKey.replacingOccurrences(of: "=", with: "%3D"))&address=10.0.0.2%2F32#WG"
+    let multiConfig: [String: Any] = [
+      "remarks": "Chain",
+      "outbounds": [
+        ["protocol": "socks", "tag": "proxy", "settings": ["servers": [["address": "127.0.0.1", "port": 1080]]]],
+        ["protocol": "freedom", "tag": "direct"],
+      ],
+    ]
+    let multiJSON = String(decoding: try JSONSerialization.data(withJSONObject: multiConfig), as: UTF8.self)
+    let localID = try await store.registerProfiles("\(vless)\n\(telegram)\n\(wireLink)")
+    _ = try await store.refresh(id: localID)
+    _ = try await store.registerProfiles(multiJSON)
+    _ = try await store.refresh(id: localID)
+    let hiddenID = try await store.registerProfiles("#hide-url: yes\n\(vless)\n\(telegram)")
+    _ = try await store.refresh(id: hiddenID)
+
+    let groups = store.snapshot()["subscriptions"] as! [[String: Any]]
+    let localNodes = (groups.first { $0["id"] as? String == localID }!["nodes"] as! [[String: Any]])
+    let byName = Dictionary(uniqueKeysWithValues: localNodes.map { ($0["name"] as! String, $0["id"] as! String) })
+    let vlessID = byName["VLESS"]!
+    let wgID = byName["WG"]!
+    let multiID = byName["Chain"]!
+    let tgID = localNodes.first { $0["format"] as? String == "telegram" }!["id"] as! String
+    let hiddenNodes = (groups.first { $0["id"] as? String == hiddenID }!["nodes"] as! [[String: Any]])
+    let hiddenVlessID = hiddenNodes.first { $0["format"] as? String == "xrayProfile" }!["id"] as! String
+    let hiddenTgID = hiddenNodes.first { $0["format"] as? String == "telegram" }!["id"] as! String
+
+    // Batched linkableNodeIDs excludes WireGuard and multi-outbound while keeping VLESS and Telegram.
+    try expect(store.linkableNodeIDs(subscriptionID: localID) == Set([vlessID, tgID]),
+      "linkableNodeIDs returned unexpected set")
+    // Local group shareSubscription throws invalidURL; nodeConfig on Telegram throws unsupportedProfile;
+    // hidden subscription telegram nodeConfig throws sharingDisabled (formatFirst == false precedence).
+    do { _ = try store.sharingText(id: localID, subscription: true); throw Failure(message: "local shareSubscription allowed") }
+    catch SubscriptionError.invalidURL {}
+    do { _ = try store.nodeConfig(nodeID: tgID); throw Failure(message: "local telegram nodeConfig allowed") }
+    catch NodeConfigRefusal.unsupportedProfile {}
+    do { _ = try store.nodeConfig(nodeID: hiddenTgID); throw Failure(message: "hidden telegram nodeConfig allowed") }
+    catch NodeConfigRefusal.sharingDisabled {}
+    do { _ = try store.nodeConfig(nodeID: hiddenVlessID); throw Failure(message: "hidden vless nodeConfig allowed") }
+    catch NodeConfigRefusal.sharingDisabled {}
+    // Mixed shareLinks selection refuses WireGuard and multi-outbound by name and hidden group with sharingDisabledMessage.
+    do { _ = try await store.shareLinks(subscriptionID: localID, nodeIDs: [vlessID, wgID]); throw Failure(message: "WG shareLinks allowed") }
+    catch SubscriptionError.incompatibleProfile(let msg) {
+      try expect(msg == "WG" + SubscriptionStore.noShareLinkSuffix, "unexpected WG message: \(msg)")
+    }
+    do { _ = try await store.shareLinks(subscriptionID: localID, nodeIDs: [vlessID, multiID]); throw Failure(message: "multi shareLinks allowed") }
+    catch SubscriptionError.incompatibleProfile(let msg) {
+      try expect(msg == "Chain" + SubscriptionStore.noShareLinkSuffix, "unexpected multi message: \(msg)")
+    }
+    do { _ = try await store.shareLinks(subscriptionID: hiddenID, nodeIDs: [hiddenVlessID]); throw Failure(message: "hidden shareLinks allowed") }
+    catch SubscriptionError.incompatibleProfile(let msg) {
+      try expect(msg == SubscriptionStore.sharingDisabledMessage, "unexpected hidden shareLinks message: \(msg)")
+    }
+    let validLinks = try await store.shareLinks(subscriptionID: localID, nodeIDs: [tgID, vlessID]).components(separatedBy: "\n")
+    try expect(validLinks.count == 2 && validLinks[0].hasPrefix("vless://") && validLinks[1].hasPrefix("tg://"),
+      "valid shareLinks lost group order: \(validLinks)")
+
+    // Missing provider metadata (restored remote never refreshed) refuses sharingText, nodeConfig, replaceNodeConfig, and empty backup.
+    let remoteDir = directory.appendingPathComponent("unrefreshed")
+    let remoteStore = try SubscriptionStore(directory: remoteDir,
+      routing: RoutingStore(directory: remoteDir.appendingPathComponent("routing")), secretAccess: MemorySecrets().access())
+    remoteStore.publishRefresh = { candidate in
+      _ = try remoteStore.beginPublication(candidate)
+      try remoteStore.finishPublication(candidate)
+    }
+    let socksConfig: [String: Any] = ["outbounds": [["protocol": "socks", "settings": ["servers": [["address": "127.0.0.1", "port": 1080]]], "tag": "proxy"]]]
+    _ = try await remoteStore.beginBackupRestore(["version": 1, "routes": [], "assignments": [:], "subscriptions": [[
+      "id": "fresh", "name": "Never updated", "url": "https://fresh.example/sub", "fallbackHosts": [], "fetchOptions": [:],
+      "nodes": [["id": "fresh-1", "name": "Fresh", "format": "xrayProfile", "config": socksConfig, "groupOverrides": [:], "ipPreference": NSNull()]],
+    ]]])
+    try remoteStore.finishBackupRestore()
+    let freshSub = (remoteStore.snapshot()["subscriptions"] as! [[String: Any]])[0]
+    let freshSubID = freshSub["id"] as! String
+    let freshNodeID = (freshSub["nodes"] as! [[String: Any]])[0]["id"] as! String
+    do { _ = try remoteStore.sharingText(id: freshSubID, subscription: true); throw Failure(message: "unrefreshed remote shareSubscription allowed") }
+    catch SubscriptionError.incompatibleProfile(let msg) {
+      try expect(msg == "Refresh this subscription before sharing.", "unexpected unrefreshed shareSubscription message: \(msg)")
+    }
+    do { _ = try remoteStore.sharingText(id: freshNodeID, subscription: false); throw Failure(message: "unrefreshed remote shareNode allowed") }
+    catch SubscriptionError.incompatibleProfile(let msg) {
+      try expect(msg == "Refresh this subscription before sharing.", "unexpected unrefreshed shareNode message: \(msg)")
+    }
+    do { _ = try remoteStore.nodeConfig(nodeID: freshNodeID); throw Failure(message: "unrefreshed nodeConfig allowed") }
+    catch NodeConfigRefusal.refreshRequired {}
+    do { _ = try await remoteStore.replaceNodeConfig(nodeID: freshNodeID, content: "{}"); throw Failure(message: "unrefreshed replaceNodeConfig allowed") }
+    catch NodeConfigRefusal.refreshRequired {}
+    do { _ = try remoteStore.backupCatalog(); throw Failure(message: "unrefreshed-only backup allowed") }
+    catch SubscriptionError.incompatibleProfile(let msg) {
+      try expect(msg == "Refresh every subscription before creating a backup.", "unexpected unrefreshed backup message: \(msg)")
+    }
+    print("PASS SubscriptionStore sharing, nodeConfig, shareLinks, linkableNodeIDs and backup parity")
+    return 2
   }
 }
 

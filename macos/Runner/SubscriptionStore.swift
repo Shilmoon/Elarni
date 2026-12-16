@@ -1432,20 +1432,91 @@ final class SubscriptionStore {
     return url
   }
 
+  private func sharingSourceSummary(_ record: SubscriptionRecord) -> [String: Any] {
+    [
+      "id": record.id,
+      "name": record.manualName ?? record.providerName,
+      "isLocal": record.isLocal == true,
+      "metadataHideUrl": record.metadata?.hideURL as Any? ?? NSNull(),
+      "hasHiddenNode": false,
+    ]
+  }
+
+  private func sharingNodeSummary(_ node: SubscriptionNode, config: [String: Any]? = nil) -> [String: Any] {
+    let format = node.format ?? ""
+    var outboundCount: Any = NSNull()
+    var proto: Any = NSNull()
+    if format != "telegram", let config {
+      let outbounds = format == "xrayProfile" ? (config["outbounds"] as? [[String: Any]] ?? []) : [config]
+      outboundCount = outbounds.count
+      if outbounds.count == 1, let value = outbounds[0]["protocol"] as? String, !value.isEmpty {
+        proto = value
+      }
+    }
+    return [
+      "id": node.id,
+      "name": node.displayName,
+      "format": format,
+      "hideUrl": false,
+      "outboundCount": outboundCount,
+      "protocol": proto,
+    ]
+  }
+
+  private func sharingEligibility(_ payload: [String: Any]) throws -> [String: Any] {
+    try RoutingDomainDecoder.request("sharingEligibility", payload: payload)
+  }
+
+  private func checkNodeConfigEligibility(record: SubscriptionRecord, node: SubscriptionNode) throws {
+    let eligibility = try sharingEligibility([
+      "action": "nodeConfig",
+      "source": sharingSourceSummary(record),
+      "node": sharingNodeSummary(node),
+      "formatFirst": false,
+    ])
+    if eligibility["allowed"] as? Bool != true {
+      switch eligibility["reason"] as? String {
+      case "sharing_disabled": throw NodeConfigRefusal.sharingDisabled
+      case "sharing_refresh_required": throw NodeConfigRefusal.refreshRequired
+      case "unsupported_profile": throw NodeConfigRefusal.unsupportedProfile
+      default: throw SubscriptionError.invalidState
+      }
+    }
+  }
+
   func sharingText(id: String, subscription: Bool) throws -> String {
     guard let record = catalog.subscriptions.first(where: {
       subscription ? $0.id == id : $0.nodes.contains(where: { $0.id == id })
     }) else { throw SubscriptionError.notFound }
-    guard record.metadata?.hideURL != true else { throw SubscriptionError.incompatibleProfile(Self.sharingDisabledMessage) }
-    guard record.isLocal == true || record.metadata?.hideURL != nil else { throw SubscriptionError.incompatibleProfile("Refresh this subscription before sharing.") }
+    let source = sharingSourceSummary(record)
     if subscription {
-      guard record.isLocal != true,
-            let text = String(data: try readSecret(ref: record.sourceRef), encoding: .utf8) else { throw SubscriptionError.invalidURL }
+      let eligibility = try sharingEligibility(["action": "shareSubscription", "source": source])
+      if eligibility["allowed"] as? Bool != true {
+        switch eligibility["reason"] as? String {
+        case "sharing_disabled": throw SubscriptionError.incompatibleProfile(Self.sharingDisabledMessage)
+        case "sharing_refresh_required": throw SubscriptionError.incompatibleProfile("Refresh this subscription before sharing.")
+        case "invalid_profile": throw SubscriptionError.invalidURL
+        default: throw SubscriptionError.invalidState
+        }
+      }
+      guard let text = String(data: try readSecret(ref: record.sourceRef), encoding: .utf8) else { throw SubscriptionError.invalidURL }
       let current = providerLinks(record).urls["refresh"] ?? text
       _ = try validatedURL(current)
       return current
     }
     guard let node = record.nodes.first(where: { $0.id == id }) else { throw SubscriptionError.notFound }
+    let eligibility = try sharingEligibility([
+      "action": "shareNode",
+      "source": source,
+      "node": sharingNodeSummary(node),
+    ])
+    if eligibility["allowed"] as? Bool != true {
+      switch eligibility["reason"] as? String {
+      case "sharing_disabled": throw SubscriptionError.incompatibleProfile(Self.sharingDisabledMessage)
+      case "sharing_refresh_required": throw SubscriptionError.incompatibleProfile("Refresh this subscription before sharing.")
+      default: throw SubscriptionError.invalidState
+      }
+    }
     if node.format == "telegram" { return try telegramURL(nodeID: id).absoluteString }
     var config = try outbound(nodeID: id)
     if node.format != "xrayProfile" { config = ["outbounds": [config]] }
@@ -1457,9 +1528,7 @@ final class SubscriptionStore {
   func nodeConfig(nodeID: String) throws -> [String: Any] {
     guard let record = catalog.subscriptions.first(where: { $0.nodes.contains(where: { $0.id == nodeID }) }),
           let node = record.nodes.first(where: { $0.id == nodeID }) else { throw SubscriptionError.notFound }
-    guard record.metadata?.hideURL != true else { throw NodeConfigRefusal.sharingDisabled }
-    guard record.isLocal == true || record.metadata?.hideURL != nil else { throw NodeConfigRefusal.refreshRequired }
-    guard node.format == "xrayProfile" else { throw NodeConfigRefusal.unsupportedProfile }
+    try checkNodeConfigEligibility(record: record, node: node)
     return try outbound(nodeID: nodeID)
   }
 
@@ -1472,26 +1541,60 @@ final class SubscriptionStore {
     case failure(Error)
   }
 
+  private enum LoadedShareNode {
+    case telegram(String)
+    case xray([String: Any])
+  }
+
   /// Reads the selected servers of a local group in group order; the core then answers them all at once.
   private func shareItems(subscriptionID: String, nodeIDs: [String]) throws -> [ShareItem] {
-    guard let record = catalog.subscriptions.first(where: { $0.id == subscriptionID }), record.isLocal == true else { throw SubscriptionError.notFound }
-    guard record.metadata?.hideURL != true else { throw SubscriptionError.incompatibleProfile(Self.sharingDisabledMessage) }
+    guard let record = catalog.subscriptions.first(where: { $0.id == subscriptionID }) else { throw SubscriptionError.notFound }
     let selected = record.nodes.filter { nodeIDs.contains($0.id) }
-    guard !selected.isEmpty else { throw SubscriptionError.notFound }
-    return selected.map { node in
+    let loaded: [(node: SubscriptionNode, content: Result<LoadedShareNode, Error>)] = selected.map { node in
       do {
-        if node.format == "telegram" { return .telegram(try telegramLink(node)) }
-        let message = node.displayName + Self.noShareLinkSuffix
-        var config = try outbound(nodeID: node.id)
-        if node.format == "xrayProfile" {
+        if node.format == "telegram" { return (node, .success(.telegram(try telegramLink(node)))) }
+        return (node, .success(.xray(try outbound(nodeID: node.id))))
+      } catch { return (node, .failure(error)) }
+    }
+    let summaries: [[String: Any]] = loaded.map { item in
+      switch item.content {
+      case .success(.xray(let config)): return sharingNodeSummary(item.node, config: config)
+      case .success(.telegram), .failure: return sharingNodeSummary(item.node)
+      }
+    }
+    let eligibility = try sharingEligibility([
+      "action": "shareLinks",
+      "source": sharingSourceSummary(record),
+      "nodes": summaries,
+      "checkLinkable": true,
+    ])
+    if eligibility["allowed"] as? Bool != true {
+      switch eligibility["reason"] as? String {
+      case "invalid_profile": throw SubscriptionError.notFound
+      case "sharing_disabled": throw SubscriptionError.incompatibleProfile(Self.sharingDisabledMessage)
+      case "no_share_link": break
+      default: throw SubscriptionError.invalidState
+      }
+    }
+    let linkable = Set(eligibility["linkableIds"] as? [String] ?? [])
+    return loaded.map { item in
+      let message = item.node.displayName + Self.noShareLinkSuffix
+      switch item.content {
+      case .failure(let error): return .failure(error)
+      case .success(.telegram(let url)): return .telegram(url)
+      case .success(.xray(var config)):
+        guard linkable.contains(item.node.id) else { return .refuse(message) }
+        if item.node.format == "xrayProfile" {
           guard let outbounds = config["outbounds"] as? [[String: Any]], outbounds.count == 1 else { return .refuse(message) }
           config = outbounds[0]
         }
         // The link takes its name from the outbound tag.
-        config["tag"] = node.displayName
-        let json = String(decoding: try JSONSerialization.data(withJSONObject: ["outbounds": [config]]), as: UTF8.self)
-        return .convert(json: json, refusalMessage: message)
-      } catch { return .failure(error) }
+        config["tag"] = item.node.displayName
+        do {
+          let json = String(decoding: try JSONSerialization.data(withJSONObject: ["outbounds": [config]]), as: UTF8.self)
+          return .convert(json: json, refusalMessage: message)
+        } catch { return .failure(error) }
+      }
     }
   }
 
@@ -1566,13 +1669,15 @@ final class SubscriptionStore {
   /// Servers of a group that have a share link: a profile with several outbounds has none,
   /// nor do protocols libXray share/generate_share.go writes no link for, such as WireGuard.
   func linkableNodeIDs(subscriptionID: String) -> Set<String> {
-    Set(catalog.subscriptions.first { $0.id == subscriptionID }?.nodes.filter { node in
-      guard node.format != "telegram" else { return true }
-      guard let config = try? outbound(nodeID: node.id) else { return false }
-      let outbounds = node.format == "xrayProfile" ? config["outbounds"] as? [[String: Any]] ?? [] : [config]
-      guard outbounds.count == 1 else { return false }
-      return ["vless", "vmess", "trojan", "shadowsocks", "socks", "http", "hysteria", "tuic", "shadowquic"].contains(outbounds[0]["protocol"] as? String ?? "")
-    }.map(\.id) ?? [])
+    guard let nodes = catalog.subscriptions.first(where: { $0.id == subscriptionID })?.nodes,
+          !nodes.isEmpty else { return [] }
+    let summaries: [[String: Any]] = nodes.map { node in
+      if node.format == "telegram" { return sharingNodeSummary(node) }
+      return sharingNodeSummary(node, config: try? outbound(nodeID: node.id))
+    }
+    guard let reply = try? sharingEligibility(["action": "linkableNodes", "nodes": summaries]),
+          let ids = reply["linkableIds"] as? [String] else { return [] }
+    return Set(ids)
   }
 
   /// The backup `document`, without the subscriptions a backup may not hold, which `excluded` names with the reason: their
@@ -1581,21 +1686,30 @@ final class SubscriptionStore {
   /// profiles, or the assignments and selection that point at them. When that leaves nothing to save, the first refusal stands.
   func backupCatalog() throws -> (document: [String: Any], excluded: [[String: String]]) {
     guard transaction == nil, !publicationRecoveryRequired else { throw SubscriptionError.invalidState }
-    var excluded: [[String: String]] = [], left: Set<String> = []
-    let included = catalog.subscriptions.filter { record in
-      let reason: String? = record.metadata?.hideURL == true ? "sharing_disabled"
-        : record.isLocal != true && record.metadata?.hideURL == nil ? "sharing_refresh_required" : nil
-      guard let reason else { return true }
-      left.insert(record.id)
-      excluded.append(["name": record.manualName ?? record.providerName, "reason": reason])
-      return false
-    }
     var backup = try routing.backupCatalog()
-    let routes = (backup["routes"] as? [[String: Any]] ?? []).filter { !left.contains($0["providerSubscriptionId"] as? String ?? "") }
-    if included.isEmpty, routes.isEmpty, let first = excluded.first {
-      throw SubscriptionError.incompatibleProfile(first["reason"] == "sharing_disabled"
+    let allRoutes = backup["routes"] as? [[String: Any]] ?? []
+    let routeProviderIDs: [Any] = allRoutes.map { route in
+      if let id = route["providerSubscriptionId"] as? String, !id.isEmpty { return id }
+      return NSNull()
+    }
+    let eligibility = try sharingEligibility([
+      "action": "backup",
+      "sources": catalog.subscriptions.map(sharingSourceSummary),
+      "routeProviderIds": routeProviderIDs,
+    ])
+    if eligibility["allowed"] as? Bool != true {
+      let reason = eligibility["reason"] as? String
+      throw SubscriptionError.incompatibleProfile(reason == "sharing_disabled"
         ? "This provider has disabled sharing and backups." : "Refresh every subscription before creating a backup.")
     }
+    let includedIDs = Set(eligibility["includedIds"] as? [String] ?? [])
+    let excludedItems = eligibility["excluded"] as? [[String: Any]] ?? []
+    let left = Set(excludedItems.compactMap { $0["id"] as? String })
+    let excluded: [[String: String]] = excludedItems.map { item in
+      ["name": item["name"] as? String ?? "", "reason": item["reason"] as? String ?? ""]
+    }
+    let included = catalog.subscriptions.filter { includedIDs.contains($0.id) }
+    let routes = allRoutes.filter { !left.contains($0["providerSubscriptionId"] as? String ?? "") }
     let kept = Set(routes.compactMap { $0["id"] as? String })
     backup["routes"] = routes
     backup["assignments"] = (backup["assignments"] as? [String: String] ?? [:]).filter { !left.contains($0.key) && kept.contains($0.value) }
@@ -2241,9 +2355,8 @@ final class SubscriptionStore {
     }
     var record = found
     let old = record.nodes[position]
-    guard record.metadata?.hideURL != true else { throw NodeConfigRefusal.sharingDisabled }
-    guard record.isLocal == true || record.metadata?.hideURL != nil else { throw NodeConfigRefusal.refreshRequired }
-    guard old.format == "xrayProfile", content.utf8.count <= Self.maxFeedBytes else { throw NodeConfigRefusal.unsupportedProfile }
+    try checkNodeConfigEligibility(record: record, node: old)
+    guard content.utf8.count <= Self.maxFeedBytes else { throw NodeConfigRefusal.unsupportedProfile }
     let parsed: [ParsedNode]
     do { parsed = try parseImport(Data(content.utf8)).nodes }
     catch SubscriptionError.invalidFeed { throw NodeConfigRefusal.unsupportedProfile }

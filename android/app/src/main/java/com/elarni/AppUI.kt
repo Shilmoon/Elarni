@@ -1609,7 +1609,9 @@ private fun nameValidationError(text: String): String? = nameValidationErrorRes(
 // A local group has no subscription link, so it shares the links of the servers chosen here.
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable private fun ShareServersSheet(catalog: Catalog, source: JSONObject, activity: MainActivity, busy: Boolean, dismiss: () -> Unit) {
-    val nodes = source.objects("nodes").filter(catalog::linkable)
+    val allNodes = source.objects("nodes")
+    val linkable = remember(catalog, source) { catalog.linkableIds(allNodes) }
+    val nodes = allNodes.filter { it.string("id") in linkable }
     var chosen by rememberSaveable(source.string("id")) { mutableStateOf(nodes.map { it.string("id") }) }
     val ids = nodes.map { it.string("id") }.filter { it in chosen }
     ModalBottomSheet(onDismissRequest = dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {

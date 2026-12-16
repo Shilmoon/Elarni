@@ -9,6 +9,8 @@ import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/system_proxy.dart';
 import 'package:elarni/tunnel_channel.dart';
 
+import 'support/subscription_domain.dart';
+
 // An OS setting that is either the user's own or a port Elarni pointed it at.
 final class _FakeOS implements SystemProxy {
   ProxySettings current = {'user': 'pac'};
@@ -934,6 +936,9 @@ void main() {
       final proxy = DesktopProxy(
         corePath: 'unused-core',
         domainPath: 'unused-domain',
+        domainSync: (operation, payload) =>
+            subscriptionDomain(operation, payload) ??
+            (throw StateError(operation)),
         catalogIO: (_, _) async => {
           'revision': 'r',
           'catalog': {'version': 1, 'committed': committed},

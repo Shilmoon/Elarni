@@ -1,20 +1,22 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:elarni/desktop_catalog.dart';
 
-/// A stand-in for the shared subscription code (`subscriptionMerge` and
-/// `subscriptionSchedule` in native/elarni-domain) for tests of what the
-/// desktop catalog does itself: the stored fields, the metadata, the links,
-/// the routing and the requests it sends. It pairs equal configurations
-/// only, picks a server as the shared code does when the selected one goes,
-/// and answers the schedule with fixed times. The rules themselves are
-/// tested on the shared code (native/elarni-domain/tests/fixtures) and with
-/// the real library in test/windows_proxy_integration.dart. Null for any
-/// other operation.
+/// A stand-in for the shared subscription code (`subscriptionMerge`,
+/// `subscriptionSchedule` and `sharingEligibility` in native/elarni-domain) for
+/// tests of what the desktop catalog does itself: the stored fields, the
+/// metadata, the links, the routing and the requests it sends. It pairs equal
+/// configurations only, picks a server as the shared code does when the
+/// selected one goes, and answers the schedule with fixed times. The rules
+/// themselves are tested on the shared code (native/elarni-domain/tests/fixtures)
+/// and with the real library in test/windows_proxy_integration.dart. Null for
+/// any other operation.
 CatalogMap? subscriptionDomain(String operation, CatalogMap payload) =>
     switch (operation) {
       'subscriptionMerge' => _merge(payload),
       'subscriptionSchedule' => _schedule(payload),
+      'sharingEligibility' => _sharingEligibility(payload),
       _ => null,
     };
 
@@ -165,4 +167,191 @@ CatalogMap _schedule(CatalogMap request) {
     'due' => {'due': request['at'] is num && (request['at']! as num) <= now},
     _ => throw StateError('${request['op']}'),
   };
+}
+
+// Derived from the Rust-pinned fixture so test stand-ins never hardcode a
+// duplicate protocol list.
+final Set<String> _linkableProtocols = () {
+  final doc =
+      jsonDecode(
+            File(
+              'native/elarni-domain/tests/fixtures/sharing_eligibility.json',
+            ).readAsStringSync(),
+          )
+          as Map<String, Object?>;
+  for (final item in doc['cases']! as List<Object?>) {
+    final entry = item! as Map<String, Object?>;
+    final payload = entry['payload']! as Map<String, Object?>;
+    if (payload['action'] == 'linkableNodes' &&
+        (entry['name']! as String).contains('all nine')) {
+      return {
+        for (final node in payload['nodes']! as List<Object?>)
+          if ((node! as Map<String, Object?>)['protocol'] case final String p) p,
+      };
+    }
+  }
+  throw StateError('sharing_eligibility.json missing linkableNodes protocol fixture');
+}();
+
+CatalogMap _sharingEligibility(CatalogMap request) {
+  bool isLinkable(CatalogMap node) =>
+      node['hideUrl'] != true &&
+      (node['format'] == 'telegram' ||
+          (node['outboundCount'] == 1 &&
+              _linkableProtocols.contains(node['protocol'])));
+
+  switch (request['action']) {
+    case 'shareSubscription':
+      final source = catalogMap(request['source']);
+      final reason = source['metadataHideUrl'] == true
+          ? 'sharing_disabled'
+          : source['isLocal'] != true && source['metadataHideUrl'] == null
+          ? 'sharing_refresh_required'
+          : source['isLocal'] == true
+          ? 'invalid_profile'
+          : null;
+      return {'schemaVersion': 1, 'allowed': reason == null, 'reason': reason};
+    case 'shareNode':
+      final source = catalogMap(request['source']);
+      final node = catalogMap(request['node']);
+      final reason = source['metadataHideUrl'] == true
+          ? 'sharing_disabled'
+          : source['isLocal'] != true && source['metadataHideUrl'] == null
+          ? 'sharing_refresh_required'
+          : node['hideUrl'] == true
+          ? 'sharing_disabled'
+          : null;
+      return {'schemaVersion': 1, 'allowed': reason == null, 'reason': reason};
+    case 'nodeConfig':
+      final source = catalogMap(request['source']);
+      final node = catalogMap(request['node']);
+      final formatFirst = request['formatFirst'] == true;
+      final reason = formatFirst && node['format'] != 'xrayProfile'
+          ? 'unsupported_profile'
+          : source['metadataHideUrl'] == true || node['hideUrl'] == true
+          ? 'sharing_disabled'
+          : source['isLocal'] != true && source['metadataHideUrl'] == null
+          ? 'sharing_refresh_required'
+          : !formatFirst && node['format'] != 'xrayProfile'
+          ? 'unsupported_profile'
+          : null;
+      return {'schemaVersion': 1, 'allowed': reason == null, 'reason': reason};
+    case 'shareLinks':
+      final source = catalogMap(request['source']);
+      final nodes = catalogList(request['nodes']);
+      final checkLinkable = request['checkLinkable'] == true;
+      if (source['isLocal'] != true) {
+        return {
+          'schemaVersion': 1,
+          'allowed': false,
+          'reason': 'invalid_profile',
+          'nodeId': null,
+          'nodeName': null,
+          'linkableIds': <String>[],
+        };
+      }
+      if (source['metadataHideUrl'] == true) {
+        return {
+          'schemaVersion': 1,
+          'allowed': false,
+          'reason': 'sharing_disabled',
+          'nodeId': null,
+          'nodeName': null,
+          'linkableIds': <String>[],
+        };
+      }
+      final linkableIds = [
+        for (final node in nodes)
+          if (isLinkable(node)) node['id']! as String,
+      ];
+      if (nodes.isEmpty) {
+        return {
+          'schemaVersion': 1,
+          'allowed': false,
+          'reason': 'invalid_profile',
+          'nodeId': null,
+          'nodeName': null,
+          'linkableIds': <String>[],
+        };
+      }
+      for (final node in nodes) {
+        if (node['hideUrl'] == true) {
+          return {
+            'schemaVersion': 1,
+            'allowed': false,
+            'reason': 'sharing_disabled',
+            'nodeId': node['id'],
+            'nodeName': node['name'] ?? '',
+            'linkableIds': linkableIds,
+          };
+        }
+        if (node['format'] != 'telegram' &&
+            (node['outboundCount'] != 1 ||
+                (checkLinkable && !_linkableProtocols.contains(node['protocol'])))) {
+          return {
+            'schemaVersion': 1,
+            'allowed': false,
+            'reason': 'no_share_link',
+            'nodeId': node['id'],
+            'nodeName': node['name'] ?? '',
+            'linkableIds': linkableIds,
+          };
+        }
+      }
+      return {
+        'schemaVersion': 1,
+        'allowed': true,
+        'reason': null,
+        'nodeId': null,
+        'nodeName': null,
+        'linkableIds': linkableIds,
+      };
+    case 'linkableNodes':
+      return {
+        'schemaVersion': 1,
+        'linkableIds': [
+          for (final node in catalogList(request['nodes']))
+            if (isLinkable(node)) node['id']! as String,
+        ],
+      };
+    case 'backup':
+      final includedIds = <String>[];
+      final excludedIds = <String>{};
+      final excluded = <CatalogMap>[];
+      for (final source in catalogList(request['sources'])) {
+        final reason =
+            source['metadataHideUrl'] == true || source['hasHiddenNode'] == true
+            ? 'sharing_disabled'
+            : source['isLocal'] != true && source['metadataHideUrl'] == null
+            ? 'sharing_refresh_required'
+            : null;
+        if (reason != null) {
+          final id = source['id']! as String;
+          excludedIds.add(id);
+          excluded.add({
+            'id': id,
+            'name': source['name'] ?? '',
+            'reason': reason,
+          });
+        } else {
+          includedIds.add(source['id']! as String);
+        }
+      }
+      final keptRoutes = (request['routeProviderIds'] as List? ?? const [])
+          .where((id) => id is! String || id.isEmpty || !excludedIds.contains(id))
+          .length;
+      final emptyRefusal =
+          excluded.isNotEmpty && includedIds.isEmpty && keptRoutes == 0
+          ? excluded.first['reason']! as String
+          : null;
+      return {
+        'schemaVersion': 1,
+        'allowed': emptyRefusal == null,
+        'reason': emptyRefusal,
+        'includedIds': includedIds,
+        'excluded': excluded,
+      };
+    default:
+      throw StateError('${request['action']}');
+  }
 }
