@@ -674,6 +674,7 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
             Err(refused) => refused,
         },
         "directSources" => direct_sources(envelope.payload),
+        "perAppRouting" => per_app_routing_request(envelope.payload),
         _ => (
             ELARNI_STATUS_INVALID_ARGUMENT,
             json!({"error": "unknown operation"}),
@@ -816,4 +817,39 @@ fn direct_sources(mut payload: Value) -> (ElarniStatus, Value) {
             "sources": crate::direct_sources::direct_sources(&config, &prefix, profile, &lists),
         }),
     )
+}
+
+/// `perAppRouting`: strict shape guards reject positional arrays, externally-tagged enum objects,
+/// and non-object map fields before typed deserialization.
+fn per_app_routing_request(payload: Value) -> (ElarniStatus, Value) {
+    let invalid = || {
+        (
+            ELARNI_STATUS_INVALID_ARGUMENT,
+            json!({"error": "invalid per-app routing payload"}),
+        )
+    };
+    let Some(fields) = payload.as_object() else {
+        return invalid();
+    };
+    let Some(op) = fields.get("op").and_then(Value::as_str).map(str::to_owned) else {
+        return invalid();
+    };
+    for key in ["platform", "mode"] {
+        if let Some(value) = fields.get(key)
+            && !value.is_string()
+        {
+            return invalid();
+        }
+    }
+    for key in ["targets", "nodeIdMap", "identityFallback"] {
+        if let Some(value) = fields.get(key)
+            && !value.is_object()
+        {
+            return invalid();
+        }
+    }
+    match crate::per_app::per_app_routing(&op, payload) {
+        Ok(response) => (ELARNI_STATUS_OK, response),
+        Err(error) => (ELARNI_STATUS_INVALID_ARGUMENT, json!({"error": error})),
+    }
 }

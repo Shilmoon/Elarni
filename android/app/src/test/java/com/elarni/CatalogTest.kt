@@ -211,14 +211,14 @@ class CatalogTest {
         assertEquals("Off keeps the targets, which a later mode uses", listOf("com.c", "com.a"),
             Catalog.appsRoutedThrough(JSONObject(settings.toString()).put("perAppMode", "off"), listOf("s1")))
         val saved = settings.toString()
-        val moved = Catalog.routeInstead(settings, listOf("s1"))
+        val moved = Catalog.routeInstead(settings, listOf("s1"), ::perAppTestDomain)
         // In Bypass an app without an entry would leave the VPN, so the entry stays and follows the routing rules.
         assertEquals(mapOf("com.a" to "routing", "com.b" to "node:s2", "com.c" to "routing", "com.d" to "direct", "com.e" to "proxy:socks5://127.0.0.1:1080"), targets(moved))
         assertEquals("The settings it was given stay as they were", saved, settings.toString())
         assertEquals("The rest of the settings stay", settings.getJSONArray("perAppProcesses").toString(), moved.getJSONArray("perAppProcesses").toString())
-        assertSame("Nothing to move leaves the settings themselves", settings, Catalog.routeInstead(settings, listOf("s3")))
+        assertSame("Nothing to move leaves the settings themselves", settings, Catalog.routeInstead(settings, listOf("s3"), ::perAppTestDomain))
         val bare = obj("perAppMode" to "off")
-        assertSame("Settings without targets", bare, Catalog.routeInstead(bare, listOf("s1")))
+        assertSame("Settings without targets", bare, Catalog.routeInstead(bare, listOf("s1"), ::perAppTestDomain))
     }
 
     // A target whose server is not among the shown servers fails the tunnel's compile (per_app_target_missing).
@@ -273,7 +273,7 @@ class CatalogTest {
         fun identity(node: JSONObject): String? { read += node.getString("id"); return node.mapObject("config").string("c").takeIf { it != "unreadable" } }
         val targets = obj("com.id" to "node:backup-a", "com.both" to "node:old-a", "com.same" to "node:old-b", "com.hidden" to "node:old-h", "com.gone" to "node:old-x",
             "com.bad" to "node:old-bad", "com.unknown" to "node:nowhere", "com.direct" to "direct")
-        val moved = Catalog.restoreTargets(targets, mapOf("backup-a" to "new-a", "old-a" to "new-b"), previous, shown, ::identity)
+        val moved = Catalog.restoreTargets(targets, mapOf("backup-a" to "new-a", "old-a" to "new-b"), previous, shown, ::identity, domain = ::perAppTestDomain)
         assertEquals("The backup's own ID first", "node:new-a", targets.getString("com.id"))
         assertEquals("The backup's own ID before the same configuration", "node:new-b", targets.getString("com.both"))
         assertEquals("Else the shown server with the same configuration", "node:new-b", targets.getString("com.same"))
@@ -285,7 +285,7 @@ class CatalogTest {
         assertEquals(setOf("com.hidden", "com.gone", "com.bad", "com.unknown"), moved.toSet())
         read.clear()
         val byID = obj("com.id" to "node:backup-a", "com.direct" to "direct")
-        assertEquals(emptyList<String>(), Catalog.restoreTargets(byID, mapOf("backup-a" to "new-a"), previous, shown, ::identity))
+        assertEquals(emptyList<String>(), Catalog.restoreTargets(byID, mapOf("backup-a" to "new-a"), previous, shown, ::identity, domain = ::perAppTestDomain))
         assertEquals("node:new-a", byID.getString("com.id"))
         assertEquals("Targets the backup's IDs place read no configuration", emptyList<String>(), read)
     }
@@ -298,7 +298,7 @@ class CatalogTest {
     @Test fun aRestoredTargetWhoseIdNamesAServerTheBackupHidesFollowsTheRoutingRules() {
         val targets = obj("com.hidden" to "node:dev-h", "com.shown" to "node:dev-s")
         val moved = Catalog.restoreTargets(targets, mapOf("dev-h" to "hidden-h", "dev-s" to "new-s"),
-            listOf(restoredServer("dev-h", "H"), restoredServer("dev-s", "S")), listOf(restoredServer("new-s", "S")), ::restoredConfiguration)
+            listOf(restoredServer("dev-h", "H"), restoredServer("dev-s", "S")), listOf(restoredServer("new-s", "S")), ::restoredConfiguration, domain = ::perAppTestDomain)
         assertEquals("routing", targets.getString("com.hidden"))
         assertEquals("node:new-s", targets.getString("com.shown"))
         assertEquals("The restore's message names it", listOf("com.hidden"), moved)
@@ -307,7 +307,7 @@ class CatalogTest {
     @Test fun aRestoredTargetWhoseOnlyServerOfTheSameConfigurationIsHiddenFollowsTheRoutingRules() {
         val targets = obj("com.app" to "node:dev-h")
         val moved = Catalog.restoreTargets(targets, mapOf("backup-h" to "hidden-h"), listOf(restoredServer("dev-h", "H")),
-            listOf(restoredServer("new-s", "S")), ::restoredConfiguration)
+            listOf(restoredServer("new-s", "S")), ::restoredConfiguration, domain = ::perAppTestDomain)
         assertEquals("routing", targets.getString("com.app"))
         assertEquals(listOf("com.app"), moved)
     }
@@ -315,7 +315,7 @@ class CatalogTest {
     @Test fun aRestoredTargetTakesTheShownServerOfTheSameConfigurationOverAHiddenOne() {
         val targets = obj("com.config" to "node:dev-b", "com.id" to "node:dev-h")
         val moved = Catalog.restoreTargets(targets, mapOf("dev-h" to "hidden-h"), listOf(restoredServer("dev-b", "B"), restoredServer("dev-h", "H")),
-            listOf(restoredServer("new-b", "B"), restoredServer("new-h", "H")), ::restoredConfiguration)
+            listOf(restoredServer("new-b", "B"), restoredServer("new-h", "H")), ::restoredConfiguration, domain = ::perAppTestDomain)
         assertEquals("The same configuration, shown and hidden", "node:new-b", targets.getString("com.config"))
         assertEquals("An ID that names a hidden server, then the shown server of its configuration", "node:new-h", targets.getString("com.id"))
         assertEquals(emptyList<String>(), moved)

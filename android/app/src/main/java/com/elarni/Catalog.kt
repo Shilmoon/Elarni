@@ -835,9 +835,8 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         fun identity(node: JSONObject) = try { node.string("format") + "\n" + Native.domain("catalogIdentity", node.getJSONObject("config")).getString("identity") }
             catch (_: Exception) { null }
         // The servers a target can name ([targetServers]): a hidden one carries no app.
-        val moved = restoreTargets(targets, nodeIDs, previous, sources.flatMap { it.objects("nodes") }.filter { it.string("format") == "xrayProfile" }, ::identity)
         val listed = data.mapObject("settings").strings("perAppProcesses")
-        return moved.sortedBy { app -> listed.indexOf(app).let { if (it < 0) Int.MAX_VALUE else it } }
+        return restoreTargets(targets, nodeIDs, previous, sources.flatMap { it.objects("nodes") }.filter { it.string("format") == "xrayProfile" }, ::identity, listed)
     }
     companion object {
         private val installationPattern = Regex("^[a-f0-9]{64}$")
@@ -903,14 +902,20 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         }
         /** [settings] with every target that names one of the servers [ids] following the routing rules, or [settings]
          *  itself when none names one. The entry stays: without one, Bypass would send its app around the VPN. */
-        fun routeInstead(settings: JSONObject, ids: Collection<String>): JSONObject {
+        fun routeInstead(settings: JSONObject, ids: Collection<String>, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject {
             val targets = settings.optJSONObject("perAppTargets") ?: return settings
-            val servers = ids.mapTo(HashSet()) { "node:$it" }
-            val moved = targets.keys().asSequence().filter { targets.string(it) in servers }.toList()
-            if (moved.isEmpty()) return settings
-            val value = settings.copy()
-            value.getJSONObject("perAppTargets").let { next -> moved.forEach { next.put(it, "routing") } }
-            return value
+            if (ids.isEmpty() || targets.length() == 0) return settings
+            val payload = obj(
+                "op" to "deleteTargets",
+                "targets" to targets,
+                "deletedNodeIds" to JSONArray(ids.toList()),
+            )
+            settings.optJSONArray("perAppProcesses")?.let { payload.put("processes", it) }
+            val reply = domain("perAppRouting", payload)
+            if (reply.opt("schemaVersion") != 1) throw AppFailure("invalid_per_app")
+            if (!reply.optBoolean("changed")) return settings
+            val updated = reply.optJSONObject("targets") ?: throw AppFailure("invalid_per_app")
+            return settings.copy().apply { put("perAppTargets", updated) }
         }
         /** The listed apps, in list order, whose server target is none of [servers]: compiling the tunnel fails for them.
          *  Per-app routing off sends no target. Apps that share a UID ([uid], null for one not installed) share one rule, the
@@ -1006,19 +1011,33 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
          * apps whose target that was.
          */
         fun restoreTargets(targets: JSONObject, nodeIDs: Map<String, String>, previous: List<JSONObject>, shown: List<JSONObject>,
-            identity: (JSONObject) -> String?): List<String> {
+            identity: (JSONObject) -> String?, listed: List<String>? = null, domain: (String, JSONObject) -> JSONObject = Native::domain): List<String> {
+            if (targets.length() == 0) return emptyList()
             val shownIDs = shown.mapTo(HashSet()) { it.string("id") }
             // Built only when a target needs it.
             val restored by lazy { HashMap<String, String>().also { found -> shown.forEach { node -> identity(node)?.let { found.putIfAbsent(it, node.string("id")) } } } }
-            val moved = mutableListOf<String>()
-            targets.keys().asSequence().toList().forEach { app ->
+            val identityFallback = JSONObject()
+            targets.keys().asSequence().forEach { app ->
                 val target = targets.string(app)
                 if (!target.startsWith("node:")) return@forEach
                 val id = target.substring(5)
-                val found = nodeIDs[id]?.takeIf { it in shownIDs } ?: previous.firstOrNull { it.string("id") == id }?.let(identity)?.let { restored[it] }
-                if (found != null) targets.put(app, "node:$found") else { targets.put(app, "routing"); moved += app }
+                if (nodeIDs[id]?.takeIf { it in shownIDs } != null || identityFallback.has(id)) return@forEach
+                previous.firstOrNull { it.string("id") == id }?.let(identity)?.let { restored[it] }?.let { identityFallback.put(id, it) }
             }
-            return moved
+            val payload = obj(
+                "op" to "remapTargets",
+                "targets" to targets,
+                "nodeIdMap" to JSONObject(nodeIDs),
+                "shownNodeIds" to JSONArray(shown.map { it.string("id") }),
+            )
+            if (identityFallback.length() > 0) payload.put("identityFallback", identityFallback)
+            listed?.let { payload.put("processes", JSONArray(it)) }
+            val reply = domain("perAppRouting", payload)
+            if (reply.opt("schemaVersion") != 1) throw AppFailure("invalid_per_app")
+            val updated = reply.optJSONObject("targets") ?: throw AppFailure("invalid_per_app")
+            targets.keys().asSequence().toList().forEach(targets::remove)
+            updated.keys().forEach { key -> targets.put(key, updated.get(key)) }
+            return reply.strings("moved")
         }
         // Managed lists and geodata retry a failed refresh after 60, 300, then 1800 s; subscriptions follow the shared schedule.
         fun retryDelay(failures: Int) = listOf(60, 300, 1800)[(failures - 1).coerceIn(0, 2)]

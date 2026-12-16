@@ -10,6 +10,7 @@ import 'package:flutter/rendering.dart' show RenderAbstractViewport;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
+import 'desktop_catalog.dart' show CatalogMap, DomainRequest;
 import 'desktop_integration.dart';
 import 'elarni_widgets.dart';
 import 'per_app_presets.dart';
@@ -122,6 +123,65 @@ final class PerAppProfile {
 
   String get platformName => platformLabel(platform);
 
+  static CatalogMap _perAppDomain(DomainRequest domain, CatalogMap payload) {
+    final reply = domain('perAppRouting', payload);
+    final version = reply['schemaVersion'];
+    if (version is! int || version != 1) {
+      throw FormatException(l10n.perAppInvalidProfile);
+    }
+    return reply;
+  }
+
+  static String _messageForCause(
+    String cause, {
+    required String platform,
+    required int processCount,
+    String? rule,
+    String? profilePlatform,
+    String Function(String rule)? name,
+  }) => switch (cause) {
+    'platform' => l10n.perAppUnsupportedPlatform,
+    'needsApp' => l10n.perAppNeedsOneApp,
+    'count' => l10n.perAppTooManyRules(processCount),
+    'ownPort' when rule != null => l10n.perAppTargetOwnPort(
+      name?.call(rule) ?? rule,
+    ),
+    'linuxRule' => l10n.perAppLinuxRulesElsewhere(platformLabel(platform)),
+    'serviceRule' => l10n.perAppServiceRulesElsewhere(platformLabel(platform)),
+    'androidPackages' => l10n.perAppAndroidPackages,
+    'windowsPath' => l10n.perAppWindowsPathsElsewhere(platformLabel(platform)),
+    'macBundle' => l10n.perAppMacBundlesOnLinux,
+    'unixPath' => l10n.perAppUnixPathsOnWindows,
+    'tooLarge' => l10n.perAppProfileTooLarge,
+    'unsupportedProfile' => l10n.perAppUnsupportedProfile,
+    'otherPlatform' => l10n.perAppOtherPlatformProfile(
+      platformLabel(profilePlatform ?? ''),
+      platformLabel(platform),
+    ),
+    _ => l10n.perAppInvalidProfile,
+  };
+
+  /// Why a local proxy target is refused, or null when valid. Uses Rust
+  /// `perAppRouting` when [domain] is supplied and validates `schemaVersion == 1`.
+  static String? validateProxy(
+    String text,
+    TunnelSettings settings, {
+    DomainRequest? domain,
+  }) {
+    if (domain != null) {
+      final reply = _perAppDomain(domain, {
+        'op': 'validateProxy',
+        'text': text,
+        'socksPort': settings.socksPort,
+        'httpPort': settings.httpPort,
+        'httpInboundEnabled': settings.httpInboundEnabled,
+      });
+      if (reply['ok'] == true) return null;
+      return reply['problem'] as String? ?? 'scheme';
+    }
+    return TunnelSettings.perAppProxyError(text, settings);
+  }
+
   /// Why the profile cannot be used as data, copied or read: no port is
   /// Elarni's own until it is saved into settings.
   String? get validationError => validationErrorFor(null);
@@ -137,7 +197,32 @@ final class PerAppProfile {
     TunnelSettings? settings, {
     String Function(String rule)? name,
     bool edited = false,
+    DomainRequest? domain,
   }) {
+    if (domain != null) {
+      final reply = _perAppDomain(domain, {
+        'op': 'validateSettings',
+        'platform': platform,
+        'mode': mode,
+        'processes': processes,
+        'targets': targets,
+        'xrayTunEnabled': true,
+        'edited': edited,
+        if (settings != null) ...{
+          'socksPort': settings.socksPort,
+          'httpPort': settings.httpPort,
+          'httpInboundEnabled': settings.httpInboundEnabled,
+        },
+      });
+      if (reply['ok'] == true) return null;
+      return _messageForCause(
+        reply['cause'] as String? ?? '',
+        platform: platform,
+        processCount: processes.length,
+        rule: reply['rule'] as String?,
+        name: name,
+      );
+    }
     if (!{'macos', 'windows', 'linux', 'android'}.contains(platform)) {
       return l10n.perAppUnsupportedPlatform;
     }
@@ -207,7 +292,29 @@ final class PerAppProfile {
     return null;
   }
 
-  String encode() {
+  String encode({DomainRequest? domain}) {
+    if (domain != null) {
+      final reply = _perAppDomain(domain, {
+        'op': 'encodeProfile',
+        'platform': platform,
+        'mode': mode,
+        'processes': processes,
+        'targets': targets,
+      });
+      if (reply['ok'] != true) {
+        throw FormatException(
+          _messageForCause(
+            reply['cause'] as String? ?? '',
+            platform: platform,
+            processCount: processes.length,
+            rule: reply['rule'] as String?,
+          ),
+        );
+      }
+      final text = reply['text'];
+      if (text is! String) throw FormatException(l10n.perAppInvalidProfile);
+      return text;
+    }
     final error = validationError;
     if (error != null) throw FormatException(error);
     final shared = portableTargets;
@@ -227,7 +334,62 @@ final class PerAppProfile {
   // 256 × (2 × 1024 escaped + 8 listed + 2 × 1024 escaped + 12 as a key) = 1,053,696 bytes; 2 MiB leaves ~4 KB per target.
   static const maxBytes = 2 * 1024 * 1024;
 
-  static PerAppProfile decode(String text, {required String platform}) {
+  static PerAppProfile decode(
+    String text, {
+    required String platform,
+    TunnelSettings? settings,
+    String Function(String rule)? name,
+    DomainRequest? domain,
+  }) {
+    if (domain != null) {
+      final reply = _perAppDomain(domain, {
+        'op': 'decodeProfile',
+        'platform': platform,
+        'text': text,
+        if (settings != null) ...{
+          'socksPort': settings.socksPort,
+          'httpPort': settings.httpPort,
+          'httpInboundEnabled': settings.httpInboundEnabled,
+        },
+      });
+      if (reply['ok'] != true) {
+        throw FormatException(
+          _messageForCause(
+            reply['cause'] as String? ?? '',
+            platform: platform,
+            processCount: reply['processes'] is List
+                ? (reply['processes'] as List).length
+                : 257,
+            rule: reply['rule'] as String?,
+            profilePlatform: reply['profilePlatform'] as String?,
+            name: name,
+          ),
+        );
+      }
+      final decodedPlatform = reply['platform'];
+      final decodedMode = reply['mode'];
+      final decodedProcesses = reply['processes'];
+      final decodedTargets = reply['targets'];
+      if (decodedPlatform is! String ||
+          decodedMode is! String ||
+          decodedProcesses is! List ||
+          !decodedProcesses.every((item) => item is String) ||
+          decodedTargets is! Map ||
+          !decodedTargets.entries.every(
+            (entry) => entry.key is String && entry.value is String,
+          )) {
+        throw FormatException(l10n.perAppUnsupportedProfile);
+      }
+      return PerAppProfile(
+        decodedPlatform,
+        decodedMode,
+        List<String>.from(decodedProcesses),
+        Map<String, String>.from(decodedTargets),
+      );
+    }
+    if (!{'macos', 'windows', 'linux', 'android'}.contains(platform)) {
+      throw FormatException(l10n.perAppUnsupportedPlatform);
+    }
     if (text.length > maxBytes || utf8.encode(text).length > maxBytes) {
       throw FormatException(l10n.perAppProfileTooLarge);
     }
@@ -268,7 +430,7 @@ final class PerAppProfile {
         ),
       );
     }
-    final error = profile.validationError;
+    final error = profile.validationErrorFor(settings, name: name);
     if (error != null) throw FormatException(error);
     return profile;
   }

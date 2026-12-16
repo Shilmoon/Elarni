@@ -446,6 +446,7 @@ void main() {
         (method, payload) async => throw StateError(method),
         (operation, payload) => switch (operation) {
           'catalogIdentity' => {'identity': jsonEncode(payload)},
+          'perAppRouting' => _perAppTargetStandIn(payload),
           _ => throw StateError(operation),
         },
       );
@@ -610,6 +611,7 @@ void main() {
             throw desktopError('invalid_routing');
           return {'identity': jsonEncode(payload)};
         }(),
+        'perAppRouting' => _perAppTargetStandIn(payload),
         _ => throw StateError(operation),
       },
     );
@@ -2679,11 +2681,68 @@ void main() {
         ],
       },
       (method, payload) async => throw StateError(method),
-      (operation, payload) => throw StateError(operation),
+      (operation, payload) => switch (operation) {
+        'perAppRouting' => _perAppTargetStandIn(payload),
+        _ => throw StateError(operation),
+      },
     );
     catalog.deleteNode('drop');
     expect(catalog.settings.perAppTargets, {'a.exe': 'routing', 'b.exe': 'node:keep', 'c.exe': 'direct'});
     catalog.routePerAppTargetsInstead(['keep']);
     expect(catalog.settings.perAppTargets['b.exe'], 'routing');
   });
+}
+
+CatalogMap _perAppTargetStandIn(CatalogMap payload) {
+  final op = payload['op'];
+  final targets = Map<String, String>.from(payload['targets']! as Map);
+  if (op == 'deleteTargets') {
+    final deleted = (payload['deletedNodeIds']! as List).cast<String>().toSet();
+    final updated = <String, String>{};
+    var changed = false;
+    final moved = <String>[];
+    for (final MapEntry(:key, :value) in targets.entries) {
+      if (value.startsWith('node:') && deleted.contains(value.substring(5))) {
+        updated[key] = 'routing';
+        changed = true;
+        moved.add(key);
+      } else {
+        updated[key] = value;
+      }
+    }
+    return {
+      'schemaVersion': 1,
+      'targets': updated,
+      'moved': moved,
+      'changed': changed,
+    };
+  }
+  if (op == 'remapTargets') {
+    final nodeIdMap = Map<String, String>.from(payload['nodeIdMap']! as Map);
+    final shown = (payload['shownNodeIds'] as List?)?.cast<String>().toSet();
+    final fallback = Map<String, String>.from(
+      payload['identityFallback'] as Map? ?? const {},
+    );
+    final updated = <String, String>{};
+    final moved = <String>[];
+    for (final MapEntry(:key, :value) in targets.entries) {
+      if (value.startsWith('node:')) {
+        final id = value.substring(5);
+        final direct = nodeIdMap[id];
+        final found = (direct != null && (shown == null || shown.contains(direct)))
+            ? direct
+            : fallback[id];
+        if (found != null) {
+          updated[key] = 'node:$found';
+        } else {
+          updated[key] = 'routing';
+          moved.add(key);
+        }
+      } else {
+        updated[key] = value;
+      }
+    }
+    return {'schemaVersion': 1, 'targets': updated, 'moved': moved};
+  }
+  throw StateError('unexpected perAppRouting op: $op');
 }

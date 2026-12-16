@@ -469,7 +469,8 @@ final class DesktopCatalog {
     data['selectedNodeId'] = nodeIDs[backup['selectedNodeId']];
     // Per-app server targets name servers by ID, which the restore renumbered.
     final settings = catalogMap(data['settings'] ?? {});
-    if (settings['perAppTargets'] case final Map targets) {
+    if (settings['perAppTargets'] case final Map targets
+        when targets.isNotEmpty) {
       // A server's identity, or null where the core refuses its
       // configuration: such a server matches none, and the restore goes on.
       String? identity(CatalogMap node) {
@@ -498,17 +499,40 @@ final class DesktopCatalog {
         return restored![key];
       }
 
-      // A target that names no restored server follows the routing rules, as
-      // after a delete: with none, Bypass would send its app around the VPN.
-      String placed(String id) => switch (nodeIDs[id] ?? sameServer(id)) {
-        final String found => 'node:$found',
-        null => 'routing',
-      };
+      final shownNodeIds = <String>[
+        for (final source in sources)
+          for (final node in catalogList(source['nodes']))
+            if (node['id'] case final String id) id,
+      ];
+      final shownSet = shownNodeIds.toSet();
+      final stringTargets = <String, String>{};
+      final identityFallback = <String, String>{};
+      for (final MapEntry(:key, :value) in targets.entries) {
+        if (key is! String || value is! String) continue;
+        stringTargets[key] = value;
+        if (!value.startsWith('node:')) continue;
+        final id = value.substring(5);
+        final direct = nodeIDs[id];
+        if (direct != null && shownSet.contains(direct)) continue;
+        if (identityFallback.containsKey(id)) continue;
+        if (sameServer(id) case final String found) {
+          identityFallback[id] = found;
+        }
+      }
+      final reply = _perAppRouting({
+        'op': 'remapTargets',
+        'targets': stringTargets,
+        'nodeIdMap': nodeIDs,
+        'shownNodeIds': shownNodeIds,
+        if (identityFallback.isNotEmpty) 'identityFallback': identityFallback,
+        if (settings['perAppProcesses'] case final List listed)
+          'processes': listed.whereType<String>().toList(),
+      });
+      final updated = reply['targets'];
+      if (updated is! Map) throw desktopError('invalid_settings');
       settings['perAppTargets'] = {
-        for (final MapEntry(:key, :value) in targets.entries)
-          key: value is String && value.startsWith('node:')
-              ? placed(value.substring(5))
-              : value,
+        for (final MapEntry(:key, :value) in updated.entries)
+          if (key is String && value is String) key: value,
       };
       data['settings'] = settings;
     }
@@ -1230,6 +1254,15 @@ final class DesktopCatalog {
     );
   }
 
+  CatalogMap _perAppRouting(CatalogMap payload) {
+    final reply = domain('perAppRouting', payload);
+    final version = reply['schemaVersion'];
+    if (version is! int || version != 1) {
+      throw desktopError('invalid_settings');
+    }
+    return reply;
+  }
+
   /// Rewrites per-app server targets naming any of [nodeIds] to follow the
   /// routing rules instead, so deleted or hidden servers never leave broken
   /// targets.
@@ -1237,21 +1270,26 @@ final class DesktopCatalog {
     final ids = nodeIds.toSet();
     if (ids.isEmpty) return;
     final settings = catalogMap(data['settings'] ?? {});
-    if (settings['perAppTargets'] case final Map targets) {
-      var changed = false;
-      final updated = <String, Object?>{};
-      for (final MapEntry(:key, :value) in targets.entries) {
-        if (value is String &&
-            value.startsWith('node:') &&
-            ids.contains(value.substring(5))) {
-          updated[key as String] = 'routing';
-          changed = true;
-        } else {
-          updated[key as String] = value;
-        }
-      }
-      if (changed) {
-        settings['perAppTargets'] = updated;
+    if (settings['perAppTargets'] case final Map targets
+        when targets.isNotEmpty) {
+      final stringTargets = <String, String>{
+        for (final MapEntry(:key, :value) in targets.entries)
+          if (key is String && value is String) key: value,
+      };
+      final reply = _perAppRouting({
+        'op': 'deleteTargets',
+        'deletedNodeIds': ids.toList(),
+        'targets': stringTargets,
+        if (settings['perAppProcesses'] case final List listed)
+          'processes': listed.whereType<String>().toList(),
+      });
+      if (reply['changed'] == true) {
+        final updated = reply['targets'];
+        if (updated is! Map) throw desktopError('invalid_settings');
+        settings['perAppTargets'] = {
+          for (final MapEntry(:key, :value) in updated.entries)
+            if (key is String && value is String) key: value,
+        };
         data['settings'] = settings;
       }
     }

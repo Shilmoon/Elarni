@@ -1363,6 +1363,7 @@ String domainFailureCode(String operation, Object error) => switch (operation) {
         ? 'not_a_list_rule'
         : 'native_unavailable',
   'routingLists' || 'routingDescribe' => 'native_unavailable',
+  'perAppRouting' => 'invalid_settings',
   _ => 'invalid_routing',
 };
 
