@@ -382,6 +382,13 @@ void main() {
   final domainPath = Platform.environment['ELARNI_TEST_DOMAIN']!;
   final python = Platform.environment['ELARNI_TEST_PYTHON']!;
   late HttpServer target;
+  // The automation check of the fixture's target server.
+  AutomationTarget fixtureTarget() => AutomationTarget(
+    id: 'fixture',
+    url: 'http://127.0.0.1:${target.port}/fixture',
+    expectedStatus: 200,
+    expectedBody: body,
+  );
   late Process upstream;
   late String profile;
   late Directory temporary;
@@ -4281,14 +4288,7 @@ rules:
           policy: AutomationSelectionPolicy.orderedFallback,
           subscriptionId: group.id,
           nodeIds: [primary, other],
-          targets: [
-            AutomationTarget(
-              id: 'fixture',
-              url: 'http://127.0.0.1:${target.port}/fixture',
-              expectedStatus: 200,
-              expectedBody: body,
-            ),
-          ],
+          targets: [fixtureTarget()],
         ),
       );
       final settings = await backend.control.tunnelSettings();
@@ -6079,14 +6079,7 @@ if tunnel: note('closed')
         subscriptionId:
             (await backend.control.subscriptions()).subscriptions.single.id,
         nodeIds: [id],
-        targets: [
-          AutomationTarget(
-            id: 'fixture',
-            url: 'http://127.0.0.1:${target.port}/fixture',
-            expectedStatus: 200,
-            expectedBody: body,
-          ),
-        ],
+        targets: [fixtureTarget()],
       );
       await backend.control.configureAutomation(configuration);
       await backend.control.connect();
@@ -6128,14 +6121,7 @@ if tunnel: note('closed')
     backend = createBackend(
       automationProbeSeconds: 2,
       livenessInterval: const Duration(seconds: 2),
-      livenessTargets: [
-        {
-          'id': 'fixture',
-          'url': 'http://127.0.0.1:${target.port}/fixture',
-          'expectedStatus': 200,
-          'expectedBody': body,
-        },
-      ],
+      livenessTargets: [fixtureTarget().toMap()],
     );
     final relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final peers = <Socket>{};
@@ -6218,14 +6204,7 @@ if tunnel: note('closed')
     backend = createBackend(
       automationProbeSeconds: 2,
       livenessInterval: const Duration(seconds: 2),
-      livenessTargets: [
-        {
-          'id': 'fixture',
-          'url': 'http://127.0.0.1:${target.port}/fixture',
-          'expectedStatus': 200,
-          'expectedBody': body,
-        },
-      ],
+      livenessTargets: [fixtureTarget().toMap()],
     );
     final relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final peers = <Socket>{};
@@ -6360,14 +6339,7 @@ if tunnel: note('closed')
         // Longer than the restart takes after the second failure, so no
         // probe of the dead tunnel starts meanwhile and the counts are exact.
         livenessInterval: const Duration(seconds: 5),
-        livenessTargets: [
-          {
-            'id': 'fixture',
-            'url': 'http://127.0.0.1:${target.port}/fixture',
-            'expectedStatus': 200,
-            'expectedBody': body,
-          },
-        ],
+        livenessTargets: [fixtureTarget().toMap()],
       );
       relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
       relay.listen((client) async {
@@ -6513,14 +6485,7 @@ if tunnel: note('closed')
         backend = createBackend(
           automationProbeSeconds: 5,
           livenessInterval: const Duration(minutes: 5),
-          livenessTargets: [
-            {
-              'id': 'fixture',
-              'url': 'http://127.0.0.1:${target.port}/fixture',
-              'expectedStatus': 200,
-              'expectedBody': body,
-            },
-          ],
+          livenessTargets: [fixtureTarget().toMap()],
         );
         PathProcess? core;
         pathCores = (process, method) {
@@ -6619,14 +6584,7 @@ if tunnel: note('closed')
       backend = createBackend(
         automationProbeSeconds: 5,
         livenessInterval: const Duration(minutes: 5),
-        livenessTargets: [
-          {
-            'id': 'fixture',
-            'url': 'http://127.0.0.1:${target.port}/fixture',
-            'expectedStatus': 200,
-            'expectedBody': body,
-          },
-        ],
+        livenessTargets: [fixtureTarget().toMap()],
       );
       PathProcess? core;
       pathCores = (process, method) {
@@ -6737,17 +6695,11 @@ if tunnel: note('closed')
     'failover that a path change overtook leaves the core running',
     () async {
       await backend.dispose();
-      final check = {
-        'id': 'fixture',
-        'url': 'http://127.0.0.1:${target.port}/fixture',
-        'expectedStatus': 200,
-        'expectedBody': body,
-      };
       backend = createBackend(
         automationProbeSeconds: 2,
         automationRetrySeconds: 1,
         livenessInterval: const Duration(minutes: 5),
-        livenessTargets: [check],
+        livenessTargets: [fixtureTarget().toMap()],
       );
       PathProcess? core;
       var starts = 0;
@@ -6778,14 +6730,7 @@ if tunnel: note('closed')
             policy: AutomationSelectionPolicy.orderedFallback,
             subscriptionId: group.id,
             nodeIds: [id('Primary'), id('Fixture')],
-            targets: [
-              AutomationTarget(
-                id: 'fixture',
-                url: check['url']! as String,
-                expectedStatus: 200,
-                expectedBody: body,
-              ),
-            ],
+            targets: [fixtureTarget()],
           ),
         );
         expect(await backend.control.connect(), 'connected');
@@ -6851,14 +6796,7 @@ if tunnel: note('closed')
           coreFailover: coreFailover,
           automationProbeSeconds: 2,
           livenessInterval: const Duration(minutes: 5),
-          livenessTargets: [
-            {
-              'id': 'fixture',
-              'url': 'http://127.0.0.1:${target.port}/fixture',
-              'expectedStatus': 200,
-              'expectedBody': body,
-            },
-          ],
+          livenessTargets: [fixtureTarget().toMap()],
         );
         final clock = Stopwatch()..start();
         final handshakes = <int>[];
@@ -6908,14 +6846,7 @@ if tunnel: note('closed')
                 policy: AutomationSelectionPolicy.lowestLatency,
                 subscriptionId: group.id,
                 nodeIds: [for (final node in group.nodes) node.id],
-                targets: [
-                  AutomationTarget(
-                    id: 'fixture',
-                    url: 'http://127.0.0.1:${target.port}/fixture',
-                    expectedStatus: 200,
-                    expectedBody: body,
-                  ),
-                ],
+                targets: [fixtureTarget()],
               ),
             );
           expect(await backend.control.connect(), 'connected');
@@ -7164,14 +7095,7 @@ if tunnel: note('closed')
             policy: AutomationSelectionPolicy.orderedFallback,
             subscriptionId: imported.snapshot.subscriptions.single.id,
             nodeIds: [first, fallback],
-            targets: [
-              AutomationTarget(
-                id: 'fixture',
-                url: 'http://127.0.0.1:${target.port}/fixture',
-                expectedStatus: 200,
-                expectedBody: body,
-              ),
-            ],
+            targets: [fixtureTarget()],
           ),
         );
         await backend.control.connect();
@@ -7213,17 +7137,11 @@ if tunnel: note('closed')
     'failover starts each backup once and saves once for the whole round',
     () async {
       await backend.dispose();
-      final check = {
-        'id': 'fixture',
-        'url': 'http://127.0.0.1:${target.port}/fixture',
-        'expectedStatus': 200,
-        'expectedBody': body,
-      };
       backend = createBackend(
         automationProbeSeconds: 2,
         automationRetrySeconds: 1,
         livenessInterval: const Duration(minutes: 5),
-        livenessTargets: [check],
+        livenessTargets: [fixtureTarget().toMap()],
       );
       // The primary accepts connections and passes nothing.
       final relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
@@ -7254,14 +7172,7 @@ if tunnel: note('closed')
               for (final name in ['Primary', 'Dead 1', 'Dead 2', 'Fixture'])
                 id(name),
             ],
-            targets: [
-              AutomationTarget(
-                id: 'fixture',
-                url: check['url']! as String,
-                expectedStatus: 200,
-                expectedBody: body,
-              ),
-            ],
+            targets: [fixtureTarget()],
           ),
         );
         expect(await backend.control.connect(), 'connected');
@@ -7315,18 +7226,12 @@ if tunnel: note('closed')
     'failover in the core passes the dead backups without starting again',
     () async {
       await backend.dispose();
-      final check = {
-        'id': 'fixture',
-        'url': 'http://127.0.0.1:${target.port}/fixture',
-        'expectedStatus': 200,
-        'expectedBody': body,
-      };
       backend = createBackend(
         coreFailover: true,
         automationProbeSeconds: 2,
         automationRetrySeconds: 1,
         livenessInterval: const Duration(minutes: 5),
-        livenessTargets: [check],
+        livenessTargets: [fixtureTarget().toMap()],
       );
       // The primary accepts connections and passes nothing.
       final relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
@@ -7355,14 +7260,7 @@ if tunnel: note('closed')
             policy: AutomationSelectionPolicy.orderedFallback,
             subscriptionId: group.id,
             nodeIds: [for (final name in names) id(name)],
-            targets: [
-              AutomationTarget(
-                id: 'fixture',
-                url: check['url']! as String,
-                expectedStatus: 200,
-                expectedBody: body,
-              ),
-            ],
+            targets: [fixtureTarget()],
           ),
         );
         expect(await backend.control.connect(), 'connected');
@@ -7523,14 +7421,7 @@ if tunnel: note('closed')
               policy: AutomationSelectionPolicy.orderedFallback,
               subscriptionId: group,
               nodeIds: ids,
-              targets: [
-                AutomationTarget(
-                  id: 'fixture',
-                  url: 'http://127.0.0.1:${target.port}/fixture',
-                  expectedStatus: 200,
-                  expectedBody: body,
-                ),
-              ],
+              targets: [fixtureTarget()],
             ),
           );
       await automate([order[0], other, ...order.skip(1)]);
@@ -7711,18 +7602,12 @@ for line in sys.stdin:
   test('failover in the core moves to a backup under another routing profile, '
       'with its rules', () async {
     await backend.dispose();
-    final check = {
-      'id': 'fixture',
-      'url': 'http://127.0.0.1:${target.port}/fixture',
-      'expectedStatus': 200,
-      'expectedBody': body,
-    };
     backend = createBackend(
       coreFailover: true,
       automationProbeSeconds: 2,
       automationRetrySeconds: 1,
       livenessInterval: const Duration(minutes: 5),
-      livenessTargets: [check],
+      livenessTargets: [fixtureTarget().toMap()],
     );
     // The direct outbound then asks the tunnel's DNS, whose hosts name the
     // sites of this test.
@@ -7800,14 +7685,7 @@ for line in sys.stdin:
         policy: AutomationSelectionPolicy.orderedFallback,
         subscriptionId: local.id,
         nodeIds: [primary, fixture],
-        targets: [
-          AutomationTarget(
-            id: 'fixture',
-            url: check['url']! as String,
-            expectedStatus: 200,
-            expectedBody: body,
-          ),
-        ],
+        targets: [fixtureTarget()],
       ),
     );
     try {
@@ -8040,14 +7918,7 @@ for line in sys.stdin:
           policy: AutomationSelectionPolicy.orderedFallback,
           subscriptionId: local.id,
           nodeIds: [id('Fixture'), id('S1'), id('S2')],
-          targets: [
-            AutomationTarget(
-              id: 'fixture',
-              url: 'http://127.0.0.1:${target.port}/fixture',
-              expectedStatus: 200,
-              expectedBody: body,
-            ),
-          ],
+          targets: [fixtureTarget()],
         ),
       );
       Future<List<CatalogMap>> told() async => [
@@ -8541,17 +8412,11 @@ for line in sys.stdin:
     'failover that finds no working backup restores the primary once',
     () async {
       await backend.dispose();
-      final check = {
-        'id': 'fixture',
-        'url': 'http://127.0.0.1:${target.port}/fixture',
-        'expectedStatus': 200,
-        'expectedBody': body,
-      };
       backend = createBackend(
         automationProbeSeconds: 2,
         automationRetrySeconds: 1,
         livenessInterval: const Duration(minutes: 5),
-        livenessTargets: [check],
+        livenessTargets: [fixtureTarget().toMap()],
       );
       final relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
       final peers = <Socket>{};
@@ -8578,14 +8443,7 @@ for line in sys.stdin:
             nodeIds: [
               for (final name in ['Primary', 'Dead 1', 'Dead 2']) id(name),
             ],
-            targets: [
-              AutomationTarget(
-                id: 'fixture',
-                url: check['url']! as String,
-                expectedStatus: 200,
-                expectedBody: body,
-              ),
-            ],
+            targets: [fixtureTarget()],
           ),
         );
         expect(await backend.control.connect(), 'connected');
@@ -8642,12 +8500,6 @@ for line in sys.stdin:
     'failover leaves a server whose network cuts transfers off',
     () async {
       await backend.dispose();
-      final check = {
-        'id': 'fixture',
-        'url': 'http://127.0.0.1:${target.port}/fixture',
-        'expectedStatus': 200,
-        'expectedBody': body,
-      };
       // A body well past the 96 KB the check needs, sent only uncompressed.
       final large = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       final payload = List<int>.filled(1 << 20, 0x61);
@@ -8665,7 +8517,7 @@ for line in sys.stdin:
         automationProbeSeconds: 2,
         automationRetrySeconds: 1,
         livenessInterval: const Duration(minutes: 5),
-        livenessTargets: [check],
+        livenessTargets: [fixtureTarget().toMap()],
         transferTargets: [
           {'id': 'large', 'url': 'http://127.0.0.1:${large.port}/large'},
         ],
@@ -8733,14 +8585,7 @@ for line in sys.stdin:
             nodeIds: [
               for (final name in ['Primary', 'Backup', 'Fixture']) id(name),
             ],
-            targets: [
-              AutomationTarget(
-                id: 'fixture',
-                url: check['url']! as String,
-                expectedStatus: 200,
-                expectedBody: body,
-              ),
-            ],
+            targets: [fixtureTarget()],
           ),
         );
         expect(await backend.control.connect(), 'connected');
@@ -8810,12 +8655,6 @@ for line in sys.stdin:
     'a stalled server with no other to move to restarts once per stall',
     () async {
       await backend.dispose();
-      final check = {
-        'id': 'fixture',
-        'url': 'http://127.0.0.1:${target.port}/fixture',
-        'expectedStatus': 200,
-        'expectedBody': body,
-      };
       final large = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       final payload = List<int>.filled(1 << 20, 0x61);
       large.listen((request) async {
@@ -8828,7 +8667,7 @@ for line in sys.stdin:
         automationProbeSeconds: 2,
         automationRetrySeconds: 1,
         livenessInterval: const Duration(minutes: 5),
-        livenessTargets: [check],
+        livenessTargets: [fixtureTarget().toMap()],
         transferTargets: [
           {'id': 'large', 'url': 'http://127.0.0.1:${large.port}/large'},
         ],
@@ -8890,14 +8729,7 @@ for line in sys.stdin:
             policy: AutomationSelectionPolicy.fixed,
             subscriptionId: group.id,
             nodeIds: [id],
-            targets: [
-              AutomationTarget(
-                id: 'fixture',
-                url: check['url']! as String,
-                expectedStatus: 200,
-                expectedBody: body,
-              ),
-            ],
+            targets: [fixtureTarget()],
           ),
         );
         expect(await backend.control.connect(), 'connected');
@@ -9008,14 +8840,7 @@ for line in sys.stdin:
             policy: AutomationSelectionPolicy.orderedFallback,
             subscriptionId: group.id,
             nodeIds: [id('Primary'), id('Fixture')],
-            targets: [
-              AutomationTarget(
-                id: 'fixture',
-                url: 'http://127.0.0.1:${target.port}/fixture',
-                expectedStatus: 200,
-                expectedBody: body,
-              ),
-            ],
+            targets: [fixtureTarget()],
           ),
         );
         expect(await backend.control.connect(), 'connected');
@@ -9087,14 +8912,7 @@ for line in sys.stdin:
             policy: AutomationSelectionPolicy.orderedFallback,
             subscriptionId: group.id,
             nodeIds: [id('Primary'), id('Fixture')],
-            targets: [
-              AutomationTarget(
-                id: 'fixture',
-                url: 'http://127.0.0.1:${target.port}/fixture',
-                expectedStatus: 200,
-                expectedBody: body,
-              ),
-            ],
+            targets: [fixtureTarget()],
           ),
         );
         // The core starts whether or not its server answers.
@@ -9145,14 +8963,7 @@ for line in sys.stdin:
             policy: AutomationSelectionPolicy.fixed,
             subscriptionId: group.id,
             nodeIds: [group.nodes.single.id],
-            targets: [
-              AutomationTarget(
-                id: 'fixture',
-                url: 'http://127.0.0.1:${target.port}/fixture',
-                expectedStatus: 200,
-                expectedBody: body,
-              ),
-            ],
+            targets: [fixtureTarget()],
           ),
         );
         expect(await backend.control.connect(), 'connected');
@@ -9205,14 +9016,7 @@ for line in sys.stdin:
             policy: AutomationSelectionPolicy.orderedFallback,
             subscriptionId: group.id,
             nodeIds: [group.nodes.single.id],
-            targets: [
-              AutomationTarget(
-                id: 'fixture',
-                url: 'http://127.0.0.1:${target.port}/fixture',
-                expectedStatus: 200,
-                expectedBody: body,
-              ),
-            ],
+            targets: [fixtureTarget()],
           ),
         );
         expect(await backend.control.connect(), 'connected');
@@ -9274,14 +9078,7 @@ for line in sys.stdin:
           policy: AutomationSelectionPolicy.orderedFallback,
           subscriptionId: group.id,
           nodeIds: [first, fallback],
-          targets: [
-            AutomationTarget(
-              id: 'fixture',
-              url: 'http://127.0.0.1:${target.port}/fixture',
-              expectedStatus: 200,
-              expectedBody: body,
-            ),
-          ],
+          targets: [fixtureTarget()],
         ),
       );
       try {
@@ -10517,14 +10314,7 @@ for line in sys.stdin:
             policy: AutomationSelectionPolicy.orderedFallback,
             subscriptionId: id,
             nodeIds: [ids[2], ids[0]],
-            targets: [
-              AutomationTarget(
-                id: 'fixture',
-                url: 'http://127.0.0.1:${target.port}/fixture',
-                expectedStatus: 200,
-                expectedBody: body,
-              ),
-            ],
+            targets: [fixtureTarget()],
           ),
         );
         backend.control.setImportListener(events.add);
@@ -11058,14 +10848,7 @@ for line in sys.stdin:
           policy: AutomationSelectionPolicy.lowestLatency,
           subscriptionId: imported.snapshot.subscriptions.single.id,
           nodeIds: [current, deleted],
-          targets: [
-            AutomationTarget(
-              id: 'fixture',
-              url: 'http://127.0.0.1:${target.port}/fixture',
-              expectedStatus: 200,
-              expectedBody: body,
-            ),
-          ],
+          targets: [fixtureTarget()],
         ),
       );
       await backend.control.deleteNode(deleted);
@@ -11818,14 +11601,7 @@ sys.exit(child.wait())
           policy: AutomationSelectionPolicy.orderedFallback,
           subscriptionId: primary.source,
           nodeIds: [primary.node, skippedBackup.node, readyBackup],
-          targets: [
-            AutomationTarget(
-              id: 'fixture',
-              url: 'http://127.0.0.1:${target.port}/fixture',
-              expectedStatus: 200,
-              expectedBody: body,
-            ),
-          ],
+          targets: [fixtureTarget()],
         ),
       );
       await backend.dispose();
