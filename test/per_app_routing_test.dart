@@ -3158,65 +3158,44 @@ void main() {
   testWidgets('an app listed by another version\'s rule shows as listed, once', (
     tester,
   ) async {
-    await tester.binding.setSurfaceSize(const Size(1000, 1800));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
     const saved = r'C:\Users\me\AppData\Local\Discord\app-1.0.9265\Discord.exe';
     const current =
         r'C:\Users\me\AppData\Local\Discord\app-1.0.9270\Discord.exe';
     final icon = base64Decode(
       'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
     );
-    final messenger = tester.binding.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(
-      DesktopIntegration.channel,
-      (call) async => call.method == 'routingApplications'
-          ? [
-              // Hosts list a saved rule too, by its file's name.
-              {'name': 'Discord.exe', 'process': saved},
-              {'name': 'Discord', 'process': current, 'iconPng': icon},
-              {'name': 'Notes', 'process': r'C:\Apps\Notes.exe'},
-            ]
-          : null,
-    );
-    addTearDown(
-      () =>
-          messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
-    );
     final askedApps = <List<String>>[];
-    TunnelSettings? result;
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: SingleChildScrollView(
-            child: PerAppRoutingEditor(
-              settings: const TunnelSettings(
-                xrayTunEnabled: true,
-                perAppMode: 'bypass',
-                perAppProcesses: [saved],
-                perAppTargets: {saved: 'block'},
-              ),
-              windows: true,
-              checkRules: (rules, {apps = const []}) async {
-                askedApps.add(apps);
-                return ProcessRuleChecks(
-                  {
-                    for (final rule in rules)
-                      rule: ProcessRuleCheck(rule, rule == saved ? 3 : 0, []),
-                  },
-                  // The core's answer, for the rules that are still saved.
-                  same: {
-                    for (final app in [saved, current])
-                      if (rules.contains(saved)) app: saved,
-                  },
-                );
-              },
-              onSave: (value) async => result = value,
-            ),
-          ),
-        ),
+    final result = await _showEditor(
+      tester,
+      'windows',
+      const TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        perAppProcesses: [saved],
+        perAppTargets: {saved: 'block'},
       ),
+      size: const Size(1000, 1800),
+      apps: [
+        // Hosts list a saved rule too, by its file's name.
+        {'name': 'Discord.exe', 'process': saved},
+        {'name': 'Discord', 'process': current, 'iconPng': icon},
+        {'name': 'Notes', 'process': r'C:\Apps\Notes.exe'},
+      ],
+      checkRules: (rules, {apps = const []}) async {
+        askedApps.add(apps);
+        return ProcessRuleChecks(
+          {
+            for (final rule in rules)
+              rule: ProcessRuleCheck(rule, rule == saved ? 3 : 0, []),
+          },
+          // The core's answer, for the rules that are still saved.
+          same: {
+            for (final app in [saved, current])
+              if (rules.contains(saved)) app: saved,
+          },
+        );
+      },
     );
-    await tester.pumpAndSettle();
     // The core is asked about the list's apps.
     expect(askedApps.last, containsAll([saved, current, r'C:\Apps\Notes.exe']));
     // The saved rule's row is the app, with the list's name for it.
@@ -3262,7 +3241,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Save changes'));
     await tester.pumpAndSettle();
-    expect(result!.perAppProcesses, [current]);
+    expect(result()!.perAppProcesses, [current]);
   });
 
   // Windows read every app's icon before it sent the app list: on a PC with
@@ -3272,57 +3251,37 @@ void main() {
   testWidgets('Windows icons follow the list, rows on screen first', (
     tester,
   ) async {
-    await tester.binding.setSurfaceSize(const Size(1000, 1800));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
     final icon = base64Decode(
       'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
     );
     String name(int index) => 'App ${index.toString().padLeft(3, '0')}';
     final calls = <String>[];
     final asked = <List<int>>[];
-    final messenger = tester.binding.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
-      call,
-    ) async {
-      calls.add(call.method);
-      if (call.method == 'routingApplications') {
-        return [
-          for (var index = 0; index < 200; index++)
-            {
-              'name': name(index),
-              'process': 'C:\\Apps\\app$index.exe',
-              'iconId': 1000 + index,
-            },
-        ];
-      }
-      if (call.method == 'routingApplicationIcons') {
-        final ids = [...((call.arguments as Map)['ids'] as List).cast<int>()];
-        asked.add(ids);
-        return {for (final id in ids) id: icon};
-      }
-      return null;
-    });
-    addTearDown(
-      () =>
-          messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
+    await _showEditor(
+      tester,
+      'windows',
+      const TunnelSettings(xrayTunEnabled: true, perAppMode: 'bypass'),
+      size: const Size(1000, 1800),
+      host: (call) async {
+        calls.add(call.method);
+        if (call.method == 'routingApplications') {
+          return [
+            for (var index = 0; index < 200; index++)
+              {
+                'name': name(index),
+                'process': 'C:\\Apps\\app$index.exe',
+                'iconId': 1000 + index,
+              },
+          ];
+        }
+        if (call.method == 'routingApplicationIcons') {
+          final ids = [...((call.arguments as Map)['ids'] as List).cast<int>()];
+          asked.add(ids);
+          return {for (final id in ids) id: icon};
+        }
+        return null;
+      },
     );
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: SingleChildScrollView(
-            child: PerAppRoutingEditor(
-              settings: const TunnelSettings(
-                xrayTunEnabled: true,
-                perAppMode: 'bypass',
-              ),
-              windows: true,
-              onSave: (_) async {},
-            ),
-          ),
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
     expect(calls, ['routingApplications']);
     await tester.tap(find.text('Add apps'));
     await tester.pumpAndSettle();
@@ -3363,60 +3322,42 @@ void main() {
   testWidgets('a row stays its app while its icon loads, and without it', (
     tester,
   ) async {
-    await tester.binding.setSurfaceSize(const Size(1000, 1800));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
     // Two versions of one program, which the core matches to one rule.
     const saved = r'C:\Users\me\AppData\Local\Code\app-1.95.0\Code.exe';
     const current = r'C:\Users\me\AppData\Local\Code\app-1.96.0\Code.exe';
     final reply = Completer<Object?>();
     var iconAsks = 0;
-    final messenger = tester.binding.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
-      call,
-    ) async {
-      if (call.method == 'routingApplications') {
-        return [
-          // Hosts list a saved rule too, by its file's name.
-          {'name': 'Code.exe', 'process': saved},
-          {'name': 'Visual Studio Code', 'process': current, 'iconId': 7},
-        ];
-      }
-      if (call.method == 'routingApplicationIcons') {
-        iconAsks++;
-        return reply.future;
-      }
-      return null;
-    });
-    addTearDown(
-      () =>
-          messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
-    );
-    TunnelSettings? result;
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: SingleChildScrollView(
-            child: PerAppRoutingEditor(
-              settings: const TunnelSettings(
-                xrayTunEnabled: true,
-                perAppMode: 'bypass',
-                perAppProcesses: [saved],
-              ),
-              windows: true,
-              checkRules: (rules, {apps = const []}) async => ProcessRuleChecks(
-                {for (final rule in rules) rule: ProcessRuleCheck(rule, 1, [])},
-                same: {
-                  for (final app in [saved, current])
-                    if (rules.contains(saved)) app: saved,
-                },
-              ),
-              onSave: (value) async => result = value,
-            ),
-          ),
-        ),
+    final result = await _showEditor(
+      tester,
+      'windows',
+      const TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        perAppProcesses: [saved],
+      ),
+      size: const Size(1000, 1800),
+      host: (call) async {
+        if (call.method == 'routingApplications') {
+          return [
+            // Hosts list a saved rule too, by its file's name.
+            {'name': 'Code.exe', 'process': saved},
+            {'name': 'Visual Studio Code', 'process': current, 'iconId': 7},
+          ];
+        }
+        if (call.method == 'routingApplicationIcons') {
+          iconAsks++;
+          return reply.future;
+        }
+        return null;
+      },
+      checkRules: (rules, {apps = const []}) async => ProcessRuleChecks(
+        {for (final rule in rules) rule: ProcessRuleCheck(rule, 1, [])},
+        same: {
+          for (final app in [saved, current])
+            if (rules.contains(saved)) app: saved,
+        },
       ),
     );
-    await tester.pumpAndSettle();
     // The icon is still on its way: the saved rule's row is the app.
     expect(iconAsks, 1);
     expect(find.text('Visual Studio Code'), findsOneWidget);
@@ -3453,7 +3394,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Save changes'));
     await tester.pumpAndSettle();
-    expect(result!.perAppProcesses, [current]);
+    expect(result()!.perAppProcesses, [current]);
     expect(iconAsks, 2);
   });
 
@@ -3463,58 +3404,41 @@ void main() {
   testWidgets('selected apps get their icons from the top of the screen', (
     tester,
   ) async {
-    await tester.binding.setSurfaceSize(const Size(1000, 1800));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
     final icon = base64Decode(
       'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
     );
     String process(int index) => 'C:\\Apps\\app$index.exe';
     final asked = <List<int>>[];
-    final messenger = tester.binding.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
-      call,
-    ) async {
-      if (call.method == 'routingApplications') {
-        return [
-          for (var index = 0; index < 100; index++)
-            {
-              'name': 'App ${index.toString().padLeft(3, '0')}',
-              'process': process(index),
-              'iconId': 1000 + index,
-            },
-        ];
-      }
-      if (call.method == 'routingApplicationIcons') {
-        final ids = [...((call.arguments as Map)['ids'] as List).cast<int>()];
-        asked.add(ids);
-        return {for (final id in ids) id: icon};
-      }
-      return null;
-    });
-    addTearDown(
-      () =>
-          messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
-    );
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: SingleChildScrollView(
-            child: PerAppRoutingEditor(
-              settings: TunnelSettings(
-                xrayTunEnabled: true,
-                perAppMode: 'bypass',
-                perAppProcesses: [
-                  for (var index = 99; index >= 0; index--) process(index),
-                ],
-              ),
-              windows: true,
-              onSave: (_) async {},
-            ),
-          ),
-        ),
+    await _showEditor(
+      tester,
+      'windows',
+      TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        perAppProcesses: [
+          for (var index = 99; index >= 0; index--) process(index),
+        ],
       ),
+      size: const Size(1000, 1800),
+      host: (call) async {
+        if (call.method == 'routingApplications') {
+          return [
+            for (var index = 0; index < 100; index++)
+              {
+                'name': 'App ${index.toString().padLeft(3, '0')}',
+                'process': process(index),
+                'iconId': 1000 + index,
+              },
+          ];
+        }
+        if (call.method == 'routingApplicationIcons') {
+          final ids = [...((call.arguments as Map)['ids'] as List).cast<int>()];
+          asked.add(ids);
+          return {for (final id in ids) id: icon};
+        }
+        return null;
+      },
     );
-    await tester.pumpAndSettle();
     expect(find.text('App 000'), findsOneWidget);
     expect(find.text('App 099'), findsOneWidget);
     // Every row is built; the first batch is the rows at the top, in order.
@@ -3530,8 +3454,6 @@ void main() {
   testWidgets('icons asked for before a refresh do not reach the new list', (
     tester,
   ) async {
-    await tester.binding.setSurfaceSize(const Size(1000, 1800));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
     final old = base64Decode(
       'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
     );
@@ -3541,50 +3463,32 @@ void main() {
     var lists = 0;
     final held = Completer<Object?>();
     final asked = <List<int>>[];
-    final messenger = tester.binding.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
-      call,
-    ) async {
-      if (call.method == 'routingApplications') {
-        lists++;
-        return [
-          {
-            'name': 'Browser',
-            'process': r'C:\Apps\browser.exe',
-            'iconId': lists * 100 + 1,
-          },
-        ];
-      }
-      if (call.method == 'routingApplicationIcons') {
-        final ids = [...((call.arguments as Map)['ids'] as List).cast<int>()];
-        asked.add(ids);
-        // The first list's answer is held until after the refresh.
-        if (asked.length == 1) return held.future;
-        return {for (final id in ids) id: fresh};
-      }
-      return null;
-    });
-    addTearDown(
-      () =>
-          messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
+    await _showEditor(
+      tester,
+      'windows',
+      const TunnelSettings(xrayTunEnabled: true, perAppMode: 'bypass'),
+      size: const Size(1000, 1800),
+      host: (call) async {
+        if (call.method == 'routingApplications') {
+          lists++;
+          return [
+            {
+              'name': 'Browser',
+              'process': r'C:\Apps\browser.exe',
+              'iconId': lists * 100 + 1,
+            },
+          ];
+        }
+        if (call.method == 'routingApplicationIcons') {
+          final ids = [...((call.arguments as Map)['ids'] as List).cast<int>()];
+          asked.add(ids);
+          // The first list's answer is held until after the refresh.
+          if (asked.length == 1) return held.future;
+          return {for (final id in ids) id: fresh};
+        }
+        return null;
+      },
     );
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: SingleChildScrollView(
-            child: PerAppRoutingEditor(
-              settings: const TunnelSettings(
-                xrayTunEnabled: true,
-                perAppMode: 'bypass',
-              ),
-              windows: true,
-              onSave: (_) async {},
-            ),
-          ),
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
     await tester.tap(find.text('Add apps'));
     await tester.pumpAndSettle();
     expect(asked, [
@@ -3617,59 +3521,39 @@ void main() {
   testWidgets('an old answer before the new rows are built asks no old ids', (
     tester,
   ) async {
-    await tester.binding.setSurfaceSize(const Size(1000, 1800));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
     final icon = base64Decode(
       'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
     );
     var lists = 0;
     final held = Completer<Object?>();
     final asked = <List<int>>[];
-    final messenger = tester.binding.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
-      call,
-    ) async {
-      if (call.method == 'routingApplications') {
-        lists++;
-        // The old answer comes right after the new list, before a frame.
-        if (lists == 2) Timer.run(() => held.complete(<Object?, Object?>{}));
-        return [
-          {
-            'name': 'Browser',
-            'process': r'C:\Apps\browser.exe',
-            'iconId': lists * 100 + 1,
-          },
-        ];
-      }
-      if (call.method == 'routingApplicationIcons') {
-        final ids = [...((call.arguments as Map)['ids'] as List).cast<int>()];
-        asked.add(ids);
-        if (asked.length == 1) return held.future;
-        return {for (final id in ids) id: icon};
-      }
-      return null;
-    });
-    addTearDown(
-      () =>
-          messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
+    await _showEditor(
+      tester,
+      'windows',
+      const TunnelSettings(xrayTunEnabled: true, perAppMode: 'bypass'),
+      size: const Size(1000, 1800),
+      host: (call) async {
+        if (call.method == 'routingApplications') {
+          lists++;
+          // The old answer comes right after the new list, before a frame.
+          if (lists == 2) Timer.run(() => held.complete(<Object?, Object?>{}));
+          return [
+            {
+              'name': 'Browser',
+              'process': r'C:\Apps\browser.exe',
+              'iconId': lists * 100 + 1,
+            },
+          ];
+        }
+        if (call.method == 'routingApplicationIcons') {
+          final ids = [...((call.arguments as Map)['ids'] as List).cast<int>()];
+          asked.add(ids);
+          if (asked.length == 1) return held.future;
+          return {for (final id in ids) id: icon};
+        }
+        return null;
+      },
     );
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: SingleChildScrollView(
-            child: PerAppRoutingEditor(
-              settings: const TunnelSettings(
-                xrayTunEnabled: true,
-                perAppMode: 'bypass',
-              ),
-              windows: true,
-              onSave: (_) async {},
-            ),
-          ),
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
     await tester.tap(find.text('Add apps'));
     await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('Refresh app list'));
@@ -3694,57 +3578,37 @@ void main() {
   testWidgets('icons the host did not reach in time are asked for again', (
     tester,
   ) async {
-    await tester.binding.setSurfaceSize(const Size(1000, 1800));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
     final icon = base64Decode(
       'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
     );
     final asked = <List<int>>[];
-    final messenger = tester.binding.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
-      call,
-    ) async {
-      if (call.method == 'routingApplications') {
-        return [
-          {'name': 'Browser', 'process': r'C:\Apps\browser.exe', 'iconId': 7},
-          {'name': 'Mail', 'process': r'C:\Apps\mail.exe', 'iconId': 8},
-        ];
-      }
-      if (call.method == 'routingApplicationIcons') {
-        final ids = [...((call.arguments as Map)['ids'] as List).cast<int>()];
-        asked.add(ids);
-        // Twice the host runs out of time: Browser's file was begun, Mail's
-        // was not. Then both come.
-        if (asked.length <= 2) {
-          return {
-            'unread': [8],
-          };
+    await _showEditor(
+      tester,
+      'windows',
+      const TunnelSettings(xrayTunEnabled: true, perAppMode: 'bypass'),
+      size: const Size(1000, 1800),
+      host: (call) async {
+        if (call.method == 'routingApplications') {
+          return [
+            {'name': 'Browser', 'process': r'C:\Apps\browser.exe', 'iconId': 7},
+            {'name': 'Mail', 'process': r'C:\Apps\mail.exe', 'iconId': 8},
+          ];
         }
-        return {for (final id in ids) id: icon};
-      }
-      return null;
-    });
-    addTearDown(
-      () =>
-          messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
+        if (call.method == 'routingApplicationIcons') {
+          final ids = [...((call.arguments as Map)['ids'] as List).cast<int>()];
+          asked.add(ids);
+          // Twice the host runs out of time: Browser's file was begun, Mail's
+          // was not. Then both come.
+          if (asked.length <= 2) {
+            return {
+              'unread': [8],
+            };
+          }
+          return {for (final id in ids) id: icon};
+        }
+        return null;
+      },
     );
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: SingleChildScrollView(
-            child: PerAppRoutingEditor(
-              settings: const TunnelSettings(
-                xrayTunEnabled: true,
-                perAppMode: 'bypass',
-              ),
-              windows: true,
-              onSave: (_) async {},
-            ),
-          ),
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
     await tester.tap(find.text('Add apps'));
     await tester.pumpAndSettle();
     // Browser, begun and not finished, is asked for once more; Mail, never
@@ -3765,50 +3629,34 @@ void main() {
   testWidgets(
     'permanently unread icons stop retrying after the cap instead of looping forever',
     (tester) async {
-      await tester.binding.setSurfaceSize(const Size(1000, 1800));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
       final asked = <List<int>>[];
-      final messenger = tester.binding.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
-        call,
-      ) async {
-        if (call.method == 'routingApplications') {
-          return [
-            {'name': 'Browser', 'process': r'C:\Apps\browser.exe', 'iconId': 7},
-            {'name': 'Mail', 'process': r'C:\Apps\mail.exe', 'iconId': 8},
-          ];
-        }
-        if (call.method == 'routingApplicationIcons') {
-          final ids = [...((call.arguments as Map)['ids'] as List).cast<int>()];
-          asked.add(ids);
-          // Host stays stuck: every request comes back with all ids unread.
-          return {'unread': ids};
-        }
-        return null;
-      });
-      addTearDown(
-        () => messenger.setMockMethodCallHandler(
-          DesktopIntegration.channel,
-          null,
-        ),
+      await _showEditor(
+        tester,
+        'windows',
+        const TunnelSettings(xrayTunEnabled: true, perAppMode: 'bypass'),
+        size: const Size(1000, 1800),
+        host: (call) async {
+          if (call.method == 'routingApplications') {
+            return [
+              {
+                'name': 'Browser',
+                'process': r'C:\Apps\browser.exe',
+                'iconId': 7,
+              },
+              {'name': 'Mail', 'process': r'C:\Apps\mail.exe', 'iconId': 8},
+            ];
+          }
+          if (call.method == 'routingApplicationIcons') {
+            final ids = [
+              ...((call.arguments as Map)['ids'] as List).cast<int>(),
+            ];
+            asked.add(ids);
+            // Host stays stuck: every request comes back with all ids unread.
+            return {'unread': ids};
+          }
+          return null;
+        },
       );
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: SingleChildScrollView(
-              child: PerAppRoutingEditor(
-                settings: const TunnelSettings(
-                  xrayTunEnabled: true,
-                  perAppMode: 'bypass',
-                ),
-                windows: true,
-                onSave: (_) async {},
-              ),
-            ),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
       await tester.tap(find.text('Add apps'));
       await tester.pumpAndSettle();
       // Initial attempt plus 3 unread retries, then Dart stops asking.
@@ -3819,57 +3667,41 @@ void main() {
   testWidgets(
     'transient host icon failures retry after a delay without counting as misses',
     (tester) async {
-      await tester.binding.setSurfaceSize(const Size(1000, 1800));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
       final icon = base64Decode(
         'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
       );
       final asked = <List<int>>[];
-      final messenger = tester.binding.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(DesktopIntegration.channel, (
-        call,
-      ) async {
-        if (call.method == 'routingApplications') {
-          return [
-            {'name': 'Browser', 'process': r'C:\Apps\browser.exe', 'iconId': 7},
-          ];
-        }
-        if (call.method == 'routingApplicationIcons') {
-          final ids = [...((call.arguments as Map)['ids'] as List).cast<int>()];
-          asked.add(ids);
-          if (asked.length <= 2) {
-            throw PlatformException(
-              code: 'icons_unavailable',
-              message: 'Icons could not be read.',
-            );
+      await _showEditor(
+        tester,
+        'windows',
+        const TunnelSettings(xrayTunEnabled: true, perAppMode: 'bypass'),
+        size: const Size(1000, 1800),
+        host: (call) async {
+          if (call.method == 'routingApplications') {
+            return [
+              {
+                'name': 'Browser',
+                'process': r'C:\Apps\browser.exe',
+                'iconId': 7,
+              },
+            ];
           }
-          return {for (final id in ids) id: icon};
-        }
-        return null;
-      });
-      addTearDown(
-        () => messenger.setMockMethodCallHandler(
-          DesktopIntegration.channel,
-          null,
-        ),
+          if (call.method == 'routingApplicationIcons') {
+            final ids = [
+              ...((call.arguments as Map)['ids'] as List).cast<int>(),
+            ];
+            asked.add(ids);
+            if (asked.length <= 2) {
+              throw PlatformException(
+                code: 'icons_unavailable',
+                message: 'Icons could not be read.',
+              );
+            }
+            return {for (final id in ids) id: icon};
+          }
+          return null;
+        },
       );
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: SingleChildScrollView(
-              child: PerAppRoutingEditor(
-                settings: const TunnelSettings(
-                  xrayTunEnabled: true,
-                  perAppMode: 'bypass',
-                ),
-                windows: true,
-                onSave: (_) async {},
-              ),
-            ),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
       await tester.tap(find.text('Add apps'));
       await tester.pump();
       await tester.pump();
@@ -3996,44 +3828,19 @@ void main() {
   testWidgets('an app listed with the programs it starts shows as listed', (
     tester,
   ) async {
-    await tester.binding.setSurfaceSize(const Size(1000, 1800));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-    final messenger = tester.binding.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(
-      DesktopIntegration.channel,
-      (call) async => call.method == 'routingApplications'
-          ? [
-              {'name': 'Claude', 'process': '/opt/Claude/claude'},
-            ]
-          : null,
-    );
-    addTearDown(
-      () =>
-          messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
-    );
-    TunnelSettings? result;
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: SingleChildScrollView(
-            child: PerAppRoutingEditor(
-              settings: const TunnelSettings(
-                xrayTunEnabled: true,
-                perAppMode: 'bypass',
-                perAppProcesses: [
-                  'children:/opt/Claude/claude',
-                  '/usr/bin/curl',
-                ],
-              ),
-              windows: false,
-              linux: true,
-              onSave: (value) async => result = value,
-            ),
-          ),
-        ),
+    final result = await _showEditor(
+      tester,
+      'linux',
+      const TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        perAppProcesses: ['children:/opt/Claude/claude', '/usr/bin/curl'],
       ),
+      size: const Size(1000, 1800),
+      apps: const [
+        {'name': 'Claude', 'process': '/opt/Claude/claude'},
+      ],
     );
-    await tester.pumpAndSettle();
     await tester.tap(find.text('Add apps'));
     await tester.pumpAndSettle();
     expect(find.widgetWithText(CheckboxListTile, 'Claude'), findsOneWidget);
@@ -4051,7 +3858,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Save changes'));
     await tester.pumpAndSettle();
-    expect(result!.perAppProcesses, ['/usr/bin/curl']);
+    expect(result()!.perAppProcesses, ['/usr/bin/curl']);
   });
 
   test('a rule check carries which saved rule each app is', () {
@@ -4104,95 +3911,59 @@ void main() {
   testWidgets(
     'a rule that takes two running versions says so and can keep to its own',
     (tester) async {
-      await tester.binding.setSurfaceSize(const Size(1000, 1600));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      final messenger = tester.binding.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(
-        DesktopIntegration.channel,
-        (call) async => call.method == 'routingApplications' ? [] : null,
-      );
-      addTearDown(
-        () => messenger.setMockMethodCallHandler(
-          DesktopIntegration.channel,
-          null,
-        ),
-      );
       const own = r'C:\Python\3.12\python.exe';
       const quiet = r'C:\Tools\app-1.0.2\tool.exe';
       const gone = r'C:\Java\jdk-21.0.1\bin\java.exe';
-      TunnelSettings? saved;
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: SingleChildScrollView(
-              child: PerAppRoutingEditor(
-                settings: const TunnelSettings(
-                  xrayTunEnabled: true,
-                  perAppMode: 'bypass',
-                  perAppProcesses: [own, quiet, gone],
-                  perAppTargets: {own: 'direct'},
-                ),
-                windows: true,
-                linux: false,
-                checkRules: (rules, {apps = const []}) async =>
-                    const ProcessRuleChecks({
-                      own: ProcessRuleCheck(
-                        own,
-                        2,
-                        [],
-                        versions: [
-                          ProcessRuleVersion(own, 1, own: true),
-                          ProcessRuleVersion(r'C:\Python\3.13\python.exe', 1),
-                        ],
-                        follows: true,
-                      ),
-                      // The earlier build is still on the disk; nothing runs
-                      // from it.
-                      quiet: ProcessRuleCheck(
-                        quiet,
-                        1,
-                        [],
-                        versions: [
-                          ProcessRuleVersion(quiet, 1, own: true),
-                          ProcessRuleVersion(r'C:\Tools\app-1.0.1\tool.exe', 0),
-                        ],
-                        follows: true,
-                      ),
-                      // The rule's own build is gone; three others run.
-                      gone: ProcessRuleCheck(
-                        gone,
-                        3,
-                        [],
-                        versions: [
-                          ProcessRuleVersion(
-                            r'C:\Java\jdk-21.0.2\bin\java.exe',
-                            1,
-                          ),
-                          ProcessRuleVersion(
-                            r'C:\Java\jdk-22.0.1\bin\java.exe',
-                            1,
-                          ),
-                          ProcessRuleVersion(
-                            r'C:\Java\jdk-23.0.1\bin\java.exe',
-                            1,
-                          ),
-                        ],
-                        follows: true,
-                      ),
-                      'exact:$own': ProcessRuleCheck(
-                        'exact:$own',
-                        1,
-                        [],
-                        follows: true,
-                      ),
-                    }),
-                onSave: (value) async => saved = value,
-              ),
+      final saved = await _showEditor(
+        tester,
+        'windows',
+        const TunnelSettings(
+          xrayTunEnabled: true,
+          perAppMode: 'bypass',
+          perAppProcesses: [own, quiet, gone],
+          perAppTargets: {own: 'direct'},
+        ),
+        size: const Size(1000, 1600),
+        checkRules: (rules, {apps = const []}) async => const ProcessRuleChecks(
+          {
+            own: ProcessRuleCheck(
+              own,
+              2,
+              [],
+              versions: [
+                ProcessRuleVersion(own, 1, own: true),
+                ProcessRuleVersion(r'C:\Python\3.13\python.exe', 1),
+              ],
+              follows: true,
             ),
-          ),
+            // The earlier build is still on the disk; nothing runs
+            // from it.
+            quiet: ProcessRuleCheck(
+              quiet,
+              1,
+              [],
+              versions: [
+                ProcessRuleVersion(quiet, 1, own: true),
+                ProcessRuleVersion(r'C:\Tools\app-1.0.1\tool.exe', 0),
+              ],
+              follows: true,
+            ),
+            // The rule's own build is gone; three others run.
+            gone: ProcessRuleCheck(
+              gone,
+              3,
+              [],
+              versions: [
+                ProcessRuleVersion(r'C:\Java\jdk-21.0.2\bin\java.exe', 1),
+                ProcessRuleVersion(r'C:\Java\jdk-22.0.1\bin\java.exe', 1),
+                ProcessRuleVersion(r'C:\Java\jdk-23.0.1\bin\java.exe', 1),
+              ],
+              follows: true,
+            ),
+            'exact:$own': ProcessRuleCheck('exact:$own', 1, [], follows: true),
+          },
         ),
       );
-      await tester.pumpAndSettle();
       expect(
         tester.widget<Text>(find.byKey(const Key('per-app-also:$own'))).data,
         r'Also matches Python\3.13\python.exe',
@@ -4212,8 +3983,8 @@ void main() {
       expect(find.byKey(const Key('per-app-also:exact:$own')), findsNothing);
       await tester.tap(find.text('Save changes'));
       await tester.pumpAndSettle();
-      expect(saved!.perAppProcesses, ['exact:$own', quiet, gone]);
-      expect(saved!.perAppTargets, {'exact:$own': 'direct'});
+      expect(saved()!.perAppProcesses, ['exact:$own', quiet, gone]);
+      expect(saved()!.perAppTargets, {'exact:$own': 'direct'});
     },
   );
 
@@ -4222,73 +3993,49 @@ void main() {
   testWidgets('a rule that names a build can stop following updates', (
     tester,
   ) async {
-    await tester.binding.setSurfaceSize(const Size(1000, 1600));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-    final messenger = tester.binding.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(
-      DesktopIntegration.channel,
-      (call) async => call.method == 'routingApplications' ? [] : null,
-    );
-    addTearDown(
-      () =>
-          messenger.setMockMethodCallHandler(DesktopIntegration.channel, null),
-    );
     const python = '/opt/Python/3.12/bin/python';
     const updated = '/opt/java/jdk-21/bin/java';
     const plain = '/usr/bin/curl';
-    TunnelSettings? saved;
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: SingleChildScrollView(
-            child: PerAppRoutingEditor(
-              settings: const TunnelSettings(
-                xrayTunEnabled: true,
-                perAppMode: 'bypass',
-                perAppProcesses: [python, updated, plain],
-                perAppTargets: {python: 'block'},
-              ),
-              windows: false,
-              linux: true,
-              checkRules: (rules, {apps = const []}) async => ProcessRuleChecks(
-                const {
-                  python: ProcessRuleCheck(
-                    python,
-                    0,
-                    [],
-                    versions: [
-                      ProcessRuleVersion(python, 0, own: true),
-                      ProcessRuleVersion('/opt/Python/3.13/bin/python', 0),
-                    ],
-                    follows: true,
-                  ),
-                  // An update replaced the rule's folder, whose name tells
-                  // no build: the rule follows it since.
-                  updated: ProcessRuleCheck(
-                    updated,
-                    3,
-                    [],
-                    versions: [
-                      ProcessRuleVersion('/opt/java/jdk-22/bin/java', 3),
-                    ],
-                  ),
-                  plain: ProcessRuleCheck(plain, 1, []),
-                },
-                // As the core answers: the app list's path is the app of
-                // the rule for that one path.
-                same: {
-                  for (final rule in rules)
-                    if (innerRule(rule) == 'exact:$python')
-                      python: innerRule(rule),
-                },
-              ),
-              onSave: (value) async => saved = value,
-            ),
+    final saved = await _showEditor(
+      tester,
+      'linux',
+      const TunnelSettings(
+        xrayTunEnabled: true,
+        perAppMode: 'bypass',
+        perAppProcesses: [python, updated, plain],
+        perAppTargets: {python: 'block'},
+      ),
+      size: const Size(1000, 1600),
+      checkRules: (rules, {apps = const []}) async => ProcessRuleChecks(
+        const {
+          python: ProcessRuleCheck(
+            python,
+            0,
+            [],
+            versions: [
+              ProcessRuleVersion(python, 0, own: true),
+              ProcessRuleVersion('/opt/Python/3.13/bin/python', 0),
+            ],
+            follows: true,
           ),
-        ),
+          // An update replaced the rule's folder, whose name tells
+          // no build: the rule follows it since.
+          updated: ProcessRuleCheck(
+            updated,
+            3,
+            [],
+            versions: [ProcessRuleVersion('/opt/java/jdk-22/bin/java', 3)],
+          ),
+          plain: ProcessRuleCheck(plain, 1, []),
+        },
+        // As the core answers: the app list's path is the app of
+        // the rule for that one path.
+        same: {
+          for (final rule in rules)
+            if (innerRule(rule) == 'exact:$python') python: innerRule(rule),
+        },
       ),
     );
-    await tester.pumpAndSettle();
     // Nothing runs from two versions: the rows say nothing.
     expect(find.byKey(const Key('per-app-also:$python')), findsNothing);
     const follow = Key('per-app-follow-updates');
@@ -4356,12 +4103,12 @@ void main() {
 
     await tester.tap(find.text('Save changes'));
     await tester.pumpAndSettle();
-    expect(saved!.perAppProcesses, [
+    expect(saved()!.perAppProcesses, [
       'children:$python',
       'exact:/opt/java/jdk-22/bin/java',
       plain,
     ]);
-    expect(saved!.perAppTargets, {'children:$python': 'block'});
+    expect(saved()!.perAppTargets, {'children:$python': 'block'});
   });
 
   // Windows answers "busy" while another scan of its apps runs, such as the
@@ -4548,48 +4295,21 @@ void main() {
   testWidgets(
     'a removed app takes its target at once, so added again it follows the mode',
     (tester) async {
-      await tester.binding.setSurfaceSize(const Size(1000, 1400));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      final messenger = tester.binding.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(
-        DesktopIntegration.channel,
-        (call) async => call.method == 'routingApplications'
-            ? [
-                {'name': 'Curl', 'process': '/usr/bin/curl'},
-                {'name': 'Wget', 'process': '/usr/bin/wget'},
-              ]
-            : null,
-      );
-      addTearDown(
-        () => messenger.setMockMethodCallHandler(
-          DesktopIntegration.channel,
-          null,
+      final saved = await _showEditor(
+        tester,
+        'linux',
+        const TunnelSettings(
+          xrayTunEnabled: true,
+          perAppMode: 'bypass',
+          perAppProcesses: ['/usr/bin/curl', '/usr/bin/wget'],
+          perAppTargets: {'/usr/bin/curl': 'block', '/usr/bin/wget': 'block'},
         ),
+        size: const Size(1000, 1400),
+        apps: const [
+          {'name': 'Curl', 'process': '/usr/bin/curl'},
+          {'name': 'Wget', 'process': '/usr/bin/wget'},
+        ],
       );
-      TunnelSettings? saved;
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: SingleChildScrollView(
-              child: PerAppRoutingEditor(
-                settings: const TunnelSettings(
-                  xrayTunEnabled: true,
-                  perAppMode: 'bypass',
-                  perAppProcesses: ['/usr/bin/curl', '/usr/bin/wget'],
-                  perAppTargets: {
-                    '/usr/bin/curl': 'block',
-                    '/usr/bin/wget': 'block',
-                  },
-                ),
-                windows: false,
-                linux: true,
-                onSave: (value) async => saved = value,
-              ),
-            ),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
       String? target(String process) => tester
           .widget<ElarniSelect<String>>(
             find.byKey(Key('per-app-target:$process')),
@@ -4614,8 +4334,8 @@ void main() {
       expect(target('/usr/bin/wget'), 'direct');
       await tester.tap(find.text('Save changes'));
       await tester.pumpAndSettle();
-      expect(saved!.perAppProcesses, ['/usr/bin/wget', '/usr/bin/curl']);
-      expect(saved!.perAppTargets, isEmpty);
+      expect(saved()!.perAppProcesses, ['/usr/bin/wget', '/usr/bin/curl']);
+      expect(saved()!.perAppTargets, isEmpty);
     },
   );
 
@@ -4686,43 +4406,19 @@ void main() {
   testWidgets(
     'removing the last app says at once that an active mode needs one, as Save and Update draft do',
     (tester) async {
-      await tester.binding.setSurfaceSize(const Size(1000, 1400));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      final messenger = tester.binding.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(
-        DesktopIntegration.channel,
-        (call) async => call.method == 'routingApplications'
-            ? [
-                {'name': 'Curl', 'process': '/usr/bin/curl'},
-              ]
-            : null,
-      );
-      addTearDown(
-        () => messenger.setMockMethodCallHandler(
-          DesktopIntegration.channel,
-          null,
+      final saved = await _showEditor(
+        tester,
+        'linux',
+        const TunnelSettings(
+          xrayTunEnabled: true,
+          perAppMode: 'bypass',
+          perAppProcesses: ['/usr/bin/curl'],
         ),
+        size: const Size(1000, 1400),
+        apps: const [
+          {'name': 'Curl', 'process': '/usr/bin/curl'},
+        ],
       );
-      TunnelSettings? saved;
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: SingleChildScrollView(
-              child: PerAppRoutingEditor(
-                settings: const TunnelSettings(
-                  xrayTunEnabled: true,
-                  perAppMode: 'bypass',
-                  perAppProcesses: ['/usr/bin/curl'],
-                ),
-                windows: false,
-                linux: true,
-                onSave: (value) async => saved = value,
-              ),
-            ),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
       const needed = 'Add at least one app, or set the mode to Off.';
       await tester.tap(find.byTooltip('Remove Curl'));
       await tester.pump();
@@ -4730,7 +4426,7 @@ void main() {
       await tester.tap(find.text('Save changes'));
       await tester.pumpAndSettle();
       expect(find.text(needed), findsOneWidget);
-      expect(saved, isNull);
+      expect(saved(), isNull);
       // Off needs no app, so the line goes; an active mode again needs one.
       Future<void> chooseMode(String label) async {
         await tester.tap(find.byKey(const Key('per-app-routing-mode')));
@@ -4765,7 +4461,7 @@ void main() {
       expect(find.text(needed), findsOneWidget);
       await _tapAll(tester, ['Edit executable rules', 'Update draft']);
       expect(find.text(needed), findsOneWidget);
-      expect(saved, isNull);
+      expect(saved(), isNull);
     },
   );
 
@@ -4800,38 +4496,16 @@ void main() {
   testWidgets(
     'Details of unidentified traffic says nothing of letter case or started programs',
     (tester) async {
-      await tester.binding.setSurfaceSize(const Size(1000, 1400));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      final messenger = tester.binding.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(
-        DesktopIntegration.channel,
-        (call) async => call.method == 'routingApplications' ? [] : null,
-      );
-      addTearDown(
-        () => messenger.setMockMethodCallHandler(
-          DesktopIntegration.channel,
-          null,
+      await _showEditor(
+        tester,
+        'linux',
+        const TunnelSettings(
+          xrayTunEnabled: true,
+          perAppMode: 'proxyOnly',
+          perAppProcesses: ['-1', '/usr/bin/curl'],
         ),
+        size: const Size(1000, 1400),
       );
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: SingleChildScrollView(
-              child: PerAppRoutingEditor(
-                settings: const TunnelSettings(
-                  xrayTunEnabled: true,
-                  perAppMode: 'proxyOnly',
-                  perAppProcesses: ['-1', '/usr/bin/curl'],
-                ),
-                windows: false,
-                linux: true,
-                onSave: (_) async {},
-              ),
-            ),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
       const caseText =
           'Names and paths are case-sensitive. Select any helper executables '
           'separately.';
