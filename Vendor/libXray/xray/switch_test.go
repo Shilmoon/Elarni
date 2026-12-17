@@ -2,16 +2,25 @@ package xray
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
 	"slices"
 	"testing"
+	"time"
 
+	"github.com/apernet/quic-go"
+	"github.com/xtls/xray-core/app/dispatcher"
+	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
 	featuredns "github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/pipe"
 )
 
 func runningFakeDNS(t *testing.T) featuredns.FakeDNSEngineRev0 {
@@ -96,6 +105,67 @@ func TestSwitchKeepsTheFakeDNSAddresses(t *testing.T) {
 	resized := runningFakeDNS(t)
 	if resized.GetDomainFromFakeDNS(given[0]) != "kept.test" || resized.GetDomainFromFakeDNS(given[1]) != "" {
 		t.Error("a pool of another size took over a table, or one of the same size did not")
+	}
+}
+
+// The new core knows the names of the QUIC connections the old one routed: their next packets have a short header
+// and no name, and a rule for the name still takes them.
+func TestSwitchKeepsTheQUICNames(t *testing.T) {
+	const config = `{"routing":{"rules":[{"ruleTag":"by-name","domain":["full:video.test"],"protocol":["quic"],"outboundTag":"proxy"}]},` +
+		`"outbounds":[{"tag":"direct","protocol":"blackhole"},{"tag":"proxy","protocol":"blackhole"}]}`
+	server, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		_, _ = quic.DialAddr(ctx, server.LocalAddr().String(), &tls.Config{ServerName: "video.test", NextProtos: []string{"h3"}, CurvePreferences: []tls.CurveID{tls.X25519}}, nil)
+	}()
+	initial := make([]byte, 2048)
+	_ = server.SetReadDeadline(time.Now().Add(5 * time.Second))
+	n, _, err := server.ReadFrom(initial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// routed sends payload as the first packet of a UDP flow of one pair of sockets, and tells the outbound it went to
+	routed := func(payload []byte) string {
+		d := runningCore().(*core.Instance).GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
+		_, before, _ := d.RecentConnections(0)
+		flow := context.WithValue(ctx, core.XrayKey(1), runningCore())
+		flow = session.ContextWithInbound(flow, &session.Inbound{Tag: "tun", Source: xnet.UDPDestination(xnet.ParseAddress("172.19.0.1"), 50000)})
+		flow = session.ContextWithOutbounds(flow, []*session.Outbound{{}})
+		flow = session.ContextWithContent(flow, &session.Content{SniffingRequest: session.SniffingRequest{
+			Enabled: true, RouteOnly: true, OverrideDestinationForProtocol: []string{"quic"},
+		}})
+		reader, writer := pipe.New(pipe.WithoutSizeLimit())
+		if err := writer.WriteMultiBuffer(buf.MergeBytes(nil, payload)); err != nil {
+			t.Fatal(err)
+		}
+		_, downlink := pipe.New(pipe.WithoutSizeLimit())
+		// a blackhole keeps a UDP flow for a while, so the decision is read while the flow lasts
+		go d.DispatchLink(flow, xnet.UDPDestination(xnet.ParseAddress("203.0.113.10"), 443), &transport.Link{Reader: reader, Writer: downlink})
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			if _, _, entries := d.RecentConnections(before); len(entries) > 0 {
+				return entries[0].Outbound
+			}
+		}
+		t.Fatal("the core routed nothing")
+		return ""
+	}
+	t.Cleanup(func() { _ = StopXray() })
+	if err := RunXrayFromJSON(config); err != nil {
+		t.Fatal(err)
+	}
+	if got := routed(initial[:n]); got != "proxy" {
+		t.Fatal("the Initial went to ", got)
+	}
+	if err := SwitchXrayFromJSON(config, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := routed(append([]byte{0x40}, make([]byte, 23)...)); got != "proxy" {
+		t.Fatal("a short header went to ", got, " after the switch")
 	}
 }
 
