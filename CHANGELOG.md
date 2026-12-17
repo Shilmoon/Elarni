@@ -14,7 +14,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
-- Automatic server switching: when every server of a group stops answering, each new attempt also checks one backup that failed a check moments ago, so a backup that comes back takes the traffic within seconds instead of after up to 16 s more.
+- Automatic server switching: when every server of a group stops answering, each new attempt also checks one backup that failed a check moments ago, so a backup that comes back usually takes the traffic within seconds instead of after up to 16 s more.
 
 ## 0.7.1 - 2026-12-16
 

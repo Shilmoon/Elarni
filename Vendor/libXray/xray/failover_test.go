@@ -1153,7 +1153,7 @@ func startFailoverGroup(t *testing.T, timings failoverTimings, page string, serv
 }
 
 // With more servers down, each retry asks the server in use and then one backup that failed a
-// probe, the one asked longest ago, so the backups take turns: a retry adds one handshake at most,
+// probe, the one asked longest ago, so the backups take turns: a retry asks one backup more at most,
 // the selector's connections keep their spacing, and the waits between retries keep growing. A
 // censor freezes a name that gets a burst of handshakes.
 func TestFailoverAsksTheBackupsInTurnWhileNoServerAnswers(t *testing.T) {
@@ -1215,6 +1215,42 @@ func TestFailoverAsksTheBackupsInTurnWhileNoServerAnswers(t *testing.T) {
 	if len(backups) < 4 || !strings.HasPrefix("bcdbcdbcd", backups) {
 		t.Fatalf("the backups were asked %q over %d retries", backups, retries)
 	}
+}
+
+// A backup asked early that failed again is asked at its revisit all the same: the retry that finds
+// more than one backup due asks them all, as without the early requests.
+func TestFailoverAsksABackupAtItsRevisitAfterAnEarlyRequest(t *testing.T) {
+	timings := testFailoverTimings()
+	timings.idle, timings.cooldown, timings.revisit = 100*time.Millisecond, time.Hour, 600*time.Millisecond
+	// The first three retries come before the revisit and ask b, c and b early; the fourth comes
+	// after it, and sooner than a revisit after the last early request.
+	timings.retries = []time.Duration{50 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond, 400 * time.Millisecond}
+	a, b, c := newFailoverServer(t, "a"), newFailoverServer(t, "b"), newFailoverServer(t, "c")
+	startFailoverGroup(t, timings, "http://probe.test/drop", a, b, c)
+	waitFailover(t, "with no server left", func(status FailoverStatus) bool { return status.Exhausted })
+	first := c.arrived()[0]
+	// Each connection to the server in use after the first round begins a retry.
+	retries := func() []time.Time {
+		arrivals := a.arrived()
+		return arrivals[slices.IndexFunc(append(arrivals, time.Now()), first.Before):]
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for len(retries()) < 5 {
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d retries", len(retries()))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	asked := func(server *failoverServer, from, to time.Time) bool {
+		return slices.ContainsFunc(server.arrived(), func(at time.Time) bool { return at.After(from) && at.Before(to) })
+	}
+	began := retries()
+	for i := range began[:4] {
+		if asked(b, began[i], began[i+1]) && asked(c, began[i], began[i+1]) {
+			return
+		}
+	}
+	t.Fatal("no retry asked both backups once their revisit had passed")
 }
 
 // A backup whose transfers stalled passes small probes and is not asked before its revisit while

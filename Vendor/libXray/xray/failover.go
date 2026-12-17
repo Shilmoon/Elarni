@@ -1167,8 +1167,8 @@ func (f *failover) round(ctx context.Context, reason string, doubted time.Time) 
 	// Under a reserve policy every ordinary server is asked, in the provider's order, before the
 	// reserve servers are: the reserve's traffic is metered.
 	// A retry while no server answers that has none of them to ask asks one backup that only failed
-	// a probe, however lately, the one that failed longest ago: it may have been down for that
-	// moment only, and a retry adds one handshake at most.
+	// a probe, however lately, the one asked longest ago: it may have been down for that moment
+	// only, and a retry adds one backup's probe at most.
 	early := -1
 	var candidates, cooling []int
 	for i, member := range f.members {
@@ -1182,7 +1182,7 @@ func (f *failover) round(ctx context.Context, reason string, doubted time.Time) 
 			candidates = append(candidates, i)
 		case age >= f.timings.revisit:
 			cooling = append(cooling, i)
-		case f.exhausted && member.reason == "probe" && !member.carried && (early < 0 || member.failedAt.Before(f.members[early].failedAt)):
+		case f.exhausted && member.reason == "probe" && !member.carried && (early < 0 || member.probed.Before(f.members[early].probed)):
 			early = i
 		}
 	}
@@ -1195,8 +1195,11 @@ func (f *failover) round(ctx context.Context, reason string, doubted time.Time) 
 			return
 		}
 		if !f.probe(ctx, member, f.policy) {
-			member.fail("probe", time.Time{})
-			member.carried = false
+			// One asked early keeps the time of its failure, and so its revisit.
+			if i != early {
+				member.fail("probe", time.Time{})
+				member.carried = false
+			}
 			continue
 		}
 		if len(f.spec.Transfers) != 0 {
