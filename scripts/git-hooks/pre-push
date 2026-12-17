@@ -1,6 +1,6 @@
 #!/bin/sh
 # Fast checks on the files a push changes, so CI's analysis and format failures show up in seconds:
-# flutter analyze on changed Dart files, gofmt on changed Go files, cargo fmt when Rust changed.
+# flutter analyze on changed Dart files and localizations, gofmt on changed Go files, cargo fmt when Rust changed.
 # Enable once per clone: git config core.hooksPath scripts/git-hooks. Skip one push: git push --no-verify.
 # It reads the working tree, which matches the pushed commits when nothing is left uncommitted.
 set -eu
@@ -19,6 +19,8 @@ files=$(
 )
 [ -n "$files" ] || exit 0
 dart=$(printf '%s\n' "$files" | grep -E '^(lib|bin|test)/.*\.dart$' || true)
+# lib/l10n/app_localizations*.dart are not tracked: they are generated from these.
+l10n=$(printf '%s\n' "$files" | grep -qE '^lib/l10n/.*\.arb$|^l10n\.yaml$' && echo lib/l10n || true)
 go=$(printf '%s\n' "$files" | grep -E '^Vendor/.*\.go$' || true)
 rust=$(printf '%s\n' "$files" | grep -E '\.rs$|(^|/)Cargo\.toml$' || true)
 status=0
@@ -29,8 +31,10 @@ fi
 if [ -n "$rust" ]; then
   cargo fmt --all -- --check || { echo "pre-push: run cargo fmt --all"; status=1; }
 fi
-if [ -n "$dart" ]; then
+if [ -n "$dart$l10n" ]; then
+  # analyze --no-pub reads the generated localizations as they are, which may be missing or stale.
+  flutter gen-l10n > /dev/null || { echo "pre-push: flutter gen-l10n found problems"; status=1; }
   # shellcheck disable=SC2086  # repository paths have no spaces
-  flutter analyze --no-pub $dart || { echo "pre-push: flutter analyze found problems"; status=1; }
+  flutter analyze --no-pub $dart $l10n || { echo "pre-push: flutter analyze found problems"; status=1; }
 fi
 exit $status

@@ -272,6 +272,13 @@ class CheckChangedSelection(unittest.TestCase):
         selected, _ = self.selection()
         self.assertEqual(selected, ['flutter', 'ios', 'swift'] if MAC else ['flutter'])
 
+    def test_localization_sources_select_flutter(self):
+        # lib/l10n/app_localizations*.dart are generated from these and not tracked, so a change shows only here.
+        for path in ('lib/l10n/app_en.arb', 'l10n.yaml'):
+            self.write(path)
+            self.assertEqual(self.selection(), (['flutter', 'windows'] if DESKTOP else ['flutter'], ''), path)
+            (self.root / path).unlink()
+
     def test_domain_fixture_edits_select_flutter_in_addition_to_native_checks(self):
         self.write('native/elarni-domain/tests/fixtures/managed_refresh_schedule.json')
         selected, notes = self.selection()
