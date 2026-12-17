@@ -60,16 +60,6 @@ type dialInFlight struct {
 	cancel context.CancelFunc
 }
 
-// errGivenUp ends a dial the failover gave up (closeStalledCutoff). It is a timeout, which the
-// retry of a dial (common/retry) does not repeat: the server it waited for was left.
-var errGivenUp error = givenUpError{}
-
-type givenUpError struct{}
-
-func (givenUpError) Error() string   { return "the failover left the server this dial waited for" }
-func (givenUpError) Timeout() bool   { return true }
-func (givenUpError) Temporary() bool { return false }
-
 // givenUp is a wait that was given up: when it began and how long it lasted, in nanoseconds.
 type givenUp struct{ asked, waited int64 }
 
@@ -199,13 +189,14 @@ func (h *Health) closeStalledCutoff(cutoff int64, idle bool) int {
 		}
 	}
 	h.mu.Unlock()
+	// The dials first: a Close may wait to say goodbye to a server that is gone.
+	for _, cancel := range dials {
+		cancel()
+	}
 	for _, connection := range stalled {
 		// Out of the account now: its owner closes it only when it sees the error.
 		connection.closed()
 		_ = connection.connection.Close()
-	}
-	for _, cancel := range dials {
-		cancel()
 	}
 	return len(stalled) + len(dials)
 }

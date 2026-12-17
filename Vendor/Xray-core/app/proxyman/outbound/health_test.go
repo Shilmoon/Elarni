@@ -617,6 +617,38 @@ func TestHealthEndsTheDialsThatStalled(t *testing.T) {
 	}
 }
 
+// slowClose is a connection whose Close waits, as one that says goodbye on a dead path does.
+type slowClose struct {
+	net.Conn
+	closing, release chan struct{}
+}
+
+func (c slowClose) Close() error {
+	close(c.closing)
+	<-c.release
+	return c.Conn.Close()
+}
+
+// The dials that stalled end at once, not after the connections the same cleanup closes.
+func TestHealthEndsTheDialsBeforeItClosesConnections(t *testing.T) {
+	health := &Health{}
+	near, far := net.Pipe()
+	defer far.Close()
+	slow := slowClose{Conn: near, closing: make(chan struct{}), release: make(chan struct{})}
+	health.watch(context.Background(), slow, nil, nil, false, nil).(*stat.CounterConnection).WriteCounter.Add(10)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	health.dialBegan(false, cancel)
+	cleaned := make(chan int, 1)
+	go func() { cleaned <- health.CloseStalledOlderThan(time.Now().Add(time.Hour), 0, false) }()
+	<-slow.closing
+	ended := ctx.Err() != nil
+	close(slow.release)
+	if closed := <-cleaned; closed != 2 || !ended {
+		t.Fatalf("the cleanup ended %d; the dial before the connection was closed: %v", closed, ended)
+	}
+}
+
 // A dial that connected is out of the cleanup's reach: its connection works on, and the context
 // it dialed with, which a transport may keep using for the connection (a gRPC stream, WebSocket
 // early data), lasts until the connection is closed, and no longer.

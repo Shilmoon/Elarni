@@ -29,7 +29,8 @@ func TestFailoverEndsTheFlowsThatWaitForAServerItLeft(t *testing.T) {
 			held := c.hold("direct.test")
 			// The account is kept from now on, before the selector starts: the fault comes first.
 			server.GetFeature(outbound.ManagerType()).(outbound.Manager).GetHandler("a").(*proxyman.Handler).Health()
-			flow := func() (net.Conn, <-chan struct{}) {
+			// The answer to one datagram, "" for a flow that ended without one.
+			flow := func() <-chan string {
 				connection, err := core.Dial(context.Background(), server, xnet.UDPDestination(xnet.LocalHostIP, 5202))
 				if err != nil {
 					t.Fatal(err)
@@ -38,38 +39,38 @@ func TestFailoverEndsTheFlowsThatWaitForAServerItLeft(t *testing.T) {
 				if _, err := connection.Write([]byte("ping")); err != nil {
 					t.Fatal(err)
 				}
-				ended := make(chan struct{})
+				answered := make(chan string, 1)
 				go func() {
-					_, _ = connection.Read(make([]byte, 16))
-					close(ended)
+					answer := make([]byte, 16)
+					n, _ := connection.Read(answer)
+					answered <- string(answer[:n])
 				}()
-				return connection, ended
+				return answered
 			}
 			if fault != "silence" {
 				c.a.refuse()
 			}
 			if fault == "refusal then silence" {
-				if _, refused := flow(); !waitClosed(refused, 2*time.Second) {
-					t.Fatal("the flow a refused did not end")
+				if answer, ended := awaitAnswer(flow(), 2*time.Second); !ended || answer != "" {
+					t.Fatalf("the flow a refused: %q, ended %v", answer, ended)
 				}
 				c.a.accept(t)
 			}
 			accepted := c.a.accepted.Load()
-			_, waiting := flow()
-			for fault != "refusal" && c.a.accepted.Load() == accepted {
-				time.Sleep(time.Millisecond)
+			waiting := flow()
+			for deadline := time.Now().Add(5 * time.Second); fault != "refusal" && c.a.accepted.Load() == accepted; time.Sleep(time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("the flow did not reach a")
+				}
 			}
 			c.start(timings, false)
 			waitFailover(t, "the move", func(status FailoverStatus) bool { return status.Active == "b" })
 			moved := time.Now()
-			if !waitClosed(waiting, timings.stall+10*timings.tick) {
-				t.Fatalf("the flow that waited for a did not end %v after the move", time.Since(moved))
+			if answer, ended := awaitAnswer(waiting, timings.stall+10*timings.tick); !ended || answer != "" {
+				t.Fatalf("the flow that waited for a, %v after the move: %q, ended %v", time.Since(moved), answer, ended)
 			}
-			connection, _ := flow()
-			_ = connection.SetReadDeadline(time.Now().Add(2 * time.Second))
-			answer := make([]byte, 16)
-			if n, err := connection.Read(answer); err != nil || string(answer[:n]) != "ping" {
-				t.Fatalf("a new datagram was answered with %q, %v", answer[:n], err)
+			if answer, _ := awaitAnswer(flow(), 2*time.Second); answer != "ping" {
+				t.Fatalf("a new datagram was answered with %q", answer)
 			}
 			if !held.echoes() {
 				t.Fatal("a connection through another server was ended")
@@ -78,12 +79,12 @@ func TestFailoverEndsTheFlowsThatWaitForAServerItLeft(t *testing.T) {
 	}
 }
 
-func waitClosed(ended <-chan struct{}, limit time.Duration) bool {
+func awaitAnswer(answered <-chan string, limit time.Duration) (answer string, ended bool) {
 	select {
-	case <-ended:
-		return true
+	case answer := <-answered:
+		return answer, true
 	case <-time.After(limit):
-		return false
+		return "", false
 	}
 }
 

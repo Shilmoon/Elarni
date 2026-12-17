@@ -18,6 +18,7 @@ import (
 	"github.com/xtls/xray-core/common/mux"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/probe"
+	"github.com/xtls/xray-core/common/retry"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
@@ -396,7 +397,7 @@ func (h *Handler) Dial(ctx context.Context, dest net.Destination) (stat.Connecti
 			if err == nil {
 				_ = conn.Close()
 			}
-			return nil, errGivenUp
+			return nil, retry.ErrGivenUp
 		}
 		if err == nil {
 			// A transport may keep using dialCtx for the connection (a gRPC stream, WebSocket
