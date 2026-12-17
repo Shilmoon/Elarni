@@ -2764,6 +2764,7 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
                 'SecretExitA',
                 'PrivateSub',
                 'other_vpn_blocked:FixtureVPN',
+                'other_vpn_full_tunnel:OtherClient',
                 'per_app_target_chained_kept:["FixtureApp"]',
                 'per_app_target_chained:["SecretApp"]',
                 'system_proxy_not_set:10891',
@@ -2773,6 +2774,7 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
             await Future<void>.delayed(const Duration(milliseconds: 20));
             expect(lines, [
               'notice: other_vpn_blocked',
+              'notice: other_vpn_full_tunnel',
               'notice: per_app_target_chained_kept',
               'notice: per_app_target_chained',
               'notice: system_proxy_not_set',
@@ -2785,6 +2787,7 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
                   contains('SecretExitA'),
                   contains('PrivateSub'),
                   contains('FixtureVPN'),
+                  contains('OtherClient'),
                   contains('FixtureApp'),
                   contains('SecretApp'),
                   contains('10891'),

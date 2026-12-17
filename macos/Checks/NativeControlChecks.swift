@@ -7622,19 +7622,27 @@ struct NativeControlChecks {
         }
       }
     }
-    // Mismatched `revision` alias alongside valid `expectedRevision` must fail with policy_invalid.
+    // Mismatched `revision` alias alongside valid `expectedRevision` must fail with policy_invalid
+    // and leave both coordinatedRevision and selectedMemberId ("m-b") unchanged.
+    let revBeforeMismatch = store.coordinatedRevision
+    let selectedBeforeMismatch = store.routing.policyGroupsSnapshot().first(where: { $0.id == groupID })?.selectedMemberId
+    guard selectedBeforeMismatch == "m-b" else {
+      throw Failure(message: "expected selectedMemberId m-b before mismatch check, got \(selectedBeforeMismatch ?? "nil")")
+    }
     do {
       _ = try await messenger.call("selectPolicyMember", arguments: [
         "id": groupID,
         "memberId": "m-a",
-        "expectedRevision": store.coordinatedRevision,
-        "revision": store.coordinatedRevision + 1,
+        "expectedRevision": revBeforeMismatch,
+        "revision": revBeforeMismatch + 1,
         "headless": true,
       ])
       throw Failure(message: "selectPolicyMember accepted mismatched revision alias")
     } catch {
-      guard messenger.lastError?.code == "policy_invalid" else {
-        throw Failure(message: "selectPolicyMember mismatched revision alias gave \(messenger.lastError?.code ?? "nil")")
+      guard messenger.lastError?.code == "policy_invalid",
+            store.coordinatedRevision == revBeforeMismatch,
+            store.routing.policyGroupsSnapshot().first(where: { $0.id == groupID })?.selectedMemberId == selectedBeforeMismatch else {
+        throw Failure(message: "selectPolicyMember mismatched revision alias gave \(messenger.lastError?.code ?? "nil") or mutated state")
       }
     }
 
