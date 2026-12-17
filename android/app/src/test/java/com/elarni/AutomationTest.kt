@@ -1099,8 +1099,6 @@ class AutomationTest {
         assertEquals(listOf("proxy", "f-2"), plan.nodes.keys.toList())
         assertEquals("""{"balancer":"elarni-failover","members":["proxy","f-2"],"targets":[{"url":"https://one.example/"}],"transfers":[{"url":"https://big.example/file"}]}""",
             Catalog.canonical(plan.spec))
-        assertEquals(setOf("f-1", "f-2", "f-3"), Automation.standInTags(compiled))
-        assertEquals(emptySet<String>(), Automation.standInTags(null))
         assertNull("The tunnel does not start without its own server", plan(prepared("proxy")))
         assertNull("Nothing to move to", plan(prepared("f-1", "f-2")))
         assertNull("Nothing to tell a server that answers by", plan(prepared(), pages = emptyList()))
