@@ -2155,8 +2155,12 @@ extension _HomeController on _ElarniHomeState {
         unawaited(_refreshLivePolicyGroups());
       }
     } on Object {
+      await _refreshState();
       await _refreshSubscriptions();
       if (mounted) _set(() => _message = l10n.groupSelectionFailed);
+      if (mounted && _state == TunnelState.connected) {
+        unawaited(_refreshLivePolicyGroups());
+      }
     } finally {
       if (mounted) _set(() => _busy = false);
     }

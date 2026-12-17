@@ -3514,6 +3514,113 @@ void main() {
       await tester.pumpAndSettle();
     });
 
+    testWidgets('PR 34B R2 #5b: connected profile-group rollback refreshes live policy status and restores live controls without state notification', (tester) async {
+      final live = LivePolicyGroupsSnapshot.decode({
+        'active': true,
+        'session': 'sess-1',
+        'revision': 42,
+        'policySequence': 2,
+        'groups': [
+          {
+            'id': 'g-media',
+            'slot': 0,
+            'generation': 1,
+            'strategy': 'select',
+            'state': 'ready',
+            'active': 0,
+            'activeMemberId': 'm1',
+            'members': [
+              {'id': 'm1', 'slot': 0, 'state': 'active'},
+              {'id': 'm2', 'slot': 1, 'state': 'available'},
+            ],
+          },
+        ],
+      });
+      final control = _LiveReconcileControl(
+        groups: const [mediaGroup],
+        initialLive: live,
+      )
+        ..failProfileGroupSelect = true
+        ..snapshot = const SubscriptionSnapshot(
+          selectedNodeId: 'n1',
+          revision: 42,
+          subscriptions: [
+            SubscriptionGroup(
+              id: 's1',
+              name: 'My provider',
+              status: 'ready',
+              nodes: [
+                SubscriptionNode(
+                  id: 'n1',
+                  name: 'DE-1',
+                  protocol: 'VLESS',
+                  transport: 'tcp',
+                  security: 'tls',
+                  selected: true,
+                  format: 'xrayProfile',
+                  groups: [
+                    ProfileGroupChoice(
+                      name: 'PROXY',
+                      options: ['one', 'two'],
+                      selected: 'one',
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ],
+        )
+        ..routingSnapshot = RoutingSnapshot(
+          revision: 42,
+          policyGroups: const [mediaGroup],
+          profiles: [policyProfile],
+          assignments: {'s1': policyProfile.id},
+        )
+        ..policyOverviewReply = samplePolicyOverview()
+        ..policyCheckReply = samplePolicyCheck();
+
+      await tester.binding.setSurfaceSize(const Size(1300, 1400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+      await tester.pumpAndSettle();
+
+      // Open Subscriptions -> My provider and trigger failing selectProfileGroup while connected.
+      await tester.tap(find.byKey(const Key('nav-subscriptions')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('My provider'));
+      await tester.pumpAndSettle();
+
+      final callsBefore = control.policyStatusCalls;
+      final groupSelect = find.byKey(const ValueKey('n1:PROXY'));
+      await tester.ensureVisible(groupSelect);
+      await tester.pumpAndSettle();
+      await tester.tap(groupSelect);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('two').last);
+      await tester.pumpAndSettle();
+
+      expect(control.groupChoices, [
+        ['n1', 'PROXY', 'two'],
+      ]);
+      expect(
+        control.policyStatusCalls,
+        greaterThan(callsBefore),
+        reason: 'Connected profile-group rollback must refresh live policy status',
+      );
+
+      // Navigate to Routing Overview and verify live controls remain enabled and active.
+      await tester.tap(find.byKey(const Key('nav-routing')));
+      await tester.pumpAndSettle();
+      final chipM1 = find.byKey(const ValueKey('routing-live-select:g-media:m1'));
+      final chipM2 = find.byKey(const ValueKey('routing-live-select:g-media:m2'));
+      expect(tester.widget<ChoiceChip>(chipM1).selected, isTrue);
+      expect(
+        tester.widget<ChoiceChip>(chipM2).onSelected,
+        isNotNull,
+        reason: 'Live controls must be restored after connected profile-group rollback',
+      );
+    });
+
     testWidgets('PR 34B R1 #3(a): ElarniApp does not attribute pending catalog renames to an older running policyRevision', (tester) async {
       // Running live snapshot is on revision 5 while catalog has moved to
       // revision 6 with a renamed group and server (`runningSnapshotDiverged: true`).
@@ -3643,7 +3750,21 @@ class _LiveReconcileControl extends FakeTunnelControl
   Map<String, Object?>? policyCheckReply;
   RecentConnections? recentConnectionsReply;
   int policyStatusCalls = 0;
+  bool failProfileGroupSelect = false;
   final List<Map<String, Object?>> selectCalls = [];
+
+  @override
+  Future<SubscriptionOperationResult> selectProfileGroup(
+    String nodeID,
+    String group,
+    String choice,
+  ) async {
+    groupChoices.add([nodeID, group, choice]);
+    if (failProfileGroupSelect) {
+      throw PlatformException(code: 'operation_failed');
+    }
+    return SubscriptionOperationResult(snapshot: snapshot);
+  }
 
   @override
   Future<RecentConnections> readConnections({int epoch = 0, int after = 0}) async =>
