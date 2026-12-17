@@ -280,8 +280,8 @@ struct NativeControlChecks {
         }
       }
       // Changing a Rust default propagates through TunnelSettingsStore initialization and omitted-field loads.
-      defer { AppTunnelSettings.domainPlan = nil }
-      AppTunnelSettings.domainPlan = { payload in
+      defer { SettingsPlanDomain.hook = nil }
+      SettingsPlanDomain.hook = { payload in
         var reply = try RoutingDomainDecoder.request("settingsPlan", payload: payload)
         if payload["op"] as? String == "defaults" {
           reply["socksPort"] = 10_999

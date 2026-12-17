@@ -406,43 +406,9 @@ struct IOSTunnelSettings: Codable, Equatable {
     return String(localized: "In Strict mode iOS blocks Direct connections. Going Direct now: \(names.joined(separator: ", ")). Standard removes the system-level block and keeps Direct working.")
   }
 
-  private static func isSchemaV1(_ reply: [String: Any]) -> Bool {
-    guard let version = reply["schemaVersion"] as? NSNumber,
-          CFGetTypeID(version) != CFBooleanGetTypeID() else { return false }
-    return version.intValue == 1 && Double(version.intValue) == version.doubleValue
-  }
-
-  private static func isBoolTrue(_ value: Any?) -> Bool {
-    guard let flag = value as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else { return false }
-    return flag.boolValue
-  }
-
-  /// Injectable test hook for `settingsPlan`; production defaults to live Rust FFI.
-  static var domainPlan: (([String: Any]) throws -> [String: Any])?
-
-  /// Portable settings keys allowed across the Rust `settingsPlan` boundary.
-  static let portableKeys: Set<String> = [
-    "schemaVersion", "socksPort", "httpPort", "httpInboundEnabled", "allowLAN", "inboundAuthEnabled",
-    "subscriptionAutoUpdateHours", "preferredIP", "profilePreferredIP", "profileDNSMode", "useDNSFromJSON",
-    "customDNS", "probeMode", "sniffingEnabled", "fragmentationEnabled", "fragmentPackets", "fragmentLength",
-    "fragmentInterval", "muxEnabled", "tlsFingerprint", "memoryLimitMB", "idleTimeoutSeconds",
-    "tcpMaxConnections", "udpMaxConnections", "logLevel", "includedRoutes", "excludedRoutes", "trustedWiFiNetworks",
-  ]
-
   /// Calls the shared Rust `"settingsPlan"` operation and enforces `schemaVersion == 1`.
   static func settingsPlan(_ payload: [String: Any]) throws -> [String: Any] {
-    let reply: [String: Any]
-    if let hook = domainPlan {
-      reply = try hook(payload)
-    } else if let live = try? RoutingDomainDecoder.request("settingsPlan", payload: payload) {
-      reply = live
-    } else {
-      throw IOSAppError.invalidSettings
-    }
-    guard isSchemaV1(reply) else {
-      throw IOSAppError.invalidSettings
-    }
-    return reply
+    try SettingsPlanDomain.request(payload, failure: IOSAppError.invalidSettings)
   }
 
   /// Resolves portable defaults from Rust `settingsPlan(op: "defaults")`, preserving local iOS fresh-install `onDemandEnabled: true`.
@@ -478,7 +444,7 @@ struct IOSTunnelSettings: Codable, Equatable {
     guard let reply = try? settingsPlan([
       "op": "validate", "platform": "ios", "settings": ["probeMode": raw],
       "hasCredentials": false, "initialLoad": true,
-    ]), isBoolTrue(reply["ok"]),
+    ]), SettingsPlanDomain.isBoolTrue(reply["ok"]),
       let normalized = reply["normalized"] as? [String: Any],
       let migrated = normalized["probeMode"] as? String else {
       return raw
@@ -513,24 +479,14 @@ struct IOSTunnelSettings: Codable, Equatable {
   func portableSettingsPayload(allowInvalidCustomDNS: Bool = false) throws -> [String: Any] {
     var encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(self)) as? [String: Any] ?? [:]
     encoded["schemaVersion"] = version
-    var map = encoded.filter { Self.portableKeys.contains($0.key) }
-    if let customDNS {
-      if let fields = RoutingDomainDecoder.customDNSFields(customDNS) {
-        map["customDNS"] = fields
-      } else if allowInvalidCustomDNS {
-        map["customDNS"] = customDNS
-      } else {
-        map.removeValue(forKey: "customDNS")
-      }
-    }
-    return map
+    return SettingsPlanDomain.portable(encoded, customDNS: customDNS, allowInvalidCustomDNS: allowInvalidCustomDNS)
   }
 
   static func validFragmentField(_ key: String, _ value: String) -> Bool {
     guard let reply = try? settingsPlan([
       "op": "validate", "platform": "ios", "settings": [key: value], "hasCredentials": false,
     ]) else { return false }
-    return isBoolTrue(reply["ok"])
+    return SettingsPlanDomain.isBoolTrue(reply["ok"])
   }
 
   var effectiveExcludedRoutes: [String] {
@@ -552,7 +508,7 @@ struct IOSTunnelSettings: Codable, Equatable {
       "hasCredentials": inboundCredentialRef != nil,
       "initialLoad": false,
     ])
-    guard Self.isBoolTrue(reply["ok"]),
+    guard SettingsPlanDomain.isBoolTrue(reply["ok"]),
           !(enforceRoutes && includeAllNetworks)
     else { throw IOSAppError.invalidSettings }
     guard let routePlan = DomainBridge.routePlan(

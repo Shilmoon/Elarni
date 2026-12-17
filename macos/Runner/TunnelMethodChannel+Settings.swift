@@ -429,43 +429,9 @@ struct AppTunnelSettings: Codable, Equatable {
     return result
   }
 
-  private static func isSchemaV1(_ reply: [String: Any]) -> Bool {
-    guard let version = reply["schemaVersion"] as? NSNumber,
-          CFGetTypeID(version) != CFBooleanGetTypeID() else { return false }
-    return version.intValue == 1 && Double(version.intValue) == version.doubleValue
-  }
-
-  private static func isBoolTrue(_ value: Any?) -> Bool {
-    guard let flag = value as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else { return false }
-    return flag.boolValue
-  }
-
-  /// Injectable test hook for `settingsPlan`; production defaults to live Rust FFI.
-  static var domainPlan: (([String: Any]) throws -> [String: Any])?
-
-  /// Portable settings keys allowed across the Rust `settingsPlan` boundary.
-  static let portableKeys: Set<String> = [
-    "schemaVersion", "socksPort", "httpPort", "httpInboundEnabled", "allowLAN", "inboundAuthEnabled",
-    "subscriptionAutoUpdateHours", "preferredIP", "profilePreferredIP", "profileDNSMode", "useDNSFromJSON",
-    "customDNS", "probeMode", "sniffingEnabled", "fragmentationEnabled", "fragmentPackets", "fragmentLength",
-    "fragmentInterval", "muxEnabled", "tlsFingerprint", "memoryLimitMB", "idleTimeoutSeconds",
-    "tcpMaxConnections", "udpMaxConnections", "logLevel", "includedRoutes", "excludedRoutes", "trustedWiFiNetworks",
-  ]
-
   /// Calls the shared Rust `"settingsPlan"` operation and enforces `schemaVersion == 1`.
   static func settingsPlan(_ payload: [String: Any]) throws -> [String: Any] {
-    let reply: [String: Any]
-    if let hook = domainPlan {
-      reply = try hook(payload)
-    } else if let live = try? RoutingDomainDecoder.request("settingsPlan", payload: payload) {
-      reply = live
-    } else {
-      throw RunnerTunnelError.invalidSettings
-    }
-    guard isSchemaV1(reply) else {
-      throw RunnerTunnelError.invalidSettings
-    }
-    return reply
+    try SettingsPlanDomain.request(payload, failure: RunnerTunnelError.invalidSettings)
   }
 
   /// Resolves portable defaults from Rust `settingsPlan(op: "defaults")`, keeping macOS-only defaults local.
@@ -502,17 +468,7 @@ struct AppTunnelSettings: Codable, Equatable {
 
   /// Portable settings payload with credentials and OS-only fields stripped locally.
   func portableSettingsPayload(allowInvalidCustomDNS: Bool = false) -> [String: Any] {
-    var map = planMap.filter { Self.portableKeys.contains($0.key) }
-    if let customDNS {
-      if let fields = RoutingDomainDecoder.customDNSFields(customDNS) {
-        map["customDNS"] = fields
-      } else if allowInvalidCustomDNS {
-        map["customDNS"] = customDNS
-      } else {
-        map.removeValue(forKey: "customDNS")
-      }
-    }
-    return map
+    SettingsPlanDomain.portable(planMap, customDNS: customDNS, allowInvalidCustomDNS: allowInvalidCustomDNS)
   }
 
   private mutating func validateAndMigrate(
@@ -527,11 +483,11 @@ struct AppTunnelSettings: Codable, Equatable {
       "hasCredentials": inboundCredentialRef != nil,
       "initialLoad": initialLoad,
     ])
-    guard Self.isBoolTrue(reply["ok"]),
+    guard SettingsPlanDomain.isBoolTrue(reply["ok"]),
           let normalized = reply["normalized"] as? [String: Any] else {
       throw RunnerTunnelError.invalidSettings
     }
-    if initialLoad, Self.isBoolTrue(reply["migratedMemoryLimit"]),
+    if initialLoad, SettingsPlanDomain.isBoolTrue(reply["migratedMemoryLimit"]),
        let migrated = normalized["memoryLimitMB"] as? Int {
       memoryLimitMB = migrated
     }
@@ -557,7 +513,7 @@ struct AppTunnelSettings: Codable, Equatable {
       "hasCredentials": inboundCredentialRef != nil,
       "initialLoad": false,
     ])
-    guard Self.isBoolTrue(reply["ok"]) else {
+    guard SettingsPlanDomain.isBoolTrue(reply["ok"]) else {
       throw RunnerTunnelError.invalidSettings
     }
     try validateLocal(requireEffectiveRoutes: requireEffectiveRoutes, allowLegacyRoutes: allowLegacyRoutes)

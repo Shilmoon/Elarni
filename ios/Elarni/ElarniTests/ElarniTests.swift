@@ -1113,8 +1113,8 @@ final class ElarniTests: XCTestCase {
 
     // 2. Fresh iOS install consumes injected Rust settingsPlan defaults while preserving local onDemandEnabled: true.
     let freshFixture = try makeStorageFixture(); defer { freshFixture.cleanup() }
-    defer { IOSTunnelSettings.domainPlan = nil }
-    IOSTunnelSettings.domainPlan = { payload in
+    defer { SettingsPlanDomain.hook = nil }
+    SettingsPlanDomain.hook = { payload in
       var reply = try RoutingDomainDecoder.request("settingsPlan", payload: payload)
       if payload["op"] as? String == "defaults" {
         reply["socksPort"] = 10_999
