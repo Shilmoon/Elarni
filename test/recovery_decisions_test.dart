@@ -19,14 +19,14 @@ void main() {
       opCounts[op] = (opCounts[op] ?? 0) + 1;
 
       // 1. The helper's reply (validates schemaVersion == 1).
-      final direct = recoveryDecision(entry.payload, domain: liveDomain);
+      final direct = recoveryDecision(entry.payload, domain: replaying(entry));
       expect(direct, entry.response, reason: entry.name);
 
       // 2. Replay through DesktopAutomation / connection_recovery public APIs when applicable.
       switch (op) {
         case 'round':
           if (entry.payload['invalid'] == null) {
-            final policy = DesktopAutomation({}, domain: liveDomain)
+            final policy = DesktopAutomation({}, domain: replaying(entry))
               ..rotation = (entry.payload['rotation']! as num).toInt();
             for (final e in (entry.payload['cooldown']! as Map).entries) {
               policy.cooldown[e.key as String] = (e.value! as num).toDouble();
@@ -43,7 +43,7 @@ void main() {
             expect(policy.rotation, entry.response['nextRotation'], reason: entry.name);
           }
         case 'observe':
-          final policy = DesktopAutomation({}, domain: liveDomain)
+          final policy = DesktopAutomation({}, domain: replaying(entry))
             ..whitelist = entry.payload['whitelist']! as bool;
           // Seed foreignFailures via observe calls only when empty; otherwise verify via domain wrapper.
           if ((entry.payload['foreignFailures']! as List).isEmpty) {
@@ -55,7 +55,7 @@ void main() {
             expect(policy.whitelist, entry.response['whitelist'], reason: entry.name);
           }
         case 'recoveryOrder':
-          final policy = DesktopAutomation({}, domain: liveDomain)
+          final policy = DesktopAutomation({}, domain: replaying(entry))
             ..whitelist = entry.payload['whitelist']! as bool;
           final ordered = policy.recoveryOrder(
             (entry.payload['order']! as List).cast<String>(),
@@ -66,7 +66,7 @@ void main() {
           expect(ordered, entry.response['ordered'], reason: entry.name);
         case 'recoveryCandidates':
           if (entry.payload['invalid'] == null) {
-            final policy = DesktopAutomation({}, domain: liveDomain);
+            final policy = DesktopAutomation({}, domain: replaying(entry));
             for (final e in (entry.payload['cooldown']! as Map).entries) {
               policy.cooldown[e.key as String] = (e.value! as num).toDouble();
             }
@@ -81,7 +81,7 @@ void main() {
         case 'choose':
           if (entry.payload['requireHealthyCurrentScore'] == false &&
               entry.payload['excludeUnhealthyCurrent'] == true) {
-            final policy = DesktopAutomation({}, domain: liveDomain)
+            final policy = DesktopAutomation({}, domain: replaying(entry))
               ..lastSwitch = (entry.payload['lastSwitch'] as num?)?.toDouble();
             final chosen = policy.choose(
               entry.payload['policy']! as String,
@@ -100,7 +100,7 @@ void main() {
           expect(
             DesktopAutomation.tcp443(
               CatalogMap.from(entry.payload['config']! as Map),
-              domain: liveDomain,
+              domain: replaying(entry),
             ),
             entry.response['tcp443'],
             reason: entry.name,
@@ -140,7 +140,7 @@ void main() {
                   ? null
                   : toTarget(entry.payload['typedTarget']),
               savedTargets: [for (final t in entry.payload['savedTargets']! as List) toTarget(t)],
-              domain: liveDomain,
+              domain: replaying(entry),
             );
             expect(plan.targetsAreAutomatic, entry.response['targetsAreAutomatic'], reason: entry.name);
             expect(plan.backups, entry.response['backups'], reason: entry.name);

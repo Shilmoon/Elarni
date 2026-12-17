@@ -70,6 +70,10 @@ class CheckChangedSelection(unittest.TestCase):
         (self.root / 'native/elarni-domain/src/lib.rs').unlink()
         self.assertEqual(self.selection()[0], sorted(['flutter', 'go', 'rust', 'windows'] + LINT) if DESKTOP else ['flutter', 'go', 'ios', 'rust', 'swift'])
 
+    def test_the_shared_library_manifest_runs_the_flutter_tests(self):
+        self.write('native/elarni-domain/Cargo.toml', '[package]')
+        self.assertIn('flutter', self.selection()[0])
+
     def test_the_wireguard_go_fork_runs_the_go_checks(self):
         self.write('Vendor/wireguard-go/device/send.go')
         self.assertEqual(self.selection()[0], sorted(['go', 'windows'] + LINT) if DESKTOP else ['go', 'ios', 'swift'])

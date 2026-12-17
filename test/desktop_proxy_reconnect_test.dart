@@ -304,9 +304,7 @@ void main() {
           return {};
         },
         platformIO: (_, _) async => {},
-        domainSync: (op, payload) => op == 'routePlan'
-            ? liveDomain(op, payload)
-            : liveDomain(op, payload),
+        domainSync: liveDomain,
       );
       addTearDown(proxy.dispose);
       await proxy.request('state');
@@ -721,9 +719,7 @@ void main() {
           return {'revision': '$revision'};
         },
         platformIO: (_, _) async => {},
-        domainSync: (op, payload) => op == 'routePlan'
-            ? liveDomain(op, payload)
-            : liveDomain(op, payload),
+        domainSync: liveDomain,
         domainIO: (operation, payload) async {
           if (operation == 'compileTunnel' || operation == 'compileProfile') {
             return {'configUtf8': jsonEncode(compiledConfig)};
@@ -874,11 +870,7 @@ void main() {
         return {'revision': '$revision'};
       },
       platformIO: (_, _) async => {},
-      domainSync: (op, payload) => switch (op) {
-        'recoveryDecision' => liveDomain(op, payload),
-        'routePlan' => liveDomain(op, payload),
-        _ => liveDomain(op, payload),
-      },
+      domainSync: liveDomain,
       domainIO: (op, payload) async => switch (op) {
         'compileTunnel' || 'compileProfile' => {
           'configUtf8': jsonEncode({

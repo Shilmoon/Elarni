@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart' show domainFailureCode;
 import 'package:elarni/domain_ffi.dart';
+import 'package:flutter_test/flutter_test.dart';
 
 final String _path = switch (Platform.environment['ELARNI_TEST_DOMAIN']) {
   final path? when path.isNotEmpty => path,
@@ -14,15 +15,19 @@ final String _path = switch (Platform.environment['ELARNI_TEST_DOMAIN']) {
       : 'libelarni_domain.so'}',
 };
 
-final ElarniDomainFfi _library = () {
+late final ElarniDomainFfi _library;
+
+/// Opens the library before any test runs, so a missing one ends the run with
+/// the command that builds it instead of an app error from [liveDomain].
+void openLiveDomain() {
   final file = File(_path).absolute;
   if (!file.existsSync()) {
     throw StateError(
       'No shared library at ${file.path}. Run: cargo build --locked -p elarni-domain',
     );
   }
-  return ElarniDomainFfi.openLibrary(file.path);
-}();
+  _library = ElarniDomainFfi.openLibrary(file.path);
+}
 
 /// Answers [operation] with the real native/elarni-domain library, so tests
 /// exercise the rules the apps ship instead of a copy of them. A failure carries
@@ -40,6 +45,14 @@ CatalogMap liveDomain(String operation, CatalogMap payload) {
     throw desktopError(domainFailureCode(operation, error));
   }
 }
+
+/// [liveDomain] for app code that replays [entry]: it must send the recorded
+/// request.
+DomainRequest replaying(FixtureCase entry) => (operation, payload) {
+  expect(operation, entry.operation, reason: entry.name);
+  expect(payload, entry.payload, reason: entry.name);
+  return liveDomain(operation, payload);
+};
 
 typedef FixtureCase = ({
   String name,

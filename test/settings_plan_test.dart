@@ -50,7 +50,7 @@ void main() {
       final reply = DesktopProxy.settingsPlanRequest((operation, payload) {
         expect(operation, 'settingsPlan');
         seen = payload;
-        return entry.response;
+        return liveDomain(operation, payload);
       }, entry.payload);
       expect(seen, entry.payload, reason: entry.name);
       expect(reply, entry.response, reason: entry.name);
@@ -188,74 +188,7 @@ void main() {
             reason: 'OS-only key $osKey must not cross into settingsPlan',
           );
         }
-        if (payload['op'] == 'validate') {
-          if (settings['socksPort'] == settings['httpPort']) {
-            return {
-              'schemaVersion': 1,
-              'ok': false,
-              'error': 'invalid_settings',
-            };
-          }
-          if (settings['customDNS'] case final Map dns
-              when dns['RemoteDNSIP'] == 'dns.example') {
-            return {
-              'schemaVersion': 1,
-              'ok': false,
-              'error': 'invalid_settings',
-            };
-          }
-          final normalized = copyCatalog(settings);
-          final mode = normalized['profileDNSMode'] as String? ?? 'inherit';
-          normalized['useDNSFromJSON'] = mode != 'default';
-          return {
-            'schemaVersion': 1,
-            'ok': true,
-            'migratedMemoryLimit': false,
-            'normalized': normalized,
-          };
-        }
-        if (payload['op'] == 'runtime') {
-          final projected = copyCatalog(settings)
-            ..remove('subscriptionAutoUpdateHours')
-            ..remove('logLevel')
-            ..remove('trustedWiFiNetworks')
-            ..remove('probeMode');
-          if (settings['profileDNSMode'] != 'custom') {
-            projected.remove('customDNS');
-          }
-          return {
-            'schemaVersion': 1,
-            'effectivePreferredIp':
-                payload['nodeIpPreference'] ??
-                settings['profilePreferredIP'] ??
-                settings['preferredIP'] ??
-                'ipv4',
-            'runtimeSettings': projected,
-            'compilerRuntime': {
-              'fragmentationEnabled': settings['fragmentationEnabled'] ?? false,
-              'fragmentPackets': settings['fragmentPackets'] ?? 'tlshello',
-              'fragmentLength': settings['fragmentLength'] ?? '100-200',
-              'fragmentInterval': settings['fragmentInterval'] ?? '0-1',
-              'muxEnabled': settings['muxEnabled'] ?? false,
-              'tlsFingerprint': settings['tlsFingerprint'] ?? 'server',
-              'preferredIp':
-                  payload['nodeIpPreference'] ??
-                  settings['preferredIP'] ??
-                  'ipv4',
-              'connectionIdleSeconds': settings['idleTimeoutSeconds'] ?? 1800,
-              'sniffingEnabled': settings['sniffingEnabled'] ?? true,
-              'httpInboundEnabled': settings['httpInboundEnabled'] ?? false,
-              'httpPort': settings['httpPort'] ?? 10891,
-              'allowLan': settings['allowLAN'] ?? false,
-              'useDnsFromJson': settings['profileDNSMode'] != 'default',
-              'profileDnsMode': settings['profileDNSMode'] ?? 'inherit',
-              if (settings['profileDNSMode'] == 'custom' &&
-                  settings['customDNS'] != null)
-                'customDns': settings['customDNS'],
-            },
-          };
-        }
-        throw StateError('Unexpected op: ${payload['op']}');
+        return liveDomain(operation, payload);
       },
       domainIO: (_, _) async => {},
     );

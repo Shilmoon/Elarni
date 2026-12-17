@@ -1422,9 +1422,7 @@ void main() {
           return {};
         },
         platformIO: (_, _) async => {},
-        domainSync: (op, payload) => op == 'routePlan'
-            ? liveDomain(op, payload)
-            : liveDomain(op, payload),
+        domainSync: liveDomain,
       );
       addTearDown(proxy.dispose);
 

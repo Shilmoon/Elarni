@@ -163,11 +163,8 @@ void main() {
               ? liveDomain(operation, payload)
               : handler(operation, payload);
         }
-        if (operation == 'settingsPlan') {
+        if (operation == 'settingsPlan' || operation == 'routePlan') {
           return liveDomain(operation, payload);
-        }
-        if (operation == 'routePlan') {
-          return liveDomain('routePlan', payload);
         }
         if (operation != 'subscriptionFetchOptions') return {};
         final key = _canonical(payload);
