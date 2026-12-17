@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- iPhone: on first launch Elarni shows what it sends and to whom, with a link to the [privacy policy](https://elarni.app/privacy/), before it can be used. The app and its extensions now carry Apple privacy manifests, as App Store review requires.
 - Windows, Linux: checking the servers at launch starts no core process per server when the routing maps unrelated host names.
 - iPhone, iPad, Mac: a subscription refresh or a routing change no longer freezes the app while it checks hundreds of servers.
 - Windows, Linux, macOS: one fast download through XHTTP over HTTP/2 is about a third faster over a long distance (184 instead of 138 Mbit/s at 100 ms).

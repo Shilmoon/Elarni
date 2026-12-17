@@ -10587,6 +10587,76 @@
           }
         }
       }
+    },
+    "Your data" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ваши данные"
+          }
+        }
+      }
+    },
+    "Elarni has no account, analytics or ads. The developer receives no data from the app." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "В Elarni нет аккаунтов, аналитики и рекламы. Разработчик не получает из приложения никаких данных."
+          }
+        }
+      }
+    },
+    "Your traffic goes only to the servers you add. Their operators can see it, as with any VPN or proxy." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ваш трафик идёт только на серверы, которые вы добавили. Их владельцы могут его видеть, как с любым VPN или прокси."
+          }
+        }
+      }
+    },
+    "Updating a subscription sends its provider the app version, the device’s system and a device ID made for that provider alone. Providers use it to limit devices." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "При обновлении подписки её провайдер получает версию приложения, систему устройства и идентификатор устройства, созданный только для этого провайдера. По нему провайдеры ограничивают число устройств."
+          }
+        }
+      }
+    },
+    "Connection checks open test pages at Google (gstatic.com) and Cloudflare through your server." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Проверки соединения открывают тестовые страницы Google (gstatic.com) и Cloudflare через ваш сервер."
+          }
+        }
+      }
+    },
+    "Servers, subscriptions and settings stay on this device." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Серверы, подписки и настройки хранятся только на этом устройстве."
+          }
+        }
+      }
+    },
+    "Privacy policy" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Политика конфиденциальности"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

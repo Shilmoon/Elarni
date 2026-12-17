@@ -63,6 +63,7 @@ struct ContentView: View {
     }) { QRScannerView { scannedText = $0; camera = false } }
     .sheet(isPresented: $enteringURL) { SubscriptionURLSheet() }
     .sheet(isPresented: $creatingServer) { NewServerSheet() }
+    .fullScreenCover(isPresented: Binding(get: { !model.privacyNoticeAccepted }, set: { _ in })) { PrivacyNoticeView().environment(model) }
     .fileImporter(isPresented: $file, allowedContentTypes: [.text, .json, .data]) { result in
       do { importText(try IOSImport.readText(result.get())) } catch { model.show(error) }
     }

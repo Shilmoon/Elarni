@@ -30,6 +30,9 @@ final class IOSAppModel {
   @ObservationIgnored private var nodesCache: (revision: Int, nodes: [ServerNode]) = (-1, [])
   private(set) var busyCount = 0
   private(set) var loaded = false
+  /// App Review 5.4: what Elarni sends, and to whom, is shown once before any use.
+  private(set) var privacyNoticeAccepted = false
+  static let privacyNoticeKey = "privacyNoticeAccepted"
   private(set) var storageFailure: StorageFailure?
   var storageResettable: Bool { !loaded && storageFailure?.resettable == true }
   private(set) var lastCheck: Date?
@@ -247,6 +250,11 @@ final class IOSAppModel {
   /// The tunnel runs an XDNS server (the selected one, or a provider group's active member) and the extension has no
   /// verdict on it: Home keeps the VPN's own status and says traffic is not confirmed.
   var dnsTunnelUnverified: Bool { vpn.unverified && !vpn.failed && runningNode?.xdns == true }
+
+  func acceptPrivacyNotice() {
+    defaults.set(true, forKey: Self.privacyNoticeKey)
+    privacyNoticeAccepted = true
+  }
   var selectedSubscription: ServerSubscription? { subscriptions.first { $0.id == selected?.subscriptionID } }
 
   /// `watchesNetworkPath: false` leaves the system path monitors off, so a test feeds `applyPhysicalPath` alone.
@@ -261,6 +269,11 @@ final class IOSAppModel {
 #endif
     let defaults = userDefaults ?? isolation.flatMap { UserDefaults(suiteName: "elarni.ios.tests.\($0)") } ?? .standard
     self.defaults = defaults
+    privacyNoticeAccepted = defaults.bool(forKey: Self.privacyNoticeKey)
+#if DEBUG
+    // UI tests start past the notice unless one tests it.
+    if isolation != nil, !ProcessInfo.processInfo.arguments.contains("--privacy-notice") { privacyNoticeAccepted = true }
+#endif
     commands = TunnelCommandCoordinator(defaults: defaults)
     bridgeRestarts = CoreRestartBudget(defaults: defaults, now: Date().timeIntervalSince1970)
     vpn.untrustedWiFiArmed = { [weak self] in self?.untrustedWiFiArmed ?? false }
