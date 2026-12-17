@@ -754,6 +754,22 @@ elif not built:
 counts, measurements, failures = [], [], []
 shard_index, shard_count = map(int, args.shard.split('/')) if args.shard else (0, 1)
 first_shard = shard_index == 0
+# Measured on 3x Elarni_API_36_16K on the Windows host: swapping catalog/ui shards 1<->2 and running the intact
+# process-death chain on worker 1 balances the three workers without splitting any ordered restart/death chain.
+WINDOWS_THREE_SHARD_MAP = {
+    'com.elarni.AndroidE2E': (0, 2, 1),
+    'com.elarni.AndroidUIE2E': (0, 2, 1),
+    'com.elarni.AndroidVpnE2E': (0, 1, 2),
+}
+
+
+def suite_shard_index(class_name):
+    if windows_host and shard_count == 3 and class_name in WINDOWS_THREE_SHARD_MAP:
+        return WINDOWS_THREE_SHARD_MAP[class_name][shard_index]
+    return shard_index
+
+
+vpn_death_shard = 1 if windows_host and shard_count == 3 else 0
 reruns_left = 5  # a broken build fails everything; rerunning all of it would only double the wait
 
 def attempt(label, action):
@@ -804,7 +820,9 @@ def instrumentation(class_name, expected=None, options=(), timeout=600, sharded=
     if args.test_method:
         class_name += '#' + args.test_method
         expected, sharded = 1, False
-    shard = ('-e', 'numShards', str(shard_count), '-e', 'shardIndex', str(shard_index)) if sharded and shard_count > 1 else ()
+    suite_shard = suite_shard_index(class_name)
+    shard = ('-e', 'numShards', str(shard_count), '-e', 'shardIndex', str(suite_shard)) if sharded and shard_count > 1 else ()
+    shard_tag = f' shard={suite_shard}/{shard_count}' if shard else ''
     def instrument(target, extra=()):
         return shell('am', 'instrument', '-w', '-r', '-e', 'class', target, *options, *extra, RUNNER, timeout=timeout)
     suite_start = time.monotonic()
@@ -824,10 +842,10 @@ def instrumentation(class_name, expected=None, options=(), timeout=600, sharded=
     failed = failed_tests(output)
     if passed and not failed and (shard or ran == expected) and not re.search(r'FAILURES!!!|INSTRUMENTATION_FAILED|INSTRUMENTATION_STATUS_CODE: -[1234]', output):
         counts.append((class_name, ran))
-        print(f'{elapsed_tag()} child={args.serial} stage=suite name={class_name} elapsed={suite_elapsed:.1f}s status=ok ran={ran}', flush=True)
+        print(f'{elapsed_tag()} child={args.serial} stage=suite name={class_name} elapsed={suite_elapsed:.1f}s status=ok ran={ran}{shard_tag}', flush=True)
         return ran
     status_label = 'incomplete' if (not failed or (not shard and ran != expected) or re.search(r'INSTRUMENTATION_FAILED|Process crashed', output)) else 'failed'
-    print(f'{elapsed_tag()} child={args.serial} stage=suite name={class_name} elapsed={suite_elapsed:.1f}s status={status_label} ran={ran}', flush=True)
+    print(f'{elapsed_tag()} child={args.serial} stage=suite name={class_name} elapsed={suite_elapsed:.1f}s status={status_label} ran={ran}{shard_tag}', flush=True)
     if status_label == 'incomplete':
         # A crash or a count mismatch names no single test to rerun; a suite that ran too few tests stays incomplete
         # whatever its failed tests do alone.
@@ -944,7 +962,7 @@ if args.case != 'native':
                     instrumentation('com.elarni.AndroidVpnE2E', options=(*peers, '-e', 'sleepMinutes', str(args.sleep_minutes)),
                                     timeout=600 + 60 * args.sleep_minutes, sharded=True)
                     stage_timings.append(('vpn', time.monotonic() - vpn_start))
-                    if not args.test_method and first_shard:
+                    if not args.test_method and shard_index == vpn_death_shard:
                         death_start = time.monotonic()
                         # The first phase of each pair kills its own process; the second is the next process start.
                         for killed, marker, restarted in [('a_connectedProcessIsKilled', 'killed-while-connected', 'b_vpnReturnsWithoutTheUser'),

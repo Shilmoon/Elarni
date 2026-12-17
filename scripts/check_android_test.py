@@ -48,8 +48,10 @@ elif 'am instrument' in text:
         si = _re.search(r'shardIndex (\d+)', text)
         num_shards = int(ns.group(1)) if ns else 1
         shard_idx = int(si.group(1)) if si else 0
-        counts = {'com.elarni.AndroidE2E': 82, 'com.elarni.AndroidUIE2E': 68}
+        counts = {'com.elarni.AndroidE2E': 82, 'com.elarni.AndroidUIE2E': 68, 'com.elarni.AndroidVpnE2E': 32}
         if cls in counts:
+            with open(Path(os.environ['FAKE_ADB_STATE']) / 'ran-shards.txt', 'a') as logf:
+                logf.write(f'{serial} {cls} {shard_idx}/{num_shards}\n')
             methods = [f'm_{i}' for i in range(counts[cls]) if i % num_shards == shard_idx]
             with open(Path(os.environ['FAKE_ADB_STATE']) / 'ran-methods.txt', 'a') as logf:
                 for m in methods:
@@ -60,7 +62,17 @@ elif 'am instrument' in text:
         else:
             with open(Path(os.environ['FAKE_ADB_STATE']) / 'ran-extras.txt', 'a') as logf:
                 logf.write(f'{serial} {cls}\n')
-            print('INSTRUMENTATION_STATUS_CODE: 0\n\nOK (1 test)\n\nINSTRUMENTATION_CODE: -1')
+            kill_markers = {
+                'com.elarni.AndroidProcessDeathE2E#a_connectedProcessIsKilled': 'killed-while-connected',
+                'com.elarni.AndroidProcessDeathE2E#c_processWithoutTheServiceIsKilled': 'killed-without-service',
+                'com.elarni.AndroidProcessDeathE2E#e_processPausedForSleepIsKilled': 'killed-while-paused',
+                'com.elarni.AndroidProcessDeathE2E#g_connectedProcessCrashes': 'crashed-while-connected',
+                'com.elarni.AndroidProcessDeathE2E#i_restoredProcessCrashesAgain': 'crashed-again',
+            }
+            if cls in kill_markers:
+                print(f'INSTRUMENTATION_STATUS: elarni={kill_markers[cls]}\nProcess crashed\nINSTRUMENTATION_CODE: 0')
+            else:
+                print('INSTRUMENTATION_STATUS_CODE: 0\n\nOK (1 test)\n\nINSTRUMENTATION_CODE: -1')
     elif 'f_leaveEncryptedCatalogForProcessRestart' in text:
         leave_mode = os.environ.get('FAKE_ADB_LEAVE', 'pass')
         if leave_mode == 'crash':
@@ -233,6 +245,110 @@ class AcceptanceVerdict(unittest.TestCase):
             self.assertEqual(extras, expected_extras, output)
         script_text = SCRIPT.read_text()
         self.assertIn("EXPECTED = {'com.elarni.AndroidE2E': 83, 'com.elarni.AndroidUIE2E': 68, 'com.elarni.AndroidVpnE2E': 32}", script_text)
+
+    def _run_sharded_case(self, case, serials, *, windows_host=False):
+        for fname in ('ran-methods.txt', 'ran-extras.txt', 'ran-shards.txt'):
+            (self.sdk / 'state' / fname).unlink(missing_ok=True)
+        bin_dir = self.sdk / 'bin'
+        bin_dir.mkdir(exist_ok=True)
+        fake_tuic = bin_dir / 'fake-sing-box'
+        fake_tuic.write_text('#!/bin/sh\necho "sing-box started"\nsleep 30\n')
+        fake_tuic.chmod(0o755)
+        fake_sq = bin_dir / 'fake-shadowquic'
+        fake_sq.write_text('#!/usr/bin/env python3\nimport sys\nprint(\'{"port": 12345}\', flush=True)\nsys.stdin.read()\n')
+        fake_sq.chmod(0o755)
+        extra = {
+            'FAKE_ALL_API36': '1',
+            'FAKE_FULL_SHARD_METHODS': '1',
+            'ELARNI_TUIC_SERVER': str(fake_tuic),
+            'ELARNI_SHADOWQUIC_SERVER': str(fake_sq),
+        }
+        if windows_host:
+            win_sdk = self.sdk / 'win-sdk'
+            (win_sdk / 'platform-tools').mkdir(parents=True, exist_ok=True)
+            adb_exe = win_sdk / 'platform-tools/adb.exe'
+            adb_exe.write_text(FAKE_ADB)
+            adb_exe.chmod(0o755)
+            fake_wslpath = bin_dir / 'wslpath'
+            fake_wslpath.write_text('#!/bin/sh\necho "W:$2"\n')
+            fake_wslpath.chmod(0o755)
+            fake_ip = bin_dir / 'ip'
+            fake_ip.write_text('#!/bin/sh\nexit 0\n')
+            fake_ip.chmod(0o755)
+            extra['ELARNI_ANDROID_WINDOWS_SDK'] = str(win_sdk)
+            extra['PATH'] = f"{bin_dir}:{os.environ['PATH']}"
+        env = self.fake_environment(**extra)
+        command = [sys.executable, str(SCRIPT), '--skip-build', '--case', case]
+        for serial in serials:
+            command += ['--serial', serial]
+        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn('Summary: every suite passed', output)
+        methods = [line.split(' ', 1)[1] for line in (self.sdk / 'state/ran-methods.txt').read_text().splitlines()]
+        extras = (self.sdk / 'state/ran-extras.txt').read_text().splitlines() if (self.sdk / 'state/ran-extras.txt').exists() else []
+        shards = {}
+        for line in (self.sdk / 'state/ran-shards.txt').read_text().splitlines():
+            serial, cls, spec = line.split(' ')
+            shards[(serial, cls)] = spec
+        return methods, extras, shards, output
+
+    def test_windows_three_same_avd_workers_balance_shards_and_preserve_method_identities_and_ordered_chains(self):
+        serials = ('emulator-5554', 'emulator-5556', 'emulator-5558')
+        death_order = [
+            'com.elarni.AndroidProcessDeathE2E#a_connectedProcessIsKilled',
+            'com.elarni.AndroidProcessDeathE2E#b_vpnReturnsWithoutTheUser',
+            'com.elarni.AndroidProcessDeathE2E#c_processWithoutTheServiceIsKilled',
+            'com.elarni.AndroidProcessDeathE2E#d_vpnStaysDownWithoutItsService',
+            'com.elarni.AndroidProcessDeathE2E#e_processPausedForSleepIsKilled',
+            'com.elarni.AndroidProcessDeathE2E#f_vpnStaysPausedUntilTheScreenTurnsOn',
+            'com.elarni.AndroidProcessDeathE2E#g_connectedProcessCrashes',
+            'com.elarni.AndroidProcessDeathE2E#h_vpnReturnsAfterACrash',
+            'com.elarni.AndroidProcessDeathE2E#i_restoredProcessCrashesAgain',
+            'com.elarni.AndroidProcessDeathE2E#j_secondCrashSoonStaysDown',
+        ]
+        catalog_order = [
+            'com.elarni.AndroidE2E#f_leaveEncryptedCatalogForProcessRestart',
+            'com.elarni.AndroidRestartE2E',
+            'com.elarni.AndroidJournalSeedE2E',
+            'com.elarni.AndroidRestartE2E',
+            'com.elarni.AndroidE2E#e_geofileOverTheCoreLimitIsReducedOrRefused',
+        ]
+        for case, cls, count, expected_win_shards, base_extra, win_extra in (
+            ('catalog', 'com.elarni.AndroidE2E', 82,
+             {'emulator-5554': '0/3', 'emulator-5556': '2/3', 'emulator-5558': '1/3'},
+             [f'emulator-5554 {item}' for item in catalog_order],
+             [f'emulator-5554 {item}' for item in catalog_order]),
+            ('ui', 'com.elarni.AndroidUIE2E', 68,
+             {'emulator-5554': '0/3', 'emulator-5556': '2/3', 'emulator-5558': '1/3'},
+             [], []),
+            ('vpn', 'com.elarni.AndroidVpnE2E', 32,
+             {'emulator-5554': '0/3', 'emulator-5556': '1/3', 'emulator-5558': '2/3'},
+             [f'emulator-5554 {item}' for item in death_order],
+             [f'emulator-5556 {item}' for item in death_order]),
+        ):
+            base_methods, base_extras, base_shards, _ = self._run_sharded_case(case, serials, windows_host=False)
+            win_methods, win_extras, win_shards, _ = self._run_sharded_case(case, serials, windows_host=True)
+            self.assertEqual(len(base_methods), count)
+            self.assertEqual(len(win_methods), count)
+            self.assertEqual(sorted(win_methods), sorted(base_methods))
+            self.assertEqual(len(set(win_methods)), count)
+            self.assertEqual(base_shards, {('emulator-5554', cls): '0/3', ('emulator-5556', cls): '1/3', ('emulator-5558', cls): '2/3'})
+            self.assertEqual(win_shards, {(serial, cls): spec for serial, spec in expected_win_shards.items()})
+            self.assertEqual(base_extras, base_extra)
+            self.assertEqual(win_extras, win_extra)
+
+    def test_windows_two_workers_keep_identity_shards_and_worker_zero_process_death_chain(self):
+        serials = ('emulator-5554', 'emulator-5556')
+        for case, cls, count in (('catalog', 'com.elarni.AndroidE2E', 82),
+                                 ('ui', 'com.elarni.AndroidUIE2E', 68),
+                                 ('vpn', 'com.elarni.AndroidVpnE2E', 32)):
+            methods, extras, shards, _ = self._run_sharded_case(case, serials, windows_host=True)
+            self.assertEqual(len(methods), count)
+            self.assertEqual(len(set(methods)), count)
+            self.assertEqual(shards, {('emulator-5554', cls): '0/2', ('emulator-5556', cls): '1/2'})
+            if case == 'vpn':
+                self.assertTrue(extras and all(line.startswith('emulator-5554 com.elarni.AndroidProcessDeathE2E#') for line in extras))
 
 
 if __name__ == '__main__':

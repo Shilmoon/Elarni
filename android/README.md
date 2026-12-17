@@ -67,7 +67,11 @@ dispatch; an unhealthy guest is restarted at most once in total across all start
 Vulkan with Guest ANGLE (`-gpu host -feature VulkanNativeSwapchain -feature GuestAngle`) without editing the AVDs'
 `config.ini` and fall back automatically to `-gpu swiftshader_indirect` on the retry (or directly when
 `ELARNI_ANDROID_WINDOWS_GPU=software` is set). Multi-instance Windows runs keep fresh `-no-snapshot` cold launches
-because restoring multiple read-only clones from one snapshot shares `netsim` Wi-Fi state across guests. Bounded,
+because restoring multiple read-only clones from one snapshot shares `netsim` Wi-Fi state across guests. With three
+same-name Windows guests, `scripts/check-android` balances the test critical path by swapping `AndroidE2E` and
+`AndroidUIE2E` shards `1` and `2` across workers `1` and `2` and running the intact five-pair `AndroidProcessDeathE2E`
+chain on worker `1`, while keeping native tests and the ordered catalog restart/journal/large-geofile chain intact on
+worker `0`. Bounded,
 sanitized boot, focus, SystemUI, and crash diagnostics are preserved per serial and attempt under
 `<check-report>/android-diagnostics/` alongside monotonic stage timings and the observed renderer.
 
