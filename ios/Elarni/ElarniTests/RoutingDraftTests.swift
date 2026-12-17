@@ -842,8 +842,128 @@ final class RoutingDraftTests: XCTestCase {
       .ambiguous
     )
 
-    // Unsupported protocols: Telegram and Hysteria v1.
+    // Unsupported protocols: Telegram and Hysteria v1; TUIC & Hysteria v2 are eligible (`compiler.rs:614`).
     XCTAssertEqual(IOSAppModel.classifyServerOutbound([:], format: "telegram", groupImportVersion: 0), .unsupported(reason: "telegram"))
     XCTAssertEqual(IOSAppModel.classifyServerOutbound(["outbounds": [["tag": "p1", "protocol": "hysteria"]]], format: "xray_profile", groupImportVersion: 0), .unsupported(reason: "protocol"))
+    XCTAssertEqual(IOSAppModel.classifyServerOutbound(["outbounds": [["tag": "p1", "protocol": "hysteria", "settings": ["version": 2]]]], format: "xray_profile", groupImportVersion: 0), .eligible)
+    XCTAssertEqual(IOSAppModel.classifyServerOutbound(["outbounds": [["tag": "p1", "protocol": "tuic"]]], format: "xray_profile", groupImportVersion: 0), .eligible)
+
+    // XHTTP/SplitHTTP downloadSettings dialerProxy MUST be rejected unconditionally even when `penetrate: true` (`compiler.rs:3481`).
+    let xhttpPenetrateChained: [String: Any] = [
+      "outbounds": [[
+        "tag": "proxy",
+        "protocol": "vless",
+        "streamSettings": [
+          "network": "xhttp",
+          "sockopt": ["penetrate": true],
+          "xhttpSettings": ["downloadSettings": ["sockopt": ["dialerProxy": "hop"]]],
+        ],
+      ]],
+    ]
+    XCTAssertEqual(IOSAppModel.classifyServerOutbound(xhttpPenetrateChained, format: "xray_profile", groupImportVersion: 0), .chained)
+
+    let xhttpExtraPenetrateChained: [String: Any] = [
+      "outbounds": [[
+        "tag": "proxy",
+        "protocol": "vless",
+        "streamSettings": [
+          "network": "xhttp",
+          "sockopt": ["penetrate": true],
+          "xhttpSettings": ["extra": ["downloadSettings": ["sockopt": ["dialerProxy": "hop"]]]],
+        ],
+      ]],
+    ]
+    XCTAssertEqual(IOSAppModel.classifyServerOutbound(xhttpExtraPenetrateChained, format: "xray_profile", groupImportVersion: 0), .chained)
+
+    let splitHttpPenetrateEchChained: [String: Any] = [
+      "outbounds": [[
+        "tag": "proxy",
+        "protocol": "vless",
+        "streamSettings": [
+          "network": "splithttp",
+          "sockopt": ["penetrate": true],
+          "splithttpSettings": ["downloadSettings": ["tlsSettings": ["echSockopt": ["dialerProxy": "hop"]]]],
+        ],
+      ]],
+    ]
+    XCTAssertEqual(IOSAppModel.classifyServerOutbound(splitHttpPenetrateEchChained, format: "xray_profile", groupImportVersion: 0), .chained)
+  }
+
+  /// Round 1 Finding 7: `draft.applyRevert(change)` (used verbatim by `RoutingEditor`) restores an intentional
+  /// `nil` policy back to legacy v1 AND keeps ManagedSources and policy managed-rule IDs in sync on source add/remove reverts.
+  func testSingleChangeRevertRestoresNilPolicyAndReconcilesManagedSources() throws {
+    let refA = PolicyServerRef(subscriptionId: "sub-1", nodeId: "node-a")
+    let refB = PolicyServerRef(subscriptionId: "sub-2", nodeId: "node-b")
+    var initial = base
+    initial["ManagedSources"] = [
+      ["id": "src-1", "url": "https://lists.example/one.txt", "destination": "direct", "matchMode": "subdomains"],
+    ]
+
+    // 1. Reverting the first fixed-server change on a legacy profile via `applyRevert` restores `policy == nil` and `.direct`.
+    var legacyDraft = RoutingDraft(object: initial, policy: nil)
+    let legacyBefore = legacyDraft.composed()
+    legacyDraft.setManagedTarget(sourceID: "src-1", target: .server(refA))
+    XCTAssertNotNil(legacyDraft.policy)
+    XCTAssertEqual(legacyDraft.managedTarget(for: "src-1"), .server(refA))
+    let firstChanges = RoutingChanges.describe(
+      legacyBefore, beforePolicy: nil,
+      legacyDraft.composed(), afterPolicy: legacyDraft.policy,
+      name: { $0 },
+      targetName: { target in
+        switch target {
+        case .server(refA): return "Node A"
+        case .direct: return "Direct"
+        default: return "Other"
+        }
+      }
+    )
+    XCTAssertEqual(firstChanges.count, 1)
+    legacyDraft.applyRevert(firstChanges[0])
+    XCTAssertNil(legacyDraft.policy, "applyRevert MUST apply intentional nil policy rather than preserving draft.policy")
+    XCTAssertEqual(legacyDraft.managedTarget(for: "src-1"), .direct)
+    XCTAssertEqual(legacyDraft.sources[0]["destination"] as? String, "direct")
+    XCTAssertTrue(RoutingChanges.describe(
+      legacyBefore, beforePolicy: nil,
+      legacyDraft.composed(), afterPolicy: legacyDraft.policy,
+      name: { $0 }, targetName: { _ in "" }
+    ).isEmpty)
+
+    // 2. Reverting a managed-source addition removes BOTH the ManagedSources entry AND its policy managed rule.
+    var policyDraft = RoutingDraft(object: initial, policy: nil)
+    policyDraft.setManagedTarget(sourceID: "src-1", target: .server(refA))
+    _ = try XCTUnwrap(policyDraft.addCustomRule(domains: ["domain:keep.example.invalid"], ips: [], target: .server(refA)))
+    let beforeAddObj = policyDraft.composed()
+    let beforeAddPolicy = policyDraft.policy
+
+    policyDraft.addSource(url: "https://lists.example/added.txt", destination: "proxy", target: .server(refB))
+    let addedID = try XCTUnwrap(policyDraft.sources.last?["id"] as? String)
+    XCTAssertTrue(policyDraft.policy?.rules.contains(where: { if case .managed(addedID, .server(refB)) = $0 { return true }; return false }) == true)
+    let addChanges = RoutingChanges.describe(
+      beforeAddObj, beforePolicy: beforeAddPolicy,
+      policyDraft.composed(), afterPolicy: policyDraft.policy,
+      name: { $0 }, targetName: { _ in "Target" }
+    )
+    let addChange = try XCTUnwrap(addChanges.first { $0.sign == "+" && $0.text.contains("lists.example") })
+    policyDraft.applyRevert(addChange)
+    XCTAssertFalse(policyDraft.sources.contains(where: { $0["id"] as? String == addedID }))
+    XCTAssertFalse(policyDraft.policy?.rules.contains(where: { if case .managed(addedID, _) = $0 { return true }; return false }) == true,
+                   "reverting managed-source addition must remove its matching policy rule ID")
+    XCTAssertEqual(policyDraft.policy, beforeAddPolicy)
+
+    // 3. Reverting a managed-source removal restores BOTH the ManagedSources entry AND its original server-bound policy rule.
+    policyDraft.removeSource(at: 0)
+    XCTAssertTrue(policyDraft.sources.isEmpty)
+    XCTAssertFalse(policyDraft.policy?.rules.contains(where: { if case .managed("src-1", _) = $0 { return true }; return false }) == true)
+    let removeChanges = RoutingChanges.describe(
+      beforeAddObj, beforePolicy: beforeAddPolicy,
+      policyDraft.composed(), afterPolicy: policyDraft.policy,
+      name: { $0 }, targetName: { _ in "Target" }
+    )
+    let removeChange = try XCTUnwrap(removeChanges.first { $0.sign == "−" && $0.text.contains("lists.example") })
+    policyDraft.applyRevert(removeChange)
+    XCTAssertEqual(policyDraft.sources.compactMap { $0["id"] as? String }, ["src-1"])
+    XCTAssertTrue(policyDraft.policy?.rules.contains(where: { if case .managed("src-1", .server(refA)) = $0 { return true }; return false }) == true,
+                  "reverting managed-source removal must restore its matching policy rule ID and target")
+    XCTAssertEqual(policyDraft.policy, beforeAddPolicy)
   }
 }

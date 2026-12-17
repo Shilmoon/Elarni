@@ -130,6 +130,7 @@ struct RoutingJSONEditor: View {
   @State private var discarding = false
   @State private var confirmingDiscardBoundLists = false
   @State private var conflictMessage: String?
+  @State private var deletedRemotely = false
 
   init(profile: RoutingProfile, initialSnapshot: PolicyEditingSnapshot? = nil) {
     let resolved = initialSnapshot?.profile(id: profile.id) ?? profile
@@ -155,8 +156,13 @@ struct RoutingJSONEditor: View {
           }
           .padding(10).background(AppPalette.warningBackground, in: RoundedRectangle(cornerRadius: 10))
         }
+        if deletedRemotely {
+          Text("This routing profile was deleted.").font(.footnote).foregroundStyle(AppPalette.danger)
+            .accessibilityIdentifier("routing.json.deleted")
+        }
         // The ASCII keyboard also turns off smart quotes and dashes, which would break the JSON.
         TextEditor(text: $text).font(.body.monospaced()).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.asciiCapable).accessibilityLabel("Routing JSON")
+          .disabled(deletedRemotely)
           .scrollContentBackground(.hidden).padding(8).background(AppPalette.surface, in: RoundedRectangle(cornerRadius: 12))
         if hasLocalPolicy {
           Text("Raw JSON edits the portable part only. Local server and group rules remain attached unless a bound downloaded list is removed.")
@@ -169,7 +175,7 @@ struct RoutingJSONEditor: View {
         ToolbarItem(placement: .cancellationAction) { Button("Cancel") { if dirty { discarding = true } else { dismiss() } } }
         ToolbarItem(placement: .confirmationAction) {
           Button("Save") { save(discardRemovedPolicyRules: false) }
-            .appConfirmButton().disabled(!dirty || model.busy)
+            .appConfirmButton().disabled(!dirty || deletedRemotely || model.busy)
         }
       }
       .onAppear {
@@ -231,6 +237,9 @@ struct RoutingJSONEditor: View {
       originalText = reloaded.json
       text = reloaded.json
       hasLocalPolicy = fresh.policy(profileID: profileID) != nil
+      deletedRemotely = false
+    } else {
+      deletedRemotely = true
     }
   }
 }

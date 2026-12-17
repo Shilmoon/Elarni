@@ -118,6 +118,18 @@ struct RoutingDraft {
   }
 
   /// Shows `object` and `policy` in the editor while preserving undo history unless `resetHistory` is set.
+  /// Applies a single `RoutingChange` revert onto this draft, recording an undo point and preserving
+  /// an intentional `nil` policy restoration (returning to legacy v1) without falling back to `self.policy`.
+  mutating func applyRevert(_ change: RoutingChange) {
+    recordUndoPoint()
+    let nextProfile = change.revert()
+    if let revertPolicy = change.revertPolicy {
+      load(nextProfile, policy: revertPolicy())
+    } else {
+      load(nextProfile, policy: policy)
+    }
+  }
+
   mutating func load(_ object: [String: Any], policy: RoutingPolicyDocument?, resetHistory: Bool = false) {
     self.policy = policy
     load(object)
@@ -1077,9 +1089,25 @@ enum RoutingChanges {
 
     var changes: [RoutingChange] = describe(before, afterForBase, name: name).map { change in
       RoutingChange(id: change.id, sign: change.sign, text: change.text, revert: {
-        // Apply base revert onto actual `after` while preserving policy-synced RouteOrder / managed destinations.
-        syncProfile(change.revert(), with: afterPolicy)
-      }, revertPolicy: { afterPolicy })
+        let revertedBase = change.revert()
+        let nextPolicy = reconcileRevertedPolicy(
+          revertedBase: revertedBase,
+          beforePolicy: beforePolicy,
+          afterPolicy: afterPolicy,
+          oldRules: oldRules,
+          oldManagedByID: oldManagedByID
+        )
+        return syncProfile(revertedBase, with: nextPolicy)
+      }, revertPolicy: {
+        let revertedBase = change.revert()
+        return reconcileRevertedPolicy(
+          revertedBase: revertedBase,
+          beforePolicy: beforePolicy,
+          afterPolicy: afterPolicy,
+          oldRules: oldRules,
+          oldManagedByID: oldManagedByID
+        )
+      })
     }
 
     var newCustomIDs: Set<String> = []
@@ -1190,5 +1218,47 @@ enum RoutingChanges {
       RoutingChange(id: $0.offset, sign: $0.element.sign, text: $0.element.text,
                     revert: $0.element.revert, revertPolicy: $0.element.revertPolicy)
     }
+  }
+
+  private static func reconcileRevertedPolicy(
+    revertedBase: [String: Any],
+    beforePolicy: RoutingPolicyDocument?,
+    afterPolicy: RoutingPolicyDocument?,
+    oldRules: [PolicyRule],
+    oldManagedByID: [String: PolicyTarget]
+  ) -> RoutingPolicyDocument? {
+    guard var next = afterPolicy else { return beforePolicy }
+    let rawSources = revertedBase["ManagedSources"] as? [[String: Any]] ?? []
+    var nonDNSOrder: [String] = []
+    var nonDNSDest: [String: String] = [:]
+    for entry in rawSources {
+      guard let sid = entry["id"] as? String else { continue }
+      let dest = entry["destination"] as? String ?? "block"
+      if dest != "dns" {
+        nonDNSOrder.append(sid)
+        nonDNSDest[sid] = dest
+      }
+    }
+    let nonDNSSet = Set(nonDNSOrder)
+    // Remove managed policy rules whose source was reverted away (added source undone or reverted back to DNS).
+    next.rules.removeAll { rule in
+      if case .managed(let sid, _) = rule { return !nonDNSSet.contains(sid) }
+      return false
+    }
+    // Restore managed policy rules whose source was restored by the revert (removed source undone or DNS->routing undone).
+    let presentManaged = Set(next.rules.compactMap { rule -> String? in
+      if case .managed(let sid, _) = rule { return sid }
+      return nil
+    })
+    for sid in nonDNSOrder where !presentManaged.contains(sid) {
+      let target = oldManagedByID[sid] ?? RoutingDraft.builtInTarget(for: nonDNSDest[sid] ?? "block")
+      let restoredRule = PolicyRule.managed(sourceId: sid, target: target)
+      if let origIdx = oldRules.firstIndex(where: { if case .managed(sid, _) = $0 { return true }; return false }) {
+        next.rules.insert(restoredRule, at: min(origIdx, next.rules.count))
+      } else {
+        next.rules.append(restoredRule)
+      }
+    }
+    return beforePolicy == nil && next.rules == oldRules ? nil : next
   }
 }

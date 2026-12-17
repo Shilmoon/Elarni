@@ -10731,6 +10731,16 @@
         }
       }
     },
+    "This routing profile was deleted." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Этот профиль маршрутизации был удалён."
+          }
+        }
+      }
+    },
     "This server" : {
       "localizations" : {
         "ru" : {
@@ -10777,6 +10787,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Эта группа серверов используется профилем маршрутизации. Замените или заблокируйте ссылки на неё перед удалением."
+          }
+        }
+      }
+    },
+    "This server group was deleted." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Эта группа серверов была удалена."
           }
         }
       }

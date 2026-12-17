@@ -866,7 +866,7 @@ struct PolicyGroupsListSheet: View {
           excludedGroupIDs: [prompt.group.id],
           allowGroupTargetReplacement: true
         ) { expectedRevision, resolution in
-          try model.deletePolicyGroupWithResolution(id: prompt.group.id, expectedRevision: expectedRevision, resolution: resolution)
+          try await model.deletePolicyGroupWithResolution(id: prompt.group.id, expectedRevision: expectedRevision, resolution: resolution)
         } reloadImpact: {
           let fresh = model.policyEditingSnapshot()
           let impact = try model.previewPolicyImpact(mutations: [.deleteGroup(prompt.group.id)])
@@ -884,34 +884,104 @@ struct PolicyGroupsListSheet: View {
   }
 }
 
+/// Testable revision-pinned editing state for `PolicyGroupEditorView`.
+/// Ensures cancelling group deletion never advances the editor's loaded `expectedRevision`,
+/// and reloading after concurrent deletion marks the group deleted and refuses Save.
+struct PolicyGroupEditorState {
+  enum DeleteAction {
+    case alreadyDeleted
+    case confirmUnused(expectedRevision: UInt64)
+    case confirmImpact(impact: PolicyImpactPreview, snapshot: PolicyEditingSnapshot)
+  }
+
+  var snapshot: PolicyEditingSnapshot
+  var draft: PolicyGroupDraft
+  var baseline: PolicyGroupDraft
+  var deletedRemotely = false
+  var conflictMessage: String?
+  var problem: String?
+
+  init(group: PolicyGroup?, snapshot: PolicyEditingSnapshot) {
+    self.snapshot = snapshot
+    let initial = group.map(PolicyGroupDraft.init(group:)) ?? PolicyGroupDraft()
+    self.draft = initial
+    self.baseline = initial
+  }
+
+  var dirty: Bool { !deletedRemotely && draft != baseline }
+  var canSave: Bool { !deletedRemotely && snapshot.policyGroupsEnabled }
+  var linkedCount: Int { draft.isNew ? 0 : snapshot.linkedProfileCount(for: draft.id) }
+
+  /// Evaluates deletion impact WITHOUT advancing `self.snapshot` or its `expectedRevision`,
+  /// so cancelling deletion never lets a subsequent Save overwrite concurrent edits.
+  mutating func evaluateDelete(
+    freshSnapshot: PolicyEditingSnapshot,
+    impact: PolicyImpactPreview
+  ) -> DeleteAction {
+    if !draft.isNew && freshSnapshot.group(id: draft.id) == nil {
+      snapshot = freshSnapshot
+      deletedRemotely = true
+      conflictMessage = nil
+      problem = String(localized: "This server group was deleted.")
+      return .alreadyDeleted
+    }
+    if impact.hasImpact {
+      return .confirmImpact(impact: impact, snapshot: freshSnapshot)
+    }
+    // Pin unused deletion to the editor's loaded revision so concurrent edits still conflict cleanly.
+    return .confirmUnused(expectedRevision: snapshot.revision)
+  }
+
+  /// Atomically reloads both snapshot revision and group state from `fresh`.
+  /// If an existing group was deleted concurrently, marks `deletedRemotely` and disables Save so it cannot be recreated.
+  mutating func reloadAtomically(from fresh: PolicyEditingSnapshot) {
+    snapshot = fresh
+    conflictMessage = nil
+    problem = nil
+    if !draft.isNew {
+      if let reloaded = fresh.group(id: draft.id) {
+        let next = PolicyGroupDraft(group: reloaded)
+        draft = next
+        baseline = next
+        deletedRemotely = false
+      } else {
+        deletedRemotely = true
+        draft = baseline
+        problem = String(localized: "This server group was deleted.")
+      }
+    }
+  }
+}
+
 struct PolicyGroupEditorView: View {
   @Environment(IOSAppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
 
-  @State private var snapshot: PolicyEditingSnapshot
-  @State private var draft: PolicyGroupDraft
-  @State private var baseline: PolicyGroupDraft
-  @State private var addingMember = false
-  @State private var problem: String?
-  @State private var conflictMessage: String?
-  @State private var discarding = false
-  @State private var confirmingUnusedDelete = false
-  @State private var deleteImpact: PolicyImpactPreview?
-
-  init(group: PolicyGroup?, snapshot: PolicyEditingSnapshot) {
-    _snapshot = State(initialValue: snapshot)
-    let initial = group.map(PolicyGroupDraft.init(group:)) ?? PolicyGroupDraft()
-    _draft = State(initialValue: initial)
-    _baseline = State(initialValue: initial)
+  struct DeleteImpactPrompt: Identifiable {
+    let id = UUID()
+    let impact: PolicyImpactPreview
+    let snapshot: PolicyEditingSnapshot
   }
 
-  private var dirty: Bool { draft != baseline }
-  private var linkedCount: Int { draft.isNew ? 0 : snapshot.linkedProfileCount(for: draft.id) }
+  @State private var editorState: PolicyGroupEditorState
+  @State private var addingMember = false
+  @State private var discarding = false
+  @State private var confirmingUnusedDeleteRevision: UInt64?
+  @State private var deletePrompt: DeleteImpactPrompt?
+
+  init(group: PolicyGroup?, snapshot: PolicyEditingSnapshot) {
+    _editorState = State(initialValue: PolicyGroupEditorState(group: group, snapshot: snapshot))
+  }
+
+  private var snapshot: PolicyEditingSnapshot { editorState.snapshot }
+  private var draft: PolicyGroupDraft { editorState.draft }
+  private var dirty: Bool { editorState.dirty }
+  private var linkedCount: Int { editorState.linkedCount }
 
   var body: some View {
     NavigationStack {
       AppForm {
-        if let conflictMessage {
+        if let conflictMessage = editorState.conflictMessage {
           Section {
             VStack(alignment: .leading, spacing: 8) {
               Text(conflictMessage).font(.footnote).foregroundStyle(AppPalette.warning)
@@ -920,13 +990,14 @@ struct PolicyGroupEditorView: View {
             }
           }
         }
-        if let problem {
+        if let problem = editorState.problem {
           Section {
             Text(problem).font(.footnote).foregroundStyle(AppPalette.danger)
               .accessibilityIdentifier("policy.groupEditor.error")
           }
         }
-        if !draft.isNew, draft.members.isEmpty || draft.blockedReason != nil || (draft.strategy == .select && draft.selectedMemberId == nil) {
+        if !editorState.deletedRemotely, !draft.isNew,
+           draft.members.isEmpty || draft.blockedReason != nil || (draft.strategy == .select && draft.selectedMemberId == nil) {
           Section {
             Label(
               draft.members.isEmpty
@@ -938,13 +1009,15 @@ struct PolicyGroupEditorView: View {
           }
         }
         Section {
-          InlineField(title: "Name", prompt: "Media", text: $draft.name)
+          InlineField(title: "Name", prompt: "Media", text: $editorState.draft.name)
+            .disabled(editorState.deletedRemotely)
             .accessibilityIdentifier("policy.groupEditor.name")
-          Picker("Strategy", selection: Binding(get: { draft.strategy }, set: { draft.setStrategy($0); problem = nil })) {
+          Picker("Strategy", selection: Binding(get: { draft.strategy }, set: { editorState.draft.setStrategy($0); editorState.problem = nil })) {
             Text("Manual selection").tag(PolicyGroupStrategy.select)
             Text("Ordered fallback").tag(PolicyGroupStrategy.fallback)
             Text("Fastest available").tag(PolicyGroupStrategy.urlTest)
           }
+          .disabled(editorState.deletedRemotely)
           .accessibilityIdentifier("policy.groupEditor.strategy")
         } footer: {
           Text(PolicyCopy.strategyDescription(draft.strategy))
@@ -958,7 +1031,7 @@ struct PolicyGroupEditorView: View {
             memberRow(index: index, member: member)
           }
           AppActionRow("Add server", systemImage: "plus") { addingMember = true }
-            .disabled(!draft.canAddMember || model.busy)
+            .disabled(editorState.deletedRemotely || !draft.canAddMember || model.busy)
             .accessibilityIdentifier("policy.groupEditor.addMember")
         } header: {
           Text("Servers (\(draft.members.count) of \(PolicyGroupDraft.maxMembersPerGroup))").textCase(nil)
@@ -970,7 +1043,7 @@ struct PolicyGroupEditorView: View {
           }
         }
 
-        if !draft.isNew {
+        if !draft.isNew && !editorState.deletedRemotely {
           Section {
             LabeledContent("Used by", value: linkedCount == 0 ? String(localized: "No profiles") : String(localized: "\(linkedCount) profiles"))
             AppActionRow("Delete server group", systemImage: "trash", role: .destructive) { beginDelete() }
@@ -988,7 +1061,7 @@ struct PolicyGroupEditorView: View {
         ToolbarItem(placement: .confirmationAction) {
           Button("Save") { save() }
             .appConfirmButton()
-            .disabled(model.busy || !snapshot.policyGroupsEnabled)
+            .disabled(model.busy || !editorState.canSave)
             .accessibilityIdentifier("policy.groupEditor.save")
         }
       }
@@ -998,14 +1071,20 @@ struct PolicyGroupEditorView: View {
       } message: {
         Text("Changes to this server group are not saved yet.")
       }
-      .confirmationDialog("Delete this server group?", isPresented: $confirmingUnusedDelete, titleVisibility: .visible) {
+      .confirmationDialog(
+        "Delete this server group?",
+        isPresented: Binding(get: { confirmingUnusedDeleteRevision != nil }, set: { if !$0 { confirmingUnusedDeleteRevision = nil } }),
+        titleVisibility: .visible
+      ) {
         Button("Delete server group", role: .destructive) {
+          let expected = confirmingUnusedDeleteRevision ?? snapshot.revision
+          confirmingUnusedDeleteRevision = nil
           model.launch {
             do {
-              try model.deletePolicyGroupWithResolution(id: draft.id, expectedRevision: snapshot.revision, resolution: nil)
+              try await model.deletePolicyGroupWithResolution(id: draft.id, expectedRevision: expected, resolution: nil)
               dismiss()
             } catch RoutingStoreError.policy(let err) where err.code == "policy_revision_conflict" {
-              conflictMessage = model.describe(RoutingStoreError.policy(err))
+              editorState.conflictMessage = model.describe(RoutingStoreError.policy(err))
             }
           }
         }
@@ -1017,32 +1096,30 @@ struct PolicyGroupEditorView: View {
           excludedRefs: Set(draft.members.map(\.server))
         ) { choice in
           do {
-            try draft.addMember(choice.ref, eligibility: choice.eligibility)
-            problem = nil
+            try editorState.draft.addMember(choice.ref, eligibility: choice.eligibility)
+            editorState.problem = nil
           } catch {
-            problem = model.describe(error)
+            editorState.problem = model.describe(error)
           }
         }
       }
-      .sheet(isPresented: Binding(get: { deleteImpact != nil }, set: { if !$0 { deleteImpact = nil } })) {
-        if let impact = deleteImpact {
-          PolicyImpactSheet(
-            title: String(localized: "Delete \(draft.trimmedName)?"),
-            subjectDescription: String(localized: "Choose how to update the routing rules that use this group before deleting it."),
-            impact: impact,
-            snapshot: snapshot,
-            excludedServers: [],
-            excludedGroupIDs: [draft.id],
-            allowGroupTargetReplacement: true
-          ) { expectedRevision, resolution in
-            try model.deletePolicyGroupWithResolution(id: draft.id, expectedRevision: expectedRevision, resolution: resolution)
-            deleteImpact = nil
-            dismiss()
-          } reloadImpact: {
-            let fresh = model.policyEditingSnapshot()
-            let freshImpact = try model.previewPolicyImpact(mutations: [.deleteGroup(draft.id)])
-            return (fresh, freshImpact)
-          }
+      .sheet(item: $deletePrompt) { prompt in
+        PolicyImpactSheet(
+          title: String(localized: "Delete \(draft.trimmedName)?"),
+          subjectDescription: String(localized: "Choose how to update the routing rules that use this group before deleting it."),
+          impact: prompt.impact,
+          snapshot: prompt.snapshot,
+          excludedServers: [],
+          excludedGroupIDs: [draft.id],
+          allowGroupTargetReplacement: true
+        ) { expectedRevision, resolution in
+          try await model.deletePolicyGroupWithResolution(id: draft.id, expectedRevision: expectedRevision, resolution: resolution)
+          deletePrompt = nil
+          dismiss()
+        } reloadImpact: {
+          let fresh = model.policyEditingSnapshot()
+          let freshImpact = try model.previewPolicyImpact(mutations: [.deleteGroup(draft.id)])
+          return (fresh, freshImpact)
         }
       }
       .interactiveDismissDisabled(dirty || model.busy)
@@ -1056,10 +1133,10 @@ struct PolicyGroupEditorView: View {
     let isSelected = draft.strategy == .select && draft.selectedMemberId == member.id
     return HStack(spacing: 8) {
       if draft.strategy == .select {
-        Button { draft.selectMember(id: member.id) } label: {
+        Button { editorState.draft.selectMember(id: member.id) } label: {
           SelectionMark(selected: isSelected).frame(minWidth: 32, minHeight: 32)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.plain).disabled(editorState.deletedRemotely)
         .accessibilityLabel(isSelected ? String(localized: "Selected default") : String(localized: "Choose as default"))
         .accessibilityIdentifier("policy.groupEditor.select.\(member.id)")
       }
@@ -1074,39 +1151,40 @@ struct PolicyGroupEditorView: View {
       }
       Spacer(minLength: 4)
       if draft.members.count > 1 {
-        Button { draft.moveMember(from: index, to: index - 1) } label: {
+        Button { editorState.draft.moveMember(from: index, to: index - 1) } label: {
           Image(systemName: "arrow.up").frame(minWidth: 32, minHeight: 32)
         }
-        .buttonStyle(.borderless).disabled(index == 0)
+        .buttonStyle(.borderless).disabled(editorState.deletedRemotely || index == 0)
         .accessibilityLabel("Move up").accessibilityIdentifier("policy.groupEditor.member.\(index).up")
-        Button { draft.moveMember(from: index, to: index + 1) } label: {
+        Button { editorState.draft.moveMember(from: index, to: index + 1) } label: {
           Image(systemName: "arrow.down").frame(minWidth: 32, minHeight: 32)
         }
-        .buttonStyle(.borderless).disabled(index == draft.members.count - 1)
+        .buttonStyle(.borderless).disabled(editorState.deletedRemotely || index == draft.members.count - 1)
         .accessibilityLabel("Move down").accessibilityIdentifier("policy.groupEditor.member.\(index).down")
       }
       Button {
-        do { try draft.removeMember(id: member.id); problem = nil }
-        catch { problem = model.describe(error) }
+        do { try editorState.draft.removeMember(id: member.id); editorState.problem = nil }
+        catch { editorState.problem = model.describe(error) }
       } label: {
         Image(systemName: "xmark.circle.fill").foregroundStyle(AppPalette.secondary).frame(minWidth: 32, minHeight: 32)
       }
-      .buttonStyle(.borderless).disabled(!draft.canRemoveMember)
+      .buttonStyle(.borderless).disabled(editorState.deletedRemotely || !draft.canRemoveMember)
       .accessibilityLabel("Remove server").accessibilityIdentifier("policy.groupEditor.member.\(index).remove")
     }
   }
 
   private func save() {
-    problem = nil
-    conflictMessage = nil
+    guard editorState.canSave else { return }
+    editorState.problem = nil
+    editorState.conflictMessage = nil
     model.launch {
       do {
         try model.saveEditedPolicyGroup(draft, expectedRevision: snapshot.revision)
         dismiss()
       } catch RoutingStoreError.policy(let err) where err.code == "policy_revision_conflict" {
-        conflictMessage = model.describe(RoutingStoreError.policy(err))
+        editorState.conflictMessage = model.describe(RoutingStoreError.policy(err))
       } catch {
-        problem = model.describe(error)
+        editorState.problem = model.describe(error)
       }
     }
   }
@@ -1114,25 +1192,22 @@ struct PolicyGroupEditorView: View {
   private func beginDelete() {
     do {
       let fresh = model.policyEditingSnapshot()
-      snapshot = fresh
       let impact = try model.previewPolicyImpact(mutations: [.deleteGroup(draft.id)])
-      if impact.hasImpact { deleteImpact = impact }
-      else { confirmingUnusedDelete = true }
+      switch editorState.evaluateDelete(freshSnapshot: fresh, impact: impact) {
+      case .alreadyDeleted:
+        break
+      case .confirmUnused(let expectedRevision):
+        confirmingUnusedDeleteRevision = expectedRevision
+      case .confirmImpact(let impact, let impactSnapshot):
+        deletePrompt = DeleteImpactPrompt(impact: impact, snapshot: impactSnapshot)
+      }
     } catch {
-      problem = model.describe(error)
+      editorState.problem = model.describe(error)
     }
   }
 
   private func reloadAtomically() {
-    let fresh = model.policyEditingSnapshot()
-    snapshot = fresh
-    conflictMessage = nil
-    problem = nil
-    if !draft.isNew, let reloaded = fresh.group(id: draft.id) {
-      let next = PolicyGroupDraft(group: reloaded)
-      draft = next
-      baseline = next
-    }
+    editorState.reloadAtomically(from: model.policyEditingSnapshot())
   }
 }
 

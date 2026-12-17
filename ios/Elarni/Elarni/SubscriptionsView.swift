@@ -287,7 +287,7 @@ struct SubscriptionDetailView: View {
         guard let source else { return }
         let values = source.nodes.filter { chosen.contains($0.id) }
         let expected = removeChosenRevision
-        model.launch { try model.deleteNodesWithResolution(values, expectedRevision: expected, resolution: nil); selecting = false; chosen = [] }
+        model.launch { try await model.deleteNodesWithResolution(values, expectedRevision: expected, resolution: nil); selecting = false; chosen = [] }
       }
     } message: {
       Text(source?.local == true ? String(localized: "They are removed from \(source?.name ?? String(localized: "this group")).") : String(localized: "They stay hidden after refreshes. Show them again from Hidden servers."))
@@ -337,7 +337,7 @@ struct SubscriptionDetailView: View {
           excludedGroupIDs: [],
           allowGroupTargetReplacement: false
         ) { expectedRevision, resolution in
-          try model.deleteNodesWithResolution(pending.nodes, expectedRevision: expectedRevision, resolution: resolution)
+          try await model.deleteNodesWithResolution(pending.nodes, expectedRevision: expectedRevision, resolution: resolution)
           removeChosenImpact = nil
           selecting = false
           chosen = []

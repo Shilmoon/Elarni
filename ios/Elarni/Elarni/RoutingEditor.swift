@@ -37,6 +37,7 @@ struct RoutingEditor: View {
   @State private var managingGroups = false
   @State private var conflictMessage: String?
   @State private var saveProblem: String?
+  @State private var deletedRemotely = false
   @State private var showChanges = false
   @State private var showAll: Set<RuleAction> = []
   /// What each resolver's site field holds before it is added, by row.
@@ -177,7 +178,7 @@ struct RoutingEditor: View {
               .accessibilityLabel("Redo").accessibilityIdentifier("routing.editor.redo")
           }
           Button("Save") { save() }.appConfirmButton()
-            .disabled(model.busy || (budgetSummary?.isWithinBudget == false))
+            .disabled(model.busy || deletedRemotely || (budgetSummary?.isWithinBudget == false))
             .accessibilityIdentifier("routing.editor.save")
         }
       }
@@ -284,8 +285,7 @@ struct RoutingEditor: View {
       RoutingChangesSheet(
         changes: changes,
         undo: { change in
-          draft.recordUndoPoint()
-          draft.load(change.revert(), policy: change.revertPolicy?() ?? draft.policy)
+          draft.applyRevert(change)
         },
         discard: { draft.load(baseline, policy: baselinePolicy, resetHistory: true) },
         save: save
@@ -1022,11 +1022,17 @@ struct RoutingEditor: View {
     openedRevision = fresh.revision
     conflictMessage = nil
     saveProblem = nil
-    if let id = profile?.id, let reloaded = fresh.profile(id: id) {
-      let next = RoutingDraft(reloaded, policy: fresh.policy(profileID: id))
-      draft = next
-      baseline = next.composed()
-      baselinePolicy = next.policy
+    if let id = profile?.id {
+      if let reloaded = fresh.profile(id: id) {
+        let next = RoutingDraft(reloaded, policy: fresh.policy(profileID: id))
+        draft = next
+        baseline = next.composed()
+        baselinePolicy = next.policy
+        deletedRemotely = false
+      } else {
+        deletedRemotely = true
+        saveProblem = String(localized: "This routing profile was deleted.")
+      }
     }
   }
 
@@ -1037,11 +1043,17 @@ struct RoutingEditor: View {
     if !dirty {
       snapshot = fresh
       openedRevision = fresh.revision
-      if let id = profile?.id, let reloaded = fresh.profile(id: id) {
-        let next = RoutingDraft(reloaded, policy: fresh.policy(profileID: id))
-        draft = next
-        baseline = next.composed()
-        baselinePolicy = next.policy
+      if let id = profile?.id {
+        if let reloaded = fresh.profile(id: id) {
+          let next = RoutingDraft(reloaded, policy: fresh.policy(profileID: id))
+          draft = next
+          baseline = next.composed()
+          baselinePolicy = next.policy
+          deletedRemotely = false
+        } else {
+          deletedRemotely = true
+          saveProblem = String(localized: "This routing profile was deleted.")
+        }
       }
     } else if let existing = snapshot {
       // Keep the draft's original `openedRevision` so any concurrent edit to this profile still surfaces

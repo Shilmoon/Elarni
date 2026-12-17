@@ -10041,13 +10041,13 @@ final class ElarniTests: XCTestCase {
     } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_revision_conflict") }
 
     do {
-      try model.deletePolicyGroupWithResolution(id: "g-stream", expectedRevision: snap1.revision, resolution: .block)
+      try await model.deletePolicyGroupWithResolution(id: "g-stream", expectedRevision: snap1.revision, resolution: .block)
       XCTFail("stale deletePolicyGroupWithResolution succeeded")
     } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_revision_conflict") }
 
     let sub1Node = try XCTUnwrap(model.subscriptions.first { $0.id == sub1ID }?.nodes.first)
     do {
-      try model.deleteServerWithResolution(sub1Node, expectedRevision: snap1.revision, resolution: .block)
+      try await model.deleteServerWithResolution(sub1Node, expectedRevision: snap1.revision, resolution: .block)
       XCTFail("stale deleteServerWithResolution succeeded")
     } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_revision_conflict") }
 
@@ -10358,10 +10358,10 @@ final class ElarniTests: XCTestCase {
     XCTAssertTrue(groupImpact.hasImpact)
     XCTAssertEqual(groupImpact.affectedRules.count, 1)
     do {
-      try model.deletePolicyGroupWithResolution(id: "g-beta", expectedRevision: groupImpact.revision, resolution: nil)
+      try await model.deletePolicyGroupWithResolution(id: "g-beta", expectedRevision: groupImpact.revision, resolution: nil)
       XCTFail("in-use group deleted without resolution")
     } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_group_in_use") }
-    try model.deletePolicyGroupWithResolution(id: "g-beta", expectedRevision: groupImpact.revision, resolution: .replaceWithServer(refD))
+    try await model.deletePolicyGroupWithResolution(id: "g-beta", expectedRevision: groupImpact.revision, resolution: .replaceWithServer(refD))
     XCTAssertNil(model.policyGroupsList.first { $0.id == "g-beta" })
     if case .custom("r-grp2", _, _, .server(refD)) = model.routingPolicy(profileID: policyProf.id)?.rules.first(where: {
       if case .custom("r-grp2", _, _, _) = $0 { return true }; return false
@@ -10374,7 +10374,7 @@ final class ElarniTests: XCTestCase {
     XCTAssertTrue(srvImpact.hasImpact)
     XCTAssertGreaterThanOrEqual(srvImpact.affectedRules.count, 1)
     XCTAssertEqual(srvImpact.affectedGroups.map(\.id), ["g-alpha"])
-    try model.deleteServerWithResolution(nodeA, expectedRevision: srvImpact.revision, resolution: .replaceWithServer(refC))
+    try await model.deleteServerWithResolution(nodeA, expectedRevision: srvImpact.revision, resolution: .replaceWithServer(refC))
     let updatedAlpha = try XCTUnwrap(model.policyGroupsList.first { $0.id == "g-alpha" })
     XCTAssertEqual(updatedAlpha.members.map(\.server), [refC, refB])
     XCTAssertNil(updatedAlpha.blockedReason)
@@ -10440,7 +10440,7 @@ final class ElarniTests: XCTestCase {
     let batchImpact = try model.previewPolicyImpact(mutations: [.deleteServer(refB), .deleteServer(refC)])
     XCTAssertTrue(batchImpact.hasImpact)
     XCTAssertEqual(batchImpact.affectedGroups.first(where: { $0.id == "g-alpha" })?.wouldEmptyGroup, true)
-    try model.deleteNodesWithResolution([nodeB, nodeC], expectedRevision: batchImpact.revision, resolution: .block)
+    try await model.deleteNodesWithResolution([nodeB, nodeC], expectedRevision: batchImpact.revision, resolution: .block)
     if case .custom("r-srv", _, _, .block) = model.routingPolicy(profileID: policyProf.id)?.rules.first(where: {
       if case .custom("r-srv", _, _, _) = $0 { return true }; return false
     }) {} else {
@@ -10453,13 +10453,455 @@ final class ElarniTests: XCTestCase {
     // Deleting emptied in-use group with .block rewrites referencing rule to .block and deletes group cleanly.
     let alphaDelImpact = try model.previewPolicyImpact(mutations: [.deleteGroup("g-alpha")])
     XCTAssertTrue(alphaDelImpact.hasImpact)
-    try model.deletePolicyGroupWithResolution(id: "g-alpha", expectedRevision: alphaDelImpact.revision, resolution: .block)
+    try await model.deletePolicyGroupWithResolution(id: "g-alpha", expectedRevision: alphaDelImpact.revision, resolution: .block)
     XCTAssertNil(model.policyGroupsList.first { $0.id == "g-alpha" })
     if case .custom("r-grp1", _, _, .block) = model.routingPolicy(profileID: policyProf.id)?.rules.first(where: {
       if case .custom("r-grp1", _, _, _) = $0 { return true }; return false
     }) {} else {
       XCTFail("deletePolicyGroupWithResolution(.block) did not rewrite r-grp1 to .block")
     }
+  }
+
+  // MARK: - PR 35A Round 1 Regression Tests (Findings 1–6)
+
+  /// Round 1 Findings 1 & 5:
+  /// - Cancelling group deletion keeps `PolicyGroupEditorState.snapshot.revision` pinned so Save conflicts on concurrent edits.
+  /// - Reloading after concurrent group deletion marks `deletedRemotely` / disables Save, and `saveEditedPolicyGroup` refuses recreation.
+  /// - Two empty groups in the catalog do not deadlock repairing one group, creating a profile, or performing combined profile edits.
+  @MainActor
+  func testPR35ARound1GroupDeleteCancelReloadAndMultipleEmptyGroupRepair() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-35a-r1-g-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let defaults = UserDefaults(suiteName: "elarni.ios.35a.r1.g.\(UUID().uuidString)")!
+    let model = IOSAppModel(storageDirectory: dir, userDefaults: defaults, watchesNetworkPath: false, policyGroupsEnabled: true)
+    await model.start()
+
+    let links = """
+    vless://11111111-1111-4000-8000-000000000001@198.51.100.51:443?encryption=none&security=tls&sni=g1.example.invalid&type=tcp#Node1
+    vless://22222222-2222-4000-8000-000000000002@198.51.100.52:443?encryption=none&security=tls&sni=g2.example.invalid&type=tcp#Node2
+    vless://33333333-3333-4000-8000-000000000003@198.51.100.53:443?encryption=none&security=tls&sni=g3.example.invalid&type=tcp#Node3
+    vless://44444444-4444-4000-8000-000000000004@198.51.100.54:443?encryption=none&security=tls&sni=g4.example.invalid&type=tcp#Node4
+    """
+    try await model.importInput(links)
+    let routeJSON = #"{"Name":"TwoEmptyBase","GlobalProxy":"true","RouteOrder":"block-proxy-direct","BlockSites":[],"DirectSites":[],"ProxySites":[],"BlockIp":[],"DirectIp":[],"ProxyIp":[]}"#
+    try await model.importInput(routeJSON)
+    model.reload()
+
+    let sub = try XCTUnwrap(model.subscriptions.first)
+    let n1 = try XCTUnwrap(sub.nodes.first { $0.name == "Node1" })
+    let n2 = try XCTUnwrap(sub.nodes.first { $0.name == "Node2" })
+    let n3 = try XCTUnwrap(sub.nodes.first { $0.name == "Node3" })
+    let n4 = try XCTUnwrap(sub.nodes.first { $0.name == "Node4" })
+    try await model.select(n4)
+    model.reload()
+
+    let ref1 = PolicyServerRef(subscriptionId: sub.id, nodeId: n1.id)
+    let ref2 = PolicyServerRef(subscriptionId: sub.id, nodeId: n2.id)
+    let ref3 = PolicyServerRef(subscriptionId: sub.id, nodeId: n3.id)
+
+    // Create g-edit at rev N and open PolicyGroupEditorState at rev N.
+    var gEdit = PolicyGroupDraft(newID: "g-edit")
+    gEdit.name = "OriginalGroup"
+    try gEdit.addMember(ref1, eligibility: .eligible)
+    try model.saveEditedPolicyGroup(gEdit, expectedRevision: model.coordinatedRevision)
+
+    let snapN = model.policyEditingSnapshot()
+    let loadedGroup = try XCTUnwrap(snapN.group(id: "g-edit"))
+    var editor = PolicyGroupEditorState(group: loadedGroup, snapshot: snapN)
+    editor.draft.name = "LocalEdit"
+
+    // Concurrent edit advances catalog to rev N+1.
+    var concurrent = PolicyGroupDraft(group: loadedGroup)
+    concurrent.name = "ConcurrentEdit"
+    try model.saveEditedPolicyGroup(concurrent, expectedRevision: snapN.revision)
+    XCTAssertGreaterThan(model.coordinatedRevision, snapN.revision)
+
+    // Finding 1a: Tapping Delete and cancelling MUST NOT advance editor.snapshot.revision!
+    let impact = try model.previewPolicyImpact(mutations: [.deleteGroup("g-edit")])
+    let action = editor.evaluateDelete(freshSnapshot: model.policyEditingSnapshot(), impact: impact)
+    if case .confirmUnused(let delRev) = action {
+      XCTAssertEqual(delRev, snapN.revision)
+    } else {
+      XCTFail("expected confirmUnused pinned to snapN.revision")
+    }
+    XCTAssertEqual(editor.snapshot.revision, snapN.revision, "cancelling delete must keep editor pinned to original loaded revision")
+    do {
+      try model.saveEditedPolicyGroup(editor.draft, expectedRevision: editor.snapshot.revision)
+      XCTFail("Save after cancelled delete bypassed revision protection")
+    } catch RoutingStoreError.policy(let err) {
+      XCTAssertEqual(err.code, "policy_revision_conflict")
+    }
+    XCTAssertEqual(model.policyGroupsList.first(where: { $0.id == "g-edit" })?.name, "ConcurrentEdit")
+
+    // Finding 1b: Concurrently deleting the group + Reloading marks deletedRemotely, disables Save, and model refuses recreation.
+    try await model.deletePolicyGroupWithResolution(id: "g-edit", expectedRevision: model.coordinatedRevision, resolution: nil)
+    editor.reloadAtomically(from: model.policyEditingSnapshot())
+    XCTAssertTrue(editor.deletedRemotely)
+    XCTAssertFalse(editor.canSave, "Reload after concurrent deletion must disable Save")
+    do {
+      try model.saveEditedPolicyGroup(editor.draft, expectedRevision: editor.snapshot.revision)
+      XCTFail("saveEditedPolicyGroup silently recreated a concurrently deleted group")
+    } catch RoutingStoreError.policy(let err) {
+      XCTAssertEqual(err.code, "policy_reference_missing")
+      XCTAssertEqual(err.reason, "groupDeleted")
+    }
+    XCTAssertNil(model.policyGroupsList.first { $0.id == "g-edit" })
+
+    // Finding 5: Two empty groups referenced by a profile must NOT deadlock repairing one group,
+    // creating a new profile, or saving a combined JSON + policy edit on another profile.
+    var g1 = PolicyGroupDraft(newID: "g-empty-1"); g1.name = "EmptyOne"
+    try g1.addMember(ref1, eligibility: .eligible)
+    try model.saveEditedPolicyGroup(g1, expectedRevision: model.coordinatedRevision)
+
+    var g2 = PolicyGroupDraft(newID: "g-empty-2"); g2.name = "EmptyTwo"
+    try g2.addMember(ref2, eligibility: .eligible)
+    try model.saveEditedPolicyGroup(g2, expectedRevision: model.coordinatedRevision)
+
+    let baseProf = try XCTUnwrap(model.routingProfiles.first { $0.name == "TwoEmptyBase" })
+    _ = try await model.saveRoutingProfile(
+      profileID: baseProf.id,
+      content: baseProf.json,
+      policy: RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-e1", domains: ["domain:e1.example.invalid"], ips: [], target: .group("g-empty-1")),
+        .custom(id: "r-e2", domains: ["domain:e2.example.invalid"], ips: [], target: .group("g-empty-2")),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ]),
+      expectedRevision: model.coordinatedRevision
+    )
+
+    // Delete [n1, n2] -> BOTH g-empty-1 and g-empty-2 become empty!
+    let batchImp = try model.previewPolicyImpact(mutations: [.deleteServer(ref1), .deleteServer(ref2)])
+    try await model.deleteNodesWithResolution([n1, n2], expectedRevision: batchImp.revision, resolution: .block)
+    XCTAssertTrue(model.policyGroupsList.first(where: { $0.id == "g-empty-1" })?.members.isEmpty == true)
+    XCTAssertTrue(model.policyGroupsList.first(where: { $0.id == "g-empty-2" })?.members.isEmpty == true)
+
+    // Repair g-empty-1 while g-empty-2 is STILL empty (and both are referenced by baseProf) -> MUST SUCCEED!
+    var repairG1 = PolicyGroupDraft(group: try XCTUnwrap(model.policyGroupsList.first { $0.id == "g-empty-1" }))
+    try repairG1.addMember(ref3, eligibility: .eligible)
+    try model.saveEditedPolicyGroup(repairG1, expectedRevision: model.coordinatedRevision)
+    XCTAssertEqual(model.policyGroupsList.first(where: { $0.id == "g-empty-1" })?.members.map(\.server), [ref3])
+
+    // Creating a new profile referencing g-empty-1 while g-empty-2 is still empty -> MUST SUCCEED!
+    let newProfJSON = #"{"Name":"SecondProfile","GlobalProxy":"true","RouteOrder":"block-proxy-direct","BlockSites":[],"DirectSites":["domain:a.example"],"ProxySites":[],"BlockIp":[],"DirectIp":[],"ProxyIp":[]}"#
+    let createdID = try await model.saveRoutingProfile(
+      profileID: nil,
+      content: newProfJSON,
+      policy: RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-new", domains: ["domain:new.example.invalid"], ips: [], target: .group("g-empty-1")),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ]),
+      expectedRevision: model.coordinatedRevision
+    )
+
+    // Combined JSON + policy edit on SecondProfile while g-empty-2 is still empty -> MUST SUCCEED!
+    let editedNewJSON = #"{"Name":"SecondProfile","GlobalProxy":"true","RouteOrder":"block-proxy-direct","BlockSites":[],"DirectSites":["domain:a.example","domain:b.example"],"ProxySites":[],"BlockIp":[],"DirectIp":[],"ProxyIp":[]}"#
+    _ = try await model.saveRoutingProfile(
+      profileID: createdID,
+      content: editedNewJSON,
+      policy: RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-new", domains: ["domain:new.example.invalid"], ips: [], target: .group("g-empty-1")),
+        .custom(id: "r-new2", domains: ["domain:new2.example.invalid"], ips: [], target: .server(ref3)),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ]),
+      expectedRevision: model.coordinatedRevision
+    )
+
+    // Referencing the STILL-empty g-empty-2 from SecondProfile MUST still be refused (`policy_group_empty`)!
+    do {
+      _ = try await model.saveRoutingProfile(
+        profileID: createdID,
+        content: editedNewJSON,
+        policy: RoutingPolicyDocument(rules: [
+          .builtin(action: "block"),
+          .custom(id: "r-bad", domains: ["domain:bad.example.invalid"], ips: [], target: .group("g-empty-2")),
+          .builtin(action: "proxy"),
+          .builtin(action: "direct"),
+        ]),
+        expectedRevision: model.coordinatedRevision
+      )
+      XCTFail("referencing an empty group in userEdit should still be rejected")
+    } catch RoutingStoreError.policy(let err) {
+      XCTAssertEqual(err.code, "policy_group_empty")
+    }
+  }
+
+  /// Round 1 Findings 2, 3, 4 & 6:
+  /// - Combined profile save publishes ONCE without intermediate configuration; policy-only save syncs tunnel; sync failure rolls back completely.
+  /// - Group, single-server, batch-server, and subscription delete resolutions roll back completely on failed deletion or failed tunnel sync.
+  /// - Repairing one unavailable rule preserves another rule's pending `.identityChanged` confirmation & evidence intact.
+  /// - Raw JSON save adding a non-DNS managed source onto an unassigned 128-rule policy profile fails closed with catalog untouched.
+  @MainActor
+  func testPR35ARound1AtomicSavesDeleteRollbackPendingIdentityAndRawJSONAdmission() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-35a-r1-tx-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let defaults = UserDefaults(suiteName: "elarni.ios.35a.r1.tx.\(UUID().uuidString)")!
+    let model = IOSAppModel(storageDirectory: dir, userDefaults: defaults, watchesNetworkPath: false, policyGroupsEnabled: true)
+    await model.start()
+
+    let localLinks = """
+    vless://11111111-1111-4000-8000-000000000001@198.51.100.61:443?encryption=none&security=tls&sni=tx1.example.invalid&type=tcp#TxMain
+    vless://22222222-2222-4000-8000-000000000002@198.51.100.62:443?encryption=none&security=tls&sni=tx2.example.invalid&type=tcp#TxA
+    vless://33333333-3333-4000-8000-000000000003@198.51.100.63:443?encryption=none&security=tls&sni=tx3.example.invalid&type=tcp#TxB
+    vless://44444444-4444-4000-8000-000000000004@198.51.100.64:443?encryption=none&security=tls&sni=tx4.example.invalid&type=tcp#TxC
+    """
+    try await model.importInput(localLinks)
+
+    let sub2Feed = try IOSAssetFixtureServer { _ in
+      .data(Data("""
+      #profile-title: RemoteTwo
+      vless://55555555-5555-4000-8000-000000000005@198.51.100.65:443?encryption=none&security=tls&sni=txr.example.invalid&type=tcp#TxRemote
+      """.utf8))
+    }
+    defer { sub2Feed.stop() }
+    let sub2ID = try model.addSubscription("http://127.0.0.1:\(sub2Feed.port)/remote-two")
+    try await model.refresh(sub2ID, explicitImport: true)
+    while let c = model.approval?.challenge { try await model.refresh(sub2ID, challenge: c, explicitImport: true) }
+
+    let baseJSON = #"{"Name":"TxProfile","GlobalProxy":"true","RouteOrder":"block-proxy-direct","BlockSites":[],"DirectSites":["domain:init.example"],"ProxySites":[],"BlockIp":[],"DirectIp":[],"ProxyIp":[]}"#
+    try await model.importInput(baseJSON)
+    model.reload()
+
+    let localSub = try XCTUnwrap(model.subscriptions.first { $0.id != sub2ID })
+    let mainNode = try XCTUnwrap(localSub.nodes.first { $0.name == "TxMain" })
+    let nodeA = try XCTUnwrap(localSub.nodes.first { $0.name == "TxA" })
+    let nodeB = try XCTUnwrap(localSub.nodes.first { $0.name == "TxB" })
+    let nodeC = try XCTUnwrap(localSub.nodes.first { $0.name == "TxC" })
+    let remoteSub = try XCTUnwrap(model.subscriptions.first { $0.id == sub2ID })
+    let remoteNode = try XCTUnwrap(remoteSub.nodes.first)
+    let refA = PolicyServerRef(subscriptionId: localSub.id, nodeId: nodeA.id)
+    let refB = PolicyServerRef(subscriptionId: localSub.id, nodeId: nodeB.id)
+    let refC = PolicyServerRef(subscriptionId: localSub.id, nodeId: nodeC.id)
+    let refR = PolicyServerRef(subscriptionId: remoteSub.id, nodeId: remoteNode.id)
+    let prof = try XCTUnwrap(model.routingProfiles.first { $0.name == "TxProfile" })
+
+    try await model.select(mainNode)
+    try await model.editRouting { _ = try $0.assign(subscriptionID: localSub.id, profileID: prof.id) }
+    model.reload()
+
+    var gRoll = PolicyGroupDraft(newID: "g-roll"); gRoll.name = "RollGroup"
+    try gRoll.addMember(refA, eligibility: .eligible)
+    try model.saveEditedPolicyGroup(gRoll, expectedRevision: model.coordinatedRevision)
+
+    // Attach connected FixtureTunnel so every save & delete synchronizes against a live tunnel fixture.
+    let initialPlan = try await model.makePlan(nodeID: mainNode.id)
+    let tunnel = FixtureTunnel(plan: initialPlan)
+    model.vpn.manager = tunnel
+    tunnel.session.running = Data(SHA256.hash(data: initialPlan)).base64EncodedString()
+    try await model.vpn.refreshProvider()
+    defer { model.vpn.manager = nil }
+
+    // --- Finding 2a: Combined JSON + policy save publishes ONCE (no intermediate config) under single expectedRevision ---
+    let combinedJSON = #"{"Name":"TxProfile","GlobalProxy":"true","RouteOrder":"block-proxy-direct","BlockSites":[],"DirectSites":["domain:init.example","domain:combined.example"],"ProxySites":[],"BlockIp":[],"DirectIp":[],"ProxyIp":[]}"#
+    let combinedPolicy = RoutingPolicyDocument(rules: [
+      .builtin(action: "block"),
+      .custom(id: "r-a", domains: ["domain:r-a.example.invalid"], ips: [], target: .server(refA)),
+      .custom(id: "r-g", domains: ["domain:r-g.example.invalid"], ips: [], target: .group("g-roll")),
+      .custom(id: "r-rem", domains: ["domain:r-rem.example.invalid"], ips: [], target: .server(refR)),
+      .builtin(action: "proxy"),
+      .builtin(action: "direct"),
+    ])
+    let revBeforeCombined = model.coordinatedRevision
+    let switchesBeforeCombined = tunnel.session.switches
+    _ = try await model.saveRoutingProfile(
+      profileID: prof.id,
+      content: combinedJSON,
+      policy: combinedPolicy,
+      expectedRevision: revBeforeCombined
+    )
+    XCTAssertEqual(tunnel.session.switches, switchesBeforeCombined + 1, "combined save must publish ONCE with zero intermediate publication")
+    XCTAssertEqual(model.coordinatedRevision, revBeforeCombined + 1, "combined save must advance revision atomically by 1")
+
+    // --- Finding 2b: Policy-only save MUST synchronize the tunnel ---
+    let policyOnlyDoc = RoutingPolicyDocument(rules: [
+      .builtin(action: "block"),
+      .custom(id: "r-a", domains: ["domain:r-a.example.invalid"], ips: [], target: .server(refB)),
+      .custom(id: "r-g", domains: ["domain:r-g.example.invalid"], ips: [], target: .group("g-roll")),
+      .custom(id: "r-rem", domains: ["domain:r-rem.example.invalid"], ips: [], target: .server(refR)),
+      .builtin(action: "proxy"),
+      .builtin(action: "direct"),
+    ])
+    let switchesBeforePolicyOnly = tunnel.session.switches
+    _ = try await model.saveRoutingProfile(
+      profileID: prof.id,
+      content: combinedJSON,
+      policy: policyOnlyDoc,
+      expectedRevision: model.coordinatedRevision
+    )
+    XCTAssertEqual(tunnel.session.switches, switchesBeforePolicyOnly + 1, "policy-only save must synchronize the active tunnel")
+
+    // --- Finding 2c: Combined save failure rolls back BOTH JSON and policy completely ---
+    let routingFileURL = dir.appendingPathComponent("Routing/routing-v1.json")
+    let revBeforeFailedSave = model.coordinatedRevision
+    let jsonBeforeFailedSave = try XCTUnwrap(model.routingProfiles.first { $0.id == prof.id }?.json)
+    let policyBeforeFailedSave = model.routingPolicy(profileID: prof.id)
+    tunnel.session.reply = "rejected"
+    let failedCombinedJSON = #"{"Name":"TxProfile","GlobalProxy":"true","RouteOrder":"block-proxy-direct","BlockSites":[],"DirectSites":["domain:should-rollback.example"],"ProxySites":[],"BlockIp":[],"DirectIp":[],"ProxyIp":[]}"#
+    let failedCombinedPolicy = RoutingPolicyDocument(rules: [
+      .builtin(action: "block"),
+      .custom(id: "r-a", domains: ["domain:r-a.example.invalid"], ips: [], target: .server(refC)),
+      .custom(id: "r-g", domains: ["domain:r-g.example.invalid"], ips: [], target: .group("g-roll")),
+      .custom(id: "r-rem", domains: ["domain:r-rem.example.invalid"], ips: [], target: .server(refR)),
+      .builtin(action: "proxy"),
+      .builtin(action: "direct"),
+    ])
+    do {
+      _ = try await model.saveRoutingProfile(
+        profileID: prof.id,
+        content: failedCombinedJSON,
+        policy: failedCombinedPolicy,
+        expectedRevision: revBeforeFailedSave
+      )
+      XCTFail("combined save should have failed when tunnel switch was rejected")
+    } catch {}
+    XCTAssertEqual(model.coordinatedRevision, revBeforeFailedSave)
+    XCTAssertEqual(model.routingProfiles.first { $0.id == prof.id }?.json, jsonBeforeFailedSave)
+    XCTAssertEqual(model.routingPolicy(profileID: prof.id), policyBeforeFailedSave)
+
+    // --- Finding 3: Delete resolutions roll back completely on failed tunnel sync & failed deletion ---
+    // 3a. Group delete with replacement fails on rejected tunnel sync -> neither profile rewrite nor group deletion survives.
+    do {
+      try await model.deletePolicyGroupWithResolution(
+        id: "g-roll",
+        expectedRevision: model.coordinatedRevision,
+        resolution: .replaceWithServer(refC)
+      )
+      XCTFail("group deletion should fail on rejected tunnel sync")
+    } catch {}
+    XCTAssertEqual(model.coordinatedRevision, revBeforeFailedSave)
+    XCTAssertNotNil(model.policyGroupsList.first { $0.id == "g-roll" })
+    XCTAssertEqual(model.routingPolicy(profileID: prof.id), policyBeforeFailedSave)
+
+    // 3b. Single-server delete with replacement fails on rejected tunnel sync -> group, profile, and server all roll back.
+    do {
+      try await model.deleteServerWithResolution(
+        nodeA,
+        expectedRevision: model.coordinatedRevision,
+        resolution: .replaceWithServer(refC)
+      )
+      XCTFail("server deletion should fail on rejected tunnel sync")
+    } catch {}
+    XCTAssertEqual(model.coordinatedRevision, revBeforeFailedSave)
+    XCTAssertEqual(model.policyGroupsList.first(where: { $0.id == "g-roll" })?.members.map(\.server), [refA])
+    XCTAssertTrue(model.nodes.contains(where: { $0.id == nodeA.id }))
+    XCTAssertEqual(model.routingPolicy(profileID: prof.id), policyBeforeFailedSave)
+
+    // 3c. Subscription delete with replacement fails on rejected tunnel sync -> rules and subscription roll back completely.
+    do {
+      try await model.deleteSubscriptionWithResolution(
+        remoteSub,
+        expectedRevision: model.coordinatedRevision,
+        resolution: .replaceWithServer(refC)
+      )
+      XCTFail("subscription deletion should fail on rejected tunnel sync")
+    } catch {}
+    XCTAssertEqual(model.coordinatedRevision, revBeforeFailedSave)
+    XCTAssertNotNil(model.subscriptions.first { $0.id == sub2ID })
+    XCTAssertEqual(model.routingPolicy(profileID: prof.id), policyBeforeFailedSave)
+
+    // 3d. Synchronous deletion precondition failure (deleting selected node + referenced node in batch) leaves zero rewrites!
+    tunnel.session.reply = "switched"
+    do {
+      try await model.deleteNodesWithResolution(
+        [mainNode, nodeA],
+        expectedRevision: model.coordinatedRevision,
+        resolution: .replaceWithServer(refC)
+      )
+      XCTFail("deleting batch containing selectedNode must fail")
+    } catch {}
+    XCTAssertEqual(model.coordinatedRevision, revBeforeFailedSave)
+    XCTAssertEqual(model.policyGroupsList.first(where: { $0.id == "g-roll" })?.members.map(\.server), [refA])
+    XCTAssertEqual(model.routingPolicy(profileID: prof.id), policyBeforeFailedSave)
+
+    // Disconnect fixture tunnel before testing Finding 4 & Finding 6 offline catalog operations.
+    tunnel.session.fixtureStatus = .disconnected
+    try await model.vpn.refreshProvider()
+
+    // --- Finding 4: Repairing one unavailable rule preserves another rule's pending `.identityChanged` confirmation & evidence ---
+    let editedBJSON = #"{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"203.0.113.88","port":443,"users":[{"id":"88888888-1111-4000-8000-000000000088","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"changed-b.example.invalid"}}}]}"#
+    try await model.replaceNodeConfig(nodeB, text: editedBJSON)
+    model.reload()
+    // Also remove remoteSub with approvedImpact=true (without rewriting r-rem) so r-rem becomes .unavailable(.missing)
+    // while r-a stays .unavailable(.identityChanged) with a pending confirmation!
+    try await model.delete(remoteSub, expectedRevision: model.coordinatedRevision, approvedImpact: true)
+    model.reload()
+
+    let snapWithBoth = model.policyEditingSnapshot()
+    let pendingForRA = try XCTUnwrap(snapWithBoth.pendingIdentityItems.first {
+      if case .customRule(prof.id, "r-a") = $0.locator { return true }
+      return false
+    })
+    let missingForRRem = try XCTUnwrap(snapWithBoth.unavailableRules.first {
+      $0.profileID == prof.id && $0.ruleID == "r-rem" && $0.reason == .missing
+    })
+    // Repair ONLY r-rem!
+    try model.repairUnavailableRule(
+      profileID: missingForRRem.profileID,
+      ruleKind: missingForRRem.ruleKind,
+      ruleID: missingForRRem.ruleID,
+      replacement: .server(refC),
+      expectedRevision: snapWithBoth.revision
+    )
+    let snapAfterRepair = model.policyEditingSnapshot()
+    let preservedPending = try XCTUnwrap(snapAfterRepair.pendingIdentityItems.first {
+      if case .customRule(prof.id, "r-a") = $0.locator { return true }
+      return false
+    }, "repairing r-rem MUST NOT wipe r-a's pending identity confirmation or evidence")
+    XCTAssertEqual(preservedPending.candidateServer, pendingForRA.candidateServer)
+    XCTAssertEqual(preservedPending.candidateIdentityDigest, pendingForRA.candidateIdentityDigest)
+    XCTAssertEqual(preservedPending.previousLabel, pendingForRA.previousLabel)
+    // Accepting the preserved pending confirmation still restores r-a cleanly!
+    _ = try model.confirmRoutingTarget(PolicyIdentityConfirmation(
+      locator: preservedPending.locator,
+      expectedRevision: snapAfterRepair.revision,
+      candidateServer: preservedPending.candidateServer,
+      candidateIdentityDigest: preservedPending.candidateIdentityDigest,
+      decision: .acceptCandidate
+    ))
+    if case .custom("r-a", _, _, .server(refB)) = model.routingPolicy(profileID: prof.id)?.rules.first(where: {
+      if case .custom("r-a", _, _, _) = $0 { return true }; return false
+    }) {} else {
+      XCTFail("accepting preserved pending confirmation did not restore r-a")
+    }
+
+    // --- Finding 6: Raw JSON save on an UNASSIGNED 128-rule policy profile fails closed on 129th managed source ---
+    let unassignedJSON = #"{"Name":"Unassigned128","GlobalProxy":"true","RouteOrder":"block-proxy-direct","BlockSites":[],"DirectSites":[],"ProxySites":[],"BlockIp":[],"DirectIp":[],"ProxyIp":[]}"#
+    var rules128: [PolicyRule] = [.builtin(action: "block")]
+    for i in 1...125 {
+      rules128.append(.custom(id: "r-\(i)", domains: ["domain:u\(i).example.invalid"], ips: [], target: .server(refC)))
+    }
+    rules128.append(.builtin(action: "proxy"))
+    rules128.append(.builtin(action: "direct"))
+    XCTAssertEqual(rules128.count, 128)
+    let unassignedID = try await model.saveRoutingProfile(
+      profileID: nil,
+      content: unassignedJSON,
+      policy: RoutingPolicyDocument(rules: rules128),
+      expectedRevision: model.coordinatedRevision
+    )
+    // Confirm it is NOT assigned to any subscription.
+    XCTAssertFalse(model.policyEditingSnapshot().assignments.values.contains(unassignedID))
+    let revBefore129 = model.coordinatedRevision
+    let diskBefore129 = try Data(contentsOf: routingFileURL)
+    let rawJSONWith129th = #"{"Name":"Unassigned128","GlobalProxy":"true","RouteOrder":"block-proxy-direct","BlockSites":[],"DirectSites":[],"ProxySites":[],"BlockIp":[],"DirectIp":[],"ProxyIp":[],"ManagedSources":[{"id":"m-129","url":"https://lists.example/overflow.txt","destination":"proxy","matchMode":"subdomains"}]}"#
+    do {
+      try await model.saveRoutingProfileJSON(
+        profileID: unassignedID,
+        content: rawJSONWith129th,
+        expectedRevision: revBefore129
+      )
+      XCTFail("raw JSON save bypassed 128-rule policy admission on an unassigned profile")
+    } catch RoutingStoreError.policy(let err) {
+      XCTAssertTrue(err.code == "policy_invalid" || err.code == "policy_budget_exceeded", "unexpected policy error: \(err.code)")
+    }
+    XCTAssertEqual(model.coordinatedRevision, revBefore129)
+    XCTAssertEqual(model.routingPolicy(profileID: unassignedID)?.rules.count, 128)
+    XCTAssertEqual(try Data(contentsOf: routingFileURL), diskBefore129, "refused raw JSON save must leave catalog untouched")
   }
 }
 

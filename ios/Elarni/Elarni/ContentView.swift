@@ -898,7 +898,7 @@ struct ServerDetailView: View {
         if let node = model.nodes.first(where: { $0.id == nodeID }) {
           let expected = deleteRevision
           model.launch {
-            try model.deleteServerWithResolution(node, expectedRevision: expected, resolution: nil)
+            try await model.deleteServerWithResolution(node, expectedRevision: expected, resolution: nil)
             dismiss()
           }
         }
@@ -919,7 +919,7 @@ struct ServerDetailView: View {
           excludedGroupIDs: [],
           allowGroupTargetReplacement: false
         ) { expectedRevision, resolution in
-          try model.deleteServerWithResolution(pending.node, expectedRevision: expectedRevision, resolution: resolution)
+          try await model.deleteServerWithResolution(pending.node, expectedRevision: expectedRevision, resolution: resolution)
           deleteImpact = nil
           dismiss()
         } reloadImpact: {
