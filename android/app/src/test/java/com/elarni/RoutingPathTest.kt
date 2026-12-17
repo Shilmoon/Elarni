@@ -1262,6 +1262,20 @@ class RoutingPathTest {
             assertThrows(AppFailure::class.java) {
                 Repository.verifyLivePolicyCheckGeneration(null, "grp-media-88", parsedCheckGuards)
             }.code)
+
+        // Fresh native read overrides a stale cached snapshot (cache still gen 3, native advanced to gen 4).
+        val freshGen4 = JSONObject(liveRaw.toString()).apply {
+            getJSONArray("groups").getJSONObject(0).put("generation", 4L)
+        }
+        var freshReadCalls = 0
+        assertEquals(PolicyRouting.ERR_REVISION_CONFLICT,
+            assertThrows(AppFailure::class.java) {
+                Repository.verifyFreshLivePolicyCheckGeneration("grp-media-88", parsedCheckGuards) {
+                    freshReadCalls++
+                    freshGen4
+                }
+            }.code)
+        assertEquals("Must unconditionally read fresh native snapshot before verification", 1, freshReadCalls)
     }
 
     @Test fun finding5_prepareBackupCatalogStripsNullsFromImportedXrayConfigsForV2Backup() {

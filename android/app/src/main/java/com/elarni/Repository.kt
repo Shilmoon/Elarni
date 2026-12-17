@@ -823,9 +823,18 @@ class Repository(private val app: ElarniApplication) {
         }
 
         /**
-         * Verifies Android-side `expectedGroupGeneration` (plus session and revision) against the current
-         * live snapshot before invoking native `checkPolicyGroup`, rejecting stale or missing generations.
+         * Reads the authoritative live snapshot from [readFresh] (never relying on an asynchronously
+         * cached snapshot) and verifies Android-side `expectedGroupGeneration` plus session and revision.
          */
+        internal fun verifyFreshLivePolicyCheckGeneration(
+            groupId: String,
+            guards: LivePolicyCheckGuards,
+            readFresh: () -> JSONObject,
+        ): JSONObject {
+            val freshSnap = readFresh()
+            verifyLivePolicyCheckGeneration(freshSnap, groupId, guards)
+            return freshSnap
+        }
         internal fun verifyLivePolicyCheckGeneration(
             liveSnapshotRaw: JSONObject?,
             groupId: String,
@@ -1930,8 +1939,7 @@ class Repository(private val app: ElarniApplication) {
                 val groupId = args.string("groupId").ifEmpty { id }
                 if (groupId.isEmpty()) throw AppFailure("invalid_input")
                 val guards = requireLivePolicyCheckGuards(args)
-                val currentSnap = engine.policyGroupsSnapshot ?: engine.readPolicyGroups()
-                verifyLivePolicyCheckGeneration(currentSnap, groupId, guards)
+                verifyFreshLivePolicyCheckGeneration(groupId, guards) { engine.readPolicyGroups() }
                 val snap = engine.checkPolicyGroup(groupId, guards.session, guards.expectedRevision)
                 val rev = snap.optLong("revision", 0L)
                 mutable.update { it.copy(
