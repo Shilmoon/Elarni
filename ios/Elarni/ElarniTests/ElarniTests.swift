@@ -10903,6 +10903,296 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(model.routingPolicy(profileID: unassignedID)?.rules.count, 128)
     XCTAssertEqual(try Data(contentsOf: routingFileURL), diskBefore129, "refused raw JSON save must leave catalog untouched")
   }
+
+  /// Round 2 pinning test covering:
+  /// - Non-empty blocked manual `select` groups (surviving member, `selectedMemberId == nil`, `blockedReason != nil`)
+  ///   never deadlock repairing another blocked group or editing unrelated profiles, while referencing a blocked group is refused.
+  /// - Coordinated routing publication advances `coordinatedRevision` before `synchronize()` so the installed `TunnelPlan`
+  ///   and `policyRevisionHistory` carry the new committed revision and slot mapping, and rejected switches roll back history.
+  /// - Filtering repair-blocked groups for `userEdit` still enforces the full 128-group catalog limit (`catalog.groups`) via Rust.
+  @MainActor
+  func testPR35ARound2NonEmptyBlockedGroupsInstalledPlanRevisionAndCatalogCap() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-35a-r2-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let defaults = UserDefaults(suiteName: "elarni.ios.35a.r2.\(UUID().uuidString)")!
+    let model = IOSAppModel(storageDirectory: dir, userDefaults: defaults, watchesNetworkPath: false, policyGroupsEnabled: true)
+    await model.start()
+
+    let links = """
+    vless://11111111-2222-4000-8000-000000000001@198.51.100.81:443?encryption=none&security=tls&sni=r2main.example.invalid&type=tcp#R2Main
+    vless://22222222-2222-4000-8000-000000000002@198.51.100.82:443?encryption=none&security=tls&sni=r2sela.example.invalid&type=tcp#R2SelA
+    vless://33333333-2222-4000-8000-000000000003@198.51.100.83:443?encryption=none&security=tls&sni=r2selb.example.invalid&type=tcp#R2SelB
+    vless://44444444-2222-4000-8000-000000000004@198.51.100.84:443?encryption=none&security=tls&sni=r2keep.example.invalid&type=tcp#R2Keep
+    vless://55555555-2222-4000-8000-000000000005@198.51.100.85:443?encryption=none&security=tls&sni=r2alt.example.invalid&type=tcp#R2Alt
+    """
+    try await model.importInput(links)
+    let routeJSON = #"{"Name":"R2Profile","GlobalProxy":"true","RouteOrder":"block-proxy-direct","BlockSites":[],"DirectSites":[],"ProxySites":[],"BlockIp":[],"DirectIp":[],"ProxyIp":[]}"#
+    try await model.importInput(routeJSON)
+    model.reload()
+
+    let sub = try XCTUnwrap(model.subscriptions.first)
+    let mainNode = try XCTUnwrap(sub.nodes.first { $0.name == "R2Main" })
+    let selANode = try XCTUnwrap(sub.nodes.first { $0.name == "R2SelA" })
+    let selBNode = try XCTUnwrap(sub.nodes.first { $0.name == "R2SelB" })
+    let keepNode = try XCTUnwrap(sub.nodes.first { $0.name == "R2Keep" })
+    let altNode = try XCTUnwrap(sub.nodes.first { $0.name == "R2Alt" })
+    let prof = try XCTUnwrap(model.routingProfiles.first { $0.name == "R2Profile" })
+
+    let refSelA = PolicyServerRef(subscriptionId: sub.id, nodeId: selANode.id)
+    let refSelB = PolicyServerRef(subscriptionId: sub.id, nodeId: selBNode.id)
+    let refKeep = PolicyServerRef(subscriptionId: sub.id, nodeId: keepNode.id)
+    let refAlt = PolicyServerRef(subscriptionId: sub.id, nodeId: altNode.id)
+
+    try await model.select(mainNode)
+    try await model.editRouting { _ = try $0.assign(subscriptionID: sub.id, profileID: prof.id) }
+    model.reload()
+
+    // --- 1. Two non-empty blocked manual groups (selected member deleted, surviving member kept) ---
+    var gManual1 = PolicyGroupDraft(newID: "g-manual-1")
+    gManual1.name = "ManualOne"
+    gManual1.strategy = .select
+    try gManual1.addMember(refSelA, eligibility: .eligible)
+    try gManual1.addMember(refKeep, eligibility: .eligible)
+    gManual1.selectedMemberId = gManual1.members.first?.id
+    try model.saveEditedPolicyGroup(gManual1, expectedRevision: model.coordinatedRevision)
+
+    var gManual2 = PolicyGroupDraft(newID: "g-manual-2")
+    gManual2.name = "ManualTwo"
+    gManual2.strategy = .select
+    try gManual2.addMember(refSelB, eligibility: .eligible)
+    try gManual2.addMember(refKeep, eligibility: .eligible)
+    gManual2.selectedMemberId = gManual2.members.first?.id
+    try model.saveEditedPolicyGroup(gManual2, expectedRevision: model.coordinatedRevision)
+
+    // Delete both selected members with approvedImpact=true so both groups remain non-empty (1 surviving member)
+    // yet carry `selectedMemberId == nil` and `blockedReason == .missing`.
+    try model.deleteNodes([selANode, selBNode], expectedRevision: model.coordinatedRevision, approvedImpact: true)
+    model.reload()
+
+    let blocked1 = try XCTUnwrap(model.policyGroupsList.first { $0.id == "g-manual-1" })
+    let blocked2 = try XCTUnwrap(model.policyGroupsList.first { $0.id == "g-manual-2" })
+    XCTAssertEqual(blocked1.members.count, 1)
+    XCTAssertEqual(blocked2.members.count, 1)
+    XCTAssertNil(blocked1.selectedMemberId)
+    XCTAssertNil(blocked2.selectedMemberId)
+    XCTAssertNotNil(blocked1.blockedReason)
+    XCTAssertNotNil(blocked2.blockedReason)
+
+    // Repair g-manual-1 while g-manual-2 remains a non-empty blocked manual group -> MUST SUCCEED.
+    var repair1 = PolicyGroupDraft(group: blocked1)
+    repair1.selectedMemberId = repair1.members.first?.id
+    repair1.blockedReason = nil
+    try model.saveEditedPolicyGroup(repair1, expectedRevision: model.coordinatedRevision)
+    model.reload()
+    let repaired1 = try XCTUnwrap(model.policyGroupsList.first { $0.id == "g-manual-1" })
+    XCTAssertNil(repaired1.blockedReason)
+    XCTAssertEqual(repaired1.selectedMemberId, repaired1.members.first?.id)
+
+    // Also create a second healthy group g-alt for revision-transition slot assertions below.
+    var gAlt = PolicyGroupDraft(newID: "g-alt")
+    gAlt.name = "AltGroup"
+    gAlt.strategy = .select
+    try gAlt.addMember(refAlt, eligibility: .eligible)
+    try model.saveEditedPolicyGroup(gAlt, expectedRevision: model.coordinatedRevision)
+
+    // Editing an unrelated profile referencing healthy g-manual-1 while g-manual-2 is STILL blocked -> MUST SUCCEED.
+    let policyUsingManual1 = RoutingPolicyDocument(rules: [
+      .builtin(action: "block"),
+      .custom(id: "r-grp", domains: ["domain:r2grp.example.invalid"], ips: [], target: .group("g-manual-1")),
+      .builtin(action: "proxy"),
+      .builtin(action: "direct"),
+    ])
+    _ = try await model.saveRoutingProfile(
+      profileID: prof.id,
+      content: routeJSON,
+      policy: policyUsingManual1,
+      expectedRevision: model.coordinatedRevision
+    )
+
+    // Directly referencing the still-blocked non-empty manual group g-manual-2 in a new edit -> MUST FAIL.
+    let policyUsingBlocked2 = RoutingPolicyDocument(rules: [
+      .builtin(action: "block"),
+      .custom(id: "r-grp", domains: ["domain:r2grp.example.invalid"], ips: [], target: .group("g-manual-2")),
+      .builtin(action: "proxy"),
+      .builtin(action: "direct"),
+    ])
+    do {
+      _ = try await model.saveRoutingProfile(
+        profileID: prof.id,
+        content: routeJSON,
+        policy: policyUsingBlocked2,
+        expectedRevision: model.coordinatedRevision
+      )
+      XCTFail("userEdit must reject directly referencing a non-empty blocked manual group")
+    } catch RoutingStoreError.policy(let err) {
+      XCTAssertEqual(err.code, "policy_invalid")
+    }
+
+    // --- 2. Connected coordinated publication installs the NEW revision & slot mapping in TunnelPlan & history ---
+    let plan0Data = try await model.makePlan(nodeID: mainNode.id)
+    let rev0 = model.coordinatedRevision
+    let plan0 = try TunnelPlanEnvelope(payload: plan0Data, digest: Data(SHA256.hash(data: plan0Data))).validatedPlan(budget: .ios)
+    XCTAssertEqual(plan0.policy?.revision, rev0)
+    XCTAssertEqual(model.policyRevisionHistory.mapping(for: rev0)?.groupsBySlot[0]?.groupID, "g-manual-1")
+
+    let tunnel = FixtureTunnel(plan: plan0Data)
+    model.vpn.manager = tunnel
+    tunnel.session.running = Data(SHA256.hash(data: plan0Data)).base64EncodedString()
+    try await model.vpn.refreshProvider()
+    defer { model.vpn.manager = nil }
+
+    // Policy-only save changing the rule target from g-manual-1 -> g-alt while connected.
+    let policyUsingAlt = RoutingPolicyDocument(rules: [
+      .builtin(action: "block"),
+      .custom(id: "r-grp", domains: ["domain:r2grp.example.invalid"], ips: [], target: .group("g-alt")),
+      .builtin(action: "proxy"),
+      .builtin(action: "direct"),
+    ])
+    _ = try await model.saveRoutingProfile(
+      profileID: prof.id,
+      content: routeJSON,
+      policy: policyUsingAlt,
+      expectedRevision: rev0
+    )
+    let rev1 = rev0 + 1
+    XCTAssertEqual(model.coordinatedRevision, rev1)
+    let plan1Data = try XCTUnwrap(model.vpn.savedPlan)
+    let plan1 = try TunnelPlanEnvelope(payload: plan1Data, digest: Data(SHA256.hash(data: plan1Data))).validatedPlan(budget: .ios)
+    XCTAssertEqual(plan1.policy?.revision, rev1, "installed tunnel plan must carry the new committed revision")
+    XCTAssertEqual(model.policyRevisionHistory.mapping(for: rev1)?.groupsBySlot[0]?.groupID, "g-alt",
+                   "policyRevisionHistory must record new slot assignment under the new revision")
+    XCTAssertEqual(model.policyRevisionHistory.mapping(for: rev0)?.groupsBySlot[0]?.groupID, "g-manual-1",
+                   "prior revision mapping must stay immutable")
+
+    // Rejected tunnel switch must roll back coordinatedRevision AND must not poison policyRevisionHistory[rev1 + 1].
+    tunnel.session.reply = "rejected"
+    do {
+      _ = try await model.saveRoutingProfile(
+        profileID: prof.id,
+        content: routeJSON,
+        policy: policyUsingManual1,
+        expectedRevision: rev1
+      )
+      XCTFail("rejected tunnel switch should fail")
+    } catch {}
+    XCTAssertEqual(model.coordinatedRevision, rev1)
+    XCTAssertNil(model.policyRevisionHistory.mapping(for: rev1 + 1),
+                 "aborted revision must not poison policyRevisionHistory before a subsequent commit")
+
+    // Now delete g-alt with replacement -> g-manual-1 while connected; installed plan & history must use rev2 = rev1 + 1.
+    tunnel.session.reply = "switched"
+    try await model.deletePolicyGroupWithResolution(
+      id: "g-alt",
+      expectedRevision: rev1,
+      resolution: .replaceWithTarget(.group("g-manual-1"))
+    )
+    let rev2 = rev1 + 1
+    XCTAssertEqual(model.coordinatedRevision, rev2)
+    let plan2Data = try XCTUnwrap(model.vpn.savedPlan)
+    let plan2 = try TunnelPlanEnvelope(payload: plan2Data, digest: Data(SHA256.hash(data: plan2Data))).validatedPlan(budget: .ios)
+    XCTAssertEqual(plan2.policy?.revision, rev2, "group-delete tunnel plan must carry the new committed revision")
+    XCTAssertEqual(model.policyRevisionHistory.mapping(for: rev2)?.groupsBySlot[0]?.groupID, "g-manual-1",
+                   "policyRevisionHistory must map rev2 to the surviving replacement group")
+
+    // --- 3. Shared store 128-group catalog limit cannot be bypassed when an empty/blocked group exists ---
+    let capDir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-35a-r2-cap-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: capDir) }
+    var capSecrets: [String: Data] = [:]
+    let capStore = try SubscriptionStore(
+      directory: capDir,
+      routing: RoutingStore(directory: capDir.appendingPathComponent("Routing")),
+      secretAccess: SubscriptionSecretAccess(
+        add: { attrs, _ in
+          guard let acct = (attrs as NSDictionary)[kSecAttrAccount] as? String,
+                let data = (attrs as NSDictionary)[kSecValueData] as? Data else { return errSecParam }
+          capSecrets[acct] = data
+          return errSecSuccess
+        },
+        copy: { query, out in
+          guard let acct = (query as NSDictionary)[kSecAttrAccount] as? String,
+                let data = capSecrets[acct] else { return errSecItemNotFound }
+          out?.pointee = data as CFData
+          return errSecSuccess
+        },
+        update: { query, update in
+          guard let acct = (query as NSDictionary)[kSecAttrAccount] as? String,
+                let data = (update as NSDictionary)[kSecValueData] as? Data else { return errSecItemNotFound }
+          capSecrets[acct] = data
+          return errSecSuccess
+        },
+        delete: { query in
+          guard let acct = (query as NSDictionary)[kSecAttrAccount] as? String else { return errSecItemNotFound }
+          return capSecrets.removeValue(forKey: acct) != nil ? errSecSuccess : errSecItemNotFound
+        },
+        accessGroup: { "TEST.elarni.r2cap" }
+      ),
+      policyGroupsEnabled: true
+    )
+    capStore.publishRefresh = { candidate in
+      _ = try capStore.beginPublication(candidate)
+      try capStore.finishPublication(candidate)
+    }
+    let capLinks = """
+    vless://aaaaaaaa-2222-4000-8000-000000000001@198.51.100.91:443?encryption=none&security=tls&sni=cap1.example.invalid&type=tcp#Cap1
+    vless://bbbbbbbb-2222-4000-8000-000000000002@198.51.100.92:443?encryption=none&security=tls&sni=cap2.example.invalid&type=tcp#Cap2
+    """
+    let capSubID = try await capStore.registerProfiles(capLinks)
+    _ = try await capStore.refresh(id: capSubID)
+    let capSubs = capStore.snapshot()["subscriptions"] as? [[String: Any]] ?? []
+    let capNodes = capSubs.first(where: { ($0["id"] as? String) == capSubID })?["nodes"] as? [[String: Any]] ?? []
+    let capNode1ID = try XCTUnwrap(capNodes.first(where: { ($0["name"] as? String) == "Cap1" })?["id"] as? String)
+    let capNode2ID = try XCTUnwrap(capNodes.first(where: { ($0["name"] as? String) == "Cap2" })?["id"] as? String)
+    try capStore.commitSelection(nodeID: capNode1ID)
+    let capRef1 = PolicyServerRef(subscriptionId: capSubID, nodeId: capNode1ID)
+    let capRef2 = PolicyServerRef(subscriptionId: capSubID, nodeId: capNode2ID)
+
+    // Create 127 healthy groups on Cap1 + 1 group on Cap2 (total = 128), then delete Cap2 so group 128 becomes empty/blocked.
+    for idx in 1...127 {
+      let g = PolicyGroup(
+        id: "g-cap-\(idx)",
+        name: "CapGroup \(idx)",
+        strategy: .select,
+        members: [PolicyGroupMember(id: "m1", server: capRef1)],
+        selectedMemberId: "m1",
+        blockedReason: nil
+      )
+      _ = try capStore.savePolicyGroup(g, expectedRevision: capStore.coordinatedRevision)
+    }
+    let gEmptyCandidate = PolicyGroup(
+      id: "g-cap-128",
+      name: "CapGroup 128",
+      strategy: .select,
+      members: [PolicyGroupMember(id: "m2", server: capRef2)],
+      selectedMemberId: "m2",
+      blockedReason: nil
+    )
+    _ = try capStore.savePolicyGroup(gEmptyCandidate, expectedRevision: capStore.coordinatedRevision)
+    _ = try capStore.deleteNodes(ids: [capNode2ID], expectedRevision: capStore.coordinatedRevision, approvedImpact: true)
+    XCTAssertEqual(capStore.routing.policyGroupsSnapshot().count, 128)
+    XCTAssertTrue(capStore.routing.policyGroupsSnapshot().first(where: { $0.id == "g-cap-128" })?.members.isEmpty == true)
+
+    // Adding a 129th healthy group must fail closed with policy_budget_exceeded (catalog.groups, 129 > 128).
+    let revAt128 = capStore.coordinatedRevision
+    let gOverflow = PolicyGroup(
+      id: "g-cap-129",
+      name: "CapGroup 129",
+      strategy: .select,
+      members: [PolicyGroupMember(id: "m1", server: capRef1)],
+      selectedMemberId: "m1",
+      blockedReason: nil
+    )
+    do {
+      _ = try capStore.savePolicyGroup(gOverflow, expectedRevision: revAt128)
+      XCTFail("129th group must be rejected even when one existing group is empty/blocked")
+    } catch RoutingStoreError.policy(let err) {
+      XCTAssertEqual(err.code, "policy_budget_exceeded")
+      XCTAssertEqual(err.dimension, "catalog.groups")
+      XCTAssertEqual(err.actual, 129)
+      XCTAssertEqual(err.allowed, 128)
+    }
+    XCTAssertEqual(capStore.routing.policyGroupsSnapshot().count, 128)
+    XCTAssertEqual(capStore.coordinatedRevision, revAt128)
+  }
 }
 
 // A geosite.dat holding one category of domain rules.

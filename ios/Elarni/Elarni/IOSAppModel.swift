@@ -1390,12 +1390,17 @@ final class IOSAppModel {
       var journaled = false
       var mutated = false
       var attemptedPlan: Data?
+      let previousRevisionHistory = policyRevisionHistory
       if ownsJournal {
         try store.beginRoutingPublication(checkpoint: checkpoint)
         journaled = true
       }
       do {
-        try store.routing.restore(stagedRouting)
+        if journaled {
+          try store.applyPreparedRoutingPublication(stagedRouting)
+        } else {
+          try store.routing.restore(stagedRouting)
+        }
         try await synchronize(automatic: automatic, onMutated: { mutated = true }, onPlanAttempted: { attemptedPlan = $0 })
         if journaled {
           try store.finishRoutingPublication()
@@ -1404,6 +1409,9 @@ final class IOSAppModel {
           try store.commitRoutingRevision()
         }
       } catch {
+        if !mutated || IOSVPNController.keptPreviousPlan(error) {
+          policyRevisionHistory = previousRevisionHistory
+        }
         if journaled {
           try store.rollbackPublication(recoveringAfterInterruption: true)
           journaled = false
@@ -1463,12 +1471,16 @@ final class IOSAppModel {
       var journaled = false
       var mutated = false
       var attemptedPlan: Data?
+      let previousRevisionHistory = policyRevisionHistory
       if ownsJournal {
         try store.beginRoutingPublication(checkpoint: checkpoint)
         journaled = true
       }
       do {
         try mutation(store.routing)
+        if journaled {
+          try store.applyPreparedRoutingPublication()
+        }
         try await synchronize(automatic: automatic, onMutated: { mutated = true }, onPlanAttempted: { attemptedPlan = $0 })
         if journaled {
           try store.finishRoutingPublication()
@@ -1477,6 +1489,9 @@ final class IOSAppModel {
           try store.commitRoutingRevision()
         }
       } catch {
+        if !mutated || IOSVPNController.keptPreviousPlan(error) {
+          policyRevisionHistory = previousRevisionHistory
+        }
         if journaled {
           try store.rollbackPublication(recoveringAfterInterruption: true)
           journaled = false
@@ -3174,6 +3189,9 @@ final class IOSAppModel {
         guard !group.members.isEmpty else {
           throw RoutingStoreError.policy(PolicyDomainError(code: "policy_group_empty"))
         }
+        guard group.blockedReason == nil else {
+          throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid", reason: "blockedReason"))
+        }
       }
     case .unavailable:
       if !allowExistingUnavailable {
@@ -3278,7 +3296,7 @@ final class IOSAppModel {
           guard let (k, t) = pair, existingByKey[k] == t else { return false }
           switch t {
           case .unavailable: return true
-          case .group(let gid): return groups.first(where: { $0.id == gid })?.members.isEmpty == true
+          case .group(let gid): return groups.first(where: { $0.id == gid }).map { $0.members.isEmpty || $0.blockedReason != nil } == true
           default: return false
           }
         }

@@ -1509,6 +1509,24 @@ final class SubscriptionStore {
     transaction = marker
   }
 
+  /// Applies staged routing inside an open routing publication journal and advances
+  /// `coordinatedRevision` to the journal's `targetRevision` before tunnel synchronization,
+  /// keeping the journal in `"prepared"` phase so `rollbackPublication` restores the prior
+  /// catalog, routing, and revision atomically on any failure.
+  func applyPreparedRoutingPublication(_ stagedRouting: Data? = nil) throws {
+    guard let marker = transaction, marker.selection != true else { throw SubscriptionError.invalidState }
+    let target = marker.targetRevision ?? max(coordinatedRevision + 1, routing.currentRevision)
+    if let stagedRouting {
+      try routing.restore(stagedRouting)
+    }
+    if (routing.onDiskRevision() ?? 0) < target {
+      try routing.persistCoordinatedRevision(target)
+    } else {
+      routing.setCoordinatedRevision(target)
+    }
+    try saveCatalog(coordinatedTarget: target)
+  }
+
   func finishRoutingPublication() throws {
     guard var marker = transaction, marker.selection != true else { throw SubscriptionError.invalidState }
     let target = marker.targetRevision ?? max(coordinatedRevision + 1, routing.currentRevision)
@@ -4192,6 +4210,25 @@ final class SubscriptionStore {
   }
 
   /// Validates and applies pre-delete group and profile rewrites inside an active `routing` staging block.
+  private static func isRepairBlocked(_ group: PolicyGroup) -> Bool {
+    group.blockedReason != nil || group.members.isEmpty
+  }
+
+  private func validateFullGroupCatalog(
+    _ groups: [PolicyGroup],
+    syntheticProfile: String,
+    syntheticPolicy: RoutingPolicyDocument
+  ) throws {
+    // Enforce full-catalog Rust caps (128 groups, 1,024 total memberships, unique IDs, member eligibility)
+    // before excluding unrelated repair-blocked groups for `userEdit` validation.
+    _ = try RoutingDomainDecoder.validateAndResolvePolicy(
+      profileJSON: syntheticProfile,
+      policy: syntheticPolicy,
+      catalog: try explainCatalogPayload(groups: groups),
+      validationMode: "trustedRepair"
+    )
+  }
+
   private func applyPreDeleteRewritesInStaging(
     _ rewrites: PolicyPreDeleteRewrites,
     targetRevision: UInt64
@@ -4209,7 +4246,8 @@ final class SubscriptionStore {
         throw RoutingStoreError.notFound
       }
       groups[idx] = updatedGroup
-      let groupValidationGroups = groups.filter { $0.id == updatedGroup.id || !$0.members.isEmpty }
+      try validateFullGroupCatalog(groups, syntheticProfile: syntheticProfile, syntheticPolicy: syntheticPolicy)
+      let groupValidationGroups = groups.filter { $0.id == updatedGroup.id || !Self.isRepairBlocked($0) }
       _ = try RoutingDomainDecoder.validateAndResolvePolicy(
         profileJSON: syntheticProfile,
         policy: syntheticPolicy,
@@ -4235,11 +4273,10 @@ final class SubscriptionStore {
     }
     var policiesMap: [String: RoutingPolicyDocument?] = [:]
     for (pid, updatedPolicy) in rewrites.profilePolicies {
-      let validationGroups = groups.filter { !$0.members.isEmpty || updatedPolicy.referencedGroupIDs.contains($0.id) }
       let validated = try validatePolicyDraft(
         profileID: pid,
         policy: updatedPolicy,
-        groups: validationGroups,
+        groups: groups,
         validationMode: "trustedRepair"
       )
       try enforceMeasuredPolicyBudget(
@@ -4327,8 +4364,16 @@ final class SubscriptionStore {
         if let policy {
           let referencedIDs = policy.referencedGroupIDs
           let validationGroups = validationMode == "userEdit"
-            ? catalogGroups.filter { !$0.members.isEmpty || referencedIDs.contains($0.id) }
+            ? catalogGroups.filter { !Self.isRepairBlocked($0) || referencedIDs.contains($0.id) }
             : catalogGroups
+          if validationGroups.count < catalogGroups.count {
+            _ = try validatePolicyDraft(
+              profileID: targetID,
+              policy: policy,
+              groups: catalogGroups,
+              validationMode: "trustedRepair"
+            )
+          }
           let validated = try validatePolicyDraft(
             profileID: targetID,
             policy: policy,
@@ -4362,15 +4407,23 @@ final class SubscriptionStore {
           switch rule {
           case .custom(_, _, _, .unavailable), .managed(_, .unavailable): return true
           case .custom(_, _, _, .group(let gid)), .managed(_, .group(let gid)):
-            return catalogGroups.first(where: { $0.id == gid })?.members.isEmpty == true
+            return catalogGroups.first(where: { $0.id == gid }).map(Self.isRepairBlocked) == true
           default: return false
           }
         }) == true)
         let rawMode = existingHadRepairState ? "trustedRepair" : "userEdit"
         let referencedIDs = reconciledPolicy.referencedGroupIDs
         let validationGroups = rawMode == "userEdit"
-          ? catalogGroups.filter { !$0.members.isEmpty || referencedIDs.contains($0.id) }
+          ? catalogGroups.filter { !Self.isRepairBlocked($0) || referencedIDs.contains($0.id) }
           : catalogGroups
+        if validationGroups.count < catalogGroups.count {
+          _ = try validatePolicyDraft(
+            profileID: targetID,
+            policy: reconciledPolicy,
+            groups: catalogGroups,
+            validationMode: "trustedRepair"
+          )
+        }
         let validated = try validatePolicyDraft(
           profileID: targetID,
           policy: reconciledPolicy,
@@ -4427,11 +4480,10 @@ final class SubscriptionStore {
     }
     var policiesMap: [String: RoutingPolicyDocument?] = [:]
     for (pid, updatedPolicy) in rewrittenProfiles {
-      let validationGroups = remainingGroups.filter { !$0.members.isEmpty || updatedPolicy.referencedGroupIDs.contains($0.id) }
       let validated = try validatePolicyDraft(
         profileID: pid,
         policy: updatedPolicy,
-        groups: validationGroups,
+        groups: remainingGroups,
         validationMode: "trustedRepair"
       )
       try enforceMeasuredPolicyBudget(
@@ -4504,13 +4556,15 @@ final class SubscriptionStore {
     var groups = routing.policyGroupsSnapshot()
     if let idx = groups.firstIndex(where: { $0.id == group.id }) { groups[idx] = group }
     else { groups.append(group) }
-    // Validate group invariants and server eligibility through Rust, isolating unrelated empty groups
-    // so repairing one of multiple empty groups never deadlocks on another empty group.
+    // Validate full catalog limits (128 groups, 1,024 total memberships, unique IDs, member eligibility)
+    // via Rust `trustedRepair`, then validate the edited group in `userEdit` isolating unrelated
+    // repair-blocked groups (empty OR non-empty manual groups with `blockedReason != nil`).
     let syntheticProfile = "{\"Name\":\"Validation\",\"GlobalProxy\":\"true\",\"RouteOrder\":\"block-proxy-direct\"}"
     let syntheticPolicy = RoutingPolicyDocument(rules: [
       .builtin(action: "block"), .builtin(action: "proxy"), .builtin(action: "direct"),
     ])
-    let groupValidationGroups = groups.filter { $0.id == group.id || !$0.members.isEmpty }
+    try validateFullGroupCatalog(groups, syntheticProfile: syntheticProfile, syntheticPolicy: syntheticPolicy)
+    let groupValidationGroups = groups.filter { $0.id == group.id || !Self.isRepairBlocked($0) }
     _ = try RoutingDomainDecoder.validateAndResolvePolicy(
       profileJSON: syntheticProfile,
       policy: syntheticPolicy,
@@ -4644,8 +4698,16 @@ final class SubscriptionStore {
       let catalogGroups = routing.policyGroupsSnapshot()
       let referencedIDs = policy.referencedGroupIDs
       let validationGroups = validationMode == "userEdit"
-        ? catalogGroups.filter { !$0.members.isEmpty || referencedIDs.contains($0.id) }
+        ? catalogGroups.filter { !Self.isRepairBlocked($0) || referencedIDs.contains($0.id) }
         : catalogGroups
+      if validationGroups.count < catalogGroups.count {
+        _ = try validatePolicyDraft(
+          profileID: profileID,
+          policy: policy,
+          groups: catalogGroups,
+          validationMode: "trustedRepair"
+        )
+      }
       let validated = try validatePolicyDraft(
         profileID: profileID,
         policy: policy,
