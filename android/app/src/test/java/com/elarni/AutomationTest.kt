@@ -2,14 +2,10 @@ package com.elarni
 
 import org.json.JSONArray
 import org.json.JSONObject
-import org.junit.After
 import org.junit.Assert.*
-import org.junit.Before
 import org.junit.Test
 
 class AutomationTest {
-    @Before fun setUpDomain() { Automation.defaultDomain = RecoveryTestDomain::invoke }
-    @After fun tearDownDomain() { Automation.defaultDomain = Native::domain }
 
     private fun ready() = Automation(JSONObject()).apply { intent = true; online = true }
 

@@ -29,29 +29,11 @@ class RecoveryLifecycleTest {
         else -> value
     }
 
-    private fun canonicalKey(op: String, payload: JSONObject): String =
-        op + ":" + Catalog.canonical(canonicalNumber(payload) as JSONObject)
-
-    private fun loadFixture(): Pair<List<JSONObject>, Map<String, JSONObject>> {
+    @Test fun allGoldenLifecycleCasesReplayThroughAutomation() {
         val root = JSONObject(fixtureFile().readText())
         assertEquals(1, root.getInt("schemaVersion"))
         val cases = root.objects("cases")
         assertTrue("Expected at least 35 golden lifecycle cases", cases.size >= 35)
-        val byKey = HashMap<String, JSONObject>()
-        for (case in cases) {
-            val key = canonicalKey(case.getString("operation"), case.getJSONObject("payload"))
-            assertFalse("Duplicate fixture key: ${case.getString("name")}", byKey.containsKey(key))
-            byKey[key] = case.getJSONObject("response")
-        }
-        return cases to byKey
-    }
-
-    @Test fun allGoldenLifecycleCasesReplayWithoutJniAndPinStandIn() {
-        val (cases, byKey) = loadFixture()
-        val exactFixture: (String, JSONObject) -> JSONObject = { op, payload ->
-            byKey[canonicalKey(op, payload)]
-                ?: throw AssertionError("Unexpected recoveryLifecycle request: $op $payload")
-        }
         val opCounts = HashMap<String, Int>()
         for (case in cases) {
             val name = case.getString("name")
@@ -60,11 +42,8 @@ class RecoveryLifecycleTest {
             val op = payload.getString("op")
             opCounts[op] = (opCounts[op] ?: 0) + 1
 
-            val replayed = Automation.recoveryLifecycle(payload, exactFixture)
+            val replayed = Automation.recoveryLifecycle(payload)
             assertEquals(name, Catalog.canonical(canonicalNumber(expected) as JSONObject), Catalog.canonical(canonicalNumber(replayed) as JSONObject))
-
-            val standIn = RecoveryTestDomain("recoveryLifecycle", payload)
-            assertEquals("stand-in drift on $name", Catalog.canonical(canonicalNumber(expected) as JSONObject), Catalog.canonical(canonicalNumber(standIn) as JSONObject))
         }
         for (op in listOf("scheduleRetry", "beginRetry", "classifyHealth", "transition")) {
             assertTrue("Expected >= 5 cases for $op", (opCounts[op] ?: 0) >= 5)
@@ -86,7 +65,7 @@ class RecoveryLifecycleTest {
     }
 
     @Test fun automationReplaysStopAtExhaustionStopStaleCoreSwitchSleepWakeAndOffline() {
-        val automation = Automation(JSONObject(), RecoveryTestDomain::invoke)
+        val automation = Automation(JSONObject())
         automation.connect(0.0)
         automation.path("wifi", available = true, time = 0.0)
 
@@ -153,7 +132,7 @@ class RecoveryLifecycleTest {
     }
 
     @Test fun outOfRangeSavedAttemptsSanitizedAndStopStillClearsStateWhenBridgeRejects() {
-        val negative = Automation(obj("attempts" to -1, "exhausted" to true, "interrupted" to true), RecoveryTestDomain::invoke)
+        val negative = Automation(obj("attempts" to -1, "exhausted" to true, "interrupted" to true))
         assertEquals(0, negative.attempts)
         assertFalse(negative.exhausted)
         assertEquals(0, negative.episode().getInt("attempts"))
@@ -162,13 +141,13 @@ class RecoveryLifecycleTest {
         negative.stop()
         assertFalse(negative.intent)
 
-        val aboveSix = Automation(obj("attempts" to 7, "exhausted" to true, "interrupted" to true), RecoveryTestDomain::invoke)
+        val aboveSix = Automation(obj("attempts" to 7, "exhausted" to true, "interrupted" to true))
         assertEquals(0, aboveSix.attempts)
         assertFalse(aboveSix.exhausted)
         assertEquals(0, aboveSix.episode().getInt("attempts"))
         assertFalse(aboveSix.episode().getBoolean("interrupted"))
 
-        val atSix = Automation(obj("attempts" to 6), RecoveryTestDomain::invoke)
+        val atSix = Automation(obj("attempts" to 6))
         assertEquals(6, atSix.attempts)
         assertTrue(atSix.exhausted)
 
@@ -176,7 +155,7 @@ class RecoveryLifecycleTest {
         var failStop = false
         val guarded = Automation(JSONObject()) { op, payload ->
             if (failStop) obj("schemaVersion" to 99, "state" to JSONObject())
-            else RecoveryTestDomain(op, payload)
+            else Native.domain(op, payload)
         }
         guarded.connect(0.0)
         guarded.path("wifi", available = true, time = 0.0)
@@ -206,7 +185,7 @@ class RecoveryLifecycleTest {
                 }
                 recorded.add(detail)
             }
-            RecoveryTestDomain(op, payload)
+            Native.domain(op, payload)
         }
         val automation = Automation(JSONObject(), recordingDomain)
         automation.connect(0.0)
