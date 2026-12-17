@@ -326,15 +326,18 @@ final class IOSAppModel {
   var selectedSubscription: ServerSubscription? { subscriptions.first { $0.id == selected?.subscriptionID } }
 
   @ObservationIgnored private let policyGroupsEnabled: Bool
+  @ObservationIgnored private let releaseCheckpoint: ApplePolicyReleaseCheckpoint?
   /// Negotiated automatic Clash group import version reported by the active iOS PacketTunnel extension
   /// (`0` until verified >= 1 from a live extension `policyCapabilities` reply; never hardcoded to 1).
   @ObservationIgnored private var negotiatedExtensionGroupImportVersion: Int = 0
 
   /// `watchesNetworkPath: false` leaves the system path monitors off, so a test feeds `applyPhysicalPath` alone.
   init(storageDirectory: URL? = nil, userDefaults: UserDefaults? = nil, watchesNetworkPath: Bool = true,
-       policyGroupsEnabled: Bool = ApplePolicyCapabilities.releasePolicyGroupsEnabled) {
+       policyGroupsEnabled: Bool = ApplePolicyCapabilities.releasePolicyGroupsEnabled,
+       releaseCheckpoint: ApplePolicyReleaseCheckpoint? = nil) {
     self.storageDirectory = storageDirectory
-    self.policyGroupsEnabled = policyGroupsEnabled
+    self.releaseCheckpoint = releaseCheckpoint
+    self.policyGroupsEnabled = releaseCheckpoint?.policyGroupsEnabled ?? policyGroupsEnabled
     pathMonitorStarted = !watchesNetworkPath
 #if DEBUG
     let args = ProcessInfo.processInfo.arguments
@@ -450,7 +453,8 @@ final class IOSAppModel {
         directory: root,
         routing: routing,
         secretAccess: Self.defaultSecretAccess(),
-        policyGroupsEnabled: policyGroupsEnabled
+        policyGroupsEnabled: policyGroupsEnabled,
+        releaseCheckpoint: releaseCheckpoint
       )
       store = catalog
       storageOpened = true

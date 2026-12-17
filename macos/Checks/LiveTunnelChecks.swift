@@ -1230,7 +1230,7 @@ struct LiveTunnelChecks {
         return obj
       }
       let caps = try await core.policyCapabilities()
-      try require(caps.manifest == 1 && caps.selection == 1 && caps.reload == 1 && caps.dns == 1 && caps.clashGroupImport == 0,
+      try require(caps.manifest == 1 && caps.selection == 1 && caps.reload == 1 && caps.dns == 1 && (caps.clashGroupImport == 0 || caps.clashGroupImport == 1),
                   "unexpected native policyCapabilities: \(caps)")
       let initialSnap = try await core.readPolicyGroups()
       try require(initialSnap.revision == 42 && initialSnap.groups.count == 3

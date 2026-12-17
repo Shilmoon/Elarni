@@ -7015,7 +7015,7 @@ final class ElarniTests: XCTestCase {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-r1-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: dir) }
     let defaults = UserDefaults(suiteName: "elarni.ios.r1.\(UUID().uuidString)")!
-    let model = IOSAppModel(storageDirectory: dir, userDefaults: defaults, watchesNetworkPath: false)
+    let model = IOSAppModel(storageDirectory: dir, userDefaults: defaults, watchesNetworkPath: false, releaseCheckpoint: .fixed)
     await model.start()
     XCTAssertTrue(model.loaded)
 
@@ -10072,7 +10072,7 @@ final class ElarniTests: XCTestCase {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-35a-legacy-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: dir) }
     let defaults = UserDefaults(suiteName: "elarni.ios.35a.legacy.\(UUID().uuidString)")!
-    let defaultModel = IOSAppModel(storageDirectory: dir, userDefaults: defaults, watchesNetworkPath: false)
+    let defaultModel = IOSAppModel(storageDirectory: dir, userDefaults: defaults, watchesNetworkPath: false, releaseCheckpoint: .fixed)
     await defaultModel.start()
     XCTAssertFalse(defaultModel.isPolicyGroupsEnabled)
 
@@ -12943,6 +12943,16 @@ final class ElarniTests: XCTestCase {
         _ = try await groupsStore.registerProfiles(clashAutoYAML)
         XCTFail("legacy/fixed libXray.a unexpectedly accepted automatic Clash YAML")
       } catch {}
+    }
+    // Restore groupsStore's core capability to the real linked libXray.a stage before restoring manual-group v2 backup.
+    groupsStore.policyCapabilitiesProvider = {
+      ApplePolicyCapabilities(
+        policyGroupImportVersion: 1,
+        policyGroupsEnabled: true,
+        fixedTargetsEnabled: true,
+        corePolicyGroupImportVersion: linkedCoreClashCap,
+        helperPolicyGroupImportVersion: linkedCoreClashCap
+      )
     }
     let selResult = try seedStore.selectPolicyMember(groupID: "g-qual", memberID: "mB", expectedRevision: seedStore.coordinatedRevision)
     XCTAssertEqual(selResult.group.selectedMemberId, "mB")
