@@ -8724,8 +8724,8 @@ struct NativeControlChecks {
           let cases = fixture["cases"] as? [[String: Any]] else {
       throw Failure(message: "failed to parse route_plans.json fixture")
     }
-    guard cidrChecks.count >= 20 else {
-      throw Failure(message: "expected >= 20 cidrChecks, saw \(cidrChecks.count)")
+    guard cidrChecks.count >= 20, cases.count >= 55 else {
+      throw Failure(message: "expected >= 20 cidrChecks and >= 55 cases, saw \(cidrChecks.count) and \(cases.count)")
     }
 
     // After cutover onto Rust routePlan, macOS AppTunnelSettings matches every strict Rust cidrCheck

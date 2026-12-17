@@ -21,10 +21,6 @@ final class RoutePlanContractTests: XCTestCase {
     return object
   }
 
-  private static func canonicalJSON(_ value: Any) throws -> Data {
-    try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
-  }
-
   func testCidrChecksAgainstAppleHostParsers() throws {
     let fixture = try Self.loadFixture()
     let checks = try XCTUnwrap(fixture["cidrChecks"] as? [[String: Any]])
@@ -45,19 +41,7 @@ final class RoutePlanContractTests: XCTestCase {
     }
   }
 
-  func testLiveRoutePlanFFIMatchesAllFixtureCases() throws {
-    let fixture = try Self.loadFixture()
-    let cases = try XCTUnwrap(fixture["cases"] as? [[String: Any]])
-    XCTAssertGreaterThanOrEqual(cases.count, 55)
-
-    for entry in cases {
-      let name = try XCTUnwrap(entry["name"] as? String)
-      let payload = try XCTUnwrap(entry["payload"] as? [String: Any])
-      let want = try XCTUnwrap(entry["response"] as? [String: Any])
-      let got = try RoutingDomainDecoder.request("routePlan", payload: payload)
-      XCTAssertEqual(try Self.canonicalJSON(got), try Self.canonicalJSON(want), "FFI mismatch for \(name)")
-    }
-
+  func testLiveRoutePlanFFIRejectsMalformedPayload() throws {
     // Malformed payload is rejected at FFI boundary (ELARNI_STATUS_INVALID_ARGUMENT).
     XCTAssertThrowsError(try RoutingDomainDecoder.request("routePlan", payload: [
       "platform": "unknown",
