@@ -5,30 +5,14 @@ use serde_json::{Value, json};
 use crate::cidr::{
     CidrPrefix, MAX_ROUTE_ENTRIES, RoutePlatform, subtract_cidrs, subtract_cidrs_capped,
 };
-use crate::ffi::{
-    ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ElarniBuffer, ElarniStatus,
-    elarni_buffer_free, elarni_handle_free, elarni_handle_new, elarni_request,
-};
+use crate::ffi::{ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK};
+use crate::test_support::{assert_golden, ffi, fixture_text};
 
 const ROUTE_PLANS_FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/route_plans.json"
 );
 const FIXTURE_ABOUT: &str = "Golden cases for routePlan v1 and canonical CIDR parsing across Windows, Linux, macOS, iOS, and Android. Regenerate with ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain route_plan_fixture.";
-
-fn call_ffi(operation: &str, payload: Value) -> (ElarniStatus, Value) {
-    let request =
-        json!({"schemaVersion": 1, "operation": operation, "payload": payload}).to_string();
-    let handle = elarni_handle_new();
-    let mut output = ElarniBuffer::default();
-    unsafe {
-        let status = elarni_request(handle, request.as_ptr(), request.len(), &mut output);
-        let reply = std::slice::from_raw_parts(output.data, output.len).to_vec();
-        elarni_buffer_free(output);
-        elarni_handle_free(handle);
-        (status, serde_json::from_slice(&reply).unwrap())
-    }
-}
 
 fn req(platform: &str, inc: &[&str], exc: &[&str], flags: &[(&str, bool)]) -> Value {
     let mut obj = json!({"platform": platform, "includedRoutes": inc, "excludedRoutes": exc});
@@ -610,30 +594,6 @@ fn plan_fixture_cases() -> Vec<(&'static str, Value)> {
     ]
 }
 
-fn format_fixture(about: &str, cidr_checks: &[Value], cases: &[Value]) -> String {
-    let mut out = format!(
-        "{{\n \"about\": {},\n \"cidrChecks\": [\n",
-        serde_json::to_string(about).unwrap()
-    );
-    for (i, item) in cidr_checks.iter().enumerate() {
-        out.push_str("  ");
-        out.push_str(&serde_json::to_string(item).unwrap());
-        out.push_str(if i + 1 < cidr_checks.len() {
-            ",\n"
-        } else {
-            "\n"
-        });
-    }
-    out.push_str(" ],\n \"cases\": [\n");
-    for (i, item) in cases.iter().enumerate() {
-        out.push_str("  ");
-        out.push_str(&serde_json::to_string(item).unwrap());
-        out.push_str(if i + 1 < cases.len() { ",\n" } else { "\n" });
-    }
-    out.push_str(" ]\n}\n");
-    out
-}
-
 #[test]
 fn cidr_algebra_exact_subtraction_and_coverage() {
     let base = CidrPrefix::parse("10.0.0.0/8").unwrap();
@@ -651,7 +611,7 @@ fn cidr_algebra_exact_subtraction_and_coverage() {
     assert_eq!(subtract_cidrs_capped(&[base], &[hole], 8).unwrap().len(), 8);
 
     // Android also drops IPv4-mapped IPv6 prefixes synthesized by subtraction (::ffff:0:0/96).
-    let (status, reply) = call_ffi(
+    let (status, reply) = ffi(
         "routePlan",
         req("android", &["::/0"], &["::fffe:0:0/96"], &[]),
     );
@@ -671,7 +631,7 @@ fn cidr_algebra_exact_subtraction_and_coverage() {
         .collect();
     scattered.push("198.18.0.0/15".to_owned());
     scattered.push("fc00::/7".to_owned());
-    let (status, reply) = call_ffi(
+    let (status, reply) = ffi(
         "routePlan",
         json!({"platform": "android", "includedRoutes": ["0.0.0.0/0", "::/0"], "excludedRoutes": scattered}),
     );
@@ -722,7 +682,7 @@ fn ffi_rejects_malformed_route_plan_payloads() {
         json!({"platform": "ios", "includedRoutes": ["10.0.0.0/8"], "extraProtectedDns": [123]}),
         json!({"platform": "macos", "includedRoutes": ["10.0.0.0/8"], "extraProtectedDns": "1.1.1.1"}),
     ] {
-        let (status, reply) = call_ffi("routePlan", payload.clone());
+        let (status, reply) = ffi("routePlan", payload.clone());
         assert_eq!(
             status, ELARNI_STATUS_INVALID_ARGUMENT,
             "expected INVALID_ARGUMENT for {payload}, got {status}: {reply}"
@@ -734,7 +694,7 @@ fn ffi_rejects_malformed_route_plan_payloads() {
 fn extra_protected_dns_and_keep_discovery_on_apple_platforms() {
     for platform in ["macos", "ios"] {
         // 1. Custom IPv4 + IPv6 DNS protected when IPv6 is routed.
-        let (status, dual) = call_ffi(
+        let (status, dual) = ffi(
             "routePlan",
             json!({
                 "platform": platform,
@@ -772,7 +732,7 @@ fn extra_protected_dns_and_keep_discovery_on_apple_platforms() {
         );
 
         // 2. When routesIpv6 is false, IPv4 DNS is protected and IPv6 DNS is ignored.
-        let (status, v4_only) = call_ffi(
+        let (status, v4_only) = ffi(
             "routePlan",
             json!({
                 "platform": platform,
@@ -794,7 +754,7 @@ fn extra_protected_dns_and_keep_discovery_on_apple_platforms() {
         assert!(v4_excl.contains(&"2606:4700::/32"));
 
         // 3. Built-in tunnel DNS already covered by required ranges produces identical output.
-        let (_, plain) = call_ffi(
+        let (_, plain) = ffi(
             "routePlan",
             json!({
                 "platform": platform,
@@ -802,7 +762,7 @@ fn extra_protected_dns_and_keep_discovery_on_apple_platforms() {
                 "excludedRoutes": ["198.18.0.0/15", "fc00::/7", "2001:2::/48"]
             }),
         );
-        let (_, with_builtin) = call_ffi(
+        let (_, with_builtin) = ffi(
             "routePlan",
             json!({
                 "platform": platform,
@@ -814,7 +774,7 @@ fn extra_protected_dns_and_keep_discovery_on_apple_platforms() {
         assert_eq!(plain, with_builtin);
 
         // 4. keepDiscovery: true without includeAllNetworks keeps discovery and does not expand includes.
-        let (status, keep) = call_ffi(
+        let (status, keep) = ffi(
             "routePlan",
             json!({
                 "platform": platform,
@@ -849,7 +809,7 @@ fn extra_protected_dns_and_keep_discovery_on_apple_platforms() {
             "dns.example",
             "01.1.1.1",
         ] {
-            let (status, reply) = call_ffi(
+            let (status, reply) = ffi(
                 "routePlan",
                 json!({
                     "platform": platform,
@@ -867,7 +827,7 @@ fn extra_protected_dns_and_keep_discovery_on_apple_platforms() {
         let over_limit: Vec<String> = (0..=MAX_ROUTE_ENTRIES)
             .map(|i| format!("192.0.2.{i}"))
             .collect();
-        let (status, reply) = call_ffi(
+        let (status, reply) = ffi(
             "routePlan",
             json!({
                 "platform": platform,
@@ -882,7 +842,7 @@ fn extra_protected_dns_and_keep_discovery_on_apple_platforms() {
     }
 
     // macOS and iOS produce identical responses for the same request.
-    let (_, mac_res) = call_ffi(
+    let (_, mac_res) = ffi(
         "routePlan",
         json!({
             "platform": "macos",
@@ -892,7 +852,7 @@ fn extra_protected_dns_and_keep_discovery_on_apple_platforms() {
             "extraProtectedDns": ["1.1.1.1", "2606:4700:4700::1111"]
         }),
     );
-    let (_, ios_res) = call_ffi(
+    let (_, ios_res) = ffi(
         "routePlan",
         json!({
             "platform": "ios",
@@ -908,7 +868,7 @@ fn extra_protected_dns_and_keep_discovery_on_apple_platforms() {
     // while preview.includeAll stays true and preview.included stays canonical dual-stack defaults
     // (preserving Dart desktop preview parity while PacketTunnel installs canonicalIncluded).
     for platform in ["macos", "ios"] {
-        let (status, reply) = call_ffi(
+        let (status, reply) = ffi(
             "routePlan",
             json!({
                 "platform": platform,
@@ -960,7 +920,7 @@ fn route_plan_fixture_matches_the_library() {
         let platform: RoutePlatform = serde_json::from_value(payload["platform"].clone()).unwrap();
         platforms.insert(format!("{platform:?}"));
 
-        let (status, response) = call_ffi("routePlan", payload.clone());
+        let (status, response) = ffi("routePlan", payload.clone());
         assert_eq!(status, ELARNI_STATUS_OK, "{name}: {response}");
         assert_eq!(response["schemaVersion"], 1, "{name}");
         if platform == RoutePlatform::Android && response["ok"] == true {
@@ -997,31 +957,18 @@ fn route_plan_fixture_matches_the_library() {
         );
     }
 
-    let expected_text = format_fixture(FIXTURE_ABOUT, &expected_cidr_checks, &expected_cases);
-    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
-        std::fs::write(ROUTE_PLANS_FIXTURE, &expected_text).unwrap();
-    }
-
-    let committed_text = std::fs::read_to_string(ROUTE_PLANS_FIXTURE).expect(
-        "missing fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain route_plan_fixture",
+    let expected_text = fixture_text(
+        &[("about", json!(FIXTURE_ABOUT))],
+        &[
+            ("cidrChecks", &expected_cidr_checks),
+            ("cases", &expected_cases),
+        ],
+        1,
     );
-    let committed: Value = serde_json::from_str(&committed_text).unwrap();
-    assert_eq!(
-        committed["cidrChecks"].as_array().unwrap(),
-        &expected_cidr_checks
-    );
-    let committed_cases = committed["cases"].as_array().unwrap();
-    assert_eq!(committed_cases.len(), expected_cases.len());
-    for (committed_case, expected_case) in committed_cases.iter().zip(&expected_cases) {
-        let name = expected_case["name"].as_str().unwrap();
-        assert_eq!(committed_case, expected_case, "stale fixture case '{name}'");
-        let (status, actual) = call_ffi("routePlan", committed_case["payload"].clone());
-        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {actual}");
-        assert_eq!(actual, committed_case["response"], "{name}");
-    }
-    assert_eq!(
-        committed_text.replace("\r\n", "\n"),
-        expected_text,
-        "stale fixture formatting: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain route_plan_fixture"
+    assert_golden(
+        ROUTE_PLANS_FIXTURE,
+        &expected_text,
+        "route_plan_fixture",
+        |case| ffi("routePlan", case["payload"].clone()),
     );
 }

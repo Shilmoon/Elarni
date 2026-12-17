@@ -338,6 +338,7 @@ use crate::routing::{
     HappRoutingProfile, ManagedMatchMode, RUSSIAN_SITES_PRESET, RoutingImport, decode_routing,
     default_custom_dns, default_routing_profile, merge_managed_routing, parse_managed_domains,
 };
+use crate::test_support::{assert_golden, ffi_raw, fixture_text};
 use base64::{Engine as _, engine::general_purpose};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -1417,53 +1418,29 @@ fn runtime_listener_authentication_and_idle_limits_are_enforced() {
     }
 }
 
-struct FfiHandle(*mut ElarniHandle);
-impl FfiHandle {
-    fn new() -> Self {
-        Self(elarni_handle_new())
-    }
-    fn request(&self, bytes: &[u8]) -> (ElarniStatus, Option<Value>) {
-        let mut output = ElarniBuffer::default();
-        // This fixture owns the handle, input bytes and output allocation for the call.
-        unsafe {
-            let status = elarni_request(self.0, bytes.as_ptr(), bytes.len(), &mut output);
-            let response = if output.data.is_null() {
-                None
-            } else {
-                Some(std::slice::from_raw_parts(output.data, output.len).to_vec())
-            };
-            elarni_buffer_free(output);
-            (
-                status,
-                response.map(|bytes| serde_json::from_slice(&bytes).unwrap()),
-            )
-        }
-    }
-}
-impl Drop for FfiHandle {
-    fn drop(&mut self) {
-        unsafe { elarni_handle_free(self.0) }
-    }
+/// [bytes] through the C ABI: the status and the response read as JSON, none without a buffer.
+fn ffi_json(bytes: &[u8]) -> (ElarniStatus, Option<Value>) {
+    let (status, text) = ffi_raw(bytes);
+    (
+        status,
+        text.map(|text| serde_json::from_str(&text).unwrap()),
+    )
 }
 
 #[test]
 fn ffi_rejects_invalid_envelopes_versions_and_operations_without_echoing_input() {
-    let handle = FfiHandle::new();
     for request in [
         json!({}),
         json!({"schemaVersion":1,"operation":"unknown","payload":{"secret":"fixture-private"}}),
         json!({"schemaVersion":1,"operation":"decodeRouting","payload":{},"unexpected":true}),
     ] {
-        let (status, response) = handle.request(&serde_json::to_vec(&request).unwrap());
+        let (status, response) = ffi_json(&serde_json::to_vec(&request).unwrap());
         assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT);
         assert!(!response.unwrap().to_string().contains("fixture-private"));
     }
-    assert_eq!(
-        handle.request(b"{bad json").0,
-        ELARNI_STATUS_INVALID_ARGUMENT
-    );
+    assert_eq!(ffi_json(b"{bad json").0, ELARNI_STATUS_INVALID_ARGUMENT);
     let (status, response) =
-        handle.request(br#"{"schemaVersion":2,"operation":"decodeRouting","payload":{}}"#);
+        ffi_json(br#"{"schemaVersion":2,"operation":"decodeRouting","payload":{}}"#);
     assert_eq!(status, ELARNI_STATUS_UNSUPPORTED_VERSION);
     assert_eq!(response.unwrap()["schemaMin"], 1);
 }
@@ -1471,11 +1448,10 @@ fn ffi_rejects_invalid_envelopes_versions_and_operations_without_echoing_input()
 // Every app decodes provider "base64:" titles through this one operation.
 #[test]
 fn base64_text_decodes_every_alphabet_and_padding_alike() {
-    let handle = FfiHandle::new();
     let decode = |text: &str| {
         let request =
             json!({"schemaVersion":1,"operation":"decodeBase64Text","payload":{"text":text}});
-        let (status, response) = handle.request(&serde_json::to_vec(&request).unwrap());
+        let (status, response) = ffi_json(&serde_json::to_vec(&request).unwrap());
         (status == ELARNI_STATUS_OK).then(|| response.unwrap()["text"].as_str().unwrap().to_owned())
     };
     // Encodes with '+', '/' and padding in the standard alphabet.
@@ -1501,14 +1477,13 @@ fn base64_text_decodes_every_alphabet_and_padding_alike() {
 // Every app matches a refreshed server by this identity when the exact one changed with the remark.
 #[test]
 fn catalog_stable_identity_is_an_operation_beside_the_exact_one() {
-    let handle = FfiHandle::new();
     let identity = |operation: &str, short_id: &str| {
         let request = json!({"schemaVersion":1,"operation":operation,"payload":{
             "outbounds":[{"protocol":"vless","settings":{"address":"de.example.com","port":443,
                 "id":"00000000-0000-4000-8000-000000000001","encryption":"none"},
                 "streamSettings":{"security":"reality","realitySettings":{
                     "serverName":"www.example.com","publicKey":"key-1","shortId":short_id}}}]}});
-        let (status, response) = handle.request(&serde_json::to_vec(&request).unwrap());
+        let (status, response) = ffi_json(&serde_json::to_vec(&request).unwrap());
         assert_eq!(status, ELARNI_STATUS_OK, "{operation}");
         response.unwrap()["identity"].as_str().unwrap().to_owned()
     };
@@ -1524,22 +1499,20 @@ fn catalog_stable_identity_is_an_operation_beside_the_exact_one() {
 
 #[test]
 fn ffi_size_and_pointer_errors_have_no_owned_buffer() {
-    let handle = FfiHandle::new();
     let valid = br#"{"schemaVersion":1,"operation":"decodeRouting","payload":{"content":"happ://routing/off"}}"#;
-    assert_eq!(handle.request(valid).0, ELARNI_STATUS_OK);
+    assert_eq!(ffi_json(valid).0, ELARNI_STATUS_OK);
     let mut bytes = vec![b' '; crate::ffi::MAX_REQUEST_BYTES];
-    assert_eq!(handle.request(&bytes).0, ELARNI_STATUS_INVALID_ARGUMENT);
+    assert_eq!(ffi_json(&bytes).0, ELARNI_STATUS_INVALID_ARGUMENT);
     bytes.push(b' ');
-    assert_eq!(
-        handle.request(&bytes),
-        (ELARNI_STATUS_REQUEST_TOO_LARGE, None)
-    );
-    assert_eq!(handle.request(&[]), (ELARNI_STATUS_INVALID_ARGUMENT, None));
+    assert_eq!(ffi_json(&bytes), (ELARNI_STATUS_REQUEST_TOO_LARGE, None));
+    assert_eq!(ffi_json(&[]), (ELARNI_STATUS_INVALID_ARGUMENT, None));
     unsafe {
+        let handle = elarni_handle_new();
         assert_eq!(
-            elarni_request(handle.0, valid.as_ptr(), valid.len(), std::ptr::null_mut()),
+            elarni_request(handle, valid.as_ptr(), valid.len(), std::ptr::null_mut()),
             ELARNI_STATUS_INVALID_ARGUMENT
         );
+        elarni_handle_free(handle);
         let mut output = ElarniBuffer::default();
         assert_eq!(
             elarni_request(
@@ -1556,12 +1529,11 @@ fn ffi_size_and_pointer_errors_have_no_owned_buffer() {
 
 #[test]
 fn ffi_compile_hy2_reports_parse_and_compile_errors_and_owned_config() {
-    let handle = FfiHandle::new();
     let mut request = json!({"schemaVersion":1,"operation":"compileHy2Uri","payload":{
         "uri":"hy2://fixture-auth@proxy.example.com:443", "authenticationRef":{"id":"profile.auth"},
         "routes":{"rules":[],"dnsServers":["192.0.2.53"]},"socksPort":10890
     }});
-    let (status, response) = handle.request(&serde_json::to_vec(&request).unwrap());
+    let (status, response) = ffi_json(&serde_json::to_vec(&request).unwrap());
     assert_eq!(status, ELARNI_STATUS_OK);
     let response = response.unwrap();
     let config: Value = serde_json::from_str(response["configUtf8"].as_str().unwrap()).unwrap();
@@ -1571,11 +1543,11 @@ fn ffi_compile_hy2_reports_parse_and_compile_errors_and_owned_config() {
     );
     request["payload"]["socksPort"] = json!(0);
     assert_eq!(
-        handle.request(&serde_json::to_vec(&request).unwrap()).0,
+        ffi_json(&serde_json::to_vec(&request).unwrap()).0,
         ELARNI_STATUS_COMPILE_ERROR
     );
     request["payload"]["uri"] = json!("hy2://fixture-auth@proxy.example.com:443?insecure=1");
-    let (status, response) = handle.request(&serde_json::to_vec(&request).unwrap());
+    let (status, response) = ffi_json(&serde_json::to_vec(&request).unwrap());
     assert_eq!(status, ELARNI_STATUS_PARSE_ERROR);
     assert!(!response.unwrap().to_string().contains("fixture-auth"));
 }
@@ -1584,7 +1556,6 @@ fn ffi_compile_hy2_reports_parse_and_compile_errors_and_owned_config() {
 // error keeps the compile error status.
 #[test]
 fn ffi_compile_profile_reports_a_chained_per_app_server_by_its_own_status() {
-    let handle = FfiHandle::new();
     let node = crate::profile_tests::node;
     let request = |server: Value| {
         json!({"schemaVersion": 1, "operation": "compileProfile", "payload": {
@@ -1593,7 +1564,7 @@ fn ffi_compile_profile_reports_a_chained_per_app_server_by_its_own_status() {
             "runtime": {"perAppMode": "bypass", "perAppProcesses": ["curl"],
                 "perAppTargets": [{"process": "curl", "target": "server", "server": server}]}}})
     };
-    let compile = |server: Value| handle.request(&serde_json::to_vec(&request(server)).unwrap());
+    let compile = |server: Value| ffi_json(&serde_json::to_vec(&request(server)).unwrap());
     let chained = json!({"outbounds": [{"tag": "hop", "protocol": "vless",
         "settings": node("x", "nl.example.com")["settings"],
         "streamSettings": {"sockopt": {"dialerProxy": "direct"}}},
@@ -1619,13 +1590,12 @@ fn ffi_compile_profile_reports_a_chained_per_app_server_by_its_own_status() {
 // members with the place each has in the servers they gave. Without failover the key is absent.
 #[test]
 fn ffi_compile_profile_reports_the_failover_it_compiled() {
-    let handle = FfiHandle::new();
     let node = crate::profile_tests::node;
     let compile = |runtime: Value| {
         let request = json!({"schemaVersion": 1, "operation": "compileProfile", "payload": {
             "profile": {"outbounds": [node("proxy", "edge.example.com")]},
             "socksPort": 10890, "packetBackend": "xrayTun", "runtime": runtime}});
-        let (status, response) = handle.request(&serde_json::to_vec(&request).unwrap());
+        let (status, response) = ffi_json(&serde_json::to_vec(&request).unwrap());
         assert_eq!(status, ELARNI_STATUS_OK, "{response:?}");
         response.unwrap()
     };
@@ -1691,7 +1661,6 @@ fn ffi_compile_profile_reports_the_failover_it_compiled() {
 // and Hysteria2 links one by one): one that cannot carry fragments connects without them.
 #[test]
 fn single_server_compiles_skip_fragmentation_the_server_cannot_carry() {
-    let handle = FfiHandle::new();
     let routes = json!({"rules": [], "dnsServers": ["192.0.2.53"]});
     let trojan = json!({"protocol": "trojan",
         "settings": {"address": "trojan.example.com", "port": 443, "password": "fixture-secret"},
@@ -1706,7 +1675,7 @@ fn single_server_compiles_skip_fragmentation_the_server_cannot_carry() {
         ]
     };
     for request in requests(json!({"fragmentationEnabled": true, "muxEnabled": true})) {
-        let (status, response) = handle.request(&serde_json::to_vec(&request).unwrap());
+        let (status, response) = ffi_json(&serde_json::to_vec(&request).unwrap());
         assert_eq!(status, ELARNI_STATUS_OK, "{request}: {response:?}");
         let config: Value =
             serde_json::from_str(response.unwrap()["configUtf8"].as_str().unwrap()).unwrap();
@@ -1727,7 +1696,7 @@ fn single_server_compiles_skip_fragmentation_the_server_cannot_carry() {
     }
     // Invalid fragment settings are still refused.
     for request in requests(json!({"fragmentationEnabled": true, "fragmentLength": "0"})) {
-        let (status, response) = handle.request(&serde_json::to_vec(&request).unwrap());
+        let (status, response) = ffi_json(&serde_json::to_vec(&request).unwrap());
         assert_eq!(status, ELARNI_STATUS_COMPILE_ERROR, "{request}");
         assert_eq!(
             response.unwrap()["error"],
@@ -2135,7 +2104,6 @@ fn rejects_plus_signs_xray_does_not_read() {
 
 #[test]
 fn ffi_profile_endpoints_returns_endpoints_and_probe_lanes() {
-    let handle = FfiHandle::new();
     let request = json!({
         "schemaVersion": 1,
         "operation": "profileEndpoints",
@@ -2166,7 +2134,7 @@ fn ffi_profile_endpoints_returns_endpoints_and_probe_lanes() {
             }
         }
     });
-    let (status, response) = handle.request(&serde_json::to_vec(&request).unwrap());
+    let (status, response) = ffi_json(&serde_json::to_vec(&request).unwrap());
     assert_eq!(status, ELARNI_STATUS_OK, "{response:?}");
     let reply = response.unwrap();
     assert_eq!(reply["schemaVersion"], 1);
@@ -2192,7 +2160,7 @@ fn ffi_profile_endpoints_returns_endpoints_and_probe_lanes() {
         "operation": "profileEndpoints",
         "payload": {"config": {"url": "tg://proxy?server=1"}}
     });
-    let (status, response) = handle.request(&serde_json::to_vec(&invalid).unwrap());
+    let (status, response) = ffi_json(&serde_json::to_vec(&invalid).unwrap());
     assert_eq!(status, ELARNI_STATUS_COMPILE_ERROR, "{response:?}");
     assert!(response.unwrap()["error"].is_string());
 }
@@ -2214,11 +2182,10 @@ fn a_new_server_in_an_array_is_no_routing_profile() {
 // fields only, valid resolvers and hosts, and sites that name no geodata list.
 #[test]
 fn custom_dns_is_checked_as_the_tunnel_reads_it() {
-    let handle = FfiHandle::new();
     let check = |custom: Value| {
         let request =
             json!({"schemaVersion": 1, "operation": "customDns", "payload": {"customDns": custom}});
-        handle.request(request.to_string().as_bytes())
+        ffi_json(request.to_string().as_bytes())
     };
     let valid = json!({"RemoteDNSType": "DoH", "RemoteDNSDomain": "https://dns.example/dns-query",
         "RemoteDNSIP": "192.0.2.53", "DomesticDNSType": "DoU", "DomesticDNSIP": "192.0.2.54",
@@ -2296,7 +2263,7 @@ fn custom_dns_is_checked_as_the_tunnel_reads_it() {
     assert_eq!(check(patterns.clone()).0, ELARNI_STATUS_OK, "{patterns}");
     let unknown = json!({"schemaVersion": 1, "operation": "customDns", "payload": {"customDns": {}, "other": 1}});
     assert_eq!(
-        handle.request(unknown.to_string().as_bytes()).0,
+        ffi_json(unknown.to_string().as_bytes()).0,
         ELARNI_STATUS_INVALID_ARGUMENT
     );
 }
@@ -2305,13 +2272,16 @@ const VERSION_FOLDER_FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/version_folder_cases.json"
 );
+const VERSION_FOLDER_ABOUT: &str = "Shared version-folder predicate and folder-rule cases pinned \
+    against elarni_request (versionFolderRule) and replayed across Rust, C++ (Windows/Linux \
+    char+wchar_t), and macOS Swift. Regenerate with ELARNI_UPDATE_FIXTURES=1 cargo test -p \
+    elarni-domain version_folder_fixture.";
 
 #[test]
 fn version_folder_fixture() {
-    let handle = FfiHandle::new();
     let call = |payload: Value| {
         let req = json!({"schemaVersion": 1, "operation": "versionFolderRule", "payload": payload});
-        let (status, response) = handle.request(&serde_json::to_vec(&req).unwrap());
+        let (status, response) = ffi_json(&serde_json::to_vec(&req).unwrap());
         assert_eq!(status, ELARNI_STATUS_OK, "{payload} -> {response:?}");
         let reply = response.unwrap();
         assert_eq!(reply["schemaVersion"], 1, "{payload}");
@@ -2429,44 +2399,20 @@ fn version_folder_fixture() {
         pinned_folders.push(case);
     }
 
-    let mut formatted = String::from(
-        "{\n \"about\": \"Shared version-folder predicate and folder-rule cases pinned against elarni_request (versionFolderRule) and replayed across Rust, C++ (Windows/Linux char+wchar_t), and macOS Swift. Regenerate with ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain version_folder_fixture.\",\n \"schemaVersion\": 1,\n \"versionNameCases\": [\n",
-    );
-    for (index, item) in pinned_names.iter().enumerate() {
-        let comma = if index + 1 < pinned_names.len() {
-            ","
-        } else {
-            ""
-        };
-        formatted.push_str(&format!(
-            "  {}{comma}\n",
-            serde_json::to_string(item).unwrap()
-        ));
-    }
-    formatted.push_str(" ],\n \"folderRuleCases\": [\n");
-    for (index, item) in pinned_folders.iter().enumerate() {
-        let comma = if index + 1 < pinned_folders.len() {
-            ","
-        } else {
-            ""
-        };
-        formatted.push_str(&format!(
-            "  {}{comma}\n",
-            serde_json::to_string(item).unwrap()
-        ));
-    }
-    formatted.push_str(" ]\n}\n");
-
-    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
-        std::fs::write(VERSION_FOLDER_FIXTURE, &formatted).unwrap();
-    }
-    let committed = std::fs::read_to_string(VERSION_FOLDER_FIXTURE).expect(
-        "missing fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain version_folder_fixture",
-    );
-    assert_eq!(
-        committed.replace("\r\n", "\n"),
-        formatted,
-        "stale fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain version_folder_fixture"
+    let header = [
+        ("about", json!(VERSION_FOLDER_ABOUT)),
+        ("schemaVersion", json!(1)),
+    ];
+    let arrays: [(&str, &[Value]); 2] = [
+        ("versionNameCases", &pinned_names),
+        ("folderRuleCases", &pinned_folders),
+    ];
+    let formatted = fixture_text(&header, &arrays, 1);
+    assert_golden(
+        VERSION_FOLDER_FIXTURE,
+        &formatted,
+        "version_folder_fixture",
+        |_| unreachable!("no request cases"),
     );
 }
 
@@ -2477,28 +2423,17 @@ const ROUTING_PRESETS_FIXTURE: &str = concat!(
 
 #[test]
 fn routing_presets_fixture_matches_ffi_response() {
-    let handle = FfiHandle::new();
     let request = json!({"schemaVersion": 1, "operation": "routingPresets", "payload": {}});
-    let (status, response) = handle.request(request.to_string().as_bytes());
+    let (status, response) = ffi_json(request.to_string().as_bytes());
     assert_eq!(status, ELARNI_STATUS_OK, "{response:?}");
     let response = response.unwrap();
 
     let expected_text = format!("{}\n", serde_json::to_string_pretty(&response).unwrap());
-    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
-        std::fs::write(ROUTING_PRESETS_FIXTURE, &expected_text).unwrap();
-    }
-    let committed_text = std::fs::read_to_string(ROUTING_PRESETS_FIXTURE).expect(
-        "missing fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_presets_fixture_matches_ffi_response",
-    );
-    let committed: Value = serde_json::from_str(&committed_text).unwrap();
-    assert_eq!(
-        committed, response,
-        "stale fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_presets_fixture_matches_ffi_response"
-    );
-    assert_eq!(
-        committed_text.replace("\r\n", "\n"),
-        expected_text,
-        "stale fixture formatting: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_presets_fixture_matches_ffi_response"
+    assert_golden(
+        ROUTING_PRESETS_FIXTURE,
+        &expected_text,
+        "routing_presets_fixture_matches_ffi_response",
+        |_| unreachable!("no request cases"),
     );
 
     assert_eq!(response["schemaVersion"], 1);
@@ -2518,7 +2453,6 @@ fn routing_presets_fixture_matches_ffi_response() {
 
 #[test]
 fn version_folder_ffi_rejects_malformed_payloads() {
-    let handle = FfiHandle::new();
     for payload in [
         json!(["isVersionName", "1.0"]),
         json!(["candidateRoot", "macos", "/a/b/1.0/c"]),
@@ -2542,7 +2476,7 @@ fn version_folder_ffi_rejects_malformed_payloads() {
         json!({"action": "resolve", "platform": "macos", "path": "/a/b/1.0/c", "directory": {"status": "entries", "entries": ["1.0"]}, "home": 123}),
     ] {
         let req = json!({"schemaVersion": 1, "operation": "versionFolderRule", "payload": payload});
-        let (status, response) = handle.request(&serde_json::to_vec(&req).unwrap());
+        let (status, response) = ffi_json(&serde_json::to_vec(&req).unwrap());
         assert_eq!(
             status, ELARNI_STATUS_INVALID_ARGUMENT,
             "expected INVALID_ARGUMENT for {payload}, got {status} {response:?}"
@@ -2552,7 +2486,6 @@ fn version_folder_ffi_rejects_malformed_payloads() {
 
 #[test]
 fn routing_presets_ffi_rejects_unknown_fields_and_invalid_payloads() {
-    let handle = FfiHandle::new();
     for payload in [
         json!({"unknown": 1}),
         json!(null),
@@ -2563,7 +2496,7 @@ fn routing_presets_ffi_rejects_unknown_fields_and_invalid_payloads() {
     ] {
         let request =
             json!({"schemaVersion": 1, "operation": "routingPresets", "payload": payload});
-        let (status, response) = handle.request(request.to_string().as_bytes());
+        let (status, response) = ffi_json(request.to_string().as_bytes());
         assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{payload}");
         assert_eq!(response.unwrap()["code"], "invalidPayload", "{payload}");
     }
