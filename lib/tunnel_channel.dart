@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'platform_services.dart';
 import 'routing_explain.dart';
+import 'routing_policy.dart';
 import 'update_check.dart' show UpdateAsset;
 
 /// Connection recording exists only in builds made with
@@ -364,7 +365,107 @@ abstract interface class TunnelControl implements RoutingExplain {
   Future<void> exportRecording();
 }
 
-final class NativeTunnelControl implements TunnelControl {
+/// Policy-routing and shared-group control surface implemented by desktop
+/// backends supporting Catalog v2 (Plan §§3.1, 3.3, 3.5, 4.7 PR 34A).
+abstract interface class RoutingPolicyControl {
+  Future<({int revision, List<PolicyGroup> groups})> policyGroups();
+
+  Future<({int revision, PolicyGroup group, List<PolicyGroup> groups})>
+  createPolicyGroup({
+    required String name,
+    required String strategy,
+    required List<PolicyGroupMember> members,
+    String? selectedMemberId,
+    int? expectedRevision,
+  });
+
+  Future<({int revision, PolicyGroup group, List<PolicyGroup> groups})>
+  updatePolicyGroup(
+    String id, {
+    String? name,
+    String? strategy,
+    List<PolicyGroupMember>? members,
+    String? selectedMemberId,
+    bool clearSelectedMember = false,
+    int? expectedRevision,
+  });
+
+  Future<
+    ({int revision, Map<String, Object?> impact, List<PolicyGroup> groups})
+  >
+  deletePolicyGroup(
+    String id, {
+    int? expectedRevision,
+    Map<String, Object?>? policyResolution,
+  });
+
+  Future<({int revision, PolicyGroup group, List<PolicyGroup> groups})>
+  selectPolicyMember(String id, String memberId, {int? expectedRevision});
+
+  Future<({String id, int revision, RoutingPolicy? policy})> routingPolicy(
+    String id,
+  );
+
+  Future<Map<String, Object?>> validateRoutingPolicy(
+    String id,
+    RoutingPolicy policy,
+  );
+
+  Future<Map<String, Object?>> updateRoutingPolicy(
+    String id,
+    RoutingPolicy policy, {
+    int? expectedRevision,
+  });
+
+  Future<Map<String, Object?>> routingPolicyImpact(
+    Map<String, Object?> mutation,
+  );
+
+  Future<Map<String, Object?>> exportRoutingProfile(
+    String id, {
+    String mode = 'preview',
+    String format = 'json',
+    bool acceptLoss = false,
+    bool allowManagedSnapshot = false,
+  });
+
+  Future<Map<String, Object?>> policyRepairState();
+
+  Future<Map<String, Object?>> confirmRoutingTarget(
+    List<Map<String, Object?>> confirmations, {
+    int? expectedRevision,
+  });
+
+  Future<Map<String, Object?>> resetRoutingProfilePreview(String id);
+
+  Future<SubscriptionSnapshot> deleteNodeWithPolicy(
+    String nodeId, {
+    int? expectedRevision,
+    Map<String, Object?>? policyResolution,
+  });
+
+  Future<SubscriptionSnapshot> deleteNodesWithPolicy(
+    List<String> nodeIds, {
+    int? expectedRevision,
+    Map<String, Object?>? policyResolution,
+  });
+
+  Future<SubscriptionSnapshot> deleteSubscriptionWithPolicy(
+    String id, {
+    int? expectedRevision,
+    Map<String, Object?>? policyResolution,
+  });
+
+  Future<RoutingSnapshot> updateRoutingProfileWithPolicy(
+    String id,
+    String content, {
+    bool overwritePolicy = false,
+    bool discardPolicy = false,
+  });
+}
+
+final class NativeTunnelControl
+    implements TunnelControl, RoutingPolicyControl {
   NativeTunnelControl({
     Future<Map<String, Object?>> Function(String, Map<String, Object?>?)?
     invoke,
@@ -1041,6 +1142,249 @@ final class NativeTunnelControl implements TunnelControl {
 
   @override
   Future<void> exportRecording() => _mapResult('exportRecording');
+
+  static List<PolicyGroup> _parsePolicyGroups(Object? raw) => [
+    for (final item in raw as List? ?? const <Object?>[])
+      if (item is Map) PolicyGroup.fromMap(Map<String, Object?>.from(item)),
+  ];
+
+  @override
+  Future<({int revision, List<PolicyGroup> groups})> policyGroups() async {
+    final reply = await _mapResult('policyGroups');
+    return (
+      revision: reply['revision'] as int? ?? 0,
+      groups: _parsePolicyGroups(reply['groups']),
+    );
+  }
+
+  @override
+  Future<({int revision, PolicyGroup group, List<PolicyGroup> groups})>
+  createPolicyGroup({
+    required String name,
+    required String strategy,
+    required List<PolicyGroupMember> members,
+    String? selectedMemberId,
+    int? expectedRevision,
+  }) async {
+    final reply = await _mapResult('createPolicyGroup', <String, Object?>{
+      'name': name,
+      'strategy': strategy,
+      'members': [for (final m in members) m.toMap()],
+      if (selectedMemberId != null) 'selectedMemberId': selectedMemberId,
+      if (expectedRevision != null) 'expectedRevision': expectedRevision,
+    });
+    return (
+      revision: reply['revision'] as int? ?? 0,
+      group: PolicyGroup.fromMap(
+        Map<String, Object?>.from(reply['group']! as Map),
+      ),
+      groups: _parsePolicyGroups(reply['groups']),
+    );
+  }
+
+  @override
+  Future<({int revision, PolicyGroup group, List<PolicyGroup> groups})>
+  updatePolicyGroup(
+    String id, {
+    String? name,
+    String? strategy,
+    List<PolicyGroupMember>? members,
+    String? selectedMemberId,
+    bool clearSelectedMember = false,
+    int? expectedRevision,
+  }) async {
+    final reply = await _mapResult('updatePolicyGroup', <String, Object?>{
+      'id': id,
+      if (name != null) 'name': name,
+      if (strategy != null) 'strategy': strategy,
+      if (members != null) 'members': [for (final m in members) m.toMap()],
+      if (selectedMemberId != null) 'selectedMemberId': selectedMemberId,
+      if (clearSelectedMember) 'clearSelectedMember': true,
+      if (expectedRevision != null) 'expectedRevision': expectedRevision,
+    });
+    return (
+      revision: reply['revision'] as int? ?? 0,
+      group: PolicyGroup.fromMap(
+        Map<String, Object?>.from(reply['group']! as Map),
+      ),
+      groups: _parsePolicyGroups(reply['groups']),
+    );
+  }
+
+  @override
+  Future<
+    ({int revision, Map<String, Object?> impact, List<PolicyGroup> groups})
+  >
+  deletePolicyGroup(
+    String id, {
+    int? expectedRevision,
+    Map<String, Object?>? policyResolution,
+  }) async {
+    final reply = await _mapResult('deletePolicyGroup', <String, Object?>{
+      'id': id,
+      if (expectedRevision != null) 'expectedRevision': expectedRevision,
+      if (policyResolution != null) 'policyResolution': policyResolution,
+    });
+    return (
+      revision: reply['revision'] as int? ?? 0,
+      impact: Map<String, Object?>.from(
+        reply['impact'] as Map? ?? const <String, Object?>{},
+      ),
+      groups: _parsePolicyGroups(reply['groups']),
+    );
+  }
+
+  @override
+  Future<({int revision, PolicyGroup group, List<PolicyGroup> groups})>
+  selectPolicyMember(
+    String id,
+    String memberId, {
+    int? expectedRevision,
+  }) async {
+    final reply = await _mapResult('selectPolicyMember', <String, Object?>{
+      'id': id,
+      'memberId': memberId,
+      if (expectedRevision != null) 'expectedRevision': expectedRevision,
+    });
+    return (
+      revision: reply['revision'] as int? ?? 0,
+      group: PolicyGroup.fromMap(
+        Map<String, Object?>.from(reply['group']! as Map),
+      ),
+      groups: _parsePolicyGroups(reply['groups']),
+    );
+  }
+
+  @override
+  Future<({String id, int revision, RoutingPolicy? policy})> routingPolicy(
+    String id,
+  ) async {
+    final reply = await _mapResult('routingPolicy', <String, Object?>{
+      'id': id,
+    });
+    return (
+      id: reply['id'] as String? ?? id,
+      revision: reply['revision'] as int? ?? 0,
+      policy: reply['policy'] is Map
+          ? RoutingPolicy.fromMap(
+              Map<String, Object?>.from(reply['policy']! as Map),
+            )
+          : null,
+    );
+  }
+
+  @override
+  Future<Map<String, Object?>> validateRoutingPolicy(
+    String id,
+    RoutingPolicy policy,
+  ) => _mapResult('validateRoutingPolicy', <String, Object?>{
+    'id': id,
+    'policy': policy.toMap(),
+  });
+
+  @override
+  Future<Map<String, Object?>> updateRoutingPolicy(
+    String id,
+    RoutingPolicy policy, {
+    int? expectedRevision,
+  }) => _mapResult('updateRoutingPolicy', <String, Object?>{
+    'id': id,
+    'policy': policy.toMap(),
+    if (expectedRevision != null) 'expectedRevision': expectedRevision,
+  });
+
+  @override
+  Future<Map<String, Object?>> routingPolicyImpact(
+    Map<String, Object?> mutation,
+  ) => _mapResult('routingPolicyImpact', <String, Object?>{
+    'mutation': mutation,
+  });
+
+  @override
+  Future<Map<String, Object?>> exportRoutingProfile(
+    String id, {
+    String mode = 'preview',
+    String format = 'json',
+    bool acceptLoss = false,
+    bool allowManagedSnapshot = false,
+  }) => _mapResult('exportRoutingProfile', <String, Object?>{
+    'id': id,
+    'mode': mode,
+    'format': format,
+    'acceptLoss': acceptLoss,
+    'allowManagedSnapshot': allowManagedSnapshot,
+  });
+
+  @override
+  Future<Map<String, Object?>> policyRepairState() =>
+      _mapResult('policyRepairState');
+
+  @override
+  Future<Map<String, Object?>> confirmRoutingTarget(
+    List<Map<String, Object?>> confirmations, {
+    int? expectedRevision,
+  }) => _mapResult('confirmRoutingTarget', <String, Object?>{
+    'confirmations': confirmations,
+    if (expectedRevision != null) 'expectedRevision': expectedRevision,
+  });
+
+  @override
+  Future<Map<String, Object?>> resetRoutingProfilePreview(String id) =>
+      _mapResult('resetRoutingProfilePreview', <String, Object?>{'id': id});
+
+  @override
+  Future<SubscriptionSnapshot> deleteNodeWithPolicy(
+    String nodeId, {
+    int? expectedRevision,
+    Map<String, Object?>? policyResolution,
+  }) async => SubscriptionSnapshot.fromMap(
+    await _mapResult('deleteNode', <String, Object?>{
+      'nodeId': nodeId,
+      if (expectedRevision != null) 'expectedRevision': expectedRevision,
+      if (policyResolution != null) 'policyResolution': policyResolution,
+    }),
+  );
+
+  @override
+  Future<SubscriptionSnapshot> deleteNodesWithPolicy(
+    List<String> nodeIds, {
+    int? expectedRevision,
+    Map<String, Object?>? policyResolution,
+  }) async => SubscriptionSnapshot.fromMap(
+    await _mapResult('deleteNodes', <String, Object?>{
+      'nodeIds': nodeIds,
+      if (expectedRevision != null) 'expectedRevision': expectedRevision,
+      if (policyResolution != null) 'policyResolution': policyResolution,
+    }),
+  );
+
+  @override
+  Future<SubscriptionSnapshot> deleteSubscriptionWithPolicy(
+    String id, {
+    int? expectedRevision,
+    Map<String, Object?>? policyResolution,
+  }) async => SubscriptionSnapshot.fromMap(
+    await _mapResult('deleteSubscription', <String, Object?>{
+      'id': id,
+      if (expectedRevision != null) 'expectedRevision': expectedRevision,
+      if (policyResolution != null) 'policyResolution': policyResolution,
+    }),
+  );
+
+  @override
+  Future<RoutingSnapshot> updateRoutingProfileWithPolicy(
+    String id,
+    String content, {
+    bool overwritePolicy = false,
+    bool discardPolicy = false,
+  }) async => RoutingSnapshot.fromMap(
+    await _mapResult('updateRoutingProfile', <String, Object?>{
+      'id': id,
+      'content': content,
+      if (overwritePolicy) 'overwritePolicy': true,
+      if (discardPolicy) 'discardPolicy': true,
+    }),
+  );
 
   Future<String> _stateResult(String method) async {
     final value = await _mapResult(method);
@@ -1819,6 +2163,9 @@ final class SubscriptionSnapshot {
     required this.subscriptions,
     this.selectedNodeId,
     this.signature,
+    this.catalogVersion = 1,
+    this.revision = 0,
+    this.policyGroups = const <PolicyGroup>[],
   });
 
   factory SubscriptionSnapshot.fromMap(Map<String, Object?> value) {
@@ -1833,6 +2180,13 @@ final class SubscriptionSnapshot {
     return SubscriptionSnapshot(
       signature: signature,
       selectedNodeId: value['selectedNodeId'] as String?,
+      catalogVersion: value['catalogVersion'] as int? ?? 1,
+      revision: value['revision'] as int? ?? 0,
+      policyGroups: [
+        for (final item in value['policyGroups'] as List? ?? const [])
+          if (item is Map)
+            PolicyGroup.fromMap(Map<String, Object?>.from(item)),
+      ],
       subscriptions: groups
           .map(
             (item) => SubscriptionGroup.fromMap(
@@ -1845,6 +2199,9 @@ final class SubscriptionSnapshot {
 
   final List<SubscriptionGroup> subscriptions;
   final String? selectedNodeId;
+  final int catalogVersion;
+  final int revision;
+  final List<PolicyGroup> policyGroups;
 
   /// Encoded source map, when known; equal signatures describe equal snapshots.
   final String? signature;
@@ -2115,6 +2472,7 @@ final class SubscriptionNode {
     this.lastSuccessCurrent = false,
     this.probeKeys = const {},
     this.location,
+    this.eligibility,
   });
 
   factory SubscriptionNode.fromMap(Map<String, Object?> value) {
@@ -2150,6 +2508,7 @@ final class SubscriptionNode {
           )
           .toList(),
       location: location,
+      eligibility: value['eligibility'] as String?,
     );
   }
 
@@ -2173,6 +2532,7 @@ final class SubscriptionNode {
   // share one are spaced (hashed on Apple platforms).
   final Set<String> probeKeys;
   final ParsedServerLocation? location;
+  final String? eligibility;
   String get revision => configurationRevision ?? id;
   bool get isVPN => format != 'telegram';
 }
@@ -2207,6 +2567,9 @@ final class RoutingSnapshot {
     required this.assignments,
     this.duplicatedId,
     this.createdId,
+    this.catalogVersion = 1,
+    this.revision = 0,
+    this.policyGroups = const <PolicyGroup>[],
   });
 
   factory RoutingSnapshot.fromMap(Map<String, Object?> value) =>
@@ -2223,6 +2586,13 @@ final class RoutingSnapshot {
         ),
         duplicatedId: value['duplicatedId'] as String?,
         createdId: value['createdId'] as String?,
+        catalogVersion: value['catalogVersion'] as int? ?? 1,
+        revision: value['revision'] as int? ?? 0,
+        policyGroups: [
+          for (final item in value['policyGroups'] as List? ?? const [])
+            if (item is Map)
+              PolicyGroup.fromMap(Map<String, Object?>.from(item)),
+        ],
       );
 
   final List<RoutingProfile> profiles;
@@ -2231,6 +2601,9 @@ final class RoutingSnapshot {
   final String? duplicatedId;
   // Returned by createRoutingProfile: the profile New profile saved.
   final String? createdId;
+  final int catalogVersion;
+  final int revision;
+  final List<PolicyGroup> policyGroups;
 }
 
 final class RoutingProfile {
@@ -2250,6 +2623,7 @@ final class RoutingProfile {
     this.providerSubscriptionId,
     this.managedError,
     this.managedErrorCode,
+    this.policy,
   });
 
   // macOS reports a provider's profile as 'subscription', Windows and Linux as 'provider'.
@@ -2307,6 +2681,11 @@ final class RoutingProfile {
     providerSubscriptionId: value['providerSubscriptionId'] as String?,
     managedError: managedError,
     managedErrorCode: managedErrorCode,
+    policy: value['policy'] is Map
+        ? RoutingPolicy.fromMap(
+            Map<String, Object?>.from(value['policy']! as Map),
+          )
+        : null,
   );
 
   final String id;
@@ -2328,4 +2707,50 @@ final class RoutingProfile {
   // Why the last managed list refresh failed; the lists in use are kept.
   final String? managedError;
   final String? managedErrorCode;
+  final RoutingPolicy? policy;
+}
+
+/// Derives searchable [PolicyServerOption] entries from [snapshot], preserving
+/// subscription disambiguation and including hidden nodes as disabled choices.
+List<PolicyServerOption> policyServerOptionsFromSnapshot(
+  SubscriptionSnapshot snapshot, {
+  Map<ServerRef, String> eligibilityOverrides = const {},
+}) {
+  String derive(SubscriptionNode node) {
+    if (!node.isVPN) return 'ineligible';
+    final proto = node.protocol.toLowerCase();
+    if (proto == 'freedom' || proto == 'blackhole') return 'ineligible';
+    if (node.protocol == 'Xray profile' && node.groups.isEmpty) {
+      return 'ambiguous';
+    }
+    return 'eligible';
+  }
+
+  return [
+    for (final group in snapshot.subscriptions) ...[
+      for (final node in group.nodes)
+        PolicyServerOption(
+          ref: ServerRef(subscriptionId: group.id, nodeId: node.id),
+          name: node.name,
+          subscriptionName: group.name,
+          protocol: node.protocol,
+          eligibility:
+              eligibilityOverrides[ServerRef(
+                subscriptionId: group.id,
+                nodeId: node.id,
+              )] ??
+              node.eligibility ??
+              derive(node),
+        ),
+      for (final hidden in group.hiddenNodes)
+        PolicyServerOption(
+          ref: ServerRef(subscriptionId: group.id, nodeId: hidden.id),
+          name: hidden.name,
+          subscriptionName: group.name,
+          protocol: '',
+          hidden: true,
+          eligibility: 'ineligible',
+        ),
+    ],
+  ];
 }

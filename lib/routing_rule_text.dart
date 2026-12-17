@@ -1,6 +1,8 @@
 import 'cidr.dart';
 import 'country_names.dart';
+import 'platform_services.dart';
 import 'routing_explain.dart';
+import 'routing_policy.dart';
 import 'strings.dart';
 import 'tunnel_channel.dart' show TunnelSettings;
 
@@ -336,3 +338,84 @@ String checkDnsText(DnsCheckView dns, DnsView? view, {required bool systemDnsUna
     if (dns.uncertain) l10n.checkDnsUncertain,
   ].join(' ');
 }
+
+/// Localized label for a shared policy group selection strategy (Plan §2.6).
+String policyStrategyLabel(String strategy) => switch (strategy) {
+  'select' => l10n.policyStrategySelect,
+  'fallback' => l10n.policyStrategyFallback,
+  'url-test' => l10n.policyStrategyUrlTest,
+  _ => strategy,
+};
+
+/// Localized explanation for an unavailable policy target or blocked group.
+String policyUnavailableReasonText(String? reason) => switch (reason) {
+  'identityChanged' => l10n.policyReasonIdentityChanged,
+  'unsupportedChain' => l10n.policyReasonUnsupportedChain,
+  'excluded' => l10n.policyReasonExcluded,
+  _ => l10n.policyReasonMissing,
+};
+
+/// Localized explanation for a disabled server choice in the server picker.
+String policyEligibilityReason(String eligibility, {bool hidden = false}) {
+  if (hidden) return l10n.policyServerDisabledHidden;
+  return switch (eligibility) {
+    'chained' => l10n.policyServerDisabledChained,
+    'ambiguous' => l10n.policyServerDisabledAmbiguous,
+    'identityChanged' => l10n.policyServerDisabledIdentityChanged,
+    _ => l10n.policyServerDisabledIneligible,
+  };
+}
+
+/// Localized display label for a [PolicyTarget].
+String policyTargetLabel(
+  PolicyTarget target, {
+  Map<ServerRef, String> serverNames = const {},
+  Map<String, PolicyGroup> groupsById = const {},
+}) => switch (target.kind) {
+  'block' => l10n.ruleGroupBlock,
+  'direct' => l10n.ruleGroupDirect,
+  'proxy' => l10n.policyDefaultProxy,
+  'server' => serverNames[target.server] ?? l10n.policyTargetMissingServer,
+  'group' =>
+    groupsById[target.groupId]?.name ?? l10n.policyTargetMissingGroup,
+  'unavailable' => policyUnavailableReasonText(target.reason),
+  _ => l10n.policyTargetMissingServer,
+};
+
+/// Localized user-facing message for structured policy/catalog domain errors
+/// (Plan §3.8, F7 disabled automatic Clash group refusal).
+String policyErrorMessage(Object error) {
+  if (error is PlatformException) {
+    if (isPolicyGroupImportRefusal(error) ||
+        isDisabledClashPolicyGroupErrorMessage(error.message)) {
+      return l10n.policyErrorAutoGroupImportDisabled;
+    }
+    return policyErrorCodeMessage(error.code);
+  }
+  if (error is String && error.isNotEmpty) {
+    return policyErrorCodeMessage(error);
+  }
+  return l10n.policyErrorInvalid;
+}
+
+/// Localized message for a stable Plan §3.8 error code.
+String policyErrorCodeMessage(String code) => switch (code) {
+  'policy_budget_exceeded' => l10n.policyErrorBudgetExceeded,
+  'policy_revision_conflict' ||
+  'revision_conflict' => l10n.policyErrorRevisionConflict,
+  'policy_dns_conflict' => l10n.policyErrorDnsConflict,
+  'policy_group_in_use' => l10n.policyErrorGroupInUse,
+  'routing_export_not_representable' => l10n.policyErrorExportNotRepresentable,
+  'policy_target_chained' => l10n.policyErrorTargetChained,
+  'policy_target_ambiguous' => l10n.policyErrorTargetAmbiguous,
+  'policy_reference_missing' => l10n.policyErrorReferenceMissing,
+  'policy_identity_changed' => l10n.policyErrorIdentityChanged,
+  'policy_group_empty' => l10n.policyGroupEmptyError,
+  'policy_member_unavailable' => l10n.policyErrorMemberUnavailable,
+  'policy_strategy_unsupported' => l10n.policyErrorStrategyUnsupported,
+  'policy_group_cycle' => l10n.policyErrorGroupCycle,
+  'policy_assets_missing' => l10n.policyErrorAssetsMissing,
+  'policy_runtime_unsupported' => l10n.policyErrorRuntimeUnsupported,
+  'policy_group_import_disabled' => l10n.policyErrorAutoGroupImportDisabled,
+  _ => l10n.policyErrorInvalid,
+};

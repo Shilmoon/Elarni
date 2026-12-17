@@ -578,6 +578,13 @@ final class PolicyGroupMember {
   CatalogMap toMap() => {'id': id, 'server': server.toMap()};
 
   @override
+  bool operator ==(Object other) =>
+      other is PolicyGroupMember && other.id == id && other.server == server;
+
+  @override
+  int get hashCode => Object.hash(id, server);
+
+  @override
   String toString() => 'PolicyGroupMember([REDACTED])';
 }
 
@@ -805,6 +812,17 @@ final class PolicyTarget {
     if (groupId != null) 'groupId': groupId,
     if (reason != null) 'reason': reason,
   };
+
+  @override
+  bool operator ==(Object other) =>
+      other is PolicyTarget &&
+      other.kind == kind &&
+      other.server == server &&
+      other.groupId == groupId &&
+      other.reason == reason;
+
+  @override
+  int get hashCode => Object.hash(kind, server, groupId, reason);
 }
 
 /// One ordered rule entry inside a profile-local [RoutingPolicy].
@@ -1854,3 +1872,90 @@ String? mapPolicyDomainError(String operation, Object error) {
   if (msg.startsWith('invalid policy field:')) return 'policy_invalid';
   return null;
 }
+
+/// UI descriptor of a server node offered in policy server pickers across all
+/// desktop OSes, carrying subscription disambiguation and target eligibility.
+final class PolicyServerOption {
+  const PolicyServerOption({
+    required this.ref,
+    required this.name,
+    required this.subscriptionName,
+    required this.protocol,
+    this.hidden = false,
+    this.eligibility = 'eligible',
+  });
+
+  final ServerRef ref;
+  final String name;
+  final String subscriptionName;
+  final String protocol;
+  final bool hidden;
+  final String eligibility;
+
+  bool get isEligible => !hidden && eligibility == 'eligible';
+}
+
+/// UTF-8 byte length of a trimmed shared server group name.
+int policyGroupNameUtf8Bytes(String value) => utf8.encode(value.trim()).length;
+
+/// Whether [value] satisfies the Plan §3.1 group name constraint (non-empty
+/// trimmed, at most 128 UTF-8 bytes, no control characters).
+bool isValidPolicyGroupName(String value) {
+  final trimmed = value.trim();
+  return trimmed.isNotEmpty &&
+      utf8.encode(trimmed).length <= maxPolicyGroupNameBytes &&
+      !_controlChars.hasMatch(value);
+}
+
+/// Deep JSON equality for optional [RoutingPolicy] values.
+bool routingPolicyEquals(RoutingPolicy? a, RoutingPolicy? b) {
+  if (identical(a, b)) return true;
+  if (a == null || b == null) return false;
+  return jsonEncode(a.toMap()) == jsonEncode(b.toMap());
+}
+
+/// Synchronizes non-DNS `ManagedSources[].destination` on [profile] with
+/// [policy]'s managed rule targets (`direct` -> `direct`, `proxy` -> `proxy`,
+/// locally bound server/group/unavailable/block -> fail-closed `block`),
+/// preserving source `id`, `url`, and `matchMode`.
+void syncManagedDestinationsOnProfile(
+  Map<String, dynamic> profile,
+  RoutingPolicy policy,
+) {
+  final rawSources = profile['ManagedSources'];
+  if (rawSources is! List) return;
+  final targets = <String, PolicyTarget>{
+    for (final rule in policy.rules)
+      if (rule.kind == 'managed' && rule.sourceId != null && rule.target != null)
+        rule.sourceId!: rule.target!,
+  };
+  profile['ManagedSources'] = [
+    for (final item in rawSources)
+      if (item is Map)
+        () {
+          final copy = Map<String, dynamic>.from(item);
+          final sid = copy['id'] as String?;
+          if (copy['destination'] != 'dns' && sid != null) {
+            if (targets[sid] case final target?) {
+              copy['destination'] = switch (target.kind) {
+                'direct' => 'direct',
+                'proxy' => 'proxy',
+                _ => 'block',
+              };
+            }
+          }
+          return copy;
+        }()
+      else
+        item,
+  ];
+}
+
+/// Detects standalone target eligibility from a raw Xray node config map,
+/// matching `DesktopCatalog.nodeEligibility` (rejects `dialerProxy`, ECH
+/// sockopt, split-HTTP/xhttp download `dialerProxy`, `proxySettings.tag`,
+/// multi-outbound ambiguity, balancers, and non-`select` groups).
+String detectPolicyNodeEligibility(
+  Map<String, Object?> config, {
+  String format = 'xrayProfile',
+}) => DesktopCatalog.nodeEligibility({'format': format, 'config': config});

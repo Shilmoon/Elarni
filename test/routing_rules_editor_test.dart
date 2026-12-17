@@ -6,6 +6,7 @@ import 'package:elarni/elarni_widgets.dart';
 import 'package:elarni/routing_editor.dart';
 import 'package:elarni/routing_explain.dart';
 import 'package:elarni/routing_overview.dart';
+import 'package:elarni/routing_policy.dart';
 import 'package:elarni/routing_rules_editor.dart';
 import 'package:elarni/strings.dart';
 import 'package:flutter/material.dart';
@@ -1819,4 +1820,266 @@ void main() {
       }
     },
   );
+
+  group('per-rule destination picker, custom rules, and unified ordering', () {
+    const sampleServers = [
+      PolicyServerOption(
+        ref: ServerRef(subscriptionId: 'sub-1', nodeId: 'n1'),
+        name: 'Berlin',
+        subscriptionName: 'Main',
+        protocol: 'VLESS',
+      ),
+      PolicyServerOption(
+        ref: ServerRef(subscriptionId: 'sub-1', nodeId: 'n-chain'),
+        name: 'Chained',
+        subscriptionName: 'Main',
+        protocol: 'VLESS',
+        eligibility: 'chained',
+      ),
+    ];
+    const healthyGroup = PolicyGroup(
+      id: 'g-media',
+      name: 'Media',
+      strategy: 'select',
+      members: [
+        PolicyGroupMember(
+          id: 'm1',
+          server: ServerRef(subscriptionId: 'sub-1', nodeId: 'n1'),
+        ),
+      ],
+      selectedMemberId: 'm1',
+    );
+    const emptyGroup = PolicyGroup(
+      id: 'g-empty',
+      name: 'EmptyGroup',
+      strategy: 'fallback',
+      members: [],
+    );
+
+    testWidgets(
+      'destination picker lists Block, Direct, Default proxy first, then Server and Server group, rejecting empty groups and unavailable targets',
+      (tester) async {
+        PolicyTarget? picked;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => ElevatedButton(
+                  onPressed: () async {
+                    picked = await showPolicyDestinationPicker(
+                      context,
+                      servers: sampleServers,
+                      groups: const [healthyGroup, emptyGroup],
+                    );
+                  },
+                  child: const Text('Dest'),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('Dest'));
+        await tester.pumpAndSettle();
+
+        final yBlock = tester.getTopLeft(find.byKey(const Key('policy-dest:block'))).dy;
+        final yDirect = tester.getTopLeft(find.byKey(const Key('policy-dest:direct'))).dy;
+        final yProxy = tester.getTopLeft(find.byKey(const Key('policy-dest:proxy'))).dy;
+        final yServer = tester.getTopLeft(find.byKey(const Key('policy-dest:server'))).dy;
+        final yGroup = tester.getTopLeft(find.byKey(const Key('policy-dest:group'))).dy;
+        expect(yBlock, lessThan(yDirect));
+        expect(yDirect, lessThan(yProxy));
+        expect(yProxy, lessThan(yServer));
+        expect(yServer, lessThan(yGroup));
+        expect(find.text('Unavailable'), findsNothing);
+
+        // Selecting Server group offers healthy groups only; empty groups are disabled.
+        await tester.tap(find.byKey(const Key('policy-dest:group')));
+        await tester.pumpAndSettle();
+        final emptyTile = tester.widget<ListTile>(
+          find.byKey(const ValueKey('policy-group-choice:g-empty')),
+        );
+        expect(emptyTile.enabled, isFalse);
+        await tester.tap(find.byKey(const ValueKey('policy-group-choice:g-media')));
+        await tester.pumpAndSettle();
+        expect(picked, const PolicyTarget(kind: 'group', groupId: 'g-media'));
+      },
+    );
+
+    testWidgets(
+      'custom rules normalize domain/geosite and IP/CIDR/geoip matchers and unified keyboard reorder keeps RouteOrder synced',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1200, 900));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        RoutingPolicy? savedPolicy;
+        String? savedJson;
+        final fake = StandaloneFakeRoutingExplain(handler: editorDraftOverview);
+        final client = RoutingExplainClient(fake);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Padding(
+                padding: const EdgeInsets.all(16),
+                child: RoutingEditor(
+                  json: jsonEncode(_profile()),
+                  explain: client,
+                  overviewSettle: Duration.zero,
+                  policyEnabled: true,
+                  servers: sampleServers,
+                  policyGroups: const [healthyGroup],
+                  onSaveWithPolicy: (json, policy, {required policyOnly}) async {
+                    savedJson = json;
+                    savedPolicy = policy;
+                    return true;
+                  },
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Embedded Server groups section is shown inside Rules when groups exist.
+        expect(find.byKey(const Key('policy-groups-section')), findsOneWidget);
+
+        // Add custom rule with mixed domain + IP/CIDR matchers targeting Berlin.
+        await tester.tap(find.byKey(const Key('routing-add-custom-rule')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('policy-custom-rule-pick-dest')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('policy-dest:server')));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('policy-server-option:sub-1:n1')),
+        );
+        await tester.pumpAndSettle();
+
+        // Invalid IP/CIDR rejected before saving.
+        await tester.enterText(
+          find.byKey(const Key('policy-custom-rule-matchers')),
+          '999.999.999.999',
+        );
+        await tester.tap(find.byKey(const Key('policy-custom-rule-save')));
+        await tester.pumpAndSettle();
+        expect(find.text(l10n.policyCustomRuleNeedsMatcher), findsOneWidget);
+
+        // Valid mixed domain/geosite + IP/CIDR/geoip matchers accepted and normalized.
+        await tester.enterText(
+          find.byKey(const Key('policy-custom-rule-matchers')),
+          'Example.COM\ngeosite:netflix\n198.51.100.0/24\ngeoip:us',
+        );
+        await tester.tap(find.byKey(const Key('policy-custom-rule-save')));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const Key('routing-policy-sequence')), findsOneWidget);
+
+        // Keyboard reorder: move Block down below Direct via its focus handle.
+        final blockHandle = find.byKey(const ValueKey('routing-drag:block'));
+        await tester.ensureVisible(blockHandle);
+        final focus = Focus.of(tester.element(blockHandle));
+        focus.requestFocus();
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Validate and save'));
+        await tester.pumpAndSettle();
+
+        expect(savedPolicy, isNotNull);
+        final custom = savedPolicy!.rules.singleWhere((r) => r.kind == 'custom');
+        expect(custom.id, isNotEmpty);
+        expect(custom.domains, ['example.com', 'geosite:netflix']);
+        expect(custom.ips, ['198.51.100.0/24', 'geoip:us']);
+        expect(
+          custom.target,
+          const PolicyTarget(
+            kind: 'server',
+            server: ServerRef(subscriptionId: 'sub-1', nodeId: 'n1'),
+          ),
+        );
+        final decoded = jsonDecode(savedJson!) as Map<String, Object?>;
+        expect(decoded['RouteOrder'], savedPolicy!.routeOrder);
+        expect(decoded['RouteOrder'], 'direct-block-proxy');
+      },
+    );
+
+    testWidgets(
+      'narrow 360px window renders custom rules, managed rules, and groups in Russian without overflow',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(360, 740));
+        appLocale = const Locale('ru');
+        addTearDown(() {
+          appLocale = const Locale('en');
+          return tester.binding.setSurfaceSize(null);
+        });
+
+        final fake = StandaloneFakeRoutingExplain(handler: editorDraftOverview);
+        final client = RoutingExplainClient(fake);
+        final prof = {
+          ..._profile(),
+          'ManagedSources': [
+            {
+              'id': 'src-1',
+              'url': 'https://lists.example/media.txt',
+              'destination': 'block',
+              'matchMode': 'subdomains',
+            },
+          ],
+        };
+        const initialPolicy = RoutingPolicy(
+          version: 1,
+          rules: [
+            PolicyRule(
+              kind: 'custom',
+              id: 'r-1',
+              domains: ['video.example'],
+              target: PolicyTarget(kind: 'group', groupId: 'g-media'),
+            ),
+            PolicyRule(kind: 'builtin', action: 'block'),
+            PolicyRule(
+              kind: 'managed',
+              sourceId: 'src-1',
+              target: PolicyTarget(
+                kind: 'server',
+                server: ServerRef(subscriptionId: 'sub-1', nodeId: 'n1'),
+              ),
+            ),
+            PolicyRule(kind: 'builtin', action: 'direct'),
+            PolicyRule(kind: 'builtin', action: 'proxy'),
+          ],
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            locale: const Locale('ru'),
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            localeListResolutionCallback: resolveAppLocale,
+            home: Scaffold(
+              body: Padding(
+                padding: const EdgeInsets.all(8),
+                child: RoutingEditor(
+                  json: jsonEncode(prof),
+                  explain: client,
+                  overviewSettle: Duration.zero,
+                  policyEnabled: true,
+                  initialPolicy: initialPolicy,
+                  servers: sampleServers,
+                  policyGroups: const [healthyGroup],
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const Key('routing-policy-sequence')), findsOneWidget);
+        expect(find.byKey(const Key('policy-groups-section')), findsOneWidget);
+        expect(find.text('Группы серверов'), findsWidgets);
+        expect(find.textContaining('Ручной выбор'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  });
 }

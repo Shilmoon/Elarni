@@ -1,10 +1,18 @@
 import 'dart:convert';
+import 'dart:io';
+import 'package:elarni/elarni_app.dart';
 import 'package:elarni/elarni_widgets.dart';
 import 'package:elarni/routing_explain.dart';
+import 'package:elarni/routing_policy.dart';
+import 'package:elarni/strings.dart';
+import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/routing_editor.dart';
 
+import 'elarni_app_test.dart' show openRoutingOverview, openSubscriptions;
+import 'support/fake_tunnel_control.dart';
 import 'support/routing_explain_fixture.dart';
 
 Map<String, Object?> profile() => {
@@ -964,4 +972,1009 @@ void main() {
       expect(result['DnsHosts'], {'*.internal.lan': '192.0.2.11', 'db.internal.lan': '192.0.2.10'});
     });
   });
+
+  group('PR 34A policy editing, undo/redo, impact confirmation, and safe export', () {
+    const sampleServers = [
+      PolicyServerOption(
+        ref: ServerRef(subscriptionId: 'sub-secret-1', nodeId: 'node-secret-9'),
+        name: 'Secret Office Node',
+        subscriptionName: 'Private Corp Sub',
+        protocol: 'VLESS',
+      ),
+      PolicyServerOption(
+        ref: ServerRef(subscriptionId: 'sub-2', nodeId: 'node-backup'),
+        name: 'Backup EU',
+        subscriptionName: 'Public Sub',
+        protocol: 'Trojan',
+      ),
+    ];
+
+    testWidgets(
+      'legacy v1 profile stays untouched on open/dismiss and legacy-only edits never migrate',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1200, 860));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final originalJson = jsonEncode({
+          ...profile(),
+          'DirectSites': ['example.com'],
+        });
+        var saveCalls = 0;
+        RoutingPolicy? savedPolicy;
+        String? savedJson;
+        String? closedWith = 'unset';
+        final explain = RoutingExplainClient(
+          StandaloneFakeRoutingExplain(handler: editorDraftOverview),
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: RoutingEditor(
+                json: originalJson,
+                explain: explain,
+                overviewSettle: Duration.zero,
+                policyEnabled: true,
+                servers: sampleServers,
+                onSaveWithPolicy: (json, policy, {required policyOnly}) async {
+                  saveCalls++;
+                  savedJson = json;
+                  savedPolicy = policy;
+                  return true;
+                },
+                onClose: (v) => closedWith = v,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Opening and dismissing leaves legacy JSON untouched.
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+        expect(saveCalls, 0);
+        expect(closedWith, isNull);
+
+        // Editing only built-in DirectSites keeps policy == null (no silent migration).
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: RoutingEditor(
+                key: const ValueKey('reopen'),
+                json: originalJson,
+                explain: explain,
+                overviewSettle: Duration.zero,
+                policyEnabled: true,
+                servers: sampleServers,
+                onSaveWithPolicy: (json, policy, {required policyOnly}) async {
+                  saveCalls++;
+                  savedJson = json;
+                  savedPolicy = policy;
+                  return true;
+                },
+                onClose: (v) => closedWith = v,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.enterText(
+          find.byKey(const ValueKey('routing-add:direct')),
+          'docs.example.org',
+        );
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Validate and save'));
+        await tester.pumpAndSettle();
+
+        expect(saveCalls, 1);
+        expect(savedPolicy, isNull);
+        final decoded = jsonDecode(savedJson!) as Map<String, Object?>;
+        expect(decoded.containsKey('policy'), isFalse);
+        expect(decoded['DirectSites'], contains('docs.example.org'));
+      },
+    );
+
+    testWidgets(
+      'chip move to Server, target-only managed edit, undo/redo, discard, and stale revision reload',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1280, 920));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final prof = {
+          ...profile(),
+          'RouteOrder': 'block-direct-proxy',
+          'DirectSites': ['internal.example'],
+          'ManagedSources': [
+            {
+              'id': 'ml-1',
+              'url': 'https://lists.example/corp.txt',
+              'destination': 'direct',
+              'matchMode': 'subdomains',
+            },
+          ],
+        };
+        final explain = RoutingExplainClient(
+          StandaloneFakeRoutingExplain(handler: editorDraftOverview),
+        );
+
+        String? savedJson;
+        RoutingPolicy? savedPolicy;
+        bool? savedPolicyOnly;
+        var failConflictOnce = true;
+        var reloadCalls = 0;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: RoutingEditor(
+                json: jsonEncode(prof),
+                explain: explain,
+                overviewSettle: Duration.zero,
+                policyEnabled: true,
+                servers: sampleServers,
+                onSaveWithPolicy: (json, policy, {required policyOnly}) async {
+                  if (failConflictOnce) {
+                    failConflictOnce = false;
+                    throw PlatformException(code: 'policy_revision_conflict');
+                  }
+                  savedJson = json;
+                  savedPolicy = policy;
+                  savedPolicyOnly = policyOnly;
+                  return true;
+                },
+                onReload: () async {
+                  reloadCalls++;
+                  return (json: jsonEncode(prof), policy: null);
+                },
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Move a chip from Direct to Server -> migrates draft to v2.
+        await tester.tap(
+          find.byKey(const ValueKey('routing-chip:internal.example')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Server'));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(
+            const ValueKey('policy-server-option:sub-secret-1:node-secret-9'),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('routing-policy-sequence')), findsOneWidget);
+        expect(find.byKey(const Key('routing-pending-bar')), findsOneWidget);
+
+        // Undo reverts chip move AND restores legacy non-policy layout cleanly.
+        await tester.tap(find.byKey(const Key('routing-undo-action')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('routing-policy-sequence')), findsNothing);
+
+        // Redo brings custom rule back.
+        await tester.tap(find.byKey(const Key('routing-redo-action')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('routing-policy-sequence')), findsOneWidget);
+
+        // Keyboard Undo (Ctrl+Z) and Redo (Ctrl+Shift+Z) also work.
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyZ);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('routing-policy-sequence')), findsNothing);
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyZ);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('routing-policy-sequence')), findsOneWidget);
+
+        // Discard resets everything back to baseline cleanly.
+        await tester.tap(find.byKey(const Key('routing-discard-action')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('routing-policy-sequence')), findsNothing);
+        expect(find.byKey(const Key('routing-pending-bar')), findsNothing);
+
+        // Now perform a target-only managed list edit: Direct -> Secret Office Node.
+        await tester.tap(
+          find.byKey(const ValueKey('routing-chip:source:ml-1')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Server'));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(
+            const ValueKey('policy-server-option:sub-secret-1:node-secret-9'),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // First save triggers revision_conflict -> Reload button appears.
+        await tester.tap(find.text('Validate and save'));
+        await tester.pumpAndSettle();
+        expect(find.text(l10n.policyErrorRevisionConflict), findsOneWidget);
+        expect(find.byKey(const Key('routing-error-reload')), findsOneWidget);
+
+        await tester.tap(find.byKey(const Key('routing-error-reload')));
+        await tester.pumpAndSettle();
+        expect(reloadCalls, 1);
+
+        // Re-apply target-only managed edit after reload and save.
+        await tester.tap(
+          find.byKey(const ValueKey('routing-chip:source:ml-1')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Server'));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(
+            const ValueKey('policy-server-option:sub-secret-1:node-secret-9'),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Validate and save'));
+        await tester.pumpAndSettle();
+
+        expect(savedPolicyOnly, isTrue);
+        expect(savedPolicy, isNotNull);
+        final managedRule = savedPolicy!.rules.singleWhere(
+          (r) => r.kind == 'managed' && r.sourceId == 'ml-1',
+        );
+        expect(
+          managedRule.target,
+          const PolicyTarget(
+            kind: 'server',
+            server: ServerRef(
+              subscriptionId: 'sub-secret-1',
+              nodeId: 'node-secret-9',
+            ),
+          ),
+        );
+        // Base Happ ManagedSources destination stays fail-closed 'block'.
+        final decoded = jsonDecode(savedJson!) as Map<String, Object?>;
+        final sources = (decoded['ManagedSources']! as List).cast<Map>();
+        expect(sources.single['destination'], 'block');
+        expect(sources.single['id'], 'ml-1');
+        expect(sources.single['url'], 'https://lists.example/corp.txt');
+      },
+    );
+
+    testWidgets(
+      'app target-only managed edit calls updateRoutingPolicy alone and preserves verified managed list digest',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1280, 860));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final control = _PolicyAppControl();
+        await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+        await tester.pumpAndSettle();
+
+        await openRoutingOverview(tester);
+        await tester.tap(find.byKey(const Key('routing-edit-rules')));
+        await tester.pumpAndSettle();
+
+        // Change managed rule ml-1 from Secret Office Node to Backup EU (target-only).
+        final changeBtn = find.byKey(
+          const ValueKey('routing-managed-target:ml-1'),
+        );
+        await tester.ensureVisible(changeBtn);
+        await tester.tap(changeBtn);
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('policy-dest:server')));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('policy-server-option:sub-2:node-backup')),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Validate and save'));
+        await tester.pumpAndSettle();
+
+        expect(control.updateProfileCalls, 0);
+        expect(control.updatePolicyCalls, 1);
+        expect(control.managedListDigest, 'sha256:verified-digest-unchanged');
+        expect(control.managedListDomains, ['corp.internal', 'api.internal']);
+      },
+    );
+
+    testWidgets(
+      'app impact confirmation gates server delete and subscription delete before mutating catalog',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1280, 860));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final control = _PolicyAppControl();
+        await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+        await tester.pumpAndSettle();
+
+        // Expand Private Corp Sub on Home/Servers page and delete Secret Office Node.
+        if (find
+            .byKey(const ValueKey('server-menu:node-secret-9'))
+            .evaluate()
+            .isEmpty) {
+          await tester.tap(
+            find.byKey(const ValueKey('server-subscription:sub-secret-1')),
+          );
+          await tester.pumpAndSettle();
+        }
+        await tester.tap(
+          find.byKey(const ValueKey('server-menu:node-secret-9')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Delete server'));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const Key('policy-impact-dialog')), findsOneWidget);
+        expect(find.textContaining('Corporate Routing'), findsOneWidget);
+
+        // Cancel aborts deletion completely.
+        await tester.tap(
+          find.descendant(
+            of: find.byKey(const Key('policy-impact-dialog')),
+            matching: find.text('Cancel'),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(control.deletedNodesWithPolicy, isEmpty);
+
+        // Retry and confirm with replacement Backup EU.
+        await tester.tap(
+          find.byKey(const ValueKey('server-menu:node-secret-9')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Delete server'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('policy-impact-replace')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('policy-impact-pick-server')));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('policy-server-option:sub-2:node-backup')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('policy-impact-confirm')));
+        await tester.pumpAndSettle();
+
+        expect(control.deletedNodesWithPolicy, hasLength(1));
+        expect(control.deletedNodesWithPolicy.single.nodeId, 'node-secret-9');
+        expect(control.deletedNodesWithPolicy.single.expectedRevision, 4);
+        expect(control.deletedNodesWithPolicy.single.policyResolution, {
+          'action': 'replaceWith',
+          'target': {
+            'kind': 'server',
+            'server': {'subscriptionId': 'sub-2', 'nodeId': 'node-backup'},
+          },
+        });
+
+        // Subscription delete on Subscriptions page also requires impact confirmation.
+        await openSubscriptions(tester);
+        await tester.tap(
+          find.byKey(const ValueKey('subscription-actions:sub-2')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Delete').last);
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('policy-impact-dialog')), findsOneWidget);
+        await tester.tap(find.byKey(const Key('policy-impact-block')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('policy-impact-confirm')));
+        await tester.pumpAndSettle();
+        expect(control.deletedSubscriptionsWithPolicy, hasLength(1));
+        expect(control.deletedSubscriptionsWithPolicy.single.id, 'sub-2');
+        expect(
+          control.deletedSubscriptionsWithPolicy.single.policyResolution,
+          {'action': 'block'},
+        );
+
+        // Group delete inside Routing editor also requires impact confirmation.
+        await openRoutingOverview(tester);
+        await tester.tap(find.byKey(const Key('routing-edit-rules')));
+        await tester.pumpAndSettle();
+        final deleteGroupBtn = find.byKey(
+          const ValueKey('policy-group-delete:g-secret-grp'),
+        );
+        await tester.ensureVisible(deleteGroupBtn);
+        await tester.tap(deleteGroupBtn);
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('policy-impact-dialog')), findsOneWidget);
+        await tester.tap(find.byKey(const Key('policy-impact-block')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('policy-impact-confirm')));
+        await tester.pumpAndSettle();
+        expect(control.deletedGroupsWithPolicy, hasLength(1));
+        expect(control.deletedGroupsWithPolicy.single.id, 'g-secret-grp');
+        expect(
+          control.deletedGroupsWithPolicy.single.policyResolution,
+          {'action': 'block'},
+        );
+      },
+    );
+
+    testWidgets(
+      'safe public export previews downgrades, requires consent, refuses non-representable, and leaks zero local data across Copy, File, and QR',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1280, 860));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final copied = <String>[];
+        final messenger = tester.binding.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+          if (call.method == 'Clipboard.setData') {
+            copied.add((call.arguments as Map)['text'] as String);
+          }
+          return null;
+        });
+        addTearDown(
+          () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+        );
+
+        final png = File('test/windows_profile_qr.png').readAsBytesSync();
+        final control = _PolicyAppControl()..qrReply = base64Encode(png);
+        final catalogSnapshotBefore = jsonEncode(
+          control.routingSnapshot.profiles.single.policy?.toMap(),
+        );
+
+        await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+        await tester.pumpAndSettle();
+        await openRoutingOverview(tester);
+
+        // 1. Share routing profile -> consent dialog -> Copy & Save to file & QR.
+        await tester.tap(find.byKey(const ValueKey('routing-actions:route-v2')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Share routing profile'));
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const Key('policy-export-consent-dialog')),
+          findsOneWidget,
+        );
+        expect(
+          find.text('1 fixed server rule will become Block.'),
+          findsOneWidget,
+        );
+        expect(
+          find.text('1 server group rule will become Block.'),
+          findsOneWidget,
+        );
+        // Confirm button stays disabled until BOTH loss and snapshot consent are checked.
+        expect(
+          tester
+              .widget<FilledButton>(find.byKey(const Key('policy-export-confirm')))
+              .onPressed,
+          isNull,
+        );
+        await tester.tap(find.byKey(const Key('policy-export-accept-loss')));
+        await tester.pumpAndSettle();
+        expect(
+          tester
+              .widget<FilledButton>(find.byKey(const Key('policy-export-confirm')))
+              .onPressed,
+          isNull,
+        );
+        await tester.tap(find.byKey(const Key('policy-export-accept-snapshot')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('policy-export-confirm')));
+        await tester.pumpAndSettle();
+
+        // Inspect QR input, Copy output, and Save to file output.
+        expect(control.qrTexts, [_PolicyAppControl.sanitizedExportJson]);
+        await tester.tap(find.widgetWithText(FilledButton, 'Copy'));
+        await tester.pumpAndSettle();
+        expect(copied, [_PolicyAppControl.sanitizedExportJson]);
+
+        // Share again -> Save to file & Save QR image.
+        await tester.tap(find.byKey(const ValueKey('routing-actions:route-v2')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Share routing profile'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('policy-export-accept-loss')));
+        await tester.tap(find.byKey(const Key('policy-export-accept-snapshot')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('policy-export-confirm')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('shared-save-text')));
+        await tester.pumpAndSettle();
+
+        // 2. Direct Export JSON… menu item also goes through safe export consent!
+        await tester.tap(find.byKey(const ValueKey('routing-actions:route-v2')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Export JSON…'));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const Key('policy-export-consent-dialog')),
+          findsOneWidget,
+        );
+        await tester.tap(find.byKey(const Key('policy-export-accept-loss')));
+        await tester.tap(find.byKey(const Key('policy-export-accept-snapshot')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('policy-export-confirm')));
+        await tester.pumpAndSettle();
+
+        // Verify exact exported bytes across Copy, File, and QR leak ZERO private data.
+        final allExportedStrings = [
+          ...copied,
+          ...control.qrTexts,
+          for (final (_, bytes) in control.savedFiles) utf8.decode(bytes),
+        ];
+        expect(allExportedStrings, hasLength(5));
+        for (final exportedText in allExportedStrings) {
+          expect(exportedText, _PolicyAppControl.sanitizedExportJson);
+          for (final forbidden in [
+            'sub-secret-1',
+            'node-secret-9',
+            'Secret Office Node',
+            'g-secret-grp',
+            'Private Corp Sub',
+            'secret-token-xyz',
+            'policy',
+          ]) {
+            expect(exportedText, isNot(contains(forbidden)));
+          }
+        }
+        // Source catalog/policy was NEVER modified by export.
+        expect(
+          jsonEncode(control.routingSnapshot.profiles.single.policy?.toMap()),
+          catalogSnapshotBefore,
+        );
+
+        // 3. Non-representable profile fails closed with zero bytes leaked.
+        control.exportNonRepresentable = true;
+        final copyCountBefore = copied.length;
+        final fileCountBefore = control.savedFiles.length;
+        final qrCountBefore = control.qrTexts.length;
+
+        await tester.tap(find.byKey(const ValueKey('routing-actions:route-v2')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Export JSON…'));
+        await tester.pumpAndSettle();
+
+        expect(
+          find.text(l10n.policyErrorExportNotRepresentable),
+          findsOneWidget,
+        );
+        expect(copied.length, copyCountBefore);
+        expect(control.savedFiles.length, fileCountBefore);
+        expect(control.qrTexts.length, qrCountBefore);
+      },
+    );
+  });
+}
+
+class _PolicyAppControl extends FakeTunnelControl
+    implements RoutingPolicyControl {
+  _PolicyAppControl() {
+    explainHandler = editorDraftOverview;
+    snapshot = const SubscriptionSnapshot(
+      revision: 4,
+      subscriptions: [
+        SubscriptionGroup(
+          id: 'sub-secret-1',
+          name: 'Private Corp Sub',
+          status: 'ready',
+          isLocal: true,
+          nodes: [
+            SubscriptionNode(
+              id: 'node-secret-9',
+              name: 'Secret Office Node',
+              protocol: 'VLESS',
+              transport: 'tcp',
+              security: 'tls',
+              selected: false,
+            ),
+            SubscriptionNode(
+              id: 'node-other',
+              name: 'Keep Local',
+              protocol: 'VLESS',
+              transport: 'tcp',
+              security: 'tls',
+              selected: false,
+            ),
+          ],
+        ),
+        SubscriptionGroup(
+          id: 'sub-2',
+          name: 'Public Sub',
+          status: 'ready',
+          isLocal: false,
+          nodes: [
+            SubscriptionNode(
+              id: 'node-backup',
+              name: 'Backup EU',
+              protocol: 'Trojan',
+              transport: 'tcp',
+              security: 'tls',
+              selected: true,
+            ),
+          ],
+        ),
+      ],
+      selectedNodeId: 'node-backup',
+    );
+    routingSnapshot = RoutingSnapshot(
+      catalogVersion: 2,
+      revision: 4,
+      policyGroups: [
+        const PolicyGroup(
+          id: 'g-secret-grp',
+          name: 'Office Group',
+          strategy: 'select',
+          members: [
+            PolicyGroupMember(
+              id: 'm1',
+              server: ServerRef(
+                subscriptionId: 'sub-secret-1',
+                nodeId: 'node-secret-9',
+              ),
+            ),
+          ],
+          selectedMemberId: 'm1',
+        ),
+      ],
+      profiles: [
+        RoutingProfile(
+          id: 'route-v2',
+          name: 'Corporate Routing',
+          source: 'custom',
+          edited: true,
+          enabled: true,
+          geofileStatus: 'ready',
+          json: jsonEncode({
+            'Name': 'Corporate Routing',
+            'RemoteDNSType': 'DoU',
+            'RemoteDNSIP': '1.1.1.1',
+            'DomesticDNSType': 'DoU',
+            'DomesticDNSIP': '8.8.8.8',
+            'RouteOrder': 'block-direct-proxy',
+            'ManagedSources': [
+              {
+                'id': 'ml-1',
+                'url': 'https://private.example/list.txt?token=secret-token-xyz',
+                'destination': 'block',
+                'matchMode': 'subdomains',
+              },
+            ],
+          }),
+          policy: const RoutingPolicy(
+            version: 1,
+            rules: [
+              PolicyRule(
+                kind: 'custom',
+                id: 'r-srv',
+                domains: ['office.internal'],
+                target: PolicyTarget(
+                  kind: 'server',
+                  server: ServerRef(
+                    subscriptionId: 'sub-secret-1',
+                    nodeId: 'node-secret-9',
+                  ),
+                ),
+              ),
+              PolicyRule(
+                kind: 'custom',
+                id: 'r-grp',
+                domains: ['wiki.internal'],
+                target: PolicyTarget(kind: 'group', groupId: 'g-secret-grp'),
+              ),
+              PolicyRule(kind: 'builtin', action: 'block'),
+              PolicyRule(
+                kind: 'managed',
+                sourceId: 'ml-1',
+                target: PolicyTarget(
+                  kind: 'server',
+                  server: ServerRef(
+                    subscriptionId: 'sub-secret-1',
+                    nodeId: 'node-secret-9',
+                  ),
+                ),
+              ),
+              PolicyRule(kind: 'builtin', action: 'direct'),
+              PolicyRule(kind: 'builtin', action: 'proxy'),
+            ],
+          ),
+        ),
+      ],
+      assignments: const {'sub-2': 'route-v2'},
+    );
+  }
+
+  static const sanitizedExportJson =
+      '{"Name":"Corporate Routing","GlobalProxy":"true","RouteOrder":"block-direct-proxy","BlockSites":["office.internal","wiki.internal","corp.internal","api.internal"]}';
+
+  var updateProfileCalls = 0;
+  var updatePolicyCalls = 0;
+  var exportNonRepresentable = false;
+  var managedListDigest = 'sha256:verified-digest-unchanged';
+  var managedListDomains = ['corp.internal', 'api.internal'];
+  final deletedNodesWithPolicy =
+      <({String nodeId, int? expectedRevision, Map<String, Object?>? policyResolution})>[];
+  final deletedSubscriptionsWithPolicy =
+      <({String id, int? expectedRevision, Map<String, Object?>? policyResolution})>[];
+  final deletedGroupsWithPolicy =
+      <({String id, int? expectedRevision, Map<String, Object?>? policyResolution})>[];
+
+  @override
+  Future<RoutingSnapshot> updateRoutingProfile(String id, String content) async {
+    updateProfileCalls++;
+    return routingSnapshot;
+  }
+
+  @override
+  Future<RoutingSnapshot> updateRoutingProfileWithPolicy(
+    String id,
+    String content, {
+    bool overwritePolicy = false,
+    bool discardPolicy = false,
+  }) async {
+    updateProfileCalls++;
+    return routingSnapshot;
+  }
+
+  @override
+  Future<({int revision, List<PolicyGroup> groups})> policyGroups() async => (
+    revision: routingSnapshot.revision,
+    groups: routingSnapshot.policyGroups,
+  );
+
+  @override
+  Future<({int revision, PolicyGroup group, List<PolicyGroup> groups})>
+  createPolicyGroup({
+    required String name,
+    required String strategy,
+    required List<PolicyGroupMember> members,
+    String? selectedMemberId,
+    int? expectedRevision,
+  }) async {
+    final created = PolicyGroup(
+      id: 'g-new',
+      name: name,
+      strategy: strategy,
+      members: members,
+      selectedMemberId: selectedMemberId,
+    );
+    return (
+      revision: routingSnapshot.revision + 1,
+      group: created,
+      groups: [...routingSnapshot.policyGroups, created],
+    );
+  }
+
+  @override
+  Future<({int revision, PolicyGroup group, List<PolicyGroup> groups})>
+  updatePolicyGroup(
+    String id, {
+    String? name,
+    String? strategy,
+    List<PolicyGroupMember>? members,
+    String? selectedMemberId,
+    bool clearSelectedMember = false,
+    int? expectedRevision,
+  }) async {
+    final existing = routingSnapshot.policyGroups.firstWhere((g) => g.id == id);
+    return (
+      revision: routingSnapshot.revision + 1,
+      group: existing,
+      groups: routingSnapshot.policyGroups,
+    );
+  }
+
+  @override
+  Future<({int revision, Map<String, Object?> impact, List<PolicyGroup> groups})>
+  deletePolicyGroup(
+    String id, {
+    int? expectedRevision,
+    Map<String, Object?>? policyResolution,
+  }) async {
+    deletedGroupsWithPolicy.add((
+      id: id,
+      expectedRevision: expectedRevision,
+      policyResolution: policyResolution,
+    ));
+    return (
+      revision: routingSnapshot.revision + 1,
+      impact: const <String, Object?>{},
+      groups: [
+        for (final g in routingSnapshot.policyGroups)
+          if (g.id != id) g,
+      ],
+    );
+  }
+
+  @override
+  Future<({int revision, PolicyGroup group, List<PolicyGroup> groups})>
+  selectPolicyMember(
+    String id,
+    String memberId, {
+    int? expectedRevision,
+  }) async {
+    final existing = routingSnapshot.policyGroups.firstWhere((g) => g.id == id);
+    return (
+      revision: routingSnapshot.revision + 1,
+      group: existing,
+      groups: routingSnapshot.policyGroups,
+    );
+  }
+
+  @override
+  Future<({String id, int revision, RoutingPolicy? policy})> routingPolicy(
+    String id,
+  ) async => (
+    id: id,
+    revision: routingSnapshot.revision,
+    policy: routingSnapshot.profiles.firstWhere((p) => p.id == id).policy,
+  );
+
+  @override
+  Future<Map<String, Object?>> validateRoutingPolicy(
+    String id,
+    RoutingPolicy policy,
+  ) async => const {'valid': true};
+
+  @override
+  Future<Map<String, Object?>> updateRoutingPolicy(
+    String id,
+    RoutingPolicy policy, {
+    int? expectedRevision,
+  }) async {
+    updatePolicyCalls++;
+    final nextRev = routingSnapshot.revision + 1;
+    routingSnapshot = RoutingSnapshot(
+      catalogVersion: 2,
+      revision: nextRev,
+      policyGroups: routingSnapshot.policyGroups,
+      profiles: [
+        for (final p in routingSnapshot.profiles)
+          if (p.id == id)
+            RoutingProfile(
+              id: p.id,
+              name: p.name,
+              source: p.source,
+              edited: p.edited,
+              enabled: p.enabled,
+              geofileStatus: p.geofileStatus,
+              json: p.json,
+              policy: policy,
+            )
+          else
+            p,
+      ],
+      assignments: routingSnapshot.assignments,
+    );
+    return {'revision': nextRev};
+  }
+
+  @override
+  Future<Map<String, Object?>> routingPolicyImpact(
+    Map<String, Object?> mutation,
+  ) async => {
+    'revision': routingSnapshot.revision,
+    'requiresResolution': true,
+    'affectedProfiles': [
+      {
+        'profileId': 'route-v2',
+        'affectedRules': ['r-srv', 'ml-1'],
+      },
+    ],
+    'affectedGroups': [
+      {
+        'groupId': 'g-secret-grp',
+        'consequence': 'becomesEmptyBlocked',
+      },
+    ],
+  };
+
+  @override
+  Future<Map<String, Object?>> exportRoutingProfile(
+    String id, {
+    String mode = 'preview',
+    String format = 'json',
+    bool acceptLoss = false,
+    bool allowManagedSnapshot = false,
+  }) async {
+    if (exportNonRepresentable) {
+      return const {
+        'policyVersion': 1,
+        'mode': 'preview',
+        'status': 'notRepresentable',
+        'representable': false,
+        'refusalCode': 'routing_export_not_representable',
+        'loss': <String, Object?>{},
+      };
+    }
+    const loss = {
+      'hasLoss': true,
+      'downgradedServerRules': 1,
+      'downgradedGroupRules': 1,
+      'downgradedUnavailableRules': 0,
+      'downgradedManagedRules': 1,
+      'snapshottedManagedSources': 1,
+      'requiresLossConsent': true,
+      'requiresManagedSnapshotConsent': true,
+    };
+    if (mode == 'preview') {
+      return const {
+        'policyVersion': 1,
+        'mode': 'preview',
+        'status': 'consentRequired',
+        'representable': true,
+        'loss': loss,
+      };
+    }
+    if (!acceptLoss || !allowManagedSnapshot) {
+      throw PlatformException(code: 'routing_export_not_representable');
+    }
+    return const {
+      'policyVersion': 1,
+      'mode': 'export',
+      'status': 'exported',
+      'representable': true,
+      'loss': loss,
+      'exported': {
+        'format': 'json',
+        'content': sanitizedExportJson,
+      },
+    };
+  }
+
+  @override
+  Future<Map<String, Object?>> policyRepairState() async => {
+    'revision': routingSnapshot.revision,
+    'runningSnapshotDiverged': false,
+    'pending': const <Object?>[],
+    'items': const <Object?>[],
+  };
+
+  @override
+  Future<Map<String, Object?>> confirmRoutingTarget(
+    List<Map<String, Object?>> confirmations, {
+    int? expectedRevision,
+  }) async => policyRepairState();
+
+  @override
+  Future<Map<String, Object?>> resetRoutingProfilePreview(String id) async => {
+    'id': id,
+    'hasPolicy': true,
+    'removedCustomRuleCount': 2,
+    'removedManagedBindingCount': 1,
+  };
+
+  @override
+  Future<SubscriptionSnapshot> deleteNodeWithPolicy(
+    String nodeId, {
+    int? expectedRevision,
+    Map<String, Object?>? policyResolution,
+  }) async {
+    deletedNodesWithPolicy.add((
+      nodeId: nodeId,
+      expectedRevision: expectedRevision,
+      policyResolution: policyResolution,
+    ));
+    return snapshot;
+  }
+
+  @override
+  Future<SubscriptionSnapshot> deleteNodesWithPolicy(
+    List<String> nodeIds, {
+    int? expectedRevision,
+    Map<String, Object?>? policyResolution,
+  }) async => snapshot;
+
+  @override
+  Future<SubscriptionSnapshot> deleteSubscriptionWithPolicy(
+    String id, {
+    int? expectedRevision,
+    Map<String, Object?>? policyResolution,
+  }) async {
+    deletedSubscriptionsWithPolicy.add((
+      id: id,
+      expectedRevision: expectedRevision,
+      policyResolution: policyResolution,
+    ));
+    return snapshot;
+  }
 }

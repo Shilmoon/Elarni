@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/foundation.dart' show listEquals;
@@ -9,8 +10,11 @@ import 'package:flutter/services.dart';
 
 import 'elarni_widgets.dart';
 import 'latest_request.dart';
+import 'per_app_routing.dart' show pickPolicyServer, policyServerLabels;
+import 'policy_group_editor.dart';
 import 'routing_explain.dart';
 import 'routing_overview.dart';
+import 'routing_policy.dart';
 import 'routing_rule_text.dart';
 import 'strings.dart';
 
@@ -121,6 +125,19 @@ class RuleLanes extends StatefulWidget {
     this.overview,
     this.unreadable = false,
     this.extras = const {},
+    this.policyEnabled = false,
+    this.policy,
+    this.onPolicyChanged,
+    this.onBeforeEdit,
+    this.servers = const [],
+    this.policyGroups = const [],
+    this.linkedGroupCounts = const {},
+    this.onCreateGroup,
+    this.onEditGroup,
+    this.onDeleteGroup,
+    this.onMoveRuleToTarget,
+    this.onManagedTargetChanged,
+    this.onOpenRepair,
   });
 
   /// '<Group>Sites' and '<Group>Ip' for each group, as [ruleKey] names it.
@@ -156,6 +173,22 @@ class RuleLanes extends StatefulWidget {
   /// More controls in a group's header, such as Direct's preset.
   final Map<RuleAction, Widget> extras;
 
+  /// Whether advanced per-rule targets, custom rules, and server groups are
+  /// offered in this editor.
+  final bool policyEnabled;
+  final RoutingPolicy? policy;
+  final ValueChanged<RoutingPolicy>? onPolicyChanged;
+  final VoidCallback? onBeforeEdit;
+  final List<PolicyServerOption> servers;
+  final List<PolicyGroup> policyGroups;
+  final Map<String, int> linkedGroupCounts;
+  final Future<PolicyGroup?> Function()? onCreateGroup;
+  final Future<void> Function(PolicyGroup group)? onEditGroup;
+  final Future<void> Function(PolicyGroup group)? onDeleteGroup;
+  final void Function(RuleAction from, String rule, RuleField field, PolicyTarget target)? onMoveRuleToTarget;
+  final void Function(ManagedRow row, PolicyTarget target)? onManagedTargetChanged;
+  final VoidCallback? onOpenRepair;
+
   @override
   State<RuleLanes> createState() => _RuleLanesState();
 }
@@ -174,6 +207,7 @@ class _RuleLanesState extends State<RuleLanes> {
 
   /// The chip whose details show: a rule, or a downloaded list's id.
   ({RuleAction action, String rule})? _selected;
+  bool _groupsRevealed = false;
 
   // Indexed once per overview overlaps list so every chip lookup is O(1).
   List<OverlapView>? _indexedOverlaps;
@@ -272,6 +306,7 @@ class _RuleLanesState extends State<RuleLanes> {
   // A chip's rule is wherever the group holds it, site or network rules,
   // whatever its text looks like: an ext: list can be either.
   void _remove(RuleAction action, String rule) {
+    widget.onBeforeEdit?.call();
     for (final network in [false, true]) {
       final key = _key(action, network: network);
       final lines = _lines(key);
@@ -285,6 +320,7 @@ class _RuleLanesState extends State<RuleLanes> {
   }
 
   void _move(RuleAction from, RuleAction to, String rule) {
+    widget.onBeforeEdit?.call();
     for (final network in [false, true]) {
       final source = _key(from, network: network);
       final lines = _lines(source);
@@ -299,6 +335,7 @@ class _RuleLanesState extends State<RuleLanes> {
   }
 
   void _replace(RuleAction action, String rule, String next) {
+    widget.onBeforeEdit?.call();
     final key = _key(action, network: false);
     final lines = _lines(key);
     final at = lines.indexOf(rule);
@@ -341,6 +378,7 @@ class _RuleLanesState extends State<RuleLanes> {
   }
 
   void _addRule(RuleAction action, String rule, {required bool network}) {
+    widget.onBeforeEdit?.call();
     final key = _key(action, network: network);
     final lines = _lines(key);
     if (!lines.contains(rule)) _write(key, lines..add(rule));
@@ -365,12 +403,146 @@ class _RuleLanesState extends State<RuleLanes> {
     }
   }
 
+  bool get _showGroupsSection =>
+      widget.policyEnabled &&
+      (_groupsRevealed ||
+          widget.policyGroups.isNotEmpty ||
+          (widget.policy?.referencedGroups.isNotEmpty ?? false));
+
+  Future<PolicyTarget?> _pickDestination({
+    PolicyTarget? current,
+    String? title,
+  }) async {
+    final picked = await showPolicyDestinationPicker(
+      context,
+      current: current,
+      servers: widget.servers,
+      groups: widget.policyGroups,
+      title: title,
+      onCreateGroup: widget.onCreateGroup == null
+          ? null
+          : () async {
+              setState(() => _groupsRevealed = true);
+              return widget.onCreateGroup!();
+            },
+      onGroupsOpened: () {
+        if (mounted) setState(() => _groupsRevealed = true);
+      },
+    );
+    if (picked?.kind == 'group' && mounted) {
+      setState(() => _groupsRevealed = true);
+    }
+    return picked;
+  }
+
+  Future<void> _openCustomRuleDialog([PolicyRule? existing]) async {
+    final edited = await showCustomRuleDialog(
+      context,
+      initial: existing,
+      servers: widget.servers,
+      groups: widget.policyGroups,
+      onCreateGroup: widget.onCreateGroup == null
+          ? null
+          : () async {
+              setState(() => _groupsRevealed = true);
+              return widget.onCreateGroup!();
+            },
+      onGroupsOpened: () {
+        if (mounted) setState(() => _groupsRevealed = true);
+      },
+    );
+    if (edited == null || !mounted) return;
+    if (edited.target?.kind == 'group') {
+      setState(() => _groupsRevealed = true);
+    }
+    final current = widget.policy;
+    if (current == null) {
+      final rules = <PolicyRule>[
+        for (final action in widget.order)
+          PolicyRule(kind: 'builtin', action: action.name),
+        edited,
+        for (final row in widget.sources)
+          if (RuleAction.values.any((a) => a.name == row.source['destination']))
+            PolicyRule(
+              kind: 'managed',
+              sourceId: '${row.source['id']}',
+              target: switch (row.source['destination']) {
+                'direct' => PolicyTarget.direct,
+                'proxy' => PolicyTarget.proxy,
+                _ => PolicyTarget.block,
+              },
+            ),
+      ];
+      widget.onPolicyChanged?.call(
+        RoutingPolicy(version: routingPolicyVersion, rules: rules),
+      );
+      return;
+    }
+    final nextRules = existing == null
+        ? [...current.rules, edited]
+        : [
+            for (final r in current.rules)
+              if (r.kind == 'custom' && r.id == existing.id) edited else r,
+          ];
+    widget.onPolicyChanged?.call(
+      RoutingPolicy(version: current.version, rules: nextRules),
+    );
+  }
+
+  void _updatePolicyRule(int index, PolicyRule updated) {
+    final current = widget.policy;
+    if (current == null || index < 0 || index >= current.rules.length) return;
+    final nextRules = [...current.rules];
+    nextRules[index] = updated;
+    widget.onPolicyChanged?.call(
+      RoutingPolicy(version: current.version, rules: nextRules),
+    );
+  }
+
+  void _removeCustomRule(String id) {
+    final current = widget.policy;
+    if (current == null) return;
+    widget.onPolicyChanged?.call(
+      RoutingPolicy(
+        version: current.version,
+        rules: [
+          for (final r in current.rules)
+            if (!(r.kind == 'custom' && r.id == id)) r,
+        ],
+      ),
+    );
+  }
+
+  void _reorderPolicyRules(int from, int to) {
+    final current = widget.policy;
+    if (current == null || from == to) return;
+    final rules = [...current.rules];
+    rules.insert(to, rules.removeAt(from));
+    widget.onPolicyChanged?.call(
+      RoutingPolicy(version: current.version, rules: rules),
+    );
+  }
+
+  void _shiftPolicy(int index, int step) {
+    final current = widget.policy;
+    if (current == null) return;
+    final to = index + step;
+    if (to < 0 || to >= current.rules.length) return;
+    _reorderPolicyRules(index, to);
+  }
+
   @override
   Widget build(BuildContext context) {
     _syncOverlaps();
     final subtle = TextStyle(
       color: Theme.of(context).colorScheme.onSurfaceVariant,
     );
+    final policy = widget.policy;
+    final serverNames = policyServerLabels(widget.servers);
+    final groupsById = {for (final g in widget.policyGroups) g.id: g};
+    final sourcesById = {
+      for (final row in widget.sources) '${row.source['id']}': row,
+    };
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -385,22 +557,103 @@ class _RuleLanesState extends State<RuleLanes> {
             ),
           ),
         const SizedBox(height: 10),
-        ReorderableListView(
-          shrinkWrap: true,
-          physics: const NeverScrollableScrollPhysics(),
-          buildDefaultDragHandles: false,
-          // The new index already leaves out the moved group.
-          onReorderItem: (from, to) {
-            final order = [...widget.order];
-            order.insert(to, order.removeAt(from));
-            widget.onOrder(order);
-          },
-          children: [
-            for (final (index, action) in widget.order.indexed)
-              _lane(context, index, action),
-          ],
-        ),
-        ?_managed(context),
+        if (policy == null) ...[
+          ReorderableListView(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            buildDefaultDragHandles: false,
+            // The new index already leaves out the moved group.
+            onReorderItem: (from, to) {
+              final order = [...widget.order];
+              order.insert(to, order.removeAt(from));
+              widget.onOrder(order);
+            },
+            children: [
+              for (final (index, action) in widget.order.indexed)
+                _lane(context, index, action),
+            ],
+          ),
+          ?_managed(context),
+        ] else
+          ReorderableListView(
+            key: const Key('routing-policy-sequence'),
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            buildDefaultDragHandles: false,
+            onReorderItem: _reorderPolicyRules,
+            children: [
+              for (final (index, rule) in policy.rules.indexed)
+                switch (rule.kind) {
+                  'builtin' => _lane(
+                    context,
+                    index,
+                    RuleAction.values.byName(rule.action!),
+                    totalCount: policy.rules.length,
+                    onShift: (step) => _shiftPolicy(index, step),
+                  ),
+                  'custom' => _customRuleBox(
+                    context,
+                    index,
+                    rule,
+                    totalCount: policy.rules.length,
+                    serverNames: serverNames,
+                    groupsById: groupsById,
+                  ),
+                  'managed' => _managedRuleBox(
+                    context,
+                    index,
+                    rule,
+                    sourcesById[rule.sourceId],
+                    totalCount: policy.rules.length,
+                    serverNames: serverNames,
+                    groupsById: groupsById,
+                  ),
+                  _ => SizedBox(key: ValueKey('routing-unknown:$index')),
+                },
+            ],
+          ),
+        if (widget.policyEnabled) ...[
+          Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                OutlinedButton.icon(
+                  key: const Key('routing-add-custom-rule'),
+                  onPressed:
+                      (policy?.rules.length ?? 3) >= maxPolicyRules
+                      ? null
+                      : () => unawaited(_openCustomRuleDialog()),
+                  icon: const Icon(CupertinoIcons.plus, size: 16),
+                  label: Text(l10n.policyAddCustomRule),
+                ),
+                if (!_showGroupsSection)
+                  TextButton.icon(
+                    key: const Key('routing-open-groups'),
+                    onPressed: () => setState(() => _groupsRevealed = true),
+                    icon: const Icon(CupertinoIcons.layers, size: 16),
+                    label: Text(l10n.policyServerGroups),
+                  ),
+              ],
+            ),
+          ),
+          if (_showGroupsSection)
+            PolicyGroupsSection(
+              groups: widget.policyGroups,
+              servers: widget.servers,
+              linkedCounts: widget.linkedGroupCounts,
+              onCreate: widget.onCreateGroup == null
+                  ? null
+                  : () => unawaited(widget.onCreateGroup!()),
+              onEdit: widget.onEditGroup == null
+                  ? null
+                  : (g) => unawaited(widget.onEditGroup!(g)),
+              onDelete: widget.onDeleteGroup == null
+                  ? null
+                  : (g) => unawaited(widget.onDeleteGroup!(g)),
+            ),
+        ],
         _Box(
           key: const Key('routing-fallback-row'),
           child: Row(
@@ -432,26 +685,20 @@ class _RuleLanesState extends State<RuleLanes> {
     );
   }
 
-  /// Moves the group at [index] by [step]: up is -1.
-  void _shift(int index, int step) {
-    final to = index + step;
-    if (to < 0 || to >= widget.order.length) return;
-    final order = [...widget.order];
-    widget.onOrder(order..insert(to, order.removeAt(index)));
-  }
-
-  /// A group's drag handle, which a keyboard reaches too: ↑ and ↓ move the
-  /// group, as do a screen reader's Move up and Move down.
-  Widget _handle(int index, RuleAction action) => Semantics(
+  Widget _policyHandle({
+    required int index,
+    required int totalCount,
+    required String keyId,
+    required ValueChanged<int> onShift,
+  }) => Semantics(
     customSemanticsActions: {
       if (index > 0)
-        CustomSemanticsAction(label: l10n.moveGroupUp): () => _shift(index, -1),
-      if (index < widget.order.length - 1)
-        CustomSemanticsAction(label: l10n.moveGroupDown): () =>
-            _shift(index, 1),
+        CustomSemanticsAction(label: l10n.moveGroupUp): () => onShift(-1),
+      if (index < totalCount - 1)
+        CustomSemanticsAction(label: l10n.moveGroupDown): () => onShift(1),
     },
     child: Focus(
-      key: ValueKey('routing-drag-focus:${action.name}'),
+      key: ValueKey('routing-drag-focus:$keyId'),
       onKeyEvent: (node, event) {
         if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
           return KeyEventResult.ignored;
@@ -462,7 +709,7 @@ class _RuleLanesState extends State<RuleLanes> {
           _ => 0,
         };
         if (step == 0) return KeyEventResult.ignored;
-        _shift(index, step);
+        onShift(step);
         return KeyEventResult.handled;
       },
       child: Builder(
@@ -480,13 +727,342 @@ class _RuleLanesState extends State<RuleLanes> {
             ),
             child: Icon(
               CupertinoIcons.line_horizontal_3,
-              key: ValueKey('routing-drag:${action.name}'),
+              key: ValueKey('routing-drag:$keyId'),
               size: 18,
             ),
           );
         },
       ),
     ),
+  );
+
+  Widget _customRuleBox(
+    BuildContext context,
+    int index,
+    PolicyRule rule, {
+    required int totalCount,
+    required Map<ServerRef, String> serverNames,
+    required Map<String, PolicyGroup> groupsById,
+  }) {
+    final brightness = Theme.of(context).brightness;
+    final target = rule.target!;
+    final isUnavailable = target.kind == 'unavailable';
+    final ruleId = rule.id!;
+    final matchers = [...rule.domains, ...rule.ips];
+    return _Box(
+      key: ValueKey('routing-custom-rule:$ruleId'),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final leading = [
+                ReorderableDragStartListener(
+                  index: index,
+                  child: Tooltip(
+                    message: l10n.dragToReorder,
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.grab,
+                      child: _policyHandle(
+                        index: index,
+                        totalCount: totalCount,
+                        keyId: 'custom:$ruleId',
+                        onShift: (step) => _shiftPolicy(index, step),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: PolicyTargetPill(
+                    target: target,
+                    serverNames: serverNames,
+                    groupsById: groupsById,
+                    servers: widget.servers,
+                  ),
+                ),
+              ];
+              final actions = [
+                TextButton(
+                  key: ValueKey('routing-custom-target:$ruleId'),
+                  onPressed: () async {
+                    final next = await _pickDestination(
+                      current: target,
+                      title: isUnavailable
+                          ? l10n.policyChooseReplacement
+                          : l10n.policyChangeDestination,
+                    );
+                    if (next == null || !mounted) return;
+                    _updatePolicyRule(
+                      index,
+                      PolicyRule(
+                        kind: 'custom',
+                        id: ruleId,
+                        domains: rule.domains,
+                        ips: rule.ips,
+                        target: next,
+                      ),
+                    );
+                  },
+                  child: Text(
+                    isUnavailable
+                        ? l10n.policyChooseReplacement
+                        : l10n.policyDestination,
+                  ),
+                ),
+                TextButton(
+                  key: ValueKey('routing-custom-edit:$ruleId'),
+                  onPressed: () => unawaited(_openCustomRuleDialog(rule)),
+                  child: Text(l10n.edit),
+                ),
+                IconButton(
+                  key: ValueKey('routing-custom-remove:$ruleId'),
+                  tooltip: l10n.remove,
+                  iconSize: 16,
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () => _removeCustomRule(ruleId),
+                  icon: const Icon(CupertinoIcons.xmark),
+                ),
+              ];
+              if (constraints.maxWidth >= 480) {
+                return Row(
+                  children: [
+                    Expanded(child: Row(children: leading)),
+                    ...actions,
+                  ],
+                );
+              }
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(children: leading),
+                  Wrap(alignment: WrapAlignment.end, children: actions),
+                ],
+              );
+            },
+          ),
+          if (isUnavailable)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                decoration: BoxDecoration(
+                  color: (target.reason == 'identityChanged'
+                          ? ElarniPalette.warningBackground
+                          : ElarniPalette.dangerBackground)
+                      .of(brightness),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      '${policyUnavailableReasonText(target.reason)} · ${l10n.policyTrafficIsBlocked}',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: (target.reason == 'identityChanged'
+                                ? ElarniPalette.warning
+                                : ElarniPalette.danger)
+                            .of(brightness),
+                      ),
+                    ),
+                    if (target.reason == 'identityChanged' &&
+                        widget.onOpenRepair != null)
+                      TextButton(
+                        key: ValueKey('routing-custom-confirm:$ruleId'),
+                        onPressed: widget.onOpenRepair,
+                        child: Text(l10n.policyConfirmServerChange),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final matcher in matchers)
+                RuleChip(
+                  key: ValueKey('routing-custom-chip:$ruleId:$matcher'),
+                  label: matcher,
+                  onRemove: matchers.length > 1
+                      ? () {
+                          final nextDomains = [
+                            for (final d in rule.domains)
+                              if (d != matcher) d,
+                          ];
+                          final nextIps = [
+                            for (final ip in rule.ips)
+                              if (ip != matcher) ip,
+                          ];
+                          if (nextDomains.isEmpty && nextIps.isEmpty) return;
+                          _updatePolicyRule(
+                            index,
+                            PolicyRule(
+                              kind: 'custom',
+                              id: ruleId,
+                              domains: nextDomains,
+                              ips: nextIps,
+                              target: target,
+                            ),
+                          );
+                        }
+                      : null,
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _managedRuleBox(
+    BuildContext context,
+    int index,
+    PolicyRule rule,
+    ManagedRow? row, {
+    required int totalCount,
+    required Map<ServerRef, String> serverNames,
+    required Map<String, PolicyGroup> groupsById,
+  }) {
+    final scheme = Theme.of(context).colorScheme;
+    final sid = rule.sourceId!;
+    final target = rule.target!;
+    final url = row?.url.text.trim() ?? '';
+    final host = url.isEmpty ? sid : _host(url);
+    final matchMode = row?.source['matchMode'] == 'exact'
+        ? l10n.exactDomains
+        : l10n.includeSubdomains;
+    final isUnavailable = target.kind == 'unavailable';
+
+    return _Box(
+      key: ValueKey('routing-managed-rule:$sid'),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final leading = [
+            ReorderableDragStartListener(
+              index: index,
+              child: Tooltip(
+                message: l10n.dragToReorder,
+                child: MouseRegion(
+                  cursor: SystemMouseCursors.grab,
+                  child: _policyHandle(
+                    index: index,
+                    totalCount: totalCount,
+                    keyId: 'managed:$sid',
+                    onShift: (step) => _shiftPolicy(index, step),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            PolicyTargetPill(
+              target: target,
+              serverNames: serverNames,
+              groupsById: groupsById,
+              servers: widget.servers,
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Tooltip(
+                message: url,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      host,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: elarniGroupStyle(context),
+                    ),
+                    Text(
+                      '${l10n.routingDownloadedList} · $matchMode',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ];
+          final actions = [
+            TextButton(
+              key: ValueKey('routing-managed-target:$sid'),
+              onPressed: () async {
+                final next = await _pickDestination(
+                  current: target,
+                  title: isUnavailable
+                      ? l10n.policyChooseReplacement
+                      : l10n.policyChangeDestination,
+                );
+                if (next == null || !mounted) return;
+                if (row != null && widget.onManagedTargetChanged != null) {
+                  widget.onManagedTargetChanged!(row, next);
+                } else {
+                  _updatePolicyRule(
+                    index,
+                    PolicyRule(kind: 'managed', sourceId: sid, target: next),
+                  );
+                }
+              },
+              child: Text(
+                isUnavailable
+                    ? l10n.policyChooseReplacement
+                    : l10n.policyDestination,
+              ),
+            ),
+            if (row != null)
+              IconButton(
+                key: ValueKey('routing-managed-remove:$sid'),
+                tooltip: l10n.removeList,
+                iconSize: 16,
+                visualDensity: VisualDensity.compact,
+                onPressed: () => widget.onSource(row, null),
+                icon: const Icon(CupertinoIcons.xmark),
+              ),
+          ];
+          if (constraints.maxWidth >= 480) {
+            return Row(children: [...leading, ...actions]);
+          }
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(children: leading),
+              Wrap(alignment: WrapAlignment.end, children: actions),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  /// Moves the group at [index] by [step]: up is -1.
+  void _shift(int index, int step) {
+    final to = index + step;
+    if (to < 0 || to >= widget.order.length) return;
+    final order = [...widget.order];
+    widget.onOrder(order..insert(to, order.removeAt(index)));
+  }
+
+  /// A group's drag handle, which a keyboard reaches too: ↑ and ↓ move the
+  /// group, as do a screen reader's Move up and Move down.
+  Widget _handle(
+    int index,
+    RuleAction action, {
+    int? totalCount,
+    ValueChanged<int>? onShift,
+  }) => _policyHandle(
+    index: index,
+    totalCount: totalCount ?? widget.order.length,
+    keyId: action.name,
+    onShift: onShift ?? (step) => _shift(index, step),
   );
 
   /// The downloaded lists, in the order the core checks them: after every
@@ -573,7 +1149,13 @@ class _RuleLanesState extends State<RuleLanes> {
       _overlapsByField[(action, field == RuleField.sites, rule)] ??
       _overlapsByRule[(action, rule)];
 
-  Widget _lane(BuildContext context, int index, RuleAction action) {
+  Widget _lane(
+    BuildContext context,
+    int index,
+    RuleAction action, {
+    int? totalCount,
+    ValueChanged<int>? onShift,
+  }) {
     final scheme = Theme.of(context).colorScheme;
     final subtle = TextStyle(color: scheme.onSurfaceVariant);
     final siteLines = _lines(_key(action, network: false));
@@ -635,7 +1217,12 @@ class _RuleLanesState extends State<RuleLanes> {
                     message: l10n.dragToReorder,
                     child: MouseRegion(
                       cursor: SystemMouseCursors.grab,
-                      child: _handle(index, action),
+                      child: _handle(
+                        index,
+                        action,
+                        totalCount: totalCount,
+                        onShift: onShift,
+                      ),
                     ),
                   ),
                 ),
@@ -891,6 +1478,78 @@ class _RuleLanesState extends State<RuleLanes> {
                   ],
                 ),
               ),
+              if (widget.policyEnabled &&
+                  (row != null
+                      ? widget.onManagedTargetChanged != null
+                      : widget.onMoveRuleToTarget != null)) ...[
+                const SizedBox(height: 6),
+                Padding(
+                  padding: const EdgeInsetsDirectional.only(end: 10),
+                  child: Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    children: [
+                      OutlinedButton.icon(
+                        key: const Key('routing-move-server'),
+                        onPressed: () async {
+                          close();
+                          final picked = await pickPolicyServer(
+                            context,
+                            servers: widget.servers,
+                            title: l10n.policyPickServer,
+                          );
+                          if (picked == null || !mounted) return;
+                          final target = PolicyTarget(
+                            kind: 'server',
+                            server: picked.ref,
+                          );
+                          if (row != null) {
+                            widget.onManagedTargetChanged!(row, target);
+                          } else {
+                            widget.onMoveRuleToTarget!(
+                              action,
+                              rule,
+                              field,
+                              target,
+                            );
+                          }
+                        },
+                        icon: const Icon(CupertinoIcons.globe, size: 14),
+                        label: Text(l10n.policyTargetServer),
+                      ),
+                      OutlinedButton.icon(
+                        key: const Key('routing-move-group'),
+                        onPressed: () async {
+                          close();
+                          setState(() => _groupsRevealed = true);
+                          final picked = await _pickDestination(
+                            title: l10n.policyTargetServerGroup,
+                          );
+                          if (picked == null || !mounted) return;
+                          if (row != null) {
+                            widget.onManagedTargetChanged!(row, picked);
+                          } else if (const {
+                            'block',
+                            'direct',
+                            'proxy',
+                          }.contains(picked.kind)) {
+                            move(RuleAction.values.byName(picked.kind));
+                          } else {
+                            widget.onMoveRuleToTarget!(
+                              action,
+                              rule,
+                              field,
+                              picked,
+                            );
+                          }
+                        },
+                        icon: const Icon(CupertinoIcons.layers, size: 14),
+                        label: Text(l10n.policyTargetServerGroup),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ],
           ),
         ),
@@ -1672,10 +2331,13 @@ class _RuleCheckPanelState extends State<RuleCheckPanel> {
 /// A change Save makes: '+' added, '−' removed, '→' moved, '~' changed;
 /// [revert] gives the profile with this change alone undone.
 final class ChangeLine {
-  const ChangeLine(this.sign, this.text, this.revert);
+  const ChangeLine(this.sign, this.text, this.revert, {this.onRevert});
 
   final String sign, text;
   final Map<String, dynamic> Function() revert;
+
+  /// Optional policy-aware undo callback used instead of [revert] when present.
+  final VoidCallback? onRevert;
 
   @override
   String toString() => '$sign $text';
@@ -2135,3 +2797,551 @@ class ChangesPanel extends StatelessWidget {
     );
   }
 }
+
+final _customRuleIdRandom = Random.secure();
+
+String _newCustomRuleId() =>
+    'r-${List.generate(8, (_) => _customRuleIdRandom.nextInt(256).toRadixString(16).padLeft(2, '0')).join()}';
+
+/// Palette-styled destination badge for built-in, server, server-group, and
+/// unavailable targets (Plan §2.6).
+class PolicyTargetPill extends StatelessWidget {
+  const PolicyTargetPill({
+    super.key,
+    required this.target,
+    this.serverNames = const {},
+    this.groupsById = const {},
+    this.servers = const [],
+  });
+
+  final PolicyTarget target;
+  final Map<ServerRef, String> serverNames;
+  final Map<String, PolicyGroup> groupsById;
+  final List<PolicyServerOption> servers;
+
+  @override
+  Widget build(BuildContext context) {
+    final brightness = Theme.of(context).brightness;
+    final label = policyTargetLabel(
+      target,
+      serverNames: serverNames,
+      groupsById: groupsById,
+    );
+    final serverOpt = target.server == null
+        ? null
+        : servers.where((s) => s.ref == target.server).firstOrNull;
+    final group = target.groupId == null ? null : groupsById[target.groupId];
+    final (icon, fg, bg) = switch (target.kind) {
+      'block' => (
+        CupertinoIcons.nosign,
+        ElarniPalette.danger,
+        ElarniPalette.dangerBackground,
+      ),
+      'direct' => (
+        CupertinoIcons.arrow_right,
+        ElarniPalette.info,
+        ElarniPalette.infoBackground,
+      ),
+      'proxy' => (
+        CupertinoIcons.lock,
+        ElarniPalette.good,
+        ElarniPalette.goodBackground,
+      ),
+      'server' =>
+        serverOpt != null && !serverOpt.isEligible
+            ? (
+                CupertinoIcons.exclamationmark_triangle,
+                ElarniPalette.danger,
+                ElarniPalette.dangerBackground,
+              )
+            : (
+                CupertinoIcons.globe,
+                ElarniPalette.good,
+                ElarniPalette.goodBackground,
+              ),
+      'group' =>
+        group == null || group.isRepairBlocked
+            ? (
+                CupertinoIcons.exclamationmark_triangle,
+                ElarniPalette.danger,
+                ElarniPalette.dangerBackground,
+              )
+            : (
+                CupertinoIcons.layers,
+                ElarniPalette.good,
+                ElarniPalette.goodBackground,
+              ),
+      'unavailable' when target.reason == 'identityChanged' => (
+        CupertinoIcons.exclamationmark_triangle,
+        ElarniPalette.warning,
+        ElarniPalette.warningBackground,
+      ),
+      _ => (
+        CupertinoIcons.nosign,
+        ElarniPalette.danger,
+        ElarniPalette.dangerBackground,
+      ),
+    };
+    return DecoratedBox(
+      decoration: ShapeDecoration(
+        color: bg.of(brightness),
+        shape: const StadiumBorder(),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 13, color: fg.of(brightness)),
+            const SizedBox(width: 5),
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: fg.of(brightness),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Destination picker keeping `Block`, `Direct`, and `Default proxy` first,
+/// followed by `Server` (searchable shared picker) and `Server group` (Plan §2.6).
+/// Never allows constructing an `unavailable` target or selecting an empty group.
+Future<PolicyTarget?> showPolicyDestinationPicker(
+  BuildContext context, {
+  PolicyTarget? current,
+  required List<PolicyServerOption> servers,
+  required List<PolicyGroup> groups,
+  String? title,
+  Future<PolicyGroup?> Function()? onCreateGroup,
+  VoidCallback? onGroupsOpened,
+}) => showDialog<PolicyTarget>(
+  context: context,
+  builder: (context) {
+    final brightness = Theme.of(context).brightness;
+    final scheme = Theme.of(context).colorScheme;
+    final selectedColors = elarniSelectedColors(context);
+    final serverNames = policyServerLabels(servers);
+    final groupsById = {for (final g in groups) g.id: g};
+    final currentServerName = current?.kind == 'server'
+        ? serverNames[current!.server]
+        : null;
+    final currentGroupName = current?.kind == 'group'
+        ? groupsById[current!.groupId]?.name
+        : null;
+    Widget tile({
+      required Key key,
+      required IconData icon,
+      required Color iconColor,
+      required String label,
+      String? subtitle,
+      bool selected = false,
+      required VoidCallback? onTap,
+    }) => ListTile(
+      key: key,
+      dense: true,
+      selected: selected,
+      selectedTileColor: selectedColors.fill,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+      leading: Icon(icon, size: 18, color: iconColor),
+      title: Text(label),
+      subtitle: subtitle == null ? null : Text(subtitle),
+      trailing: selected
+          ? Icon(CupertinoIcons.check_mark, size: 16, color: scheme.primary)
+          : null,
+      onTap: onTap,
+    );
+    return AlertDialog(
+      key: const Key('policy-destination-picker'),
+      constraints: const BoxConstraints(minWidth: 280, maxWidth: 460),
+      title: Text(title ?? l10n.policyDestination),
+      scrollable: true,
+      content: SizedBox(
+        width: 400,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            tile(
+              key: const Key('policy-dest:block'),
+              icon: CupertinoIcons.nosign,
+              iconColor: ElarniPalette.danger.of(brightness),
+              label: l10n.ruleGroupBlock,
+              selected: current?.kind == 'block',
+              onTap: () => Navigator.pop(context, PolicyTarget.block),
+            ),
+            tile(
+              key: const Key('policy-dest:direct'),
+              icon: CupertinoIcons.arrow_right,
+              iconColor: ElarniPalette.info.of(brightness),
+              label: l10n.ruleGroupDirect,
+              selected: current?.kind == 'direct',
+              onTap: () => Navigator.pop(context, PolicyTarget.direct),
+            ),
+            tile(
+              key: const Key('policy-dest:proxy'),
+              icon: CupertinoIcons.lock,
+              iconColor: ElarniPalette.good.of(brightness),
+              label: l10n.policyDefaultProxy,
+              selected: current?.kind == 'proxy',
+              onTap: () => Navigator.pop(context, PolicyTarget.proxy),
+            ),
+            const Divider(height: 16),
+            tile(
+              key: const Key('policy-dest:server'),
+              icon: CupertinoIcons.globe,
+              iconColor: ElarniPalette.good.of(brightness),
+              label: l10n.policyTargetServer,
+              subtitle: currentServerName,
+              selected: current?.kind == 'server',
+              onTap: () async {
+                final picked = await pickPolicyServer(
+                  context,
+                  servers: servers,
+                  selected: current?.server,
+                  title: l10n.policyPickServer,
+                );
+                if (picked != null && context.mounted) {
+                  Navigator.pop(
+                    context,
+                    PolicyTarget(kind: 'server', server: picked.ref),
+                  );
+                }
+              },
+            ),
+            tile(
+              key: const Key('policy-dest:group'),
+              icon: CupertinoIcons.layers,
+              iconColor: ElarniPalette.good.of(brightness),
+              label: l10n.policyTargetServerGroup,
+              subtitle: currentGroupName,
+              selected: current?.kind == 'group',
+              onTap: () async {
+                onGroupsOpened?.call();
+                final picked = await _pickPolicyGroup(
+                  context,
+                  groups: groups,
+                  selectedId: current?.groupId,
+                  onCreateGroup: onCreateGroup,
+                );
+                if (picked != null && context.mounted) {
+                  Navigator.pop(
+                    context,
+                    PolicyTarget(kind: 'group', groupId: picked.id),
+                  );
+                }
+              },
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: Text(l10n.cancel),
+        ),
+      ],
+    );
+  },
+);
+
+Future<PolicyGroup?> _pickPolicyGroup(
+  BuildContext context, {
+  required List<PolicyGroup> groups,
+  String? selectedId,
+  Future<PolicyGroup?> Function()? onCreateGroup,
+}) => showDialog<PolicyGroup>(
+  context: context,
+  builder: (context) {
+    final scheme = Theme.of(context).colorScheme;
+    final selectedColors = elarniSelectedColors(context);
+    return AlertDialog(
+      key: const Key('policy-group-picker-dialog'),
+      constraints: const BoxConstraints(minWidth: 280, maxWidth: 460),
+      title: Text(l10n.policyTargetServerGroup),
+      scrollable: true,
+      content: SizedBox(
+        width: 400,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (groups.isEmpty)
+              Text(
+                l10n.policyGroupNoneYet,
+                style: TextStyle(color: scheme.onSurfaceVariant),
+              )
+            else
+              for (final g in groups)
+                Opacity(
+                  opacity: g.members.isEmpty
+                      ? ElarniPalette.disabledOpacity
+                      : 1.0,
+                  child: ListTile(
+                    key: ValueKey('policy-group-choice:${g.id}'),
+                    dense: true,
+                    // Never allow selecting an empty group as a new edit shortcut.
+                    enabled: g.members.isNotEmpty,
+                    selected: g.id == selectedId,
+                    selectedTileColor: selectedColors.fill,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    title: Text(g.name),
+                    subtitle: Text(
+                      g.members.isEmpty
+                          ? '${l10n.policyNoAvailableServers} · ${l10n.policyTrafficIsBlocked}'
+                          : '${policyStrategyLabel(g.strategy)} · ${l10n.policyGroupMemberCount(g.members.length)}',
+                    ),
+                    onTap: g.members.isEmpty
+                        ? null
+                        : () => Navigator.pop(context, g),
+                  ),
+                ),
+            if (onCreateGroup != null && groups.length < maxPolicyGroups) ...[
+              const SizedBox(height: 8),
+              Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: OutlinedButton.icon(
+                  key: const Key('policy-group-picker-create'),
+                  onPressed: () async {
+                    final created = await onCreateGroup();
+                    if (created != null && context.mounted) {
+                      Navigator.pop(context, created);
+                    }
+                  },
+                  icon: const Icon(CupertinoIcons.plus, size: 16),
+                  label: Text(l10n.policyNewGroup),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: Text(l10n.cancel),
+        ),
+      ],
+    );
+  },
+);
+
+/// Dialog for creating or editing a custom [PolicyRule] with normalized
+/// domain/geosite and IP/CIDR/geoip matchers and typed destination.
+Future<PolicyRule?> showCustomRuleDialog(
+  BuildContext context, {
+  PolicyRule? initial,
+  required List<PolicyServerOption> servers,
+  required List<PolicyGroup> groups,
+  Future<PolicyGroup?> Function()? onCreateGroup,
+  VoidCallback? onGroupsOpened,
+}) => showDialog<PolicyRule>(
+  context: context,
+  barrierDismissible: false,
+  builder: (context) => _CustomRuleDialog(
+    initial: initial,
+    servers: servers,
+    groups: groups,
+    onCreateGroup: onCreateGroup,
+    onGroupsOpened: onGroupsOpened,
+  ),
+);
+
+class _CustomRuleDialog extends StatefulWidget {
+  const _CustomRuleDialog({
+    this.initial,
+    required this.servers,
+    required this.groups,
+    this.onCreateGroup,
+    this.onGroupsOpened,
+  });
+
+  final PolicyRule? initial;
+  final List<PolicyServerOption> servers;
+  final List<PolicyGroup> groups;
+  final Future<PolicyGroup?> Function()? onCreateGroup;
+  final VoidCallback? onGroupsOpened;
+
+  @override
+  State<_CustomRuleDialog> createState() => _CustomRuleDialogState();
+}
+
+class _CustomRuleDialogState extends State<_CustomRuleDialog> {
+  late final TextEditingController _matchers;
+  late PolicyTarget _target;
+  String? _error;
+
+  static final _controls = RegExp(r'[\x00-\x1f\x7f]');
+
+  @override
+  void initState() {
+    super.initState();
+    _matchers = TextEditingController(
+      text: [
+        ...?widget.initial?.domains,
+        ...?widget.initial?.ips,
+      ].join('\n'),
+    );
+    _target = widget.initial?.target ?? PolicyTarget.proxy;
+    if (_target.kind == 'unavailable') _target = PolicyTarget.block;
+  }
+
+  @override
+  void dispose() {
+    _matchers.dispose();
+    super.dispose();
+  }
+
+  ({List<String> domains, List<String> ips})? _parseMatchers() {
+    final tokens = _matchers.text
+        .split(RegExp(r'[\s,]+'))
+        .map((t) => t.trim())
+        .where((t) => t.isNotEmpty)
+        .toList();
+    if (tokens.isEmpty) return null;
+    final domains = <String>[];
+    final ips = <String>[];
+    for (final token in tokens) {
+      if (utf8.encode(token).length > maxPolicyMatcherBytes ||
+          _controls.hasMatch(token)) {
+        return null;
+      }
+      if (validIpTarget(token)) {
+        if (!ips.contains(token)) ips.add(token);
+      } else if (RegExp(r'^!?geoip:', caseSensitive: false).hasMatch(token) ||
+          RegExp(r'^[0-9.:/!]+$').hasMatch(token)) {
+        // Malformed IP/CIDR or uppercase GEOIP prefix.
+        return null;
+      } else {
+        final normalized = token.toLowerCase();
+        if (!domains.contains(normalized)) domains.add(normalized);
+      }
+    }
+    if (domains.isEmpty && ips.isEmpty) return null;
+    return (domains: domains, ips: ips);
+  }
+
+  void _save() {
+    final parsed = _parseMatchers();
+    if (parsed == null) {
+      setState(() => _error = l10n.policyCustomRuleNeedsMatcher);
+      return;
+    }
+    if (_target.kind == 'unavailable') {
+      setState(() => _error = l10n.policyErrorInvalid);
+      return;
+    }
+    Navigator.pop(
+      context,
+      PolicyRule(
+        kind: 'custom',
+        id: widget.initial?.id ?? _newCustomRuleId(),
+        domains: parsed.domains,
+        ips: parsed.ips,
+        target: _target,
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final serverNames = policyServerLabels(widget.servers);
+    final groupsById = {for (final g in widget.groups) g.id: g};
+    return AlertDialog(
+      key: const Key('policy-custom-rule-dialog'),
+      constraints: const BoxConstraints(minWidth: 280, maxWidth: 520),
+      title: Text(
+        widget.initial == null
+            ? l10n.policyAddCustomRule
+            : l10n.policyEditCustomRule,
+      ),
+      scrollable: true,
+      content: SizedBox(
+        width: 460,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            ElarniField(
+              label: l10n.policyDestination,
+              child: Wrap(
+                spacing: 10,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  PolicyTargetPill(
+                    target: _target,
+                    serverNames: serverNames,
+                    groupsById: groupsById,
+                    servers: widget.servers,
+                  ),
+                  OutlinedButton(
+                    key: const Key('policy-custom-rule-pick-dest'),
+                    onPressed: () async {
+                      final picked = await showPolicyDestinationPicker(
+                        context,
+                        current: _target,
+                        servers: widget.servers,
+                        groups: widget.groups,
+                        onCreateGroup: widget.onCreateGroup,
+                        onGroupsOpened: widget.onGroupsOpened,
+                      );
+                      if (picked != null && mounted) {
+                        setState(() {
+                          _target = picked;
+                          _error = null;
+                        });
+                      }
+                    },
+                    child: Text(l10n.policyChangeDestination),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 14),
+            ElarniField(
+              label: l10n.policyCustomRuleMatchersHint,
+              child: TextField(
+                key: const Key('policy-custom-rule-matchers'),
+                controller: _matchers,
+                autofocus: widget.initial == null,
+                minLines: 3,
+                maxLines: 8,
+                decoration: InputDecoration(
+                  hintText: l10n.addRuleHint,
+                  errorText: _error,
+                ),
+                onChanged: (_) {
+                  if (_error != null) setState(() => _error = null);
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: Text(l10n.cancel),
+        ),
+        FilledButton(
+          key: const Key('policy-custom-rule-save'),
+          onPressed: _save,
+          child: Text(l10n.save),
+        ),
+      ],
+    );
+  }
+}
+

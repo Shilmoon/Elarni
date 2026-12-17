@@ -21,7 +21,10 @@ import 'routing_explain.dart'
         RoutingExplainClient;
 import 'routing_overview.dart'
     show ProfileAction, RoutingOverview, customDnsSummary;
-import 'routing_rule_text.dart' show systemDnsUnavailableText;
+import 'policy_group_editor.dart';
+import 'routing_policy.dart';
+import 'routing_rule_text.dart'
+    show policyErrorMessage, systemDnsUnavailableText;
 import 'update_check.dart' show isHttpsURL;
 import 'logs_view.dart';
 import 'elarni_widgets.dart';
@@ -360,6 +363,7 @@ typedef _RoutingEditing = ({
   String? id,
   String name,
   String json,
+  RoutingPolicy? policy,
   int section,
   DesktopPage from,
   int? back,
@@ -479,6 +483,9 @@ class _ElarniHomeState extends State<ElarniHome> {
     profiles: <RoutingProfile>[],
     assignments: <String, String>{},
   );
+  List<PolicyGroup>? _policyGroupsOverride;
+  int? _policyRevisionOverride;
+  Map<String, Object?> _policyRepair = const <String, Object?>{};
   bool _subscriptionsLoaded = false;
   TunnelSettings _settings = const TunnelSettings();
   // Saving sends the whole object, so defaults shown before a load must not.
@@ -1117,8 +1124,12 @@ class _ElarniHomeState extends State<ElarniHome> {
       subscriptions: {
         for (final group in _subscriptions.subscriptions) group.id: group.name,
       },
-      onProfileAction: (profile, action) =>
-          unawaited(_profileAction(profile, action)),
+      onProfileAction: (profile, action) => unawaited(switch (action) {
+        ProfileAction.share => _shareRouting(profile),
+        ProfileAction.export => _exportRoutingFile(profile),
+        ProfileAction.reset => _resetRoutingWithPreview(profile),
+        _ => _profileAction(profile, action),
+      }),
       onEditProfile: (profile, {section = 0}) =>
           unawaited(_editStructuredRouting(profile, initialSection: section)),
       onNewProfile: () => unawaited(_editStructuredRouting(null)),
