@@ -2667,6 +2667,20 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
               expect(rejected.code, 1);
               expect(rejected.body['error'], 'policy_revision_conflict');
             }
+            // Mismatched `revision` alias alongside valid `expectedRevision` fails with policy_invalid.
+            final mismatchedAlias = await runCli(
+              dart,
+              enabledSocket,
+              ['call', 'selectPolicyMember', '-'],
+              stdinJson: jsonEncode({
+                'id': preGroupId,
+                'memberId': 'mB',
+                'expectedRevision': preRev,
+                'revision': preRev + 1,
+              }),
+            );
+            expect(mismatchedAlias.code, 1);
+            expect(mismatchedAlias.body['error'], 'policy_invalid');
             final afterRejected = await runCli(dart, enabledSocket, ['groups', 'show', preGroupId]);
             expect(afterRejected.code, 0);
             expect(catalogMap(afterRejected.body['data'])['revision'], preRev);
@@ -2742,10 +2756,41 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
               ],
             );
 
-            // Stable snake_case codes still pass through cleanly.
-            importListener?.call('per_app_target_unresolved');
+            // Stable snake_case codes pass through cleanly, identifier-shaped server/subscription
+            // names are suppressed, and payload-bearing notices keep only their stable code prefix.
+            lines.clear();
+            importListener?.call(
+              [
+                'SecretExitA',
+                'PrivateSub',
+                'other_vpn_blocked:FixtureVPN',
+                'per_app_target_chained_kept:["FixtureApp"]',
+                'per_app_target_chained:["SecretApp"]',
+                'system_proxy_not_set:10891',
+                'per_app_target_unresolved',
+              ].join('\n'),
+            );
             await Future<void>.delayed(const Duration(milliseconds: 20));
-            expect(lines, contains('notice: per_app_target_unresolved'));
+            expect(lines, [
+              'notice: other_vpn_blocked',
+              'notice: per_app_target_chained_kept',
+              'notice: per_app_target_chained',
+              'notice: system_proxy_not_set',
+              'notice: per_app_target_unresolved',
+            ]);
+            expect(
+              lines.join('\n'),
+              isNot(
+                anyOf(
+                  contains('SecretExitA'),
+                  contains('PrivateSub'),
+                  contains('FixtureVPN'),
+                  contains('FixtureApp'),
+                  contains('SecretApp'),
+                  contains('10891'),
+                ),
+              ),
+            );
           },
         );
       },

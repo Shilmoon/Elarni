@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'connection_diagnostics.dart' show supportIssueCode, supportIssueCodes;
 import 'desktop_catalog.dart';
 import 'desktop_proxy.dart';
 import 'desktop_version.dart';
@@ -1069,12 +1070,61 @@ String headlessFailureCode(Object error, {required bool daemon}) {
       : 'operation_failed';
 }
 
-final _stableHeadlessNoticeCode = RegExp(r'^[A-Za-z][A-Za-z0-9_]{0,63}$');
+const _payloadBearingHeadlessNoticeCodes = {
+  'system_proxy_not_set',
+  'other_vpn_blocked',
+  'other_vpn_full_tunnel',
+  'per_app_target_chained_kept',
+  'per_app_target_chained',
+};
+
+const _knownHeadlessNoticeCodes = {
+  ...supportIssueCodes,
+  'system_proxy_not_set',
+  'other_vpn_blocked',
+  'other_vpn_full_tunnel',
+  'per_app_target_chained_kept',
+  'using_previous_config',
+  'policy_repair_pending',
+  'links_failed',
+  'link_failed',
+  'no_selected_subscription',
+  'scheduled_refresh_failed',
+  'scheduled_refresh_needs_review',
+  'per_app_target_gone',
+  'per_app_target_unresolved',
+  'selected_server_replaced',
+  'managed_list_missing',
+  'connection_stopped',
+  'connection_stopped_blocked',
+  'connection_stopped_proxy_blocked',
+  'connection_stopped_repair',
+  'vpn_dns_release_failed',
+  'system_proxy_restore_failed',
+  'system_proxy_changed',
+  'system_proxy_taken',
+  'fetch_failed',
+  'dns_failed',
+};
+
+String? _stableHeadlessNoticeCode(String rawLine) {
+  final line = rawLine.trim();
+  if (line.isEmpty) return null;
+  final colon = line.indexOf(':');
+  if (colon >= 0) {
+    final prefix = line.substring(0, colon);
+    return _payloadBearingHeadlessNoticeCodes.contains(prefix) ? prefix : null;
+  }
+  if (_knownHeadlessNoticeCodes.contains(line)) return line;
+  final issue = supportIssueCode(line);
+  return issue != 'operation_failed' ? issue : null;
+}
 
 /// What the window would show goes to the service log instead, one line each:
-/// `notice: <code>` for each of [control]'s stable notice codes (localized UI
-/// prose never leaves the daemon), and `state: <state>` when the connection
-/// state read after one differs from the last, starting at [state].
+/// `notice: <code>` for each recognized stable notice code (dropping private
+/// payloads and suppressing localized UI prose or arbitrary names), and
+/// `state: <state>` when the connection state read after one differs from the
+/// last, starting at [state].
 void logHeadlessNotices(
   TunnelControl control,
   DesktopRequest invoke,
@@ -1131,9 +1181,9 @@ void logHeadlessNotices(
   control.setImportListener((code) {
     if (code != null) {
       for (final rawLine in code.split('\n')) {
-        final line = rawLine.trim();
-        if (_stableHeadlessNoticeCode.hasMatch(line)) {
-          log('notice: $line');
+        final stable = _stableHeadlessNoticeCode(rawLine);
+        if (stable != null) {
+          log('notice: $stable');
         }
       }
     }

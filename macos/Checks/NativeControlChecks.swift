@@ -7622,6 +7622,21 @@ struct NativeControlChecks {
         }
       }
     }
+    // Mismatched `revision` alias alongside valid `expectedRevision` must fail with policy_invalid.
+    do {
+      _ = try await messenger.call("selectPolicyMember", arguments: [
+        "id": groupID,
+        "memberId": "m-a",
+        "expectedRevision": store.coordinatedRevision,
+        "revision": store.coordinatedRevision + 1,
+        "headless": true,
+      ])
+      throw Failure(message: "selectPolicyMember accepted mismatched revision alias")
+    } catch {
+      guard messenger.lastError?.code == "policy_invalid" else {
+        throw Failure(message: "selectPolicyMember mismatched revision alias gave \(messenger.lastError?.code ?? "nil")")
+      }
+    }
 
     // 8. Finding 3: Flat & nested createPolicyGroup never overwrite an existing ID; flat & nested updatePolicyGroup reject missing IDs.
     let dupFlat = try await messenger.call("createPolicyGroup", arguments: [
