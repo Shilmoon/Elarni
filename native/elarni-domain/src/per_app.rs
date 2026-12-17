@@ -322,269 +322,146 @@ pub fn validate_settings(request: &ValidateSettingsRequest) -> ValidateSettingsR
         }
     }
 
-    let fail =
-        |cause: &'static str,
-         rule: Option<String>,
-         own_port_rules: Vec<String>,
-         cleaned_mode: String,
-         cleaned_processes: Vec<String>,
-         cleaned_targets: BTreeMap<String, String>| ValidateSettingsResponse {
-            schema_version: PER_APP_SCHEMA_VERSION,
-            ok: false,
-            cause: Some(cause),
-            rule,
-            own_port_rules,
-            cleaned_mode,
-            cleaned_processes,
-            cleaned_targets,
+    let (cause, rule, own_port_rules) =
+        match check_settings(request, &cleaned_mode, &cleaned_processes, &cleaned_targets) {
+            Ok(own_port_rules) => (None, None, own_port_rules),
+            Err((cause, rule, own_port_rules)) => (Some(cause), rule, own_port_rules),
         };
-
-    let Some(platform) = PerAppPlatform::parse(&request.platform) else {
-        return fail(
-            "platform",
-            None,
-            Vec::new(),
-            cleaned_mode,
-            cleaned_processes,
-            cleaned_targets,
-        );
-    };
-
-    if !matches!(cleaned_mode.as_str(), "off" | "bypass" | "proxyOnly") {
-        return fail(
-            "mode",
-            None,
-            Vec::new(),
-            cleaned_mode,
-            cleaned_processes,
-            cleaned_targets,
-        );
+    ValidateSettingsResponse {
+        schema_version: PER_APP_SCHEMA_VERSION,
+        ok: cause.is_none(),
+        cause,
+        rule,
+        own_port_rules,
+        cleaned_mode,
+        cleaned_processes,
+        cleaned_targets,
     }
+}
 
+/// Why settings fail: the cause, the rule at fault, and the rules that proxy to the app's own
+/// ports.
+type SettingsFailure = (&'static str, Option<String>, Vec<String>);
+
+/// The rules of [processes] that proxy to the app's own ports, or the first check the cleaned
+/// [mode], [processes] and [targets] fail.
+fn check_settings(
+    request: &ValidateSettingsRequest,
+    mode: &str,
+    processes: &[String],
+    targets: &BTreeMap<String, String>,
+) -> Result<Vec<String>, SettingsFailure> {
+    let Some(platform) = PerAppPlatform::parse(&request.platform) else {
+        return Err(("platform", None, Vec::new()));
+    };
+    if !matches!(mode, "off" | "bypass" | "proxyOnly") {
+        return Err(("mode", None, Vec::new()));
+    }
     // Per-rule validation runs before count/VPN/empty/own-port checks so malformed input
     // keeps its own error even when combined with a user-reachable state.
-    for process in &cleaned_processes {
-        if !valid_per_app_process(process) {
-            let rule = process.clone();
-            return fail(
-                "rule",
-                Some(rule),
-                Vec::new(),
-                cleaned_mode,
-                cleaned_processes,
-                cleaned_targets,
-            );
-        }
-        let path = rule_path(process);
-        if platform != PerAppPlatform::Linux
-            && (path.starts_with("flatpak:") || path.starts_with("appimage:"))
-        {
-            let rule = process.clone();
-            return fail(
-                "linuxRule",
-                Some(rule),
-                Vec::new(),
-                cleaned_mode,
-                cleaned_processes,
-                cleaned_targets,
-            );
-        }
-        if platform != PerAppPlatform::Windows && path.starts_with("service:") {
-            let rule = process.clone();
-            return fail(
-                "serviceRule",
-                Some(rule),
-                Vec::new(),
-                cleaned_mode,
-                cleaned_processes,
-                cleaned_targets,
-            );
-        }
-        if platform == PerAppPlatform::Android {
-            if !request.clean && request.self_package.as_deref() == Some(process.as_str()) {
-                let rule = process.clone();
-                return fail(
-                    "ownApp",
-                    Some(rule),
-                    Vec::new(),
-                    cleaned_mode,
-                    cleaned_processes,
-                    cleaned_targets,
-                );
-            }
-            if !is_valid_android_package(process) {
-                let rule = process.clone();
-                return fail(
-                    "androidPackages",
-                    Some(rule),
-                    Vec::new(),
-                    cleaned_mode,
-                    cleaned_processes,
-                    cleaned_targets,
-                );
-            }
-        }
-        if platform != PerAppPlatform::Windows && is_windows_path(path) {
-            let rule = process.clone();
-            return fail(
-                "windowsPath",
-                Some(rule),
-                Vec::new(),
-                cleaned_mode,
-                cleaned_processes,
-                cleaned_targets,
-            );
-        }
-        if platform == PerAppPlatform::Linux && has_macos_app_bundle_segment(path) {
-            let rule = process.clone();
-            return fail(
-                "macBundle",
-                Some(rule),
-                Vec::new(),
-                cleaned_mode,
-                cleaned_processes,
-                cleaned_targets,
-            );
-        }
-        if platform == PerAppPlatform::Windows && is_unix_path(path) {
-            let rule = process.clone();
-            return fail(
-                "unixPath",
-                Some(rule),
-                Vec::new(),
-                cleaned_mode,
-                cleaned_processes,
-                cleaned_targets,
-            );
+    for process in processes {
+        if let Some(cause) = rule_failure(request, platform, process) {
+            return Err((cause, Some(process.clone()), Vec::new()));
         }
     }
 
-    let process_set: HashSet<&str> = cleaned_processes.iter().map(String::as_str).collect();
+    let process_set: HashSet<&str> = processes.iter().map(String::as_str).collect();
     let mut own_port_set: HashSet<&str> = HashSet::new();
-    for (rule, target) in &cleaned_targets {
+    for (rule, target) in targets {
+        let bad = || ("target", Some(rule.clone()), Vec::new());
         if !process_set.contains(rule.as_str()) {
-            let bad = rule.clone();
-            return fail(
-                "target",
-                Some(bad),
-                Vec::new(),
-                cleaned_mode,
-                cleaned_processes,
-                cleaned_targets,
-            );
+            return Err(bad());
         }
         match target.as_str() {
             "direct" | "routing" | "block" => {}
             _ if target.starts_with("node:") => {
                 let node_id = &target[5..];
                 if node_id.is_empty() || node_id.len() > MAX_PER_APP_NODE_ID_BYTES {
-                    let bad = rule.clone();
-                    return fail(
-                        "target",
-                        Some(bad),
-                        Vec::new(),
-                        cleaned_mode,
-                        cleaned_processes,
-                        cleaned_targets,
-                    );
+                    return Err(bad());
                 }
             }
-            _ if target.starts_with("proxy:") => match parse_per_app_proxy(&target[6..]) {
-                Ok(parsed) => {
-                    if is_own_port(
-                        parsed.port,
-                        request.socks_port,
-                        request.http_port,
-                        request.http_inbound_enabled,
-                    ) {
-                        own_port_set.insert(rule.as_str());
-                    }
+            _ if target.starts_with("proxy:") => {
+                let Ok(parsed) = parse_per_app_proxy(&target[6..]) else {
+                    return Err(bad());
+                };
+                if is_own_port(
+                    parsed.port,
+                    request.socks_port,
+                    request.http_port,
+                    request.http_inbound_enabled,
+                ) {
+                    own_port_set.insert(rule.as_str());
                 }
-                Err(_) => {
-                    let bad = rule.clone();
-                    return fail(
-                        "target",
-                        Some(bad),
-                        Vec::new(),
-                        cleaned_mode,
-                        cleaned_processes,
-                        cleaned_targets,
-                    );
-                }
-            },
-            _ => {
-                let bad = rule.clone();
-                return fail(
-                    "target",
-                    Some(bad),
-                    Vec::new(),
-                    cleaned_mode,
-                    cleaned_processes,
-                    cleaned_targets,
-                );
             }
+            _ => return Err(bad()),
         }
     }
 
     let mut seen_own = HashSet::new();
-    let own_port_rules: Vec<String> = cleaned_processes
+    let own_port_rules: Vec<String> = processes
         .iter()
         .filter(|rule| seen_own.insert(rule.as_str()) && own_port_set.contains(rule.as_str()))
         .cloned()
         .collect();
 
-    if cleaned_processes.len() > MAX_PER_APP_RULES {
-        return fail(
-            "count",
-            None,
-            own_port_rules,
-            cleaned_mode,
-            cleaned_processes,
-            cleaned_targets,
-        );
+    if processes.len() > MAX_PER_APP_RULES {
+        return Err(("count", None, own_port_rules));
     }
-    if cleaned_mode != "off" && !request.xray_tun_enabled {
-        return fail(
-            "needsVpn",
-            None,
-            own_port_rules,
-            cleaned_mode,
-            cleaned_processes,
-            cleaned_targets,
-        );
+    if mode != "off" && !request.xray_tun_enabled {
+        return Err(("needsVpn", None, own_port_rules));
     }
-    if cleaned_mode != "off" && cleaned_processes.is_empty() {
-        return fail(
-            if request.edited { "needsApp" } else { "empty" },
-            None,
-            own_port_rules,
-            cleaned_mode,
-            cleaned_processes,
-            cleaned_targets,
-        );
+    if mode != "off" && processes.is_empty() {
+        let cause = if request.edited { "needsApp" } else { "empty" };
+        return Err((cause, None, own_port_rules));
     }
-    if !own_port_rules.is_empty() {
-        let first = own_port_rules.first().cloned();
-        return fail(
-            "ownPort",
-            first,
-            own_port_rules,
-            cleaned_mode,
-            cleaned_processes,
-            cleaned_targets,
-        );
+    if let Some(first) = own_port_rules.first() {
+        return Err(("ownPort", Some(first.clone()), own_port_rules));
     }
+    Ok(own_port_rules)
+}
 
-    ValidateSettingsResponse {
-        schema_version: PER_APP_SCHEMA_VERSION,
-        ok: true,
-        cause: None,
-        rule: None,
-        own_port_rules,
-        cleaned_mode,
-        cleaned_processes,
-        cleaned_targets,
+/// The first check [process] fails as a rule on [platform], if any.
+fn rule_failure(
+    request: &ValidateSettingsRequest,
+    platform: PerAppPlatform,
+    process: &str,
+) -> Option<&'static str> {
+    if !valid_per_app_process(process) {
+        return Some("rule");
     }
+    let path = rule_path(process);
+    let android = platform == PerAppPlatform::Android;
+    let own_app = !request.clean && request.self_package.as_deref() == Some(process);
+    [
+        (
+            platform != PerAppPlatform::Linux
+                && (path.starts_with("flatpak:") || path.starts_with("appimage:")),
+            "linuxRule",
+        ),
+        (
+            platform != PerAppPlatform::Windows && path.starts_with("service:"),
+            "serviceRule",
+        ),
+        (android && own_app, "ownApp"),
+        (
+            android && !is_valid_android_package(process),
+            "androidPackages",
+        ),
+        (
+            platform != PerAppPlatform::Windows && is_windows_path(path),
+            "windowsPath",
+        ),
+        (
+            platform == PerAppPlatform::Linux && has_macos_app_bundle_segment(path),
+            "macBundle",
+        ),
+        (
+            platform == PerAppPlatform::Windows && is_unix_path(path),
+            "unixPath",
+        ),
+    ]
+    .into_iter()
+    .find_map(|(failed, cause)| failed.then_some(cause))
 }
 
 #[derive(Debug, Deserialize)]
