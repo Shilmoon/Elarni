@@ -101,6 +101,28 @@ func (h *heldConnection) alive(t *testing.T) {
 	}
 }
 
+// acceptingListener listens on loopback and passes on each connection it accepts. It closes when
+// the test ends.
+func acceptingListener(t *testing.T) (net.Listener, <-chan net.Conn) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	accepted := make(chan net.Conn)
+	go func() {
+		for {
+			connection, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- connection
+		}
+	}()
+	return listener, accepted
+}
+
 func resolvedTempDir(t *testing.T) string {
 	dir := t.TempDir()
 	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
@@ -127,21 +149,7 @@ func TestMoveOpenedConnectionsResetsTheListedAppsConnections(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		suffix = ".exe"
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	accepted := make(chan net.Conn)
-	go func() {
-		for {
-			connection, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			accepted <- connection
-		}
-	}()
+	listener, accepted := acceptingListener(t)
 	listed := holdConnection(t, binary, filepath.Join(dir, "listed"+suffix), listener, accepted)
 	direct := holdConnection(t, binary, filepath.Join(dir, "direct"+suffix), listener, accepted)
 
@@ -222,21 +230,7 @@ func TestAReloadMovesOnlyTheConnectionsOfTheAppsItPutIntoTheTunnel(t *testing.T)
 	if runtime.GOOS == "windows" {
 		suffix = ".exe"
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	accepted := make(chan net.Conn)
-	go func() {
-		for {
-			connection, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			accepted <- connection
-		}
-	}()
+	listener, accepted := acceptingListener(t)
 	listed := holdConnection(t, binary, filepath.Join(dir, "listed"+suffix), listener, accepted)
 	added := holdConnection(t, binary, filepath.Join(dir, "added"+suffix), listener, accepted)
 
@@ -313,21 +307,7 @@ func TestTheMoverListsOutsideOnlyWhatItLeavesThere(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		suffix = ".exe"
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	accepted := make(chan net.Conn)
-	go func() {
-		for {
-			connection, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			accepted <- connection
-		}
-	}()
+	listener, accepted := acceptingListener(t)
 	listed := holdConnection(t, binary, filepath.Join(dir, "listed"+suffix), listener, accepted)
 	direct := holdConnection(t, binary, filepath.Join(dir, "direct"+suffix), listener, accepted)
 	lost := holdConnection(t, binary, filepath.Join(dir, "lost"+suffix), listener, accepted)
@@ -515,21 +495,7 @@ func TestMoveOpenedConnectionsResetsWhatTheTunnelNowTakes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	accepted := make(chan net.Conn)
-	go func() {
-		for {
-			connection, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			accepted <- connection
-		}
-	}()
+	listener, accepted := acceptingListener(t)
 	target := netip.MustParseAddrPort(listener.Addr().String())
 	previous := outsideTunnel
 	outsideTunnel = func(connection xnet.TCPConnection, _ []netip.Prefix, _ bool) bool { return connection.Remote == target }
