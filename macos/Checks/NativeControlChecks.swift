@@ -427,6 +427,11 @@ struct NativeControlChecks {
     await record("perAppTargetChainedFallbackFailureCheck") { try await perAppTargetChainedFallbackFailureCheck(defaults: defaults) }
     await record("retiredSecretDeletionCheck") { try await retiredSecretDeletionCheck(defaults: defaults) }
     await record("failedDeletionCheck") { try await failedDeletionCheck(defaults: defaults) }
+    await record("malformedDeleteRevisionCheck") { try await malformedDeleteRevisionCheck(defaults: defaults) }
+    await record("livePolicyControlAndConnectionsCheck") { try await livePolicyControlAndConnectionsCheck(defaults: defaults) }
+    await record("livePolicyRecoveryAdoptionAndDirectSourcesCheck") { try await livePolicyRecoveryAdoptionAndDirectSourcesCheck(defaults: defaults) }
+    await record("protectedPolicyRepairPublicationCheck") { try await protectedPolicyRepairPublicationCheck(defaults: defaults) }
+    await record("lostXrayTunSwitchReplyCheck") { try await lostXrayTunSwitchReplyCheck(defaults: defaults) }
     await record("coreLogCheck") { try await coreLogCheck(defaults: defaults) }
     await record("nodeConfigCheck") { try await nodeConfigCheck(defaults: defaults) }
     await record("shareLinksCheck") { try await shareLinksCheck(defaults: defaults) }
@@ -4838,6 +4843,7 @@ struct NativeControlChecks {
 
   // A store over an in-memory keychain whose entries the check reads and replaces.
   static func keychainStore(_ directory: URL, group: String, keychain: FixtureKeychain = FixtureKeychain(),
+                            policyGroupsEnabled: Bool = false,
                             restorePerAppTargets: (([String: String]) throws -> Void)? = nil) throws -> (store: SubscriptionStore, keychain: FixtureKeychain) {
     func key(_ query: CFDictionary) -> String { (query as NSDictionary)[kSecAttrAccount] as! String }
     let secrets = SubscriptionSecretAccess(add: { query, _ in
@@ -4855,7 +4861,7 @@ struct NativeControlChecks {
       accessGroup: { group })
     let store = try SubscriptionStore(directory: directory,
       routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets,
-      restorePerAppTargets: restorePerAppTargets)
+      restorePerAppTargets: restorePerAppTargets, policyGroupsEnabled: policyGroupsEnabled)
     store.publishRefresh = { candidate in
       _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
     }
@@ -6610,6 +6616,793 @@ struct NativeControlChecks {
     print("PASS under Standard a stopped core restarts live only on the native backend with recovery off; " +
       "otherwise it stays failed with its routes and Connect rule until the user reconnects")
   }
+
+  static func malformedDeleteRevisionCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-malformed-rev-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let (store, selected, other) = try await twoSubscriptions(directory)
+    // Add a distinct 2-node local subscription so deleting one node via deleteNode is permitted.
+    let pairSubID = try await store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1091#PairOne\nsocks://127.0.0.1:1092#PairTwo")
+    _ = try await store.refresh(id: pairSubID)
+    let pairNodes = ((store.snapshot()["subscriptions"] as? [[String: Any]])?
+      .first(where: { $0["id"] as? String == pairSubID })?["nodes"] as? [[String: Any]] ?? [])
+      .compactMap { $0["id"] as? String }
+    guard pairNodes.count == 2 else { throw Failure(message: "expected 2 nodes in pair subscription") }
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [] })
+    defer { withExtendedLifetime(controller) {} }
+    let badRevisions: [Any] = ["1", true, -1, 1.5, 1.0, ["rev": 1]]
+    for bad in badRevisions {
+      do {
+        _ = try await messenger.call("deleteNode", arguments: ["nodeId": pairNodes[0], "expectedRevision": bad])
+        throw Failure(message: "deleteNode accepted malformed expectedRevision \(bad)")
+      } catch {
+        guard messenger.lastError?.code == "policy_invalid" else {
+          throw Failure(message: "deleteNode malformed expectedRevision \(bad) gave \(messenger.lastError?.code ?? "nil")")
+        }
+      }
+      do {
+        _ = try await messenger.call("deleteNodes", arguments: ["nodeIds": [pairNodes[0]], "expectedRevision": bad])
+        throw Failure(message: "deleteNodes accepted malformed expectedRevision \(bad)")
+      } catch {
+        guard messenger.lastError?.code == "policy_invalid" else {
+          throw Failure(message: "deleteNodes malformed expectedRevision \(bad) gave \(messenger.lastError?.code ?? "nil")")
+        }
+      }
+      do {
+        _ = try await messenger.call("deleteSubscription", arguments: ["id": other.subscription, "expectedRevision": bad])
+        throw Failure(message: "deleteSubscription accepted malformed expectedRevision \(bad)")
+      } catch {
+        guard messenger.lastError?.code == "policy_invalid" else {
+          throw Failure(message: "deleteSubscription malformed expectedRevision \(bad) gave \(messenger.lastError?.code ?? "nil")")
+        }
+      }
+    }
+    // Verify neither unimpacted node nor subscription was deleted by any malformed call,
+    // and that omitting expectedRevision (or passing NSNull()) still succeeds cleanly.
+    let beforeSubs = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
+    let beforePairCount = (beforeSubs.first(where: { $0["id"] as? String == pairSubID })?["nodes"] as? [[String: Any]] ?? []).count
+    guard beforeSubs.count == 3, beforePairCount == 2 else {
+      throw Failure(message: "malformed expectedRevision deleted an unimpacted server or subscription")
+    }
+    _ = try await messenger.call("deleteNode", arguments: ["nodeId": pairNodes[0], "expectedRevision": NSNull()])
+    _ = try await messenger.call("deleteSubscription", arguments: ["id": other.subscription])
+    let afterSubs = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
+    let afterPairCount = (afterSubs.first(where: { $0["id"] as? String == pairSubID })?["nodes"] as? [[String: Any]] ?? []).count
+    guard afterSubs.count == 2, afterPairCount == 1,
+          afterSubs.contains(where: { $0["id"] as? String == selected.subscription }) else {
+      throw Failure(message: "valid delete after malformed revision checks failed")
+    }
+    print("PASS deleteNode, deleteNodes, and deleteSubscription reject non-null malformed expectedRevision with policy_invalid")
+  }
+
+  /// Live macOS host policy control over BOTH `nativeTun2Proxy` and `xrayTun`:
+  /// `policyCapabilities`, `policyGroups`, `readPolicyGroups`/`policyGroupStatus` (strict + malformed/unknown-version),
+  /// `selectPolicyMember` (zero bridge/settings/provider replacement, replay, lost reply, persistence rollback compensation),
+  /// `checkPolicyGroup` (rejects url/target, unconditional fresh read), and `readConnections` immutable dispatch-time labels.
+  static func livePolicyControlAndConnectionsCheck(defaults: UserDefaults) async throws {
+    guard ApplePolicyCapabilities.releasePolicyGroupImportVersion == 0,
+          ApplePolicyCapabilities.releasePolicyGroupsEnabled == false else {
+      throw Failure(message: "release capability gates must remain 0 / false")
+    }
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-pr31-live-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
+    defer { defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1") }
+
+    let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.pr31-live", policyGroupsEnabled: true)
+    let vlessA = "vless://11111111-1111-4000-8000-000000000001@198.51.100.11:443?encryption=none&security=tls&sni=a.example.invalid&type=tcp#ExitA"
+    let vlessB = "vless://11111111-1111-4000-8000-000000000002@198.51.100.12:443?encryption=none&security=tls&sni=b.example.invalid&type=tcp#ExitB"
+    let vlessC = "vless://11111111-1111-4000-8000-000000000003@198.51.100.13:443?encryption=none&security=tls&sni=c.example.invalid&type=tcp#ExitC"
+    let subID = try await store.registerProfiles("\(vlessA)\n\(vlessB)\n\(vlessC)")
+    _ = try await store.refresh(id: subID)
+    let subNodes = ((store.snapshot()["subscriptions"] as? [[String: Any]])?
+      .first(where: { $0["id"] as? String == subID })?["nodes"] as? [[String: Any]] ?? [])
+    let nodeA = subNodes[0]["id"] as! String
+    let nodeB = subNodes[1]["id"] as! String
+    let nodeC = subNodes[2]["id"] as! String
+    try store.commitSelection(nodeID: nodeA)
+
+    let g1 = PolicyGroup(
+      id: "grp-g1", name: "G1 Manual", strategy: .select,
+      members: [
+        PolicyGroupMember(id: "m-a", server: PolicyServerRef(subscriptionId: subID, nodeId: nodeA)),
+        PolicyGroupMember(id: "m-b", server: PolicyServerRef(subscriptionId: subID, nodeId: nodeB)),
+      ],
+      selectedMemberId: "m-a"
+    )
+    let g2 = PolicyGroup(
+      id: "grp-g2", name: "G2 Auto", strategy: .fallback,
+      members: [PolicyGroupMember(id: "m-c", server: PolicyServerRef(subscriptionId: subID, nodeId: nodeC))]
+    )
+    _ = try store.savePolicyGroup(g1, expectedRevision: store.coordinatedRevision)
+    _ = try store.savePolicyGroup(g2, expectedRevision: store.coordinatedRevision)
+    let profID = try store.routing.create(#"{"Name":"LiveV2","GlobalProxy":"true","RouteOrder":"block-proxy-direct"}"#)
+    _ = try store.routing.assign(subscriptionID: subID, profileID: profID)
+    _ = try store.updateRoutingPolicy(
+      profileID: profID,
+      policy: RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        // Finding 6 pinning: Direct rule BEFORE G1 and fixed server rule BEFORE G2 must NOT consume
+        // PolicyRuleManifest rule slots (compiler.rs assigns slots 0, 1, ... exclusively to group rules).
+        .custom(id: "rule-direct-first", domains: ["domain:direct-first.example.invalid"], ips: [], target: .direct),
+        .custom(id: "rule-g1", domains: ["domain:g1.example.invalid"], ips: [], target: .group("grp-g1")),
+        .custom(id: "rule-server-mid", domains: ["domain:server-mid.example.invalid"], ips: [],
+                target: .server(PolicyServerRef(subscriptionId: subID, nodeId: nodeC))),
+        .custom(id: "rule-g2", domains: ["domain:g2.example.invalid"], ips: [], target: .group("grp-g2")),
+        .custom(id: "rule-direct", domains: ["domain:direct.example.invalid"], ips: [], target: .direct),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ]),
+      expectedRevision: store.coordinatedRevision
+    )
+
+    for xrayTun in [false, true] {
+      let installedRev = store.coordinatedRevision
+      defaults.set(try JSONSerialization.data(withJSONObject: [
+        "xrayTunEnabled": xrayTun, "includeAllNetworks": false,
+      ]), forKey: "ElarniTunnelSettingsV1")
+      try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+      let manager = SwitchManager(plan: Data("{}".utf8))
+      let session = manager.fixtureSession
+      session.startable = true
+      let messenger = ControlMessenger()
+      let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+        makeSubscriptions: { store }, loadPreferences: { [manager] })
+      defer { withExtendedLifetime(controller) {} }
+
+      let plan = try controller.makePlan(secretRef: try store.outboundRef(nodeID: nodeA))
+      (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": plan]
+      controller.runningPolicyPlanData = plan
+      session.runningPlan = plan
+
+      var g1Active = 0
+      var g1Gen: UInt64 = 1
+      var g2Gen: UInt64 = 1
+      var policySeq: UInt64 = 1
+      var providerSelectCalls = 0
+      var providerReadCalls = 0
+      var providerCheckCalls = 0
+      var dropNextSelectReply = false
+      var forceMalformedRead = false
+      var forceUnknownVersionRead = false
+      let sessionToken = xrayTun ? "sess-xraytun" : "sess-packet"
+      // Faithfully model Go's native `corePolicy.replay` cache (`Vendor/libXray/xray/policy.go:1845`):
+      // checked BEFORE `expectedGroupGeneration` validation so a compensated requestId would replay
+      // its old cached `B` snapshot if the host did not guard against it!
+      struct GoReplayKey: Equatable {
+        let revision: UInt64
+        let expectedGen: UInt64
+        let group: Int
+        let member: Int
+      }
+      var nativeReplayCache: [String: (key: GoReplayKey, snapshot: [String: Any])] = [:]
+
+      func makeSnapshot() -> [String: Any] {
+        [
+          "session": sessionToken,
+          "revision": installedRev,
+          "policySequence": policySeq,
+          "groups": [
+            [
+              "slot": 0, "generation": g1Gen, "strategy": "select", "state": "ready", "active": g1Active,
+              "members": [
+                ["slot": 0, "state": g1Active == 0 ? "active" : "available", "latencyMs": 12],
+                ["slot": 1, "state": g1Active == 1 ? "active" : "available", "latencyMs": 24],
+              ],
+            ],
+            [
+              "slot": 1, "generation": g2Gen, "strategy": "fallback", "state": "ready", "active": 0,
+              "members": [["slot": 0, "state": "active", "latencyMs": 33]],
+            ],
+          ],
+        ]
+      }
+
+      session.livePolicyHandler = { req in
+        switch req["operation"] as? String {
+        case "policyCapabilities":
+          return ["schemaVersion": 1, "code": "ok", "capabilities": [
+            "manifest": 1, "selection": 1, "reload": 1, "dns": 1, "clashGroupImport": 0,
+          ]]
+        case "readPolicyGroups", "policyGroups":
+          providerReadCalls += 1
+          if forceUnknownVersionRead {
+            return ["schemaVersion": 2, "code": "ok", "snapshot": makeSnapshot()]
+          }
+          if forceMalformedRead {
+            return ["schemaVersion": 1, "code": "ok", "snapshot": [
+              "session": sessionToken, "revision": installedRev, "policySequence": policySeq,
+              "groups": [["slot": 0, "generation": g1Gen, "strategy": "select", "state": "ready", "active": 0,
+                          "members": [["slot": 0, "state": "available"]]]],
+            ]]
+          }
+          return ["schemaVersion": 1, "code": "ok", "snapshot": makeSnapshot()]
+        case "selectPolicyMember":
+          providerSelectCalls += 1
+          let reqRev = (req["revision"] as? NSNumber)?.uint64Value ?? 0
+          let expected = (req["expectedGroupGeneration"] as? NSNumber)?.uint64Value ?? 0
+          let reqGroup = (req["group"] as? NSNumber)?.intValue ?? -1
+          let reqMember = (req["member"] as? NSNumber)?.intValue ?? 0
+          let reqID = req["requestId"] as? String ?? ""
+          let replayKey = GoReplayKey(revision: reqRev, expectedGen: expected, group: reqGroup, member: reqMember)
+          if let cached = nativeReplayCache[reqID] {
+            if cached.key != replayKey {
+              return ["schemaVersion": 1, "code": "error", "error": "policy_invalid"]
+            }
+            return ["schemaVersion": 1, "code": "ok", "snapshot": cached.snapshot]
+          }
+          guard expected == g1Gen else { return ["schemaVersion": 1, "code": "error", "error": "policy_revision_conflict"] }
+          g1Active = reqMember
+          g1Gen += 1
+          policySeq += 1
+          let snap = makeSnapshot()
+          nativeReplayCache[reqID] = (replayKey, snap)
+          if dropNextSelectReply {
+            dropNextSelectReply = false
+            return nil
+          }
+          return ["schemaVersion": 1, "code": "ok", "snapshot": snap]
+        case "checkPolicyGroup":
+          providerCheckCalls += 1
+          guard req["url"] == nil, req["target"] == nil else {
+            return ["schemaVersion": 1, "code": "error", "error": "policy_invalid"]
+          }
+          g2Gen += 1
+          policySeq += 1
+          return ["schemaVersion": 1, "code": "ok", "snapshot": makeSnapshot()]
+        case "connections":
+          return [
+            "epoch": 1, "seq": 3,
+            "connections": [
+              ["seq": 1, "policyRevision": installedRev, "policyGroupSlot": 0, "policyMemberSlot": 1, "policyRuleSlot": 0],
+              ["seq": 2, "policyRevision": installedRev, "policyGroupSlot": 1, "policyMemberSlot": 0, "policyRuleSlot": 1],
+              ["seq": 3, "policyRevision": 99999, "policyGroupSlot": 0, "policyMemberSlot": 0, "policyRuleSlot": 0],
+            ],
+          ]
+        default:
+          return nil
+        }
+      }
+
+      // 1. policyGroups returns both "groups" and "policyGroups"; policyCapabilities keeps clashGroupImport == 0.
+      let pg = try await messenger.call("policyGroups")
+      guard (pg["groups"] as? [[String: Any]])?.count == 2,
+            (pg["policyGroups"] as? [[String: Any]])?.count == 2 else {
+        throw Failure(message: "policyGroups missing groups/policyGroups keys")
+      }
+      let caps = try await messenger.call("policyCapabilities")
+      guard caps["manifest"] as? Int == 1, caps["clashGroupImport"] as? Int == 0 else {
+        throw Failure(message: "unexpected policyCapabilities: \(caps)")
+      }
+
+      // 2. readPolicyGroups valid translation + malformed/unknown-version explicit unknown handling.
+      let live = try await messenger.call("readPolicyGroups")
+      let liveGroups = live["groups"] as? [[String: Any]] ?? []
+      guard live["unknown"] as? Bool == false, live["session"] as? String == sessionToken,
+            liveGroups.count == 2, liveGroups[0]["groupId"] as? String == "grp-g1",
+            liveGroups[0]["activeMemberId"] as? String == "m-a" else {
+        throw Failure(message: "readPolicyGroups translation mismatch: \(live)")
+      }
+      forceMalformedRead = true
+      let malformed = try await messenger.call("policyGroupStatus")
+      forceMalformedRead = false
+      guard malformed["unknown"] as? Bool == true, malformed["error"] as? String == "policy_invalid" else {
+        throw Failure(message: "malformed snapshot did not surface explicit unknown: \(malformed)")
+      }
+      forceUnknownVersionRead = true
+      let unknownVer = try await messenger.call("readPolicyGroups")
+      forceUnknownVersionRead = false
+      guard unknownVer["unknown"] as? Bool == true, unknownVer["error"] as? String == "policy_runtime_unsupported" else {
+        throw Failure(message: "unknown version snapshot did not surface policy_runtime_unsupported: \(unknownVer)")
+      }
+
+      // 3. Live selectPolicyMember (A -> B): zero switches/starts/stops, replay hit, conflict rejection.
+      let selArgs: [String: Any] = [
+        "id": "grp-g1", "memberId": "m-b", "session": sessionToken,
+        "expectedRevision": installedRev, "expectedGroupGeneration": g1Gen, "requestId": "req-live-1",
+      ]
+      let selReply = try await messenger.call("selectPolicyMember", arguments: selArgs)
+      guard selReply["replayed"] as? Bool == false,
+            (selReply["group"] as? [String: Any])?["selectedMemberId"] as? String == "m-b",
+            session.switches == 0, session.starts == 0, session.stops == 0, providerSelectCalls == 1 else {
+        throw Failure(message: "live selectPolicyMember failed or restarted provider (xrayTun=\(xrayTun))")
+      }
+      let replayReply = try await messenger.call("selectPolicyMember", arguments: selArgs)
+      guard replayReply["replayed"] as? Bool == true, providerSelectCalls == 1 else {
+        throw Failure(message: "idempotent replay did not return cached response before provider dispatch")
+      }
+      do {
+        var conflicting = selArgs; conflicting["memberId"] = "m-a"
+        _ = try await messenger.call("selectPolicyMember", arguments: conflicting)
+        throw Failure(message: "conflicting requestId reuse was accepted")
+      } catch {
+        guard messenger.lastError?.code == "policy_invalid" else {
+          throw Failure(message: "conflicting requestId error = \(messenger.lastError?.code ?? "nil")")
+        }
+      }
+
+      // 4. Lost reply survival (B -> A): provider applies then drops reply; host reconciles via fresh readPolicyGroups.
+      dropNextSelectReply = true
+      let lostArgs: [String: Any] = [
+        "id": "grp-g1", "memberId": "m-a", "session": sessionToken,
+        "expectedRevision": installedRev, "expectedGroupGeneration": g1Gen, "requestId": "req-lost-1",
+      ]
+      let lostReply = try await messenger.call("selectPolicyMember", arguments: lostArgs)
+      guard (lostReply["group"] as? [String: Any])?["selectedMemberId"] as? String == "m-a", g1Active == 0 else {
+        throw Failure(message: "lost-reply recovery failed: \(lostReply)")
+      }
+
+      // 5. Persistence rollback: invalidates replay AND runs generation-guarded compensation reverting provider to A.
+      controller.liveSelectPersistenceFailure = { throw SubscriptionError.invalidState }
+      let failGen = g1Gen
+      let failArgs: [String: Any] = [
+        "id": "grp-g1", "memberId": "m-b", "session": sessionToken,
+        "expectedRevision": installedRev, "expectedGroupGeneration": failGen, "requestId": "req-rollback-1",
+      ]
+      do {
+        _ = try await messenger.call("selectPolicyMember", arguments: failArgs)
+        throw Failure(message: "persistence failure did not fail selectPolicyMember")
+      } catch {}
+      controller.liveSelectPersistenceFailure = nil
+      guard g1Active == 0, g1Gen == failGen + 2,
+            store.routing.policyGroupsSnapshot().first(where: { $0.id == "grp-g1" })?.selectedMemberId == "m-a" else {
+        throw Failure(message: "persistence rollback did not compensate provider back to A (active=\(g1Active), gen=\(g1Gen))")
+      }
+      // Finding 2 pinning: Retrying req-rollback-1 MUST fail closed via the compensated tombstone
+      // BEFORE reaching Go's native replay cache (which still holds cached B for req-rollback-1!).
+      let selectCallsBeforeRetry = providerSelectCalls
+      do {
+        _ = try await messenger.call("selectPolicyMember", arguments: failArgs)
+        throw Failure(message: "invalidated requestId replayed after rollback")
+      } catch {
+        guard messenger.lastError?.code == "policy_revision_conflict",
+              providerSelectCalls == selectCallsBeforeRetry,
+              store.routing.policyGroupsSnapshot().first(where: { $0.id == "grp-g1" })?.selectedMemberId == "m-a" else {
+          throw Failure(message: "post-rollback retry gave \(messenger.lastError?.code ?? "nil") calls=\(providerSelectCalls - selectCallsBeforeRetry)")
+        }
+      }
+      // Finding 2 defense-in-depth: even if host replay cache is cleared (e.g. app restart) while
+      // Go's native replay cache still serves stale cached B for req-rollback-1, host rejects both
+      // via policySequence regression AND via fresh readPolicyGroups() disagreement without persisting B!
+      controller.policyReplay.clear()
+      do {
+        _ = try await messenger.call("selectPolicyMember", arguments: failArgs)
+        throw Failure(message: "stale Go replay succeeded despite policySequence regression")
+      } catch {
+        guard messenger.lastError?.code == "policy_revision_conflict",
+              store.routing.policyGroupsSnapshot().first(where: { $0.id == "grp-g1" })?.selectedMemberId == "m-a" else {
+          throw Failure(message: "stale sequence replay guard failed: \(messenger.lastError?.code ?? "nil")")
+        }
+      }
+      controller.policyReplay.clear()
+      controller.lastLivePolicySnapshot = nil
+      do {
+        _ = try await messenger.call("selectPolicyMember", arguments: failArgs)
+        throw Failure(message: "stale Go replay succeeded without baseline instead of confirming via fresh readPolicyGroups")
+      } catch {
+        guard messenger.lastError?.code == "policy_revision_conflict",
+              g1Active == 0,
+              store.routing.policyGroupsSnapshot().first(where: { $0.id == "grp-g1" })?.selectedMemberId == "m-a" else {
+          throw Failure(message: "fresh readPolicyGroups stale replay guard failed: \(messenger.lastError?.code ?? "nil")")
+        }
+      }
+
+      // 6. checkPolicyGroup: rejects url/target, unconditionally refreshes readPolicyGroups before checking.
+      for forbidden in ["url", "target"] {
+        do {
+          _ = try await messenger.call("checkPolicyGroup", arguments: [
+            "id": "grp-g2", "session": sessionToken, "expectedRevision": installedRev,
+            "expectedGroupGeneration": g2Gen, forbidden: "https://evil.invalid/",
+          ])
+          throw Failure(message: "checkPolicyGroup accepted \(forbidden)")
+        } catch {
+          guard messenger.lastError?.code == "policy_invalid" else {
+            throw Failure(message: "checkPolicyGroup \(forbidden) gave \(messenger.lastError?.code ?? "nil")")
+          }
+        }
+      }
+      // Advance live generation on provider while host's cached lastLivePolicySnapshot still has the old generation.
+      let cachedGen = g2Gen
+      g2Gen += 1
+      let readsBefore = providerReadCalls
+      do {
+        _ = try await messenger.call("checkPolicyGroup", arguments: [
+          "id": "grp-g2", "session": sessionToken, "expectedRevision": installedRev,
+          "expectedGroupGeneration": cachedGen,
+        ])
+        throw Failure(message: "checkPolicyGroup trusted stale cached snapshot instead of fresh readPolicyGroups")
+      } catch {
+        guard messenger.lastError?.code == "policy_revision_conflict",
+              providerReadCalls == readsBefore + 1, providerCheckCalls == 0 else {
+          throw Failure(message: "checkPolicyGroup stale guard failed: err=\(messenger.lastError?.code ?? "nil"), reads=\(providerReadCalls - readsBefore), checks=\(providerCheckCalls)")
+        }
+      }
+      let checkOk = try await messenger.call("checkPolicyGroup", arguments: [
+        "id": "grp-g2", "session": sessionToken, "expectedRevision": installedRev,
+        "expectedGroupGeneration": g2Gen,
+      ])
+      guard providerCheckCalls == 1, checkOk["session"] as? String == sessionToken else {
+        throw Failure(message: "valid checkPolicyGroup failed: \(checkOk)")
+      }
+
+      // 7. readConnections preserves immutable dispatch-time revision labels even after a newer catalog rename.
+      if !xrayTun {
+        var renamed = g1; renamed.name = "G1 Renamed Later"
+        _ = try store.savePolicyGroup(renamed, expectedRevision: store.coordinatedRevision)
+        let conns = try await messenger.call("readConnections", arguments: ["epoch": 0, "after": 0])
+        let entries = conns["connections"] as? [[String: Any]] ?? []
+        guard entries.count == 3,
+              entries[0]["policyGroupName"] as? String == "G1 Manual",
+              entries[0]["policyMemberLabel"] as? String == "ExitB",
+              entries[0]["policyRuleId"] as? String == "rule-g1",
+              entries[1]["policyGroupName"] as? String == "G2 Auto",
+              entries[1]["policyRuleId"] as? String == "rule-g2",
+              entries[2]["policyLabelUnavailable"] as? Bool == true,
+              entries[2]["policyGroupName"] == nil else {
+          throw Failure(message: "readConnections did not preserve immutable dispatch-time manifest group rule slots: \(entries)")
+        }
+        // Restore original name for xrayTun iteration.
+        var restored = g1; restored.name = "G1 Manual"
+        _ = try store.savePolicyGroup(restored, expectedRevision: store.coordinatedRevision)
+      }
+    }
+    print("PASS macOS live policy control (nativeTun2Proxy & xrayTun), replay/compensation, fresh checkPolicyGroup, and immutable readConnections labels")
+  }
+
+  /// Independent Recovery adoption (`followCore`, lost reply, Standard & Strict kill switch, On Demand)
+  /// alongside live policy selection + Rust v2 `directSources` warnings on both `nativeTun2Proxy` and `xrayTun`.
+  static func livePolicyRecoveryAdoptionAndDirectSourcesCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-pr31-adopt-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
+    defer { defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1") }
+
+    let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.pr31-adopt", policyGroupsEnabled: true)
+    let vlessA = "vless://11111111-1111-4000-8000-000000000001@198.51.100.21:443?encryption=none&security=tls&sni=a.example.invalid&type=tcp#PrimaryA"
+    let vlessB = "vless://11111111-1111-4000-8000-000000000002@198.51.100.22:443?encryption=none&security=tls&sni=b.example.invalid&type=tcp#BackupB"
+    let subID = try await store.registerProfiles("\(vlessA)\n\(vlessB)")
+    _ = try await store.refresh(id: subID)
+    let nodes = ((store.snapshot()["subscriptions"] as? [[String: Any]])?
+      .first(where: { $0["id"] as? String == subID })?["nodes"] as? [[String: Any]] ?? [])
+      .compactMap { $0["id"] as? String }
+    let nodeA = nodes[0], nodeB = nodes[1]
+    try store.commitSelection(nodeID: nodeA)
+
+    let group = PolicyGroup(
+      id: "grp-sel", name: "Select Group", strategy: .select,
+      members: [
+        PolicyGroupMember(id: "ma", server: PolicyServerRef(subscriptionId: subID, nodeId: nodeA)),
+        PolicyGroupMember(id: "mb", server: PolicyServerRef(subscriptionId: subID, nodeId: nodeB)),
+      ],
+      selectedMemberId: "ma"
+    )
+    _ = try store.savePolicyGroup(group, expectedRevision: store.coordinatedRevision)
+    let profID = try store.routing.create(#"{"Name":"DirectAndGroup","GlobalProxy":"true","RouteOrder":"block-proxy-direct"}"#)
+    _ = try store.routing.assign(subscriptionID: subID, profileID: profID)
+    _ = try store.updateRoutingPolicy(
+      profileID: profID,
+      policy: RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-sel", domains: ["domain:sel.example.invalid"], ips: [], target: .group("grp-sel")),
+        .custom(id: "r-dir", domains: ["domain:direct-warn.example.invalid"], ips: [], target: .direct),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ]),
+      expectedRevision: store.coordinatedRevision
+    )
+
+    // 1. Direct warnings v2 across both nativeTun2Proxy and xrayTun, Standard vs Strict kill switch.
+    for (xrayTun, strict) in [(false, false), (false, true), (true, false), (true, true)] {
+      defaults.set(try JSONSerialization.data(withJSONObject: [
+        "xrayTunEnabled": xrayTun,
+        "includeAllNetworks": strict,
+        "onDemandEnabled": true,
+      ]), forKey: "ElarniTunnelSettingsV1")
+      let messenger = ControlMessenger()
+      let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+        makeSubscriptions: { store }, loadPreferences: { [] })
+      defer { withExtendedLifetime(controller) {} }
+      _ = try controller.subscriptionStore()
+      let req = try controller.directSourcesRequest(store: store)
+      guard req?["policyVersion"] as? Int == 1,
+            req?["strictKillSwitch"] as? Bool == strict,
+            req?["systemDnsUnavailable"] as? Bool == strict,
+            req?["routesV2"] is [String: Any],
+            (req?["runtime"] as? [String: Any])?["policyRouting"] is [String: Any] else {
+        throw Failure(message: "directSourcesRequest missing v2 policy/kill-switch context (xrayTun=\(xrayTun), strict=\(strict))")
+      }
+      guard let answer = try await messenger.callAny("directSources") as? [String: Any],
+            answer["policyVersion"] as? Int == 1,
+            let sources = answer["sources"] as? [[String: Any]],
+            sources.contains(where: { $0["id"] as? String == "rules" }) else {
+        throw Failure(message: "Rust v2 directSources did not report Direct rule warning (xrayTun=\(xrayTun), strict=\(strict))")
+      }
+      // Missing policyVersion marker in a v2 reply must fail closed (nil).
+      controller.directSourcesAnswer = nil
+      controller.directSourcesDomain = { _ in ["schemaVersion": 1, "sources": [["id": "rules", "certainty": "certain"]]] }
+      guard try await messenger.callAny("directSources") == nil else {
+        throw Failure(message: "directSources accepted v2 answer without policyVersion marker")
+      }
+    }
+
+    // 2. Independent Recovery adoption (`followCore`) under Standard and Strict with On Demand and lost adopt reply.
+    for strict in [false, true] {
+      defaults.set(try JSONSerialization.data(withJSONObject: [
+        "xrayTunEnabled": false, "includeAllNetworks": strict, "protectOnFailure": !strict, "onDemandEnabled": false,
+      ]), forKey: "ElarniTunnelSettingsV1")
+      try store.commitSelection(nodeID: nodeA)
+      try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+      let manager = SwitchManager(plan: Data("{}".utf8))
+      manager.isOnDemandEnabled = true
+      manager.onDemandRules = [NEOnDemandRuleConnect()]
+      let session = manager.fixtureSession
+      session.startable = true
+      let messenger = ControlMessenger()
+      let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+        makeSubscriptions: { store }, loadPreferences: { [manager] })
+      defer { withExtendedLifetime(controller) {} }
+      controller.automationConfiguration.enabled = true
+      controller.automationConfiguration.policy = .orderedFallback
+      controller.automationConfiguration.nodeIDs = [nodeA, nodeB]
+      session.providerState = "connected"
+      let planA = try controller.makePlan(secretRef: try store.outboundRef(nodeID: nodeA))
+      (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": planA]
+      controller.runningPolicyPlanData = planA
+      session.runningPlan = planA
+      let refB = try store.outboundRef(nodeID: nodeB)
+
+      // providerMatchesPlan accepts same topology with live-selected member difference.
+      let updatedSelect = try store.selectPolicyMember(groupID: "grp-sel", memberID: "mb", expectedRevision: nil)
+      let planAMovedSelect = try controller.makePlan(secretRef: try store.outboundRef(nodeID: nodeA))
+      guard updatedSelect.group.selectedMemberId == "mb",
+            controller.providerMatchesPlan(Data(SHA256.hash(data: planA)).base64EncodedString(), plan: planAMovedSelect) else {
+        throw Failure(message: "providerMatchesPlan failed to match topology across live select change")
+      }
+      _ = try store.selectPolicyMember(groupID: "grp-sel", memberID: "ma", expectedRevision: nil)
+
+      // Lost-reply Recovery adoption: provider adopts backup B and drops reply; host reconciles via digest without restart.
+      session.adoptCode = "lost"
+      session.failover = ["active": refB, "switches": 1, "exhausted": false,
+                          "members": [["server": try store.outboundRef(nodeID: nodeA), "state": "failed"],
+                                      ["server": refB, "state": "active"]]]
+      _ = try await messenger.call("runtimeMetrics")
+      let followed = try await controller.followCore()
+      guard followed, store.selectedNodeID() == nodeB, session.adopts == 1,
+            session.switches == 0, session.starts == 0, session.stops == 0,
+            manager.isOnDemandEnabled, connectRuleOnly(manager) else {
+        throw Failure(message: "independent Recovery lost-reply adoption failed (strict=\(strict), followed=\(followed), " +
+          "matched=\(store.selectedNodeID() == nodeB), adopts=\(session.adopts), switches=\(session.switches), " +
+          "starts=\(session.starts), stops=\(session.stops), onDemand=\(manager.isOnDemandEnabled), connectOnly=\(connectRuleOnly(manager)))")
+      }
+    }
+    print("PASS independent Recovery adoption (Standard/Strict, On Demand, lost reply) and Rust v2 directSources warnings (nativeTun2Proxy & xrayTun)")
+  }
+
+  /// Protected repair publication: when a connected refresh introduces pending policy repairs (target removed/changed),
+  /// the running tunnel stays safely on its previous configuration with previous secrets retained, commits pending repairs,
+  /// and surfaces divergence + repair counts in `state`, `policyRepairState`, and `subscriptionsChanged` notice.
+  static func protectedPolicyRepairPublicationCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-pr31-repair-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
+    defer { defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1") }
+    defaults.set(try JSONSerialization.data(withJSONObject: [
+      "xrayTunEnabled": false, "includeAllNetworks": true, "onDemandEnabled": true,
+    ]), forKey: "ElarniTunnelSettingsV1")
+
+    let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.pr31-repair", policyGroupsEnabled: true)
+    let vlessPrimary = "vless://11111111-1111-4000-8000-000000000001@198.51.100.31:443?encryption=none&security=tls&sni=p.example.invalid&type=tcp#Primary"
+    let vlessTarget = "vless://11111111-1111-4000-8000-000000000002@198.51.100.32:443?encryption=none&security=tls&sni=t.example.invalid&type=tcp#PolicyTarget"
+    let subID = try await store.registerProfiles("\(vlessPrimary)\n\(vlessTarget)")
+    _ = try await store.refresh(id: subID)
+    let nodes = ((store.snapshot()["subscriptions"] as? [[String: Any]])?
+      .first(where: { $0["id"] as? String == subID })?["nodes"] as? [[String: Any]] ?? [])
+    let primaryID = nodes[0]["id"] as! String
+    let targetID = nodes[1]["id"] as! String
+    let targetRef = try store.outboundRef(nodeID: targetID)
+    try store.commitSelection(nodeID: primaryID)
+
+    let profID = try store.routing.create(#"{"Name":"RepairV2","GlobalProxy":"true","RouteOrder":"block-proxy-direct"}"#)
+    _ = try store.routing.assign(subscriptionID: subID, profileID: profID)
+    _ = try store.updateRoutingPolicy(
+      profileID: profID,
+      policy: RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-target", domains: ["domain:repair.example.invalid"], ips: [],
+                target: .server(PolicyServerRef(subscriptionId: subID, nodeId: targetID))),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ]),
+      expectedRevision: store.coordinatedRevision
+    )
+
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    manager.isOnDemandEnabled = true
+    manager.onDemandRules = [NEOnDemandRuleConnect()]
+    let session = manager.fixtureSession
+    session.startable = true
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    defer { withExtendedLifetime(controller) {} }
+    controller.validateRefresh = { _ in }
+    _ = try await messenger.call("state")
+
+    let initialPlan = try controller.makePlan(secretRef: try store.outboundRef(nodeID: primaryID))
+    (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": initialPlan]
+    controller.runningPolicyPlanData = initialPlan
+    session.runningPlan = initialPlan
+
+    // Refresh drops the policy target server while connected under Strict kill switch!
+    keychain.values["subscription.\(subID).source"] = Data(vlessPrimary.utf8)
+    let refreshReply = try await messenger.call("refreshSubscription", arguments: ["id": subID])
+
+    let repairState = try await messenger.call("policyRepairState")
+    let stateReply = try await messenger.call("state")
+    guard session.switches == 0, session.starts == 0, session.stops == 0,
+          keychain.values[targetRef] != nil,
+          repairState["usingPreviousConfig"] as? Bool == true,
+          repairState["runningSnapshotDiverged"] as? Bool == true,
+          repairState["divergenceReason"] as? String == "policy_repair_required",
+          (repairState["unavailableRules"] as? Int ?? 0) >= 1,
+          stateReply["usingPreviousConfig"] as? Bool == true,
+          stateReply["runningSnapshotDiverged"] as? Bool == true,
+          (stateReply["policyRepairCount"] as? Int ?? 0) >= 1,
+          (refreshReply["notice"] as? String)?.isEmpty == false else {
+      throw Failure(message: "protected repair publication did not preserve live config or publish divergence: " +
+        "switches=\(session.switches), stops=\(session.stops), secretKept=\(keychain.values[targetRef] != nil), " +
+        "repair=\(repairState), state=\(stateReply), notice=\(String(describing: refreshReply["notice"]))")
+    }
+    // Finding 4 pinning: a SECOND consecutive connected refresh with the same unresolved target
+    // (equal repair counts) MUST keep the running tunnel protected instead of replacing the preserved config!
+    let vlessPrimaryUpdated = vlessPrimary.replacingOccurrences(of: "#Primary", with: "#PrimaryV2")
+    keychain.values["subscription.\(subID).source"] = Data(vlessPrimaryUpdated.utf8)
+    let refreshReply2 = try await messenger.call("refreshSubscription", arguments: ["id": subID])
+    let repairState2 = try await messenger.call("policyRepairState")
+    let savedPlanAfterSecondRefresh = (manager.protocolConfiguration as! NETunnelProviderProtocol)
+      .providerConfiguration?["planPayload"] as? Data
+    try await controller.reconcileCorePlan()
+    guard session.switches == 0, session.starts == 0, session.stops == 0,
+          savedPlanAfterSecondRefresh == initialPlan,
+          keychain.values[targetRef] != nil,
+          repairState2["usingPreviousConfig"] as? Bool == true,
+          repairState2["runningSnapshotDiverged"] as? Bool == true,
+          (repairState2["unavailableRules"] as? Int ?? 0) >= 1,
+          (refreshReply2["notice"] as? String)?.isEmpty == false else {
+      throw Failure(message: "second consecutive refresh replaced protected running config: " +
+        "switches=\(session.switches), stops=\(session.stops), planKept=\(savedPlanAfterSecondRefresh == initialPlan), " +
+        "secretKept=\(keychain.values[targetRef] != nil), repair2=\(repairState2)")
+    }
+    print("PASS protected policy repair publication keeps live tunnel and secrets intact across consecutive refreshes")
+  }
+
+  /// Finding 5 pinning: lost Xray TUN atomic switch replies MUST NOT be treated as harmless refusals
+  /// (`protectedRestartForbidden` with `planMutated == false`). Reconcile against provider state when
+  /// reachable; fail closed as ambiguous mutation (`nodeSwitchRestoreFailed` + `onMutated`) when unconfirmed.
+  static func lostXrayTunSwitchReplyCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-pr31-lost-xraytun-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
+    defer { defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1") }
+    defaults.set(try JSONSerialization.data(withJSONObject: [
+      "xrayTunEnabled": true, "includeAllNetworks": true, "onDemandEnabled": true,
+    ]), forKey: "ElarniTunnelSettingsV1")
+
+    let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.pr31-lost-xraytun", policyGroupsEnabled: true)
+    let vlessA = "vless://11111111-1111-4000-8000-000000000001@198.51.100.61:443?encryption=none&security=tls&sni=a.example.invalid&type=tcp#XrayA"
+    let vlessB = "vless://11111111-1111-4000-8000-000000000002@198.51.100.62:443?encryption=none&security=tls&sni=b.example.invalid&type=tcp#XrayB"
+    let subID = try await store.registerProfiles("\(vlessA)\n\(vlessB)")
+    _ = try await store.refresh(id: subID)
+    let nodes = ((store.snapshot()["subscriptions"] as? [[String: Any]])?
+      .first(where: { $0["id"] as? String == subID })?["nodes"] as? [[String: Any]] ?? [])
+      .compactMap { $0["id"] as? String }
+    let nodeA = nodes[0], nodeB = nodes[1]
+    try store.commitSelection(nodeID: nodeA)
+
+    let grp = PolicyGroup(
+      id: "grp-xt", name: "XT Group", strategy: .select,
+      members: [PolicyGroupMember(id: "ma", server: PolicyServerRef(subscriptionId: subID, nodeId: nodeA))],
+      selectedMemberId: "ma"
+    )
+    _ = try store.savePolicyGroup(grp, expectedRevision: store.coordinatedRevision)
+    let profID = try store.routing.create(#"{"Name":"XrayTunV2","GlobalProxy":"true","RouteOrder":"block-proxy-direct"}"#)
+    _ = try store.routing.assign(subscriptionID: subID, profileID: profID)
+    _ = try store.updateRoutingPolicy(
+      profileID: profID,
+      policy: RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-xt", domains: ["domain:xt.example.invalid"], ips: [], target: .group("grp-xt")),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ]),
+      expectedRevision: store.coordinatedRevision
+    )
+
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    manager.isOnDemandEnabled = true
+    manager.onDemandRules = [NEOnDemandRuleConnect()]
+    let session = manager.fixtureSession
+    session.startable = true
+    session.providerState = "connected"
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    defer { withExtendedLifetime(controller) {} }
+    controller.validateRefresh = { _ in }
+
+    let planA = try controller.makePlan(secretRef: try store.outboundRef(nodeID: nodeA))
+    let planB = try controller.makePlan(secretRef: try store.outboundRef(nodeID: nodeB))
+    (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": planA]
+    controller.runningPolicyPlanData = planA
+    session.runningPlan = planA
+
+    // Case A: Lost Xray TUN switch reply where provider ALREADY committed candidate -> reconciled cleanly via digest!
+    session.switchCode = "lost"
+    var mutatedA = false
+    var restoredA = false
+    try await controller.applyRefreshPlan(
+      planB, previous: planA, selected: manager, health: nil, automatic: true,
+      onMutated: { mutatedA = true }, onRestored: { restoredA = true }
+    )
+    guard mutatedA, !restoredA, session.switches == 1, session.stops == 0, session.starts == 0,
+          controller.runningPolicyPlanData == planB else {
+      throw Failure(message: "Case A lost committed Xray TUN switch reply failed to reconcile: " +
+        "mutated=\(mutatedA), restored=\(restoredA), switches=\(session.switches), stops=\(session.stops)")
+    }
+
+    // Reset to planA for Case B.
+    (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": planA]
+    controller.runningPolicyPlanData = planA
+    session.runningPlan = planA
+    session.switches = 0
+
+    // Case B: Lost Xray TUN switch reply where provider state is ALSO unreachable (ambiguous) ->
+    // MUST mark mutated, MUST NOT report restored, MUST throw nodeSwitchRestoreFailed (NOT protectedRestartForbidden),
+    // and MUST NOT disconnect the Strict kill-switch tunnel.
+    session.switchCode = "lost"
+    session.dropState = true
+    var mutatedB = false
+    var restoredB = false
+    do {
+      try await controller.applyRefreshPlan(
+        planB, previous: planA, selected: manager, health: nil, automatic: true,
+        onMutated: { mutatedB = true }, onRestored: { restoredB = true }
+      )
+      throw Failure(message: "Case B ambiguous lost Xray TUN switch reply unexpectedly succeeded")
+    } catch RunnerTunnelError.nodeSwitchRestoreFailed {
+      guard mutatedB, !restoredB, session.stops == 0, session.starts == 0 else {
+        throw Failure(message: "Case B violated ambiguous-mutation invariants: mutated=\(mutatedB), restored=\(restoredB), stops=\(session.stops)")
+      }
+    } catch {
+      throw Failure(message: "Case B threw \(error) instead of nodeSwitchRestoreFailed (must not be treated as refusal)")
+    }
+
+    // Case C: Explicit provider refusal ("rejected") with healthy state still throws protectedRestartForbidden
+    // with mutated == false and restored == true (old plan genuinely untouched).
+    session.dropState = false
+    session.runningPlan = planA
+    session.switchCode = "rejected"
+    var mutatedC = false
+    var restoredC = false
+    do {
+      try await controller.applyRefreshPlan(
+        planB, previous: planA, selected: manager, health: nil, automatic: true,
+        onMutated: { mutatedC = true }, onRestored: { restoredC = true }
+      )
+      throw Failure(message: "Case C explicit refusal unexpectedly succeeded")
+    } catch RunnerTunnelError.protectedRestartForbidden {
+      guard !mutatedC, restoredC, session.stops == 0, session.starts == 0 else {
+        throw Failure(message: "Case C explicit refusal invariants violated: mutated=\(mutatedC), restored=\(restoredC)")
+      }
+    } catch {
+      throw Failure(message: "Case C threw \(error) instead of protectedRestartForbidden")
+    }
+    print("PASS lost Xray TUN switch replies reconcile committed switches and fail closed on ambiguous mutation")
+  }
 }
 
 final class SwitchManager: NETunnelProviderManager {
@@ -6690,6 +7483,7 @@ final class SwitchSession: NETunnelProviderSession {
   // "lost": the adoption is taken and not answered; "dropped": neither.
   var adoptCode = "adopted"
   var adopts = 0
+  var livePolicyHandler: (([String: Any]) throws -> [String: Any]?)?
   // The plan the provider says it runs (its digest in the state answer), when a check sets or changes it.
   var runningPlan: Data?
   // The plan of the last adoption asked for.
@@ -6759,6 +7553,15 @@ final class SwitchSession: NETunnelProviderSession {
         response = ["code": "quarantined"]
       } else {
         switched = Data(base64Encoded: (request["envelope"] as! [String: Any])["payload"] as! String)
+        if switchCode == "lost" {
+          if runningPlan != nil { runningPlan = switched }
+          responseHandler?(nil)
+          return
+        }
+        if switchCode == "dropped" {
+          responseHandler?(nil)
+          return
+        }
         response = ["code": switchCode, "digest": (request["envelope"] as! [String: Any])["digest"]!]
         // A switch out of a protected failure starts a new core behind the routes the provider kept.
         if providerState == "protectedFailure", ["switched", "restored"].contains(switchCode) {
@@ -6782,6 +7585,18 @@ final class SwitchSession: NETunnelProviderSession {
       logReads.append(after)
       response = ["level": "warning", "last": after + 1,
                   "entries": [["seq": after + 1, "time": 1_700_000_000_000, "level": "info", "text": "fixture"]]]
+    case "policyCapabilities", "readPolicyGroups", "policyGroups",
+         "selectPolicyMember", "checkPolicyGroup", "connections":
+      if let handler = livePolicyHandler {
+        if let reply = try handler(request) {
+          response = reply
+        } else {
+          responseHandler?(nil)
+          return
+        }
+      } else {
+        throw NativeControlChecks.Failure(message: "unexpected fixture provider operation")
+      }
     default: throw NativeControlChecks.Failure(message: "unexpected fixture provider operation")
     }
     responseHandler?(try JSONSerialization.data(withJSONObject: response))

@@ -121,7 +121,9 @@ enum ConnectionSupportSnapshot {
       "connection_failed", "unsupported_policy", "recovery_exhausted", "missing_credentials", "invalid_recovery",
       "invalid_configuration", "recovery_required", "previous_restored", "status_unavailable", "check_failed",
       "provider_unavailable", "disconnect_unconfirmed", "cancelled", "operation_failed", "export_failed",
-      "per_app_target_missing", "per_app_target_chained", "settings_busy_connecting"]
+      "per_app_target_missing", "per_app_target_chained", "settings_busy_connecting",
+      "policy_session_changed", "policy_revision_conflict", "policy_member_unavailable",
+      "policy_strategy_unsupported", "policy_runtime_unsupported", "policy_invalid"]
     return ["schemaVersion": 2, "platform": "macos", "state": states.contains(state) ? state : "unavailable",
       "recentIssues": issueCodes.prefix(8).map { issueAllowlist.contains($0) ? $0 : "operation_failed" },
       "endpoint": "[REDACTED]", "provider": counters,
@@ -625,5 +627,793 @@ struct CoreRestartBudget: Equatable {
   static func bridgeLost(_ provider: [String: Any]) -> Bool {
     provider["state"] as? String != "quarantinedFailClosed"
       && provider["bridgeLost"] as? Bool == true
+  }
+}
+
+// MARK: - Shared Live Policy Control, Replay, Revision History & Repair State (macOS & iOS)
+
+enum PolicyLiveControlError: Error, Equatable, Sendable {
+  case code(String)
+
+  var errorCode: String {
+    switch self {
+    case .code(let value): value
+    }
+  }
+}
+
+struct PolicyLiveMemberStatus: Equatable, Sendable {
+  let slot: Int
+  let state: String
+  let reason: String?
+  let latencyMs: Int64?
+  let sampleAgeMs: Int64?
+}
+
+struct PolicyLiveGroupStatus: Equatable, Sendable {
+  let slot: Int
+  let generation: UInt64
+  let strategy: String
+  let state: String
+  let active: Int?
+  let reason: String?
+  let members: [PolicyLiveMemberStatus]
+}
+
+enum PolicyLiveSnapshotDecodeResult: Equatable, Sendable {
+  case valid(PolicyLiveSnapshot)
+  case unknown(errorCode: String)
+}
+
+/// Strictly validated live runtime snapshot of installed policy groups (Plan §3.5).
+/// Any malformed, out-of-bounds, unknown-version, or state-inconsistent payload decodes as `.unknown`.
+struct PolicyLiveSnapshot: Equatable, Sendable {
+  static let maxGroups = 128
+  static let maxMembersPerGroup = 64
+  static let maxTokenBytes = 128
+
+  let session: String
+  let revision: UInt64
+  let policySequence: UInt64
+  let groups: [PolicyLiveGroupStatus]
+
+  static func strictInt(_ value: Any?) -> Int? {
+    guard let number = value as? NSNumber,
+          CFGetTypeID(number) != CFBooleanGetTypeID(),
+          !CFNumberIsFloatType(number),
+          number.doubleValue.isFinite,
+          number.doubleValue == Double(number.intValue) else { return nil }
+    return number.intValue
+  }
+
+  static func strictUInt64(_ value: Any?) -> UInt64? {
+    guard let number = value as? NSNumber,
+          CFGetTypeID(number) != CFBooleanGetTypeID(),
+          !CFNumberIsFloatType(number),
+          number.doubleValue.isFinite,
+          number.int64Value >= 0,
+          Double(number.uint64Value) == number.doubleValue || number.uint64Value > 9_007_199_254_740_992 else {
+      return nil
+    }
+    return number.uint64Value
+  }
+
+  static func strictInt64(_ value: Any?) -> Int64? {
+    guard let number = value as? NSNumber,
+          CFGetTypeID(number) != CFBooleanGetTypeID(),
+          !CFNumberIsFloatType(number),
+          number.doubleValue.isFinite else { return nil }
+    return number.int64Value
+  }
+
+  static func validToken(_ value: Any?, maxBytes: Int = maxTokenBytes) -> String? {
+    guard let text = value as? String, !text.isEmpty, text.utf8.count <= maxBytes,
+          !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) || CharacterSet.whitespacesAndNewlines.contains($0) }) else {
+      return nil
+    }
+    return text
+  }
+
+  static func decodeEnvelope(_ object: [String: Any]) -> PolicyLiveSnapshotDecodeResult {
+    if let rawVersion = object["schemaVersion"], !(rawVersion is NSNull) {
+      guard strictInt(rawVersion) == 1 else { return .unknown(errorCode: "policy_runtime_unsupported") }
+    }
+    if let code = object["code"] as? String {
+      if code == "ok", let snapObj = object["snapshot"] as? [String: Any] {
+        return decode(snapObj)
+      }
+      if code == "error", let err = validToken(object["error"]) {
+        return .unknown(errorCode: err)
+      }
+      return .unknown(errorCode: "policy_invalid")
+    }
+    return decode(object)
+  }
+
+  static func decode(_ object: [String: Any]) -> PolicyLiveSnapshotDecodeResult {
+    for versionKey in ["version", "schemaVersion"] {
+      if let raw = object[versionKey], !(raw is NSNull) {
+        guard strictInt(raw) == 1 else {
+          return .unknown(errorCode: "policy_runtime_unsupported")
+        }
+      }
+    }
+    let allowedTop: Set<String> = ["session", "revision", "policySequence", "groups", "version", "schemaVersion"]
+    guard object.keys.allSatisfy({ allowedTop.contains($0) }),
+          let session = validToken(object["session"]),
+          let revision = strictUInt64(object["revision"]),
+          let policySequence = strictUInt64(object["policySequence"]),
+          let rawGroups = object["groups"] as? [[String: Any]],
+          rawGroups.count <= maxGroups else {
+      return .unknown(errorCode: "policy_invalid")
+    }
+
+    let allowedGroupKeys: Set<String> = ["slot", "generation", "strategy", "state", "active", "reason", "members"]
+    let allowedMemberKeys: Set<String> = ["slot", "state", "reason", "latencyMs", "sampleAgeMs"]
+    let validStrategies: Set<String> = ["select", "fallback", "url-test"]
+    let validGroupStates: Set<String> = ["inactive", "checking", "ready", "degraded", "blocked"]
+    let validMemberStates: Set<String> = ["available", "active", "unavailable"]
+
+    var seenGroupSlots = Set<Int>()
+    var groups: [PolicyLiveGroupStatus] = []
+    groups.reserveCapacity(rawGroups.count)
+
+    for rawGroup in rawGroups {
+      guard rawGroup.keys.allSatisfy({ allowedGroupKeys.contains($0) }),
+            let slot = strictInt(rawGroup["slot"]), slot >= 0, slot < rawGroups.count,
+            seenGroupSlots.insert(slot).inserted,
+            let generation = strictUInt64(rawGroup["generation"]),
+            let strategy = rawGroup["strategy"] as? String, validStrategies.contains(strategy),
+            let state = rawGroup["state"] as? String, validGroupStates.contains(state),
+            let rawMembers = rawGroup["members"] as? [[String: Any]],
+            rawMembers.count <= maxMembersPerGroup else {
+        return .unknown(errorCode: "policy_invalid")
+      }
+      var activeSlot: Int?
+      if let rawActive = rawGroup["active"], !(rawActive is NSNull) {
+        guard let parsed = strictInt(rawActive), parsed >= 0, parsed < rawMembers.count else {
+          return .unknown(errorCode: "policy_invalid")
+        }
+        activeSlot = parsed
+      }
+      var groupReason: String?
+      if let rawReason = rawGroup["reason"], !(rawReason is NSNull) {
+        guard let text = rawReason as? String, text.utf8.count <= maxTokenBytes,
+              !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+          return .unknown(errorCode: "policy_invalid")
+        }
+        groupReason = text.isEmpty ? nil : text
+      }
+
+      var seenMemberSlots = Set<Int>()
+      var members: [PolicyLiveMemberStatus] = []
+      members.reserveCapacity(rawMembers.count)
+      var activeMembers: [Int] = []
+
+      for rawMember in rawMembers {
+        guard rawMember.keys.allSatisfy({ allowedMemberKeys.contains($0) }),
+              let memberSlot = strictInt(rawMember["slot"]), memberSlot >= 0, memberSlot < rawMembers.count,
+              seenMemberSlots.insert(memberSlot).inserted,
+              let memberState = rawMember["state"] as? String, validMemberStates.contains(memberState) else {
+          return .unknown(errorCode: "policy_invalid")
+        }
+        var memberReason: String?
+        if let rawReason = rawMember["reason"], !(rawReason is NSNull) {
+          guard let text = rawReason as? String, text.utf8.count <= maxTokenBytes,
+                !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+            return .unknown(errorCode: "policy_invalid")
+          }
+          memberReason = text.isEmpty ? nil : text
+        }
+        var latencyMs: Int64?
+        if let rawLat = rawMember["latencyMs"], !(rawLat is NSNull) {
+          guard let parsed = strictInt64(rawLat), parsed >= 0 else {
+            return .unknown(errorCode: "policy_invalid")
+          }
+          latencyMs = parsed
+        }
+        var sampleAgeMs: Int64?
+        if let rawAge = rawMember["sampleAgeMs"], !(rawAge is NSNull) {
+          guard let parsed = strictInt64(rawAge), parsed >= 0 else {
+            return .unknown(errorCode: "policy_invalid")
+          }
+          sampleAgeMs = parsed
+        }
+        if memberState == "active" { activeMembers.append(memberSlot) }
+        members.append(PolicyLiveMemberStatus(
+          slot: memberSlot,
+          state: memberState,
+          reason: memberReason,
+          latencyMs: latencyMs,
+          sampleAgeMs: sampleAgeMs
+        ))
+      }
+
+      if state == "ready" || state == "degraded" {
+        guard let activeSlot,
+              activeMembers == [activeSlot],
+              members.first(where: { $0.slot == activeSlot })?.state == "active" else {
+          return .unknown(errorCode: "policy_invalid")
+        }
+      } else {
+        guard activeSlot == nil, activeMembers.isEmpty else {
+          return .unknown(errorCode: "policy_invalid")
+        }
+      }
+
+      groups.append(PolicyLiveGroupStatus(
+        slot: slot,
+        generation: generation,
+        strategy: strategy,
+        state: state,
+        active: activeSlot,
+        reason: groupReason,
+        members: members
+      ))
+    }
+
+    return .valid(PolicyLiveSnapshot(
+      session: session,
+      revision: revision,
+      policySequence: policySequence,
+      groups: groups
+    ))
+  }
+
+  /// Translates slot-indexed runtime status into host-facing catalog IDs and labels using ONLY the
+  /// exact immutable mapping recorded for `revision` (never guessing from a newer catalog revision).
+  func translatedMap(using mapping: PolicyRevisionMapping?) -> [String: Any] {
+    let groupRows: [[String: Any]] = groups.map { group in
+      let mappedGroup = mapping?.groupsBySlot[group.slot]
+      let memberRows: [[String: Any]] = group.members.map { member in
+        let mappedMember = mappedGroup?.membersBySlot[member.slot]
+        var entry: [String: Any] = [
+          "slot": member.slot,
+          "state": member.state,
+        ]
+        if let mappedMember {
+          entry["memberId"] = mappedMember.memberID
+          entry["label"] = mappedMember.serverLabel
+          entry["server"] = ["subscriptionId": mappedMember.subscriptionID, "nodeId": mappedMember.nodeID]
+        }
+        if let reason = member.reason { entry["reason"] = reason }
+        if let latencyMs = member.latencyMs { entry["latencyMs"] = latencyMs }
+        if let sampleAgeMs = member.sampleAgeMs { entry["sampleAgeMs"] = sampleAgeMs }
+        return entry
+      }
+      var row: [String: Any] = [
+        "slot": group.slot,
+        "generation": group.generation,
+        "strategy": group.strategy,
+        "state": group.state,
+        "members": memberRows,
+      ]
+      if let mappedGroup {
+        row["groupId"] = mappedGroup.groupID
+        row["name"] = mappedGroup.name
+      }
+      if let active = group.active {
+        row["active"] = active
+        if let activeMapped = mappedGroup?.membersBySlot[active] {
+          row["activeMemberId"] = activeMapped.memberID
+          row["activeMemberLabel"] = activeMapped.serverLabel
+        }
+      }
+      if let reason = group.reason { row["reason"] = reason }
+      return row
+    }
+    return [
+      "active": true,
+      "unknown": false,
+      "session": session,
+      "revision": revision,
+      "installedRevision": revision,
+      "policySequence": policySequence,
+      "groups": groupRows,
+    ]
+  }
+
+  /// Projects live policy group selections into Rust `directSources` v2 `liveState.groups`.
+  func directSourcesLiveStateGroups() -> [[String: Any]] {
+    groups.map { group in
+      if (group.state == "ready" || group.state == "degraded"), let active = group.active {
+        return ["slot": group.slot, "state": "active", "activeMember": active]
+      }
+      if group.state == "blocked" {
+        return ["slot": group.slot, "state": "blocked"]
+      }
+      return ["slot": group.slot, "state": "unknown"]
+    }
+  }
+
+  enum SelectResultVerdict: Equatable, Sendable {
+    case verified
+    case needsFreshRead
+    case stale
+  }
+
+  /// Validates a `selectPolicyMember` response snapshot against the expected request and last
+  /// observed snapshot on this session so a stale replayed response from Go's native replay cache
+  /// (for example after compensation) can never be persisted over a newer live state.
+  static func verifySelectResult(
+    _ committed: PolicyLiveSnapshot,
+    expectedSession: String,
+    expectedRevision: UInt64,
+    expectedGroupGeneration: UInt64,
+    groupSlot: Int,
+    memberSlot: Int,
+    previousSnapshot: PolicyLiveSnapshot?
+  ) -> SelectResultVerdict {
+    guard committed.session == expectedSession,
+          committed.revision == expectedRevision,
+          let committedGroup = committed.groups.first(where: { $0.slot == groupSlot }),
+          committedGroup.active == memberSlot else {
+      return .stale
+    }
+    if let prev = previousSnapshot, prev.session == committed.session {
+      if committed.policySequence < prev.policySequence {
+        return .stale
+      }
+      if let prevGroup = prev.groups.first(where: { $0.slot == groupSlot }),
+         committedGroup.generation < prevGroup.generation {
+        return .stale
+      }
+      if committed.policySequence == prev.policySequence || committedGroup.generation <= expectedGroupGeneration {
+        return .needsFreshRead
+      }
+      return .verified
+    }
+    // No prior sequence baseline on this session: confirm against a fresh `readPolicyGroups()`.
+    return .needsFreshRead
+  }
+
+  /// Confirms that a fresh `readPolicyGroups()` snapshot matches a `selectPolicyMember` result
+  /// that required verification (for example after a missing baseline, no-op, or suspicious replay).
+  static func confirmFreshSelect(
+    fresh: PolicyLiveSnapshot,
+    committed: PolicyLiveSnapshot,
+    groupSlot: Int,
+    memberSlot: Int
+  ) -> Bool {
+    guard fresh.session == committed.session,
+          fresh.revision == committed.revision,
+          fresh.policySequence >= committed.policySequence,
+          let committedGroup = committed.groups.first(where: { $0.slot == groupSlot }),
+          let freshGroup = fresh.groups.first(where: { $0.slot == groupSlot }),
+          freshGroup.active == memberSlot,
+          freshGroup.generation == committedGroup.generation else {
+      return false
+    }
+    return true
+  }
+}
+
+/// Bounded FIFO replay cache for live `selectPolicyMember` calls keyed on logical caller inputs
+/// BEFORE slot resolution so lost replies replay idempotently and rolled-back writes leave a
+/// compensated tombstone that fails closed BEFORE calling Go's native replay cache.
+struct PolicySelectionReplayCache: Sendable {
+  static let maxEntries = 256
+  static let maxCompensatedTombstones = 256
+
+  struct LogicalKey: Equatable, Hashable, Sendable {
+    let session: String
+    let expectedRevision: UInt64
+    let expectedGroupGeneration: UInt64
+    let groupID: String
+    let memberID: String
+  }
+
+  enum LookupResult: Equatable, Sendable {
+    case hit(Data)
+    case conflict
+    case compensated
+    case miss
+  }
+
+  private struct Entry: Sendable {
+    let key: LogicalKey
+    let responseJSON: Data
+  }
+
+  private(set) var session: String?
+  private var entries: [String: Entry] = [:]
+  private var order: [String] = []
+  private var compensatedKeys: [String: LogicalKey] = [:]
+  private var compensatedOrder: [String] = []
+
+  mutating func syncSession(_ current: String?) {
+    if session != current {
+      session = current
+      entries.removeAll()
+      order.removeAll()
+      compensatedKeys.removeAll()
+      compensatedOrder.removeAll()
+    }
+  }
+
+  mutating func clear() {
+    session = nil
+    entries.removeAll()
+    order.removeAll()
+    compensatedKeys.removeAll()
+    compensatedOrder.removeAll()
+  }
+
+  func lookup(requestID: String, key: LogicalKey) -> LookupResult {
+    guard session == key.session else { return .miss }
+    if let tombKey = compensatedKeys[requestID] {
+      return tombKey == key ? .compensated : .conflict
+    }
+    guard let existing = entries[requestID] else { return .miss }
+    return existing.key == key ? .hit(existing.responseJSON) : .conflict
+  }
+
+  mutating func record(requestID: String, key: LogicalKey, responseJSON: Data) {
+    if session != key.session {
+      syncSession(key.session)
+    }
+    guard compensatedKeys[requestID] == nil else { return }
+    if entries[requestID] == nil {
+      if order.count >= Self.maxEntries {
+        let evicted = order.removeFirst()
+        entries.removeValue(forKey: evicted)
+      }
+      order.append(requestID)
+    }
+    entries[requestID] = Entry(key: key, responseJSON: responseJSON)
+  }
+
+  /// Records a compensated/invalidated tombstone for `requestID` so retrying it fails closed
+  /// before hitting Go's native replay cache. Never deletes an existing tombstone on rollback.
+  mutating func invalidate(requestID: String, key: LogicalKey) {
+    if session != key.session {
+      syncSession(key.session)
+    }
+    entries.removeValue(forKey: requestID)
+    order.removeAll { $0 == requestID }
+    if compensatedKeys[requestID] == nil {
+      if compensatedOrder.count >= Self.maxCompensatedTombstones {
+        let evicted = compensatedOrder.removeFirst()
+        compensatedKeys.removeValue(forKey: evicted)
+      }
+      compensatedOrder.append(requestID)
+    }
+    compensatedKeys[requestID] = key
+  }
+}
+
+/// Immutable per-revision mapping between session-local numeric slots and logical catalog IDs/labels.
+struct PolicyRevisionMapping: Equatable, Sendable {
+  struct MemberMapping: Equatable, Sendable {
+    let slot: Int
+    let memberID: String
+    let subscriptionID: String
+    let nodeID: String
+    let serverLabel: String
+  }
+
+  struct GroupMapping: Equatable, Sendable {
+    let slot: Int
+    let groupID: String
+    let name: String
+    let strategy: String
+    let membersBySlot: [Int: MemberMapping]
+  }
+
+  struct ServerMapping: Equatable, Sendable {
+    let slot: Int
+    let subscriptionID: String
+    let nodeID: String
+    let label: String
+  }
+
+  struct RuleMapping: Equatable, Sendable {
+    let slot: Int
+    let ruleID: String
+    let label: String
+  }
+
+  let policyRevision: UInt64
+  let groupsBySlot: [Int: GroupMapping]
+  let serversBySlot: [Int: ServerMapping]
+  let rulesBySlot: [Int: RuleMapping]
+
+  func groupSlot(for groupID: String) -> Int? {
+    groupsBySlot.values.first(where: { $0.groupID == groupID })?.slot
+  }
+
+  func memberSlot(groupSlot: Int, memberID: String) -> Int? {
+    groupsBySlot[groupSlot]?.membersBySlot.values.first(where: { $0.memberID == memberID })?.slot
+  }
+
+  /// Derives manifest rule-slot mappings from `routesV2["rules"]` matching Rust `compiler.rs`
+  /// (`PolicyRuleManifest` assigns sequential slots 0, 1, ... exclusively to `target.kind == "group"` rules).
+  static func groupRuleMappings(fromRouteModelV2Rules rules: [[String: Any]]) -> [Int: RuleMapping] {
+    var result: [Int: RuleMapping] = [:]
+    var manifestSlot = 0
+    for rule in rules {
+      guard let target = rule["target"] as? [String: Any],
+            target["kind"] as? String == "group",
+            let ruleID = rule["id"] as? String else {
+        continue
+      }
+      let label = ruleID.hasPrefix("managed:") ? String(ruleID.dropFirst("managed:".count)) : ruleID
+      result[manifestSlot] = RuleMapping(slot: manifestSlot, ruleID: ruleID, label: label)
+      manifestSlot += 1
+    }
+    return result
+  }
+}
+
+/// Bounded immutable revision history for resolving `readConnections` dispatch-time `policyRevision`
+/// slots strictly against their original revision (never falling back to a newer/pending catalog).
+struct PolicyRevisionHistory: Sendable {
+  static let maxRevisions = 64
+
+  private var byRevision: [UInt64: PolicyRevisionMapping] = [:]
+  private var order: [UInt64] = []
+
+  var count: Int { order.count }
+
+  mutating func record(_ mapping: PolicyRevisionMapping) {
+    // Existing revision entries are strictly immutable once captured.
+    guard byRevision[mapping.policyRevision] == nil else { return }
+    if order.count >= Self.maxRevisions {
+      let evicted = order.removeFirst()
+      byRevision.removeValue(forKey: evicted)
+    }
+    order.append(mapping.policyRevision)
+    byRevision[mapping.policyRevision] = mapping
+  }
+
+  func mapping(for revision: UInt64) -> PolicyRevisionMapping? {
+    byRevision[revision]
+  }
+
+  mutating func clear() {
+    byRevision.removeAll()
+    order.removeAll()
+  }
+
+  /// Enriches raw `readConnections` entries with dispatch-time group/member/rule labels from their
+  /// exact `policyRevision`. Entries whose `policyRevision` is unknown or evicted are marked
+  /// `policyLabelUnavailable: true` rather than resolved against a newer/pending catalog.
+  func enrichConnections(_ response: [String: Any]) -> [String: Any] {
+    guard let rawConnections = response["connections"] as? [[String: Any]] else { return response }
+    var out = response
+    out["connections"] = rawConnections.map { entry -> [String: Any] in
+      var row = entry
+      guard let rev = PolicyLiveSnapshot.strictUInt64(entry["policyRevision"]), rev > 0 else {
+        return row
+      }
+      guard let mapping = byRevision[rev] else {
+        row["policyLabelUnavailable"] = true
+        return row
+      }
+      var unresolved = false
+      if let rawGroupSlot = entry["policyGroupSlot"], !(rawGroupSlot is NSNull) {
+        if let gSlot = PolicyLiveSnapshot.strictInt(rawGroupSlot),
+           let group = mapping.groupsBySlot[gSlot] {
+          row["policyGroupId"] = group.groupID
+          row["policyGroupName"] = group.name
+          if let rawMemberSlot = entry["policyMemberSlot"], !(rawMemberSlot is NSNull) {
+            if let mSlot = PolicyLiveSnapshot.strictInt(rawMemberSlot),
+               let member = group.membersBySlot[mSlot] {
+              row["policyMemberId"] = member.memberID
+              row["policyMemberLabel"] = member.serverLabel
+              row["policyTargetLabel"] = "\(group.name) · \(member.serverLabel)"
+            } else {
+              unresolved = true
+            }
+          } else {
+            row["policyTargetLabel"] = group.name
+          }
+        } else {
+          unresolved = true
+        }
+      }
+      if let rawRuleSlot = entry["policyRuleSlot"], !(rawRuleSlot is NSNull) {
+        if let rSlot = PolicyLiveSnapshot.strictInt(rawRuleSlot),
+           let rule = mapping.rulesBySlot[rSlot] {
+          row["policyRuleId"] = rule.ruleID
+          row["policyRuleLabel"] = rule.label
+        } else {
+          unresolved = true
+        }
+      }
+      if unresolved {
+        row["policyLabelUnavailable"] = true
+      }
+      return row
+    }
+    return out
+  }
+}
+
+/// Validates host-side arguments for `selectPolicyMember` and `checkPolicyGroup`.
+enum LivePolicyGuardValidator {
+  struct SelectArgs: Equatable, Sendable {
+    let groupID: String
+    let memberID: String
+    let session: String?
+    let expectedRevision: UInt64?
+    let expectedGroupGeneration: UInt64?
+    let requestID: String?
+
+    var hasLiveGuards: Bool {
+      session != nil || expectedGroupGeneration != nil || requestID != nil
+    }
+  }
+
+  struct CheckArgs: Equatable, Sendable {
+    let groupID: String
+    let session: String
+    let expectedRevision: UInt64
+    let expectedGroupGeneration: UInt64
+  }
+
+  static func parseSelect(_ arguments: [String: Any], liveSessionActive: Bool) throws -> SelectArgs {
+    let allowed: Set<String> = [
+      "id", "groupId", "memberId", "session", "revision",
+      "expectedRevision", "expectedGroupGeneration", "requestId",
+    ]
+    for key in arguments.keys where !allowed.contains(key) {
+      throw PolicyLiveControlError.code("policy_invalid")
+    }
+    let groupID = try parseGroupID(arguments)
+    guard let memberID = PolicyLiveSnapshot.validToken(arguments["memberId"]) else {
+      throw PolicyLiveControlError.code("policy_invalid")
+    }
+    let expectedRevision = try parseOptionalRevision(arguments)
+    let session = try parseOptionalToken(arguments, key: "session")
+    let requestID = try parseOptionalToken(arguments, key: "requestId")
+    let expectedGen = try parseOptionalUInt64(arguments, key: "expectedGroupGeneration")
+
+    let parsed = SelectArgs(
+      groupID: groupID,
+      memberID: memberID,
+      session: session,
+      expectedRevision: expectedRevision,
+      expectedGroupGeneration: expectedGen,
+      requestID: requestID
+    )
+    if liveSessionActive {
+      guard parsed.session != nil,
+            parsed.expectedRevision != nil,
+            parsed.expectedGroupGeneration != nil,
+            parsed.requestID != nil else {
+        throw PolicyLiveControlError.code("policy_invalid")
+      }
+    } else if parsed.hasLiveGuards {
+      throw PolicyLiveControlError.code("policy_session_changed")
+    }
+    return parsed
+  }
+
+  /// Validates `checkPolicyGroup` arguments; rejects caller-supplied `url`, `target`, or any extra key.
+  static func parseCheck(_ arguments: [String: Any]) throws -> CheckArgs {
+    let allowed: Set<String> = [
+      "id", "groupId", "session", "revision", "expectedRevision", "expectedGroupGeneration",
+    ]
+    for key in arguments.keys where !allowed.contains(key) {
+      throw PolicyLiveControlError.code("policy_invalid")
+    }
+    let groupID = try parseGroupID(arguments)
+    guard let session = PolicyLiveSnapshot.validToken(arguments["session"]),
+          let expectedRevision = try parseOptionalRevision(arguments),
+          let expectedGen = try parseOptionalUInt64(arguments, key: "expectedGroupGeneration") else {
+      throw PolicyLiveControlError.code("policy_invalid")
+    }
+    return CheckArgs(
+      groupID: groupID,
+      session: session,
+      expectedRevision: expectedRevision,
+      expectedGroupGeneration: expectedGen
+    )
+  }
+
+  private static func parseGroupID(_ arguments: [String: Any]) throws -> String {
+    let byID = try parseOptionalToken(arguments, key: "id")
+    let byGroupID = try parseOptionalToken(arguments, key: "groupId")
+    if let byID, let byGroupID {
+      guard byID == byGroupID else { throw PolicyLiveControlError.code("policy_invalid") }
+      return byGroupID
+    }
+    if let resolved = byGroupID ?? byID { return resolved }
+    throw PolicyLiveControlError.code("policy_invalid")
+  }
+
+  private static func parseOptionalToken(_ arguments: [String: Any], key: String) throws -> String? {
+    guard let raw = arguments[key], !(raw is NSNull) else { return nil }
+    guard let token = PolicyLiveSnapshot.validToken(raw) else {
+      throw PolicyLiveControlError.code("policy_invalid")
+    }
+    return token
+  }
+
+  private static func parseOptionalUInt64(_ arguments: [String: Any], key: String) throws -> UInt64? {
+    guard let raw = arguments[key], !(raw is NSNull) else { return nil }
+    guard let value = PolicyLiveSnapshot.strictUInt64(raw) else {
+      throw PolicyLiveControlError.code("policy_invalid")
+    }
+    return value
+  }
+
+  private static func parseOptionalRevision(_ arguments: [String: Any]) throws -> UInt64? {
+    let revA = try parseOptionalUInt64(arguments, key: "revision")
+    let revB = try parseOptionalUInt64(arguments, key: "expectedRevision")
+    if let revA, let revB {
+      guard revA == revB else { throw PolicyLiveControlError.code("policy_invalid") }
+      return revA
+    }
+    return revB ?? revA
+  }
+}
+
+/// Protected repair publication state surfaced when a connected catalog update introduces policy
+/// repair items and keeps the live tunnel safely running on its previous configuration.
+struct PolicyRepairStatus: Equatable, Sendable {
+  var usingPreviousConfig: Bool = false
+  var runningSnapshotDiverged: Bool = false
+  var runningCatalogRevision: UInt64? = nil
+  var pendingCatalogRevision: UInt64? = nil
+  var installedPolicyRevision: UInt64? = nil
+  var pendingIdentityChanges: Int = 0
+  var unavailableRules: Int = 0
+  var blockedGroups: Int = 0
+  var emptyGroups: Int = 0
+  var divergenceReason: String? = nil
+
+  var affectedCount: Int {
+    pendingIdentityChanges + unavailableRules + blockedGroups + emptyGroups
+  }
+  var hasRepairs: Bool { affectedCount > 0 }
+
+  func channelMap(pendingIdentityChangeDetails: [[String: Any]] = []) -> [String: Any] {
+    [
+      "usingPreviousConfig": usingPreviousConfig,
+      "runningSnapshotDiverged": runningSnapshotDiverged,
+      "runningCatalogRevision": runningCatalogRevision.map { $0 as Any } ?? NSNull(),
+      "pendingCatalogRevision": pendingCatalogRevision.map { $0 as Any } ?? NSNull(),
+      "installedPolicyRevision": installedPolicyRevision.map { $0 as Any } ?? NSNull(),
+      "pendingIdentityChanges": pendingIdentityChanges,
+      "pendingIdentityChangeDetails": pendingIdentityChangeDetails,
+      "unavailableRules": unavailableRules,
+      "blockedGroups": blockedGroups,
+      "emptyGroups": emptyGroups,
+      "affectedCount": affectedCount,
+      "hasRepairs": hasRepairs,
+      "divergenceReason": divergenceReason.map { $0 as Any } ?? NSNull(),
+    ]
+  }
+}
+
+/// Shared v2 plan topology comparison used by macOS host (`TunnelMethodChannel`) and iOS (`IOSAppModel`)
+/// so Recovery health checks and `followCore` remain valid across live `selectPolicyMember` switches.
+enum PolicyPlanTopology {
+  static func sameTopologyForLiveSelect(_ a: Data?, _ b: Data) -> Bool {
+    guard let a else { return false }
+    if a == b { return true }
+    func normalized(_ data: Data) -> Data? {
+      guard var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+      if var settings = object["settings"] as? [String: Any] {
+        settings["monitoringEnabled"] = nil
+        object["settings"] = settings
+      }
+      if (object["schemaVersion"] as? NSNumber)?.intValue == 2,
+         var policy = object["policy"] as? [String: Any],
+         var groups = policy["groups"] as? [[String: Any]] {
+        policy["revision"] = nil
+        policy["catalogDigest"] = nil
+        for index in groups.indices where groups[index]["strategy"] as? String == "select" {
+          groups[index]["selected"] = nil
+        }
+        policy["groups"] = groups
+        object["policy"] = policy
+      }
+      return try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+    }
+    guard let left = normalized(a), let right = normalized(b) else { return false }
+    return left == right
   }
 }

@@ -27,6 +27,36 @@ protocol XrayCore: AnyObject, Sendable {
   /// Lists the listed apps' connections that were open before the tunnel started and still run
   /// outside it, for the connections view; macOS lets no program reset another's connections.
   func moveOpenedConnections(shouldRun: @escaping @Sendable () -> Bool) async
+  /// Closed policy capability vector supported by the running core.
+  func policyCapabilities() async throws -> ProviderPolicyCapabilities
+  /// Live, secret-free runtime status of all installed policy groups for the active core session.
+  func readPolicyGroups() async throws -> ProviderPolicySnapshot
+  /// Switches a `select` policy group's active member in place without restarting Xray, bridge, or settings.
+  func selectPolicyMember(
+    session: String,
+    revision: UInt64,
+    expectedGroupGeneration: UInt64,
+    requestID: String,
+    groupSlot: Int,
+    memberSlot: Int
+  ) async throws -> ProviderPolicySnapshot
+  /// Requests an on-demand health/latency check for a `fallback` or `url-test` policy group after
+  /// verifying `session`, `revision`, and `expectedGroupGeneration` against a fresh `readPolicyGroups()` read.
+  func checkPolicyGroup(
+    session: String,
+    revision: UInt64,
+    expectedGroupGeneration: UInt64,
+    groupSlot: Int
+  ) async throws -> ProviderPolicySnapshot
+  /// Atomically replaces routing rules and PolicyManifest on the running core without restarting Xray.
+  func reloadRoutingWithPolicy(
+    configJSON: String,
+    policyManifest: Data,
+    session: String,
+    expectedRevision: UInt64
+  ) async throws -> ProviderPolicySnapshot
+  /// Recent routing decisions with dispatch-time pinned policy revision and slot indices (JSON UTF-8).
+  func readConnections(epoch: Int64, after: UInt64) async throws -> Data
   #if DEBUG
   func injectExit()
   #endif
@@ -38,10 +68,340 @@ enum CoreRunningState: Equatable, Sendable {
   case unknown
 }
 
+enum ProviderPolicyError: Error, Equatable, Sendable {
+  case code(String)
+
+  var errorCode: String {
+    switch self {
+    case .code(let value): value
+    }
+  }
+}
+
+struct ProviderPolicyCapabilities: Equatable, Sendable {
+  let manifest: Int
+  let selection: Int
+  let reload: Int
+  let dns: Int
+  let clashGroupImport: Int
+
+  var map: [String: Any] {
+    [
+      "manifest": manifest,
+      "selection": selection,
+      "reload": reload,
+      "dns": dns,
+      "clashGroupImport": clashGroupImport,
+    ]
+  }
+
+  static func parseStrict(_ object: [String: Any]) throws -> ProviderPolicyCapabilities {
+    let allowed: Set<String> = ["manifest", "selection", "reload", "dns", "clashGroupImport"]
+    for key in object.keys where !allowed.contains(key) {
+      throw ProviderPolicyError.code("policy_invalid")
+    }
+    guard let manifest = ProviderPolicySnapshot.strictInt(object["manifest"]), manifest >= 0,
+          let selection = ProviderPolicySnapshot.strictInt(object["selection"]), selection >= 0,
+          let reload = ProviderPolicySnapshot.strictInt(object["reload"]), reload >= 0,
+          let dns = ProviderPolicySnapshot.strictInt(object["dns"]), dns >= 0,
+          let clashGroupImport = ProviderPolicySnapshot.strictInt(object["clashGroupImport"]), clashGroupImport >= 0 else {
+      throw ProviderPolicyError.code("policy_invalid")
+    }
+    return ProviderPolicyCapabilities(
+      manifest: manifest,
+      selection: selection,
+      reload: reload,
+      dns: dns,
+      clashGroupImport: clashGroupImport
+    )
+  }
+}
+
+struct ProviderPolicyMemberSnapshot: Equatable, Sendable {
+  let slot: Int
+  let state: String
+  let reason: String?
+  let latencyMs: Int64?
+  let sampleAgeMs: Int64?
+
+  var map: [String: Any] {
+    var out: [String: Any] = ["slot": slot, "state": state]
+    if let reason { out["reason"] = reason }
+    if let latencyMs { out["latencyMs"] = latencyMs }
+    if let sampleAgeMs { out["sampleAgeMs"] = sampleAgeMs }
+    return out
+  }
+}
+
+struct ProviderPolicyGroupSnapshot: Equatable, Sendable {
+  let slot: Int
+  let generation: UInt64
+  let strategy: String
+  let state: String
+  let active: Int?
+  let reason: String?
+  let members: [ProviderPolicyMemberSnapshot]
+
+  var map: [String: Any] {
+    var out: [String: Any] = [
+      "slot": slot,
+      "generation": generation,
+      "strategy": strategy,
+      "state": state,
+      "members": members.map(\.map),
+    ]
+    if let active { out["active"] = active }
+    if let reason { out["reason"] = reason }
+    return out
+  }
+}
+
+struct ProviderPolicySnapshot: Equatable, Sendable {
+  static let maxGroups = 128
+  static let maxMembersPerGroup = 64
+  static let maxIdentifierBytes = 128
+
+  let session: String
+  let revision: UInt64
+  let policySequence: UInt64
+  let groups: [ProviderPolicyGroupSnapshot]
+
+  var map: [String: Any] {
+    [
+      "session": session,
+      "revision": revision,
+      "policySequence": policySequence,
+      "groups": groups.map(\.map),
+    ]
+  }
+
+  static func validToken(_ value: Any?, maxBytes: Int = maxIdentifierBytes) -> String? {
+    guard let text = value as? String, !text.isEmpty, text.utf8.count <= maxBytes,
+          !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) || CharacterSet.whitespacesAndNewlines.contains($0) }) else {
+      return nil
+    }
+    return text
+  }
+
+  static func validReason(_ value: Any?) -> String? {
+    guard let text = value as? String, text.utf8.count <= maxIdentifierBytes,
+          !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+      return nil
+    }
+    return text.isEmpty ? nil : text
+  }
+
+  static func strictInt(_ value: Any?) -> Int? {
+    guard let number = value as? NSNumber,
+          CFGetTypeID(number) != CFBooleanGetTypeID(),
+          !CFNumberIsFloatType(number),
+          number.doubleValue.isFinite,
+          number.doubleValue == Double(number.intValue) else { return nil }
+    return number.intValue
+  }
+
+  static func strictUInt64(_ value: Any?) -> UInt64? {
+    guard let number = value as? NSNumber,
+          CFGetTypeID(number) != CFBooleanGetTypeID(),
+          !CFNumberIsFloatType(number),
+          number.doubleValue.isFinite,
+          number.int64Value >= 0,
+          Double(number.uint64Value) == number.doubleValue || number.uint64Value > 9_007_199_254_740_992 else {
+      return nil
+    }
+    return number.uint64Value
+  }
+
+  static func strictInt64(_ value: Any?) -> Int64? {
+    guard let number = value as? NSNumber,
+          CFGetTypeID(number) != CFBooleanGetTypeID(),
+          !CFNumberIsFloatType(number),
+          number.doubleValue.isFinite else { return nil }
+    return number.int64Value
+  }
+
+  /// Strictly decodes and validates a runtime `PolicyGroupsSnapshot` object.
+  /// Rejects unknown schema/contract versions as `policy_runtime_unsupported` and any malformed,
+  /// out-of-bounds, or state-inconsistent snapshot as `policy_invalid`.
+  static func parseStrict(_ object: [String: Any]) throws -> ProviderPolicySnapshot {
+    for versionKey in ["version", "schemaVersion"] {
+      if let raw = object[versionKey], !(raw is NSNull) {
+        guard strictInt(raw) == 1 else {
+          throw ProviderPolicyError.code("policy_runtime_unsupported")
+        }
+      }
+    }
+    let allowedTop: Set<String> = ["session", "revision", "policySequence", "groups", "version", "schemaVersion"]
+    for key in object.keys where !allowedTop.contains(key) {
+      throw ProviderPolicyError.code("policy_invalid")
+    }
+    guard let session = validToken(object["session"]),
+          let revision = strictUInt64(object["revision"]),
+          let policySequence = strictUInt64(object["policySequence"]),
+          let rawGroups = object["groups"] as? [[String: Any]],
+          rawGroups.count <= maxGroups else {
+      throw ProviderPolicyError.code("policy_invalid")
+    }
+    let allowedGroupKeys: Set<String> = ["slot", "generation", "strategy", "state", "active", "reason", "members"]
+    let allowedMemberKeys: Set<String> = ["slot", "state", "reason", "latencyMs", "sampleAgeMs"]
+    let validStrategies: Set<String> = ["select", "fallback", "url-test"]
+    let validGroupStates: Set<String> = ["inactive", "checking", "ready", "degraded", "blocked"]
+    let validMemberStates: Set<String> = ["available", "active", "unavailable"]
+
+    var seenGroupSlots = Set<Int>()
+    var groups: [ProviderPolicyGroupSnapshot] = []
+    groups.reserveCapacity(rawGroups.count)
+
+    for rawGroup in rawGroups {
+      for key in rawGroup.keys where !allowedGroupKeys.contains(key) {
+        throw ProviderPolicyError.code("policy_invalid")
+      }
+      guard let slot = strictInt(rawGroup["slot"]), slot >= 0, slot < rawGroups.count,
+            seenGroupSlots.insert(slot).inserted,
+            let generation = strictUInt64(rawGroup["generation"]),
+            let strategy = rawGroup["strategy"] as? String, validStrategies.contains(strategy),
+            let state = rawGroup["state"] as? String, validGroupStates.contains(state),
+            let rawMembers = rawGroup["members"] as? [[String: Any]],
+            rawMembers.count <= maxMembersPerGroup else {
+        throw ProviderPolicyError.code("policy_invalid")
+      }
+      var activeSlot: Int?
+      if let rawActive = rawGroup["active"], !(rawActive is NSNull) {
+        guard let parsed = strictInt(rawActive), parsed >= 0, parsed < rawMembers.count else {
+          throw ProviderPolicyError.code("policy_invalid")
+        }
+        activeSlot = parsed
+      }
+      var groupReason: String?
+      if let rawReason = rawGroup["reason"], !(rawReason is NSNull) {
+        guard rawReason is String else { throw ProviderPolicyError.code("policy_invalid") }
+        let text = rawReason as! String
+        guard text.utf8.count <= maxIdentifierBytes,
+              !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+          throw ProviderPolicyError.code("policy_invalid")
+        }
+        groupReason = text.isEmpty ? nil : text
+      }
+
+      var seenMemberSlots = Set<Int>()
+      var members: [ProviderPolicyMemberSnapshot] = []
+      members.reserveCapacity(rawMembers.count)
+      var activeMemberSlots: [Int] = []
+
+      for rawMember in rawMembers {
+        for key in rawMember.keys where !allowedMemberKeys.contains(key) {
+          throw ProviderPolicyError.code("policy_invalid")
+        }
+        guard let memberSlot = strictInt(rawMember["slot"]), memberSlot >= 0, memberSlot < rawMembers.count,
+              seenMemberSlots.insert(memberSlot).inserted,
+              let memberState = rawMember["state"] as? String, validMemberStates.contains(memberState) else {
+          throw ProviderPolicyError.code("policy_invalid")
+        }
+        var memberReason: String?
+        if let rawReason = rawMember["reason"], !(rawReason is NSNull) {
+          guard rawReason is String else { throw ProviderPolicyError.code("policy_invalid") }
+          let text = rawReason as! String
+          guard text.utf8.count <= maxIdentifierBytes,
+                !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+            throw ProviderPolicyError.code("policy_invalid")
+          }
+          memberReason = text.isEmpty ? nil : text
+        }
+        var latencyMs: Int64?
+        if let rawLat = rawMember["latencyMs"], !(rawLat is NSNull) {
+          guard let parsed = strictInt64(rawLat), parsed >= 0 else {
+            throw ProviderPolicyError.code("policy_invalid")
+          }
+          latencyMs = parsed
+        }
+        var sampleAgeMs: Int64?
+        if let rawAge = rawMember["sampleAgeMs"], !(rawAge is NSNull) {
+          guard let parsed = strictInt64(rawAge), parsed >= 0 else {
+            throw ProviderPolicyError.code("policy_invalid")
+          }
+          sampleAgeMs = parsed
+        }
+        if memberState == "active" { activeMemberSlots.append(memberSlot) }
+        members.append(ProviderPolicyMemberSnapshot(
+          slot: memberSlot,
+          state: memberState,
+          reason: memberReason,
+          latencyMs: latencyMs,
+          sampleAgeMs: sampleAgeMs
+        ))
+      }
+
+      if state == "ready" || state == "degraded" {
+        guard let activeSlot,
+              activeMemberSlots == [activeSlot],
+              members.first(where: { $0.slot == activeSlot })?.state == "active" else {
+          throw ProviderPolicyError.code("policy_invalid")
+        }
+      } else {
+        guard activeSlot == nil, activeMemberSlots.isEmpty else {
+          throw ProviderPolicyError.code("policy_invalid")
+        }
+      }
+
+      groups.append(ProviderPolicyGroupSnapshot(
+        slot: slot,
+        generation: generation,
+        strategy: strategy,
+        state: state,
+        active: activeSlot,
+        reason: groupReason,
+        members: members
+      ))
+    }
+
+    return ProviderPolicySnapshot(
+      session: session,
+      revision: revision,
+      policySequence: policySequence,
+      groups: groups
+    )
+  }
+}
+
 extension XrayCore {
   func isRunning() async -> Bool { await runningState() == .running }
   func clearPreparedCache() {}
   func moveOpenedConnections() async { await moveOpenedConnections(shouldRun: { true }) }
+  func policyCapabilities() async throws -> ProviderPolicyCapabilities {
+    throw ProviderPolicyError.code("policy_runtime_unsupported")
+  }
+  func readPolicyGroups() async throws -> ProviderPolicySnapshot {
+    throw ProviderPolicyError.code("policy_runtime_unsupported")
+  }
+  func selectPolicyMember(
+    session: String,
+    revision: UInt64,
+    expectedGroupGeneration: UInt64,
+    requestID: String,
+    groupSlot: Int,
+    memberSlot: Int
+  ) async throws -> ProviderPolicySnapshot {
+    throw ProviderPolicyError.code("policy_runtime_unsupported")
+  }
+  func checkPolicyGroup(
+    session: String,
+    revision: UInt64,
+    expectedGroupGeneration: UInt64,
+    groupSlot: Int
+  ) async throws -> ProviderPolicySnapshot {
+    throw ProviderPolicyError.code("policy_runtime_unsupported")
+  }
+  func reloadRoutingWithPolicy(
+    configJSON: String,
+    policyManifest: Data,
+    session: String,
+    expectedRevision: UInt64
+  ) async throws -> ProviderPolicySnapshot {
+    throw ProviderPolicyError.code("restart_needed")
+  }
+  func readConnections(epoch: Int64, after: UInt64) async throws -> Data {
+    Data("{}".utf8)
+  }
 }
 
 /// Serializes `moveOpenedConnections` passes and binds each queued pass to a monotonic core
@@ -290,6 +650,115 @@ final class ProviderMonitorWake: @unchecked Sendable {
   }
 }
 
+/// Per-path preparation outcome emitted by `prepareConfig` (Plan §2.2 F2/F3).
+struct EndpointPreparationOutcome: Codable, Equatable, Sendable {
+  struct MemberSlot: Codable, Equatable, Sendable {
+    let group: UInt32
+    let member: UInt32
+  }
+
+  let addressPath: String
+  let outboundTag: String
+  let host: String
+  let port: UInt16
+  let physical: Bool
+  let ownerKind: String
+  let groupSlots: [UInt32]
+  let memberSlots: [MemberSlot]
+  let status: String
+  let reason: String?
+  let resolvedAddress: String?
+  let pinned: Bool
+  let domainStrategy: String
+  let staticAddresses: [String]?
+
+  init(
+    addressPath: String, outboundTag: String, host: String, port: UInt16, physical: Bool,
+    ownerKind: String, groupSlots: [UInt32], memberSlots: [MemberSlot], status: String,
+    reason: String?, resolvedAddress: String?, pinned: Bool, domainStrategy: String,
+    staticAddresses: [String]?
+  ) {
+    self.addressPath = addressPath
+    self.outboundTag = outboundTag
+    self.host = host
+    self.port = port
+    self.physical = physical
+    self.ownerKind = ownerKind
+    self.groupSlots = groupSlots
+    self.memberSlots = memberSlots
+    self.status = status
+    self.reason = reason
+    self.resolvedAddress = resolvedAddress
+    self.pinned = pinned
+    self.domainStrategy = domainStrategy
+    self.staticAddresses = staticAddresses
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    addressPath = try c.decode(String.self, forKey: .addressPath)
+    outboundTag = try c.decodeIfPresent(String.self, forKey: .outboundTag) ?? ""
+    host = try c.decode(String.self, forKey: .host)
+    port = try c.decode(UInt16.self, forKey: .port)
+    physical = try c.decode(Bool.self, forKey: .physical)
+    ownerKind = try c.decode(String.self, forKey: .ownerKind)
+    groupSlots = try c.decodeIfPresent([UInt32].self, forKey: .groupSlots) ?? []
+    memberSlots = try c.decodeIfPresent([MemberSlot].self, forKey: .memberSlots) ?? []
+    status = try c.decode(String.self, forKey: .status)
+    reason = try c.decodeIfPresent(String.self, forKey: .reason)
+    resolvedAddress = try c.decodeIfPresent(String.self, forKey: .resolvedAddress)
+    pinned = try c.decode(Bool.self, forKey: .pinned)
+    domainStrategy = try c.decode(String.self, forKey: .domainStrategy)
+    staticAddresses = try c.decodeIfPresent([String].self, forKey: .staticAddresses)
+  }
+
+  var isOptionalPolicyOrBackup: Bool {
+    ["policyFixed", "policyGroup", "recovery", "perApp"].contains(ownerKind)
+  }
+}
+
+/// F2 responsibility-based readiness summary emitted by `prepareConfig`.
+struct PreparationReadiness: Codable, Equatable, Sendable {
+  let requiresDefaultProxy: Bool
+  let defaultReady: Bool
+  let primaryUsable: Bool
+  let recoveryRequired: Bool
+  let usableRecoveryTags: [String]
+  let selectedRecoveryTag: String?
+  let explicitDirectFallback: Bool
+  let preparedPolicyGroups: Int
+  let totalPolicyGroups: Int
+
+  init(
+    requiresDefaultProxy: Bool, defaultReady: Bool, primaryUsable: Bool, recoveryRequired: Bool,
+    usableRecoveryTags: [String], selectedRecoveryTag: String?, explicitDirectFallback: Bool,
+    preparedPolicyGroups: Int, totalPolicyGroups: Int
+  ) {
+    self.requiresDefaultProxy = requiresDefaultProxy
+    self.defaultReady = defaultReady
+    self.primaryUsable = primaryUsable
+    self.recoveryRequired = recoveryRequired
+    self.usableRecoveryTags = usableRecoveryTags
+    self.selectedRecoveryTag = selectedRecoveryTag
+    self.explicitDirectFallback = explicitDirectFallback
+    self.preparedPolicyGroups = preparedPolicyGroups
+    self.totalPolicyGroups = totalPolicyGroups
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    requiresDefaultProxy = try c.decode(Bool.self, forKey: .requiresDefaultProxy)
+    defaultReady = try c.decode(Bool.self, forKey: .defaultReady)
+    primaryUsable = try c.decode(Bool.self, forKey: .primaryUsable)
+    recoveryRequired = try c.decode(Bool.self, forKey: .recoveryRequired)
+    usableRecoveryTags = try c.decodeIfPresent([String].self, forKey: .usableRecoveryTags) ?? []
+    selectedRecoveryTag = try c.decodeIfPresent(String.self, forKey: .selectedRecoveryTag)
+    explicitDirectFallback = try c.decode(Bool.self, forKey: .explicitDirectFallback)
+    preparedPolicyGroups = try c.decode(Int.self, forKey: .preparedPolicyGroups)
+    totalPolicyGroups = try c.decode(Int.self, forKey: .totalPolicyGroups)
+  }
+}
+
 struct PreparedXray: Sendable {
   let config: String
   let addresses: [String]
@@ -300,6 +769,43 @@ struct PreparedXray: Sendable {
   var failover: PreparedFailover? = nil
   /// Whether a per-app target server's hostname failed resolution and was closed to a blackhole outbound.
   var perAppTargetUnresolved: Bool = false
+  /// Closed v1 `PolicyManifest` JSON paired with `config` for v2 policy sessions.
+  var policyManifest: Data? = nil
+  /// Secret-free per-member preparation digest from `prepareConfig` (F2/F3).
+  var preparationDigest: String? = nil
+  /// F2 responsibility-based readiness report from `prepareConfig`.
+  var readiness: PreparationReadiness? = nil
+  /// Per-endpoint preparation outcomes (resolved address, prepared/failed state, owner role).
+  var pathOutcomes: [EndpointPreparationOutcome] = []
+  /// Failed optional endpoint `addressPath`s eligible for F3 stable-network retry.
+  var retryableOptionalPaths: [String] = []
+
+  var hasRetryableOptionalEndpoints: Bool { !retryableOptionalPaths.isEmpty }
+
+  /// Compares full per-member preparation state rather than only the deduplicated exclusion address union.
+  /// When two endpoints share an IP or when member availability changes under an identical exclusion union,
+  /// this returns `false` so the provider refreshes the core instead of returning `"unchanged"`.
+  func preparationMatches(_ other: PreparedXray) -> Bool {
+    guard addresses.sorted() == other.addresses.sorted(),
+          perAppTargetUnresolved == other.perAppTargetUnresolved,
+          policyManifest == other.policyManifest,
+          readiness == other.readiness,
+          retryableOptionalPaths.sorted() == other.retryableOptionalPaths.sorted() else {
+      return false
+    }
+    if let lhsDigest = preparationDigest, let rhsDigest = other.preparationDigest {
+      guard lhsDigest == rhsDigest else { return false }
+    } else if preparationDigest != other.preparationDigest {
+      return false
+    }
+    if !pathOutcomes.isEmpty || !other.pathOutcomes.isEmpty {
+      guard pathOutcomes == other.pathOutcomes else { return false }
+    }
+    if let lhsSource = source, let rhsSource = other.source {
+      return lhsSource == rhsSource
+    }
+    return source == other.source && config == other.config
+  }
 
   private static let perAppOutboundTag = try! NSRegularExpression(pattern: "\\Aelarni[0-9]*-app-[0-9a-f]+(-[0-9]+)?\\z")
 
@@ -360,7 +866,7 @@ struct PreparedFailover: Sendable, Equatable {
   /// configuration once its addresses are resolved, where a server that has none is a closed
   /// outbound. Nil when there is nothing to move to, or no page to tell a server that answers by.
   init?(compiled: Any?, config: [String: Any], selected: String, backups: [String], candidates: [String] = [], order: [String] = [],
-        targets: [String], transfers: [String]) {
+        targets: [String], transfers: [String], selectedRecoveryTag: String? = nil) {
     guard let compiled = compiled as? [String: Any], let balancer = compiled["balancer"] as? String,
           let named = compiled["members"] as? [[String: Any]],
           let outbounds = config["outbounds"] as? [[String: Any]],
@@ -368,12 +874,19 @@ struct PreparedFailover: Sendable, Equatable {
           balancers.contains(where: { $0["tag"] as? String == balancer }) else { return nil }
     let open = Set(outbounds.filter { $0["protocol"] as? String != "blackhole" }.compactMap { $0["tag"] as? String })
     var members: [String] = [], servers: [String: String] = [:]
+    var primaryOpen = false
     for (index, member) in named.enumerated() {
       guard let tag = member["tag"] as? String else { return nil }
       if index == 0 {
-        // The plan's own server; the tunnel does not start without it.
-        guard open.contains(tag) else { return nil }
-        servers[tag] = selected
+        // The plan's own server; unless F2 promoted a surviving Recovery backup, do not start without it.
+        if open.contains(tag) {
+          primaryOpen = true
+          servers[tag] = selected
+        } else if let selectedRecoveryTag, open.contains(selectedRecoveryTag) {
+          continue
+        } else {
+          return nil
+        }
       } else if let server = Self.server(member, backups: backups, candidates: candidates), open.contains(tag), servers[tag] == nil {
         servers[tag] = server
       } else { continue }
@@ -382,11 +895,16 @@ struct PreparedFailover: Sendable, Equatable {
     // The compiler names the backups under the tunnel's rules before the others; the core tries them in the plan's order.
     if !order.isEmpty {
       let place = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
-      let rest = members.dropFirst().enumerated().sorted { one, other in
+      let headCount = primaryOpen ? 1 : 0
+      let rest = members.dropFirst(headCount).enumerated().sorted { one, other in
         let a = servers[one.element].flatMap { place[$0] } ?? Int.max, b = servers[other.element].flatMap { place[$0] } ?? Int.max
         return a == b ? one.offset < other.offset : a < b
       }
-      members = Array(members.prefix(1)) + rest.map(\.element)
+      members = Array(members.prefix(headCount)) + rest.map(\.element)
+    }
+    if !primaryOpen, let selectedRecoveryTag, let promoted = members.firstIndex(of: selectedRecoveryTag), promoted != 0 {
+      members.remove(at: promoted)
+      members.insert(selectedRecoveryTag, at: 0)
     }
     guard members.count >= 2, !targets.isEmpty else { return nil }
     self.balancer = balancer
@@ -911,6 +1429,730 @@ struct ProviderTransferCheck {
   /// One check over its targets' verdicts: one ok wins, and it stalled only when each target that answered stalled.
   static func combine(_ verdicts: [String]) -> String {
     verdicts.contains(ok) ? ok : verdicts.contains(stalled) ? stalled : inconclusive
+  }
+}
+
+/// F3 stable-network bounded exponential backoff coordinator for failed optional policy/backup endpoints.
+/// Runs independently of network path changes so failed optional lookups recover without moving networks,
+/// discards stale completions across generation/session/plan/path changes, and always releases in-flight
+/// state in `defer` even on error so retries never wedge.
+final class EndpointRetryCoordinator: @unchecked Sendable {
+  static let defaultBackoffSeconds: [Double] = [30, 60, 120, 240, 300]
+
+  struct Context: Equatable, Sendable {
+    let generation: UInt64
+    let session: UInt64
+    let planDigest: String
+    let pathToken: UInt64
+  }
+
+  enum Outcome: Equatable, Sendable {
+    case resolved
+    case stillUnresolved(Context, [String])
+    case stale
+  }
+
+  private let lock = NSLock()
+  private let backoffSeconds: [Double]
+  private let sleep: @Sendable (Double) async throws -> Void
+  private var epoch: UInt64 = 0
+  private var armedContext: Context?
+  private var unresolvedPaths: [String] = []
+  private var attempt: Int = 0
+  private var inFlightEpoch: UInt64?
+  private var immediateWake: Bool = false
+  private var sleepTask: Task<Void, Never>?
+  private var loopTask: Task<Void, Never>?
+  /// Tracks every live retry loop task until its body (including any in-flight native startup/stop) finishes,
+  /// so provider cleanup can await and drain all in-flight retry work before the final native stop.
+  private var activeLoopTasks: [UInt64: Task<Void, Never>] = [:]
+
+  init(
+    backoffSeconds: [Double] = EndpointRetryCoordinator.defaultBackoffSeconds,
+    sleep: @escaping @Sendable (Double) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
+  ) {
+    self.backoffSeconds = backoffSeconds.isEmpty ? Self.defaultBackoffSeconds : backoffSeconds
+    self.sleep = sleep
+  }
+
+  var isArmed: Bool { lock.withLock { armedContext != nil } }
+  var isInFlight: Bool { lock.withLock { inFlightEpoch != nil } }
+  var attemptCount: Int { lock.withLock { attempt } }
+  var pendingPaths: [String] { lock.withLock { unresolvedPaths } }
+  var currentContext: Context? { lock.withLock { armedContext } }
+
+  func nextDelay(forAttempt index: Int) -> Double {
+    backoffSeconds[min(max(0, index), backoffSeconds.count - 1)]
+  }
+
+  /// Arms or updates the retry loop for `context` and `unresolvedPaths`.
+  /// Passing empty `unresolvedPaths` cancels any active retry loop cleanly.
+  func arm(
+    context: Context,
+    unresolvedPaths paths: [String],
+    onRetry: @escaping @Sendable (Context) async throws -> Outcome
+  ) {
+    let normalized = Array(Set(paths)).sorted()
+    guard !normalized.isEmpty else {
+      cancel()
+      return
+    }
+    let toCancel: (Task<Void, Never>?, Task<Void, Never>?)? = lock.withLock {
+      if armedContext == context, unresolvedPaths == normalized, loopTask != nil {
+        return nil
+      }
+      let prev = (sleepTask, loopTask)
+      sleepTask = nil
+      loopTask = nil
+      epoch &+= 1
+      let myEpoch = epoch
+      armedContext = context
+      unresolvedPaths = normalized
+      attempt = 0
+      immediateWake = false
+      let task = Task<Void, Never> { [weak self] in
+        guard let self else { return }
+        await self.runLoop(epoch: myEpoch, onRetry: onRetry)
+      }
+      loopTask = task
+      activeLoopTasks[myEpoch] = task
+      return prev
+    }
+    toCancel?.0?.cancel()
+    toCancel?.1?.cancel()
+  }
+
+  /// Wakes an armed retry immediately (for example on a usable path change or device wake),
+  /// resetting backoff to attempt 0 and optionally updating the bound `pathToken`.
+  func triggerNow(newPathToken: UInt64? = nil) {
+    let sleeper: Task<Void, Never>? = lock.withLock {
+      guard let current = armedContext else { return nil }
+      if let newPathToken {
+        armedContext = Context(
+          generation: current.generation,
+          session: current.session,
+          planDigest: current.planDigest,
+          pathToken: newPathToken
+        )
+      }
+      attempt = 0
+      immediateWake = true
+      let task = sleepTask
+      sleepTask = nil
+      return task
+    }
+    sleeper?.cancel()
+  }
+
+  /// Cancels any active retry loop and returns all live loop tasks (including any in-flight attempt)
+  /// so shutdown can join them before stopping native resources.
+  @discardableResult
+  func cancelAndCaptureTasks() -> [Task<Void, Never>] {
+    let captured: (sleeper: Task<Void, Never>?, loops: [Task<Void, Never>]) = lock.withLock {
+      epoch &+= 1
+      armedContext = nil
+      unresolvedPaths = []
+      attempt = 0
+      immediateWake = false
+      let sleeper = sleepTask
+      sleepTask = nil
+      loopTask = nil
+      let loops = Array(activeLoopTasks.values)
+      return (sleeper, loops)
+    }
+    captured.sleeper?.cancel()
+    for task in captured.loops { task.cancel() }
+    return captured.loops
+  }
+
+  /// Cancels any active retry loop and invalidates in-flight attempts without waiting.
+  func cancel() {
+    _ = cancelAndCaptureTasks()
+  }
+
+  /// Cancels any active retry loop and awaits completion of all in-flight attempts.
+  func cancelAndWait() async {
+    let tasks = cancelAndCaptureTasks()
+    for task in tasks { await task.value }
+  }
+
+  private func runLoop(
+    epoch myEpoch: UInt64,
+    onRetry: @escaping @Sendable (Context) async throws -> Outcome
+  ) async {
+    defer {
+      lock.withLock {
+        _ = activeLoopTasks.removeValue(forKey: myEpoch)
+      }
+    }
+    while !Task.isCancelled {
+      let step: (delay: Double, skipSleep: Bool)? = lock.withLock {
+        guard self.epoch == myEpoch, armedContext != nil, !unresolvedPaths.isEmpty else { return nil }
+        let skip = immediateWake
+        immediateWake = false
+        return (nextDelay(forAttempt: attempt), skip)
+      }
+      guard let step else { return }
+      if !step.skipSleep {
+        let sleeper = Task<Void, Never> { [sleep] in
+          _ = try? await sleep(step.delay)
+        }
+        let installed: Bool = lock.withLock {
+          guard self.epoch == myEpoch, !immediateWake else { return false }
+          sleepTask = sleeper
+          return true
+        }
+        if !installed {
+          sleeper.cancel()
+        } else {
+          await sleeper.value
+          lock.withLock {
+            if self.epoch == myEpoch { sleepTask = nil }
+          }
+        }
+      }
+      if Task.isCancelled { return }
+      let context: Context? = lock.withLock {
+        guard self.epoch == myEpoch, let current = armedContext, !unresolvedPaths.isEmpty, inFlightEpoch != myEpoch else {
+          return nil
+        }
+        inFlightEpoch = myEpoch
+        return current
+      }
+      guard let context else {
+        let stillActive = lock.withLock { self.epoch == myEpoch && armedContext != nil }
+        if !stillActive { return }
+        continue
+      }
+      let result: Result<Outcome, Error>
+      do {
+        defer {
+          lock.withLock {
+            if self.inFlightEpoch == myEpoch { self.inFlightEpoch = nil }
+          }
+        }
+        result = .success(try await onRetry(context))
+      } catch is CancellationError {
+        return
+      } catch {
+        result = .failure(error)
+      }
+      let shouldContinue: Bool = lock.withLock {
+        guard self.epoch == myEpoch else { return false }
+        switch result {
+        case .success(.resolved):
+          armedContext = nil
+          unresolvedPaths = []
+          attempt = 0
+          loopTask = nil
+          return false
+        case .success(.stale):
+          // Keep armed only if a newer path token woke us while in flight; otherwise disarm stale loop.
+          if armedContext != context, armedContext != nil {
+            attempt = 0
+            return true
+          }
+          armedContext = nil
+          unresolvedPaths = []
+          attempt = 0
+          loopTask = nil
+          return false
+        case .success(.stillUnresolved(let nextContext, let remaining)):
+          let normalized = Array(Set(remaining)).sorted()
+          if normalized.isEmpty {
+            armedContext = nil
+            unresolvedPaths = []
+            attempt = 0
+            loopTask = nil
+            return false
+          }
+          // Preserve a newer path token if a path move woke us while this attempt was in flight.
+          if let current = armedContext, current.generation == nextContext.generation {
+            armedContext = Context(
+              generation: nextContext.generation,
+              session: nextContext.session,
+              planDigest: nextContext.planDigest,
+              pathToken: max(current.pathToken, nextContext.pathToken)
+            )
+            unresolvedPaths = normalized
+          }
+          attempt += 1
+          return true
+        case .failure:
+          attempt += 1
+          return armedContext != nil
+        }
+      }
+      if !shouldContinue { return }
+    }
+  }
+}
+
+/// Incrementally loads primary, per-app, policy, and optional failover Keychain secrets while
+/// enforcing the active-policy combined input byte budget (768 KiB on iOS) BEFORE allocating
+/// remaining secrets or route files (Plan §2.2). Truly shared `secretRef`s and shared route models
+/// are charged once; exceeding the budget immediately clears loaded secrets and stops reading.
+enum TunnelPlanInputLoader {
+  struct LoadedInputs {
+    var endpoint: SecretValue
+    var servers: [String: SecretValue]
+    var chargedInputBytes: Int
+
+    mutating func clear() {
+      endpoint.clear()
+      for ref in Array(servers.keys) { servers[ref]?.clear() }
+      servers.removeAll()
+    }
+  }
+
+  static func load(
+    plan: TunnelPlan,
+    secretStore: KeychainSecretStore,
+    attempt: ProviderBoundaryAttempt,
+    budget: TunnelPolicyBudget = .current,
+    routingContainer: () -> URL? = { TunnelPlan.routingContainer },
+    onPrimaryResolved: (() -> Void)? = nil
+  ) async throws -> LoadedInputs {
+    let isPolicyV2 = plan.isPolicyV2
+    let container = routingContainer()
+    var runningBytes = 0
+    var chargedSecrets = Set<String>()
+
+    func statRouteModelBytes(_ revision: String) -> Int? {
+      guard let container else { return nil }
+      let url = TunnelPlan.routeModelURL(revision: revision, container: container)
+      return (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+    }
+
+    // Check primary route model file size via stat BEFORE allocating any Keychain secrets.
+    if isPolicyV2, let rev = plan.routingRevision, let modelSize = statRouteModelBytes(rev) {
+      guard modelSize <= budget.maxEffectiveRouteModelBytes else {
+        throw TunnelPlanError.budgetExceeded("effectiveRouteModelBytes")
+      }
+      guard modelSize <= budget.maxInputBytes else {
+        throw TunnelPlanError.budgetExceeded("inputBytes")
+      }
+      runningBytes += modelSize
+    }
+
+    var endpoint = try await ProviderLifecycleRuntime.runBlocking {
+      try secretStore.resolve(secretRef: plan.secretRef, attempt: attempt)
+    }
+    onPrimaryResolved?()
+    var servers: [String: SecretValue] = [:]
+
+    func clearAll() {
+      endpoint.clear()
+      for ref in Array(servers.keys) { servers[ref]?.clear() }
+      servers.removeAll()
+    }
+
+    do {
+      chargedSecrets.insert(plan.secretRef)
+      if isPolicyV2 {
+        runningBytes += endpoint.bytes.count
+        guard runningBytes <= budget.maxInputBytes else {
+          throw TunnelPlanError.budgetExceeded("inputBytes")
+        }
+      }
+
+      for ref in plan.runtimeSettings.perAppServerRefs where servers[ref] == nil {
+        servers[ref] = try await ProviderLifecycleRuntime.runBlocking {
+          try secretStore.resolve(secretRef: ref, attempt: attempt)
+        }
+      }
+
+      for server in plan.policy?.servers ?? [] {
+        if chargedSecrets.contains(server.secretRef) { continue }
+        var secret = try await ProviderLifecycleRuntime.runBlocking {
+          try secretStore.resolve(secretRef: server.secretRef, attempt: attempt)
+        }
+        if isPolicyV2 {
+          guard runningBytes + secret.bytes.count <= budget.maxInputBytes else {
+            secret.clear()
+            throw TunnelPlanError.budgetExceeded("inputBytes")
+          }
+          runningBytes += secret.bytes.count
+        }
+        chargedSecrets.insert(server.secretRef)
+        servers[server.secretRef] = secret
+      }
+
+      if let failover = plan.failover {
+        let mine = [plan.routingDigest, plan.assetRevision, plan.runtimeSettings.profilePreferredIP ?? "automatic"]
+        let members = failover.members
+        for (index, ref) in failover.servers.enumerated() {
+          if !isPolicyV2 {
+            if servers[ref] == nil {
+              servers[ref] = try await ProviderLifecycleRuntime.runBlocking { secretStore.find(secretRef: ref) }
+            }
+            continue
+          }
+          let member = members.flatMap { $0.indices.contains(index) ? $0[index] : nil }
+          let sharesPrimary = member == nil
+            || ([member!.routingDigest, member!.assetRevision, member!.preferredIP ?? "automatic"] == mine
+                && (member!.routingVersion == nil || member!.routingVersion == 2))
+          var modelCharge = 0
+          if !sharesPrimary, let rev = member?.routingRevision {
+            guard let bytes = statRouteModelBytes(rev),
+                  bytes <= budget.maxEffectiveRouteModelBytes,
+                  runningBytes + bytes <= budget.maxInputBytes else {
+              continue
+            }
+            modelCharge = bytes
+          }
+          if chargedSecrets.contains(ref) {
+            if runningBytes + modelCharge <= budget.maxInputBytes {
+              runningBytes += modelCharge
+            }
+            continue
+          }
+          // Stop reading further uncharged optional backup secrets once remaining budget is
+          // exhausted or an optional backup secret overflows the combined input ceiling.
+          guard runningBytes + modelCharge < budget.maxInputBytes else { break }
+          if var optionalSecret = try await ProviderLifecycleRuntime.runBlocking({ secretStore.find(secretRef: ref) }) {
+            let secretBytes = optionalSecret.bytes.count
+            if runningBytes + secretBytes + modelCharge <= budget.maxInputBytes {
+              runningBytes += secretBytes + modelCharge
+              chargedSecrets.insert(ref)
+              servers[ref] = optionalSecret
+            } else {
+              optionalSecret.clear()
+              break
+            }
+          }
+        }
+      }
+      return LoadedInputs(endpoint: endpoint, servers: servers, chargedInputBytes: runningBytes)
+    } catch {
+      clearAll()
+      throw error
+    }
+  }
+}
+
+/// Handles bounded, session-scoped live policy control messages (`policyCapabilities`,
+/// `readPolicyGroups`/`policyGroups`, `selectPolicyMember`, `checkPolicyGroup`, `connections`)
+/// strictly without restarting Xray, recreating the packet bridge, or replacing tunnel network settings.
+final class ProviderLivePolicyController: @unchecked Sendable {
+  private static let maxControlMessageBytes = 16 * 1024
+  private static let handledOperations: Set<String> = [
+    "policyCapabilities", "readPolicyGroups", "policyGroups",
+    "selectPolicyMember", "checkPolicyGroup", "connections",
+  ]
+
+  private let xray: XrayCore
+  private let isRunning: @Sendable () -> Bool
+  private let onSelected: @Sendable (Int, Int, ProviderPolicySnapshot) -> Void
+
+  init(
+    xray: XrayCore,
+    isRunning: @escaping @Sendable () -> Bool,
+    onSelected: @escaping @Sendable (Int, Int, ProviderPolicySnapshot) -> Void = { _, _, _ in }
+  ) {
+    self.xray = xray
+    self.isRunning = isRunning
+    self.onSelected = onSelected
+  }
+
+  /// Returns `nil` when `messageData` is not a live policy / connections control message so
+  /// `handleAppMessage` continues with normal switch/adopt/state dispatch.
+  func tryHandle(_ messageData: Data) async -> Data? {
+    guard messageData.count <= Self.maxControlMessageBytes,
+          let request = try? JSONSerialization.jsonObject(with: messageData) as? [String: Any],
+          let operation = request["operation"] as? String,
+          Self.handledOperations.contains(operation) else {
+      return nil
+    }
+    if let rawVersion = request["schemaVersion"], !(rawVersion is NSNull) {
+      guard ProviderPolicySnapshot.strictInt(rawVersion) == 1 else {
+        return Self.errorResponse("policy_runtime_unsupported")
+      }
+    }
+    do {
+      switch operation {
+      case "policyCapabilities":
+        try Self.requireClosedKeys(request, allowed: ["operation", "schemaVersion"])
+        let caps = try await xray.policyCapabilities()
+        return Self.jsonData(["schemaVersion": 1, "code": "ok", "capabilities": caps.map])
+
+      case "readPolicyGroups", "policyGroups":
+        try Self.requireClosedKeys(request, allowed: ["operation", "schemaVersion"])
+        guard isRunning() else { throw ProviderPolicyError.code("policy_session_changed") }
+        let snapshot = try await xray.readPolicyGroups()
+        return Self.jsonData(["schemaVersion": 1, "code": "ok", "snapshot": snapshot.map])
+
+      case "selectPolicyMember":
+        let allowed: Set<String> = [
+          "operation", "schemaVersion", "session", "revision", "expectedRevision",
+          "expectedGroupGeneration", "requestId", "group", "member",
+        ]
+        try Self.requireClosedKeys(request, allowed: allowed)
+        guard isRunning() else { throw ProviderPolicyError.code("policy_session_changed") }
+        guard let session = ProviderPolicySnapshot.validToken(request["session"]),
+              let requestID = ProviderPolicySnapshot.validToken(request["requestId"]),
+              let expectedGen = ProviderPolicySnapshot.strictUInt64(request["expectedGroupGeneration"]),
+              let groupSlot = ProviderPolicySnapshot.strictInt(request["group"]), groupSlot >= 0,
+              let memberSlot = ProviderPolicySnapshot.strictInt(request["member"]), memberSlot >= 0 else {
+          throw ProviderPolicyError.code("policy_invalid")
+        }
+        let revision = try Self.parseRevision(request)
+        let snapshot = try await xray.selectPolicyMember(
+          session: session,
+          revision: revision,
+          expectedGroupGeneration: expectedGen,
+          requestID: requestID,
+          groupSlot: groupSlot,
+          memberSlot: memberSlot
+        )
+        // Verify against fresh native state BEFORE mutating the provider's running plan:
+        // Go's requestId replay cache runs before expectedGroupGeneration checks, so a
+        // previously compensated requestId replayed after host cache clearing can return
+        // a stale cached snapshot even though Go is currently routing another member at
+        // a higher generation.
+        let currentNative = try await xray.readPolicyGroups()
+        guard currentNative.session == session,
+              currentNative.revision == revision,
+              let returnedGroup = snapshot.groups.first(where: { $0.slot == groupSlot }),
+              let liveGroup = currentNative.groups.first(where: { $0.slot == groupSlot }),
+              liveGroup.active == memberSlot,
+              liveGroup.generation == returnedGroup.generation,
+              currentNative.policySequence >= snapshot.policySequence,
+              liveGroup.generation >= expectedGen else {
+          throw ProviderPolicyError.code("policy_revision_conflict")
+        }
+        onSelected(groupSlot, memberSlot, currentNative)
+        return Self.jsonData(["schemaVersion": 1, "code": "ok", "snapshot": currentNative.map])
+
+      case "checkPolicyGroup":
+        // Reject caller-supplied `url`, `target`, or any extra key strictly.
+        let allowed: Set<String> = [
+          "operation", "schemaVersion", "session", "revision", "expectedRevision",
+          "expectedGroupGeneration", "group",
+        ]
+        try Self.requireClosedKeys(request, allowed: allowed)
+        guard isRunning() else { throw ProviderPolicyError.code("policy_session_changed") }
+        guard let session = ProviderPolicySnapshot.validToken(request["session"]),
+              let expectedGen = ProviderPolicySnapshot.strictUInt64(request["expectedGroupGeneration"]),
+              let groupSlot = ProviderPolicySnapshot.strictInt(request["group"]), groupSlot >= 0 else {
+          throw ProviderPolicyError.code("policy_invalid")
+        }
+        let revision = try Self.parseRevision(request)
+        let snapshot = try await xray.checkPolicyGroup(
+          session: session,
+          revision: revision,
+          expectedGroupGeneration: expectedGen,
+          groupSlot: groupSlot
+        )
+        return Self.jsonData(["schemaVersion": 1, "code": "ok", "snapshot": snapshot.map])
+
+      case "connections":
+        guard messageData.count <= 256 else { return Self.jsonData([:]) }
+        let epoch = (request["epoch"] as? NSNumber)?.int64Value ?? 0
+        let after = (request["after"] as? NSNumber)?.uint64Value ?? 0
+        return (try? await xray.readConnections(epoch: epoch, after: after)) ?? Self.jsonData([:])
+
+      default:
+        return nil
+      }
+    } catch let error as ProviderPolicyError {
+      return Self.errorResponse(error.errorCode)
+    } catch {
+      return Self.errorResponse("policy_invalid")
+    }
+  }
+
+  private static func requireClosedKeys(_ object: [String: Any], allowed: Set<String>) throws {
+    for key in object.keys where !allowed.contains(key) {
+      throw ProviderPolicyError.code("policy_invalid")
+    }
+  }
+
+  private static func parseRevision(_ object: [String: Any]) throws -> UInt64 {
+    let revA = object["revision"].flatMap { $0 is NSNull ? nil : ProviderPolicySnapshot.strictUInt64($0) }
+    let revB = object["expectedRevision"].flatMap { $0 is NSNull ? nil : ProviderPolicySnapshot.strictUInt64($0) }
+    if object["revision"] != nil && !(object["revision"] is NSNull) && revA == nil {
+      throw ProviderPolicyError.code("policy_invalid")
+    }
+    if object["expectedRevision"] != nil && !(object["expectedRevision"] is NSNull) && revB == nil {
+      throw ProviderPolicyError.code("policy_invalid")
+    }
+    if let revA, let revB {
+      guard revA == revB else { throw ProviderPolicyError.code("policy_invalid") }
+      return revA
+    }
+    if let rev = revA ?? revB { return rev }
+    throw ProviderPolicyError.code("policy_invalid")
+  }
+
+  private static func errorResponse(_ code: String) -> Data {
+    jsonData(["schemaVersion": 1, "code": "error", "error": code])
+  }
+
+  private static func jsonData(_ object: [String: Any]) -> Data {
+    (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
+  }
+}
+
+/// Coordinates independent Recovery adoption (`operation == "adopt"`) with strict path-move,
+/// path-retry, core-stop, and configuration-epoch fencing so stale adoptions never commit after
+/// a network path move, retry reload, or concurrent switch.
+final class ProviderAdoptionCoordinator: @unchecked Sendable {
+  struct Snapshot: Sendable {
+    let generation: ProviderLifecycleGeneration
+    let plan: TunnelPlan
+    let core: PreparedXray
+    let digest: Data?
+    let coreStops: UInt64
+    let configEpoch: UInt64
+    let pathToken: ProviderPathTracker.Token
+    let pathMoved: Bool
+  }
+
+  struct Hooks: Sendable {
+    let capture: @Sendable () -> Snapshot?
+    let commit: @Sendable (Snapshot, TunnelPlan, PreparedXray, Data) -> Bool
+  }
+
+  enum Outcome: Sendable {
+    case adopted(generation: ProviderLifecycleGeneration, plan: TunnelPlan, core: PreparedXray)
+    case rejected
+  }
+
+  private let xray: XrayCore
+  private let hooks: Hooks
+
+  init(xray: XrayCore, hooks: Hooks) {
+    self.xray = xray
+    self.hooks = hooks
+  }
+
+  func adopt(plan: TunnelPlan, digest: Data) async -> Outcome {
+    guard let read = hooks.capture(),
+          !read.pathMoved,
+          plan.adopts(read.plan) else {
+      return .rejected
+    }
+    guard await xray.failover()?.active == plan.secretRef else {
+      return .rejected
+    }
+    var updatedCore = read.core
+    updatedCore.failover = updatedCore.failover?.starting(on: plan.secretRef)
+    guard hooks.commit(read, plan, updatedCore, digest) else {
+      return .rejected
+    }
+    return .adopted(generation: read.generation, plan: plan, core: updatedCore)
+  }
+}
+
+/// Fences atomic policy routing reloads (`reloadRoutingWithPolicy`) against cancellation,
+/// bridge loss, and network path movement, tracking native mutation before the blocking invoke
+/// and rolling back cleanly if cancellation or a path move arrives in flight.
+enum ProviderAtomicReloadOutcome: Equatable, Sendable {
+  case committed
+  case fallbackToRestart
+  case cancelled(restored: Bool)
+  case pathMoved(needsRestartRollback: Bool)
+}
+
+enum ProviderAtomicReloadCoordinator {
+  struct Hooks: Sendable {
+    let isActive: @Sendable (ProviderLifecycleGeneration) -> Bool
+    let isPathCurrent: @Sendable (ProviderLifecycleGeneration, ProviderPathTracker.Token) -> Bool
+    let markMutated: @Sendable (ProviderLifecycleGeneration) -> Void
+    let clearMutated: @Sendable (ProviderLifecycleGeneration) -> Void
+    let commitCandidate: @Sendable (ProviderLifecycleGeneration, ProviderPathTracker.Token) -> Bool
+  }
+
+  static func attemptReload(
+    xray: XrayCore,
+    generation: ProviderLifecycleGeneration,
+    oldCore: PreparedXray,
+    candidate: PreparedXray,
+    expectedPath: ProviderPathTracker.Token,
+    hooks: Hooks
+  ) async -> ProviderAtomicReloadOutcome {
+    guard let oldManifest = oldCore.policyManifest,
+          let nextManifest = candidate.policyManifest else {
+      return .fallbackToRestart
+    }
+    guard hooks.isActive(generation), !Task.isCancelled else {
+      return .cancelled(restored: true)
+    }
+    guard hooks.isPathCurrent(generation, expectedPath) else {
+      return .pathMoved(needsRestartRollback: false)
+    }
+    guard let currentPolicy = try? await xray.readPolicyGroups() else {
+      guard hooks.isActive(generation), !Task.isCancelled else {
+        return .cancelled(restored: true)
+      }
+      guard hooks.isPathCurrent(generation, expectedPath) else {
+        return .pathMoved(needsRestartRollback: false)
+      }
+      return .fallbackToRestart
+    }
+    // Re-check cancellation and path currency after awaiting `readPolicyGroups()` and BEFORE mutating Go.
+    guard hooks.isActive(generation), !Task.isCancelled else {
+      return .cancelled(restored: true)
+    }
+    guard hooks.isPathCurrent(generation, expectedPath) else {
+      return .pathMoved(needsRestartRollback: false)
+    }
+
+    // Track native mutation BEFORE the blocking Go invoke so cancellation during the invoke
+    // can never falsely claim the old configuration stayed untouched if Go already switched.
+    hooks.markMutated(generation)
+    let reloadedSnap: ProviderPolicySnapshot
+    do {
+      reloadedSnap = try await xray.reloadRoutingWithPolicy(
+        configJSON: candidate.config,
+        policyManifest: nextManifest,
+        session: currentPolicy.session,
+        expectedRevision: currentPolicy.revision
+      )
+    } catch is ProviderPolicyError {
+      // Go's ReloadRoutingWithPolicy validates and swaps atomically: a policy error means
+      // native routing was rejected before replacing the old configuration.
+      hooks.clearMutated(generation)
+      if !hooks.isActive(generation) || Task.isCancelled {
+        return .cancelled(restored: true)
+      }
+      if !hooks.isPathCurrent(generation, expectedPath) {
+        return .pathMoved(needsRestartRollback: false)
+      }
+      return .fallbackToRestart
+    } catch {
+      // Unexpected/ambiguous failure after invoking Go: keep mutation armed (fail closed).
+      if !hooks.isActive(generation) || Task.isCancelled {
+        return .cancelled(restored: false)
+      }
+      return .pathMoved(needsRestartRollback: true)
+    }
+
+    // Atomically verify active generation, non-cancellation, non-bridge-loss, and exact path token
+    // under one lock acquisition when publishing the candidate.
+    if hooks.commitCandidate(generation, expectedPath) {
+      return .committed
+    }
+
+    let wasCancelled = !hooks.isActive(generation) || Task.isCancelled
+    // Go already installed `candidate`, but cancellation or a path move prevented committing it.
+    // Attempt atomic rollback back to `oldCore` when the generation is still active; only clear
+    // mutation if rollback succeeds.
+    if hooks.isActive(generation) {
+      let rolledBack = (try? await xray.reloadRoutingWithPolicy(
+        configJSON: oldCore.config,
+        policyManifest: oldManifest,
+        session: reloadedSnap.session,
+        expectedRevision: reloadedSnap.revision
+      )) != nil
+      if rolledBack {
+        hooks.clearMutated(generation)
+        return wasCancelled ? .cancelled(restored: true) : .pathMoved(needsRestartRollback: false)
+      }
+    }
+    // Native routing still holds `candidate` (or generation already tore down): keep mutation armed.
+    return wasCancelled ? .cancelled(restored: false) : .pathMoved(needsRestartRollback: true)
   }
 }
 

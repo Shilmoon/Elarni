@@ -283,13 +283,19 @@ struct DirectSource: Equatable, Sendable {
 /// it, so the answer is not known; a source this version does not know is left out.
 struct DirectSourcesData: Decodable, Sendable {
   let sources: [DirectSource]
+  let policyVersion: Int?
   private struct Item: Decodable { let id: String; let certainty: DirectSource.Certainty }
-  private enum Keys: CodingKey { case schemaVersion, sources }
+  private enum Keys: CodingKey { case schemaVersion, policyVersion, sources }
+  init(sources: [DirectSource], policyVersion: Int? = nil) {
+    self.sources = sources
+    self.policyVersion = policyVersion
+  }
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: Keys.self)
     guard try container.decode(Int.self, forKey: .schemaVersion) == 1 else {
       throw DecodingError.dataCorruptedError(forKey: .schemaVersion, in: container, debugDescription: "unsupported schemaVersion")
     }
+    policyVersion = try container.decodeIfPresent(Int.self, forKey: .policyVersion)
     sources = try container.decode([Item].self, forKey: .sources).compactMap { item in
       DirectSource.ID(rawValue: item.id).map { DirectSource(id: $0, certainty: item.certainty) }
     }

@@ -25,6 +25,9 @@ struct SubscriptionChecks {
     catch let failure as Failure {
       fputs("FAIL [\(currentCheck)] \(failure.message)\n", stderr)
       exit(1)
+    } catch RoutingStoreError.policy(let err) {
+      fputs("FAIL [\(currentCheck)] policy error: \(err.code) reason=\(err.reason ?? "nil")\n", stderr)
+      exit(1)
     } catch {
       // Network and converter errors can include credentials. Never print descriptions or userInfo.
       let ns = error as NSError
@@ -1216,6 +1219,7 @@ struct SubscriptionChecks {
     passed += try await refreshConcurrencyChecks(fixture: url)
     passed += try await scheduledRetryChecks(fixture: url)
     passed += try await backupChecks(vless: vless, telegram: telegram, clash: clash, fixture: url)
+    passed += try await policyCatalogV2Checks(directory: directory.appendingPathComponent("policy-v2"))
 
     if CommandLine.arguments.dropFirst().contains("--live-subscription") {
       // Supply private subscription URLs through stdin; never store test credentials.
@@ -2921,6 +2925,7 @@ struct SubscriptionChecks {
   final class MemorySecrets {
     var values: [String: Data] = [:]
     var failApprovalWrites = false
+    var locked = false
     var reads = 0
     func key(_ query: CFDictionary) -> String {
       let query = query as NSDictionary
@@ -2929,6 +2934,7 @@ struct SubscriptionChecks {
     func data(_ ref: String) -> Data? { values["true:\(ref)"] }
     func access() -> SubscriptionSecretAccess {
       SubscriptionSecretAccess(add: { query, _ in
+        if self.locked { return errSecInteractionNotAllowed }
         let key = self.key(query)
         if self.failApprovalWrites && key.hasSuffix("safety-approvals") { return errSecAuthFailed }
         guard self.values[key] == nil else { return errSecDuplicateItem }
@@ -2936,17 +2942,20 @@ struct SubscriptionChecks {
         return errSecSuccess
       }, copy: { query, output in
         self.reads += 1
+        if self.locked { return errSecInteractionNotAllowed }
         guard let value = self.values[self.key(query)] else { return errSecItemNotFound }
         output?.pointee = value as CFData
         return errSecSuccess
       }, update: { query, attributes in
+        if self.locked { return errSecInteractionNotAllowed }
         let key = self.key(query)
         if self.failApprovalWrites && key.hasSuffix("safety-approvals") { return errSecAuthFailed }
         guard self.values[key] != nil else { return errSecItemNotFound }
         self.values[key] = (attributes as NSDictionary)[kSecValueData] as? Data
         return errSecSuccess
       }, delete: { query in
-        self.values.removeValue(forKey: self.key(query)) == nil ? errSecItemNotFound : errSecSuccess
+        if self.locked { return errSecInteractionNotAllowed }
+        return self.values.removeValue(forKey: self.key(query)) == nil ? errSecItemNotFound : errSecSuccess
       }, accessGroup: { "TEST.com.elarni.mac.shared" })
     }
   }
@@ -3074,6 +3083,1453 @@ struct SubscriptionChecks {
     try rejects { _ = try lone.backupCatalog() }
     print("PASS unknown and hidden provider subscriptions are left out of backups and invalid restore is refused")
     return 3
+  }
+
+  /// PR 29 acceptance suite: coordinated v2 stores, Keychain lifetimes, cross-source digests,
+  /// identity confirmation, v1/v2 encrypted backup + Hide-Url, safe portable export,
+  /// crash/stale journal recovery, inaccessible Keychain, and F7 capability-off enforcement.
+  static func policyCatalogV2Checks(directory: URL) async throws -> Int {
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    var count = 0
+    func record(_ name: String, _ body: () async throws -> Void) async throws {
+      currentCheck = name
+      try await body()
+      count += 1
+      print("PASS \(name)")
+    }
+    let vlessA = "vless://11111111-1111-4000-8000-000000000001@198.51.100.11:443?encryption=none&security=tls&sni=alpha.example.invalid&type=tcp#Alpha"
+    let vlessB = "vless://22222222-2222-4000-8000-000000000002@198.51.100.12:443?encryption=none&security=tls&sni=beta.example.invalid&type=tcp#Beta"
+    let vlessC = "vless://33333333-3333-4000-8000-000000000003@198.51.100.13:443?encryption=none&security=tls&sni=gamma.example.invalid&type=tcp#Gamma"
+    let vlessHidden = "vless://99999999-9999-4000-8000-000000000009@198.51.100.99:443?encryption=none&security=tls&sni=secret-hidden-sentinel.invalid&type=tcp#HiddenNode"
+    let profileV1JSON = #"{"Name":"ProviderRoute","GlobalProxy":"true","RouteOrder":"block-proxy-direct","BlockSites":["geosite:category-ads-all"],"DirectSites":[],"ProxySites":[],"BlockIp":[],"DirectIp":[],"ProxyIp":[]}"#
+    let profileV2ProviderJSON = #"{"Name":"ProviderRouteUpdated","GlobalProxy":"true","RouteOrder":"block-direct-proxy","BlockSites":["domain:provider-new.example.invalid"],"DirectSites":[],"ProxySites":[],"BlockIp":[],"DirectIp":[],"ProxyIp":[]}"#
+
+    func openStore(at dir: URL, secrets: MemorySecrets, policyGroupsEnabled: Bool = false) throws -> SubscriptionStore {
+      let store = try SubscriptionStore(
+        directory: dir,
+        routing: RoutingStore(directory: dir.appendingPathComponent("routing")),
+        secretAccess: secrets.access(),
+        policyGroupsEnabled: policyGroupsEnabled
+      )
+      store.publishRefresh = { [weak store] candidate in
+        guard let store else { throw SubscriptionError.invalidState }
+        _ = try store.beginPublication(candidate)
+        try store.finishPublication(candidate)
+      }
+      return store
+    }
+    func nodeIDs(in store: SubscriptionStore, subID: String) -> [String] {
+      let subs = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
+      let sub = subs.first { $0["id"] as? String == subID }
+      return (sub?["nodes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+    }
+    func routingLink(_ json: String) -> String {
+      "elarni://routing/add/" + Data(json.utf8).base64EncodedString()
+        .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+        .replacingOccurrences(of: "=", with: "")
+    }
+    func approveRefresh(_ store: SubscriptionStore, id: String) async throws -> SubscriptionOperationResult {
+      var res = try await store.refresh(id: id)
+      for _ in 0..<6 {
+        guard let challenge = res.warning?.challenge else { break }
+        res = try await store.refresh(id: id, challenge: challenge)
+      }
+      return res
+    }
+
+    // 1. Lazy v1->v2 migration & unsupported future schema version refusal
+    try await record("lazy v1->v2 migration keeps v1 intact and refuses future schema versions") {
+      let dir = directory.appendingPathComponent("lazy-v2")
+      let secrets = MemorySecrets()
+      let store = try openStore(at: dir, secrets: secrets)
+      try expect(store.routing.catalogSchemaVersion == 1, "fresh routing store should be v1")
+      let subA = try await store.registerProfiles(vlessA + "\n" + vlessB)
+      _ = try await store.refresh(id: subA)
+      let pID = try store.routing.create(profileV1JSON)
+      _ = try store.routing.assign(subscriptionID: subA, profileID: pID)
+      try expect(store.routing.catalogSchemaVersion == 1 && !store.routing.hasV2PolicyState, "ordinary v1 writes must stay v1")
+      // v1 backup sealed when no v2 state exists
+      let v1Sealed = try store.sealBackup(password: "correct-horse-battery-v1")
+      try expect(v1Sealed.version == 1, "v1 catalog should seal as backup v1")
+      let v1Opened = try SubscriptionStore.openBackup(text: v1Sealed.text, password: "correct-horse-battery-v1")
+      try expect(v1Opened.version == 1, "v1 backup should open as version 1")
+      // Future schema versions fail closed with unsupportedSchemaVersion
+      let futureDir = directory.appendingPathComponent("future-schema")
+      try FileManager.default.createDirectory(at: futureDir.appendingPathComponent("routing"), withIntermediateDirectories: true)
+      try Data(#"{"schemaVersion":3,"profiles":[],"assignments":{}}"#.utf8)
+        .write(to: futureDir.appendingPathComponent("routing/routing-v1.json"))
+      do {
+        _ = try RoutingStore(directory: futureDir.appendingPathComponent("routing"))
+        throw Failure(message: "routing schemaVersion 3 was accepted")
+      } catch RoutingStoreError.unsupportedSchemaVersion(3) {}
+      try Data(#"{"schemaVersion":2,"subscriptions":[]}"#.utf8)
+        .write(to: futureDir.appendingPathComponent("subscriptions-v1.json"))
+      try FileManager.default.removeItem(at: futureDir.appendingPathComponent("routing/routing-v1.json"))
+      do {
+        _ = try openStore(at: futureDir, secrets: secrets)
+        throw Failure(message: "subscription schemaVersion 2 was accepted")
+      } catch SubscriptionError.unsupportedSchemaVersion(2) {}
+    }
+
+    // 2. Edited provider refresh, manual assignment, same-name protection, duplicate lineage & reset
+    try await record("edited provider refresh preserves working copy, manual assignment and local policy") {
+      let dir = directory.appendingPathComponent("edited-provider")
+      let secrets = MemorySecrets()
+      let store = try openStore(at: dir, secrets: secrets, policyGroupsEnabled: true)
+      var feedBody = "\(routingLink(profileV1JSON))\n\(vlessA)\n\(vlessB)\n"
+      let server = try AssetFixtureServer { _, _ in .ok(Data(feedBody.utf8)) }
+      defer { server.stop() }
+      let subA = try store.register(urlText: "http://127.0.0.1:\(server.port)/feed")
+      _ = try await approveRefresh(store, id: subA)
+      let nodesA = nodeIDs(in: store, subID: subA)
+      try expect(nodesA.count == 2, "expected 2 nodes from provider feed")
+      let profilesBefore = store.routing.snapshot()["profiles"] as? [[String: Any]] ?? []
+      let provProfileID = try expectNonNil(profilesBefore.first?["id"] as? String, "provider routing missing")
+      // Save policy group & local policy -> lazily migrates to v2
+      let group = PolicyGroup(
+        id: "g-main", name: "Main", strategy: .select,
+        members: [PolicyGroupMember(id: "m1", server: PolicyServerRef(subscriptionId: subA, nodeId: nodesA[0])),
+                  PolicyGroupMember(id: "m2", server: PolicyServerRef(subscriptionId: subA, nodeId: nodesA[1]))],
+        selectedMemberId: "m1", blockedReason: nil
+      )
+      _ = try store.savePolicyGroup(group, expectedRevision: store.coordinatedRevision)
+      try expect(store.routing.catalogSchemaVersion == 2 && store.routing.hasV2PolicyState, "policy write should migrate to v2")
+      let policy = RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-app", domains: ["domain:office.example.invalid"], ips: [], target: .group("g-main")),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ])
+      _ = try store.updateRoutingPolicy(profileID: provProfileID, policy: policy, expectedRevision: store.coordinatedRevision)
+      // Provider refreshes with updated routing profile -> working copy & policy preserved, original updated
+      feedBody = "\(routingLink(profileV2ProviderJSON))\n\(vlessA)\n\(vlessB)\n"
+      _ = try await approveRefresh(store, id: subA)
+      try expect(store.routing.profilePolicy(id: provProfileID) == policy, "provider refresh overwrote local policy")
+      let afterProfiles = store.routing.snapshot()["profiles"] as? [[String: Any]] ?? []
+      let editedEntry = afterProfiles.first { $0["id"] as? String == provProfileID }
+      try expect(editedEntry?["name"] as? String == "ProviderRoute" && editedEntry?["edited"] as? Bool == true,
+        "provider refresh overwrote edited working copy")
+      // Duplicate creates fresh rule IDs and records source lineage
+      let dupSnap = try store.routing.duplicate(id: provProfileID)
+      let dupID = try expectNonNil(dupSnap["duplicatedId"] as? String, "missing duplicatedId")
+      let dupPolicy = try expectNonNil(store.routing.profilePolicy(id: dupID), "duplicate lost policy")
+      if case .custom(let dupRuleID, _, _, _) = dupPolicy.rules[1] {
+        try expect(dupRuleID != "r-app", "duplicate reused custom rule ID")
+      } else { throw Failure(message: "duplicate custom rule missing") }
+      try expect(store.routing.profileDerivedSubscriptionIDs(id: dupID).contains(subA), "duplicate lost source lineage")
+      // Same-name manual import must not overwrite a manual profile that has local policy
+      let manualID = try store.routing.create(profileV1JSON)
+      _ = try store.updateRoutingPolicy(profileID: manualID, policy: policy, expectedRevision: store.coordinatedRevision)
+      let manualName = (store.routing.snapshot()["profiles"] as? [[String: Any]] ?? []).first { $0["id"] as? String == manualID }?["name"] as? String ?? ""
+      let sameNameJSON = profileV1JSON.replacingOccurrences(of: "ProviderRoute", with: manualName)
+      _ = try store.routing.importContent(sameNameJSON, selectedSubscriptionID: nil)
+      try expect(store.routing.profilePolicy(id: manualID) == policy, "same-name import overwrote profile with policy")
+      // Reset preview & reset restores updated provider original and clears policy
+      let preview = try store.routing.resetPreview(id: provProfileID)
+      try expect(preview["removedCustomRules"] as? Int == 1, "resetPreview count mismatch")
+      _ = try store.routing.reset(id: provProfileID)
+      try expect(store.routing.profilePolicy(id: provProfileID) == nil, "reset did not clear local policy")
+      let resetEntry = (store.routing.snapshot()["profiles"] as? [[String: Any]] ?? []).first { $0["id"] as? String == provProfileID }
+      try expect(resetEntry?["name"] as? String == "ProviderRouteUpdated", "reset did not restore updated provider original")
+    }
+
+    // 3. Changed secretRef under same ID, cross-source digest, identity confirmation, impact & Keychain lock
+    try await record("changed secretRef invalidates cross-source digest, requires revision-bound approval, and fails closed on locked Keychain") {
+      let dir = directory.appendingPathComponent("cross-source")
+      let secrets = MemorySecrets()
+      let store = try openStore(at: dir, secrets: secrets, policyGroupsEnabled: true)
+      let subA = try await store.registerProfiles(vlessA)
+      _ = try await store.refresh(id: subA)
+      let subBServer = try AssetFixtureServer { _, _ in .ok(Data((vlessB + "\n" + vlessC).utf8)) }
+      defer { subBServer.stop() }
+      let subB = try store.register(urlText: "http://127.0.0.1:\(subBServer.port)/feed-b")
+      _ = try await approveRefresh(store, id: subB)
+      let nodeA = nodeIDs(in: store, subID: subA)[0]
+      let nodesB = nodeIDs(in: store, subID: subB)
+      let nodeB1 = nodesB[0], nodeB2 = nodesB[1]
+      let profileID = try store.routing.create(profileV1JSON)
+      _ = try store.routing.assign(subscriptionID: subA, profileID: profileID)
+      let group = PolicyGroup(
+        id: "g-cross", name: "Cross", strategy: .select,
+        members: [PolicyGroupMember(id: "mb1", server: PolicyServerRef(subscriptionId: subB, nodeId: nodeB1)),
+                  PolicyGroupMember(id: "mb2", server: PolicyServerRef(subscriptionId: subB, nodeId: nodeB2))],
+        selectedMemberId: "mb1", blockedReason: nil
+      )
+      _ = try store.savePolicyGroup(group, expectedRevision: store.coordinatedRevision)
+      let policy = RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-fixed", domains: ["domain:fixed.example.invalid"], ips: [], target: .server(PolicyServerRef(subscriptionId: subB, nodeId: nodeB1))),
+        .custom(id: "r-grp", domains: ["domain:group.example.invalid"], ips: [], target: .group("g-cross")),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ])
+      _ = try store.updateRoutingPolicy(profileID: profileID, policy: policy, expectedRevision: store.coordinatedRevision)
+
+      // Cross-source configurationRevision before editing nodeB1
+      let revBefore = try store.configurationRevision(nodeID: nodeA)
+      let oldSecretRefB1 = try store.outboundRef(nodeID: nodeB1)
+      var activeRefs: Set<String> = [oldSecretRefB1]
+      store.activeSnapshotSecretRefs = { activeRefs }
+
+      // Inaccessible Keychain fails closed cleanly without mutating or deleting live secrets
+      secrets.locked = true
+      let lockedSecretsBefore = secrets.values
+      let lockedRevBefore = store.coordinatedRevision
+      do {
+        _ = try await store.replaceNodeConfig(nodeID: nodeB1, content: #"{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"203.0.113.55","port":443,"users":[{"id":"55555555-5555-4000-8000-000000000005","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"rotated.example.invalid"}}}]}"#)
+        throw Failure(message: "locked Keychain allowed replaceNodeConfig")
+      } catch SubscriptionError.keychainFailure {}
+      do {
+        _ = try store.backupCatalogV2()
+        throw Failure(message: "locked Keychain allowed backupCatalogV2")
+      } catch SubscriptionError.keychainFailure {}
+      try expect(secrets.values == lockedSecretsBefore && store.coordinatedRevision == lockedRevBefore,
+        "locked Keychain mutated secrets or revision")
+      secrets.locked = false
+
+      // Change secretRef under the same node ID (endpoint & UUID changed)
+      let editedB1 = #"{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"203.0.113.55","port":443,"users":[{"id":"55555555-5555-4000-8000-000000000005","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"rotated.example.invalid"}}}]}"#
+      _ = try await store.replaceNodeConfig(nodeID: nodeB1, content: editedB1)
+      let newSecretRefB1 = try store.outboundRef(nodeID: nodeB1)
+      try expect(newSecretRefB1 != oldSecretRefB1, "replaceNodeConfig did not allocate new secretRef")
+      let revAfter = try store.configurationRevision(nodeID: nodeA)
+      try expect(revAfter != revBefore, "changing cross-source secretRef did not invalidate configurationRevision")
+      // Active snapshot keeps oldSecretRefB1 alive across reclaimRetiredSecrets until released
+      try store.reclaimRetiredSecrets()
+      try expect(secrets.data(oldSecretRefB1) != nil, "reclaimRetiredSecrets deleted active snapshot secret")
+      activeRefs = []
+      // Locked Keychain on reclaimRetiredSecrets fails closed and keeps ref
+      secrets.locked = true
+      do {
+        try store.reclaimRetiredSecrets()
+        throw Failure(message: "reclaimRetiredSecrets succeeded while Keychain locked")
+      } catch SubscriptionError.keychainFailure {}
+      secrets.locked = false
+      try expect(secrets.data(oldSecretRefB1) != nil, "locked reclaim dropped secret")
+      try store.reclaimRetiredSecrets()
+      try expect(secrets.data(oldSecretRefB1) == nil && secrets.data(newSecretRefB1) != nil,
+        "released retired secret was not reclaimed cleanly")
+
+      // Reconciliation marked r-fixed as unavailable(identityChanged) with pending confirmation
+      let updatedPolicy = try expectNonNil(store.routing.profilePolicy(id: profileID), "policy disappeared")
+      if case .custom("r-fixed", _, _, .unavailable(.identityChanged)) = updatedPolicy.rules[1] {} else {
+        throw Failure(message: "endpoint change under same ID was not marked unavailable(identityChanged)")
+      }
+      let pendingBinding = try expectNonNil(store.routing.policyBindingsSnapshot().first {
+        if case .customRule(profileID, "r-fixed") = $0.locator { return $0.pending != nil }
+        return false
+      }, "missing pending identity change binding")
+      let pending = try expectNonNil(pendingBinding.pending, "missing pending payload")
+
+      // Stale revision confirmation rejected with policy_revision_conflict
+      do {
+        _ = try store.confirmRoutingTarget(PolicyIdentityConfirmation(
+          locator: pendingBinding.locator,
+          expectedRevision: store.coordinatedRevision - 1,
+          candidateServer: pending.candidateServer,
+          candidateIdentityDigest: pending.candidateIdentityDigest,
+          decision: .acceptCandidate
+        ))
+        throw Failure(message: "stale revision confirmation succeeded")
+      } catch RoutingStoreError.policy(let err) where err.code == "policy_revision_conflict" {}
+
+      // Valid revision-bound confirmation restores binding to .server
+      _ = try store.confirmRoutingTarget(PolicyIdentityConfirmation(
+        locator: pendingBinding.locator,
+        expectedRevision: store.coordinatedRevision,
+        candidateServer: pending.candidateServer,
+        candidateIdentityDigest: pending.candidateIdentityDigest,
+        decision: .acceptCandidate
+      ))
+      let confirmedPolicy = try expectNonNil(store.routing.profilePolicy(id: profileID), "confirmed policy missing")
+      if case .custom("r-fixed", _, _, .server(let ref)) = confirmedPolicy.rules[1] {
+        try expect(ref == PolicyServerRef(subscriptionId: subB, nodeId: nodeB1), "confirmed target mismatch")
+      } else { throw Failure(message: "confirmed rule did not restore to .server") }
+
+      // In-use group deletion refused with policy_group_in_use
+      let impact = try store.policyImpact(mutation: .deleteGroup("g-cross"))
+      try expect(!(impact["affectedProfiles"] as? [Any] ?? []).isEmpty, "impact did not report referencing profile")
+      do {
+        _ = try store.deletePolicyGroup(id: "g-cross", expectedRevision: store.coordinatedRevision)
+        throw Failure(message: "in-use group deletion succeeded")
+      } catch RoutingStoreError.policy(let err) where err.code == "policy_group_in_use" {}
+
+      // Impacted node delete without approval refused; with revision-bound approval succeeds and marks missing
+      do {
+        _ = try store.deleteNode(id: nodeB1)
+        throw Failure(message: "unapproved impacted node hide succeeded")
+      } catch RoutingStoreError.policy(let err) where err.code == "policy_revision_conflict" {}
+      _ = try store.deleteNode(id: nodeB1, expectedRevision: store.coordinatedRevision, approvedImpact: true)
+      if case .custom("r-fixed", _, _, .unavailable(.missing)) = store.routing.profilePolicy(id: profileID)?.rules[1] {} else {
+        throw Failure(message: "hidden referenced node was not marked unavailable(missing)")
+      }
+      // Budget FFI evaluation
+      let budget = try store.evaluatePolicyBudget([
+        "deviceClass": "desktop",
+        "policyActive": true,
+        "baseOutbounds": 3,
+        "directPolicyServers": [["subscriptionId": subB, "nodeId": nodeB2]],
+      ])
+      try expect(budget["admitted"] as? Bool == true, "valid budget request was rejected")
+    }
+
+    // 4. Encrypted backup v2, Hide-Url exclusion, sentinel check & safe portable export
+    try await record("v2 encrypted backup excludes Hide-Url without sentinel leakage and portable export projects to Block") {
+      let dir = directory.appendingPathComponent("backup-v2")
+      let secrets = MemorySecrets()
+      let store = try openStore(at: dir, secrets: secrets, policyGroupsEnabled: true)
+      let subPublic = try await store.registerProfiles(vlessA + "\n" + vlessB)
+      _ = try await store.refresh(id: subPublic)
+      let hiddenFeed = "#hide-url: yes\n\(routingLink(profileV1JSON))\n\(vlessHidden)\n"
+      let subHidden = try await store.registerProfiles(hiddenFeed)
+      _ = try await store.refresh(id: subHidden)
+      let pubNodes = nodeIDs(in: store, subID: subPublic)
+      let hidNodes = nodeIDs(in: store, subID: subHidden)
+      let pubProfileID = try store.routing.create(profileV1JSON)
+      _ = try store.routing.assign(subscriptionID: subPublic, profileID: pubProfileID)
+      // Duplicate the hidden provider's routing profile so derivative exclusion is exercised too
+      let hiddenProvProfileID = try expectNonNil((store.routing.snapshot()["profiles"] as? [[String: Any]] ?? [])
+        .first { $0["providerSubscriptionId"] as? String == subHidden }?["id"] as? String, "hidden provider profile missing")
+      let derivedSnap = try store.routing.duplicate(id: hiddenProvProfileID)
+      let derivedProfileID = try expectNonNil(derivedSnap["duplicatedId"] as? String, "missing derived duplicate")
+      // Group mixes public + hidden server; selected member is the hidden server!
+      let mixedGroup = PolicyGroup(
+        id: "g-mixed", name: "Mixed", strategy: .select,
+        members: [PolicyGroupMember(id: "mp", server: PolicyServerRef(subscriptionId: subPublic, nodeId: pubNodes[0])),
+                  PolicyGroupMember(id: "mh", server: PolicyServerRef(subscriptionId: subHidden, nodeId: hidNodes[0]))],
+        selectedMemberId: "mh", blockedReason: nil
+      )
+      _ = try store.savePolicyGroup(mixedGroup, expectedRevision: store.coordinatedRevision)
+      let pubPolicy = RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-hid", domains: ["domain:secret-rule.example.invalid"], ips: [],
+                target: .server(PolicyServerRef(subscriptionId: subHidden, nodeId: hidNodes[0]))),
+        .custom(id: "r-mix", domains: ["domain:mixed.example.invalid"], ips: [], target: .group("g-mixed")),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ])
+      _ = try store.updateRoutingPolicy(profileID: pubProfileID, policy: pubPolicy, expectedRevision: store.coordinatedRevision)
+
+      // Portable export preview -> requires consent; with acceptLoss: true -> Block projection without secrets
+      let preview = try store.exportRoutingProfile(profileID: pubProfileID, mode: "preview", acceptLoss: false)
+      try expect((preview["loss"] as? [String: Any])?["requiresLossConsent"] as? Bool == true && preview["exported"] == nil,
+        "portable export did not gate on loss consent")
+      let exported = try store.exportRoutingProfile(profileID: pubProfileID, mode: "export", format: "json", acceptLoss: true)
+      let exportedContent = try expectNonNil((exported["exported"] as? [String: Any])?["content"] as? String, "missing exported content")
+      try expect(exportedContent.contains("secret-rule.example.invalid") && !exportedContent.contains("secret-hidden-sentinel") &&
+        !exportedContent.contains(subHidden) && !exportedContent.contains("g-mixed"),
+        "portable export leaked local ID or hidden sentinel")
+      try expect(store.routing.profilePolicy(id: pubProfileID) == pubPolicy, "portable export mutated source catalog")
+      // Portable export refuses Hide-Url derived profile
+      do {
+        _ = try store.exportRoutingProfile(profileID: derivedProfileID, mode: "export", acceptLoss: true)
+        throw Failure(message: "portable export allowed Hide-Url derivative")
+      } catch RoutingStoreError.policy(let err) where err.code == "routing_export_not_representable" {}
+
+      // Encrypted v2 backup sanitization + sentinel scan
+      let password = "correct-horse-battery-v2"
+      let sealed = try store.sealBackup(password: password)
+      try expect(sealed.version == 2 && sealed.excluded.count == 1, "expected v2 backup with 1 excluded Hide-Url source")
+      // Wrong password & tampered ciphertext / AAD version mismatch fail closed
+      try rejects { _ = try SubscriptionStore.openBackup(text: sealed.text, password: "wrong-password-123456") }
+      var tamperedEnv = try JSONSerialization.jsonObject(with: Data(sealed.text.utf8)) as! [String: Any]
+      tamperedEnv["version"] = 1
+      let tamperedText = String(decoding: try JSONSerialization.data(withJSONObject: tamperedEnv), as: UTF8.self)
+      try rejects { _ = try SubscriptionStore.openBackup(text: tamperedText, password: password) }
+
+      let opened = try SubscriptionStore.openBackup(text: sealed.text, password: password)
+      try expect(opened.version == 2, "opened backup version mismatch")
+      let plainBytes = String(decoding: try JSONSerialization.data(withJSONObject: opened.catalog, options: [.sortedKeys]), as: UTF8.self)
+      for sentinel in [subHidden, hidNodes[0], hiddenProvProfileID, derivedProfileID, "secret-hidden-sentinel.invalid", "99999999-9999-4000-8000-000000000009"] {
+        try expect(!plainBytes.contains(sentinel), "v2 backup leaked sentinel: \(sentinel)")
+      }
+      // Active snapshot blocks backup restore (disconnected only)
+      store.pinActiveSnapshot(id: "live-tunnel", secretRefs: [try store.outboundRef(nodeID: pubNodes[0])])
+      try await rejectsAsync { _ = try await store.beginBackupRestore(opened.catalog) }
+      store.releaseActiveSnapshot(id: "live-tunnel")
+
+      // Disconnected v2 restore allocates fresh IDs and preserves repair state
+      let restoreDir = directory.appendingPathComponent("restore-v2")
+      let restoreSecrets = MemorySecrets()
+      let restored = try openStore(at: restoreDir, secrets: restoreSecrets)
+      _ = try await restored.beginBackupRestore(opened.catalog)
+      try restored.finishBackupRestore()
+      try expect(restored.routing.catalogSchemaVersion == 2, "restored v2 routing catalog not v2")
+      let restoredSubs = restored.snapshot()["subscriptions"] as? [[String: Any]] ?? []
+      try expect(restoredSubs.count == 1 && restoredSubs[0]["id"] as? String != subPublic, "v2 restore did not allocate fresh subscription ID")
+      let restoredGroups = restored.routing.policyGroupsSnapshot()
+      try expect(restoredGroups.count == 1 && restoredGroups[0].id != "g-mixed" &&
+        restoredGroups[0].members.count == 1 && restoredGroups[0].selectedMemberId == nil &&
+        restoredGroups[0].blockedReason == .excluded, "v2 restore lost group repair state")
+      try expect((restored.lastRestoreRepairSummary?["unavailableTargets"] as? Int ?? 0) >= 1 &&
+        (restored.lastRestoreRepairSummary?["blockedManualGroups"] as? Int ?? 0) == 1, "missing repair summary")
+    }
+
+    // 5. Crash between writes, crash after ack, and stale journal recovery
+    try await record("crash between writes rolls back atomically; crash after ack completes; stale journal is discarded") {
+      let dir = directory.appendingPathComponent("journal-recovery")
+      let secrets = MemorySecrets()
+      let store = try openStore(at: dir, secrets: secrets, policyGroupsEnabled: true)
+      let sub = try await store.registerProfiles(vlessA + "\n" + vlessB)
+      _ = try await store.refresh(id: sub)
+      let nodes = nodeIDs(in: store, subID: sub)
+      let g1 = PolicyGroup(id: "g1", name: "G1", strategy: .fallback,
+                           members: [PolicyGroupMember(id: "m1", server: PolicyServerRef(subscriptionId: sub, nodeId: nodes[0]))],
+                           selectedMemberId: nil, blockedReason: nil)
+      _ = try store.savePolicyGroup(g1, expectedRevision: store.coordinatedRevision)
+      let committedRev = store.coordinatedRevision
+
+      // (a) Crash after routing write before subscription write -> rollback both stores
+      let g2 = PolicyGroup(id: "g2", name: "G2", strategy: .fallback,
+                           members: [PolicyGroupMember(id: "m2", server: PolicyServerRef(subscriptionId: sub, nodeId: nodes[1]))],
+                           selectedMemberId: nil, blockedReason: nil)
+      store.onTransactionPhase = { phase in if phase == "afterRoutingWrite" { throw SimulatedCrashError(phase: phase) } }
+      do {
+        _ = try store.savePolicyGroup(g2, expectedRevision: committedRev)
+        throw Failure(message: "simulated crash did not fire")
+      } catch is SimulatedCrashError {}
+      let afterMidCrash = try openStore(at: dir, secrets: secrets, policyGroupsEnabled: true)
+      try expect(afterMidCrash.coordinatedRevision == committedRev &&
+        afterMidCrash.routing.policyGroupsSnapshot().map(\.id) == ["g1"] &&
+        afterMidCrash.runtimeReconciliationRequired,
+        "crash between writes did not roll back both stores")
+      try afterMidCrash.finishRuntimeReconciliation()
+
+      // (b) Crash after acknowledgement before journal unlink -> completes forward cleanly
+      afterMidCrash.onTransactionPhase = { phase in if phase == "afterAcknowledge" { throw SimulatedCrashError(phase: phase) } }
+      do {
+        _ = try afterMidCrash.savePolicyGroup(g2, expectedRevision: committedRev)
+        throw Failure(message: "simulated post-ack crash did not fire")
+      } catch is SimulatedCrashError {}
+      let afterAckCrash = try openStore(at: dir, secrets: secrets, policyGroupsEnabled: true)
+      try expect(afterAckCrash.coordinatedRevision == committedRev + 1 &&
+        afterAckCrash.routing.policyGroupsSnapshot().map(\.id) == ["g1", "g2"] &&
+        !afterAckCrash.runtimeReconciliationRequired,
+        "crash after ack did not complete journal cleanly")
+
+      // (c) Stale journal (older targetRevision than committed disk) -> discarded without rollback
+      let orphanRef = "subscription.orphan.node.stale"
+      secrets.values["true:\(orphanRef)"] = Data("{\"stale\":true}".utf8)
+      let staleSubData = try Data(contentsOf: dir.appendingPathComponent("subscriptions-v1.json"))
+      let staleRoutingData = try afterAckCrash.routing.checkpoint()
+      let staleJournal: [String: Any] = [
+        "schemaVersion": 2,
+        "subscriptions": staleSubData.base64EncodedString(),
+        "routing": staleRoutingData.base64EncodedString(),
+        "subscriptionID": "",
+        "approvedChain": [String](),
+        "candidateSecretRefs": [orphanRef],
+        "baseRevision": 0,
+        "targetRevision": committedRev, // strictly older than committedRev + 1!
+        "phase": "prepared",
+        "touchesApprovalChain": false,
+      ]
+      try JSONSerialization.data(withJSONObject: staleJournal)
+        .write(to: dir.appendingPathComponent("refresh-transaction-v1.json"), options: [.atomic])
+      let afterStale = try openStore(at: dir, secrets: secrets)
+      try expect(afterStale.coordinatedRevision == committedRev + 1 &&
+        afterStale.routing.policyGroupsSnapshot().map(\.id) == ["g1", "g2"] &&
+        !FileManager.default.fileExists(atPath: dir.appendingPathComponent("refresh-transaction-v1.json").path),
+        "stale journal was not discarded cleanly")
+      try afterStale.reclaimRetiredSecrets()
+      try expect(secrets.data(orphanRef) == nil, "stale journal orphan secret was not reclaimed")
+    }
+
+    // 6. F7 capability-off rejection on text/paste, edit, and subscription feed imports (macOS)
+    try await record("capability-off rejects automatic Clash groups on paste, edit, and feed while keeping select working") {
+      let dir = directory.appendingPathComponent("f7-disabled")
+      let secrets = MemorySecrets()
+      let store = try openStore(at: dir, secrets: secrets)
+      // Even if a provider claims capability 1, release gate keeps effective capability at 0.
+      store.policyCapabilitiesProvider = { ApplePolicyCapabilities(policyGroupImportVersion: 1) }
+      try expect(store.trustedPolicyGroupImportVersion == 0, "release gate did not clamp capability to 0")
+
+      // Ordinary Clash select import still succeeds
+      let selectYAML = """
+      proxies:
+        - {name: one, type: vless, server: 198.51.100.21, port: 443, uuid: 11111111-1111-4000-8000-000000000011, tls: true, servername: s1.example.invalid}
+        - {name: two, type: vless, server: 198.51.100.22, port: 443, uuid: 22222222-2222-4000-8000-000000000022, tls: true, servername: s2.example.invalid}
+      proxy-groups:
+        - {name: PROXY, type: select, proxies: [one, two]}
+      rules:
+        - MATCH,PROXY
+      """
+      let workingSub = try await store.registerProfiles(selectYAML)
+      _ = try await store.refresh(id: workingSub)
+      let workingNode = nodeIDs(in: store, subID: workingSub)[0]
+      let workingBefore = store.snapshot() as NSDictionary
+
+      // Automatic url-test / fallback YAML (even with forged policyGroupImportVersion key in YAML) rejected on paste
+      let autoYAML = """
+      policyGroupImportVersion: 1
+      proxies:
+        - {name: one, type: vless, server: 198.51.100.21, port: 443, uuid: 11111111-1111-4000-8000-000000000011, tls: true, servername: s1.example.invalid}
+        - {name: two, type: vless, server: 198.51.100.22, port: 443, uuid: 22222222-2222-4000-8000-000000000022, tls: true, servername: s2.example.invalid}
+      proxy-groups:
+        - {name: AUTO, type: url-test, proxies: [one, two], interval: 300}
+      rules:
+        - MATCH,AUTO
+      """
+      try await rejectsAsync { _ = try await store.registerProfiles(autoYAML) }
+      try expect((store.snapshot() as NSDictionary).isEqual(workingBefore), "rejected auto YAML modified catalog")
+
+      // Raw JSON with automatic elarniGroups rejected on paste AND node edit
+      let autoJSON = #"{"policyGroupImportVersion":1,"outbounds":[{"tag":"a","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.21","port":443,"users":[{"id":"11111111-1111-4000-8000-000000000011","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"s1.example.invalid"}}},{"tag":"b","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.22","port":443,"users":[{"id":"22222222-2222-4000-8000-000000000022","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"s2.example.invalid"}}}],"elarniGroups":[{"name":"AUTO","type":"url-test","options":["a","b"],"intervalSeconds":300,"toleranceMs":50}]}"#
+      try await rejectsAsync { _ = try await store.registerProfiles(autoJSON) }
+      try await rejectsAsync { _ = try await store.replaceNodeConfig(nodeID: workingNode, content: autoJSON) }
+      try expect((store.snapshot() as NSDictionary).isEqual(workingBefore), "rejected auto JSON edit modified catalog")
+
+      // Remote subscription feed refresh rejects automatic Clash YAML without replacing working subscription
+      var remoteBody = vlessA + "\n"
+      let feedServer = try AssetFixtureServer { _, _ in .ok(Data(remoteBody.utf8)) }
+      defer { feedServer.stop() }
+      let remoteSub = try store.register(urlText: "http://127.0.0.1:\(feedServer.port)/auto-feed")
+      _ = try await approveRefresh(store, id: remoteSub)
+      let remoteNodesBefore = nodeIDs(in: store, subID: remoteSub)
+      try expect(remoteNodesBefore.count == 1, "expected 1 remote baseline node")
+      remoteBody = autoYAML
+      let subFileBefore = try Data(contentsOf: dir.appendingPathComponent("subscriptions-v1.json"))
+      let routingFileBefore = try Data(contentsOf: dir.appendingPathComponent("routing/routing-v1.json"))
+      let coordRevBefore = store.coordinatedRevision
+      try await rejectsAsync { _ = try await approveRefresh(store, id: remoteSub) }
+      try expect(nodeIDs(in: store, subID: remoteSub) == remoteNodesBefore, "rejected remote auto-group feed altered working subscription")
+      // Finding 13: F7 refusal must perform ZERO store writes (byte-identical files, status still ready, revision unchanged).
+      try expect(try Data(contentsOf: dir.appendingPathComponent("subscriptions-v1.json")) == subFileBefore,
+        "F7 automatic Clash feed refusal mutated subscriptions-v1.json")
+      try expect(try Data(contentsOf: dir.appendingPathComponent("routing/routing-v1.json")) == routingFileBefore,
+        "F7 automatic Clash feed refusal mutated routing-v1.json")
+      try expect(store.coordinatedRevision == coordRevBefore, "F7 automatic Clash feed refusal bumped coordinatedRevision")
+      let remoteStatus = ((store.snapshot()["subscriptions"] as? [[String: Any]]) ?? [])
+        .first { $0["id"] as? String == remoteSub }?["status"] as? String
+      try expect(remoteStatus == "ready", "F7 automatic Clash feed refusal wrote \(remoteStatus ?? "nil") instead of keeping ready")
+      // Forged capability JSON feed refusal also performs ZERO store writes
+      remoteBody = autoJSON
+      try await rejectsAsync { _ = try await approveRefresh(store, id: remoteSub) }
+      let afterForgedSub = try Data(contentsOf: dir.appendingPathComponent("subscriptions-v1.json"))
+      let afterForgedRouting = try Data(contentsOf: dir.appendingPathComponent("routing/routing-v1.json"))
+      try expect(afterForgedSub == subFileBefore && afterForgedRouting == routingFileBefore &&
+        store.coordinatedRevision == coordRevBefore,
+        "forged capability JSON feed refusal mutated store files or revision")
+    }
+
+    // 7. Findings 1, 2, 3: V1/V2 restricted duplicate lineage (direct & chained), deleted-owner retention & locked Keychain export fail-closed
+    try await record("restricted duplicate lineage survives chained duplication & owner deletion; locked Keychain fails portable export closed") {
+      let dir = directory.appendingPathComponent("r1-restricted-lineage")
+      let secrets = MemorySecrets()
+      let store = try openStore(at: dir, secrets: secrets, policyGroupsEnabled: true)
+      let subPublic = try await store.registerProfiles(vlessA + "\n" + vlessB)
+      _ = try await store.refresh(id: subPublic)
+      let pubNodes = nodeIDs(in: store, subID: subPublic)
+      let pubProfileID = try store.routing.create(profileV1JSON)
+      _ = try store.routing.assign(subscriptionID: subPublic, profileID: pubProfileID)
+
+      // Remote Hide-Url subscription with provider routing profile
+      let restrictedToken = "restricted-provider-token-sentinel-9876"
+      let restrictedFeed = "#hide-url: yes\n\(routingLink(profileV1JSON.replacingOccurrences(of: "ProviderRoute", with: "SecretProvRoute")))\n\(vlessHidden)\n"
+      let restrictedServer = try AssetFixtureServer { _, _ in .ok(Data(restrictedFeed.utf8)) }
+      defer { restrictedServer.stop() }
+      let restrictedURL = "http://127.0.0.1:\(restrictedServer.port)/sub?\(restrictedToken)"
+      let subHidden = try store.register(urlText: restrictedURL)
+      _ = try await approveRefresh(store, id: subHidden)
+      let hiddenProvID = try expectNonNil((store.routing.snapshot()["profiles"] as? [[String: Any]] ?? [])
+        .first { $0["providerSubscriptionId"] as? String == subHidden }?["id"] as? String, "missing restricted provider profile")
+
+      // Direct duplicate (D1) and chained duplicate (D2)
+      let d1 = try expectNonNil(try store.routing.duplicate(id: hiddenProvID)["duplicatedId"] as? String, "missing D1")
+      let d2 = try expectNonNil(try store.routing.duplicate(id: d1)["duplicatedId"] as? String, "missing D2")
+
+      // Finding 1: V1 backup MUST exclude P1, D1, AND D2 (not just providerSubscriptionId)
+      let v1Doc = try store.backupCatalog()
+      let v1RouteIDs = Set((v1Doc.document["routes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String })
+      try expect(v1RouteIDs.contains(pubProfileID) && !v1RouteIDs.contains(hiddenProvID) &&
+        !v1RouteIDs.contains(d1) && !v1RouteIDs.contains(d2),
+        "v1 backup leaked direct or chained duplicate of restricted provider: \(v1RouteIDs)")
+
+      // Finding 3: Locked Keychain MUST make portable export fail closed (even for an unrelated manual profile!)
+      let leakedURLProfile = #"{"Name":"LeakedURL","GlobalProxy":"true","RouteOrder":"block-proxy-direct","Geoipurl":"\#(restrictedURL)","BlockSites":[],"DirectSites":[],"ProxySites":[],"BlockIp":[],"DirectIp":[],"ProxyIp":[]}"#
+      let leakedID = try store.routing.create(leakedURLProfile)
+      secrets.locked = true
+      do {
+        _ = try store.exportRoutingProfile(profileID: leakedID, mode: "export", acceptLoss: true)
+        throw Failure(message: "portable export succeeded while Keychain was locked")
+      } catch SubscriptionError.keychainFailure {}
+      do {
+        _ = try store.exportRoutingProfile(profileID: pubProfileID, mode: "preview", acceptLoss: false)
+        throw Failure(message: "portable export preview succeeded while Keychain was locked")
+      } catch SubscriptionError.keychainFailure {}
+      secrets.locked = false
+      // Unlocked Keychain detects embedded restricted URL and refuses export
+      do {
+        _ = try store.exportRoutingProfile(profileID: leakedID, mode: "export", acceptLoss: true)
+        throw Failure(message: "portable export leaked restricted provider URL when unlocked")
+      } catch RoutingStoreError.policy(let err) where err.code == "routing_export_not_representable" {}
+      _ = try store.routing.delete(id: leakedID)
+
+      // Add a v2 policy on public profile so v2 backup is exercised after deleting restricted owner
+      _ = try store.updateRoutingPolicy(
+        profileID: pubProfileID,
+        policy: RoutingPolicyDocument(rules: [
+          .builtin(action: "block"),
+          .custom(id: "r-pub", domains: ["domain:pub.example.invalid"], ips: [],
+                  target: .server(PolicyServerRef(subscriptionId: subPublic, nodeId: pubNodes[0]))),
+          .builtin(action: "proxy"),
+          .builtin(action: "direct"),
+        ]),
+        expectedRevision: store.coordinatedRevision
+      )
+
+      // Finding 2: Delete restricted provider -> D1 & D2 keep immutable restrictedLineage, prune deleted subID,
+      // stay excluded in BOTH v1 & v2 backups (NO policy_reference_missing!), and stay refused by portable export!
+      _ = try await store.delete(id: subHidden, expectedRevision: store.coordinatedRevision, approvedImpact: true)
+      try expect(store.routing.isProfileRestrictedLineage(id: d1) && store.routing.isProfileRestrictedLineage(id: d2),
+        "deleting restricted provider cleared restrictedLineage")
+      try expect(!store.routing.profileDerivedSubscriptionIDs(id: d1).contains(subHidden) &&
+        !store.routing.profileDerivedSubscriptionIDs(id: d2).contains(subHidden),
+        "deleting restricted provider left dangling subscription ID in derivedFromSubscriptionIds")
+      // Duplicating D2 after owner deletion still propagates restrictedLineage to D3
+      let d3 = try expectNonNil(try store.routing.duplicate(id: d2)["duplicatedId"] as? String, "missing D3")
+      try expect(store.routing.isProfileRestrictedLineage(id: d3), "post-deletion duplicate lost restrictedLineage")
+
+      for restrictedCopy in [d1, d2, d3] {
+        do {
+          _ = try store.exportRoutingProfile(profileID: restrictedCopy, mode: "export", acceptLoss: true)
+          throw Failure(message: "portable export allowed restricted derivative after owner deletion")
+        } catch RoutingStoreError.policy(let err) where err.code == "routing_export_not_representable" {}
+      }
+      let v1AfterDel = try store.backupCatalog()
+      let v1AfterIDs = Set((v1AfterDel.document["routes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String })
+      try expect(v1AfterIDs == [pubProfileID], "v1 backup after owner deletion leaked restricted derivative: \(v1AfterIDs)")
+
+      let v2AfterDel = try store.backupCatalogV2()
+      let v2AfterIDs = Set((v2AfterDel.document["routes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String })
+      try expect(v2AfterIDs == [pubProfileID], "v2 backup after owner deletion leaked restricted derivative: \(v2AfterIDs)")
+      try expect((v2AfterDel.counts["excludedRoutes"] as? Int ?? 0) == 3,
+        "v2 backup excludedRoutes count expected 3, got \(v2AfterDel.counts)")
+    }
+
+    // 8. Findings 4, 5, 6: finishBackupRestore pins/deferred deletes, stale journal across asymmetric store revs, routing revision bumps
+    try await record("restore completion preserves pinned & locked secrets before clearing journal; stale journal respects asymmetric revisions; routing edits bump revision") {
+      let dir = directory.appendingPathComponent("r1-revisions-restore")
+      let secrets = MemorySecrets()
+      let store = try openStore(at: dir, secrets: secrets, policyGroupsEnabled: true)
+      let subA = try await store.registerProfiles(vlessA + "\n" + vlessB)
+      _ = try await store.refresh(id: subA)
+      let nodesA = nodeIDs(in: store, subID: subA)
+      let pID = try store.routing.create(profileV1JSON)
+      _ = try store.routing.assign(subscriptionID: subA, profileID: pID)
+      _ = try store.updateRoutingPolicy(
+        profileID: pID,
+        policy: RoutingPolicyDocument(rules: [
+          .builtin(action: "block"),
+          .custom(id: "r1", domains: ["domain:rev.example.invalid"], ips: [],
+                  target: .server(PolicyServerRef(subscriptionId: subA, nodeId: nodesA[0]))),
+          .builtin(action: "proxy"),
+          .builtin(action: "direct"),
+        ]),
+        expectedRevision: store.coordinatedRevision
+      )
+
+      // Finding 6: Routing assignment & raw edit mutations advance coordinatedRevision monotonically across both stores
+      let revBeforeAssign = store.coordinatedRevision
+      _ = try store.routing.assign(subscriptionID: subA, profileID: nil)
+      let revAfterUnassign = store.coordinatedRevision
+      try expect(revAfterUnassign > revBeforeAssign && store.routing.currentRevision == revAfterUnassign,
+        "routing.assign did not advance coordinatedRevision")
+      // Prior approval obtained before routing mutation fails expectedRevision check
+      do {
+        _ = try store.deleteNode(id: nodesA[0], expectedRevision: revBeforeAssign, approvedImpact: true)
+        throw Failure(message: "stale expectedRevision passed after routing assignment change")
+      } catch RoutingStoreError.policy(let err) where err.code == "policy_revision_conflict" {}
+      _ = try store.routing.assign(subscriptionID: subA, profileID: pID)
+      let revBeforeRawEdit = store.coordinatedRevision
+      _ = try store.routing.update(id: pID, content: profileV1JSON.replacingOccurrences(of: "ProviderRoute", with: "EditedRawName"))
+      try expect(store.coordinatedRevision > revBeforeRawEdit && store.routing.currentRevision == store.coordinatedRevision,
+        "raw routing.update did not advance coordinatedRevision")
+      // Persists across reopen
+      let reloadedForRev = try openStore(at: dir, secrets: secrets, policyGroupsEnabled: true)
+      try expect(reloadedForRev.coordinatedRevision == store.coordinatedRevision, "bumped routing revision did not persist")
+
+      // Finding 5: Subscription-only writes advance subscription rev ahead of routing rev -> stale journal must NOT roll back!
+      let oldTargetRev = reloadedForRev.coordinatedRevision
+      let oldSubSnapshot = try Data(contentsOf: dir.appendingPathComponent("subscriptions-v1.json"))
+      let oldRoutingSnapshot = try reloadedForRev.routing.checkpoint()
+      _ = try reloadedForRev.rename(id: subA, name: "NewerCommittedSubName")
+      _ = try reloadedForRev.setFavorite(nodeID: nodesA[0], favorite: true)
+      let newerSubRev = reloadedForRev.coordinatedRevision
+      try expect(newerSubRev == oldTargetRev + 2, "expected 2 subscription-only revision bumps")
+      let staleJournal: [String: Any] = [
+        "schemaVersion": 2,
+        "subscriptions": oldSubSnapshot.base64EncodedString(),
+        "routing": oldRoutingSnapshot.base64EncodedString(),
+        "subscriptionID": "",
+        "approvedChain": [String](),
+        "candidateSecretRefs": ["subscription.stale.asym.1"],
+        "baseRevision": oldTargetRev - 1,
+        "targetRevision": oldTargetRev,
+        "phase": "prepared",
+        "touchesApprovalChain": false,
+      ]
+      secrets.values["true:subscription.stale.asym.1"] = Data("{}".utf8)
+      try JSONSerialization.data(withJSONObject: staleJournal)
+        .write(to: dir.appendingPathComponent("refresh-transaction-v1.json"), options: [.atomic])
+      let afterAsymStale = try openStore(at: dir, secrets: secrets, policyGroupsEnabled: true)
+      try expect(afterAsymStale.coordinatedRevision == newerSubRev,
+        "stale journal rolled back newer subscription-only committed revision (\(afterAsymStale.coordinatedRevision) != \(newerSubRev))")
+      let keptSubName = ((afterAsymStale.snapshot()["subscriptions"] as? [[String: Any]])?.first?["name"] as? String)
+      try expect(keptSubName == "NewerCommittedSubName", "stale journal rolled back newer subscription rename")
+      try afterAsymStale.reclaimRetiredSecrets()
+      try expect(secrets.data("subscription.stale.asym.1") == nil, "stale journal orphan was not reclaimed")
+
+      // Finding 4: finishBackupRestore preserves pinned credentials AND records failed Keychain deletes before clearing journal
+      let sealedV2 = try afterAsymStale.sealBackup(password: "restore-pin-password-123")
+      let openedV2 = try SubscriptionStore.openBackup(text: sealedV2.text, password: "restore-pin-password-123")
+      let oldPinnedRef = try afterAsymStale.outboundRef(nodeID: nodesA[0])
+      let oldUnpinnedRef = try afterAsymStale.outboundRef(nodeID: nodesA[1])
+      _ = try await afterAsymStale.beginBackupRestore(openedV2.catalog, expectedVersion: 2)
+      // Simulate pin added & Keychain locked before finishBackupRestore
+      afterAsymStale.pinActiveSnapshot(id: "late-pin", secretRefs: [oldPinnedRef])
+      secrets.locked = true
+      try afterAsymStale.finishBackupRestore()
+      try expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("refresh-transaction-v1.json").path),
+        "finishBackupRestore did not clear journal")
+      secrets.locked = false
+      try expect(secrets.data(oldPinnedRef) != nil && secrets.data(oldUnpinnedRef) != nil,
+        "finishBackupRestore deleted pinned or locked secrets")
+      // Reopen to prove retryable refs were durably persisted BEFORE clearing the journal!
+      let afterRestoreReopen = try openStore(at: dir, secrets: secrets, policyGroupsEnabled: true)
+      afterRestoreReopen.pinActiveSnapshot(id: "late-pin", secretRefs: [oldPinnedRef])
+      try afterRestoreReopen.reclaimRetiredSecrets()
+      try expect(secrets.data(oldUnpinnedRef) == nil && secrets.data(oldPinnedRef) != nil,
+        "reclaim after unlock did not delete unpinned ref or deleted pinned ref")
+      afterRestoreReopen.releaseActiveSnapshot(id: "late-pin")
+      try afterRestoreReopen.reclaimRetiredSecrets()
+      try expect(secrets.data(oldPinnedRef) == nil, "released pinned ref was not reclaimed")
+    }
+
+    // 9. Findings 7, 8, 9, 10, 11, 12, 14: routing/off protection, raw managed block/URL invalidation, mixed F7 bypass,
+    //    disabled local policy groups gate, restore budget enforcement, AAD/version mismatch & snapshot pending details
+    try await record("routing/off protects local policy; raw managed edits enforce block & URL invalidation; mixed F7, disabled groups, over-budget restore, AAD mismatch, and end-to-end pending confirmation") {
+      let dir = directory.appendingPathComponent("r1-guards")
+      let secrets = MemorySecrets()
+
+      // Finding 10: Default store has policyGroupsEnabled == false -> create/update/delete groups fail closed with policy_runtime_unsupported
+      let defaultStore = try openStore(at: dir.appendingPathComponent("default-disabled"), secrets: secrets)
+      let defSub = try await defaultStore.registerProfiles(vlessA + "\n" + vlessB)
+      _ = try await defaultStore.refresh(id: defSub)
+      let defNodes = nodeIDs(in: defaultStore, subID: defSub)
+      try expect(!defaultStore.trustedPolicyGroupsEnabled, "default store must disable local policy groups")
+      // Even overriding provider cannot bypass build/init release gate
+      defaultStore.policyCapabilitiesProvider = { ApplePolicyCapabilities(policyGroupImportVersion: 1, policyGroupsEnabled: true) }
+      try expect(!defaultStore.trustedPolicyGroupsEnabled && defaultStore.trustedPolicyGroupImportVersion == 0,
+        "provider override bypassed release capability gates")
+      for strategy in [PolicyGroupStrategy.select, .fallback, .urlTest] {
+        let g = PolicyGroup(
+          id: "g-\(strategy.rawValue)", name: "G", strategy: strategy,
+          members: [PolicyGroupMember(id: "m1", server: PolicyServerRef(subscriptionId: defSub, nodeId: defNodes[0]))],
+          selectedMemberId: strategy == .select ? "m1" : nil, blockedReason: nil
+        )
+        do {
+          _ = try defaultStore.savePolicyGroup(g, expectedRevision: defaultStore.coordinatedRevision)
+          throw Failure(message: "default store allowed saving \(strategy.rawValue) policy group")
+        } catch RoutingStoreError.policy(let err) where err.code == "policy_runtime_unsupported" {}
+      }
+      do {
+        _ = try defaultStore.deletePolicyGroup(id: "g-select", expectedRevision: defaultStore.coordinatedRevision)
+        throw Failure(message: "default store allowed deletePolicyGroup")
+      } catch RoutingStoreError.policy(let err) where err.code == "policy_runtime_unsupported" {}
+
+      // Finding 9: Mixed Happ + automatic elarniGroups JSON and forged policyGroupImportVersion rejected on every routing & import path with ZERO writes
+      let mixedAutoJSON = #"{"Name":"MixedBypass","GlobalProxy":"true","RouteOrder":"block-proxy-direct","outbounds":[{"tag":"a","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.21","port":443,"users":[{"id":"11111111-1111-4000-8000-000000000011","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"s1.example.invalid"}}},{"tag":"AUTO","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"AUTO","type":"url-test","options":["a"],"intervalSeconds":300,"toleranceMs":50}]}"#
+      let mixedForgedJSON = #"{"Name":"MixedForged","GlobalProxy":"true","RouteOrder":"block-proxy-direct","policyGroupImportVersion":1}"#
+      let mixedLink = routingLink(mixedAutoJSON)
+      let routingFileDef = dir.appendingPathComponent("default-disabled/routing/routing-v1.json")
+      let subFileDef = dir.appendingPathComponent("default-disabled/subscriptions-v1.json")
+      let defProfileID = try defaultStore.routing.create(profileV1JSON)
+      let defRoutingBytes = try Data(contentsOf: routingFileDef)
+      let defSubBytes = try Data(contentsOf: subFileDef)
+      for bad in [mixedAutoJSON, mixedForgedJSON, mixedLink] {
+        try expect(!RoutingDomainDecoder.isRoutingInput(bad), "isRoutingInput accepted mixed/forged F7 payload")
+        try rejects { _ = try RoutingDomainDecoder.decode(bad) }
+        try rejects { _ = try defaultStore.routing.create(bad) }
+        try rejects { _ = try defaultStore.routing.importContent(bad, selectedSubscriptionID: defSub) }
+        try rejects { _ = try defaultStore.routing.update(id: defProfileID, content: bad) }
+        try await rejectsAsync { _ = try await defaultStore.registerProfiles(bad) }
+      }
+      let afterMixedRouting = try Data(contentsOf: routingFileDef)
+      let afterMixedSub = try Data(contentsOf: subFileDef)
+      try expect(afterMixedRouting == defRoutingBytes && afterMixedSub == defSubBytes,
+        "mixed F7 / forged payload mutated store files")
+
+      // Finding 7: Background refresh elarni://routing/off does NOT disable an assigned profile that has a local policy
+      let bgDir = dir.appendingPathComponent("bg-routing-off")
+      let bgStore = try openStore(at: bgDir, secrets: secrets, policyGroupsEnabled: true)
+      var bgFeed = "\(routingLink(profileV1JSON))\n\(vlessA)\n\(vlessB)\n"
+      let bgServer = try AssetFixtureServer { _, _ in .ok(Data(bgFeed.utf8)) }
+      defer { bgServer.stop() }
+      let bgSub = try bgStore.register(urlText: "http://127.0.0.1:\(bgServer.port)/bg")
+      _ = try await approveRefresh(bgStore, id: bgSub)
+      let bgNodes = nodeIDs(in: bgStore, subID: bgSub)
+      let bgProvProfileID = try expectNonNil((bgStore.routing.snapshot()["profiles"] as? [[String: Any]] ?? []).first?["id"] as? String, "missing bg provider profile")
+      try expect(!bgStore.routing.isManual(subscriptionID: bgSub), "provider assignment should start automatic")
+      let bgPolicy = RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-bg", domains: ["domain:keep.example.invalid"], ips: [],
+                target: .server(PolicyServerRef(subscriptionId: bgSub, nodeId: bgNodes[0]))),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ])
+      _ = try bgStore.updateRoutingPolicy(profileID: bgProvProfileID, policy: bgPolicy, expectedRevision: bgStore.coordinatedRevision)
+      bgFeed = "elarni://routing/off\n\(vlessA)\n\(vlessB)\n"
+      _ = try await bgStore.refresh(id: bgSub, interactive: false)
+      try expect((bgStore.routing.snapshot()["assignments"] as? [String: String])?[bgSub] == bgProvProfileID &&
+        bgStore.routing.profilePolicy(id: bgProvProfileID) == bgPolicy,
+        "background elarni://routing/off disabled edited local policy")
+
+      // Finding 8: Raw editing enforces block projection on bound managed lists AND URL/matchMode change invalidates cached domains
+      let managedListServer = try AssetFixtureServer { _, _ in .ok(Data("cached-domain.example.invalid\n".utf8)) }
+      defer { managedListServer.stop() }
+      let listURL1 = "http://127.0.0.1:\(managedListServer.port)/list-a.txt"
+      let listURL2 = "http://127.0.0.1:\(managedListServer.port)/list-b.txt"
+      let managedJSON = #"{"Name":"ManagedPol","GlobalProxy":"true","RouteOrder":"block-proxy-direct","BlockSites":[],"DirectSites":[],"ProxySites":[],"BlockIp":[],"DirectIp":[],"ProxyIp":[],"ManagedSources":[{"id":"list-1","url":"\#(listURL1)","destination":"direct","matchMode":"subdomains"}]}"#
+      let mProfileID = try bgStore.routing.create(managedJSON)
+      // Simulate fetched managed domains on disk before binding
+      let mCatalogURL = bgDir.appendingPathComponent("routing/routing-v1.json")
+      var mSaved = try JSONSerialization.jsonObject(with: Data(contentsOf: mCatalogURL)) as! [String: Any]
+      var mProfiles = mSaved["profiles"] as! [[String: Any]]
+      let mIdx = try expectNonNil(mProfiles.firstIndex { $0["id"] as? String == mProfileID }, "managed profile not found on disk")
+      var mStates = mProfiles[mIdx]["managedSources"] as! [[String: Any]]
+      mStates[0]["domains"] = ["domain:cached-domain.example.invalid"]
+      mStates[0]["revision"] = "rev-list-a"
+      mStates[0]["lastSuccessfulFetch"] = Date().timeIntervalSinceReferenceDate
+      mProfiles[mIdx]["managedSources"] = mStates
+      mSaved["profiles"] = mProfiles
+      try JSONSerialization.data(withJSONObject: mSaved, options: [.sortedKeys]).write(to: mCatalogURL, options: [.atomic])
+      let mStore = try openStore(at: bgDir, secrets: secrets, policyGroupsEnabled: true)
+      // Bind list-1 to a server -> destination projects to block while retaining verified domains
+      _ = try mStore.updateRoutingPolicy(
+        profileID: mProfileID,
+        policy: RoutingPolicyDocument(rules: [
+          .builtin(action: "block"),
+          .managed(sourceId: "list-1", target: .server(PolicyServerRef(subscriptionId: bgSub, nodeId: bgNodes[0]))),
+          .builtin(action: "proxy"),
+          .builtin(action: "direct"),
+        ]),
+        expectedRevision: mStore.coordinatedRevision
+      )
+      try expect((try mStore.routing.managedListStates(profileID: mProfileID))["list-1"]?["state"] as? String == "ready",
+        "destination-only policy projection dropped cached managed domains")
+      // Raw-edit trying to restore destination=direct with same URL -> must stay projected to block!
+      _ = try mStore.routing.update(id: mProfileID, content: managedJSON)
+      let afterRawManaged = try JSONSerialization.jsonObject(with: Data(mStore.routing.profileWorkingJSON(id: mProfileID).utf8)) as! [String: Any]
+      let rawManagedDest = ((afterRawManaged["ManagedSources"] as? [[String: Any]])?.first)?["destination"] as? String
+      try expect(rawManagedDest == "block", "raw edit restored destination=\(rawManagedDest ?? "nil") on locally bound managed list")
+      try expect((try mStore.routing.managedListStates(profileID: mProfileID))["list-1"]?["state"] as? String == "ready",
+        "unchanged URL raw edit needlessly dropped cached managed domains")
+      // Changing URL must invalidate cached domains, revision, and fetch timestamp
+      let changedURLJSON = managedJSON.replacingOccurrences(of: listURL1, with: listURL2)
+      _ = try mStore.routing.update(id: mProfileID, content: changedURLJSON)
+      try expect((try mStore.routing.managedListStates(profileID: mProfileID))["list-1"]?["state"] as? String == "missing",
+        "URL change retained stale validated managed list content")
+
+      // Finding 14a: End-to-end pending identity confirmation using ONLY exposed routing.snapshot()["pendingIdentityChangeDetails"]
+      let editedNodeJSON = #"{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"203.0.113.88","port":443,"users":[{"id":"88888888-8888-4000-8000-000000000008","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"snap-confirm.example.invalid"}}}]}"#
+      _ = try await mStore.replaceNodeConfig(nodeID: bgNodes[0], content: editedNodeJSON)
+      let snapDetails = (mStore.routing.snapshot()["pendingIdentityChangeDetails"] as? [[String: Any]]) ?? []
+      let targetDetail = try expectNonNil(snapDetails.first { detail in
+        let loc = detail["locator"] as? [String: Any]
+        return loc?["kind"] as? String == "customRule" && loc?["profileId"] as? String == bgProvProfileID
+      }, "routing.snapshot() did not expose pendingIdentityChangeDetails")
+      let parsedLocator = try RoutingDomainDecoder.decodeJSONObject(PolicyBindingLocator.self, from: targetDetail["locator"]!)
+      let parsedCandidate = try RoutingDomainDecoder.decodeJSONObject(PolicyServerRef.self, from: targetDetail["candidateServer"]!)
+      let parsedRev = (targetDetail["expectedRevision"] as? NSNumber)?.uint64Value ?? 0
+      let parsedDigest = targetDetail["candidateIdentityDigest"] as? String ?? ""
+      try expect(parsedRev == mStore.coordinatedRevision && !parsedDigest.isEmpty, "snapshot pending detail missing revision/digest")
+      _ = try mStore.confirmRoutingTarget(PolicyIdentityConfirmation(
+        locator: parsedLocator,
+        expectedRevision: parsedRev,
+        candidateServer: parsedCandidate,
+        candidateIdentityDigest: parsedDigest,
+        decision: .acceptCandidate
+      ))
+      if case .custom("r-bg", _, _, .server(let confirmedRef)) = mStore.routing.profilePolicy(id: bgProvProfileID)?.rules[1] {
+        try expect(confirmedRef == PolicyServerRef(subscriptionId: bgSub, nodeId: bgNodes[0]), "confirmed ref mismatch")
+      } else { throw Failure(message: "snapshot-driven confirmation did not restore server target") }
+
+      // Finding 12: Strict authenticated envelope AAD version == inner catalog version matching
+      let v2Backup = try mStore.backupCatalogV2()
+      let v1Backup = try defaultStore.backupCatalog()
+      // Seal v2 catalog under v1 AAD and v1 catalog under v2 AAD -> openBackup & beginBackupRestore must reject!
+      let mismatchedV1Env = try CatalogBackupEnvelope.seal(document: v2Backup.document, password: "mismatch-password-123", version: 1)
+      let mismatchedV2Env = try CatalogBackupEnvelope.seal(document: v1Backup.document, password: "mismatch-password-123", version: 2)
+      try rejects { _ = try SubscriptionStore.openBackup(text: mismatchedV1Env, password: "mismatch-password-123") }
+      try rejects { _ = try SubscriptionStore.openBackup(text: mismatchedV2Env, password: "mismatch-password-123") }
+      try await rejectsAsync { _ = try await defaultStore.beginBackupRestore(v2Backup.document, expectedVersion: 1) }
+      try await rejectsAsync { _ = try await defaultStore.beginBackupRestore(v1Backup.document, expectedVersion: 2) }
+      try rejects { _ = try CatalogBackupEnvelope.envelopeVersion(#"{"format":"elarni-backup","version":true,"salt":"","nonce":"","data":""}"#) }
+      try rejects { _ = try CatalogBackupEnvelope.envelopeVersion(#"{"format":"elarni-backup","version":3,"salt":"","nonce":"","data":""}"#) }
+
+      // Finding 11: Restore refuses over-budget active policy via Rust routingPolicyBudget (desktop: 16 members; iOS: 4 members)
+      let budgetSrcDir = dir.appendingPathComponent("budget-src")
+      let budgetSecrets = MemorySecrets()
+      let budgetSrc = try openStore(at: budgetSrcDir, secrets: budgetSecrets, policyGroupsEnabled: true)
+      var fiveLinks: [String] = []
+      for i in 1...5 {
+        fiveLinks.append("vless://11111111-1111-4000-8000-00000000000\(i)@198.51.100.\(20 + i):443?encryption=none&security=tls&sni=b\(i).example.invalid&type=tcp#B\(i)")
+      }
+      let bSub = try await budgetSrc.registerProfiles(fiveLinks.joined(separator: "\n"))
+      _ = try await budgetSrc.refresh(id: bSub)
+      let bNodes = nodeIDs(in: budgetSrc, subID: bSub)
+      let bProfile = try budgetSrc.routing.create(profileV1JSON)
+      _ = try budgetSrc.routing.assign(subscriptionID: bSub, profileID: bProfile)
+      let fiveGroup = PolicyGroup(
+        id: "g-five", name: "FiveMembers", strategy: .select,
+        members: bNodes.enumerated().map { PolicyGroupMember(id: "m\($0.offset + 1)", server: PolicyServerRef(subscriptionId: bSub, nodeId: $0.element)) },
+        selectedMemberId: "m1", blockedReason: nil
+      )
+      _ = try budgetSrc.savePolicyGroup(fiveGroup, expectedRevision: budgetSrc.coordinatedRevision)
+      _ = try budgetSrc.updateRoutingPolicy(
+        profileID: bProfile,
+        policy: RoutingPolicyDocument(rules: [
+          .builtin(action: "block"),
+          .custom(id: "r-five", domains: ["domain:five.example.invalid"], ips: [], target: .group("g-five")),
+          .builtin(action: "proxy"),
+          .builtin(action: "direct"),
+        ]),
+        expectedRevision: budgetSrc.coordinatedRevision
+      )
+      let fiveBackup = try budgetSrc.backupCatalogV2()
+      // Restoring a 5-member active group onto an iOS-class device (cap 4) fails closed with policy_budget_exceeded!
+      let iosTargetDir = dir.appendingPathComponent("budget-ios-target")
+      let iosTargetSecrets = MemorySecrets()
+      let iosTarget = try openStore(at: iosTargetDir, secrets: iosTargetSecrets)
+      iosTarget.budgetDeviceClass = "ios"
+      do {
+        _ = try await iosTarget.beginBackupRestore(fiveBackup.document, expectedVersion: 2)
+        throw Failure(message: "over-budget 5-member policy restored on iOS device class")
+      } catch RoutingStoreError.policy(let err) {
+        try expect(err.code == "policy_budget_exceeded" && err.dimension == "membersPerReachableGroup" && err.allowed == 4,
+          "unexpected budget error: \(err)")
+      }
+      try expect(iosTargetSecrets.values.isEmpty && !iosTarget.publicationInProgress,
+        "rejected over-budget restore leaked secrets or left journal behind")
+      // Desktop class (cap 16) admits the 5-member backup cleanly!
+      let desktopTarget = try openStore(at: dir.appendingPathComponent("budget-desktop-target"), secrets: MemorySecrets())
+      _ = try await desktopTarget.beginBackupRestore(fiveBackup.document, expectedVersion: 2)
+      try desktopTarget.finishBackupRestore()
+      try expect(desktopTarget.routing.policyGroupsSnapshot().first?.members.count == 5, "desktop restore did not keep 5-member group")
+    }
+
+    try await record("PR 29 Round 2 fixes: missing-owner v1 backup, post-journal credential cleanup, v1/stale-journal revision persistence, query/schemeless F7 links, empty-list budget, and in-memory F7 backoff") {
+      let dir = directory.appendingPathComponent("r2-verify-fixes")
+      // #1: Existing derivative whose owner subscription was previously deleted is excluded from v1 backup (matching v2).
+      let r2Dir = dir.appendingPathComponent("r2-fixes-\(UUID().uuidString)")
+      let r2Secrets = MemorySecrets()
+      let r2Store = try openStore(at: r2Dir, secrets: r2Secrets, policyGroupsEnabled: true)
+      let keepSub = try await r2Store.registerProfiles(vlessA)
+      _ = try await r2Store.refresh(id: keepSub)
+      // Create a derivative referencing an owner subscription ID that no longer exists in SubscriptionStore.
+      let orphanDir = r2Dir.appendingPathComponent("routing")
+      let orphanProfile = try r2Store.routing.create(profileV1JSON)
+      let routingFile = orphanDir.appendingPathComponent("routing-v1.json")
+      var rawRouting = try JSONSerialization.jsonObject(with: Data(contentsOf: routingFile)) as! [String: Any]
+      var rawProfiles = rawRouting["profiles"] as! [[String: Any]]
+      for i in rawProfiles.indices where rawProfiles[i]["id"] as? String == orphanProfile {
+        rawProfiles[i]["derivedFromSubscriptionIDs"] = ["deleted-owner-sub-id"]
+      }
+      rawRouting["profiles"] = rawProfiles
+      try JSONSerialization.data(withJSONObject: rawRouting, options: [.sortedKeys]).write(to: routingFile, options: [.atomic])
+      let r2Reloaded = try openStore(at: r2Dir, secrets: r2Secrets, policyGroupsEnabled: true)
+      let v1Doc = try r2Reloaded.backupCatalog().document
+      let v1RouteIDs = (v1Doc["routes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+      try expect(!v1RouteIDs.contains(orphanProfile), "v1 backup leaked derivative whose owner subscription was missing")
+
+      // #6: V1 routing mutation persists coordinatedRevision to disk across restart (not wiped back to 0).
+      let v1RevDir = dir.appendingPathComponent("r2-v1-rev-\(UUID().uuidString)")
+      let v1RevSecrets = MemorySecrets()
+      let v1RevStore = try openStore(at: v1RevDir, secrets: v1RevSecrets)
+      try expect(v1RevStore.coordinatedRevision == 0, "fresh store starts at rev 0")
+      _ = try v1RevStore.routing.create(profileV1JSON)
+      let revAfterCreate = v1RevStore.coordinatedRevision
+      try expect(revAfterCreate >= 1, "v1 routing create must advance coordinatedRevision")
+      let v1RevRestarted = try openStore(at: v1RevDir, secrets: v1RevSecrets)
+      try expect(v1RevRestarted.coordinatedRevision == revAfterCreate,
+        "v1 coordinatedRevision lost across restart: expected \(revAfterCreate), got \(v1RevRestarted.coordinatedRevision)")
+
+      // #5: Stale journal when subscriptions-v1.json is missing and routing has a strictly higher revision
+      // discards the journal without rolling back routing and persists synchronized revision to disk.
+      let staleDir = dir.appendingPathComponent("r2-stale-no-sub-\(UUID().uuidString)")
+      let staleSecrets = MemorySecrets()
+      let staleInit = try openStore(at: staleDir, secrets: staleSecrets)
+      let keptID = try staleInit.routing.create(profileV1JSON)
+      let staleSnap = try staleInit.routing.checkpoint()
+      // Bump routing to a higher revision (> 1), then delete subscriptions-v1.json and plant a stale targetRevision=1 journal.
+      _ = try staleInit.routing.create(profileV1JSON)
+      _ = try staleInit.routing.create(profileV1JSON)
+      let highRev = staleInit.routing.currentRevision
+      try expect(highRev > 1, "expected routing revision > 1")
+      let subFile = staleDir.appendingPathComponent("subscriptions-v1.json")
+      try? FileManager.default.removeItem(at: subFile)
+      let emptySubData = Data(#"{"schemaVersion":1,"subscriptions":[]}"#.utf8)
+      let staleJournal: [String: Any] = [
+        "schemaVersion": 2,
+        "subscriptions": emptySubData.base64EncodedString(),
+        "routing": staleSnap.base64EncodedString(),
+        "subscriptionID": "stale-sub",
+        "approvedChain": [String](),
+        "candidateSecretRefs": ["orphaned.secret.ref"],
+        "baseRevision": 0,
+        "targetRevision": 1,
+        "phase": "prepared",
+      ]
+      try JSONSerialization.data(withJSONObject: staleJournal, options: [.sortedKeys])
+        .write(to: staleDir.appendingPathComponent("refresh-transaction-v1.json"), options: [.atomic])
+      let staleRecovered = try openStore(at: staleDir, secrets: staleSecrets)
+      try expect(staleRecovered.coordinatedRevision == highRev, "stale journal rolled back higher routing revision")
+      try expect(!FileManager.default.fileExists(atPath: staleDir.appendingPathComponent("refresh-transaction-v1.json").path),
+        "stale journal was not removed")
+      try expect(FileManager.default.fileExists(atPath: subFile.path),
+        "stale journal recovery did not persist synchronized revision to subscriptions-v1.json")
+      let staleProfiles = (staleRecovered.routing.snapshot()["profiles"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+      try expect(staleProfiles.contains(keptID) && staleProfiles.count == 3, "newer routing profiles were rolled back by stale journal")
+      let staleReload2 = try openStore(at: staleDir, secrets: staleSecrets)
+      try expect(staleReload2.coordinatedRevision == highRev, "synchronized revision was not persisted across second restart")
+
+      // #4: finishBackupRestore and delete(id:) never delete Keychain secrets while the journal file still exists on disk!
+      let credDir = dir.appendingPathComponent("r2-cred-order-\(UUID().uuidString)")
+      let credSecrets = MemorySecrets()
+      let journalPath = credDir.appendingPathComponent("refresh-transaction-v1.json").path
+      var deletedWhileJournalExisted = false
+      let baseAccess = credSecrets.access()
+      let guardedAccess = SubscriptionSecretAccess(
+        add: baseAccess.add,
+        copy: baseAccess.copy,
+        update: baseAccess.update,
+        delete: { query in
+          if FileManager.default.fileExists(atPath: journalPath) {
+            deletedWhileJournalExisted = true
+          }
+          return baseAccess.delete(query)
+        },
+        accessGroup: baseAccess.accessGroup
+      )
+      let credStore = try SubscriptionStore(
+        directory: credDir,
+        routing: RoutingStore(directory: credDir.appendingPathComponent("routing")),
+        secretAccess: guardedAccess
+      )
+      credStore.publishRefresh = { [weak credStore] candidate in
+        guard let credStore else { return }
+        _ = try credStore.beginPublication(candidate)
+        try credStore.finishPublication(candidate)
+      }
+      let credSub = try await credStore.registerProfiles(vlessA)
+      _ = try await credStore.refresh(id: credSub)
+      let credBackup = try credStore.backupCatalog().document
+      deletedWhileJournalExisted = false
+      _ = try await credStore.beginBackupRestore(credBackup, expectedVersion: 1)
+      try credStore.finishBackupRestore()
+      try expect(!deletedWhileJournalExisted, "finishBackupRestore deleted a Keychain secret while journal still permitted rollback")
+      let restoredSubID = ((credStore.snapshot()["subscriptions"] as? [[String: Any]])?.first?["id"] as? String)!
+      deletedWhileJournalExisted = false
+      _ = try await credStore.delete(id: restoredSubID, synchronize: {})
+      try expect(!deletedWhileJournalExisted, "delete(id:) deleted a Keychain secret while journal still permitted rollback")
+
+      // #9: Query-form (add?data=, onadd?data=) and schemeless (://routing/add/, ://routing/onadd/) links carrying
+      // forbidden elarniGroups / policyGroupImportVersion keys are rejected before decodeRouting!
+      let mixedAuto = #"{"Name":"Bypass","GlobalProxy":"true","RouteOrder":"block-proxy-direct","elarniGroups":[{"name":"Auto","type":"url-test","options":["a"]}]}"#
+      let mixedForged = #"{"Name":"Forged","GlobalProxy":"true","RouteOrder":"block-proxy-direct","policyGroupImportVersion":1}"#
+      for rawJSON in [mixedAuto, mixedForged] {
+        let b64 = Data(rawJSON.utf8).base64EncodedString()
+        let pct = b64.replacingOccurrences(of: "+", with: "%2B")
+          .replacingOccurrences(of: "/", with: "%2F")
+          .replacingOccurrences(of: "=", with: "%3D")
+        for link in [
+          "happ://routing/add?data=\(pct)",
+          "elarni://routing/onadd?data=\(pct)",
+          "://routing/add/\(b64)",
+          "://routing/onadd/\(b64)",
+          "://routing/add?data=\(pct)",
+          "://routing/onadd?data=\(pct)",
+        ] {
+          try rejects { _ = try RoutingDomainDecoder.decode(link) }
+        }
+      }
+
+      // #11: Verified empty managed list is excluded from enforcePolicyBudget on updateRoutingPolicy,
+      // and expanding a referenced group via savePolicyGroup cannot bypass budget!
+      let emptyListDir = dir.appendingPathComponent("r2-empty-budget-\(UUID().uuidString)")
+      let emptyListSecrets = MemorySecrets()
+      let emptyListStore = try openStore(at: emptyListDir, secrets: emptyListSecrets, policyGroupsEnabled: true)
+      emptyListStore.budgetDeviceClass = "ios" // iOS limit: 4 members/group
+      var fiveLinks2: [String] = []
+      for i in 1...5 {
+        fiveLinks2.append("vless://22222222-2222-4000-8000-00000000000\(i)@198.51.100.\(30 + i):443?encryption=none&security=tls&sni=e\(i).example.invalid&type=tcp#E\(i)")
+      }
+      let eSub = try await emptyListStore.registerProfiles(fiveLinks2.joined(separator: "\n"))
+      _ = try await emptyListStore.refresh(id: eSub)
+      let eNodes = nodeIDs(in: emptyListStore, subID: eSub)
+      let managedProfileJSON = #"{"Name":"EmptyManaged","GlobalProxy":"true","RouteOrder":"block-proxy-direct","ManagedSources":[{"id":"m-empty","url":"https://lists.example.invalid/empty.txt","destination":"block","matchMode":"exact"}]}"#
+      let eProfile = try emptyListStore.routing.create(managedProfileJSON)
+      let fiveGroup2 = PolicyGroup(
+        id: "g-five-empty", name: "FiveBehindEmpty", strategy: .select,
+        members: eNodes.enumerated().map { PolicyGroupMember(id: "m\($0.offset + 1)", server: PolicyServerRef(subscriptionId: eSub, nodeId: $0.element)) },
+        selectedMemberId: "m1", blockedReason: nil
+      )
+      _ = try emptyListStore.savePolicyGroup(fiveGroup2, expectedRevision: emptyListStore.coordinatedRevision)
+      let managedPolicy = RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .managed(sourceId: "m-empty", target: .group("g-five-empty")),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ])
+      // While m-empty is missing/unfetched -> conservatively counted -> iOS 4-member cap rejects!
+      do {
+        _ = try emptyListStore.updateRoutingPolicy(profileID: eProfile, policy: managedPolicy, expectedRevision: emptyListStore.coordinatedRevision)
+        throw Failure(message: "missing managed list targeting 5-member group was admitted on iOS")
+      } catch RoutingStoreError.policy(let err) {
+        try expect(err.code == "policy_budget_exceeded", "expected policy_budget_exceeded, got \(err)")
+      }
+      // Once m-empty is verified empty (lastSuccessfulFetch != nil, domains: []) -> NOT counted as reachable -> admitted on iOS!
+      let eRoutingFile = emptyListDir.appendingPathComponent("routing/routing-v1.json")
+      var eRaw = try JSONSerialization.jsonObject(with: Data(contentsOf: eRoutingFile)) as! [String: Any]
+      var eProfs = eRaw["profiles"] as! [[String: Any]]
+      for i in eProfs.indices where eProfs[i]["id"] as? String == eProfile {
+        var sources = eProfs[i]["managedSources"] as! [[String: Any]]
+        sources[0]["domains"] = [String]()
+        sources[0]["lastSuccessfulFetch"] = 1.0
+        eProfs[i]["managedSources"] = sources
+      }
+      eRaw["profiles"] = eProfs
+      try JSONSerialization.data(withJSONObject: eRaw, options: [.sortedKeys]).write(to: eRoutingFile, options: [.atomic])
+      let emptyListReloaded = try openStore(at: emptyListDir, secrets: emptyListSecrets, policyGroupsEnabled: true)
+      emptyListReloaded.budgetDeviceClass = "ios"
+      _ = try emptyListReloaded.updateRoutingPolicy(profileID: eProfile, policy: managedPolicy, expectedRevision: emptyListReloaded.coordinatedRevision)
+      // Expanding an actively referenced 4-member group to 5 members on iOS via savePolicyGroup is also rejected!
+      let fourGroup = PolicyGroup(
+        id: "g-four-active", name: "FourActive", strategy: .select,
+        members: eNodes.prefix(4).enumerated().map { PolicyGroupMember(id: "m\($0.offset + 1)", server: PolicyServerRef(subscriptionId: eSub, nodeId: $0.element)) },
+        selectedMemberId: "m1", blockedReason: nil
+      )
+      _ = try emptyListReloaded.savePolicyGroup(fourGroup, expectedRevision: emptyListReloaded.coordinatedRevision)
+      let activeProfile = try emptyListReloaded.routing.create(profileV1JSON)
+      _ = try emptyListReloaded.updateRoutingPolicy(
+        profileID: activeProfile,
+        policy: RoutingPolicyDocument(rules: [
+          .builtin(action: "block"),
+          .custom(id: "r-act", domains: ["domain:act.example.invalid"], ips: [], target: .group("g-four-active")),
+          .builtin(action: "proxy"),
+          .builtin(action: "direct"),
+        ]),
+        expectedRevision: emptyListReloaded.coordinatedRevision
+      )
+      var grownGroup = fourGroup
+      grownGroup.members.append(PolicyGroupMember(id: "m5", server: PolicyServerRef(subscriptionId: eSub, nodeId: eNodes[4])))
+      do {
+        _ = try emptyListReloaded.savePolicyGroup(grownGroup, expectedRevision: emptyListReloaded.coordinatedRevision)
+        throw Failure(message: "expanding actively referenced group to 5 members passed on iOS")
+      } catch RoutingStoreError.policy(let err) {
+        try expect(err.code == "policy_budget_exceeded", "expected policy_budget_exceeded on group grow, got \(err)")
+      }
+
+      // P1 Regression: Overdue subscription hitting F7 refusal performs ZERO writes AND sets in-memory backoff (no zero-delay spin loop),
+      // while an unrelated malformed Clash feed still records refresh_failed normally.
+      let f7Dir = dir.appendingPathComponent("r2-f7-backoff-\(UUID().uuidString)")
+      let f7Secrets = MemorySecrets()
+      let f7Store = try openStore(at: f7Dir, secrets: f7Secrets)
+      var f7Clock = Date(timeIntervalSince1970: 1_800_000_000)
+      f7Store.now = { f7Clock }
+      var nextFeedBody = vlessA
+      let f7Server = try AssetFixtureServer { _, _ in .ok(Data(nextFeedBody.utf8)) }
+      defer { f7Server.stop() }
+      let f7Sub = try f7Store.register(urlText: "http://127.0.0.1:\(f7Server.port)/f7-backoff")
+      _ = try await approveRefresh(f7Store, id: f7Sub)
+      // Advance clock past regular interval so the subscription is overdue.
+      f7Clock = f7Clock.addingTimeInterval(24 * 3600)
+      try expect(f7Store.dueSubscriptions() == [f7Sub], "subscription must be overdue before F7 test")
+      let subBytesBefore = try Data(contentsOf: f7Dir.appendingPathComponent("subscriptions-v1.json"))
+      let revBeforeF7 = f7Store.coordinatedRevision
+      nextFeedBody = """
+      proxies:
+        - name: p1
+          type: ss
+          server: 198.51.100.40
+          port: 443
+          cipher: aes-128-gcm
+          password: test
+      proxy-groups:
+        - name: Auto
+          type: url-test
+          proxies: [p1]
+      """
+      do {
+        _ = try await f7Store.refresh(id: f7Sub, interactive: false)
+        throw Failure(message: "disabled automatic Clash feed succeeded")
+      } catch SubscriptionError.incompatibleProfile {}
+      let subBytesAfter = try Data(contentsOf: f7Dir.appendingPathComponent("subscriptions-v1.json"))
+      try expect(subBytesAfter == subBytesBefore && f7Store.coordinatedRevision == revBeforeF7,
+        "F7 refusal mutated subscriptions-v1.json or coordinatedRevision")
+      try expect(f7Store.dueSubscriptions().isEmpty, "overdue F7-refused subscription stayed immediately due (spin loop)")
+      let nextDue = try expectNonNil(f7Store.nextRefreshDate(), "missing nextRefreshDate after F7 refusal")
+      try expect(nextDue >= f7Clock.addingTimeInterval(300), "in-memory F7 backoff delay too short: \(nextDue.timeIntervalSince(f7Clock))")
+
+      // Verify-2 #8a: Quoted YAML key `"type": "url-test"` is also classified as F7 (zero writes + backoff).
+      f7Clock = nextDue.addingTimeInterval(1)
+      let subBytesBeforeQuoted = try Data(contentsOf: f7Dir.appendingPathComponent("subscriptions-v1.json"))
+      let revBeforeQuoted = f7Store.coordinatedRevision
+      nextFeedBody = """
+      proxies:
+        - name: p1
+          type: ss
+          server: 198.51.100.40
+          port: 443
+          cipher: aes-128-gcm
+          password: test
+      "proxy-groups":
+        - name: AutoQuoted
+          "type": "url-test"
+          proxies: [p1]
+      """
+      do {
+        _ = try await f7Store.refresh(id: f7Sub, interactive: false)
+        throw Failure(message: "quoted automatic Clash feed succeeded")
+      } catch SubscriptionError.incompatibleProfile {}
+      try expect(try Data(contentsOf: f7Dir.appendingPathComponent("subscriptions-v1.json")) == subBytesBeforeQuoted &&
+                 f7Store.coordinatedRevision == revBeforeQuoted,
+        "quoted automatic Clash F7 refusal mutated store or revision")
+      let nextDueQuoted = try expectNonNil(f7Store.nextRefreshDate(), "missing nextRefreshDate after quoted F7 refusal")
+      try expect(nextDueQuoted >= f7Clock.addingTimeInterval(1800), "second F7 refusal did not escalate backoff")
+
+      // Verify-2 #8c: JSON-form Clash automatic group (`unsupported_profile` without clash category) is ALSO F7 (zero writes + backoff).
+      f7Clock = nextDueQuoted.addingTimeInterval(1)
+      let subBytesBeforeJSON = try Data(contentsOf: f7Dir.appendingPathComponent("subscriptions-v1.json"))
+      let revBeforeJSON = f7Store.coordinatedRevision
+      nextFeedBody = #"{"proxies":[{"name":"p1","type":"ss","server":"198.51.100.40","port":443,"cipher":"aes-128-gcm","password":"test"}],"proxy-groups":[{"name":"AutoJson","type":"url-test","proxies":["p1"]}]}"#
+      do {
+        _ = try await f7Store.refresh(id: f7Sub, interactive: false)
+        throw Failure(message: "JSON-form automatic Clash feed succeeded")
+      } catch SubscriptionError.incompatibleProfile {}
+      try expect(try Data(contentsOf: f7Dir.appendingPathComponent("subscriptions-v1.json")) == subBytesBeforeJSON &&
+                 f7Store.coordinatedRevision == revBeforeJSON,
+        "JSON-form automatic Clash F7 refusal mutated store or revision")
+      let nextDueJSON = try expectNonNil(f7Store.nextRefreshDate(), "missing nextRefreshDate after JSON F7 refusal")
+      try expect(nextDueJSON >= f7Clock.addingTimeInterval(14400), "third F7 refusal did not reach 4h backoff")
+
+      // Verify-2 #8b: Malformed manual `select` group with an unknown field is NOT F7 and records refresh_failed.
+      f7Clock = nextDueJSON.addingTimeInterval(1)
+      nextFeedBody = """
+      proxies:
+        - name: p1
+          type: ss
+          server: 198.51.100.40
+          port: 443
+          cipher: aes-128-gcm
+          password: test
+      proxy-groups:
+        - name: ManualBad
+          type: select
+          proxies: [p1]
+          unknownExtraField: 123
+      """
+      do {
+        _ = try await f7Store.refresh(id: f7Sub, interactive: false)
+        throw Failure(message: "malformed manual select Clash feed succeeded")
+      } catch SubscriptionError.incompatibleProfile {}
+      let afterBadSelect = (f7Store.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == f7Sub }!
+      try expect(afterBadSelect["status"] as? String == "refresh_failed",
+        "malformed manual select with unknown field did not record refresh_failed (got \(afterBadSelect["status"] ?? "nil"))")
+
+      // Reset to healthy status, then verify unrelated malformed Clash proxy feed independently records refresh_failed.
+      nextFeedBody = vlessA
+      _ = try await f7Store.refresh(id: f7Sub, interactive: true)
+      let afterHealthy = (f7Store.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == f7Sub }!
+      try expect(afterHealthy["status"] as? String == "ready", "expected ready status before malformed proxy check")
+      nextFeedBody = """
+      proxies:
+        - name: broken
+          type: vless
+          server: 198.51.100.40
+          port: not-a-port
+      """
+      do {
+        _ = try await f7Store.refresh(id: f7Sub, interactive: false)
+        throw Failure(message: "malformed Clash proxy feed succeeded")
+      } catch SubscriptionError.incompatibleProfile {}
+      let afterMalformed = (f7Store.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == f7Sub }!
+      try expect(afterMalformed["status"] as? String == "refresh_failed",
+        "unrelated malformed Clash proxy feed did not record refresh_failed (got \(afterMalformed["status"] ?? "nil"))")
+
+      // Verify-2 #4a: Failed catalog write during routing revision sync restores BOTH in-memory revisions and disk.
+      let failRevDir = dir.appendingPathComponent("r2-fail-rev-\(UUID().uuidString)")
+      let failRevSecrets = MemorySecrets()
+      let failRevStore = try openStore(at: failRevDir, secrets: failRevSecrets)
+      _ = try failRevStore.routing.create(profileV1JSON)
+      let savedRev = failRevStore.coordinatedRevision
+      let failSubURL = failRevDir.appendingPathComponent("subscriptions-v1.json")
+      let savedSubData = try Data(contentsOf: failSubURL)
+      try FileManager.default.removeItem(at: failSubURL)
+      try FileManager.default.createDirectory(at: failSubURL, withIntermediateDirectories: true)
+      do {
+        _ = try failRevStore.routing.create(profileV1JSON)
+        throw Failure(message: "routing.create succeeded when subscriptions-v1.json was unwritable")
+      } catch {}
+      try expect(failRevStore.coordinatedRevision == savedRev && failRevStore.routing.currentRevision == savedRev,
+        "failed catalog write leaked in-memory revision: coord=\(failRevStore.coordinatedRevision), routing=\(failRevStore.routing.currentRevision), expected=\(savedRev)")
+      try FileManager.default.removeItem(at: failSubURL)
+      try savedSubData.write(to: failSubURL, options: [.atomic])
+      let failRevReloaded = try openStore(at: failRevDir, secrets: failRevSecrets)
+      try expect(failRevReloaded.coordinatedRevision == savedRev && failRevReloaded.routing.currentRevision == savedRev,
+        "failed catalog write leaked on-disk revision")
+
+      // Verify-2 #4b: Active routing publication never double-bumps past marker.targetRevision.
+      let txRevDir = dir.appendingPathComponent("r2-tx-rev-\(UUID().uuidString)")
+      let txRevSecrets = MemorySecrets()
+      let txRevStore = try openStore(at: txRevDir, secrets: txRevSecrets)
+      let txBaseRev = txRevStore.coordinatedRevision
+      try txRevStore.beginRoutingPublication()
+      _ = try txRevStore.routing.create(profileV1JSON)
+      try expect(txRevStore.coordinatedRevision == txBaseRev,
+        "routing mutation inside active transaction prematurely advanced coordinatedRevision")
+      try expect(txRevStore.routing.currentRevision == txBaseRev + 1,
+        "routing mutation inside active transaction exceeded targetRevision")
+      try txRevStore.finishRoutingPublication()
+      try expect(txRevStore.coordinatedRevision == txBaseRev + 1 && txRevStore.routing.currentRevision == txBaseRev + 1,
+        "finishRoutingPublication double-bumped revision: coord=\(txRevStore.coordinatedRevision), routing=\(txRevStore.routing.currentRevision), expected=\(txBaseRev + 1)")
+
+      // Verify-2 #6: updateRoutingPolicy & beginBackupRestore measure Rust-normalized RouteModelV2 bytes
+      // (including IDN->Punycode expansion that grows a <2 MiB raw model past iOS's 2 MiB limit).
+      let bigModelDir = dir.appendingPathComponent("r2-big-model-\(UUID().uuidString)")
+      let bigModelSecrets = MemorySecrets()
+      let bigModelStore = try openStore(at: bigModelDir, secrets: bigModelSecrets, policyGroupsEnabled: true)
+      bigModelStore.budgetDeviceClass = "ios"
+      let bigSub = try await bigModelStore.registerProfiles(vlessA)
+      _ = try await bigModelStore.refresh(id: bigSub)
+      let bigNodes = nodeIDs(in: bigModelStore, subID: bigSub)
+      let bigProfile = try bigModelStore.routing.create(profileV1JSON)
+      // 12,000 IDN domains with 20 `ö` labels: ~1.10 MiB raw UTF-8, expanding to ~2.30 MiB after Punycode normalization (> iOS 2 MiB cap).
+      let idnLabels = Array(repeating: "ö", count: 20).joined(separator: ".")
+      let idnDomains = (0..<12_000).map { String(format: "domain:d%05d.%@.example.invalid", $0, idnLabels) }
+      let rawApproxBytes = idnDomains.reduce(0) { $0 + $1.utf8.count + 3 }
+      try expect(rawApproxBytes < 2_097_152, "IDN fixture raw size should be below 2 MiB before Punycode expansion (got \(rawApproxBytes))")
+      let idnPolicy = RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-idn", domains: idnDomains, ips: [], target: .server(PolicyServerRef(subscriptionId: bigSub, nodeId: bigNodes[0]))),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ])
+      do {
+        _ = try bigModelStore.updateRoutingPolicy(profileID: bigProfile, policy: idnPolicy, expectedRevision: bigModelStore.coordinatedRevision)
+        throw Failure(message: "IDN-expanded >2MiB effectiveRouteModel policy was admitted on iOS")
+      } catch RoutingStoreError.policy(let err) {
+        try expect(err.code == "policy_budget_exceeded" && err.dimension == "effectiveRouteModelBytes" && err.allowed == 2_097_152,
+          "expected effectiveRouteModelBytes budget error on IDN expansion, got \(err)")
+      }
+      // Desktop class admits it, exports v2 backup, and iOS restore rejects it via effectiveRouteModelBytes!
+      bigModelStore.budgetDeviceClass = "desktop"
+      _ = try bigModelStore.routing.assign(subscriptionID: bigSub, profileID: bigProfile)
+      _ = try bigModelStore.updateRoutingPolicy(profileID: bigProfile, policy: idnPolicy, expectedRevision: bigModelStore.coordinatedRevision)
+      let idnBackup = try bigModelStore.backupCatalogV2().document
+      let iosRestoreIDN = try openStore(at: dir.appendingPathComponent("r2-idn-ios-restore-\(UUID().uuidString)"), secrets: MemorySecrets(), policyGroupsEnabled: true)
+      iosRestoreIDN.budgetDeviceClass = "ios"
+      do {
+        _ = try await iosRestoreIDN.beginBackupRestore(idnBackup, expectedVersion: 2)
+        throw Failure(message: "iOS backup restore admitted IDN-expanded >2MiB effectiveRouteModel")
+      } catch RoutingStoreError.policy(let err) {
+        try expect(err.code == "policy_budget_exceeded" && err.dimension == "effectiveRouteModelBytes" && err.allowed == 2_097_152,
+          "expected effectiveRouteModelBytes budget error on iOS restore, got \(err)")
+      }
+
+      // Verify-3 #6: effectiveRouteModelBytes uses Rust routingOverview target.slot directly,
+      // accounting for server slots interned by group members across the slot 9 -> 10 boundary.
+      let slotDir = dir.appendingPathComponent("r2-slot-boundary-\(UUID().uuidString)")
+      let slotStore = try openStore(at: slotDir, secrets: MemorySecrets(), policyGroupsEnabled: true)
+      slotStore.budgetDeviceClass = "desktop"
+      var elevenLinks: [String] = []
+      for i in 0..<11 {
+        elevenLinks.append("vless://33333333-3333-4000-8000-0000000000\(String(format: "%02d", i))@198.51.100.\(50 + i):443?encryption=none&security=tls&sni=slot\(i).example.invalid&type=tcp#Slot\(i)")
+      }
+      let slotSub = try await slotStore.registerProfiles(elevenLinks.joined(separator: "\n"))
+      _ = try await slotStore.refresh(id: slotSub)
+      let slotNodes = nodeIDs(in: slotStore, subID: slotSub)
+      try expect(slotNodes.count == 11, "expected 11 nodes for slot boundary test, got \(slotNodes.count)")
+      let tenGroup = PolicyGroup(
+        id: "g-ten-slots",
+        name: "TenSlots",
+        strategy: .select,
+        members: slotNodes.prefix(10).enumerated().map {
+          PolicyGroupMember(id: "m\($0.offset)", server: PolicyServerRef(subscriptionId: slotSub, nodeId: $0.element))
+        },
+        selectedMemberId: "m0",
+        blockedReason: nil
+      )
+      _ = try slotStore.savePolicyGroup(tenGroup, expectedRevision: slotStore.coordinatedRevision)
+      let slotProfileID = try slotStore.routing.create(profileV1JSON)
+      let slot9Policy = RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-group", domains: ["domain:group.example.invalid"], ips: [], target: .group("g-ten-slots")),
+        .custom(id: "r-server", domains: ["domain:server.example.invalid"], ips: [], target: .server(PolicyServerRef(subscriptionId: slotSub, nodeId: slotNodes[9]))),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ])
+      let slot10Policy = RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-group", domains: ["domain:group.example.invalid"], ips: [], target: .group("g-ten-slots")),
+        .custom(id: "r-server", domains: ["domain:server.example.invalid"], ips: [], target: .server(PolicyServerRef(subscriptionId: slotSub, nodeId: slotNodes[10]))),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ])
+      let slotCatalog: [String: Any] = [
+        "servers": slotNodes.enumerated().map { idx, nodeID in
+          [
+            "server": ["subscriptionId": slotSub, "nodeId": nodeID],
+            "label": "Slot\(idx)",
+            "sourceLabel": "SlotSub",
+            "hidden": false,
+            "eligibility": "eligible",
+            "carriesUdp": true,
+          ] as [String: Any]
+        },
+        "groups": [try RoutingDomainDecoder.encodeJSONObject(tenGroup)],
+      ]
+      let slot9Overview = try RoutingDomainDecoder.validateAndResolvePolicy(
+        profileJSON: profileV1JSON,
+        policy: slot9Policy,
+        catalog: slotCatalog,
+        managedLists: [:],
+        validationMode: "userEdit"
+      )
+      let slot10Overview = try RoutingDomainDecoder.validateAndResolvePolicy(
+        profileJSON: profileV1JSON,
+        policy: slot10Policy,
+        catalog: slotCatalog,
+        managedLists: [:],
+        validationMode: "userEdit"
+      )
+      let slot9Row = (slot9Overview["rules"] as? [[String: Any]])?.first(where: { ($0["id"] as? String) == "r-server" })
+      let slot10Row = (slot10Overview["rules"] as? [[String: Any]])?.first(where: { ($0["id"] as? String) == "r-server" })
+      try expect(((slot9Row?["target"] as? [String: Any])?["slot"] as? Int) == 9, "expected Rust overview server slot 9")
+      try expect(((slot10Row?["target"] as? [String: Any])?["slot"] as? Int) == 10, "expected Rust overview server slot 10")
+      let bytesSlot9 = try slotStore.routing.effectiveRouteModelBytes(
+        profileID: slotProfileID,
+        policy: slot9Policy,
+        managedLists: [:],
+        overview: slot9Overview
+      )
+      let bytesSlot10 = try slotStore.routing.effectiveRouteModelBytes(
+        profileID: slotProfileID,
+        policy: slot10Policy,
+        managedLists: [:],
+        overview: slot10Overview
+      )
+      try expect(bytesSlot10 == bytesSlot9 + 1,
+        "slot 10 must serialize 1 byte larger than slot 9 (got slot9=\(bytesSlot9), slot10=\(bytesSlot10))")
+    }
+
+    return count
+  }
+
+  private static func expectNonNil<T>(_ value: T?, _ message: String) throws -> T {
+    guard let value else { throw Failure(message: message) }
+    return value
   }
 
   /// A refresh nobody started that meets an answer needing approval, or a device reply, is tried again later
