@@ -4,7 +4,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
-import java.io.File
 
 class SourceOptionsTest {
     @Test fun scheduleChoiceOmitsRefreshHoursEvenWhenFieldHasText() {
@@ -69,16 +68,8 @@ class SourceOptionsTest {
         )))
     }
 
-    private fun loadFetchOptionsFixture(): JSONObject {
-        val relative = "native/elarni-domain/tests/fixtures/subscription_fetch_options.json"
-        val file = listOf(File(relative), File("..", relative), File("../..", relative))
-            .firstOrNull(File::isFile)
-            ?: error("Could not locate $relative from ${File(".").absolutePath}")
-        return JSONObject(file.readText(Charsets.UTF_8))
-    }
-
     @Test fun validateFetchOptionsReplaysSharedFixtureWithoutJNI() {
-        val cases = loadFetchOptionsFixture().getJSONArray("cases")
+        val cases = fixture("subscription_fetch_options.json").getJSONArray("cases")
         var checked = 0
         for (index in 0 until cases.length()) {
             val item = cases.getJSONObject(index)
