@@ -9,6 +9,13 @@ import SwiftUI
 import UserNotifications
 @testable import Elarni
 
+/// The JSON object of the shared domain fixture `native/elarni-domain/tests/fixtures/<name>`.
+func domainFixture(_ name: String) throws -> [String: Any] {
+  let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+    .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("native/elarni-domain/tests/fixtures/\(name)")
+  return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+}
+
 /// Real Swift catalog → Go importer → Rust compiler. No VPN activation.
 @MainActor
 final class ElarniTests: XCTestCase {
@@ -1015,12 +1022,7 @@ final class ElarniTests: XCTestCase {
   }
 
   func testSettingsPlanGoldenFixtureReplayAndIOSSettingsParity() throws {
-    let fixtureURL = URL(fileURLWithPath: #filePath)
-      .deletingLastPathComponent().deletingLastPathComponent()
-      .deletingLastPathComponent().deletingLastPathComponent()
-      .appendingPathComponent("native/elarni-domain/tests/fixtures/settings_plan.json")
-    let fixtureData = try Data(contentsOf: fixtureURL)
-    let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: fixtureData) as? [String: Any])
+    let fixture = try domainFixture("settings_plan.json")
     XCTAssertEqual(fixture["schemaVersion"] as? Int, 1)
     let cases = try XCTUnwrap(fixture["cases"] as? [[String: Any]])
     XCTAssertGreaterThanOrEqual(cases.count, 50)
@@ -4165,13 +4167,7 @@ final class ElarniTests: XCTestCase {
 
   // Routing presets and Custom DNS defaults match both the Rust golden fixture and the live FFI operation.
   func testRoutingPresetsMatchDomainFixtureAndLiveFFI() throws {
-    let repoRoot = URL(fileURLWithPath: #filePath)
-      .deletingLastPathComponent()
-      .deletingLastPathComponent()
-      .deletingLastPathComponent()
-      .deletingLastPathComponent()
-    let fixtureURL = repoRoot.appendingPathComponent("native/elarni-domain/tests/fixtures/routing_presets.json")
-    let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: fixtureURL)) as? [String: Any])
+    let fixture = try domainFixture("routing_presets.json")
     let live = try RoutingDomainDecoder.request("routingPresets", payload: [:])
     XCTAssertEqual(
       try JSONSerialization.data(withJSONObject: live, options: [.sortedKeys]),
@@ -4559,16 +4555,7 @@ final class ElarniTests: XCTestCase {
   }
 
   func testProtectionAndWifiContractFixture() async throws {
-    var cursor = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-    var fixtureURL: URL?
-    for _ in 0..<8 {
-      let candidate = cursor.appendingPathComponent("native/elarni-domain/tests/fixtures/protection_and_wifi.json")
-      if FileManager.default.fileExists(atPath: candidate.path) { fixtureURL = candidate; break }
-      cursor.deleteLastPathComponent()
-    }
-    let root = try XCTUnwrap(
-      JSONSerialization.jsonObject(with: Data(contentsOf: try XCTUnwrap(fixtureURL))) as? [String: Any]
-    )
+    let root = try domainFixture("protection_and_wifi.json")
     XCTAssertEqual(root["schemaVersion"] as? Int, 1)
 
     func parseLevel(_ value: Any?) throws -> AppleKillSwitchLevel {

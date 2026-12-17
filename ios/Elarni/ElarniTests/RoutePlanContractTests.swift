@@ -7,22 +7,8 @@ import XCTest
 /// implementations (`TunnelSettingsFactory`, `RoutingNetworkRoutes`, `IOSTunnelSettings`).
 @MainActor
 final class RoutePlanContractTests: XCTestCase {
-  private static func loadFixture() throws -> [String: Any] {
-    let url = URL(fileURLWithPath: #filePath)
-      .deletingLastPathComponent() // ElarniTests
-      .deletingLastPathComponent() // Elarni
-      .deletingLastPathComponent() // ios
-      .deletingLastPathComponent() // repo root
-      .appendingPathComponent("native/elarni-domain/tests/fixtures/route_plans.json")
-    let data = try Data(contentsOf: url)
-    guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-      throw NSError(domain: "RoutePlanContractTests", code: 1)
-    }
-    return object
-  }
-
   func testCidrChecksAgainstAppleHostParsers() throws {
-    let fixture = try Self.loadFixture()
+    let fixture = try domainFixture("route_plans.json")
     let checks = try XCTUnwrap(fixture["cidrChecks"] as? [[String: Any]])
     XCTAssertGreaterThanOrEqual(checks.count, 20)
 
@@ -50,7 +36,7 @@ final class RoutePlanContractTests: XCTestCase {
   }
 
   func testTunnelSettingsFactoryAndRoutingNetworkRoutesMatchAppleCases() throws {
-    let fixture = try Self.loadFixture()
+    let fixture = try domainFixture("route_plans.json")
     let cases = try XCTUnwrap(fixture["cases"] as? [[String: Any]])
     var checkedIOS = 0
     var checkedMacOS = 0
