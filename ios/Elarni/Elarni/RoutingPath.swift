@@ -110,11 +110,20 @@ struct RuleChipView: View {
   static func badge(_ overlap: OverlapView?) -> String? {
     overlap.map { $0.never ? String(localized: "never applies") : "\($0.taken)" }
   }
+  static func badge(_ chip: RuleChip) -> String? {
+    if let legacy = badge(chip.overlap) { return legacy }
+    guard let po = chip.policyOverlap else { return nil }
+    switch po.kind {
+    case "identicalTextDifferentTarget": return String(localized: "conflict")
+    case "duplicateSameTarget": return String(localized: "duplicate")
+    default: return po.never ? String(localized: "never applies") : "\(po.taken)"
+    }
+  }
   var body: some View {
     HStack(spacing: 4) {
       (Text(chip.name) + Text(chip.detail.map { " · \($0)" } ?? "").foregroundStyle(AppPalette.secondary))
         .lineLimit(1).truncationMode(.tail)
-      if let badge = Self.badge(chip.overlap) {
+      if let badge = Self.badge(chip) {
         HStack(spacing: 2) { Image(systemName: "exclamationmark.triangle.fill").imageScale(.small); Text(badge) }
           .font(.caption2.weight(.bold)).foregroundStyle(RoutingColors.caution.foreground)
           .padding(.horizontal, 4).padding(.vertical, 1)
@@ -124,15 +133,20 @@ struct RuleChipView: View {
     .font(.caption)
     .padding(.horizontal, ring ? 6 : 7).padding(.vertical, ring ? 2 : 3)
     .background(AppPalette.surface, in: RoundedRectangle(cornerRadius: 7))
-    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(ring ? appTint(model.preferences.accent) : chip.overlap != nil ? RoutingColors.caution.foreground.opacity(0.45) : AppPalette.border, lineWidth: ring ? 2 : 1))
+    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(ring ? appTint(model.preferences.accent) : chip.hasOverlap ? RoutingColors.caution.foreground.opacity(0.45) : AppPalette.border, lineWidth: ring ? 2 : 1))
     .opacity(dim ? routingDimmed : 1)
     .accessibilityElement(children: .ignore)
     .accessibilityLabel(accessibilityText)
     .accessibilityIdentifier("routing.chip.\(chip.rule)\(ring ? ".ring" : dim ? ".dim" : "")")
   }
   private var accessibilityText: String {
-    guard let overlap = chip.overlap else { return chip.text }
-    return "\(chip.text), \(overlap.never ? String(localized: "never applies") : String(localized: "\(overlap.taken) go elsewhere first"))"
+    if let overlap = chip.overlap {
+      return "\(chip.text), \(overlap.never ? String(localized: "never applies") : String(localized: "\(overlap.taken) go elsewhere first"))"
+    }
+    if let po = chip.policyOverlap {
+      return "\(chip.text), \(RoutingWords.overlapDescription(po))"
+    }
+    return chip.text
   }
 }
 
@@ -234,6 +248,255 @@ struct RoutingStep<Content: View, Trailing: View>: View {
         .accessibilityIdentifier("\(identifier).open")
     } else {
       row.accessibilityElement(children: .combine).accessibilityAddTraits(stop ? [.isHeader, .isSelected] : .isHeader)
+    }
+  }
+}
+
+// MARK: - Policy v2 Target Tag, Rule Lane & Live Group Status Card
+
+/// Renders any Rust-explained v2 destination (`block`, `direct`, `proxy`, fixed `server`, `group`, or `unavailable`)
+/// using `design/palette.json` roles exclusively.
+struct PolicyTargetTag: View {
+  let target: PolicyExplainTarget
+  var compact = false
+  var serverRouting = false
+
+  var body: some View {
+    switch target {
+    case .block:
+      RuleTag(action: .block, compact: compact)
+    case .direct:
+      RuleTag(action: .direct, compact: compact)
+    case .proxy(let kind, _, _):
+      if kind == "providerProfile" || serverRouting {
+        RoutingPill(text: String(localized: "By the server configuration’s rules"),
+                    colors: (background: AppPalette.field, foreground: AppPalette.text))
+      } else {
+        RuleTag(action: .proxy, compact: compact)
+      }
+    case .server(_, _, let label, _, _, let blocked, _):
+      let text = label ?? String(localized: "Server")
+      let colors = blocked ? RoutingColors.failure : RoutingColors.tag(.proxy)
+      pill(text: text, icon: blocked ? "exclamationmark.triangle.fill" : "server.rack", colors: colors)
+    case .group(_, _, let name, _, let state, let blocked, _, _, let active, _, _, _):
+      let base = name ?? String(localized: "Server group")
+      let text = (!compact && (state == .ready || state == .degraded) && active?.label != nil) ? "\(base) · \(active!.label!)" : base
+      let colors: (background: Color, foreground: Color) = switch state {
+      case .blocked: RoutingColors.failure
+      case .degraded, .checking: RoutingColors.caution
+      case .ready: RoutingColors.tag(.proxy)
+      case .inactive: blocked ? RoutingColors.failure : RoutingColors.tag(.proxy)
+      }
+      let icon = (blocked || state == .blocked || state == .degraded) ? "exclamationmark.triangle.fill" : "square.stack.3d.up.fill"
+      pill(text: text, icon: icon, colors: colors)
+    case .unavailable:
+      pill(text: String(localized: "Unavailable"), icon: "exclamationmark.octagon.fill", colors: RoutingColors.failure)
+    }
+  }
+
+  private func pill(text: String, icon: String, colors: (background: Color, foreground: Color)) -> some View {
+    HStack(spacing: 3) {
+      if !compact { Image(systemName: icon).imageScale(.small) }
+      Text(text).lineLimit(1).truncationMode(.tail)
+    }
+    .font((compact ? Font.caption2 : Font.caption).weight(.semibold))
+    .foregroundStyle(colors.foreground)
+    .padding(.horizontal, 8).padding(.vertical, 2)
+    .background(colors.background, in: Capsule())
+    .accessibilityElement(children: .ignore).accessibilityLabel(RoutingWords.targetLabel(target))
+  }
+}
+
+/// One effective ordered rule row in the Rules step (builtin, custom, or managed).
+struct PolicyRuleLane: View {
+  let rule: PolicyRuleOverview
+  let chips: [RuleChip]
+  let tagWidth: CGFloat
+  var markedHit: PolicyRuleHit?
+  var dim = false
+  var serverRouting = false
+  @State private var width: CGFloat = 0
+
+  private var laneID: String {
+    switch rule.origin {
+    case .builtin(let action, _): "routing.lane.\(action.rawValue)\(dim ? ".dim" : "")"
+    case .custom: "routing.lane.rule.\(rule.id)\(dim ? ".dim" : "")"
+    case .managed(let sourceId, _, _): "routing.lane.managed.\(sourceId)\(dim ? ".dim" : "")"
+    case .fallback: "routing.lane.fallback\(dim ? ".dim" : "")"
+    }
+  }
+
+  private func isRinged(_ chip: RuleChip) -> Bool {
+    guard let hit = markedHit, hit.ruleId == rule.id else { return false }
+    if case .managed = rule.origin { return true }
+    return hit.field == chip.field && (hit.normalizedMatcher == chip.normalized || hit.matcher == chip.rule)
+  }
+
+  private var hasHitHere: Bool { markedHit?.ruleId == rule.id }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 4) {
+      HStack(alignment: .top, spacing: 8) {
+        if case .builtin(let action, _) = rule.origin {
+          RuleTag(action: action).frame(width: tagWidth, alignment: .leading).padding(.top, 2)
+        } else {
+          PolicyTargetTag(target: rule.target, serverRouting: serverRouting)
+            .frame(minWidth: tagWidth, alignment: .leading).padding(.top, 2)
+        }
+        chipRows.frame(maxWidth: .infinity, alignment: .leading)
+          .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { width = $0 }
+      }
+      if rule.target.isBlocked, rule.target.ruleAction != .block {
+        let groupName: String? = if case .group(_, _, let name, _, _, _, _, _, _, _, _, _) = rule.target { name } else { nil }
+        Text(RoutingWords.blockedReason(rule.target.blockedReason, groupName: groupName))
+          .font(.caption).foregroundStyle(AppPalette.danger)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }
+    .padding(.vertical, 7)
+    .opacity(dim ? routingDimmed : 1)
+    .accessibilityElement(children: .contain)
+    .accessibilityIdentifier(laneID)
+  }
+
+  private var chipRows: some View {
+    let pinned = Set(chips.indices.filter { isRinged(chips[$0]) })
+    let folded = RuleChips.fold(
+      widths: chips.map { RuleChips.width($0.text, badge: RuleChipView.badge($0)) },
+      moreWidth: { RuleChips.width(String(localized: "\($0) more")) },
+      width: width > 0 ? width : 200, spacing: 5, rows: 2, pinned: pinned
+    )
+    return FlowLayout(spacing: 5, lineSpacing: 5) {
+      ForEach(folded.shown, id: \.self) { index in
+        RuleChipView(chip: chips[index], ring: isRinged(chips[index]), dim: hasHitHere && !isRinged(chips[index]))
+      }
+      if folded.more > 0 { MoreChip(count: folded.more, dim: hasHitHere) }
+    }
+  }
+}
+
+/// Live runtime status & controls card for one active policy group on the Routing tab.
+struct LivePolicyGroupCard: View {
+  let group: IOSAppModel.LivePolicyGroupView
+  let controlsEnabled: Bool
+  let busy: Bool
+  let onSelectMember: (String) -> Void
+  let onCheckNow: () -> Void
+
+  private var stateColors: (background: Color, foreground: Color) {
+    switch group.state {
+    case "ready": RoutingColors.tag(.proxy)
+    case "degraded", "checking": RoutingColors.caution
+    case "blocked": RoutingColors.failure
+    default: (background: AppPalette.field, foreground: AppPalette.secondary)
+    }
+  }
+
+  private var strategyLabel: String {
+    switch group.strategy {
+    case "fallback": String(localized: "Ordered fallback")
+    case "url-test": String(localized: "Fastest available")
+    default: String(localized: "Manual selection")
+    }
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 8) { titleBlock; Spacer(minLength: 4); stateAndCheck }
+        VStack(alignment: .leading, spacing: 6) { titleBlock; stateAndCheck }
+      }
+      if group.isBlockedOrLost {
+        Text(RoutingWords.blockedReason(group.reason ?? (group.strategy == "select" ? "selectedMemberLost" : "noAvailableServers"),
+                                        groupName: group.name))
+          .font(.caption).foregroundStyle(AppPalette.danger)
+          .fixedSize(horizontal: false, vertical: true)
+          .accessibilityIdentifier("routing.liveGroup.\(group.groupID).blocked")
+      }
+      VStack(spacing: 6) {
+        ForEach(group.members) { member in
+          memberRow(member)
+        }
+      }
+    }
+    .padding(12)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(AppPalette.surface, in: RoundedRectangle(cornerRadius: 12))
+    .accessibilityElement(children: .contain)
+    .accessibilityIdentifier("routing.liveGroup.\(group.groupID)")
+  }
+
+  private var titleBlock: some View {
+    VStack(alignment: .leading, spacing: 2) {
+      Text(group.name).font(.subheadline.weight(.semibold)).foregroundStyle(AppPalette.text)
+      Text(strategyLabel).font(.caption).foregroundStyle(AppPalette.secondary)
+    }
+  }
+
+  private var stateAndCheck: some View {
+    HStack(spacing: 8) {
+      RoutingPill(text: RoutingWords.groupState(group.state), colors: stateColors)
+        .accessibilityIdentifier("routing.liveGroup.\(group.groupID).state")
+      if group.strategy == "fallback" || group.strategy == "url-test" {
+        Button("Check now", action: onCheckNow)
+          .font(.caption.weight(.semibold))
+          .buttonStyle(.bordered).controlSize(.small)
+          .disabled(!controlsEnabled || busy)
+          .accessibilityHint(String(localized: "Checks server availability for this group"))
+          .accessibilityIdentifier("routing.liveGroup.\(group.groupID).check")
+      }
+    }
+  }
+
+  @ViewBuilder private func memberRow(_ member: IOSAppModel.LivePolicyMemberView) -> some View {
+    let isActive = member.state == "active" || member.slot == group.activeSlot
+    let isUnavailable = member.state == "unavailable"
+    let selectable = group.strategy == "select" && controlsEnabled && !busy && !isUnavailable
+    let rowContent = HStack(spacing: 8) {
+      if group.strategy == "select" {
+        SelectionMark(selected: isActive)
+      } else {
+        Image(systemName: isActive ? "checkmark.circle.fill" : isUnavailable ? "exclamationmark.circle.fill" : "circle")
+          .foregroundStyle(isActive ? AppPalette.good : isUnavailable ? AppPalette.danger : AppPalette.secondary)
+      }
+      VStack(alignment: .leading, spacing: 2) {
+        Text(member.label).font(.footnote.weight(isActive ? .semibold : .regular))
+          .foregroundStyle(isUnavailable ? AppPalette.secondary : AppPalette.text)
+          .lineLimit(2)
+        HStack(spacing: 6) {
+          Text(RoutingWords.memberState(member.state))
+            .foregroundStyle(isActive ? AppPalette.good : isUnavailable ? AppPalette.danger : AppPalette.secondary)
+          if let age = member.sampleAgeMs {
+            Text(RoutingWords.sampleAgeText(age)).foregroundStyle(AppPalette.secondary)
+          }
+          if let reason = member.reason {
+            Text(RoutingWords.blockedReason(reason)).foregroundStyle(AppPalette.warning).lineLimit(1)
+          }
+        }
+        .font(.caption2)
+      }
+      Spacer(minLength: 4)
+      if let latency = member.latencyMs {
+        LatencyBadge(milliseconds: Int(clamping: latency))
+      }
+    }
+    .padding(.horizontal, 8).padding(.vertical, 6)
+    .background(AppPalette.inset, in: RoundedRectangle(cornerRadius: 8))
+
+    if group.strategy == "select" {
+      Button { onSelectMember(member.memberID) } label: { rowContent }
+        .buttonStyle(.plain)
+        .disabled(!selectable)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(member.label)
+        .accessibilityValue([RoutingWords.memberState(member.state), member.latencyMs.map { "\($0) ms" }].compactMap { $0 }.joined(separator: ", "))
+        .accessibilityHint(selectable ? String(localized: "Switches active server for \(group.name)") : "")
+        .accessibilityAddTraits(isActive ? .isSelected : [])
+        .accessibilityIdentifier("routing.liveGroup.\(group.groupID).member.\(member.memberID)")
+    } else {
+      rowContent
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("routing.liveGroup.\(group.groupID).member.\(member.memberID)")
     }
   }
 }

@@ -106,6 +106,16 @@
         }
       }
     },
+    "%@ has no available servers. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "У группы %@ нет доступных серверов. Трафик заблокирован."
+          }
+        }
+      }
+    },
     "%@ in %@ also has it, but %@ is checked first." : {
       "localizations" : {
         "en" : {
@@ -158,6 +168,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Профиль «%@» выключен, его правила не действуют."
+          }
+        }
+      }
+    },
+    "%@ is unavailable. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ недоступен. Трафик заблокирован."
           }
         }
       }
@@ -1150,6 +1170,26 @@
         }
       }
     },
+    "%lldm ago" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld мин назад"
+          }
+        }
+      }
+    },
+    "%llds ago" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld с назад"
+          }
+        }
+      }
+    },
     ".ru, .рф, .su and these services' other domains" : {
       "localizations" : {
         "ru" : {
@@ -1513,6 +1553,36 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "HTTP через активное подключение"
+          }
+        }
+      }
+    },
+    "Active server" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Активный сервер"
+          }
+        }
+      }
+    },
+    "Active server groups" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Активные группы серверов"
+          }
+        }
+      }
+    },
+    "Active server: %@." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Активный сервер: %@."
           }
         }
       }
@@ -1939,6 +2009,76 @@
         }
       }
     },
+    "Also matches %@" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Также совпадает с %@"
+          }
+        }
+      }
+    },
+    "Also matches %@ (duplicate)" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Также совпадает с %@ (дубликат)"
+          }
+        }
+      }
+    },
+    "Also matches %@ (same matcher)" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Также совпадает с %@ (то же правило)"
+          }
+        }
+      }
+    },
+    "An earlier downloaded domain list is not downloaded yet." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Загружаемый список доменов выше ещё не скачан."
+          }
+        }
+      }
+    },
+    "An earlier external list file cannot be inspected here." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Внешний файл списка выше нельзя проверить здесь."
+          }
+        }
+      }
+    },
+    "An earlier routing list file is not downloaded yet." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Файл списков маршрутизации выше ещё не скачан."
+          }
+        }
+      }
+    },
+    "An earlier rule with the same matcher goes to another destination." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Правило выше с тем же шаблоном ведёт к другому назначению."
+          }
+        }
+      }
+    },
     "Answered by resolver %lld" : {
       "localizations" : {
         "ru" : {
@@ -2345,6 +2485,16 @@
         }
       }
     },
+    "Blocked" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Заблокировано"
+          }
+        }
+      }
+    },
     "Blue" : {
       "localizations" : {
         "ru" : {
@@ -2431,6 +2581,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Сотовая сеть"
+          }
+        }
+      }
+    },
+    "Chained server is unsupported as a routing target. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сервер с цепочкой не поддерживается как цель маршрутизации. Трафик заблокирован."
           }
         }
       }
@@ -2535,6 +2695,16 @@
         }
       }
     },
+    "Check now" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Проверить сейчас"
+          }
+        }
+      }
+    },
     "Check that the subscription is current, then try another server." : {
       "localizations" : {
         "ru" : {
@@ -2585,12 +2755,32 @@
         }
       }
     },
+    "Checking" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Проверка"
+          }
+        }
+      }
+    },
     "Checking VPN status" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Проверка состояния VPN"
+          }
+        }
+      }
+    },
+    "Checks server availability for this group" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Проверяет доступность серверов в этой группе"
           }
         }
       }
@@ -3279,6 +3469,16 @@
     "DNS" : {
       "shouldTranslate" : false
     },
+    "DNS conflict: TCP-only target requires a TCP or DoH resolver." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Конфликт DNS: для цели только по TCP требуется TCP- или DoH-резолвер."
+          }
+        }
+      }
+    },
     "DNS over HTTPS" : {
       "localizations" : {
         "ru" : {
@@ -3425,6 +3625,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Прокси по умолчанию"
+          }
+        }
+      }
+    },
+    "Degraded" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ограничено"
           }
         }
       }
@@ -4002,16 +4212,6 @@
         }
       }
     },
-    "Downloaded lists — checked after the rules above, in this order" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Скачиваемые списки — после правил выше, по порядку"
-          }
-        }
-      }
-    },
     "Downloaded lists order: %@" : {
       "localizations" : {
         "en" : {
@@ -4024,6 +4224,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Порядок скачиваемых списков: %@"
+          }
+        }
+      }
+    },
+    "Downloaded lists — checked after the rules above, in this order" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Скачиваемые списки — после правил выше, по порядку"
           }
         }
       }
@@ -4044,6 +4254,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Дублировать"
+          }
+        }
+      }
+    },
+    "Duplicate of an earlier rule with the same destination." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Дубликат правила выше с тем же назначением."
           }
         }
       }
@@ -4250,6 +4470,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Elarni был обновлён"
+          }
+        }
+      }
+    },
+    "Empty" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Пусто"
           }
         }
       }
@@ -5003,6 +5233,16 @@
         }
       }
     },
+    "Health check timed out." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Истекло время проверки доступности."
+          }
+        }
+      }
+    },
     "Healthy" : {
       "localizations" : {
         "ru" : {
@@ -5099,6 +5339,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Скрыть этот сервер?"
+          }
+        }
+      }
+    },
+    "Historical exits keep the server and group names from when each connection started and are never exported." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "В истории сохраняются имена серверов и групп на момент начала каждого подключения; эти данные никогда не экспортируются."
           }
         }
       }
@@ -5379,6 +5629,16 @@
         }
       }
     },
+    "In Standard mode, Direct connections leave outside the VPN. Going Direct now: %@." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "В стандартном режиме прямые подключения идут мимо VPN. Сейчас напрямую: %@."
+          }
+        }
+      }
+    },
     "In Strict mode iOS blocks Direct connections. Going Direct now: %@. Standard removes the system-level block and keeps Direct working." : {
       "localizations" : {
         "ru" : {
@@ -5395,6 +5655,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Используется"
+          }
+        }
+      }
+    },
+    "Inactive" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Неактивна"
           }
         }
       }
@@ -5719,6 +5989,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Списки обновляются раз в день, пока приложение открыто. При неудачной загрузке остаются последние рабочие правила. Списки редактируются в разделе «Дополнительно» экрана «Изменить маршрутизацию и DNS»."
+          }
+        }
+      }
+    },
+    "Live server group status could not be verified. Live selection and check controls are disabled." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не удалось проверить текущее состояние групп серверов. Переключение и проверка отключены."
+          }
+        }
+      }
+    },
+    "Live server group status unknown" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Состояние групп серверов неизвестно"
           }
         }
       }
@@ -6321,6 +6611,16 @@
         }
       }
     },
+    "Never applies: an earlier rule takes all of it." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Никогда не срабатывает: правило выше забирает всё."
+          }
+        }
+      }
+    },
     "New custom rule" : {
       "localizations" : {
         "ru" : {
@@ -6537,6 +6837,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Нет профилей"
+          }
+        }
+      }
+    },
+    "No recent connections yet." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Недавних подключений пока нет."
           }
         }
       }
@@ -7328,6 +7638,16 @@
         }
       }
     },
+    "Possible servers (preview): %@." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Возможные серверы (предпросмотр): %@."
+          }
+        }
+      }
+    },
     "Preferences" : {
       "localizations" : {
         "ru" : {
@@ -7414,6 +7734,52 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Название профиля"
+          }
+        }
+      }
+    },
+    "Protected DNS" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Защищённый DNS"
+          }
+        }
+      }
+    },
+    "Protected DNS: blocked because the destination has no available server." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Защищённый DNS: заблокирован, так как у назначения нет доступного сервера."
+          }
+        }
+      }
+    },
+    "Protected DNS: pinned via %@%@." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Protected DNS: pinned via %1$@%2$@."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Защищённый DNS: закреплён через %1$@%2$@."
+          }
+        }
+      }
+    },
+    "Protected DNS: preliminary lookup via primary remote resolver%@ before IP rules." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Защищённый DNS: предварительный запрос через основной удалённый резолвер%@ перед правилами по IP."
           }
         }
       }
@@ -7714,6 +8080,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Готово, пока приложение открыто"
+          }
+        }
+      }
+    },
+    "Recent connections" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Недавние подключения"
           }
         }
       }
@@ -8930,6 +9306,26 @@
         }
       }
     },
+    "Selected server (preview): %@." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выбранный сервер (предпросмотр): %@."
+          }
+        }
+      }
+    },
+    "Selected server is no longer available. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выбранный сервер больше недоступен. Трафик заблокирован."
+          }
+        }
+      }
+    },
     "Selected server unavailable. Traffic is blocked." : {
       "localizations" : {
         "ru" : {
@@ -8976,6 +9372,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Сервер"
+          }
+        }
+      }
+    },
+    "Server address could not be resolved. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не удалось определить адрес сервера. Трафик заблокирован."
           }
         }
       }
@@ -9080,6 +9486,36 @@
         }
       }
     },
+    "Server identity changed and awaits confirmation. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Идентичность сервера изменилась и ожидает подтверждения. Трафик заблокирован."
+          }
+        }
+      }
+    },
+    "Server is missing. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сервер отсутствует. Трафик заблокирован."
+          }
+        }
+      }
+    },
+    "Server is not prepared for this session. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сервер не подготовлен для этого сеанса. Трафик заблокирован."
+          }
+        }
+      }
+    },
     "Server link or Xray configuration" : {
       "localizations" : {
         "ru" : {
@@ -9157,6 +9593,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Сервер недоступен"
+          }
+        }
+      }
+    },
+    "Server was excluded during restore. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сервер был исключён при восстановлении. Трафик заблокирован."
           }
         }
       }
@@ -9505,6 +9951,16 @@
         }
       }
     },
+    "Standard kill switch" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Стандартный kill switch"
+          }
+        }
+      }
+    },
     "Static DNS hosts" : {
       "localizations" : {
         "ru" : {
@@ -9741,12 +10197,32 @@
         }
       }
     },
+    "Switches active server for %@" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Переключает активный сервер для %@"
+          }
+        }
+      }
+    },
     "System DNS" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Системный DNS"
+          }
+        }
+      }
+    },
+    "System DNS is disabled under Strict kill switch." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Системный DNS отключён в строгом режиме kill switch."
           }
         }
       }
@@ -9767,6 +10243,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Для системного DNS нужно хотя бы одно имя."
+          }
+        }
+      }
+    },
+    "System DNS suppressed for protected domains: %@." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Системный DNS подавлен для защищённых доменов: %@."
+          }
+        }
+      }
+    },
+    "System DNS suppressed for this protected domain." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Системный DNS подавлен для этого защищённого домена."
           }
         }
       }
@@ -10331,6 +10827,26 @@
         }
       }
     },
+    "The running tunnel returned an unsupported status version. Live group controls are disabled." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Активный туннель вернул неподдерживаемую версию состояния. Управление группами отключено."
+          }
+        }
+      }
+    },
+    "The running tunnel uses an earlier configuration than your latest saved changes." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Активный туннель использует более раннюю конфигурацию, чем ваши последние сохранённые изменения."
+          }
+        }
+      }
+    },
     "The selected server’s transport is incompatible with the profile’s UDP-only DNS resolver. Use a TCP or DoH resolver." : {
       "localizations" : {
         "ru" : {
@@ -10467,6 +10983,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Цель проверки не вернула ожидаемый ответ. Проверьте цель и настройки сервера."
+          }
+        }
+      }
+    },
+    "The tunnel keeps its previous configuration while %lld policy items await review." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Туннель сохраняет предыдущую конфигурацию, пока %lld элементов политики ожидают проверки."
           }
         }
       }
@@ -10727,6 +11253,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Этот профиль маршрутизации слишком велик для iPhone: правила и списки занимают больше 2 МБ. Удалите часть правил или управляемых списков."
+          }
+        }
+      }
+    },
+    "This routing profile requires a newer version of Elarni." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Для этого профиля маршрутизации требуется более новая версия Elarni."
           }
         }
       }
@@ -11021,6 +11557,26 @@
         }
       }
     },
+    "Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Трафик заблокирован."
+          }
+        }
+      }
+    },
+    "Transfer check stalled." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Проверка передачи данных зависла."
+          }
+        }
+      }
+    },
     "Transport" : {
       "localizations" : {
         "ru" : {
@@ -11260,6 +11816,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Отменить"
+          }
+        }
+      }
+    },
+    "Unknown" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Неизвестно"
           }
         }
       }
@@ -11636,6 +12202,16 @@
         }
       }
     },
+    "Using previous configuration" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Используется предыдущая конфигурация"
+          }
+        }
+      }
+    },
     "VPN configuration removed. Connect to create it again." : {
       "localizations" : {
         "ru" : {
@@ -11672,6 +12248,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Дождитесь окончания текущей операции или остановите подключение."
+          }
+        }
+      }
+    },
+    "Waiting before retrying." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ожидание перед повторной попыткой."
           }
         }
       }
@@ -12004,6 +12590,16 @@
         }
       }
     },
+    "conflict" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "конфликт"
+          }
+        }
+      }
+    },
     "contains" : {
       "localizations" : {
         "ru" : {
@@ -12020,6 +12616,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "загружаемый список"
+          }
+        }
+      }
+    },
+    "duplicate" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "дубликат"
           }
         }
       }
@@ -12500,6 +13106,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "собственные правила профиля провайдера"
+          }
+        }
+      }
+    },
+    "the selected target" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "выбранное назначение"
           }
         }
       }
