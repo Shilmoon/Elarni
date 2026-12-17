@@ -51,7 +51,7 @@ void main() {
     _ => throw StateError(op),
   };
 
-  test('golden fixture has schemaVersion 1, 30+ cases, and parity with fake', () {
+  test('golden fixture has schemaVersion 1 and 30+ cases', () {
     expect(fixture['schemaVersion'], 1);
     expect(cases.length, greaterThanOrEqualTo(30));
     for (final entry in cases) {

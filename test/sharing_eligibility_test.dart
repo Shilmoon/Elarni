@@ -198,7 +198,7 @@ void main() {
         return copyCatalog(matched.response);
       };
 
-  test('golden fixture loads all 44 cases and the library answers each', () {
+  test('golden fixture has 44 unique cases and its failure code is mapped', () {
     expect(cases.length, 44);
     expect(byKey.length, cases.length, reason: 'fixture payloads must be unique');
     expect(
