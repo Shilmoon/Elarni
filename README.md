@@ -6,6 +6,9 @@ Loading the page makes no requests to other sites. The app's source is on the
 
 - `index.html` and `site.css` contain the page and its responsive layout. The routing,
   Wi-Fi and recovery examples run in the page and do not change device settings.
+- `privacy/index.html` is the privacy policy linked from the App Store listing, in English and
+  Russian. The EN/RU button shows one language and remembers the choice in the browser;
+  `#ru` opens the Russian text. Without JavaScript both languages show.
 - `downloads.js` highlights the visitor's platform locally. Only a download click queries
   GitHub for the matching file in the latest release. No version numbers need updating here.
   Without JavaScript, or if the lookup fails, the links open the release page.

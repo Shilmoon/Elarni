@@ -6,66 +6,131 @@
 <title>Privacy policy · Elarni</title>
 <meta name="description" content="Elarni collects no data. What the app sends, and to whom.">
 <link rel="canonical" href="https://elarni.app/privacy/">
-<meta name="color-scheme" content="light dark">
-<link rel="icon" href="/favicon.ico" sizes="48x48">
-<style>
-@font-face {font-family:'Onest';font-style:normal;font-weight:400 800;font-display:swap;src:url(/fonts/onest-latin.woff2) format('woff2');unicode-range:U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD}
-:root{--sans:"Onest",system-ui,sans-serif;--mono:"JetBrains Mono",ui-monospace,monospace;--h-weight:700;--bg:#F5F6F1;--ink:#14201b;--muted:#4f5d57;--rule:#d3d9cf;--link:#1d5a48;--btn:#284D42;--btn-ink:#F5F6F1;--field:#ffffff;}
-@media (prefers-color-scheme:dark){:root{--bg:#0f1614;--ink:#e7ece8;--muted:#9baba4;--rule:#27322e;--link:#a9c6b8;--btn:#8FA79B;--btn-ink:#0f1614;--field:#161f1c;}}
-body{margin:0;background:var(--bg);color:var(--ink);font:400 18px/1.55 var(--sans)}
-main{max-width:1160px;margin:0 auto;padding:0 32px}
-.brand{display:flex;gap:11px;align-items:center;height:76px;font-weight:600;font-size:21px;color:inherit;text-decoration:none;letter-spacing:-.01em}
-.brand img{width:32px;height:32px;border-radius:8px;display:block}
-h1{font-weight:700;font-size:clamp(36px,5vw,56px);line-height:1.05;letter-spacing:-.03em;margin:64px 0 20px}
-p{margin:0;max-width:30em}
-a{color:var(--link);text-decoration-thickness:1px;text-underline-offset:3px}
-@media (max-width:860px){main{padding:0 20px}h1{margin-top:28px}}
-h2{font-size:24px;letter-spacing:-.01em;margin:40px 0 10px}
-ul{padding-left:1.2em;max-width:40em}li{margin:6px 0}p{max-width:40em;margin:0 0 12px}
-.updated{color:var(--muted);font-size:15px}
-main{padding-bottom:80px}
-</style>
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0f1614">
+<link rel="icon" href="../favicon.ico" sizes="48x48">
+<link rel="icon" type="image/png" sizes="96x96" href="../assets/favicon-96.png">
+<link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<link rel="stylesheet" href="../site.css">
 </head>
-<body>
-<main>
-  <a class="brand" href="/"><img src="/assets/icon-192.png" alt="" width="32" height="32">Elarni</a>
-
-  <h1>Privacy policy</h1>
-  <p class="updated">Applies to Elarni on iPhone, Mac, Windows, Linux and Android. Last updated 17 December 2026.</p>
-  <p>Elarni is a free, open-source VPN and proxy client. It connects to servers you add yourself. The developer runs no VPN service and no servers for the app.</p>
-  <h2>What the developer collects</h2>
-  <p>Nothing. Elarni has no account, no analytics, no advertising, no tracking and no crash reporting. The developer receives no data from the app and has no access to your traffic, your servers or your settings.</p>
-  <h2>What stays on your device</h2>
-  <p>Your servers, subscriptions, routing rules and settings are stored only on your device. Server credentials are kept in the system keychain or in encrypted storage. A backup is created only when you ask for one, and it is encrypted with your password.</p>
-  <h2>What leaves your device, and to whom</h2>
-  <ul>
-    <li><strong>Your traffic</strong> goes to the servers you add. Their operators can see it, as with any VPN or proxy. Choose servers you trust.</li>
-    <li><strong>Subscription providers.</strong> When Elarni updates a subscription, it sends that provider the app name and version, the device's operating system and a device ID. The device ID is made separately for each provider, so providers cannot match it with each other. Providers use it to limit how many devices use one subscription.</li>
-    <li><strong>Connection checks</strong> open test pages at Google (gstatic.com) and Cloudflare (cloudflare.com), normally through your server, to measure whether it works and which country it exits in.</li>
-    <li><strong>Rule lists</strong> you add are downloaded from the addresses they come from.</li>
-    <li><strong>Updates.</strong> The Windows, Linux and Android builds check GitHub for a new release once a day, unless you turn this off. The iPhone app is updated by the App Store.</li>
-  </ul>
-  <h2>No selling or sharing</h2>
-  <p>Elarni does not sell, use or disclose any user data to third parties for any purpose, because it collects none.</p>
-  <h2>Children</h2>
-  <p>Elarni is not directed at children and collects no data from anyone.</p>
-  <h2>Changes and contact</h2>
-  <p>Changes to this policy are published on this page. Questions: <a href="https://github.com/Shilmoon/elarni/issues">github.com/Shilmoon/elarni/issues</a>.</p>
-
-  <h2 id="ru" lang="ru">Политика конфиденциальности (на русском)</h2>
-  <div lang="ru">
-  <p>Elarni — бесплатный клиент VPN и прокси с открытым кодом. Он подключается только к серверам, которые вы добавили сами. Разработчик не предоставляет VPN-сервис и не держит серверов для приложения.</p>
-  <p><strong>Разработчик ничего не собирает.</strong> В Elarni нет аккаунтов, аналитики, рекламы, трекинга и отчётов о сбоях. Разработчик не получает из приложения никаких данных и не имеет доступа к вашему трафику, серверам и настройкам.</p>
-  <p><strong>На устройстве</strong> хранятся серверы, подписки, правила маршрутизации и настройки. Данные для входа на серверы лежат в системной связке ключей или в зашифрованном хранилище. Резервная копия создаётся только по вашей команде и шифруется вашим паролем.</p>
-  <ul>
-    <li><strong>Трафик</strong> идёт на добавленные вами серверы. Их владельцы могут его видеть, как с любым VPN или прокси.</li>
-    <li><strong>Провайдеры подписок</strong> при обновлении подписки получают название и версию приложения, систему устройства и идентификатор устройства. Для каждого провайдера он свой, поэтому провайдеры не могут сопоставить его между собой. По нему провайдеры ограничивают число устройств.</li>
-    <li><strong>Проверки соединения</strong> открывают тестовые страницы Google (gstatic.com) и Cloudflare (cloudflare.com), обычно через ваш сервер.</li>
-    <li><strong>Списки правил</strong> скачиваются с адресов, откуда вы их добавили.</li>
-    <li><strong>Обновления.</strong> Версии для Windows, Linux и Android раз в день проверяют новый релиз на GitHub, если это не отключено. Версию для iPhone обновляет App Store.</li>
-  </ul>
-  <p>Elarni не продаёт, не использует и не передаёт третьим лицам никакие данные пользователей ни для каких целей.</p>
+<body class="policy">
+<header class="wrap topbar">
+  <a class="brand" href="../"><img src="../assets/mark-white.png" width="32" height="32" alt="">Elarni</a>
+  <div class="end">
+    <nav aria-label="Main"><a href="../#features">Features</a><a href="../#setup">Get started</a><a href="../#download">Downloads</a></nav>
+    <div class="lang" role="group" aria-label="Language" hidden><button type="button" data-set="en" lang="en">EN</button><button type="button" data-set="ru" lang="ru">RU</button></div>
+    <a class="source" href="https://github.com/Shilmoon/Elarni">
+      GitHub
+      <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
+        <path d="M6.766 11.328c-2.063-.25-3.516-1.734-3.516-3.656 0-.781.281-1.625.75-2.188-.203-.515-.172-1.609.063-2.062.625-.078 1.468.25 1.968.703.594-.187 1.219-.281 1.985-.281.765 0 1.39.094 1.953.265.484-.437 1.344-.765 1.969-.687.218.422.25 1.515.046 2.047.5.593.766 1.39.766 2.203 0 1.922-1.453 3.375-3.547 3.64.531.344.89 1.094.89 1.954v1.625c0 .468.391.734.86.547C13.781 14.359 16 11.53 16 8.03 16 3.61 12.406 0 7.984 0 3.563 0 0 3.61 0 8.031a7.88 7.88 0 0 0 5.172 7.422c.422.156.828-.125.828-.547v-1.25c-.219.094-.5.156-.75.156-1.031 0-1.64-.562-2.078-1.609-.172-.422-.36-.672-.719-.719-.187-.015-.25-.093-.25-.187 0-.188.313-.328.625-.328.453 0 .844.281 1.25.86.313.452.64.655 1.031.655s.641-.14 1-.5c.266-.265.47-.5.657-.656"/>
+      </svg>
+    </a>
   </div>
+</header>
+<main class="wrap">
+<article id="en" data-lang="en" lang="en">
+  <h1>Privacy policy</h1>
+  <p class="updated">Applies to Elarni on iPhone, Mac, Windows, Linux and Android. Last updated 17&nbsp;December&nbsp;2026.</p>
+  <p class="lede">Elarni is a free, open-source VPN and proxy client. It connects to servers you add yourself. The developer runs no VPN service and no servers for the app.</p>
+  <section id="collects">
+    <h2>What the developer collects</h2>
+    <p>Nothing. Elarni has no account, no analytics, no advertising, no tracking and no crash reporting. The developer receives no data from the app and has no access to your traffic, your servers or your settings.</p>
+  </section>
+  <section id="device">
+    <h2>What stays on your device</h2>
+    <p>Your servers, subscriptions, routing rules and settings are stored only on your device. Server credentials are kept in the system keychain or in encrypted storage. A backup is created only when you ask for one, and it is encrypted with your password.</p>
+  </section>
+  <section id="leaves">
+    <h2>What leaves your device, and to whom</h2>
+    <dl class="flows">
+      <div><dt>Your traffic</dt><dd>goes to the servers you add. Their operators can see it, as with any VPN or proxy. Choose servers you trust.</dd></div>
+      <div><dt>Subscription providers</dt><dd>When Elarni updates a subscription, it sends that provider the app name and version, the device’s operating system and a device ID. The device ID is made separately for each provider, so providers cannot match it with each other. Providers use it to limit how many devices use one subscription.</dd></div>
+      <div><dt>Connection checks</dt><dd>open test pages at Google (gstatic.com) and Cloudflare (cloudflare.com), normally through your server, to measure whether it works and which country it exits in.</dd></div>
+      <div><dt>Rule lists</dt><dd>you add are downloaded from the addresses they come from.</dd></div>
+      <div><dt>Updates</dt><dd>The Windows, Linux and Android builds check GitHub for a new release once a day, unless you turn this off. The iPhone app is updated by the App Store.</dd></div>
+    </dl>
+  </section>
+  <section id="sharing">
+    <h2>No selling or sharing</h2>
+    <p>Elarni does not sell, use or disclose any user data to third parties for any purpose, because it collects none.</p>
+  </section>
+  <section id="children">
+    <h2>Children</h2>
+    <p>Elarni is not directed at children and collects no data from anyone.</p>
+  </section>
+  <section id="contact">
+    <h2>Changes and contact</h2>
+    <p>Changes to this policy are published on this page. Questions: <a href="https://github.com/Shilmoon/elarni/issues">github.com/Shilmoon/elarni/issues</a>.</p>
+  </section>
+</article>
+<article id="ru" data-lang="ru" lang="ru">
+  <h1>Политика конфиденциальности</h1>
+  <p class="updated">Действует для Elarni на iPhone, Mac, Windows, Linux и Android. Обновлено 17&nbsp;декабря&nbsp;2026&nbsp;г.</p>
+  <p class="lede">Elarni — бесплатный клиент VPN и прокси с открытым кодом. Он подключается к серверам, которые вы добавили сами. Разработчик не предоставляет VPN-сервис и не держит серверов для приложения.</p>
+  <section id="ru-collects">
+    <h2>Что собирает разработчик</h2>
+    <p>Ничего. В Elarni нет аккаунтов, аналитики, рекламы, трекинга и отчётов о сбоях. Разработчик не получает из приложения никаких данных и не имеет доступа к вашему трафику, серверам и настройкам.</p>
+  </section>
+  <section id="ru-device">
+    <h2>Что остаётся на устройстве</h2>
+    <p>Серверы, подписки, правила маршрутизации и настройки хранятся только на вашем устройстве. Данные для входа на серверы лежат в системной связке ключей или в зашифрованном хранилище. Резервная копия создаётся только по вашей команде и шифруется вашим паролем.</p>
+  </section>
+  <section id="ru-leaves">
+    <h2>Что уходит с устройства и кому</h2>
+    <dl class="flows">
+      <div><dt>Трафик</dt><dd>идёт на добавленные вами серверы. Их владельцы могут его видеть, как с любым VPN или прокси. Выбирайте серверы, которым доверяете.</dd></div>
+      <div><dt>Провайдеры подписок</dt><dd>При обновлении подписки Elarni отправляет провайдеру название и версию приложения, операционную систему устройства и идентификатор устройства. Для каждого провайдера идентификатор свой, поэтому провайдеры не могут сопоставить его между собой. По нему провайдеры ограничивают число устройств на одной подписке.</dd></div>
+      <div><dt>Проверки соединения</dt><dd>открывают тестовые страницы Google (gstatic.com) и Cloudflare (cloudflare.com), обычно через ваш сервер, чтобы узнать, работает ли он и в какой стране выход.</dd></div>
+      <div><dt>Списки правил</dt><dd>которые вы добавили, скачиваются с адресов, откуда они взяты.</dd></div>
+      <div><dt>Обновления</dt><dd>Версии для Windows, Linux и Android раз в день проверяют новый релиз на GitHub, если это не отключено. Версию для iPhone обновляет App Store.</dd></div>
+    </dl>
+  </section>
+  <section id="ru-sharing">
+    <h2>Никакой продажи и передачи</h2>
+    <p>Elarni не продаёт, не использует и не передаёт третьим лицам никакие данные пользователей ни для каких целей, потому что ничего не собирает.</p>
+  </section>
+  <section id="ru-children">
+    <h2>Дети</h2>
+    <p>Elarni не предназначен для детей и ни у кого не собирает данные.</p>
+  </section>
+  <section id="ru-contact">
+    <h2>Изменения и контакты</h2>
+    <p>Изменения политики публикуются на этой странице. Вопросы: <a href="https://github.com/Shilmoon/elarni/issues">github.com/Shilmoon/elarni/issues</a>.</p>
+  </section>
+</article>
 </main>
+<footer class="wrap">
+  <a class="brand" href="../"><img src="../assets/mark-white.png" width="32" height="32" alt="">Elarni</a>
+  <span>Free software under <a href="https://github.com/Shilmoon/Elarni/blob/main/LICENSE">GPL-3.0-or-later</a></span>
+  <nav aria-label="Project"><a href="https://github.com/Shilmoon/Elarni">Source</a><a href="https://github.com/Shilmoon/Elarni/releases">Releases</a><a href="https://github.com/Shilmoon/Elarni/blob/main/CHANGELOG.md">Changelog</a><a href="https://github.com/Shilmoon/Elarni/blob/main/SECURITY.md">Security</a><a href="./" aria-current="page">Privacy</a></nav>
+</footer>
+<script>
+// Without JavaScript both languages stay visible. The choice is kept in this browser only.
+(() => {
+  const titles = {en: 'Privacy policy · Elarni', ru: 'Политика конфиденциальности · Elarni'};
+  const articles = document.querySelectorAll('article[data-lang]');
+  const buttons = document.querySelectorAll('.lang [data-set]');
+  function show(lang, remember) {
+    document.documentElement.lang = lang;
+    document.title = titles[lang];
+    articles.forEach(el => { el.hidden = el.dataset.lang !== lang; });
+    buttons.forEach(b => b.setAttribute('aria-pressed', String(b.dataset.set === lang)));
+    if (remember) {
+      try { localStorage.setItem('elarni-lang', lang); } catch (e) {}
+      history.replaceState(null, '', lang === 'ru' ? '#ru' : location.pathname + location.search);
+    }
+  }
+  buttons.forEach(b => b.addEventListener('click', () => show(b.dataset.set, true)));
+  document.querySelector('.lang').hidden = false;
+  let target = null;
+  try { target = location.hash && document.getElementById(decodeURIComponent(location.hash.slice(1))); } catch (e) {}
+  const linked = target && target.closest('[data-lang]');
+  let saved = null;
+  try { saved = localStorage.getItem('elarni-lang'); } catch (e) {}
+  const browser = (navigator.languages || [navigator.language]).some(l => /^ru\b/i.test(l)) ? 'ru' : 'en';
+  show(linked ? linked.dataset.lang : (saved === 'en' || saved === 'ru') ? saved : browser, false);
+  if (linked) target.scrollIntoView();
+})();
+</script>
 </body>
 </html>
