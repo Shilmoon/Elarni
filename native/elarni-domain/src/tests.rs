@@ -334,6 +334,7 @@ fn inbound_auth_debug_never_discloses_credentials() {
 use crate::compiler::{CompileError, compile_xray_config};
 use crate::ffi::*;
 use crate::model::{CompileRequest, PacketBackend, RouteAction, RuntimeOptions, SecretMaterial};
+use crate::profile_tests::{compile_outbound_with, compile_with};
 use crate::routing::{
     HappRoutingProfile, ManagedMatchMode, RUSSIAN_SITES_PRESET, RoutingImport, decode_routing,
     default_custom_dns, default_routing_profile, merge_managed_routing, parse_managed_domains,
@@ -1124,16 +1125,12 @@ fn doh_without_a_bootstrap_ip_still_reaches_its_server_through_the_proxy() {
     );
     assert!(bootstrap["settings"].get("redirect").is_none());
     assert!(config["dns"]["hosts"].get("remote.example").is_none());
-    let profile = crate::profile::compile_profile(
+    let profile = compile_with(
         json!({"outbounds": [{"tag": "server", "protocol": "vless", "settings": {
             "address": "server.example.com", "port": 443,
             "id": "00000000-0000-4000-8000-000000000001", "encryption": "none"}}]}),
         Some(&request.routes),
-        1080,
-        PacketBackend::NativeTun2Proxy,
-        1500,
         &request.runtime,
-        None,
     )
     .unwrap();
     assert!(pinned(&serde_json::from_slice(&profile.config).unwrap()));
@@ -1231,7 +1228,6 @@ fn dns_compilation_uses_bootstrap_through_proxy_and_explicit_domestic_rules() {
 // cross the ISP in clear. The domestic resolver keeps following the rules.
 #[test]
 fn plain_udp_remote_resolver_reaches_its_server_through_the_proxy() {
-    use crate::compiler::compile_xray_outbound_config_with_options;
     let mut value = routing_profile();
     value["GlobalProxy"] = json!("false");
     let routes = serde_json::from_value::<HappRoutingProfile>(value)
@@ -1252,14 +1248,7 @@ fn plain_udp_remote_resolver_reaches_its_server_through_the_proxy() {
     // The pin matches by inbound first, so it gives hostnames no reason to resolve.
     assert_eq!(config["routing"]["domainStrategy"], "IPIfNonMatch");
     // An HTTP proxy carries no UDP: the resolver would fail instead.
-    let (http, _) = compile_xray_outbound_config_with_options(
-        json!({"protocol": "http", "settings": {"servers": [{"address": "proxy.example.com", "port": 8080}]}}),
-        &routes,
-        10890,
-        PacketBackend::NativeTun2Proxy,
-        1500,
-        &RuntimeOptions::default(),
-    )
+    let (http, _) = compile_outbound_with(json!({"protocol": "http", "settings": {"servers": [{"address": "proxy.example.com", "port": 8080}]}}), &routes, &RuntimeOptions::default())
     .unwrap();
     let http: Value = serde_json::from_slice(&http).unwrap();
     assert!(
@@ -1757,22 +1746,14 @@ fn chosen_strategy_is_kept_and_the_explicit_fallback_is_marked() {
 // destinations must reach the server as hostnames.
 #[test]
 fn server_ip_preference_leaves_proxied_destinations_unresolved() {
-    use crate::compiler::compile_xray_outbound_config_with_options;
     use crate::model::PreferredIp;
     let vless = json!({"protocol": "vless", "settings": {"address": "proxy.example.com", "port": 443,
         "id": "00000000-0000-4000-8000-000000000001", "encryption": "none"}});
     for preference in [PreferredIp::Ipv4, PreferredIp::Ipv6, PreferredIp::Automatic] {
         let mut request = compile_request();
         request.runtime.preferred_ip = preference;
-        let (outbound, _) = compile_xray_outbound_config_with_options(
-            vless.clone(),
-            &request.routes,
-            10890,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &request.runtime,
-        )
-        .unwrap();
+        let (outbound, _) =
+            compile_outbound_with(vless.clone(), &request.routes, &request.runtime).unwrap();
         for config in [
             compiled(&request),
             serde_json::from_slice(&outbound).unwrap(),
@@ -1789,15 +1770,8 @@ fn server_ip_preference_leaves_proxied_destinations_unresolved() {
     // A strategy the outbound itself carries is not the app's preference.
     let mut own = vless;
     own["targetStrategy"] = json!("UseIPv6v4");
-    let (config, _) = compile_xray_outbound_config_with_options(
-        own,
-        &compile_request().routes,
-        10890,
-        PacketBackend::NativeTun2Proxy,
-        1500,
-        &RuntimeOptions::default(),
-    )
-    .unwrap();
+    let (config, _) =
+        compile_outbound_with(own, &compile_request().routes, &RuntimeOptions::default()).unwrap();
     let config: Value = serde_json::from_slice(&config).unwrap();
     assert_eq!(
         tagged(&config, "outbounds", "elarni-proxy")["targetStrategy"],
