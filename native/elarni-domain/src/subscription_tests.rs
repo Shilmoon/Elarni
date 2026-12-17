@@ -10,7 +10,7 @@ use crate::subscription::{
     ManagedScheduleRequest, RefreshHours, SubscriptionError, approval_eligibility,
     managed_refresh_schedule, refresh_hours, valid_fallback_host, valid_refresh_hours,
 };
-use crate::test_support::{assert_golden, ffi as call, ffi_raw, fixture_text};
+use crate::test_support::{assert_golden, ffi as call, ffi_json, ffi_raw, fixture_text};
 
 const SCHEDULE: &str = include_str!("../tests/fixtures/subscription_schedule.json");
 const MERGE: &str = include_str!("../tests/fixtures/subscription_merge.json");
@@ -1166,8 +1166,10 @@ fn managed_refresh_schedule_rejects_invalid_positional_and_non_finite_payloads()
         r#"{"schemaVersion":1,"operation":"managedRefreshSchedule","payload":{"op":"clockCheck","now":1e309,"longest":100}}"#,
         r#"{"schemaVersion":1,"operation":"managedRefreshSchedule","payload":{"op":"clockCheck","at":100,"now":1e308,"longest":1e308}}"#,
     ] {
-        let (status, reply) = ffi_raw(raw.as_bytes());
-        assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{reply:?}");
+        // A refusal comes with its JSON error.
+        let (status, reply) = ffi_json(raw.as_bytes());
+        let reply = reply.unwrap();
+        assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{reply}");
     }
     let base = AppleScheduleState {
         next_refresh_at: 1000.0,
