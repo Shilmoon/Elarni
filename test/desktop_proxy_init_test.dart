@@ -9,8 +9,7 @@ import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/system_proxy.dart';
 import 'package:elarni/tunnel_channel.dart';
 
-import 'support/recovery_domain.dart';
-import 'support/routing_explain_fixture.dart';
+import 'support/live_domain.dart';
 import 'support/subscription_domain.dart';
 
 // An OS setting that is either the user's own or a port Elarni pointed it at.
@@ -1424,8 +1423,8 @@ void main() {
         },
         platformIO: (_, _) async => {},
         domainSync: (op, payload) => op == 'routePlan'
-            ? RoutePlanFixture.shared.domain(op, payload)
-            : settingsPlanDomain(op, payload),
+            ? liveDomain(op, payload)
+            : liveDomain(op, payload),
       );
       addTearDown(proxy.dispose);
 
@@ -1658,22 +1657,7 @@ void main() {
           return {'revision': '$revision'};
         },
         platformIO: (_, _) async => {},
-        domainSync: (operation, payload) {
-          if (operation == 'routePlan') {
-            return RoutePlanFixture.shared.domain(operation, payload);
-          }
-          if (operation == 'perAppRouting') {
-            return {
-              'schemaVersion': 1,
-              'ok': true,
-              'ownPortRules': const <String>[],
-              'cleanedMode': payload['mode'],
-              'cleanedProcesses': payload['processes'],
-              'cleanedTargets': payload['targets'],
-            };
-          }
-          return settingsPlanDomain(operation, payload);
-        },
+        domainSync: liveDomain,
         domainIO: (operation, payload) async {
           if (operation == 'compileTunnel') {
             return {
@@ -3006,29 +2990,7 @@ void main() {
           return {'revision': '$revision'};
         },
         platformIO: (_, _) async => {},
-        domainSync: (operation, payload) {
-          if (operation == 'settingsPlan') {
-            return settingsPlanDomain(operation, payload);
-          }
-          if (operation == 'routePlan') {
-            return routePlanTestDomain(payload);
-          }
-          if (operation == 'recoveryLifecycle' ||
-              operation == 'recoveryDecision') {
-            return recoveryTestDomain(operation, payload);
-          }
-          if (operation == 'perAppRouting') {
-            return {
-              'schemaVersion': 1,
-              'ok': true,
-              'ownPortRules': const <String>[],
-              'cleanedMode': payload['mode'],
-              'cleanedProcesses': payload['processes'],
-              'cleanedTargets': payload['targets'],
-            };
-          }
-          throw StateError('unexpected sync domain op: $operation');
-        },
+        domainSync: liveDomain,
         domainIO: (operation, payload) async {
           if (operation == 'compileTunnel' || operation == 'compileProfile') {
             return {

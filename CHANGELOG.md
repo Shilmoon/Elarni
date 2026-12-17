@@ -4,6 +4,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ## Unreleased
 
+### Changed
+
+- For contributors: the Flutter tests run on the real `elarni-domain` library instead of Dart copies of its rules. `scripts/check-tests flutter` builds it.
+
 ## 0.7.1 - 2026-12-16
 
 ### Changed

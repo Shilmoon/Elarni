@@ -68,7 +68,7 @@ class CheckChangedSelection(unittest.TestCase):
     def test_untracked_and_deleted_files_select_their_checks(self):
         self.write('Vendor/Xray-core/proxy/new.go')
         (self.root / 'native/elarni-domain/src/lib.rs').unlink()
-        self.assertEqual(self.selection()[0], sorted(['go', 'rust', 'windows'] + LINT) if DESKTOP else ['go', 'ios', 'rust', 'swift'])
+        self.assertEqual(self.selection()[0], sorted(['flutter', 'go', 'rust', 'windows'] + LINT) if DESKTOP else ['flutter', 'go', 'ios', 'rust', 'swift'])
 
     def test_the_wireguard_go_fork_runs_the_go_checks(self):
         self.write('Vendor/wireguard-go/device/send.go')

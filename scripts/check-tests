@@ -57,6 +57,8 @@ case "${1:-}" in
     else
       flutter=$(command -v flutter)
     fi
+    # The tests ask the real shared library (test/support/live_domain.dart).
+    cargo build --locked -p elarni-domain
     "$flutter" pub get --offline
     "$flutter" analyze --no-pub
     "$flutter" test --no-pub --reporter "${ELARNI_FLUTTER_REPORTER:-expanded}"

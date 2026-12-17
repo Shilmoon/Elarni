@@ -108,6 +108,9 @@ def select(paths):
                 hits |= {'go', 'flutter', 'android'}
             if path.startswith('native/elarni-domain/tests/fixtures/') and path != 'native/elarni-domain/tests/fixtures/version_folder_cases.json':
                 hits |= {'flutter', 'android'}
+            # The Flutter tests run on the real elarni-domain library.
+            if path.startswith('native/elarni-domain/src/') or path in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml'):
+                hits.add('flutter')
             if not path.startswith(('native/elarni-packet-bridge/', 'Vendor/tun2proxy/')):
                 hits.add('windows')
             # scripts/version_folder_test.py compiles native/shared/version_folder.h against version_folder_cases.json.

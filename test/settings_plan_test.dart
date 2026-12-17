@@ -7,7 +7,7 @@ import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/platform_services.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'support/subscription_domain.dart';
+import 'support/live_domain.dart';
 
 typedef _FixtureCase = ({
   String name,
@@ -151,21 +151,13 @@ void main() {
       },
       platformIO: (_, _) async => {},
       domainSync: (operation, payload) {
-        if (operation == 'routePlan') return routePlanTestDomain(payload);
-        if (operation == 'perAppRouting') {
-          return {
-            'schemaVersion': 1,
-            'ok': true,
-            'ownPortRules': const <String>[],
-            'cleanedMode': payload['mode'],
-            'cleanedProcesses': payload['processes'],
-            'cleanedTargets': payload['targets'],
-          };
+        if (operation == 'routePlan' || operation == 'perAppRouting') {
+          return liveDomain(operation, payload);
         }
         expect(operation, 'settingsPlan');
         requests.add(copyCatalog(payload));
         if (payload['op'] == 'defaults') {
-          return settingsPlanDomain(operation, payload);
+          return liveDomain(operation, payload);
         }
         final settings = catalogMap(payload['settings']);
         expect(settings.containsKey('inboundCredentialRef'), isFalse);
@@ -340,17 +332,17 @@ void main() {
     var revision = 0;
     final defaultsCalls = <CatalogMap>[];
     CatalogMap customDefaults(String op, CatalogMap payload) {
-      if (op == 'routePlan') return routePlanTestDomain(payload);
+      if (op == 'routePlan') return liveDomain('routePlan', payload);
       if (op == 'settingsPlan' && payload['op'] == 'defaults') {
         defaultsCalls.add(copyCatalog(payload));
         return {
-          ...settingsPlanDomain(op, payload),
+          ...liveDomain(op, payload),
           'socksPort': 10999,
           'idleTimeoutSeconds': 900,
           'memoryLimitMB': 256,
         };
       }
-      return settingsPlanDomain(op, payload);
+      return liveDomain(op, payload);
     }
 
     // Fresh install takes injected portable defaults (including memoryLimitMB) while keeping local fresh-install auth & TUN choices.
@@ -513,7 +505,7 @@ void main() {
       settingsDomain: (op, payload) {
         expect(op, 'settingsPlan');
         seen.add(copyCatalog(payload));
-        return settingsPlanDomain(op, payload);
+        return liveDomain(op, payload);
       },
     );
     await integration.load();

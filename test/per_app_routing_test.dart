@@ -14,7 +14,7 @@ import 'package:elarni/per_app_routing.dart';
 import 'package:elarni/strings.dart' show lookupAppLocalizations;
 import 'package:elarni/tunnel_channel.dart';
 import 'support/field_finder.dart';
-import 'support/subscription_domain.dart';
+import 'support/live_domain.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -6014,8 +6014,8 @@ void main() {
             },
             platformIO: (_, _) async => {},
             domainSync: (op, req) {
-              if (op == 'settingsPlan') return settingsPlanDomain(op, req);
-              if (op == 'routePlan') return routePlanTestDomain(req);
+              if (op == 'settingsPlan') return liveDomain(op, req);
+              if (op == 'routePlan') return liveDomain('routePlan', req);
               if (op == 'perAppRouting') {
                 expect(req['op'], 'validateSettings', reason: name);
                 expect(req['platform'], platform, reason: name);
@@ -6379,8 +6379,8 @@ void main() {
           },
           platformIO: (_, _) async => {},
           domainSync: (op, req) => switch (op) {
-            'settingsPlan' => settingsPlanDomain(op, req),
-            'routePlan' => routePlanTestDomain(req),
+            'settingsPlan' => liveDomain(op, req),
+            'routePlan' => liveDomain('routePlan', req),
             _ => badDomain(op, req),
           },
         );
