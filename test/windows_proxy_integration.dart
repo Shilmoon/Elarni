@@ -19,6 +19,30 @@ import 'package:elarni/wifi_network.dart';
 const userID = '00000000-0000-4000-8000-000000000001';
 const body = 'elarni-windows-loopback-fixture';
 
+/// A VLESS outbound to [address]:[port] for the user [id].
+CatalogMap vlessOutbound(
+  String address,
+  int port, {
+  String id = userID,
+  String? tag,
+  CatalogMap? streamSettings,
+}) => {
+  if (tag != null) 'tag': tag,
+  'protocol': 'vless',
+  if (streamSettings != null) 'streamSettings': streamSettings,
+  'settings': {
+    'vnext': [
+      {
+        'address': address,
+        'port': port,
+        'users': [
+          {'id': id, 'encryption': 'none'},
+        ],
+      },
+    ],
+  },
+};
+
 // scripts/check-windows runs at most 8 shards, each a process of its own.
 const _shard = int.fromEnvironment('ELARNI_TEST_SHARD') % 8;
 const _shards = int.fromEnvironment('ELARNI_TEST_SHARDS', defaultValue: 1);
@@ -1835,22 +1859,7 @@ for line in sys.stdin:
           'dns': {
             'hosts': {'server.elarni.test': '127.0.0.1'},
           },
-          'outbounds': [
-            {
-              'protocol': 'vless',
-              'settings': {
-                'vnext': [
-                  {
-                    'address': 'server.elarni.test',
-                    'port': port,
-                    'users': [
-                      {'id': userID, 'encryption': 'none'},
-                    ],
-                  },
-                ],
-              },
-            },
-          ],
+          'outbounds': [vlessOutbound('server.elarni.test', port)],
         }),
       );
       await backend.control.selectNode(
@@ -2524,24 +2533,14 @@ for line in sys.stdin:
       {
         'remarks': 'Chained',
         'outbounds': [
-          {
-            'tag': 'proxy',
-            'protocol': 'vless',
-            'settings': {
-              'vnext': [
-                {
-                  'address': '127.0.0.1',
-                  'port': Uri.parse(profile).port,
-                  'users': [
-                    {'id': userID, 'encryption': 'none'},
-                  ],
-                },
-              ],
-            },
-            'streamSettings': {
+          vlessOutbound(
+            '127.0.0.1',
+            Uri.parse(profile).port,
+            tag: 'proxy',
+            streamSettings: {
               'sockopt': {'dialerProxy': 'hop'},
             },
-          },
+          ),
           {'tag': 'hop', 'protocol': 'freedom'},
         ],
       },
@@ -2578,11 +2577,7 @@ for line in sys.stdin:
     CatalogMap serverJson(String remarks, String id, {bool chained = false}) => {
       'remarks': remarks,
       'outbounds': [
-        {
-          'tag': 'proxy', 'protocol': 'vless',
-          'settings': {'vnext': [{'address': '127.0.0.1', 'port': port, 'users': [{'id': id, 'encryption': 'none'}]}]},
-          if (chained) 'streamSettings': {'sockopt': {'dialerProxy': 'hop'}},
-        },
+        vlessOutbound('127.0.0.1', port, id: id, tag: 'proxy', streamSettings: chained ? {'sockopt': {'dialerProxy': 'hop'}} : null),
         if (chained) {'tag': 'hop', 'protocol': 'freedom'},
       ],
     };
@@ -4124,22 +4119,7 @@ rules:
           'dns': {
             'hosts': {address: '#3'},
           },
-        'outbounds': [
-          {
-            'protocol': 'vless',
-            'settings': {
-              'vnext': [
-                {
-                  'address': address,
-                  'port': Uri.parse(profile).port,
-                  'users': [
-                    {'id': userID, 'encryption': 'none'},
-                  ],
-                },
-              ],
-            },
-          },
-        ],
+        'outbounds': [vlessOutbound(address, Uri.parse(profile).port)],
       };
       final imported = await backend.control.importClientProfiles(
         content: jsonEncode([
@@ -5808,21 +5788,11 @@ if tunnel: note('closed')
       final first = (await backend.control.subscriptions()).selectedNodeId;
       final pinned = jsonEncode({
         'outbounds': [
-          {
-            'tag': 'proxy',
-            'protocol': 'vless',
-            'settings': {
-              'vnext': [
-                {
-                  'address': 'fixture.elarni.invalid',
-                  'port': Uri.parse(profile).port,
-                  'users': [
-                    {'id': userID, 'encryption': 'none'},
-                  ],
-                },
-              ],
-            },
-          },
+          vlessOutbound(
+            'fixture.elarni.invalid',
+            Uri.parse(profile).port,
+            tag: 'proxy',
+          ),
         ],
         'dns': {
           'hosts': {'domain:elarni.invalid': '127.0.0.1'},
@@ -7768,23 +7738,7 @@ for line in sys.stdin:
       'dns': {
         'hosts': {'domain:backup.test': address},
       },
-      'outbounds': [
-        {
-          'tag': 'proxy',
-          'protocol': 'vless',
-          'settings': {
-            'vnext': [
-              {
-                'address': 'node.backup.test',
-                'port': port,
-                'users': [
-                  {'id': userID, 'encryption': 'none'},
-                ],
-              },
-            ],
-          },
-        },
-      ],
+      'outbounds': [vlessOutbound('node.backup.test', port, tag: 'proxy')],
     });
     final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() => feed.close(force: true));
@@ -8289,29 +8243,18 @@ else:
       useDNSFromJSON: true,
     );
     await backend.control.updateTunnelSettings(settings);
-    const userID = '00000000-0000-4000-8000-000000000001';
     final primaryProfile = jsonEncode({
       'remarks': 'Primary',
       'dns': {
         'hosts': {'primary.elarni.test': '127.0.0.1'},
       },
       'outbounds': [
-        {
-          'tag': 'proxy',
-          'protocol': 'vless',
-          'streamSettings': {'network': 'tcp', 'security': 'none'},
-          'settings': {
-            'vnext': [
-              {
-                'address': '127.0.0.1',
-                'port': 443,
-                'users': [
-                  {'id': userID, 'encryption': 'none'},
-                ],
-              },
-            ],
-          },
-        },
+        vlessOutbound(
+          '127.0.0.1',
+          443,
+          tag: 'proxy',
+          streamSettings: {'network': 'tcp', 'security': 'none'},
+        ),
       ],
     });
     final badBackupProfile = jsonEncode({
@@ -8321,43 +8264,23 @@ else:
         'servers': ['9.9.9.9'],
       },
       'outbounds': [
-        {
-          'tag': 'proxy',
-          'protocol': 'vless',
-          'streamSettings': {'network': 'tcp', 'security': 'none'},
-          'settings': {
-            'vnext': [
-              {
-                'address': 'bad-backup.elarni.test',
-                'port': 444,
-                'users': [
-                  {'id': userID, 'encryption': 'none'},
-                ],
-              },
-            ],
-          },
-        },
+        vlessOutbound(
+          'bad-backup.elarni.test',
+          444,
+          tag: 'proxy',
+          streamSettings: {'network': 'tcp', 'security': 'none'},
+        ),
       ],
     });
     final goodBackupProfile = jsonEncode({
       'remarks': 'GoodBackup',
       'outbounds': [
-        {
-          'tag': 'proxy',
-          'protocol': 'vless',
-          'streamSettings': {'network': 'tcp', 'security': 'none'},
-          'settings': {
-            'vnext': [
-              {
-                'address': '127.0.0.2',
-                'port': 445,
-                'users': [
-                  {'id': userID, 'encryption': 'none'},
-                ],
-              },
-            ],
-          },
-        },
+        vlessOutbound(
+          '127.0.0.2',
+          445,
+          tag: 'proxy',
+          streamSettings: {'network': 'tcp', 'security': 'none'},
+        ),
       ],
     });
     final sub = (await backend.control.importClientProfiles(
@@ -8485,26 +8408,15 @@ for line in sys.stdin:
     await backend.dispose();
     backend = createBackend(coreFailover: true);
     final lookups = File.fromUri(temporary.uri.resolve('remember-lookups'));
-    const userID = '00000000-0000-4000-8000-000000000001';
     final primaryProfile = jsonEncode({
       'remarks': 'Primary',
       'outbounds': [
-        {
-          'tag': 'proxy',
-          'protocol': 'vless',
-          'streamSettings': {'network': 'tcp', 'security': 'none'},
-          'settings': {
-            'vnext': [
-              {
-                'address': '127.0.0.1',
-                'port': 443,
-                'users': [
-                  {'id': userID, 'encryption': 'none'},
-                ],
-              },
-            ],
-          },
-        },
+        vlessOutbound(
+          '127.0.0.1',
+          443,
+          tag: 'proxy',
+          streamSettings: {'network': 'tcp', 'security': 'none'},
+        ),
       ],
     });
     final badBackupProfile = jsonEncode({
@@ -8514,43 +8426,23 @@ for line in sys.stdin:
         'servers': ['9.9.9.9'],
       },
       'outbounds': [
-        {
-          'tag': 'proxy',
-          'protocol': 'vless',
-          'streamSettings': {'network': 'tcp', 'security': 'none'},
-          'settings': {
-            'vnext': [
-              {
-                'address': 'never-lookup-failed-backup.elarni.test',
-                'port': 444,
-                'users': [
-                  {'id': userID, 'encryption': 'none'},
-                ],
-              },
-            ],
-          },
-        },
+        vlessOutbound(
+          'never-lookup-failed-backup.elarni.test',
+          444,
+          tag: 'proxy',
+          streamSettings: {'network': 'tcp', 'security': 'none'},
+        ),
       ],
     });
     final goodBackupProfile = jsonEncode({
       'remarks': 'GoodBackup',
       'outbounds': [
-        {
-          'tag': 'proxy',
-          'protocol': 'vless',
-          'streamSettings': {'network': 'tcp', 'security': 'none'},
-          'settings': {
-            'vnext': [
-              {
-                'address': 'good-backup.elarni.test',
-                'port': 445,
-                'users': [
-                  {'id': userID, 'encryption': 'none'},
-                ],
-              },
-            ],
-          },
-        },
+        vlessOutbound(
+          'good-backup.elarni.test',
+          445,
+          tag: 'proxy',
+          streamSettings: {'network': 'tcp', 'security': 'none'},
+        ),
       ],
     });
     final sub = (await backend.control.importClientProfiles(
@@ -9360,22 +9252,7 @@ for line in sys.stdin:
           'dns': {
             'hosts': {address: '#3'},
           },
-        'outbounds': [
-          {
-            'protocol': 'vless',
-            'settings': {
-              'vnext': [
-                {
-                  'address': address,
-                  'port': Uri.parse(profile).port,
-                  'users': [
-                    {'id': userID, 'encryption': 'none'},
-                  ],
-                },
-              ],
-            },
-          },
-        ],
+        'outbounds': [vlessOutbound(address, Uri.parse(profile).port)],
       };
       final imported = await backend.control.importClientProfiles(
         content: jsonEncode([
@@ -9747,21 +9624,7 @@ for line in sys.stdin:
         {
           'remarks': 'Refused',
           'outbounds': [
-            {
-              'tag': 'proxy',
-              'protocol': 'vless',
-              'settings': {
-                'vnext': [
-                  {
-                    'address': '127.0.0.1',
-                    'port': Uri.parse(profile).port,
-                    'users': [
-                      {'id': userID, 'encryption': 'none'},
-                    ],
-                  },
-                ],
-              },
-            },
+            vlessOutbound('127.0.0.1', Uri.parse(profile).port, tag: 'proxy'),
             {'tag': 'proxy', 'protocol': 'freedom'},
           ],
         },
@@ -9875,21 +9738,12 @@ for line in sys.stdin:
     CatalogMap server(String name, String user, {bool refused = false}) => {
       'remarks': name,
       'outbounds': [
-        {
-          'tag': 'proxy',
-          'protocol': 'vless',
-          'settings': {
-            'vnext': [
-              {
-                'address': '127.0.0.1',
-                'port': Uri.parse(profile).port,
-                'users': [
-                  {'id': user, 'encryption': 'none'},
-                ],
-              },
-            ],
-          },
-        },
+        vlessOutbound(
+          '127.0.0.1',
+          Uri.parse(profile).port,
+          id: user,
+          tag: 'proxy',
+        ),
         // Two outbounds with one tag: the importer reads each, the compiler
         // refuses the pair.
         if (refused) {'tag': 'proxy', 'protocol': 'freedom'},
@@ -10152,22 +10006,7 @@ for line in sys.stdin:
       'format': 'xrayProfile',
       'name': name,
       'config': {
-        'outbounds': [
-          {
-            'protocol': 'vless',
-            'settings': {
-              'vnext': [
-                {
-                  'address': '127.0.0.1',
-                  'port': 1,
-                  'users': [
-                    {'id': user, 'encryption': 'none'},
-                  ],
-                },
-              ],
-            },
-          },
-        ],
+        'outbounds': [vlessOutbound('127.0.0.1', 1, id: user)],
       },
     };
     Matcher fails(String code) =>
@@ -10257,21 +10096,7 @@ for line in sys.stdin:
       {
         'remarks': 'Refused',
         'outbounds': [
-          {
-            'tag': 'proxy',
-            'protocol': 'vless',
-            'settings': {
-              'vnext': [
-                {
-                  'address': '127.0.0.1',
-                  'port': Uri.parse(profile).port,
-                  'users': [
-                    {'id': userID, 'encryption': 'none'},
-                  ],
-                },
-              ],
-            },
-          },
+          vlessOutbound('127.0.0.1', Uri.parse(profile).port, tag: 'proxy'),
           {'tag': 'proxy', 'protocol': 'freedom'},
         ],
       },
@@ -12439,21 +12264,11 @@ else:
                 'hosts': {'dotless:private-secret.invalid': '192.0.2.1'},
               },
               'outbounds': [
-                {
-                  'tag': 'proxy',
-                  'protocol': 'vless',
-                  'settings': {
-                    'vnext': [
-                      {
-                        'address': '127.0.0.1',
-                        'port': Uri.parse(profile).port,
-                        'users': [
-                          {'id': userID, 'encryption': 'none'},
-                        ],
-                      },
-                    ],
-                  },
-                },
+                vlessOutbound(
+                  '127.0.0.1',
+                  Uri.parse(profile).port,
+                  tag: 'proxy',
+                ),
               ],
             });
             await expectLater(
