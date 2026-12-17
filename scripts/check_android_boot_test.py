@@ -81,6 +81,11 @@ if arguments == ['devices']:
 port, command = arguments[1][9:], ' '.join(arguments[2:])
 avd = (state / f'avd-{port}').read_text() if (state / f'avd-{port}').exists() else ''
 if command == 'emu kill' and running('listed', port):
+    if os.environ.get('FAKE_ADB_KILL_TIMEOUT'):
+        import time
+        time.sleep(3)
+    if os.environ.get('FAKE_ADB_KILL_ERROR'):
+        sys.exit(1)
     os.kill(running('listed', port), 9)
 elif command == 'emu avd name':
     print(avd)
@@ -194,6 +199,8 @@ elif 'PAGESIZE' in command:
 elif 'dumpsys SurfaceFlinger' in command:
     print(os.environ.get('FAKE_GLES', 'GLES: Google (Google SwiftShader), OpenGL ES 3.2'))
 elif 'am instrument' in command:
+    if os.environ.get('FAKE_REMOVE_ADB'):
+        Path(__file__).unlink()
     if os.environ.get('FAKE_SLOW_INSTRUMENT'):
         import time
         (state / f'instrument-started-{port}').write_text(str(os.getpid()))
@@ -363,6 +370,26 @@ class EmulatorStartup(unittest.TestCase):
         self.assertNotEqual(code, 0, output)
         self.assertIn('taskkill', output)
         self.assertEqual(len(self.events('launch')), 1, output)
+
+    def test_windows_hung_adb_shutdown_falls_back_to_owned_process_cleanup(self):
+        code, output, _ = self.check('', avds=('Elarni_API_36_16K',), windows=True,
+                                     waits='1.5,0.05,0.05', FAKE_QEMU='1', FAKE_ADB_KILL_TIMEOUT='1')
+        self.assertEqual(code, 0, output)
+        for kind in ('launch', 'qemu'):
+            self.assertFalse(alive(self.events(kind)[0][3]), output)
+
+    def test_missing_adb_at_shutdown_still_stops_emulator(self):
+        code, output, _ = self.check('', avds=('Elarni_API_36_16K',), FAKE_REMOVE_ADB='1')
+        self.assertEqual(code, 0, output)
+        self.assertFalse(alive(self.events('launch')[0][3]), output)
+
+    def test_failed_forced_cleanup_fails_the_job_and_attempts_all_siblings(self):
+        code, output, _ = self.check('', avds=('Elarni_API_36_16K',) * 2, windows=True,
+                                     FAKE_QEMU='1', FAKE_ADB_KILL_ERROR='1', FAKE_KILL_FAILED='1')
+        self.assertNotEqual(code, 0, output)
+        self.assertNotIn('Summary: every suite passed', output)
+        self.assertIn('Could not stop emulator-5554', output)
+        self.assertIn('Could not stop emulator-5556', output)
 
     def test_windows_cleanup_timeout_still_stops_the_remaining_launch(self):
         # The first kill is the retry of 5556. Cleanup of 5554 times out, then 5556 must still be stopped.

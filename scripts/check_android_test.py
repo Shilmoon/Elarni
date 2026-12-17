@@ -1,9 +1,11 @@
 """Exercise check-android's verdict through a fake adb: every suite failure fails the run while isolated reruns diagnose FLAKY vs FAILED."""
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -40,7 +42,13 @@ elif 'PAGESIZE' in text:
     print('4096' if api30 else '16384')
 elif 'dumpsys SurfaceFlinger' in text:
     print('GLES: Google (Google SwiftShader), OpenGL ES 3.2')
+elif 'am force-stop com.elarni.debug' in text:
+    (Path(os.environ['FAKE_ADB_STATE']) / f'stopped-{serial}').touch()
 elif 'am instrument' in text:
+    if os.environ.get('FAKE_HOLD_VPN') and 'AndroidVpnE2E' in text:
+        import time
+        (Path(os.environ['FAKE_ADB_STATE']) / f'vpn-{serial}').touch()
+        time.sleep(30)
     if os.environ.get('FAKE_FULL_SHARD_METHODS'):
         import re as _re
         cls = _re.search(r'-e class (\S+)', text).group(1).strip("'")
@@ -163,6 +171,12 @@ class AcceptanceVerdict(unittest.TestCase):
         self.assertIn('Summary: every suite passed', output)
         self.assertNotIn('FLAKY', output)
 
+    def test_duplicate_serial_cannot_overwrite_a_failed_worker_result(self):
+        code, output = self.check('emulator_5554', 'emulator_5554')
+        self.assertNotEqual(code, 0, output)
+        self.assertIn('duplicate emulator serial', output)
+        self.assertNotIn('Summary: every suite passed', output)
+
     def test_several_emulators_fail_when_one_has_a_test_that_passes_only_alone(self):
         code, output = self.check('emulator_5554', 'emulator_5556', emulator_5556='flaky')
         self.assertEqual(code, 1, output)
@@ -246,13 +260,17 @@ class AcceptanceVerdict(unittest.TestCase):
         script_text = SCRIPT.read_text()
         self.assertIn("EXPECTED = {'com.elarni.AndroidE2E': 83, 'com.elarni.AndroidUIE2E': 68, 'com.elarni.AndroidVpnE2E': 32}", script_text)
 
-    def _run_sharded_case(self, case, serials, *, windows_host=False):
+    def _sharded_command(self, case, serials, windows_host=False):
+        # VPN peers open per-serial logs under the script's root. Keep real run logs intact.
+        scripts = self.sdk / 'repo/scripts'
+        if not scripts.exists():
+            shutil.copytree(SCRIPT.parent, scripts, ignore=shutil.ignore_patterns('__pycache__'))
         for fname in ('ran-methods.txt', 'ran-extras.txt', 'ran-shards.txt'):
             (self.sdk / 'state' / fname).unlink(missing_ok=True)
         bin_dir = self.sdk / 'bin'
         bin_dir.mkdir(exist_ok=True)
         fake_tuic = bin_dir / 'fake-sing-box'
-        fake_tuic.write_text('#!/bin/sh\necho "sing-box started"\nsleep 30\n')
+        fake_tuic.write_text('#!/bin/sh\necho "sing-box started"\nexec sleep 30\n')
         fake_tuic.chmod(0o755)
         fake_sq = bin_dir / 'fake-shadowquic'
         fake_sq.write_text('#!/usr/bin/env python3\nimport sys\nprint(\'{"port": 12345}\', flush=True)\nsys.stdin.read()\n')
@@ -278,9 +296,33 @@ class AcceptanceVerdict(unittest.TestCase):
             extra['ELARNI_ANDROID_WINDOWS_SDK'] = str(win_sdk)
             extra['PATH'] = f"{bin_dir}:{os.environ['PATH']}"
         env = self.fake_environment(**extra)
-        command = [sys.executable, str(SCRIPT), '--skip-build', '--case', case]
+        command = [sys.executable, str(scripts / SCRIPT.name), '--skip-build', '--case', case]
         for serial in serials:
             command += ['--serial', serial]
+        return command, env
+
+    def test_cancel_attached_vpn_workers_force_stops_each_guest(self):
+        serials = ('emulator-5554', 'emulator-5556')
+        command, env = self._sharded_command('vpn', serials)
+        state = self.sdk / 'state'
+        with subprocess.Popen(command, env=dict(env, FAKE_HOLD_VPN='1'), stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True) as process:
+            try:
+                deadline = time.monotonic() + 15
+                while process.poll() is None and time.monotonic() < deadline:
+                    if all((state / f'vpn-{serial}').exists() for serial in serials):
+                        break
+                    time.sleep(0.05)
+            finally:
+                process.terminate()
+                output, _ = process.communicate(timeout=15)
+        self.assertNotEqual(process.returncode, 0, output)
+        for serial in serials:
+            self.assertTrue((state / f'vpn-{serial}').exists(), output)
+            self.assertTrue((state / f'stopped-{serial}').exists(), output)
+
+    def _run_sharded_case(self, case, serials, *, windows_host=False):
+        command, env = self._sharded_command(case, serials, windows_host)
         result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)

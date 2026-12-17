@@ -442,30 +442,29 @@ def boot(avds):
 
     def shutdown_all(force=False):
         previous_term = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        clean = True
         try:
             for serial in list(starts):
-                info = starts.get(serial)
-                if info is None:
-                    continue
+                if not force:
+                    try:
+                        subprocess.run([str(adb), '-s', serial, 'emu', 'kill'], env=env,
+                                       capture_output=True, timeout=min(10, allowance), check=True)
+                        starts[serial]['process'].wait(timeout=min(10, allowance))
+                        del starts[serial]
+                        continue
+                    except (OSError, subprocess.SubprocessError) as error:
+                        print(f'Graceful shutdown failed for {serial}: {error}. Forcing shutdown.', file=sys.stderr)
                 try:
-                    if not force:
-                        killed = subprocess.run([str(adb), '-s', serial, 'emu', 'kill'], env=env,
-                                                capture_output=True, timeout=10)
-                        if killed.returncode == 0:
-                            try:
-                                info['process'].wait(timeout=10)
-                                starts.pop(serial, None)
-                                continue
-                            except subprocess.TimeoutExpired:
-                                pass
                     stop(serial)
                 except (OSError, subprocess.SubprocessError) as error:
+                    clean = False
                     print(f'Could not stop {serial}: {error}', file=sys.stderr, flush=True)
             for log in list(logs.values()):
                 if not log.closed:
                     log.close()
         finally:
             signal.signal(signal.SIGTERM, previous_term)
+        return clean
 
     def adb_states(timeout):
         if timeout <= 0:
@@ -615,7 +614,7 @@ def boot(avds):
 # Build before booting: the builds and two emulators together overran CI's 8 GB container.
 build_seconds = None
 boot_seconds = None
-shutdown_owned = lambda force=False: None
+shutdown_owned = lambda force=False: True
 active_children = []
 interrupted = False
 
@@ -627,14 +626,19 @@ def _handle_termination(signum, _frame):
     raise SystemExit(128 + signum)
 
 def _cleanup_all():
+    # Interrupt every worker first so attached guests run their VPN finally blocks
+    # within the report wrapper's grace period, even when a sibling hangs.
     for _serial, process, log, _waiter in active_children:
         if process.poll() is None:
             try:
-                os.killpg(process.pid, signal.SIGTERM)
+                os.killpg(process.pid, signal.SIGINT)
             except ProcessLookupError:
                 pass
+    deadline = time.monotonic() + 5
+    for _serial, process, log, _waiter in active_children:
+        if process.poll() is None:
             try:
-                process.wait(timeout=5)
+                process.wait(timeout=max(0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
@@ -643,7 +647,9 @@ def _cleanup_all():
                 process.wait()
         if not log.closed:
             log.close()
-    shutdown_owned(force=interrupted)
+    clean = shutdown_owned(force=interrupted)
+    atexit.unregister(_cleanup_all)
+    return clean
 
 if args.avd or len(args.serial) > 1:
     signal.signal(signal.SIGTERM, _handle_termination)
@@ -659,6 +665,8 @@ else:
 # Booted emulators stop when this run ends, however it ends.
 atexit.register(_cleanup_all)
 args.serial += booted
+if len(set(args.serial)) != len(args.serial):
+    parser.error('duplicate emulator serial: each worker needs its own emulator')
 if len(args.serial) > 1:
     # One shared build, then each AVD replays in its own child; outputs print whole, in order.
     if not args.skip_build and not built:
@@ -710,6 +718,9 @@ if len(args.serial) > 1:
     print(f'Timing summary: build={f"{build_seconds:.1f}s" if build_seconds is not None else "skipped"} '
           f'boot={f"{boot_seconds:.1f}s" if boot_seconds is not None else "0.0s"} '
           f'tests={tests_seconds:.1f}s total={total_seconds:.1f}s children=[{child_parts}]', flush=True)
+    if not _cleanup_all():
+        failed += 1
+        summary.append('FAILED emulator cleanup')
     print('Summary: ' + ('every suite passed' if not failed else f'{failed} run(s) failed') +
           (f'; {flaky} test(s) failed and then passed when rerun alone' if flaky else ''), flush=True)
     for line in summary:
@@ -1007,4 +1018,6 @@ if failures:
     for failure in failures:
         print('  ' + failure, flush=True)
     raise SystemExit(1)
+if not _cleanup_all():
+    raise SystemExit('FAILED emulator cleanup')
 print(f'Android acceptance passed on {name}{shard_note}: ' + ', '.join(f'{name}={count}' for name, count in counts) + '; no test skips.', flush=True)
