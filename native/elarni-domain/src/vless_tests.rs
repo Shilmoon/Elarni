@@ -1,23 +1,9 @@
 use serde_json::{Value, json};
 
-use crate::compiler::{CompileError, compile_xray_outbound_config_with_options};
+use crate::compiler::compile_xray_outbound_config_with_options;
 use crate::model::{PacketBackend, RouteModel, RuntimeOptions};
 use crate::profile_tests::compile_outbound_with;
-
-fn compile_xray_outbound_config(
-    outbound: Value,
-    routes: &RouteModel,
-    socks_port: u16,
-) -> Result<(Vec<u8>, String), CompileError> {
-    compile_xray_outbound_config_with_options(
-        outbound,
-        routes,
-        socks_port,
-        PacketBackend::NativeTun2Proxy,
-        1500,
-        &RuntimeOptions::default(),
-    )
-}
+use crate::test_support::outbound as tagged_outbound;
 
 fn routes() -> RouteModel {
     serde_json::from_value(json!({"rules": [], "dnsServers": ["192.0.2.53"]})).unwrap()
@@ -49,7 +35,8 @@ fn vless_compiles_modern_and_legacy_endpoint_shapes() {
         "users": [{"id": "00000000-0000-4000-8000-000000000001", "encryption": "none"}]
     }]});
     for source in [modern, legacy] {
-        let (bytes, host) = compile_xray_outbound_config(source.clone(), &routes(), 1080).unwrap();
+        let (bytes, host) =
+            compile_outbound_with(source.clone(), &routes(), &RuntimeOptions::default()).unwrap();
         let config: Value = serde_json::from_slice(&bytes).unwrap();
         let proxy = &config["outbounds"][0];
         assert_eq!(host, "proxy.example.com");
@@ -84,7 +71,8 @@ fn vless_reality_normalizes_legacy_names_without_replacing_current_sni() {
         }
         source["streamSettings"] =
             json!({"network": "tcp", "security": "reality", "realitySettings": reality});
-        let (bytes, _) = compile_xray_outbound_config(source, &routes(), 1080).unwrap();
+        let (bytes, _) =
+            compile_outbound_with(source, &routes(), &RuntimeOptions::default()).unwrap();
         let config: Value = serde_json::from_slice(&bytes).unwrap();
         let normalized = &config["outbounds"][0]["streamSettings"]["realitySettings"];
         assert_eq!(
@@ -132,7 +120,8 @@ fn routing_dns_hosts_beyond_32_compile() {
         json!({"rules": [], "dnsServers": ["192.0.2.53"], "staticHosts": hosts}),
     )
     .unwrap();
-    let (bytes, _) = compile_xray_outbound_config(outbound(), &routes, 1080).unwrap();
+    let (bytes, _) =
+        compile_outbound_with(outbound(), &routes, &RuntimeOptions::default()).unwrap();
     let config: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(
         config["dns"]["hosts"]["host39.example.com"],
@@ -154,12 +143,7 @@ fn vless_runtime_options_add_mux_and_supported_tls_fragmentation() {
         config["outbounds"][0]["streamSettings"]["sockopt"]["dialerProxy"],
         "elarni-fragment"
     );
-    let fragment = config["outbounds"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|outbound| outbound["tag"] == "elarni-fragment")
-        .unwrap();
+    let fragment = tagged_outbound(&config, "elarni-fragment");
     assert_eq!(fragment["settings"]["fragment"]["packets"], "tlshello");
 
     let mut source = outbound();
@@ -218,12 +202,7 @@ fn vless_xhttp_tls_and_reality_support_fragmentation() {
             source["streamSettings"]["xhttpSettings"]
         );
         assert_eq!(stream["sockopt"]["dialerProxy"], "elarni-fragment");
-        let helper = config["outbounds"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|outbound| outbound["tag"] == "elarni-fragment")
-            .unwrap();
+        let helper = tagged_outbound(&config, "elarni-fragment");
         assert_eq!(helper["settings"]["fragment"]["packets"], "tlshello");
     }
 }
@@ -263,7 +242,7 @@ fn vless_rejects_unsupported_outbound_fields_and_missing_hosts() {
         json!({"protocol": "vless", "settings": {"address": ""}}),
         json!({"protocol": "trojan", "settings": {"address": "proxy.example.com"}}),
     ] {
-        assert!(compile_xray_outbound_config(invalid, &routes(), 1080).is_err());
+        assert!(compile_outbound_with(invalid, &routes(), &RuntimeOptions::default()).is_err());
     }
     for (field, value) in [
         ("unknown", json!(true)),
@@ -271,7 +250,7 @@ fn vless_rejects_unsupported_outbound_fields_and_missing_hosts() {
     ] {
         let mut source = outbound();
         source[field] = value;
-        assert!(compile_xray_outbound_config(source, &routes(), 1080).is_err());
+        assert!(compile_outbound_with(source, &routes(), &RuntimeOptions::default()).is_err());
     }
 }
 
@@ -290,7 +269,8 @@ fn client_protocols_preserve_modern_and_legacy_server_settings() {
                     "tlsSettings": {"serverName": "peer.example.com"},
                     "wsSettings": {"path": "/fixture", "host": "cdn.example.com"}}});
             let (bytes, host) =
-                compile_xray_outbound_config(source.clone(), &routes(), 1080).unwrap();
+                compile_outbound_with(source.clone(), &routes(), &RuntimeOptions::default())
+                    .unwrap();
             let config: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(host, "proxy.example.com");
             assert_eq!(config["outbounds"][0]["protocol"], protocol);
@@ -310,7 +290,8 @@ fn wireguard_preserves_peers_and_uses_the_remote_endpoint() {
         "peers": [{"publicKey": "fixture-peer", "endpoint": "[2001:db8::1]:51820",
             "allowedIPs": ["0.0.0.0/0", "::/0"], "keepAlive": 25}]
     }});
-    let (bytes, host) = compile_xray_outbound_config(source.clone(), &routes(), 1080).unwrap();
+    let (bytes, host) =
+        compile_outbound_with(source.clone(), &routes(), &RuntimeOptions::default()).unwrap();
     assert_eq!(host, "2001:db8::1");
     let config: Value = serde_json::from_slice(&bytes).unwrap();
     let mut expected = source["settings"].clone();
