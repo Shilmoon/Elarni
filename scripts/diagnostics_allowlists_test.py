@@ -1,17 +1,16 @@
 """Diagnostics allowlists stay generated from design/diagnostics_allowlists.json with no inline duplicates."""
-import importlib.machinery
-import importlib.util
 import json
 import os
 from pathlib import Path
 import re
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
-loader = importlib.machinery.SourceFileLoader('diagnostics_allowlists', str(ROOT / 'scripts/diagnostics-allowlists'))
-generator = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-loader.exec_module(generator)
+sys.path.insert(0, str(ROOT / 'scripts'))
+from script_loader import load_script  # noqa: E402
+generator = load_script('diagnostics-allowlists')
 
 
 def _swift_enum_body(text, name):

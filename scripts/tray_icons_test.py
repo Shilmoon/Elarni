@@ -1,6 +1,4 @@
 """The tray icons scripts/export-brand-icons writes, and the macOS menu bar mark they share a drawing with."""
-import importlib.machinery
-import importlib.util
 import json
 from pathlib import Path
 import struct
@@ -10,14 +8,9 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / 'scripts'))
+from script_loader import load_script  # noqa: E402
 LOOKS = ('off', 'warning', 'failed')
-
-
-def export_script():
-    loader = importlib.machinery.SourceFileLoader('export_brand_icons', str(ROOT / 'scripts/export-brand-icons'))
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-    loader.exec_module(module)
-    return module
 
 
 def png_size(data):
@@ -51,7 +44,7 @@ class TrayIconsTest(unittest.TestCase):
         if not palette.is_file():
             self.skipTest('design/palette.json is not on this branch')
         values = json.loads(palette.read_text())
-        for look, (key, color) in export_script().TRAY_TILES.items():
+        for look, (key, color) in load_script('export-brand-icons').TRAY_TILES.items():
             value = values
             for part in key.split('.'):
                 value = value[part]
@@ -61,7 +54,7 @@ class TrayIconsTest(unittest.TestCase):
     def test_menu_bar_mark_fills_its_image_in_every_look(self):
         # The defect this pins: the whole square master shrunk to 18 pt left the ink 12.8 x 7.4 pt.
         with tempfile.TemporaryDirectory() as directory:
-            tool = export_script().build_tray_tool(Path(directory))
+            tool = load_script('export-brand-icons').build_tray_tool(Path(directory))
             result = subprocess.run([str(tool), 'check'], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('PASS', result.stdout)
