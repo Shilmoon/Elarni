@@ -728,6 +728,27 @@ void main() {
     );
   }
 
+  /// Joins [client] to the fixture's server, keeping both in [peers]. The
+  /// server's bytes go back to [client] unless [back] is false, for a caller
+  /// that passes them on itself.
+  Future<Socket> joinServer(
+    Socket client,
+    Set<Socket> peers, {
+    bool back = true,
+  }) async {
+    final server = await Socket.connect('127.0.0.1', Uri.parse(profile).port);
+    peers.add(server);
+    unawaited(
+      client.cast<List<int>>().pipe(server).catchError((Object _) => server),
+    );
+    if (back) {
+      unawaited(
+        server.cast<List<int>>().pipe(client).catchError((Object _) => client),
+      );
+    }
+    return server;
+  }
+
   Future<void> useStub(String source) async {
     final file = File.fromUri(temporary.uri.resolve('core.py'));
     await file.writeAsString(source);
@@ -6129,14 +6150,7 @@ if tunnel: note('closed')
     relay.listen((client) async {
       peers.add(client);
       if (!reachable) return;
-      final server = await Socket.connect('127.0.0.1', Uri.parse(profile).port);
-      peers.add(server);
-      unawaited(
-        client.cast<List<int>>().pipe(server).catchError((Object _) => server),
-      );
-      unawaited(
-        server.cast<List<int>>().pipe(client).catchError((Object _) => client),
-      );
+      await joinServer(client, peers);
     });
     Future<Object?> liveness(Object? expected) async {
       for (var i = 0; i < 60; i++) {
@@ -6212,14 +6226,7 @@ if tunnel: note('closed')
     relay.listen((client) async {
       peers.add(client);
       if (!reachable) return;
-      final server = await Socket.connect('127.0.0.1', Uri.parse(profile).port);
-      peers.add(server);
-      unawaited(
-        client.cast<List<int>>().pipe(server).catchError((Object _) => server),
-      );
-      unawaited(
-        server.cast<List<int>>().pipe(client).catchError((Object _) => client),
-      );
+      await joinServer(client, peers);
     });
     Future<CatalogMap> metrics(bool Function(CatalogMap) done) async {
       for (var i = 0; i < 120; i++) {
@@ -6345,23 +6352,7 @@ if tunnel: note('closed')
       relay.listen((client) async {
         peers.add(client);
         if (!reachable) return;
-        final server = await Socket.connect(
-          '127.0.0.1',
-          Uri.parse(profile).port,
-        );
-        peers.add(server);
-        unawaited(
-          client
-              .cast<List<int>>()
-              .pipe(server)
-              .catchError((Object _) => server),
-        );
-        unawaited(
-          server
-              .cast<List<int>>()
-              .pipe(client)
-              .catchError((Object _) => client),
-        );
+        await joinServer(client, peers);
       });
       final imported = await backend.control.importClientProfiles(
         content: Uri.parse(profile).replace(port: relay.port).toString(),
@@ -6809,23 +6800,7 @@ if tunnel: note('closed')
           relay.listen((client) async {
             handshakes.add(clock.elapsedMilliseconds);
             peers.add(client);
-            final server = await Socket.connect(
-              '127.0.0.1',
-              Uri.parse(profile).port,
-            );
-            peers.add(server);
-            unawaited(
-              client
-                  .cast<List<int>>()
-                  .pipe(server)
-                  .catchError((Object _) => server),
-            );
-            unawaited(
-              server
-                  .cast<List<int>>()
-                  .pipe(client)
-                  .catchError((Object _) => client),
-            );
+            await joinServer(client, peers);
           });
         }
         try {
@@ -6892,23 +6867,7 @@ if tunnel: note('closed')
           peers.add(client);
           if (!reachable) return;
           try {
-            final server = await Socket.connect(
-              '127.0.0.1',
-              Uri.parse(profile).port,
-            );
-            peers.add(server);
-            unawaited(
-              client
-                  .cast<List<int>>()
-                  .pipe(server)
-                  .catchError((Object _) => server),
-            );
-            unawaited(
-              server
-                  .cast<List<int>>()
-                  .pipe(client)
-                  .catchError((Object _) => client),
-            );
+            await joinServer(client, peers);
           } on Object {
             client.destroy();
           }
@@ -7057,23 +7016,7 @@ if tunnel: note('closed')
         peers.add(client);
         if (!reachable) return;
         try {
-          final server = await Socket.connect(
-            '127.0.0.1',
-            Uri.parse(profile).port,
-          );
-          peers.add(server);
-          unawaited(
-            client
-                .cast<List<int>>()
-                .pipe(server)
-                .catchError((Object _) => server),
-          );
-          unawaited(
-            server
-                .cast<List<int>>()
-                .pipe(client)
-                .catchError((Object _) => client),
-          );
+          await joinServer(client, peers);
         } on Object {
           client.destroy();
         }
@@ -8532,17 +8475,7 @@ for line in sys.stdin:
         final relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
         relay.listen((client) async {
           peers.add(client);
-          final server = await Socket.connect(
-            '127.0.0.1',
-            Uri.parse(profile).port,
-          );
-          peers.add(server);
-          unawaited(
-            client
-                .cast<List<int>>()
-                .pipe(server)
-                .catchError((Object _) => server),
-          );
+          final server = await joinServer(client, peers, back: false);
           var passed = 0;
           server.listen(
             (data) {
@@ -8687,17 +8620,7 @@ for line in sys.stdin:
         // Once it passes everything, the core may close a connection while
         // the server still sends: that write fails, which is no test failure.
         unawaited(client.done.catchError((Object _) => client));
-        final server = await Socket.connect(
-          '127.0.0.1',
-          Uri.parse(profile).port,
-        );
-        peers.add(server);
-        unawaited(
-          client
-              .cast<List<int>>()
-              .pipe(server)
-              .catchError((Object _) => server),
-        );
+        final server = await joinServer(client, peers, back: false);
         var passed = 0;
         server.listen(
           (data) {
@@ -8802,23 +8725,7 @@ for line in sys.stdin:
       final peers = <Socket>{};
       relay.listen((client) async {
         peers.add(client);
-        final server = await Socket.connect(
-          '127.0.0.1',
-          Uri.parse(profile).port,
-        );
-        peers.add(server);
-        unawaited(
-          client
-              .cast<List<int>>()
-              .pipe(server)
-              .catchError((Object _) => server),
-        );
-        unawaited(
-          server
-              .cast<List<int>>()
-              .pipe(client)
-              .catchError((Object _) => client),
-        );
+        await joinServer(client, peers);
       });
       var open = true;
       try {
