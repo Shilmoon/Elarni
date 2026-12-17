@@ -14,8 +14,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'elarni_app_test.dart' show reveal, selectCategory;
+import 'support/live_domain.dart';
 import 'support/fake_tunnel_control.dart';
-import 'support/routing_explain_fixture.dart';
 import 'support/subscription_domain.dart';
 
 // An OS setting that is either the user's own or a port Elarni pointed it at.
@@ -261,8 +261,8 @@ void main() {
       final cat = DesktopCatalog(DesktopCatalog.empty(), (_, _) async => {}, (_, _) => {}, clock: () => now)
         ..putSource({
           'id': 'source', 'name': 'Provider', 'url': 'https://provider.example/sub', 'format': 'source',
-          'status': 'ready', 'lastSuccessfulFetch': 99000, 'nextRefreshAt': scheduleDue ? 99999 : 200000,
-          'nodes': [{'id': 'node-a', 'name': 'Node A', 'format': 'xrayProfile', 'configurationRevision': 'rev-a', 'config': {'outbounds': [{'protocol': 'vless', 'tag': 'a'}]}}],
+          'status': 'ready', 'lastSuccessfulFetch': 99000, 'refreshInterval': 14400, 'nextRefreshAt': scheduleDue ? 99999 : 200000,
+          'nodes': [{'id': 'node-a', 'name': 'Node A', 'format': 'xrayProfile', 'configurationRevision': 'rev-a', 'config': {'outbounds': [{'protocol': 'vless', 'tag': 'a', 'settings': {'address': 'a.example', 'port': 443}}]}}],
         });
       cat.data..['selectedNodeId'] = 'node-a'..['settings'] = settings.toMap();
       var committed = copyCatalog(cat.data), revision = 1;
@@ -297,7 +297,7 @@ void main() {
         },
         platformIO: (_, _) async => {},
         domainSync: (op, p) => op == 'routePlan'
-            ? RoutePlanFixture.shared.domain(op, p)
+            ? liveDomain(op, p)
             : (subscriptionDomain(op, p) ?? {}),
         domainIO: (op, p) async => subscriptionDomain(op, p) ?? switch (op) {
           'compileTunnel' || 'compileProfile' => {'configUtf8': compiled},
@@ -380,7 +380,7 @@ void main() {
       final h = await harness(
         const TunnelSettings(xrayTunEnabled: true, blockWithoutVPN: true),
         scheduleDue: true,
-        feed: [{'name': 'Node B', 'format': 'xrayProfile', 'config': {'outbounds': [{'protocol': 'vless', 'tag': 'b'}]}}],
+        feed: [{'name': 'Node B', 'format': 'xrayProfile', 'config': {'outbounds': [{'protocol': 'vless', 'tag': 'b', 'settings': {'address': 'b.example', 'port': 443}}]}}],
       );
       await waitUntil(() => h.events.contains('selected_server_replaced'));
       expect(catalogList(h.committed()['subscriptions']).single, containsPair('status', 'ready'));

@@ -6,159 +6,7 @@ import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-/// Pure Dart stand-in for `catalogBackup` used by unit tests without the native
-/// library; verified below against every case in `catalog_backup.json`.
-CatalogMap fakeCatalogBackup(CatalogMap payload) {
-  final op = payload['op'];
-  if (op == 'exportPlan') {
-    final includedIds = <String>[], excluded = <CatalogMap>[];
-    final includedSet = <String>{}, shownNodes = <String>{}, excludedSet = <String>{};
-    for (final sub in catalogList(payload['subscriptions'])) {
-      final id = sub['id']! as String, hide = sub['hideUrl'] as bool?;
-      final reason = hide == true || sub['hasHiddenLocalNode'] == true
-          ? 'sharing_disabled'
-          : sub['isLocal'] != true && hide == null
-          ? 'sharing_refresh_required'
-          : null;
-      if (reason != null) {
-        excludedSet.add(id);
-        excluded.add({'id': id, 'name': sub['name']! as String, 'reason': reason});
-      } else {
-        includedSet.add(id);
-        includedIds.add(id);
-        shownNodes.addAll((sub['shownNodeIds']! as List).cast<String>());
-      }
-    }
-    final keptRoutes = <String>[], keptRouteSet = <String>{};
-    for (final route in catalogList(payload['routes'])) {
-      final p = route['providerSubscriptionId'] as String?;
-      if (p != null && p.isNotEmpty && excludedSet.contains(p)) continue;
-      keptRouteSet.add(route['id']! as String);
-      keptRoutes.add(route['id']! as String);
-    }
-    if (includedIds.isEmpty && keptRoutes.isEmpty && excluded.isNotEmpty) {
-      return {
-        'schemaVersion': 1, 'ok': false, 'error': excluded.first['reason'],
-        'includedSourceIds': <String>[], 'excluded': excluded,
-        'keptRouteIds': <String>[], 'keptAssignments': <String, String>{}, 'selectedNodeId': null,
-      };
-    }
-    final sel = payload['selectedNodeId'] as String?;
-    return {
-      'schemaVersion': 1, 'ok': true, 'error': null,
-      'includedSourceIds': includedIds, 'excluded': excluded, 'keptRouteIds': keptRoutes,
-      'keptAssignments': {
-        for (final e in catalogMap(payload['assignments'] ?? const {}).entries)
-          if (e.value is String && includedSet.contains(e.key) && keptRouteSet.contains(e.value))
-            e.key: e.value! as String,
-      },
-      'selectedNodeId': sel != null && sel.isNotEmpty && shownNodes.contains(sel) ? sel : null,
-    };
-  }
-  if (op != 'restorePlan') throw StateError('unexpected catalogBackup op: $op');
-  CatalogMap invalid() => {
-    'schemaVersion': 1, 'ok': false, 'error': 'invalid_backup',
-    'sourceIdMap': <String, String>{}, 'shownNodeIdMap': <String, String>{},
-    'allNodeIdMap': <String, String>{}, 'routeIdMap': <String, String>{},
-    'routeProviderMap': <String, String>{}, 'assignments': <String, String>{},
-    'manualRoutingSourceIds': <String>[], 'selectedNodeId': null,
-    'restoredTargetNodeIds': <String, String>{}, 'remappedPerAppTargets': <String, String>{},
-    'movedApps': <String>[],
-  };
-  final seenHostIds = <String>{};
-  bool validIds(List<String> ids, int n) =>
-      ids.length == n && ids.every((s) => s.isNotEmpty && seenHostIds.add(s));
-  final subs = catalogList(payload['subscriptions']), routes = catalogList(payload['routes']);
-  final host = catalogMap(payload['hostIds']);
-  final hSrc = (host['sourceIds']! as List).cast<String>();
-  final hNode = (host['nodeIds']! as List).cast<String>();
-  final hRoute = (host['routeIds']! as List).cast<String>();
-  final total = subs.fold<int>(0, (s, e) => s + catalogList(e['nodes']).length + catalogList(e['hiddenNodes']).length);
-  if (!validIds(hSrc, subs.length) || !validIds(hNode, total) || !validIds(hRoute, routes.length)) return invalid();
-  final srcMap = <String, String>{}, shownMap = <String, String>{}, allMap = <String, String>{};
-  final manual = <String>[], shownXray = <String, String>{}, byIdent = <String, String>{};
-  var nc = 0;
-  for (var i = 0; i < subs.length; i++) {
-    final s = subs[i], oid = s['id']! as String;
-    if (oid.isEmpty || srcMap.containsKey(oid)) return invalid();
-    final nid = srcMap[oid] = hSrc[i];
-    if (s['manualRouting'] == true) manual.add(nid);
-    for (final n in catalogList(s['nodes'])) {
-      final id = n['id']! as String;
-      if (id.isEmpty || allMap.containsKey(id)) return invalid();
-      final nn = shownMap[id] = allMap[id] = hNode[nc++];
-      if (n['format'] == 'xrayProfile') {
-        shownXray[id] = nn;
-        final ident = n['identity'] as String?;
-        if (ident != null && ident.isNotEmpty) byIdent.putIfAbsent(ident, () => nn);
-      }
-    }
-    for (final n in catalogList(s['hiddenNodes'])) {
-      final id = n['id']! as String;
-      if (id.isEmpty || allMap.containsKey(id)) return invalid();
-      allMap[id] = hNode[nc++];
-    }
-  }
-  final routeMap = <String, String>{}, provMap = <String, String>{};
-  for (var i = 0; i < routes.length; i++) {
-    final r = routes[i], oid = r['id']! as String;
-    if (oid.isEmpty || routeMap.containsKey(oid)) return invalid();
-    final nid = routeMap[oid] = hRoute[i];
-    final p = r['providerSubscriptionId'] as String?;
-    if (p != null && p.isNotEmpty && srcMap[p] != null) provMap[nid] = srcMap[p]!;
-  }
-  final assigns = <String, String>{};
-  for (final e in catalogMap(payload['assignments'] ?? const {}).entries) {
-    final ns = srcMap[e.key], nr = e.value is String ? routeMap[e.value] : null;
-    if (ns == null || nr == null) return invalid();
-    assigns[ns] = nr;
-  }
-  final prevById = <String, CatalogMap>{};
-  for (final n in catalogList(payload['previousNodes'])) {
-    prevById.putIfAbsent(n['id']! as String, () => n);
-  }
-  String? resolve(String oldId) {
-    if (oldId.isEmpty) return null;
-    if (shownXray[oldId] case final direct?) return direct;
-    final prev = prevById[oldId];
-    final ident = prev?['format'] == 'xrayProfile' ? prev!['identity'] as String? : null;
-    return ident != null && ident.isNotEmpty ? byIdent[ident] : null;
-  }
-  final targetIds = <String, String>{}, remapped = <String, String>{}, moved = <String>[];
-  for (final id in (payload['perAppServerIds'] as List? ?? const []).cast<String>()) {
-    if (resolve(id) case final found?) targetIds[id] = found;
-  }
-  if (payload['perAppTargets'] case final Map targets) {
-    for (final e in targets.entries) {
-      final app = e.key as String, val = e.value as String;
-      if (!val.startsWith('node:')) {
-        remapped[app] = val;
-      } else if (resolve(val.substring(5)) case final found?) {
-        targetIds[val.substring(5)] = found;
-        remapped[app] = 'node:$found';
-      } else {
-        remapped[app] = 'routing';
-        moved.add(app);
-      }
-    }
-  }
-  final rank = <String, int>{};
-  for (final (i, p) in (payload['perAppProcesses'] as List? ?? const []).cast<String>().indexed) {
-    rank.putIfAbsent(p, () => i);
-  }
-  moved.sort((a, b) => (rank[a] ?? 1 << 30).compareTo(rank[b] ?? 1 << 30) != 0
-      ? (rank[a] ?? 1 << 30).compareTo(rank[b] ?? 1 << 30)
-      : a.compareTo(b));
-  final sel = payload['selectedNodeId'] as String?;
-  return {
-    'schemaVersion': 1, 'ok': true, 'error': null,
-    'sourceIdMap': srcMap, 'shownNodeIdMap': shownMap, 'allNodeIdMap': allMap,
-    'routeIdMap': routeMap, 'routeProviderMap': provMap, 'assignments': assigns,
-    'manualRoutingSourceIds': manual,
-    'selectedNodeId': sel != null && sel.isNotEmpty ? shownXray[sel] : null,
-    'restoredTargetNodeIds': targetIds, 'remappedPerAppTargets': remapped, 'movedApps': moved,
-  };
-}
+import 'support/live_domain.dart';
 
 void main() {
   final fixture = catalogMap(jsonDecode(
@@ -196,7 +44,7 @@ void main() {
     {...DesktopCatalog.empty(), ...data}, (_, _) async => throw StateError('native'), domain,
   );
   DomainRequest contractDomain() => (op, payload) => switch (op) {
-    'catalogBackup' => fakeCatalogBackup(payload),
+    'catalogBackup' => liveDomain(op, payload),
     'catalogIdentity' => {'identity': jsonEncode(payload)},
     'decodeRouting' => {'import': {'profile': jsonDecode(payload['content']! as String)}},
     'mergeManagedRouting' => {'routeModel': <String, Object?>{}},
@@ -210,7 +58,7 @@ void main() {
       expect(entry['operation'], 'catalogBackup');
       final response = catalogMap(entry['response']);
       expect(response['schemaVersion'], 1, reason: entry['name'] as String?);
-      expect(fakeCatalogBackup(catalogMap(entry['payload'])), equals(response), reason: entry['name'] as String?);
+      expect(liveDomain('catalogBackup', catalogMap(entry['payload'])), equals(response), reason: entry['name'] as String?);
     }
   });
 

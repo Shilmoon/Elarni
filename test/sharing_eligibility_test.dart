@@ -8,6 +8,7 @@ import 'package:elarni/domain_ffi.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/live_domain.dart';
 import 'support/subscription_domain.dart';
 
 Object? _canonical(Object? value) {
@@ -21,35 +22,6 @@ Object? _canonical(Object? value) {
 
 String _canonicalKey(Map<String, Object?> payload) =>
     jsonEncode(_canonical(payload));
-
-typedef _FixtureCase = ({
-  String name,
-  String operation,
-  CatalogMap payload,
-  CatalogMap response,
-});
-
-List<_FixtureCase> _loadFixture() {
-  final doc =
-      jsonDecode(
-            File(
-              'native/elarni-domain/tests/fixtures/sharing_eligibility.json',
-            ).readAsStringSync(),
-          )
-          as Map<String, Object?>;
-  return [
-    for (final raw in doc['cases']! as List<Object?>)
-      () {
-        final item = raw! as Map<String, Object?>;
-        return (
-          name: item['name']! as String,
-          operation: item['operation']! as String,
-          payload: catalogMap(item['payload']),
-          response: catalogMap(item['response']),
-        );
-      }(),
-  ];
-}
 
 CatalogMap _nodeFromSummary(CatalogMap summary) {
   final id = summary['id']! as String;
@@ -176,7 +148,7 @@ Future<DesktopProxy> _makeProxy(
     corePath: 'unused-core',
     domainPath: 'unused-domain',
     domainSync: (op, payload) => op == 'settingsPlan'
-        ? settingsPlanDomain(op, payload)
+        ? liveDomain(op, payload)
         : domainSync(op, payload),
     catalogIO: (_, _) async => {
       'revision': 'r',
@@ -208,8 +180,8 @@ Future<DesktopProxy> _makeProxy(
 }
 
 void main() {
-  final cases = _loadFixture();
-  final byKey = <String, _FixtureCase>{
+  final cases = fixtureCases('sharing_eligibility.json');
+  final byKey = <String, FixtureCase>{
     for (final entry in cases) _canonicalKey(entry.payload): entry,
   };
 
@@ -227,7 +199,7 @@ void main() {
         return copyCatalog(matched.response);
       };
 
-  test('golden fixture loads all 44 cases and test stand-in matches every case', () {
+  test('golden fixture loads all 44 cases and the library answers each', () {
     expect(cases.length, 44);
     expect(byKey.length, cases.length, reason: 'fixture payloads must be unique');
     for (final entry in cases) {
