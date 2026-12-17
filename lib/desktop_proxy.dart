@@ -264,6 +264,8 @@ final class DesktopProxy {
   CatalogMap? _policyGroupsSnapshot;
   CatalogMap? _runningPolicyManifest;
   Map<String, _PolicyGroupSlotInfo> _runningPolicySlotMap = const {};
+  final PolicyRevisionLabelStore _policyRevisionLabels =
+      PolicyRevisionLabelStore();
   _PolicyRepairState? _policyRepair;
   int _policyRepairToken = 0;
   bool _policyRepairBusy = false;

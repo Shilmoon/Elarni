@@ -9079,6 +9079,288 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'The routing policy or group settings are invalid. Check your entries and try again.'**
   String get policyErrorInvalid;
+
+  /// No description provided for @policyErrorSessionChanged.
+  ///
+  /// In en, this message translates to:
+  /// **'The active tunnel session changed. Refresh and try again.'**
+  String get policyErrorSessionChanged;
+
+  /// No description provided for @connectionPolicyGroupExit.
+  ///
+  /// In en, this message translates to:
+  /// **'{group} → {server}'**
+  String connectionPolicyGroupExit(String group, String server);
+
+  /// No description provided for @connectionPolicyGroupBlocked.
+  ///
+  /// In en, this message translates to:
+  /// **'{group} · Blocked'**
+  String connectionPolicyGroupBlocked(String group);
+
+  /// No description provided for @connectionPolicyServerBlocked.
+  ///
+  /// In en, this message translates to:
+  /// **'{server} · Blocked'**
+  String connectionPolicyServerBlocked(String server);
+
+  /// No description provided for @policyConnectionHistoricalUnavailable.
+  ///
+  /// In en, this message translates to:
+  /// **'Previous route (unavailable)'**
+  String get policyConnectionHistoricalUnavailable;
+
+  /// No description provided for @policyLiveSnapshotStale.
+  ///
+  /// In en, this message translates to:
+  /// **'Live server group status may be out of date. Refresh before changing selections.'**
+  String get policyLiveSnapshotStale;
+
+  /// No description provided for @policyLiveSnapshotUnknown.
+  ///
+  /// In en, this message translates to:
+  /// **'Live server group status is unavailable or unreadable. Live controls are disabled.'**
+  String get policyLiveSnapshotUnknown;
+
+  /// No description provided for @policyLiveUsingPreviousDetail.
+  ///
+  /// In en, this message translates to:
+  /// **'Pending routing changes are not yet active in the running tunnel. Live group switching is paused until applied.'**
+  String get policyLiveUsingPreviousDetail;
+
+  /// No description provided for @policyLivePreviewDisabled.
+  ///
+  /// In en, this message translates to:
+  /// **'Previewing another profile. Live server group controls apply only to the assigned profile.'**
+  String get policyLivePreviewDisabled;
+
+  /// No description provided for @policyLiveCheckNow.
+  ///
+  /// In en, this message translates to:
+  /// **'Check now'**
+  String get policyLiveCheckNow;
+
+  /// No description provided for @policyLiveChecking.
+  ///
+  /// In en, this message translates to:
+  /// **'Checking…'**
+  String get policyLiveChecking;
+
+  /// No description provided for @policyLiveStateReady.
+  ///
+  /// In en, this message translates to:
+  /// **'Ready'**
+  String get policyLiveStateReady;
+
+  /// No description provided for @policyLiveStateDegraded.
+  ///
+  /// In en, this message translates to:
+  /// **'Degraded'**
+  String get policyLiveStateDegraded;
+
+  /// No description provided for @policyLiveStateChecking.
+  ///
+  /// In en, this message translates to:
+  /// **'Checking'**
+  String get policyLiveStateChecking;
+
+  /// No description provided for @policyLiveStateBlocked.
+  ///
+  /// In en, this message translates to:
+  /// **'Blocked'**
+  String get policyLiveStateBlocked;
+
+  /// No description provided for @policyLiveStateInactive.
+  ///
+  /// In en, this message translates to:
+  /// **'Inactive'**
+  String get policyLiveStateInactive;
+
+  /// No description provided for @policyLiveStateUnknown.
+  ///
+  /// In en, this message translates to:
+  /// **'Unknown'**
+  String get policyLiveStateUnknown;
+
+  /// No description provided for @policyMemberStateActive.
+  ///
+  /// In en, this message translates to:
+  /// **'Active'**
+  String get policyMemberStateActive;
+
+  /// No description provided for @policyMemberStateAvailable.
+  ///
+  /// In en, this message translates to:
+  /// **'Available'**
+  String get policyMemberStateAvailable;
+
+  /// No description provided for @policyMemberStateUnavailable.
+  ///
+  /// In en, this message translates to:
+  /// **'Unavailable'**
+  String get policyMemberStateUnavailable;
+
+  /// No description provided for @policyLiveLatencyMs.
+  ///
+  /// In en, this message translates to:
+  /// **'{ms} ms'**
+  String policyLiveLatencyMs(int ms);
+
+  /// No description provided for @policyRuleOriginBuiltin.
+  ///
+  /// In en, this message translates to:
+  /// **'Built-in'**
+  String get policyRuleOriginBuiltin;
+
+  /// No description provided for @policyRuleOriginCustom.
+  ///
+  /// In en, this message translates to:
+  /// **'Custom'**
+  String get policyRuleOriginCustom;
+
+  /// No description provided for @policyRuleOriginManaged.
+  ///
+  /// In en, this message translates to:
+  /// **'Managed list'**
+  String get policyRuleOriginManaged;
+
+  /// No description provided for @policyOverlapConflict.
+  ///
+  /// In en, this message translates to:
+  /// **'Conflicts with earlier rule ({rule}) using another destination.'**
+  String policyOverlapConflict(String rule);
+
+  /// No description provided for @policyOverlapShadowed.
+  ///
+  /// In en, this message translates to:
+  /// **'Partly or fully shadowed by earlier rule ({rule}).'**
+  String policyOverlapShadowed(String rule);
+
+  /// No description provided for @policyOverlapDuplicate.
+  ///
+  /// In en, this message translates to:
+  /// **'Duplicate of earlier rule ({rule}) with the same destination.'**
+  String policyOverlapDuplicate(String rule);
+
+  /// No description provided for @policyCheckAlsoMatches.
+  ///
+  /// In en, this message translates to:
+  /// **'Also matches later rules: {summary}'**
+  String policyCheckAlsoMatches(String summary);
+
+  /// No description provided for @policyCheckPerAppOverlapBypass.
+  ///
+  /// In en, this message translates to:
+  /// **'Apps with their own Per-App target stop at step 2 before site rules run.'**
+  String get policyCheckPerAppOverlapBypass;
+
+  /// No description provided for @policyCheckPerAppOverlapProxyOnly.
+  ///
+  /// In en, this message translates to:
+  /// **'Listed apps with their own target stop at step 2; apps set to follow routing rules use this rule.'**
+  String get policyCheckPerAppOverlapProxyOnly;
+
+  /// No description provided for @policyCheckSiteErrorKept.
+  ///
+  /// In en, this message translates to:
+  /// **'Site rules could not be read, so only step 2 (Apps) could be evaluated.'**
+  String get policyCheckSiteErrorKept;
+
+  /// No description provided for @policyDnsPathFixed.
+  ///
+  /// In en, this message translates to:
+  /// **'DNS: fixed address {address} for {name}.'**
+  String policyDnsPathFixed(String name, String address);
+
+  /// No description provided for @policyDnsPathFake.
+  ///
+  /// In en, this message translates to:
+  /// **'DNS: answered locally by FakeDNS.'**
+  String get policyDnsPathFake;
+
+  /// No description provided for @policyDnsPathPinned.
+  ///
+  /// In en, this message translates to:
+  /// **'DNS: pinned through {target}.'**
+  String policyDnsPathPinned(String target);
+
+  /// No description provided for @policyDnsPathPreliminary.
+  ///
+  /// In en, this message translates to:
+  /// **'DNS: preliminary remote lookup before routing.'**
+  String get policyDnsPathPreliminary;
+
+  /// No description provided for @policyDnsPathBlocked.
+  ///
+  /// In en, this message translates to:
+  /// **'DNS: blocked by policy.'**
+  String get policyDnsPathBlocked;
+
+  /// No description provided for @policyDnsSystemSuppressed.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{1 System DNS domain suppressed for protected routing} other{{count} System DNS domains suppressed for protected routing}}'**
+  String policyDnsSystemSuppressed(int count);
+
+  /// No description provided for @policyDnsPreliminaryNote.
+  ///
+  /// In en, this message translates to:
+  /// **'Some rules may trigger a preliminary remote DNS lookup.'**
+  String get policyDnsPreliminaryNote;
+
+  /// No description provided for @directSourcesUserLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Your routing & app rules'**
+  String get directSourcesUserLabel;
+
+  /// No description provided for @directSourcesProfileOwnLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Provider profile\'s own Direct routes'**
+  String get directSourcesProfileOwnLabel;
+
+  /// No description provided for @directSourcesPossibleLoopbackNote.
+  ///
+  /// In en, this message translates to:
+  /// **'Includes possible indirect paths (such as profile loopback re-entry, unread lists, or alternate group choices).'**
+  String get directSourcesPossibleLoopbackNote;
+
+  /// No description provided for @directSourcesStandardTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Direct traffic is allowed in Standard mode'**
+  String get directSourcesStandardTitle;
+
+  /// No description provided for @directSourcesStandardBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Going Direct: {sources}. Standard mode keeps Direct routes working; Strict mode would block them.'**
+  String directSourcesStandardBody(String sources);
+
+  /// No description provided for @policyGroupBlockedShort.
+  ///
+  /// In en, this message translates to:
+  /// **'{name} · Traffic is blocked'**
+  String policyGroupBlockedShort(String name);
+
+  /// No description provided for @policyLiveActiveLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Active server: {server}'**
+  String policyLiveActiveLabel(String server);
+
+  /// No description provided for @policyLiveSavedChoice.
+  ///
+  /// In en, this message translates to:
+  /// **'Saved choice: {server}'**
+  String policyLiveSavedChoice(String server);
+
+  /// No description provided for @policyLiveRefresh.
+  ///
+  /// In en, this message translates to:
+  /// **'Refresh'**
+  String get policyLiveRefresh;
 }
 
 class _AppLocalizationsDelegate

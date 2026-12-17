@@ -2964,19 +2964,42 @@ class _PolicyAppControl extends FakeTunnelControl
   }
 
   @override
-  Future<({int revision, PolicyGroup group, List<PolicyGroup> groups})>
+  Future<
+    ({
+      int revision,
+      PolicyGroup group,
+      List<PolicyGroup> groups,
+      LivePolicyGroupsSnapshot? live,
+    })
+  >
   selectPolicyMember(
     String id,
     String memberId, {
     int? expectedRevision,
+    String? session,
+    int? expectedGroupGeneration,
+    String? requestId,
   }) async {
     final existing = routingSnapshot.policyGroups.firstWhere((g) => g.id == id);
     return (
       revision: routingSnapshot.revision + 1,
       group: existing,
       groups: routingSnapshot.policyGroups,
+      live: null,
     );
   }
+
+  @override
+  Future<LivePolicyGroupsSnapshot> policyGroupStatus() async =>
+      const LivePolicyGroupsSnapshot.inactive();
+
+  @override
+  Future<LivePolicyGroupsSnapshot> checkPolicyGroup(
+    String id, {
+    required String session,
+    required int expectedRevision,
+    required int expectedGroupGeneration,
+  }) async => const LivePolicyGroupsSnapshot.inactive();
 
   @override
   Future<({String id, int revision, RoutingPolicy? policy})> routingPolicy(

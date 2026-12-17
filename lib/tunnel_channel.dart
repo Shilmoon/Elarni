@@ -399,8 +399,31 @@ abstract interface class RoutingPolicyControl {
     Map<String, Object?>? policyResolution,
   });
 
-  Future<({int revision, PolicyGroup group, List<PolicyGroup> groups})>
-  selectPolicyMember(String id, String memberId, {int? expectedRevision});
+  Future<
+    ({
+      int revision,
+      PolicyGroup group,
+      List<PolicyGroup> groups,
+      LivePolicyGroupsSnapshot? live,
+    })
+  >
+  selectPolicyMember(
+    String id,
+    String memberId, {
+    int? expectedRevision,
+    String? session,
+    int? expectedGroupGeneration,
+    String? requestId,
+  });
+
+  Future<LivePolicyGroupsSnapshot> policyGroupStatus();
+
+  Future<LivePolicyGroupsSnapshot> checkPolicyGroup(
+    String id, {
+    required String session,
+    required int expectedRevision,
+    required int expectedGroupGeneration,
+  });
 
   Future<({String id, int revision, RoutingPolicy? policy})> routingPolicy(
     String id,
@@ -477,7 +500,7 @@ abstract interface class RoutingPolicyControl {
 }
 
 final class NativeTunnelControl
-    implements TunnelControl, RoutingPolicyControl {
+    implements TunnelControl, RoutingPolicyControl, PolicyRoutingExplain {
   NativeTunnelControl({
     Future<Map<String, Object?>> Function(String, Map<String, Object?>?)?
     invoke,
@@ -1034,6 +1057,38 @@ final class NativeTunnelControl
       RuleMeaning.fromMap(await _mapResult('routingDescribe', routingDescribePayload(rule, files)));
 
   @override
+  Future<PolicyOverviewData> policyRoutingOverview(
+    Map<String, Object?> payload,
+  ) async {
+    try {
+      return PolicyOverviewData.fromMap(
+        await _mapResult('routingOverview', payload),
+      );
+    } on MissingPluginException {
+      throw PlatformException(
+        code: 'policy_runtime_unsupported',
+        details: 'routingOverview',
+      );
+    }
+  }
+
+  @override
+  Future<PolicyCheckData> policyRoutingCheck(
+    Map<String, Object?> payload,
+  ) async {
+    try {
+      return PolicyCheckData.fromMap(
+        await _mapResult('routingCheck', payload),
+      );
+    } on MissingPluginException {
+      throw PlatformException(
+        code: 'policy_runtime_unsupported',
+        details: 'routingCheck',
+      );
+    }
+  }
+
+  @override
   Future<List<DirectSource>?> directSources() async {
     if (!_macOS) return null;
     try {
@@ -1314,11 +1369,21 @@ final class NativeTunnelControl
   }
 
   @override
-  Future<({int revision, PolicyGroup group, List<PolicyGroup> groups})>
+  Future<
+    ({
+      int revision,
+      PolicyGroup group,
+      List<PolicyGroup> groups,
+      LivePolicyGroupsSnapshot? live,
+    })
+  >
   selectPolicyMember(
     String id,
     String memberId, {
     int? expectedRevision,
+    String? session,
+    int? expectedGroupGeneration,
+    String? requestId,
   }) async {
     final reply = await _policyMapResult(
       'selectPolicyMember',
@@ -1326,6 +1391,10 @@ final class NativeTunnelControl
         'id': id,
         'memberId': memberId,
         if (expectedRevision != null) 'expectedRevision': expectedRevision,
+        if (session != null) 'session': session,
+        if (expectedGroupGeneration != null)
+          'expectedGroupGeneration': expectedGroupGeneration,
+        if (requestId != null) 'requestId': requestId,
       },
     );
     return (
@@ -1334,7 +1403,41 @@ final class NativeTunnelControl
         Map<String, Object?>.from(reply['group']! as Map),
       ),
       groups: _parsePolicyGroups(reply['groups']),
+      live: reply.containsKey('live')
+          ? LivePolicyGroupsSnapshot.decode(reply['live'])
+          : null,
     );
+  }
+
+  @override
+  Future<LivePolicyGroupsSnapshot> policyGroupStatus() async {
+    final reply = await _policyMapResult('policyGroupStatus');
+    return LivePolicyGroupsSnapshot.decode(reply);
+  }
+
+  @override
+  Future<LivePolicyGroupsSnapshot> checkPolicyGroup(
+    String id, {
+    required String session,
+    required int expectedRevision,
+    required int expectedGroupGeneration,
+  }) async {
+    if (id.isEmpty ||
+        session.isEmpty ||
+        expectedRevision < 0 ||
+        expectedGroupGeneration < 0) {
+      throw PlatformException(code: 'policy_invalid');
+    }
+    final reply = await _policyMapResult(
+      'checkPolicyGroup',
+      <String, Object?>{
+        'id': id,
+        'session': session,
+        'expectedRevision': expectedRevision,
+        'expectedGroupGeneration': expectedGroupGeneration,
+      },
+    );
+    return LivePolicyGroupsSnapshot.decode(reply);
   }
 
   @override
@@ -1643,6 +1746,16 @@ final class RecentConnection {
     this.app = '',
     this.via = '',
     this.before = '',
+    this.ruleSet = '',
+    this.policyRevision,
+    this.policyGroupSlot,
+    this.policyMemberSlot,
+    this.policyRuleSlot,
+    this.policyGroupGeneration,
+    this.policyRouteGeneration,
+    this.policyGroupLabel,
+    this.policyMemberLabel,
+    this.policyServerLabel,
   });
 
   static RecentConnection? fromMap(Object? value) {
@@ -1650,7 +1763,15 @@ final class RecentConnection {
       return null;
     }
     String text(String key) => value[key] is String ? value[key] as String : '';
+    String? optText(String key) {
+      final raw = value[key];
+      return raw is String && raw.isNotEmpty ? raw : null;
+    }
     int number(String key) => value[key] is int ? value[key] as int : 0;
+    int? nonNegativeInt(String key) {
+      final raw = value[key];
+      return raw is int && raw >= 0 ? raw : null;
+    }
     return RecentConnection(
       key: value['key'] as int,
       seq: value['seq'] as int,
@@ -1672,6 +1793,16 @@ final class RecentConnection {
       app: text('app'),
       via: text('via'),
       before: text('before'),
+      ruleSet: text('ruleSet'),
+      policyRevision: nonNegativeInt('policyRevision'),
+      policyGroupSlot: nonNegativeInt('policyGroupSlot'),
+      policyMemberSlot: nonNegativeInt('policyMemberSlot'),
+      policyRuleSlot: nonNegativeInt('policyRuleSlot'),
+      policyGroupGeneration: nonNegativeInt('policyGroupGeneration'),
+      policyRouteGeneration: nonNegativeInt('policyRouteGeneration'),
+      policyGroupLabel: optText('policyGroupLabel'),
+      policyMemberLabel: optText('policyMemberLabel'),
+      policyServerLabel: optText('policyServerLabel'),
     );
   }
 
@@ -1702,6 +1833,24 @@ final class RecentConnection {
   /// when no per-app rule asked.
   final String owner;
 
+  /// Dispatch-time policy ownership slots and optional immutable revision labels.
+  final String ruleSet;
+  final int? policyRevision;
+  final int? policyGroupSlot;
+  final int? policyMemberSlot;
+  final int? policyRuleSlot;
+  final int? policyGroupGeneration;
+  final int? policyRouteGeneration;
+  final String? policyGroupLabel;
+  final String? policyMemberLabel;
+  final String? policyServerLabel;
+
+  bool get hasPolicyOwnership =>
+      policyGroupLabel != null ||
+      policyServerLabel != null ||
+      (policyRevision != null &&
+          (policyGroupSlot != null || policyRuleSlot != null));
+
   /// A per-app rule for a listed app (or unidentified traffic) took it; each
   /// listed rule is numbered, and one target can have several:
   /// elarni-per-app-listed-0, -1, ...
@@ -1710,6 +1859,486 @@ final class RecentConnection {
 
   /// The per-app rules passed it on: not listed.
   bool get unlisted => rules.contains('elarni-per-app-other');
+}
+
+/// Freshness state of a live policy group runtime snapshot.
+enum LivePolicySnapshotState { active, inactive, stale, unknown }
+
+final class LivePolicyMemberStatus {
+  const LivePolicyMemberStatus({
+    this.id,
+    required this.slot,
+    required this.state,
+    this.reason,
+    this.latencyMs,
+    this.sampleAgeMs,
+  });
+
+  final String? id;
+  final int slot;
+  final String state; // available | active | unavailable
+  final String? reason;
+  final int? latencyMs;
+  final int? sampleAgeMs;
+}
+
+final class LivePolicyGroupStatus {
+  const LivePolicyGroupStatus({
+    this.id,
+    required this.slot,
+    required this.generation,
+    required this.strategy,
+    required this.state,
+    this.activeSlot,
+    this.activeMemberId,
+    this.reason,
+    required this.members,
+  });
+
+  final String? id;
+  final int slot;
+  final int generation;
+  final String strategy; // select | fallback | url-test
+  final String state; // inactive | checking | ready | degraded | blocked
+  final int? activeSlot;
+  final String? activeMemberId;
+  final String? reason;
+  final List<LivePolicyMemberStatus> members;
+
+  LivePolicyMemberStatus? get activeMember {
+    final slot = activeSlot;
+    if (slot == null) return null;
+    for (final m in members) {
+      if (m.slot == slot) return m;
+    }
+    return null;
+  }
+}
+
+/// Strictly validated runtime snapshot of live policy group state.
+/// Any malformed, inconsistent, out-of-bounds, or unknown-version payload fails
+/// closed to [LivePolicySnapshotState.unknown] without fabricating choices.
+final class LivePolicyGroupsSnapshot {
+  const LivePolicyGroupsSnapshot._({
+    required this.snapshotState,
+    this.session,
+    this.revision,
+    this.policySequence,
+    this.groups = const [],
+    this.errorCode,
+  });
+
+  const LivePolicyGroupsSnapshot.inactive()
+    : this._(snapshotState: LivePolicySnapshotState.inactive);
+
+  const LivePolicyGroupsSnapshot.unknown([String? errorCode])
+    : this._(
+        snapshotState: LivePolicySnapshotState.unknown,
+        errorCode: errorCode,
+      );
+
+  static final _controlChar = RegExp(r'[\x00-\x1F\x7F]');
+  static const _strategies = {'select', 'fallback', 'url-test'};
+  static const _groupStates = {'inactive', 'checking', 'ready', 'degraded', 'blocked'};
+  static const _memberStates = {'available', 'active', 'unavailable'};
+
+  static LivePolicyGroupsSnapshot decode(Object? raw) {
+    if (raw is! Map) {
+      return const LivePolicyGroupsSnapshot.unknown('malformed_snapshot');
+    }
+    for (final key in const ['version', 'schemaVersion', 'policyVersion']) {
+      if (raw.containsKey(key) && raw[key] != 1) {
+        return const LivePolicyGroupsSnapshot.unknown('unsupported_version');
+      }
+    }
+    final activeFlag = raw['active'];
+    if (activeFlag != null && activeFlag is! bool) {
+      return const LivePolicyGroupsSnapshot.unknown('invalid_active_flag');
+    }
+    if (activeFlag == false) {
+      final rawGroups = raw['groups'];
+      if (rawGroups != null && (rawGroups is! List || rawGroups.isNotEmpty)) {
+        return const LivePolicyGroupsSnapshot.unknown('invalid_inactive_groups');
+      }
+      return const LivePolicyGroupsSnapshot.inactive();
+    }
+    final session = raw['session'];
+    if (session is! String ||
+        session.isEmpty ||
+        _controlChar.hasMatch(session)) {
+      return const LivePolicyGroupsSnapshot.unknown('invalid_session');
+    }
+    final revision = raw['revision'];
+    final policySequence = raw['policySequence'];
+    final rawGroups = raw['groups'];
+    if (revision is! int ||
+        revision < 0 ||
+        policySequence is! int ||
+        policySequence < 0 ||
+        rawGroups is! List) {
+      return const LivePolicyGroupsSnapshot.unknown('invalid_header');
+    }
+    final seenGroupSlots = <int>{};
+    final groups = <LivePolicyGroupStatus>[];
+    for (final item in rawGroups) {
+      if (item is! Map) {
+        return const LivePolicyGroupsSnapshot.unknown('invalid_group');
+      }
+      final slot = item['slot'];
+      final generation = item['generation'];
+      final strategy = item['strategy'];
+      final state = item['state'];
+      final rawMembers = item['members'];
+      if (slot is! int ||
+          slot < 0 ||
+          slot >= rawGroups.length ||
+          !seenGroupSlots.add(slot) ||
+          generation is! int ||
+          generation < 0 ||
+          strategy is! String ||
+          !_strategies.contains(strategy) ||
+          state is! String ||
+          !_groupStates.contains(state) ||
+          rawMembers is! List) {
+        return const LivePolicyGroupsSnapshot.unknown('invalid_group_fields');
+      }
+      final groupId = item['id'];
+      if (groupId != null && (groupId is! String || groupId.isEmpty)) {
+        return const LivePolicyGroupsSnapshot.unknown('invalid_group_id');
+      }
+      final reason = item['reason'];
+      if (reason != null && reason is! String) {
+        return const LivePolicyGroupsSnapshot.unknown('invalid_group_reason');
+      }
+      final seenMemberSlots = <int>{};
+      final members = <LivePolicyMemberStatus>[];
+      var activeMemberCount = 0;
+      for (final m in rawMembers) {
+        if (m is! Map) {
+          return const LivePolicyGroupsSnapshot.unknown('invalid_member');
+        }
+        final mSlot = m['slot'];
+        final mState = m['state'];
+        if (mSlot is! int ||
+            mSlot < 0 ||
+            mSlot >= rawMembers.length ||
+            !seenMemberSlots.add(mSlot) ||
+            mState is! String ||
+            !_memberStates.contains(mState)) {
+          return const LivePolicyGroupsSnapshot.unknown('invalid_member_fields');
+        }
+        final mId = m['id'];
+        if (mId != null && (mId is! String || mId.isEmpty)) {
+          return const LivePolicyGroupsSnapshot.unknown('invalid_member_id');
+        }
+        final mReason = m['reason'];
+        if (mReason != null && mReason is! String) {
+          return const LivePolicyGroupsSnapshot.unknown('invalid_member_reason');
+        }
+        final latencyMs = m['latencyMs'];
+        if (latencyMs != null && (latencyMs is! int || latencyMs < 0)) {
+          return const LivePolicyGroupsSnapshot.unknown('invalid_latency');
+        }
+        final sampleAgeMs = m['sampleAgeMs'];
+        if (sampleAgeMs != null && (sampleAgeMs is! int || sampleAgeMs < 0)) {
+          return const LivePolicyGroupsSnapshot.unknown('invalid_sample_age');
+        }
+        if (mState == 'active') activeMemberCount++;
+        members.add(
+          LivePolicyMemberStatus(
+            id: mId as String?,
+            slot: mSlot,
+            state: mState,
+            reason: mReason as String?,
+            latencyMs: latencyMs as int?,
+            sampleAgeMs: sampleAgeMs as int?,
+          ),
+        );
+      }
+      final activeSlot = item['active'];
+      if (activeSlot != null &&
+          (activeSlot is! int || activeSlot < 0 || activeSlot >= rawMembers.length)) {
+        return const LivePolicyGroupsSnapshot.unknown('active_slot_out_of_bounds');
+      }
+      final activeMemberId = item['activeMemberId'];
+      if (activeMemberId != null &&
+          (activeMemberId is! String || activeMemberId.isEmpty || activeSlot == null)) {
+        return const LivePolicyGroupsSnapshot.unknown('invalid_active_member_id');
+      }
+      LivePolicyMemberStatus? activeMember;
+      if (activeSlot is int) {
+        for (final m in members) {
+          if (m.slot == activeSlot) {
+            activeMember = m;
+            break;
+          }
+        }
+        if (activeMember == null) {
+          return const LivePolicyGroupsSnapshot.unknown('active_member_missing');
+        }
+        if (activeMemberId is String &&
+            activeMember.id != null &&
+            activeMember.id != activeMemberId) {
+          return const LivePolicyGroupsSnapshot.unknown('active_member_id_mismatch');
+        }
+      }
+      if (state == 'ready' || state == 'degraded') {
+        if (activeSlot == null ||
+            activeMember == null ||
+            activeMember.state != 'active' ||
+            activeMemberCount != 1) {
+          return const LivePolicyGroupsSnapshot.unknown('inconsistent_active_member');
+        }
+      } else {
+        if (activeSlot != null || activeMemberCount != 0) {
+          return const LivePolicyGroupsSnapshot.unknown('unexpected_active_member');
+        }
+      }
+      groups.add(
+        LivePolicyGroupStatus(
+          id: groupId as String?,
+          slot: slot,
+          generation: generation,
+          strategy: strategy,
+          state: state,
+          activeSlot: activeSlot as int?,
+          activeMemberId: activeMemberId as String?,
+          reason: reason as String?,
+          members: List.unmodifiable(members),
+        ),
+      );
+    }
+    return LivePolicyGroupsSnapshot._(
+      snapshotState: LivePolicySnapshotState.active,
+      session: session,
+      revision: revision,
+      policySequence: policySequence,
+      groups: List.unmodifiable(groups),
+    );
+  }
+
+  final LivePolicySnapshotState snapshotState;
+  final String? session;
+  final int? revision;
+  final int? policySequence;
+  final List<LivePolicyGroupStatus> groups;
+  final String? errorCode;
+
+  bool get isFresh => snapshotState == LivePolicySnapshotState.active;
+  bool get isInactive => snapshotState == LivePolicySnapshotState.inactive;
+  bool get isStale => snapshotState == LivePolicySnapshotState.stale;
+  bool get isUnknown => snapshotState == LivePolicySnapshotState.unknown;
+
+  LivePolicyGroupsSnapshot markStale() => isFresh || isStale
+      ? LivePolicyGroupsSnapshot._(
+          snapshotState: LivePolicySnapshotState.stale,
+          session: session,
+          revision: revision,
+          policySequence: policySequence,
+          groups: groups,
+          errorCode: errorCode,
+        )
+      : this;
+
+  LivePolicyGroupStatus? groupById(String id) {
+    for (final g in groups) {
+      if (g.id == id) return g;
+    }
+    return null;
+  }
+
+  RuntimeExplainSnapshot? toRuntimeExplainSnapshot({
+    bool usingPreviousConfig = false,
+  }) {
+    if (!isFresh) return null;
+    ExplainGroupState mapGroupState(String s) => switch (s) {
+      'inactive' => ExplainGroupState.inactive,
+      'checking' => ExplainGroupState.checking,
+      'ready' => ExplainGroupState.ready,
+      'degraded' => ExplainGroupState.degraded,
+      'blocked' => ExplainGroupState.blocked,
+      _ => ExplainGroupState.inactive,
+    };
+    ExplainMemberState mapMemberState(String s) => switch (s) {
+      'available' => ExplainMemberState.available,
+      'active' => ExplainMemberState.active,
+      'unavailable' => ExplainMemberState.unavailable,
+      _ => ExplainMemberState.unavailable,
+    };
+    return RuntimeExplainSnapshot(
+      version: 1,
+      revision: revision,
+      policySequence: policySequence,
+      usingPreviousConfig: usingPreviousConfig,
+      groups: [
+        for (final g in groups)
+          RuntimeGroupSnapshot(
+            groupId: g.id,
+            slot: g.slot,
+            generation: g.generation,
+            state: mapGroupState(g.state),
+            activeMemberId: g.activeMemberId,
+            activeSlot: g.activeSlot,
+            reason: g.reason,
+            members: [
+              for (final m in g.members)
+                RuntimeMemberSnapshot(
+                  memberId: m.id,
+                  slot: m.slot,
+                  state: mapMemberState(m.state),
+                  reason: m.reason,
+                  latencyMs: m.latencyMs,
+                  sampleAgeMs: m.sampleAgeMs,
+                ),
+            ],
+          ),
+      ],
+    );
+  }
+}
+
+/// Immutable dispatch-time labels for one policy group in a specific revision.
+final class PolicyGroupLabelSnapshot {
+  const PolicyGroupLabelSnapshot({
+    required this.name,
+    this.memberLabels = const {},
+  });
+
+  final String name;
+  final Map<int, String> memberLabels;
+}
+
+/// Immutable dispatch-time labels captured for a single policy revision.
+final class PolicyRevisionLabels {
+  const PolicyRevisionLabels({
+    required this.revision,
+    this.groupsBySlot = const {},
+    this.ruleServerLabels = const {},
+  });
+
+  final int revision;
+  final Map<int, PolicyGroupLabelSnapshot> groupsBySlot;
+  final Map<int, String> ruleServerLabels;
+}
+
+/// Resolved historical connection policy exit label.
+final class ResolvedConnectionPolicyLabel {
+  const ResolvedConnectionPolicyLabel({
+    this.groupName,
+    this.memberName,
+    this.serverName,
+  });
+
+  final String? groupName;
+  final String? memberName;
+  final String? serverName;
+}
+
+/// Bounded revision-keyed store for historical connection policy labels.
+/// Strictly matches `connection.policyRevision` and NEVER falls back to a
+/// newer or different catalog revision when `policyRevision != catalog.revision`.
+final class PolicyRevisionLabelStore {
+  PolicyRevisionLabelStore({this.maxRevisions = 32});
+
+  final int maxRevisions;
+  final Map<int, PolicyRevisionLabels> _revisions = {};
+
+  void record(PolicyRevisionLabels labels) {
+    if (_revisions.containsKey(labels.revision)) return;
+    _revisions[labels.revision] = labels;
+    while (_revisions.length > maxRevisions) {
+      _revisions.remove(_revisions.keys.first);
+    }
+  }
+
+  /// Captures immutable group and member labels for [revision] using the
+  /// active live snapshot's slot ordering when available.
+  void captureFromSnapshot({
+    required int revision,
+    required List<PolicyGroup> groups,
+    required Map<String, String> serverLabelsByNodeId,
+    LivePolicyGroupsSnapshot? live,
+    Map<int, String> ruleServerLabels = const {},
+  }) {
+    if (revision < 0 || _revisions.containsKey(revision)) return;
+    final groupsById = {for (final g in groups) g.id: g};
+    final groupsBySlot = <int, PolicyGroupLabelSnapshot>{};
+    if (live != null && live.revision == revision && live.groups.isNotEmpty) {
+      for (final liveGroup in live.groups) {
+        final cfg = liveGroup.id == null ? null : groupsById[liveGroup.id!];
+        if (cfg == null) continue;
+        final cfgMembers = {for (final m in cfg.members) m.id: m};
+        final memberLabels = <int, String>{};
+        for (final lm in liveGroup.members) {
+          final cm = lm.id == null ? null : cfgMembers[lm.id!];
+          final label = cm == null ? null : serverLabelsByNodeId[cm.server.nodeId];
+          if (label != null && label.isNotEmpty) {
+            memberLabels[lm.slot] = label;
+          }
+        }
+        groupsBySlot[liveGroup.slot] = PolicyGroupLabelSnapshot(
+          name: cfg.name,
+          memberLabels: Map.unmodifiable(memberLabels),
+        );
+      }
+    } else {
+      for (var i = 0; i < groups.length; i++) {
+        final cfg = groups[i];
+        final memberLabels = <int, String>{};
+        for (var j = 0; j < cfg.members.length; j++) {
+          final label = serverLabelsByNodeId[cfg.members[j].server.nodeId];
+          if (label != null && label.isNotEmpty) {
+            memberLabels[j] = label;
+          }
+        }
+        groupsBySlot[i] = PolicyGroupLabelSnapshot(
+          name: cfg.name,
+          memberLabels: Map.unmodifiable(memberLabels),
+        );
+      }
+    }
+    if (groupsBySlot.isEmpty && ruleServerLabels.isEmpty) return;
+    record(
+      PolicyRevisionLabels(
+        revision: revision,
+        groupsBySlot: Map.unmodifiable(groupsBySlot),
+        ruleServerLabels: Map.unmodifiable(ruleServerLabels),
+      ),
+    );
+  }
+
+  PolicyRevisionLabels? lookup(int revision) => _revisions[revision];
+
+  ResolvedConnectionPolicyLabel? resolve(RecentConnection connection) {
+    if (connection.policyGroupLabel != null ||
+        connection.policyServerLabel != null) {
+      return ResolvedConnectionPolicyLabel(
+        groupName: connection.policyGroupLabel,
+        memberName: connection.policyMemberLabel,
+        serverName: connection.policyServerLabel,
+      );
+    }
+    final rev = connection.policyRevision;
+    if (rev == null) return null;
+    final labels = _revisions[rev];
+    if (labels == null) return null;
+    if (connection.policyGroupSlot case final gSlot?) {
+      final group = labels.groupsBySlot[gSlot];
+      if (group == null) return null;
+      final mSlot = connection.policyMemberSlot;
+      return ResolvedConnectionPolicyLabel(
+        groupName: group.name,
+        memberName: mSlot == null ? null : group.memberLabels[mSlot],
+      );
+    }
+    if (connection.policyRuleSlot case final rSlot?) {
+      final server = labels.ruleServerLabels[rSlot];
+      if (server != null) {
+        return ResolvedConnectionPolicyLabel(serverName: server);
+      }
+    }
+    return null;
+  }
 }
 
 final class RecentConnections {

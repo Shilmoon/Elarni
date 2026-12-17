@@ -349,8 +349,9 @@ String policyStrategyLabel(String strategy) => switch (strategy) {
 
 /// Localized explanation for an unavailable policy target or blocked group.
 String policyUnavailableReasonText(String? reason) => switch (reason) {
-  'identityChanged' => l10n.policyReasonIdentityChanged,
-  'unsupportedChain' => l10n.policyReasonUnsupportedChain,
+  'identityChanged' || 'identity_changed' => l10n.policyReasonIdentityChanged,
+  'unsupportedChain' ||
+  'unsupported_chain' => l10n.policyReasonUnsupportedChain,
   'excluded' => l10n.policyReasonExcluded,
   _ => l10n.policyReasonMissing,
 };
@@ -416,6 +417,7 @@ String policyErrorCodeMessage(String code) => switch (code) {
   'policy_strategy_unsupported' => l10n.policyErrorStrategyUnsupported,
   'policy_group_cycle' => l10n.policyErrorGroupCycle,
   'policy_assets_missing' => l10n.policyErrorAssetsMissing,
+  'policy_session_changed' => l10n.policyErrorSessionChanged,
   'policy_runtime_unsupported' ||
   'unsupported_operation' => l10n.policyErrorRuntimeUnsupported,
   'policy_group_import_disabled' => l10n.policyErrorAutoGroupImportDisabled,

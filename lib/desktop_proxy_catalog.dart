@@ -681,6 +681,9 @@ extension _ProxyCatalog on DesktopProxy {
     // change or sleep since then moves it, and the change then stops before
     // it touches the running core.
     int? automationEpoch,
+    String? selectSession,
+    int? selectExpectedGroupGeneration,
+    String? selectRequestId,
   }) async {
     if (_operation != null || {'connecting', 'disconnecting'}.contains(_state))
       throw desktopError('busy');
@@ -1007,6 +1010,14 @@ extension _ProxyCatalog on DesktopProxy {
       // reconcile ambiguous transport/timeout outcomes via requestId replay and
       // live snapshot reads, and compensate or restart on persistence failure.
       if (journalKind == 'selectPolicyMember' &&
+          selectSession != null &&
+          (!wasConnected ||
+              _coreSessionId == null ||
+              _runningPolicyManifest == null ||
+              selectSession != _coreSessionId)) {
+        throw desktopError('policy_session_changed');
+      }
+      if (journalKind == 'selectPolicyMember' &&
           wasConnected &&
           !forceRestart &&
           verifyRuntime == null &&
@@ -1030,7 +1041,13 @@ extension _ProxyCatalog on DesktopProxy {
           if (liveGroup != null) {
             final expectedGroupGen =
                 (liveGroup['generation'] as num?)?.toInt() ?? 0;
-            final requestId = desktopID();
+            if (selectExpectedGroupGeneration != null &&
+                selectExpectedGroupGeneration != expectedGroupGen) {
+              throw desktopError('policy_revision_conflict');
+            }
+            final requestId = selectRequestId != null && selectRequestId.isNotEmpty
+                ? selectRequestId
+                : desktopID();
             CatalogMap? applied;
             PlatformException? lastError;
             var ambiguous = false;
@@ -1108,6 +1125,7 @@ extension _ProxyCatalog on DesktopProxy {
             }
             if (applied != null) {
               _policyGroupsSnapshot = applied;
+              result['live'] = _translatePolicyGroupsSnapshot(applied);
               final appliedGroup = catalogList(applied['groups'])
                   .where(
                     (g) => (g['slot'] as num?)?.toInt() == switched.groupSlot,

@@ -36,6 +36,10 @@ extension _ProxyRuntime on DesktopProxy {
       await _initialize();
       if (_disposed) throw desktopError('cancelled');
       if (_storageLost) throw desktopError('storage_unavailable');
+      if (arguments != null &&
+          (arguments.containsKey('url') || arguments.containsKey('target'))) {
+        throw desktopError('policy_invalid');
+      }
       final groupId = arguments?['id'];
       if (groupId is! String || groupId.isEmpty) {
         throw desktopError('policy_invalid');
@@ -43,6 +47,11 @@ extension _ProxyRuntime on DesktopProxy {
       if (_state != 'connected' ||
           _coreSessionId == null ||
           _runningPolicyManifest == null) {
+        throw desktopError('policy_session_changed');
+      }
+      final callerSession = arguments?['session'];
+      if (callerSession != null &&
+          (callerSession is! String || callerSession != _coreSessionId)) {
         throw desktopError('policy_session_changed');
       }
       final info = _runningPolicySlotMap[groupId];
@@ -54,6 +63,27 @@ extension _ProxyRuntime on DesktopProxy {
           (_policyGroupsSnapshot?['revision'] as num?)?.toInt() ??
           (_runningPolicyManifest?['revision'] as num?)?.toInt() ??
           0;
+      final expectedRev = arguments?['expectedRevision'];
+      if (expectedRev != null &&
+          (expectedRev is! int || expectedRev != rev)) {
+        throw desktopError('policy_revision_conflict');
+      }
+      final expectedGen = arguments?['expectedGroupGeneration'];
+      if (expectedGen != null) {
+        if (expectedGen is! int || expectedGen < 0) {
+          throw desktopError('policy_invalid');
+        }
+        final cached = _policyGroupsSnapshot;
+        if (cached != null && cached['session'] == _coreSessionId) {
+          final currentGroup = catalogList(cached['groups'])
+              .where((g) => (g['slot'] as num?)?.toInt() == info.slot)
+              .firstOrNull;
+          final currentGen = (currentGroup?['generation'] as num?)?.toInt();
+          if (currentGen != null && currentGen != expectedGen) {
+            throw desktopError('policy_revision_conflict');
+          }
+        }
+      }
       final live = await _checkPolicyGroupLive(
         session: _coreSessionId!,
         revision: rev,
@@ -123,6 +153,72 @@ extension _ProxyRuntime on DesktopProxy {
     _runningPolicySlotMap = const {};
     _policyGroupsSnapshot = null;
     _runningPolicyRevision = null;
+  }
+
+  void _capturePolicyRevisionLabels(
+    DesktopCatalog catalog,
+    _Prepared ready,
+    int? revision,
+  ) {
+    if (revision == null || revision < 0 || ready.policyManifest == null) {
+      return;
+    }
+    final nodeNames = <String, String>{};
+    for (final source in catalog.sources) {
+      for (final node in catalogList(source['nodes'])) {
+        final id = node['id'] as String?;
+        final name = node['name'] as String?;
+        if (id != null && name != null && name.isNotEmpty) {
+          nodeNames[id] = name;
+        }
+      }
+    }
+    final groupsById = {
+      for (final g in catalog.policyGroups)
+        if (g['id'] is String) g['id']! as String: g,
+    };
+    final groupsBySlot = <int, PolicyGroupLabelSnapshot>{};
+    for (final info in ready.policySlotMap.values) {
+      final raw = groupsById[info.groupId];
+      final groupName = raw?['name'] as String?;
+      if (groupName == null || groupName.isEmpty) continue;
+      final memberNodeById = <String, String>{};
+      for (final m in catalogList(raw?['members'])) {
+        final mId = m['id'] as String?;
+        final server = m['server'] is Map ? catalogMap(m['server']) : null;
+        final nId = server?['nodeId'] as String?;
+        if (mId != null && nId != null) memberNodeById[mId] = nId;
+      }
+      final memberLabels = <int, String>{};
+      for (final MapEntry(key: mSlot, value: mId) in info.memberBySlot.entries) {
+        final nId = memberNodeById[mId];
+        final label = nId == null ? null : nodeNames[nId];
+        if (label != null && label.isNotEmpty) memberLabels[mSlot] = label;
+      }
+      groupsBySlot[info.slot] = PolicyGroupLabelSnapshot(
+        name: groupName,
+        memberLabels: Map.unmodifiable(memberLabels),
+      );
+    }
+    final ruleServerLabels = <int, String>{};
+    final serverNodes = ready.repairSeed?.serverNodes ?? const <int, String>{};
+    for (final r in catalogList(ready.policyManifest!['rules'])) {
+      final rSlot = (r['slot'] as num?)?.toInt();
+      final sSlot = (r['server'] as num?)?.toInt();
+      if (rSlot != null && sSlot != null) {
+        final nId = serverNodes[sSlot];
+        final label = nId == null ? null : nodeNames[nId];
+        if (label != null && label.isNotEmpty) ruleServerLabels[rSlot] = label;
+      }
+    }
+    if (groupsBySlot.isEmpty && ruleServerLabels.isEmpty) return;
+    _policyRevisionLabels.record(
+      PolicyRevisionLabels(
+        revision: revision,
+        groupsBySlot: Map.unmodifiable(groupsBySlot),
+        ruleServerLabels: Map.unmodifiable(ruleServerLabels),
+      ),
+    );
   }
 
   void _armPolicyRepair(_Prepared ready) {
@@ -730,6 +826,7 @@ extension _ProxyRuntime on DesktopProxy {
         ? ((_policyGroupsSnapshot?['revision'] as num?)?.toInt() ??
               (ready.policyManifest!['revision'] as num?)?.toInt())
         : null;
+    _capturePolicyRevisionLabels(catalog, ready, _runningPolicyRevision);
     _armPolicyRepair(ready);
   }
 
@@ -1140,6 +1237,7 @@ extension _ProxyRuntime on DesktopProxy {
         } else {
           _runningPolicyRevision = candidate.revision;
         }
+        _capturePolicyRevisionLabels(candidate, ready, _runningPolicyRevision);
         _armPolicyRepair(ready);
       } else {
         await _native(

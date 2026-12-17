@@ -415,12 +415,41 @@ extension _ProxyCommands on DesktopProxy {
         }
         return {'saved': true};
       case 'exportEvidence':
+        final repairSummary = _catalog!.policyRepairSummary();
+        final repairItems = repairSummary['items'];
+        final repairPending = repairSummary['pending'];
+        final pendingRepairCount =
+            (repairItems is List ? repairItems.length : 0) +
+            (repairPending is List
+                ? repairPending.length
+                : (repairSummary['pendingConfirmations'] as int? ?? 0));
+        final policyLive = _state == 'connected' && _policyGroupsSnapshot != null
+            ? _translatePolicyGroupsSnapshot(_policyGroupsSnapshot!)
+            : null;
+        final policyDiag = _catalog!.isV2 || policyLive != null
+            ? <String, Object?>{
+                'snapshotState': _state != 'connected'
+                    ? 'inactive'
+                    : (policyLive == null
+                          ? 'inactive'
+                          : LivePolicyGroupsSnapshot.decode(policyLive)
+                                .snapshotState
+                                .name),
+                'diverged': _runningSnapshotDiverged,
+                'groupCount': policyLive != null
+                    ? (policyLive['groups'] as List? ?? const []).length
+                    : _catalog!.policyGroups.length,
+                'pendingRepairCount': pendingRepairCount,
+                if (policyLive != null) 'groups': policyLive['groups'],
+              }
+            : null;
         final evidence = connectionDiagnostics(
           platform: Platform.isLinux ? 'linux' : 'windows',
           state: _state,
           provider: _runtimeMetrics(),
           automation: _automationStatus(),
           issueCodes: (args['issueCodes'] as List? ?? []).whereType<String>(),
+          policy: policyDiag,
         );
         if (args['headless'] != true)
           await _platformRequest('saveEvidence', {
@@ -1525,6 +1554,18 @@ extension _ProxyCommands on DesktopProxy {
       journalSubscriptionId: method == 'refreshSubscription'
           ? args['id'] as String?
           : null,
+      selectSession: method == 'selectPolicyMember' && args['session'] is String
+          ? args['session']! as String
+          : null,
+      selectExpectedGroupGeneration:
+          method == 'selectPolicyMember' &&
+              args['expectedGroupGeneration'] is int
+          ? args['expectedGroupGeneration']! as int
+          : null,
+      selectRequestId:
+          method == 'selectPolicyMember' && args['requestId'] is String
+          ? args['requestId']! as String
+          : null,
     );
     final CatalogMap result;
     try {
@@ -1627,8 +1668,24 @@ extension _ProxyCommands on DesktopProxy {
     for (final item in data['connections'] as List? ?? const []) {
       if (item is! Map || item['key'] is! int || item['seq'] is! int) continue;
       final key = item['key'] as int;
+      final entry = catalogMap(item);
+      final parsed = RecentConnection.fromMap(entry);
+      if (parsed != null && parsed.policyRevision != null) {
+        final resolved = _policyRevisionLabels.resolve(parsed);
+        if (resolved != null) {
+          if (resolved.groupName != null && !entry.containsKey('policyGroupLabel')) {
+            entry['policyGroupLabel'] = resolved.groupName;
+          }
+          if (resolved.memberName != null && !entry.containsKey('policyMemberLabel')) {
+            entry['policyMemberLabel'] = resolved.memberName;
+          }
+          if (resolved.serverName != null && !entry.containsKey('policyServerLabel')) {
+            entry['policyServerLabel'] = resolved.serverName;
+          }
+        }
+      }
       _connections.remove(key);
-      _connections[key] = catalogMap(item);
+      _connections[key] = entry;
     }
     while (_connections.length > 500) {
       _connections.remove(_connections.keys.first);

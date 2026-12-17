@@ -5695,4 +5695,195 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get policyErrorInvalid =>
       'The routing policy or group settings are invalid. Check your entries and try again.';
+
+  @override
+  String get policyErrorSessionChanged =>
+      'The active tunnel session changed. Refresh and try again.';
+
+  @override
+  String connectionPolicyGroupExit(String group, String server) {
+    return '$group → $server';
+  }
+
+  @override
+  String connectionPolicyGroupBlocked(String group) {
+    return '$group · Blocked';
+  }
+
+  @override
+  String connectionPolicyServerBlocked(String server) {
+    return '$server · Blocked';
+  }
+
+  @override
+  String get policyConnectionHistoricalUnavailable =>
+      'Previous route (unavailable)';
+
+  @override
+  String get policyLiveSnapshotStale =>
+      'Live server group status may be out of date. Refresh before changing selections.';
+
+  @override
+  String get policyLiveSnapshotUnknown =>
+      'Live server group status is unavailable or unreadable. Live controls are disabled.';
+
+  @override
+  String get policyLiveUsingPreviousDetail =>
+      'Pending routing changes are not yet active in the running tunnel. Live group switching is paused until applied.';
+
+  @override
+  String get policyLivePreviewDisabled =>
+      'Previewing another profile. Live server group controls apply only to the assigned profile.';
+
+  @override
+  String get policyLiveCheckNow => 'Check now';
+
+  @override
+  String get policyLiveChecking => 'Checking…';
+
+  @override
+  String get policyLiveStateReady => 'Ready';
+
+  @override
+  String get policyLiveStateDegraded => 'Degraded';
+
+  @override
+  String get policyLiveStateChecking => 'Checking';
+
+  @override
+  String get policyLiveStateBlocked => 'Blocked';
+
+  @override
+  String get policyLiveStateInactive => 'Inactive';
+
+  @override
+  String get policyLiveStateUnknown => 'Unknown';
+
+  @override
+  String get policyMemberStateActive => 'Active';
+
+  @override
+  String get policyMemberStateAvailable => 'Available';
+
+  @override
+  String get policyMemberStateUnavailable => 'Unavailable';
+
+  @override
+  String policyLiveLatencyMs(int ms) {
+    return '$ms ms';
+  }
+
+  @override
+  String get policyRuleOriginBuiltin => 'Built-in';
+
+  @override
+  String get policyRuleOriginCustom => 'Custom';
+
+  @override
+  String get policyRuleOriginManaged => 'Managed list';
+
+  @override
+  String policyOverlapConflict(String rule) {
+    return 'Conflicts with earlier rule ($rule) using another destination.';
+  }
+
+  @override
+  String policyOverlapShadowed(String rule) {
+    return 'Partly or fully shadowed by earlier rule ($rule).';
+  }
+
+  @override
+  String policyOverlapDuplicate(String rule) {
+    return 'Duplicate of earlier rule ($rule) with the same destination.';
+  }
+
+  @override
+  String policyCheckAlsoMatches(String summary) {
+    return 'Also matches later rules: $summary';
+  }
+
+  @override
+  String get policyCheckPerAppOverlapBypass =>
+      'Apps with their own Per-App target stop at step 2 before site rules run.';
+
+  @override
+  String get policyCheckPerAppOverlapProxyOnly =>
+      'Listed apps with their own target stop at step 2; apps set to follow routing rules use this rule.';
+
+  @override
+  String get policyCheckSiteErrorKept =>
+      'Site rules could not be read, so only step 2 (Apps) could be evaluated.';
+
+  @override
+  String policyDnsPathFixed(String name, String address) {
+    return 'DNS: fixed address $address for $name.';
+  }
+
+  @override
+  String get policyDnsPathFake => 'DNS: answered locally by FakeDNS.';
+
+  @override
+  String policyDnsPathPinned(String target) {
+    return 'DNS: pinned through $target.';
+  }
+
+  @override
+  String get policyDnsPathPreliminary =>
+      'DNS: preliminary remote lookup before routing.';
+
+  @override
+  String get policyDnsPathBlocked => 'DNS: blocked by policy.';
+
+  @override
+  String policyDnsSystemSuppressed(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count System DNS domains suppressed for protected routing',
+      one: '1 System DNS domain suppressed for protected routing',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get policyDnsPreliminaryNote =>
+      'Some rules may trigger a preliminary remote DNS lookup.';
+
+  @override
+  String get directSourcesUserLabel => 'Your routing & app rules';
+
+  @override
+  String get directSourcesProfileOwnLabel =>
+      'Provider profile\'s own Direct routes';
+
+  @override
+  String get directSourcesPossibleLoopbackNote =>
+      'Includes possible indirect paths (such as profile loopback re-entry, unread lists, or alternate group choices).';
+
+  @override
+  String get directSourcesStandardTitle =>
+      'Direct traffic is allowed in Standard mode';
+
+  @override
+  String directSourcesStandardBody(String sources) {
+    return 'Going Direct: $sources. Standard mode keeps Direct routes working; Strict mode would block them.';
+  }
+
+  @override
+  String policyGroupBlockedShort(String name) {
+    return '$name · Traffic is blocked';
+  }
+
+  @override
+  String policyLiveActiveLabel(String server) {
+    return 'Active server: $server';
+  }
+
+  @override
+  String policyLiveSavedChoice(String server) {
+    return 'Saved choice: $server';
+  }
+
+  @override
+  String get policyLiveRefresh => 'Refresh';
 }

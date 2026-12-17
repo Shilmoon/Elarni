@@ -5808,4 +5808,199 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get policyErrorInvalid =>
       'Параметры политики маршрутизации или группы некорректны. Проверьте данные и повторите попытку.';
+
+  @override
+  String get policyErrorSessionChanged =>
+      'Активная сессия туннеля изменилась. Обновите данные и повторите попытку.';
+
+  @override
+  String connectionPolicyGroupExit(String group, String server) {
+    return '$group → $server';
+  }
+
+  @override
+  String connectionPolicyGroupBlocked(String group) {
+    return '$group · Заблокировано';
+  }
+
+  @override
+  String connectionPolicyServerBlocked(String server) {
+    return '$server · Заблокировано';
+  }
+
+  @override
+  String get policyConnectionHistoricalUnavailable =>
+      'Предыдущий маршрут (недоступен)';
+
+  @override
+  String get policyLiveSnapshotStale =>
+      'Статус групп серверов может быть устаревшим. Обновите данные перед изменением выбора.';
+
+  @override
+  String get policyLiveSnapshotUnknown =>
+      'Статус групп серверов недоступен или нечитаем. Управление в реальном времени отключено.';
+
+  @override
+  String get policyLiveUsingPreviousDetail =>
+      'Новые изменения маршрутизации ещё не применены в работающем туннеле. Переключение групп приостановлено до применения.';
+
+  @override
+  String get policyLivePreviewDisabled =>
+      'Просмотр другого профиля. Управление группами доступно только для назначенного профиля.';
+
+  @override
+  String get policyLiveCheckNow => 'Проверить сейчас';
+
+  @override
+  String get policyLiveChecking => 'Проверка…';
+
+  @override
+  String get policyLiveStateReady => 'Готово';
+
+  @override
+  String get policyLiveStateDegraded => 'Деградация';
+
+  @override
+  String get policyLiveStateChecking => 'Проверка';
+
+  @override
+  String get policyLiveStateBlocked => 'Заблокировано';
+
+  @override
+  String get policyLiveStateInactive => 'Неактивно';
+
+  @override
+  String get policyLiveStateUnknown => 'Неизвестно';
+
+  @override
+  String get policyMemberStateActive => 'Активен';
+
+  @override
+  String get policyMemberStateAvailable => 'Доступен';
+
+  @override
+  String get policyMemberStateUnavailable => 'Недоступен';
+
+  @override
+  String policyLiveLatencyMs(int ms) {
+    return '$ms мс';
+  }
+
+  @override
+  String get policyRuleOriginBuiltin => 'Встроенное';
+
+  @override
+  String get policyRuleOriginCustom => 'Своё';
+
+  @override
+  String get policyRuleOriginManaged => 'Загруженный список';
+
+  @override
+  String policyOverlapConflict(String rule) {
+    return 'Конфликтует с более ранним правилом ($rule) с другим назначением.';
+  }
+
+  @override
+  String policyOverlapShadowed(String rule) {
+    return 'Частично или полностью перекрыто более ранним правилом ($rule).';
+  }
+
+  @override
+  String policyOverlapDuplicate(String rule) {
+    return 'Дублирует более раннее правило ($rule) с тем же назначением.';
+  }
+
+  @override
+  String policyCheckAlsoMatches(String summary) {
+    return 'Также совпадает с последующими правилами: $summary';
+  }
+
+  @override
+  String get policyCheckPerAppOverlapBypass =>
+      'Приложения со своим назначением в «Приложения» останавливаются на шаге 2 до правил для сайтов.';
+
+  @override
+  String get policyCheckPerAppOverlapProxyOnly =>
+      'Приложения из списка со своим назначением останавливаются на шаге 2; остальные выбранные следуют этому правилу.';
+
+  @override
+  String get policyCheckSiteErrorKept =>
+      'Не удалось прочитать правила для сайтов, поэтому проверен только шаг 2 (Приложения).';
+
+  @override
+  String policyDnsPathFixed(String name, String address) {
+    return 'DNS: фиксированный адрес $address для $name.';
+  }
+
+  @override
+  String get policyDnsPathFake => 'DNS: локальный ответ FakeDNS.';
+
+  @override
+  String policyDnsPathPinned(String target) {
+    return 'DNS: закреплён через $target.';
+  }
+
+  @override
+  String get policyDnsPathPreliminary =>
+      'DNS: предварительный удалённый DNS-запрос до маршрутизации.';
+
+  @override
+  String get policyDnsPathBlocked => 'DNS: заблокировано политикой.';
+
+  @override
+  String policyDnsSystemSuppressed(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          '$count доменов системного DNS подавлено ради защищённой маршрутизации',
+      few:
+          '$count домена системного DNS подавлены ради защищённой маршрутизации',
+      one: '$count домен системного DNS подавлен ради защищённой маршрутизации',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get policyDnsPreliminaryNote =>
+      'Некоторые правила могут вызывать предварительный удалённый DNS-запрос.';
+
+  @override
+  String get directSourcesUserLabel =>
+      'Ваши правила маршрутизации и приложений';
+
+  @override
+  String get directSourcesProfileOwnLabel =>
+      'Собственные Direct-маршруты профиля провайдера';
+
+  @override
+  String get directSourcesPossibleLoopbackNote =>
+      'Включает возможные косвенные пути (например, повторный вход через loopback профиля, непрочитанные списки или альтернативный выбор группы).';
+
+  @override
+  String get directSourcesStandardTitle =>
+      'Прямой трафик разрешён в стандартном режиме';
+
+  @override
+  String directSourcesStandardBody(String sources) {
+    return 'Напрямую идёт: $sources. В стандартном режиме эти маршруты работают; строгий режим заблокирует их.';
+  }
+
+  @override
+  String policyGroupBlockedShort(String name) {
+    return '$name · Трафик заблокирован';
+  }
+
+  @override
+  String policyLiveActiveLabel(String server) {
+    return 'Активный сервер: $server';
+  }
+
+  @override
+  String policyLiveSavedChoice(String server) {
+    return 'Сохранённый выбор: $server';
+  }
+
+  @override
+  String get policyLiveRefresh => 'Обновить';
 }

@@ -36,6 +36,14 @@ abstract interface class RoutingExplain {
   ]);
 }
 
+/// Optional policy-aware (`policyVersion: 1`) extension to [RoutingExplain].
+abstract interface class PolicyRoutingExplain implements RoutingExplain {
+  Future<PolicyOverviewData> policyRoutingOverview(Map<String, Object?> payload);
+  Future<PolicyCheckData> policyRoutingCheck(Map<String, Object?> payload);
+}
+
+const int policyExplainVersion = 1;
+
 Map<String, Object?> routingOverviewPayload({
   required String profile,
   GeoFilePaths files = GeoFilePaths.none,
@@ -78,12 +86,16 @@ final class DirectSource extends _Value {
 }
 
 /// The sources of a `directSources` reply (empty: nothing goes Direct), or
-/// null when it is not known: another schemaVersion, an unknown certainty or a
-/// reply that is not one. A source this version does not know is left out.
+/// null when it is not known: another schemaVersion, an unsupported
+/// policyVersion, an unknown certainty or a reply that is not one. A source
+/// this version does not know is left out.
 List<DirectSource>? decodeDirectSources(Object? reply) {
   try {
     final map = _asMap(reply, 'directSources');
     map.checkSchema('directSources');
+    if (map.containsKey('policyVersion') && map['policyVersion'] != policyExplainVersion) {
+      return null;
+    }
     final sources = <DirectSource>[];
     for (final item in map.objs('sources')) {
       final certainty = item.en('certainty', DirectCertainty.values);
@@ -95,6 +107,15 @@ List<DirectSource>? decodeDirectSources(Object? reply) {
     return null;
   }
 }
+
+bool hasUserDirectSources(List<DirectSource> sources) =>
+    sources.any((s) => s.id != DirectSourceId.profileOwn);
+
+bool hasProfileOwnDirectSource(List<DirectSource> sources) =>
+    sources.any((s) => s.id == DirectSourceId.profileOwn);
+
+bool hasPossibleDirectSource(List<DirectSource> sources) =>
+    sources.any((s) => s.certainty == DirectCertainty.possible);
 
 abstract class _Value {
   const _Value();
@@ -683,6 +704,43 @@ final class RoutingExplainClient implements RoutingExplain {
   RuleMeaning? peekDescribe(String rule, [GeoFilePaths files = GeoFilePaths.none]) =>
       _peek<RuleMeaning>('routingDescribe', routingDescribePayload(rule, files));
 
+  /// Whether the underlying explain backend supports `policyVersion: 1` requests.
+  bool get supportsPolicy => _backend is PolicyRoutingExplain;
+
+  PolicyOverviewData? peekPolicyOverview(Map<String, Object?> payload) =>
+      _peek<PolicyOverviewData>('policyRoutingOverview', payload);
+
+  PolicyCheckData? peekPolicyCheck(Map<String, Object?> payload) =>
+      _peek<PolicyCheckData>('policyRoutingCheck', payload);
+
+  Future<PolicyOverviewData> policyRoutingOverview(Map<String, Object?> payload) {
+    final backend = _backend;
+    if (backend is! PolicyRoutingExplain) {
+      return Future<PolicyOverviewData>.error(
+        PlatformException(code: 'policy_runtime_unsupported'),
+      );
+    }
+    return _request(
+      'policyRoutingOverview',
+      payload,
+      () => backend.policyRoutingOverview(payload),
+    );
+  }
+
+  Future<PolicyCheckData> policyRoutingCheck(Map<String, Object?> payload) {
+    final backend = _backend;
+    if (backend is! PolicyRoutingExplain) {
+      return Future<PolicyCheckData>.error(
+        PlatformException(code: 'policy_runtime_unsupported'),
+      );
+    }
+    return _request(
+      'policyRoutingCheck',
+      payload,
+      () => backend.policyRoutingCheck(payload),
+    );
+  }
+
   @override
   Future<RoutingOverviewData> routingOverview({
     required String profile,
@@ -864,3 +922,1377 @@ bool _eq(Object? a, Object? b) {
 
 int _hash(Object? value) =>
     value is List ? Object.hashAll([for (final item in value) _hash(item)]) : value.hashCode;
+
+// --- Policy-aware routing explanation DTOs (`policyVersion: 1`) ---
+
+enum DefaultProxyKind { node, providerProfile }
+
+enum ExplainGroupState { inactive, checking, ready, degraded, blocked }
+
+enum ExplainMemberState { available, active, unavailable }
+
+enum ExplainTargetKind { block, direct, proxy, server, group, unavailable }
+
+enum ExplainChoiceKind { block, direct, proxy, server, groupMember, blocked }
+
+enum ExplainOriginKind { builtin, custom, managed, fallback }
+
+enum PolicyDnsType { doH, doU, tcp }
+
+enum OverlapKind { identicalTextDifferentTarget, shadowed, duplicateSameTarget }
+
+enum SelectorAssetState { read, missing, unread, external }
+
+enum UncheckedReason { unreadGeofile, externalFile, missingManagedList }
+
+enum UncertaintyReason {
+  unreadGeofile,
+  externalFile,
+  missingManagedList,
+  addressFirst,
+  addressNext,
+}
+
+enum DnsResolutionPath {
+  fixedHost,
+  fakeDns,
+  systemThenResolvers,
+  pinnedToTarget,
+  preliminaryPrimaryRemote,
+  resolvers,
+  blocked,
+}
+
+final class DefaultProxyMeta extends _Value {
+  const DefaultProxyMeta({
+    this.kind = DefaultProxyKind.node,
+    this.label,
+    this.sourceLabel,
+    this.carriesUdp = true,
+  });
+
+  final DefaultProxyKind kind;
+  final String? label;
+  final String? sourceLabel;
+  final bool carriesUdp;
+
+  Map<String, Object?> toMap() => {
+    'kind': kind.name,
+    if (label != null) 'label': label,
+    if (sourceLabel != null) 'sourceLabel': sourceLabel,
+    'carriesUdp': carriesUdp,
+  };
+
+  @override
+  List<Object?> get _props => [kind, label, sourceLabel, carriesUdp];
+}
+
+final class ExplainServerMeta extends _Value {
+  const ExplainServerMeta({
+    required this.subscriptionId,
+    required this.nodeId,
+    required this.label,
+    this.sourceLabel,
+    this.hidden = false,
+    this.eligibility = 'eligible',
+    this.carriesUdp = true,
+  });
+
+  final String subscriptionId;
+  final String nodeId;
+  final String label;
+  final String? sourceLabel;
+  final bool hidden;
+  final String eligibility;
+  final bool carriesUdp;
+
+  Map<String, Object?> toMap() => {
+    'server': {'subscriptionId': subscriptionId, 'nodeId': nodeId},
+    'label': label,
+    if (sourceLabel != null) 'sourceLabel': sourceLabel,
+    'hidden': hidden,
+    'eligibility': eligibility,
+    'carriesUdp': carriesUdp,
+  };
+
+  @override
+  List<Object?> get _props => [
+    subscriptionId,
+    nodeId,
+    label,
+    sourceLabel,
+    hidden,
+    eligibility,
+    carriesUdp,
+  ];
+}
+
+final class RuntimeMemberSnapshot extends _Value {
+  const RuntimeMemberSnapshot({
+    this.memberId,
+    this.slot,
+    required this.state,
+    this.reason,
+    this.latencyMs,
+    this.sampleAgeMs,
+  });
+
+  final String? memberId;
+  final int? slot;
+  final ExplainMemberState state;
+  final String? reason;
+  final int? latencyMs;
+  final int? sampleAgeMs;
+
+  Map<String, Object?> toMap() => {
+    if (memberId != null) 'memberId': memberId,
+    if (slot != null) 'slot': slot,
+    'state': state.name,
+    if (reason != null) 'reason': reason,
+    if (latencyMs != null) 'latencyMs': latencyMs,
+    if (sampleAgeMs != null) 'sampleAgeMs': sampleAgeMs,
+  };
+
+  @override
+  List<Object?> get _props => [memberId, slot, state, reason, latencyMs, sampleAgeMs];
+}
+
+final class RuntimeGroupSnapshot extends _Value {
+  const RuntimeGroupSnapshot({
+    this.groupId,
+    this.slot,
+    required this.generation,
+    required this.state,
+    this.activeMemberId,
+    this.activeSlot,
+    this.reason,
+    this.members = const [],
+  });
+
+  final String? groupId;
+  final int? slot;
+  final int generation;
+  final ExplainGroupState state;
+  final String? activeMemberId;
+  final int? activeSlot;
+  final String? reason;
+  final List<RuntimeMemberSnapshot> members;
+
+  Map<String, Object?> toMap() => {
+    if (groupId != null) 'groupId': groupId,
+    if (slot != null) 'slot': slot,
+    'generation': generation,
+    'state': state.name,
+    if (activeMemberId != null) 'activeMemberId': activeMemberId,
+    if (activeSlot != null) 'activeSlot': activeSlot,
+    if (reason != null) 'reason': reason,
+    if (members.isNotEmpty) 'members': [for (final m in members) m.toMap()],
+  };
+
+  @override
+  List<Object?> get _props => [
+    groupId,
+    slot,
+    generation,
+    state,
+    activeMemberId,
+    activeSlot,
+    reason,
+    members,
+  ];
+}
+
+final class RuntimeExplainSnapshot extends _Value {
+  const RuntimeExplainSnapshot({
+    this.version = 1,
+    this.revision,
+    this.policySequence,
+    this.routeGeneration,
+    this.usingPreviousConfig = false,
+    this.groups = const [],
+  });
+
+  final int version;
+  final int? revision;
+  final int? policySequence;
+  final int? routeGeneration;
+  final bool usingPreviousConfig;
+  final List<RuntimeGroupSnapshot> groups;
+
+  Map<String, Object?> toMap() => {
+    'version': version,
+    if (revision != null) 'revision': revision,
+    if (policySequence != null) 'policySequence': policySequence,
+    if (routeGeneration != null) 'routeGeneration': routeGeneration,
+    'usingPreviousConfig': usingPreviousConfig,
+    if (groups.isNotEmpty) 'groups': [for (final g in groups) g.toMap()],
+  };
+
+  @override
+  List<Object?> get _props => [
+    version,
+    revision,
+    policySequence,
+    routeGeneration,
+    usingPreviousConfig,
+    groups,
+  ];
+}
+
+/// Builds a secret-free `policyVersion: 1` payload for `routingOverview`.
+Map<String, Object?> policyRoutingOverviewPayload({
+  String? profile,
+  Map<String, Object?>? policy,
+  List<ExplainServerMeta> servers = const [],
+  List<Map<String, Object?>> groups = const [],
+  GeoFilePaths files = GeoFilePaths.none,
+  DefaultProxyMeta? defaultProxy,
+  bool serverCarriesUdp = true,
+  bool systemDnsUnavailable = false,
+  RuntimeExplainSnapshot? runtimeSnapshot,
+  String? draftRevision,
+  String? assetRevision,
+}) => {
+  'policyVersion': policyExplainVersion,
+  if (profile != null) 'profile': profile,
+  if (policy != null) 'policy': policy,
+  if (servers.isNotEmpty || groups.isNotEmpty)
+    'catalog': {
+      if (servers.isNotEmpty) 'servers': [for (final s in servers) s.toMap()],
+      if (groups.isNotEmpty) 'groups': groups,
+    },
+  'files': files.toMap(),
+  if (defaultProxy != null) 'defaultProxy': defaultProxy.toMap(),
+  'serverCarriesUdp': serverCarriesUdp,
+  'systemDnsUnavailable': systemDnsUnavailable,
+  if (runtimeSnapshot != null) 'runtimeSnapshot': runtimeSnapshot.toMap(),
+  if (draftRevision != null) 'draftRevision': draftRevision,
+  if (assetRevision != null) 'assetRevision': assetRevision,
+};
+
+/// Builds a secret-free `policyVersion: 1` payload for `routingCheck`.
+Map<String, Object?> policyRoutingCheckPayload({
+  String? profile,
+  Map<String, Object?>? policy,
+  List<ExplainServerMeta> servers = const [],
+  List<Map<String, Object?>> groups = const [],
+  GeoFilePaths files = GeoFilePaths.none,
+  required String target,
+  NetworkRoutes? routes,
+  DefaultProxyMeta? defaultProxy,
+  bool serverCarriesUdp = true,
+  bool systemDnsUnavailable = false,
+  RuntimeExplainSnapshot? runtimeSnapshot,
+  String? draftRevision,
+  String? assetRevision,
+}) => {
+  ...policyRoutingOverviewPayload(
+    profile: profile,
+    policy: policy,
+    servers: servers,
+    groups: groups,
+    files: files,
+    defaultProxy: defaultProxy,
+    serverCarriesUdp: serverCarriesUdp,
+    systemDnsUnavailable: systemDnsUnavailable,
+    runtimeSnapshot: runtimeSnapshot,
+    draftRevision: draftRevision,
+    assetRevision: assetRevision,
+  ),
+  'target': target,
+  if (routes != null) 'routes': routes.toMap(),
+};
+
+final class ExplainOrigin extends _Value {
+  const ExplainOrigin({
+    required this.kind,
+    this.action,
+    this.index,
+    this.sourceId,
+    this.url,
+  });
+
+  factory ExplainOrigin.fromMap(Object? raw, {bool allowFallback = false}) {
+    final map = _asMap(raw, 'origin');
+    final kind = map.en('kind', ExplainOriginKind.values);
+    if (kind == ExplainOriginKind.fallback && !allowFallback) {
+      throw const FormatException('Unexpected fallback rule origin.');
+    }
+    return switch (kind) {
+      ExplainOriginKind.builtin => ExplainOrigin(
+        kind: kind,
+        action: map.en('action', RuleAction.values),
+        index: map.numInt('index'),
+      ),
+      ExplainOriginKind.custom => ExplainOrigin(
+        kind: kind,
+        index: map.numInt('index'),
+      ),
+      ExplainOriginKind.managed => ExplainOrigin(
+        kind: kind,
+        sourceId: map.str('sourceId'),
+        url: map.strOrNull('url'),
+        index: map.numInt('index'),
+      ),
+      ExplainOriginKind.fallback => const ExplainOrigin(
+        kind: ExplainOriginKind.fallback,
+      ),
+    };
+  }
+
+  final ExplainOriginKind kind;
+  final RuleAction? action;
+  final int? index;
+  final String? sourceId;
+  final String? url;
+
+  @override
+  List<Object?> get _props => [kind, action, index, sourceId, url];
+}
+
+final class ExplainGroupMember extends _Value {
+  const ExplainGroupMember({
+    this.memberId,
+    this.slot,
+    this.serverSubscriptionId,
+    this.serverNodeId,
+    this.serverSlot,
+    this.label,
+    this.sourceLabel,
+    this.state,
+    this.reason,
+    this.latencyMs,
+    this.sampleAgeMs,
+  });
+
+  factory ExplainGroupMember.fromMap(Object? raw) {
+    final map = _asMap(raw, 'ExplainGroupMember');
+    final server = map.objOrNull('server');
+    return ExplainGroupMember(
+      memberId: map.strOrNull('memberId'),
+      slot: map.intOrNull('slot'),
+      serverSubscriptionId: server?.str('subscriptionId'),
+      serverNodeId: server?.str('nodeId'),
+      serverSlot: map.intOrNull('serverSlot'),
+      label: map.strOrNull('label'),
+      sourceLabel: map.strOrNull('sourceLabel'),
+      state: map['state'] == null ? null : map.en('state', ExplainMemberState.values),
+      reason: map.strOrNull('reason'),
+      latencyMs: map.intOrNull('latencyMs'),
+      sampleAgeMs: map.intOrNull('sampleAgeMs'),
+    );
+  }
+
+  final String? memberId;
+  final int? slot;
+  final String? serverSubscriptionId;
+  final String? serverNodeId;
+  final int? serverSlot;
+  final String? label;
+  final String? sourceLabel;
+  final ExplainMemberState? state;
+  final String? reason;
+  final int? latencyMs;
+  final int? sampleAgeMs;
+
+  @override
+  List<Object?> get _props => [
+    memberId,
+    slot,
+    serverSubscriptionId,
+    serverNodeId,
+    serverSlot,
+    label,
+    sourceLabel,
+    state,
+    reason,
+    latencyMs,
+    sampleAgeMs,
+  ];
+}
+
+final class ExplainTarget extends _Value {
+  const ExplainTarget({
+    required this.kind,
+    this.defaultProxyKind,
+    this.slot,
+    this.serverSubscriptionId,
+    this.serverNodeId,
+    this.groupId,
+    this.name,
+    this.label,
+    this.sourceLabel,
+    this.strategy,
+    this.groupState,
+    this.available = true,
+    this.blocked = false,
+    this.reason,
+    this.generation,
+    this.activeMember,
+    this.intendedMember,
+    this.members = const [],
+    this.memberCount,
+  });
+
+  factory ExplainTarget.fromMap(Object? raw, {bool summary = false}) {
+    final map = _asMap(raw, 'ExplainTarget');
+    final kind = map.en('kind', ExplainTargetKind.values);
+    switch (kind) {
+      case ExplainTargetKind.block:
+        return const ExplainTarget(kind: ExplainTargetKind.block, blocked: true);
+      case ExplainTargetKind.direct:
+        return const ExplainTarget(kind: ExplainTargetKind.direct);
+      case ExplainTargetKind.proxy:
+        return ExplainTarget(
+          kind: ExplainTargetKind.proxy,
+          defaultProxyKind: map.en('defaultProxyKind', DefaultProxyKind.values),
+          label: map.strOrNull('label'),
+          sourceLabel: map.strOrNull('sourceLabel'),
+        );
+      case ExplainTargetKind.server:
+        final server = map.objOrNull('server');
+        return ExplainTarget(
+          kind: ExplainTargetKind.server,
+          slot: map.intOrNull('slot'),
+          serverSubscriptionId: server?.str('subscriptionId'),
+          serverNodeId: server?.str('nodeId'),
+          label: map.strOrNull('label'),
+          sourceLabel: map.strOrNull('sourceLabel'),
+          available: map.flag('available'),
+          blocked: map.flag('blocked'),
+          reason: map.strOrNull('reason'),
+        );
+      case ExplainTargetKind.group:
+        final strategy = map.strOrNull('strategy');
+        if (strategy != null &&
+            !const {'select', 'fallback', 'url-test'}.contains(strategy)) {
+          throw FormatException('Invalid group strategy: $strategy');
+        }
+        return ExplainTarget(
+          kind: ExplainTargetKind.group,
+          slot: map.intOrNull('slot'),
+          groupId: map.strOrNull('groupId'),
+          name: map.strOrNull('name'),
+          strategy: strategy,
+          groupState: map.en('state', ExplainGroupState.values),
+          blocked: map.flag('blocked'),
+          reason: map.strOrNull('reason'),
+          generation: map.intOrNull('generation'),
+          activeMember: summary || map['activeMember'] == null
+              ? null
+              : ExplainGroupMember.fromMap(map['activeMember']),
+          intendedMember: summary || map['intendedMember'] == null
+              ? null
+              : ExplainGroupMember.fromMap(map['intendedMember']),
+          members: summary
+              ? const []
+              : [for (final m in map.arr('members')) ExplainGroupMember.fromMap(m)],
+          memberCount: summary ? map.numInt('memberCount') : null,
+        );
+      case ExplainTargetKind.unavailable:
+        return ExplainTarget(
+          kind: ExplainTargetKind.unavailable,
+          reason: map.str('reason'),
+          blocked: map.flag('blocked'),
+        );
+    }
+  }
+
+  final ExplainTargetKind kind;
+  final DefaultProxyKind? defaultProxyKind;
+  final int? slot;
+  final String? serverSubscriptionId;
+  final String? serverNodeId;
+  final String? groupId;
+  final String? name;
+  final String? label;
+  final String? sourceLabel;
+  final String? strategy;
+  final ExplainGroupState? groupState;
+  final bool available;
+  final bool blocked;
+  final String? reason;
+  final int? generation;
+  final ExplainGroupMember? activeMember;
+  final ExplainGroupMember? intendedMember;
+  final List<ExplainGroupMember> members;
+  final int? memberCount;
+
+  @override
+  List<Object?> get _props => [
+    kind,
+    defaultProxyKind,
+    slot,
+    serverSubscriptionId,
+    serverNodeId,
+    groupId,
+    name,
+    label,
+    sourceLabel,
+    strategy,
+    groupState,
+    available,
+    blocked,
+    reason,
+    generation,
+    activeMember,
+    intendedMember,
+    members,
+    memberCount,
+  ];
+}
+
+final class ExplainChoice extends _Value {
+  const ExplainChoice({
+    required this.kind,
+    this.defaultProxyKind,
+    this.label,
+    this.sourceLabel,
+    this.groupSlot,
+    this.groupId,
+    this.groupName,
+    this.member,
+    this.reason,
+  });
+
+  factory ExplainChoice.fromMap(Object? raw) {
+    final map = _asMap(raw, 'ExplainChoice');
+    final kind = map.en('kind', ExplainChoiceKind.values);
+    return switch (kind) {
+      ExplainChoiceKind.block => const ExplainChoice(kind: ExplainChoiceKind.block),
+      ExplainChoiceKind.direct => const ExplainChoice(kind: ExplainChoiceKind.direct),
+      ExplainChoiceKind.proxy => ExplainChoice(
+        kind: ExplainChoiceKind.proxy,
+        defaultProxyKind: map.en('defaultProxyKind', DefaultProxyKind.values),
+        label: map.strOrNull('label'),
+        sourceLabel: map.strOrNull('sourceLabel'),
+      ),
+      ExplainChoiceKind.server => ExplainChoice(
+        kind: ExplainChoiceKind.server,
+        label: map.strOrNull('label'),
+        sourceLabel: map.strOrNull('sourceLabel'),
+      ),
+      ExplainChoiceKind.groupMember => ExplainChoice(
+        kind: ExplainChoiceKind.groupMember,
+        groupSlot: map.intOrNull('groupSlot'),
+        groupId: map.strOrNull('groupId'),
+        groupName: map.strOrNull('groupName'),
+        member: ExplainGroupMember.fromMap(map['member']),
+      ),
+      ExplainChoiceKind.blocked => ExplainChoice(
+        kind: ExplainChoiceKind.blocked,
+        reason: map.strOrNull('reason'),
+        groupId: map.strOrNull('groupId'),
+        groupName: map.strOrNull('groupName'),
+      ),
+    };
+  }
+
+  final ExplainChoiceKind kind;
+  final DefaultProxyKind? defaultProxyKind;
+  final String? label;
+  final String? sourceLabel;
+  final int? groupSlot;
+  final String? groupId;
+  final String? groupName;
+  final ExplainGroupMember? member;
+  final String? reason;
+
+  @override
+  List<Object?> get _props => [
+    kind,
+    defaultProxyKind,
+    label,
+    sourceLabel,
+    groupSlot,
+    groupId,
+    groupName,
+    member,
+    reason,
+  ];
+}
+
+final class PolicyListView extends _Value {
+  const PolicyListView({
+    required this.kind,
+    required this.code,
+    this.attributes = const [],
+    required this.state,
+    this.count,
+  });
+
+  factory PolicyListView.fromMap(Object? raw) {
+    final map = _asMap(raw, 'PolicyListView');
+    return PolicyListView(
+      kind: map.en('kind', ListKind.values),
+      code: map.str('code'),
+      attributes: map['attributes'] == null ? const [] : map.strs('attributes'),
+      state: map.en('state', SelectorAssetState.values),
+      count: map.intOrNull('count'),
+    );
+  }
+
+  final ListKind kind;
+  final String code;
+  final List<String> attributes;
+  final SelectorAssetState state;
+  final int? count;
+
+  @override
+  List<Object?> get _props => [kind, code, attributes, state, count];
+}
+
+final class PolicyMatcherView extends _Value {
+  const PolicyMatcherView({
+    required this.text,
+    required this.normalized,
+    required this.field,
+    required this.label,
+    this.list,
+    required this.inverted,
+    required this.plain,
+  });
+
+  factory PolicyMatcherView.fromMap(Object? raw) {
+    final map = _asMap(raw, 'PolicyMatcherView');
+    return PolicyMatcherView(
+      text: map.str('text'),
+      normalized: map.str('normalized'),
+      field: map.en('field', RuleField.values),
+      label: _label(map.obj('label')),
+      list: map['list'] == null ? null : PolicyListView.fromMap(map['list']),
+      inverted: map.flag('inverted'),
+      plain: map.flag('plain'),
+    );
+  }
+
+  final String text;
+  final String normalized;
+  final RuleField field;
+  final RuleLabel label;
+  final PolicyListView? list;
+  final bool inverted;
+  final bool plain;
+
+  RuleView toRuleView() => (
+    text: text,
+    field: field,
+    label: label,
+    list: list == null
+        ? null
+        : (kind: list!.kind, code: list!.code, count: list!.count),
+    inverted: inverted,
+    plain: plain,
+  );
+
+  @override
+  List<Object?> get _props => [text, normalized, field, label, list, inverted, plain];
+}
+
+final class PolicyRuleOverview extends _Value {
+  const PolicyRuleOverview({
+    required this.id,
+    required this.origin,
+    required this.target,
+    required this.matchers,
+    required this.matcherCount,
+    this.managedStatus,
+  });
+
+  factory PolicyRuleOverview.fromMap(Object? raw) {
+    final map = _asMap(raw, 'PolicyRuleOverview');
+    return PolicyRuleOverview(
+      id: map.str('id'),
+      origin: ExplainOrigin.fromMap(map['origin']),
+      target: ExplainTarget.fromMap(map['target']),
+      matchers: [for (final m in map.arr('matchers')) PolicyMatcherView.fromMap(m)],
+      matcherCount: map.numInt('matcherCount'),
+      managedStatus: map.strOrNull('managedStatus'),
+    );
+  }
+
+  final String id;
+  final ExplainOrigin origin;
+  final ExplainTarget target;
+  final List<PolicyMatcherView> matchers;
+  final int matcherCount;
+  final String? managedStatus;
+
+  @override
+  List<Object?> get _props => [id, origin, target, matchers, matcherCount, managedStatus];
+}
+
+final class PolicyOverlapExampleView extends _Value {
+  const PolicyOverlapExampleView({
+    required this.item,
+    required this.ruleId,
+    required this.origin,
+    required this.target,
+    required this.matcher,
+    required this.normalizedMatcher,
+  });
+
+  factory PolicyOverlapExampleView.fromMap(Object? raw) {
+    final map = _asMap(raw, 'PolicyOverlapExampleView');
+    return PolicyOverlapExampleView(
+      item: map.str('item'),
+      ruleId: map.str('ruleId'),
+      origin: ExplainOrigin.fromMap(map['origin']),
+      target: ExplainTarget.fromMap(map['target'], summary: true),
+      matcher: map.str('matcher'),
+      normalizedMatcher: map.str('normalizedMatcher'),
+    );
+  }
+
+  final String item;
+  final String ruleId;
+  final ExplainOrigin origin;
+  final ExplainTarget target;
+  final String matcher;
+  final String normalizedMatcher;
+
+  @override
+  List<Object?> get _props => [item, ruleId, origin, target, matcher, normalizedMatcher];
+}
+
+final class PolicyOverlapView extends _Value {
+  const PolicyOverlapView({
+    required this.ruleId,
+    required this.origin,
+    required this.target,
+    required this.field,
+    required this.matcher,
+    required this.normalizedMatcher,
+    required this.kind,
+    required this.identicalMatcher,
+    required this.sites,
+    required this.taken,
+    required this.whole,
+    required this.checked,
+    required this.complete,
+    required this.never,
+    required this.examples,
+  });
+
+  factory PolicyOverlapView.fromMap(Object? raw) {
+    final map = _asMap(raw, 'PolicyOverlapView');
+    return PolicyOverlapView(
+      ruleId: map.str('ruleId'),
+      origin: ExplainOrigin.fromMap(map['origin']),
+      target: ExplainTarget.fromMap(map['target'], summary: true),
+      field: map.en('field', RuleField.values),
+      matcher: map.str('matcher'),
+      normalizedMatcher: map.str('normalizedMatcher'),
+      kind: map.en('kind', OverlapKind.values),
+      identicalMatcher: map.flag('identicalMatcher'),
+      sites: map.flag('sites'),
+      taken: map.numInt('taken'),
+      whole: map.numInt('whole'),
+      checked: map.numInt('checked'),
+      complete: map.flag('complete'),
+      never: map.flag('never'),
+      examples: [for (final e in map.arr('examples')) PolicyOverlapExampleView.fromMap(e)],
+    );
+  }
+
+  final String ruleId;
+  final ExplainOrigin origin;
+  final ExplainTarget target;
+  final RuleField field;
+  final String matcher;
+  final String normalizedMatcher;
+  final OverlapKind kind;
+  final bool identicalMatcher;
+  final bool sites;
+  final int taken;
+  final int whole;
+  final int checked;
+  final bool complete;
+  final bool never;
+  final List<PolicyOverlapExampleView> examples;
+
+  @override
+  List<Object?> get _props => [
+    ruleId,
+    origin,
+    target,
+    field,
+    matcher,
+    normalizedMatcher,
+    kind,
+    identicalMatcher,
+    sites,
+    taken,
+    whole,
+    checked,
+    complete,
+    never,
+    examples,
+  ];
+}
+
+final class ExplainDiagnostic extends _Value {
+  const ExplainDiagnostic({
+    required this.code,
+    this.ruleId,
+    this.groupId,
+    this.sourceId,
+    this.domain,
+  });
+
+  factory ExplainDiagnostic.fromMap(Object? raw) {
+    final map = _asMap(raw, 'ExplainDiagnostic');
+    return ExplainDiagnostic(
+      code: map.str('code'),
+      ruleId: map.strOrNull('ruleId'),
+      groupId: map.strOrNull('groupId'),
+      sourceId: map.strOrNull('sourceId'),
+      domain: map.strOrNull('domain'),
+    );
+  }
+
+  final String code;
+  final String? ruleId;
+  final String? groupId;
+  final String? sourceId;
+  final String? domain;
+
+  @override
+  List<Object?> get _props => [code, ruleId, groupId, sourceId, domain];
+}
+
+final class RuntimeOverviewMeta extends _Value {
+  const RuntimeOverviewMeta({
+    this.revision,
+    this.policySequence,
+    this.routeGeneration,
+    required this.usingPreviousConfig,
+  });
+
+  factory RuntimeOverviewMeta.fromMap(Object? raw) {
+    final map = _asMap(raw, 'RuntimeOverviewMeta');
+    return RuntimeOverviewMeta(
+      revision: map.intOrNull('revision'),
+      policySequence: map.intOrNull('policySequence'),
+      routeGeneration: map.intOrNull('routeGeneration'),
+      usingPreviousConfig: map.flag('usingPreviousConfig'),
+    );
+  }
+
+  final int? revision;
+  final int? policySequence;
+  final int? routeGeneration;
+  final bool usingPreviousConfig;
+
+  @override
+  List<Object?> get _props => [revision, policySequence, routeGeneration, usingPreviousConfig];
+}
+
+final class PolicyResolverView extends _Value {
+  const PolicyResolverView({
+    required this.type,
+    required this.address,
+    required this.host,
+    this.route,
+    required this.forced,
+    required this.answers,
+    required this.sites,
+    required this.lists,
+  });
+
+  factory PolicyResolverView.fromMap(Object? raw) {
+    final map = _asMap(raw, 'PolicyResolverView');
+    return PolicyResolverView(
+      type: _policyDnsType(map['type']),
+      address: map.str('address'),
+      host: map.str('host'),
+      route: map['route'] == null
+          ? null
+          : ExplainTarget.fromMap(map['route'], summary: true),
+      forced: map.flag('forced'),
+      answers: map.en('answers', ResolverAnswers.values),
+      sites: [for (final s in map.arr('sites')) PolicyMatcherView.fromMap(s)],
+      lists: map.strs('lists'),
+    );
+  }
+
+  final PolicyDnsType type;
+  final String address;
+  final String host;
+  final ExplainTarget? route;
+  final bool forced;
+  final ResolverAnswers answers;
+  final List<PolicyMatcherView> sites;
+  final List<String> lists;
+
+  @override
+  List<Object?> get _props => [type, address, host, route, forced, answers, sites, lists];
+}
+
+final class PolicyDnsOverview extends _Value {
+  const PolicyDnsOverview({
+    required this.resolvers,
+    this.system,
+    this.systemSuppressedCount = 0,
+    required this.systemDisabledByStrict,
+    required this.hosts,
+    required this.fakeDns,
+    required this.preliminaryLookupPossible,
+  });
+
+  factory PolicyDnsOverview.fromMap(Object? raw) {
+    final map = _asMap(raw, 'PolicyDnsOverview');
+    final suppressed = map['systemSuppressed'];
+    if (suppressed != null && suppressed is! List) {
+      throw const FormatException('Expected list: systemSuppressed');
+    }
+    return PolicyDnsOverview(
+      resolvers: [for (final r in map.arr('resolvers')) PolicyResolverView.fromMap(r)],
+      system: map.objOrNull('system')?.strs('names'),
+      systemSuppressedCount: suppressed is List ? suppressed.length : 0,
+      systemDisabledByStrict: map.flag('systemDisabledByStrict'),
+      hosts: [for (final h in map.objs('hosts')) _hostView(h)],
+      fakeDns: map.flag('fakeDns'),
+      preliminaryLookupPossible: map.flag('preliminaryLookupPossible'),
+    );
+  }
+
+  final List<PolicyResolverView> resolvers;
+  final List<String>? system;
+  final int systemSuppressedCount;
+  final bool systemDisabledByStrict;
+  final List<HostView> hosts;
+  final bool fakeDns;
+  final bool preliminaryLookupPossible;
+
+  @override
+  List<Object?> get _props => [
+    resolvers,
+    system,
+    systemSuppressedCount,
+    systemDisabledByStrict,
+    hosts,
+    fakeDns,
+    preliminaryLookupPossible,
+  ];
+}
+
+/// Strictly decoded `policyVersion: 1` `routingOverview` response.
+final class PolicyOverviewData extends _Value {
+  const PolicyOverviewData({
+    required this.policyVersion,
+    required this.rules,
+    required this.fallback,
+    required this.domainStrategy,
+    this.networkNote,
+    required this.dns,
+    required this.overlaps,
+    required this.overlapsComplete,
+    required this.warnings,
+    this.runtime,
+    this.draftRevision,
+    this.assetRevision,
+    required this.cacheKey,
+  });
+
+  factory PolicyOverviewData.fromMap(Object? raw) {
+    final map = _asMap(raw, 'policyRoutingOverview');
+    map.checkSchema('policyRoutingOverview');
+    final version = map.numInt('policyVersion');
+    if (version != policyExplainVersion) {
+      throw FormatException('Unsupported policyRoutingOverview policyVersion: $version');
+    }
+    return PolicyOverviewData(
+      policyVersion: version,
+      rules: [for (final r in map.arr('rules')) PolicyRuleOverview.fromMap(r)],
+      fallback: ExplainTarget.fromMap(map['fallback']),
+      domainStrategy: _domainStrategy(map['domainStrategy']),
+      networkNote: map['networkNote'] == null ? null : _domainStrategy(map['networkNote']),
+      dns: PolicyDnsOverview.fromMap(map['dns']),
+      overlaps: [for (final o in map.arr('overlaps')) PolicyOverlapView.fromMap(o)],
+      overlapsComplete: map.flag('overlapsComplete'),
+      warnings: [for (final w in map.arr('warnings')) ExplainDiagnostic.fromMap(w)],
+      runtime: map['runtime'] == null ? null : RuntimeOverviewMeta.fromMap(map['runtime']),
+      draftRevision: map.strOrNull('draftRevision'),
+      assetRevision: map.strOrNull('assetRevision'),
+      cacheKey: map.str('cacheKey'),
+    );
+  }
+
+  final int policyVersion;
+  final List<PolicyRuleOverview> rules;
+  final ExplainTarget fallback;
+  final DomainStrategy domainStrategy;
+  final DomainStrategy? networkNote;
+  final PolicyDnsOverview dns;
+  final List<PolicyOverlapView> overlaps;
+  final bool overlapsComplete;
+  final List<ExplainDiagnostic> warnings;
+  final RuntimeOverviewMeta? runtime;
+  final String? draftRevision;
+  final String? assetRevision;
+  final String cacheKey;
+
+  int get ruleCount => rules.fold(0, (sum, r) => sum + r.matcherCount);
+
+  PolicyOverlapView? overlapFor(String ruleId, RuleField field, String normalizedMatcher) {
+    for (final o in overlaps) {
+      if (o.ruleId == ruleId && o.field == field && o.normalizedMatcher == normalizedMatcher) {
+        return o;
+      }
+    }
+    return null;
+  }
+
+  @override
+  List<Object?> get _props => [
+    policyVersion,
+    rules,
+    fallback,
+    domainStrategy,
+    networkNote,
+    dns,
+    overlaps,
+    overlapsComplete,
+    warnings,
+    runtime,
+    draftRevision,
+    assetRevision,
+    cacheKey,
+  ];
+}
+
+final class PolicyRuleHit extends _Value {
+  const PolicyRuleHit({
+    required this.ruleId,
+    required this.origin,
+    required this.target,
+    required this.field,
+    required this.matcher,
+    required this.normalizedMatcher,
+  });
+
+  factory PolicyRuleHit.fromMap(Object? raw) {
+    final map = _asMap(raw, 'PolicyRuleHit');
+    return PolicyRuleHit(
+      ruleId: map.str('ruleId'),
+      origin: ExplainOrigin.fromMap(map['origin']),
+      target: ExplainTarget.fromMap(map['target']),
+      field: map.en('field', RuleField.values),
+      matcher: map.str('matcher'),
+      normalizedMatcher: map.str('normalizedMatcher'),
+    );
+  }
+
+  final String ruleId;
+  final ExplainOrigin origin;
+  final ExplainTarget target;
+  final RuleField field;
+  final String matcher;
+  final String normalizedMatcher;
+
+  @override
+  List<Object?> get _props => [ruleId, origin, target, field, matcher, normalizedMatcher];
+}
+
+final class PolicyAlternateHit extends _Value {
+  const PolicyAlternateHit({
+    required this.ruleId,
+    required this.origin,
+    required this.target,
+    required this.field,
+    required this.matcher,
+    required this.normalizedMatcher,
+    required this.kind,
+    required this.identicalMatcher,
+  });
+
+  factory PolicyAlternateHit.fromMap(Object? raw) {
+    final map = _asMap(raw, 'PolicyAlternateHit');
+    return PolicyAlternateHit(
+      ruleId: map.str('ruleId'),
+      origin: ExplainOrigin.fromMap(map['origin']),
+      target: ExplainTarget.fromMap(map['target'], summary: true),
+      field: map.en('field', RuleField.values),
+      matcher: map.str('matcher'),
+      normalizedMatcher: map.str('normalizedMatcher'),
+      kind: map.en('kind', OverlapKind.values),
+      identicalMatcher: map.flag('identicalMatcher'),
+    );
+  }
+
+  final String ruleId;
+  final ExplainOrigin origin;
+  final ExplainTarget target;
+  final RuleField field;
+  final String matcher;
+  final String normalizedMatcher;
+  final OverlapKind kind;
+  final bool identicalMatcher;
+
+  @override
+  List<Object?> get _props => [
+    ruleId,
+    origin,
+    target,
+    field,
+    matcher,
+    normalizedMatcher,
+    kind,
+    identicalMatcher,
+  ];
+}
+
+final class UncheckedEntry extends _Value {
+  const UncheckedEntry({
+    required this.ruleId,
+    required this.origin,
+    required this.target,
+    required this.matcher,
+    required this.reason,
+  });
+
+  factory UncheckedEntry.fromMap(Object? raw) {
+    final map = _asMap(raw, 'UncheckedEntry');
+    return UncheckedEntry(
+      ruleId: map.str('ruleId'),
+      origin: ExplainOrigin.fromMap(map['origin']),
+      target: ExplainTarget.fromMap(map['target'], summary: true),
+      matcher: map.str('matcher'),
+      reason: map.en('reason', UncheckedReason.values),
+    );
+  }
+
+  final String ruleId;
+  final ExplainOrigin origin;
+  final ExplainTarget target;
+  final String matcher;
+  final UncheckedReason reason;
+
+  @override
+  List<Object?> get _props => [ruleId, origin, target, matcher, reason];
+}
+
+final class PolicyDnsCheckView extends _Value {
+  const PolicyDnsCheckView({
+    this.fixed,
+    this.system,
+    required this.systemSuppressed,
+    this.systemSuppressedByRuleId,
+    required this.systemDisabledByStrict,
+    required this.fake,
+    required this.resolvers,
+    required this.path,
+    required this.preliminaryLookup,
+    this.pinnedTarget,
+    required this.uncertain,
+    required this.warnings,
+  });
+
+  factory PolicyDnsCheckView.fromMap(Object? raw) {
+    final map = _asMap(raw, 'PolicyDnsCheckView');
+    return PolicyDnsCheckView(
+      fixed: map.objOrNull('fixed') == null ? null : _hostView(map.obj('fixed')),
+      system: map.strOrNull('system'),
+      systemSuppressed: map.flag('systemSuppressed'),
+      systemSuppressedByRuleId: map.strOrNull('systemSuppressedByRuleId'),
+      systemDisabledByStrict: map.flag('systemDisabledByStrict'),
+      fake: map.flag('fake'),
+      resolvers: [
+        for (final item in map.arr('resolvers'))
+          item is int ? item : throw const FormatException('Expected int in resolvers'),
+      ],
+      path: map.en('path', DnsResolutionPath.values),
+      preliminaryLookup: map.flag('preliminaryLookup'),
+      pinnedTarget: map['pinnedTarget'] == null
+          ? null
+          : ExplainTarget.fromMap(map['pinnedTarget']),
+      uncertain: map.flag('uncertain'),
+      warnings: map['warnings'] == null
+          ? const []
+          : [for (final w in map.arr('warnings')) ExplainDiagnostic.fromMap(w)],
+    );
+  }
+
+  final HostView? fixed;
+  final String? system;
+  final bool systemSuppressed;
+  final String? systemSuppressedByRuleId;
+  final bool systemDisabledByStrict;
+  final bool fake;
+  final List<int> resolvers;
+  final DnsResolutionPath path;
+  final bool preliminaryLookup;
+  final ExplainTarget? pinnedTarget;
+  final bool uncertain;
+  final List<ExplainDiagnostic> warnings;
+
+  @override
+  List<Object?> get _props => [
+    fixed,
+    system,
+    systemSuppressed,
+    systemSuppressedByRuleId,
+    systemDisabledByStrict,
+    fake,
+    resolvers,
+    path,
+    preliminaryLookup,
+    pinnedTarget,
+    uncertain,
+    warnings,
+  ];
+}
+
+final class PolicyCheckDecision extends _Value {
+  const PolicyCheckDecision({
+    required this.target,
+    required this.blocked,
+    this.blockedReason,
+    required this.origin,
+    this.actualChoice,
+    this.intendedChoice,
+    required this.possibleChoices,
+  });
+
+  factory PolicyCheckDecision.fromMap(Object? raw) {
+    final map = _asMap(raw, 'PolicyCheckDecision');
+    return PolicyCheckDecision(
+      target: ExplainTarget.fromMap(map['target']),
+      blocked: map.flag('blocked'),
+      blockedReason: map.strOrNull('blockedReason'),
+      origin: ExplainOrigin.fromMap(map['origin'], allowFallback: true),
+      actualChoice: map['actualChoice'] == null
+          ? null
+          : ExplainChoice.fromMap(map['actualChoice']),
+      intendedChoice: map['intendedChoice'] == null
+          ? null
+          : ExplainChoice.fromMap(map['intendedChoice']),
+      possibleChoices: [
+        for (final c in map.arr('possibleChoices')) ExplainChoice.fromMap(c),
+      ],
+    );
+  }
+
+  final ExplainTarget target;
+  final bool blocked;
+  final String? blockedReason;
+  final ExplainOrigin origin;
+  final ExplainChoice? actualChoice;
+  final ExplainChoice? intendedChoice;
+  final List<ExplainChoice> possibleChoices;
+
+  @override
+  List<Object?> get _props => [
+    target,
+    blocked,
+    blockedReason,
+    origin,
+    actualChoice,
+    intendedChoice,
+    possibleChoices,
+  ];
+}
+
+/// Strictly decoded `policyVersion: 1` `routingCheck` response.
+final class PolicyCheckData extends _Value {
+  const PolicyCheckData({
+    required this.policyVersion,
+    this.target,
+    required this.outsideVpn,
+    this.decision,
+    this.hit,
+    required this.alsoMatch,
+    required this.unchecked,
+    this.note,
+    required this.uncertain,
+    required this.uncertaintyReasons,
+    this.dns,
+    this.runtime,
+    this.draftRevision,
+    this.assetRevision,
+    required this.cacheKey,
+  });
+
+  factory PolicyCheckData.fromMap(Object? raw) {
+    final map = _asMap(raw, 'policyRoutingCheck');
+    map.checkSchema('policyRoutingCheck');
+    final version = map.numInt('policyVersion');
+    if (version != policyExplainVersion) {
+      throw FormatException('Unsupported policyRoutingCheck policyVersion: $version');
+    }
+    return PolicyCheckData(
+      policyVersion: version,
+      target: map.objOrNull('target') == null ? null : CheckTarget.fromMap(map.obj('target')),
+      outsideVpn: map.flag('outsideVpn'),
+      decision: map['decision'] == null
+          ? null
+          : PolicyCheckDecision.fromMap(map['decision']),
+      hit: map['hit'] == null ? null : PolicyRuleHit.fromMap(map['hit']),
+      alsoMatch: [for (final a in map.arr('alsoMatch')) PolicyAlternateHit.fromMap(a)],
+      unchecked: [for (final u in map.arr('unchecked')) UncheckedEntry.fromMap(u)],
+      note: map['note'] == null ? null : map.en('note', CheckNote.values),
+      uncertain: map.flag('uncertain'),
+      uncertaintyReasons: [
+        for (final item in map.arr('uncertaintyReasons'))
+          _uncertaintyReason(item),
+      ],
+      dns: map['dns'] == null ? null : PolicyDnsCheckView.fromMap(map['dns']),
+      runtime: map['runtime'] == null ? null : RuntimeOverviewMeta.fromMap(map['runtime']),
+      draftRevision: map.strOrNull('draftRevision'),
+      assetRevision: map.strOrNull('assetRevision'),
+      cacheKey: map.str('cacheKey'),
+    );
+  }
+
+  final int policyVersion;
+  final CheckTarget? target;
+  final bool outsideVpn;
+  final PolicyCheckDecision? decision;
+  final PolicyRuleHit? hit;
+  final List<PolicyAlternateHit> alsoMatch;
+  final List<UncheckedEntry> unchecked;
+  final CheckNote? note;
+  final bool uncertain;
+  final List<UncertaintyReason> uncertaintyReasons;
+  final PolicyDnsCheckView? dns;
+  final RuntimeOverviewMeta? runtime;
+  final String? draftRevision;
+  final String? assetRevision;
+  final String cacheKey;
+
+  @override
+  List<Object?> get _props => [
+    policyVersion,
+    target,
+    outsideVpn,
+    decision,
+    hit,
+    alsoMatch,
+    unchecked,
+    note,
+    uncertain,
+    uncertaintyReasons,
+    dns,
+    runtime,
+    draftRevision,
+    assetRevision,
+    cacheKey,
+  ];
+}
+
+PolicyDnsType _policyDnsType(Object? value) => switch (value) {
+  'DoH' => PolicyDnsType.doH,
+  'DoU' => PolicyDnsType.doU,
+  'Tcp' => PolicyDnsType.tcp,
+  _ => throw FormatException('Invalid PolicyDnsType: $value'),
+};
+
+UncertaintyReason _uncertaintyReason(Object? value) {
+  if (value is String) {
+    for (final item in UncertaintyReason.values) {
+      if (item.name == value) return item;
+    }
+  }
+  throw FormatException('Invalid UncertaintyReason: $value');
+}

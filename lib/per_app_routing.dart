@@ -1001,6 +1001,7 @@ class PerAppRoutingEditor extends StatefulWidget {
     this.draft,
     this.onCancel,
     this.servers = const [],
+    this.policyRevisionLabels,
     this.checkRules,
     this.readConnections,
     this.appListRetryDelay = const Duration(seconds: 1),
@@ -1030,6 +1031,11 @@ class PerAppRoutingEditor extends StatefulWidget {
   /// The servers an app can be sent through, as (ID, name, subscription
   /// name, protocol).
   final List<(String, String, String, String)> servers;
+
+  /// Immutable dispatch-time labels keyed strictly by `policyRevision` so
+  /// historical connection rows keep their original group/server names across
+  /// renames, reorders, and deletions without falling back to newer revisions.
+  final PolicyRevisionLabelStore? policyRevisionLabels;
   final Future<void> Function(TunnelSettings) onSave;
 
   /// Opens the tab where the included and excluded routes are set.
@@ -2020,15 +2026,52 @@ class _PerAppRoutingEditorState extends State<PerAppRoutingEditor> {
           ?.name ??
       perAppRuleName(via);
 
-  String _connectionRoute(RecentConnection connection) =>
-      switch (connection.kind) {
-        'direct' => l10n.perAppConnectionDirect,
-        'block' => l10n.perAppConnectionBlocked,
-        'dns' => l10n.perAppConnectionDns,
-        'routing' => l10n.perAppConnectionRouting,
-        'proxy' => _chosenThrough(connection) ?? l10n.perAppConnectionProxy,
-        _ => l10n.perAppConnectionProxy,
-      };
+  String _connectionRoute(RecentConnection connection) {
+    final policyLabel = _policyRouteLabel(connection);
+    if (policyLabel != null) return policyLabel;
+    return switch (connection.kind) {
+      'direct' => l10n.perAppConnectionDirect,
+      'block' => l10n.perAppConnectionBlocked,
+      'dns' => l10n.perAppConnectionDns,
+      'routing' => l10n.perAppConnectionRouting,
+      'proxy' => _chosenThrough(connection) ?? l10n.perAppConnectionProxy,
+      _ => l10n.perAppConnectionProxy,
+    };
+  }
+
+  String? _policyRouteLabel(RecentConnection connection) {
+    if (!connection.hasPolicyOwnership) return null;
+    final resolved =
+        widget.policyRevisionLabels?.resolve(connection) ??
+        (connection.policyGroupLabel != null ||
+                connection.policyServerLabel != null
+            ? ResolvedConnectionPolicyLabel(
+                groupName: connection.policyGroupLabel,
+                memberName: connection.policyMemberLabel,
+                serverName: connection.policyServerLabel,
+              )
+            : null);
+    if (resolved == null) {
+      return connection.kind == 'block'
+          ? l10n.perAppConnectionBlocked
+          : l10n.policyConnectionHistoricalUnavailable;
+    }
+    if (resolved.groupName case final group?) {
+      if (connection.kind == 'block') {
+        return l10n.connectionPolicyGroupBlocked(group);
+      }
+      if (resolved.memberName case final member?) {
+        return l10n.connectionPolicyGroupExit(group, member);
+      }
+      return group;
+    }
+    if (resolved.serverName case final server?) {
+      return connection.kind == 'block'
+          ? l10n.connectionPolicyServerBlocked(server)
+          : l10n.perAppConnectionServer(server);
+    }
+    return null;
+  }
 
   // The outbound of a per-app server or local proxy target: elarni-app-...,
   // or elarni<N>-app-... beside a routing profile's own elarni- tags.
