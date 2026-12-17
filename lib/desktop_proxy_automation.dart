@@ -918,7 +918,8 @@ extension _ProxyAutomation on DesktopProxy {
   // One transfer check of a server: 'ok' when a target passed, 'stalled' when
   // every target that answered stalled, else 'inconclusive'. The selected
   // server is checked through its running tunnel, another through a probe core.
-  // A completed [interrupt] kills the running worker and starts no next target.
+  // A check with an [interrupt] starts no next target once that completes, which
+  // also kills the running worker, or once the tunnel stopped.
   Future<String> _transferCheck(
     DesktopCatalog catalog,
     String id,
@@ -927,7 +928,9 @@ extension _ProxyAutomation on DesktopProxy {
   }) async {
     var stalled = false;
     for (final target in _transferTargets) {
-      if (interrupt?.isCompleted ?? false) break;
+      if (interrupt != null &&
+          (interrupt.isCompleted || _state != 'connected'))
+        break;
       try {
         final result = await _ping(
           {
@@ -942,7 +945,7 @@ extension _ProxyAutomation on DesktopProxy {
           generation,
           usingCatalog: catalog,
           automatic: true,
-          interrupt: interrupt?.future,
+          interrupt: interrupt,
         );
         if (result['verdict'] == 'ok') return 'ok';
         if (result['verdict'] == 'stalled') stalled = true;

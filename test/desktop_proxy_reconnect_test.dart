@@ -568,6 +568,7 @@ void main() {
     List<Map<String, Object?>> Function(String? nodeId)? endpointsFor,
     bool xrayTunEnabled = false,
     Map<String, Object?>? dns,
+    List<String> probeLanes = const [],
     Duration replyTimeout = const Duration(seconds: 2),
   }) async {
     final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
@@ -609,7 +610,7 @@ void main() {
         return {'revision': '$revision'};
       },
       platformIO: (_, _) async => {},
-      domainSync: liveDomain,
+      domainSync: (op, payload) => op == 'profileEndpoints' && probeLanes.isNotEmpty ? {'probeLanes': probeLanes} : liveDomain(op, payload),
       domainIO: (op, payload) async => switch (op) {
         'compileTunnel' || 'compileProfile' => {
           'configUtf8': jsonEncode({
@@ -1042,6 +1043,60 @@ void main() {
     final watch = Stopwatch()..start();
     expect(await proxy.request('connect'), {'state': 'connected'});
     expect(watch.elapsed, lessThan(const Duration(milliseconds: 500)));
+  });
+
+  test('a transfer check ends with the tunnel it checks', () async {
+    final asked = Completer<void>(), stopped = Completer<void>(), pages = <Object?>[];
+    final fixture = await connectedProxy(
+      livenessTargets: const [],
+      transferTargets: [{'id': 'tx', 'url': 'https://transfer.test/'}, {'id': 'ty', 'url': 'https://transfer2.test/'}],
+      transferDelay: const Duration(milliseconds: 50),
+      onCore: (request, proc) async {
+        final payload = catalogMap(request['payload'] ?? {});
+        if (payload['transfer'] != true) return {'success': true, 'data': {'delay': 5}};
+        pages.add(payload['url']);
+        if (pages.length > 1) return hang(proc);
+        asked.complete();
+        await stopped.future;
+        return {'success': false, 'error': 'ping_failed'};
+      },
+    );
+    final proxy = fixture.proxy;
+    await proxy.request('connect');
+    await asked.future.timeout(const Duration(seconds: 5));
+    fixture.runtime()!.kill();
+    for (var i = 0; i < 100 && (await proxy.request('state'))['state'] != 'failed'; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    stopped.complete();
+    // A second page would go out through a core of its own, 50 ms after the first.
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(pages, ['https://transfer.test/']);
+    expect(await proxy.request('connect'), {'state': 'connected'});
+  });
+
+  test('a server pick ends a transfer check that waits between its pages', () async {
+    final answered = Completer<void>();
+    final fixture = await connectedProxy(
+      livenessTargets: const [],
+      transferTargets: [{'id': 'tx', 'url': 'https://transfer.test/'}, {'id': 'ty', 'url': 'https://transfer2.test/'}],
+      transferDelay: const Duration(milliseconds: 50),
+      probeLanes: ['server.test'],
+      onCore: (request, proc) async {
+        if (catalogMap(request['payload'] ?? {})['transfer'] != true) return {'success': true, 'data': {'delay': 5}};
+        if (!answered.isCompleted) answered.complete();
+        return {'success': false, 'error': 'ping_failed'};
+      },
+    );
+    await fixture.proxy.request('connect');
+    await answered.future.timeout(const Duration(seconds: 5));
+    // The answer reaches the check, which then waits to ask the second page.
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    final watch = Stopwatch()..start();
+    await fixture.proxy.request('selectNode', {'id': 'node-b'});
+    // The second page, to the same server, waits until 500 ms after the first.
+    expect(watch.elapsed, lessThan(const Duration(milliseconds: 350)));
+    expect(fixture.runningNode(), 'node-b');
   });
 
   test('a server pick still waits for a recovery health check', () async {
