@@ -611,25 +611,11 @@ extension _HomeEditors on _ElarniHomeState {
     }
   }
 
-  Future<bool> _confirmICMP() async =>
-      await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: Text(l10n.runIcmpTestQuestion),
-          content: Text(l10n.icmpDisconnectsTunnel),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: Text(l10n.cancel),
-            ),
-            ElarniDangerButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: Text(l10n.continueAction),
-            ),
-          ],
-        ),
-      ) ??
-      false;
+  Future<bool> _confirmICMP() => _confirm(
+    l10n.runIcmpTestQuestion,
+    Text(l10n.icmpDisconnectsTunnel),
+    l10n.continueAction,
+  );
 
   /// Edits the included or excluded routes; Save saves the list alone, on the
   /// route checkboxes as saved: ones flipped stay in the save bar. A list the
@@ -2000,30 +1986,16 @@ extension _HomeEditors on _ElarniHomeState {
     SubscriptionGroup group,
   ) async {
     final ids = [node.id];
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(
-          group.isLocal ? l10n.deleteServerQuestion : l10n.hideServerQuestion,
-        ),
-        scrollable: true,
-        content: _deleteQuestion(
-          group.isLocal
-              ? l10n.deleteNamedQuestion(node.name)
-              : l10n.serverStaysHidden(node.name),
-          _perAppRulesThrough(ids),
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: Text(l10n.cancel),
-          ),
-          ElarniDangerButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(group.isLocal ? l10n.delete : l10n.hide),
-          ),
-        ],
+    final confirmed = await _confirm(
+      group.isLocal ? l10n.deleteServerQuestion : l10n.hideServerQuestion,
+      _deleteQuestion(
+        group.isLocal
+            ? l10n.deleteNamedQuestion(node.name)
+            : l10n.serverStaysHidden(node.name),
+        _perAppRulesThrough(ids),
       ),
+      group.isLocal ? l10n.delete : l10n.hide,
+      scrollable: true,
     );
     if (!mounted || confirmed != true || _busy) return;
     await _deleteMovingApps(
@@ -2044,32 +2016,18 @@ extension _HomeEditors on _ElarniHomeState {
     ];
     if (ids.isEmpty) return;
     final count = l10n.serverCount(ids.length);
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(
-          group.isLocal
-              ? l10n.deleteCountQuestion(count)
-              : l10n.hideCountQuestion(count),
-        ),
-        scrollable: true,
-        content: _deleteQuestion(
-          group.isLocal
-              ? l10n.serversRemovedFrom(group.name)
-              : l10n.serversStayHidden,
-          _perAppRulesThrough(ids),
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: Text(l10n.cancel),
-          ),
-          ElarniDangerButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(group.isLocal ? l10n.delete : l10n.hide),
-          ),
-        ],
+    final confirmed = await _confirm(
+      group.isLocal
+          ? l10n.deleteCountQuestion(count)
+          : l10n.hideCountQuestion(count),
+      _deleteQuestion(
+        group.isLocal
+            ? l10n.serversRemovedFrom(group.name)
+            : l10n.serversStayHidden,
+        _perAppRulesThrough(ids),
       ),
+      group.isLocal ? l10n.delete : l10n.hide,
+      scrollable: true,
     );
     if (!mounted || confirmed != true || _busy) return;
     if (await _deleteMovingApps(
@@ -2163,22 +2121,10 @@ extension _HomeEditors on _ElarniHomeState {
   }
 
   Future<void> _resetDeviceID(SubscriptionGroup group) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(l10n.resetDeviceIdQuestion(group.name)),
-        content: Text(l10n.deviceIdResetHelp(group.name)),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: Text(l10n.cancel),
-          ),
-          ElarniDangerButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(l10n.reset),
-          ),
-        ],
-      ),
+    final confirmed = await _confirm(
+      l10n.resetDeviceIdQuestion(group.name),
+      Text(l10n.deviceIdResetHelp(group.name)),
+      l10n.reset,
     );
     if (!mounted || confirmed != true || _busy) return;
     if (await _saveSubscription(
@@ -2232,26 +2178,14 @@ extension _HomeEditors on _ElarniHomeState {
 
   Future<void> _deleteSubscription(SubscriptionGroup group) async {
     final ids = [for (final node in group.nodes) node.id];
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(l10n.deleteSubscriptionQuestion),
-        scrollable: true,
-        content: _deleteQuestion(
-          l10n.deleteSubscriptionNamedQuestion(group.name),
-          _perAppRulesThrough(ids),
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: Text(l10n.cancel),
-          ),
-          ElarniDangerButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(l10n.delete),
-          ),
-        ],
+    final confirmed = await _confirm(
+      l10n.deleteSubscriptionQuestion,
+      _deleteQuestion(
+        l10n.deleteSubscriptionNamedQuestion(group.name),
+        _perAppRulesThrough(ids),
       ),
+      l10n.delete,
+      scrollable: true,
     );
     // A tray Connect may have started while the dialog was open.
     if (!mounted || confirmed != true || _busy) return;
@@ -2596,16 +2530,23 @@ extension _HomeEditors on _ElarniHomeState {
     }
   }
 
-  Future<bool> _confirmRouting(
+  Future<bool> _confirmRouting(String title, String message, String action) =>
+      _confirm(title, Text(message), action);
+
+  /// Asks [title] over [content], with Cancel and the red [action]: true when
+  /// [action] was chosen.
+  Future<bool> _confirm(
     String title,
-    String message,
-    String action,
-  ) async =>
+    Widget content,
+    String action, {
+    bool scrollable = false,
+  }) async =>
       await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
           title: Text(title),
-          content: Text(message),
+          scrollable: scrollable,
+          content: content,
           actions: <Widget>[
             TextButton(
               onPressed: () => Navigator.pop(context, false),
