@@ -8,6 +8,7 @@ import platform
 from pathlib import Path
 import re
 import shlex
+import signal
 import socket
 import socketserver
 import subprocess
@@ -46,6 +47,7 @@ if not os.environ.get('ELARNI_CHECK_REPORT'):
     from check_android_offload import run_or_return
     run_or_return(args, sys.argv[1:], ROOT)
 record_check(ROOT)
+RUN_START = time.monotonic()
 os.chdir(ROOT)
 sdk = Path(os.environ.get('ANDROID_HOME', Path.home() / 'Library/Android/sdk'))
 env = os.environ.copy()
@@ -88,6 +90,304 @@ host = 'darwin-x86_64' if sys.platform == 'darwin' else 'linux-x86_64'
 abi, goarch, clang = ('x86_64', 'amd64', 'x86_64') if platform.machine() in ('x86_64', 'AMD64') else ('arm64-v8a', 'arm64', 'aarch64')
 native_env.update(GOOS='android', GOARCH=goarch, CGO_ENABLED='1', CC=str(sdk / f'ndk/28.2.13676358/toolchains/llvm/prebuilt/{host}/bin/{clang}-linux-android30-clang'))
 
+READINESS_PROBE = (
+    'echo ===BOOT===; '
+    'getprop sys.boot_completed; '
+    'getprop init.svc.bootanim; '
+    'getprop ro.hardware.egl; '
+    'echo ===PM===; '
+    'pm path android 2>&1; '
+    'echo ===SVC===; '
+    'service check activity 2>&1; '
+    'service check window 2>&1; '
+    'service check clipboard 2>&1; '
+    'service check statusbar 2>&1; '
+    'echo ===SYSUI===; '
+    'pidof com.android.systemui 2>&1; '
+    'dumpsys activity service com.android.systemui/.SystemUIService 2>&1 | head -n 5; '
+    'echo ===WIN===; '
+    'w=$(dumpsys window displays 2>&1); echo "rc=$?"; '
+    'printf "%s\\n" "$w" | grep -m 12 -E "mCurrentFocus|mFocusedApp|Application Not Responding|Not Responding|Timed out|Error dumping|Can.t find service"; echo "filter_rc=$?"; '
+    'echo ===POLICY===; '
+    'p=$(dumpsys window policy 2>&1); echo "rc=$?"; '
+    'printf "%s\\n" "$p" | grep -m 20 -E "mShowingLockscreen|isStatusBarKeyguard|mDreamingLockscreen|mInputRestricted|showing=|occluded=|Timed out|Error dumping|Can.t find service"; echo "filter_rc=$?"; '
+    'echo ===ANR===; '
+    'a=$(dumpsys window windows 2>&1); echo "rc=$?"; '
+    'printf "%s\\n" "$a" | grep -m 1 -E "WINDOW MANAGER WINDOWS|Window #0" || true; '
+    'printf "%s\\n" "$a" | grep -m 10 -E "Application Not Responding|AppNotResponding|ErrorDialog|Timed out|Error dumping|Can.t find service"; echo "filter_rc=$?"; '
+    'echo ===GLES===; '
+    'dumpsys SurfaceFlinger 2>&1 | grep -m 3 -E "GLES:|OpenGL" || true; '
+    'echo ===END==='
+)
+DIAGNOSTIC_PROBE = (
+    'echo ===DIAG===; '
+    'echo ===DIAG_BOOT===; '
+    'echo sys.boot_completed=$(getprop sys.boot_completed); '
+    'echo init.svc.bootanim=$(getprop init.svc.bootanim); '
+    'echo ro.hardware.egl=$(getprop ro.hardware.egl); '
+    'echo systemui_pid=$(pidof com.android.systemui 2>/dev/null); '
+    'echo ===DIAG_WIN===; '
+    'dumpsys window displays 2>&1 | grep -E "mCurrentFocus|mFocusedApp|Application Not Responding|Not Responding" | head -n 12 || true; '
+    'dumpsys window policy 2>&1 | grep -E "mShowingLockscreen|isStatusBarKeyguard|mDreamingLockscreen|mInputRestricted|showing=|occluded=" | head -n 12 || true; '
+    'dumpsys window windows 2>&1 | grep -E "Application Not Responding|AppNotResponding|ErrorDialog" | head -n 8 || true; '
+    'echo ===DIAG_LOGCAT===; '
+    'logcat -b main -b system -b crash -d -t 300 2>&1 || true'
+)
+LOGCAT_LINE_RE = re.compile(r'^(\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3}\s+\d+\s+\d+\s+[VDIWEFA])\s+([^\s:][^:]*?)\s*:\s*(.*)$')
+DIAG_LOGCAT_TAGS = {
+    'ActivityManager': re.compile(r'^(?:ANR in [\w.:$]+|Reason:|Force finishing|Process [\w.:$]+ (?:\(pid \d+\) )?has died|Slow operation\b)'),
+    'SystemUIBootTiming': re.compile(r'^StartServices\b(?: took to complete: \d+ms)?'),
+    'AndroidRuntime': re.compile(r'^(?:FATAL EXCEPTION:|Process: com\.elarni(?:\.debug)?\b|Caused by:(?: [\w.$]+(?:Exception|Error)\b)?|\s*at com\.elarni\.[\w.$]+)'),
+    'Instrumentation': re.compile(r'\b(?:crashed|died|FAIL)\b'),
+    'ClipboardService': re.compile(r'^Denying clipboard access to com\.elarni(?:\.debug)?\b'),
+    'DEBUG': re.compile(r'^(?:signal \d+|Abort message:|backtrace:)'),
+    'WindowManager': re.compile(r'^(?:ANR\b|Application Not Responding\b|Not Responding\b)'),
+}
+DIAG_BOOT_RE = re.compile(r'^(?:sys\.boot_completed=[01]?|init\.svc\.bootanim=[A-Za-z0-9_.-]*|ro\.hardware\.egl=[A-Za-z0-9_.-]*|systemui_pid=(?:\d+(?:\s+\d+)*)?)$')
+DIAG_WIN_RE = re.compile(
+    r'^(?:mCurrentFocus=(?:null|Window\{[^}]+\})|mFocusedApp=(?:null|ActivityRecord\{[^}]+\}|AppWindowToken\{[^}]+\})'
+    r'|(?:mShowingLockscreen|isStatusBarKeyguard|mDreamingLockscreen|mInputRestricted|showing|occluded)=(?:true|false)\b'
+    r'|Window\{[^}]*(?:Application Not Responding|AppNotResponding|ErrorDialog)[^}]*\})$'
+)
+DUMP_ERROR_RE = re.compile(r"Timed out|Error dumping|Can't find service", re.I)
+SAFE_EMU_LINE_RE = re.compile(
+    r'^(?:(?:INFO|WARNING|ERROR|FATAL)\s*\|\s*)?(?:'
+    r'Android emulator version\b.*'
+    r'|Graphics (?:backend|Adapter|API Version)\b.*'
+    r'|GPU mode\s*[:=].*'
+    r'|OpenGL (?:renderer|Core Profile not supported).*'
+    r"|Feature '[A-Za-z0-9_]+' \(\d+\) is overridden to '[A-Za-z0-9_]+'.*"
+    r'|emuglConfig_(?:init|get_vulkan_hardware_gpu_support_info):.*'
+    r'|Selecting Vulkan device:.*'
+    r'|Using Vulkan externalMemoryMode:.*'
+    r'|(?:useVulkanComposition|useVulkanNativeSwapchain|guestVulkanOnly|guestVulkanMaxApiVersion):\s*\S+.*'
+    r'|Your GPU (?:cannot be used for hardware rendering|drivers may have a bug)\..*'
+    r'|error while making dummy context current:.*'
+    r'|\(anonymous namespace\)::WglExtensionsDispatch::init:.*'
+    r'|Failed to (?:find exactly 1 GLES|validate creating GLES).*'
+    r'|WHPX on Windows\b.*'
+    r'|Boot completed in \d+ ms.*'
+    r'|Netsim \w+ .*'
+    r"|(?:Saving|Loading) snapshot '[^']*'.*"
+    r')$'
+)
+EMU_SCAN_CHUNK = 65536
+EMU_POLL_SCAN_LIMIT = 262144
+EMU_DIAG_MAX_BYTES = 262144
+EMU_DIAG_MAX_LINES = 30
+UNUSABLE_FOCUS = (
+    'NotificationShade', 'Keyguard', 'StatusBar', 'Bouncer', 'LockScreen',
+    'FallbackHome', 'CryptKeeper', 'Splash Screen', 'Starting ',
+)
+DIAG_DIR = None
+
+
+def elapsed_tag():
+    return f'[+{time.monotonic() - RUN_START:.1f}s]'
+
+
+def diagnostics_dir():
+    """Directory that keeps per-serial/attempt diagnostics across retries and runs."""
+    global DIAG_DIR
+    if DIAG_DIR is None:
+        report = env.get('ELARNI_CHECK_REPORT', '')
+        report_path = Path(report) if report else None
+        if report_path is not None and report_path.is_absolute() and report_path.is_dir():
+            DIAG_DIR = report_path / 'android-diagnostics'
+        else:
+            out.mkdir(parents=True, exist_ok=True)
+            DIAG_DIR = out / 'android-diagnostics' / f'run-{os.getpid()}-{int(time.time())}'
+    DIAG_DIR.mkdir(parents=True, exist_ok=True)
+    return DIAG_DIR
+
+
+def split_sections(text):
+    sections, current = {}, None
+    for line in text.splitlines():
+        match = re.fullmatch(r'===([A-Z0-9_]+)===', line.strip())
+        if match:
+            current = match.group(1)
+            sections.setdefault(current, [])
+        elif current is not None:
+            sections[current].append(line)
+    return sections
+
+
+def parse_renderer(emu_log_text='', gles_text='', egl_prop=''):
+    for line in gles_text.splitlines():
+        match = re.search(r'GLES:\s*(.+)', line)
+        if match:
+            return re.sub(r'\s+', ' ', match.group(1).strip())[:160]
+    for line in emu_log_text.splitlines():
+        match = re.search(r'(?:GPU mode|OpenGL renderer|Renderer)\s*[:=]\s*(.+)', line, re.I)
+        if match:
+            return re.sub(r'\s+', ' ', match.group(1).strip())[:160]
+    for marker in ('SwiftShader', 'gfxstream', 'ANGLE', 'NVIDIA', 'AMD Radeon', 'Intel'):
+        if marker.lower() in emu_log_text.lower():
+            return marker
+    return egl_prop.strip()[:80] if egl_prop.strip() else 'unknown'
+
+
+def probe_guest_renderer(serial, timeout=5):
+    try:
+        result = subprocess.run([str(adb), '-s', serial, 'shell',
+                                 'dumpsys SurfaceFlinger 2>&1 | grep -m 3 -E "GLES:|OpenGL" || true; getprop ro.hardware.egl'],
+                                env=env, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return 'unknown'
+    if result.returncode != 0:
+        return 'unknown'
+    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    gles = '\n'.join(line for line in lines if 'GLES:' in line or 'OpenGL' in line)
+    egl = next((line for line in reversed(lines) if 'GLES:' not in line and 'OpenGL' not in line), '')
+    return parse_renderer(gles_text=gles, egl_prop=egl)
+
+
+def evaluate_readiness(output, emu_log_text=''):
+    """Evaluate fresh Android readiness probe output -> (status, reason, renderer)."""
+    sections = split_sections(output)
+    boot_lines = sections.get('BOOT', [])
+    egl_prop = boot_lines[2].strip() if len(boot_lines) > 2 else ''
+    renderer = parse_renderer(emu_log_text=emu_log_text, gles_text='\n'.join(sections.get('GLES', ())), egl_prop=egl_prop)
+    for line in (*sections.get('ANR', ()), *sections.get('WIN', ())):
+        if re.search(r'Application Not Responding|AppNotResponding|ErrorDialog', line, re.I):
+            return 'anr', f'active ANR dialog ({line.strip()[:140]})', renderer
+    if 'END' not in sections:
+        return 'not_ready', 'readiness probe output incomplete', renderer
+    if not boot_lines or boot_lines[0].strip() != '1':
+        return 'not_ready', 'sys.boot_completed != 1', renderer
+    if len(boot_lines) > 1 and boot_lines[1].strip() == 'running':
+        return 'not_ready', 'boot animation still running', renderer
+    if not any('package:' in line for line in sections.get('PM', ())):
+        return 'not_ready', 'package manager not responsive', renderer
+    svc_text = '\n'.join(sections.get('SVC', ()))
+    for service in ('activity', 'window', 'clipboard', 'statusbar'):
+        if f'Service {service}: found' not in svc_text:
+            return 'not_ready', f'service {service} unavailable', renderer
+    sysui_lines = [line.strip() for line in sections.get('SYSUI', ()) if line.strip()]
+    has_sysui_pid = any(re.fullmatch(r'\d+(?:\s+\d+)*', line) for line in sysui_lines)
+    has_sysui_svc = any('com.android.systemui' in line and ('SERVICE ' in line or 'ServiceRecord{' in line) for line in sysui_lines)
+    if not has_sysui_pid or not has_sysui_svc or any('(nothing)' in line or 'Timed out' in line for line in sysui_lines):
+        return 'not_ready', 'SystemUI service not responsive', renderer
+    anr_lines = [line.strip() for line in sections.get('ANR', ())]
+    # Only grep status 1 means the complete search found no error dialog.
+    if 'rc=0' not in anr_lines or 'filter_rc=1' not in anr_lines or any(DUMP_ERROR_RE.search(line) for line in anr_lines):
+        return 'not_ready', 'window list scan failed', renderer
+    if not any('WINDOW MANAGER WINDOWS' in line or 'Window #0' in line for line in anr_lines):
+        return 'not_ready', 'window list scan incomplete', renderer
+    policy_lines = [line.strip() for line in sections.get('POLICY', ())]
+    if 'rc=0' not in policy_lines or 'filter_rc=0' not in policy_lines or any(DUMP_ERROR_RE.search(line) for line in policy_lines):
+        return 'not_ready', 'window policy scan failed', renderer
+    policy_text = '\n'.join(policy_lines)
+    for lock_flag in ('mShowingLockscreen=true', 'isStatusBarKeyguard=true', 'mDreamingLockscreen=true', 'mInputRestricted=true'):
+        if lock_flag in policy_text:
+            return 'not_ready', f'keyguard active ({lock_flag})', renderer
+    if re.search(r'\bshowing=true\b', policy_text) and not re.search(r'\boccluded=true\b', policy_text):
+        return 'not_ready', 'keyguard active (showing=true)', renderer
+    if not re.search(r'\b(?:showing|mShowingLockscreen|isStatusBarKeyguard)=false\b', policy_text):
+        return 'not_ready', 'window policy missing unlocked state', renderer
+    win_lines = [line.strip() for line in sections.get('WIN', ())]
+    if 'rc=0' not in win_lines or 'filter_rc=0' not in win_lines or any(DUMP_ERROR_RE.search(line) for line in win_lines):
+        return 'not_ready', 'window display scan failed', renderer
+    focus_line = next((line for line in win_lines if 'mCurrentFocus=' in line), '')
+    match = re.search(r'mCurrentFocus=Window\{([^}]+)\}', focus_line)
+    if not match:
+        return 'not_ready', f'no usable foreground focus ({focus_line or "missing"})', renderer
+    window = match.group(1)
+    if any(token in window for token in UNUSABLE_FOCUS):
+        return 'not_ready', f'unusable foreground window ({window[:120]})', renderer
+    if '/' not in window and 'Launcher' not in window:
+        return 'not_ready', f'foreground window is not launcher or app ({window[:120]})', renderer
+    return 'ready', 'ok', renderer
+
+
+def probe_readiness(serial, remaining, emu_log_text=''):
+    if remaining <= 0:
+        return 'not_ready', 'launch deadline reached', parse_renderer(emu_log_text=emu_log_text)
+    try:
+        result = subprocess.run([str(adb), '-s', serial, 'shell', READINESS_PROBE], env=env,
+                                capture_output=True, text=True, timeout=min(remaining, 8))
+    except subprocess.TimeoutExpired:
+        return 'not_ready', 'readiness probe timed out', parse_renderer(emu_log_text=emu_log_text)
+    except OSError as error:
+        return 'not_ready', f'readiness probe failed ({error})', parse_renderer(emu_log_text=emu_log_text)
+    if result.returncode != 0:
+        return 'not_ready', f'adb readiness probe exited {result.returncode}', parse_renderer(emu_log_text=emu_log_text)
+    return evaluate_readiness(result.stdout, emu_log_text=emu_log_text)
+
+
+def filter_logcat_lines(raw_lines, limit=40):
+    kept = []
+    for raw in raw_lines[:400]:
+        line = raw.strip()
+        match = LOGCAT_LINE_RE.match(line)
+        if not match:
+            continue
+        tag = match.group(2).strip()
+        tag_pattern = DIAG_LOGCAT_TAGS.get(tag)
+        if tag_pattern and (event := tag_pattern.search(match.group(3))):
+            # Exception and abort messages can contain arbitrary input after the event.
+            kept.append(f'{match.group(1)} {tag}: {event.group()}'[:240])
+            if len(kept) >= limit:
+                break
+    return kept
+
+
+def capture_diagnostics(serial, stage, tag, avd='', renderer='unknown', reason='', emu_lines=(), probe_guest=True):
+    """Capture bounded, allowlist-filtered boot/focus/SystemUI/crash diagnostics without raw logs or tails."""
+    diag_dir = diagnostics_dir()
+    lines = [f'stage={stage} serial={serial} avd={avd} renderer={renderer}']
+    if reason:
+        lines.append(f'reason={reason[:240]}')
+    excerpt = []
+    for raw in emu_lines:
+        text = raw.strip()
+        if text and SAFE_EMU_LINE_RE.match(text):
+            clipped = text[:240]
+            if clipped not in excerpt:
+                excerpt.append(clipped)
+                if len(excerpt) >= EMU_DIAG_MAX_LINES:
+                    break
+    if excerpt:
+        lines.append('--- emulator log excerpt ---')
+        lines.extend(excerpt)
+    if probe_guest:
+        try:
+            devices = subprocess.run([str(adb), 'devices'], env=env, capture_output=True, text=True, timeout=4).stdout
+            dev_line = next((line.strip() for line in devices.splitlines() if line.startswith(serial)), 'not listed')
+            if not re.fullmatch(r'(?:emulator-\d+\s+\S+|not listed)', dev_line):
+                dev_line = 'unavailable'
+            lines.append(f'adb_state={dev_line}')
+        except (OSError, subprocess.SubprocessError):
+            lines.append('adb_state=unavailable')
+        try:
+            result = subprocess.run([str(adb), '-s', serial, 'shell', DIAGNOSTIC_PROBE], env=env,
+                                    capture_output=True, text=True, timeout=8)
+            if result.returncode == 0 and result.stdout:
+                sections = split_sections(result.stdout)
+                for key, title, pattern, limit in (
+                    ('DIAG_BOOT', 'guest boot/service state', DIAG_BOOT_RE, 10),
+                    ('DIAG_WIN', 'guest window/focus/ANR state', DIAG_WIN_RE, 20),
+                ):
+                    items = [line.strip()[:240] for line in sections.get(key, ())
+                             if line.strip() and pattern.match(line.strip())][:limit]
+                    if items:
+                        lines.append(f'--- {title} ---')
+                        lines.extend(items)
+                filtered = filter_logcat_lines(sections.get('DIAG_LOGCAT', ()))
+                if filtered:
+                    lines.append('--- filtered SystemUI/ANR/crash logcat ---')
+                    lines.extend(filtered)
+        except (OSError, subprocess.SubprocessError) as error:
+            lines.append(f'guest_probe={type(error).__name__}')
+    diag_path = diag_dir / f'{serial}-{tag}-diagnostics.txt'
+    diag_path.write_text('\n'.join(lines) + '\n')
+    print(f'{elapsed_tag()} Diagnostics ({serial}, {tag}, stage={stage}): saved to {diag_path}', flush=True)
+    for line in lines:
+        print(f'  [diag] {line}', flush=True)
+    return diag_path
+
+
 def run(*command, capture=False, timeout=240):
     try:
         result = subprocess.run([str(value) for value in command], cwd=ROOT, env=env,
@@ -103,32 +403,105 @@ def run(*command, capture=False, timeout=240):
     return result.stdout
 
 def build():
+    build_start = time.monotonic()
+    parts = []
+    t0 = time.monotonic()
     run(sys.executable, 'scripts/build-android-native', '--abi', abi, timeout=600)
+    parts.append(f'native={time.monotonic() - t0:.1f}s')
     if args.case in ('all', 'vpn'):
         # The host's ShadowQUIC peer for the vpn suite.
+        t0 = time.monotonic()
         run('cargo', 'build', '--locked', '-p', 'elarni-shadowquic', '--examples', timeout=600)
+        parts.append(f'shadowquic={time.monotonic() - t0:.1f}s')
+    t0 = time.monotonic()
     run('android/gradlew', '-p', 'android', ':app:testDebugUnitTest', ':app:assembleDebug', ':app:assembleDebugAndroidTest',
         ':traffic-fixture:assembleADebug', ':traffic-fixture:assembleBDebug', f'-Pelarni.abi={abi}', '--no-daemon', '--console=plain', timeout=600)
+    parts.append(f'gradle={time.monotonic() - t0:.1f}s')
     if args.case in ('all', 'native'):
+        t0 = time.monotonic()
         out.mkdir(parents=True, exist_ok=True)
         builds = [subprocess.Popen(['go', 'test', '-c', *tags, '-ldflags=-checklinkname=0', '-o', str(out / f'{binary}.test'), target], cwd=ROOT, env=native_env)
                   for binary, target, tags in [('tun', './Vendor/Xray-core/proxy/tun', []), ('socket', './Vendor/libXray', []), ('traffic', './Vendor/libXray/share', ['-tags', 'elarni_integration']), ('wireguard', './Vendor/Xray-core/proxy/wireguard', [])]]
         if any([process.wait(timeout=600) for process in builds]):
             raise RuntimeError('Building the Android Go test binaries failed')
+        parts.append(f'go_tests={time.monotonic() - t0:.1f}s')
+    total = time.monotonic() - build_start
+    print(f'{elapsed_tag()} stage=build {" ".join(parts)} total={total:.1f}s', flush=True)
+    return total
 
 def boot(avds):
-    """Start each AVD read-only (so one AVD can run several times) on a free port; return the serials once booted.
+    """Start each AVD read-only (so one AVD can run several times) on a free port; return (serials, shutdown_fn).
 
-    Each start has the whole allowance from its own launch; one that exits or does not boot in it is restarted once.
-    On a Windows host, cold starts beside other starting emulators hung for good in most CI runs, and every start
-    beside booted ones succeeded: there each emulator starts once the one before it has booted."""
+    Each start has the whole allowance from its own launch; one that exits, does not boot, or fails Windows readiness
+    or pre-dispatch verification is restarted at most once in total. On a Windows host, cold starts beside other
+    starting emulators hung for good in most CI runs, and every start beside booted ones succeeded: there each emulator
+    starts once the one before it is ready."""
+    boot_start = time.monotonic()
     allowance, poll, pause = (float(value) for value in args.startup_waits.split(','))
     used = set(re.findall(r'^emulator-(\d+)', run(adb, 'devices', capture=True), re.M))
     ports = (port for port in range(5554, 5682, 2) if str(port) not in used)
     avd_of = {f'emulator-{next(ports)}': avd for avd in avds}
-    starts = {}  # serial: (process, launch time, size of its log before this start)
+    starts = {}  # serial: dict with process, launched, offset, attempt, adb_visible, boot_completed, ready_at, renderer, anr_hits, last_reason
     logs = {}
+    attempts = {serial: 0 for serial in avd_of}
     out.mkdir(parents=True, exist_ok=True)
+
+    def scan_attempt_log(serial, info, max_bytes=None):
+        """Stream-scan this attempt's log in bounded chunks for owned QEMU PID and allowlisted safe lines."""
+        log = logs.get(serial)
+        if log is None or log.closed:
+            return
+        read_total = 0
+        carry = info['scan_carry']
+        while max_bytes is None or read_total < max_bytes:
+            want = EMU_SCAN_CHUNK if max_bytes is None else min(EMU_SCAN_CHUNK, max_bytes - read_total)
+            # stdout and stderr share this open file description with the emulator.
+            # Seeking it would let the next write overwrite an unread PID marker.
+            chunk = os.pread(log.fileno(), want, info['scan_pos'])
+            if not chunk:
+                break
+            read_total += len(chunk)
+            info['scan_pos'] += len(chunk)
+            data = carry + chunk
+            if b'\n' in data:
+                head, carry = data.rsplit(b'\n', 1)
+                raw_lines = head.split(b'\n')
+            else:
+                raw_lines = []
+                carry = data[-1024:]
+            for line_bytes in raw_lines:
+                if b'detection is enabled for process:' in line_bytes:
+                    match = re.search(rb'detection is enabled for process: (\d+)', line_bytes)
+                    if match:
+                        info['qemu_pid'] = int(match.group(1))
+                if info['diag_bytes'] < EMU_DIAG_MAX_BYTES and len(info['emu_lines']) < EMU_DIAG_MAX_LINES:
+                    info['diag_bytes'] += len(line_bytes) + 1
+                    text = line_bytes.decode(errors='replace').strip()
+                    if text and SAFE_EMU_LINE_RE.match(text):
+                        clipped = text[:240]
+                        if clipped not in info['emu_lines']:
+                            info['emu_lines'].append(clipped)
+            if len(carry) > 1024:
+                carry = carry[-1024:]
+        info['scan_carry'] = carry
+        if carry and b'detection is enabled for process:' in carry:
+            match = re.search(rb'detection is enabled for process: (\d+)', carry)
+            if match:
+                info['qemu_pid'] = int(match.group(1))
+
+    def emulator_gpu_flags(attempt_num):
+        if windows_host:
+            choice = env.get('ELARNI_ANDROID_WINDOWS_GPU', 'host').strip().lower()
+            if choice == 'software' or attempt_num > 1:
+                return ['-gpu', 'swiftshader_indirect'], 'swiftshader_indirect'
+            # Headless Windows WSL runs cannot create Session-0 WGL contexts; GuestAngle over host Vulkan
+            # runs on the host GPU in both Session 0 and Console sessions without changing AVD configs.
+            return ['-gpu', 'host', '-feature', 'VulkanNativeSwapchain', '-feature', 'GuestAngle'], 'host-vulkan'
+        if sys.platform.startswith('linux'):
+            # Without a host GPU (Linux CI), gfxstream's software Vulkan doubled each emulator's memory.
+            return ['-gpu', 'swiftshader_indirect'], 'swiftshader_indirect'
+        return [], 'default'
+
     def launch(serial):
         # Publish each log atomically. Keep our own handle even if another run replaces the path.
         if serial not in logs:
@@ -136,14 +509,25 @@ def boot(avds):
             os.replace(logs[serial].name, out / f'emulator-{serial[9:]}.log')
         log = logs[serial]
         offset = log.seek(0, os.SEEK_END)
-        # Without a host GPU (Linux CI), gfxstream's software Vulkan doubled each emulator's memory.
-        gpu = ['-gpu', 'swiftshader_indirect'] if sys.platform.startswith('linux') else []
-        starts[serial] = (subprocess.Popen([emulator, '-avd', avd_of[serial], '-port', serial[9:], '-read-only', '-no-snapshot',
-                                            '-no-window', '-no-audio', '-no-boot-anim', *gpu], env=env, stdout=log,
-                                           stderr=subprocess.STDOUT, start_new_session=True),
-                          time.monotonic(), offset)
+        attempts[serial] += 1
+        attempt_num = attempts[serial]
+        gpu, gpu_label = emulator_gpu_flags(attempt_num)
+        mode_label = 'cold'
+        launched = time.monotonic()
+        print(f'{elapsed_tag()} stage=boot-launch serial={serial} avd={avd_of[serial]} attempt={attempt_num} mode={mode_label} gpu={gpu_label}', flush=True)
+        process = subprocess.Popen([emulator, '-avd', avd_of[serial], '-port', serial[9:], '-read-only', '-no-snapshot',
+                                    '-no-window', '-no-audio', '-no-boot-anim', *gpu], env=env, stdout=log,
+                                   stderr=subprocess.STDOUT, start_new_session=True)
+        starts[serial] = {
+            'process': process, 'launched': launched, 'offset': offset, 'attempt': attempt_num,
+            'mode': mode_label, 'gpu': gpu_label, 'adb_visible': None, 'boot_completed': None,
+            'ready_at': None, 'renderer': 'unknown', 'anr_hits': 0, 'last_reason': '',
+            'scan_pos': offset, 'scan_carry': b'', 'diag_bytes': 0, 'emu_lines': [], 'qemu_pid': None,
+        }
+
     def stop(serial):
-        process, _, offset = starts.pop(serial)
+        info = starts.pop(serial)
+        process = info['process']
         # The emulator leads its own session, so this also stops its qemu child and frees the port.
         try:
             os.killpg(process.pid, 9)
@@ -151,16 +535,62 @@ def boot(avds):
             pass  # the session already ended
         process.wait()
         if windows_host:
-            # Not on Windows, where qemu outlives the emulator killed from WSL: hung starts stayed for days. This start's
-            # part of its log names its qemu.
-            log = logs[serial]
-            log.seek(offset)
-            found = re.findall(rb'detection is enabled for process: (\d+)', log.read())
-            if found:
+            # Not on Windows, where qemu outlives the emulator killed from WSL: hung starts stayed for days. Stream
+            # this attempt's open log in fixed chunks so owned PID discovery stays accurate even for large logs.
+            scan_attempt_log(serial, info, max_bytes=None)
+            if info['qemu_pid'] is not None:
                 # A filtered taskkill succeeds if the process has already gone.
-                subprocess.run([tools / 'taskkill', '/F', '/FI', f'PID eq {int(found[-1])}', '/FI', 'IMAGENAME eq qemu-system-x86_64-headless.exe'],
+                subprocess.run([tools / 'taskkill', '/F', '/FI', f'PID eq {info["qemu_pid"]}', '/FI', 'IMAGENAME eq qemu-system-x86_64-headless.exe'],
                                env=env, stdout=subprocess.DEVNULL, check=True, timeout=min(60, allowance))
-    def booted(serial, remaining):
+
+    def shutdown_all(force=False):
+        previous_term = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        clean = True
+        try:
+            # Request every shutdown before waiting. A slow exit on one guest
+            # must not delay the start of another guest's grace period.
+            deadlines = {}
+            grace = min(10, allowance)
+            if not force:
+                for serial in starts:
+                    try:
+                        subprocess.run([str(adb), '-s', serial, 'emu', 'kill'], env=env,
+                                       capture_output=True, timeout=grace, check=True)
+                        deadlines[serial] = time.monotonic() + grace
+                    except (OSError, subprocess.SubprocessError) as error:
+                        print(f'Graceful shutdown failed for {serial}: {error}. Forcing shutdown.', file=sys.stderr)
+            for serial in list(starts):
+                if serial in deadlines:
+                    try:
+                        starts[serial]['process'].wait(timeout=max(0, deadlines[serial] - time.monotonic()))
+                        del starts[serial]
+                        continue
+                    except (OSError, subprocess.SubprocessError) as error:
+                        print(f'Graceful shutdown failed for {serial}: {error}. Forcing shutdown.', file=sys.stderr)
+                try:
+                    stop(serial)
+                except (OSError, subprocess.SubprocessError) as error:
+                    clean = False
+                    print(f'Could not stop {serial}: {error}', file=sys.stderr, flush=True)
+            for log in list(logs.values()):
+                if not log.closed:
+                    log.close()
+        finally:
+            signal.signal(signal.SIGTERM, previous_term)
+        return clean
+
+    def adb_states(timeout):
+        if timeout <= 0:
+            return {}
+        try:
+            result = subprocess.run([str(adb), 'devices'], env=env, capture_output=True, text=True, timeout=min(timeout, 5))
+        except (OSError, subprocess.SubprocessError):
+            return {}
+        if result.returncode != 0:
+            return {}
+        return dict(re.findall(r'^(emulator-\d+)\s+(\S+)', result.stdout, re.M))
+
+    def booted_prop(serial, remaining):
         if remaining <= 0:
             return False
         try:
@@ -169,76 +599,220 @@ def boot(avds):
         except subprocess.TimeoutExpired:
             return False
         return result.returncode == 0 and result.stdout.strip() == '1'
+
     waiting, starting, restarted = list(avd_of), [], set()
+
+    def fail_or_restart(serial, failed_stage, problem):
+        info = starts[serial]
+        attempt_num = info['attempt']
+        scan_attempt_log(serial, info, max_bytes=EMU_DIAG_MAX_BYTES)
+        emu_text = '\n'.join(info['emu_lines'])
+        if info['renderer'] == 'unknown':
+            info['renderer'] = parse_renderer(emu_log_text=emu_text)
+        elapsed = time.monotonic() - info['launched']
+        print(f'{elapsed_tag()} stage=boot-failed serial={serial} avd={avd_of[serial]} attempt={attempt_num} '
+              f'failed_stage={failed_stage} elapsed={elapsed:.1f}s renderer={info["renderer"]} reason={problem}', flush=True)
+        diag_path = capture_diagnostics(
+            serial, stage=failed_stage, tag=f'attempt-{attempt_num}', avd=avd_of[serial],
+            renderer=info['renderer'], reason=problem, emu_lines=info['emu_lines'],
+            probe_guest=info['process'].poll() is None,
+        )
+        if serial in restarted:
+            raise SystemExit(f'{serial} {problem} after a restart; see {diag_path} (stage={failed_stage})')
+        # A cold boot beside other emulators on a loaded host sometimes hangs for good; a second start succeeds.
+        print(f'{serial} {problem}; restarting it once', flush=True)
+        stop(serial)
+        restarted.add(serial)
+        if serial in starting:
+            starting.remove(serial)
+        waiting.insert(0, serial)
+        time.sleep(pause)
+
     try:
-        while waiting or starting:
-            while waiting and not (windows_host and starting):
-                starting.append(waiting.pop(0))
-                launch(starting[-1])
-            time.sleep(poll)
-            for serial in list(starting):
-                process, launched, _ = starts[serial]
-                if process.poll() is None and booted(serial, launched + allowance - time.monotonic()):
+        while True:
+            while waiting or starting:
+                while waiting and not (windows_host and starting):
+                    starting.append(waiting.pop(0))
+                    launch(starting[-1])
+                time.sleep(poll)
+                min_remaining = min((starts[s]['launched'] + allowance - time.monotonic() for s in starting), default=0)
+                states = adb_states(min(min_remaining, 5)) if any(starts[s]['adb_visible'] is None for s in starting) else {}
+                for serial in list(starting):
+                    info = starts[serial]
+                    process, launched = info['process'], info['launched']
+                    remaining = launched + allowance - time.monotonic()
+                    if info['adb_visible'] is None and serial in states:
+                        info['adb_visible'] = time.monotonic()
+                    if process.poll() is not None:
+                        fail_or_restart(serial, 'launch', f'exited with code {process.returncode} before it booted')
+                        continue
+                    if info['boot_completed'] is None:
+                        if booted_prop(serial, remaining):
+                            now_t = time.monotonic()
+                            info['boot_completed'] = now_t
+                            if info['adb_visible'] is None:
+                                info['adb_visible'] = now_t
+                        elif time.monotonic() - launched > allowance:
+                            stage = 'adb' if info['adb_visible'] is None else 'boot'
+                            fail_or_restart(serial, stage, f'did not boot in {allowance / 60:g} minutes')
+                            continue
+                        else:
+                            continue
+                    if windows_host:
+                        remaining = launched + allowance - time.monotonic()
+                        scan_attempt_log(serial, info, max_bytes=EMU_POLL_SCAN_LIMIT)
+                        emu_text = '\n'.join(info['emu_lines'])
+                        status, reason, renderer = probe_readiness(serial, remaining, emu_log_text=emu_text)
+                        if renderer != 'unknown':
+                            info['renderer'] = renderer
+                        if status == 'ready':
+                            info['anr_hits'] = 0
+                            info['ready_at'] = time.monotonic()
+                        elif status == 'anr':
+                            info['anr_hits'] += 1
+                            info['last_reason'] = reason
+                            if info['anr_hits'] >= 2 or time.monotonic() - launched > allowance:
+                                fail_or_restart(serial, 'readiness', f'failed readiness ({reason})')
+                            continue
+                        else:
+                            info['anr_hits'] = 0
+                            if reason not in ('launch deadline reached', 'readiness probe timed out') or not info['last_reason']:
+                                info['last_reason'] = reason
+                            if time.monotonic() - launched > allowance:
+                                fail_or_restart(serial, 'readiness', f'did not become ready in {allowance / 60:g} minutes ({info["last_reason"]})')
+                            continue
+                    else:
+                        info['ready_at'] = info['boot_completed']
+                        scan_attempt_log(serial, info, max_bytes=EMU_POLL_SCAN_LIMIT)
+                        info['renderer'] = parse_renderer(emu_log_text='\n'.join(info['emu_lines']))
+                    adb_s = info['adb_visible'] - launched
+                    boot_s = info['boot_completed'] - launched
+                    ready_s = info['ready_at'] - launched
+                    print(f'{elapsed_tag()} stage=boot-ready serial={serial} avd={avd_of[serial]} attempt={info["attempt"]} '
+                          f'adb={adb_s:.1f}s boot={boot_s:.1f}s ready={ready_s:.1f}s renderer={info["renderer"]} '
+                          f'mode={info["mode"]} retries={info["attempt"] - 1}', flush=True)
                     starting.remove(serial)
-                    continue
-                if process.poll() is not None:
-                    problem = f'exited with code {process.returncode} before it booted'
-                elif time.monotonic() - launched > allowance:
-                    problem = f'did not boot in {allowance / 60:g} minutes'
-                else:
-                    continue
-                if serial in restarted:
-                    raise SystemExit(f'{serial} {problem} after a restart; see {out}/emulator-{serial[9:]}.log')
-                # A cold boot beside other emulators on a loaded host sometimes hangs for good; a second start succeeds.
-                print(f'{serial} {problem}; restarting it once', flush=True)
-                stop(serial)
-                restarted.add(serial)
-                starting.remove(serial)
-                waiting.insert(0, serial)
-                time.sleep(pause)
+            if not windows_host:
+                break
+            pre_start = time.monotonic()
+            unhealthy = None
+            for serial in avd_of:
+                info = starts[serial]
+                if info['process'].poll() is not None:
+                    unhealthy = (serial, f'exited with code {info["process"].returncode} before dispatch')
+                    break
+                scan_attempt_log(serial, info, max_bytes=EMU_POLL_SCAN_LIMIT)
+                emu_text = '\n'.join(info['emu_lines'])
+                status, reason, renderer = probe_readiness(serial, min(allowance, 8), emu_log_text=emu_text)
+                if renderer != 'unknown':
+                    info['renderer'] = renderer
+                if status == 'not_ready':
+                    time.sleep(poll)
+                    status, reason, renderer = probe_readiness(serial, min(allowance, 8), emu_log_text=emu_text)
+                    if renderer != 'unknown':
+                        info['renderer'] = renderer
+                if status != 'ready':
+                    unhealthy = (serial, f'failed pre-dispatch readiness ({reason})')
+                    break
+            if unhealthy is None:
+                print(f'{elapsed_tag()} stage=pre-dispatch-ready serials={",".join(avd_of)} '
+                      f'elapsed={time.monotonic() - pre_start:.1f}s retries={len(restarted)}', flush=True)
+                break
+            fail_or_restart(unhealthy[0], 'pre-dispatch', unhealthy[1])
     except BaseException:
         # Nothing stops these emulators once this run ends without them.
-        for serial in list(starts):
-            try:
-                stop(serial)
-            except (OSError, subprocess.SubprocessError) as error:
-                print(f'Could not stop {serial}: {error}', file=sys.stderr)
+        shutdown_all(force=True)
         raise
-    finally:
-        for log in logs.values():
-            log.close()
     print(f'Booted {", ".join(f"{avd} as {serial}" for serial, avd in avd_of.items())}', flush=True)
-    return list(avd_of)
+    return list(avd_of), shutdown_all, time.monotonic() - boot_start
 
 # Build before booting: the builds and two emulators together overran CI's 8 GB container.
+build_seconds = None
+boot_seconds = None
+shutdown_owned = lambda force=False: True
+active_children = []
+interrupted = False
+
+def _handle_termination(signum, _frame):
+    global interrupted
+    interrupted = True
+    if signum == signal.SIGINT:
+        raise KeyboardInterrupt
+    raise SystemExit(128 + signum)
+
+def _cleanup_all():
+    # Interrupt every worker first so attached guests run their VPN finally blocks
+    # within the report wrapper's grace period, even when a sibling hangs.
+    for _serial, process, log, _waiter in active_children:
+        if process.poll() is None:
+            try:
+                os.killpg(process.pid, signal.SIGINT)
+            except ProcessLookupError:
+                pass
+    deadline = time.monotonic() + 5
+    for _serial, process, log, _waiter in active_children:
+        if process.poll() is None:
+            try:
+                process.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait()
+        if not log.closed:
+            log.close()
+    clean = shutdown_owned(force=interrupted)
+    atexit.unregister(_cleanup_all)
+    return clean
+
+if args.avd or len(args.serial) > 1:
+    signal.signal(signal.SIGTERM, _handle_termination)
+    signal.signal(signal.SIGINT, _handle_termination)
+
 built = bool(args.avd) and not args.skip_build
 if built:
-    build()
-booted = boot(args.avd) if args.avd else []
+    build_seconds = build()
+if args.avd:
+    booted, shutdown_owned, boot_seconds = boot(args.avd)
+else:
+    booted = []
 # Booted emulators stop when this run ends, however it ends.
-atexit.register(lambda: [subprocess.run([adb, '-s', serial, 'emu', 'kill'], env=env, capture_output=True) for serial in booted])
+atexit.register(_cleanup_all)
 args.serial += booted
+if len(set(args.serial)) != len(args.serial):
+    parser.error('duplicate emulator serial: each worker needs its own emulator')
 if len(args.serial) > 1:
     # One shared build, then each AVD replays in its own child; outputs print whole, in order.
     if not args.skip_build and not built:
-        build()
-    forwarded =['--skip-build', '--case', args.case, '--sleep-minutes', str(args.sleep_minutes),
+        build_seconds = build()
+    tests_start = time.monotonic()
+    forwarded = ['--skip-build', '--case', args.case, '--sleep-minutes', str(args.sleep_minutes),
                  *(['--test-method', args.test_method] if args.test_method else [])]
     names = {serial: run(adb, '-s', serial, 'emu', 'avd', 'name', capture=True).splitlines()[0].strip() for serial in args.serial}
     groups = {name: [serial for serial in args.serial if names[serial] == name] for name in names.values()}
-    children = []
+    child_done = {}
     for serial in args.serial:
         group = groups[names[serial]]
         shard = ['--shard', f'{group.index(serial)}/{len(group)}'] if len(group) > 1 and not args.test_method else []
         log = tempfile.TemporaryFile()
-        children.append((serial, subprocess.Popen([sys.executable, __file__, '--serial', serial, *forwarded, *shard], cwd=ROOT, env=env,
-                                                  stdout=log, stderr=subprocess.STDOUT), log))
+        launched = time.monotonic()
+        process = subprocess.Popen([sys.executable, __file__, '--serial', serial, *forwarded, *shard], cwd=ROOT, env=env,
+                                   stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        def _wait_child(serial=serial, process=process, launched=launched):
+            code = process.wait()
+            child_done[serial] = (code, time.monotonic() - launched)
+        waiter = threading.Thread(target=_wait_child, daemon=True)
+        waiter.start()
+        active_children.append((serial, process, log, waiter))
     failed, summary, totals = 0, [], {}
-    for serial, process, log in children:
-        code = process.wait()
+    for serial, process, log, waiter in active_children:
+        waiter.join()
+        code, child_wall = child_done[serial]
         log.seek(0)
         output = log.read()
-        print(f'--- {serial} ({names[serial]}) exited {code}', flush=True)
+        log.close()
+        print(f'--- {serial} ({names[serial]}) exited {code} in {child_wall:.1f}s', flush=True)
         sys.stdout.buffer.write(output)
         sys.stdout.buffer.flush()
         failed += code != 0
@@ -253,11 +827,22 @@ if len(args.serial) > 1:
                 failed += 1
                 summary.append(f'{avd}: INCOMPLETE {name} ran {count} of {EXPECTED[name]} tests across its shards')
     flaky = sum(' FLAKY ' in line for line in summary)
+    tests_seconds = time.monotonic() - tests_start
+    total_seconds = time.monotonic() - RUN_START
+    child_parts = ', '.join(f'{serial}:{child_done[serial][1]:.1f}s' for serial, *_ in active_children)
+    print(f'Timing summary: build={f"{build_seconds:.1f}s" if build_seconds is not None else "skipped"} '
+          f'boot={f"{boot_seconds:.1f}s" if boot_seconds is not None else "0.0s"} '
+          f'tests={tests_seconds:.1f}s total={total_seconds:.1f}s children=[{child_parts}]', flush=True)
+    if not _cleanup_all():
+        failed += 1
+        summary.append('FAILED emulator cleanup')
     print('Summary: ' + ('every suite passed' if not failed else f'{failed} run(s) failed') +
           (f'; {flaky} test(s) failed and then passed when rerun alone' if flaky else ''), flush=True)
     for line in summary:
         print('  ' + line, flush=True)
     raise SystemExit(1 if failed else 0)
+child_start = time.monotonic()
+stage_timings = []
 args.serial = args.serial[0]
 device = [str(adb), '-s', args.serial]
 remote = '/data/local/tmp/elarni-android-checks'
@@ -267,6 +852,7 @@ def shell(*command, **options):
 
 if not args.serial.startswith('emulator-'):
     raise SystemExit('Refusing physical-device VPN tests: choose a task-owned emulator.')
+setup_start = time.monotonic()
 name = run(*device, 'emu', 'avd', 'name', capture=True).splitlines()[0].strip()
 if name not in ('Elarni_API_30', 'Elarni_API_36_16K'):
     raise SystemExit('The emulator is not one of this task’s isolated AVDs.')
@@ -277,20 +863,64 @@ page_size = shell('getconf', 'PAGESIZE', capture=True).strip()
 expected = ('30', '4096') if name == 'Elarni_API_30' else ('36', '16384')
 if (api, page_size) != expected:
     raise SystemExit(f'The AVD must run API {expected[0]} with {expected[1]}-byte pages.')
-print(f'Acceptance target: {name}, Android API {api}, {page_size}-byte pages', flush=True)
+guest_renderer = probe_guest_renderer(args.serial)
+print(f'Acceptance target: {name}, Android API {api}, {page_size}-byte pages, renderer={guest_renderer}', flush=True)
+child_diag_captured = False
+
+
+def capture_child_failure(reason):
+    global child_diag_captured
+    if child_diag_captured:
+        return
+    child_diag_captured = True
+    try:
+        capture_diagnostics(args.serial, stage='child-failure', tag='child-failure', avd=name,
+                            renderer=guest_renderer, reason=reason)
+    except Exception as diag_error:
+        print(f'{elapsed_tag()} Diagnostics capture failed for {args.serial}: {diag_error}', file=sys.stderr, flush=True)
+
+
+_prev_excepthook = sys.excepthook
+
+
+def _child_excepthook(exc_type, exc_value, exc_tb):
+    if not issubclass(exc_type, KeyboardInterrupt) and not interrupted:
+        capture_child_failure(f'{exc_type.__name__}: {exc_value}')
+    _prev_excepthook(exc_type, exc_value, exc_tb)
+
+
+sys.excepthook = _child_excepthook
 # Visual checks change these by hand; one left behind (font scale 1.3 was) fails layout tests on every run.
 shell('settings', 'put', 'system', 'font_scale', '1.0')
 shell('wm', 'density', 'reset')
 shell('wm', 'size', 'reset')
 shell('cmd', 'uimode', 'night', 'no')
+stage_timings.append(('setup', time.monotonic() - setup_start))
 if args.skip_build:
     print('Build skipped by explicit flag; using the existing local test artifacts.', flush=True)
 elif not built:
-    build()
+    build_seconds = build()
+    stage_timings.append(('build', build_seconds))
 
 counts, measurements, failures = [], [], []
 shard_index, shard_count = map(int, args.shard.split('/')) if args.shard else (0, 1)
 first_shard = shard_index == 0
+# Measured on 3x Elarni_API_36_16K on the Windows host: swapping catalog/ui shards 1<->2 and running the intact
+# process-death chain on worker 1 balances the three workers without splitting any ordered restart/death chain.
+WINDOWS_THREE_SHARD_MAP = {
+    'com.elarni.AndroidE2E': (0, 2, 1),
+    'com.elarni.AndroidUIE2E': (0, 2, 1),
+    'com.elarni.AndroidVpnE2E': (0, 1, 2),
+}
+
+
+def suite_shard_index(class_name):
+    if windows_host and shard_count == 3 and class_name in WINDOWS_THREE_SHARD_MAP:
+        return WINDOWS_THREE_SHARD_MAP[class_name][shard_index]
+    return shard_index
+
+
+vpn_death_shard = 1 if windows_host and shard_count == 3 else 0
 reruns_left = 5  # a broken build fails everything; rerunning all of it would only double the wait
 
 def attempt(label, action):
@@ -304,18 +934,22 @@ def attempt(label, action):
         return False
 
 if args.case in ('all', 'native') and first_shard:
+    native_start = time.monotonic()
     def native():
         shell('mkdir', '-p', remote)
         run(*device, 'push', *(out / f'{name}.test' for name in ('tun', 'socket', 'traffic', 'wireguard')), ROOT / f'.build/android-native/jniLibs/{abi}/libelarni_domain.so', remote + '/')
     if attempt('native push', native):
         for binary, pattern, expected in [('tun', 'TestAndroidTun', 2), ('socket', 'TestAndroidRequiredSocketProtection|TestAndroidProbeRestoreRefreshesGeodata', 2), ('traffic', 'TestImported.*Traffic|TestCompiledProvider|TestTUIC', 66), ('wireguard', 'TestWireGuardEnginesCarryTCPAndUDP', 3)]:
             def go_binary(binary=binary, pattern=pattern, expected=expected):
+                t0 = time.monotonic()
                 output = shell('env', f'LD_LIBRARY_PATH={remote}', f'{remote}/{binary}.test', '-test.v', '-test.run', pattern, '-test.timeout', '180s')
                 count = len(re.findall(r'^\s*--- PASS:', output, re.M))
                 if count != expected or re.search(r'^\s*--- (FAIL|SKIP):|no tests to run', output, re.M) or not re.search(r'^PASS\s*$', output, re.M):
                     raise RuntimeError(f'expected {expected} passes, got {count}')
                 counts.append((binary, count))
+                print(f'{elapsed_tag()} child={args.serial} stage=native name={binary} elapsed={time.monotonic() - t0:.1f}s count={count}', flush=True)
             attempt(f'native {binary}', go_binary)
+    stage_timings.append(('native', time.monotonic() - native_start))
 
 def failed_tests(output):
     """(class#method, code) for every test the raw instrumentation output reports as failed, errored or skipped."""
@@ -337,15 +971,20 @@ def instrumentation(class_name, expected=None, options=(), timeout=600, sharded=
     if args.test_method:
         class_name += '#' + args.test_method
         expected, sharded = 1, False
-    shard = ('-e', 'numShards', str(shard_count), '-e', 'shardIndex', str(shard_index)) if sharded and shard_count > 1 else ()
+    suite_shard = suite_shard_index(class_name)
+    shard = ('-e', 'numShards', str(shard_count), '-e', 'shardIndex', str(suite_shard)) if sharded and shard_count > 1 else ()
+    shard_tag = f' shard={suite_shard}/{shard_count}' if shard else ''
     def instrument(target, extra=()):
         return shell('am', 'instrument', '-w', '-r', '-e', 'class', target, *options, *extra, RUNNER, timeout=timeout)
+    suite_start = time.monotonic()
     try:
         output = instrument(class_name, shard)
     except (RuntimeError, subprocess.TimeoutExpired) as error:
+        print(f'{elapsed_tag()} child={args.serial} stage=suite name={class_name} elapsed={time.monotonic() - suite_start:.1f}s status=incomplete ran=0', flush=True)
         failures.append(f'INCOMPLETE {class_name}: {error}')
         print(failures[-1], flush=True)
         return 0
+    suite_elapsed = time.monotonic() - suite_start
     measurements.extend(re.findall(r'elarni-measurement=(.*)', output))
     passed = re.search(r'OK \((\d+) tests?\)', output)
     ran = int(passed.group(1)) if passed else int((re.search(r'Tests run: (\d+)', output) or [0, 0])[1])
@@ -354,8 +993,11 @@ def instrumentation(class_name, expected=None, options=(), timeout=600, sharded=
     failed = failed_tests(output)
     if passed and not failed and (shard or ran == expected) and not re.search(r'FAILURES!!!|INSTRUMENTATION_FAILED|INSTRUMENTATION_STATUS_CODE: -[1234]', output):
         counts.append((class_name, ran))
+        print(f'{elapsed_tag()} child={args.serial} stage=suite name={class_name} elapsed={suite_elapsed:.1f}s status=ok ran={ran}{shard_tag}', flush=True)
         return ran
-    if not failed or (not shard and ran != expected) or re.search(r'INSTRUMENTATION_FAILED|Process crashed', output):
+    status_label = 'incomplete' if (not failed or (not shard and ran != expected) or re.search(r'INSTRUMENTATION_FAILED|Process crashed', output)) else 'failed'
+    print(f'{elapsed_tag()} child={args.serial} stage=suite name={class_name} elapsed={suite_elapsed:.1f}s status={status_label} ran={ran}{shard_tag}', flush=True)
+    if status_label == 'incomplete':
         # A crash or a count mismatch names no single test to rerun; a suite that ran too few tests stays incomplete
         # whatever its failed tests do alone.
         failures.append(f'INCOMPLETE {class_name}: ran {ran} of {"its shard" if shard else expected} tests' +
@@ -369,20 +1011,26 @@ def instrumentation(class_name, expected=None, options=(), timeout=600, sharded=
         else:
             reruns_left -= 1
             print(f'Rerunning {test} alone', flush=True)
+            rerun_start = time.monotonic()
             try:
                 again = instrument(test)
                 measurements.extend(re.findall(r'elarni-measurement=(.*)', again))
                 ok = re.search(r'OK \(1 test\)', again) and not re.search(r'FAILURES!!!|INSTRUMENTATION_FAILED', again)
             except (RuntimeError, subprocess.TimeoutExpired):
                 ok = False
+            outcome = 'FLAKY' if ok else 'FAILED'
+            print(f'{elapsed_tag()} child={args.serial} stage=rerun name={test} elapsed={time.monotonic() - rerun_start:.1f}s outcome={outcome}', flush=True)
             failures.append(f'FLAKY {test}: failed, then passed when rerun alone' if ok else f'FAILED {test}: failed again when rerun alone')
         print(failures[-1], flush=True)
     return ran
 
 if args.case != 'native':
+    install_start = time.monotonic()
     run(*device, 'install', '-r', 'android/app/build/outputs/apk/debug/app-debug.apk')
     run(*device, 'install', '-r', 'android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk')
+    stage_timings.append(('install_app', time.monotonic() - install_start))
     if args.case in ('all', 'catalog'):
+        catalog_start = time.monotonic()
         # Its fixture serves a 70 MiB geofile from the app process's heap. It runs alone, as its 64 MiB predecessor did:
         # that one drove the process near 1.1 GB, and sharing the process ran API 30 (2 GB) out of memory later on.
         large = 'com.elarni.AndroidE2E#e_geofileOverTheCoreLimitIsReducedOrRefused'
@@ -394,7 +1042,9 @@ if args.case != 'native':
         # Unsharded on the Linux x86_64 API 30 emulator, beside the API 36 one, the catalog suite takes about 11 minutes.
         instrumentation('com.elarni.AndroidE2E', EXPECTED['com.elarni.AndroidE2E'] - 1,
                         options=() if args.test_method else ('-e', 'notClass', excluded), timeout=1500, sharded=True)
+        stage_timings.append(('catalog', time.monotonic() - catalog_start))
         if not args.test_method and first_shard:
+            extras_start = time.monotonic()
             leave_ran = instrumentation(leave, 1)
             if shard_count > 1 and leave_ran == 1:
                 print('elarni-ran com.elarni.AndroidE2E=1', flush=True)
@@ -405,13 +1055,18 @@ if args.case != 'native':
             instrumentation('com.elarni.AndroidRestartE2E', 1)
             shell('am', 'force-stop', 'com.elarni.debug')
             instrumentation(large, 1)
+            stage_timings.append(('catalog_extras', time.monotonic() - extras_start))
 
     if args.case in ('all', 'ui'):
+        ui_start = time.monotonic()
         instrumentation('com.elarni.AndroidUIE2E', sharded=True)
+        stage_timings.append(('ui', time.monotonic() - ui_start))
 
     if args.case in ('all', 'vpn'):
+        fix_install_start = time.monotonic()
         for identity in ('a', 'b'):
             run(*device, 'install', '-r', f'android/traffic-fixture/build/outputs/apk/{identity}/debug/traffic-fixture-{identity}-debug.apk')
+        stage_timings.append(('install_fixture', time.monotonic() - fix_install_start))
         class Handler(http.server.BaseHTTPRequestHandler):
             prefix = b'direct:'
             def do_GET(self):
@@ -440,11 +1095,14 @@ if args.case != 'native':
         # WSL gives its interface the smallest MTU of the Windows host's adapters (1280 beside Tailscale): the answer
         # never left, and every TUIC and ShadowQUIC test timed out.
         if fixture_host and (found := fixture_mtu()) and found[1] < 1400:
-            raise SystemExit(f'{found[0]} has an MTU of {found[1]}: the QUIC test peers cannot answer the emulator through it. '
-                             f'Raise it first, as root: ip link set dev {found[0]} mtu 1500')
+            mtu_error = (f'{found[0]} has an MTU of {found[1]}: the QUIC test peers cannot answer the emulator through it. '
+                         f'Raise it first, as root: ip link set dev {found[0]} mtu 1500')
+            capture_child_failure(mtu_error)
+            raise SystemExit(mtu_error)
         with http.server.ThreadingHTTPServer((listen, 0), Handler) as http_peer, socketserver.ThreadingUDPServer((listen, 0), UDP) as udp, \
              http.server.ThreadingHTTPServer(('127.0.0.1', 0), ProxyHTTP) as proxy_http, socketserver.ThreadingUDPServer(('127.0.0.1', 0), ProxyUDP) as proxy_udp:
             for server in (http_peer, udp, proxy_http, proxy_udp): threading.Thread(target=server.serve_forever, daemon=True).start()
+            vpn_exc = False
             try:
                 out.mkdir(parents=True, exist_ok=True)
                 tuic_log, failed_before = out / f'tuic-server-{args.serial}.log', len(failures)
@@ -454,9 +1112,12 @@ if args.case != 'native':
                     peers = ('-e', 'httpPort', str(http_peer.server_port), '-e', 'udpPort', str(udp.server_address[1]),
                              '-e', 'tuicPort', str(tuic_port), '-e', 'tuicCertificate', certificate,
                              '-e', 'shadowquicPort', str(shadowquic_port), *(('-e', 'hostAddress', fixture_host) if fixture_host else ()))
+                    vpn_start = time.monotonic()
                     instrumentation('com.elarni.AndroidVpnE2E', options=(*peers, '-e', 'sleepMinutes', str(args.sleep_minutes)),
                                     timeout=600 + 60 * args.sleep_minutes, sharded=True)
-                    if not args.test_method and first_shard:
+                    stage_timings.append(('vpn', time.monotonic() - vpn_start))
+                    if not args.test_method and shard_index == vpn_death_shard:
+                        death_start = time.monotonic()
                         # The first phase of each pair kills its own process; the second is the next process start.
                         for killed, marker, restarted in [('a_connectedProcessIsKilled', 'killed-while-connected', 'b_vpnReturnsWithoutTheUser'),
                                                           ('c_processWithoutTheServiceIsKilled', 'killed-without-service', 'd_vpnStaysDownWithoutItsService'),
@@ -469,25 +1130,46 @@ if args.case != 'native':
                                     raise RuntimeError('the process was not killed as planned')
                             if attempt(f'com.elarni.AndroidProcessDeathE2E#{killed}', kill):
                                 instrumentation(f'com.elarni.AndroidProcessDeathE2E#{restarted}', 1, peers)
+                        stage_timings.append(('vpn_death', time.monotonic() - death_start))
                 if len(failures) > failed_before:
                     # A TUIC request came back empty in CI six times, with no cause found. The failed test's message says
                     # when its request began; only the whole log covers that moment: later tests write its last lines.
                     lines = tuic_log.read_text(errors='replace').splitlines()
                     whole = any('tuic' in failure for failure in failures[failed_before:])
                     print(f"TUIC peer log, {'all' if whole else 'last 60 of'} {len(lines)} lines:\n" + '\n'.join(lines if whole else lines[-60:]), flush=True)
+            except BaseException:
+                vpn_exc = True
+                raise
             finally:
                 # An interrupted test must not leave a synthetic VPN active in the emulator.
-                shell('am', 'force-stop', 'com.elarni.debug')
-                for server in (http_peer, udp, proxy_http, proxy_udp): server.shutdown()
+                try:
+                    shell('am', 'force-stop', 'com.elarni.debug')
+                except Exception as stop_error:
+                    if not vpn_exc:
+                        raise
+                    print(f'Could not stop com.elarni.debug on {args.serial}: {stop_error}', file=sys.stderr, flush=True)
+                finally:
+                    for server in (http_peer, udp, proxy_http, proxy_udp):
+                        server.shutdown()
 for measurement in measurements:
     print('Measured: ' + measurement, flush=True)
 shard_note = f' (shard {shard_index + 1} of {shard_count})' if shard_count > 1 else ''
+child_total = time.monotonic() - child_start
+timing_parts = ' '.join(f'{label}={seconds:.1f}s' for label, seconds in stage_timings)
+print(f'Child timing ({args.serial}{shard_note}): {timing_parts} total={child_total:.1f}s renderer={guest_renderer}', flush=True)
+if args.avd:
+    print(f'Timing summary: build={f"{build_seconds:.1f}s" if build_seconds is not None else "skipped"} '
+          f'boot={f"{boot_seconds:.1f}s" if boot_seconds is not None else "0.0s"} '
+          f'tests={child_total:.1f}s total={time.monotonic() - RUN_START:.1f}s', flush=True)
 # Isolated reruns diagnose whether a suite failure is deterministic (FAILED) or order-dependent/flaky (FLAKY),
 # and scripts/flaky-report ranks FLAKY entries. Passing in isolation does not turn the suite green: any failure
 # in the suite fails the run so order-dependent regressions cannot be masked.
 if failures:
+    capture_child_failure(f'{len(failures)} failure(s)')
     print(f'Android acceptance failed on {name}{shard_note}:', flush=True)
     for failure in failures:
         print('  ' + failure, flush=True)
     raise SystemExit(1)
+if not _cleanup_all():
+    raise SystemExit('FAILED emulator cleanup')
 print(f'Android acceptance passed on {name}{shard_note}: ' + ', '.join(f'{name}={count}' for name, count in counts) + '; no test skips.', flush=True)
