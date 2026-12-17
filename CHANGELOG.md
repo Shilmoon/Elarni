@@ -12,6 +12,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   The runner checks guest readiness, records stage timings and failure diagnostics, rejects duplicate devices and
   reports a failure if it cannot stop an emulator it started.
 
+### Fixed
+
+- Automatic server switching: when every server of a group stops answering, each new attempt also checks one backup that failed a check moments ago, so a backup that comes back takes the traffic within seconds instead of after up to 16 s more.
+
 ## 0.7.1 - 2026-12-16
 
 ### Changed

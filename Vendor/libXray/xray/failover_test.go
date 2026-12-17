@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1096,6 +1097,183 @@ func TestFailoverLeavesAServerThatJustFailedAlone(t *testing.T) {
 	if status, _ := ReadFailover(); !status.Exhausted || status.Active != "b" || status.Switches != 1 {
 		t.Fatalf("a server that just failed took the traffic back: %+v", status)
 	}
+}
+
+// With no server that answers, each retry also asks a backup that only failed a probe, however
+// lately: one that comes back takes the traffic at the next retry. Found in a loopback bench with
+// the production timings: both servers went down, the second came back 10 s later, and the traffic
+// moved to it 16 s after that.
+func TestFailoverTakesABackupThatComesBackWhileNoServerAnswers(t *testing.T) {
+	timings := testFailoverTimings()
+	timings.cooldown, timings.revisit = time.Hour, time.Hour
+	c := startFailoverCore(t, timings)
+	c.a.silent.Store(true)
+	c.b.silent.Store(true)
+	go c.fetch("site.test", "/", time.Second)
+	waitFailover(t, "with no server left", func(status FailoverStatus) bool { return status.Exhausted })
+	back := time.Now()
+	c.b.silent.Store(false)
+	waitFailover(t, "after the backup came back", func(status FailoverStatus) bool { return status.Active == "b" && !status.Exhausted })
+	// The retry under way when it came back, or the next one: each retry asks the server in use first.
+	retries := 0
+	for _, at := range c.a.arrived() {
+		if at.After(back) {
+			retries++
+		}
+	}
+	if retries > 1 {
+		t.Fatalf("the backup took the traffic %d retries after it came back", retries)
+	}
+}
+
+// startFailoverGroup starts a core whose balancer holds servers, the first one in use, and a
+// selector over them that probes with page.
+func startFailoverGroup(t *testing.T, timings failoverTimings, page string, servers ...*failoverServer) {
+	t.Helper()
+	var outbounds []any
+	var members []string
+	for _, server := range servers {
+		outbounds = append(outbounds, map[string]any{"tag": server.name, "protocol": "freedom", "settings": map[string]any{"redirect": server.address}})
+		members = append(members, server.name)
+	}
+	raw, err := json.Marshal(map[string]any{"log": map[string]any{"loglevel": "none"}, "outbounds": outbounds,
+		"routing": map[string]any{"domainStrategy": "AsIs",
+			"rules":     []any{map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"}},
+			"balancers": []any{map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:" + members[0]}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := RunXrayFromJSON(string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = StopXray() })
+	if err := startFailover(FailoverSpec{Balancer: "elarni-failover", Members: members, Targets: []FailoverTarget{{URL: page}}}, timings); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// With more servers down, each retry asks the server in use and then one backup that failed a
+// probe, the one asked longest ago, so the backups take turns: a retry adds one handshake at most,
+// the selector's connections keep their spacing, and the waits between retries keep growing. A
+// censor freezes a name that gets a burst of handshakes.
+func TestFailoverAsksTheBackupsInTurnWhileNoServerAnswers(t *testing.T) {
+	timings := testFailoverTimings()
+	timings.idle, timings.spacing, timings.cooldown, timings.revisit = 100*time.Millisecond, 50*time.Millisecond, time.Hour, time.Hour
+	timings.retries = []time.Duration{100 * time.Millisecond, 200 * time.Millisecond, 400 * time.Millisecond}
+	servers := map[string]*failoverServer{}
+	var group []*failoverServer
+	for _, name := range []string{"a", "b", "c", "d"} {
+		servers[name] = newFailoverServer(t, name)
+		group = append(group, servers[name])
+	}
+	// Each probe fails at once: the server takes its connection and closes it.
+	startFailoverGroup(t, timings, "http://probe.test/drop", group...)
+	waitFailover(t, "with no server left", func(status FailoverStatus) bool { return status.Exhausted })
+	// The first round asks each backup once; then b, c, d and b again.
+	deadline := time.Now().Add(10 * time.Second)
+	for len(servers["b"].arrived()) < 3 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the backups were not asked in turn: b %d, c %d, d %d connections",
+				len(servers["b"].arrived()), len(servers["c"].arrived()), len(servers["d"].arrived()))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	type arrival struct {
+		server string
+		at     time.Time
+	}
+	var timeline []arrival
+	// The backups first: a retry asks the server in use before its backup.
+	for _, name := range []string{"b", "c", "d", "a"} {
+		for _, at := range servers[name].arrived() {
+			timeline = append(timeline, arrival{name, at})
+		}
+	}
+	slices.SortFunc(timeline, func(x, y arrival) int { return x.at.Compare(y.at) })
+	first := servers["d"].arrived()[0]
+	backups, retries, since := "", 0, 1
+	for i, arrival := range timeline {
+		if i > 0 && arrival.at.Sub(timeline[i-1].at) < timings.spacing/2 {
+			t.Fatalf("connections %d and %d came %v apart: %v", i, i+1, arrival.at.Sub(timeline[i-1].at), timeline)
+		}
+		if !arrival.at.After(first) {
+			continue
+		}
+		if arrival.server == "a" {
+			// The retry waits its step after the last probe of the round before it.
+			if step := timings.retries[min(retries, len(timings.retries)-1)]; arrival.at.Sub(timeline[i-1].at) < step {
+				t.Fatalf("retry %d came %v after the round before it, its step is %v", retries+1, arrival.at.Sub(timeline[i-1].at), step)
+			}
+			retries, since = retries+1, 0
+			continue
+		}
+		if since++; since > 1 {
+			t.Fatalf("a retry asked more than one backup: %v", timeline)
+		}
+		backups += arrival.server
+	}
+	if len(backups) < 4 || !strings.HasPrefix("bcdbcdbcd", backups) {
+		t.Fatalf("the backups were asked %q over %d retries", backups, retries)
+	}
+}
+
+// A backup whose transfers stalled passes small probes and is not asked before its revisit while
+// no server answers, nor is the server the traffic left, which is asked at its revisit; a reserve
+// policy asks each server at each retry, as before.
+func TestFailoverAsksNoOtherServerEarlyWhileNoServerAnswers(t *testing.T) {
+	timings := testFailoverTimings()
+	timings.cooldown, timings.revisit = time.Hour, time.Hour
+	t.Run("stalled", func(t *testing.T) {
+		c := newFailoverCore(t)
+		c.b.frozen.Store(200)
+		c.start(timings, true)
+		c.a.refuse()
+		_ = c.fetch("site.test", "/", 2*time.Second)
+		waitFailover(t, "with a backup that freezes", func(status FailoverStatus) bool { return status.Exhausted })
+		asked := c.b.accepted.Load()
+		// Several retries go by.
+		time.Sleep(500 * time.Millisecond)
+		if status, _ := ReadFailover(); !status.Exhausted || status.Members[1].Reason != "stalled" || c.b.accepted.Load() != asked {
+			t.Fatalf("with a backup that freezes: %+v, %d more connections", status, c.b.accepted.Load()-asked)
+		}
+	})
+	t.Run("carried the traffic", func(t *testing.T) {
+		timings := timings
+		timings.idle = 100 * time.Millisecond
+		c := startFailoverCore(t, timings)
+		c.a.silent.Store(true)
+		waitFailover(t, "after the first server failed its probes", func(status FailoverStatus) bool { return status.Active == "b" })
+		c.a.silent.Store(false)
+		c.b.silent.Store(true)
+		waitFailover(t, "with no server left", func(status FailoverStatus) bool { return status.Exhausted })
+		asked := c.a.accepted.Load()
+		time.Sleep(time.Second)
+		if status, _ := ReadFailover(); !status.Exhausted || status.Active != "b" || status.Members[0].Reason != "probe" || c.a.accepted.Load() != asked {
+			t.Fatalf("the server the traffic left was asked early: %+v, %d more connections", status, c.a.accepted.Load()-asked)
+		}
+	})
+	t.Run("reserve policy", func(t *testing.T) {
+		c := newReserveCore(t)
+		c.quiet("a", "b", "r", "s")
+		reserve := reserveTimings()
+		reserve.cooldown, reserve.revisit = time.Hour, time.Hour
+		c.start(reserve)
+		deadline := time.Now().Add(10 * time.Second)
+		for len(c.a.arrived()) < 3 {
+			if time.Now().After(deadline) {
+				t.Fatalf("no retries: %d connections to the server in use", len(c.a.arrived()))
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		// Each retry asks the server in use, then b, r and s once each.
+		b, r, s := len(c.b.arrived()), len(c.r.arrived()), len(c.s.arrived())
+		a := len(c.a.arrived())
+		for _, n := range []int{b, r, s} {
+			if n < a-1 || n > a {
+				t.Fatalf("over %d rounds the other servers were asked b %d, r %d, s %d times", a, b, r, s)
+			}
+		}
+	})
 }
 
 // lostQueries is the path of a DNS client whose queries get no answer; ids are those of the
