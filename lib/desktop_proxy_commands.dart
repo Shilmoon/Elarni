@@ -1826,6 +1826,9 @@ extension _ProxyCommands on DesktopProxy {
             'groups': candidate.policyGroupsSnapshot(),
           };
         case 'selectPolicyMember':
+          if (!_policyGroupsEnabled) {
+            throw desktopError('policy_runtime_unsupported');
+          }
           final groupId = args['id'] ?? args['groupId'];
           final memberId = args['memberId'];
           if (groupId is! String ||
@@ -1833,10 +1836,6 @@ extension _ProxyCommands on DesktopProxy {
               memberId is! String ||
               memberId.isEmpty) {
             throw desktopError('policy_invalid');
-          }
-          if (!_policyGroupsEnabled &&
-              !candidate.policyGroups.any((g) => g['id'] == groupId)) {
-            throw desktopError('policy_runtime_unsupported');
           }
           final group = candidate.selectPolicyMember(groupId, memberId);
           policyMutationResult = {

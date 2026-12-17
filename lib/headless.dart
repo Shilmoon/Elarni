@@ -370,7 +370,11 @@ final class HeadlessControl {
         }
         final id = _requireToken(args, 'id', alias: 'groupId');
         final memberId = _requireToken(args, 'memberId');
-        final resolvedRev = _requireExpectedRevision(args, alias: 'revision');
+        final resolvedRev = _requireExpectedRevision(args);
+        if (args.containsKey('revision') && args['revision'] != null) {
+          final revAlias = _optionalNonNegativeInt(args, 'revision');
+          if (revAlias != resolvedRev) throw desktopError('policy_invalid');
+        }
         final liveRev = _optionalNonNegativeInt(args, 'expectedLiveRevision');
         final groupGen = _optionalNonNegativeInt(args, 'expectedGroupGeneration');
         final session = _optionalToken(args, 'session');
@@ -1065,10 +1069,12 @@ String headlessFailureCode(Object error, {required bool daemon}) {
       : 'operation_failed';
 }
 
+final _stableHeadlessNoticeCode = RegExp(r'^[A-Za-z][A-Za-z0-9_]{0,63}$');
+
 /// What the window would show goes to the service log instead, one line each:
-/// `notice: <code>` for each of [control]'s notices, as codes because the
-/// daemon has no translations, and `state: <state>` when the connection state
-/// read after one differs from the last, starting at [state].
+/// `notice: <code>` for each of [control]'s stable notice codes (localized UI
+/// prose never leaves the daemon), and `state: <state>` when the connection
+/// state read after one differs from the last, starting at [state].
 void logHeadlessNotices(
   TunnelControl control,
   DesktopRequest invoke,
@@ -1080,31 +1086,62 @@ void logHeadlessNotices(
   var shown = state;
   var wasDiverged = diverged;
   var lastRepairs = pendingRepairs;
+  var checking = false;
+  var checkAgain = false;
+
+  void checkState() {
+    if (checking) {
+      checkAgain = true;
+      return;
+    }
+    checking = true;
+    invoke('state', {}).then(
+      (value) {
+        final current = value['state'];
+        if (current is String && current != shown) {
+          log('state: ${shown = current}');
+        }
+        final nowDiverged =
+            value['usingPreviousConfig'] == true ||
+            value['runningSnapshotDiverged'] == true;
+        if (nowDiverged && !wasDiverged) {
+          log('notice: using_previous_config');
+        }
+        wasDiverged = nowDiverged;
+        final repairs = value['policyRepairCount'] is int
+            ? value['policyRepairCount']! as int
+            : 0;
+        if (repairs > lastRepairs) {
+          log('notice: policy_repair_pending');
+        }
+        lastRepairs = repairs;
+      },
+      onError: (Object _) {},
+    ).whenComplete(() {
+      checking = false;
+      if (checkAgain) {
+        checkAgain = false;
+        checkState();
+      }
+    });
+  }
+
   if (wasDiverged) log('notice: using_previous_config');
   if (lastRepairs > 0) log('notice: policy_repair_pending');
   control.setImportListener((code) {
-    if (code != null) log('notice: $code');
-    // A catalog change (no code) can also be a connect or a failover.
-    invoke('state', {}).then((value) {
-      final current = value['state'];
-      if (current is String && current != shown)
-        log('state: ${shown = current}');
-      final nowDiverged =
-          value['usingPreviousConfig'] == true ||
-          value['runningSnapshotDiverged'] == true;
-      if (nowDiverged && !wasDiverged) {
-        log('notice: using_previous_config');
+    if (code != null) {
+      for (final rawLine in code.split('\n')) {
+        final line = rawLine.trim();
+        if (_stableHeadlessNoticeCode.hasMatch(line)) {
+          log('notice: $line');
+        }
       }
-      wasDiverged = nowDiverged;
-      final repairs = value['policyRepairCount'] is int
-          ? value['policyRepairCount']! as int
-          : 0;
-      if (repairs > lastRepairs) {
-        log('notice: policy_repair_pending');
-      }
-      lastRepairs = repairs;
-    }, onError: (Object _) {});
+    }
+    // A catalog change (no code) or localized UI notice can still signal a
+    // connect, failover, or policy repair transition.
+    checkState();
   });
+  control.setStateListener(checkState);
 }
 
 /// Reads initial daemon state and attaches [logHeadlessNotices] consistently

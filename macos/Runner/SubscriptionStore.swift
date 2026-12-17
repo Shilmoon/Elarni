@@ -4605,6 +4605,9 @@ final class SubscriptionStore {
     memberID: String,
     expectedRevision: UInt64?
   ) throws -> (revision: UInt64, group: PolicyGroup, groups: [PolicyGroup]) {
+    guard trustedPolicyGroupsEnabled else {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "policyGroupsDisabled"))
+    }
     guard transaction == nil, !publicationRecoveryRequired, !runtimeReconciliationRequired else {
       throw SubscriptionError.invalidState
     }
@@ -4613,9 +4616,6 @@ final class SubscriptionStore {
     }
     var groups = routing.policyGroupsSnapshot()
     guard let idx = groups.firstIndex(where: { $0.id == groupID }) else {
-      if !trustedPolicyGroupsEnabled {
-        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "policyGroupsDisabled"))
-      }
       throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid", reason: "groupNotFound"))
     }
     guard groups[idx].strategy == .select else {

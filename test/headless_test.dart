@@ -2577,6 +2577,175 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
             final listed = await runCli(dart, socketPath, ['groups', 'list']);
             expect(listed.code, 0);
             expect(catalogMap(listed.body['data'])['groups'], isEmpty);
+
+            // R2 #1: Default release-disabled proxy MUST also reject selectPolicyMember on an
+            // existing v2 catalog group with zero writes and unchanged selection/revision.
+            final prepV2 = DesktopCatalog(
+              copyCatalog(baseCatalog()),
+              (_, _) async => {},
+              realDomain,
+            );
+            final createdGroup = prepV2.createPolicyGroup(
+              name: 'Preexisting Group',
+              strategy: 'select',
+              members: [
+                {'id': 'mA', 'server': {'subscriptionId': 's1', 'nodeId': 'nA'}},
+                {'id': 'mB', 'server': {'subscriptionId': 's1', 'nodeId': 'nB'}},
+              ],
+              selectedMemberId: 'mA',
+            );
+            final preGroupId = createdGroup['id']! as String;
+            final preRev = prepV2.revision;
+            final savedV2 = <CatalogMap>[];
+            final v2Socket = '${temp.path}/private/control-v2-gate';
+            final disabledV2Proxy = buildProxy(
+              copyCatalog(prepV2.data),
+              unattended: true,
+              onSaveCatalog: savedV2.add,
+            );
+            addTearDown(disabledV2Proxy.dispose);
+            final v2Server = await HeadlessServer.bind(
+              v2Socket,
+              HeadlessControl(disabledV2Proxy.request, unattended: true).request,
+            );
+            addTearDown(v2Server.close);
+
+            final deniedSelect = await runCli(
+              dart,
+              v2Socket,
+              ['call', 'selectPolicyMember', '-'],
+              stdinJson: jsonEncode({
+                'id': preGroupId,
+                'memberId': 'mB',
+                'expectedRevision': preRev,
+              }),
+            );
+            expect(deniedSelect.code, 1);
+            expect(deniedSelect.body, {
+              'success': false,
+              'error': 'policy_runtime_unsupported',
+            });
+            expect(savedV2, isEmpty);
+            final checkGroup = await runCli(dart, v2Socket, ['groups', 'show', preGroupId]);
+            expect(checkGroup.code, 0);
+            expect(catalogMap(checkGroup.body['data'])['revision'], preRev);
+            expect(
+              catalogMap(catalogMap(checkGroup.body['data'])['group'])['selectedMemberId'],
+              'mA',
+            );
+
+            // R2 #2: Even with policyGroupsEnabled: true, structured `call selectPolicyMember`
+            // must NOT accept `revision` as a substitute for omitted or null `expectedRevision`.
+            final enabledSocket = '${temp.path}/private/control-v2-enabled';
+            final enabledV2Proxy = buildProxy(
+              copyCatalog(prepV2.data),
+              unattended: true,
+              policyGroupsEnabled: true,
+            );
+            addTearDown(enabledV2Proxy.dispose);
+            final enabledServer = await HeadlessServer.bind(
+              enabledSocket,
+              HeadlessControl(enabledV2Proxy.request, unattended: true).request,
+            );
+            addTearDown(enabledServer.close);
+
+            for (final badPayload in [
+              {'id': preGroupId, 'memberId': 'mB', 'revision': preRev},
+              {
+                'id': preGroupId,
+                'memberId': 'mB',
+                'expectedRevision': null,
+                'revision': preRev,
+              },
+            ]) {
+              final rejected = await runCli(
+                dart,
+                enabledSocket,
+                ['call', 'selectPolicyMember', '-'],
+                stdinJson: jsonEncode(badPayload),
+              );
+              expect(rejected.code, 1);
+              expect(rejected.body['error'], 'policy_revision_conflict');
+            }
+            final afterRejected = await runCli(dart, enabledSocket, ['groups', 'show', preGroupId]);
+            expect(afterRejected.code, 0);
+            expect(catalogMap(afterRejected.body['data'])['revision'], preRev);
+            expect(
+              catalogMap(catalogMap(afterRejected.body['data'])['group'])['selectedMemberId'],
+              'mA',
+            );
+          },
+        );
+
+        test(
+          'headless daemon notices suppress localized UI prose and react to both import and state transitions',
+          () async {
+            void Function(String?)? importListener;
+            void Function()? stateListener;
+            var currentState = <String, Object?>{
+              'state': 'connected',
+              'usingPreviousConfig': false,
+              'runningSnapshotDiverged': false,
+              'policyRepairCount': 0,
+            };
+            final control = NativeTunnelControl(
+              invoke: (method, _) async => currentState,
+              importListener: (listener) => importListener = listener,
+              stateListener: (listener) => stateListener = listener,
+            );
+            final lines = <String>[];
+            await attachHeadlessDaemonNotices(
+              control,
+              (method, args) async => currentState,
+              lines.add,
+            );
+            expect(lines, isEmpty);
+
+            // Localized macOS notification text containing server/subscription names must NEVER be printed,
+            // while the underlying repair transition still emits stable daemon notice codes.
+            currentState = {
+              'state': 'connected',
+              'usingPreviousConfig': true,
+              'runningSnapshotDiverged': true,
+              'policyRepairCount': 1,
+            };
+            importListener?.call(
+              'SecretExitA is gone from PrivateSub. Connected to SecretExitB.',
+            );
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+            expect(
+              lines,
+              [
+                'notice: using_previous_config',
+                'notice: policy_repair_pending',
+              ],
+            );
+            expect(
+              lines.join('\n'),
+              isNot(anyOf(contains('SecretExitA'), contains('PrivateSub'), contains('SecretExitB'))),
+            );
+
+            // A stateChanged notification without an import callback also detects new repairs & state changes.
+            currentState = {
+              'state': 'disconnected',
+              'usingPreviousConfig': true,
+              'runningSnapshotDiverged': true,
+              'policyRepairCount': 2,
+            };
+            stateListener?.call();
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+            expect(
+              lines.skip(2).toList(),
+              [
+                'state: disconnected',
+                'notice: policy_repair_pending',
+              ],
+            );
+
+            // Stable snake_case codes still pass through cleanly.
+            importListener?.call('per_app_target_unresolved');
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+            expect(lines, contains('notice: per_app_target_unresolved'));
           },
         );
       },

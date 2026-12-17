@@ -775,6 +775,7 @@ final class TunnelMethodChannel {
               self.policyRepairStatus.blockedGroups = repairs.blockedGroups
               self.policyRepairStatus.emptyGroups = repairs.emptyGroups
               self.policyRepairStatus.pendingCatalogRevision = store.coordinatedRevision
+              self.channel.invokeMethod("subscriptionsChanged", arguments: nil)
               result(reply)
             case "routingPolicyBudget":
               var arguments = try Self.arguments(call)
@@ -1686,6 +1687,9 @@ final class TunnelMethodChannel {
   @MainActor
   func selectPolicyMember(_ arguments: [String: Any]) async throws -> [String: Any] {
     let store = try subscriptionStore()
+    guard store.trustedPolicyGroupsEnabled else {
+      throw PolicyLiveControlError.code("policy_runtime_unsupported")
+    }
     let selected = try? await loadManager()
     let connectedSession = (selected.map { [.connected, .reasserting].contains($0.connection.status) } == true)
       ? (selected?.connection as? NETunnelProviderSession)
@@ -1694,7 +1698,12 @@ final class TunnelMethodChannel {
     var normalizedArgs = arguments
     let isHeadlessSelect = normalizedArgs.removeValue(forKey: "headless") as? Bool == true
     if isHeadlessSelect {
-      _ = try Self.strictRequiredRevision(normalizedArgs["expectedRevision"], alias: normalizedArgs["revision"])
+      let requiredCatRev = try Self.strictRequiredRevision(normalizedArgs["expectedRevision"])
+      if let rawAlias = normalizedArgs["revision"], !(rawAlias is NSNull) {
+        guard let aliasRev = Self.strictUInt64(rawAlias), aliasRev == requiredCatRev else {
+          throw PolicyLiveControlError.code("policy_invalid")
+        }
+      }
     }
     var separateCatalogRevision: UInt64? = nil
     if let rawLiveRev = normalizedArgs.removeValue(forKey: "expectedLiveRevision"), !(rawLiveRev is NSNull) {
@@ -3302,6 +3311,9 @@ final class TunnelMethodChannel {
         stoppedIntent = true
       }
       try store.finishPublication(candidate)
+      let previousUsingPrevious = policyRepairStatus.usingPreviousConfig
+      let previousDiverged = policyRepairStatus.runningSnapshotDiverged
+      let previousRepairs = policyRepairStatus.affectedCount
       if policyRepairKeptPrevious {
         policyRepairStatus = PolicyRepairStatus(
           usingPreviousConfig: true,
@@ -3329,6 +3341,13 @@ final class TunnelMethodChannel {
         policyRepairStatus.unavailableRules = repairsAfter.unavailableRules
         policyRepairStatus.blockedGroups = repairsAfter.blockedGroups
         policyRepairStatus.emptyGroups = repairsAfter.emptyGroups
+      }
+      if policyRepairStatus.usingPreviousConfig != previousUsingPrevious
+        || policyRepairStatus.runningSnapshotDiverged != previousDiverged
+        || policyRepairStatus.affectedCount != previousRepairs
+        || policyRepairKeptPrevious
+        || repairsAfter.hasRepairs {
+        channel.invokeMethod("subscriptionsChanged", arguments: nil)
       }
     } catch {
       // Restore durable state even when Stop cancelled this operation. Mark reconciliation pending

@@ -7242,12 +7242,14 @@ struct NativeControlChecks {
 
     // Refresh drops the policy target server while connected under Strict kill switch!
     keychain.values["subscription.\(subID).source"] = Data(vlessPrimary.utf8)
+    let subscriptionsChangedBeforeRefresh = messenger.subscriptionsChangedCount
     let refreshReply = try await messenger.call("refreshSubscription", arguments: ["id": subID])
 
     let repairState = try await messenger.call("policyRepairState")
     let stateReply = try await messenger.call("state")
     guard session.switches == 0, session.starts == 0, session.stops == 0,
           keychain.values[targetRef] != nil,
+          messenger.subscriptionsChangedCount > subscriptionsChangedBeforeRefresh,
           repairState["usingPreviousConfig"] as? Bool == true,
           repairState["runningSnapshotDiverged"] as? Bool == true,
           repairState["divergenceReason"] as? String == "policy_repair_required",
@@ -7607,6 +7609,8 @@ struct NativeControlChecks {
       ("deletePolicyGroup", ["id": groupID]),
       ("updateRoutingPolicy", ["id": profileID, "policy": ["version": 1, "rules": [["kind": "builtin", "action": "block"], ["kind": "builtin", "action": "proxy"], ["kind": "builtin", "action": "direct"]]]]),
       ("selectPolicyMember", ["id": groupID, "memberId": "m-a", "headless": true]),
+      ("selectPolicyMember", ["id": groupID, "memberId": "m-a", "revision": store.coordinatedRevision, "headless": true]),
+      ("selectPolicyMember", ["id": groupID, "memberId": "m-a", "expectedRevision": NSNull(), "revision": store.coordinatedRevision, "headless": true]),
       ("confirmRoutingTarget", ["locator": ["kind": "groupMember", "groupId": groupID, "memberId": "m-a"], "candidateServer": ["subscriptionId": subID, "nodeId": nodeA], "candidateIdentityDigest": String(repeating: "a", count: 64), "decision": ["kind": "acceptCandidate"]]),
     ] as [(String, [String: Any])] {
       do {
@@ -7835,6 +7839,58 @@ struct NativeControlChecks {
           batchStore.coordinatedRevision == revBeforeBatch + 1,
           batchStore.routing.pendingIdentityChangeDetails(forProfileID: batchProfID).isEmpty else {
       throw Failure(message: "valid atomic confirmRoutingTarget batch failed: \(batchConfirmed)")
+    }
+    // 13. R2 #1 sibling: Reopening an existing v2 catalog with release-default policyGroupsEnabled=false
+    // must reject selectPolicyMember on existing groups with policy_runtime_unsupported.
+    let disabledDir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-pr35e-disabled-sel-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: disabledDir) }
+    let (seedStore, seedKeychain) = try keychainStore(disabledDir, group: "TEST.com.elarni.pr35e-disabled-sel", policyGroupsEnabled: true)
+    let seedSub = try await seedStore.registerProfiles(
+      "vless://11111111-1111-4000-8000-000000000041@198.51.100.91:443?encryption=none&security=tls&sni=d1.example.invalid&type=tcp#DisA\n" +
+      "vless://11111111-1111-4000-8000-000000000042@198.51.100.92:443?encryption=none&security=tls&sni=d2.example.invalid&type=tcp#DisB"
+    )
+    _ = try await seedStore.refresh(id: seedSub)
+    let seedNodes = ((seedStore.snapshot()["subscriptions"] as? [[String: Any]])?
+      .first(where: { $0["id"] as? String == seedSub })?["nodes"] as? [[String: Any]] ?? [])
+      .compactMap { $0["id"] as? String }
+    _ = try seedStore.savePolicyGroup(
+      PolicyGroup(
+        id: "g-disabled-sel",
+        name: "DisabledSelect",
+        strategy: .select,
+        members: [
+          PolicyGroupMember(id: "m1", server: PolicyServerRef(subscriptionId: seedSub, nodeId: seedNodes[0])),
+          PolicyGroupMember(id: "m2", server: PolicyServerRef(subscriptionId: seedSub, nodeId: seedNodes[1])),
+        ],
+        selectedMemberId: "m1"
+      ),
+      expectedRevision: seedStore.coordinatedRevision
+    )
+    let revBeforeDisabledSelect = seedStore.coordinatedRevision
+    let (disabledStore, _) = try keychainStore(
+      disabledDir,
+      group: "TEST.com.elarni.pr35e-disabled-sel",
+      keychain: seedKeychain,
+      policyGroupsEnabled: false
+    )
+    let disabledMessenger = ControlMessenger()
+    let disabledController = TunnelMethodChannel(messenger: disabledMessenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { disabledStore }, loadPreferences: { [] })
+    defer { withExtendedLifetime(disabledController) {} }
+    do {
+      _ = try await disabledMessenger.call("selectPolicyMember", arguments: [
+        "id": "g-disabled-sel",
+        "memberId": "m2",
+        "expectedRevision": revBeforeDisabledSelect,
+        "headless": true,
+      ])
+      throw Failure(message: "disabled policyGroupsEnabled accepted selectPolicyMember on existing v2 group")
+    } catch {
+      guard disabledMessenger.lastError?.code == "policy_runtime_unsupported",
+            disabledStore.coordinatedRevision == revBeforeDisabledSelect,
+            disabledStore.routing.policyGroupsSnapshot().first(where: { $0.id == "g-disabled-sel" })?.selectedMemberId == "m1" else {
+        throw Failure(message: "disabled selectPolicyMember gave \(disabledMessenger.lastError?.code ?? "nil")")
+      }
     }
     print("PASS macOS PR 35E channel parity: groups CRUD/show/impact, validate, catalog explain/path guard, safe export, resolution, atomic confirm, and live guards")
   }
