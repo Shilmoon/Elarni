@@ -88,9 +88,13 @@ by deterministic CI or simulator runs alone:
   on an elevated Windows host (Wintun, WFP, UAC, split VPN coexistence).
 - **Root Linux VPN and headless service suites:** `sudo python3 scripts/check-linux-vpn --case policy-fixed --case policy-ipc`
   and `scripts/check-headless` on a disposable Linux test host.
-- **Android emulator / physical device VPN E2E:** `scripts/check-android` running
-  `AndroidVpnE2E#policyRoutingReleaseCheckpointAndRollbackQualification` and
-  `policySelectSwitchesLiveWithoutVpnInterfaceRecreationAndDeniedProtectFailsProbe` (including Doze, network handoff, lockdown, and UID overlap).
+- **Android emulator / physical device VPN E2E:** `scripts/check-android` runs the base
+  `com.elarni.AndroidVpnE2E` suite; run `com.elarni.AndroidPolicyEngineE2E` (defined in
+  `android/app/src/androidTest/java/com/elarni/AndroidVpnE2E.kt`) via instrumentation
+  (`-e class com.elarni.AndroidPolicyEngineE2E`) to execute
+  `AndroidPolicyEngineE2E#policyRoutingReleaseCheckpointAndRollbackQualification` and
+  `AndroidPolicyEngineE2E#policySelectSwitchesLiveWithoutVpnInterfaceRecreationAndDeniedProtectFailsProbe`
+  (including Doze, network handoff, lockdown, and UID overlap).
 - **Split-VPN coexistence under policy routing:** running beside another VPN (Tailscale, WireGuard,
   OpenVPN) on macOS, iOS, and Android; see [OTHER_VPNS.md](OTHER_VPNS.md).
 

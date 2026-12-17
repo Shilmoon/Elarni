@@ -549,36 +549,39 @@ def isolated_main(core, selected, protocol='vless'):
                     policy_caps = cap_owner.request('policyCapabilities', {})
                 finally:
                     cap_owner.close()
-                assert policy_caps.get('manifest') == 1 and policy_caps.get('reload') == 1 and policy_caps.get('dns') == 1, \
-                    'Unexpected policyCapabilities for fixed qualification: ' + json.dumps(policy_caps)
-                # Verify fixed-only builds reject a real group-bearing manifest with policy_runtime_unsupported.
-                if policy_caps.get('selection', 0) == 0:
-                    assert policy_caps.get('clashGroupImport') == 0, 'Fixed build must keep clashGroupImport closed: ' + json.dumps(policy_caps)
-                    grp_cfg = copy.deepcopy(config)
-                    g0 = copy.deepcopy(grp_cfg['outbounds'][0]); g0['tag'] = 'elarni-policy-s0'
-                    g1 = {'tag': 'elarni-policy-s1', 'protocol': 'vless', 'settings': {'vnext': [{'address': PEER4, 'port': 18084, 'users': [{'id': USER_ID, 'encryption': 'none'}]}]}}
-                    grp_cfg['outbounds'].extend([g0, g1, {'tag': 'elarni-policy-block', 'protocol': 'blackhole', 'settings': {'response': {'type': 'none'}}}])
-                    grp_cfg['routing'] = {
-                        'balancers': [{'tag': 'elarni-policy-g0', 'selector': ['elarni-exact:elarni-policy-block']}],
-                        'rules': [{'type': 'field', 'ip': [TARGET4 + '/32'], 'balancerTag': 'elarni-policy-g0', 'ruleTag': 'elarni-policy-r0'}],
-                    }
-                    grp_cfg['elarniPolicy'] = {'version': 1, 'revision': 1, 'blockTag': 'elarni-policy-block'}
-                    grp_text = json.dumps(grp_cfg)
-                    grp_manifest = {
-                        'version': 1, 'revision': 1,
-                        'configDigest': hashlib.sha256(grp_text.encode('utf-8')).hexdigest(),
-                        'blockTag': 'elarni-policy-block', 'requiresDefaultProxy': True,
-                        'groups': [{'slot': 0, 'balancer': 'elarni-policy-g0', 'strategy': 'select', 'selected': 0,
-                            'members': [{'slot': 0, 'tag': 'elarni-policy-s0', 'prepared': True}, {'slot': 1, 'tag': 'elarni-policy-s1', 'prepared': True}]}],
-                        'rules': [{'slot': 0, 'tags': ['elarni-policy-r0'], 'group': 0}],
-                        'owners': [{'tag': 'elarni-policy-s0', 'group': 0, 'member': 0}, {'tag': 'elarni-policy-s1', 'group': 0, 'member': 1}],
-                    }
-                    refuse_owner = Core(core); owners.append(refuse_owner)
-                    try:
-                        refuse_owner.request('runVPN', {'configJSON': grp_text, 'policyManifest': grp_manifest, 'routePolicy': routes, 'reuseSession': True, 'streamMetrics': True, 'memoryLimitMB': 64},
-                            success=False, expected_error='policy_runtime_unsupported')
-                    finally:
-                        refuse_owner.close()
+                assert (
+                    policy_caps.get('manifest') == 1
+                    and policy_caps.get('selection') == 0
+                    and policy_caps.get('reload') == 1
+                    and policy_caps.get('dns') == 1
+                    and policy_caps.get('clashGroupImport') == 0
+                ), 'policy-fixed requires a fixed-only core (manifest=1, selection=0, reload=1, dns=1, clashGroupImport=0): ' + json.dumps(policy_caps)
+                # Unconditionally verify fixed-only builds reject a real group-bearing manifest with policy_runtime_unsupported.
+                grp_cfg = copy.deepcopy(config)
+                g0 = copy.deepcopy(grp_cfg['outbounds'][0]); g0['tag'] = 'elarni-policy-s0'
+                g1 = {'tag': 'elarni-policy-s1', 'protocol': 'vless', 'settings': {'vnext': [{'address': PEER4, 'port': 18084, 'users': [{'id': USER_ID, 'encryption': 'none'}]}]}}
+                grp_cfg['outbounds'].extend([g0, g1, {'tag': 'elarni-policy-block', 'protocol': 'blackhole', 'settings': {'response': {'type': 'none'}}}])
+                grp_cfg['routing'] = {
+                    'balancers': [{'tag': 'elarni-policy-g0', 'selector': ['elarni-exact:elarni-policy-block']}],
+                    'rules': [{'type': 'field', 'ip': [TARGET4 + '/32'], 'balancerTag': 'elarni-policy-g0', 'ruleTag': 'elarni-policy-r0'}],
+                }
+                grp_cfg['elarniPolicy'] = {'version': 1, 'revision': 1, 'blockTag': 'elarni-policy-block'}
+                grp_text = json.dumps(grp_cfg)
+                grp_manifest = {
+                    'version': 1, 'revision': 1,
+                    'configDigest': hashlib.sha256(grp_text.encode('utf-8')).hexdigest(),
+                    'blockTag': 'elarni-policy-block', 'requiresDefaultProxy': True,
+                    'groups': [{'slot': 0, 'balancer': 'elarni-policy-g0', 'strategy': 'select', 'selected': 0,
+                        'members': [{'slot': 0, 'tag': 'elarni-policy-s0', 'prepared': True}, {'slot': 1, 'tag': 'elarni-policy-s1', 'prepared': True}]}],
+                    'rules': [{'slot': 0, 'tags': ['elarni-policy-r0'], 'group': 0}],
+                    'owners': [{'tag': 'elarni-policy-s0', 'group': 0, 'member': 0}, {'tag': 'elarni-policy-s1', 'group': 0, 'member': 1}],
+                }
+                refuse_owner = Core(core); owners.append(refuse_owner)
+                try:
+                    refuse_owner.request('runVPN', {'configJSON': grp_text, 'policyManifest': grp_manifest, 'routePolicy': routes, 'reuseSession': True, 'streamMetrics': True, 'memoryLimitMB': 64},
+                        success=False, expected_error='policy_runtime_unsupported')
+                finally:
+                    refuse_owner.close()
                 cfg = copy.deepcopy(config)
                 # Distinct observable VLESS exit on PEER4:18084 -> FixedHandler (X-Elarni-Path: fixed + FIXED_BODY + counts['fixedHTTP']).
                 fixed_out = {'tag': 'elarni-policy-fixed-a', 'protocol': 'vless', 'settings': {'vnext': [{'address': PEER4, 'port': 18084, 'users': [{'id': USER_ID, 'encryption': 'none'}]}]}}

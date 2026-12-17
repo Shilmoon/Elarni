@@ -329,7 +329,7 @@ final class IOSAppModel {
   @ObservationIgnored private let releaseCheckpoint: ApplePolicyReleaseCheckpoint?
   /// Negotiated automatic Clash group import version reported by the active iOS PacketTunnel extension
   /// (`0` until verified >= 1 from a live extension `policyCapabilities` reply; never hardcoded to 1).
-  @ObservationIgnored private var negotiatedExtensionGroupImportVersion: Int = 0
+  @ObservationIgnored private(set) var negotiatedExtensionGroupImportVersion: Int = 0
 
   /// `watchesNetworkPath: false` leaves the system path monitors off, so a test feeds `applyPhysicalPath` alone.
   init(storageDirectory: URL? = nil, userDefaults: UserDefaults? = nil, watchesNetworkPath: Bool = true,
@@ -492,7 +492,7 @@ final class IOSAppModel {
         } else {
           coreCap = 0
         }
-        let helperCap = self?.negotiatedExtensionGroupImportVersion ?? 0
+        let helperCap = (self?.vpn.connected == true) ? (self?.negotiatedExtensionGroupImportVersion ?? 0) : 0
         let effective = ApplePolicyCapabilities.intersect(
           checkpoint: checkpoint,
           host: checkpoint.policyGroupImportVersion,
@@ -4136,6 +4136,7 @@ final class IOSAppModel {
     policyReplayCatalogRevisions.removeAll()
     livePolicySnapshot = nil
     livePolicyError = nil
+    negotiatedExtensionGroupImportVersion = 0
     runningPolicyPlanData = nil
     acknowledgedLiveRoutingRevision = nil
     policyRepairStatus.usingPreviousConfig = false
@@ -4252,15 +4253,22 @@ final class IOSAppModel {
     } else if vpn.provider["policyCapabilities"] != nil {
       negotiatedExtensionGroupImportVersion = 0
     } else {
+      let capEpoch = livePolicySessionEpoch
+      let expectedSession = livePolicySnapshot?.session
       Task { @MainActor [weak self] in
-        guard let self, self.vpn.connected else { return }
+        guard let self, self.vpn.connected, self.hasActiveLivePolicyContext,
+              self.livePolicySessionEpoch == capEpoch else { return }
         if let reply = try? await self.vpn.policyCapabilities(),
+           self.vpn.connected,
+           self.hasActiveLivePolicyContext,
+           self.livePolicySessionEpoch == capEpoch,
+           (expectedSession == nil || self.livePolicySnapshot?.session == expectedSession),
            reply["code"] as? String == "ok",
            let caps = reply["capabilities"] as? [String: Any],
            (caps["manifest"] as? Int) == 1,
            let extCap = caps["clashGroupImport"] as? Int {
           self.negotiatedExtensionGroupImportVersion = max(0, min(1, extCap))
-        } else {
+        } else if self.livePolicySessionEpoch == capEpoch {
           self.negotiatedExtensionGroupImportVersion = 0
         }
       }

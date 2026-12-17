@@ -301,16 +301,9 @@ final class DesktopProxy {
   final Map<String, int> _externalProbeKeyCounts = {};
   final List<Completer<void>> _externalProbeWaiters = [];
 
-  int _trustedPolicyGroupImportVersion() => intersectPolicyGroupImportVersion(
-    releaseGate: _policyGroupImportReleaseCap,
-    helperCap: _policyCapabilities?.clashGroupImport ?? 0,
-  );
-
-  Future<PolicyCapabilities> _queryPolicyCapabilities() async {
-    final queried =
-        _policyCapabilities ??= await RoutingPolicyBridge.queryPolicyCapabilities(
-          _native,
-        );
+  PolicyCapabilities _intersectedPolicyCapabilities() {
+    final queried = _policyCapabilities;
+    if (queried == null) return PolicyCapabilities.unsupported;
     final intersected = intersectReleasePolicyCapabilities(
       checkpoint: _releaseCheckpoint,
       helper: queried,
@@ -324,6 +317,16 @@ final class DesktopProxy {
         releaseGate: _policyGroupImportReleaseCap,
       ),
     );
+  }
+
+  int _trustedPolicyGroupImportVersion() =>
+      _intersectedPolicyCapabilities().clashGroupImport;
+
+  Future<PolicyCapabilities> _queryPolicyCapabilities() async {
+    _policyCapabilities ??= await RoutingPolicyBridge.queryPolicyCapabilities(
+      _native,
+    );
+    return _intersectedPolicyCapabilities();
   }
   // A digest of what each server compiles to, by what it compiles from: the
   // route and settings it shares with other servers, then its own config. A

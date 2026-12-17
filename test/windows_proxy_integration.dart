@@ -13953,6 +13953,42 @@ else:
     );
     stub = null;
 
+    // Groups checkpoint with a helper advertising an unknown future manifest version (`manifest: 2`,
+    // `clashGroupImport: 1`) must fail closed on BOTH public capabilities and internal catalog/backup import!
+    await useStub('''
+import json, subprocess, sys
+req_line = sys.stdin.readline()
+req = json.loads(req_line)
+proc = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr, text=True)
+proc.stdin.write(req_line)
+proc.stdin.flush()
+reply_line = proc.stdout.readline()
+proc.stdin.close()
+proc.wait()
+if req.get('method') == 'policyCapabilities':
+    reply = json.loads(reply_line)
+    if reply.get('success') and isinstance(reply.get('data'), dict):
+        reply['data']['manifest'] = 2
+        reply['data']['clashGroupImport'] = 1
+    print(json.dumps(reply), flush=True)
+else:
+    sys.stdout.write(reply_line)
+    sys.stdout.flush()
+''');
+    final groupsWithFutureManifest = createBackend(releaseCheckpoint: PolicyReleaseCheckpoint.groups);
+    addTearDown(() async {
+      stub = null;
+      await groupsWithFutureManifest.dispose();
+    });
+    final futureManifestCaps = await groupsWithFutureManifest.request('policyCapabilities');
+    expect(futureManifestCaps['manifest'], 0, reason: 'Unknown helper manifest version 2 must fail closed');
+    expect(futureManifestCaps['clashGroupImport'], 0, reason: 'Unknown helper manifest version 2 must close clashGroupImport');
+    await expectLater(
+      groupsWithFutureManifest.control.importClientProfiles(content: clashAutoYaml),
+      unsupported('unsupported_profile'),
+    );
+    stub = null;
+
     // Groups checkpoint with the real F7-capable groups helper (ClashGroupImport == 1) passes automatic Clash YAML & raw group JSON import.
     storedCatalog = null;
     storageRevision = 0;

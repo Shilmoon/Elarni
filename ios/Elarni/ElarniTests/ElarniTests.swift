@@ -12990,6 +12990,88 @@ final class ElarniTests: XCTestCase {
       XCTAssertFalse(failure.resettable)
       XCTAssertEqual(try Data(contentsOf: routingFile), futureBytes)
     }
+
+    // 7. Production default `IOSAppModel()` enforces compiled checkpoint directly, and delayed
+    // `vpn.policyCapabilities()` replies arriving after disconnect or epoch change never restore stale capability `1`.
+    let defaultModelDir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-pr36-default-model-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: defaultModelDir) }
+    let defaultModelSuite = "ios-pr36-default-model-\(UUID().uuidString)"
+    let defaultModelDefaults = UserDefaults(suiteName: defaultModelSuite)!
+    defer { defaultModelDefaults.removePersistentDomain(forName: defaultModelSuite) }
+    let defaultModel = IOSAppModel(storageDirectory: defaultModelDir, userDefaults: defaultModelDefaults, watchesNetworkPath: false)
+    await defaultModel.start()
+    let defaultStore = try XCTUnwrap(defaultModel.store)
+    XCTAssertEqual(defaultStore.releaseCheckpoint, compiled)
+    XCTAssertEqual(defaultStore.trustedFixedTargetsEnabled, compiled.fixedTargetsEnabled)
+    XCTAssertEqual(defaultStore.trustedPolicyGroupsEnabled, compiled.policyGroupsEnabled)
+    XCTAssertEqual(defaultStore.trustedPolicyGroupImportVersion, 0)
+    if compiled == .legacy {
+      let dmSub = try await defaultStore.registerProfiles(vlessA + "\n" + vlessB)
+      _ = try await defaultStore.refresh(id: dmSub)
+      let dmNodes = ((defaultStore.snapshot()["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+      let dmProf = try defaultStore.routing.create(baseProfile)
+      let dmFixedPolicy = RoutingPolicyDocument(rules: [
+        .builtin(action: "block"), .builtin(action: "direct"), .builtin(action: "proxy"),
+        .custom(id: "r-dm", domains: ["full:dm.example.invalid"], ips: [], target: .server(PolicyServerRef(subscriptionId: dmSub, nodeId: dmNodes[1]))),
+      ])
+      do {
+        _ = try defaultStore.updateRoutingPolicy(profileID: dmProf, policy: dmFixedPolicy, expectedRevision: defaultStore.coordinatedRevision)
+        XCTFail("production default IOSAppModel() under .legacy allowed fixed policy write")
+      } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_runtime_unsupported") }
+    }
+
+    // Delayed extension policyCapabilities reply fencing across session replacement and disconnect.
+    let capModelDir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-pr36-cap-fence-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: capModelDir) }
+    let capModelSuite = "ios-pr36-cap-fence-\(UUID().uuidString)"
+    let capModelDefaults = UserDefaults(suiteName: capModelSuite)!
+    defer { capModelDefaults.removePersistentDomain(forName: capModelSuite) }
+    let capModel = IOSAppModel(storageDirectory: capModelDir, userDefaults: capModelDefaults, watchesNetworkPath: false, releaseCheckpoint: .groups)
+    await capModel.start()
+    let capStore = try XCTUnwrap(capModel.store)
+    let capSub = try await capStore.registerProfiles(vlessA + "\n" + vlessB)
+    _ = try await capStore.refresh(id: capSub)
+    let capNodes = ((capStore.snapshot()["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+    try capStore.commitSelection(nodeID: capNodes[0])
+    let capProf = try capStore.routing.create(baseProfile)
+    _ = try capStore.routing.assign(subscriptionID: capSub, profileID: capProf)
+    _ = try capStore.updateRoutingPolicy(
+      profileID: capProf,
+      policy: RoutingPolicyDocument(rules: [
+        .builtin(action: "block"), .builtin(action: "direct"), .builtin(action: "proxy"),
+        .custom(id: "r-cap", domains: ["full:cap.example.invalid"], ips: [], target: .server(PolicyServerRef(subscriptionId: capSub, nodeId: capNodes[1]))),
+      ]),
+      expectedRevision: capStore.coordinatedRevision
+    )
+    capModel.reload()
+    let capPlan = try await capModel.makePlan(nodeID: capNodes[0])
+    let capTunnel = FixtureTunnel(plan: capPlan)
+    capModel.vpn.manager = capTunnel
+    capModel.runningPolicyPlanData = capPlan
+    capTunnel.session.running = Data(SHA256.hash(data: capPlan)).base64EncodedString()
+    defer { capModel.vpn.manager = nil }
+
+    var heldCapReply: (([String: Any]?) -> Void)?
+    capTunnel.session.asyncLivePolicyHandler = { req, complete in
+      if req["operation"] as? String == "policyCapabilities" {
+        heldCapReply = complete
+      } else {
+        complete(nil)
+      }
+    }
+    try await capModel.vpn.refreshProvider()
+    var yieldCount = 0
+    while heldCapReply == nil && yieldCount < 100 {
+      await Task.yield()
+      yieldCount += 1
+    }
+    XCTAssertNotNil(heldCapReply, "reconcilePolicyDivergence must query policyCapabilities when absent from provider state")
+    // Disconnect / replace session BEFORE the older reply returns!
+    capModel.clearLivePolicySessionState()
+    heldCapReply?(["schemaVersion": 1, "code": "ok", "capabilities": ["manifest": 1, "selection": 1, "reload": 1, "dns": 1, "clashGroupImport": 1]])
+    for _ in 0..<20 { await Task.yield() }
+    XCTAssertEqual(capModel.negotiatedExtensionGroupImportVersion, 0, "delayed policyCapabilities reply after session reset must not restore capability 1")
+    XCTAssertEqual(capStore.trustedPolicyGroupImportVersion, 0)
   }
 }
 

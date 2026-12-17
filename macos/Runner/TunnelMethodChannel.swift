@@ -116,6 +116,13 @@ final class TunnelMethodChannel {
   /// Negotiated automatic Clash group import version reported by the active PacketTunnel extension
   /// (`0` until verified >= 1 from a live extension `policyCapabilities` reply; never hardcoded to 1).
   private var negotiatedExtensionGroupImportVersion: Int = 0
+  private var negotiatedExtensionCapabilityEpoch: UInt64 = 0
+
+  @MainActor
+  func invalidateNegotiatedExtensionCapabilities() {
+    negotiatedExtensionCapabilityEpoch &+= 1
+    negotiatedExtensionGroupImportVersion = 0
+  }
   /// Explicit user actions that may cancel an in-progress rollback or tear down a kill-switch-blocking
   /// tunnel when runtime reconciliation is pending.
   private static let explicitTeardownMethods: Set<String> = [
@@ -1537,6 +1544,7 @@ final class TunnelMethodChannel {
 
   @MainActor
   func clearLivePolicySessionState() {
+    invalidateNegotiatedExtensionCapabilities()
     policyReplay.clear()
     lastLivePolicySnapshot = nil
     runningPolicyPlanData = nil
@@ -1570,10 +1578,13 @@ final class TunnelMethodChannel {
     let checkpoint = store?.releaseCheckpoint ?? ApplePolicyCapabilities.releaseCheckpoint
     let fixedEnabled = store?.trustedFixedTargetsEnabled ?? ApplePolicyCapabilities.releaseFixedTargetsEnabled
     let groupsEnabled = store?.trustedPolicyGroupsEnabled ?? ApplePolicyCapabilities.releasePolicyGroupsEnabled
+    let capEpoch = negotiatedExtensionCapabilityEpoch
     var extCaps: [String: Any]?
+    var extConnected = false
     if let selected = try? await loadManager(),
        [.connected, .reasserting].contains(selected.connection.status),
        let session = selected.connection as? NETunnelProviderSession {
+      extConnected = true
       let request = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "operation": "policyCapabilities"])
       if let data = try? await sendProviderMessage(request, session: session, timeout: 5),
          let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -1582,13 +1593,19 @@ final class TunnelMethodChannel {
         extCaps = caps
       }
     }
+    let stillConnected = manager.map { [.connected, .reasserting].contains($0.connection.status) } ?? false
     let extClashCap: Int
-    if let extCaps, (extCaps["manifest"] as? Int) == 1 {
+    if extConnected, stillConnected, capEpoch == negotiatedExtensionCapabilityEpoch,
+       let extCaps, (extCaps["manifest"] as? Int) == 1 {
       extClashCap = max(0, min(1, (extCaps["clashGroupImport"] as? Int) ?? 0))
     } else {
       extClashCap = 0
     }
-    negotiatedExtensionGroupImportVersion = extClashCap
+    if capEpoch == negotiatedExtensionCapabilityEpoch {
+      negotiatedExtensionGroupImportVersion = stillConnected ? extClashCap : 0
+    } else if !stillConnected {
+      negotiatedExtensionGroupImportVersion = 0
+    }
     let coreCaps = SubscriptionFeedFetcher.corePolicyCapabilities()
     let coreClashCap: Int
     if let coreCaps, (coreCaps["manifest"] as? Int) == 1 {
@@ -2400,7 +2417,8 @@ final class TunnelMethodChannel {
         } else {
           coreCap = 0
         }
-        let helperCap = self?.negotiatedExtensionGroupImportVersion ?? 0
+        let extActive = self?.manager.map { [.connected, .reasserting].contains($0.connection.status) } ?? false
+        let helperCap = extActive ? (self?.negotiatedExtensionGroupImportVersion ?? 0) : 0
         let effective = ApplePolicyCapabilities.intersect(
           checkpoint: checkpoint,
           host: checkpoint.policyGroupImportVersion,

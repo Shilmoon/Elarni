@@ -271,10 +271,12 @@ class PolicyQualificationTest {
                 "members" to JSONArray(listOf(obj("slot" to 0, "tag" to "elarni-policy-s0", "prepared" to true)))))),
             "rules" to JSONArray(), "owners" to JSONArray())
 
-        // Outer Engine.start preflight check passes for fixed-only manifest (groups empty) and fails for group-bearing manifest.
-        fixedController.verifyCapabilities(requireReload = false, requireSelection = fixedManifest.objects("groups").isNotEmpty())
+        // Outer Engine.start production preflight (`verifyStartPreflight`) passes for null and fixed-only
+        // manifests (groups empty) under FIXED (`selection == 0`), and fails closed for group-bearing manifests.
+        fixedController.verifyStartPreflight(null)
+        fixedController.verifyStartPreflight(fixedManifest)
         expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
-            fixedController.verifyCapabilities(requireReload = false, requireSelection = groupManifest.objects("groups").isNotEmpty())
+            fixedController.verifyStartPreflight(groupManifest)
         }
         expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
             fixedController.startCore("{}", groupManifest, null, null, emptyList(), emptyList(), emptyList(), 1L, 0.0, true, false)

@@ -471,38 +471,41 @@ try:
         if mode == 'policy-fixed':
             options['reuseSession'] = True
             policy_caps = native('policyCapabilities', {})
-            assert policy_caps.get('manifest') == 1 and policy_caps.get('reload') == 1 and policy_caps.get('dns') == 1, \
-                'Unexpected policyCapabilities for fixed qualification: ' + str(policy_caps)
-            # Verify fixed-only builds refuse a real group-bearing manifest with policy_runtime_unsupported.
-            if policy_caps.get('selection', 0) == 0:
-                assert policy_caps.get('clashGroupImport') == 0, 'Fixed build must keep clashGroupImport closed: ' + str(policy_caps)
-                grp_cfg = json.loads(json.dumps(config))
-                g0 = json.loads(json.dumps(grp_cfg['outbounds'][0])); g0['tag'] = 'elarni-policy-s0'
-                g1 = {'tag': 'elarni-policy-s1', 'protocol': 'vless', 'settings': {'vnext': [{'address': physical_address, 'port': fixed_upstream_port, 'users': [{'id': user_id, 'encryption': 'none'}]}]}}
-                grp_cfg['outbounds'].extend([g0, g1, {'tag': 'elarni-policy-block', 'protocol': 'blackhole', 'settings': {'response': {'type': 'none'}}}])
-                grp_cfg['routing'] = {
-                    'balancers': [{'tag': 'elarni-policy-g0', 'selector': ['elarni-exact:elarni-policy-block']}],
-                    'rules': [{'type': 'field', 'ip': ['198.18.0.1/32'], 'balancerTag': 'elarni-policy-g0', 'ruleTag': 'elarni-policy-r0'}],
-                }
-                grp_cfg['elarniPolicy'] = {'version': 1, 'revision': 1, 'blockTag': 'elarni-policy-block'}
-                grp_text = json.dumps(grp_cfg)
-                grp_manifest = {
-                    'version': 1, 'revision': 1,
-                    'configDigest': hashlib.sha256(grp_text.encode('utf-8')).hexdigest(),
-                    'blockTag': 'elarni-policy-block', 'requiresDefaultProxy': True,
-                    'groups': [{'slot': 0, 'balancer': 'elarni-policy-g0', 'strategy': 'select', 'selected': 0,
-                        'members': [{'slot': 0, 'tag': 'elarni-policy-s0', 'prepared': True}, {'slot': 1, 'tag': 'elarni-policy-s1', 'prepared': True}]}],
-                    'rules': [{'slot': 0, 'tags': ['elarni-policy-r0'], 'group': 0}],
-                    'owners': [{'tag': 'elarni-policy-s0', 'group': 0, 'member': 0}, {'tag': 'elarni-policy-s1', 'group': 0, 'member': 1}],
-                }
-                probe_fixed = start_process([str(core)])
-                try:
-                    request(probe_fixed, 'runVPN', {'configJSON': grp_text, 'policyManifest': grp_manifest, **options})
-                    raise AssertionError('Fixed-only core accepted a real group-bearing manifest')
-                except RuntimeError as error:
-                    assert 'policy_runtime_unsupported' in str(error), str(error)
-                finally:
-                    probe_fixed.stdin.close(); probe_fixed.wait(timeout=15)
+            assert (
+                policy_caps.get('manifest') == 1
+                and policy_caps.get('selection') == 0
+                and policy_caps.get('reload') == 1
+                and policy_caps.get('dns') == 1
+                and policy_caps.get('clashGroupImport') == 0
+            ), 'policy-fixed requires a fixed-only core (manifest=1, selection=0, reload=1, dns=1, clashGroupImport=0): ' + str(policy_caps)
+            # Unconditionally verify fixed-only builds refuse a real group-bearing manifest with policy_runtime_unsupported.
+            grp_cfg = json.loads(json.dumps(config))
+            g0 = json.loads(json.dumps(grp_cfg['outbounds'][0])); g0['tag'] = 'elarni-policy-s0'
+            g1 = {'tag': 'elarni-policy-s1', 'protocol': 'vless', 'settings': {'vnext': [{'address': physical_address, 'port': fixed_upstream_port, 'users': [{'id': user_id, 'encryption': 'none'}]}]}}
+            grp_cfg['outbounds'].extend([g0, g1, {'tag': 'elarni-policy-block', 'protocol': 'blackhole', 'settings': {'response': {'type': 'none'}}}])
+            grp_cfg['routing'] = {
+                'balancers': [{'tag': 'elarni-policy-g0', 'selector': ['elarni-exact:elarni-policy-block']}],
+                'rules': [{'type': 'field', 'ip': ['198.18.0.1/32'], 'balancerTag': 'elarni-policy-g0', 'ruleTag': 'elarni-policy-r0'}],
+            }
+            grp_cfg['elarniPolicy'] = {'version': 1, 'revision': 1, 'blockTag': 'elarni-policy-block'}
+            grp_text = json.dumps(grp_cfg)
+            grp_manifest = {
+                'version': 1, 'revision': 1,
+                'configDigest': hashlib.sha256(grp_text.encode('utf-8')).hexdigest(),
+                'blockTag': 'elarni-policy-block', 'requiresDefaultProxy': True,
+                'groups': [{'slot': 0, 'balancer': 'elarni-policy-g0', 'strategy': 'select', 'selected': 0,
+                    'members': [{'slot': 0, 'tag': 'elarni-policy-s0', 'prepared': True}, {'slot': 1, 'tag': 'elarni-policy-s1', 'prepared': True}]}],
+                'rules': [{'slot': 0, 'tags': ['elarni-policy-r0'], 'group': 0}],
+                'owners': [{'tag': 'elarni-policy-s0', 'group': 0, 'member': 0}, {'tag': 'elarni-policy-s1', 'group': 0, 'member': 1}],
+            }
+            probe_fixed = start_process([str(core)])
+            try:
+                request(probe_fixed, 'runVPN', {'configJSON': grp_text, 'policyManifest': grp_manifest, **options})
+                raise AssertionError('Fixed-only core accepted a real group-bearing manifest')
+            except RuntimeError as error:
+                assert 'policy_runtime_unsupported' in str(error), str(error)
+            finally:
+                probe_fixed.stdin.close(); probe_fixed.wait(timeout=15)
             cfg = json.loads(json.dumps(config))
             # Distinct observable exit pointing to fixed_upstream_port -> fixed_http_server (distinct body + counter).
             fixed_out = {'tag': 'elarni-policy-fixed-a', 'protocol': 'vless', 'settings': {'vnext': [{'address': physical_address, 'port': fixed_upstream_port, 'users': [{'id': user_id, 'encryption': 'none'}]}]}}

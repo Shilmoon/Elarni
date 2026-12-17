@@ -443,6 +443,17 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             }
         }
 
+        /**
+         * Outer startup preflight capability verification called by `Engine.start` BEFORE tearing down
+         * any running tunnel or establishing a new TUN interface. Requires `selection` only when the
+         * compiled policy manifest actually contains groups so `FIXED` builds (`selection == 0`) start cleanly.
+         */
+        fun verifyStartPreflight(policyManifest: JSONObject?) = synchronized(runtimeLock) {
+            if (policyManifest != null) {
+                verifyCapabilities(requireReload = false, requireSelection = policyManifest.objects("groups").isNotEmpty())
+            }
+        }
+
         /** Starts core with fail-closed capability verification, post-preparation budget check, and pre-listener manifest installation. */
         fun startCore(
             configUtf8: String,
@@ -1241,9 +1252,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         val backups = catalog.coreBackups()
         val prepared = prepareTunnel(catalog, catalog.selected, auth, answers, backups)
         // Fail-closed capability check BEFORE tearing down any running tunnel or establishing a new TUN interface.
-        if (prepared.policyManifest != null) {
-            policy.verifyCapabilities(requireReload = false, requireSelection = prepared.policyManifest.objects("groups").isNotEmpty())
-        }
+        policy.verifyStartPreflight(prepared.policyManifest)
         val directory = assets.directory(catalog.routeFor(catalog.selected)?.string("assetRevision") ?: "")
         valid()
         decided()

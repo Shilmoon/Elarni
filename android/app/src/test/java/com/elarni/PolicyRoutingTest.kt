@@ -597,7 +597,7 @@ class PolicyRoutingTest {
             feedCat.refresh(
                 "sub-a",
                 fetchFeed = { obj("url" to "https://a.example/sub", "body" to "type: fallback\npolicyGroupImportVersion: 1", "headers" to obj("X-Policy-Group-Import" to "1")) },
-                importProfiles = { t, u, h -> PolicyRouting.importClientProfiles(t, u, h, invoke = rejectingInvoke) },
+                importProfiles = { t, u, h -> PolicyRouting.importClientProfiles(t, u, h, policyGroupImportVersion = 0, invoke = rejectingInvoke) },
             )
         }
         assertTrue(PolicyRouting.isCapabilityRefusal(feedErr))
@@ -610,7 +610,7 @@ class PolicyRoutingTest {
         val editBefore = Catalog.canonical(editCat.data)
         val editErr = assertThrows(AppFailure::class.java) {
             editCat.replaceNodeConfig("n1", """{"forged":true,"policyGroupImportVersion":1}""",
-                importProfiles = { t, u, h -> PolicyRouting.importClientProfiles(t, u, h, invoke = rejectingInvoke) })
+                importProfiles = { t, u, h -> PolicyRouting.importClientProfiles(t, u, h, policyGroupImportVersion = 0, invoke = rejectingInvoke) })
         }
         assertTrue(PolicyRouting.isCapabilityRefusal(editErr))
         assertEquals("Zero mutations on edit", editBefore, Catalog.canonical(editCat.data))

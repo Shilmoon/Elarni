@@ -465,11 +465,16 @@ extension TunnelMethodChannel {
     channel.invokeMethod("stateChanged", arguments: nil)
     if connection.status == .connected {
       self.bridgeRestartFailed = false
+      self.invalidateNegotiatedExtensionCapabilities()
+      Task { @MainActor [weak self] in
+        _ = try? await self?.readPolicyCapabilities()
+      }
     }
     // A stopped provider's core failover state is never valid for the next core; keep skipping
     // automation invalidation only while an intentional restart owns the lifecycle transition.
     if [.disconnected, .invalid].contains(connection.status) {
       self.coreFailover = nil
+      self.invalidateNegotiatedExtensionCapabilities()
       if self.providerRestartDepth == 0 {
         self.clearLivePolicySessionState()
         self.invalidateAutomation()

@@ -2203,11 +2203,13 @@ class AndroidPolicyEngineE2E {
                 Catalog(call("read")).policyGroups.forEach { call("deletePolicyGroup", obj("id" to it.getString("id"))) }
                 Catalog(call("read")).sources.forEach { call("deleteSource", obj("id" to it.getString("id"))) }
                 try {
+                    val checkpoint = PolicyRouting.RELEASE_CHECKPOINT
                     val caps = call("policyCapabilities")
-                    assertEquals(1, caps.getInt("manifest"))
-                    assertEquals(1, caps.getInt("selection"))
-                    assertEquals(1, caps.getInt("reload"))
-                    assertEquals(0, caps.getInt("clashGroupImport"))
+                    assertEquals(if (checkpoint.fixedTargetsEnabled) 1 else 0, caps.getInt("manifest"))
+                    assertEquals(if (checkpoint.policyGroupsEnabled) 1 else 0, caps.getInt("selection"))
+                    assertEquals(if (checkpoint.fixedTargetsEnabled) 1 else 0, caps.getInt("reload"))
+                    assertEquals(checkpoint.groupImportCapability, caps.getInt("clashGroupImport"))
+                    if (!checkpoint.policyGroupsEnabled) return
 
                     call("import", obj("text" to "socks://127.0.0.1:${exitA.port}#ExitA\nsocks://127.0.0.1:${exitB.port}#ExitB"))
                     val cat0 = Catalog(call("read"))

@@ -581,7 +581,9 @@ final class MacOSAcceptanceTests: InstalledVPNTestCase {
       }
 
       // Install a temporary routing profile to verify per-rule fixed-server isolation (or legacy refusal).
-      let createdProfile = try await call("createRoutingProfile", ["name": "PR36-Qual-\(UUID().uuidString.prefix(8))"])
+      let profileName = "PR36-Qual-\(UUID().uuidString.prefix(8))"
+      let profileContent = #"{"Name":"\#(profileName)","GlobalProxy":"true","RouteOrder":"block-proxy-direct"}"#
+      let createdProfile = try await call("createRoutingProfile", ["content": profileContent])
       let profileID = try XCTUnwrap(createdProfile["createdId"] as? String, "createRoutingProfile missing createdId")
       let revision = (createdProfile["revision"] as? NSNumber)?.uint64Value ?? 0
       var createdGroupID: String?
@@ -591,7 +593,9 @@ final class MacOSAcceptanceTests: InstalledVPNTestCase {
           _ = try? await self.call("assignRoutingProfile", ["subscriptionId": fixture.subscriptionID, "profileId": NSNull()])
           _ = try? await self.call("deleteRoutingProfile", ["id": profileID])
           if let gid = createdGroupID {
-            _ = try? await self.call("deletePolicyGroup", ["id": gid])
+            let groupState = try? await self.call("policyGroups")
+            let delRev = (groupState?["revision"] as? NSNumber)?.uint64Value ?? 0
+            _ = try? await self.call("deletePolicyGroup", ["id": gid, "expectedRevision": delRev])
           }
           _ = try? await self.call("selectNode", ["id": original])
         }
@@ -659,7 +663,7 @@ final class MacOSAcceptanceTests: InstalledVPNTestCase {
         "id": profileID, "policy": activePolicy, "expectedRevision": nextRev,
       ])
       _ = try await call("assignRoutingProfile", [
-        "subscriptionId": fixture.subscriptionID, "profileId": profileID,
+        "subscriptionId": fixture.subscriptionID, "profileId": profileID, "enable": true,
       ])
       _ = try await call("selectNode", ["id": original])
 
