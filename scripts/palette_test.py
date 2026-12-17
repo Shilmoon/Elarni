@@ -1,15 +1,14 @@
 """The apps draw only design/palette.json's colors, and the generated files match it."""
-import importlib.machinery
-import importlib.util
 import json
 from pathlib import Path
 import re
+import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
-loader = importlib.machinery.SourceFileLoader('palette', str(ROOT / 'scripts/palette'))
-palette = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-loader.exec_module(palette)
+sys.path.insert(0, str(ROOT / 'scripts'))
+from script_loader import load_script  # noqa: E402
+palette = load_script('palette')
 
 # App sources; tests and test harnesses (ElarniTests, macos/Checks, android/app/src/test) may pin values.
 SOURCES = {
