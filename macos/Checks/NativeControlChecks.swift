@@ -451,11 +451,11 @@ struct NativeControlChecks {
       guard cases.count >= 40 else { throw Failure(message: "missing link_actions.json golden cases") }
       var seenActions = Set<String>(), nonCommands = 0
       for item in cases {
-        let name = item["name"] as? String ?? "unnamed"
-        guard item["operation"] as? String == "classifyLinkAction",
+        guard let name = item["name"] as? String, item["operation"] as? String == "classifyLinkAction",
               let link = (item["payload"] as? [String: Any])?["link"] as? String,
-              let response = item["response"] as? [String: Any], let kind = response["kind"] as? String else {
-          throw Failure(message: "malformed link_actions.json case \(name)")
+              let response = item["response"] as? [String: Any], let kind = response["kind"] as? String,
+              kind != "action" || response["action"] is String else {
+          throw Failure(message: "malformed link_actions.json case \(item)")
         }
         let expected: String? = kind == "action" ? response["action"] as? String : nil
         if let expected { seenActions.insert(expected) } else { nonCommands += 1 }
@@ -797,13 +797,17 @@ struct NativeControlChecks {
     }
 
     let tcpMs = try await DarwinNetworkProbe.tcp(host: "127.0.0.1", port: UInt16(port), timeout: 2, preference: "ipv4", prohibitedInterfaceTypes: [.other])
+    // The iPhone app's arguments: no prohibited interface and no floor.
+    let tcpDefault = try await DarwinNetworkProbe.tcp(host: "127.0.0.1", port: UInt16(port), timeout: 2, preference: "ipv4")
     let tcpFloored = try await DarwinNetworkProbe.tcp(host: "127.0.0.1", port: UInt16(port), timeout: 2, preference: "ipv4", prohibitedInterfaceTypes: [], minimumMilliseconds: 1)
-    guard tcpMs >= 0, tcpMs < 2000, tcpFloored >= 1 else { throw Failure(message: "loopback TCP timing: \(tcpMs), \(tcpFloored)") }
+    guard tcpMs >= 0, tcpMs < 2000, tcpDefault >= 0, tcpFloored >= 1 else { throw Failure(message: "loopback TCP timing: \(tcpMs), \(tcpDefault), \(tcpFloored)") }
     do { _ = try await DarwinNetworkProbe.tcp(host: "127.0.0.1", port: 0, timeout: 1, preference: "ipv4"); throw Failure(message: "port 0 accepted") }
     catch DarwinNetworkProbe.Failure.invalidPort {}
     let closedPort = try DarwinNetworkProbe.freePort()
-    do { _ = try await DarwinNetworkProbe.tcp(host: "127.0.0.1", port: UInt16(closedPort), timeout: 2, preference: "ipv4", prohibitedInterfaceTypes: [.other]); throw Failure(message: "closed port succeeded") }
-    catch DarwinNetworkProbe.Failure.unavailable {}
+    for prohibited: [NWInterface.InterfaceType] in [[.other], []] {
+      do { _ = try await DarwinNetworkProbe.tcp(host: "127.0.0.1", port: UInt16(closedPort), timeout: 2, preference: "ipv4", prohibitedInterfaceTypes: prohibited); throw Failure(message: "closed port succeeded") }
+      catch DarwinNetworkProbe.Failure.unavailable {}
+    }
     func stalledConn() -> NWConnection {
       let params = NWParameters.tcp
       params.defaultProtocolStack.applicationProtocols.insert(NWProtocolFramer.Options(definition: StallingProbeFramer.definition), at: 0)

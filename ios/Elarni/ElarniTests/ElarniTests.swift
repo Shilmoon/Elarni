@@ -1769,20 +1769,20 @@ final class ElarniTests: XCTestCase {
   }
 
 #if targetEnvironment(simulator)
-  /// A connected fixture tunnel on the first server of `links`, with the kill switch off and the bridge-restart
-  /// budget reset; the budget and the preferences are put back after the test.
+  /// Puts back what [lostBridgeFixture] and its test changed: the bridge-restart budget, the preferences, the tunnel.
+  private func endLostBridgeFixture(_ model: IOSAppModel, _ previousPrefs: IOSPreferences) {
+    model.resetBridgeRestarts()
+    try? model.savePreferences(previousPrefs)
+    model.vpn.allowSimulatorConnect = false
+    model.vpn.manager = nil
+  }
+
+  /// A connected fixture tunnel on the first server of `links` in the started `model`, with the kill switch off and
+  /// the bridge-restart budget reset.
   private func lostBridgeFixture(_ model: IOSAppModel, _ links: String) async throws
     -> (group: ServerSubscription, first: ServerNode, tunnel: FixtureTunnel, previousSettings: IOSTunnelSettings, noKillSwitch: IOSTunnelSettings) {
-    await model.start()
-    let previousPrefs = model.preferences
     let previousSettings = model.settings
     model.resetBridgeRestarts()
-    addTeardownBlock { @MainActor in
-      model.resetBridgeRestarts()
-      try? model.savePreferences(previousPrefs)
-      model.vpn.allowSimulatorConnect = false
-      model.vpn.manager = nil
-    }
     var noKillSwitch = previousSettings
     noKillSwitch.includeAllNetworks = false
     if noKillSwitch != model.settings { try await model.saveSettings(noKillSwitch) }
@@ -1800,6 +1800,9 @@ final class ElarniTests: XCTestCase {
 
   func testLostBridgeRestartsProviderAtMostTwiceInTenMinutes() async throws {
     let model = IOSAppModel()
+    await model.start()
+    let previousPrefs = model.preferences
+    defer { endLostBridgeFixture(model, previousPrefs) }
     let (group, first, tunnel, previousSettings, noKillSwitch) = try await lostBridgeFixture(model, "socks://127.0.0.1:1080#Bridge%20A")
     XCTAssertTrue(model.vpn.providerReady)
 
@@ -1888,6 +1891,9 @@ final class ElarniTests: XCTestCase {
 
   func testSwitchInterruptedByBridgeLossRecoversWithFullRestartAndReconciles() async throws {
     let model = IOSAppModel()
+    await model.start()
+    let previousPrefs = model.preferences
+    defer { endLostBridgeFixture(model, previousPrefs) }
     let (group, first, tunnel, previousSettings, noKillSwitch) = try await lostBridgeFixture(model,
       "socks://127.0.0.1:1080#Bridge%20First\nsocks://127.0.0.1:1081#Bridge%20Second")
     let second = try XCTUnwrap(group.nodes.last)
