@@ -164,7 +164,8 @@ class ContainerTurns(unittest.TestCase):
         seen = (self.root.parent / 'seen').read_text().split('\n')
         self.assertEqual(seen[:2], ['from the working tree', str(self.root.parent / 'native')])
         self.assertFalse((self.state / 'calls').exists(), 'native mode called docker')
-        self.assertIn(str(self.root.parent / 'native') + ' pub get', (self.state / 'flutter').read_text())
+        native = str(self.root.parent / 'native')
+        self.assertEqual((self.state / 'flutter').read_text().splitlines(), [native + ' pub get', native + ' gen-l10n'])
 
     def test_native_mode_keeps_ignored_build_outputs_and_drops_leftovers(self):
         (self.root / '.gitignore').write_text('target/\n')

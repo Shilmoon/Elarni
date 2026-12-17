@@ -1,6 +1,7 @@
 """Exercise change-based check selection through git in a scratch repository."""
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -278,6 +279,15 @@ class CheckChangedSelection(unittest.TestCase):
             self.write(path)
             self.assertEqual(self.selection(), (['flutter', 'windows'] if DESKTOP else ['flutter'], ''), path)
             (self.root / path).unlink()
+
+    def test_flows_that_keep_a_checkout_generate_the_localizations_of_an_added_file(self):
+        # Flutter's cached generation in pub get and build looks only at the .arb files of its last run.
+        for path in ('.github/workflows/checks.yml', 'scripts/check-tests', 'scripts/check-windows', 'scripts/check-mac',
+                     'scripts/check-linux-container'):
+            text = (Path(__file__).parents[1] / path).read_text(encoding='utf-8')
+            commands = re.findall(r"pub get\b(?! skips)|'pub', 'get'|gen-l10n", text)
+            self.assertEqual(commands[1::2], ['gen-l10n'] * (len(commands) // 2), path)
+            self.assertEqual(len(commands) % 2, 0, path)
 
     def test_domain_fixture_edits_select_flutter_in_addition_to_native_checks(self):
         self.write('native/elarni-domain/tests/fixtures/managed_refresh_schedule.json')

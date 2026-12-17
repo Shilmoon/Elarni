@@ -33,7 +33,7 @@ if [ -n "$rust" ]; then
 fi
 if [ -n "$dart$l10n" ]; then
   # analyze --no-pub reads the generated localizations as they are, which may be missing or stale.
-  flutter gen-l10n > /dev/null || { echo "pre-push: flutter gen-l10n found problems"; status=1; }
+  flutter gen-l10n > /dev/null || { echo "pre-push: flutter gen-l10n found problems"; exit 1; }
   # shellcheck disable=SC2086  # repository paths have no spaces
   flutter analyze --no-pub $dart $l10n || { echo "pre-push: flutter analyze found problems"; status=1; }
 fi

@@ -176,7 +176,7 @@ python3 scripts/package-source --output .build/release-source
 python3 scripts/package-dependencies --output .build/release-dependency-source
 ```
 
-`flutter pub get` and every `flutter build` write `lib/l10n/app_localizations*.dart` from
+`flutter pub get` and `flutter build` write `lib/l10n/app_localizations*.dart` from
 `lib/l10n/*.arb`; the project source needs only the `.arb` files.
 
 `scripts/package-linux` writes the third, `elarni-<version>-linux-bundled-sources.tar`: the
