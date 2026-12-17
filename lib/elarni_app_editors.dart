@@ -2668,9 +2668,15 @@ extension _HomeEditors on _ElarniHomeState {
   }
 
   Future<void> _editRouting(RoutingProfile profile) async {
-    final controller = TextEditingController(text: profile.json);
-    var openedRevision = _routing.revision;
-    var hasPolicy = profile.policy != null;
+    final snapshot = _routing;
+    final current = snapshot.profiles
+        .where((p) => p.id == profile.id)
+        .firstOrNull;
+    if (current == null) return;
+    final controller = TextEditingController(text: current.json);
+    var titleName = current.name;
+    var openedRevision = snapshot.revision;
+    var hasPolicy = current.policy != null;
     String? error;
     var revisionConflict = false;
     await _showEditorDialog<void>(
@@ -2678,7 +2684,7 @@ extension _HomeEditors on _ElarniHomeState {
       builder: (context) => StatefulBuilder(
         builder: (context, update) => AlertDialog(
           constraints: const BoxConstraints(minWidth: 280, maxWidth: 768),
-          title: Text(l10n.editNamed(profile.name)),
+          title: Text(l10n.editNamed(titleName)),
           // The label above the field leaves it no height limit of its own.
           scrollable: true,
           content: SizedBox(
@@ -2706,17 +2712,25 @@ extension _HomeEditors on _ElarniHomeState {
                   OutlinedButton(
                     key: const Key('routing-raw-reload'),
                     onPressed: () async {
-                      final snapshot =
-                          await widget.tunnelControl.routingProfiles();
+                      final RoutingSnapshot snapshot;
+                      try {
+                        snapshot = await widget.tunnelControl.routingProfiles();
+                      } on Object catch (e) {
+                        if (context.mounted) {
+                          update(() => error = policyErrorMessage(e));
+                        }
+                        return;
+                      }
                       if (!mounted) return;
                       _set(() => _setRouting(snapshot));
                       final fresh = snapshot.profiles
-                          .where((p) => p.id == profile.id)
+                          .where((p) => p.id == current.id)
                           .firstOrNull;
                       if (!context.mounted || fresh == null) return;
                       unawaited(_refreshPolicyState());
                       update(() {
                         controller.text = fresh.json;
+                        titleName = fresh.name;
                         openedRevision = snapshot.revision;
                         hasPolicy = fresh.policy != null;
                         error = null;
@@ -2919,12 +2933,22 @@ extension _HomeEditors on _ElarniHomeState {
       if (mounted) _set(() => _message = l10n.policyErrorRuntimeUnsupported);
       return;
     }
+    final groupsSnapshot = _effectivePolicyGroups;
+    final currentGroup = expectedRevision != null
+        ? group
+        : groupsSnapshot.where((g) => g.id == group.id).firstOrNull;
+    if (currentGroup == null) return;
+    final groupRevision =
+        expectedRevision ??
+        (_policyGroupsOverride != null
+            ? (_policyRevisionOverride ?? _routing.revision)
+            : _routing.revision);
     final result = await showPolicyGroupEditor(
       context,
-      initial: group,
+      initial: currentGroup,
       servers: policyServerOptionsFromSnapshot(_subscriptions),
-      expectedRevision: expectedRevision ?? _effectivePolicyRevision,
-      linkedProfileCount: _linkedGroupCounts[group.id] ?? 0,
+      expectedRevision: groupRevision,
+      linkedProfileCount: _linkedGroupCounts[currentGroup.id] ?? 0,
       onSave: ({
         required name,
         required strategy,
@@ -3300,16 +3324,21 @@ extension _HomeEditors on _ElarniHomeState {
     int initialSection = 0,
   }) async {
     if (!await _leaveRoutingView() || !mounted) return;
+    final snapshot = _routing;
+    final current = profile == null
+        ? null
+        : snapshot.profiles.where((p) => p.id == profile.id).firstOrNull;
+    if (profile != null && current == null) return;
     final openedRevision =
-        profile != null ? _routing.revision : _effectivePolicyRevision;
+        current != null ? snapshot.revision : _effectivePolicyRevision;
     unawaited(_refreshPolicyState());
     _set(() {
       final reopened = _page == DesktopPage.routing && _routingTab == 3;
       _routingEditing = (
-        id: profile?.id,
-        name: profile?.name ?? l10n.newRoutingProfile,
-        json: profile?.json ?? jsonEncode(_newRoutingProfile),
-        policy: profile?.policy,
+        id: current?.id,
+        name: current?.name ?? l10n.newRoutingProfile,
+        json: current?.json ?? jsonEncode(_newRoutingProfile),
+        policy: current?.policy,
         section: initialSection,
         // Settings' Edit DNS goes back to Settings.
         from: reopened ? _routingEditing?.from ?? _page : _page,

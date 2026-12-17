@@ -1731,6 +1731,106 @@ void main() {
     );
 
     testWidgets(
+      'R2 #2c: raw and structured opens resolve profile from the same snapshot as openedRevision across pointer-down->refresh->pointer-up, and raw Reload catches routingProfiles errors',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1280, 860));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        // 1. Raw JSON open across pointer-down -> background refresh (4 -> 5) -> pointer-up.
+        final rawControl = _PolicyAppControl();
+        await tester.pumpWidget(
+          ElarniApp(tunnelControl: rawControl, windows: true),
+        );
+        await tester.pumpAndSettle();
+        await openRoutingOverview(tester);
+        await tester.tap(find.byKey(const ValueKey('routing-actions:route-v2')));
+        await tester.pumpAndSettle();
+
+        final editJsonFinder = find.text('Edit JSON');
+        final rawGesture = await tester.startGesture(
+          tester.getCenter(editJsonFinder),
+        );
+        await tester.pump();
+        rawControl.bumpRevisionInBackground(
+          jsonOverride: jsonEncode({
+            'Name': 'Concurrent Rev 5 Rename',
+            'RemoteDNSType': 'DoU',
+            'RemoteDNSIP': '1.1.1.1',
+            'DomesticDNSType': 'DoU',
+            'DomesticDNSIP': '8.8.8.8',
+            'RouteOrder': 'block-direct-proxy',
+          }),
+        );
+        rawControl.emitRoutingRefresh();
+        await tester.pumpAndSettle();
+        await rawGesture.up();
+        await tester.pumpAndSettle();
+
+        // Dialog MUST show rev-5 JSON matching openedRevision 5 (never rev-4 JSON with rev 5).
+        expect(find.textContaining('Concurrent Rev 5 Rename'), findsOneWidget);
+
+        // Trigger 5 -> 6 conflict, then fail routingProfiles() on Reload with storage_unavailable.
+        rawControl.bumpRevisionInBackground();
+        await tester.tap(find.text('Validate and save'));
+        await tester.pumpAndSettle();
+        expect(rawControl.lastUpdateProfileExpectedRevision, 5);
+        expect(find.byKey(const Key('routing-raw-reload')), findsOneWidget);
+
+        rawControl.failNextRoutingProfiles = PlatformException(
+          code: 'storage_unavailable',
+        );
+        await tester.tap(find.byKey(const Key('routing-raw-reload')));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(find.byKey(const Key('routing-raw-reload')), findsOneWidget);
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+      },
+    );
+
+    testWidgets(
+      'R2 #2d: structured editor open resolves profile from the same snapshot as openedRevision across pointer-down->refresh->pointer-up',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1280, 860));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final structControl = _PolicyAppControl();
+        await tester.pumpWidget(
+          ElarniApp(tunnelControl: structControl, windows: true),
+        );
+        await tester.pumpAndSettle();
+        await openRoutingOverview(tester);
+
+        final editRulesFinder = find.byKey(const Key('routing-edit-rules'));
+        final gesture = await tester.startGesture(
+          tester.getCenter(editRulesFinder),
+        );
+        await tester.pump();
+        // Background refresh removes custom rule r-srv at revision 5.
+        structControl.bumpRevisionInBackground(
+          policyOverride: const RoutingPolicy(
+            version: 1,
+            rules: [
+              PolicyRule(kind: 'builtin', action: 'block'),
+              PolicyRule(kind: 'builtin', action: 'direct'),
+              PolicyRule(kind: 'builtin', action: 'proxy'),
+            ],
+          ),
+        );
+        structControl.emitRoutingRefresh();
+        await tester.pumpAndSettle();
+        await gesture.up();
+        await tester.pumpAndSettle();
+
+        // Structured editor MUST reflect rev-5 policy (r-srv absent, matching openedRevision 5).
+        expect(
+          find.byKey(const ValueKey('routing-custom-remove:r-srv')),
+          findsNothing,
+        );
+      },
+    );
+
+    testWidgets(
       'individual repair rejects stale state when target rule is no longer unavailable',
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(1280, 860));
@@ -2511,6 +2611,17 @@ class _PolicyAppControl extends FakeTunnelControl
   }
 
   void Function()? onPolicyGroupsRead;
+  PlatformException? failNextRoutingProfiles;
+
+  @override
+  Future<RoutingSnapshot> routingProfiles() async {
+    final failure = failNextRoutingProfiles;
+    if (failure != null) {
+      failNextRoutingProfiles = null;
+      throw failure;
+    }
+    return routingSnapshot;
+  }
 
   @override
   Future<({int revision, List<PolicyGroup> groups})> policyGroups() async {
