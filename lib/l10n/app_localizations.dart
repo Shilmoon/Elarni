@@ -8927,7 +8927,7 @@ abstract class AppLocalizations {
   /// No description provided for @policyExportDowngradeManaged.
   ///
   /// In en, this message translates to:
-  /// **'{count, plural, =1{1 managed list rule will become Block.} other{{count} managed list rules will become Block.}}'**
+  /// **'Includes {count, plural, =1{1 downloaded list rule} other{{count} downloaded list rules}}.'**
   String policyExportDowngradeManaged(int count);
 
   /// No description provided for @policyExportAcceptLoss.

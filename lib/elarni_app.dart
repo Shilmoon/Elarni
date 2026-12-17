@@ -486,6 +486,7 @@ class _ElarniHomeState extends State<ElarniHome> {
   List<PolicyGroup>? _policyGroupsOverride;
   int? _policyRevisionOverride;
   Map<String, Object?> _policyRepair = const <String, Object?>{};
+  bool _policyUnsupported = false;
   bool _subscriptionsLoaded = false;
   TunnelSettings _settings = const TunnelSettings();
   // Saving sends the whole object, so defaults shown before a load must not.

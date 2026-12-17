@@ -84,8 +84,13 @@ const newCustomDns = <String, Object?>{
 
 /// What the app asks an open editor before it leaves it.
 final class RoutingEditorDraft {
+  RoutingEditorDraft({this.openedRevision = 0});
+
   /// Whether Save would change the profile.
   bool dirty = false;
+
+  /// Catalog revision captured when this draft was opened or explicitly reloaded.
+  int openedRevision;
 }
 
 /// A routing profile's editor, as a page of the Routing page: the rules, DNS
@@ -312,7 +317,8 @@ class _RoutingEditorState extends State<RoutingEditor> {
       }
     }
     if (!routingPolicyEquals(widget.initialPolicy, oldWidget.initialPolicy) &&
-        routingPolicyEquals(_policy, _baselinePolicy)) {
+        routingPolicyEquals(_policy, _baselinePolicy) &&
+        _sameJson(_compose(), _baseline)) {
       _baselinePolicy = _clonePolicy(widget.initialPolicy);
       _policy = _clonePolicy(_baselinePolicy);
     }
@@ -783,6 +789,13 @@ class _RoutingEditorState extends State<RoutingEditor> {
         );
       }
     }
+    String ruleKeyOf(PolicyRule r) => switch (r.kind) {
+      'builtin' => 'b:${r.action}',
+      'custom' => 'c:${r.id}',
+      'managed' => 'm:${r.sourceId}',
+      _ => r.kind,
+    };
+
     for (final entry in beforeCustom.entries) {
       if (afterCustom.containsKey(entry.key)) continue;
       final prev = entry.value;
@@ -793,10 +806,39 @@ class _RoutingEditorState extends State<RoutingEditor> {
           () => draft,
           onRevert: () {
             final p = _ensurePolicy();
-            _policy = RoutingPolicy(
-              version: p.version,
-              rules: [...p.rules, prev],
+            final baseRules = _baselinePolicy?.rules ?? const <PolicyRule>[];
+            final targetKey = ruleKeyOf(prev);
+            final oldIndex = baseRules.indexWhere(
+              (r) => ruleKeyOf(r) == targetKey,
             );
+            final currentPos = <String, int>{
+              for (var i = 0; i < p.rules.length; i++) ruleKeyOf(p.rules[i]): i,
+            };
+            var minPos = 0;
+            if (oldIndex > 0) {
+              for (var j = oldIndex - 1; j >= 0; j--) {
+                if (currentPos[ruleKeyOf(baseRules[j])] case final pos?) {
+                  minPos = pos + 1;
+                  break;
+                }
+              }
+            }
+            var maxPos = p.rules.length;
+            if (oldIndex >= 0) {
+              for (var j = oldIndex + 1; j < baseRules.length; j++) {
+                if (currentPos[ruleKeyOf(baseRules[j])] case final pos?) {
+                  maxPos = pos;
+                  break;
+                }
+              }
+            }
+            final desired = oldIndex < 0 ? p.rules.length : oldIndex;
+            final insertAt = minPos <= maxPos
+                ? desired.clamp(minPos, maxPos)
+                : minPos.clamp(0, p.rules.length);
+            final nextRules = [...p.rules]..insert(insertAt, prev);
+            _policy = RoutingPolicy(version: p.version, rules: nextRules);
+            _syncSourcesWithPolicy(_policy!);
           },
         ),
       );

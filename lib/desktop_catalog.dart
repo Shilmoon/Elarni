@@ -1330,14 +1330,8 @@ final class DesktopCatalog {
   /// Whether [server] dials through another outbound (`dialerProxy` on main
   /// sockopt, ECH sockopt, any XHTTP/SplitHTTP downloadSettings path, or legacy
   /// `proxySettings.tag`), matching Rust `check_fixed_outbound_unchained`.
-  static bool isChainedServer(Object? server) {
-    final outbound = server is Map && server.containsKey('outbounds')
-        ? (server['outbounds'] is List &&
-                  (server['outbounds'] as List).isNotEmpty
-              ? (server['outbounds'] as List).first
-              : null)
-        : server;
-    if (outbound is! Map) return false;
+  static bool _outboundIsChained(Map<Object?, Object?> outbound) {
+    if (outbound['protocol'] == 'loopback') return true;
     final proxySettings = outbound['proxySettings'];
     if (proxySettings is Map &&
         proxySettings['tag'] is String &&
@@ -1368,8 +1362,78 @@ final class DesktopCatalog {
     return false;
   }
 
+  /// Resolves static `elarniGroups` `select` indirection starting at [startTag].
+  /// Returns `(outbound, cycle, missing)` where [outbound] is the final
+  /// concrete outbound (or null if missing/cycle).
+  static ({CatalogMap? outbound, bool cycle}) _resolveStaticSelectChain(
+    String startTag,
+    Map<String, CatalogMap> byTag,
+    Map<String, CatalogMap> groupsByName,
+  ) {
+    final visited = <String>{};
+    var current = startTag;
+    while (groupsByName.containsKey(current)) {
+      if (!visited.add(current)) {
+        return (outbound: null, cycle: true);
+      }
+      final group = groupsByName[current]!;
+      final rawSelected = group['selected'];
+      String? next = rawSelected is String && rawSelected.isNotEmpty
+          ? rawSelected
+          : null;
+      if (next == null && group['options'] is List) {
+        final opts = group['options']! as List;
+        if (opts.isNotEmpty && opts.first is String) {
+          next = opts.first as String;
+        }
+      }
+      if (next == null || next.isEmpty) {
+        return (outbound: null, cycle: false);
+      }
+      current = next;
+    }
+    return (outbound: byTag[current], cycle: false);
+  }
+
+  static bool isChainedServer(Object? server) {
+    if (server is! Map) return false;
+    if (!server.containsKey('outbounds')) {
+      return _outboundIsChained(server);
+    }
+    final outbounds = catalogList(server['outbounds']);
+    if (outbounds.isEmpty) return false;
+    final first = outbounds.first;
+    final groups = catalogList(server['elarniGroups']);
+    if (groups.isEmpty) return _outboundIsChained(first);
+    final byTag = <String, CatalogMap>{
+      for (final ob in outbounds)
+        if (ob['tag'] case final String t when t.isNotEmpty) t: ob,
+    };
+    final groupsByName = <String, CatalogMap>{
+      for (final g in groups)
+        if (g['name'] case final String n when n.isNotEmpty) n: g,
+    };
+    final firstTag = first['tag'] as String?;
+    if (firstTag != null && groupsByName.containsKey(firstTag)) {
+      final resolved = _resolveStaticSelectChain(firstTag, byTag, groupsByName);
+      return resolved.outbound != null && _outboundIsChained(resolved.outbound!);
+    }
+    if (_outboundIsChained(first)) return true;
+    for (final g in groups) {
+      if (g['type'] != null && g['type'] != 'select') continue;
+      final name = g['name'] as String?;
+      if (name == null || name.isEmpty) continue;
+      final resolved = _resolveStaticSelectChain(name, byTag, groupsByName);
+      if (resolved.outbound != null && _outboundIsChained(resolved.outbound!)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /// Policy-target eligibility of a catalog server node, matching Rust
-  /// `NodeEligibility` (`eligible`, `ineligible`, `chained`, `ambiguous`).
+  /// `NodeEligibility` (`eligible`, `ineligible`, `chained`, `ambiguous`,
+  /// `groupCycle`).
   static String nodeEligibility(CatalogMap node) {
     if (node['format'] != 'xrayProfile' || node['config'] is! Map) {
       return 'ineligible';
@@ -1377,12 +1441,6 @@ final class DesktopCatalog {
     final config = catalogMap(node['config']);
     final outbounds = catalogList(config['outbounds']);
     if (outbounds.isEmpty) return 'ineligible';
-    final protocol = outbounds.first['protocol'] as String? ?? '';
-    if (protocol.isEmpty ||
-        const {'freedom', 'blackhole'}.contains(protocol)) {
-      return 'ineligible';
-    }
-    if (isChainedServer(config)) return 'chained';
     final routing = config['routing'];
     if (routing is Map && catalogList(routing['balancers']).isNotEmpty) {
       return 'ambiguous';
@@ -1391,6 +1449,49 @@ final class DesktopCatalog {
     if (groups.any((g) => g['type'] != null && g['type'] != 'select')) {
       return 'ambiguous';
     }
+    if (groups.isNotEmpty) {
+      final byTag = <String, CatalogMap>{
+        for (final ob in outbounds)
+          if (ob['tag'] case final String t when t.isNotEmpty) t: ob,
+      };
+      final groupsByName = <String, CatalogMap>{
+        for (final g in groups)
+          if (g['name'] case final String n when n.isNotEmpty) n: g,
+      };
+      final firstTag = outbounds.first['tag'] as String?;
+      if (firstTag != null && groupsByName.containsKey(firstTag)) {
+        final resolved = _resolveStaticSelectChain(
+          firstTag,
+          byTag,
+          groupsByName,
+        );
+        if (resolved.cycle) return 'groupCycle';
+        final target = resolved.outbound;
+        if (target == null) return 'ineligible';
+        final targetProto = target['protocol'] as String? ?? '';
+        if (targetProto.isEmpty ||
+            const {'freedom', 'blackhole'}.contains(targetProto)) {
+          return 'ineligible';
+        }
+        return _outboundIsChained(target) ? 'chained' : 'eligible';
+      }
+      for (final g in groups) {
+        final name = g['name'] as String?;
+        if (name == null || name.isEmpty) continue;
+        final resolved = _resolveStaticSelectChain(name, byTag, groupsByName);
+        if (resolved.cycle) return 'groupCycle';
+        if (resolved.outbound != null &&
+            _outboundIsChained(resolved.outbound!)) {
+          return 'chained';
+        }
+      }
+    }
+    final protocol = outbounds.first['protocol'] as String? ?? '';
+    if (protocol.isEmpty ||
+        const {'freedom', 'blackhole'}.contains(protocol)) {
+      return 'ineligible';
+    }
+    if (isChainedServer(config)) return 'chained';
     if (outbounds.length > 1 && groups.isEmpty) {
       final proxyCount = outbounds
           .where(
@@ -1746,26 +1847,32 @@ final class DesktopCatalog {
             ).keys.where((key) => key != 'source').toList()..sort(),
             'nodes': [
               for (final node in catalogList(source['nodes']))
-                {
-                  'id': node['id'],
-                  'name': node['manualName'] ?? node['name'],
-                  if (locations[node['manualName'] ?? node['name']]
-                      case final location?)
-                    'location': location,
-                  ..._nodeDisplay(node),
-                  'format': node['format'],
-                  'ipPreference': node['ipPreference'],
-                  'selected': node['id'] == selected,
-                  'favorite': node['favorite'] == true,
-                  'configurationRevision':
-                      node['configurationRevision'] ?? node['id'],
-                  'lastSuccessAt': node['lastSuccessAt'],
-                  'lastSuccessCurrent':
-                      node['lastSuccessRevision'] != null &&
-                      node['lastSuccessRevision'] ==
-                          (node['configurationRevision'] ?? node['id']),
-                  'groups': catalogMap(node['config'])['elarniGroups'] ?? [],
-                },
+                () {
+                  final elig = nodeEligibility(node);
+                  return {
+                    'id': node['id'],
+                    'name': node['manualName'] ?? node['name'],
+                    if (locations[node['manualName'] ?? node['name']]
+                        case final location?)
+                      'location': location,
+                    ..._nodeDisplay(node),
+                    'format': node['format'],
+                    'ipPreference': node['ipPreference'],
+                    'selected': node['id'] == selected,
+                    'favorite': node['favorite'] == true,
+                    'configurationRevision':
+                        node['configurationRevision'] ?? node['id'],
+                    'lastSuccessAt': node['lastSuccessAt'],
+                    'lastSuccessCurrent':
+                        node['lastSuccessRevision'] != null &&
+                        node['lastSuccessRevision'] ==
+                            (node['configurationRevision'] ?? node['id']),
+                    'groups': catalogMap(node['config'])['elarniGroups'] ?? [],
+                    'eligibility': elig,
+                    'policyEligible': elig == 'eligible',
+                    if (elig != 'eligible') 'policyIneligibleReason': elig,
+                  };
+                }(),
             ],
             'hiddenNodes': [
               for (final node in catalogList(source['hiddenNodes'] ?? []))
@@ -2212,6 +2319,283 @@ final class DesktopCatalog {
     );
   }
 
+  /// Evaluates a batch of destructive [mutations] cumulatively at the current
+  /// catalog revision on a cloned in-memory catalog without persisting or
+  /// mutating `this`.
+  CatalogMap policyBatchImpact(List<CatalogMap> mutations) {
+    if (mutations.isEmpty) {
+      return {
+        'policyVersion': routingPolicyVersion,
+        'revision': revision,
+        'hasImpact': false,
+        'requiresResolution': false,
+        'affectedProfiles': const <Object?>[],
+        'affectedGroups': const <Object?>[],
+        'affectedPerApp': const <Object?>[],
+        'affectedAssignments': const <Object?>[],
+      };
+    }
+    if (mutations.length == 1) return policyImpact(mutations.single);
+
+    const groupSeverity = <String, int>{
+      'continuesWithRemainingMembers': 1,
+      'selectedMemberLostBlocked': 2,
+      'becomesEmptyBlocked': 3,
+    };
+    const ruleSeverity = <String, int>{
+      'groupMembershipChanged': 1,
+      'groupBecomesBlocked': 2,
+      'requiresReplacementOrBlock': 3,
+    };
+
+    final sim = copy();
+    final baseRevision = revision;
+    var hasImpact = false;
+    var requiresResolution = false;
+    String? blockingError;
+    final profilesById = <String, CatalogMap>{};
+    final profileRulesByKey = <String, Map<String, CatalogMap>>{};
+    final groupsById = <String, CatalogMap>{};
+    final perAppByKey = <String, CatalogMap>{};
+    final assignmentsByKey = <String, CatalogMap>{};
+
+    String ruleIdentityKey(CatalogMap rule) {
+      final server = rule['server'];
+      return canonicalJsonEncode({
+        'ruleKind': rule['ruleKind'],
+        'position': rule['position'],
+        'ruleId': rule['ruleId'],
+        'sourceId': rule['sourceId'],
+        'referenceKind': rule['referenceKind'],
+        'groupId': rule['groupId'],
+        'server': server,
+      });
+    }
+
+    void advanceSimulation(CatalogMap mutation) {
+      final kind = mutation['kind'] as String?;
+      final removedRefs = <ServerRef>{};
+      String? removedSubId;
+      String? removedGroupId;
+      if ((kind == 'deleteServer' || kind == 'hideServer') &&
+          mutation['server'] is Map) {
+        final ref = ServerRef.fromMap(catalogMap(mutation['server']));
+        removedRefs.add(ref);
+        final hide = kind == 'hideServer';
+        for (final src in sim.sources) {
+          if (src['id'] != ref.subscriptionId) continue;
+          final nodes = catalogList(src['nodes']);
+          final removed = nodes
+              .where((n) => n['id'] == ref.nodeId)
+              .firstOrNull;
+          if (removed == null) break;
+          sim.putSource({
+            ...src,
+            'nodes': [
+              for (final n in nodes)
+                if (n['id'] != ref.nodeId) n,
+            ],
+            if (hide)
+              'hiddenNodes': [
+                ...catalogList(src['hiddenNodes'] ?? []),
+                removed,
+              ],
+          });
+          break;
+        }
+      } else if (kind == 'removeSubscription' &&
+          mutation['subscriptionId'] is String) {
+        removedSubId = mutation['subscriptionId']! as String;
+        sim.data['subscriptions'] = sim.sources
+            .where((s) => s['id'] != removedSubId)
+            .toList();
+      } else if (kind == 'deleteGroup' && mutation['groupId'] is String) {
+        removedGroupId = mutation['groupId']! as String;
+        sim.data['policyGroups'] = [
+          for (final g in sim.policyGroups)
+            if (g['id'] != removedGroupId) g,
+        ];
+      }
+      if (removedRefs.isNotEmpty || removedSubId != null) {
+        bool matches(ServerRef s) =>
+            removedRefs.contains(s) ||
+            (removedSubId != null && s.subscriptionId == removedSubId);
+        final nextGroups = <CatalogMap>[];
+        for (final rawGroup in sim.policyGroups) {
+          final group = PolicyGroup.fromMap(rawGroup);
+          final nextMembers = [
+            for (final m in group.members)
+              if (!matches(m.server)) m,
+          ];
+          if (nextMembers.length == group.members.length) {
+            nextGroups.add(rawGroup);
+            continue;
+          }
+          String? nextSelected = group.selectedMemberId;
+          String? nextBlocked = group.blockedReason;
+          if (nextMembers.isEmpty) {
+            nextSelected = null;
+            nextBlocked = 'missing';
+          } else if (group.strategy == 'select' &&
+              (nextSelected == null ||
+                  !nextMembers.any((m) => m.id == nextSelected))) {
+            nextSelected = null;
+            nextBlocked = 'missing';
+          }
+          nextGroups.add(
+            PolicyGroup(
+              id: group.id,
+              name: group.name,
+              strategy: group.strategy,
+              members: nextMembers,
+              selectedMemberId: nextSelected,
+              blockedReason: nextBlocked,
+            ).toMap(),
+          );
+        }
+        sim.data['policyGroups'] = nextGroups;
+      }
+    }
+
+    for (final mutation in mutations) {
+      final step = sim.policyImpact(mutation);
+      if (step['hasImpact'] == true) hasImpact = true;
+      if (step['requiresResolution'] == true) requiresResolution = true;
+      if (step['blockingError'] case final String err when err.isNotEmpty) {
+        blockingError ??= err;
+      }
+      for (final rawPerApp in catalogList(step['affectedPerApp'])) {
+        final key = canonicalJsonEncode(rawPerApp);
+        perAppByKey[key] = copyCatalog(rawPerApp);
+      }
+      for (final rawAssign in catalogList(step['affectedAssignments'])) {
+        final key = canonicalJsonEncode(rawAssign);
+        assignmentsByKey[key] = copyCatalog(rawAssign);
+      }
+      for (final rawProfile in catalogList(step['affectedProfiles'])) {
+        final pid = rawProfile['profileId'] as String?;
+        if (pid == null || pid.isEmpty) continue;
+        final existing = profilesById[pid];
+        final rulesMap = profileRulesByKey.putIfAbsent(
+          pid,
+          () => <String, CatalogMap>{},
+        );
+        for (final rawRule in catalogList(rawProfile['affectedRules'])) {
+          final key = ruleIdentityKey(rawRule);
+          final prevRule = rulesMap[key];
+          if (prevRule == null) {
+            rulesMap[key] = copyCatalog(rawRule);
+          } else {
+            final prevCons = prevRule['consequence'] as String? ?? '';
+            final nextCons = rawRule['consequence'] as String? ?? '';
+            final bestCons =
+                (ruleSeverity[nextCons] ?? 0) >= (ruleSeverity[prevCons] ?? 0)
+                ? nextCons
+                : prevCons;
+            rulesMap[key] = {
+              ...prevRule,
+              ...rawRule,
+              'requiresDecision':
+                  prevRule['requiresDecision'] == true ||
+                  rawRule['requiresDecision'] == true,
+              'consequence': bestCons,
+            };
+          }
+        }
+        profilesById[pid] = {
+          ...(existing ?? rawProfile),
+          'profileId': pid,
+          'ownedByRemovedSubscription':
+              existing?['ownedByRemovedSubscription'] == true ||
+              rawProfile['ownedByRemovedSubscription'] == true,
+          'affectedRules': rulesMap.values.toList(),
+        };
+      }
+      for (final rawGroup in catalogList(step['affectedGroups'])) {
+        final gid = rawGroup['groupId'] as String?;
+        if (gid == null || gid.isEmpty) continue;
+        final prev = groupsById[gid];
+        if (prev == null) {
+          groupsById[gid] = copyCatalog(rawGroup);
+        } else {
+          final prevCons = prev['consequence'] as String? ?? '';
+          final nextCons = rawGroup['consequence'] as String? ?? '';
+          final bestCons =
+              (groupSeverity[nextCons] ?? 0) >= (groupSeverity[prevCons] ?? 0)
+              ? nextCons
+              : prevCons;
+          final prevRem = prev['remainingMemberCount'] as int?;
+          final nextRem = rawGroup['remainingMemberCount'] as int?;
+          final minRem = switch ((prevRem, nextRem)) {
+            (final int a, final int b) => a < b ? a : b,
+            (final int a, null) => a,
+            (null, final int b) => b,
+            _ => null,
+          };
+          final mergedMemberIds = <String>[
+            for (final id in prev['affectedMemberIds'] as List? ?? const [])
+              if (id is String) id,
+          ];
+          for (final id in rawGroup['affectedMemberIds'] as List? ?? const []) {
+            if (id is String && !mergedMemberIds.contains(id)) {
+              mergedMemberIds.add(id);
+            }
+          }
+          final selectedAffected =
+              prev['selectedMemberAffected'] == true ||
+              rawGroup['selectedMemberAffected'] == true;
+          final wouldEmpty =
+              prev['wouldEmptyGroup'] == true ||
+              rawGroup['wouldEmptyGroup'] == true ||
+              minRem == 0;
+          final wouldBlock =
+              prev['wouldBlockGroup'] == true ||
+              rawGroup['wouldBlockGroup'] == true ||
+              bestCons == 'becomesEmptyBlocked' ||
+              bestCons == 'selectedMemberLostBlocked';
+          groupsById[gid] = {
+            ...prev,
+            ...rawGroup,
+            if (mergedMemberIds.isNotEmpty)
+              'affectedMemberIds': mergedMemberIds,
+            'selectedMemberAffected': selectedAffected,
+            if (minRem != null) 'remainingMemberCount': minRem,
+            'wouldEmptyGroup': wouldEmpty,
+            'wouldBlockGroup': wouldBlock,
+            'consequence': bestCons,
+          };
+        }
+      }
+      advanceSimulation(mutation);
+    }
+
+    for (final g in groupsById.values) {
+      if (g['wouldBlockGroup'] == true ||
+          g['consequence'] == 'becomesEmptyBlocked' ||
+          g['consequence'] == 'selectedMemberLostBlocked') {
+        requiresResolution = true;
+      }
+    }
+    if (groupsById.isNotEmpty ||
+        profilesById.isNotEmpty ||
+        perAppByKey.isNotEmpty ||
+        assignmentsByKey.isNotEmpty) {
+      hasImpact = true;
+    }
+
+    return {
+      'policyVersion': routingPolicyVersion,
+      'revision': baseRevision,
+      'hasImpact': hasImpact,
+      'requiresResolution': requiresResolution,
+      if (blockingError != null) 'blockingError': blockingError,
+      'affectedProfiles': profilesById.values.toList(),
+      'affectedGroups': groupsById.values.toList(),
+      'affectedPerApp': perAppByKey.values.toList(),
+      'affectedAssignments': assignmentsByKey.values.toList(),
+    };
+  }
+
   /// Computes policy budget admission via Rust `routingPolicyBudget`.
   CatalogMap policyBudget({
     String? routeId,
@@ -2362,10 +2746,15 @@ final class DesktopCatalog {
       if (effectiveSelected != null) 'selectedMemberId': effectiveSelected,
     };
     final candidateGroups = [...policyGroups, rawGroup];
+    final siblingIds = {
+      for (final g in policyGroups)
+        if (g['id'] case final String gid) gid,
+    };
     final validated = validatePolicyGroups(
       candidateGroups,
       PolicyValidationMode.userEdit,
       nodes: catalogNodeIndex(),
+      trustedRepairGroupIds: siblingIds,
     );
     _ensureV2();
     data['policyGroups'] = [for (final g in validated) g.toMap()];
@@ -2437,12 +2826,17 @@ final class DesktopCatalog {
     final candidateGroups = [
       for (var i = 0; i < groups.length; i++) i == index ? nextGroup : groups[i],
     ];
+    final siblingIds = {
+      for (var i = 0; i < groups.length; i++)
+        if (i != index && groups[i]['id'] is String) groups[i]['id']! as String,
+    };
     final validated = validatePolicyGroups(
       candidateGroups,
       preserveBlocked
           ? PolicyValidationMode.trustedRepair
           : PolicyValidationMode.userEdit,
       nodes: catalogNodeIndex(),
+      trustedRepairGroupIds: siblingIds,
     );
     final oldMemberIds = {
       for (final m in currentMembers)
@@ -2587,13 +2981,22 @@ final class DesktopCatalog {
   }
 
   /// Saves a validated profile-local [RoutingPolicy], lazily migrating v1 -> v2.
+  /// Unchanged previously trusted sibling repair rules on [routeId] are
+  /// preserved while any new or edited rule is strictly validated under
+  /// `PolicyValidationMode.userEdit`.
   CatalogMap updateRoutingPolicy(
     String routeId,
     CatalogMap rawPolicy, {
     int? expectedRevision,
+    RoutingPolicy? previousPolicyOverride,
   }) {
     checkExpectedRevision(expectedRevision);
     final item = route(routeId);
+    final priorPolicy =
+        previousPolicyOverride ??
+        (item['policy'] is Map
+            ? RoutingPolicy.fromMap(catalogMap(item['policy']))
+            : null);
     final profile = copyCatalog(catalogMap(item['profile']));
     final policy = RoutingPolicy.fromMap(rawPolicy);
     final groups = validatePolicyGroups(
@@ -2623,6 +3026,7 @@ final class DesktopCatalog {
       groups: groups,
       managedLists: managedInput,
       mode: PolicyValidationMode.userEdit,
+      previousPolicy: priorPolicy,
     );
     final routeModel = domain('mergeManagedRouting', {
       'profile': profile,
@@ -2652,6 +3056,97 @@ final class DesktopCatalog {
       ...validation,
       'revision': revision,
       'profileId': routeId,
+    };
+  }
+
+  /// Atomically updates or creates a portable Happ routing profile together
+  /// with an optional local [policy] in a single in-memory transaction. Any
+  /// decoding or policy validation failure leaves `this` catalog, prior
+  /// policy, revision, and bindings completely untouched.
+  CatalogMap saveRoutingProfileWithPolicy(
+    String content, {
+    String? updateId,
+    bool asNew = false,
+    CatalogMap? policy,
+    bool overwritePolicy = false,
+    bool discardPolicy = false,
+    int? expectedRevision,
+  }) {
+    checkExpectedRevision(expectedRevision);
+    final draft = copy();
+    final existing = updateId != null ? draft.route(updateId) : null;
+    final priorPolicy = existing != null && existing['policy'] is Map
+        ? RoutingPolicy.fromMap(catalogMap(existing['policy']))
+        : null;
+    final oldSources = catalogList(
+      catalogMap(existing?['profile'] ?? {})['ManagedSources'],
+    );
+    final oldLists = catalogMap(existing?['lists'] ?? {});
+    final oldRevs = catalogMap(existing?['managedRevisions'] ?? {});
+
+    final id = draft.importRouting(
+      content,
+      update: updateId,
+      asNew: asNew,
+      overwritePolicy: overwritePolicy,
+      discardPolicy: policy != null ? true : discardPolicy,
+    );
+    if (id == null) {
+      throw desktopError('invalid_profile');
+    }
+    if (policy != null) {
+      // Preserve verified managed list contents & digests when only a non-DNS
+      // source's portable destination changed due to policy target binding.
+      final imported = draft.route(id);
+      final importedProfile = catalogMap(imported['profile']);
+      final nextLists = copyCatalog(catalogMap(imported['lists'] ?? {}));
+      final nextRevs = copyCatalog(
+        catalogMap(imported['managedRevisions'] ?? {}),
+      );
+      var restoredLists = false;
+      for (final src in catalogList(importedProfile['ManagedSources'])) {
+        final sid = src['id'] as String?;
+        if (sid == null || src['destination'] == 'dns') continue;
+        if (nextLists.containsKey(sid) || !oldLists.containsKey(sid)) continue;
+        final sameSource = oldSources.any(
+          (old) =>
+              old['id'] == sid &&
+              old['url'] == src['url'] &&
+              old['matchMode'] == src['matchMode'] &&
+              old['destination'] != 'dns',
+        );
+        if (sameSource) {
+          nextLists[sid] = oldLists[sid];
+          if (oldRevs[sid] is String) {
+            nextRevs[sid] = oldRevs[sid];
+          } else if (oldLists[sid] is List) {
+            nextRevs[sid] = managedListRevision(oldLists[sid]! as List);
+          }
+          restoredLists = true;
+        }
+      }
+      if (restoredLists) {
+        draft.putRoute({
+          ...imported,
+          'lists': nextLists,
+          if (nextRevs.isNotEmpty) 'managedRevisions': nextRevs,
+        });
+      }
+      draft.updateRoutingPolicy(
+        id,
+        policy,
+        previousPolicyOverride: priorPolicy,
+      );
+    } else if (draft.isV2) {
+      draft.bumpRevision();
+    }
+
+    data
+      ..clear()
+      ..addAll(draft.data);
+    return {
+      ...routingSnapshot(),
+      if (asNew) 'createdId': id,
     };
   }
 

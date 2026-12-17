@@ -1396,9 +1396,14 @@ Future<void> showPolicyRepairDialog(
   required Future<Map<String, Object?>> Function(
     Map<String, Object?> item,
     PolicyTarget replacement,
+    int expectedRevision,
   )
   onRepairRule,
-  required Future<Map<String, Object?>> Function(PolicyGroup group) onRepairGroup,
+  required Future<Map<String, Object?>> Function(
+    PolicyGroup group,
+    int expectedRevision,
+  )
+  onRepairGroup,
   Future<Map<String, Object?>> Function()? onReload,
 }) => showDialog<void>(
   context: context,
@@ -1440,9 +1445,14 @@ class PolicyRepairDialog extends StatefulWidget {
   final Future<Map<String, Object?>> Function(
     Map<String, Object?> item,
     PolicyTarget replacement,
+    int expectedRevision,
   )
   onRepairRule;
-  final Future<Map<String, Object?>> Function(PolicyGroup group) onRepairGroup;
+  final Future<Map<String, Object?>> Function(
+    PolicyGroup group,
+    int expectedRevision,
+  )
+  onRepairGroup;
   final Future<Map<String, Object?>> Function()? onReload;
 
   @override
@@ -1710,7 +1720,10 @@ class _PolicyRepairDialogState extends State<PolicyRepairDialog> {
                                 : () async {
                                     if (isGroup && group != null) {
                                       await _run(
-                                        () => widget.onRepairGroup(group),
+                                        () => widget.onRepairGroup(
+                                          group,
+                                          _revision,
+                                        ),
                                       );
                                       return;
                                     }
@@ -1727,6 +1740,7 @@ class _PolicyRepairDialogState extends State<PolicyRepairDialog> {
                                           kind: 'server',
                                           server: picked.ref,
                                         ),
+                                        _revision,
                                       ),
                                     );
                                   },
@@ -1741,6 +1755,7 @@ class _PolicyRepairDialogState extends State<PolicyRepairDialog> {
                                       () => widget.onRepairRule(
                                         item,
                                         PolicyTarget.block,
+                                        _revision,
                                       ),
                                     ),
                               child: Text(l10n.policyRepairKeepBlocked),

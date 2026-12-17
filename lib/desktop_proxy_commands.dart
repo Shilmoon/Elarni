@@ -773,8 +773,14 @@ extension _ProxyCommands on DesktopProxy {
                     : const {'state': 'missing'},
           },
           mode: PolicyValidationMode.userEdit,
+          previousPolicy: route['policy'] is Map
+              ? RoutingPolicy.fromMap(catalogMap(route['policy']))
+              : null,
         );
       case 'routingPolicyImpact':
+        if (args['mutations'] is List) {
+          return _catalog!.policyBatchImpact(catalogList(args['mutations']));
+        }
         return _catalog!.policyImpact(catalogMap(args['mutation']));
       case 'routingPolicyBudget':
         return _catalog!.policyBudget(
@@ -1326,20 +1332,45 @@ extension _ProxyCommands on DesktopProxy {
               .copyWith(inboundAuthEnabled: true)
               .toMap();
         case 'importRouting':
-        case 'updateRoutingProfile':
           candidate.importRouting(
             await _importContent('text', args['content']),
-            update: method == 'updateRoutingProfile'
-                ? args['id']! as String
-                : null,
             overwritePolicy: args['overwritePolicy'] == true,
             discardPolicy: args['discardPolicy'] == true,
           );
+        case 'updateRoutingProfile':
+          final rawContent = await _importContent('text', args['content']);
+          if (args['policy'] is Map) {
+            candidate.saveRoutingProfileWithPolicy(
+              rawContent,
+              updateId: args['id']! as String,
+              policy: catalogMap(args['policy']),
+              overwritePolicy: args['overwritePolicy'] == true,
+              discardPolicy: args['discardPolicy'] == true,
+            );
+          } else {
+            candidate.importRouting(
+              rawContent,
+              update: args['id']! as String,
+              overwritePolicy: args['overwritePolicy'] == true,
+              discardPolicy: args['discardPolicy'] == true,
+            );
+            if (candidate.isV2) candidate.bumpRevision();
+          }
         case 'createRoutingProfile':
-          createdId = candidate.importRouting(
-            await _importContent('text', args['content']),
-            asNew: true,
-          );
+          final rawContent = await _importContent('text', args['content']);
+          if (args['policy'] is Map) {
+            createdId = candidate.saveRoutingProfileWithPolicy(
+              rawContent,
+              asNew: true,
+              policy: catalogMap(args['policy']),
+            )['createdId'] as String?;
+          } else {
+            createdId = candidate.importRouting(
+              rawContent,
+              asNew: true,
+            );
+            if (candidate.isV2) candidate.bumpRevision();
+          }
         case 'duplicateRoutingProfile':
           duplicatedId =
               candidate.duplicateRoute(args['id']! as String)['id']! as String;

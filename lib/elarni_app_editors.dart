@@ -1128,16 +1128,26 @@ extension _HomeEditors on _ElarniHomeState {
     return (items is List ? items.length : 0) + pendingCount;
   }
 
+  bool _isPolicyUnsupported(Object error) =>
+      error is MissingPluginException ||
+      (error is PlatformException && error.code == 'unsupported_operation');
+
+  void _markPolicyUnsupported() {
+    if (mounted && !_policyUnsupported) {
+      _set(() => _policyUnsupported = true);
+    }
+  }
+
   Future<void> _refreshPolicyState() async {
     final control = _policyControl;
-    if (control == null) return;
+    if (control == null || _policyUnsupported) return;
     try {
       final groupsReply = await control.policyGroups();
       Map<String, Object?> repair = const {};
       try {
         repair = await control.policyRepairState();
-      } on PlatformException catch (e) {
-        if (e.code != 'unsupported_operation') rethrow;
+      } on Object catch (e) {
+        if (!_isPolicyUnsupported(e)) rethrow;
       }
       if (!mounted) return;
       _set(() {
@@ -1145,9 +1155,11 @@ extension _HomeEditors on _ElarniHomeState {
         _policyRevisionOverride = groupsReply.revision;
         _policyRepair = repair;
       });
-    } on PlatformException catch (e) {
-      if (e.code == 'unsupported_operation') return;
-    } on Object {
+    } on Object catch (e) {
+      if (_isPolicyUnsupported(e)) {
+        _markPolicyUnsupported();
+        return;
+      }
       // Non-fatal: fallback to routing snapshot's groups.
     }
   }
@@ -1158,10 +1170,14 @@ extension _HomeEditors on _ElarniHomeState {
   /// source catalog.
   Future<String?> _prepareSafeRoutingExport(RoutingProfile profile) async {
     final control = _policyControl;
-    if (control == null) {
+    if (control == null || _policyUnsupported) {
       if (profile.policy != null) {
         if (mounted) {
-          _set(() => _message = l10n.policyErrorExportNotRepresentable);
+          _set(
+            () => _message = _policyUnsupported
+                ? l10n.policyErrorRuntimeUnsupported
+                : l10n.policyErrorExportNotRepresentable,
+          );
         }
         return null;
       }
@@ -1174,9 +1190,14 @@ extension _HomeEditors on _ElarniHomeState {
         mode: 'preview',
         format: 'json',
       );
-    } on PlatformException catch (error) {
-      if (error.code == 'unsupported_operation' && profile.policy == null) {
-        return profile.json;
+    } on Object catch (error) {
+      if (_isPolicyUnsupported(error)) {
+        _markPolicyUnsupported();
+        if (profile.policy == null) return profile.json;
+        if (mounted) {
+          _set(() => _message = l10n.policyErrorRuntimeUnsupported);
+        }
+        return null;
       }
       if (mounted) _set(() => _message = policyErrorMessage(error));
       return null;
@@ -1233,7 +1254,15 @@ extension _HomeEditors on _ElarniHomeState {
         acceptLoss: acceptLoss,
         allowManagedSnapshot: allowManagedSnapshot,
       );
-    } on PlatformException catch (error) {
+    } on Object catch (error) {
+      if (_isPolicyUnsupported(error)) {
+        _markPolicyUnsupported();
+        if (profile.policy == null) return profile.json;
+        if (mounted) {
+          _set(() => _message = l10n.policyErrorRuntimeUnsupported);
+        }
+        return null;
+      }
       if (mounted) _set(() => _message = policyErrorMessage(error));
       return null;
     }
@@ -1264,7 +1293,7 @@ extension _HomeEditors on _ElarniHomeState {
   Future<void> _resetRoutingWithPreview(RoutingProfile profile) async {
     var message = l10n.replaceEditsQuestion(profile.name);
     final control = _policyControl;
-    if (profile.policy != null && control != null) {
+    if (profile.policy != null && control != null && !_policyUnsupported) {
       try {
         final preview = await control.resetRoutingProfilePreview(profile.id);
         final custom = preview['removedCustomRuleCount'] as int? ?? 0;
@@ -1273,8 +1302,10 @@ extension _HomeEditors on _ElarniHomeState {
           message =
               '$message\n\n${l10n.policyResetPreviewDetails(profile.name, custom, managed)}';
         }
-      } on PlatformException catch (error) {
-        if (error.code != 'unsupported_operation') {
+      } on Object catch (error) {
+        if (_isPolicyUnsupported(error)) {
+          _markPolicyUnsupported();
+        } else {
           if (mounted) _set(() => _message = policyErrorMessage(error));
           return;
         }
@@ -2222,62 +2253,30 @@ extension _HomeEditors on _ElarniHomeState {
     String? excludedGroupId,
   }) async {
     final control = _policyControl;
-    if (control == null || mutations.isEmpty) return null;
-    final affectedProfiles = <String, Map<String, Object?>>{};
-    final affectedGroups = <String, Map<String, Object?>>{};
-    var requiresResolution = false;
-    int? impactRevision;
+    if (control == null || _policyUnsupported || mutations.isEmpty) return null;
+    final Map<String, Object?> impact;
     try {
-      for (final mutation in mutations) {
-        final impact = await control.routingPolicyImpact(mutation);
-        impactRevision = impact['revision'] as int? ?? impactRevision;
-        if (impact['requiresResolution'] == true ||
-            impact['blockingError'] == 'policy_group_in_use') {
-          requiresResolution = true;
-        }
-        if (impact['affectedProfiles'] case final List profiles) {
-          for (final item in profiles) {
-            if (item is Map) {
-              final map = Map<String, Object?>.from(item);
-              final id = '${map['profileId'] ?? map['id'] ?? ''}';
-              if (id.isEmpty) continue;
-              final existing = affectedProfiles[id];
-              if (existing == null) {
-                affectedProfiles[id] = map;
-              } else {
-                final existingCount =
-                    (existing['affectedRuleCount'] as int? ??
-                        (existing['ruleIds'] is List
-                            ? (existing['ruleIds']! as List).length
-                            : 1));
-                final addCount =
-                    (map['affectedRuleCount'] as int? ??
-                        (map['ruleIds'] is List
-                            ? (map['ruleIds']! as List).length
-                            : 1));
-                affectedProfiles[id] = {
-                  ...existing,
-                  'affectedRuleCount': existingCount + addCount,
-                };
-              }
-            }
-          }
-        }
-        if (impact['affectedGroups'] case final List groups) {
-          for (final item in groups) {
-            if (item is Map) {
-              final map = Map<String, Object?>.from(item);
-              final id = '${map['groupId'] ?? map['id'] ?? ''}';
-              if (id.isNotEmpty) affectedGroups[id] = map;
-            }
-          }
-        }
+      impact = mutations.length == 1
+          ? await control.routingPolicyImpact(mutations.single)
+          : await control.routingPolicyBatchImpact(mutations);
+    } on Object catch (error) {
+      if (_isPolicyUnsupported(error)) {
+        _markPolicyUnsupported();
+        return null;
       }
-    } on PlatformException catch (error) {
-      if (error.code == 'unsupported_operation') return null;
       if (mounted) _set(() => _message = policyErrorMessage(error));
       return (proceed: false, policyResolution: null, expectedRevision: null);
     }
+    final impactRevision = impact['revision'] as int?;
+    final requiresResolution =
+        impact['requiresResolution'] == true ||
+        impact['blockingError'] == 'policy_group_in_use';
+    final affectedProfiles = impact['affectedProfiles'] is List
+        ? impact['affectedProfiles']! as List
+        : const <Object?>[];
+    final affectedGroups = impact['affectedGroups'] is List
+        ? impact['affectedGroups']! as List
+        : const <Object?>[];
     if (!requiresResolution &&
         affectedProfiles.isEmpty &&
         affectedGroups.isEmpty) {
@@ -2286,18 +2285,12 @@ extension _HomeEditors on _ElarniHomeState {
     if (!mounted) {
       return (proceed: false, policyResolution: null, expectedRevision: null);
     }
-    final combinedImpact = <String, Object?>{
-      'revision': impactRevision ?? _effectivePolicyRevision,
-      'requiresResolution': requiresResolution,
-      'affectedProfiles': affectedProfiles.values.toList(),
-      'affectedGroups': affectedGroups.values.toList(),
-    };
     final resolution = await showPolicyImpactConfirmDialog(
       context,
       title: title,
       question: question,
       confirmLabel: confirmLabel,
-      impact: combinedImpact,
+      impact: impact,
       servers: policyServerOptionsFromSnapshot(_subscriptions),
       groups: _effectivePolicyGroups,
       profileNames: _routingProfileNames,
@@ -2676,7 +2669,10 @@ extension _HomeEditors on _ElarniHomeState {
 
   Future<void> _editRouting(RoutingProfile profile) async {
     final controller = TextEditingController(text: profile.json);
+    var openedRevision = _effectivePolicyRevision;
+    var hasPolicy = profile.policy != null;
     String? error;
+    var revisionConflict = false;
     await _showEditorDialog<void>(
       context: context,
       builder: (context) => StatefulBuilder(
@@ -2691,7 +2687,7 @@ extension _HomeEditors on _ElarniHomeState {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                if (profile.policy != null) ...[
+                if (hasPolicy) ...[
                   _warningNote(context, Text(l10n.policyRawEditNotice)),
                   const SizedBox(height: 12),
                 ],
@@ -2705,6 +2701,28 @@ extension _HomeEditors on _ElarniHomeState {
                   ),
                 ),
                 if (error != null) _dialogError(context, error!),
+                if (revisionConflict) ...[
+                  const SizedBox(height: 8),
+                  OutlinedButton(
+                    key: const Key('routing-raw-reload'),
+                    onPressed: () async {
+                      await _refreshRouting();
+                      await _refreshPolicyState();
+                      final fresh = _routing.profiles
+                          .where((p) => p.id == profile.id)
+                          .firstOrNull;
+                      if (!context.mounted || fresh == null) return;
+                      update(() {
+                        controller.text = fresh.json;
+                        openedRevision = _effectivePolicyRevision;
+                        hasPolicy = fresh.policy != null;
+                        error = null;
+                        revisionConflict = false;
+                      });
+                    },
+                    child: Text(l10n.policyReload),
+                  ),
+                ],
               ],
             ),
           ),
@@ -2713,26 +2731,63 @@ extension _HomeEditors on _ElarniHomeState {
             FilledButton(
               onPressed: () async {
                 if (_busy) return;
-                if (error != null) update(() => error = null);
+                if (error != null || revisionConflict) {
+                  update(() {
+                    error = null;
+                    revisionConflict = false;
+                  });
+                }
                 final content = controller.text;
                 String? directError;
+                var conflict = false;
                 final saved = await _commitEditor(context, () async {
                   final policyControl = _policyControl;
-                  if (profile.policy != null && policyControl != null) {
+                  final usePolicyCheck =
+                      policyControl != null &&
+                      !_policyUnsupported &&
+                      (hasPolicy ||
+                          _routing.catalogVersion >= 2 ||
+                          openedRevision > 0);
+                  if (usePolicyCheck) {
                     try {
                       final value = await policyControl
-                          .updateRoutingProfileWithPolicy(profile.id, content);
+                          .updateRoutingProfileWithPolicy(
+                            profile.id,
+                            content,
+                            expectedRevision: openedRevision,
+                          );
                       if (mounted) _set(() => _setRouting(value));
                       await _refreshPolicyState();
                       await _refreshState();
                       return true;
-                    } on PlatformException catch (e) {
-                      if (const {
-                        'policy_invalid',
-                        'policy_reference_missing',
-                        'policy_conflict',
-                        'policy_managed_source_missing',
-                      }.contains(e.code)) {
+                    } on Object catch (e) {
+                      if (_isPolicyUnsupported(e)) {
+                        _markPolicyUnsupported();
+                        if (!hasPolicy) {
+                          return _runRouting(
+                            () => widget.tunnelControl.updateRoutingProfile(
+                              profile.id,
+                              content,
+                            ),
+                          );
+                        }
+                        directError = l10n.policyErrorRuntimeUnsupported;
+                        return false;
+                      }
+                      if (e is PlatformException &&
+                          (e.code == 'policy_revision_conflict' ||
+                              e.code == 'revision_conflict')) {
+                        conflict = true;
+                        directError = policyErrorMessage(e);
+                        return false;
+                      }
+                      if (e is PlatformException &&
+                          const {
+                            'policy_invalid',
+                            'policy_reference_missing',
+                            'policy_conflict',
+                            'policy_managed_source_missing',
+                          }.contains(e.code)) {
                         if (!context.mounted) return false;
                         final discard = await _confirmRouting(
                           l10n.policyRawEditDiscardTitle,
@@ -2745,13 +2800,19 @@ extension _HomeEditors on _ElarniHomeState {
                               .updateRoutingProfileWithPolicy(
                                 profile.id,
                                 content,
+                                expectedRevision: openedRevision,
                                 discardPolicy: true,
                               );
                           if (mounted) _set(() => _setRouting(value));
                           await _refreshPolicyState();
                           await _refreshState();
                           return true;
-                        } on PlatformException catch (e2) {
+                        } on Object catch (e2) {
+                          if (e2 is PlatformException &&
+                              (e2.code == 'policy_revision_conflict' ||
+                                  e2.code == 'revision_conflict')) {
+                            conflict = true;
+                          }
                           directError = policyErrorMessage(e2);
                           return false;
                         }
@@ -2759,6 +2820,10 @@ extension _HomeEditors on _ElarniHomeState {
                       directError = policyErrorMessage(e);
                       return false;
                     }
+                  }
+                  if (hasPolicy) {
+                    directError = l10n.policyErrorRuntimeUnsupported;
+                    return false;
                   }
                   return _runRouting(
                     () => widget.tunnelControl.updateRoutingProfile(
@@ -2769,7 +2834,12 @@ extension _HomeEditors on _ElarniHomeState {
                 });
                 if (saved == false && context.mounted) {
                   final failure = directError ?? _takeDialogError();
-                  if (failure != null) update(() => error = failure);
+                  if (failure != null) {
+                    update(() {
+                      error = failure;
+                      revisionConflict = conflict;
+                    });
+                  }
                 }
               },
               child: Text(l10n.validateAndSave),
@@ -2781,13 +2851,19 @@ extension _HomeEditors on _ElarniHomeState {
     controller.dispose();
   }
 
-  Future<PolicyGroup?> _createPolicyGroup() async {
+  Future<PolicyGroup?> _createPolicyGroup({
+    int? expectedRevision,
+    void Function(int revision)? onRevisionAdvanced,
+  }) async {
     final control = _policyControl;
-    if (control == null) return null;
+    if (control == null || _policyUnsupported) {
+      if (mounted) _set(() => _message = l10n.policyErrorRuntimeUnsupported);
+      return null;
+    }
     final result = await showPolicyGroupEditor(
       context,
       servers: policyServerOptionsFromSnapshot(_subscriptions),
-      expectedRevision: _effectivePolicyRevision,
+      expectedRevision: expectedRevision ?? _effectivePolicyRevision,
       onSave: ({
         required name,
         required strategy,
@@ -2809,6 +2885,7 @@ extension _HomeEditors on _ElarniHomeState {
             _policyRevisionOverride = reply.revision;
           });
         }
+        onRevisionAdvanced?.call(reply.revision);
         return (revision: reply.revision, group: reply.group);
       },
       onReload: () async {
@@ -2829,14 +2906,21 @@ extension _HomeEditors on _ElarniHomeState {
     return result?.group;
   }
 
-  Future<void> _editPolicyGroup(PolicyGroup group) async {
+  Future<void> _editPolicyGroup(
+    PolicyGroup group, {
+    int? expectedRevision,
+    void Function(int revision)? onRevisionAdvanced,
+  }) async {
     final control = _policyControl;
-    if (control == null) return;
+    if (control == null || _policyUnsupported) {
+      if (mounted) _set(() => _message = l10n.policyErrorRuntimeUnsupported);
+      return;
+    }
     final result = await showPolicyGroupEditor(
       context,
       initial: group,
       servers: policyServerOptionsFromSnapshot(_subscriptions),
-      expectedRevision: _effectivePolicyRevision,
+      expectedRevision: expectedRevision ?? _effectivePolicyRevision,
       linkedProfileCount: _linkedGroupCounts[group.id] ?? 0,
       onSave: ({
         required name,
@@ -2861,6 +2945,7 @@ extension _HomeEditors on _ElarniHomeState {
             _policyRevisionOverride = reply.revision;
           });
         }
+        onRevisionAdvanced?.call(reply.revision);
         return (revision: reply.revision, group: reply.group);
       },
       onReload: () async {
@@ -2876,7 +2961,11 @@ extension _HomeEditors on _ElarniHomeState {
             .firstOrNull;
         return (revision: reply.revision, group: updated);
       },
-      onDelete: () => _deletePolicyGroup(group),
+      onDelete: () => _deletePolicyGroup(
+        group,
+        expectedRevision: expectedRevision,
+        onRevisionAdvanced: onRevisionAdvanced,
+      ),
     );
     if (result != null) {
       await _refreshRouting();
@@ -2884,9 +2973,16 @@ extension _HomeEditors on _ElarniHomeState {
     }
   }
 
-  Future<bool> _deletePolicyGroup(PolicyGroup group) async {
+  Future<bool> _deletePolicyGroup(
+    PolicyGroup group, {
+    int? expectedRevision,
+    void Function(int revision)? onRevisionAdvanced,
+  }) async {
     final control = _policyControl;
-    if (control == null) return false;
+    if (control == null || _policyUnsupported) {
+      if (mounted) _set(() => _message = l10n.policyErrorRuntimeUnsupported);
+      return false;
+    }
     final impactResult = await _confirmPolicyDeleteImpact(
       title: l10n.delete,
       question: l10n.deleteNamedQuestion(group.name),
@@ -2911,7 +3007,9 @@ extension _HomeEditors on _ElarniHomeState {
       final reply = await control.deletePolicyGroup(
         group.id,
         expectedRevision:
-            impactResult?.expectedRevision ?? _effectivePolicyRevision,
+            expectedRevision ??
+            impactResult?.expectedRevision ??
+            _effectivePolicyRevision,
         policyResolution: impactResult?.policyResolution,
       );
       if (mounted) {
@@ -2920,10 +3018,12 @@ extension _HomeEditors on _ElarniHomeState {
           _policyRevisionOverride = reply.revision;
         });
       }
+      onRevisionAdvanced?.call(reply.revision);
       await _refreshRouting();
       await _refreshPolicyState();
       return true;
-    } on PlatformException catch (error) {
+    } on Object catch (error) {
+      if (_isPolicyUnsupported(error)) _markPolicyUnsupported();
       if (mounted) _set(() => _message = policyErrorMessage(error));
       return false;
     }
@@ -2931,9 +3031,12 @@ extension _HomeEditors on _ElarniHomeState {
 
   Future<void> _openPolicyRepair() async {
     final control = _policyControl;
-    if (control == null) return;
+    if (control == null || _policyUnsupported) {
+      if (mounted) _set(() => _message = l10n.policyErrorRuntimeUnsupported);
+      return;
+    }
     await _refreshPolicyState();
-    if (!mounted) return;
+    if (!mounted || _policyUnsupported) return;
     await showPolicyRepairDialog(
       context,
       repairState: _policyRepair,
@@ -2949,47 +3052,59 @@ extension _HomeEditors on _ElarniHomeState {
         await _refreshPolicyState();
         return _policyRepair;
       },
-      onRepairRule: (item, replacement) async {
+      onRepairRule: (item, replacement, expectedRevision) async {
         final profileId = item['profileId'] as String?;
         if (profileId == null || profileId.isEmpty) {
           throw PlatformException(code: 'policy_invalid');
         }
         final loaded = await control.routingPolicy(profileId);
+        if (loaded.revision != expectedRevision) {
+          throw PlatformException(code: 'policy_revision_conflict');
+        }
         final current = loaded.policy;
         if (current == null) {
-          throw PlatformException(code: 'policy_invalid');
+          throw PlatformException(code: 'policy_revision_conflict');
         }
         final ruleId = item['ruleId'] as String?;
         final sourceId = item['sourceId'] as String?;
+        var matchedUnavailable = false;
         final nextRules = [
           for (final rule in current.rules)
             if ((ruleId != null && rule.kind == 'custom' && rule.id == ruleId) ||
                 (sourceId != null &&
                     rule.kind == 'managed' &&
-                    rule.sourceId == sourceId))
-              PolicyRule(
-                kind: rule.kind,
-                id: rule.id,
-                action: rule.action,
-                sourceId: rule.sourceId,
-                domains: rule.domains,
-                ips: rule.ips,
-                target: replacement,
-              )
-            else
+                    rule.sourceId == sourceId)) ...[
+              (() {
+                if (rule.target?.kind == 'unavailable') {
+                  matchedUnavailable = true;
+                }
+                return PolicyRule(
+                  kind: rule.kind,
+                  id: rule.id,
+                  action: rule.action,
+                  sourceId: rule.sourceId,
+                  domains: rule.domains,
+                  ips: rule.ips,
+                  target: replacement,
+                );
+              })(),
+            ] else
               rule,
         ];
+        if (!matchedUnavailable) {
+          throw PlatformException(code: 'policy_revision_conflict');
+        }
         await control.updateRoutingPolicy(
           profileId,
           RoutingPolicy(version: current.version, rules: nextRules),
-          expectedRevision: loaded.revision,
+          expectedRevision: expectedRevision,
         );
         await _refreshRouting();
         await _refreshPolicyState();
         return _policyRepair;
       },
-      onRepairGroup: (group) async {
-        await _editPolicyGroup(group);
+      onRepairGroup: (group, expectedRevision) async {
+        await _editPolicyGroup(group, expectedRevision: expectedRevision);
         return _policyRepair;
       },
       onReload: () async {
@@ -3001,6 +3116,7 @@ extension _HomeEditors on _ElarniHomeState {
   }
 
   Future<({String json, RoutingPolicy? policy})?> _reloadRoutingForEditor(
+    RoutingEditorDraft draft,
     String profileId,
   ) async {
     await _refreshRouting();
@@ -3010,15 +3126,22 @@ extension _HomeEditors on _ElarniHomeState {
         .firstOrNull;
     if (profile == null) return null;
     RoutingPolicy? policy = profile.policy;
-    if (_policyControl case final control?) {
+    var freshRevision = _effectivePolicyRevision;
+    if (_policyControl case final control? when !_policyUnsupported) {
       try {
         final loaded = await control.routingPolicy(profileId);
         policy = loaded.policy;
+        freshRevision = loaded.revision;
         if (mounted) _set(() => _policyRevisionOverride = loaded.revision);
-      } on PlatformException catch (e) {
-        if (e.code != 'unsupported_operation') rethrow;
+      } on Object catch (e) {
+        if (_isPolicyUnsupported(e)) {
+          _markPolicyUnsupported();
+        } else {
+          rethrow;
+        }
       }
     }
+    draft.openedRevision = freshRevision;
     return (json: profile.json, policy: policy);
   }
 
@@ -3031,7 +3154,44 @@ extension _HomeEditors on _ElarniHomeState {
     if (editing.customDns) return _saveCustomDns(content);
     final control = _policyControl;
     final id = editing.id;
+    final openedRevision = editing.draft.openedRevision;
+
     if (id == null) {
+      if (policy != null) {
+        if (control == null || _policyUnsupported) {
+          throw PlatformException(code: 'unsupported_operation');
+        }
+        if (_busy) return false;
+        _set(() {
+          _busy = true;
+          _message = null;
+        });
+        try {
+          final created = await control.createRoutingProfileWithPolicy(
+            content,
+            policy: policy,
+            expectedRevision: openedRevision,
+          );
+          if (mounted) {
+            _set(() {
+              _setRouting(created);
+              if (created.createdId != null) {
+                _viewedRoutingProfile = created.createdId;
+              }
+              _policyRevisionOverride = created.revision;
+            });
+          }
+          editing.draft.openedRevision = created.revision;
+          await _refreshPolicyState();
+          await _refreshState();
+          return true;
+        } on MissingPluginException {
+          _markPolicyUnsupported();
+          throw PlatformException(code: 'unsupported_operation');
+        } finally {
+          if (mounted) _set(() => _busy = false);
+        }
+      }
       String? createdId;
       final ok = await _runRouting(() async {
         final value = await widget.tunnelControl.createRoutingProfile(content);
@@ -3040,25 +3200,55 @@ extension _HomeEditors on _ElarniHomeState {
       });
       if (!ok || createdId == null) return false;
       if (mounted) _set(() => _viewedRoutingProfile = createdId);
-      if (policy != null && control != null) {
-        final reply = await control.updateRoutingPolicy(
-          createdId!,
-          policy,
-          expectedRevision: _effectivePolicyRevision,
-        );
-        if (reply['revision'] case final int rev) {
-          if (mounted) _set(() => _policyRevisionOverride = rev);
-        }
-        await _refreshRouting();
-        await _refreshPolicyState();
-      }
       return true;
     }
-    // Untouched legacy v1 profile: preserve legacy update path with zero migration.
-    if (policy == null || control == null) {
+
+    // Legacy v1 edit (policy == null): preserve zero v2 migration while still
+    // honoring revision conflict detection when running against catalog v2.
+    if (policy == null) {
+      if (control != null &&
+          !_policyUnsupported &&
+          (_routing.catalogVersion >= 2 || openedRevision > 0)) {
+        if (_busy) return false;
+        _set(() {
+          _busy = true;
+          _message = null;
+        });
+        try {
+          final updated = await control.updateRoutingProfileWithPolicy(
+            id,
+            content,
+            expectedRevision: openedRevision,
+          );
+          if (mounted) {
+            _set(() {
+              _setRouting(updated);
+              _policyRevisionOverride = updated.revision;
+            });
+          }
+          editing.draft.openedRevision = updated.revision;
+          await _refreshState();
+          return true;
+        } on Object catch (error) {
+          if (_isPolicyUnsupported(error)) {
+            _markPolicyUnsupported();
+            if (mounted) _set(() => _busy = false);
+            return _runRouting(
+              () => widget.tunnelControl.updateRoutingProfile(id, content),
+            );
+          }
+          rethrow;
+        } finally {
+          if (mounted) _set(() => _busy = false);
+        }
+      }
       return _runRouting(
         () => widget.tunnelControl.updateRoutingProfile(id, content),
       );
+    }
+
+    if (control == null || _policyUnsupported) {
+      throw PlatformException(code: 'unsupported_operation');
     }
     if (_busy) return false;
     _set(() {
@@ -3066,32 +3256,39 @@ extension _HomeEditors on _ElarniHomeState {
       _message = null;
     });
     try {
-      var expectedRevision = _effectivePolicyRevision;
-      if (!policyOnly) {
-        final existing = _routing.profiles
-            .where((p) => p.id == id)
-            .firstOrNull;
-        final discardOld = existing?.policy != null;
+      if (policyOnly) {
+        final reply = await control.updateRoutingPolicy(
+          id,
+          policy,
+          expectedRevision: openedRevision,
+        );
+        if (reply['revision'] case final int rev) {
+          editing.draft.openedRevision = rev;
+          if (mounted) _set(() => _policyRevisionOverride = rev);
+        }
+        await _refreshRouting();
+      } else {
+        // Atomic single-transaction combined portable-profile + policy update.
         final updated = await control.updateRoutingProfileWithPolicy(
           id,
           content,
-          discardPolicy: discardOld,
+          policy: policy,
+          expectedRevision: openedRevision,
         );
-        if (mounted) _set(() => _setRouting(updated));
-        expectedRevision = max(expectedRevision, updated.revision);
+        editing.draft.openedRevision = updated.revision;
+        if (mounted) {
+          _set(() {
+            _setRouting(updated);
+            _policyRevisionOverride = updated.revision;
+          });
+        }
       }
-      final reply = await control.updateRoutingPolicy(
-        id,
-        policy,
-        expectedRevision: expectedRevision,
-      );
-      if (reply['revision'] case final int rev) {
-        if (mounted) _set(() => _policyRevisionOverride = rev);
-      }
-      await _refreshRouting();
       await _refreshPolicyState();
       await _refreshState();
       return true;
+    } on MissingPluginException {
+      _markPolicyUnsupported();
+      throw PlatformException(code: 'unsupported_operation');
     } on PlatformException {
       // Rethrow structured policy/catalog errors so RoutingEditor displays
       // the exact localized reason and Reload action on revision_conflict.
@@ -3110,6 +3307,7 @@ extension _HomeEditors on _ElarniHomeState {
     int initialSection = 0,
   }) async {
     if (!await _leaveRoutingView() || !mounted) return;
+    final openedRevision = _effectivePolicyRevision;
     unawaited(_refreshPolicyState());
     _set(() {
       final reopened = _page == DesktopPage.routing && _routingTab == 3;
@@ -3122,7 +3320,7 @@ extension _HomeEditors on _ElarniHomeState {
         // Settings' Edit DNS goes back to Settings.
         from: reopened ? _routingEditing?.from ?? _page : _page,
         back: reopened ? _routingEditing?.back : _routingTab,
-        draft: RoutingEditorDraft(),
+        draft: RoutingEditorDraft(openedRevision: openedRevision),
         customDns: false,
       );
       _page = DesktopPage.routing;
@@ -3170,6 +3368,13 @@ extension _HomeEditors on _ElarniHomeState {
     final currentProfile = editing.id == null
         ? null
         : _routing.profiles.where((p) => p.id == editing.id).firstOrNull;
+    final policyActive = _policyControl != null && !_policyUnsupported;
+    void advanceIfContiguous(int rev) {
+      if (rev == editing.draft.openedRevision + 1) {
+        editing.draft.openedRevision = rev;
+      }
+    }
+
     return RoutingEditor(
       // Each opening starts from the profile as saved.
       key: ObjectKey(editing.draft),
@@ -3186,26 +3391,39 @@ extension _HomeEditors on _ElarniHomeState {
       systemDnsNotice: systemDnsUnavailableText(
         _automation['systemDnsUnavailable'],
       ),
-      policyEnabled: !editing.customDns && _policyControl != null,
-      initialPolicy: currentProfile?.policy ?? editing.policy,
+      policyEnabled: !editing.customDns && policyActive,
+      initialPolicy: editing.policy,
       servers: policyServerOptionsFromSnapshot(_subscriptions),
       policyGroups: _effectivePolicyGroups,
       linkedGroupCounts: _linkedGroupCounts,
-      onCreateGroup: _policyControl == null ? null : _createPolicyGroup,
-      onEditGroup: _policyControl == null ? null : _editPolicyGroup,
-      onDeleteGroup: _policyControl == null
+      onCreateGroup: !policyActive
+          ? null
+          : () => _createPolicyGroup(
+              expectedRevision: editing.draft.openedRevision,
+              onRevisionAdvanced: advanceIfContiguous,
+            ),
+      onEditGroup: !policyActive
+          ? null
+          : (group) => _editPolicyGroup(
+              group,
+              expectedRevision: editing.draft.openedRevision,
+              onRevisionAdvanced: advanceIfContiguous,
+            ),
+      onDeleteGroup: !policyActive
           ? null
           : (group) async {
-              await _deletePolicyGroup(group);
+              await _deletePolicyGroup(
+                group,
+                expectedRevision: editing.draft.openedRevision,
+                onRevisionAdvanced: advanceIfContiguous,
+              );
             },
       runningSnapshotDiverged: _policyRepair['runningSnapshotDiverged'] == true,
       pendingRepairCount: _pendingRepairCount,
-      onOpenRepair: _policyControl == null
+      onOpenRepair: !policyActive ? null : () => unawaited(_openPolicyRepair()),
+      onReload: editing.id == null || !policyActive
           ? null
-          : () => unawaited(_openPolicyRepair()),
-      onReload: editing.id == null || _policyControl == null
-          ? null
-          : () => _reloadRoutingForEditor(editing.id!),
+          : () => _reloadRoutingForEditor(editing.draft, editing.id!),
       onSaveWithPolicy: (content, policy, {required policyOnly}) =>
           _saveRoutingEditorWithPolicy(
             editing,

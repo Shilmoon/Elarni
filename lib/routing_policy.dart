@@ -1048,12 +1048,38 @@ final class RoutingPolicy {
     );
   }
 
+  static bool _isUnchangedSiblingRule(
+    PolicyRule rule,
+    RoutingPolicy? previousPolicy,
+  ) {
+    if (previousPolicy == null) return false;
+    return switch (rule.kind) {
+      'custom' => previousPolicy.rules.any(
+        (prev) =>
+            prev.kind == 'custom' &&
+            prev.id == rule.id &&
+            prev.target == rule.target &&
+            jsonEncode(prev.domains) == jsonEncode(rule.domains) &&
+            jsonEncode(prev.ips) == jsonEncode(rule.ips),
+      ),
+      'managed' => previousPolicy.rules.any(
+        (prev) =>
+            prev.kind == 'managed' &&
+            prev.sourceId == rule.sourceId &&
+            prev.target == rule.target,
+      ),
+      _ => false,
+    };
+  }
+
   void validate(
     PolicyValidationMode mode, {
     Set<String>? groupIds,
+    Set<String> blockedGroupIds = const {},
     Map<ServerRef, ({bool hidden, String eligibility})>? nodes,
     Set<String>? routingManagedIds,
     Set<String>? dnsManagedIds,
+    RoutingPolicy? previousPolicy,
   }) {
     if (version != routingPolicyVersion) {
       throw desktopError('policy_runtime_unsupported');
@@ -1065,12 +1091,33 @@ final class RoutingPolicy {
     final customIds = <String>{};
     final managedIds = <String>{};
     for (final rule in rules) {
+      final unchangedSibling =
+          mode == PolicyValidationMode.userEdit &&
+          _isUnchangedSiblingRule(rule, previousPolicy);
+      void validateRuleTarget(PolicyTarget target) {
+        if (unchangedSibling && target.kind == 'unavailable') {
+          target.validate(
+            PolicyValidationMode.trustedRepair,
+            groupIds: groupIds,
+            nodes: nodes,
+          );
+          return;
+        }
+        if (mode == PolicyValidationMode.userEdit &&
+            target.kind == 'group' &&
+            blockedGroupIds.contains(target.groupId) &&
+            !unchangedSibling) {
+          throw desktopError('policy_group_empty');
+        }
+        target.validate(mode, groupIds: groupIds, nodes: nodes);
+      }
+
       switch (rule.kind) {
         case 'builtin':
           if (!builtins.add(rule.action!)) throw desktopError('policy_invalid');
         case 'custom':
           if (!customIds.add(rule.id!)) throw desktopError('policy_invalid');
-          rule.target!.validate(mode, groupIds: groupIds, nodes: nodes);
+          validateRuleTarget(rule.target!);
         case 'managed':
           final sid = rule.sourceId!;
           if (!managedIds.add(sid)) throw desktopError('policy_invalid');
@@ -1080,7 +1127,7 @@ final class RoutingPolicy {
           if (routingManagedIds != null && !routingManagedIds.contains(sid)) {
             throw desktopError('policy_reference_missing');
           }
-          rule.target!.validate(mode, groupIds: groupIds, nodes: nodes);
+          validateRuleTarget(rule.target!);
       }
     }
     if (builtins.length != 3) throw desktopError('policy_invalid');
@@ -1097,10 +1144,14 @@ final class RoutingPolicy {
 }
 
 /// Validates a full catalog list of shared [PolicyGroup]s against Plan §3.1 caps.
+/// Groups whose IDs appear in [trustedRepairGroupIds] are validated as unchanged
+/// previously trusted sibling repair groups so repairing one group does not fail
+/// on an untouched sibling repair group.
 List<PolicyGroup> validatePolicyGroups(
   List<CatalogMap> rawGroups,
   PolicyValidationMode mode, {
   Map<ServerRef, ({bool hidden, String eligibility})>? nodes,
+  Set<String> trustedRepairGroupIds = const {},
 }) {
   if (rawGroups.length > maxPolicyGroups) {
     throw desktopError('policy_budget_exceeded');
@@ -1115,7 +1166,13 @@ List<PolicyGroup> validatePolicyGroups(
     if (totalMemberships > maxPolicyTotalMemberships) {
       throw desktopError('policy_budget_exceeded');
     }
-    group.validate(mode, nodes: nodes);
+    final groupMode = trustedRepairGroupIds.contains(group.id)
+        ? PolicyValidationMode.trustedRepair
+        : mode;
+    group.validate(
+      groupMode,
+      nodes: groupMode == PolicyValidationMode.userEdit ? nodes : null,
+    );
     groups.add(group);
   }
   return groups;
@@ -1336,6 +1393,7 @@ abstract final class RoutingPolicyBridge {
     required List<PolicyGroup> groups,
     Map<String, CatalogMap> managedLists = const {},
     PolicyValidationMode mode = PolicyValidationMode.userEdit,
+    RoutingPolicy? previousPolicy,
     String? draftRevision,
     String? assetRevision,
   }) {
@@ -1360,13 +1418,38 @@ abstract final class RoutingPolicyBridge {
       }
     }
     final groupIds = {for (final g in groups) g.id};
+    final blockedGroupIds = {
+      for (final g in groups)
+        if (g.isRepairBlocked) g.id,
+    };
     policy.validate(
       mode,
       groupIds: groupIds,
+      blockedGroupIds: blockedGroupIds,
       nodes: nodeMap,
       routingManagedIds: routingManagedIds,
       dnsManagedIds: dnsManagedIds,
+      previousPolicy: previousPolicy,
     );
+    // Dart's `policy.validate` already enforced strict `userEdit` rules for all
+    // new/modified rules while permitting unchanged previously trusted sibling
+    // repair states. When the validated catalog carries over such sibling
+    // repair states (unchanged unavailable rules or untouched repair-blocked
+    // groups), ask Rust `routingOverview` to analyze the graph in
+    // `trustedRepair` mode so it does not reject those untouched siblings.
+    final hasCarriedRepairState =
+        mode == PolicyValidationMode.userEdit &&
+        (blockedGroupIds.isNotEmpty ||
+            (previousPolicy != null &&
+                policy.rules.any(
+                  (r) =>
+                      r.target?.kind == 'unavailable' ||
+                      (r.target?.kind == 'group' &&
+                          blockedGroupIds.contains(r.target?.groupId)),
+                )));
+    final wireMode = hasCarriedRepairState
+        ? PolicyValidationMode.trustedRepair
+        : mode;
     final reply = domain('routingOverview', {
       'policyVersion': routingPolicyVersion,
       'profile': jsonEncode(profile),
@@ -1376,7 +1459,7 @@ abstract final class RoutingPolicyBridge {
         'groups': [for (final g in groups) g.toMap()],
       },
       if (managedLists.isNotEmpty) 'managedLists': managedLists,
-      'validationMode': mode.wire,
+      'validationMode': wireMode.wire,
       if (draftRevision != null) 'draftRevision': draftRevision,
       if (assetRevision != null) 'assetRevision': assetRevision,
     });

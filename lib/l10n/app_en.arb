@@ -3221,7 +3221,7 @@
   "@policyExportDowngradeGroups": {"placeholders": {"count": {"type": "int"}}},
   "policyExportDowngradeUnavailable": "{count, plural, =1{1 unavailable rule will become Block.} other{{count} unavailable rules will become Block.}}",
   "@policyExportDowngradeUnavailable": {"placeholders": {"count": {"type": "int"}}},
-  "policyExportDowngradeManaged": "{count, plural, =1{1 managed list rule will become Block.} other{{count} managed list rules will become Block.}}",
+  "policyExportDowngradeManaged": "Includes {count, plural, =1{1 downloaded list rule} other{{count} downloaded list rules}}.",
   "@policyExportDowngradeManaged": {"placeholders": {"count": {"type": "int"}}},
   "policyExportAcceptLoss": "I understand that local server and group rules will be exported as Block.",
   "policyExportAcceptSnapshot": "{count, plural, =1{Include a static snapshot of 1 downloaded list in the exported profile.} other{Include a static snapshot of {count} downloaded lists in the exported profile.}}",

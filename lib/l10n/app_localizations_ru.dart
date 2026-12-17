@@ -5676,11 +5676,11 @@ class AppLocalizationsRu extends AppLocalizations {
     String _temp0 = intl.Intl.pluralLogic(
       count,
       locale: localeName,
-      other: '$count правил со списком будут экспортированы как «Блокировать».',
-      few: '$count правила со списком будут экспортированы как «Блокировать».',
-      one: '$count правило со списком будет экспортировано как «Блокировать».',
+      other: '$count правил загруженных списков',
+      few: '$count правила загруженных списков',
+      one: '$count правило загруженного списка',
     );
-    return '$_temp0';
+    return 'В том числе $_temp0.';
   }
 
   @override

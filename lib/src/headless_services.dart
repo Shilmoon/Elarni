@@ -15,6 +15,13 @@ class PlatformException implements Exception {
   String toString() => 'PlatformException($code)';
 }
 
+class MissingPluginException implements Exception {
+  MissingPluginException([this.message]);
+  final String? message;
+  @override
+  String toString() => 'MissingPluginException($message)';
+}
+
 class MethodCall {
   const MethodCall(this.method, [this.arguments]);
   final String method;

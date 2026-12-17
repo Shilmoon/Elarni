@@ -361,6 +361,7 @@ String policyEligibilityReason(String eligibility, {bool hidden = false}) {
   return switch (eligibility) {
     'chained' => l10n.policyServerDisabledChained,
     'ambiguous' => l10n.policyServerDisabledAmbiguous,
+    'groupCycle' => l10n.policyErrorGroupCycle,
     'identityChanged' => l10n.policyServerDisabledIdentityChanged,
     _ => l10n.policyServerDisabledIneligible,
   };
@@ -415,7 +416,8 @@ String policyErrorCodeMessage(String code) => switch (code) {
   'policy_strategy_unsupported' => l10n.policyErrorStrategyUnsupported,
   'policy_group_cycle' => l10n.policyErrorGroupCycle,
   'policy_assets_missing' => l10n.policyErrorAssetsMissing,
-  'policy_runtime_unsupported' => l10n.policyErrorRuntimeUnsupported,
+  'policy_runtime_unsupported' ||
+  'unsupported_operation' => l10n.policyErrorRuntimeUnsupported,
   'policy_group_import_disabled' => l10n.policyErrorAutoGroupImportDisabled,
   _ => l10n.policyErrorInvalid,
 };

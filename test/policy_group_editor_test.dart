@@ -1,10 +1,12 @@
 import 'dart:convert';
 
+import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/per_app_routing.dart';
 import 'package:elarni/policy_group_editor.dart';
 import 'package:elarni/routing_policy.dart';
 import 'package:elarni/routing_rule_text.dart';
 import 'package:elarni/strings.dart';
+import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -700,6 +702,7 @@ void main() {
         Map<String, Object?>? confirmedPayload;
         int? confirmedRev;
         PolicyTarget? repairedTarget;
+        int? repairedRuleRev;
 
         await tester.pumpWidget(
           _app(
@@ -755,8 +758,9 @@ void main() {
                       ],
                     };
                   },
-                  onRepairRule: (item, replacement) async {
+                  onRepairRule: (item, replacement, expectedRevision) async {
                     repairedTarget = replacement;
+                    repairedRuleRev = expectedRevision;
                     return const {
                       'revision': 13,
                       'runningSnapshotDiverged': false,
@@ -764,7 +768,7 @@ void main() {
                       'items': <Object?>[],
                     };
                   },
-                  onRepairGroup: (_) async => const {},
+                  onRepairGroup: (_, _) async => const {},
                 ),
                 child: const Text('Repair'),
               ),
@@ -800,6 +804,7 @@ void main() {
         );
         await tester.pumpAndSettle();
 
+        expect(repairedRuleRev, 12);
         expect(
           repairedTarget,
           const PolicyTarget(
@@ -809,6 +814,354 @@ void main() {
         );
         expect(find.text(l10n.policyRepairNoPending), findsOneWidget);
         expect(tester.takeException(), isNull);
+      },
+    );
+  });
+
+  group('Round 1 review regressions', () {
+    test(
+      'NativeTunnelControl translates MissingPluginException to unsupported_operation on all policy methods',
+      () async {
+        final control = NativeTunnelControl(
+          invoke: (method, [arguments]) =>
+              throw MissingPluginException('No implementation for $method'),
+        );
+        const srv = ServerRef(subscriptionId: 'sub-a', nodeId: 'n1');
+        const member = PolicyGroupMember(id: 'm1', server: srv);
+        const policy = RoutingPolicy(
+          version: 1,
+          rules: [
+            PolicyRule(kind: 'builtin', action: 'block'),
+            PolicyRule(kind: 'builtin', action: 'direct'),
+            PolicyRule(kind: 'builtin', action: 'proxy'),
+          ],
+        );
+
+        Future<void> expectUnsupported(Future<Object?> Function() call) async {
+          await expectLater(
+            call,
+            throwsA(
+              isA<PlatformException>().having(
+                (e) => e.code,
+                'code',
+                'unsupported_operation',
+              ),
+            ),
+          );
+        }
+
+        await expectUnsupported(() => control.policyGroups());
+        await expectUnsupported(
+          () => control.createPolicyGroup(
+            name: 'G',
+            strategy: 'select',
+            members: const [member],
+            selectedMemberId: 'm1',
+          ),
+        );
+        await expectUnsupported(
+          () => control.updatePolicyGroup('g1', name: 'G2'),
+        );
+        await expectUnsupported(() => control.deletePolicyGroup('g1'));
+        await expectUnsupported(() => control.selectPolicyMember('g1', 'm1'));
+        await expectUnsupported(() => control.routingPolicy('r1'));
+        await expectUnsupported(
+          () => control.validateRoutingPolicy('r1', policy),
+        );
+        await expectUnsupported(
+          () => control.updateRoutingPolicy('r1', policy, expectedRevision: 1),
+        );
+        await expectUnsupported(
+          () => control.routingPolicyImpact(const {
+            'kind': 'deleteGroup',
+            'groupId': 'g1',
+          }),
+        );
+        await expectUnsupported(
+          () => control.routingPolicyBatchImpact(const [
+            {
+              'kind': 'deleteServer',
+              'server': {'subscriptionId': 'sub-a', 'nodeId': 'n1'},
+            },
+          ]),
+        );
+        await expectUnsupported(() => control.exportRoutingProfile('r1'));
+        await expectUnsupported(() => control.policyRepairState());
+        await expectUnsupported(() => control.confirmRoutingTarget(const []));
+        await expectUnsupported(
+          () => control.resetRoutingProfilePreview('r1'),
+        );
+        await expectUnsupported(() => control.deleteNodeWithPolicy('n1'));
+        await expectUnsupported(() => control.deleteNodesWithPolicy(const ['n1']));
+        await expectUnsupported(
+          () => control.deleteSubscriptionWithPolicy('sub-a'),
+        );
+        await expectUnsupported(
+          () => control.updateRoutingProfileWithPolicy('r1', '{}'),
+        );
+        await expectUnsupported(
+          () => control.createRoutingProfileWithPolicy('{}', policy: policy),
+        );
+      },
+    );
+
+    testWidgets(
+      'DesktopCatalog.snapshot emits authoritative eligibility disabling direct and static-select chained servers in picker',
+      (tester) async {
+        final catalog = DesktopCatalog(
+          {
+            'version': 2,
+            'revision': 3,
+            'subscriptions': [
+              {
+                'id': 'sub-1',
+                'name': 'Main Sub',
+                'status': 'ready',
+                'nodes': [
+                  {
+                    'id': 'n-ok',
+                    'name': 'Clean Server',
+                    'format': 'xrayProfile',
+                    'protocol': 'VLESS',
+                    'transport': 'tcp',
+                    'security': 'tls',
+                    'config': {
+                      'outbounds': [
+                        {
+                          'tag': 'proxy',
+                          'protocol': 'vless',
+                          'settings': {
+                            'vnext': [
+                              {'address': '1.2.3.4', 'port': 443},
+                            ],
+                          },
+                        },
+                      ],
+                    },
+                  },
+                  {
+                    'id': 'n-dialer',
+                    'name': 'Direct Dialer Chain',
+                    'format': 'xrayProfile',
+                    'protocol': 'VLESS',
+                    'transport': 'tcp',
+                    'security': 'tls',
+                    'config': {
+                      'outbounds': [
+                        {
+                          'tag': 'proxy',
+                          'protocol': 'vless',
+                          'streamSettings': {
+                            'sockopt': {'dialerProxy': 'hop'},
+                          },
+                        },
+                      ],
+                    },
+                  },
+                  {
+                    'id': 'n-select-chain',
+                    'name': 'Static Select Chain',
+                    'format': 'xrayProfile',
+                    'protocol': 'VLESS',
+                    'transport': 'tcp',
+                    'security': 'tls',
+                    'config': {
+                      'elarniGroups': [
+                        {
+                          'name': 'proxy',
+                          'type': 'select',
+                          'selected': 'hop-exit',
+                          'options': ['hop-exit'],
+                        },
+                      ],
+                      'outbounds': [
+                        {
+                          'tag': 'proxy',
+                          'protocol': 'vless',
+                        },
+                        {
+                          'tag': 'hop-exit',
+                          'protocol': 'vless',
+                          'proxySettings': {'tag': 'relay-upstream'},
+                        },
+                        {
+                          'tag': 'relay-upstream',
+                          'protocol': 'trojan',
+                        },
+                      ],
+                    },
+                  },
+                  {
+                    'id': 'n-cycle',
+                    'name': 'Static Select Cycle',
+                    'format': 'xrayProfile',
+                    'protocol': 'VLESS',
+                    'transport': 'tcp',
+                    'security': 'tls',
+                    'config': {
+                      'elarniGroups': [
+                        {
+                          'name': 'proxy',
+                          'type': 'select',
+                          'selected': 'grp-b',
+                          'options': ['grp-b'],
+                        },
+                        {
+                          'name': 'grp-b',
+                          'type': 'select',
+                          'selected': 'proxy',
+                          'options': ['proxy'],
+                        },
+                      ],
+                      'outbounds': [
+                        {'tag': 'proxy', 'protocol': 'vless'},
+                      ],
+                    },
+                  },
+                ],
+              },
+            ],
+            'selected': 'n-ok',
+          },
+          (_, _) async => {},
+          (_, _) => {},
+        );
+
+        final rawSnap = catalog.snapshot();
+        final rawNodes = [
+          for (final n
+              in (rawSnap['subscriptions']! as List).single['nodes'] as List)
+            Map<String, Object?>.from(n as Map),
+        ];
+        final byId = {for (final n in rawNodes) n['id']! as String: n};
+        expect(byId['n-ok']!['policyEligible'], isTrue);
+        expect(byId['n-ok']!['eligibility'], 'eligible');
+        expect(byId['n-dialer']!['policyEligible'], isFalse);
+        expect(byId['n-dialer']!['policyIneligibleReason'], 'chained');
+        expect(byId['n-select-chain']!['policyEligible'], isFalse);
+        expect(byId['n-select-chain']!['policyIneligibleReason'], 'chained');
+        expect(byId['n-cycle']!['policyEligible'], isFalse);
+        expect(byId['n-cycle']!['policyIneligibleReason'], 'groupCycle');
+
+        // Production pipeline: DesktopCatalog.snapshot() -> SubscriptionSnapshot.fromMap()
+        // -> policyServerOptionsFromSnapshot() -> pickPolicyServer().
+        final subSnap = SubscriptionSnapshot.fromMap(rawSnap);
+        final options = policyServerOptionsFromSnapshot(subSnap);
+        final optById = {for (final o in options) o.ref.nodeId: o};
+        expect(optById['n-ok']!.isEligible, isTrue);
+        expect(optById['n-dialer']!.isEligible, isFalse);
+        expect(optById['n-dialer']!.eligibility, 'chained');
+        expect(optById['n-select-chain']!.isEligible, isFalse);
+        expect(optById['n-select-chain']!.eligibility, 'chained');
+        expect(optById['n-cycle']!.isEligible, isFalse);
+        expect(optById['n-cycle']!.eligibility, 'groupCycle');
+
+        PolicyServerOption? picked;
+        await tester.pumpWidget(
+          _app(
+            child: Builder(
+              builder: (context) => ElevatedButton(
+                onPressed: () async {
+                  picked = await pickPolicyServer(context, servers: options);
+                },
+                child: const Text('Pick'),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('Pick'));
+        await tester.pumpAndSettle();
+
+        // Tapping direct dialer chain, static select chain, or cycle does NOT select.
+        for (final id in const ['n-dialer', 'n-select-chain', 'n-cycle']) {
+          await tester.tap(find.byKey(ValueKey('policy-server-option:sub-1:$id')));
+          await tester.pumpAndSettle();
+          expect(
+            find.byKey(const Key('policy-server-picker-dialog')),
+            findsOneWidget,
+          );
+          expect(picked, isNull);
+        }
+
+        // Eligible standalone node CAN be selected.
+        await tester.tap(
+          find.byKey(const ValueKey('policy-server-option:sub-1:n-ok')),
+        );
+        await tester.pumpAndSettle();
+        expect(picked?.ref.nodeId, 'n-ok');
+      },
+    );
+
+    testWidgets(
+      'export consent displays managed rule downgrade as a subset without double-counting (EN and RU)',
+      (tester) async {
+        const preview = {
+          'policyVersion': 1,
+          'mode': 'preview',
+          'status': 'consentRequired',
+          'representable': true,
+          'loss': {
+            'hasLoss': true,
+            'downgradedServerRules': 1,
+            'downgradedGroupRules': 0,
+            'downgradedUnavailableRules': 0,
+            'downgradedManagedRules': 1,
+            'snapshottedManagedSources': 0,
+            'requiresLossConsent': true,
+            'requiresManagedSnapshotConsent': false,
+          },
+        };
+
+        for (final locale in const [Locale('en'), Locale('ru')]) {
+          await tester.pumpWidget(
+            _app(
+              locale: locale,
+              child: Builder(
+                builder: (context) => ElevatedButton(
+                  onPressed: () => showRoutingExportConsentDialog(
+                    context,
+                    profileName: 'Managed Profile',
+                    loss: Map<String, Object?>.from(preview['loss']! as Map),
+                  ),
+                  child: const Text('Consent'),
+                ),
+              ),
+            ),
+          );
+          await tester.tap(find.text('Consent'));
+          await tester.pumpAndSettle();
+
+          if (locale.languageCode == 'en') {
+            expect(
+              find.text('1 fixed server rule will become Block.'),
+              findsOneWidget,
+            );
+            expect(
+              find.text('Includes 1 downloaded list rule.'),
+              findsOneWidget,
+            );
+            expect(
+              find.textContaining('managed list rule will become Block'),
+              findsNothing,
+            );
+          } else {
+            expect(
+              find.text(
+                '1 правило с выбранным сервером будет экспортировано как «Блокировать».',
+              ),
+              findsOneWidget,
+            );
+            expect(
+              find.text('В том числе 1 правило загруженного списка.'),
+              findsOneWidget,
+            );
+          }
+
+          await tester.tap(
+            find.text(locale.languageCode == 'en' ? 'Cancel' : 'Отмена'),
+          );
+          await tester.pumpAndSettle();
+        }
       },
     );
   });

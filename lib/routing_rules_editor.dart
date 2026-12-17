@@ -3082,31 +3082,34 @@ Future<PolicyGroup?> _pickPolicyGroup(
               )
             else
               for (final g in groups)
-                Opacity(
-                  opacity: g.members.isEmpty
-                      ? ElarniPalette.disabledOpacity
-                      : 1.0,
-                  child: ListTile(
-                    key: ValueKey('policy-group-choice:${g.id}'),
-                    dense: true,
-                    // Never allow selecting an empty group as a new edit shortcut.
-                    enabled: g.members.isNotEmpty,
-                    selected: g.id == selectedId,
-                    selectedTileColor: selectedColors.fill,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(8),
+                () {
+                  final blocked = g.isRepairBlocked;
+                  final blockedSubtitle = g.members.isEmpty
+                      ? '${l10n.policyNoAvailableServers} · ${l10n.policyTrafficIsBlocked}'
+                      : '${policyUnavailableReasonText(g.blockedReason)} · ${l10n.policyTrafficIsBlocked}';
+                  return Opacity(
+                    opacity: blocked ? ElarniPalette.disabledOpacity : 1.0,
+                    child: ListTile(
+                      key: ValueKey('policy-group-choice:${g.id}'),
+                      dense: true,
+                      // Never allow selecting an empty or repair-blocked group
+                      // for a new rule binding.
+                      enabled: !blocked,
+                      selected: g.id == selectedId,
+                      selectedTileColor: selectedColors.fill,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      title: Text(g.name),
+                      subtitle: Text(
+                        blocked
+                            ? blockedSubtitle
+                            : '${policyStrategyLabel(g.strategy)} · ${l10n.policyGroupMemberCount(g.members.length)}',
+                      ),
+                      onTap: blocked ? null : () => Navigator.pop(context, g),
                     ),
-                    title: Text(g.name),
-                    subtitle: Text(
-                      g.members.isEmpty
-                          ? '${l10n.policyNoAvailableServers} · ${l10n.policyTrafficIsBlocked}'
-                          : '${policyStrategyLabel(g.strategy)} · ${l10n.policyGroupMemberCount(g.members.length)}',
-                    ),
-                    onTap: g.members.isEmpty
-                        ? null
-                        : () => Navigator.pop(context, g),
-                  ),
-                ),
+                  );
+                }(),
             if (onCreateGroup != null && groups.length < maxPolicyGroups) ...[
               const SizedBox(height: 8),
               Align(
@@ -3344,4 +3347,3 @@ class _CustomRuleDialogState extends State<_CustomRuleDialog> {
     );
   }
 }
-

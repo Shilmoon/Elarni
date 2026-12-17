@@ -5569,10 +5569,10 @@ class AppLocalizationsEn extends AppLocalizations {
     String _temp0 = intl.Intl.pluralLogic(
       count,
       locale: localeName,
-      other: '$count managed list rules will become Block.',
-      one: '1 managed list rule will become Block.',
+      other: '$count downloaded list rules',
+      one: '1 downloaded list rule',
     );
-    return '$_temp0';
+    return 'Includes $_temp0.';
   }
 
   @override

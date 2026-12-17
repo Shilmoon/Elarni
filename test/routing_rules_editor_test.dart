@@ -2081,5 +2081,97 @@ void main() {
         expect(tester.takeException(), isNull);
       },
     );
+
+    testWidgets(
+      'destination picker disables non-empty repair-blocked select groups and empty groups',
+      (tester) async {
+        const blockedSelectGroup = PolicyGroup(
+          id: 'g-blocked-nonempty',
+          name: 'Blocked Manual Group',
+          strategy: 'select',
+          members: [
+            PolicyGroupMember(
+              id: 'm2',
+              server: ServerRef(subscriptionId: 'sub-1', nodeId: 'n1'),
+            ),
+          ],
+          blockedReason: 'missing',
+        );
+        const emptyBlockedGroup = PolicyGroup(
+          id: 'g-empty',
+          name: 'Empty Fallback Group',
+          strategy: 'fallback',
+          members: [],
+          blockedReason: 'missing',
+        );
+        expect(blockedSelectGroup.isRepairBlocked, isTrue);
+        expect(emptyBlockedGroup.isRepairBlocked, isTrue);
+
+        PolicyTarget? picked;
+        await tester.pumpWidget(
+          MaterialApp(
+            locale: const Locale('en'),
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            localeListResolutionCallback: resolveAppLocale,
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => ElevatedButton(
+                  onPressed: () async {
+                    picked = await showPolicyDestinationPicker(
+                      context,
+                      current: PolicyTarget.proxy,
+                      servers: sampleServers,
+                      groups: const [
+                        blockedSelectGroup,
+                        emptyBlockedGroup,
+                        healthyGroup,
+                      ],
+                    );
+                  },
+                  child: const Text('Pick Destination'),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('Pick Destination'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('policy-dest:group')));
+        await tester.pumpAndSettle();
+
+        // Both the non-empty repair-blocked select group and the empty group
+        // must be disabled and non-selectable.
+        for (final blockedId in const ['g-blocked-nonempty', 'g-empty']) {
+          final tileFinder = find.byKey(
+            ValueKey('policy-group-choice:$blockedId'),
+          );
+          expect(tileFinder, findsOneWidget);
+          final tile = tester.widget<ListTile>(tileFinder);
+          expect(tile.enabled, isFalse);
+          expect(tile.onTap, isNull);
+          await tester.tap(tileFinder);
+          await tester.pumpAndSettle();
+          expect(picked, isNull);
+          expect(
+            find.byKey(const Key('policy-group-picker-dialog')),
+            findsOneWidget,
+          );
+        }
+
+        // Healthy group remains enabled and selectable.
+        final healthyTile = find.byKey(
+          const ValueKey('policy-group-choice:g-media'),
+        );
+        expect(tester.widget<ListTile>(healthyTile).enabled, isTrue);
+        await tester.tap(healthyTile);
+        await tester.pumpAndSettle();
+        expect(
+          picked,
+          const PolicyTarget(kind: 'group', groupId: 'g-media'),
+        );
+      },
+    );
   });
 }
