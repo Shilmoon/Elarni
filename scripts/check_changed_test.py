@@ -68,11 +68,7 @@ class CheckChangedSelection(unittest.TestCase):
     def test_untracked_and_deleted_files_select_their_checks(self):
         self.write('Vendor/Xray-core/proxy/new.go')
         (self.root / 'native/elarni-domain/src/lib.rs').unlink()
-        self.assertEqual(self.selection()[0], sorted(['flutter', 'go', 'rust', 'windows'] + LINT) if DESKTOP else ['flutter', 'go', 'ios', 'rust', 'swift'])
-
-    def test_the_shared_library_manifest_runs_the_flutter_tests(self):
-        self.write('native/elarni-domain/Cargo.toml', '[package]')
-        self.assertIn('flutter', self.selection()[0])
+        self.assertEqual(self.selection()[0], sorted(['android', 'flutter', 'go', 'rust', 'windows'] + LINT) if DESKTOP else ['android', 'flutter', 'go', 'ios', 'rust', 'swift'])
 
     def test_the_wireguard_go_fork_runs_the_go_checks(self):
         self.write('Vendor/wireguard-go/device/send.go')
@@ -136,6 +132,15 @@ class CheckChangedSelection(unittest.TestCase):
             self.write(path)
             self.assertEqual(self.selection()[0], sorted(['go', 'rust', 'windows'] + LINT) if DESKTOP else ['go', 'ios', 'rust', 'swift'], path)
             (self.root / path).unlink()
+
+    def test_the_domain_manifest_alone_runs_the_tests_on_the_real_library(self):
+        path = 'native/elarni-domain/Cargo.toml'
+        self.write(path, '[package]')
+        self.assertEqual(
+            self.selection()[0],
+            sorted(['android', 'flutter', 'rust', 'windows'] + LINT) if DESKTOP else ['android', 'flutter', 'ios', 'rust', 'swift'],
+        )
+        (self.root / path).unlink()
 
     def test_probe_schedule_fixture_selects_all_replaying_checks(self):
         path = 'native/elarni-domain/tests/fixtures/probe_schedule.json'
@@ -449,6 +454,8 @@ class CheckChangedSelection(unittest.TestCase):
             '[ $(ls *.slot | wc -l) -ge 2 ]\n')
         (self.root / 'scripts/check-ios').write_text('#!/bin/sh\necho "$ELARNI_CHECK_SLOT" > ios.slot\n')
         (self.root / 'scripts/check-windows').write_text('raise SystemExit(0)\n')
+        # The Android JVM tests, which a domain change selects too.
+        (self.root / 'scripts/check_report.py').write_text('raise SystemExit(0)\n')
         self.git('add', '-A')
         self.git('commit', '-qm', 'fake checks')
         self.write('lib/app.dart', 'changed\n')

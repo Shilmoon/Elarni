@@ -26,8 +26,9 @@ COMMANDS = {
     'scripts': [python, 'scripts/check_report.py', '--', python, '-m', 'unittest', 'discover', '-s', 'scripts', '-p', '*_test.py'],
     'lint': ['sh', 'scripts/check-tests', 'lint'],
     'race': ['sh', 'scripts/check-tests', 'race'],
-    'android': [python, 'scripts/check_report.py', '--', 'android/gradlew.bat' if os.name == 'nt' else 'android/gradlew',
-                '-p', 'android', ':app:testDebugUnitTest', '--no-daemon'],
+    # The JVM tests ask the real elarni-domain library, built for this machine first.
+    'android': [python, 'scripts/check_report.py', '--', 'sh', '-c',
+                '"$0" scripts/build-android-native --host && exec android/gradlew -p android :app:testDebugUnitTest --no-daemon', python],
 }
 QUIET = ('.md', '.txt', '.gitignore', '.gitattributes')
 PACKAGED_LINUX_DOCS = ('linux/README.md', 'linux/HEADLESS.md', 'docs/HEADLESS.md')
@@ -108,9 +109,9 @@ def select(paths):
                 hits |= {'go', 'flutter', 'android'}
             if path.startswith('native/elarni-domain/tests/fixtures/') and path != 'native/elarni-domain/tests/fixtures/version_folder_cases.json':
                 hits |= {'flutter', 'android'}
-            # The Flutter tests run on the real elarni-domain library.
+            # The Flutter and Android JVM tests run on the real elarni-domain library.
             if path.startswith('native/elarni-domain/src/') or path in ('native/elarni-domain/Cargo.toml', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml'):
-                hits.add('flutter')
+                hits |= {'flutter', 'android'}
             if not path.startswith(('native/elarni-packet-bridge/', 'Vendor/tun2proxy/')):
                 hits.add('windows')
             # scripts/version_folder_test.py compiles native/shared/version_folder.h against version_folder_cases.json.
@@ -233,6 +234,10 @@ def main():
     if arguments.dry_run:
         print(*selected)
         return 0
+    if os.name == 'nt' and 'android' in selected:
+        # scripts/build-android-native builds the JVM tests' library on macOS and Linux only.
+        selected.remove('android')
+        print('Not run on Windows, CI covers it: android', file=sys.stderr)
     if not selected:
         print('UNCHECKED: only CI covers these changes' if unmapped else 'Nothing to check.')
         return 1 if unmapped else 0

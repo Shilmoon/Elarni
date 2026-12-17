@@ -20,26 +20,6 @@ class CatalogMutationsContractTest {
         error("unreachable")
     }
 
-    private fun fixtureDomain(): (String, JSONObject) -> JSONObject {
-        val cases = loadFixture().objects("cases")
-        val byPayload = HashMap<String, JSONObject>(cases.size)
-        cases.forEach { entry ->
-            byPayload[Catalog.canonical(entry.getJSONObject("payload"))] = entry.getJSONObject("response")
-        }
-        return { op, payload ->
-            assertEquals("catalogMutation", op)
-            val key = Catalog.canonical(payload)
-            byPayload[key]?.copy() ?: when {
-                payload.string("op") == "refreshPlan" && payload.string("outcome") == "cancelled" ->
-                    obj("schemaVersion" to 1, "action" to "discardCancelled", "apply" to false)
-                payload.string("op") == "refreshPlan" &&
-                    (payload.string("outcome") == "staleRevision" || payload.optLong("expectedRevision") != payload.optLong("currentRevision")) ->
-                    obj("schemaVersion" to 1, "action" to "discardStale", "apply" to false)
-                else -> fail("Unexpected payload not in golden fixture: $payload").let { error("unreachable") }
-            }
-        }
-    }
-
     private fun jsonStringMap(obj: JSONObject): Map<String, String> =
         obj.keys().asSequence().associateWith { obj.getString(it) }
 
@@ -375,7 +355,6 @@ class CatalogMutationsContractTest {
     }
 
     @Test fun reconcileSelectionWithRemovedSourcePreservesUnrelatedMissingPerAppTargets() {
-        val domain = fixtureDomain()
         val catalog = Catalog(
             obj(
                 "version" to 1,
@@ -396,7 +375,6 @@ class CatalogMutationsContractTest {
                     ),
                 ),
             ),
-            domain = domain,
         )
         catalog.reconcileSelection(removedSourceId = "s2", applyPerAppTargets = true)
         val targets = catalog.data.mapObject("settings").getJSONObject("perAppTargets")
@@ -406,7 +384,6 @@ class CatalogMutationsContractTest {
     }
 
     @Test fun cancelledOrStaleRevisionRefreshNeverReplacesNewerCatalogOrDiscardsLastUsableServer() {
-        val domain = fixtureDomain()
         val catalog = Catalog(
             obj(
                 "version" to 1,
@@ -435,7 +412,6 @@ class CatalogMutationsContractTest {
                     ),
                 ),
             ),
-            domain = domain,
         )
         val before = Catalog.canonical(catalog.data)
 
@@ -446,7 +422,6 @@ class CatalogMutationsContractTest {
                 currentGeneration = 2L,
                 expectedRevision = 5L,
                 currentRevision = 5L,
-                domain = domain,
             )
             null
         } catch (err: AppFailure) {
@@ -461,7 +436,6 @@ class CatalogMutationsContractTest {
                 currentGeneration = 2L,
                 expectedRevision = 5L,
                 currentRevision = 6L,
-                domain = domain,
             )
             null
         } catch (err: AppFailure) {
@@ -493,7 +467,6 @@ class CatalogMutationsContractTest {
             currentGeneration = 2L,
             expectedRevision = 6L,
             currentRevision = 6L,
-            domain = domain,
         )
     }
 }

@@ -50,6 +50,15 @@ val prepareNotices = tasks.register<Sync>("prepareNotices") {
 }
 tasks.named("preBuild") { dependsOn(prepareNotices) }
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    // The tests ask the real elarni-domain library through domain_jni.c, both built for this machine.
+    val host = rootProject.file("../.build/android-native/host")
+    inputs.files(host)
+    systemProperty("java.library.path", host.path)
+    doFirst {
+        for (library in listOf("libelarni_jni.", "libelarni_domain."))
+            if (host.listFiles().orEmpty().none { it.name.startsWith(library) })
+                throw GradleException("No ${library}so or ${library}dylib in $host. Run: python3 scripts/build-android-native --host")
+    }
     inputs.file(rootProject.file("../native/elarni-domain/tests/fixtures/protection_and_wifi.json"))
     inputs.file(rootProject.file("../native/elarni-domain/tests/fixtures/recovery_decisions.json"))
     inputs.file(rootProject.file("../native/elarni-domain/tests/fixtures/recovery_lifecycle.json"))

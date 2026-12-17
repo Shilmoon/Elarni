@@ -1,6 +1,8 @@
 #include <jni.h>
 #include <stdint.h>
+#ifdef __linux__
 #include <sys/prctl.h>
+#endif
 #include "elarni_ffi.h"
 
 static void fail(JNIEnv *env, const char *message) {
@@ -38,6 +40,8 @@ Java_com_elarni_NativeBindings_domain(JNIEnv *env, jobject self, jbyteArray inpu
     return result;
 }
 
+/* Not built for the JVM unit tests on macOS (scripts/build-android-native --host), which never call it. */
+#ifdef __linux__
 /* Returns the previous PR_SET_DUMPABLE value, or -1 when it could not be changed. */
 JNIEXPORT jint JNICALL
 Java_com_elarni_NativeBindings_setDumpable(JNIEnv *env, jobject self, jint value) {
@@ -46,3 +50,4 @@ Java_com_elarni_NativeBindings_setDumpable(JNIEnv *env, jobject self, jint value
     if (old < 0 || prctl(PR_SET_DUMPABLE, value, 0, 0, 0) != 0) return -1;
     return old;
 }
+#endif
