@@ -3373,6 +3373,147 @@ void main() {
       await tester.pumpAndSettle();
     });
 
+    testWidgets('PR 34B R2 #5: server selection resets live policy epoch and refreshes status even without intermediate disconnected notification', (tester) async {
+      LivePolicyGroupsSnapshot makeLive({
+        required String session,
+        required int seq,
+        required String activeId,
+        required int activeSlot,
+        required int gen,
+      }) => LivePolicyGroupsSnapshot.decode({
+        'active': true,
+        'session': session,
+        'revision': 42,
+        'policySequence': seq,
+        'groups': [
+          {
+            'id': 'g-media',
+            'slot': 0,
+            'generation': gen,
+            'strategy': 'select',
+            'state': 'ready',
+            'active': activeSlot,
+            'activeMemberId': activeId,
+            'members': [
+              {'id': 'm1', 'slot': 0, 'state': activeSlot == 0 ? 'active' : 'available'},
+              {'id': 'm2', 'slot': 1, 'state': activeSlot == 1 ? 'active' : 'available'},
+            ],
+          },
+        ],
+      });
+
+      final statusCompleters = <Completer<LivePolicyGroupsSnapshot>>[];
+      final control = _LiveReconcileControl(
+        groups: const [mediaGroup],
+        initialLive: makeLive(session: 'sess-1', seq: 1, activeId: 'm1', activeSlot: 0, gen: 1),
+        onStatusRequest: () {
+          final c = Completer<LivePolicyGroupsSnapshot>();
+          statusCompleters.add(c);
+          return c.future;
+        },
+      )
+        ..snapshot = const SubscriptionSnapshot(
+          selectedNodeId: 'n1',
+          revision: 42,
+          subscriptions: [
+            SubscriptionGroup(
+              id: 's1',
+              name: 'My provider',
+              status: 'ready',
+              nodes: [
+                SubscriptionNode(
+                  id: 'n1',
+                  name: 'DE-1',
+                  protocol: 'VLESS',
+                  transport: 'tcp',
+                  security: 'tls',
+                  selected: true,
+                ),
+                SubscriptionNode(
+                  id: 'n2',
+                  name: 'NL-2',
+                  protocol: 'VLESS',
+                  transport: 'tcp',
+                  security: 'tls',
+                  selected: false,
+                ),
+              ],
+            ),
+          ],
+        )
+        ..routingSnapshot = RoutingSnapshot(
+          revision: 42,
+          policyGroups: const [mediaGroup],
+          profiles: [policyProfile],
+          assignments: {'s1': policyProfile.id},
+        )
+        ..policyOverviewReply = samplePolicyOverview()
+        ..policyCheckReply = samplePolicyCheck();
+
+      await tester.binding.setSurfaceSize(const Size(1300, 1400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      // Capture the in-flight status poll from sess-1 before switching servers.
+      expect(statusCompleters, isNotEmpty);
+      final preSwitchPoll = statusCompleters.last;
+      final beforeSelectCount = statusCompleters.length;
+
+      // Select server NL-2 on Home while connected; selectNode returns 'connected'
+      // directly with NO intermediate disconnected stateListener notification.
+      await tester.tap(find.text('NL-2'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(control.selectedIDs, contains('n2'));
+
+      // A fresh policyGroupStatus request must have been issued for the new session.
+      expect(
+        statusCompleters.length,
+        greaterThan(beforeSelectCount),
+        reason: 'Connected server switch must refresh live policy status',
+      );
+      final postSwitchPoll = statusCompleters.last;
+
+      // Open Routing Overview and complete the stale pre-switch sess-1 poll.
+      await tester.tap(find.byKey(const Key('nav-routing')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      preSwitchPoll.complete(
+        makeLive(session: 'sess-1', seq: 99, activeId: 'm2', activeSlot: 1, gen: 9),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      // Stale pre-switch sess-1 response MUST be ignored; live controls remain disabled
+      // until the new session's status arrives.
+      final chipM1 = find.byKey(const ValueKey('routing-live-select:g-media:m1'));
+      final chipM2 = find.byKey(const ValueKey('routing-live-select:g-media:m2'));
+      expect(
+        tester.widget<ChoiceChip>(chipM1).onSelected,
+        isNull,
+        reason: 'Delayed pre-switch poll must never enable controls or adopt old session state',
+      );
+      expect(tester.widget<ChoiceChip>(chipM2).onSelected, isNull);
+      expect(tester.widget<ChoiceChip>(chipM2).selected, isFalse);
+
+      // Now complete the post-switch sess-2 poll (active: m1).
+      postSwitchPoll.complete(
+        makeLive(session: 'sess-2', seq: 1, activeId: 'm1', activeSlot: 0, gen: 1),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.widget<ChoiceChip>(chipM1).selected, isTrue);
+      expect(tester.widget<ChoiceChip>(chipM2).onSelected, isNotNull);
+
+      for (final c in statusCompleters) {
+        if (!c.isCompleted) {
+          c.complete(makeLive(session: 'sess-2', seq: 1, activeId: 'm1', activeSlot: 0, gen: 1));
+        }
+      }
+      await tester.pumpAndSettle();
+    });
+
     testWidgets('PR 34B R1 #3(a): ElarniApp does not attribute pending catalog renames to an older running policyRevision', (tester) async {
       // Running live snapshot is on revision 5 while catalog has moved to
       // revision 6 with a renamed group and server (`runningSnapshotDiverged: true`).

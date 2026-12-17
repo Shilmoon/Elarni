@@ -681,6 +681,7 @@ extension _ProxyCatalog on DesktopProxy {
     // change or sleep since then moves it, and the change then stops before
     // it touches the running core.
     int? automationEpoch,
+    String? selectGroupId,
     String? selectSession,
     int? selectExpectedLiveRevision,
     int? selectExpectedGroupGeneration,
@@ -1010,12 +1011,16 @@ extension _ProxyCatalog on DesktopProxy {
       // selectPolicyMember IPC without reloading or restarting the tunnel,
       // reconcile ambiguous transport/timeout outcomes via requestId replay and
       // live snapshot reads, and compensate or restart on persistence failure.
+      final hasLiveSelectGuards =
+          selectSession != null ||
+          selectExpectedLiveRevision != null ||
+          selectExpectedGroupGeneration != null;
       if (journalKind == 'selectPolicyMember' &&
-          selectSession != null &&
+          hasLiveSelectGuards &&
           (!wasConnected ||
               _coreSessionId == null ||
               _runningPolicyManifest == null ||
-              selectSession != _coreSessionId)) {
+              (selectSession != null && selectSession != _coreSessionId))) {
         throw desktopError('policy_session_changed');
       }
       if (journalKind == 'selectPolicyMember' &&
@@ -1025,6 +1030,39 @@ extension _ProxyCatalog on DesktopProxy {
           _runningPolicyManifest != null &&
           _coreSessionId != null) {
         final switched = _findLiveManualPolicySwitch(before, candidate);
+        if (switched == null && hasLiveSelectGuards) {
+          final session = _coreSessionId!;
+          final snap = await _readPolicyGroupsLive();
+          _policyGroupsSnapshot = snap;
+          if (_state != 'connected' ||
+              _coreSessionId != session ||
+              snap['session'] != session) {
+            throw desktopError('policy_session_changed');
+          }
+          final rev =
+              (snap['revision'] as num?)?.toInt() ??
+              (_runningPolicyManifest?['revision'] as num?)?.toInt() ??
+              0;
+          if (selectExpectedLiveRevision != null &&
+              selectExpectedLiveRevision != rev) {
+            throw desktopError('policy_revision_conflict');
+          }
+          if (selectExpectedGroupGeneration != null) {
+            final groupSlot = selectGroupId == null
+                ? null
+                : _runningPolicySlotMap[selectGroupId]?.slot;
+            final liveGroup = groupSlot == null
+                ? null
+                : catalogList(snap['groups'])
+                      .where((g) => (g['slot'] as num?)?.toInt() == groupSlot)
+                      .firstOrNull;
+            final liveGen = (liveGroup?['generation'] as num?)?.toInt() ?? -1;
+            if (liveGroup == null || selectExpectedGroupGeneration != liveGen) {
+              throw desktopError('policy_revision_conflict');
+            }
+          }
+          result['live'] = _translatePolicyGroupsSnapshot(snap);
+        }
         if (switched != null) {
           final session = _coreSessionId!;
           var snap = _policyGroupsSnapshot;
@@ -1043,6 +1081,9 @@ extension _ProxyCatalog on DesktopProxy {
           var liveGroup = catalogList(snap['groups'])
               .where((g) => (g['slot'] as num?)?.toInt() == switched.groupSlot)
               .firstOrNull;
+          if (liveGroup == null && selectExpectedGroupGeneration != null) {
+            throw desktopError('policy_revision_conflict');
+          }
           if (liveGroup != null) {
             var expectedGroupGen =
                 (liveGroup['generation'] as num?)?.toInt() ?? 0;

@@ -2142,12 +2142,18 @@ extension _HomeController on _ElarniHomeState {
     String group,
     String choice,
   ) async {
-    _set(() => _busy = true);
+    _set(() {
+      _busy = true;
+      if (_state == TunnelState.connected) _resetLivePolicySession();
+    });
     try {
       await _applySubscriptionOperation(
         await widget.tunnelControl.selectProfileGroup(nodeID, group, choice),
       );
       await _refreshState();
+      if (mounted && _state == TunnelState.connected) {
+        unawaited(_refreshLivePolicyGroups());
+      }
     } on Object {
       await _refreshSubscriptions();
       if (mounted) _set(() => _message = l10n.groupSelectionFailed);
@@ -2194,7 +2200,10 @@ extension _HomeController on _ElarniHomeState {
     _set(() {
       _connectFailed = false;
       _busy = true;
-      if (_state == TunnelState.connected) _state = TunnelState.reconnecting;
+      if (_state == TunnelState.connected) {
+        _state = TunnelState.reconnecting;
+        _resetLivePolicySession();
+      }
       _message = null;
       _connectNotice = null;
     });
@@ -2213,10 +2222,17 @@ extension _HomeController on _ElarniHomeState {
           _stateAvailable = true;
           _lastKnownState = _state;
           _endListenerStreak(_state);
+          if (_state != TunnelState.connected) {
+            _resetLivePolicySession();
+          }
           // A notice the backend sent while the tunnel restarted on the new
           // server stays, as after Connect.
           _message = _connectNotice;
         });
+        if (_state == TunnelState.connected) {
+          unawaited(_refreshLivePolicyGroups());
+          unawaited(_refreshPolicyState());
+        }
       }
     } on Object catch (error) {
       if (!mounted || revision != _stateRevision) return;
@@ -2227,6 +2243,11 @@ extension _HomeController on _ElarniHomeState {
       await _refreshState();
       if (!mounted || revision != _stateRevision) return;
       await _refreshSubscriptions();
+      if (mounted &&
+          revision == _stateRevision &&
+          _state == TunnelState.connected) {
+        unawaited(_refreshLivePolicyGroups());
+      }
     } finally {
       if (mounted && revision == _stateRevision) {
         _set(() => _busy = false);

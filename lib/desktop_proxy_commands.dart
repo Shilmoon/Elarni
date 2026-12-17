@@ -1560,6 +1560,10 @@ extension _ProxyCommands on DesktopProxy {
       journalSubscriptionId: method == 'refreshSubscription'
           ? args['id'] as String?
           : null,
+      selectGroupId:
+          method == 'selectPolicyMember' && args['id'] is String
+          ? args['id']! as String
+          : null,
       selectSession: method == 'selectPolicyMember' && args['session'] is String
           ? args['session']! as String
           : null,

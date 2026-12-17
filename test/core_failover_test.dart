@@ -3351,6 +3351,52 @@ void main() {
         }),
         throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'policy_revision_conflict')),
       );
+
+      // R2 #1: Reselecting already-saved member mA with stale live revision,
+      // stale group generation, or wrong session must ALSO fail closed without
+      // persisting a catalog revision bump.
+      await expectLater(
+        proxy.request('selectPolicyMember', {
+          'id': 'g1',
+          'memberId': 'mA',
+          'session': 'sess-r1-f1',
+          'expectedRevision': revAfterSecond,
+          'expectedLiveRevision': manifestRev + 99,
+          'expectedGroupGeneration': 3,
+          'requestId': 'req-reselect-stale-live',
+        }),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'policy_revision_conflict')),
+      );
+      await expectLater(
+        proxy.request('selectPolicyMember', {
+          'id': 'g1',
+          'memberId': 'mA',
+          'session': 'sess-r1-f1',
+          'expectedRevision': revAfterSecond,
+          'expectedLiveRevision': manifestRev,
+          'expectedGroupGeneration': 2,
+          'requestId': 'req-reselect-stale-gen',
+        }),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'policy_revision_conflict')),
+      );
+      await expectLater(
+        proxy.request('selectPolicyMember', {
+          'id': 'g1',
+          'memberId': 'mA',
+          'session': 'sess-wrong',
+          'expectedRevision': revAfterSecond,
+          'expectedLiveRevision': manifestRev,
+          'expectedGroupGeneration': 3,
+          'requestId': 'req-reselect-stale-session',
+        }),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'policy_session_changed')),
+      );
+      final afterRejectedReselect = await proxy.request('policyGroups');
+      expect(
+        (afterRejectedReselect['revision']! as num).toInt(),
+        revAfterSecond,
+        reason: 'Rejected unchanged reselect must not persist a catalog revision increment',
+      );
       expect(coreStarts, 1);
     });
 
