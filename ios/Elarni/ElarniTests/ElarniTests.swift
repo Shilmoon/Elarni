@@ -9051,7 +9051,12 @@ final class ElarniTests: XCTestCase {
       profileID: profID,
       policy: RoutingPolicyDocument(rules: [
         .builtin(action: "block"),
+        // Finding 6 pinning: Direct rule BEFORE G1 and fixed server rule BEFORE G2 must NOT consume
+        // PolicyRuleManifest rule slots (compiler.rs assigns slots 0, 1, ... exclusively to group rules).
+        .custom(id: "rule-direct-first", domains: ["domain:direct-first.example.invalid"], ips: [], target: .direct),
         .custom(id: "rule-g1", domains: ["domain:g1.example.invalid"], ips: [], target: .group("grp-g1")),
+        .custom(id: "rule-server-mid", domains: ["domain:server-mid.example.invalid"], ips: [],
+                target: .server(PolicyServerRef(subscriptionId: subID, nodeId: nodeC))),
         .custom(id: "rule-g2", domains: ["domain:g2.example.invalid"], ips: [], target: .group("grp-g2")),
         .custom(id: "rule-direct", domains: ["domain:direct.example.invalid"], ips: [], target: .direct),
         .builtin(action: "proxy"),
@@ -9078,6 +9083,16 @@ final class ElarniTests: XCTestCase {
     var dropNextSelect = false
     var malformed = false
     var unknownVersion = false
+    // Faithfully model Go's native `corePolicy.replay` cache (`Vendor/libXray/xray/policy.go:1845`):
+    // checked BEFORE `expectedGroupGeneration` validation so a compensated requestId would replay
+    // its old cached `B` snapshot if the host did not guard against it.
+    struct IOSGoReplayKey: Equatable {
+      let revision: UInt64
+      let expectedGen: UInt64
+      let group: Int
+      let member: Int
+    }
+    var nativeReplayCache: [String: (key: IOSGoReplayKey, snapshot: [String: Any])] = [:]
 
     func makeSnap() -> [String: Any] {
       [
@@ -9115,13 +9130,26 @@ final class ElarniTests: XCTestCase {
         return ["schemaVersion": 1, "code": "ok", "snapshot": makeSnap()]
       case "selectPolicyMember":
         selectCalls += 1
+        let reqRev = (req["revision"] as? NSNumber)?.uint64Value ?? 0
         let expected = (req["expectedGroupGeneration"] as? NSNumber)?.uint64Value ?? 0
+        let reqGroup = (req["group"] as? NSNumber)?.intValue ?? -1
+        let reqMember = (req["member"] as? NSNumber)?.intValue ?? 0
+        let reqID = req["requestId"] as? String ?? ""
+        let replayKey = IOSGoReplayKey(revision: reqRev, expectedGen: expected, group: reqGroup, member: reqMember)
+        if let cached = nativeReplayCache[reqID] {
+          if cached.key != replayKey {
+            return ["schemaVersion": 1, "code": "error", "error": "policy_invalid"]
+          }
+          return ["schemaVersion": 1, "code": "ok", "snapshot": cached.snapshot]
+        }
         guard expected == g1Gen else { return ["schemaVersion": 1, "code": "error", "error": "policy_revision_conflict"] }
-        g1Active = (req["member"] as? NSNumber)?.intValue ?? 0
+        g1Active = reqMember
         g1Gen += 1
         seq += 1
+        let snap = makeSnap()
+        nativeReplayCache[reqID] = (replayKey, snap)
         if dropNextSelect { dropNextSelect = false; return nil }
-        return ["schemaVersion": 1, "code": "ok", "snapshot": makeSnap()]
+        return ["schemaVersion": 1, "code": "ok", "snapshot": snap]
       case "checkPolicyGroup":
         checkCalls += 1
         guard req["url"] == nil, req["target"] == nil else { return ["schemaVersion": 1, "code": "error", "error": "policy_invalid"] }
@@ -9130,10 +9158,11 @@ final class ElarniTests: XCTestCase {
         return ["schemaVersion": 1, "code": "ok", "snapshot": makeSnap()]
       case "connections":
         return [
-          "epoch": 1, "seq": 2,
+          "epoch": 1, "seq": 3,
           "connections": [
             ["seq": 1, "policyRevision": installedRev, "policyGroupSlot": 0, "policyMemberSlot": 1, "policyRuleSlot": 0],
-            ["seq": 2, "policyRevision": 88888, "policyGroupSlot": 0, "policyMemberSlot": 0, "policyRuleSlot": 0],
+            ["seq": 2, "policyRevision": installedRev, "policyGroupSlot": 1, "policyMemberSlot": 0, "policyRuleSlot": 1],
+            ["seq": 3, "policyRevision": 88888, "policyGroupSlot": 0, "policyMemberSlot": 0, "policyRuleSlot": 0],
           ],
         ]
       default:
@@ -9217,6 +9246,9 @@ final class ElarniTests: XCTestCase {
     model.liveSelectPersistenceFailure = nil
     XCTAssertEqual(g1Active, 0)
     XCTAssertEqual(g1Gen, failGen + 2)
+    // Finding 2 pinning: Retrying ios-req-rb MUST fail closed via the compensated tombstone BEFORE
+    // calling Go's native replay cache (which still holds cached B for ios-req-rb).
+    let selectCallsBeforeRetry = selectCalls
     do {
       _ = try await model.selectPolicyMember(
         groupID: "grp-g1", memberID: "m-b", session: "ios-sess-1",
@@ -9225,6 +9257,34 @@ final class ElarniTests: XCTestCase {
       XCTFail("rolled-back requestId replayed as success")
     } catch let err as PolicyLiveControlError {
       XCTAssertEqual(err.errorCode, "policy_revision_conflict")
+      XCTAssertEqual(selectCalls, selectCallsBeforeRetry)
+      XCTAssertEqual(store.routing.policyGroupsSnapshot().first(where: { $0.id == "grp-g1" })?.selectedMemberId, "m-a")
+    }
+    // Finding 2 defense-in-depth: even if host tombstone is cleared while Go's replay cache still
+    // serves stale B, both policySequence regression AND fresh readPolicyGroups() fail closed.
+    model.policyReplay.clear()
+    do {
+      _ = try await model.selectPolicyMember(
+        groupID: "grp-g1", memberID: "m-b", session: "ios-sess-1",
+        expectedRevision: installedRev, expectedGroupGeneration: failGen, requestID: "ios-req-rb"
+      )
+      XCTFail("stale Go replay succeeded despite policySequence regression")
+    } catch let err as PolicyLiveControlError {
+      XCTAssertEqual(err.errorCode, "policy_revision_conflict")
+      XCTAssertEqual(store.routing.policyGroupsSnapshot().first(where: { $0.id == "grp-g1" })?.selectedMemberId, "m-a")
+    }
+    model.clearLivePolicySessionState()
+    model.runningPolicyPlanData = planData
+    do {
+      _ = try await model.selectPolicyMember(
+        groupID: "grp-g1", memberID: "m-b", session: "ios-sess-1",
+        expectedRevision: installedRev, expectedGroupGeneration: failGen, requestID: "ios-req-rb"
+      )
+      XCTFail("stale Go replay succeeded without baseline instead of checking fresh readPolicyGroups")
+    } catch let err as PolicyLiveControlError {
+      XCTAssertEqual(err.errorCode, "policy_revision_conflict")
+      XCTAssertEqual(g1Active, 0)
+      XCTAssertEqual(store.routing.policyGroupsSnapshot().first(where: { $0.id == "grp-g1" })?.selectedMemberId, "m-a")
     }
 
     // 3. checkPolicyGroup rejects url/target and enforces unconditional fresh readPolicyGroups().
@@ -9265,12 +9325,14 @@ final class ElarniTests: XCTestCase {
     _ = try store.savePolicyGroup(renamed, expectedRevision: store.coordinatedRevision)
     let conns = try await model.readConnections(epoch: 0, after: 0)
     let entries = conns["connections"] as? [[String: Any]] ?? []
-    XCTAssertEqual(entries.count, 2)
+    XCTAssertEqual(entries.count, 3)
     XCTAssertEqual(entries[0]["policyGroupName"] as? String, "G1 Manual")
     XCTAssertEqual(entries[0]["policyMemberLabel"] as? String, "ExitB")
     XCTAssertEqual(entries[0]["policyRuleId"] as? String, "rule-g1")
-    XCTAssertEqual(entries[1]["policyLabelUnavailable"] as? Bool, true)
-    XCTAssertNil(entries[1]["policyGroupName"])
+    XCTAssertEqual(entries[1]["policyGroupName"] as? String, "G2 Auto")
+    XCTAssertEqual(entries[1]["policyRuleId"] as? String, "rule-g2")
+    XCTAssertEqual(entries[2]["policyLabelUnavailable"] as? Bool, true)
+    XCTAssertNil(entries[2]["policyGroupName"])
   }
 
   @MainActor
@@ -9451,6 +9513,283 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(repairMap["usingPreviousConfig"] as? Bool, true)
     XCTAssertEqual(repairMap["runningSnapshotDiverged"] as? Bool, true)
     XCTAssertNotNil(model.notice)
+
+    // Finding 4 pinning: a SECOND consecutive connected refresh with the same unresolved target
+    // (equal repair counts) MUST keep the preserved running configuration instead of overwriting it.
+    feedBody.withLock { currentFeed = vlessPrimary.replacingOccurrences(of: "#Primary", with: "#PrimaryV2") }
+    try await model.refresh(subID)
+
+    XCTAssertEqual(tunnel.session.switches, 0)
+    XCTAssertEqual(tunnel.session.starts, 0)
+    XCTAssertEqual(tunnel.session.stops, 0)
+    XCTAssertEqual(model.vpn.savedPlan, initialPlan)
+    XCTAssertTrue(tunnel.isOnDemandEnabled)
+    XCTAssertTrue(model.usingPreviousConfig)
+    XCTAssertTrue(model.runningSnapshotDiverged)
+    XCTAssertGreaterThanOrEqual(model.policyRepairStatus.unavailableRules, 1)
+  }
+
+  /// Finding 1 & Finding 3 iOS pinning:
+  /// (1) Live selection (`applyLiveSelection`) and adoption live-select preservation (`preservingLiveSelections`)
+  ///     recompute `policy.catalogDigest` so subsequent `TunnelPlan.validate` and `NativeXrayCore.prepare` succeed.
+  /// (3) `ProviderAtomicReloadCoordinator` fences cancellation and path movement and never falsely reports
+  ///     the old configuration untouched when rollback fails.
+  func testPR31Round1LiveSelectCatalogDigestAndAtomicReloadFencing() async throws {
+    // 1. Real v2 TunnelPlan validation + NativeXrayCore.prepare re-preparation after live select A -> B.
+    let container = FileManager.default.temporaryDirectory.appendingPathComponent("pr31-r1-ios-f1-\(UUID().uuidString)")
+    let revDir = container.appendingPathComponent("Routing/Revisions", isDirectory: true)
+    try FileManager.default.createDirectory(at: revDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: container) }
+
+    let routeObj: [String: Any] = [
+      "version": 2,
+      "rules": [[
+        "id": "rule-g1",
+        "target": ["kind": "group", "slot": 0],
+        "domains": ["domain:g1.example.invalid"],
+        "ips": [String](),
+        "origin": ["kind": "custom", "index": 0],
+      ]],
+      "fallbackAction": "proxy",
+      "domainStrategy": "IPIfNonMatch",
+      "dnsServers": ["1.1.1.1"],
+    ]
+    let routeData = try JSONSerialization.data(withJSONObject: routeObj, options: [.sortedKeys, .withoutEscapingSlashes])
+    let routeDig = SHA256.hash(data: routeData).map { String(format: "%02x", $0) }.joined()
+    let routeName = "route-model-\(routeDig).json"
+    try routeData.write(to: revDir.appendingPathComponent(routeName), options: [.atomic])
+
+    let servers: [TunnelPolicyRouting.Server] = [
+      .init(slot: 0, secretRef: "ios.srv.a"),
+      .init(slot: 1, secretRef: "ios.srv.b"),
+    ]
+    let groups: [TunnelPolicyRouting.Group] = [
+      .init(slot: 0, strategy: "select", members: [0, 1], selected: 0),
+    ]
+    let initialCatDig = try TunnelPolicyRouting.canonicalCatalogDigest(
+      revision: 7, primarySecretRef: "ios.srv.a", primaryRoutingDigest: routeDig,
+      failover: nil, servers: servers, groups: groups
+    )
+    var plan = TunnelPlan(
+      schemaVersion: 2, secretRef: "ios.srv.a", socksPort: 10890, mtu: 1500,
+      dnsServers: ["198.18.0.1"], controlledRoutes: [], staticHosts: [:],
+      outboundFormat: .xrayProfile, fallbackAction: .proxy,
+      routingRevision: routeName, routingDigest: routeDig, assetRevision: nil,
+      backend: .nativeTun2Proxy, settings: .defaults, failover: nil,
+      policy: TunnelPolicyRouting(version: 1, revision: 7, catalogDigest: initialCatDig, servers: servers, groups: groups)
+    )
+    try plan.validate(budget: .ios)
+    XCTAssertTrue(plan.applyLiveSelection(groupSlot: 0, memberSlot: 1))
+    XCTAssertEqual(plan.policy?.groups[0].selected, 1)
+    XCTAssertNotEqual(plan.policy?.catalogDigest, initialCatDig)
+    try plan.validate(budget: .ios)
+
+    func makeSecret(_ host: String) throws -> SecretValue {
+      let profile: [String: Any] = [
+        "outbounds": [[
+          "tag": "proxy", "protocol": "vless",
+          "settings": ["vnext": [["address": host, "port": 443, "users": [["id": "11111111-1111-4000-8000-000000000001", "encryption": "none"]]]]],
+          "streamSettings": ["network": "tcp", "security": "none"],
+        ]],
+      ]
+      return SecretValue(bytes: try JSONSerialization.data(withJSONObject: profile, options: [.sortedKeys]))
+    }
+    let core = NativeXrayCore()
+    core.routingContainer = { container }
+    var endpoint = try makeSecret("198.51.100.71")
+    defer { endpoint.clear() }
+    let secretMap: [String: SecretValue] = [
+      "ios.srv.a": try makeSecret("198.51.100.71"),
+      "ios.srv.b": try makeSecret("198.51.100.72"),
+    ]
+    let prepared = try await core.prepare(
+      plan: plan, endpoint: &endpoint, servers: secretMap, inboundCredentials: nil, attempt: ProviderBoundaryEvidence.reset()
+    )
+    let manifestObj = try JSONSerialization.jsonObject(with: try XCTUnwrap(prepared.policyManifest)) as? [String: Any]
+    let manifestGroups = manifestObj?["groups"] as? [[String: Any]] ?? []
+    XCTAssertEqual((manifestGroups.first?["selected"] as? NSNumber)?.intValue, 1)
+
+    // Sibling: preservingLiveSelections during Recovery adoption also recomputes catalogDigest cleanly.
+    var adoptedPlan = TunnelPlan(
+      schemaVersion: 2, secretRef: "ios.srv.b", socksPort: 10890, mtu: 1500,
+      dnsServers: ["198.18.0.1"], controlledRoutes: [], staticHosts: [:],
+      outboundFormat: .xrayProfile, fallbackAction: .proxy,
+      routingRevision: routeName, routingDigest: routeDig, assetRevision: nil,
+      backend: .nativeTun2Proxy, settings: .defaults, failover: nil,
+      policy: TunnelPolicyRouting(
+        version: 1, revision: 7,
+        catalogDigest: try TunnelPolicyRouting.canonicalCatalogDigest(
+          revision: 7, primarySecretRef: "ios.srv.b", primaryRoutingDigest: routeDig,
+          failover: nil, servers: servers, groups: groups
+        ),
+        servers: servers, groups: groups
+      )
+    )
+    adoptedPlan.preservingLiveSelections(from: plan.policy)
+    XCTAssertEqual(adoptedPlan.policy?.groups[0].selected, 1)
+    try adoptedPlan.validate(budget: .ios)
+
+    // 2. ProviderAtomicReloadCoordinator fencing against cancellation and path move.
+    final class ReloadStub: XrayCore, @unchecked Sendable {
+      let lock = NSLock()
+      var calls = 0
+      var activeConfig = "old"
+      var failRollback: Bool
+      var entered: CheckedContinuation<Void, Never>?
+      var release: CheckedContinuation<Void, Never>?
+      var didEnter = false
+      var didRelease = false
+      init(failRollback: Bool) { self.failRollback = failRollback }
+      func waitEntered() async {
+        await withCheckedContinuation { cont in
+          lock.withLock {
+            if didEnter { cont.resume() } else { entered = cont }
+          }
+        }
+      }
+      func resumeReload() {
+        let cont = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+          didRelease = true
+          let c = release; release = nil; return c
+        }
+        cont?.resume()
+      }
+      func prepare(plan: TunnelPlan, endpoint: inout SecretValue, servers: [String: SecretValue],
+                   inboundCredentials: InboundCredentials?, attempt: ProviderBoundaryAttempt) async throws -> PreparedXray {
+        PreparedXray(config: "", addresses: [], memoryLimitBytes: 0)
+      }
+      func start(_ prepared: PreparedXray, attempt: ProviderBoundaryAttempt) async throws {}
+      func stop() async throws {}
+      func runningState() async -> CoreRunningState { .running }
+      func metrics() async -> [String: UInt64] { [:] }
+      func passesTraffic(url: String, timeout: Int) async -> Bool { true }
+      func transfer(url: String, timeout: Int, idleMs: Int?) async -> String { "passed" }
+      func failover() async -> ProviderFailoverStatus? { nil }
+      func socketPathChanged() async -> Bool { false }
+      func moveOpenedConnections(shouldRun: @escaping @Sendable () -> Bool) async {}
+      func readPolicyGroups() async throws -> ProviderPolicySnapshot {
+        ProviderPolicySnapshot(session: "ios-atomic", revision: 10, policySequence: 10, groups: [])
+      }
+      func reloadRoutingWithPolicy(
+        configJSON: String, policyManifest: Data, session: String, expectedRevision: UInt64
+      ) async throws -> ProviderPolicySnapshot {
+        let num = lock.withLock { () -> Int in calls += 1; return calls }
+        if num == 1 {
+          let enterCont = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+            didEnter = true; let c = entered; entered = nil; return c
+          }
+          enterCont?.resume()
+          await withCheckedContinuation { cont in
+            lock.withLock {
+              if didRelease { cont.resume() } else { release = cont }
+            }
+          }
+        } else if failRollback {
+          throw ProviderPolicyError.code("restart_needed")
+        }
+        lock.withLock { activeConfig = configJSON }
+        return ProviderPolicySnapshot(session: session, revision: expectedRevision + 1, policySequence: expectedRevision + 1, groups: [])
+      }
+      #if DEBUG
+      func injectExit() {}
+      #endif
+    }
+
+    let mOld = Data("{\"version\":1,\"revision\":10}".utf8)
+    let mNew = Data("{\"version\":1,\"revision\":11}".utf8)
+    let oldCore = PreparedXray(config: "old", addresses: ["198.51.100.1"], memoryLimitBytes: 0, policyManifest: mOld)
+    let newCore = PreparedXray(config: "new", addresses: ["198.51.100.1"], memoryLimitBytes: 0, policyManifest: mNew)
+
+    final class AtomicFenceBox: @unchecked Sendable {
+      let lock = NSLock()
+      var tracker = ProviderPathTracker()
+      var mutatedGen: ProviderLifecycleGeneration?
+      var committed = false
+    }
+
+    // 2a. Mid-invoke path move with atomic rollback success.
+    do {
+      let lifecycle = ProviderLifecycleCoordinator()
+      let gen = try XCTUnwrap(lifecycle.beginStart())
+      lifecycle.markRunning(gen)
+      guard case .admitted(gen) = lifecycle.beginSwitch() else { XCTFail("switch not admitted"); return }
+      let box = AtomicFenceBox()
+      let expectedPath = box.lock.withLock { () -> ProviderPathTracker.Token in
+        box.tracker.pathChanged(signature: "wifi", satisfied: true, running: true)
+        box.tracker.noteCore(box.tracker.token())
+        return box.tracker.token()
+      }
+      let stub = ReloadStub(failRollback: false)
+      let task = Task {
+        await ProviderAtomicReloadCoordinator.attemptReload(
+          xray: stub, generation: gen, oldCore: oldCore, candidate: newCore, expectedPath: expectedPath,
+          hooks: .init(
+            isActive: { lifecycle.isActive($0) },
+            isPathCurrent: { _, tok in box.lock.withLock { box.tracker.token() == tok && box.tracker.satisfied } },
+            markMutated: { g in box.lock.withLock { box.mutatedGen = g } },
+            clearMutated: { g in box.lock.withLock { if box.mutatedGen == g { box.mutatedGen = nil } } },
+            commitCandidate: { g, tok in
+              box.lock.withLock {
+                guard lifecycle.isActive(g), !Task.isCancelled, box.tracker.token() == tok, box.tracker.satisfied else { return false }
+                box.tracker.noteCore(tok); box.committed = true; box.mutatedGen = nil; return true
+              }
+            }
+          )
+        )
+      }
+      await stub.waitEntered()
+      XCTAssertEqual(box.lock.withLock { box.mutatedGen }, gen)
+      box.lock.withLock { box.tracker.pathChanged(signature: "cell", satisfied: true, running: true) }
+      stub.resumeReload()
+      let outcome = await task.value
+      XCTAssertEqual(outcome, .pathMoved(needsRestartRollback: false))
+      XCTAssertFalse(box.lock.withLock { box.committed })
+      XCTAssertNil(box.lock.withLock { box.mutatedGen })
+      XCTAssertTrue(box.lock.withLock { box.tracker.moved })
+      XCTAssertEqual(stub.lock.withLock { stub.activeConfig }, "old")
+    }
+
+    // 2b. Mid-invoke cancellation with failed rollback keeps mutation armed -> protectedFailure.
+    do {
+      let lifecycle = ProviderLifecycleCoordinator()
+      let gen = try XCTUnwrap(lifecycle.beginStart())
+      lifecycle.markRunning(gen)
+      guard case .admitted(gen) = lifecycle.beginSwitch() else { XCTFail("switch not admitted"); return }
+      let box = AtomicFenceBox()
+      let expectedPath = box.lock.withLock { () -> ProviderPathTracker.Token in
+        box.tracker.pathChanged(signature: "wifi", satisfied: true, running: true)
+        box.tracker.noteCore(box.tracker.token())
+        return box.tracker.token()
+      }
+      let stub = ReloadStub(failRollback: true)
+      let task = Task {
+        await ProviderAtomicReloadCoordinator.attemptReload(
+          xray: stub, generation: gen, oldCore: oldCore, candidate: newCore, expectedPath: expectedPath,
+          hooks: .init(
+            isActive: { lifecycle.isActive($0) },
+            isPathCurrent: { _, tok in box.lock.withLock { box.tracker.token() == tok && box.tracker.satisfied } },
+            markMutated: { g in box.lock.withLock { box.mutatedGen = g } },
+            clearMutated: { g in box.lock.withLock { if box.mutatedGen == g { box.mutatedGen = nil } } },
+            commitCandidate: { g, tok in
+              box.lock.withLock {
+                guard lifecycle.isActive(g), !Task.isCancelled, box.tracker.token() == tok, box.tracker.satisfied else { return false }
+                box.tracker.noteCore(tok); box.mutatedGen = nil; return true
+              }
+            }
+          )
+        )
+      }
+      await stub.waitEntered()
+      task.cancel()
+      stub.resumeReload()
+      let outcome = await task.value
+      XCTAssertEqual(outcome, .cancelled(restored: false))
+      let stillMutated = box.lock.withLock { box.mutatedGen == gen }
+      XCTAssertTrue(stillMutated)
+      lifecycle.finishSwitch(gen, restored: !stillMutated)
+      if stillMutated { lifecycle.protectFailure(gen) }
+      XCTAssertEqual(lifecycle.state, .protectedFailure(gen))
+    }
   }
 }
 

@@ -925,12 +925,75 @@ struct PolicyLiveSnapshot: Equatable, Sendable {
       return ["slot": group.slot, "state": "unknown"]
     }
   }
+
+  enum SelectResultVerdict: Equatable, Sendable {
+    case verified
+    case needsFreshRead
+    case stale
+  }
+
+  /// Validates a `selectPolicyMember` response snapshot against the expected request and last
+  /// observed snapshot on this session so a stale replayed response from Go's native replay cache
+  /// (for example after compensation) can never be persisted over a newer live state.
+  static func verifySelectResult(
+    _ committed: PolicyLiveSnapshot,
+    expectedSession: String,
+    expectedRevision: UInt64,
+    expectedGroupGeneration: UInt64,
+    groupSlot: Int,
+    memberSlot: Int,
+    previousSnapshot: PolicyLiveSnapshot?
+  ) -> SelectResultVerdict {
+    guard committed.session == expectedSession,
+          committed.revision == expectedRevision,
+          let committedGroup = committed.groups.first(where: { $0.slot == groupSlot }),
+          committedGroup.active == memberSlot else {
+      return .stale
+    }
+    if let prev = previousSnapshot, prev.session == committed.session {
+      if committed.policySequence < prev.policySequence {
+        return .stale
+      }
+      if let prevGroup = prev.groups.first(where: { $0.slot == groupSlot }),
+         committedGroup.generation < prevGroup.generation {
+        return .stale
+      }
+      if committed.policySequence == prev.policySequence || committedGroup.generation <= expectedGroupGeneration {
+        return .needsFreshRead
+      }
+      return .verified
+    }
+    // No prior sequence baseline on this session: confirm against a fresh `readPolicyGroups()`.
+    return .needsFreshRead
+  }
+
+  /// Confirms that a fresh `readPolicyGroups()` snapshot matches a `selectPolicyMember` result
+  /// that required verification (for example after a missing baseline, no-op, or suspicious replay).
+  static func confirmFreshSelect(
+    fresh: PolicyLiveSnapshot,
+    committed: PolicyLiveSnapshot,
+    groupSlot: Int,
+    memberSlot: Int
+  ) -> Bool {
+    guard fresh.session == committed.session,
+          fresh.revision == committed.revision,
+          fresh.policySequence >= committed.policySequence,
+          let committedGroup = committed.groups.first(where: { $0.slot == groupSlot }),
+          let freshGroup = fresh.groups.first(where: { $0.slot == groupSlot }),
+          freshGroup.active == memberSlot,
+          freshGroup.generation == committedGroup.generation else {
+      return false
+    }
+    return true
+  }
 }
 
 /// Bounded FIFO replay cache for live `selectPolicyMember` calls keyed on logical caller inputs
-/// BEFORE slot resolution so lost replies replay idempotently and rolled-back writes never replay stale success.
+/// BEFORE slot resolution so lost replies replay idempotently and rolled-back writes leave a
+/// compensated tombstone that fails closed BEFORE calling Go's native replay cache.
 struct PolicySelectionReplayCache: Sendable {
   static let maxEntries = 256
+  static let maxCompensatedTombstones = 256
 
   struct LogicalKey: Equatable, Hashable, Sendable {
     let session: String
@@ -943,6 +1006,7 @@ struct PolicySelectionReplayCache: Sendable {
   enum LookupResult: Equatable, Sendable {
     case hit(Data)
     case conflict
+    case compensated
     case miss
   }
 
@@ -954,12 +1018,16 @@ struct PolicySelectionReplayCache: Sendable {
   private(set) var session: String?
   private var entries: [String: Entry] = [:]
   private var order: [String] = []
+  private var compensatedKeys: [String: LogicalKey] = [:]
+  private var compensatedOrder: [String] = []
 
   mutating func syncSession(_ current: String?) {
     if session != current {
       session = current
       entries.removeAll()
       order.removeAll()
+      compensatedKeys.removeAll()
+      compensatedOrder.removeAll()
     }
   }
 
@@ -967,10 +1035,16 @@ struct PolicySelectionReplayCache: Sendable {
     session = nil
     entries.removeAll()
     order.removeAll()
+    compensatedKeys.removeAll()
+    compensatedOrder.removeAll()
   }
 
   func lookup(requestID: String, key: LogicalKey) -> LookupResult {
-    guard session == key.session, let existing = entries[requestID] else { return .miss }
+    guard session == key.session else { return .miss }
+    if let tombKey = compensatedKeys[requestID] {
+      return tombKey == key ? .compensated : .conflict
+    }
+    guard let existing = entries[requestID] else { return .miss }
     return existing.key == key ? .hit(existing.responseJSON) : .conflict
   }
 
@@ -978,6 +1052,7 @@ struct PolicySelectionReplayCache: Sendable {
     if session != key.session {
       syncSession(key.session)
     }
+    guard compensatedKeys[requestID] == nil else { return }
     if entries[requestID] == nil {
       if order.count >= Self.maxEntries {
         let evicted = order.removeFirst()
@@ -988,9 +1063,22 @@ struct PolicySelectionReplayCache: Sendable {
     entries[requestID] = Entry(key: key, responseJSON: responseJSON)
   }
 
-  mutating func invalidate(requestID: String) {
+  /// Records a compensated/invalidated tombstone for `requestID` so retrying it fails closed
+  /// before hitting Go's native replay cache. Never deletes an existing tombstone on rollback.
+  mutating func invalidate(requestID: String, key: LogicalKey) {
+    if session != key.session {
+      syncSession(key.session)
+    }
     entries.removeValue(forKey: requestID)
     order.removeAll { $0 == requestID }
+    if compensatedKeys[requestID] == nil {
+      if compensatedOrder.count >= Self.maxCompensatedTombstones {
+        let evicted = compensatedOrder.removeFirst()
+        compensatedKeys.removeValue(forKey: evicted)
+      }
+      compensatedOrder.append(requestID)
+    }
+    compensatedKeys[requestID] = key
   }
 }
 
@@ -1036,6 +1124,24 @@ struct PolicyRevisionMapping: Equatable, Sendable {
 
   func memberSlot(groupSlot: Int, memberID: String) -> Int? {
     groupsBySlot[groupSlot]?.membersBySlot.values.first(where: { $0.memberID == memberID })?.slot
+  }
+
+  /// Derives manifest rule-slot mappings from `routesV2["rules"]` matching Rust `compiler.rs`
+  /// (`PolicyRuleManifest` assigns sequential slots 0, 1, ... exclusively to `target.kind == "group"` rules).
+  static func groupRuleMappings(fromRouteModelV2Rules rules: [[String: Any]]) -> [Int: RuleMapping] {
+    var result: [Int: RuleMapping] = [:]
+    var manifestSlot = 0
+    for rule in rules {
+      guard let target = rule["target"] as? [String: Any],
+            target["kind"] as? String == "group",
+            let ruleID = rule["id"] as? String else {
+        continue
+      }
+      let label = ruleID.hasPrefix("managed:") ? String(ruleID.dropFirst("managed:".count)) : ruleID
+      result[manifestSlot] = RuleMapping(slot: manifestSlot, ruleID: ruleID, label: label)
+      manifestSlot += 1
+    }
+    return result
   }
 }
 

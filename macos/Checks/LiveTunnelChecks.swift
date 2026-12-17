@@ -1205,7 +1205,21 @@ struct LiveTunnelChecks {
       try require(try exchangeLine(g1Before, "g1-before") == "A:g1-before", "G1 did not initially exit via A")
 
       // 2. Verify live policyCapabilities & readPolicyGroups through ProviderLivePolicyController.
-      let controller = ProviderLivePolicyController(xray: core, isRunning: { true })
+      final class PlanHolder: @unchecked Sendable {
+        let lock = NSLock()
+        var plan: TunnelPlan
+        init(_ plan: TunnelPlan) { self.plan = plan }
+      }
+      let runningPlan = PlanHolder(plan42)
+      let controller = ProviderLivePolicyController(
+        xray: core,
+        isRunning: { true },
+        onSelected: { groupSlot, memberSlot, _ in
+          runningPlan.lock.lock()
+          defer { runningPlan.lock.unlock() }
+          _ = runningPlan.plan.applyLiveSelection(groupSlot: groupSlot, memberSlot: memberSlot)
+        }
+      )
       func control(_ payload: [String: Any]) async throws -> [String: Any] {
         let data = try JSONSerialization.data(withJSONObject: payload)
         guard let raw = await controller.tryHandle(data),
@@ -1234,6 +1248,27 @@ struct LiveTunnelChecks {
       try require(afterSnap.session == initialSnap.session && afterSnap.groups[0].active == 1
                   && afterSnap.groups[0].generation > g1Gen,
                   "G1 live select did not advance cleanly: \(afterSnap)")
+
+      // Finding 1 pinning: after live G1 switch A -> B, the running plan's catalogDigest MUST stay
+      // valid so subsequent TunnelPlan.validate and NativeXrayCore.prepare (path/endpoint re-prep) succeed.
+      let updatedPlan = runningPlan.lock.withLock { runningPlan.plan }
+      try require(updatedPlan.policy?.groups[0].selected == 1
+                  && updatedPlan.policy?.catalogDigest != plan42.policy?.catalogDigest,
+                  "live select did not update running plan selection and recompute catalogDigest")
+      try updatedPlan.validate(budget: .desktop)
+      var reprepEndpoint = try vlessProfile(exitA.port)
+      defer { reprepEndpoint.clear() }
+      let reprepared = try await core.prepare(
+        plan: updatedPlan, endpoint: &reprepEndpoint, servers: secretMap, inboundCredentials: nil, attempt: attempt
+      )
+      if let manifestData = reprepared.policyManifest,
+         let manifestObj = try? JSONSerialization.jsonObject(with: manifestData) as? [String: Any],
+         let manifestGroups = manifestObj["groups"] as? [[String: Any]] {
+        try require((manifestGroups.first?["selected"] as? NSNumber)?.intValue == 1,
+                    "re-prepared manifest after live select did not retain selected=1: \(manifestGroups)")
+      } else {
+        throw Failure(message: "re-preparation after live select produced no PolicyManifest")
+      }
 
       // 4. Prove Direct and G2 TCP streams stayed alive AND new G1 traffic exits via B!
       try require(try exchangeLine(directFD, "d-after") == "D:d-after", "Direct TCP stream broke on G1 live switch")

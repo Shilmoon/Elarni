@@ -179,6 +179,11 @@ extension TunnelMethodChannel {
       if requirePerAppTargetSync && runningTunnel { throw RunnerTunnelError.invalidState }; return
     }
     let active = commands.intent == .connected && [.connected, .reasserting].contains(status)
+    if active && policyRepairStatus.usingPreviousConfig && !requirePerAppTargetSync {
+      // Never replace a protected running tunnel configuration during background reconciliation
+      // while policy repair divergence remains active.
+      return
+    }
     if requirePerAppTargetSync && runningTunnel && !active {
       throw [.connected, .reasserting].contains(status) ? RunnerTunnelError.connectionIntentRequired : RunnerTunnelError.busy
     }

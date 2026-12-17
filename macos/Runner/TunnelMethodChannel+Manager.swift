@@ -477,19 +477,86 @@ extension TunnelMethodChannel {
       Self.canSwitchLive(from: saved, to: candidate)
     if canAttemptXrayTunAtomicReload, let session = selected.connection as? NETunnelProviderSession {
       let digest = Data(SHA256.hash(data: plan)).base64EncodedString()
+      let previousDigest = (runningPolicyPlanData ?? saved).map { Data(SHA256.hash(data: $0)).base64EncodedString() }
       let operationID = UUID().uuidString
       let req = try JSONSerialization.data(withJSONObject: [
         "schemaVersion": 1, "operation": "switch", "operationID": operationID,
         "envelope": ["payload": plan.base64EncodedString(), "digest": digest],
       ])
-      if let data = try? await sendProviderMessage(req, session: session, timeout: 20),
-         let response = try? JSONSerialization.jsonObject(with: data) as? [String: String],
-         response["code"] == "switched", response["digest"] == digest {
-        onMutated()
-        runningPolicyPlanData = plan
-        return
+      let cancellation = try JSONSerialization.data(withJSONObject: [
+        "schemaVersion": 1, "operation": "cancelSwitch", "operationID": operationID,
+      ])
+      var replyData: Data?
+      var sendError: Error?
+      do {
+        replyData = try await withTaskCancellationHandler {
+          try await sendProviderMessage(req, session: session, timeout: 20)
+        } onCancel: {
+          Task { @MainActor in try? session.sendProviderMessage(cancellation) { _ in } }
+        }
+      } catch {
+        try? session.sendProviderMessage(cancellation) { _ in }
+        sendError = error
       }
-      // Provider declined atomic reload (e.g. settings/exclusions changed or restart_needed);
+      var handledExplicitOutcome = false
+      if sendError == nil, let data = replyData,
+         let response = try? JSONSerialization.jsonObject(with: data) as? [String: String],
+         let code = response["code"] {
+        switch code {
+        case "switched" where response["digest"] == digest:
+          onMutated()
+          runningPolicyPlanData = plan
+          return
+        case "rejected", "restored", "unchanged", "missing_credentials", "invalid_configuration", "resolution_failed":
+          // Provider explicitly confirmed the old plan is still running untouched;
+          // safe to fall through to protected reconnect below.
+          handledExplicitOutcome = true
+        case "quarantined":
+          onMutated()
+          if let metrics = try? await runtimeMetrics(), CoreRestartBudget.bridgeLost(metrics) {
+            throw RunnerTunnelError.bridgeLost
+          }
+          throw AutomationFailure.quarantine
+        case "restore_failed", "cancelled":
+          // Provider may have mutated native routing or could not restore the previous plan.
+          onMutated()
+          throw RunnerTunnelError.nodeSwitchRestoreFailed
+        default:
+          handledExplicitOutcome = false
+        }
+      }
+      if !handledExplicitOutcome {
+        // Reply was lost, timed out, cancelled, or unreadable after the switch message was sent.
+        // Never treat a lost reply as a harmless refusal (`protectedRestartForbidden`): reconcile
+        // against actual provider state first, and fail closed as ambiguous mutation if unconfirmed.
+        if sendError is CancellationError || Task.isCancelled {
+          onMutated()
+          throw CancellationError()
+        }
+        if let metrics = try? await runtimeMetrics(),
+           let runningDigest = metrics["configurationDigest"] as? String, !runningDigest.isEmpty,
+           metrics["state"] as? String == "connected" {
+          if runningDigest == digest {
+            // Reconciled: provider already committed the candidate atomic switch.
+            onMutated()
+            runningPolicyPlanData = plan
+            return
+          }
+          if let previousDigest, runningDigest == previousDigest {
+            // Reconciled: provider is confirmed still healthy on the previous plan;
+            // safe to fall through to protected reconnect / refusal below.
+          } else {
+            onMutated()
+            throw RunnerTunnelError.nodeSwitchRestoreFailed
+          }
+        } else {
+          // Cannot confirm provider state after an in-flight switch: mark mutated and fail closed
+          // so callers never treat the old plan as confirmed restored (`keptPreviousPlan` == false).
+          onMutated()
+          throw RunnerTunnelError.nodeSwitchRestoreFailed
+        }
+      }
+      // Provider explicitly declined atomic reload (or confirmed still healthy on previous plan);
       // fall through to protected reconnect below.
     }
     if isXrayTun ||
@@ -1063,7 +1130,6 @@ extension TunnelMethodChannel {
     var planGroups: [[String: Any]] = []
     var runtimeGroups: [[String: Any]] = []
     var groupMappings: [Int: PolicyRevisionMapping.GroupMapping] = [:]
-    var ruleMappings: [Int: PolicyRevisionMapping.RuleMapping] = [:]
     var chargedSecrets: Set<String> = [secretRef]
     var inputBytes = primaryBytes
 
@@ -1153,7 +1219,7 @@ extension TunnelMethodChannel {
       }
     }
 
-    func materializeV2(subID: String, recordRuleMappings: Bool) throws -> (name: String, digest: String, data: Data, object: [String: Any]) {
+    func materializeV2(subID: String) throws -> (name: String, digest: String, data: Data, object: [String: Any]) {
       let legacy = try store.routing.previewRoutes(subscriptionID: subID)
       var rules: [[String: Any]] = []
       var fallback = (legacy?["fallbackAction"] as? String) ?? "proxy"
@@ -1176,24 +1242,15 @@ extension TunnelMethodChannel {
           switch rule {
           case .builtin(let action):
             if let (d, i) = byAction[action], !d.isEmpty || !i.isEmpty {
-              if recordRuleMappings {
-                ruleMappings[rules.count] = PolicyRevisionMapping.RuleMapping(slot: rules.count, ruleID: "builtin:\(action)", label: action)
-              }
               rules.append(["id": "builtin:\(action)", "target": ["kind": action], "domains": d, "ips": i,
                             "origin": ["kind": "builtin", "action": action, "index": idx]])
             }
           case .custom(let id, let d, let i, let target) where !d.isEmpty || !i.isEmpty:
-            if recordRuleMappings {
-              ruleMappings[rules.count] = PolicyRevisionMapping.RuleMapping(slot: rules.count, ruleID: id, label: id)
-            }
             rules.append(["id": id, "target": try encodeTarget(target), "domains": d, "ips": i,
                           "origin": ["kind": "custom", "index": idx]])
           case .managed(let sid, let target):
             if let st = managed[sid], st["state"] as? String == "ready",
                let d = st["domains"] as? [String], !d.isEmpty {
-              if recordRuleMappings {
-                ruleMappings[rules.count] = PolicyRevisionMapping.RuleMapping(slot: rules.count, ruleID: "managed:\(sid)", label: sid)
-              }
               rules.append(["id": "managed:\(sid)", "target": try encodeTarget(target), "domains": d, "ips": [String](),
                             "origin": ["kind": "managed", "sourceId": sid, "index": idx]])
             }
@@ -1205,9 +1262,6 @@ extension TunnelMethodChannel {
           guard let action = row["action"] as? String else { continue }
           let d = row["domains"] as? [String] ?? [], i = row["ips"] as? [String] ?? []
           guard !d.isEmpty || !i.isEmpty else { continue }
-          if recordRuleMappings {
-            ruleMappings[rules.count] = PolicyRevisionMapping.RuleMapping(slot: rules.count, ruleID: "builtin:\(action)", label: action)
-          }
           rules.append(["id": "builtin:\(action)", "target": ["kind": action], "domains": d, "ips": i,
                         "origin": ["kind": "builtin", "action": action, "index": idx]])
         }
@@ -1229,7 +1283,10 @@ extension TunnelMethodChannel {
       return (name, digest, data, model)
     }
 
-    let primaryV2 = try materializeV2(subID: sourceSubscriptionID, recordRuleMappings: true)
+    let primaryV2 = try materializeV2(subID: sourceSubscriptionID)
+    let ruleMappings = PolicyRevisionMapping.groupRuleMappings(
+      fromRouteModelV2Rules: primaryV2.object["rules"] as? [[String: Any]] ?? []
+    )
     inputBytes += primaryV2.data.count
     var updatedFailover = failover
     var failoverCandidates: [[String: Any]] = []
@@ -1248,7 +1305,7 @@ extension TunnelMethodChannel {
           cand["sameRoutes"] = true
           cand["sameGeofiles"] = true
         } else if store.routing.assignedProfilePolicy(subscriptionID: bSub) != nil {
-          let bv2 = try v2BySub[bSub] ?? materializeV2(subID: bSub, recordRuleMappings: false)
+          let bv2 = try v2BySub[bSub] ?? materializeV2(subID: bSub)
           v2BySub[bSub] = bv2
           members[idx]["routingRevision"] = bv2.name
           members[idx]["routingDigest"] = bv2.digest

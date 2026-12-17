@@ -1504,6 +1504,8 @@ final class TunnelMethodChannel {
     switch policyReplay.lookup(requestID: requestID, key: logicalKey) {
     case .conflict:
       throw PolicyLiveControlError.code("policy_invalid")
+    case .compensated:
+      throw PolicyLiveControlError.code("policy_revision_conflict")
     case .hit(let cachedJSON):
       guard var cached = try? JSONSerialization.jsonObject(with: cachedJSON) as? [String: Any] else {
         throw PolicyLiveControlError.code("policy_invalid")
@@ -1571,7 +1573,39 @@ final class TunnelMethodChannel {
       committedSnapshot = fresh
     }
 
-    // 4. Persist manual choice to catalog; on failure, invalidate replay and run generation-guarded compensation.
+    // Guard against stale replayed snapshots (for example from Go's native requestId cache after
+    // a prior compensation) BEFORE persisting the selection to the catalog.
+    let verifiedSnapshot: PolicyLiveSnapshot
+    switch PolicyLiveSnapshot.verifySelectResult(
+      committedSnapshot,
+      expectedSession: policySession,
+      expectedRevision: expectedRevision,
+      expectedGroupGeneration: expectedGroupGeneration,
+      groupSlot: groupSlot,
+      memberSlot: memberSlot,
+      previousSnapshot: lastLivePolicySnapshot
+    ) {
+    case .verified:
+      verifiedSnapshot = committedSnapshot
+    case .stale:
+      throw PolicyLiveControlError.code("policy_revision_conflict")
+    case .needsFreshRead:
+      guard case .valid(let fresh) = try await queryLivePolicySnapshot(session: providerSession) else {
+        throw PolicyLiveControlError.code("policy_revision_conflict")
+      }
+      guard PolicyLiveSnapshot.confirmFreshSelect(
+        fresh: fresh,
+        committed: committedSnapshot,
+        groupSlot: groupSlot,
+        memberSlot: memberSlot
+      ) else {
+        lastLivePolicySnapshot = fresh
+        throw PolicyLiveControlError.code("policy_revision_conflict")
+      }
+      verifiedSnapshot = fresh
+    }
+
+    // 4. Persist manual choice to catalog; on failure, record compensated tombstone and run generation-guarded compensation.
     let updatedGroup: PolicyGroup
     let updatedGroups: [PolicyGroup]
     do {
@@ -1584,15 +1618,16 @@ final class TunnelMethodChannel {
       updatedGroup = persisted.group
       updatedGroups = persisted.groups
     } catch {
-      policyReplay.invalidate(requestID: requestID)
-      if let previousSelectedID, previousSelectedID != parsed.memberID,
-         let prevSlot = mapping.memberSlot(groupSlot: groupSlot, memberID: previousSelectedID),
-         let committedGroup = committedSnapshot.groups.first(where: { $0.slot == groupSlot }) {
+      policyReplay.invalidate(requestID: requestID, key: logicalKey)
+      let prevSlot = previousSelectedID.flatMap { mapping.memberSlot(groupSlot: groupSlot, memberID: $0) }
+        ?? lastLivePolicySnapshot?.groups.first(where: { $0.slot == groupSlot })?.active
+      if let prevSlot, prevSlot != memberSlot,
+         let committedGroup = verifiedSnapshot.groups.first(where: { $0.slot == groupSlot }) {
         let compensateReq = try? JSONSerialization.data(withJSONObject: [
           "schemaVersion": 1,
           "operation": "selectPolicyMember",
-          "session": committedSnapshot.session,
-          "revision": committedSnapshot.revision,
+          "session": verifiedSnapshot.session,
+          "revision": verifiedSnapshot.revision,
           "expectedGroupGeneration": committedGroup.generation,
           "requestId": "compensate-\(UUID().uuidString.lowercased())",
           "group": groupSlot,
@@ -1603,24 +1638,26 @@ final class TunnelMethodChannel {
            let compObj = try? JSONSerialization.jsonObject(with: compReply) as? [String: Any],
            case .valid(let compSnap) = PolicyLiveSnapshot.decodeEnvelope(compObj) {
           lastLivePolicySnapshot = compSnap
+        } else {
+          lastLivePolicySnapshot = nil
         }
       }
       throw error
     }
 
-    lastLivePolicySnapshot = committedSnapshot
-    policyRepairStatus.installedPolicyRevision = committedSnapshot.revision
+    lastLivePolicySnapshot = verifiedSnapshot
+    policyRepairStatus.installedPolicyRevision = verifiedSnapshot.revision
     let encodedGroup = try RoutingDomainDecoder.encodeJSONObject(updatedGroup)
     let encodedGroups = try RoutingDomainDecoder.encodeJSONArray(updatedGroups)
     let response: [String: Any] = [
       "revision": store.coordinatedRevision,
-      "installedRevision": committedSnapshot.revision,
-      "session": committedSnapshot.session,
-      "policySequence": committedSnapshot.policySequence,
+      "installedRevision": verifiedSnapshot.revision,
+      "session": verifiedSnapshot.session,
+      "policySequence": verifiedSnapshot.policySequence,
       "group": encodedGroup,
       "groups": encodedGroups,
       "policyGroups": encodedGroups,
-      "liveStatus": committedSnapshot.translatedMap(using: mapping),
+      "liveStatus": verifiedSnapshot.translatedMap(using: mapping),
       "replayed": false,
     ]
     if let responseData = try? JSONSerialization.data(withJSONObject: response, options: [.sortedKeys]) {
@@ -2367,15 +2404,11 @@ final class TunnelMethodChannel {
     let previousNames = previousNode.flatMap { store.names(nodeID: $0) }
     let watchPerApp = !active && !Self.publishingEdit
     let brokenBefore = watchPerApp ? perAppBrokenTargets(store: store) : (missing: [], chained: [])
-    let repairsBefore = store.routing.policyRepairSummary()
     let runningCatalogRevBefore = policyRepairStatus.runningCatalogRevision ?? store.coordinatedRevision
     let automatic = !candidate.interactive || Self.automaticPublication
     let removed = try store.beginPublication(candidate)
     let repairsAfter = store.routing.policyRepairSummary()
-    let introducedPolicyRepairs = repairsAfter.pendingIdentityChanges > repairsBefore.pendingIdentityChanges
-      || repairsAfter.unavailableRules > repairsBefore.unavailableRules
-      || repairsAfter.blockedGroups > repairsBefore.blockedGroups
-      || repairsAfter.emptyGroups > repairsBefore.emptyGroups
+    let keepProtectedForPolicyRepair = policyRepairStatus.usingPreviousConfig || repairsAfter.hasRepairs
     var released = selected == nil || selected?.connection.status == .disconnected || selected?.connection.status == .invalid
     var applied = false
     var planMutated = false
@@ -2391,6 +2424,14 @@ final class TunnelMethodChannel {
       try await store.routing.prepareAssets(subscriptionID: store.selectedSubscriptionID())
       if removed {
         var replaced = false
+        if active && !Self.publishingEdit && keepProtectedForPolicyRepair,
+           let node = store.refreshCandidates(candidate).first {
+          // Keep the running tunnel protected on its previous configuration while policy repairs
+          // remain unresolved or protected divergence is active; commit fallback selection in catalog only.
+          try store.commitSelection(nodeID: node)
+          replaced = true
+          policyRepairKeptPrevious = true
+        } else {
         // As on the iPhone, another server takes over instead of a disconnect, in the shared merge's order (D-5):
         // recovery's list first when it is on, then this subscription's servers. One bounded round tries them and
         // keeps the first that works, which keeps the connection and its intent; a server of recovery's list is
@@ -2461,6 +2502,7 @@ final class TunnelMethodChannel {
           catch AutomationFailure.quarantine { throw AutomationFailure.quarantine }
           catch {}
         }
+        }
         if !replaced {
           if automatic, let selected, !allowsAutomaticProviderRestart(selected),
              active || selected.isOnDemandEnabled {
@@ -2473,7 +2515,7 @@ final class TunnelMethodChannel {
         }
       } else if let node = store.selectedNodeID() {
         let revision = try store.routing.runtimeRevision(subscriptionID: store.subscriptionID(nodeID: node))
-        if active && !Self.publishingEdit && introducedPolicyRepairs {
+        if active && !Self.publishingEdit && keepProtectedForPolicyRepair {
           // Protected repair publication: keep the live tunnel running safely on its previous configuration,
           // retain previous secrets and routing files, and commit the catalog with its pending repairs.
           policyRepairKeptPrevious = true

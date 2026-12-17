@@ -31,6 +31,67 @@ struct TunnelPlan: Codable, Sendable {
   }
   var isPolicyV2: Bool { schemaVersion == Self.policySchemaVersion }
 
+  /// Applies a live `select` group choice to the running plan and recomputes `policy.catalogDigest`
+  /// so subsequent validation and path/endpoint re-preparation never fail with `staleDigest`.
+  @discardableResult
+  mutating func applyLiveSelection(groupSlot: Int, memberSlot: Int) -> Bool {
+    guard var policy,
+          let routingDigest,
+          let idx = policy.groups.firstIndex(where: { $0.slot == UInt32(groupSlot) }),
+          policy.groups[idx].strategy == "select",
+          policy.groups[idx].members.indices.contains(memberSlot) else {
+      return false
+    }
+    policy.groups[idx].selected = UInt32(memberSlot)
+    guard let nextDigest = try? TunnelPolicyRouting.canonicalCatalogDigest(
+      revision: policy.revision,
+      primarySecretRef: secretRef,
+      primaryRoutingDigest: routingDigest,
+      failover: failover,
+      servers: policy.servers,
+      groups: policy.groups
+    ) else {
+      return false
+    }
+    policy.catalogDigest = nextDigest
+    self.policy = policy
+    return true
+  }
+
+  /// Preserves live `select` choices from `runningPolicy` when adopting a Recovery plan on the
+  /// same policy revision, recomputing `policy.catalogDigest` so re-preparation stays valid.
+  mutating func preservingLiveSelections(from runningPolicy: TunnelPolicyRouting?) {
+    guard let runningPolicy,
+          var nextPolicy = policy,
+          nextPolicy.revision == runningPolicy.revision else {
+      return
+    }
+    var changed = false
+    for idx in nextPolicy.groups.indices where nextPolicy.groups[idx].strategy == "select" {
+      if let live = runningPolicy.groups.first(where: { $0.slot == nextPolicy.groups[idx].slot }),
+         live.strategy == "select",
+         live.members == nextPolicy.groups[idx].members,
+         nextPolicy.groups[idx].selected != live.selected {
+        nextPolicy.groups[idx].selected = live.selected
+        changed = true
+      }
+    }
+    guard changed,
+          let routingDigest,
+          let nextDigest = try? TunnelPolicyRouting.canonicalCatalogDigest(
+            revision: nextPolicy.revision,
+            primarySecretRef: secretRef,
+            primaryRoutingDigest: routingDigest,
+            failover: failover,
+            servers: nextPolicy.servers,
+            groups: nextPolicy.groups
+          ) else {
+      return
+    }
+    nextPolicy.catalogDigest = nextDigest
+    self.policy = nextPolicy
+  }
+
   /// All Keychain secret references referenced by this plan (primary, failover, policy, per-app, inbound).
   var allSecretRefs: Set<String> {
     var refs: Set<String> = [secretRef]
@@ -701,7 +762,7 @@ struct TunnelPolicyRouting: Codable, Sendable, Equatable {
 
   let version: Int
   let revision: UInt64
-  let catalogDigest: String
+  var catalogDigest: String
   let servers: [Server]
   var groups: [Group]
 

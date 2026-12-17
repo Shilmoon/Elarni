@@ -162,7 +162,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         commitCandidate: { [weak self] generation, plan, candidate, expectedPath in
           guard let self else { return false }
           return self.backendLock.withLock {
-            guard !self.lifecycle.bridgeLost(generation),
+            guard self.lifecycle.isActive(generation),
+                  !Task.isCancelled,
+                  !self.lifecycle.bridgeLost(generation),
                   self.pathTracker.token() == expectedPath,
                   self.pathTracker.satisfied else {
               return false
@@ -227,14 +229,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       onSelected: { [weak self] groupSlot, memberSlot, _ in
         guard let self else { return }
         self.backendLock.withLock {
-          guard let (currentPlan, prepared) = self.activeConfiguration,
-                var policy = currentPlan.policy,
-                let idx = policy.groups.firstIndex(where: { $0.slot == UInt32(groupSlot) }),
-                policy.groups[idx].strategy == "select",
-                policy.groups[idx].members.indices.contains(memberSlot) else { return }
+          guard let (currentPlan, prepared) = self.activeConfiguration else { return }
           var plan = currentPlan
-          policy.groups[idx].selected = UInt32(memberSlot)
-          plan.policy = policy
+          guard plan.applyLiveSelection(groupSlot: groupSlot, memberSlot: memberSlot) else { return }
           self.activeConfiguration = (plan, prepared)
         }
       }
@@ -269,17 +266,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                   self.pathTracker.token() == captured.pathToken,
                   !self.pathTracker.moved else { return false }
             var adoptedPlan = plan
-            if let currentPolicy = self.activeConfiguration?.0.policy,
-               var nextPolicy = adoptedPlan.policy,
-               nextPolicy.revision == currentPolicy.revision {
-              for idx in nextPolicy.groups.indices where nextPolicy.groups[idx].strategy == "select" {
-                if let live = currentPolicy.groups.first(where: { $0.slot == nextPolicy.groups[idx].slot }),
-                   live.strategy == "select", live.members == nextPolicy.groups[idx].members {
-                  nextPolicy.groups[idx].selected = live.selected
-                }
-              }
-              adoptedPlan.policy = nextPolicy
-            }
+            adoptedPlan.preservingLiveSelections(from: self.activeConfiguration?.0.policy)
             self.activeConfiguration = (adoptedPlan, updatedCore)
             self.activePlanDigest = digest
             self.activeConfigurationEpoch &+= 1
@@ -1110,27 +1097,94 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       // Atomic policy routing reload fast-path: updates routing rules and PolicyManifest in place
       // without restarting Xray, recreating the packet bridge, or calling setTunnelNetworkSettings
       // when exclusions/settings are unchanged (works for both nativeTun2Proxy and macOS xrayTun).
-      if !hasDebugFault, !settingsChanged, oldCore.policyManifest != nil, let nextManifest = candidate.policyManifest,
-         let currentPolicy = try? await xray.readPolicyGroups() {
-        do {
-          _ = try await xray.reloadRoutingWithPolicy(
-            configJSON: candidate.config,
-            policyManifest: nextManifest,
-            session: currentPolicy.session,
-            expectedRevision: currentPolicy.revision
+      // Fenced against preparedPath and cancellation, tracking native mutation before the blocking invoke.
+      if !hasDebugFault, !settingsChanged, oldCore.policyManifest != nil, candidate.policyManifest != nil {
+        let atomicOutcome = await ProviderAtomicReloadCoordinator.attemptReload(
+          xray: xray,
+          generation: generation,
+          oldCore: oldCore,
+          candidate: candidate,
+          expectedPath: preparedPath,
+          hooks: .init(
+            isActive: { [weak self] gen in
+              guard let self else { return false }
+              return self.lifecycle.isActive(gen) && !self.lifecycle.bridgeLost(gen)
+            },
+            isPathCurrent: { [weak self] gen, token in
+              guard let self else { return false }
+              return self.backendLock.withLock {
+                !self.lifecycle.bridgeLost(gen) &&
+                  self.pathTracker.token() == token &&
+                  self.pathTracker.satisfied
+              }
+            },
+            markMutated: { [weak self] gen in
+              self?.backendLock.withLock { self?.switchCommitted = gen }
+            },
+            clearMutated: { [weak self] gen in
+              self?.backendLock.withLock {
+                if self?.switchCommitted == gen { self?.switchCommitted = nil }
+              }
+            },
+            commitCandidate: { [weak self] gen, token in
+              guard let self else { return false }
+              return self.backendLock.withLock {
+                guard self.lifecycle.isActive(gen),
+                      !Task.isCancelled,
+                      !self.lifecycle.bridgeLost(gen),
+                      self.pathTracker.token() == token,
+                      self.pathTracker.satisfied else {
+                  return false
+                }
+                self.pathTracker.noteCore(token)
+                self.sleepClock.reset()
+                self.coreStalled = false
+                self.activeConfiguration = (plan, candidate)
+                if let digest { self.activePlanDigest = digest }
+                self.activeConfigurationEpoch &+= 1
+                if self.switchCommitted == gen { self.switchCommitted = nil }
+                return true
+              }
+            }
           )
-          try requireActive(generation)
-          noteCorePath(preparedPath)
-          backendLock.withLock {
-            activeConfiguration = (plan, candidate)
-            if let digest { activePlanDigest = digest }
-            activeConfigurationEpoch &+= 1
-          }
+        )
+        switch atomicOutcome {
+        case .committed:
           guard lifecycle.finishSwitch(generation, restored: true, started: true) else { return "cancelled" }
           updateEndpointRetry(generation: generation, plan: plan, prepared: candidate)
           return "switched"
-        } catch is ProviderPolicyError {
-          // Fall through to validated restart (nativeTun2Proxy) or rejected (xrayTun).
+        case .fallbackToRestart:
+          break
+        case .cancelled:
+          if lifecycle.bridgeLost(generation) {
+            lifecycle.finishSwitch(generation, restored: false)
+            lifecycle.protectFailure(generation)
+            reasserting = true
+            return "quarantined"
+          }
+          return "cancelled"
+        case .pathMoved(let needsRestartRollback):
+          if !needsRestartRollback {
+            guard lifecycle.finishSwitch(generation, restored: true) else { return "cancelled" }
+            backendLock.withLock { schedulePathCheck(after: .zero) }
+            return "restored"
+          }
+          if plan.effectiveBackend != .nativeTun2Proxy {
+            // Xray owns the TUN device and atomic rollback failed: fail closed (never report restored).
+            lifecycle.finishSwitch(generation, restored: false)
+            lifecycle.protectFailure(generation)
+            reasserting = true
+            backendLock.withLock { schedulePathCheck(after: .zero) }
+            return "restore_failed"
+          }
+          await runtime.pauseMonitor(generation)
+          reasserting = true
+          backendLock.withLock {
+            switchCommitted = generation
+            coreStops &+= 1
+          }
+          coreStopped = true
+          throw ProviderError.atomicReloadPathMoved
         }
       }
       guard plan.effectiveBackend == .nativeTun2Proxy else {
@@ -1226,6 +1280,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       // A switch from a protected failure that failed before stopping the core leaves that failure.
       reasserting = lifecycle.state != .running(generation)
       if coreStopped {
+        backendLock.withLock {
+          if switchCommitted == generation { switchCommitted = nil }
+        }
         _ = runtime.launchMonitor(generation: generation) { [weak self] in
           await self?.runMonitor(generation: generation, attempt: attempt)
         }
@@ -1233,6 +1290,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
           // Rollback incremented `coreStops`; rebind endpoint recovery to the restored session.
           updateEndpointRetry(generation: generation, plan: oldPlan, prepared: oldCore)
         }
+      }
+      if case ProviderError.atomicReloadPathMoved = error {
+        backendLock.withLock { schedulePathCheck(after: .zero) }
       }
       if !coreStopped {
         if refreshOnly, told, plan.secretRef == oldPlan.secretRef { return "unchanged" }
@@ -1927,37 +1987,56 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
       try requirePathCurrent()
       let settingsChanged = plan.dnsServers != oldPlan.dnsServers ||
         candidate.addresses.sorted() != oldCore.addresses.sorted()
-      if !settingsChanged, oldCore.policyManifest != nil, let nextManifest = candidate.policyManifest,
-         let currentPolicy = try? await xray.readPolicyGroups() {
-        try requireActive(generation)
-        try requirePathCurrent()
-        do {
-          let reloadedSnap = try await xray.reloadRoutingWithPolicy(
-            configJSON: candidate.config,
-            policyManifest: nextManifest,
-            session: currentPolicy.session,
-            expectedRevision: currentPolicy.revision
-          )
-          try requireActive(generation)
-          guard hooks.commitCandidate(generation, plan, candidate, expectedPath) else {
-            // Path moved after Go already installed `candidate`: atomically restore `oldCore`,
-            // or escalate to a full stop/restart rollback if atomic restore fails.
-            if let oldManifest = oldCore.policyManifest,
-               (try? await xray.reloadRoutingWithPolicy(
-                 configJSON: oldCore.config,
-                 policyManifest: oldManifest,
-                 session: reloadedSnap.session,
-                 expectedRevision: reloadedSnap.revision
-               )) != nil {
-              throw RetryAbort.pathMoved
+      if !settingsChanged, oldCore.policyManifest != nil, candidate.policyManifest != nil {
+        let atomicOutcome = await ProviderAtomicReloadCoordinator.attemptReload(
+          xray: xray,
+          generation: generation,
+          oldCore: oldCore,
+          candidate: candidate,
+          expectedPath: expectedPath,
+          hooks: .init(
+            isActive: { [lifecycle] gen in
+              lifecycle.isActive(gen) && !lifecycle.bridgeLost(gen)
+            },
+            isPathCurrent: { [hooks] gen, token in
+              hooks.isPathCurrent(gen, token)
+            },
+            markMutated: { _ in },
+            clearMutated: { [hooks] gen in
+              hooks.clearSwitchCommitted(gen)
+            },
+            commitCandidate: { [hooks] gen, token in
+              hooks.commitCandidate(gen, plan, candidate, token)
             }
-            coreStopped = true
-            throw RetryAbort.pathMoved
-          }
+          )
+        )
+        switch atomicOutcome {
+        case .committed:
           guard lifecycle.finishSwitch(generation, restored: true, started: true) else { return "cancelled" }
           return "switched"
-        } catch is ProviderPolicyError {
-          // Fall through to core restart replacement.
+        case .fallbackToRestart:
+          break
+        case .cancelled(let restored):
+          if lifecycle.bridgeLost(generation) {
+            lifecycle.finishSwitch(generation, restored: false)
+            lifecycle.protectFailure(generation)
+            hooks.setReasserting(true)
+            return "quarantined"
+          }
+          if lifecycle.isActive(generation) {
+            lifecycle.finishSwitch(generation, restored: restored)
+            if !restored { lifecycle.protectFailure(generation) }
+          }
+          return "cancelled"
+        case .pathMoved(let needsRestartRollback):
+          if needsRestartRollback {
+            await runtime.pauseMonitor(generation)
+            monitorPaused = true
+            hooks.beginCoreStop(generation)
+            hooks.setReasserting(true)
+            coreStopped = true
+          }
+          throw RetryAbort.pathMoved
         }
       }
       let nextSettings: NEPacketTunnelNetworkSettings? = settingsChanged
@@ -2053,4 +2132,5 @@ enum ProviderError: Error {
   case invalidState
   case missingPlan
   case startCancelled
+  case atomicReloadPathMoved
 }

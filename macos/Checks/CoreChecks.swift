@@ -990,6 +990,8 @@ struct CoreChecks {
     passed += 1
     try await checkV2AdoptionAndPathRetryFencing()
     passed += 1
+    try await checkAtomicReloadCancellationAndPathMoveFencing()
+    passed += 1
 
     try check("a plan's failover servers are bounded and belong to a profile tunnel on tun2proxy") {
       let failover: [String: Any] = ["servers": ["fixture.backup"], "targets": ["https://probe.invalid/"]]
@@ -2885,7 +2887,7 @@ struct CoreChecks {
     let stoppedRead = try await call(["schemaVersion": 1, "operation": "readPolicyGroups"])
     try expect(stoppedRead["error"] as? String == "policy_session_changed", "stopped read did not report policy_session_changed")
 
-    // 3. PolicySelectionReplayCache: logical-input keying, conflict, session isolation, rollback invalidation, 256 FIFO bound.
+    // 3. PolicySelectionReplayCache: logical-input keying, conflict, session isolation, compensated tombstones, 256 FIFO bound.
     var replay = PolicySelectionReplayCache()
     let k1 = PolicySelectionReplayCache.LogicalKey(session: "s1", expectedRevision: 10, expectedGroupGeneration: 1, groupID: "g1", memberID: "m1")
     let k2 = PolicySelectionReplayCache.LogicalKey(session: "s1", expectedRevision: 10, expectedGroupGeneration: 1, groupID: "g1", memberID: "m2")
@@ -2894,8 +2896,13 @@ struct CoreChecks {
     try expect(replay.lookup(requestID: "req-a", key: k1) == .hit(Data("{\"ok\":1}".utf8)), "replay hit failed")
     try expect(replay.lookup(requestID: "req-a", key: k2) == .conflict, "replay conflict failed")
     try expect(replay.lookup(requestID: "req-a", key: kOtherSession) == .miss, "different session falsely conflicted with old session")
-    replay.invalidate(requestID: "req-a")
-    try expect(replay.lookup(requestID: "req-a", key: k1) == .miss, "replay invalidation failed")
+    replay.invalidate(requestID: "req-a", key: k1)
+    try expect(replay.lookup(requestID: "req-a", key: k1) == .compensated, "compensated tombstone did not fail closed")
+    try expect(replay.lookup(requestID: "req-a", key: k2) == .conflict, "compensated tombstone did not detect key mismatch")
+    try expect(replay.lookup(requestID: "req-a", key: kOtherSession) == .miss, "compensated tombstone leaked across sessions")
+    // Recording over a compensated tombstone in the same session must not revive it.
+    replay.record(requestID: "req-a", key: k1, responseJSON: Data("{\"ok\":2}".utf8))
+    try expect(replay.lookup(requestID: "req-a", key: k1) == .compensated, "record overwrote compensated tombstone")
     for idx in 0..<260 {
       let key = PolicySelectionReplayCache.LogicalKey(session: "s1", expectedRevision: 10, expectedGroupGeneration: UInt64(idx), groupID: "g1", memberID: "m1")
       replay.record(requestID: "r-\(idx)", key: key, responseJSON: Data("\(idx)".utf8))
@@ -2904,6 +2911,42 @@ struct CoreChecks {
     let lastKey = PolicySelectionReplayCache.LogicalKey(session: "s1", expectedRevision: 10, expectedGroupGeneration: 259, groupID: "g1", memberID: "m1")
     try expect(replay.lookup(requestID: "r-0", key: firstKey) == .miss && replay.lookup(requestID: "r-259", key: lastKey) == .hit(Data("259".utf8)),
                "replay cache did not enforce 256 FIFO bound")
+    // Normal replay entries must not evict compensated tombstones.
+    try expect(replay.lookup(requestID: "req-a", key: k1) == .compensated, "normal replay traffic evicted compensated tombstone")
+    replay.syncSession("s2")
+    try expect(replay.lookup(requestID: "req-a", key: kOtherSession) == .miss, "session change did not reset tombstones")
+
+    // 3b. Stale replay snapshot guard: detects sequence/generation regression and requires fresh read without baseline.
+    let snapSeq11Gen2 = PolicyLiveSnapshot(
+      session: "s1", revision: 10, policySequence: 11,
+      groups: [PolicyLiveGroupStatus(slot: 0, generation: 2, strategy: "select", state: "ready", active: 1, reason: nil, members: [])]
+    )
+    let snapSeq12Gen3 = PolicyLiveSnapshot(
+      session: "s1", revision: 10, policySequence: 12,
+      groups: [PolicyLiveGroupStatus(slot: 0, generation: 3, strategy: "select", state: "ready", active: 0, reason: nil, members: [])]
+    )
+    let snapSeq10Gen1 = PolicyLiveSnapshot(
+      session: "s1", revision: 10, policySequence: 10,
+      groups: [PolicyLiveGroupStatus(slot: 0, generation: 1, strategy: "select", state: "ready", active: 0, reason: nil, members: [])]
+    )
+    try expect(PolicyLiveSnapshot.verifySelectResult(
+      snapSeq11Gen2, expectedSession: "s1", expectedRevision: 10, expectedGroupGeneration: 1,
+      groupSlot: 0, memberSlot: 1, previousSnapshot: snapSeq10Gen1
+    ) == .verified, "normal advancing select did not verify")
+    try expect(PolicyLiveSnapshot.verifySelectResult(
+      snapSeq11Gen2, expectedSession: "s1", expectedRevision: 10, expectedGroupGeneration: 1,
+      groupSlot: 0, memberSlot: 1, previousSnapshot: snapSeq12Gen3
+    ) == .stale, "regressed policySequence replay was not rejected as stale")
+    try expect(PolicyLiveSnapshot.verifySelectResult(
+      snapSeq11Gen2, expectedSession: "s1", expectedRevision: 10, expectedGroupGeneration: 1,
+      groupSlot: 0, memberSlot: 1, previousSnapshot: nil
+    ) == .needsFreshRead, "select without prior baseline did not demand fresh readPolicyGroups")
+    try expect(!PolicyLiveSnapshot.confirmFreshSelect(
+      fresh: snapSeq12Gen3, committed: snapSeq11Gen2, groupSlot: 0, memberSlot: 1
+    ), "fresh readPolicyGroups disagreement did not fail closed")
+    try expect(PolicyLiveSnapshot.confirmFreshSelect(
+      fresh: snapSeq11Gen2, committed: snapSeq11Gen2, groupSlot: 0, memberSlot: 1
+    ), "matching fresh readPolicyGroups did not confirm")
 
     // 4. PolicyRevisionHistory: immutable dispatch-time labels, never falls back to newer revision, 64 FIFO eviction.
     var history = PolicyRevisionHistory()
@@ -2992,6 +3035,19 @@ struct CoreChecks {
     try expect(adopted.adopts(running), "v2 plan with same topology after live select failed to adopt")
     try expect(!olderRev.adopts(running), "v2 plan with older policy revision was wrongly adopted")
     try expect(!changedGroup.adopts(running), "v2 plan with changed group membership was wrongly adopted")
+
+    // Finding 1 pinning: live selection & adoption live-select preservation MUST recompute catalogDigest
+    // so subsequent plan.validate(budget:) and re-preparation never fail with staleDigest.
+    var liveSelected = running
+    let digestBeforeSelect = liveSelected.policy?.catalogDigest
+    try expect(liveSelected.applyLiveSelection(groupSlot: 0, memberSlot: 1), "applyLiveSelection returned false")
+    try expect(liveSelected.policy?.groups[0].selected == 1, "applyLiveSelection did not update selected slot")
+    try expect(liveSelected.policy?.catalogDigest != digestBeforeSelect, "applyLiveSelection did not recompute catalogDigest")
+    try liveSelected.validate(budget: .desktop)
+    var adoptedSameRev = try makeV2(primary: "srv.b", fo: failoverSwapped, rev: 10, groups: gSel0)
+    adoptedSameRev.preservingLiveSelections(from: liveSelected.policy)
+    try expect(adoptedSameRev.policy?.groups[0].selected == 1, "preservingLiveSelections did not carry live selection")
+    try adoptedSameRev.validate(budget: .desktop)
     let runningData = try JSONEncoder().encode(running)
     let sameTopoDifferentSelectData = try JSONEncoder().encode(try makeV2(primary: "srv.a", fo: failover, rev: 12, groups: gSel1))
     let changedTopoData = try JSONEncoder().encode(try makeV2(primary: "srv.a", fo: failover, rev: 12, groups: gDiffMembers))
@@ -3125,6 +3181,259 @@ struct CoreChecks {
       throw Failure(message: "stale adoption committed after network path move")
     }
     print("PASS v2 plan adoption accepts live select and fences stale adoptions after path retry or network move")
+  }
+
+  /// Finding 3 pinning: atomic routing reload (`ProviderAtomicReloadCoordinator`) MUST fence against
+  /// prepared path token and cancellation, track mutation BEFORE invoking Go, roll back cleanly if
+  /// cancelled or path-moved mid-invoke, and NEVER falsely report the old config untouched when rollback fails.
+  static func checkAtomicReloadCancellationAndPathMoveFencing() async throws {
+    final class ReloadCore: XrayCore, @unchecked Sendable {
+      struct State {
+        var calls = 0
+        var activeConfig = "old-config"
+        var revision: UInt64 = 10
+        var failRollback = false
+        var pauseFirstReload = false
+      }
+      let state = Locked(State())
+      let enteredReload = Signal()
+      let releaseReload = Signal()
+      init(pauseFirstReload: Bool = false, failRollback: Bool = false) {
+        state.withValue {
+          $0.pauseFirstReload = pauseFirstReload
+          $0.failRollback = failRollback
+        }
+      }
+      func prepare(plan: TunnelPlan, endpoint: inout SecretValue, servers: [String: SecretValue],
+                   inboundCredentials: InboundCredentials?, attempt: ProviderBoundaryAttempt) async throws -> PreparedXray {
+        PreparedXray(config: "", addresses: [], memoryLimitBytes: 0)
+      }
+      func start(_ prepared: PreparedXray, attempt: ProviderBoundaryAttempt) async throws {}
+      func stop() async throws {}
+      func runningState() async -> CoreRunningState { .running }
+      func metrics() async -> [String: UInt64] { [:] }
+      func passesTraffic(url: String, timeout: Int) async -> Bool { true }
+      func transfer(url: String, timeout: Int, idleMs: Int?) async -> String { "passed" }
+      func failover() async -> ProviderFailoverStatus? { nil }
+      func socketPathChanged() async -> Bool { false }
+      func moveOpenedConnections(shouldRun: @escaping @Sendable () -> Bool) async {}
+      func readPolicyGroups() async throws -> ProviderPolicySnapshot {
+        let rev = state.snapshot.revision
+        return ProviderPolicySnapshot(session: "sess-atomic", revision: rev, policySequence: rev, groups: [])
+      }
+      func reloadRoutingWithPolicy(
+        configJSON: String, policyManifest: Data, session: String, expectedRevision: UInt64
+      ) async throws -> ProviderPolicySnapshot {
+        let callNum = state.withValue { s -> Int in s.calls += 1; return s.calls }
+        if callNum == 1 && state.snapshot.pauseFirstReload {
+          await enteredReload.fire()
+          await releaseReload.wait()
+        }
+        if callNum >= 2 && state.snapshot.failRollback {
+          throw ProviderPolicyError.code("restart_needed")
+        }
+        return state.withValue { s in
+          s.activeConfig = configJSON
+          s.revision += 1
+          return ProviderPolicySnapshot(session: session, revision: s.revision, policySequence: s.revision, groups: [])
+        }
+      }
+      #if DEBUG
+      func injectExit() {}
+      #endif
+    }
+
+    let manifestA = Data("{\"version\":1,\"revision\":10}".utf8)
+    let manifestB = Data("{\"version\":1,\"revision\":11}".utf8)
+    let oldCore = PreparedXray(config: "old-config", addresses: ["198.51.100.1"], memoryLimitBytes: 0, policyManifest: manifestA)
+    let newCore = PreparedXray(config: "new-config", addresses: ["198.51.100.1"], memoryLimitBytes: 0, policyManifest: manifestB)
+
+    struct HarnessState {
+      var tracker = ProviderPathTracker()
+      var committedConfig = "old-config"
+      var switchCommitted: ProviderLifecycleGeneration? = nil
+    }
+
+    func makeHooks(
+      lifecycle: ProviderLifecycleCoordinator,
+      box: Locked<HarnessState>
+    ) -> ProviderAtomicReloadCoordinator.Hooks {
+      ProviderAtomicReloadCoordinator.Hooks(
+        isActive: { gen in lifecycle.isActive(gen) && !lifecycle.bridgeLost(gen) },
+        isPathCurrent: { gen, token in
+          box.withValue { s in !lifecycle.bridgeLost(gen) && s.tracker.token() == token && s.tracker.satisfied }
+        },
+        markMutated: { gen in box.withValue { $0.switchCommitted = gen } },
+        clearMutated: { gen in box.withValue { if $0.switchCommitted == gen { $0.switchCommitted = nil } } },
+        commitCandidate: { gen, token in
+          box.withValue { s in
+            guard lifecycle.isActive(gen), !Task.isCancelled, !lifecycle.bridgeLost(gen),
+                  s.tracker.token() == token, s.tracker.satisfied else { return false }
+            s.tracker.noteCore(token)
+            s.committedConfig = newCore.config
+            if s.switchCommitted == gen { s.switchCommitted = nil }
+            return true
+          }
+        }
+      )
+    }
+
+    // 1. Path moved BEFORE reloadRoutingWithPolicy -> never invokes Go, preserves pathMoved, old config intact.
+    do {
+      let lifecycle = ProviderLifecycleCoordinator()
+      let gen = lifecycle.beginStart()!
+      lifecycle.markRunning(gen)
+      guard case .admitted(gen) = lifecycle.beginSwitch() else { throw Failure(message: "switch not admitted") }
+      let box = Locked(HarnessState())
+      let initialPath = box.withValue { s -> ProviderPathTracker.Token in
+        s.tracker.pathChanged(signature: "wifi-1", satisfied: true, running: true)
+        s.tracker.noteCore(s.tracker.token())
+        return s.tracker.token()
+      }
+      box.withValue { $0.tracker.pathChanged(signature: "cell-2", satisfied: true, running: true) }
+      let core = ReloadCore()
+      let outcome = await ProviderAtomicReloadCoordinator.attemptReload(
+        xray: core, generation: gen, oldCore: oldCore, candidate: newCore,
+        expectedPath: initialPath, hooks: makeHooks(lifecycle: lifecycle, box: box)
+      )
+      try expect(outcome == .pathMoved(needsRestartRollback: false)
+                 && core.state.snapshot.calls == 0
+                 && box.snapshot.switchCommitted == nil
+                 && box.snapshot.tracker.moved
+                 && box.snapshot.committedConfig == "old-config",
+                 "pre-invoke path move violated fencing: outcome=\(outcome), calls=\(core.state.snapshot.calls)")
+    }
+
+    // 2. Path moved DURING blocking reloadRoutingWithPolicy, atomic rollback SUCCEEDS -> never commits candidate,
+    //    preserves pathMoved, restores old-config in Go, clears switchCommitted.
+    do {
+      let lifecycle = ProviderLifecycleCoordinator()
+      let gen = lifecycle.beginStart()!
+      lifecycle.markRunning(gen)
+      guard case .admitted(gen) = lifecycle.beginSwitch() else { throw Failure(message: "switch not admitted") }
+      let box = Locked(HarnessState())
+      let initialPath = box.withValue { s -> ProviderPathTracker.Token in
+        s.tracker.pathChanged(signature: "wifi-1", satisfied: true, running: true)
+        s.tracker.noteCore(s.tracker.token())
+        return s.tracker.token()
+      }
+      let core = ReloadCore(pauseFirstReload: true, failRollback: false)
+      let task = Task {
+        await ProviderAtomicReloadCoordinator.attemptReload(
+          xray: core, generation: gen, oldCore: oldCore, candidate: newCore,
+          expectedPath: initialPath, hooks: makeHooks(lifecycle: lifecycle, box: box)
+        )
+      }
+      await core.enteredReload.wait()
+      try expect(box.snapshot.switchCommitted == gen, "switchCommitted was not marked BEFORE blocking reload invoke")
+      box.withValue { $0.tracker.pathChanged(signature: "cell-2", satisfied: true, running: true) }
+      await core.releaseReload.fire()
+      let outcome = await task.value
+      try expect(outcome == .pathMoved(needsRestartRollback: false)
+                 && core.state.snapshot.calls == 2
+                 && core.state.snapshot.activeConfig == "old-config"
+                 && box.snapshot.switchCommitted == nil
+                 && box.snapshot.tracker.moved
+                 && box.snapshot.committedConfig == "old-config",
+                 "mid-invoke path move rollback failed: outcome=\(outcome), active=\(core.state.snapshot.activeConfig)")
+    }
+
+    // 3. Path moved DURING blocking reloadRoutingWithPolicy, atomic rollback FAILS -> requests restart rollback
+    //    (or protectedFailure on xrayTun) with switchCommitted STILL armed and pathMoved preserved.
+    do {
+      let lifecycle = ProviderLifecycleCoordinator()
+      let gen = lifecycle.beginStart()!
+      lifecycle.markRunning(gen)
+      guard case .admitted(gen) = lifecycle.beginSwitch() else { throw Failure(message: "switch not admitted") }
+      let box = Locked(HarnessState())
+      let initialPath = box.withValue { s -> ProviderPathTracker.Token in
+        s.tracker.pathChanged(signature: "wifi-1", satisfied: true, running: true)
+        s.tracker.noteCore(s.tracker.token())
+        return s.tracker.token()
+      }
+      let core = ReloadCore(pauseFirstReload: true, failRollback: true)
+      let task = Task {
+        await ProviderAtomicReloadCoordinator.attemptReload(
+          xray: core, generation: gen, oldCore: oldCore, candidate: newCore,
+          expectedPath: initialPath, hooks: makeHooks(lifecycle: lifecycle, box: box)
+        )
+      }
+      await core.enteredReload.wait()
+      box.withValue { $0.tracker.pathChanged(signature: "cell-2", satisfied: true, running: true) }
+      await core.releaseReload.fire()
+      let outcome = await task.value
+      try expect(outcome == .pathMoved(needsRestartRollback: true)
+                 && box.snapshot.switchCommitted == gen
+                 && box.snapshot.tracker.moved
+                 && box.snapshot.committedConfig == "old-config",
+                 "mid-invoke path move with failed rollback did not keep mutation armed: outcome=\(outcome)")
+    }
+
+    // 4. Cancellation DURING blocking reloadRoutingWithPolicy, atomic rollback SUCCEEDS -> restores old-config
+    //    and clears switchCommitted so boundedSwitch accurately reports restored: true.
+    do {
+      let lifecycle = ProviderLifecycleCoordinator()
+      let gen = lifecycle.beginStart()!
+      lifecycle.markRunning(gen)
+      guard case .admitted(gen) = lifecycle.beginSwitch() else { throw Failure(message: "switch not admitted") }
+      let box = Locked(HarnessState())
+      let initialPath = box.withValue { s -> ProviderPathTracker.Token in
+        s.tracker.pathChanged(signature: "wifi-1", satisfied: true, running: true)
+        s.tracker.noteCore(s.tracker.token())
+        return s.tracker.token()
+      }
+      let core = ReloadCore(pauseFirstReload: true, failRollback: false)
+      let task = Task {
+        await ProviderAtomicReloadCoordinator.attemptReload(
+          xray: core, generation: gen, oldCore: oldCore, candidate: newCore,
+          expectedPath: initialPath, hooks: makeHooks(lifecycle: lifecycle, box: box)
+        )
+      }
+      await core.enteredReload.wait()
+      task.cancel()
+      await core.releaseReload.fire()
+      let outcome = await task.value
+      try expect(outcome == .cancelled(restored: true)
+                 && core.state.snapshot.activeConfig == "old-config"
+                 && box.snapshot.switchCommitted == nil
+                 && box.snapshot.committedConfig == "old-config",
+                 "mid-invoke cancellation rollback did not restore old config: outcome=\(outcome)")
+    }
+
+    // 5. Cancellation DURING blocking reloadRoutingWithPolicy, atomic rollback FAILS -> keeps switchCommitted
+    //    armed so boundedSwitch transitions lifecycle to protectedFailure instead of claiming old config restored!
+    do {
+      let lifecycle = ProviderLifecycleCoordinator()
+      let gen = lifecycle.beginStart()!
+      lifecycle.markRunning(gen)
+      guard case .admitted(gen) = lifecycle.beginSwitch() else { throw Failure(message: "switch not admitted") }
+      let box = Locked(HarnessState())
+      let initialPath = box.withValue { s -> ProviderPathTracker.Token in
+        s.tracker.pathChanged(signature: "wifi-1", satisfied: true, running: true)
+        s.tracker.noteCore(s.tracker.token())
+        return s.tracker.token()
+      }
+      let core = ReloadCore(pauseFirstReload: true, failRollback: true)
+      let task = Task {
+        await ProviderAtomicReloadCoordinator.attemptReload(
+          xray: core, generation: gen, oldCore: oldCore, candidate: newCore,
+          expectedPath: initialPath, hooks: makeHooks(lifecycle: lifecycle, box: box)
+        )
+      }
+      await core.enteredReload.wait()
+      task.cancel()
+      await core.releaseReload.fire()
+      let outcome = await task.value
+      let committed = box.snapshot.switchCommitted == gen
+      lifecycle.finishSwitch(gen, restored: !committed)
+      if committed { lifecycle.protectFailure(gen) }
+      try expect(outcome == .cancelled(restored: false)
+                 && committed
+                 && lifecycle.state == .protectedFailure(gen)
+                 && box.snapshot.committedConfig == "old-config",
+                 "mid-invoke cancellation with failed rollback falsely reported restored: outcome=\(outcome), state=\(lifecycle.state)")
+    }
+    print("PASS atomic routing reload fences cancellation and path moves and never falsely reports old config restored")
   }
 
   static func cleanupChecks() async throws {

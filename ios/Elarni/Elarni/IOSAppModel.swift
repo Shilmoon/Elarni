@@ -1169,14 +1169,10 @@ final class IOSAppModel {
       let wasConnected = vpn.connected
       let waiting = onDemandWaiting
       let selected = store.selectedNodeID().flatMap { id in nodes.first { $0.id == id } }
-      let repairsBefore = store.routing.policyRepairSummary()
       let runningCatalogRevBefore = policyRepairStatus.runningCatalogRevision ?? store.coordinatedRevision
       let removed = try store.beginPublication(candidate)
       let repairsAfter = store.routing.policyRepairSummary()
-      let introducedPolicyRepairs = repairsAfter.pendingIdentityChanges > repairsBefore.pendingIdentityChanges
-        || repairsAfter.unavailableRules > repairsBefore.unavailableRules
-        || repairsAfter.blockedGroups > repairsBefore.blockedGroups
-        || repairsAfter.emptyGroups > repairsBefore.emptyGroups
+      let keepProtectedForPolicyRepair = policyRepairStatus.usingPreviousConfig || repairsAfter.hasRepairs
       var endedIntent = false
       var mutated = false
       var attemptedPlan: Data?
@@ -1196,7 +1192,7 @@ final class IOSAppModel {
           try commands.persist(.disconnected); endedIntent = true
           recovery.stop(); try saveEpisode()
         }
-        if wasConnected, !removed, introducedPolicyRepairs {
+        if wasConnected, (!removed || next != nil), keepProtectedForPolicyRepair {
           // Protected repair publication: keep the live tunnel running safely on its previous configuration,
           // preserve previous plan secrets and routing files, and commit pending policy repairs.
           keptPreviousForPolicyRepair = true
@@ -1611,7 +1607,6 @@ final class IOSAppModel {
     var policyGroups: [TunnelPolicyRouting.Group] = []
     var policyGroupPayload: [[String: Any]] = []
     var groupMappings: [Int: PolicyRevisionMapping.GroupMapping] = [:]
-    var ruleMappings: [Int: PolicyRevisionMapping.RuleMapping] = [:]
 
     func registerServer(_ serverRef: PolicyServerRef) throws -> UInt32 {
       if let existing = serverSlotByRef[serverRef] { return existing }
@@ -2063,13 +2058,10 @@ final class IOSAppModel {
     guard data.count <= TunnelPlanEnvelope.maxPayloadBytes else { throw IOSAppError.invalidSettings }
     _ = try TunnelPlanEnvelope(payload: data, digest: Data(SHA256.hash(data: data))).validatedPlan(budget: budget)
     // Capture immutable slot-to-label revision history for readConnections and live policy control.
-    if let primaryRules = primaryV2.object["rules"] as? [[String: Any]] {
-      for (idx, rule) in primaryRules.enumerated() {
-        if let rid = rule["id"] as? String {
-          ruleMappings[idx] = PolicyRevisionMapping.RuleMapping(slot: idx, ruleID: rid, label: rid)
-        }
-      }
-    }
+    // Rust `compiler.rs` assigns PolicyRuleManifest slots exclusively to `target.kind == "group"` rules.
+    let ruleMappings = PolicyRevisionMapping.groupRuleMappings(
+      fromRouteModelV2Rules: primaryV2.object["rules"] as? [[String: Any]] ?? []
+    )
     policyRevisionHistory.record(PolicyRevisionMapping(
       policyRevision: store.coordinatedRevision,
       groupsBySlot: groupMappings,
@@ -2786,6 +2778,8 @@ final class IOSAppModel {
     switch policyReplay.lookup(requestID: reqID, key: logicalKey) {
     case .conflict:
       throw PolicyLiveControlError.code("policy_invalid")
+    case .compensated:
+      throw PolicyLiveControlError.code("policy_revision_conflict")
     case .hit(let cachedJSON):
       guard var cached = try? JSONSerialization.jsonObject(with: cachedJSON) as? [String: Any] else {
         throw PolicyLiveControlError.code("policy_invalid")
@@ -2843,6 +2837,39 @@ final class IOSAppModel {
       committedSnapshot = fresh
     }
 
+    // Guard against stale replayed snapshots (for example from Go's native requestId cache after
+    // a prior compensation) BEFORE persisting the selection to the catalog.
+    let verifiedSnapshot: PolicyLiveSnapshot
+    switch PolicyLiveSnapshot.verifySelectResult(
+      committedSnapshot,
+      expectedSession: policySession,
+      expectedRevision: expectedRev,
+      expectedGroupGeneration: expectedGen,
+      groupSlot: groupSlot,
+      memberSlot: memberSlot,
+      previousSnapshot: livePolicySnapshot
+    ) {
+    case .verified:
+      verifiedSnapshot = committedSnapshot
+    case .stale:
+      throw PolicyLiveControlError.code("policy_revision_conflict")
+    case .needsFreshRead:
+      guard let freshRaw = try? await vpn.readPolicyGroups(),
+            case .valid(let fresh) = PolicyLiveSnapshot.decodeEnvelope(freshRaw) else {
+        throw PolicyLiveControlError.code("policy_revision_conflict")
+      }
+      guard PolicyLiveSnapshot.confirmFreshSelect(
+        fresh: fresh,
+        committed: committedSnapshot,
+        groupSlot: groupSlot,
+        memberSlot: memberSlot
+      ) else {
+        livePolicySnapshot = fresh
+        throw PolicyLiveControlError.code("policy_revision_conflict")
+      }
+      verifiedSnapshot = fresh
+    }
+
     let updatedGroup: PolicyGroup
     let updatedGroups: [PolicyGroup]
     do {
@@ -2855,39 +2882,42 @@ final class IOSAppModel {
       updatedGroup = persisted.group
       updatedGroups = persisted.groups
     } catch {
-      policyReplay.invalidate(requestID: reqID)
-      if let previousSelectedID, previousSelectedID != parsed.memberID,
-         let prevSlot = mapping.memberSlot(groupSlot: groupSlot, memberID: previousSelectedID),
-         let committedGroup = committedSnapshot.groups.first(where: { $0.slot == groupSlot }) {
+      policyReplay.invalidate(requestID: reqID, key: logicalKey)
+      let prevSlot = previousSelectedID.flatMap { mapping.memberSlot(groupSlot: groupSlot, memberID: $0) }
+        ?? livePolicySnapshot?.groups.first(where: { $0.slot == groupSlot })?.active
+      if let prevSlot, prevSlot != memberSlot,
+         let committedGroup = verifiedSnapshot.groups.first(where: { $0.slot == groupSlot }) {
         if let compRaw = try? await vpn.selectPolicyMember(
-          session: committedSnapshot.session,
-          revision: committedSnapshot.revision,
+          session: verifiedSnapshot.session,
+          revision: verifiedSnapshot.revision,
           expectedGroupGeneration: committedGroup.generation,
           requestID: "compensate-\(UUID().uuidString.lowercased())",
           groupSlot: groupSlot,
           memberSlot: prevSlot
         ), case .valid(let compSnap) = PolicyLiveSnapshot.decodeEnvelope(compRaw) {
           livePolicySnapshot = compSnap
+        } else {
+          livePolicySnapshot = nil
         }
       }
       throw error
     }
 
-    livePolicySnapshot = committedSnapshot
+    livePolicySnapshot = verifiedSnapshot
     livePolicyError = nil
-    policyRepairStatus.installedPolicyRevision = committedSnapshot.revision
+    policyRepairStatus.installedPolicyRevision = verifiedSnapshot.revision
     reload()
     let encodedGroup = try RoutingDomainDecoder.encodeJSONObject(updatedGroup)
     let encodedGroups = try RoutingDomainDecoder.encodeJSONArray(updatedGroups)
     let response: [String: Any] = [
       "revision": store.coordinatedRevision,
-      "installedRevision": committedSnapshot.revision,
-      "session": committedSnapshot.session,
-      "policySequence": committedSnapshot.policySequence,
+      "installedRevision": verifiedSnapshot.revision,
+      "session": verifiedSnapshot.session,
+      "policySequence": verifiedSnapshot.policySequence,
       "group": encodedGroup,
       "groups": encodedGroups,
       "policyGroups": encodedGroups,
-      "liveStatus": committedSnapshot.translatedMap(using: mapping),
+      "liveStatus": verifiedSnapshot.translatedMap(using: mapping),
       "replayed": false,
     ]
     if let data = try? JSONSerialization.data(withJSONObject: response, options: [.sortedKeys]) {

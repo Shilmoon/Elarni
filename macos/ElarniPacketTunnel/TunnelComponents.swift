@@ -2029,6 +2029,117 @@ final class ProviderAdoptionCoordinator: @unchecked Sendable {
   }
 }
 
+/// Fences atomic policy routing reloads (`reloadRoutingWithPolicy`) against cancellation,
+/// bridge loss, and network path movement, tracking native mutation before the blocking invoke
+/// and rolling back cleanly if cancellation or a path move arrives in flight.
+enum ProviderAtomicReloadOutcome: Equatable, Sendable {
+  case committed
+  case fallbackToRestart
+  case cancelled(restored: Bool)
+  case pathMoved(needsRestartRollback: Bool)
+}
+
+enum ProviderAtomicReloadCoordinator {
+  struct Hooks: Sendable {
+    let isActive: @Sendable (ProviderLifecycleGeneration) -> Bool
+    let isPathCurrent: @Sendable (ProviderLifecycleGeneration, ProviderPathTracker.Token) -> Bool
+    let markMutated: @Sendable (ProviderLifecycleGeneration) -> Void
+    let clearMutated: @Sendable (ProviderLifecycleGeneration) -> Void
+    let commitCandidate: @Sendable (ProviderLifecycleGeneration, ProviderPathTracker.Token) -> Bool
+  }
+
+  static func attemptReload(
+    xray: XrayCore,
+    generation: ProviderLifecycleGeneration,
+    oldCore: PreparedXray,
+    candidate: PreparedXray,
+    expectedPath: ProviderPathTracker.Token,
+    hooks: Hooks
+  ) async -> ProviderAtomicReloadOutcome {
+    guard let oldManifest = oldCore.policyManifest,
+          let nextManifest = candidate.policyManifest else {
+      return .fallbackToRestart
+    }
+    guard hooks.isActive(generation), !Task.isCancelled else {
+      return .cancelled(restored: true)
+    }
+    guard hooks.isPathCurrent(generation, expectedPath) else {
+      return .pathMoved(needsRestartRollback: false)
+    }
+    guard let currentPolicy = try? await xray.readPolicyGroups() else {
+      guard hooks.isActive(generation), !Task.isCancelled else {
+        return .cancelled(restored: true)
+      }
+      guard hooks.isPathCurrent(generation, expectedPath) else {
+        return .pathMoved(needsRestartRollback: false)
+      }
+      return .fallbackToRestart
+    }
+    // Re-check cancellation and path currency after awaiting `readPolicyGroups()` and BEFORE mutating Go.
+    guard hooks.isActive(generation), !Task.isCancelled else {
+      return .cancelled(restored: true)
+    }
+    guard hooks.isPathCurrent(generation, expectedPath) else {
+      return .pathMoved(needsRestartRollback: false)
+    }
+
+    // Track native mutation BEFORE the blocking Go invoke so cancellation during the invoke
+    // can never falsely claim the old configuration stayed untouched if Go already switched.
+    hooks.markMutated(generation)
+    let reloadedSnap: ProviderPolicySnapshot
+    do {
+      reloadedSnap = try await xray.reloadRoutingWithPolicy(
+        configJSON: candidate.config,
+        policyManifest: nextManifest,
+        session: currentPolicy.session,
+        expectedRevision: currentPolicy.revision
+      )
+    } catch is ProviderPolicyError {
+      // Go's ReloadRoutingWithPolicy validates and swaps atomically: a policy error means
+      // native routing was rejected before replacing the old configuration.
+      hooks.clearMutated(generation)
+      if !hooks.isActive(generation) || Task.isCancelled {
+        return .cancelled(restored: true)
+      }
+      if !hooks.isPathCurrent(generation, expectedPath) {
+        return .pathMoved(needsRestartRollback: false)
+      }
+      return .fallbackToRestart
+    } catch {
+      // Unexpected/ambiguous failure after invoking Go: keep mutation armed (fail closed).
+      if !hooks.isActive(generation) || Task.isCancelled {
+        return .cancelled(restored: false)
+      }
+      return .pathMoved(needsRestartRollback: true)
+    }
+
+    // Atomically verify active generation, non-cancellation, non-bridge-loss, and exact path token
+    // under one lock acquisition when publishing the candidate.
+    if hooks.commitCandidate(generation, expectedPath) {
+      return .committed
+    }
+
+    let wasCancelled = !hooks.isActive(generation) || Task.isCancelled
+    // Go already installed `candidate`, but cancellation or a path move prevented committing it.
+    // Attempt atomic rollback back to `oldCore` when the generation is still active; only clear
+    // mutation if rollback succeeds.
+    if hooks.isActive(generation) {
+      let rolledBack = (try? await xray.reloadRoutingWithPolicy(
+        configJSON: oldCore.config,
+        policyManifest: oldManifest,
+        session: reloadedSnap.session,
+        expectedRevision: reloadedSnap.revision
+      )) != nil
+      if rolledBack {
+        hooks.clearMutated(generation)
+        return wasCancelled ? .cancelled(restored: true) : .pathMoved(needsRestartRollback: false)
+      }
+    }
+    // Native routing still holds `candidate` (or generation already tore down): keep mutation armed.
+    return wasCancelled ? .cancelled(restored: false) : .pathMoved(needsRestartRollback: true)
+  }
+}
+
 private extension NSLock {
   func withLock<T>(_ body: () throws -> T) rethrows -> T {
     lock()
