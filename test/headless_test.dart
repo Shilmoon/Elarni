@@ -6,9 +6,10 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
+import 'package:elarni/domain_ffi.dart';
 import 'package:elarni/headless.dart';
 import 'package:elarni/tunnel_channel.dart'
-    show NativeTunnelControl, recordingBuild;
+    show LivePolicyGroupsSnapshot, NativeTunnelControl, recordingBuild;
 import 'package:elarni/windows_private_directory.dart';
 
 void main() {
@@ -49,17 +50,64 @@ void main() {
       final calls = <({String method, CatalogMap args})>[];
       final control = HeadlessControl((method, args) async {
         calls.add((method: method, args: args));
-        return {'method': method};
+        return switch (method) {
+          'policyGroups' => {
+            'revision': 1,
+            'groups': [
+              {'id': 'g1', 'name': 'Office'},
+            ],
+          },
+          'routingProfiles' => {
+            'profiles': [
+              {'id': 'p1', 'name': 'Default'},
+            ],
+          },
+          _ => {'method': method},
+        };
       });
+      CatalogMap validArgs(String method) => switch (method) {
+        'exportRecording' => {
+          'destination': '${Directory.systemTemp.path}/recording.zip',
+        },
+        'importClientProfiles' => {'content': 'synthetic', 'source': 'camera'},
+        'restoreCatalogBackup' => {
+          'content': 'synthetic',
+          'password': 'synthetic',
+        },
+        'policyGroups' => const {},
+        'createPolicyGroup' => {
+          'name': 'Office',
+          'strategy': 'select',
+          'members': const <Object?>[],
+        },
+        'updatePolicyGroup' => {'id': 'g1', 'name': 'Office 2'},
+        'deletePolicyGroup' => {'id': 'g1'},
+        'selectPolicyMember' => {'id': 'g1', 'memberId': 'm1'},
+        'checkPolicyGroup' => {'id': 'g1'},
+        'routingPolicy' => {'id': 'p1'},
+        'updateRoutingPolicy' => {
+          'id': 'p1',
+          'policy': {'version': 1, 'rules': const <Object?>[]},
+        },
+        'validateRoutingPolicy' => {'id': 'p1'},
+        'routingPolicyImpact' => {'id': 'p1'},
+        'confirmRoutingTarget' => {
+          'locator': {'kind': 'groupMember', 'groupId': 'g1', 'memberId': 'm1'},
+          'candidateServer': {'subscriptionId': 's1', 'nodeId': 'n1'},
+          'candidateIdentityDigest': 'a' * 64,
+          'expectedRevision': 1,
+          'decision': {'kind': 'acceptCandidate'},
+        },
+        'routingOverview' => {'id': 'p1'},
+        'routingCheck' => {'id': 'p1', 'target': 'example.com'},
+        'exportRoutingProfile' => {'id': 'p1'},
+        _ => {'content': 'synthetic', 'source': 'camera'},
+      };
       for (final method in headlessMethods) {
         await control.request({
           'command': 'call',
           'method': method,
-          'arguments': {
-            'content': 'synthetic',
-            'source': 'camera',
-            'destination': '${Directory.systemTemp.path}/recording.zip',
-          },
+          'arguments': validArgs(method),
         });
       }
       expect(calls.map((c) => c.method).toSet(), headlessMethods);
@@ -73,6 +121,8 @@ void main() {
         'exportCatalogBackup',
         'restoreCatalogBackup',
         'exportEvidence',
+        'routingOverview',
+        'routingCheck',
         if (recordingBuild) 'exportRecording',
       ]) {
         expect(
@@ -104,6 +154,73 @@ void main() {
         }),
         throwsFormatException,
       );
+      // Arbitrary local paths, non-recording destinations, caller probe URLs,
+      // invalid export flags, and revisionless confirmations are rejected
+      // before invoking the controller.
+      for (final rejected in <({String method, CatalogMap args, String code})>[
+        (
+          method: 'routingOverview',
+          args: {'id': 'p1', 'files': {'sites': '/etc/passwd'}},
+          code: 'policy_invalid',
+        ),
+        (
+          method: 'routingCheck',
+          args: {'id': 'p1', 'target': 'example.com', 'geoipPath': '/tmp/x'},
+          code: 'policy_invalid',
+        ),
+        (
+          method: 'policyGroups',
+          args: {'path': '/etc/passwd'},
+          code: 'policy_invalid',
+        ),
+        (
+          method: 'state',
+          args: {'destination': '/tmp/escape.zip'},
+          code: 'invalid_request',
+        ),
+        (
+          method: 'refreshRoutingGeofiles',
+          args: {'file': '/etc/passwd'},
+          code: 'invalid_request',
+        ),
+        (
+          method: 'checkPolicyGroup',
+          args: {'id': 'g1', 'url': 'https://evil.example/'},
+          code: 'policy_invalid',
+        ),
+        (
+          method: 'checkPolicyGroup',
+          args: {'id': 'g1', 'target': '127.0.0.1'},
+          code: 'policy_invalid',
+        ),
+        (
+          method: 'exportRoutingProfile',
+          args: {'id': 'p1', 'acceptLoss': 'yes'},
+          code: 'policy_invalid',
+        ),
+        (
+          method: 'confirmRoutingTarget',
+          args: {
+            'locator': {'kind': 'groupMember', 'groupId': 'g1', 'memberId': 'm1'},
+            'candidateServer': {'subscriptionId': 's1', 'nodeId': 'n1'},
+            'candidateIdentityDigest': 'a' * 64,
+            'decision': {'kind': 'acceptCandidate'},
+          },
+          code: 'policy_invalid',
+        ),
+      ]) {
+        await expectLater(
+          control.call(rejected.method, rejected.args),
+          throwsA(
+            isA<PlatformException>().having(
+              (e) => e.code,
+              'code',
+              rejected.code,
+            ),
+          ),
+          reason: '${rejected.method} with ${rejected.args}',
+        );
+      }
       expect(calls.length, count);
     },
   );
@@ -1135,4 +1252,1112 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
     },
     skip: Platform.isWindows,
   );
+
+  group('PR 35E headless policy routing parity', () {
+    String dartExecutable() {
+      final packageFile = File('.dart_tool/package_config.json').absolute;
+      final packages =
+          jsonDecode(packageFile.readAsStringSync())['packages'] as List;
+      final flutter = packages.singleWhere((p) => p['name'] == 'flutter');
+      return Directory.fromUri(
+            packageFile.uri.resolve(flutter['rootUri'] as String),
+          ).parent.parent.uri
+          .resolve(
+            'bin/cache/dart-sdk/bin/dart${Platform.isWindows ? '.exe' : ''}',
+          )
+          .toFilePath();
+    }
+
+    test(
+      'logHeadlessNotices reports startup and edge transitions for diverged snapshots and pending repairs',
+      () async {
+        void Function(String?)? listener;
+        final control = NativeTunnelControl(
+          importListener: (value) => listener = value,
+        );
+        var stateReply = <String, Object?>{
+          'state': 'connected',
+          'usingPreviousConfig': false,
+          'policyRepairCount': 0,
+        };
+        final lines = <String>[];
+        logHeadlessNotices(
+          control,
+          (method, _) async =>
+              method == 'state' ? stateReply : throw StateError(method),
+          lines.add,
+          state: 'connected',
+          diverged: true,
+          pendingRepairs: 2,
+        );
+        expect(lines, [
+          'notice: using_previous_config',
+          'notice: policy_repair_pending',
+        ]);
+        lines.clear();
+
+        // Transition back to clean, then diverge and gain a repair.
+        listener!(null);
+        await Future<void>.delayed(Duration.zero);
+        expect(lines, isEmpty);
+
+        stateReply = {
+          'state': 'connected',
+          'usingPreviousConfig': true,
+          'runningSnapshotDiverged': true,
+          'policyRepairCount': 1,
+        };
+        listener!('policy_identity_changed');
+        await Future<void>.delayed(Duration.zero);
+        expect(lines, [
+          'notice: policy_identity_changed',
+          'notice: using_previous_config',
+          'notice: policy_repair_pending',
+        ]);
+      },
+    );
+
+    test(
+      'live group shortcuts forward concurrency guards, reject bad targets, decode stale/macOS snapshots, and surface connections',
+      () async {
+        final calls = <({String method, CatalogMap args})>[];
+        CatalogMap liveStatus = {
+          'active': true,
+          'session': 'sess-9',
+          'revision': 12,
+          'policySequence': 2,
+          'stale': true,
+          'usingPreviousConfig': true,
+          'runningSnapshotDiverged': true,
+          'groups': [
+            {
+              'slot': 0,
+              'groupId': 'g-auto',
+              'strategy': 'fallback',
+              'generation': 4,
+              'state': 'ready',
+              'active': 0,
+              'activeMemberId': 'm1',
+              'members': [
+                {'slot': 0, 'memberId': 'm1', 'state': 'active'},
+                {'slot': 1, 'memberId': 'm2', 'state': 'available'},
+              ],
+            },
+            {
+              'slot': 1,
+              'id': 'g-manual',
+              'strategy': 'select',
+              'generation': 7,
+              'state': 'ready',
+              'active': 0,
+              'activeMemberId': 'm1',
+              'members': [
+                {'slot': 0, 'id': 'm1', 'state': 'active'},
+                {'slot': 1, 'id': 'm2', 'state': 'available'},
+              ],
+            },
+          ],
+        };
+        final control = HeadlessControl((method, args) async {
+          calls.add((method: method, args: args));
+          return switch (method) {
+            'policyGroups' => {
+              'revision': 5,
+              'groups': [
+                {'id': 'g-auto', 'name': 'Auto', 'strategy': 'fallback'},
+                {'id': 'g-manual', 'name': 'Manual', 'strategy': 'select'},
+              ],
+            },
+            'policyGroupStatus' => liveStatus,
+            'selectPolicyMember' => {'group': {'id': args['id'], 'selectedMemberId': args['memberId']}, 'revision': 6},
+            'checkPolicyGroup' => {'checked': true, 'groupId': args['id']},
+            'readConnections' => {
+              'epoch': 3,
+              'connections': [
+                {
+                  'id': 1,
+                  'host': 'office.example.invalid',
+                  'policyRevision': 12,
+                  'policyGroupLabel': 'Auto',
+                  'policyMemberLabel': 'Server A',
+                  'policyRuleLabel': 'Office',
+                },
+              ],
+            },
+            _ => {'ok': true},
+          };
+        });
+
+        // Live snapshot decodes both macOS (groupId/memberId) and desktop (id) keys + stale flag.
+        final status = await control.request({
+          'command': 'groups',
+          'action': 'status',
+        });
+        expect(status['stale'], true);
+        expect(status['usingPreviousConfig'], true);
+        final decoded = LivePolicyGroupsSnapshot.decode(status);
+        expect(decoded.isUnknown, false);
+        expect(decoded.isStale, true);
+        expect(decoded.groupById('g-auto')?.members.first.id, 'm1');
+
+        // groups select resolves fresh catalog revision + live session/revision/generation/requestId.
+        await control.request({
+          'command': 'groups',
+          'action': 'select',
+          'id': 'g-manual',
+          'memberId': 'm2',
+        });
+        final selectCall = calls.last;
+        expect(selectCall.method, 'selectPolicyMember');
+        expect(selectCall.args['id'], 'g-manual');
+        expect(selectCall.args['memberId'], 'm2');
+        expect(selectCall.args['expectedRevision'], 5);
+        expect(selectCall.args['expectedLiveRevision'], 12);
+        expect(selectCall.args['session'], 'sess-9');
+        expect(selectCall.args['expectedGroupGeneration'], 7);
+        expect(selectCall.args['requestId'], isA<String>());
+
+        // groups check forwards session/revision/generation and never carries url/target.
+        await control.request({
+          'command': 'groups',
+          'action': 'check',
+          'id': 'g-auto',
+        });
+        final checkCall = calls.last;
+        expect(checkCall.method, 'checkPolicyGroup');
+        expect(checkCall.args, {
+          'id': 'g-auto',
+          'session': 'sess-9',
+          'expectedRevision': 12,
+          'expectedGroupGeneration': 4,
+        });
+        expect(checkCall.args.containsKey('url'), false);
+        expect(checkCall.args.containsKey('target'), false);
+
+        // groups check rejects manual select groups and rejects extra url/target keys.
+        await expectLater(
+          control.request({
+            'command': 'groups',
+            'action': 'check',
+            'id': 'g-manual',
+          }),
+          throwsA(
+            isA<PlatformException>().having(
+              (e) => e.code,
+              'code',
+              'policy_strategy_unsupported',
+            ),
+          ),
+        );
+        await expectLater(
+          control.request({
+            'command': 'groups',
+            'action': 'check',
+            'id': 'g-auto',
+            'url': 'https://evil.example/',
+          }),
+          throwsA(
+            isA<PlatformException>().having(
+              (e) => e.code,
+              'code',
+              'policy_invalid',
+            ),
+          ),
+        );
+
+        // Malformed active status fails closed to unknown: true.
+        liveStatus = {'active': true, 'session': 123, 'groups': 'bad'};
+        final unknownStatus = await control.request({
+          'command': 'groups',
+          'action': 'status',
+        });
+        expect(unknownStatus['unknown'], true);
+        await expectLater(
+          control.request({
+            'command': 'groups',
+            'action': 'check',
+            'id': 'g-auto',
+          }),
+          throwsA(
+            isA<PlatformException>().having(
+              (e) => e.code,
+              'code',
+              isNotEmpty,
+            ),
+          ),
+        );
+
+        // connections returns dispatch-time policy labels.
+        final connections = await control.request({
+          'command': 'connections',
+          'arguments': {'after': 0},
+        });
+        expect(
+          catalogList(connections['connections']).single['policyGroupLabel'],
+          'Auto',
+        );
+        expect(
+          catalogList(connections['connections']).single['policyRevision'],
+          12,
+        );
+      },
+    );
+
+    group(
+      'end-to-end DesktopProxy + Rust FFI + CLI shortcuts, conflicts, repairs, and safe export',
+      () {
+        late ElarniDomainFfi ffi;
+
+        String resolveDomainLibPath() {
+          final env = Platform.environment['ELARNI_TEST_DOMAIN'];
+          if (env != null && env.isNotEmpty && File(env).existsSync()) {
+            return env;
+          }
+          final libName = Platform.isWindows
+              ? 'elarni_domain.dll'
+              : (Platform.isMacOS
+                    ? 'libelarni_domain.dylib'
+                    : 'libelarni_domain.so');
+          final path = '.build/domain-ffi/debug/$libName';
+          if (!File(path).existsSync()) {
+            final build = Process.runSync('cargo', [
+              'build',
+              '-p',
+              'elarni-domain',
+              '--locked',
+              '--target-dir',
+              '.build/domain-ffi',
+            ]);
+            if (build.exitCode != 0) {
+              fail(
+                'Failed to build elarni-domain for headless E2E tests: ${build.stderr}',
+              );
+            }
+          }
+          return path;
+        }
+
+        setUpAll(() {
+          ffi = ElarniDomainFfi.openLibrary(resolveDomainLibPath());
+        });
+
+        tearDownAll(() {
+          ffi.dispose();
+        });
+
+        CatalogMap realDomain(String operation, CatalogMap payload) {
+          try {
+            return ffi.request({
+              'schemaVersion': 1,
+              'operation': operation,
+              'payload': payload,
+            });
+          } on Object catch (error) {
+            throw desktopError(domainFailureCode(operation, error));
+          }
+        }
+
+        CatalogMap vlessNode(
+          String id,
+          String name, {
+          required String host,
+        }) => {
+          'id': id,
+          'name': name,
+          'format': 'xrayProfile',
+          'protocol': 'VLESS',
+          'transport': 'tcp',
+          'security': 'tls',
+          'config': {
+            'outbounds': [
+              {
+                'tag': 'proxy',
+                'protocol': 'vless',
+                'settings': {
+                  'vnext': [
+                    {
+                      'address': host,
+                      'port': 443,
+                      'users': [
+                        {'id': '11111111-1111-4111-8111-111111111111'},
+                      ],
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        };
+
+        CatalogMap decodedRouteModel(CatalogMap profile) => catalogMap(
+          catalogMap(
+            realDomain('decodeRouting', {'content': jsonEncode(profile)})['import'],
+          )['routeModel'],
+        );
+
+        CatalogMap baseCatalog() {
+          final officeProfile = <String, Object?>{
+            'Name': 'Office Routing',
+            'GlobalProxy': 'true',
+            'RouteOrder': 'block-proxy-direct',
+            'RemoteDNSType': 'DoU',
+            'RemoteDNSIP': '1.1.1.1',
+            'DomesticDNSType': 'DoU',
+            'DomesticDNSIP': '8.8.8.8',
+          };
+          final unrepProfile = <String, Object?>{
+            'Name': 'Unrepresentable Order',
+            'GlobalProxy': 'true',
+            'RouteOrder': 'block-proxy-direct',
+            'BlockSites': ['override.example.invalid'],
+            'DirectSites': ['after-block.example.invalid'],
+            'RemoteDNSType': 'DoU',
+            'RemoteDNSIP': '1.1.1.1',
+            'DomesticDNSType': 'DoU',
+            'DomesticDNSIP': '8.8.8.8',
+          };
+          final missingListProfile = <String, Object?>{
+            'Name': 'Missing Managed List',
+            'GlobalProxy': 'true',
+            'RouteOrder': 'block-proxy-direct',
+            'ManagedSources': [
+              {
+                'id': 'm1',
+                'url': 'https://lists.example/corp.txt',
+                'destination': 'block',
+                'matchMode': 'subdomains',
+              },
+            ],
+            'RemoteDNSType': 'DoU',
+            'RemoteDNSIP': '1.1.1.1',
+            'DomesticDNSType': 'DoU',
+            'DomesticDNSIP': '8.8.8.8',
+          };
+          return {
+            'version': 2,
+            'revision': 2,
+            'installationID': 'b' * 64,
+            'selectedNodeId': 'n1',
+            'settings': const <String, Object?>{},
+            'sessionLimitsMigrated': true,
+            'subscriptions': [
+              {
+                'id': 's1',
+                'name': 'Local',
+                'isLocal': true,
+                'nodes': [
+                  vlessNode('n1', 'Primary', host: '198.51.100.10'),
+                  vlessNode('nA', 'Server A', host: '198.51.100.11'),
+                  vlessNode('nB', 'Server B', host: '198.51.100.12'),
+                ],
+              },
+              {
+                'id': 's2',
+                'name': 'Remote',
+                'isLocal': false,
+                'url': 'https://provider.example/sub2',
+                'nodes': [
+                  vlessNode('n2', 'Remote 2', host: '198.51.100.20'),
+                  vlessNode('n3', 'Remote 3', host: '198.51.100.21'),
+                ],
+              },
+            ],
+            'profiles': [
+              {
+                'id': 'r1',
+                'name': 'Office Routing',
+                'source': 'custom',
+                'edited': false,
+                'enabled': true,
+                'profile': officeProfile,
+                'routeModel': decodedRouteModel(officeProfile),
+              },
+              {
+                'id': 'r-unrep',
+                'name': 'Unrepresentable Order',
+                'source': 'custom',
+                'edited': false,
+                'enabled': true,
+                'profile': unrepProfile,
+                'routeModel': decodedRouteModel(unrepProfile),
+                'policy': {
+                  'version': 1,
+                  'rules': [
+                    {
+                      'kind': 'custom',
+                      'id': 'r-first-direct',
+                      'domains': ['domain:override.example.invalid'],
+                      'ips': const <String>[],
+                      'target': {'kind': 'direct'},
+                    },
+                    {'kind': 'builtin', 'action': 'block'},
+                    {'kind': 'builtin', 'action': 'proxy'},
+                    {'kind': 'builtin', 'action': 'direct'},
+                  ],
+                },
+              },
+              {
+                'id': 'r-missing-list',
+                'name': 'Missing Managed List',
+                'source': 'custom',
+                'edited': false,
+                'enabled': true,
+                'profile': missingListProfile,
+                'routeModel': decodedRouteModel(missingListProfile),
+                'policy': {
+                  'version': 1,
+                  'rules': [
+                    {'kind': 'builtin', 'action': 'block'},
+                    {
+                      'kind': 'managed',
+                      'sourceId': 'm1',
+                      'target': {
+                        'kind': 'server',
+                        'server': {'subscriptionId': 's1', 'nodeId': 'nA'},
+                      },
+                    },
+                    {'kind': 'builtin', 'action': 'proxy'},
+                    {'kind': 'builtin', 'action': 'direct'},
+                  ],
+                },
+              },
+            ],
+            'assignments': {'s1': 'r1'},
+          };
+        }
+
+        DesktopProxy buildProxy(
+          CatalogMap initialCatalog, {
+          bool unattended = true,
+          List<String>? coreMethods,
+        }) {
+          CatalogMap stored = {'version': 1, 'committed': initialCatalog};
+          return DesktopProxy(
+            corePath: 'unused-core',
+            domainPath: resolveDomainLibPath(),
+            unattended: unattended,
+            catalogIO: (method, payload) async {
+              if (method == 'loadCatalog') {
+                return {'catalog': stored, 'revision': 'rev-1'};
+              }
+              if (method == 'saveCatalog') {
+                stored = catalogMap(payload['catalog']);
+                return {'revision': 'rev-2'};
+              }
+              return const {};
+            },
+            platformIO: (_, _) async => const {},
+            domainSync: realDomain,
+            startProcess: (_) async {
+              if (coreMethods == null) {
+                throw const ProcessException('unused-core', []);
+              }
+              return _HeadlessFakeCore((method, _) async {
+                coreMethods.add(method);
+                return switch (method) {
+                  'retireRoutingAssets' => const {'retired': <Object?>[]},
+                  _ => const {'online': true, 'path': 'stub'},
+                };
+              });
+            },
+          );
+        }
+
+        Future<({int code, CatalogMap body})> runCli(
+          String dart,
+          String socketPath,
+          List<String> args, {
+          String? stdinJson,
+        }) async {
+          final process = await Process.start(dart, [
+            'bin/elarni.dart',
+            '--socket',
+            socketPath,
+            ...args,
+          ]);
+          final out = process.stdout.transform(utf8.decoder).join();
+          final err = process.stderr.transform(utf8.decoder).join();
+          if (stdinJson != null) {
+            process.stdin.write(stdinJson);
+          }
+          await process.stdin.close();
+          final code = await process.exitCode;
+          final stdoutText = await out;
+          final stderrText = await err;
+          expect(
+            stdoutText.trim(),
+            isNotEmpty,
+            reason: 'CLI $args stderr: $stderrText',
+          );
+          return (code: code, body: headlessObject(jsonDecode(stdoutText)));
+        }
+
+        test(
+          'CLI exercises groups/routing CRUD, GUI race conflict, in-use impact, path rejection, safe export, and unrepresentable refusal',
+          timeout: const Timeout(Duration(minutes: 2)),
+          () async {
+            final temp = await Directory.systemTemp.createTemp('rv-pr35e-e2e-');
+            addTearDown(() => temp.delete(recursive: true));
+            final socketPath = '${temp.path}/private/control';
+            final proxy = buildProxy(baseCatalog(), unattended: false);
+            addTearDown(proxy.dispose);
+            final server = await HeadlessServer.bind(
+              socketPath,
+              HeadlessControl(proxy.request).request,
+            );
+            addTearDown(server.close);
+            final dart = dartExecutable();
+
+            // 1. groups list -> create -> show -> GUI concurrent edit race -> stale update fails -> fresh update succeeds.
+            final list0 = await runCli(dart, socketPath, ['groups', 'list']);
+            expect(list0.code, 0);
+            final rev0 = catalogMap(list0.body['data'])['revision']! as int;
+
+            final created = await runCli(
+              dart,
+              socketPath,
+              ['groups', 'create', '-'],
+              stdinJson: jsonEncode({
+                'name': 'Office',
+                'strategy': 'select',
+                'expectedRevision': rev0,
+                'members': [
+                  {'id': 'mA', 'server': {'subscriptionId': 's1', 'nodeId': 'nA'}},
+                  {'id': 'mB', 'server': {'subscriptionId': 's1', 'nodeId': 'nB'}},
+                ],
+              }),
+            );
+            expect(created.code, 0, reason: '${created.body}');
+            final groupId =
+                catalogMap(catalogMap(created.body['data'])['group'])['id']!
+                    as String;
+            final revAfterCreate =
+                catalogMap(created.body['data'])['revision']! as int;
+
+            final shown = await runCli(dart, socketPath, [
+              'groups',
+              'show',
+              groupId,
+            ]);
+            expect(shown.code, 0);
+            expect(
+              catalogMap(catalogMap(shown.body['data'])['group'])['name'],
+              'Office',
+            );
+
+            // Simulate concurrent GUI edit bumping catalog revision behind the CLI's back.
+            await proxy.request('updatePolicyGroup', {
+              'id': groupId,
+              'name': 'GUI Renamed',
+              'expectedRevision': revAfterCreate,
+            });
+            final raced = await runCli(
+              dart,
+              socketPath,
+              ['groups', 'update', groupId, '-'],
+              stdinJson: jsonEncode({
+                'name': 'CLI Stale Edit',
+                'expectedRevision': revAfterCreate,
+              }),
+            );
+            expect(raced.code, 1);
+            expect(raced.body, {
+              'success': false,
+              'error': 'policy_revision_conflict',
+            });
+
+            final updated = await runCli(
+              dart,
+              socketPath,
+              ['groups', 'update', groupId, '-'],
+              stdinJson: jsonEncode({'name': 'Office HQ'}),
+            );
+            expect(updated.code, 0, reason: '${updated.body}');
+            expect(
+              catalogMap(catalogMap(updated.body['data'])['group'])['name'],
+              'Office HQ',
+            );
+
+            // Offline groups select + groups status.
+            final selected = await runCli(dart, socketPath, [
+              'groups',
+              'select',
+              groupId,
+              'mB',
+            ]);
+            expect(selected.code, 0, reason: '${selected.body}');
+            expect(
+              catalogMap(
+                catalogMap(selected.body['data'])['group'],
+              )['selectedMemberId'],
+              'mB',
+            );
+            final grpStatus = await runCli(dart, socketPath, [
+              'groups',
+              'status',
+            ]);
+            expect(grpStatus.code, 0);
+            expect(catalogMap(grpStatus.body['data'])['active'], false);
+
+            // 2. routing policy + update-policy (with stale conflict) + show + validate + check + impact.
+            final pol0 = await runCli(dart, socketPath, [
+              'routing',
+              'policy',
+              'r1',
+            ]);
+            expect(pol0.code, 0);
+            final polRev = catalogMap(pol0.body['data'])['revision']! as int;
+            final policyDoc = {
+              'version': 1,
+              'rules': [
+                {'kind': 'builtin', 'action': 'block'},
+                {
+                  'kind': 'custom',
+                  'id': 'r-office',
+                  'domains': ['domain:office.example.invalid'],
+                  'ips': const <String>[],
+                  'target': {'kind': 'group', 'groupId': groupId},
+                },
+                {'kind': 'builtin', 'action': 'proxy'},
+                {'kind': 'builtin', 'action': 'direct'},
+              ],
+            };
+            final polSaved = await runCli(
+              dart,
+              socketPath,
+              ['routing', 'update-policy', 'r1', '-'],
+              stdinJson: jsonEncode({
+                'expectedRevision': polRev,
+                'policy': policyDoc,
+              }),
+            );
+            expect(polSaved.code, 0, reason: '${polSaved.body}');
+
+            final polStale = await runCli(
+              dart,
+              socketPath,
+              ['routing', 'update-policy', 'r1', '-'],
+              stdinJson: jsonEncode({
+                'expectedRevision': polRev,
+                'policy': policyDoc,
+              }),
+            );
+            expect(polStale.code, 1);
+            expect(polStale.body['error'], 'policy_revision_conflict');
+
+            final shownRoute = await runCli(dart, socketPath, [
+              'routing',
+              'show',
+              'r1',
+            ]);
+            expect(shownRoute.code, 0, reason: '${shownRoute.body}');
+            expect(catalogMap(shownRoute.body['data'])['policyVersion'], 1);
+
+            final validated = await runCli(dart, socketPath, [
+              'routing',
+              'validate',
+              'r1',
+            ]);
+            expect(validated.code, 0, reason: '${validated.body}');
+            expect(catalogMap(validated.body['data'])['valid'], true);
+
+            final checked = await runCli(dart, socketPath, [
+              'routing',
+              'check',
+              'r1',
+              'office.example.invalid',
+            ]);
+            expect(checked.code, 0, reason: '${checked.body}');
+            expect(
+              catalogMap(catalogMap(checked.body['data'])['hit'])['ruleId'],
+              'r-office',
+            );
+
+            // Arbitrary local path rejected over CLI RPC.
+            final badPath = await runCli(
+              dart,
+              socketPath,
+              ['call', 'routingCheck', '-'],
+              stdinJson: jsonEncode({
+                'id': 'r1',
+                'target': 'office.example.invalid',
+                'files': {'sites': '/etc/passwd'},
+              }),
+            );
+            expect(badPath.code, 1);
+            expect(badPath.body['error'], 'policy_invalid');
+
+            // Profile impact and mutation impact via stdin.
+            final profImpact = await runCli(dart, socketPath, [
+              'routing',
+              'impact',
+              'r1',
+            ]);
+            expect(profImpact.code, 0);
+            expect(
+              catalogMap(profImpact.body['data'])['referencedGroups'],
+              contains(groupId),
+            );
+            final mutImpact = await runCli(
+              dart,
+              socketPath,
+              ['routing', 'impact', '-'],
+              stdinJson: jsonEncode({
+                'kind': 'deleteGroup',
+                'groupId': groupId,
+              }),
+            );
+            expect(mutImpact.code, 0);
+            expect(catalogMap(mutImpact.body['data'])['hasImpact'], true);
+
+            // 3. In-use groups delete returns dependency preview in error envelope (exit 1).
+            final inUseDel = await runCli(dart, socketPath, [
+              'groups',
+              'delete',
+              groupId,
+            ]);
+            expect(inUseDel.code, 1);
+            expect(inUseDel.body['success'], false);
+            expect(inUseDel.body['error'], 'policy_group_in_use');
+            expect(catalogMap(inUseDel.body['impact'])['hasImpact'], true);
+
+            // 4. Safe portable export vs private policy separation.
+            final privatePol = await runCli(dart, socketPath, [
+              'routing',
+              'policy',
+              'r1',
+            ]);
+            expect(privatePol.code, 0);
+            expect(jsonEncode(privatePol.body['data']), contains(groupId));
+
+            final lossyPreview = await runCli(dart, socketPath, [
+              'routing',
+              'export',
+              'r1',
+            ]);
+            expect(lossyPreview.code, 0, reason: '${lossyPreview.body}');
+            final previewData = catalogMap(lossyPreview.body['data']);
+            expect(previewData['status'], 'consentRequired');
+            expect(previewData['exported'], isNull);
+
+            final lossAccepted = await runCli(
+              dart,
+              socketPath,
+              ['call', 'exportRoutingProfile', '-'],
+              stdinJson: jsonEncode({'id': 'r1', 'acceptLoss': true}),
+            );
+            expect(lossAccepted.code, 0, reason: '${lossAccepted.body}');
+            final acceptedData = catalogMap(lossAccepted.body['data']);
+            expect(acceptedData['status'], 'exported');
+            expect(jsonEncode(acceptedData['exported']), isNot(contains(groupId)));
+
+            final unrep = await runCli(
+              dart,
+              socketPath,
+              ['call', 'exportRoutingProfile', '-'],
+              stdinJson: jsonEncode({'id': 'r-unrep', 'acceptLoss': true}),
+            );
+            expect(unrep.code, 1);
+            expect(unrep.body['error'], 'routing_export_not_representable');
+
+            // 5. Removing rule reference lets groups delete succeed (exit 0).
+            final cleared = await runCli(
+              dart,
+              socketPath,
+              ['routing', 'update-policy', 'r1', '-'],
+              stdinJson: jsonEncode({
+                'version': 1,
+                'rules': [
+                  {'kind': 'builtin', 'action': 'block'},
+                  {'kind': 'builtin', 'action': 'proxy'},
+                  {'kind': 'builtin', 'action': 'direct'},
+                ],
+              }),
+            );
+            expect(cleared.code, 0);
+            final deleted = await runCli(dart, socketPath, [
+              'groups',
+              'delete',
+              groupId,
+            ]);
+            expect(deleted.code, 0, reason: '${deleted.body}');
+          },
+        );
+
+        test(
+          'CLI repairs a reused target ID with revision-bound confirmation, emits daemon repair notices, and blocks unattended startup on missing assets',
+          timeout: const Timeout(Duration(minutes: 2)),
+          () async {
+            // Prepare a real reconciled catalog where s2/n2 kept its ID but changed endpoint host.
+            final prep = DesktopCatalog(
+              baseCatalog(),
+              (_, _) async => {},
+              realDomain,
+            );
+            prep.updateRoutingPolicy('r1', {
+              'version': 1,
+              'rules': [
+                {'kind': 'builtin', 'action': 'block'},
+                {
+                  'kind': 'custom',
+                  'id': 'c-reused',
+                  'domains': ['domain:reused.example.invalid'],
+                  'ips': const <String>[],
+                  'target': {
+                    'kind': 'server',
+                    'server': {'subscriptionId': 's2', 'nodeId': 'n2'},
+                  },
+                },
+                {'kind': 'builtin', 'action': 'proxy'},
+                {'kind': 'builtin', 'action': 'direct'},
+              ],
+            });
+            prep.applyFeed('s2', {
+              'format': 'source',
+              'feed': {
+                'url': 'https://provider.example/sub2',
+                'approvedChain': const <String>[],
+              },
+              'imported': {
+                'profiles': [
+                  vlessNode('x1', 'Remote 2', host: '203.0.113.99'),
+                  vlessNode('x2', 'Remote 3', host: '198.51.100.21'),
+                ],
+                'provider': {'hideURL': false},
+              },
+            });
+            expect(prep.policyRepairSummary()['pendingConfirmations'], 1);
+
+            final temp = await Directory.systemTemp.createTemp('rv-pr35e-rep-');
+            addTearDown(() => temp.delete(recursive: true));
+            final socketPath = '${temp.path}/private/control';
+            final proxy = buildProxy(
+              copyCatalog(prep.data),
+              unattended: true,
+            );
+            addTearDown(proxy.dispose);
+            final daemonLines = <String>[];
+            final ready = Completer<void>();
+            final serving = serveHeadless(
+              socketPath,
+              proxy,
+              log: (line) {
+                daemonLines.add(line);
+                if (line == 'Elarni headless control ready.' &&
+                    !ready.isCompleted) {
+                  ready.complete();
+                }
+              },
+            );
+            await Future.any([ready.future, serving]);
+            addTearDown(() async {
+              try {
+                await headlessClient(socketPath, {'command': 'shutdown'});
+              } catch (_) {}
+              await serving;
+            });
+
+            // Daemon startup logged pending policy repair notice.
+            expect(daemonLines, contains('notice: policy_repair_pending'));
+            final dart = dartExecutable();
+
+            final st = await runCli(dart, socketPath, ['status']);
+            expect(st.code, 0);
+            expect(
+              catalogMap(st.body['data'])['policyRepairCount'],
+              greaterThanOrEqualTo(1),
+            );
+
+            final repair = await runCli(dart, socketPath, [
+              'call',
+              'policyRepairState',
+            ]);
+            expect(repair.code, 0);
+            final repairData = catalogMap(repair.body['data']);
+            expect(repairData['hasRepairs'], true);
+            expect(repairData['pendingConfirmations'], 1);
+            final pending = catalogList(repairData['pending']).single;
+            final pendingDetails = catalogMap(pending['pending']);
+            final currentRev =
+                catalogMap((await runCli(dart, socketPath, ['groups', 'list'])).body['data'])['revision']!
+                    as int;
+
+            // Stale confirmation (wrong expectedRevision) fails closed with exit 1.
+            final staleConfirm = await runCli(
+              dart,
+              socketPath,
+              ['routing', 'confirm-target', '-'],
+              stdinJson: jsonEncode({
+                'locator': pending['locator'],
+                'candidateServer': pendingDetails['candidateServer'],
+                'candidateIdentityDigest':
+                    pendingDetails['candidateIdentityDigest'],
+                'expectedRevision': currentRev - 1,
+                'decision': {'kind': 'acceptCandidate'},
+              }),
+            );
+            expect(staleConfirm.code, 1);
+            expect(staleConfirm.body['error'], 'policy_revision_conflict');
+
+            // Fresh revision-bound confirmation repairs the reused ID cleanly.
+            final freshConfirm = await runCli(
+              dart,
+              socketPath,
+              ['routing', 'confirm-target', '-'],
+              stdinJson: jsonEncode({
+                'locator': pending['locator'],
+                'candidateServer': pendingDetails['candidateServer'],
+                'candidateIdentityDigest':
+                    pendingDetails['candidateIdentityDigest'],
+                'expectedRevision': currentRev,
+                'decision': {'kind': 'acceptCandidate'},
+              }),
+            );
+            expect(freshConfirm.code, 0, reason: '${freshConfirm.body}');
+
+            final repairAfter = await runCli(dart, socketPath, [
+              'call',
+              'policyRepairState',
+            ]);
+            expect(repairAfter.code, 0);
+            expect(catalogMap(repairAfter.body['data'])['hasRepairs'], false);
+            final repairedPolicy = await runCli(dart, socketPath, [
+              'routing',
+              'policy',
+              'r1',
+            ]);
+            final repairedRule = catalogList(
+              catalogMap(catalogMap(repairedPolicy.body['data'])['policy'])['rules'],
+            ).firstWhere((r) => r['id'] == 'c-reused');
+            expect(repairedRule['target'], {
+              'kind': 'server',
+              'server': {'subscriptionId': 's2', 'nodeId': 'n2'},
+            });
+
+            // Blocked unattended startup: a daemon starting with saved connectionIntent
+            // and a profile whose managed list asset is missing fails closed BEFORE
+            // starting the core process.
+            final blockedCatalog = copyCatalog(baseCatalog());
+            blockedCatalog['connectionIntent'] = true;
+            blockedCatalog['assignments'] = {'s1': 'r-missing-list'};
+            final blockedSocket = '${temp.path}/private/blocked-control';
+            final blockedCoreMethods = <String>[];
+            final blockedProxy = buildProxy(
+              blockedCatalog,
+              unattended: true,
+              coreMethods: blockedCoreMethods,
+            );
+            addTearDown(blockedProxy.dispose);
+            final blockedReady = Completer<void>();
+            final blockedServing = serveHeadless(
+              blockedSocket,
+              blockedProxy,
+              log: (line) {
+                if (line == 'Elarni headless control ready.' &&
+                    !blockedReady.isCompleted) {
+                  blockedReady.complete();
+                }
+              },
+            );
+            await Future.any([blockedReady.future, blockedServing]);
+            addTearDown(() async {
+              try {
+                await headlessClient(blockedSocket, {'command': 'shutdown'});
+              } catch (_) {}
+              await blockedServing;
+            });
+            final blocked = await runCli(dart, blockedSocket, ['connect']);
+            expect(blocked.code, 1);
+            expect(blocked.body['error'], 'policy_assets_missing');
+            expect(blockedCoreMethods, isNot(contains('runXrayFromJson')));
+            expect(blockedCoreMethods, isNot(contains('runVPN')));
+            final blockedStatus = await runCli(dart, blockedSocket, ['status']);
+            expect(blockedStatus.code, 0);
+            expect(
+              catalogMap(blockedStatus.body['data'])['state'],
+              isNot('connected'),
+            );
+          },
+        );
+      },
+    );
+  });
+}
+
+final class _HeadlessFakeCore implements Process {
+  _HeadlessFakeCore(this._handler);
+  final Future<CatalogMap> Function(String method, CatalogMap payload) _handler;
+  final _output = StreamController<List<int>>();
+  final _exit = Completer<int>();
+
+  @override
+  late final IOSink stdin = _HeadlessFakeSink((line) async {
+    final req = catalogMap(jsonDecode(line));
+    final res = await _handler(
+      req['method']! as String,
+      catalogMap(req['payload'] ?? const {}),
+    );
+    _output.add(utf8.encode('${jsonEncode({'success': true, 'data': res})}\n'));
+    kill();
+  });
+
+  @override
+  Stream<List<int>> get stdout => _output.stream;
+
+  @override
+  Stream<List<int>> get stderr => const Stream.empty();
+
+  @override
+  Future<int> get exitCode => _exit.future;
+
+  @override
+  int get pid => 1;
+
+  @override
+  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
+    if (!_output.isClosed) unawaited(_output.close());
+    if (!_exit.isCompleted) _exit.complete(0);
+    return true;
+  }
+}
+
+final class _HeadlessFakeSink implements IOSink {
+  _HeadlessFakeSink(this._onLine);
+  final Future<void> Function(String line) _onLine;
+  final _buffer = StringBuffer();
+  @override
+  Encoding encoding = utf8;
+  @override
+  void write(Object? object) {
+    _buffer.write(object);
+    final text = _buffer.toString();
+    final idx = text.indexOf('\n');
+    if (idx >= 0) {
+      final line = text.substring(0, idx);
+      _buffer
+        ..clear()
+        ..write(text.substring(idx + 1));
+      unawaited(_onLine(line));
+    }
+  }
+
+  @override
+  void writeln([Object? object = '']) => write('$object\n');
+  @override
+  void add(List<int> data) => write(utf8.decode(data));
+  @override
+  void addError(Object error, [StackTrace? stackTrace]) {}
+  @override
+  Future<void> addStream(Stream<List<int>> stream) async {}
+  @override
+  Future<void> close() async {}
+  @override
+  Future<void> get done async {}
+  @override
+  Future<void> flush() async {}
+  @override
+  void writeAll(Iterable<Object?> objects, [String separator = '']) =>
+      write(objects.join(separator));
+  @override
+  void writeCharCode(int charCode) => write(String.fromCharCode(charCode));
 }

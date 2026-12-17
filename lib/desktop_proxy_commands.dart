@@ -149,14 +149,29 @@ extension _ProxyCommands on DesktopProxy {
       return _native('checkProcessRules', {'rules': rules, 'apps': apps});
     }
     if (const {
-      'routingOverview',
-      'routingCheck',
-      'routingLists',
-      'routingEntries',
-      'routingDescribe',
-    }.contains(method)) {
+          'routingOverview',
+          'routingCheck',
+          'routingLists',
+          'routingEntries',
+          'routingDescribe',
+        }.contains(method) &&
+        !(const {'routingOverview', 'routingCheck'}.contains(method) &&
+            (arguments?['id'] != null || arguments?['profileId'] != null))) {
+      final raw = arguments ?? const <String, Object?>{};
+      if (raw['headless'] == true) {
+        if (raw.containsKey('files') ||
+            raw.containsKey('sites') ||
+            raw.containsKey('networks') ||
+            raw.containsKey('path') ||
+            raw.containsKey('file') ||
+            raw.containsKey('filePath')) {
+          throw desktopError('policy_invalid');
+        }
+        final cleaned = {...raw}..remove('headless');
+        return _domainOffCall(method, cleaned);
+      }
       // Routing explanations are pure functions of profile text and file paths.
-      return _domainOffCall(method, arguments ?? const <String, Object?>{});
+      return _domainOffCall(method, raw);
     }
     final readOnly = {
       'state',
@@ -169,6 +184,16 @@ extension _ProxyCommands on DesktopProxy {
       'readConnections',
       'nodeConfig',
       'inboundCredentials',
+      'policyCapabilities',
+      'policyGroups',
+      'policyRepairState',
+      'routingPolicy',
+      'validateRoutingPolicy',
+      'routingPolicyImpact',
+      'routingPolicyBudget',
+      'exportRoutingProfile',
+      'routingOverview',
+      'routingCheck',
     }.contains(method);
     // Stop publishes "disconnected" before it saves the cleared intent; a
     // Connect issued in that window follows the Stop instead of failing busy.
@@ -186,14 +211,39 @@ extension _ProxyCommands on DesktopProxy {
     final args = arguments ?? <String, Object?>{};
     switch (method) {
       case 'state':
+        final repairSummary = _catalog!.isV2
+            ? _catalog!.policyRepairSummary()
+            : null;
+        final repairCount = repairSummary == null
+            ? 0
+            : (repairSummary['unavailableRules'] as int? ?? 0) +
+                  (repairSummary['blockedGroups'] as int? ?? 0) +
+                  (repairSummary['pendingConfirmations'] as int? ?? 0);
         return {
           'state': _state,
           if (_state == 'connected') 'liveness': _reportedLiveness,
+          if (_runningSnapshotDiverged || repairCount > 0) ...{
+            'usingPreviousConfig': _runningSnapshotDiverged,
+            'runningSnapshotDiverged': _runningSnapshotDiverged,
+            'policyRepairCount': repairCount,
+          },
         };
       case 'subscriptions':
         return _catalog!.snapshot();
       case 'routingProfiles':
-        return _catalog!.routingSnapshot();
+        final snap = _catalog!.routingSnapshot();
+        final filterId = args['id'] ?? args['profileId'];
+        if (filterId != null) {
+          if (filterId is! String || filterId.isEmpty) {
+            throw desktopError('invalid_request');
+          }
+          final match = catalogList(snap['profiles'])
+              .where((p) => p['id'] == filterId)
+              .firstOrNull;
+          if (match == null) throw desktopError('not_found');
+          return {...snap, 'profile': match, 'profiles': [match]};
+        }
+        return snap;
       case 'tunnelSettings':
         return _catalog!.settingsSnapshot();
       case 'inboundCredentials':
@@ -762,26 +812,150 @@ extension _ProxyCommands on DesktopProxy {
       case 'policyCapabilities':
         return (await _queryPolicyCapabilities()).toMap();
       case 'policyGroups':
+        final groups = _catalog!.policyGroupsSnapshot();
+        final filterId = args['id'] ?? args['groupId'];
+        if (filterId != null) {
+          if (filterId is! String || filterId.isEmpty) {
+            throw desktopError('policy_invalid');
+          }
+          final match = groups.where((g) => g['id'] == filterId).firstOrNull;
+          if (match == null) throw desktopError('policy_reference_missing');
+          return {
+            'revision': _catalog!.revision,
+            'group': match,
+            'groups': [match],
+          };
+        }
         return {
           'revision': _catalog!.revision,
-          'groups': _catalog!.policyGroupsSnapshot(),
+          'groups': groups,
         };
       case 'routingPolicy':
-        final route = _catalog!.route(args['id']! as String);
+        final id = args['id'] ?? args['profileId'];
+        if (id is! String || id.isEmpty) throw desktopError('policy_invalid');
+        final route = _catalog!.route(id);
         return {
           'id': route['id'],
           'revision': _catalog!.revision,
           'policy': route['policy'],
         };
+      case 'routingOverview':
+      case 'routingCheck':
+        if (args['headless'] == true &&
+            (args.containsKey('files') ||
+                args.containsKey('sites') ||
+                args.containsKey('networks') ||
+                args.containsKey('path') ||
+                args.containsKey('file') ||
+                args.containsKey('filePath'))) {
+          throw desktopError('policy_invalid');
+        }
+        final profileId = args['id'] ?? args['profileId'];
+        if (profileId is! String || profileId.isEmpty) {
+          throw desktopError('policy_invalid');
+        }
+        final route = _catalog!.route(profileId);
+        final profileMap = copyCatalog(catalogMap(route['profile']));
+        final lists = catalogMap(route['lists'] ?? const {});
+        final revs = catalogMap(route['managedRevisions'] ?? const {});
+        final managedLists = <String, Object?>{
+          for (final src in catalogList(profileMap['ManagedSources']))
+            if (src['id'] case final String sid)
+              sid: lists[sid] is List
+                  ? {
+                      'state': 'ready',
+                      'domains': lists[sid],
+                      if (revs[sid] is String) 'revision': revs[sid],
+                    }
+                  : const {'state': 'missing'},
+        };
+        final geoFiles = <String, Object?>{};
+        for (final file in catalogList(route['geofiles'] ?? const [])) {
+          final original = file['original'];
+          if (original is! String || original.isEmpty) continue;
+          if (file['name'] == 'geosite') geoFiles['sites'] = original;
+          if (file['name'] == 'geoip') geoFiles['networks'] = original;
+        }
+        CatalogMap? runtimeSnapshot;
+        final selectedSub = _catalog!.selected == null
+            ? null
+            : _catalog!.findNodeById(_catalog!.selected!)?.subscriptionId;
+        if (_state == 'connected' &&
+            _policyGroupsSnapshot != null &&
+            selectedSub != null &&
+            _catalog!.assignments[selectedSub] == route['id']) {
+          final translated = _translatePolicyGroupsSnapshot(
+            _policyGroupsSnapshot!,
+          );
+          final decoded = LivePolicyGroupsSnapshot.decode(translated);
+          if (decoded.isFresh) {
+            runtimeSnapshot = decoded
+                .toRuntimeExplainSnapshot(
+                  usingPreviousConfig: _runningSnapshotDiverged,
+                )
+                ?.toMap();
+          }
+        }
+        final payload = <String, Object?>{
+          'policyVersion': routingPolicyVersion,
+          'profile': jsonEncode(profileMap),
+          if (route['policy'] is Map) 'policy': route['policy'],
+          'catalog': {
+            'servers': _catalog!.explainServerMetadata(),
+            'groups': _catalog!.policyGroupsSnapshot(),
+          },
+          if (managedLists.isNotEmpty) 'managedLists': managedLists,
+          'files': geoFiles,
+          'validationMode': 'trustedRepair',
+          if (runtimeSnapshot != null) 'runtimeSnapshot': runtimeSnapshot,
+        };
+        if (method == 'routingCheck') {
+          final target = args['target'];
+          if (target is! String || target.trim().isEmpty) {
+            throw desktopError('policy_invalid');
+          }
+          payload['target'] = target;
+          final s = _catalog!.settings;
+          if (s.xrayTunEnabled) {
+            payload['routes'] = {
+              'included': s.includedRoutes,
+              'excluded': s.excludedRoutes,
+              'includeAll': s.includeAllNetworks,
+            };
+          }
+          return _domainOffCall('routingCheck', payload);
+        }
+        final overview = await _domainOffCall('routingOverview', payload);
+        return {
+          ...overview,
+          'id': route['id'],
+          'name': route['name'],
+          'enabled': route['enabled'] == true,
+          'edited': route['edited'] == true,
+          'revision': _catalog!.revision,
+        };
       case 'validateRoutingPolicy':
-        final route = _catalog!.route(args['id']! as String);
+        final routeId = args['id'] ?? args['profileId'];
+        if (routeId is! String || routeId.isEmpty) {
+          throw desktopError('policy_invalid');
+        }
+        final route = _catalog!.route(routeId);
         final profile = copyCatalog(catalogMap(route['profile']));
-        final policy = RoutingPolicy.fromMap(catalogMap(args['policy']));
+        final hasDraft = args['policy'] != null;
+        if (hasDraft && args['policy'] is! Map) {
+          throw desktopError('policy_invalid');
+        }
+        final storedPolicy = route['policy'] is Map
+            ? RoutingPolicy.fromMap(catalogMap(route['policy']))
+            : null;
+        final policy = hasDraft
+            ? RoutingPolicy.fromMap(catalogMap(args['policy']))
+            : (storedPolicy ?? RoutingPolicy.materializeFromProfile(profile));
         profile['RouteOrder'] = policy.routeOrder;
         DesktopCatalog.syncManagedDestinations(profile, policy);
         final lists = catalogMap(route['lists'] ?? const {});
         final revs = catalogMap(route['managedRevisions'] ?? const {});
-        return RoutingPolicyBridge.validateRoutingPolicy(
+        final validated = RoutingPolicyBridge.validateRoutingPolicy(
           _domainRequest,
           profile: profile,
           policy: policy,
@@ -801,16 +975,115 @@ extension _ProxyCommands on DesktopProxy {
                       }
                     : const {'state': 'missing'},
           },
-          mode: PolicyValidationMode.userEdit,
-          previousPolicy: route['policy'] is Map
-              ? RoutingPolicy.fromMap(catalogMap(route['policy']))
-              : null,
+          mode: hasDraft || storedPolicy == null
+              ? PolicyValidationMode.userEdit
+              : PolicyValidationMode.trustedRepair,
+          previousPolicy: storedPolicy,
         );
+        final issues = <CatalogMap>[];
+        if (!hasDraft && storedPolicy != null) {
+          final summary = _catalog!.policyRepairSummary();
+          final referencedGroupIds = {
+            for (final rule in policy.rules)
+              if (rule.target?.kind == 'group' && rule.target?.groupId != null)
+                rule.target!.groupId!,
+          };
+          for (final item in catalogList(summary['items'])) {
+            if (item['profileId'] == routeId ||
+                (item['kind'] == 'group' &&
+                    referencedGroupIds.contains(item['groupId']))) {
+              issues.add(item);
+            }
+          }
+          for (final pending in catalogList(summary['pending'])) {
+            final loc = catalogMap(pending['locator']);
+            if (loc['profileId'] == routeId ||
+                referencedGroupIds.contains(loc['groupId'])) {
+              issues.add(pending);
+            }
+          }
+        }
+        return {
+          ...validated,
+          'id': route['id'],
+          'revision': _catalog!.revision,
+          'valid': issues.isEmpty,
+          'issues': issues,
+        };
       case 'routingPolicyImpact':
         if (args['mutations'] is List) {
           return _catalog!.policyBatchImpact(catalogList(args['mutations']));
         }
-        return _catalog!.policyImpact(catalogMap(args['mutation']));
+        if (args['mutation'] is Map) {
+          return _catalog!.policyImpact(catalogMap(args['mutation']));
+        }
+        if (args['kind'] is String) {
+          return _catalog!.policyImpact(args);
+        }
+        final impactProfileId = args['id'] ?? args['profileId'];
+        if (impactProfileId is String && impactProfileId.isNotEmpty) {
+          final route = _catalog!.route(impactProfileId);
+          final reset = _catalog!.resetRoutePreview(impactProfileId);
+          final policy = route['policy'] is Map
+              ? RoutingPolicy.fromMap(catalogMap(route['policy']))
+              : null;
+          final refGroups = <String>{};
+          final refServers = <CatalogMap>[];
+          final seenServers = <String>{};
+          var customRules = 0;
+          var managedRules = 0;
+          var unavailableRules = 0;
+          if (policy != null) {
+            for (final rule in policy.rules) {
+              if (rule.kind == 'custom') customRules++;
+              if (rule.kind == 'managed') managedRules++;
+              final target = rule.target;
+              if (target == null) continue;
+              if (target.kind == 'group' && target.groupId != null) {
+                refGroups.add(target.groupId!);
+              } else if (target.kind == 'server' && target.server != null) {
+                final key =
+                    '${target.server!.subscriptionId}:${target.server!.nodeId}';
+                if (seenServers.add(key)) refServers.add(target.server!.toMap());
+              } else if (target.kind == 'unavailable') {
+                unavailableRules++;
+              }
+            }
+          }
+          final affectedAssignments = [
+            for (final entry in _catalog!.assignments.entries)
+              if (entry.value == impactProfileId)
+                {'subscriptionId': entry.key, 'profileId': impactProfileId},
+          ];
+          final summary = _catalog!.policyRepairSummary();
+          final pendingForProfile = catalogList(summary['pending'])
+              .where((p) => catalogMap(p['locator'])['profileId'] == impactProfileId)
+              .length;
+          final resetRemovesBindings =
+              reset['hasLocalPolicy'] == true ||
+              (reset['customRules'] as int? ?? 0) > 0;
+          return {
+            'policyVersion': routingPolicyVersion,
+            'revision': _catalog!.revision,
+            'profileId': impactProfileId,
+            'enabled': route['enabled'] == true,
+            'hasPolicy': policy != null,
+            'hasImpact':
+                affectedAssignments.isNotEmpty ||
+                refGroups.isNotEmpty ||
+                refServers.isNotEmpty ||
+                resetRemovesBindings,
+            'affectedAssignments': affectedAssignments,
+            'referencedGroups': refGroups.toList()..sort(),
+            'referencedServers': refServers,
+            'customRuleCount': customRules,
+            'managedRuleCount': managedRules,
+            'unavailableRuleCount': unavailableRules,
+            'pendingIdentityChanges': pendingForProfile,
+            'resetRemovesBindings': resetRemovesBindings,
+          };
+        }
+        throw desktopError('policy_invalid');
       case 'routingPolicyBudget':
         return _catalog!.policyBudget(
           routeId: args['routeId'] as String?,
@@ -818,17 +1091,40 @@ extension _ProxyCommands on DesktopProxy {
           deviceClass: args['deviceClass'] as String? ?? 'desktop',
         );
       case 'exportRoutingProfile':
+        final exportId = args['id'] ?? args['profileId'];
+        if (exportId is! String || exportId.isEmpty) {
+          throw desktopError('policy_invalid');
+        }
+        final mode = args['mode'] ?? 'preview';
+        final format = args['format'] ?? 'json';
+        final acceptLoss = args['acceptLoss'] ?? false;
+        final allowManaged = args['allowManagedSnapshot'] ?? false;
+        if ((mode != 'preview' && mode != 'export') ||
+            (format != 'json' && format != 'base64') ||
+            acceptLoss is! bool ||
+            allowManaged is! bool) {
+          throw desktopError('policy_invalid');
+        }
         return _catalog!.exportRoutingProfile(
-          args['id']! as String,
-          mode: args['mode'] as String? ?? 'preview',
-          format: args['format'] as String? ?? 'json',
-          acceptLoss: args['acceptLoss'] == true,
-          allowManagedSnapshot: args['allowManagedSnapshot'] == true,
+          exportId,
+          mode: mode as String,
+          format: format as String,
+          acceptLoss: acceptLoss,
+          allowManagedSnapshot: allowManaged,
         );
       case 'policyRepairState':
+        final summary = _catalog!.policyRepairSummary();
+        final repairCount =
+            (summary['unavailableRules'] as int? ?? 0) +
+            (summary['blockedGroups'] as int? ?? 0) +
+            (summary['pendingConfirmations'] as int? ?? 0);
         return {
-          ..._catalog!.policyRepairSummary(),
+          ...summary,
+          'usingPreviousConfig': _runningSnapshotDiverged,
           'runningSnapshotDiverged': _runningSnapshotDiverged,
+          'policyRepairCount': repairCount,
+          'affectedCount': repairCount,
+          'hasRepairs': repairCount > 0,
           if (_runningPolicyRevision != null)
             'runningPolicyRevision': _runningPolicyRevision,
         };
@@ -912,6 +1208,12 @@ extension _ProxyCommands on DesktopProxy {
     };
     if (!mutations.contains(method))
       throw desktopError('unsupported_operation');
+    if (args.containsKey('expectedRevision') &&
+        args['expectedRevision'] != null &&
+        (args['expectedRevision'] is! int ||
+            (args['expectedRevision']! as int) < 0)) {
+      throw desktopError('policy_invalid');
+    }
     final expectedRevision = args['expectedRevision'] is int
         ? args['expectedRevision'] as int
         : null;
@@ -1454,11 +1756,17 @@ extension _ProxyCommands on DesktopProxy {
           );
           if (failure != null) refreshError = desktopError(failure);
         case 'createPolicyGroup':
+          final source = args['group'] is Map ? catalogMap(args['group']) : args;
+          final groupName = source['name'];
+          final rawMembers = source['members'];
+          if (groupName is! String || rawMembers is! List) {
+            throw desktopError('policy_invalid');
+          }
           final group = candidate.createPolicyGroup(
-            name: args['name']! as String,
-            strategy: args['strategy'] as String? ?? 'select',
-            members: catalogList(args['members']),
-            selectedMemberId: args['selectedMemberId'] as String?,
+            name: groupName,
+            strategy: source['strategy'] as String? ?? 'select',
+            members: catalogList(rawMembers),
+            selectedMemberId: source['selectedMemberId'] as String?,
           );
           policyMutationResult = {
             'revision': candidate.revision,
@@ -1466,15 +1774,25 @@ extension _ProxyCommands on DesktopProxy {
             'groups': candidate.policyGroupsSnapshot(),
           };
         case 'updatePolicyGroup':
+          final source = args['group'] is Map ? catalogMap(args['group']) : args;
+          final groupId = args['id'] ?? source['id'];
+          if (groupId is! String || groupId.isEmpty) {
+            throw desktopError('policy_invalid');
+          }
+          if (source['members'] != null && source['members'] is! List) {
+            throw desktopError('policy_invalid');
+          }
           final group = candidate.updatePolicyGroup(
-            args['id']! as String,
-            name: args['name'] as String?,
-            strategy: args['strategy'] as String?,
-            members: args['members'] is List
-                ? catalogList(args['members'])
+            groupId,
+            name: source['name'] as String?,
+            strategy: source['strategy'] as String?,
+            members: source['members'] is List
+                ? catalogList(source['members'])
                 : null,
-            selectedMemberId: args['selectedMemberId'] as String?,
-            clearSelectedMember: args['clearSelectedMember'] == true,
+            selectedMemberId: source['selectedMemberId'] as String?,
+            clearSelectedMember:
+                args['clearSelectedMember'] == true ||
+                source['clearSelectedMember'] == true,
           );
           policyMutationResult = {
             'revision': candidate.revision,
@@ -1482,8 +1800,12 @@ extension _ProxyCommands on DesktopProxy {
             'groups': candidate.policyGroupsSnapshot(),
           };
         case 'deletePolicyGroup':
+          final groupId = args['id'] ?? args['groupId'];
+          if (groupId is! String || groupId.isEmpty) {
+            throw desktopError('policy_invalid');
+          }
           final impact = candidate.deletePolicyGroup(
-            args['id']! as String,
+            groupId,
             resolution: policyResolution,
           );
           policyMutationResult = {
@@ -1492,24 +1814,42 @@ extension _ProxyCommands on DesktopProxy {
             'groups': candidate.policyGroupsSnapshot(),
           };
         case 'selectPolicyMember':
-          final group = candidate.selectPolicyMember(
-            args['id']! as String,
-            args['memberId']! as String,
-          );
+          final groupId = args['id'] ?? args['groupId'];
+          final memberId = args['memberId'];
+          if (groupId is! String ||
+              groupId.isEmpty ||
+              memberId is! String ||
+              memberId.isEmpty) {
+            throw desktopError('policy_invalid');
+          }
+          final group = candidate.selectPolicyMember(groupId, memberId);
           policyMutationResult = {
             'revision': candidate.revision,
             'group': group,
             'groups': candidate.policyGroupsSnapshot(),
           };
         case 'updateRoutingPolicy':
+          final routeId = args['id'] ?? args['profileId'];
+          if (routeId is! String ||
+              routeId.isEmpty ||
+              args['policy'] is! Map) {
+            throw desktopError('policy_invalid');
+          }
           policyMutationResult = candidate.updateRoutingPolicy(
-            args['id']! as String,
+            routeId,
             catalogMap(args['policy']),
           );
         case 'confirmRoutingTarget':
-          final confirmations = args['confirmations'] is List
-              ? catalogList(args['confirmations'])
-              : [catalogMap(args['confirmation'])];
+          final List<CatalogMap> confirmations;
+          if (args['confirmations'] is List) {
+            confirmations = catalogList(args['confirmations']);
+          } else if (args['confirmation'] is Map) {
+            confirmations = [catalogMap(args['confirmation'])];
+          } else if (args['locator'] is Map) {
+            confirmations = [copyCatalog(args)];
+          } else {
+            throw desktopError('policy_invalid');
+          }
           policyMutationResult = candidate.confirmRoutingTargets(
             confirmations,
           );

@@ -1409,6 +1409,8 @@ final class NativeTunnelControl
       groups: _parsePolicyGroups(reply['groups']),
       live: reply.containsKey('live')
           ? LivePolicyGroupsSnapshot.decode(reply['live'])
+          : reply.containsKey('liveStatus')
+          ? LivePolicyGroupsSnapshot.decode(reply['liveStatus'])
           : null,
     );
   }
@@ -1955,6 +1957,20 @@ final class LivePolicyGroupsSnapshot {
         return const LivePolicyGroupsSnapshot.unknown('unsupported_version');
       }
     }
+    final unknownFlag = raw['unknown'];
+    if (unknownFlag != null && unknownFlag is! bool) {
+      return const LivePolicyGroupsSnapshot.unknown('invalid_unknown_flag');
+    }
+    if (unknownFlag == true) {
+      final err = raw['error'];
+      return LivePolicyGroupsSnapshot.unknown(
+        err is String && err.isNotEmpty ? err : 'policy_invalid',
+      );
+    }
+    final staleFlag = raw['stale'];
+    if (staleFlag != null && staleFlag is! bool) {
+      return const LivePolicyGroupsSnapshot.unknown('invalid_stale_flag');
+    }
     final activeFlag = raw['active'];
     if (activeFlag != null && activeFlag is! bool) {
       return const LivePolicyGroupsSnapshot.unknown('invalid_active_flag');
@@ -2006,10 +2022,18 @@ final class LivePolicyGroupsSnapshot {
           rawMembers is! List) {
         return const LivePolicyGroupsSnapshot.unknown('invalid_group_fields');
       }
-      final groupId = item['id'];
-      if (groupId != null && (groupId is! String || groupId.isEmpty)) {
+      final rawId = item['id'];
+      final rawGroupId = item['groupId'];
+      if (rawId != null && (rawId is! String || rawId.isEmpty)) {
         return const LivePolicyGroupsSnapshot.unknown('invalid_group_id');
       }
+      if (rawGroupId != null && (rawGroupId is! String || rawGroupId.isEmpty)) {
+        return const LivePolicyGroupsSnapshot.unknown('invalid_group_id');
+      }
+      if (rawId != null && rawGroupId != null && rawId != rawGroupId) {
+        return const LivePolicyGroupsSnapshot.unknown('invalid_group_id');
+      }
+      final groupId = (rawId ?? rawGroupId) as String?;
       final reason = item['reason'];
       if (reason != null && reason is! String) {
         return const LivePolicyGroupsSnapshot.unknown('invalid_group_reason');
@@ -2031,10 +2055,19 @@ final class LivePolicyGroupsSnapshot {
             !_memberStates.contains(mState)) {
           return const LivePolicyGroupsSnapshot.unknown('invalid_member_fields');
         }
-        final mId = m['id'];
-        if (mId != null && (mId is! String || mId.isEmpty)) {
+        final rawMId = m['id'];
+        final rawMemberId = m['memberId'];
+        if (rawMId != null && (rawMId is! String || rawMId.isEmpty)) {
           return const LivePolicyGroupsSnapshot.unknown('invalid_member_id');
         }
+        if (rawMemberId != null &&
+            (rawMemberId is! String || rawMemberId.isEmpty)) {
+          return const LivePolicyGroupsSnapshot.unknown('invalid_member_id');
+        }
+        if (rawMId != null && rawMemberId != null && rawMId != rawMemberId) {
+          return const LivePolicyGroupsSnapshot.unknown('invalid_member_id');
+        }
+        final mId = (rawMId ?? rawMemberId) as String?;
         final mReason = m['reason'];
         if (mReason != null && mReason is! String) {
           return const LivePolicyGroupsSnapshot.unknown('invalid_member_reason');
@@ -2050,7 +2083,7 @@ final class LivePolicyGroupsSnapshot {
         if (mState == 'active') activeMemberCount++;
         members.add(
           LivePolicyMemberStatus(
-            id: mId as String?,
+            id: mId,
             slot: mSlot,
             state: mState,
             reason: mReason as String?,
@@ -2100,7 +2133,7 @@ final class LivePolicyGroupsSnapshot {
       }
       groups.add(
         LivePolicyGroupStatus(
-          id: groupId as String?,
+          id: groupId,
           slot: slot,
           generation: generation,
           strategy: strategy,
@@ -2112,13 +2145,14 @@ final class LivePolicyGroupsSnapshot {
         ),
       );
     }
-    return LivePolicyGroupsSnapshot._(
+    final decoded = LivePolicyGroupsSnapshot._(
       snapshotState: LivePolicySnapshotState.active,
       session: session,
       revision: revision,
       policySequence: policySequence,
       groups: List.unmodifiable(groups),
     );
+    return staleFlag == true ? decoded.markStale() : decoded;
   }
 
   final LivePolicySnapshotState snapshotState;

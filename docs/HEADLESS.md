@@ -35,18 +35,80 @@ elarni-cli probe <profile id or name>
 elarni-cli settings [changes.json]     # read, or merge a partial object
 elarni-cli refresh <subscription id> [challenge]
 elarni-cli failover <primary> <backup>
+elarni-cli groups list
+elarni-cli groups show <group id>
+elarni-cli groups create <group.json|->
+elarni-cli groups update <group id> <group.json|->
+elarni-cli groups delete <group id> [options.json|-]
+elarni-cli groups select <group id> <member id>
+elarni-cli groups status
+elarni-cli groups check <group id>
+elarni-cli routing show <profile id>
+elarni-cli routing policy <profile id>
+elarni-cli routing update-policy <profile id> <policy.json|->
+elarni-cli routing validate <profile id> [policy.json|-]
+elarni-cli routing check <profile id> <host>
+elarni-cli routing impact <profile id|mutation.json|->
+elarni-cli routing confirm-target <confirmation.json|->
+elarni-cli routing export <profile id>
+elarni-cli connections [args.json|-]
 elarni-cli commands                    # all method names
 elarni-cli call <method> [args.json]   # - reads a JSON object from stdin
 ```
 
 Responses are JSON: `{"success":true,"data":{...}}` or
-`{"success":false,"error":"code"}`; the exit status is 0 or 1. A daemon that
-cannot start prints the same form with its cause, for example `storage_corrupt`
-(the saved catalog cannot be read; it is left untouched), `keyring_unavailable`
-or `socket_unavailable`. Pass credentials
-in files or stdin, not as arguments. A new subscription source returns
-`riskCodes`, the `destinations` it downloads from and a `challenge`; review them, then
+`{"success":false,"error":"code"}` (with optional allowlisted `diagnostics`,
+`impact`, or `budget` metadata when applicable); the exit status is 0 or 1.
+Files and `-` (stdin) are read client-side by `elarni-cli`; local file paths
+are never sent to the daemon and arbitrary path keys (`files`, `path`,
+`filePath`, `destination` outside `exportRecording`, etc.) are rejected.
+A daemon that cannot start prints the same form with its cause, for example
+`storage_corrupt` (the saved catalog cannot be read; it is left untouched),
+`keyring_unavailable` or `socket_unavailable`. Pass credentials in files or
+stdin, not as arguments. A new subscription source returns `riskCodes`, the
+`destinations` it downloads from and a `challenge`; review them, then
 `refresh <id> <challenge>`.
+
+Daemons also emit policy repair notices on stderr (`notice: using_previous_config`,
+`notice: policy_repair_pending`, `notice: policy_identity_changed`,
+`notice: policy_reference_missing`, `notice: policy_assets_missing`) and
+surface `usingPreviousConfig`, `runningSnapshotDiverged`, and `policyRepairCount`
+in `state` / `status` and `call policyRepairState`.
+
+### Routing policies, server groups and portable export
+
+Reading a profile's private local policy (`routing policy <id>`) and exporting a
+shareable portable Happ profile (`routing export <id>`) are strictly separate
+operations:
+
+- Mutating shortcuts (`groups create`, `groups update`, `groups delete`,
+  `groups select`, `routing update-policy`) carry an `expectedRevision`
+  (supplied in the JSON input or resolved from a fresh catalog read). Racing
+  against a concurrent GUI edit fails closed with `policy_revision_conflict`
+  (exit 1).
+- Deleting an in-use group (`groups delete <id>`) or referenced server without
+  an explicit `policyResolution` fails closed with `policy_group_in_use` (or
+  `policy_reference_missing`) and returns the structured dependency preview in
+  `impact`.
+- Confirming a changed server identity (`routing confirm-target <file|->`)
+  binds `locator`, `candidateServer`, `candidateIdentityDigest`,
+  `expectedRevision`, and `decision` (`acceptCandidate`, `replaceWith`, or
+  `block`). Stale confirmations are never auto-rebased and fail closed with
+  `policy_revision_conflict`.
+- `groups select <groupId> <memberId>` forwards live concurrency guards
+  (`session`, `expectedRevision`, `expectedLiveRevision`,
+  `expectedGroupGeneration`, `requestId`) when the group is active in a running
+  session. `groups check <groupId>` forwards `session`, `expectedRevision`, and
+  `expectedGroupGeneration` and never accepts caller-supplied `url` or `target`
+  arguments. `groups status` surfaces `active`, `unknown`, `stale`,
+  `usingPreviousConfig`, and `runningSnapshotDiverged`.
+- `routing export <id>` never silently downgrades local bindings: when lossy
+  projection or a managed snapshot is required, it returns `status: "consentRequired"`
+  with the `loss` summary and no exported bytes. Explicit loss acceptance is
+  only permitted via `elarni-cli call exportRoutingProfile -` with
+  `{"id":"<id>","mode":"export","acceptLoss":true}` (and
+  `"allowManagedSnapshot":true` if required). Unrepresentable profiles fail
+  closed with `routing_export_not_representable` (exit 1).
 
 ### Unreadable saved data
 
@@ -93,9 +155,11 @@ your user. Nothing listens on the network.
 
 | Methods | Arguments |
 |---|---|
-| `state`, `subscriptions`, `routingProfiles`, `tunnelSettings`, `automationStatus`, `runtimeMetrics` | None |
+| `state`, `subscriptions`, `tunnelSettings`, `automationStatus`, `runtimeMetrics` | None |
+| `routingProfiles` | None, or optional `id` to inspect a single routing profile. |
 | `inboundCredentials` | None; returns the saved SOCKS/HTTP `username` and `password`, or `{}` |
 | `readLogs` | Optional `after`, the last `seq` you read; returns the log `level` and the `entries` after it, each with its `seq`. Linux and Windows keep the last 1000 lines and return the newest `seq` as `last`. |
+| `readConnections` | Optional `epoch`, `after`; returns recent routed connections with dispatch-time `policyRevision` ownership labels. |
 | `connect`, `disconnect`, `repairTunnel` | None |
 | `systemInfo`, `routeTable` | None |
 | `setLaunchAtLogin` | `enabled` (boolean); controls desktop login registration. Optional `hidden` (boolean) starts the app at login with only its tray icon (its menu bar item on macOS); without it the current choice stays. Returns what `systemInfo` does: `launchAtLoginStatus` and `launchHidden`. Not exposed by the Linux standalone service: manage it with systemd. |
@@ -106,8 +170,9 @@ your user. Nothing listens on the network.
 | `setNodeFavorite` | `nodeId`, `favorite` (boolean) |
 | `setNodeIPPreference` | `nodeId`, `preference` (`ipv4`, `ipv6`, or null for app default) |
 | `selectProfileGroup` | `nodeId`, `group`, `choice` |
+| `deleteNode` | `nodeId`, optional `expectedRevision`, `policyResolution` / `approvedImpact`; in-use deletions fail with a dependency `impact` preview. |
 | `renameSubscription` | `id`, `name` (null restores its automatic name) |
-| `deleteSubscription` | `id` |
+| `deleteSubscription` | `id`, optional `expectedRevision`, `policyResolution` / `approvedImpact` |
 | `updateSubscriptionFetchOptions` | `id`, `options` containing `fallbackHosts`, and optional `connectAddress`, `httpHost`, `fragmentLength`, `fragmentInterval` |
 | `updateTunnelSettings` | Full settings object from `tunnelSettings`; use the `settings` shortcut for partial updates. |
 | `updateInboundCredentials` | `username`, `password` |
@@ -117,7 +182,25 @@ your user. Nothing listens on the network.
 | `duplicateRoutingProfile`, `deleteRoutingProfile`, `resetRoutingProfile` | `id` |
 | `setRoutingProfileEnabled` | `id`, `enabled` (boolean) |
 | `assignRoutingProfile` | `subscriptionId`, `profileId` (null removes the assignment) |
-| `refreshRoutingGeofiles` | `id`, optional `file` |
+| `refreshRoutingGeofiles` | `id`, optional `file` (`geosite` or `geoip`) |
+| `refreshManagedLists` | `id`, optional `sourceId` |
+| `policyCapabilities` | None; reports negotiated manifest, selection, reload, DNS, and import capability versions. |
+| `policyGroups` | None (list all groups with `revision`), or optional `id` (single group; fails with `policy_reference_missing` if absent). |
+| `createPolicyGroup` | `name`, `strategy` (`select`, `fallback`, `url-test`), `members`, optional `selectedMemberId`, `expectedRevision` (or nested `group`). |
+| `updatePolicyGroup` | `id`, optional `name`, `strategy`, `members`, `selectedMemberId`, `clearSelectedMember`, `expectedRevision` (or nested `group`). |
+| `deletePolicyGroup` | `id`, optional `expectedRevision`, `policyResolution`; fails with `policy_group_in_use` and `impact` when referenced. |
+| `selectPolicyMember` | `id`, `memberId`, optional `expectedRevision`, `expectedLiveRevision`, `session`, `expectedGroupGeneration`, `requestId`. |
+| `policyGroupStatus` | None; returns live session group status (`active`, `unknown`, `stale`, `usingPreviousConfig`, `runningSnapshotDiverged`, `groups`). |
+| `checkPolicyGroup` | `id`, `session`, `expectedRevision`, `expectedGroupGeneration`; triggers a coalesced check on an automatic group. Rejects `url`, `target`, and any extra keys. |
+| `policyRepairState` | None; reports pending identity confirmations, unavailable rules, blocked groups, `usingPreviousConfig`, and `runningSnapshotDiverged`. |
+| `routingPolicy` | `id`; reads the profile's private local routing policy and catalog `revision`. |
+| `updateRoutingPolicy` | `id`, `policy`, `expectedRevision`; validates and commits the profile's local policy atomically. |
+| `validateRoutingPolicy` | `id`, optional `policy` draft; validates the draft or stored profile against catalog metadata and managed lists. |
+| `routingPolicyImpact` | `id` (profile dependency preview), `mutation` (`deleteServer`, `hideServer`, `removeSubscription`, `deleteGroup`), or `mutations` (batch list). |
+| `confirmRoutingTarget` | `confirmation` / `confirmations` (or flat confirmation object) with `locator`, `expectedRevision`, `candidateServer`, `candidateIdentityDigest`, `decision`. Rejects stale revisions. |
+| `routingOverview` | `id` (catalog-resolved overview using stored trusted assets/snapshot) or `profile` JSON text. Arbitrary local path keys (`files`, `path`, etc.) are rejected. |
+| `routingCheck` | `id` (or `profile`) and `target` host/IP. Arbitrary local path keys (`files`, `path`, etc.) are rejected. |
+| `exportRoutingProfile` | `id`, optional `mode` (`export` or `preview`), `format` (`json` or `base64`), `acceptLoss` (boolean), `allowManagedSnapshot` (boolean). |
 | `configureAutomation` | `schemaVersion:1`, `enabled`, `policy` (`fixed`, `lowestLatency`, `orderedFallback`), `subscriptionID`, `nodeIDs`, `targets`; each target has `id`, `url`, `expectedStatus`, `expectedBody`. Select a member node first. |
 | `pingNode` | `nodeId`, `protocol`, `method`, `mode`, `timeout`, `url`, `expectedStatus`, `expectedBody`; same options as the GUI. An ICMP probe may stop and restore a system VPN. |
 | `shareClient` | `id`, optional `subscription:true`; returns export text and QR data subject to provider restrictions. |
@@ -130,3 +213,12 @@ your user. Nothing listens on the network.
 | `exportRecording` | Recording builds only. `destination`: absolute path of a new ZIP, written on the controller's host as the controller's user. macOS ignores it and returns `path`, a ZIP in the sandboxed app's temporary folder. |
 
 Backups and diagnostics are returned in `data.text`; nothing opens a file dialog.
+
+## Policy Error Codes
+
+| Error class | Stable codes |
+|---|---|
+| Draft and identity | `policy_invalid`, `policy_reference_missing`, `policy_identity_changed`, `policy_target_chained`, `policy_target_ambiguous` |
+| Groups | `policy_group_cycle`, `policy_group_empty`, `policy_group_in_use`, `policy_member_unavailable`, `policy_strategy_unsupported` |
+| Activation | `policy_budget_exceeded`, `policy_assets_missing`, `policy_dns_conflict`, `policy_runtime_unsupported`, `connection_failed` |
+| Concurrency and export | `policy_revision_conflict`, `policy_session_changed`, `routing_export_not_representable` |

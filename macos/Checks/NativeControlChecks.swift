@@ -432,6 +432,7 @@ struct NativeControlChecks {
     await record("livePolicyRecoveryAdoptionAndDirectSourcesCheck") { try await livePolicyRecoveryAdoptionAndDirectSourcesCheck(defaults: defaults) }
     await record("protectedPolicyRepairPublicationCheck") { try await protectedPolicyRepairPublicationCheck(defaults: defaults) }
     await record("lostXrayTunSwitchReplyCheck") { try await lostXrayTunSwitchReplyCheck(defaults: defaults) }
+    await record("headlessPolicyChannelParityCheck") { try await headlessPolicyChannelParityCheck(defaults: defaults) }
     await record("coreLogCheck") { try await coreLogCheck(defaults: defaults) }
     await record("nodeConfigCheck") { try await nodeConfigCheck(defaults: defaults) }
     await record("shareLinksCheck") { try await shareLinksCheck(defaults: defaults) }
@@ -7402,6 +7403,200 @@ struct NativeControlChecks {
       throw Failure(message: "Case C threw \(error) instead of protectedRestartForbidden")
     }
     print("PASS lost Xray TUN switch replies reconcile committed switches and fail closed on ambiguous mutation")
+  }
+
+  /// PR 35E macOS channel parity check: flat & nested policyGroup CRUD, filtered show/list,
+  /// in-use delete impact details, validateRoutingPolicy, catalog-resolved routingOverview/routingCheck
+  /// with headless path rejection, profile & batch routingPolicyImpact, and safe exportRoutingProfile consent.
+  static func headlessPolicyChannelParityCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-pr35e-channel-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.pr35e-channel", policyGroupsEnabled: true)
+    let vlessA = "vless://11111111-1111-4000-8000-000000000011@198.51.100.71:443?encryption=none&security=tls&sni=a.example.invalid&type=tcp#HeadlessA"
+    let vlessB = "vless://11111111-1111-4000-8000-000000000012@198.51.100.72:443?encryption=none&security=tls&sni=b.example.invalid&type=tcp#HeadlessB"
+    let subID = try await store.registerProfiles("\(vlessA)\n\(vlessB)")
+    _ = try await store.refresh(id: subID)
+    let nodes = ((store.snapshot()["subscriptions"] as? [[String: Any]])?
+      .first(where: { $0["id"] as? String == subID })?["nodes"] as? [[String: Any]] ?? [])
+      .compactMap { $0["id"] as? String }
+    let nodeA = nodes[0], nodeB = nodes[1]
+    try store.commitSelection(nodeID: nodeA)
+
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    manager.fixtureSession.fixtureStatus = .disconnected
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    defer { withExtendedLifetime(controller) {} }
+
+    // 1. Flat-argument createPolicyGroup + filtered policyGroups show + revision conflict on update.
+    let initialGroups = try await messenger.call("policyGroups")
+    let rev0 = (initialGroups["revision"] as? NSNumber)?.uint64Value ?? 0
+    let created = try await messenger.call("createPolicyGroup", arguments: [
+      "name": "Office",
+      "strategy": "select",
+      "members": [
+        ["id": "m-a", "server": ["subscriptionId": subID, "nodeId": nodeA]],
+        ["id": "m-b", "server": ["subscriptionId": subID, "nodeId": nodeB]],
+      ],
+      "expectedRevision": rev0,
+    ])
+    guard let groupMap = created["group"] as? [String: Any],
+          let groupID = groupMap["id"] as? String, !groupID.isEmpty,
+          let rev1 = (created["revision"] as? NSNumber)?.uint64Value, rev1 > rev0 else {
+      throw Failure(message: "flat createPolicyGroup returned unexpected payload: \(created)")
+    }
+    let shown = try await messenger.call("policyGroups", arguments: ["id": groupID])
+    guard (shown["group"] as? [String: Any])?["id"] as? String == groupID,
+          (shown["groups"] as? [[String: Any]])?.count == 1 else {
+      throw Failure(message: "filtered policyGroups failed: \(shown)")
+    }
+    do {
+      _ = try await messenger.call("updatePolicyGroup", arguments: [
+        "id": groupID, "name": "StaleRace", "expectedRevision": rev0,
+      ])
+      throw Failure(message: "stale updatePolicyGroup unexpectedly succeeded")
+    } catch {
+      guard messenger.lastError?.code == "policy_revision_conflict" else {
+        throw Failure(message: "stale updatePolicyGroup gave \(messenger.lastError?.code ?? "nil")")
+      }
+    }
+    let updated = try await messenger.call("updatePolicyGroup", arguments: [
+      "id": groupID, "name": "Office HQ", "expectedRevision": rev1,
+    ])
+    guard (updated["group"] as? [String: Any])?["name"] as? String == "Office HQ" else {
+      throw Failure(message: "flat updatePolicyGroup failed: \(updated)")
+    }
+
+    // 2. Routing profile + updateRoutingPolicy + validateRoutingPolicy + routingOverview/routingCheck by ID.
+    let createdProfile = try await messenger.call("createRoutingProfile", arguments: [
+      "content": #"{"Name":"HeadlessRoute","GlobalProxy":"true","RouteOrder":"block-proxy-direct","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#,
+    ])
+    guard let profileID = createdProfile["createdId"] as? String else {
+      throw Failure(message: "createRoutingProfile missing createdId")
+    }
+    _ = try await messenger.call("assignRoutingProfile", arguments: ["subscriptionId": subID, "profileId": profileID])
+    let policyBefore = try await messenger.call("routingPolicy", arguments: ["id": profileID])
+    let revPol = (policyBefore["revision"] as? NSNumber)?.uint64Value ?? 0
+    _ = try await messenger.call("updateRoutingPolicy", arguments: [
+      "id": profileID,
+      "expectedRevision": revPol,
+      "policy": [
+        "version": 1,
+        "rules": [
+          ["kind": "builtin", "action": "block"],
+          ["kind": "custom", "id": "r-office", "domains": ["domain:office.example.invalid"], "ips": [String](), "target": ["kind": "group", "groupId": groupID]],
+          ["kind": "builtin", "action": "proxy"],
+          ["kind": "builtin", "action": "direct"],
+        ],
+      ],
+    ])
+    let validated = try await messenger.call("validateRoutingPolicy", arguments: ["id": profileID])
+    guard validated["valid"] as? Bool == true, validated["id"] as? String == profileID else {
+      throw Failure(message: "validateRoutingPolicy stored failed: \(validated)")
+    }
+    let overview = try await messenger.call("routingOverview", arguments: ["id": profileID, "headless": true])
+    guard overview["id"] as? String == profileID, overview["policyVersion"] as? Int == 1 else {
+      throw Failure(message: "catalog-resolved routingOverview failed: \(overview)")
+    }
+    let checked = try await messenger.call("routingCheck", arguments: [
+      "id": profileID, "target": "office.example.invalid", "headless": true,
+    ])
+    guard checked["policyVersion"] as? Int == 1,
+          (checked["hit"] as? [String: Any])?["ruleId"] as? String == "r-office" else {
+      throw Failure(message: "catalog-resolved routingCheck failed: \(checked)")
+    }
+    do {
+      _ = try await messenger.call("routingCheck", arguments: [
+        "id": profileID, "target": "office.example.invalid", "headless": true,
+        "files": ["sites": "/etc/passwd"],
+      ])
+      throw Failure(message: "headless routingCheck accepted arbitrary files path")
+    } catch {
+      guard messenger.lastError?.code == "policy_invalid" else {
+        throw Failure(message: "headless routingCheck path error gave \(messenger.lastError?.code ?? "nil")")
+      }
+    }
+
+    // 3. In-use deletePolicyGroup returns policy_group_in_use WITH structured impact preview in details.
+    do {
+      _ = try await messenger.call("deletePolicyGroup", arguments: [
+        "id": groupID, "expectedRevision": store.coordinatedRevision,
+      ])
+      throw Failure(message: "in-use deletePolicyGroup succeeded")
+    } catch {
+      let details = messenger.lastError?.details as? [String: Any]
+      guard messenger.lastError?.code == "policy_group_in_use",
+            details?["hasImpact"] as? Bool == true,
+            (details?["affectedProfiles"] as? [[String: Any]])?.isEmpty == false else {
+        throw Failure(message: "in-use deletePolicyGroup missing impact details: code=\(messenger.lastError?.code ?? "nil"), details=\(String(describing: messenger.lastError?.details))")
+      }
+    }
+
+    // 4. Profile & batch routingPolicyImpact.
+    let profImpact = try await messenger.call("routingPolicyImpact", arguments: ["id": profileID])
+    guard profImpact["profileId"] as? String == profileID,
+          (profImpact["referencedGroups"] as? [String]) == [groupID],
+          (profImpact["affectedAssignments"] as? [[String: Any]])?.count == 1 else {
+      throw Failure(message: "profile routingPolicyImpact mismatch: \(profImpact)")
+    }
+    let batchImpact = try await messenger.call("routingPolicyImpact", arguments: [
+      "mutations": [["kind": "deleteGroup", "groupId": groupID]],
+    ])
+    guard batchImpact["hasImpact"] as? Bool == true else {
+      throw Failure(message: "batch routingPolicyImpact failed: \(batchImpact)")
+    }
+
+    // 5. Safe exportRoutingProfile: lossy export without acceptLoss returns preview without bytes; acceptLoss: true exports safely.
+    let previewExport = try await messenger.call("exportRoutingProfile", arguments: [
+      "id": profileID, "mode": "export", "acceptLoss": false,
+    ])
+    guard previewExport["status"] as? String == "consentRequired",
+          previewExport["exported"] == nil || previewExport["exported"] is NSNull else {
+      throw Failure(message: "lossy export without consent emitted bytes: \(previewExport)")
+    }
+    let acceptedExport = try await messenger.call("exportRoutingProfile", arguments: [
+      "id": profileID, "mode": "export", "acceptLoss": true,
+    ])
+    guard acceptedExport["status"] as? String == "exported",
+          let exportedContent = (acceptedExport["exported"] as? [String: Any])?["content"] as? String,
+          exportedContent.contains("office.example.invalid"),
+          !exportedContent.contains(groupID) else {
+      throw Failure(message: "accepted lossy export failed or leaked local group ID: \(acceptedExport)")
+    }
+
+    // 6. Offline selectPolicyMember, checkPolicyGroup url rejection, and stale confirmRoutingTarget rejection.
+    let selectedOffline = try await messenger.call("selectPolicyMember", arguments: [
+      "id": groupID, "memberId": "m-b", "expectedRevision": store.coordinatedRevision,
+    ])
+    guard (selectedOffline["group"] as? [String: Any])?["selectedMemberId"] as? String == "m-b" else {
+      throw Failure(message: "offline selectPolicyMember failed: \(selectedOffline)")
+    }
+    do {
+      _ = try await messenger.call("checkPolicyGroup", arguments: [
+        "id": groupID, "url": "https://evil.example/",
+      ])
+      throw Failure(message: "checkPolicyGroup accepted caller url")
+    } catch {
+      guard messenger.lastError?.code == "policy_invalid" else {
+        throw Failure(message: "checkPolicyGroup url rejection gave \(messenger.lastError?.code ?? "nil")")
+      }
+    }
+    do {
+      _ = try await messenger.call("confirmRoutingTarget", arguments: [
+        "locator": ["kind": "groupMember", "groupId": groupID, "memberId": "m-a"],
+        "candidateServer": ["subscriptionId": subID, "nodeId": nodeA],
+        "candidateIdentityDigest": String(repeating: "a", count: 64),
+        "expectedRevision": 0,
+        "decision": ["kind": "acceptCandidate"],
+      ])
+      throw Failure(message: "stale confirmRoutingTarget succeeded")
+    } catch {
+      guard messenger.lastError?.code == "policy_revision_conflict" else {
+        throw Failure(message: "stale confirmRoutingTarget gave \(messenger.lastError?.code ?? "nil")")
+      }
+    }
+    print("PASS macOS PR 35E channel parity: groups CRUD/show/impact, validate, catalog explain/path guard, safe export, and live/confirm guards")
   }
 }
 

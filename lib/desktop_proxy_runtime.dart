@@ -12,35 +12,108 @@ extension _ProxyRuntime on DesktopProxy {
       if (_disposed) throw desktopError('cancelled');
       if (_storageLost) throw desktopError('storage_unavailable');
       if (_state != 'connected') {
-        return {'active': false, 'groups': const <Object?>[]};
+        return {
+          'active': false,
+          'unknown': false,
+          'stale': false,
+          'usingPreviousConfig': false,
+          'runningSnapshotDiverged': false,
+          'catalogRevision': _catalog!.revision,
+          'groups': const <Object?>[],
+        };
       }
       if (_runningPolicyManifest != null && _coreSessionId != null) {
         try {
           final live = await _readPolicyGroupsLive();
+          final translated = _translatePolicyGroupsSnapshot(live);
+          final decoded = LivePolicyGroupsSnapshot.decode(translated);
+          if (decoded.isUnknown) {
+            return {
+              'active': true,
+              'unknown': true,
+              'stale': false,
+              'error': decoded.errorCode ?? 'policy_invalid',
+              'usingPreviousConfig': _runningSnapshotDiverged,
+              'runningSnapshotDiverged': _runningSnapshotDiverged,
+              'catalogRevision': _catalog!.revision,
+              'groups': const <Object?>[],
+            };
+          }
           _policyGroupsSnapshot = live;
-          return _translatePolicyGroupsSnapshot(live);
+          return {
+            ...translated,
+            'unknown': false,
+            'stale': _runningSnapshotDiverged,
+            'usingPreviousConfig': _runningSnapshotDiverged,
+            'runningSnapshotDiverged': _runningSnapshotDiverged,
+            'catalogRevision': _catalog!.revision,
+          };
         } on PlatformException catch (error) {
           if (error.code == 'policy_session_changed') {
-            return {'active': false, 'groups': const <Object?>[]};
+            return {
+              'active': false,
+              'unknown': false,
+              'stale': false,
+              'groups': const <Object?>[],
+            };
+          }
+          if (_policyGroupsSnapshot case final cached?) {
+            return {
+              ..._translatePolicyGroupsSnapshot(cached),
+              'unknown': false,
+              'stale': true,
+              'error': error.code,
+              'usingPreviousConfig': _runningSnapshotDiverged,
+              'runningSnapshotDiverged': _runningSnapshotDiverged,
+              'catalogRevision': _catalog!.revision,
+            };
           }
           rethrow;
         }
       }
       if (_policyGroupsSnapshot case final cached?) {
-        return _translatePolicyGroupsSnapshot(cached);
+        return {
+          ..._translatePolicyGroupsSnapshot(cached),
+          'unknown': false,
+          'stale': _runningSnapshotDiverged,
+          'usingPreviousConfig': _runningSnapshotDiverged,
+          'runningSnapshotDiverged': _runningSnapshotDiverged,
+          'catalogRevision': _catalog!.revision,
+        };
       }
-      return {'active': false, 'groups': const <Object?>[]};
+      return {
+        'active': false,
+        'unknown': false,
+        'stale': false,
+        'usingPreviousConfig': _runningSnapshotDiverged,
+        'runningSnapshotDiverged': _runningSnapshotDiverged,
+        'catalogRevision': _catalog!.revision,
+        'groups': const <Object?>[],
+      };
     }
     if (method == 'checkPolicyGroup') {
       if (_disconnecting != null) throw desktopError('busy');
       await _initialize();
       if (_disposed) throw desktopError('cancelled');
       if (_storageLost) throw desktopError('storage_unavailable');
+      const allowedCheckKeys = {
+        'id',
+        'groupId',
+        'session',
+        'revision',
+        'expectedRevision',
+        'expectedGroupGeneration',
+      };
       if (arguments != null &&
-          (arguments.containsKey('url') || arguments.containsKey('target'))) {
+          arguments.keys.any((key) => !allowedCheckKeys.contains(key))) {
         throw desktopError('policy_invalid');
       }
-      final groupId = arguments?['id'];
+      final rawId = arguments?['id'];
+      final rawGroupId = arguments?['groupId'];
+      if (rawId != null && rawGroupId != null && rawId != rawGroupId) {
+        throw desktopError('policy_invalid');
+      }
+      final groupId = rawId ?? rawGroupId;
       if (groupId is! String || groupId.isEmpty) {
         throw desktopError('policy_invalid');
       }
@@ -59,10 +132,18 @@ extension _ProxyRuntime on DesktopProxy {
       if (info.strategy != 'fallback' && info.strategy != 'url-test') {
         throw desktopError('policy_strategy_unsupported');
       }
-      final expectedRev = arguments?['expectedRevision'];
-      if (expectedRev != null && (expectedRev is! int || expectedRev < 0)) {
+      final revA = arguments?['expectedRevision'];
+      final revB = arguments?['revision'];
+      if (revA != null && (revA is! int || revA < 0)) {
         throw desktopError('policy_invalid');
       }
+      if (revB != null && (revB is! int || revB < 0)) {
+        throw desktopError('policy_invalid');
+      }
+      if (revA != null && revB != null && revA != revB) {
+        throw desktopError('policy_invalid');
+      }
+      final expectedRev = revA ?? revB;
       final expectedGen = arguments?['expectedGroupGeneration'];
       if (expectedGen != null && (expectedGen is! int || expectedGen < 0)) {
         throw desktopError('policy_invalid');
