@@ -6,6 +6,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
@@ -30,6 +31,7 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -40,6 +42,9 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -258,7 +263,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
 /** The toolbar of the Routing tab: Import, a refresh of the shown profile's routing data and the menu of what else can be
  *  done to it. Without a shown profile, New profile in the menu's place. */
 @Composable fun RoutingActions(catalog: Catalog, viewed: String, view: (String) -> Unit, busy: Boolean, expanded: Boolean, activity: MainActivity,
-    navigate: (String, String) -> Unit, confirm: (String, String, String, () -> Unit) -> Unit) {
+    navigate: (String, String) -> Unit, onShowConnections: () -> Unit = {}, confirm: (String, String, String, () -> Unit) -> Unit) {
     val state = remember(catalog, viewed) { RoutingShown(catalog, viewed) }
     val shown = state.shown
     if (shown == null) {
@@ -271,6 +276,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     }
     val id = shown.string("id")
     var open by remember { mutableStateOf(false) }
+    var exportAction by rememberSaveable(id) { mutableStateOf<String?>(null) }
     IconButton({ activity.run("refreshRouting", obj("id" to id)) }, enabled = !busy, colors = actionIconColors()) { RouteIcon("refresh", tr(R.string.refresh_routing_data)) }
     Box {
         IconButton({ open = true }, Modifier.testTag("routing-actions"), colors = actionIconColors()) { RouteIcon("more", tr(R.string.actions_for, shown.string("name"))) }
@@ -278,6 +284,10 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
             @Composable fun Item(label: String, color: Color = Color.Unspecified, action: () -> Unit) =
                 DropdownMenuItem({ Text(label, color = if (busy) Color.Unspecified else color) }, { open = false; action() }, enabled = !busy)
             Item(tr(R.string.edit_routing_and_dns)) { navigate("route", id) }
+            if (catalog.policyGroups.isNotEmpty() || PolicyRouting.isPolicyActive(shown)) {
+                Item(tr(R.string.policy_server_groups)) { navigate("policyGroups", "") }
+            }
+            Item(tr(R.string.recent_connections)) { onShowConnections() }
             Item(tr(R.string.edit_json)) { navigate("routeJSON", id) }
             Item(tr(R.string.profile_details)) { navigate("routeDetail", id) }
             val subscriptionId = state.subscriptionId
@@ -288,8 +298,10 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
                 }
             }
             HorizontalDivider()
-            Item(tr(R.string.share_routing_profile)) { activity.run("exportRouting", obj("id" to id)) { activity.shareText(it.getString("text")) } }
-            Item(tr(R.string.export_json)) { activity.run("exportRouting", obj("id" to id)) { activity.save(it.getString("text"), "elarni-routing.json") } }
+            Item(tr(R.string.share_routing_profile)) { exportAction = "share" }
+            Item(tr(R.string.policy_copy_portable_json)) { exportAction = "copy" }
+            Item(tr(R.string.policy_share_qr_code)) { exportAction = "qr" }
+            Item(tr(R.string.export_json)) { exportAction = "save" }
             Item(tr(R.string.duplicate)) {
                 val before = catalog.routes.map { it.string("id") }.toSet()
                 // The copy is shown, as on the desktop.
@@ -313,6 +325,9 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
             }
         }
     }
+    exportAction?.let { action ->
+        SafeRoutingExportDialog(id, action, busy, activity) { exportAction = null }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -326,11 +341,29 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     tunnelOpen: Boolean = false,
     tunnelKeepDiscovery: Boolean = false,
     lockdown: Boolean = false,
+    appState: AppState = AppState(catalog.data),
+    showConnections: Boolean = false,
+    onShowConnections: () -> Unit = {},
+    onDismissConnections: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val state = remember(catalog, viewed) { RoutingShown(catalog, viewed) }
     val settings = catalog.settings
-    val apps = remember(settings) { PathApps.of(settings) }
+    val listedProcesses = remember(settings) { settings.strings("perAppProcesses") }
+    // The listed apps' names and UIDs, so shared-UID targets match Catalog.perAppTargets compilation.
+    val appInfo by produceState(emptyMap<String, Pair<String, Int?>>(), listedProcesses) {
+        value = withContext(Dispatchers.IO) {
+            val manager = context.packageManager
+            listedProcesses.associateWith { name ->
+                val info = runCatching { manager.getApplicationInfo(name, 0) }.getOrNull()
+                val display = info?.let { runCatching { manager.getApplicationLabel(it).toString() }.getOrNull() }?.takeIf(String::isNotBlank) ?: name
+                display to info?.uid
+            }
+        }
+    }
+    val appUids = remember(appInfo) { appInfo.mapNotNull { (pkg, pair) -> pair.second?.let { pkg to it } }.toMap() }
+    val apps = remember(settings, appUids) { PathApps.of(settings, appUids) }
+    fun label(app: String) = appInfo[app]?.first ?: app
     val node = catalog.nodeOrNull(catalog.selected)
     val udp = node?.let(::serverCarriesUdp) ?: true
     // A full Xray configuration with its own rules or multi-outbound/direct graph decides any
@@ -343,68 +376,186 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     val shown = state.shown
     val active = state.active
     val profileText = remember(active) { active?.mapObject("profile")?.toString() }
+    val policyText = remember(active) { active?.optJSONObject("policy")?.toString() }
+    val connected = appState.connection == "connected"
+    val policyHealth = remember(catalog) { PolicyRouting.summarizePolicyHealth(catalog) }
+    val usePolicyExplain = active != null && (PolicyRouting.isPolicyActive(active) || catalog.policyGroups.isNotEmpty() || appState.isPolicySession)
+    val liveSnapshot = remember(
+        appState.policyGroupsSnapshot, connected, appState.isPolicySession, catalog.revision,
+        appState.runningCatalogRevision, appState.installedPolicyRevision, appState.usingPreviousConfig, appState.policySnapshotError,
+    ) {
+        PolicyLiveSnapshot.parse(
+            raw = appState.policyGroupsSnapshot,
+            connected = connected,
+            expectPolicySession = appState.isPolicySession,
+            catalogRevision = catalog.revision,
+            runningCatalogRevision = appState.runningCatalogRevision,
+            installedPolicyRevision = appState.installedPolicyRevision,
+            usingPreviousConfig = appState.usingPreviousConfig,
+            snapshotError = appState.policySnapshotError,
+        )
+    }
+    val revisionDiverged = connected && appState.runningCatalogRevision > 0L && appState.pendingCatalogRevision > appState.runningCatalogRevision
+    val revLabels = remember(liveSnapshot?.revision, liveSnapshot?.policySequence, catalog.revision, connected) {
+        activity.repository.revisionLabelsSnapshot()
+    }
 
-    // The shown profile's overview, read off the main thread from its full geofiles.
-    val overviewKey = active?.let { listOf(it.string("id"), profileText, it.string("assetRevision"), it.string("originalAssetRevision"), udp) }
-    var loaded by remember { mutableStateOf<Pair<Any?, PathOverview?>?>(null) }
+    // The shown profile's overview, read off the main thread from its full geofiles (v2 when policy-aware, v1 when pure legacy).
+    val overviewKey = active?.let {
+        listOf(
+            it.string("id"), profileText, policyText, it.string("assetRevision"), it.string("originalAssetRevision"),
+            udp, usePolicyExplain, catalog.revision, !state.viewing,
+            if (!state.viewing) liveSnapshot?.policySequence else null,
+            if (!state.viewing) liveSnapshot?.stale else null,
+            if (!state.viewing) liveSnapshot?.unknown else null,
+            appState.usingPreviousConfig,
+            catalog.policyGroups.toString(),
+        )
+    }
+    var loadedLegacy by remember { mutableStateOf<Pair<Any?, Pair<PathOverview?, String?>>?>(null) }
+    var loadedPolicy by remember { mutableStateOf<Pair<Any?, RoutingExplainResult<PolicyPathOverview>>?>(null) }
     LaunchedEffect(overviewKey) {
         if (active == null || profileText == null) return@LaunchedEffect
-        val value = withContext(Dispatchers.IO) {
-            runCatching {
-                val files = RoutingAssets(context).originals(active)
-                RoutingExplain.overview(RoutingExplain.overviewRequest(profileText, files, udp)) { Native.domain("routingOverview", it) }
-            }.getOrNull()
+        if (usePolicyExplain) {
+            val result = withContext(Dispatchers.IO) {
+                val files = runCatching { RoutingAssets(context).originals(active) }.getOrDefault(JSONObject())
+                val req = RoutingExplain.policyOverviewRequest(
+                    catalog = catalog,
+                    route = active,
+                    files = files,
+                    node = node,
+                    serverRouting = serverRouting,
+                    serverCarriesUdp = udp,
+                    systemDnsUnavailable = false,
+                    liveSnapshot = if (!state.viewing) liveSnapshot else null,
+                    usingPreviousConfig = appState.usingPreviousConfig,
+                    includeRuntime = !state.viewing,
+                    revisionLabels = revLabels,
+                )
+                RoutingExplain.policyOverviewResult(req) { Native.domain("routingOverview", it) }
+            }
+            loadedPolicy = overviewKey to result
+        } else {
+            val outcome = withContext(Dispatchers.IO) {
+                val files = runCatching { RoutingAssets(context).originals(active) }.getOrDefault(JSONObject())
+                try {
+                    RoutingExplain.overview(RoutingExplain.overviewRequest(profileText, files, udp)) { Native.domain("routingOverview", it) } to null
+                } catch (err: AppFailure) {
+                    null to err.code
+                }
+            }
+            loadedLegacy = overviewKey to outcome
         }
-        loaded = overviewKey to value
     }
-    val ready = loaded?.takeIf { it.first == overviewKey && active != null }
-    val overview = ready?.second
-    val unreadable = ready != null && overview == null
+    val policyReady = loadedPolicy?.takeIf { it.first == overviewKey && active != null && usePolicyExplain }
+    val policyOverview = (policyReady?.second as? RoutingExplainResult.Ok)?.value
+    val policyOverviewError = (policyReady?.second as? RoutingExplainResult.Error)?.code
+    val legacyReady = loadedLegacy?.takeIf { it.first == overviewKey && active != null && !usePolicyExplain }
+    val overview = legacyReady?.second?.first
+    val legacyError = legacyReady?.second?.second
+    val unreadable = (!usePolicyExplain && legacyReady != null && overview == null && legacyError == null)
+    val overviewError = policyOverviewError ?: legacyError
+
+    // Direct provenance via Rust directSources (for the active assigned profile of the selected server).
+    // Uses the shared content-bearing key so legacy v1 (revision == 0) profile/fallback edits recompute immediately.
+    val directSourcesKey = if (!state.viewing && node != null) {
+        RoutingExplain.directSourcesCacheKey(catalog, node, state.assigned, settings, liveSnapshot, strictKillSwitch = false)
+    } else null
+    val directSourcesResult by produceState<RoutingExplainResult<List<DirectSourceView>>?>(null, directSourcesKey) {
+        value = if (directSourcesKey == null) null else activity.repository.directSources(strictKillSwitch = false)
+    }
 
     // Each profile's rule count for the picker, read without its files: the count does not need them.
-    val routesKey = catalog.routes.map { it.string("id") to it.mapObject("profile").toString() }
-    val counts by produceState(emptyMap<String, Int>(), routesKey) {
+    val routesKey = catalog.routes.map { Triple(it.string("id"), it.mapObject("profile").toString(), it.optJSONObject("policy")?.toString()) }
+    val counts by produceState(emptyMap<String, Int>(), routesKey, catalog.policyGroups.toString()) {
         value = withContext(Dispatchers.IO) {
-            routesKey.mapNotNull { (id, text) ->
-                runCatching { RoutingExplain.overview(RoutingExplain.overviewRequest(text, JSONObject(), true)) { Native.domain("routingOverview", it) } }.getOrNull()?.let { id to it.ruleCount }
+            catalog.routes.mapNotNull { route ->
+                val id = route.string("id")
+                val count = if (PolicyRouting.isPolicyActive(route)) {
+                    val req = RoutingExplain.policyOverviewRequest(catalog, route, JSONObject(), node, serverRouting, true, includeRuntime = false)
+                    (RoutingExplain.policyOverviewResult(req) { Native.domain("routingOverview", it) } as? RoutingExplainResult.Ok)?.value?.ruleCount
+                } else {
+                    runCatching { RoutingExplain.overview(RoutingExplain.overviewRequest(route.mapObject("profile").toString(), JSONObject(), true)) { Native.domain("routingOverview", it) } }.getOrNull()?.ruleCount
+                }
+                count?.let { id to it }
             }.toMap()
         }
     }
-    // The listed apps' names, as the per-app editor shows them.
-    val labels by produceState(emptyMap<String, String>(), apps.processes) {
-        value = withContext(Dispatchers.IO) {
-            val manager = context.packageManager
-            apps.processes.associateWith { name -> runCatching { manager.getApplicationLabel(manager.getApplicationInfo(name, 0)).toString() }.getOrNull()?.takeIf(String::isNotBlank) ?: name }
-        }
-    }
-    fun label(app: String) = labels[app] ?: app
 
     var query by rememberSaveable { mutableStateOf("") }
-    val named = { word: String -> RoutingPathCheck.namedRule(overview, word, ::ruleName, ::listName) }
-    val first = RoutingPathCheck.find(query, apps, ::label, named, null)
+    var picking by rememberSaveable { mutableStateOf(false) }
+    var liveGroupSheetId by rememberSaveable { mutableStateOf<String?>(null) }
+
     val keepDiscovery = RoutingExplain.keepDiscovery(
         tunnelOpen = tunnelOpen,
         tunnelKeepDiscovery = tunnelKeepDiscovery,
         lockdown = lockdown,
     )
     val routes = RoutingExplain.routes(settings, lockdown = keepDiscovery)
-    val checkKey = if (first?.pending == true) listOf(query.trim(), overviewKey, unreadable, routes?.toString()) else null
-    var checked by remember { mutableStateOf<Pair<Any?, PathCheck>?>(null) }
+
+    val namedLegacy = { word: String -> RoutingPathCheck.namedRule(overview, word, ::ruleName, ::listName) }
+    val namedPolicy = { word: String -> RoutingPathCheck.namedPolicyRule(policyOverview, word, { ruleName(it.asPathRule()) }, ::listName) }
+    val firstLegacy = if (!usePolicyExplain) RoutingPathCheck.find(query, apps, ::label, namedLegacy, null) else null
+    val firstPolicy = if (usePolicyExplain) RoutingPathCheck.findPolicy(query, apps, ::label, namedPolicy, null, overviewError = overviewError) else null
+    val needsCheck = if (overviewError != null || unreadable) false else if (usePolicyExplain) firstPolicy?.pending == true else firstLegacy?.pending == true
+    val checkKey = if (needsCheck) listOf(query.trim(), overviewKey, routes?.toString(), usePolicyExplain) else null
+
+    var checkedLegacy by remember { mutableStateOf<Pair<Any?, Pair<PathCheck?, String?>>?>(null) }
+    var checkedPolicy by remember { mutableStateOf<Pair<Any?, RoutingExplainResult<PolicyPathCheck>>?>(null) }
     LaunchedEffect(checkKey) {
         if (checkKey == null) return@LaunchedEffect
         // Typing settles before the lists are read.
         delay(150)
-        val result = withContext(Dispatchers.IO) {
-            runCatching {
-                val files = active?.let { RoutingAssets(context).originals(it) } ?: JSONObject()
-                RoutingExplain.check(RoutingExplain.checkRequest(profileText?.takeIf { !unreadable }, files, query.trim(), routes)) { Native.domain("routingCheck", it) }
-            }.getOrNull()
+        if (usePolicyExplain) {
+            val result = withContext(Dispatchers.IO) {
+                val files = runCatching { RoutingAssets(context).originals(active) }.getOrDefault(JSONObject())
+                val req = RoutingExplain.policyCheckRequest(
+                    catalog = catalog,
+                    route = active,
+                    files = files,
+                    target = query.trim(),
+                    routes = routes,
+                    node = node,
+                    serverRouting = serverRouting,
+                    serverCarriesUdp = udp,
+                    systemDnsUnavailable = false,
+                    liveSnapshot = if (!state.viewing) liveSnapshot else null,
+                    usingPreviousConfig = appState.usingPreviousConfig,
+                    includeRuntime = !state.viewing,
+                    revisionLabels = revLabels,
+                )
+                RoutingExplain.policyCheckResult(req) { Native.domain("routingCheck", it) }
+            }
+            checkedPolicy = checkKey to result
+        } else {
+            val result = withContext(Dispatchers.IO) {
+                val files = active?.let { runCatching { RoutingAssets(context).originals(it) }.getOrDefault(JSONObject()) } ?: JSONObject()
+                try {
+                    (RoutingExplain.check(RoutingExplain.checkRequest(profileText, files, query.trim(), routes)) { Native.domain("routingCheck", it) }
+                        ?: PathCheck(null, null, false, null, null, emptyList(), null)) to null
+                } catch (err: AppFailure) {
+                    null to err.code
+                }
+            }
+            checkedLegacy = checkKey to result
         }
-        checked = checkKey to (result ?: PathCheck(null, null, false, null, null, emptyList(), null))
     }
-    val found = RoutingPathCheck.find(query, apps, ::label, named, checked?.takeIf { it.first == checkKey }?.second)
-    val step = found?.step
-    val marked = found?.marked
+
+    val legacyCheckPair = checkedLegacy?.takeIf { it.first == checkKey }?.second
+    val policyCheckOutcome = checkedPolicy?.takeIf { it.first == checkKey }?.second
+    val effectiveLegacyCheckError = RoutingPathCheck.effectiveCheckError(overviewError, legacyCheckPair?.second, profileUnreadable = unreadable)
+    val foundLegacy = if (!usePolicyExplain) RoutingPathCheck.find(query, apps, ::label, namedLegacy, if (effectiveLegacyCheckError == null) legacyCheckPair?.first else null) else null
+    val displayLegacyCheckError = if (foundLegacy != null && foundLegacy.step != 2 && !foundLegacy.word) effectiveLegacyCheckError else null
+    val foundPolicy = if (usePolicyExplain) RoutingPathCheck.findPolicy(
+        query, apps, ::label, namedPolicy,
+        check = (policyCheckOutcome as? RoutingExplainResult.Ok)?.value,
+        checkError = (policyCheckOutcome as? RoutingExplainResult.Error)?.code,
+        overviewError = overviewError,
+    ) else null
+
+    val step = if (usePolicyExplain) foundPolicy?.step else foundLegacy?.step
+    val foundApp = if (usePolicyExplain) foundPolicy?.app else foundLegacy?.app
+    val markedLegacy = foundLegacy?.marked
     val fallback = if (overview == null || overview.proxyFallback) PathAction.Proxy else PathAction.Direct
     val servers = remember(catalog) { serverNames(catalog.targetServerList) }
     fun targetLabel(target: String) = when {
@@ -417,15 +568,38 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
         "direct" -> Outcome(PathAction.Direct); "block" -> Outcome(PathAction.Block)
         else -> PathTag(targetLabel(target), outcomeColors(PathAction.Proxy), "lock")
     }
-    var picking by rememberSaveable { mutableStateOf(false) }
 
     val noProfiles = catalog.routes.isEmpty()
     val profileInactive = active == null
     val tunOff = !apps.tun
+    val activeGroupsForCard = remember(policyOverview, catalog.policyGroups, liveSnapshot, state.viewing) {
+        val referencedIds = policyOverview?.referencedGroups()?.mapNotNull { it.groupId }?.toSet().orEmpty()
+        val liveIds = if (!state.viewing) liveSnapshot?.groups?.mapNotNull { it.groupId }?.toSet().orEmpty() else emptySet()
+        val ids = (referencedIds + liveIds)
+        catalog.policyGroups.filter { it.string("id") in ids }.ifEmpty {
+            if (!state.viewing && liveSnapshot != null) catalog.policyGroups else emptyList()
+        }
+    }
+
     LazyColumn(state = tabListState(), contentPadding = PaddingValues(top = 4.dp, bottom = 32.dp)) {
         item(key = "check") {
             Box(Modifier.alpha(if (noProfiles && query.isEmpty()) FADED else 1f)) {
-                CheckField(query, { query = it }, found, overview, apps, ::label, { TargetTag(it) }, serverRouting, fallback, settings.optBoolean("useDNSFromJSON", true))
+                if (usePolicyExplain) {
+                    PolicyCheckField(
+                        query = query,
+                        change = { query = it },
+                        found = foundPolicy,
+                        overview = policyOverview,
+                        apps = apps,
+                        label = ::label,
+                        targetTag = { TargetTag(it) },
+                        profileDns = settings.optBoolean("useDNSFromJSON", true) && settings.optString("profileDNSMode") != "custom",
+                        onOpenGroup = { liveGroupSheetId = it },
+                    )
+                } else {
+                    CheckField(query, { query = it }, foundLegacy, overview, apps, ::label, { TargetTag(it) }, serverRouting, fallback,
+                        settings.optBoolean("useDNSFromJSON", true), checkError = displayLegacyCheckError)
+                }
             }
         }
         item(key = "profile") {
@@ -442,7 +616,47 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
                         // A turned-off profile would run for no one: enable and assign atomically.
                         activity.run("assignRouting", obj("id" to source, "routeId" to id, "enable" to !shown.optBoolean("enabled", true))) { view("") }
                     }
+                    if (!state.viewing && (appState.usingPreviousConfig || policyHealth.hasIssues)) {
+                        PolicyRepairBanner(appState.usingPreviousConfig, policyHealth.affectedCount.coerceAtLeast(1), Modifier.padding(horizontal = 16.dp)) { navigate("policyRepair", "") }
+                    }
+                    if (!state.viewing && (liveSnapshot?.stale == true || revisionDiverged)) {
+                        PolicyStaleBanner(
+                            runningRevision = appState.runningCatalogRevision,
+                            pendingRevision = appState.pendingCatalogRevision,
+                            busy = busy,
+                            onRefresh = { activity.run("readPolicyGroups") },
+                            onRepair = { navigate("policyRepair", "") },
+                        )
+                    }
+                    if (!state.viewing && liveSnapshot?.unknown == true) {
+                        PolicyUnknownLiveBanner(
+                            errorCode = liveSnapshot.errorCode,
+                            busy = busy,
+                            onRefresh = { activity.run("readPolicyGroups") },
+                        )
+                    }
                 }
+            }
+        }
+        if (activeGroupsForCard.isNotEmpty()) {
+            item(key = "live-groups") {
+                LivePolicyGroupsSection(
+                    catalog = catalog,
+                    groups = activeGroupsForCard,
+                    liveSnapshot = if (!state.viewing) liveSnapshot else null,
+                    vpnConnected = connected,
+                    viewingPreview = state.viewing,
+                    usingPreviousConfig = appState.usingPreviousConfig,
+                    revisionLabels = revLabels,
+                    busy = busy,
+                    onOpenSwitch = { liveGroupSheetId = it },
+                    onCheckGroup = { gid ->
+                        PolicyLiveSelectionGuard.buildCheckCommandArgs(connected, state.viewing, liveSnapshot, gid, appState.usingPreviousConfig)
+                            ?.let { activity.run("checkPolicyGroup", it) }
+                    },
+                    onEditGroup = { navigate("policyGroup", it) },
+                    onOpenConnections = if (connected) onShowConnections else null,
+                )
             }
         }
         item(key = "network") {
@@ -454,7 +668,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
         item(key = "apps") {
             val scheme = MaterialTheme.colorScheme
             // The app the check names is marked in it.
-            PathStep(2, tr(R.string.routing_step_apps), "routing-step-apps", stop = step == 2, dim = if (step != null) step != 2 && found.app == null else noProfiles || tunOff,
+            PathStep(2, tr(R.string.routing_step_apps), "routing-step-apps", stop = step == 2, dim = if (step != null) step != 2 && foundApp == null else noProfiles || tunOff,
                 badge = if (!appList) null else {{
                     PathTag("${tr(if (apps.mode == "bypass") R.string.per_app_bypass_selected else R.string.per_app_only_selected)} · ${formatted(apps.processes.size)}",
                         scheme.primary.copy(alpha = 0.16f) to scheme.primary, modifier = Modifier.testTag("routing-apps-mode"))
@@ -464,13 +678,13 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
                     !apps.tun -> Subtle(tr(R.string.per_app_turn_on_system_vpn_first))
                     !apps.listed -> Subtle(tr(R.string.per_app_all_follow_rules))
                     else -> {
-                        val others = step == 2 && found.app == null
+                        val others = step == 2 && foundApp == null
                         val neutral = scheme.surfaceContainerHighest to scheme.onSurface
                         // One lane per target; the last one holds the apps outside the list.
                         apps.lanes().forEachIndexed { index, lane ->
                             if (index > 0) HorizontalDivider(color = scheme.outlineVariant)
                             Lane({ if (lane.target == "routing") PathTag(tr(R.string.routing_by_rules), neutral) else TargetTag(lane.target) },
-                                lane.apps.map { ChipSpec("app:$it", label(it), ring = it == found?.app) } +
+                                lane.apps.map { ChipSpec("app:$it", label(it), ring = it == foundApp) } +
                                     listOfNotNull(if (lane.others) ChipSpec("other-apps", tr(R.string.all_other_apps), ring = others, tail = true) else null),
                                 dim = false, testTag = "routing-lane-apps-$index", tagMax = 160.dp) { trPlural(R.plurals.routing_more_apps, it, it) }
                         }
@@ -504,13 +718,25 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
                 subtitle = state.subscriptionName?.takeIf { !state.viewing }?.let { tr(R.string.routing_for_subscription, it) },
                 // A profile that is off opens too: it is edited before it is turned on.
                 onClick = shown?.takeIf { !busy }?.let { { navigate("route", it.string("id")) } }) {
-                Rules(state, overview, unreadable, if (step == 3) marked else null)
+                if (overviewError != null) {
+                    OverviewErrorBox(overviewError)
+                } else if (usePolicyExplain) {
+                    PolicyRules(state, policyOverview, if (step == 3) foundPolicy?.markedRuleId else null, if (step == 3) foundPolicy?.markedMatcher else null,
+                        onOpenGroup = { liveGroupSheetId = it })
+                } else {
+                    Rules(state, overview, unreadable, if (step == 3) markedLegacy else null)
+                }
             }
         }
         item(key = "other") {
             PathStep(4, tr(R.string.routing_step_other), "routing-step-other", stop = step == 4, dim = if (step != null) step != 4 else profileInactive, trailing = {
-                if (serverRouting && fallback == PathAction.Proxy) PathTag(tr(R.string.routing_server_rules), MaterialTheme.colorScheme.surfaceContainerHighest to MaterialTheme.colorScheme.onSurface)
-                else Outcome(fallback)
+                if (usePolicyExplain && policyOverview != null) {
+                    ExplainTargetTag(policyOverview.fallback)
+                } else if (serverRouting && fallback == PathAction.Proxy) {
+                    PathTag(tr(R.string.routing_server_rules), MaterialTheme.colorScheme.surfaceContainerHighest to MaterialTheme.colorScheme.onSurface)
+                } else {
+                    Outcome(fallback)
+                }
             })
         }
         item(key = "dns") {
@@ -522,7 +748,11 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
                 if (custom) {
                     Subtle(tr(R.string.routing_dns_custom))
                     settings.optJSONObject("customDNS")?.let { Text(DnsChoice.customSummary(it), Modifier.testTag("routing-dns-custom-summary"), style = MaterialTheme.typography.bodyMedium) }
-                } else Dns(fromProfile, overview, active != null && ready == null)
+                } else if (usePolicyExplain) {
+                    PolicyDns(fromProfile, policyOverview, policyReady == null)
+                } else {
+                    Dns(fromProfile, overview, active != null && legacyReady == null)
+                }
                 // Always an action: the shown profile's DNS (one that is off is edited without turning it on), and Custom DNS for every server and profile.
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (fromProfile) shown?.let { profile ->
@@ -530,6 +760,12 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
                     }
                     TextButton({ navigate("customDNS", "") }, Modifier.testTag("routing-dns-custom"), enabled = !busy) { Text(tr(R.string.custom_dns)) }
                 }
+            }
+        }
+        val ds = directSourcesResult
+        if (ds != null && (ds is RoutingExplainResult.Error || (ds as? RoutingExplainResult.Ok)?.value?.isNotEmpty() == true)) {
+            item(key = "direct-provenance") {
+                DirectProvenanceStep(ds, lockdown)
             }
         }
     }
@@ -542,11 +778,54 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
         }
         ProfileSheet(catalog, state, counts, busy, { id -> picking = false; view(if (id == state.assignedId) "" else id) }, unassign) { picking = false; navigate("route", "") }
     }
+    liveGroupSheetId?.let { gid ->
+        val groupObj = catalog.policyGroups.firstOrNull { it.string("id") == gid }
+        if (groupObj == null) {
+            liveGroupSheetId = null
+        } else {
+            LiveGroupControlSheet(
+                catalog = catalog,
+                group = groupObj,
+                liveSnapshot = if (!state.viewing) liveSnapshot else null,
+                vpnConnected = connected,
+                viewingPreview = state.viewing,
+                usingPreviousConfig = appState.usingPreviousConfig,
+                revisionLabels = revLabels,
+                busy = busy,
+                onDismiss = { liveGroupSheetId = null },
+                onSelectMember = { memberId ->
+                    val args = PolicyLiveSelectionGuard.buildSelectCommandArgs(
+                        vpnConnected = connected,
+                        viewingPreview = state.viewing,
+                        liveSnapshot = liveSnapshot,
+                        groupId = gid,
+                        memberId = memberId,
+                        usingPreviousConfig = appState.usingPreviousConfig,
+                    ) ?: return@LiveGroupControlSheet
+                    activity.run("selectPolicyMember", args) { liveGroupSheetId = null }
+                },
+                onCheckGroup = {
+                    val args = PolicyLiveSelectionGuard.buildCheckCommandArgs(
+                        vpnConnected = connected,
+                        viewingPreview = state.viewing,
+                        liveSnapshot = liveSnapshot,
+                        groupId = gid,
+                        usingPreviousConfig = appState.usingPreviousConfig,
+                    ) ?: return@LiveGroupControlSheet
+                    activity.run("checkPolicyGroup", args)
+                },
+                onEditGroup = { liveGroupSheetId = null; navigate("policyGroup", gid) },
+            )
+        }
+    }
+    if (showConnections) {
+        RoutingConnectionsSheet(catalog, activity, onDismissConnections)
+    }
 }
 
 /** The field above the path that checks a site, an address or an app, and the one answer: where the path stops. */
 @Composable private fun CheckField(query: String, change: (String) -> Unit, found: PathFound?, overview: PathOverview?, apps: PathApps, label: (String) -> String,
-    targetTag: @Composable (String) -> Unit, serverRouting: Boolean, fallback: PathAction, profileDns: Boolean) {
+    targetTag: @Composable (String) -> Unit, serverRouting: Boolean, fallback: PathAction, profileDns: Boolean, checkError: String? = null) {
     val scheme = MaterialTheme.colorScheme
     val hint = tr(R.string.routing_check_hint_apps)
     Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -580,9 +859,11 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
             if (app != null && !apps.tun) Line(tr(R.string.check_app_off, label(app), tr(R.string.system_vpn)))
             val site = found.check
             // The check gives one answer with one tag: where the path stops.
+            // Explicit Per-App step-2 targets do not depend on profile rules and always precede overview/site errors.
             when {
                 found.step == 2 -> if (app == null) Stops(2, { targetTag("direct") }, tr(R.string.check_not_listed_own, text))
                     else Stops(2, { targetTag(apps.target(app)) }, tr(R.string.check_app_listed, label(app)))
+                checkError != null -> Text(errorMessage(checkError), Modifier.testTag("routing-check-error"), style = MaterialTheme.typography.bodyMedium, color = Palette.danger.current)
                 found.named != null -> Stops(3, { OutcomeOrServer(found.named.action) }, name(found.named.rule) + ".", lead = tr(R.string.check_named_rule, 3))
                 site != null && found.siteStep == 1 -> Stops(1, null, tr(R.string.check_outside_vpn))
                 site != null -> {
@@ -889,4 +1170,765 @@ internal fun checkDnsText(dns: PathDnsCheck, view: PathDns?): String {
         }
     }
     Fact(tr(R.string.routing_dns_fake), "routing-dns-fake") { Text(tr(if (dns.fakeDns) R.string.on else R.string.off), style = MaterialTheme.typography.bodyMedium) }
+}
+
+// --- PR 35D · Policy v2 Overview, Check a site, live server group controls, Direct provenance & historical exits ---
+
+internal fun policyLiveStateLabel(state: String): String = when (state) {
+    "ready" -> tr(R.string.policy_state_ready)
+    "degraded" -> tr(R.string.policy_state_degraded)
+    "blocked" -> tr(R.string.policy_state_blocked)
+    "checking", "probing" -> tr(R.string.policy_state_checking)
+    "inactive" -> tr(R.string.policy_state_inactive)
+    else -> tr(R.string.policy_state_unknown)
+}
+
+internal fun policyMemberStateLabel(state: String): String = when (state) {
+    "active" -> tr(R.string.policy_member_state_active)
+    "available" -> tr(R.string.policy_member_state_available)
+    "probing" -> tr(R.string.policy_member_state_probing)
+    "blocked" -> tr(R.string.policy_member_state_blocked)
+    "unavailable" -> tr(R.string.unavailable)
+    else -> tr(R.string.policy_state_unknown)
+}
+
+internal fun policyReasonLabel(reason: String?): String? = when (reason) {
+    null, "" -> null
+    "missing" -> tr(R.string.policy_unavailable_missing)
+    "identityChanged" -> tr(R.string.policy_unavailable_identity_changed)
+    "unsupportedChain" -> tr(R.string.policy_unavailable_chained)
+    "excluded" -> tr(R.string.policy_unavailable_excluded)
+    "unresolved" -> tr(R.string.policy_reason_unresolved)
+    "not_prepared", "unprepared" -> tr(R.string.policy_reason_not_prepared)
+    "no_members" -> tr(R.string.policy_no_available_servers)
+    "no_selected_member" -> tr(R.string.policy_select_active_member)
+    "stalled", "probe_stalled" -> tr(R.string.policy_reason_stalled)
+    "probe_timeout", "probe_failed" -> tr(R.string.policy_reason_probe_failed)
+    else -> reason.replace('_', ' ')
+}
+
+internal fun formatSampleAge(ageMs: Long): String {
+    val secs = (ageMs / 1000L).coerceAtLeast(0L)
+    return when {
+        secs < 60L -> tr(R.string.policy_age_seconds, secs.toInt())
+        secs < 3600L -> tr(R.string.policy_age_minutes, (secs / 60L).toInt())
+        else -> tr(R.string.policy_age_hours, (secs / 3600L).toInt())
+    }
+}
+
+@Composable private fun liveStateColors(state: String): Pair<Color, Color> = when (state) {
+    "ready", "active", "available" -> Palette.goodBackground.current to Palette.good.current
+    "degraded", "unknown" -> Palette.warningBackground.current to Palette.warning.current
+    "blocked", "unavailable" -> Palette.dangerBackground.current to Palette.danger.current
+    "checking", "probing" -> Palette.infoBackground.current to Palette.info.current
+    else -> MaterialTheme.colorScheme.surfaceContainerHighest to MaterialTheme.colorScheme.onSurfaceVariant
+}
+
+internal fun explainTargetLabel(target: PolicyExplainTarget): String = when (target) {
+    PolicyExplainTarget.Block -> tr(R.string.rule_group_block)
+    PolicyExplainTarget.Direct -> tr(R.string.rule_group_direct)
+    is PolicyExplainTarget.Proxy -> if (target.defaultProxyKind == "providerProfile") {
+        target.label?.let { tr(R.string.policy_provider_routing_named, it) } ?: tr(R.string.routing_server_rules)
+    } else tr(R.string.policy_target_default_proxy)
+    is PolicyExplainTarget.Server -> listOfNotNull(target.label, target.sourceLabel).joinToString(" · ").ifEmpty { tr(R.string.missing_server) }
+    is PolicyExplainTarget.Group -> target.name?.takeIf(String::isNotEmpty) ?: tr(R.string.policy_missing_group)
+    is PolicyExplainTarget.Unavailable -> tr(R.string.policy_traffic_is_blocked)
+}
+
+@Composable private fun ExplainTargetTag(
+    target: PolicyExplainTarget,
+    compact: Boolean = false,
+    onClick: (() -> Unit)? = null,
+) {
+    val colors: Pair<Color, Color> = when (target) {
+        PolicyExplainTarget.Block, is PolicyExplainTarget.Unavailable -> Palette.dangerBackground.current to Palette.danger.current
+        PolicyExplainTarget.Direct -> Palette.infoBackground.current to Palette.info.current
+        is PolicyExplainTarget.Proxy -> if (target.defaultProxyKind == "providerProfile") {
+            MaterialTheme.colorScheme.surfaceContainerHighest to MaterialTheme.colorScheme.onSurface
+        } else Palette.goodBackground.current to Palette.good.current
+        is PolicyExplainTarget.Server -> if (target.blocked || !target.available) Palette.dangerBackground.current to Palette.danger.current
+            else Palette.goodBackground.current to Palette.good.current
+        is PolicyExplainTarget.Group -> when {
+            target.blocked || target.state == "blocked" -> Palette.dangerBackground.current to Palette.danger.current
+            target.state == "degraded" -> Palette.warningBackground.current to Palette.warning.current
+            target.state == "checking" -> Palette.infoBackground.current to Palette.info.current
+            else -> Palette.goodBackground.current to Palette.good.current
+        }
+    }
+    val icon = if (compact) null else when (target) {
+        PolicyExplainTarget.Block, is PolicyExplainTarget.Unavailable -> "block"
+        PolicyExplainTarget.Direct -> "forward"
+        is PolicyExplainTarget.Proxy, is PolicyExplainTarget.Server -> "lock"
+        is PolicyExplainTarget.Group -> "routing"
+    }
+    val label = explainTargetLabel(target)
+    val a11y = when (target) {
+        is PolicyExplainTarget.Server -> "${tr(R.string.policy_target_server)}: $label" + if (target.blocked) ", ${tr(R.string.policy_traffic_is_blocked)}" else ""
+        is PolicyExplainTarget.Group -> "${tr(R.string.policy_target_group)}: $label, ${policyLiveStateLabel(target.state)}"
+        is PolicyExplainTarget.Unavailable -> "${tr(R.string.policy_traffic_is_blocked)}: ${policyUnavailableReasonText(target.reason)}"
+        else -> label
+    }
+    val mod = Modifier.semantics { contentDescription = a11y }
+        .then(if (onClick != null) Modifier.clip(RoundedCornerShape(50)).clickable(role = Role.Button, onClick = onClick) else Modifier)
+    PathTag(label, colors, icon, mod)
+}
+
+@Composable private fun OverviewErrorBox(code: String) {
+    val (bg, fg) = failureColors()
+    Column(
+        Modifier.fillMaxWidth().testTag("routing-overview-error").clip(RoundedCornerShape(12.dp)).background(bg).padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(tr(R.string.policy_explain_error_title), fontWeight = FontWeight.SemiBold, color = fg, style = MaterialTheme.typography.titleSmall)
+        Text(errorMessage(code), color = fg, style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable private fun PolicyStaleBanner(
+    runningRevision: Long,
+    pendingRevision: Long,
+    busy: Boolean,
+    onRefresh: () -> Unit,
+    onRepair: () -> Unit,
+) {
+    val (bg, fg) = cautionColors()
+    Column(
+        Modifier.padding(horizontal = 16.dp).fillMaxWidth().testTag("routing-policy-stale-banner")
+            .clip(RoundedCornerShape(12.dp)).background(bg).padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(tr(R.string.policy_stale_status_title), Modifier.semantics { heading() }, fontWeight = FontWeight.SemiBold, color = fg, style = MaterialTheme.typography.titleSmall)
+        Text(
+            if (runningRevision > 0L && pendingRevision > 0L && runningRevision != pendingRevision) {
+                tr(R.string.policy_revision_lag_detail, runningRevision.toInt(), pendingRevision.toInt())
+            } else tr(R.string.policy_stale_status_detail),
+            color = fg,
+            style = MaterialTheme.typography.bodySmall,
+        )
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TextButton(onRefresh, enabled = !busy, modifier = Modifier.testTag("routing-policy-refresh-status")) {
+                Text(tr(R.string.refresh_status), color = fg)
+            }
+            TextButton(onRepair, enabled = !busy) { Text(tr(R.string.policy_review_and_repair), color = fg) }
+        }
+    }
+}
+
+@Composable private fun PolicyUnknownLiveBanner(errorCode: String?, busy: Boolean, onRefresh: () -> Unit) {
+    val (bg, fg) = cautionColors()
+    Column(
+        Modifier.padding(horizontal = 16.dp).fillMaxWidth().testTag("routing-policy-unknown-banner")
+            .clip(RoundedCornerShape(12.dp)).background(bg).padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(tr(R.string.policy_live_unknown_title), Modifier.semantics { heading() }, fontWeight = FontWeight.SemiBold, color = fg, style = MaterialTheme.typography.titleSmall)
+        Text(
+            errorCode?.let { errorMessage(it) } ?: tr(R.string.policy_live_unknown_detail),
+            color = fg,
+            style = MaterialTheme.typography.bodySmall,
+        )
+        TextButton(onRefresh, enabled = !busy, modifier = Modifier.testTag("routing-policy-unknown-refresh")) {
+            Text(tr(R.string.refresh_status), color = fg)
+        }
+    }
+}
+
+@Composable private fun LivePolicyGroupsSection(
+    catalog: Catalog,
+    groups: List<JSONObject>,
+    liveSnapshot: PolicyLiveSnapshot?,
+    vpnConnected: Boolean,
+    viewingPreview: Boolean,
+    usingPreviousConfig: Boolean,
+    revisionLabels: Map<Long, PolicyRevisionLabels>,
+    busy: Boolean,
+    onOpenSwitch: (String) -> Unit,
+    onCheckGroup: (String) -> Unit,
+    onEditGroup: (String) -> Unit,
+    onOpenConnections: (() -> Unit)?,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val serverLabels = remember(catalog) { PolicyPickerHelper.serverCandidates(catalog, includeHidden = true).associate { it.ref to it.displayLabel } }
+    val activeConnected = vpnConnected && !viewingPreview
+    Column(
+        Modifier.padding(horizontal = 16.dp).padding(bottom = 12.dp).fillMaxWidth().testTag("routing-live-groups")
+            .clip(RoundedCornerShape(16.dp)).background(scheme.surfaceContainer).padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(tr(R.string.policy_server_groups), Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            if (liveSnapshot?.stale == true) {
+                PathTag(tr(R.string.policy_stale_badge), cautionColors(), modifier = Modifier.testTag("routing-live-stale-badge"))
+            }
+            if (onOpenConnections != null) {
+                TextButton(onOpenConnections, Modifier.testTag("routing-connections-open")) { Text(tr(R.string.recent_connections)) }
+            }
+        }
+        groups.forEachIndexed { idx, group ->
+            if (idx > 0) HorizontalDivider(color = scheme.outlineVariant)
+            val gid = group.string("id")
+            val name = group.string("name")
+            val strategy = group.string("strategy", "select")
+            val members = group.objects("members")
+            val live = liveSnapshot?.takeUnless { it.unknown }?.group(gid)
+            val exitDisplay = PolicyLiveDisplayResolver.resolveActiveExit(
+                catalog = catalog,
+                group = group,
+                liveSnapshot = liveSnapshot,
+                connected = activeConnected,
+                usingPreviousConfig = usingPreviousConfig,
+                revisionLabels = revisionLabels,
+                catalogServerLabels = serverLabels,
+            )
+            val stateStr = exitDisplay.state
+            val activeServerLabel = exitDisplay.serverLabel
+            val activeMid = live?.activeMemberId
+            val activeLiveMember = live?.members?.firstOrNull { (activeMid != null && it.memberId == activeMid) || it.slot == live.activeSlot }
+            val blocked = stateStr == "blocked"
+            val metaLine = listOfNotNull(
+                policyStrategyName(strategy),
+                activeLiveMember?.latencyMs?.let { tr(R.string.policy_latency_ms, it.toInt()) },
+                activeLiveMember?.sampleAgeMs?.let(::formatSampleAge),
+                policyReasonLabel(live?.reason ?: group.string("blockedReason").takeIf(String::isNotEmpty)),
+            ).joinToString(" · ")
+            val talkBack = listOfNotNull(
+                name,
+                policyLiveStateLabel(stateStr),
+                if (blocked) tr(R.string.policy_group_no_available_blocked, name) else activeServerLabel?.let { "${tr(R.string.policy_active_server)}: $it" },
+                metaLine.takeIf(String::isNotEmpty),
+            ).joinToString(". ")
+            val canSwitch = PolicyLiveSelectionGuard.canSelect(vpnConnected, viewingPreview, liveSnapshot, gid, usingPreviousConfig)
+            val canCheck = PolicyLiveSelectionGuard.canCheck(vpnConnected, viewingPreview, liveSnapshot, gid, usingPreviousConfig)
+            Column(
+                Modifier.fillMaxWidth().testTag("routing-live-group:$gid").semantics { contentDescription = talkBack },
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(name, Modifier.weight(1f), fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    PathTag(policyLiveStateLabel(stateStr), liveStateColors(stateStr), modifier = Modifier.testTag("routing-live-group-state:$gid"))
+                }
+                if (blocked) {
+                    Text(tr(R.string.policy_group_no_available_blocked, name), style = MaterialTheme.typography.bodySmall, color = Palette.danger.current)
+                } else if (activeServerLabel != null) {
+                    Text("${tr(R.string.policy_active_server)}: $activeServerLabel", style = MaterialTheme.typography.bodyMedium)
+                } else if (stateStr == "unknown") {
+                    Text(tr(R.string.policy_state_unknown), style = MaterialTheme.typography.bodySmall, color = Palette.warning.current)
+                }
+                if (metaLine.isNotEmpty()) {
+                    Text(metaLine, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (strategy == "select" && members.isNotEmpty()) {
+                        FilledTonalButton({ onOpenSwitch(gid) }, enabled = !busy && canSwitch, modifier = Modifier.testTag("routing-group-switch:$gid")) {
+                            Text(tr(R.string.policy_switch_server))
+                        }
+                    } else if (strategy != "select" && canCheck) {
+                        FilledTonalButton({ onCheckGroup(gid) }, enabled = !busy, modifier = Modifier.testTag("routing-group-check:$gid")) {
+                            Text(tr(R.string.policy_check_now))
+                        }
+                    }
+                    TextButton({ onEditGroup(gid) }, enabled = !busy) { Text(tr(R.string.edit)) }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable private fun LiveGroupControlSheet(
+    catalog: Catalog,
+    group: JSONObject,
+    liveSnapshot: PolicyLiveSnapshot?,
+    vpnConnected: Boolean,
+    viewingPreview: Boolean,
+    usingPreviousConfig: Boolean,
+    revisionLabels: Map<Long, PolicyRevisionLabels>,
+    busy: Boolean,
+    onDismiss: () -> Unit,
+    onSelectMember: (String) -> Unit,
+    onCheckGroup: () -> Unit,
+    onEditGroup: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val gid = group.string("id")
+    val name = group.string("name")
+    val strategy = group.string("strategy", "select")
+    val members = group.objects("members")
+    val activeConnected = vpnConnected && !viewingPreview
+    val live = liveSnapshot?.takeUnless { it.unknown }?.group(gid)
+    val serverLabels = remember(catalog) { PolicyPickerHelper.serverCandidates(catalog, includeHidden = true).associate { it.ref to it.displayLabel } }
+    val selectedId = if (activeConnected) live?.activeMemberId else group.string("selectedMemberId").takeIf(String::isNotEmpty)
+    val canSelectGroup = PolicyLiveSelectionGuard.canSelect(vpnConnected, viewingPreview, liveSnapshot, gid, usingPreviousConfig)
+    val canCheckGroup = PolicyLiveSelectionGuard.canCheck(vpnConnected, viewingPreview, liveSnapshot, gid, usingPreviousConfig)
+    ModalBottomSheet(onDismissRequest = onDismiss, modifier = Modifier.testTag("routing-live-group-sheet")) {
+        Column(
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(name, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+                if (live != null) PathTag(policyLiveStateLabel(live.state), liveStateColors(live.state))
+                IconButton(onDismiss, colors = actionIconColors()) { RouteIcon("close", tr(R.string.close), iconSize = 20.dp) }
+            }
+            Subtle(policyStrategyName(strategy))
+            if (vpnConnected && viewingPreview) {
+                Text(tr(R.string.policy_stale_status_detail), style = MaterialTheme.typography.bodySmall, color = Palette.warning.current)
+            } else if (liveSnapshot?.stale == true) {
+                Text(tr(R.string.policy_stale_status_detail), style = MaterialTheme.typography.bodySmall, color = Palette.warning.current)
+            }
+            if (activeConnected && (liveSnapshot == null || liveSnapshot.unknown)) {
+                Text(tr(R.string.policy_live_unknown_detail), style = MaterialTheme.typography.bodySmall, color = Palette.warning.current)
+            }
+            members.forEachIndexed { index, m ->
+                val mid = m.string("id")
+                val srv = m.optJSONObject("server")
+                val ref = srv?.let { s ->
+                    val sid = s.string("subscriptionId"); val nid = s.string("nodeId")
+                    if (sid.isNotEmpty() && nid.isNotEmpty()) sid to nid else null
+                }
+                val liveMember = live?.members?.firstOrNull { (it.memberId != null && it.memberId == mid) || (it.memberId == null && it.slot == index) }
+                val label = PolicyLiveDisplayResolver.resolveMemberLabel(
+                    groupId = gid,
+                    memberId = mid,
+                    catalogServerRef = ref,
+                    liveMember = liveMember,
+                    liveSnapshot = liveSnapshot,
+                    connected = activeConnected,
+                    usingPreviousConfig = usingPreviousConfig,
+                    catalogRevision = catalog.revision,
+                    revisionLabels = revisionLabels,
+                    catalogServerLabels = serverLabels,
+                ) ?: tr(R.string.policy_state_unknown)
+                val isActive = mid == selectedId || liveMember?.state == "active"
+                val memberState = liveMember?.state ?: if (activeConnected && (liveSnapshot == null || liveSnapshot.unknown || live == null)) "unknown" else if (isActive) "active" else "available"
+                val unavailable = memberState in setOf("unavailable", "blocked", "unknown")
+                val detail = listOfNotNull(
+                    policyMemberStateLabel(memberState),
+                    liveMember?.latencyMs?.let { tr(R.string.policy_latency_ms, it.toInt()) },
+                    liveMember?.sampleAgeMs?.let(::formatSampleAge),
+                    policyReasonLabel(liveMember?.reason),
+                ).joinToString(" · ")
+                val canSelect = strategy == "select" && !busy && !unavailable && !isActive && canSelectGroup
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 56.dp).clip(RoundedCornerShape(12.dp))
+                        .background(if (isActive) scheme.primaryContainer else scheme.surfaceContainerHigh)
+                        .testTag("routing-live-member:$mid")
+                        .semantics {
+                            contentDescription = "$label. $detail"
+                            if (isActive) stateDescription = tr(R.string.policy_active_server)
+                        }
+                        .clickable(enabled = canSelect, role = Role.Button) { onSelectMember(mid) }
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (strategy == "select") RadioButton(isActive, null, enabled = canSelect || isActive)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(label, fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(detail, style = MaterialTheme.typography.bodySmall, color = if (unavailable) Palette.danger.current else scheme.onSurfaceVariant)
+                    }
+                    PathTag(policyMemberStateLabel(memberState), liveStateColors(memberState))
+                }
+            }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (strategy != "select" && canCheckGroup) {
+                    FilledTonalButton(onCheckGroup, enabled = !busy, modifier = Modifier.testTag("routing-live-sheet-check")) {
+                        Text(tr(R.string.policy_check_now))
+                    }
+                }
+                TextButton(onEditGroup, enabled = !busy) { Text(tr(R.string.policy_manage_server_groups)) }
+            }
+        }
+    }
+}
+
+@Composable private fun PolicyRules(
+    state: RoutingShown,
+    overview: PolicyPathOverview?,
+    markedRuleId: String?,
+    markedMatcher: String?,
+    onOpenGroup: (String) -> Unit,
+) {
+    val shown = state.shown
+    when {
+        shown == null && state.subscriptionName == null -> { Subtle(tr(R.string.routing_no_server)); return }
+        shown == null -> { Subtle(tr(R.string.routing_no_profile)); return }
+        !shown.optBoolean("enabled", true) -> { Subtle(tr(R.string.routing_profile_off, shown.string("name"))); return }
+        overview == null -> { Subtle(tr(R.string.loading)); return }
+        overview.rules.isEmpty() -> { Subtle(tr(R.string.routing_profile_empty)); return }
+    }
+    val scheme = MaterialTheme.colorScheme
+    overview.rules.forEachIndexed { index, row ->
+        if (index > 0) HorizontalDivider(color = scheme.outlineVariant)
+        val laneDim = markedRuleId != null && row.id != markedRuleId
+        val inLane = markedRuleId != null && row.id == markedRuleId
+        val rowTestTag = when (val origin = row.origin) {
+            is PolicyRuleOrigin.Builtin -> "routing-lane-${origin.action.name.lowercase()}"
+            else -> "routing-lane-rule:${row.id}"
+        }
+        val managedOrigin = row.origin as? PolicyRuleOrigin.Managed
+        val chips = if (managedOrigin != null && row.matchers.isEmpty()) {
+            val label = managedOrigin.url?.let(::listName) ?: managedOrigin.sourceId
+            listOf(ChipSpec(managedOrigin.url ?: row.id, label, detail = row.managedStatus?.let {
+                if (it == "missing") tr(R.string.policy_managed_missing) else tr(R.string.policy_managed_empty)
+            }, ring = inLane))
+        } else {
+            row.matchers.map { m ->
+                val ring = inLane && (m.text == markedMatcher || m.normalized == markedMatcher)
+                val ov = overview.overlapFor(row.id, m.field, m.normalized)
+                val chipOverlap = ov?.let { PathOverlap(it.never, it.taken, it.sites) }
+                val pr = m.asPathRule()
+                ChipSpec(m.text, ruleLabelText(pr), ruleSize(pr), ring = ring, dim = inLane && !ring, overlap = chipOverlap)
+            }.sortedByDescending { it.ring }
+        }
+        val groupTarget = row.target as? PolicyExplainTarget.Group
+        val serverTarget = row.target as? PolicyExplainTarget.Server
+        val unavailTarget = row.target as? PolicyExplainTarget.Unavailable
+        Lane(
+            tag = {
+                ExplainTargetTag(
+                    target = row.target,
+                    onClick = groupTarget?.groupId?.let { gid -> { onOpenGroup(gid) } },
+                )
+            },
+            chips = chips,
+            dim = laneDim,
+            testTag = rowTestTag,
+            tagMax = 150.dp,
+        )
+        // Explain group live choice / blocked reason / unavailable reason directly beneath its lane.
+        if (groupTarget != null) {
+            val detail = when {
+                groupTarget.blocked || groupTarget.state == "blocked" -> tr(R.string.policy_group_no_available_blocked, groupTarget.name ?: tr(R.string.policy_missing_group))
+                groupTarget.activeMember?.label != null -> listOfNotNull(
+                    "${tr(R.string.policy_active_server)}: ${groupTarget.activeMember.label}",
+                    groupTarget.activeMember.latencyMs?.let { tr(R.string.policy_latency_ms, it.toInt()) },
+                    groupTarget.strategy?.let(::policyStrategyName),
+                ).joinToString(" · ")
+                groupTarget.intendedMember?.label != null -> "${tr(R.string.policy_intended_server)}: ${groupTarget.intendedMember.label}"
+                else -> groupTarget.strategy?.let(::policyStrategyName)
+            }
+            if (detail != null) {
+                Text(detail, Modifier.padding(bottom = 4.dp), style = MaterialTheme.typography.bodySmall,
+                    color = if (groupTarget.blocked) Palette.danger.current else scheme.onSurfaceVariant)
+            }
+        } else if (serverTarget != null && serverTarget.blocked) {
+            Text(policyReasonLabel(serverTarget.reason) ?: tr(R.string.policy_traffic_is_blocked),
+                Modifier.padding(bottom = 4.dp), style = MaterialTheme.typography.bodySmall, color = Palette.danger.current)
+        } else if (unavailTarget != null) {
+            Text(policyUnavailableReasonText(unavailTarget.reason),
+                Modifier.padding(bottom = 4.dp), style = MaterialTheme.typography.bodySmall, color = Palette.danger.current)
+        }
+        // Compact overlap evidence for this row (distinguishing identicalTextDifferentTarget, shadowed, duplicateSameTarget).
+        val rowOverlaps = overview.overlaps.filter { it.ruleId == row.id }.take(2)
+        rowOverlaps.forEach { ov ->
+            val kindText = when (ov.kind) {
+                "identicalTextDifferentTarget" -> tr(R.string.policy_overlap_conflict)
+                "duplicateSameTarget" -> tr(R.string.policy_overlap_duplicate)
+                else -> tr(R.string.policy_overlap_shadowed)
+            }
+            val ex = ov.examples.firstOrNull()
+            val detail = if (ex != null) "$kindText · ${tr(R.string.policy_overlap_taken_by, ex.item, explainTargetLabel(ex.target))}" else kindText
+            Text(detail, Modifier.padding(bottom = 4.dp).testTag("routing-overlap:${row.id}"), style = MaterialTheme.typography.bodySmall, color = Palette.warning.current)
+        }
+    }
+    if (overview.warnings.isNotEmpty()) {
+        Column(Modifier.padding(top = 6.dp).testTag("routing-overview-warnings"), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            overview.warnings.take(4).forEach { w ->
+                Text(errorMessage(w.code), style = MaterialTheme.typography.bodySmall, color = Palette.warning.current)
+            }
+        }
+    }
+    overview.networkNote?.let { strategy ->
+        Text(tr(when (strategy) { "AsIs" -> R.string.routing_network_as_is; "IPOnDemand" -> R.string.routing_network_on_demand; else -> R.string.routing_network_if_no_match }),
+            Modifier.padding(top = 4.dp).testTag("routing-network-matching"), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+    }
+}
+
+@Composable private fun PolicyDns(fromProfile: Boolean, overview: PolicyPathOverview?, loading: Boolean) {
+    var hostsOpen by rememberSaveable { mutableStateOf(false) }
+    val subtle = MaterialTheme.colorScheme.onSurfaceVariant
+    when {
+        !fromProfile -> { Subtle(tr(R.string.routing_dns_from_settings)); return }
+        loading -> { Subtle(tr(R.string.loading)); return }
+        overview == null -> { Subtle(tr(R.string.routing_dns_no_profile)); return }
+    }
+    val dns = overview.dns
+    @Composable fun Fact(label: String, tag: String, content: @Composable ColumnScope.() -> Unit) =
+        Row(Modifier.fillMaxWidth().testTag(tag).padding(top = 4.dp)) {
+            Text(label, Modifier.width(96.dp).padding(end = 8.dp).alignByBaseline(), style = MaterialTheme.typography.bodyMedium, color = subtle)
+            Column(Modifier.weight(1f).alignByBaseline(), verticalArrangement = Arrangement.spacedBy(3.dp), content = content)
+        }
+    if (dns.systemDisabledByStrict) {
+        Text(tr(R.string.policy_dns_system_strict), Modifier.testTag("routing-dns-system-strict"), style = MaterialTheme.typography.bodySmall, color = Palette.warning.current)
+    }
+    dns.system?.let { names ->
+        Fact(tr(R.string.dns_system_title), "routing-dns-system") {
+            Text(joined(names), style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(tr(R.string.dns_system_only), style = MaterialTheme.typography.bodySmall, color = subtle)
+        }
+    }
+    if (dns.systemSuppressed.isNotEmpty()) {
+        val suppressedDomains = joined(dns.systemSuppressed.map { it.domain }.distinct())
+        Text(tr(R.string.policy_dns_system_suppressed, suppressedDomains), Modifier.testTag("routing-dns-system-suppressed"),
+            style = MaterialTheme.typography.bodySmall, color = Palette.warning.current)
+    }
+    Fact(tr(R.string.routing_dns_lookups), "routing-dns-lookups") {
+        dns.resolvers.forEachIndexed { index, resolver ->
+            val proto = when (resolver.type) { "DoH" -> "DoH"; "Tcp" -> "TCP"; else -> "UDP" }
+            Row(Modifier.testTag("routing-dns-server-$index"), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("${resolver.host} · $proto", Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                resolver.route?.let { ExplainTargetTag(it, compact = true) }
+            }
+            val caption = when (resolver.answers) {
+                "none" -> tr(R.string.routing_dns_no_sites)
+                "sites" -> (resolver.sites.map { ruleName(it.asPathRule()) } + resolver.lists.map(::listName)).takeIf { it.isNotEmpty() }?.let { tr(R.string.routing_dns_for, joined(it)) }
+                else -> when (dns.resolvers.take(index).count { it.answers == "all" }) { 0 -> null; 1 -> tr(R.string.routing_dns_second); else -> tr(R.string.routing_dns_later) }
+            }
+            caption?.let { Text(it, Modifier.testTag("routing-dns-caption-$index"), style = MaterialTheme.typography.bodySmall, color = subtle) }
+        }
+    }
+    if (dns.preliminaryLookupPossible) {
+        Text(tr(R.string.policy_dns_preliminary_note), Modifier.testTag("routing-dns-preliminary"), style = MaterialTheme.typography.bodySmall, color = subtle)
+    }
+    if (dns.hosts.isNotEmpty()) Fact(tr(R.string.dns_fixed_addresses), "routing-dns-hosts") {
+        Row(Modifier.clip(RoundedCornerShape(6.dp)).clickable(role = Role.Button) { hostsOpen = !hostsOpen }.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(trPlural(R.plurals.routing_sites_count, dns.hosts.size, formatted(dns.hosts.size)), style = MaterialTheme.typography.bodyMedium)
+            RouteIcon(if (hostsOpen) "collapse" else "expand", color = subtle, iconSize = 18.dp)
+        }
+        if (hostsOpen) {
+            dns.hosts.take(8).forEach { (host, address) ->
+                Row { Text(host, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis); Text(address, style = MaterialTheme.typography.bodySmall, color = subtle) }
+            }
+            if (dns.hosts.size > 8) Text(trPlural(R.plurals.routing_more_hosts, dns.hosts.size - 8, dns.hosts.size - 8), style = MaterialTheme.typography.bodySmall, color = subtle)
+        }
+    }
+    Fact(tr(R.string.routing_dns_fake), "routing-dns-fake") { Text(tr(if (dns.fakeDns) R.string.on else R.string.off), style = MaterialTheme.typography.bodyMedium) }
+}
+
+@Composable private fun DirectProvenanceStep(result: RoutingExplainResult<List<DirectSourceView>>, lockdown: Boolean) {
+    PathStep(null, tr(R.string.policy_direct_provenance_title), "routing-direct-provenance") {
+        when (result) {
+            is RoutingExplainResult.Error -> Text(errorMessage(result.code), style = MaterialTheme.typography.bodySmall, color = Palette.danger.current)
+            is RoutingExplainResult.Ok -> {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    result.value.forEach { src ->
+                        val sourceLabel = when (src.id) {
+                            "rules" -> tr(R.string.policy_direct_source_rules)
+                            "defaultRoute" -> tr(R.string.policy_direct_source_default)
+                            "dns" -> tr(R.string.policy_direct_source_dns)
+                            "perApp" -> tr(R.string.policy_direct_source_per_app)
+                            else -> tr(R.string.policy_direct_source_profile)
+                        }
+                        val cert = if (src.certainty == "certain") tr(R.string.policy_direct_certain) else tr(R.string.policy_direct_possible)
+                        val colors = if (src.certainty == "certain") Palette.infoBackground.current to Palette.info.current else cautionColors()
+                        PathTag("$sourceLabel · $cert", colors, modifier = Modifier.testTag("routing-direct-source:${src.id}"))
+                    }
+                }
+                Subtle(tr(if (lockdown) R.string.policy_direct_provenance_lockdown_note else R.string.policy_direct_provenance_note))
+            }
+        }
+    }
+}
+
+internal fun policyChoiceLabel(choice: PolicyExplainChoice): String = when (choice) {
+    PolicyExplainChoice.Block -> tr(R.string.rule_group_block)
+    PolicyExplainChoice.Direct -> tr(R.string.rule_group_direct)
+    is PolicyExplainChoice.Proxy -> if (choice.defaultProxyKind == "providerProfile") {
+        choice.label?.let { tr(R.string.policy_provider_routing_named, it) } ?: tr(R.string.routing_server_rules)
+    } else choice.label ?: tr(R.string.policy_target_default_proxy)
+    is PolicyExplainChoice.Server -> listOfNotNull(choice.label, choice.sourceLabel).joinToString(" · ").ifEmpty { tr(R.string.missing_server) }
+    is PolicyExplainChoice.GroupMember -> listOfNotNull(
+        choice.groupName,
+        choice.member.label,
+        choice.member.latencyMs?.let { tr(R.string.policy_latency_ms, it.toInt()) },
+    ).joinToString(" · ")
+    is PolicyExplainChoice.Blocked -> choice.groupName?.let { tr(R.string.policy_group_no_available_blocked, it) }
+        ?: policyReasonLabel(choice.reason) ?: tr(R.string.policy_traffic_is_blocked)
+}
+
+internal fun policyOriginLabel(origin: PolicyRuleOrigin): String = when (origin) {
+    is PolicyRuleOrigin.Builtin -> tr(R.string.policy_origin_builtin)
+    is PolicyRuleOrigin.Custom -> tr(R.string.policy_origin_custom)
+    is PolicyRuleOrigin.Managed -> origin.url?.let(::listName) ?: tr(R.string.policy_origin_managed)
+    PolicyRuleOrigin.Fallback -> tr(R.string.policy_origin_fallback)
+}
+
+internal fun policyCheckDnsText(dns: PolicyDnsCheck, view: PolicyPathDns?): String {
+    dns.fixed?.let { return tr(R.string.check_dns_fixed, it.address, it.name) }
+    val servers = view?.resolvers.orEmpty()
+    val names = dns.resolvers.joinToString(" → ") { idx -> servers.getOrNull(idx)?.host?.takeIf(String::isNotEmpty) ?: tr(R.string.dns_resolver_number, idx + 1) }
+    val main = when (dns.path) {
+        "blocked" -> tr(R.string.policy_check_dns_blocked)
+        "pinnedToTarget" -> dns.pinnedTarget?.let { tr(R.string.policy_check_dns_pinned, explainTargetLabel(it), names) } ?: tr(R.string.check_dns_resolvers, names)
+        "preliminaryPrimaryRemote" -> tr(R.string.policy_check_dns_preliminary, names)
+        "systemThenResolvers" -> dns.system?.let { tr(R.string.check_dns_system, it, names) } ?: tr(R.string.check_dns_resolvers, names)
+        else -> if (names.isNotEmpty()) tr(R.string.check_dns_resolvers, names) else ""
+    }
+    return listOfNotNull(
+        main.takeIf(String::isNotEmpty),
+        tr(R.string.policy_check_dns_suppressed).takeIf { dns.systemSuppressed },
+        tr(R.string.policy_dns_system_strict).takeIf { dns.systemDisabledByStrict },
+        tr(R.string.check_dns_fake).takeIf { dns.fake },
+        tr(R.string.check_dns_uncertain).takeIf { dns.uncertain },
+    ).joinToString(" ")
+}
+
+@Composable private fun PolicyCheckField(
+    query: String,
+    change: (String) -> Unit,
+    found: PolicyPathFound?,
+    overview: PolicyPathOverview?,
+    apps: PathApps,
+    label: (String) -> String,
+    targetTag: @Composable (String) -> Unit,
+    profileDns: Boolean,
+    onOpenGroup: (String) -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val hint = tr(R.string.routing_check_hint_apps)
+    Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        TextField(query, change, Modifier.fillMaxWidth().testTag("routing-check").semantics { contentDescription = hint }, singleLine = true,
+            placeholder = { Text(hint, maxLines = 1, overflow = TextOverflow.Ellipsis) }, leadingIcon = { RouteIcon("search", color = scheme.onSurfaceVariant, iconSize = 20.dp) },
+            trailingIcon = if (query.isEmpty()) null else {{ IconButton({ change("") }, Modifier.testTag("routing-check-clear"), colors = actionIconColors()) { RouteIcon("close", tr(R.string.clear_check), iconSize = 20.dp) } }},
+            shape = RoundedCornerShape(28.dp), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            colors = TextFieldDefaults.colors(focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
+                focusedContainerColor = scheme.surfaceContainerHigh, unfocusedContainerColor = scheme.surfaceContainerHigh))
+        if (found == null) return@Column
+        val text = query.trim()
+        val subtle = scheme.onSurfaceVariant
+        @Composable fun Line(value: String, color: Color = subtle, tag: String? = null) =
+            Text(value, if (tag != null) Modifier.testTag(tag) else Modifier, style = MaterialTheme.typography.bodySmall, color = color)
+        @Composable fun Stops(step: Int, tag: (@Composable () -> Unit)?, rest: String, uncertain: Boolean = false, lead: String? = null) =
+            FlowRow(Modifier.testTag("routing-check-result").semantics(mergeDescendants = true) {}, horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+                Text(lead ?: tr(if (uncertain) R.string.check_may_stop_at else R.string.check_stops_at, step), style = MaterialTheme.typography.bodyMedium)
+                tag?.invoke()
+                if (rest.isNotEmpty()) Text(rest, style = MaterialTheme.typography.bodyMedium)
+            }
+        val app = found.app
+        val site = found.check
+        Column(Modifier.fillMaxWidth().testTag("routing-check-box").background(scheme.surfaceContainerLow, RoundedCornerShape(12.dp)).padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (app != null && !apps.tun) Line(tr(R.string.check_app_off, label(app), tr(R.string.system_vpn)))
+            when {
+                found.step == 2 -> if (app == null) Stops(2, { targetTag("direct") }, tr(R.string.check_not_listed_own, text))
+                    else Stops(2, { targetTag(apps.target(app)) }, tr(R.string.check_app_listed, label(app)))
+                found.checkError != null -> Line(errorMessage(found.checkError), Palette.danger.current, "routing-check-error")
+                found.named != null -> Stops(3, { ExplainTargetTag(found.named.target) }, found.named.matcher + ".", lead = tr(R.string.check_named_rule, 3))
+                site != null && found.siteStep == 1 -> Stops(1, null, tr(R.string.check_outside_vpn))
+                site != null && site.decision != null -> {
+                    val dec = site.decision
+                    val groupId = (dec.target as? PolicyExplainTarget.Group)?.groupId
+                    val hitRule = site.hit?.let { h ->
+                        val ruleLabel = overview?.matcher(h.matcher)?.let { ruleName(it.asPathRule()) } ?: h.matcher
+                        "${tr(R.string.check_by, ruleLabel)} (${policyOriginLabel(h.origin)})."
+                    } ?: tr(R.string.check_stops_no_rule)
+                    Stops(found.siteStep!!, { ExplainTargetTag(dec.target, onClick = groupId?.let { id -> { onOpenGroup(id) } }) }, hitRule, uncertain = site.uncertain)
+                    dec.actualChoice?.let { choice ->
+                        val isBlockedChoice = choice is PolicyExplainChoice.Blocked
+                        Line(tr(R.string.policy_check_actual_choice, policyChoiceLabel(choice)), if (isBlockedChoice) Palette.danger.current else subtle, "routing-check-actual")
+                    } ?: dec.intendedChoice?.let { choice ->
+                        Line(tr(R.string.policy_check_intended_choice, policyChoiceLabel(choice)), subtle, "routing-check-intended")
+                    }
+                    if (dec.blocked && dec.actualChoice !is PolicyExplainChoice.Blocked) {
+                        val grpName = (dec.target as? PolicyExplainTarget.Group)?.name
+                        val msg = grpName?.let { tr(R.string.policy_group_no_available_blocked, it) }
+                            ?: policyReasonLabel(dec.blockedReason) ?: tr(R.string.policy_traffic_is_blocked)
+                        Line(msg, Palette.danger.current, "routing-check-blocked")
+                    }
+                    val alts = dec.possibleChoices.filter { it != dec.actualChoice }.take(3)
+                    if (alts.isNotEmpty()) {
+                        Line(tr(R.string.policy_check_alternatives, alts.joinToString(", ", transform = ::policyChoiceLabel)), subtle, "routing-check-alternatives")
+                    }
+                }
+                found.pending -> Line(tr(R.string.check_reading))
+                app != null -> if (apps.tun) Text(tr(R.string.check_app_follows, label(app)), Modifier.testTag("routing-check-result"), style = MaterialTheme.typography.bodyMedium)
+                found.word -> Text(if (apps.tun && apps.listed) tr(R.string.check_nothing_named, text) else tr(R.string.check_no_named_rules, text), Modifier.testTag("routing-check-result"), style = MaterialTheme.typography.bodyMedium)
+                else -> Line(if (apps.listed) tr(R.string.check_invalid_apps) else tr(R.string.check_invalid))
+            }
+            if (site != null) {
+                when (site.note) { "addressNext" -> Line(tr(R.string.check_address_next)); "addressFirst" -> Line(tr(R.string.check_address_first)) }
+                if (site.alsoMatch.isNotEmpty()) {
+                    val alsoSummary = site.alsoMatch.take(3).joinToString(", ") { "${it.matcher} → ${explainTargetLabel(it.target)}" }
+                    Line(tr(R.string.policy_check_also_matches, alsoSummary), Palette.warning.current, "routing-check-also")
+                }
+                if (site.unchecked.isNotEmpty()) {
+                    Line(tr(R.string.check_unchecked, site.unchecked.joinToString(", ") { it.matcher }))
+                }
+                site.dns?.takeIf { it.fixed != null || it.path == "blocked" || (profileDns && (it.resolvers.isNotEmpty() || it.systemSuppressed || it.systemDisabledByStrict)) }?.let { d ->
+                    Line(policyCheckDnsText(d, overview?.dns), if (d.path == "blocked") Palette.danger.current else subtle, "routing-check-dns")
+                }
+            }
+            if ((found.siteStep != null && found.siteStep != 1 || found.named != null && app == null) && apps.tun && apps.listed && apps.mode == "proxyOnly") {
+                Line(tr(R.string.check_only_listed_apps))
+            }
+        }
+    }
+}
+
+/** Private in-memory recent connections sheet showing immutable dispatch-time policy exits (never exported). */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable private fun RoutingConnectionsSheet(catalog: Catalog, activity: MainActivity, onDismiss: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    var epoch by remember { mutableLongStateOf(0L) }
+    var seq by remember { mutableLongStateOf(0L) }
+    var read by remember { mutableStateOf(false) }
+    var entries by remember { mutableStateOf(mapOf<Long, JSONObject>()) }
+    var exits by remember { mutableStateOf(mapOf<Long, HistoricalExitView>()) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                val result = withContext(Dispatchers.IO) { runCatching { activity.repository.readConnectionsSnapshot(epoch, seq) }.getOrNull() }
+                if (result == null) {
+                    entries = emptyMap(); exits = emptyMap(); epoch = 0L; seq = 0L
+                } else {
+                    val (nextEpoch, nextEntries, nextExits) = ConnectionHistoryResolver.mergePage(
+                        epoch, entries, exits, result, activity.repository.revisionLabelsSnapshot(), catalog,
+                    )
+                    entries = nextEntries; exits = nextExits; epoch = nextEpoch; seq = result.optLong("seq")
+                }
+                read = true
+                delay(1000)
+            }
+        }
+    }
+    val clock = remember { java.text.DateFormat.getTimeInstance(java.text.DateFormat.MEDIUM) }
+    ModalBottomSheet(onDismissRequest = onDismiss, modifier = Modifier.testTag("routing-connections-sheet"),
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        Column(Modifier.fillMaxWidth().fillMaxHeight(0.8f).padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(tr(R.string.recent_connections), Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+                IconButton(onDismiss, colors = actionIconColors()) { RouteIcon("close", tr(R.string.close), iconSize = 20.dp) }
+            }
+            Subtle(tr(R.string.policy_connections_private_note))
+            when {
+                !read -> LinearProgressIndicator(Modifier.fillMaxWidth())
+                epoch == 0L -> Text(tr(R.string.connect_to_see_connections), Modifier.testTag("routing-connections-disconnected"))
+                entries.isEmpty() -> Text(tr(R.string.no_connections_yet))
+                else -> LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("routing-connections-list"), contentPadding = PaddingValues(bottom = 24.dp)) {
+                    items(entries.values.sortedByDescending { it.optLong("key") }.take(200), key = { it.optLong("key") }) { entry ->
+                        val key = entry.optLong("key")
+                        val host = entry.string("host").let { if (':' in it) "[$it]" else it }
+                        val exit = exits[key]
+                        val route = when (entry.string("kind")) {
+                            "direct" -> tr(R.string.direct)
+                            "block" -> tr(R.string.connection_blocked)
+                            "dns" -> tr(R.string.connection_dns)
+                            "routing" -> tr(R.string.connection_routing)
+                            else -> exit?.let(::formatHistoricalExit) ?: tr(R.string.connection_through_server)
+                        }
+                        Column(Modifier.fillMaxWidth().padding(vertical = 8.dp).testTag("routing-connection-$key")) {
+                            Text("$host:${entry.optInt("port")}", style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text("${entry.string("network").uppercase()} · ${clock.format(java.util.Date(entry.optLong("time")))}", style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+                            Text(route, Modifier.testTag("routing-connection-exit-$key"), style = MaterialTheme.typography.bodySmall,
+                                color = if (exit?.unavailable == true) Palette.warning.current else scheme.onSurfaceVariant)
+                        }
+                        HorizontalDivider(color = scheme.outlineVariant)
+                    }
+                }
+            }
+        }
+    }
 }

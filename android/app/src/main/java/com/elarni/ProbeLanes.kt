@@ -2,9 +2,92 @@ package com.elarni
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import org.json.JSONArray
 import org.json.JSONObject
 
 private const val PROBE_GAP_MS = 500L
+
+/** Probe scheduler admission/cancellation errors that MUST NEVER count as proxy failure evidence (Plan §2.3). */
+internal val PROBE_NON_FAILURE_CODES = setOf(
+    "probe_queue_timeout",
+    "probe_rate_limited",
+    "probe_busy",
+    "probe_budget_exhausted",
+    "probe_cancelled",
+    "probe_network_changed",
+    "probe_scheduler_closed",
+    "queue_timeout",
+    "busy",
+    "budget_exhausted",
+)
+
+internal fun isProbeNonFailure(code: String): Boolean = code in PROBE_NON_FAILURE_CODES
+
+/** Expiring internal-only reservation issued by Go's shared `ProbeScheduler` (`reserveProbeStart`). */
+internal data class ProbePermit(
+    val permitId: String,
+    val session: String,
+    val networkGeneration: Long,
+    val expiresAtMs: Long,
+    val ttlMs: Long,
+)
+
+/**
+ * Coordinates external Android probe starts with the running core's shared `ProbeScheduler` using
+ * internal-only expiring permits (`reserveProbeStart` / `releaseProbeStart`). Permits are always
+ * released in `finally` so cancellations or failures never leak concurrency slots.
+ */
+internal class ProbePermitCoordinator(
+    private val sessionProvider: () -> String = { runCatching { Native.activeCoreSessionId() }.getOrDefault("") },
+    private val networkGenerationProvider: () -> Long = { runCatching { Native.socketPathGeneration() }.getOrDefault(0L) },
+    private val reserveCall: (JSONObject) -> JSONObject = Native::reserveProbeStart,
+    private val releaseCall: (JSONObject) -> JSONObject = Native::releaseProbeStart,
+) {
+    fun <T> withPermit(
+        outboundTag: String? = null,
+        groupSlot: Int? = null,
+        memberSlot: Int? = null,
+        keys: Set<String> = emptySet(),
+        priority: String = "normal",
+        ttlMs: Long = 10_000L,
+        maxQueueWaitMs: Long = 2_000L,
+        block: (ProbePermit?) -> T,
+    ): T {
+        val session = sessionProvider()
+        if (session.isEmpty()) return block(null)
+        val target = when {
+            groupSlot != null && memberSlot != null -> obj("group" to groupSlot, "member" to memberSlot)
+            !outboundTag.isNullOrEmpty() -> obj("outboundTag" to outboundTag)
+            else -> return block(null)
+        }
+        val req = obj(
+            "session" to session,
+            "networkGeneration" to networkGenerationProvider().coerceAtLeast(0L),
+            "target" to target,
+            "priority" to priority,
+            "ttlMs" to ttlMs.coerceIn(1_000L, 60_000L),
+            "maxQueueWaitMs" to maxQueueWaitMs.coerceIn(0L, 30_000L),
+        ).apply {
+            val cleaned = keys.filter(String::isNotBlank)
+            if (cleaned.isNotEmpty()) put("keys", JSONArray(cleaned))
+        }
+        val reply = reserveCall(req)
+        val permit = ProbePermit(
+            permitId = reply.getString("permitId"),
+            session = reply.string("session", session),
+            networkGeneration = reply.optLong("networkGeneration", 0L),
+            expiresAtMs = reply.optLong("expiresAtMs", 0L),
+            ttlMs = reply.optLong("ttlMs", ttlMs),
+        )
+        return try {
+            block(permit)
+        } finally {
+            runCatching {
+                releaseCall(obj("session" to permit.session, "permitId" to permit.permitId))
+            }
+        }
+    }
+}
 
 internal class ProbeStarts {
     private val starts = mutableMapOf<String, Long>()
@@ -57,7 +140,7 @@ internal suspend fun <T> spacedProbeAttempt(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: AppFailure) {
-            if (failure.code == "deadline") {
+            if (failure.code == "deadline" || isProbeNonFailure(failure.code)) {
                 cut = true
                 break
             }

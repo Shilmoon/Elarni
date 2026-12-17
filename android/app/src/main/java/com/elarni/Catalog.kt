@@ -19,8 +19,15 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
     private val read = if (snapshot) java.util.concurrent.ConcurrentHashMap<String, Any>() else null
     @Suppress("UNCHECKED_CAST")
     private fun <T : Any> once(name: String, value: () -> T): T = if (read == null) value() else read.getOrPut(name, value) as T
+    val version: Int get() = data.optInt("version", PolicyRouting.CATALOG_VERSION_V1)
+    val isV2: Boolean get() = version == PolicyRouting.CATALOG_VERSION_V2
+    val revision: Long get() = data.optLong("revision", 0L)
     val sources get() = once("sources") { data.objects("subscriptions") }
     val routes get() = once("routes") { data.objects("profiles") }
+    val policyGroups get() = once("policyGroups") { data.objects("policyGroups") }
+    val policyBindings get() = once("policyBindings") { data.objects("policyBindings") }
+    val hasPolicyState: Boolean get() = policyGroups.isNotEmpty() || routes.any { it.has("policy") && !it.isNull("policy") }
+    fun needsBackupV2(): Boolean = hasPolicyState
     val assignments get() = data.mapObject("assignments")
     val settings get() = once("settings") { Settings.defaults().merge(data.mapObject("settings")) }
     val selected get() = data.string("selectedNodeId")
@@ -68,10 +75,21 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
     }
     fun putSource(value: JSONObject) = put("subscriptions", value)
     fun putRoute(value: JSONObject) = put("profiles", value)
+    fun policyGroup(id: String) = policyGroups.firstOrNull { it.string("id") == id } ?: throw AppFailure("not_found")
+    fun putPolicyGroup(value: JSONObject) = put("policyGroups", value)
+    fun removePolicyGroup(id: String) { data.put("policyGroups", JSONArray(policyGroups.filter { it.string("id") != id })) }
+    /** Lazily upgrades a v1 catalog to v2 only when writing a feature v1 cannot express (policy groups or route policy). */
+    fun ensureV2() {
+        if (version == PolicyRouting.CATALOG_VERSION_V1) {
+            data.put("version", PolicyRouting.CATALOG_VERSION_V2)
+            if (!data.has("revision")) data.put("revision", 1L)
+            if (!data.has("policyGroups")) data.put("policyGroups", JSONArray())
+        }
+    }
     fun validate() {
         // Edits reach the limits; only an unreadable catalog is corrupt.
         if (sources.size > 1024 || routes.size > 256 || nodes.size > 4096) throw AppFailure("catalog_limit")
-        if (data.optInt("version") != 1 || !installationPattern.matches(data.string("installationID"))) throw AppFailure("storage_corrupt")
+        if (data.optInt("version") !in listOf(PolicyRouting.CATALOG_VERSION_V1, PolicyRouting.CATALOG_VERSION_V2) || !installationPattern.matches(data.string("installationID"))) throw AppFailure("storage_corrupt")
         for (items in listOf(sources, routes, nodes)) {
             val ids = items.map { it.string("id") }
             if (ids.toSet().size != ids.size || ids.any { !idPattern.matches(it) }) throw AppFailure("storage_corrupt")
@@ -87,6 +105,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         if (selected.isNotEmpty() && nodes.none { it.string("id") == selected && it.string("format") == "xrayProfile" }) throw AppFailure("storage_corrupt")
         assignments.keys().forEach { source(it); route(assignments.getString(it)) }
         data.put("settings", Settings.normalize(settings, data.optJSONObject("inboundCredentials")))
+        PolicyRouting.validateCatalogV2(this)
     }
     /** Raises the old 256 TCP / 128 UDP defaults once; they refuse new TUN flows under daily load. Later choices are kept. */
     fun migrateSessionLimits(): Boolean {
@@ -121,13 +140,30 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
     }
     private fun unusableFormat(node: JSONObject) = node.string("format") !in listOf("xrayProfile", "telegram") || node.optJSONObject("config") == null
     /** A refresh's servers as [mergeNodes] continues the stored ones: the shown and the [hidden] ones, the selection to apply
-     *  ([action] keep leaves it; replace or select takes [selected], or none), and what the refresh left out ([skipped]). */
-    class Merged(val nodes: List<JSONObject>, val hidden: List<JSONObject>, val action: String, val selected: String?, val skipped: JSONObject)
+     *  ([action] keep leaves it; replace or select takes [selected], or none), what the refresh left out ([skipped]), and
+     *  per-node merge evidence keyed by node ID when policy reconciliation is active. */
+    class Merged(
+        val nodes: List<JSONObject>,
+        val hidden: List<JSONObject>,
+        val action: String,
+        val selected: String?,
+        val skipped: JSONObject,
+        val evidenceByNodeId: Map<String, JSONObject> = emptyMap(),
+    )
     /** The servers of [imported] as the stored [previous] ones continue them. The shared domain code pairs them and picks the
      *  selection (subscriptionMerge), as on every platform; this keeps each pair's user state. [refused] are the positions of
      *  imported servers the compiler refuses: they take no ID and count as skipped. Fails with unsupported_profile when every
      *  server was refused. [explicitImport] is the user's import, which selects a server when none is selected (D-6). */
-    fun mergeNodes(imported: JSONObject, previous: List<JSONObject>, hidden: Set<String>, refused: Set<Int>, explicitImport: Boolean): Merged {
+    fun mergeNodes(
+        imported: JSONObject,
+        previous: List<JSONObject>,
+        hidden: Set<String>,
+        refused: Set<Int>,
+        explicitImport: Boolean,
+        policyEvidence: Boolean = hasPolicyState,
+        policyGroupImportVersion: Int = PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY,
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+    ): Merged {
         val parsed = imported.objects("profiles").map { it.copy().apply {
             if (string("format") == "telegram" && has("url")) put("config", obj("url" to get("url")))
         } }
@@ -136,7 +172,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         val listed = automation.optJSONArray("nodeIDs")?.let { ids -> (0 until ids.length()).mapNotNull { ids.opt(it) as? String } }.orEmpty()
         val own = previous.mapTo(HashSet()) { it.string("id") }
         val elsewhere = nodes.filter { it.string("format") == "xrayProfile" && it.string("id") !in own }.mapTo(HashSet()) { it.string("id") }
-        val reply = Native.domain("subscriptionMerge", obj(
+        val mergeRequest = obj(
             "previous" to JSONArray(previous.map { node -> obj("id" to node.string("id"), "format" to node.string("format"), "config" to node.getJSONObject("config"),
                 // Android keeps a user's rename in name and the provider's in providerName; pairing goes by the provider's.
                 "name" to node.string("providerName", node.string("name")), "hidden" to (node.string("id") in hidden)).apply {
@@ -149,14 +185,25 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
                 "name" to item.string("name"), "refused" to (index in refused)) }),
             "importSkipped" to obj("count" to imported.optInt("skippedCount").coerceAtLeast(0),
                 "kinds" to JSONArray(imported.objects("skipped").map { it.string("kind") }.filter(String::isNotEmpty))),
-            "selected" to selected.ifEmpty { null },
             "automation" to obj("enabled" to automation.optBoolean("enabled"), "nodeIDs" to JSONArray(listed), "eligibleElsewhere" to JSONArray(listed.filter(elsewhere::contains))),
-            "explicitImport" to explicitImport, "now" to now()))
+            "explicitImport" to explicitImport, "now" to now(),
+        ).apply {
+            if (selected.isNotEmpty()) put("selected", selected)
+            if (policyEvidence) {
+                put("policyVersion", PolicyRouting.ROUTING_POLICY_VERSION)
+                put("policyGroupImportVersion", policyGroupImportVersion)
+            }
+        }
+        val reply = domain("subscriptionMerge", mergeRequest)
+        if (policyEvidence && reply.optInt("policyVersion", -1) != PolicyRouting.ROUTING_POLICY_VERSION) {
+            throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
+        }
         // A position indexes the servers not refused, in feed order.
         val accepted = parsed.filterIndexed { index, _ -> index !in refused }
         val byID = previous.associateBy { it.string("id") }
         val shown = mutableListOf<JSONObject>(); val kept = mutableListOf<JSONObject>()
         val positions = HashMap<Int, String>()
+        val evidenceByNodeId = LinkedHashMap<String, JSONObject>()
         reply.objects("nodes").forEach { merged ->
             val position = merged.getInt("position")
             val value = accepted[position]
@@ -170,7 +217,16 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
                 .put("configurationRevision", if (old != null && merged.optBoolean("unchanged")) old.string("configurationRevision", old.string("id")) else newId())
             listOf("lastSuccessAt", "lastSuccessRevision", "groupOverrides", "ipPreference").forEach { key -> if (old?.has(key) == true) value.put(key, old.get(key)) }
             if (old?.has("providerName") == true) value.put("providerName", value.string("name")).put("name", old.string("name"))
-            positions[position] = value.getString("id")
+            val nid = value.getString("id")
+            positions[position] = nid
+            if (policyEvidence || merged.has("matchQuality") || merged.has("identityDigest")) {
+                evidenceByNodeId[nid] = obj("unchanged" to merged.optBoolean("unchanged"), "ambiguous" to merged.optBoolean("ambiguous")).apply {
+                    if (!merged.isNull("previousId") && merged.string("previousId").isNotEmpty()) put("previousNodeId", merged.getString("previousId"))
+                    merged.string("matchQuality").takeIf(String::isNotEmpty)?.let { put("matchQuality", it) }
+                    merged.string("identityDigest").takeIf(String::isNotEmpty)?.let { put("identityDigest", it) }
+                    merged.string("stableIdentityDigest").takeIf(String::isNotEmpty)?.let { put("stableIdentityDigest", it) }
+                }
+            }
             (if (merged.optBoolean("hidden")) kept else shown).add(value)
         }
         val selection = reply.mapObject("selection")
@@ -180,13 +236,18 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             first.has("id") -> first.getString("id")
             else -> positions[first.optInt("position", -1)]
         }
-        return Merged(shown, kept, selection.string("action", "keep"), choice, reply.mapObject("skipped"))
+        return Merged(shown, kept, selection.string("action", "keep"), choice, reply.mapObject("skipped"), evidenceByNodeId)
     }
     internal fun importText(
         text: String,
         normalize: (String) -> JSONObject = { Native.call("normalizeClientInput", obj("text" to it)) },
         decodeRouting: (String) -> JSONObject? = { runCatching { Native.domain("decodeRouting", obj("content" to it)) }.getOrNull() },
         subscriptionOnly: Boolean = false,
+        policyGroupImportVersion: Int = PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY,
+        importProfiles: (String, String?, JSONObject?) -> JSONObject = { t, u, h ->
+            PolicyRouting.importClientProfiles(t, u, h, policyGroupImportVersion)
+        },
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
         onSubscription: ((id: String, existing: Boolean) -> JSONObject?)? = null,
     ): JSONObject? {
         if (text.toByteArray().size !in 1..4*1024*1024) throw AppFailure("input_too_large")
@@ -195,7 +256,12 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         // routing link the shared reader tells apart adds nothing.
         if (subscriptionOnly && input.string("kind") != "subscription") throw AppFailure("not_subscription_url")
         val content = input.getString("text")
-        if (decodeRouting(content) != null) { importRouting(content); return null }
+        if (PolicyRouting.isRoutingLink(content)) {
+            PolicyRouting.rejectUntrustedRoutingInput(content, policyGroupImportVersion)
+        }
+        if (!PolicyRouting.looksLikeClientProfileJson(content) && decodeRouting(content) != null) {
+            importRouting(content, domain = domain); return null
+        }
         // The core tells a subscription from a proxy link, as on every platform: an http(s) URL is an HTTP proxy at
         // a root path unless it is a panel's https://host/#Name.
         // The user's import selects a server when none is selected (D-6).
@@ -203,22 +269,22 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             val url = content.trim()
             val existing = sources.any { it.string("url") == url }
             val id = addSource(url, input)
-            return if (onSubscription != null) onSubscription(id, existing) else refresh(id, explicitImport = true)
+            return if (onSubscription != null) onSubscription(id, existing) else refresh(id, explicitImport = true, policyGroupImportVersion = policyGroupImportVersion, importProfiles = importProfiles, domain = domain)
         }
-        val imported = Native.call("importClientProfiles", obj("text" to content))
+        val imported = importProfiles(content, null, null)
         // Local imports join one group and skip servers it already has. Hidden
         // imports keep their own group so their sharing limit doesn't spread.
         val hidden = imported.optBoolean("hideURL")
         val group = if (hidden) null else sources.firstOrNull { source -> !source.has("url") && source.objects("nodes").none { it.optBoolean("hideURL") } }
         val id = group?.string("id") ?: newId()
         val kept = group?.objects("nodes").orEmpty()
-        fun key(node: JSONObject) = node.string("format") + "\n" + Native.domain("catalogIdentity", node.getJSONObject("config")).getString("identity")
+        fun key(node: JSONObject) = node.string("format") + "\n" + domain("catalogIdentity", node.getJSONObject("config")).getString("identity")
         val known = kept.associateByTo(mutableMapOf(), ::key)
         val nodes = freshNodes(imported).filter { known.putIfAbsent(key(it), it) == null }.onEach { it.put("hideURL", hidden) }
         val source = (group ?: obj("id" to id, "name" to input.string("name", "Local profiles"), "format" to "source", "status" to "ready"))
             .put("nodes", JSONArray(kept + nodes))
         putSource(source)
-        addressedRouting(imported.strings("directives").filter(::isRoutingLink)).forEach { importsRouting(it, id) }
+        addressedRouting(imported.strings("directives").filter(::isRoutingLink)).forEach { importsRouting(it, id, domain = domain) }
         // The group's page counts what its latest import left out, as a subscription's does for its latest refresh.
         val metadata = source.mapObject("metadata").apply { remove("skippedServers"); remove("skippedKinds") }
         val added = leaveOutUnusable(source, nodes, imported, metadata)
@@ -246,11 +312,11 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         source.put("nodes", JSONArray(source.objects("nodes").filter { it.string("id") !in gone }))
         return kept
     }
-    /** Imports a provider's routing link. A link the decoder refuses is left out and reported as false:
+    /** Imports a provider's routing link. A link the decoder or F7 gate refuses is left out and reported as false:
      *  it must not cost the user the servers it came with. */
-    private fun importsRouting(link: String, provider: String): Boolean {
-        if (runCatching { Native.domain("decodeRouting", obj("content" to link)) }.isFailure) return false
-        importRouting(link, provider = provider)
+    private fun importsRouting(link: String, provider: String, domain: (String, JSONObject) -> JSONObject = Native::domain): Boolean {
+        if (runCatching { PolicyRouting.rejectUntrustedRoutingInput(link); domain("decodeRouting", obj("content" to link)) }.isFailure) return false
+        importRouting(link, provider = provider, domain = domain)
         return true
     }
     fun addSource(url: String, input: JSONObject = JSONObject()): String {
@@ -292,33 +358,48 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
     /** Fetches [id]'s feed in [format] (its current one by default) and applies it. Returns the approval warning when the answer
      *  needs the user's approval; the source then waits for it ([awaitApproval]). [explicitImport]: the user's import, which
      *  selects a server when none is selected (D-6). */
-    fun refresh(id: String, approval: JSONArray? = null, format: String? = null, explicitImport: Boolean = false): JSONObject? {
+    fun refresh(
+        id: String,
+        approval: JSONArray? = null,
+        format: String? = null,
+        explicitImport: Boolean = false,
+        policyGroupImportVersion: Int = PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY,
+        fetchFeed: ((JSONObject) -> JSONObject)? = null,
+        importProfiles: (String, String?, JSONObject?) -> JSONObject = { t, u, h ->
+            PolicyRouting.importClientProfiles(t, u, h, policyGroupImportVersion)
+        },
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+        validateRefused: ((String, Set<String>, MutableList<JSONObject>) -> Unit)? = null,
+    ): JSONObject? {
         val source = source(id)
         val targetFormat = format ?: source.string("format", "source")
         if (targetFormat !in listOf("source", "raw", "json", "clash")) throw AppFailure("invalid_input")
         val url = feedURL(source, targetFormat)
-        val feed = Native.cancellable("fetchSubscription", fetchRequest(source, url,
+        val request = fetchRequest(source, url,
             approval ?: if (targetFormat == source.string("format")) source.optJSONArray("approvedChain") ?: JSONArray() else JSONArray())
             .put("fallbackHosts", source.optJSONArray("fallbackHosts") ?: JSONArray())
             // A 3x-ui account page leads the core to the feed it names (D-4).
             .put("followAccountPage", true)
             // The provider's backup URL stands in for its main URL, not for other formats.
-            .apply { if (targetFormat == "source" && source.has("fallbackURL")) put("fallbackURL", source.getString("fallbackURL")) })
+            .apply { if (targetFormat == "source" && source.has("fallbackURL")) put("fallbackURL", source.getString("fallbackURL")) }
+        val feed = if (fetchFeed != null) fetchFeed(request) else Native.cancellable("fetchSubscription", request)
         feed.optJSONObject("warning")?.let {
             awaitApproval(id, it.optJSONArray("riskCodes"))
             return it.copy().put("subscriptionId", id).put("format", targetFormat)
         }
-        // The core reads what the provider said: its headers and the body's directives.
-        val imported = Native.call("importClientProfiles", obj("text" to feed.getString("body"), "sourceURL" to url, "headers" to feed.mapObject("headers")))
+        // F7 gate: always supply host-computed policyGroupImportVersion before any catalog mutation.
+        val imported = importProfiles(feed.getString("body"), url, feed.mapObject("headers"))
         val provider = imported.mapObject("provider")
         // The core takes a public feed's message lines ("📊 10GB left", "Device limit reached") out of its servers
         // and returns the ones to show. A feed of messages alone leaves the subscription without servers.
         val notices = imported.strings("notices")
         if (imported.objects("profiles").isEmpty() && notices.isEmpty()) throw AppFailure("unsupported_profile")
+        val preBindings = if (hasPolicyState) PolicyRouting.collectTrackedBindings(this) else emptyList()
         // Hidden servers are matched too, so that a refresh keeps them out.
         val previous = source.objects("nodes") + source.objects("hiddenNodes")
         val hiddenIDs = source.objects("hiddenNodes").mapTo(HashSet()) { it.string("id") }
-        var merged = mergeNodes(imported, previous, hiddenIDs, emptySet(), explicitImport)
+        var merged = mergeNodes(imported, previous, hiddenIDs, emptySet(), explicitImport,
+            policyEvidence = hasPolicyState, policyGroupImportVersion = policyGroupImportVersion, domain = domain)
         val usage = provider.mapObject("usage")
         // A known sharing restriction stays (D-9b): an answer without one, in another format say, does not lift it.
         val metadata = obj("hideURL" to (provider.optBoolean("hideURL") || source.mapObject("metadata").optBoolean("hideURL")))
@@ -347,7 +428,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             .put("format", if (migrated.isEmpty()) targetFormat else "source")
             .put("approvedChain", if (migrated.isEmpty()) feed.optJSONArray("approvedChain") ?: JSONArray() else JSONArray())
         // The schedule counts this refresh's interval: the provider's, unless the user set one.
-        putState(source, schedule("success", source, now(), obj("jitter" to java.security.SecureRandom().nextDouble())))
+        putState(source, schedule("success", source, now(), obj("jitter" to java.security.SecureRandom().nextDouble()), domain = domain))
         // Each refresh replaces the messages; a feed without any leaves none.
         if (notices.isEmpty()) source.remove("notices") else source.put("notices", JSONArray(notices))
         if (metadata.opt("routingEnabled") != false) {
@@ -355,24 +436,34 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             // decoder refuses is left out and noted, and costs none of the servers. The last one decoded applies, once, as on
             // every platform (N-4); a failure to apply it fails the refresh.
             val routing = provider.strings("routing")
-            val decoded = routing.filter { link -> runCatching { Native.domain("decodeRouting", obj("content" to link)) }.isSuccess }
+            val decoded = routing.filter { link ->
+                runCatching { PolicyRouting.rejectUntrustedRoutingInput(link, policyGroupImportVersion); domain("decodeRouting", obj("content" to link)) }.isSuccess
+            }
             if (decoded.size < routing.size) metadata.put("directiveNotice", DIRECTIVE_NOTICE)
-            decoded.lastOrNull()?.let { importRouting(it, provider = id) }
+            decoded.lastOrNull()?.let { importRouting(it, provider = id, domain = domain) }
         }
         // A server the compiler refuses is left out before pairing, like a line the importer cannot read (N-7): it takes no
         // stored server's place. With the provider's routing in place, as the servers will run; with no server left the refresh fails.
         // The servers that stay hidden are validated too: one refused there must not take a hidden server's place either.
         val refused = mutableListOf<JSONObject>()
-        try { validateNodes(only = id, ids = (merged.nodes + merged.hidden).mapTo(HashSet()) { it.string("id") }, refused = refused, hidden = true) }
-        catch (_: OutOfMemoryError) { throw AppFailure("input_too_large") }
+        val candidateIds = (merged.nodes + merged.hidden).mapTo(HashSet()) { it.string("id") }
+        try {
+            if (validateRefused != null) validateRefused(id, candidateIds, refused)
+            else validateNodes(only = id, ids = candidateIds, refused = refused, hidden = true)
+        } catch (_: OutOfMemoryError) { throw AppFailure("input_too_large") }
         if (refused.isNotEmpty()) {
-            merged = mergeNodes(imported, previous, hiddenIDs, refused.mapTo(HashSet()) { it.getInt("feedIndex") }, explicitImport)
+            merged = mergeNodes(imported, previous, hiddenIDs, refused.mapTo(HashSet()) { it.getInt("feedIndex") }, explicitImport,
+                policyEvidence = hasPolicyState, policyGroupImportVersion = policyGroupImportVersion, domain = domain)
             source.put("nodes", JSONArray(merged.nodes)).put("hiddenNodes", JSONArray(merged.hidden))
             putSkipped(metadata, merged.skipped)
         }
         // The shared rule picks the server that follows a removed selection (D-5) or the first one of an import (D-6).
         if (merged.action != "keep") data.put("selectedNodeId", merged.selected ?: JSONObject.NULL)
         reconcileSelection()
+        if (hasPolicyState) {
+            reconcilePolicy(preBindings, merged.evidenceByNodeId.mapKeys { (nid, _) -> id to nid },
+                policyGroupImportVersion = policyGroupImportVersion, domain = domain)
+        }
         return null
     }
     /** What a fetch of [source]'s [url] sends: this device, the subscription's own options and device ID salt, and the chain the
@@ -437,7 +528,8 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         return schedule("due", item, time, obj("at" to at)).getBoolean("due")
     }
     /** One step of the shared refresh schedule (subscriptionSchedule) for the stored source [item]. */
-    private fun schedule(op: String, item: JSONObject, time: Double, extra: JSONObject = JSONObject()): JSONObject {
+    private fun schedule(op: String, item: JSONObject, time: Double, extra: JSONObject = JSONObject(),
+        domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject {
         val state = JSONObject()
         // A status an older version or a backup wrote that the schedule does not know counts as none.
         item.string("status").takeIf { it in listOf("pending", "ready", "failed", "needsApproval") }?.let { state.put("status", it) }
@@ -447,10 +539,10 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             (item.opt(key) as? Number)?.toDouble()?.takeIf { it.isFinite() }?.let { state.put(key, it) }
         }
         // The user's override, else the provider's Profile-Update-Interval, else the app setting.
-        val hours = obj("setting" to settings.getInt("subscriptionAutoUpdateHours"))
+        val hours = obj("setting" to data.mapObject("settings").optInt("subscriptionAutoUpdateHours", 4))
         item.mapObject("fetchOptions").opt("refreshHours")?.takeIf { it is String || it is Number }?.let { hours.put("override", it) }
         (item.mapObject("metadata").opt("updateIntervalHours") as? Int)?.takeIf { it > 0 }?.let { hours.put("provider", it) }
-        return Native.domain("subscriptionSchedule", obj("op" to op, "state" to state, "hours" to hours, "now" to time).merge(extra))
+        return domain("subscriptionSchedule", obj("op" to op, "state" to state, "hours" to hours, "now" to time).merge(extra))
     }
     /** Writes a schedule reply's state into [item]; a time the state lacks is left out, as before it was known. */
     private fun putState(item: JSONObject, reply: JSONObject) {
@@ -466,6 +558,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
     fun selectGroup(nodeId: String, groupName: String, choice: String) {
         val node = node(nodeId)
         val group = node.mapObject("config").objects("elarniGroups").firstOrNull { it.string("name") == groupName } ?: throw AppFailure("invalid_input")
+        if (group.string("type", "select") != "select") throw AppFailure(PolicyRouting.ERR_STRATEGY_UNSUPPORTED)
         if (choice !in group.strings("options")) throw AppFailure("invalid_input")
         group.put("selected", choice)
         node.put("groupOverrides", node.mapObject("groupOverrides").put(groupName, choice)).put("configurationRevision", newId())
@@ -479,8 +572,10 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
     }
     /** [own] is the user's own profile (an editor's save, a copy, a backup): its System DNS names stay. An import or a
      *  provider's profile cannot turn System DNS on: the decoder drops them. */
-    fun importRouting(content: String, provider: String? = null, update: String? = null, forceNew: Boolean = false, own: Boolean = false): String? {
-        val parsed = Native.domain("decodeRouting", obj("content" to content, "keepSystemDns" to (own && provider == null))).getJSONObject("import")
+    fun importRouting(content: String, provider: String? = null, update: String? = null, forceNew: Boolean = false, own: Boolean = false,
+        domain: (String, JSONObject) -> JSONObject = Native::domain): String? {
+        PolicyRouting.rejectUntrustedRoutingInput(content)
+        val parsed = domain("decodeRouting", obj("content" to content, "keepSystemDns" to (own && provider == null))).getJSONObject("import")
         val target = provider ?: nodes.firstOrNull { it.string("id") == selected }?.let { sourceFor(selected).string("id") }
         if (parsed.string("action") == "off") {
             if (target == null) throw AppFailure("no_selection")
@@ -488,13 +583,17 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         }
         val profile = parsed.getJSONObject("profile")
         var title = display(profile.string("Name")) ?: "Routing profile"
-        if (forceNew) {
+        // Same-name external import never silently overwrites local policy bindings (Plan §3.1).
+        val collidesWithPolicy = !forceNew && update == null && provider == null &&
+            routes.any { it.string("providerSubscriptionId").isEmpty() && it.string("name") == title && it.has("policy") && !it.isNull("policy") }
+        val createFresh = forceNew || collidesWithPolicy
+        if (createFresh) {
             // A new profile takes a name of its own; the same name is how a repeated import finds the profile to replace.
             val base = title; var suffix = 2
             while (routes.any { it.string("name") == title }) title = "$base ${suffix++}"
             profile.put("Name", title)
         }
-        val previous = if (forceNew) null else if (update != null) route(update) else routes.firstOrNull {
+        val previous = if (createFresh) null else if (update != null) route(update) else routes.firstOrNull {
             if (provider == null) it.string("providerSubscriptionId").isEmpty() && it.string("name") == title else it.string("providerSubscriptionId") == provider
         }
         val id = previous?.string("id") ?: newId()
@@ -503,18 +602,45 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             assignRouting(target, id, byUser = provider == null)
         }
         if (provider != null && previous?.optBoolean("edited") == true) { previous.put("original", profile); return id }
-        val retained = JSONObject()
+        val retained = JSONObject(); val retainedRevs = JSONObject()
+        val oldRevs = previous?.mapObject("listRevisions")
         profile.objects("ManagedSources").forEach { source ->
-            val old = previous?.mapObject("profile")?.objects("ManagedSources")?.firstOrNull { old -> listOf("id", "url", "destination", "matchMode").all { old.opt(it) == source.opt(it) } }
-            val values = previous?.mapObject("lists")?.opt(source.string("id"))
-            if (old != null && values != null) retained.put(source.string("id"), values)
+            // Reuse verified managed list content when only destination/target changed; invalidate when url or matchMode changes (Plan §3.1).
+            val old = previous?.mapObject("profile")?.objects("ManagedSources")?.firstOrNull { old -> listOf("id", "url", "matchMode").all { old.opt(it) == source.opt(it) } }
+            val sid = source.string("id")
+            val values = previous?.mapObject("lists")?.opt(sid)
+            if (old != null && values != null) {
+                retained.put(sid, values)
+                oldRevs?.optJSONObject(sid)?.let { retainedRevs.put(sid, it.copy()) }
+            }
         }
         val value = previous?.copy() ?: JSONObject()
         value.put("id", id).put("name", title).put("source", if (provider != null) "provider" else previous?.string("source", "local") ?: "local")
             .put("providerSubscriptionId", provider ?: previous?.opt("providerSubscriptionId") ?: JSONObject.NULL)
             .put("edited", update != null).put("enabled", previous?.optBoolean("enabled", true) ?: true)
             .put("profile", profile).put("original", if (provider != null) profile else previous?.optJSONObject("original") ?: profile)
-            .put("lists", retained).put("routeModel", Native.domain("mergeManagedRouting", obj("profile" to profile, "lists" to retained)).getJSONObject("routeModel"))
+            .put("lists", retained)
+        if (retainedRevs.length() > 0) value.put("listRevisions", retainedRevs) else value.remove("listRevisions")
+        // When updating a route that carries local policy, align managed rules and sync profile BEFORE building routeModel.
+        if (update != null && value.has("policy") && !value.isNull("policy")) {
+            val policy = value.getJSONObject("policy").copy()
+            val routingManaged = profile.objects("ManagedSources").filter { it.string("destination") != "dns" }.associateBy { it.string("id") }
+            val keptRules = JSONArray(); val seen = HashSet<String>()
+            policy.objects("rules").forEach { rule ->
+                if (rule.string("kind") != "managed") keptRules.put(rule)
+                else if (rule.string("sourceId") in routingManaged) { keptRules.put(rule); seen.add(rule.string("sourceId")) }
+            }
+            routingManaged.forEach { (sid, src) ->
+                if (sid !in seen) {
+                    val dest = src.string("destination").takeIf { it in PolicyRouting.VALID_BUILTIN_ACTIONS } ?: "block"
+                    keptRules.put(obj("kind" to "managed", "sourceId" to sid, "target" to obj("kind" to dest)))
+                }
+            }
+            policy.put("rules", keptRules)
+            PolicyRouting.syncProfileWithPolicy(profile, policy)
+            value.put("policy", policy)
+        }
+        value.put("routeModel", domain("mergeManagedRouting", obj("profile" to profile, "lists" to retained)).getJSONObject("routeModel"))
         if (previous == null || canonical(previous.mapObject("profile")) != canonical(profile)) {
             // A rule edit reduces the downloaded geofiles again; only new geofile links download them again.
             val kept = previous?.string("assetRevision").orEmpty().ifEmpty { previous?.string("originalAssetRevision").orEmpty() }
@@ -529,6 +655,10 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         if (previous == null || previous.isNull("nextManagedRefreshAt") || managedApprovalRequired(value).isEmpty())
             value.put("nextManagedRefreshAt", if (newSources.isEmpty()) JSONObject.NULL else now())
         putRoute(value)
+        if (hasPolicyState) {
+            pruneUnreferencedEmptyGroups()
+            data.put("policyBindings", JSONArray(PolicyRouting.collectTrackedBindings(this)))
+        }
         return id
     }
     // A full refresh updates each list on its own: a failed one keeps its last download,
@@ -537,27 +667,37 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         fetch: (String, String) -> String = { r, u -> String(Base64.decode(resource(r, u, "domains").getString("body"), Base64.DEFAULT), Charsets.UTF_8) },
         parse: (String, String) -> JSONArray = { t, m -> Native.domain("parseManagedDomains", obj("text" to t, "matchMode" to m)).getJSONArray("domains") },
         merge: (JSONObject, JSONObject) -> JSONObject = { p, l -> Native.domain("mergeManagedRouting", obj("profile" to p, "lists" to l)).getJSONObject("routeModel") }) {
-        val route = route(id); val profile = route.getJSONObject("profile"); val all = profile.objects("ManagedSources"); val previous = route.mapObject("lists")
+        val route = route(id); val profile = route.getJSONObject("profile"); val all = profile.objects("ManagedSources")
+        val previous = route.mapObject("lists"); val previousRevs = route.mapObject("listRevisions")
         val waiting = managedApprovalRequired(route).filterTo(mutableSetOf()) { url -> all.any { it.string("url") == url } }
         val sources = if (sourceId.isNotEmpty()) all.filter { it.string("id") == sourceId }
             else if (onlyMissing) all.filter { !previous.has(it.string("id")) && it.string("url") !in waiting } else all
         if (sourceId.isNotEmpty() && sources.isEmpty()) throw AppFailure("not_found")
         val lists = if (sourceId.isEmpty() && !onlyMissing) JSONObject() else previous.copy()
+        val revisions = if (sourceId.isEmpty() && !onlyMissing) JSONObject() else previousRevs.copy()
         var error: String? = null
         sources.forEach { source ->
+            val sid = source.getString("id")
             try {
-                val url = source.getString("url")
-                lists.put(source.getString("id"), parse(fetch(id, url), source.getString("matchMode"))); waiting.remove(url)
+                val url = source.getString("url"); val matchMode = source.getString("matchMode")
+                val domains = parse(fetch(id, url), matchMode)
+                lists.put(sid, domains); waiting.remove(url)
+                revisions.put(sid, obj("digest" to PolicyRouting.managedListDigest(domains), "count" to domains.length(),
+                    "url" to url, "matchMode" to matchMode, "status" to if (domains.length() == 0) "empty" else "ready", "updatedAt" to time))
             } catch (failure: AppFailure) {
                 if (sourceId.isNotEmpty() || failure.code in listOf("cancelled", "fetch_cancelled")) throw failure
                 error = error ?: failure.code
-                previous.optJSONArray(source.getString("id"))?.let { lists.put(source.getString("id"), it) }
+                previous.optJSONArray(sid)?.let { lists.put(sid, it) }
+                previousRevs.optJSONObject(sid)?.let { revisions.put(sid, it) }
             }
         }
         // Merged lists over the routing limits are unusable, so the route keeps its previous ones.
         val model = try { merge(profile, lists) }
             catch (failure: AppFailure) { if (sourceId.isNotEmpty()) throw failure; error = failure.code; null }
-        if (model != null) route.put("lists", lists).put("routeModel", model)
+        if (model != null) {
+            route.put("lists", lists).put("routeModel", model)
+            if (revisions.length() > 0) route.put("listRevisions", revisions) else route.remove("listRevisions")
+        }
         route.put("managedApprovalRequired", JSONArray(waiting.sorted()))
         if (sourceId.isNotEmpty()) { if (waiting.isEmpty()) route.put("managedError", JSONObject.NULL); return }
         if (onlyMissing && error == null && waiting.isNotEmpty()) { route.put("managedError", "approval_required"); return }
@@ -578,34 +718,110 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         feed.optJSONObject("warning")?.let { throw ResourceReview(this, routeID, url, it, kind) }
         return feed
     }
-    fun compile(id: String, context: Context? = null, vpn: Boolean = settings.getBoolean("xrayTunEnabled"), inboundAuth: JSONObject? = null): JSONObject =
-        compileNode(node(id), routeFor(id), settings, context, vpn, inboundAuth)
-    private fun compileNode(node: JSONObject, route: JSONObject?, setting: JSONObject, context: Context?, vpn: Boolean, inboundAuth: JSONObject? = null): JSONObject {
+    /** Compiled tunnel output pairing the Android-tuned Xray config + exact UTF-8 bytes with optional failover and PolicyManifest v1. */
+    data class CompiledTunnel(
+        val config: JSONObject,
+        val configUtf8: String,
+        val failover: JSONObject?,
+        val policyManifest: JSONObject? = null,
+        val slotMap: PolicyRouting.PolicySlotMap? = null,
+    )
+
+    fun compile(
+        id: String,
+        context: Context? = null,
+        vpn: Boolean = settings.getBoolean("xrayTunEnabled"),
+        inboundAuth: JSONObject? = null,
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+    ): JSONObject = compileNode(node(id), routeFor(id), settings, context, vpn, inboundAuth, domain)
+
+    private fun compileNode(
+        node: JSONObject,
+        route: JSONObject?,
+        setting: JSONObject,
+        context: Context?,
+        vpn: Boolean,
+        inboundAuth: JSONObject? = null,
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+    ): JSONObject {
         if (node.string("format") != "xrayProfile") throw AppFailure("unsupported_profile")
-        return compiled(compileRequest(node, route, setting, context, vpn, inboundAuth).put("profile", node.getJSONObject("config")))
+        val (request, policyActive, _) = buildCompileRequest(node, route, setting, context, vpn, inboundAuth, emptyList(), requireManagedLists = false)
+        return compiled(request.put("profile", node.getJSONObject("config")), policyActive, domain)
     }
-    /** The compile request of [node] without its profile: of the server it holds only the IP preference. */
-    private fun compileRequest(node: JSONObject, route: JSONObject?, setting: JSONObject, context: Context?, vpn: Boolean, inboundAuth: JSONObject?): JSONObject {
+
+    /** Builds the `compileProfile` request of [node] without its profile: emits `routesV2` + `runtime.policyRouting` + `policyVersion: 1` when policy-active. */
+    internal fun buildCompileRequest(
+        node: JSONObject,
+        route: JSONObject?,
+        setting: JSONObject,
+        context: Context?,
+        vpn: Boolean,
+        inboundAuth: JSONObject?,
+        backups: List<String>,
+        requireManagedLists: Boolean,
+        revisionOverride: Long? = null,
+        allowPolicy: Boolean = true,
+    ): Triple<JSONObject, Boolean, PolicyRouting.PolicySlotMap?> {
         val preference = node.string("ipPreference", setting.string("profilePreferredIP", "inherit"))
         val perApp = context != null && setting.getString("perAppMode") != "off"
         // An uninstalled app has no UID. Its package name never matches one, so the rest of the list still applies.
         fun process(name: String) = context?.takeIf { perApp }?.let { runCatching { it.packageManager.getApplicationInfo(name, 0).uid.toString() }.getOrNull() } ?: name
+        val runtimePreferred = node.string("ipPreference").takeIf { it in setOf("automatic", "ipv4", "ipv6") } ?: setting.getString("preferredIP")
         val runtime = obj("httpInboundEnabled" to setting.getBoolean("httpInboundEnabled"), "httpPort" to setting.getInt("httpPort"),
             "allowLan" to setting.getBoolean("allowLAN"), "fragmentationEnabled" to setting.getBoolean("fragmentationEnabled"),
             "fragmentPackets" to setting.getString("fragmentPackets"), "fragmentLength" to setting.getString("fragmentLength"), "fragmentInterval" to setting.getString("fragmentInterval"),
-            "muxEnabled" to setting.getBoolean("muxEnabled"), "tlsFingerprint" to setting.getString("tlsFingerprint"), "preferredIp" to node.string("ipPreference", setting.getString("preferredIP")),
+            "muxEnabled" to setting.getBoolean("muxEnabled"), "tlsFingerprint" to setting.getString("tlsFingerprint"), "preferredIp" to runtimePreferred,
             "connectionIdleSeconds" to setting.getInt("idleTimeoutSeconds"), "sniffingEnabled" to setting.getBoolean("sniffingEnabled"),
             "useDnsFromJson" to setting.getBoolean("useDNSFromJSON"), "profileDnsMode" to setting.getString("profileDNSMode"),
             "perAppMode" to setting.getString("perAppMode"), "perAppProcesses" to JSONArray(setting.strings("perAppProcesses").map(::process)))
         // Validating every server leaves targets out: one deleted server must fail its app's connect, not every catalog change.
         if (perApp) runtime.put("perAppTargets", perAppTargets(setting, ::process))
-        if (setting.optString("profileDNSMode") == "custom") setting.optJSONObject("customDNS")?.let { runtime.put("customDns", it) }
-        (if (setting.getBoolean("inboundAuthEnabled")) data.getJSONObject("inboundCredentials") else inboundAuth)?.let { runtime.put("inboundAuth", it) }
+        if (setting.optString("profileDNSMode") == "custom") setting.optJSONObject("customDNS")?.let {
+            PolicyRouting.stripNullFields(it)?.let { clean -> runtime.put("customDns", clean) }
+        }
+        (if (setting.getBoolean("inboundAuthEnabled")) data.getJSONObject("inboundCredentials") else inboundAuth)?.let {
+            PolicyRouting.stripNullFields(it)?.let { clean -> runtime.put("inboundAuth", clean) }
+        }
+        val runs = if (backups.isNotEmpty()) coreRunnable() else emptyMap()
+        val policyActive = allowPolicy && (PolicyRouting.isPolicyActive(route) || backups.any { PolicyRouting.isPolicyActive(runs[it]?.second) })
         val request = obj("socksPort" to setting.getInt("socksPort"), "packetBackend" to if (vpn) "xrayTun" else "nativeTun2Proxy", "tunMtu" to ElarniVpnService.MTU, "runtime" to runtime)
-        route?.let { request.put("routes", it.getJSONObject("routeModel")) }
-        if (preference != "inherit") request.put("preferredIp", preference)
-        return request
+        var slotMap: PolicyRouting.PolicySlotMap? = null
+        if (policyActive) {
+            val interner = PolicyRouting.PolicySlotInterner(this, revisionOverride ?: revision)
+            if (route != null) {
+                val resolved = PolicyRouting.resolveRoutingPolicy(this, route, interner)
+                if (requireManagedLists && PolicyRouting.isPolicyActive(route) && resolved.missingManagedSources.isNotEmpty()) {
+                    throw AppFailure(PolicyRouting.ERR_ASSETS_MISSING)
+                }
+                request.put("routesV2", resolved.routeModelV2)
+            } else {
+                // Rust requires `routesV2` whenever `runtime.policyRouting` is present (e.g. legacy/unassigned primary
+                // paired with a policy-enabled backup candidate).
+                request.put("routesV2", obj("version" to PolicyRouting.ROUTE_MODEL_V2_VERSION, "rules" to JSONArray()))
+            }
+            if (backups.isNotEmpty()) {
+                val candidates = Automation.coreCandidates(sources, routes, assignments, setting, node.getString("id"), backups, policyMode = true) { candidateIndex, backupRoute ->
+                    val resolved = PolicyRouting.resolveRoutingPolicy(this, backupRoute, interner, backupCandidateIndex = candidateIndex)
+                    if (requireManagedLists && resolved.missingManagedSources.isNotEmpty()) throw AppFailure(PolicyRouting.ERR_ASSETS_MISSING)
+                    resolved.routeModelV2
+                }
+                runtime.put("failoverCandidates", JSONArray(candidates))
+            }
+            val (policyRouting, builtSlots, _) = interner.buildPolicyRouting()
+            slotMap = builtSlots
+            runtime.put("policyRouting", policyRouting)
+            request.put("policyVersion", PolicyRouting.ROUTING_POLICY_VERSION)
+            request.put("policyGroupImportVersion", PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY)
+        } else {
+            route?.let { request.put("routes", it.getJSONObject("routeModel")) }
+            if (backups.isNotEmpty()) {
+                runtime.put("failoverCandidates", JSONArray(Automation.coreCandidates(sources, routes, assignments, setting, node.getString("id"), backups)))
+            }
+        }
+        if (preference in setOf("automatic", "ipv4", "ipv6")) request.put("preferredIp", preference)
+        return Triple(request, policyActive, slotMap)
     }
+
     /** The servers a core runs, each with the routing profile that is on for it ([Automation.coreRunnable]). */
     private fun coreRunnable() = once("coreRunnable") { Automation.coreRunnable(sources, routes, assignments) }
     /** The servers the tunnel's core may move to by itself when the selected one stops answering ([Automation.coreBackups]). */
@@ -623,23 +839,70 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
     fun coreServersChanged(running: Collection<String>, revised: (String) -> Boolean): Boolean =
         Automation.coreServersChanged(running, data.optJSONObject("automation") ?: Automation.defaults(), selected, coreRunnable()::containsKey, revised)
     /** What a core that the server [started] started holds of its servers [running] besides their configs ([Automation.coreRules]). */
-    fun coreRules(started: String, running: Collection<String>) = Automation.coreRules(sources, routes, assignments, settings, started, running)
+    fun coreRules(started: String, running: Collection<String>) = Automation.coreRules(sources, routes, assignments, settings, started, running, policyGroups)
     /** What the geofiles of routing profile [id] are reduced to ([Automation.assetSelectors]). */
-    fun assetSelectors(id: String) = Automation.assetSelectors(sources, routes, assignments, id)
+    fun assetSelectors(id: String) = Automation.assetSelectors(sources, routes, assignments, id, policyGroups)
     /** Whether the reduced files of routing profile [id] were made for other lists ([Automation.assetsStale]). */
-    fun assetsStale(id: String) = Automation.assetsStale(sources, routes, assignments, id)
+    fun assetsStale(id: String) = Automation.assetsStale(sources, routes, assignments, id, policyGroups)
+    /** [compile] for the tunnel of server [id] whose core may move to [backups], returning the full [CompiledTunnel]
+     *  including exact `configUtf8`, validated `policyManifest` (with recomputed digest over final Android-tuned bytes),
+     *  and [PolicyRouting.PolicySlotMap] when policy-active. */
+    fun compileTunnelWithPolicy(
+        id: String,
+        backups: List<String>,
+        context: Context?,
+        inboundAuth: JSONObject? = null,
+        revisionOverride: Long? = null,
+        allowPolicy: Boolean = true,
+        settingsOverride: JSONObject? = null,
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+    ): CompiledTunnel {
+        val node = node(id)
+        if (node.string("format") != "xrayProfile") throw AppFailure("unsupported_profile")
+        val setting = settingsOverride ?: settings
+        val (request, policyActive, slotMap) = buildCompileRequest(
+            node, routeFor(id), setting, context, setting.getBoolean("xrayTunEnabled"),
+            inboundAuth, backups, requireManagedLists = true, revisionOverride = revisionOverride, allowPolicy = allowPolicy,
+        )
+        request.put("profile", node.getJSONObject("config"))
+        val reply = domain("compileProfile", request)
+        val manifest = if (policyActive) requirePolicyCompileManifest(reply) else null
+        val config = tunnelConfig(reply)
+        val configUtf8 = config.toString()
+        if (manifest != null) {
+            enforceFinalAndroidBudget(config, configUtf8)
+            manifest.put("configDigest", PolicyRouting.sha256Hex(configUtf8.toByteArray(Charsets.UTF_8)))
+        }
+        return CompiledTunnel(config, configUtf8, reply.optJSONObject("failover"), manifest, slotMap)
+    }
+
     /** [compile] for the tunnel of server [id] whose core may move to [backups], each given as the tunnel its own start would
      *  compile ([Automation.coreCandidates]): its config, and the compiler's "failover", which names the outbounds of the
      *  ones it kept ([Automation.corePlan]); null without any. */
-    fun compileTunnel(id: String, backups: List<String>, context: Context?, inboundAuth: JSONObject? = null): Pair<JSONObject, JSONObject?> {
-        val node = node(id)
-        if (node.string("format") != "xrayProfile") throw AppFailure("unsupported_profile")
-        val request = compileRequest(node, routeFor(id), settings, context, settings.getBoolean("xrayTunEnabled"), inboundAuth).put("profile", node.getJSONObject("config"))
-        if (backups.isNotEmpty()) request.getJSONObject("runtime").put("failoverCandidates", JSONArray(Automation.coreCandidates(sources, routes, assignments, settings, id, backups)))
-        val reply = Native.domain("compileProfile", request)
-        return tunnelConfig(reply) to reply.optJSONObject("failover")
+    fun compileTunnel(id: String, backups: List<String>, context: Context?, inboundAuth: JSONObject? = null): Pair<JSONObject, JSONObject?> =
+        compileTunnelWithPolicy(id, backups, context, inboundAuth).let { it.config to it.failover }
+
+    private fun requirePolicyCompileManifest(reply: JSONObject): JSONObject {
+        if (reply.optInt("policyVersion", -1) != PolicyRouting.ROUTING_POLICY_VERSION) {
+            throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
+        }
+        val manifest = reply.optJSONObject("policyManifest")?.copy() ?: throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
+        if (manifest.optInt("version", -1) != PolicyRouting.ROUTING_POLICY_VERSION) {
+            throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
+        }
+        return manifest
     }
-    private fun compiled(request: JSONObject) = tunnelConfig(Native.domain("compileProfile", request))
+
+    private fun enforceFinalAndroidBudget(config: JSONObject, configUtf8: String) =
+        PolicyRouting.enforceFinalAndroidBudget(configUtf8, config)
+
+    private fun compiled(request: JSONObject, policyActive: Boolean = false, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject {
+        val reply = domain("compileProfile", request)
+        if (policyActive) requirePolicyCompileManifest(reply)
+        val config = tunnelConfig(reply)
+        if (policyActive) enforceFinalAndroidBudget(config, config.toString())
+        return config
+    }
     private fun tunnelConfig(reply: JSONObject): JSONObject {
         val config = JSONObject(reply.getString("configUtf8"))
         config.put("log", obj("loglevel" to "none"))
@@ -689,7 +952,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         val assigned = assignments
         val allRoutes = routes
         // Servers with one route and one IP preference differ only in their profile.
-        val shared = HashMap<String, Pair<JSONObject, String>>()
+        val shared = HashMap<String, Triple<JSONObject, Boolean, String>>()
         sources.forEach { source ->
             if (only != null && source.string("id") != only) return@forEach
             valid()
@@ -697,13 +960,14 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             val route = allRoutes.firstOrNull { it.string("id") == routeId && it.optBoolean("enabled", true) }
             (source.objects("nodes") + if (hidden) source.objects("hiddenNodes") else emptyList()).forEach { node ->
                 if (node.getString("format") != "xrayProfile" || ids != null && node.string("id") !in ids) return@forEach
-                val (request, context) = shared.getOrPut(route?.string("id").orEmpty() + "\n" + node.string("ipPreference")) {
-                    compileRequest(node, route, setting, null, vpn, null).let { it to sha256(it.toString()) }
+                val (request, policyActive, context) = shared.getOrPut(route?.string("id").orEmpty() + "\n" + node.string("ipPreference")) {
+                    val (req, active, _) = buildCompileRequest(node, route, setting, null, vpn, null, emptyList(), requireManagedLists = false)
+                    Triple(req, active, sha256(req.toString()))
                 }
                 val profile = node.getJSONObject("config")
                 val key = sha256(context + profile.toString())
                 if (synchronized(validated) { validated[key] } != null) return@forEach
-                try { compiled(request.put("profile", profile)) }
+                try { compiled(request.put("profile", profile), policyActive) }
                 catch (error: AppFailure) { if (refused == null || error.code != "unsupported_profile") throw error; refused.add(node); return@forEach }
                 synchronized(validated) { validated[key] = true }
             }
@@ -733,12 +997,20 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
     }
     /** As on the desktop, a hand edit must still read as one Xray server; the provider's next refresh replaces it like any other change.
      *  Applying it compiles it, and a changed configuration is a new revision, whose tests and last success are not yet known. */
-    fun replaceNodeConfig(id: String, text: String) {
+    fun replaceNodeConfig(
+        id: String,
+        text: String,
+        policyGroupImportVersion: Int = PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY,
+        importProfiles: (String, String?, JSONObject?) -> JSONObject = { t, u, h ->
+            PolicyRouting.importClientProfiles(t, u, h, policyGroupImportVersion)
+        },
+    ) {
         val node = node(id)
         configRefusal(id)?.let { throw AppFailure(it) }
         if (text.toByteArray().size !in 1..4*1024*1024) throw AppFailure("input_too_large")
-        val profile = Native.call("importClientProfiles", obj("text" to text)).objects("profiles").singleOrNull()
+        val profile = importProfiles(text, null, null).objects("profiles").singleOrNull()
         val config = profile?.takeIf { it.string("format") == "xrayProfile" }?.optJSONObject("config") ?: throw AppFailure("unsupported_profile")
+        PolicyRouting.validateElarniGroupsGate(config, policyGroupImportVersion)
         if (canonical(config) != canonical(node.getJSONObject("config"))) node.put("config", config).put("configurationRevision", newId())
     }
     /** A profile with several outbounds has no share link; it is shared from its own page. */
@@ -763,22 +1035,17 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         }
         return Native.call("clientQR", obj("text" to text)).put("text", text)
     }
-    /** The backup [Backup.document], without the subscriptions a backup may not hold, which [Backup.excluded] names with the reason: their
-     *  provider forbids sharing (sharing_disabled), or they were downloaded and never refreshed, so whether it allows it is unknown
-     *  (sharing_refresh_required). Nothing of such a subscription is saved: not its servers, its provider's routing profiles, or the
-     *  assignments and selection that point at them. As on the desktop, when that leaves nothing to save the first refusal stands. */
+    /** The backup [Backup.document], without the subscriptions a backup may not hold, which [Backup.excluded] names with the reason:
+     *  uses the unified source eligibility and route provenance rules shared with backup v2 (hideURL on subscription/visible/hidden
+     *  nodes, sharing_refresh_required, unconfirmed/needsApproval, and derivedFromSubscriptionIds). */
     fun backup(): Backup {
         val excluded = mutableListOf<JSONObject>(); val left = mutableSetOf<String>()
         val included = sources.filter { source ->
-            val reason = when {
-                source.mapObject("metadata").optBoolean("hideURL") || source.objects("nodes").any { it.optBoolean("hideURL") } -> "sharing_disabled"
-                source.has("url") && !source.mapObject("metadata").has("hideURL") -> "sharing_refresh_required"
-                else -> null
-            }
-            if (reason != null) { left.add(source.string("id")); excluded.add(obj("name" to source.string("name"), "reason" to reason)) }
-            reason == null
+            val status = PolicyRouting.sourceSharingStatus(source)
+            if (status != "eligible") { left.add(source.string("id")); excluded.add(obj("name" to source.string("name"), "reason" to status)) }
+            status == "eligible"
         }
-        val kept = routes.filter { it.string("providerSubscriptionId") !in left }
+        val kept = routes.filter { !PolicyRouting.isRouteRestricted(this, it) }
         if (included.isEmpty() && kept.isEmpty()) excluded.firstOrNull()?.let { throw AppFailure(it.getString("reason")) }
         val keptRoutes = kept.map { it.string("id") }.toSet()
         fun pick(source: JSONObject, keys: List<String>) = JSONObject().apply { keys.forEach { if (source.has(it) && !source.isNull(it)) put(it, source.get(it)) } }
@@ -794,11 +1061,366 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             } }))
         return Backup(document, excluded)
     }
+
+    /** Rebuilds legacy `routeModel` from synchronized `profile` and retained verified managed `lists`. */
+    private fun rebuildRouteModel(route: JSONObject, domain: (String, JSONObject) -> JSONObject = Native::domain) {
+        route.put("routeModel", domain("mergeManagedRouting", obj("profile" to route.getJSONObject("profile"), "lists" to route.mapObject("lists"))).getJSONObject("routeModel"))
+    }
+
+    /** Drops empty policy groups that no route references (and their tracked member bindings) so reconciliation/deletion never produces `storage_corrupt`. */
+    fun pruneUnreferencedEmptyGroups() {
+        if (!data.has("policyGroups")) return
+        val referenced = HashSet<String>()
+        routes.forEach { r ->
+            r.optJSONObject("policy")?.objects("rules")?.forEach { rule ->
+                rule.optJSONObject("target")?.takeIf { it.string("kind") == "group" }?.let { referenced.add(it.string("groupId")) }
+            }
+        }
+        val dropped = HashSet<String>()
+        val keptGroups = policyGroups.filter { g ->
+            val keep = g.objects("members").isNotEmpty() || g.getString("id") in referenced
+            if (!keep) dropped.add(g.getString("id"))
+            keep
+        }
+        if (dropped.isEmpty()) return
+        data.put("policyGroups", JSONArray(keptGroups))
+        if (data.has("policyBindings")) {
+            val keptBindings = policyBindings.filter { b ->
+                val loc = b.optJSONObject("locator")
+                !(loc?.string("kind") == "groupMember" && loc.string("groupId") in dropped)
+            }
+            data.put("policyBindings", JSONArray(keptBindings))
+        }
+    }
+
+    /** Reconciles catalog v2 policy targets & groups after refresh, unhide, or confirmation via Rust `reconcileRoutingPolicy`. */
+    fun reconcilePolicy(
+        preBindings: List<JSONObject>,
+        mergeEvidenceByServer: Map<Pair<String, String>, JSONObject> = emptyMap(),
+        confirmations: List<JSONObject> = emptyList(),
+        restoreRemaps: List<JSONObject> = emptyList(),
+        policyGroupImportVersion: Int = PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY,
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+    ): JSONObject {
+        // Send exact current catalog revision so confirmation.expectedRevision == request.revision matches Rust policy_references.rs:2433.
+        val request = PolicyRouting.buildReconcileRequest(this, revision, preBindings,
+            mergeEvidenceByServer, confirmations, restoreRemaps, policyGroupImportVersion)
+        val reply = PolicyRouting.reconcileRoutingPolicy(request, domain)
+        val byRoute = routes.associateBy { it.getString("id") }
+        reply.objects("profiles").forEach { item ->
+            val route = byRoute[item.getString("id")] ?: return@forEach
+            val policy = item.getJSONObject("policy").copy()
+            PolicyRouting.syncProfileWithPolicy(route.getJSONObject("profile"), policy)
+            route.put("policy", policy)
+            rebuildRouteModel(route, domain)
+        }
+        data.put("policyGroups", reply.optJSONArray("policyGroups")?.let { JSONArray(it.toString()) } ?: JSONArray())
+        data.put("policyBindings", reply.optJSONArray("bindings")?.let { JSONArray(it.toString()) } ?: JSONArray())
+        pruneUnreferencedEmptyGroups()
+        return reply
+    }
+
+    /** Creates or updates a catalog-level [PolicyGroup], enforcing Android activation budgets and lazily migrating catalog v1 -> v2. */
+    fun upsertPolicyGroup(
+        group: JSONObject,
+        policyGroupImportVersion: Int = PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY,
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+    ) {
+        val clean = group.copy()
+        val gid = clean.string("id")
+        val next = policyGroups.filter { it.string("id") != gid } + clean
+        PolicyRouting.validatePolicyGroups(next, PolicyRouting.ValidationMode.USER_EDIT, this, policyGroupImportVersion, userEditedGroupIds = setOf(gid))
+        val referencingRoutes = routes.filter { r ->
+            r.optJSONObject("policy")?.objects("rules")?.any {
+                it.optJSONObject("target")?.let { t -> t.string("kind") == "group" && t.string("groupId") == gid } == true
+            } == true
+        }.mapTo(LinkedHashSet()) { it.getString("id") }
+        if (referencingRoutes.isNotEmpty()) {
+            val staged = copy()
+            staged.ensureV2()
+            staged.putPolicyGroup(clean.copy())
+            PolicyRouting.evaluateCatalogBudgets(staged, referencingRoutes, domain = domain)
+        }
+        val oldGroup = policyGroups.firstOrNull { it.string("id") == gid }
+        val oldMemberIds = oldGroup?.objects("members")?.mapTo(HashSet()) { it.string("id") }.orEmpty()
+        val newMemberIds = clean.objects("members").mapTo(HashSet()) { it.string("id") }
+        val removedMemberKeys = (oldMemberIds - newMemberIds).mapTo(HashSet()) { "g:$gid:$it" }
+        ensureV2()
+        putPolicyGroup(clean)
+        // Prune ONLY members explicitly removed in this edit; preserve absent repair bindings for untouched missing members.
+        data.put("policyBindings", JSONArray(PolicyRouting.collectTrackedBindings(this, pruneMemberKeys = removedMemberKeys)))
+    }
+
+    /** Deletes a catalog-level [PolicyGroup], refusing if referenced by any route policy (enabled or disabled). */
+    fun deletePolicyGroup(groupId: String, domain: (String, JSONObject) -> JSONObject = Native::domain) {
+        policyGroup(groupId)
+        val impact = PolicyRouting.routingPolicyImpact(this, obj("kind" to "deleteGroup", "groupId" to groupId), domain = domain)
+        val referenced = impact.optBoolean("requiresResolution") || impact.objects("affectedProfiles").isNotEmpty() ||
+            routes.any { r -> r.optJSONObject("policy")?.objects("rules")?.any {
+                it.optJSONObject("target")?.let { t -> t.string("kind") == "group" && t.string("groupId") == groupId } == true
+            } == true }
+        if (referenced) throw AppFailure(PolicyRouting.ERR_GROUP_IN_USE)
+        removePolicyGroup(groupId)
+        data.put("policyBindings", JSONArray(PolicyRouting.collectTrackedBindings(this, pruneAbsentGroupIds = setOf(groupId))))
+    }
+
+    /** Updates a route's local policy (v1), syncing `RouteOrder`/managed destinations, rebuilding `routeModel`, enforcing Android budget, and lazily upgrading to v2. */
+    fun updateRoutingPolicy(
+        routeId: String,
+        policy: JSONObject,
+        policyGroupImportVersion: Int = PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY,
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+    ) {
+        route(routeId)
+        val staged = copy()
+        val stagedRoute = staged.route(routeId)
+        val profile = stagedRoute.getJSONObject("profile").copy()
+        val clean = policy.copy()
+        PolicyRouting.syncProfileWithPolicy(profile, clean)
+        PolicyRouting.validateRoutingPolicy(staged, profile, clean, PolicyRouting.ValidationMode.USER_EDIT, policyGroupImportVersion = policyGroupImportVersion, previousPolicy = stagedRoute.optJSONObject("policy"))
+        staged.ensureV2()
+        stagedRoute.put("profile", profile).put("policy", clean).put("edited", true)
+        staged.rebuildRouteModel(stagedRoute, domain)
+        staged.pruneUnreferencedEmptyGroups()
+        PolicyRouting.evaluateCatalogBudgets(staged, setOf(routeId), domain = domain)
+        ensureV2()
+        val route = route(routeId)
+        route.put("profile", stagedRoute.getJSONObject("profile").copy())
+            .put("policy", stagedRoute.getJSONObject("policy").copy())
+            .put("routeModel", stagedRoute.getJSONObject("routeModel").copy())
+            .put("edited", true)
+        pruneUnreferencedEmptyGroups()
+        data.put("policyBindings", JSONArray(PolicyRouting.collectTrackedBindings(this)))
+    }
+
+    /** Applies a revision-bound user decision for a pending identity change (`acceptCandidate`, `replaceWith`, `block`). */
+    fun confirmPolicyTarget(
+        confirmation: JSONObject,
+        policyGroupImportVersion: Int = PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY,
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+    ): JSONObject {
+        val expected = confirmation.optLong("expectedRevision", -1L)
+        if (expected != revision) throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
+        return reconcilePolicy(PolicyRouting.collectTrackedBindings(this), confirmations = listOf(confirmation),
+            policyGroupImportVersion = policyGroupImportVersion, domain = domain)
+    }
+
+    /**
+     * Evaluates cross-source policy impact for removing/hiding [removedServers] (or [removedSourceId]) and applies
+     * explicit [resolution] (`block`, `replace`, `repair`) atomically across all routes and groups.
+     * Throws `policy_reference_missing` when resolution is required and none was supplied.
+     */
+    fun applyPolicyRemoval(
+        mutations: List<JSONObject>,
+        removedServers: Set<Pair<String, String>>,
+        resolution: String? = null,
+        replacement: JSONObject? = null,
+        uid: (String) -> Int? = { null },
+        policyGroupImportVersion: Int = PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY,
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+    ): Boolean {
+        if (!hasPolicyState || removedServers.isEmpty()) return false
+        val impact = PolicyRouting.routingPolicyImpactBatch(this, mutations, uid = uid, domain = domain)
+        val requires = impact.optBoolean("requiresResolution")
+        val touchedGroups = impact.objects("affectedGroups").isNotEmpty()
+        val touchedProfiles = impact.objects("affectedProfiles").isNotEmpty()
+        if (!requires && !touchedGroups && !touchedProfiles) return false
+        if (requires && resolution.isNullOrEmpty()) throw AppFailure(PolicyRouting.ERR_REFERENCE_MISSING)
+        val mode = resolution ?: "prune"
+        if (mode !in setOf("prune", "block", "replace", "repair")) throw AppFailure("invalid_input")
+        val replacementRef = if (mode == "replace") {
+            val srv = replacement ?: throw AppFailure("invalid_input")
+            val ref = srv.string("subscriptionId") to srv.string("nodeId")
+            if (ref.first.isEmpty() || ref.second.isEmpty() || ref in removedServers) throw AppFailure(PolicyRouting.ERR_REFERENCE_MISSING)
+            val nodesIdx = PolicyRouting.catalogNodeIndex(this)
+            val (node, hidden) = nodesIdx[ref] ?: throw AppFailure(PolicyRouting.ERR_REFERENCE_MISSING)
+            if (hidden || node.string("format") != "xrayProfile") throw AppFailure(PolicyRouting.ERR_REFERENCE_MISSING)
+            PolicyRouting.validateElarniGroupsGate(node.getJSONObject("config"), policyGroupImportVersion)
+            when (PolicyPickerHelper.nodeIneligibilityReason(node, false, policyGroupImportVersion)) {
+                null -> Unit
+                "chained" -> throw AppFailure(PolicyRouting.ERR_TARGET_CHAINED)
+                "cycle" -> throw AppFailure(PolicyRouting.ERR_GROUP_CYCLE)
+                "ambiguous" -> throw AppFailure(PolicyRouting.ERR_TARGET_AMBIGUOUS)
+                else -> throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
+            }
+            ref
+        } else null
+        fun matchesRemoved(srv: JSONObject?): Boolean =
+            srv != null && (srv.string("subscriptionId") to srv.string("nodeId")) in removedServers
+
+        // 1. Update policyGroups first.
+        val blockedGroups = HashSet<String>()
+        val touchedGroupIds = HashSet<String>()
+        val removedMemberKeys = HashSet<String>()
+        val updatedGroups = mutableListOf<JSONObject>()
+        policyGroups.forEach { rawGroup ->
+            val group = rawGroup.copy()
+            val gid = group.getString("id")
+            val oldSelected = group.string("selectedMemberId")
+            val oldMemberIds = group.objects("members").mapTo(HashSet()) { it.getString("id") }
+            val newMembers = mutableListOf<JSONObject>()
+            val seenServers = HashSet<Pair<String, String>>()
+            var memberChanged = false
+            var replacementMemberId: String? = null
+            group.objects("members").forEach { member ->
+                val mid = member.getString("id")
+                val srv = member.getJSONObject("server")
+                val ref = srv.getString("subscriptionId") to srv.getString("nodeId")
+                if (ref !in removedServers) {
+                    if (seenServers.add(ref)) {
+                        newMembers.add(member.copy())
+                        if (ref == replacementRef) replacementMemberId = mid
+                    } else {
+                        memberChanged = true
+                    }
+                } else {
+                    memberChanged = true
+                    if (replacementRef != null && seenServers.add(replacementRef)) {
+                        newMembers.add(obj("id" to mid, "server" to obj("subscriptionId" to replacementRef.first, "nodeId" to replacementRef.second)))
+                        replacementMemberId = mid
+                    }
+                }
+            }
+            val finalMemberIds = newMembers.mapTo(HashSet()) { it.getString("id") }
+            val selectedLost = oldSelected.isNotEmpty() && oldSelected !in finalMemberIds
+            (oldMemberIds - finalMemberIds).forEach { removedMemberKeys.add("g:$gid:$it") }
+            if (memberChanged) touchedGroupIds.add(gid)
+            group.put("members", JSONArray(newMembers))
+            if (selectedLost) {
+                if (mode == "replace" && replacementMemberId != null) {
+                    group.put("selectedMemberId", replacementMemberId).remove("blockedReason")
+                } else {
+                    group.remove("selectedMemberId")
+                    group.put("blockedReason", "missing")
+                    blockedGroups.add(gid)
+                }
+            } else if (newMembers.isEmpty()) {
+                group.remove("selectedMemberId")
+                group.put("blockedReason", "missing")
+                blockedGroups.add(gid)
+            }
+            updatedGroups.add(group)
+        }
+
+        // 2. Update all routes (enabled and disabled) referencing removed servers or blocked groups.
+        val referencedGroups = HashSet<String>()
+        val touchedRouteIds = LinkedHashSet<String>()
+        routes.forEach { route ->
+            val policy = route.optJSONObject("policy") ?: return@forEach
+            val nextPolicy = policy.copy()
+            var changed = false
+            nextPolicy.objects("rules").forEach { rule ->
+                val target = rule.optJSONObject("target") ?: return@forEach
+                when (target.string("kind")) {
+                    "server" -> if (matchesRemoved(target.optJSONObject("server"))) {
+                        val nextTarget = when (mode) {
+                            "block" -> obj("kind" to "block")
+                            "replace" -> obj("kind" to "server", "server" to obj("subscriptionId" to replacementRef!!.first, "nodeId" to replacementRef.second))
+                            else -> obj("kind" to "unavailable", "reason" to "missing")
+                        }
+                        rule.put("target", nextTarget)
+                        changed = true
+                    }
+                    "group" -> {
+                        val gid = target.string("groupId")
+                        if (mode == "block" && gid in blockedGroups) { rule.put("target", obj("kind" to "block")); changed = true }
+                        else {
+                            referencedGroups.add(gid)
+                            if (gid in touchedGroupIds) changed = true
+                        }
+                    }
+                }
+            }
+            PolicyRouting.syncProfileWithPolicy(route.getJSONObject("profile"), nextPolicy)
+            route.put("policy", nextPolicy)
+            if (changed) {
+                touchedRouteIds.add(route.getString("id"))
+                rebuildRouteModel(route, domain)
+            }
+        }
+        // Drop empty groups that are no longer referenced by any route.
+        val finalGroups = updatedGroups.filter { it.getJSONArray("members").length() > 0 || it.getString("id") in referencedGroups }
+        data.put("policyGroups", JSONArray(finalGroups))
+        if (mode == "replace" && touchedRouteIds.isNotEmpty()) {
+            PolicyRouting.evaluateCatalogBudgets(this, touchedRouteIds, domain = domain)
+        }
+        val pruneMembers = if (mode == "repair") emptySet() else removedMemberKeys
+        data.put("policyBindings", JSONArray(PolicyRouting.collectTrackedBindings(this, pruneMemberKeys = pruneMembers)))
+        pruneUnreferencedEmptyGroups()
+        return true
+    }
+
+    /** Safe portable export of route [id] via Rust `exportRoutingProfile` (never leaks local IDs, labels, secrets, or unknown fields). */
+    fun exportRouting(
+        id: String,
+        mode: String = "export",
+        format: String = "json",
+        acceptLoss: Boolean = false,
+        allowManagedSnapshot: Boolean = false,
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+    ): JSONObject = PolicyRouting.exportRoutingProfile(this, id, mode, format, acceptLoss, allowManagedSnapshot, domain)
+
+    /** Duplicates route [id], preserving provider provenance (`derivedFromSubscriptionIds` / `hideURL`) and giving custom policy rules fresh IDs. */
+    fun duplicateRouting(id: String, domain: (String, JSONObject) -> JSONObject = Native::domain): String {
+        val original = route(id)
+        val provenance = PolicyRouting.routeProvenanceIds(original)
+        val restricted = PolicyRouting.isRouteRestricted(this, original)
+        val profile = original.getJSONObject("profile").copy()
+        val copyId = importRouting(profile.put("Name", profile.string("Name", "Routing profile") + " copy").toString(), forceNew = true, own = true, domain = domain)
+            ?: throw AppFailure("invalid_input")
+        val copiedRoute = route(copyId)
+        if (provenance.isNotEmpty()) copiedRoute.put("derivedFromSubscriptionIds", JSONArray(provenance))
+        if (restricted) copiedRoute.put("hideURL", true)
+        val retainedLists = JSONObject()
+        val retainedRevs = JSONObject()
+        val origLists = original.mapObject("lists")
+        val origRevs = original.mapObject("listRevisions")
+        copiedRoute.getJSONObject("profile").objects("ManagedSources").forEach { src ->
+            val sid = src.string("id")
+            if (origLists.has(sid)) {
+                origLists.optJSONArray(sid)?.let { arr -> retainedLists.put(sid, JSONArray(arr.toString())) }
+                origRevs.optJSONObject(sid)?.let { rev -> retainedRevs.put(sid, rev.copy()) }
+            }
+        }
+        copiedRoute.put("lists", retainedLists)
+        if (retainedRevs.length() > 0) copiedRoute.put("listRevisions", retainedRevs) else copiedRoute.remove("listRevisions")
+        original.optJSONObject("policy")?.let { srcPolicy ->
+            val copiedPolicy = srcPolicy.copy()
+            copiedPolicy.objects("rules").forEach { rule ->
+                if (rule.string("kind") == "custom") rule.put("id", newId())
+            }
+            PolicyRouting.syncProfileWithPolicy(copiedRoute.getJSONObject("profile"), copiedPolicy)
+            copiedRoute.put("policy", copiedPolicy)
+            ensureV2()
+            data.put("policyBindings", JSONArray(PolicyRouting.collectTrackedBindings(this)))
+        }
+        rebuildRouteModel(copiedRoute, domain)
+        return copyId
+    }
+
+    /** Resets route [id] to its original profile, dropping local policy bindings; [preview] reports how many bindings would be removed. */
+    fun resetRouting(id: String, preview: Boolean = false, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject {
+        val target = route(id)
+        val removedBindings = target.optJSONObject("policy")?.objects("rules")?.count {
+            it.optJSONObject("target")?.string("kind") in setOf("server", "group", "unavailable")
+        } ?: 0
+        if (preview) return obj("preview" to true, "removedPolicyBindings" to removedBindings)
+        val original = target.getJSONObject("original").toString()
+        target.remove("policy")
+        importRouting(original, update = id, domain = domain)
+        route(id).put("edited", false)
+        pruneUnreferencedEmptyGroups()
+        if (isV2) data.put("policyBindings", JSONArray(PolicyRouting.collectTrackedBindings(this)))
+        return obj("removedPolicyBindings" to removedBindings)
+    }
+
     /** Returns the apps, listed ones in list order first, whose server target the backup does not have or hides: they follow the routing rules now. */
     fun restoreBackup(backup: JSONObject): List<String> {
         val sourceIDs = mutableMapOf<String, String>(); val nodeIDs = mutableMapOf<String, String>(); val routeIDs = mutableMapOf<String, String>()
         // A per-app target can name a server of this catalog that the backup holds under another ID; its configuration finds it again below.
         val previous = sources.flatMap { it.objects("nodes") + it.objects("hiddenNodes") }
+        data.put("version", PolicyRouting.CATALOG_VERSION_V1).remove("revision")
+        data.remove("policyGroups"); data.remove("policyBindings")
         data.put("subscriptions", JSONArray()).put("profiles", JSONArray()).put("assignments", JSONObject()).put("selectedNodeId", JSONObject.NULL)
         backup.objects("subscriptions").forEach { raw ->
             val id = newId(); sourceIDs[raw.getString("id")] = id
@@ -814,7 +1436,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             putSource(value)
             // Overrides outlive provider group edits; as on desktop, a stale one must not make the whole backup unrestorable.
             values.forEachIndexed { index, node -> rawNodes[index].mapObject("groupOverrides").let { overrides -> overrides.keys().forEach {
-                try { selectGroup(node.getString("id"), it, overrides.getString(it)) } catch (error: AppFailure) { if (error.code != "invalid_input") throw error }
+                try { selectGroup(node.getString("id"), it, overrides.getString(it)) } catch (error: AppFailure) { if (error.code !in setOf("invalid_input", PolicyRouting.ERR_STRATEGY_UNSUPPORTED)) throw error }
             } } }
             val shown = values.size - raw.objects("hiddenNodes").size
             value.put("nodes", JSONArray(values.take(shown))).put("hiddenNodes", JSONArray(values.drop(shown)))
@@ -838,6 +1460,112 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         val moved = restoreTargets(targets, nodeIDs, previous, sources.flatMap { it.objects("nodes") }.filter { it.string("format") == "xrayProfile" }, ::identity)
         val listed = data.mapObject("settings").strings("perAppProcesses")
         return moved.sortedBy { app -> listed.indexOf(app).let { if (it < 0) Int.MAX_VALUE else it } }
+    }
+
+    /**
+     * Restores a validated, fresh-ID-remapped normalized `BackupCatalogV2` DTO from Rust `validateCatalogBackupV2(remapIds=true)`.
+     * Never re-reads raw backup JSON or recovers lost policy rules by name; preserves hidden nodes and Android's separate Per-App
+     * remapping contract + shared-UID ordering; enforces Android `routingPolicyBudget` before publication (or reports preview when [preview]=true).
+     */
+    fun restoreBackupV2(
+        remappedCatalog: JSONObject,
+        remap: JSONObject? = null,
+        repair: JSONObject? = null,
+        preview: Boolean = false,
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+    ): JSONObject {
+        val previous = sources.flatMap { it.objects("nodes") + it.objects("hiddenNodes") }
+        val nextRev = maxOf(revision + 1L, 1L)
+        data.put("version", PolicyRouting.CATALOG_VERSION_V2).put("revision", nextRev)
+            .put("subscriptions", JSONArray()).put("profiles", JSONArray())
+            .put("policyGroups", JSONArray()).put("policyBindings", JSONArray())
+            .put("assignments", JSONObject()).put("selectedNodeId", JSONObject.NULL)
+
+        remappedCatalog.objects("subscriptions").forEach { raw ->
+            val sid = raw.getString("id")
+            fun toCatalogNode(n: JSONObject, index: Int): JSONObject = n.copy().apply {
+                if (string("format") == "telegram" && has("url")) put("config", obj("url" to get("url")))
+                put("feedIndex", index).put("favorite", n.optBoolean("favorite")).put("configurationRevision", newId())
+            }
+            val rawShown = raw.objects("nodes")
+            val rawHidden = raw.objects("hiddenNodes")
+            val shown = rawShown.mapIndexed { i, n -> toCatalogNode(n, i) }
+            val hidden = rawHidden.mapIndexed { i, n -> toCatalogNode(n, shown.size + i) }
+            val value = raw.copy().put("id", sid).put("nodes", JSONArray(shown + hidden)).put("hiddenNodes", JSONArray())
+                .put("manualName", raw.getString("name")).put("format", "source")
+                .put("status", if (raw.string("url").isEmpty()) "ready" else "needsApproval")
+                .put("metadata", if (raw.string("url").isEmpty()) obj("hideURL" to false) else JSONObject())
+                .put("approvedChain", JSONArray()).put("links", obj("source" to raw.opt("url")))
+            if (raw.string("url").isEmpty()) value.remove("url")
+            putSource(value)
+            (shown + hidden).forEachIndexed { i, node ->
+                val rawNode = if (i < rawShown.size) rawShown[i] else rawHidden[i - rawShown.size]
+                rawNode.mapObject("groupOverrides").let { overrides ->
+                    overrides.keys().forEach { g ->
+                        try { selectGroup(node.getString("id"), g, overrides.getString(g)) }
+                        catch (e: AppFailure) { if (e.code !in setOf("invalid_input", PolicyRouting.ERR_STRATEGY_UNSUPPORTED)) throw e }
+                    }
+                }
+            }
+            value.put("nodes", JSONArray(shown)).put("hiddenNodes", JSONArray(hidden))
+        }
+
+        remappedCatalog.objects("routes").forEach { raw ->
+            val rid = raw.getString("id")
+            val profile = domain("decodeRouting", obj("content" to raw.getJSONObject("profile").toString(), "keepSystemDns" to true))
+                .getJSONObject("import").getJSONObject("profile")
+            val policy = raw.optJSONObject("policy")?.copy()
+            if (policy != null) PolicyRouting.syncProfileWithPolicy(profile, policy)
+            val title = display(profile.string("Name")) ?: "Routing profile"
+            val psub = raw.string("providerSubscriptionId")
+            val originalProfile = if (raw.has("providerProfile") && !raw.isNull("providerProfile")) {
+                domain("decodeRouting", obj("content" to raw.getJSONObject("providerProfile").toString(), "keepSystemDns" to false))
+                    .getJSONObject("import").getJSONObject("profile")
+            } else profile
+            val model = domain("mergeManagedRouting", obj("profile" to profile, "lists" to JSONObject())).getJSONObject("routeModel")
+            val route = obj(
+                "id" to rid, "name" to title,
+                "source" to if (psub.isNotEmpty()) "provider" else "local",
+                "providerSubscriptionId" to if (psub.isNotEmpty()) psub else JSONObject.NULL,
+                "enabled" to raw.optBoolean("enabled", true), "edited" to raw.optBoolean("edited", false),
+                "profile" to profile, "original" to originalProfile,
+                "lists" to JSONObject(), "routeModel" to model,
+                "geofileStatus" to if (listOf("Geoipurl", "Geositeurl").any { profile.string(it).isNotEmpty() }) "pending" else "ready",
+                "nextManagedRefreshAt" to if (profile.objects("ManagedSources").isEmpty()) JSONObject.NULL else now(),
+            ).apply {
+                if (policy != null) put("policy", policy)
+                if (raw.optBoolean("hideURL")) put("hideURL", true)
+                raw.optJSONArray("derivedFromSubscriptionIds")?.takeIf { it.length() > 0 }?.let { put("derivedFromSubscriptionIds", JSONArray(it.strings())) }
+            }
+            putRoute(route)
+        }
+
+        data.put("policyGroups", remappedCatalog.optJSONArray("policyGroups")?.let { JSONArray(it.toString()) } ?: JSONArray())
+        remappedCatalog.mapObject("assignments").let { map -> map.keys().forEach { k -> assignments.put(k, map.getString(k)) } }
+        val sel = remappedCatalog.string("selectedNodeId")
+        data.put("selectedNodeId", sel.ifEmpty { JSONObject.NULL }).put("connectionIntent", false).remove("automation")
+        pruneUnreferencedEmptyGroups()
+        data.put("policyBindings", JSONArray(PolicyRouting.collectTrackedBindings(this)))
+
+        // Enforce Android activation budgets before publication (throws policy_budget_exceeded unless preview=true).
+        val budget = PolicyRouting.evaluateCatalogBudgets(this, routeIds = null, throwOnExceed = !preview, domain = domain)
+
+        val nodeIDs = HashMap<String, String>()
+        remap?.optJSONObject("nodes")?.let { map -> map.keys().forEach { k -> nodeIDs[k] = map.getString(k) } }
+        val targets = data.mapObject("settings").optJSONObject("perAppTargets")
+        val moved = if (targets == null) emptyList() else {
+            fun identity(node: JSONObject) = try { node.string("format") + "\n" + domain("catalogIdentity", node.getJSONObject("config")).getString("identity") }
+                catch (_: Exception) { null }
+            val visibleRestored = sources.flatMap { it.objects("nodes") }.filter { it.string("format") == "xrayProfile" }
+            val listed = data.mapObject("settings").strings("perAppProcesses")
+            restoreTargets(targets, nodeIDs, previous, visibleRestored, ::identity)
+                .sortedBy { app -> listed.indexOf(app).let { if (it < 0) Int.MAX_VALUE else it } }
+        }
+        return obj(
+            "perAppTargetsRouted" to JSONArray(moved),
+            "repair" to (repair?.copy() ?: PolicyRouting.summarizePolicyHealth(this).toJson()),
+            "budget" to budget,
+        )
     }
     companion object {
         private val installationPattern = Regex("^[a-f0-9]{64}$")

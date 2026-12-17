@@ -244,10 +244,40 @@ class Automation(saved: JSONObject) {
         }
         /** The links a routing profile takes its geofiles from; a server without a profile that is on has none. */
         fun geofileLinks(route: JSONObject?) = listOf("Geoipurl", "Geositeurl").map { route?.mapObject("profile")?.string(it).orEmpty() }
+        /** Visible `xrayProfile` servers referenced directly by [route]'s local policy or via reachable [policyGroups] across all subscriptions. */
+        fun policyReferencedServers(route: JSONObject, sources: List<JSONObject>, policyGroups: List<JSONObject>): List<JSONObject> {
+            val policy = route.optJSONObject("policy") ?: return emptyList()
+            val groupsById = policyGroups.associateBy { it.string("id") }
+            val refs = LinkedHashSet<Pair<String, String>>()
+            policy.objects("rules").forEach { rule ->
+                val target = rule.optJSONObject("target") ?: return@forEach
+                when (target.string("kind")) {
+                    "server" -> target.optJSONObject("server")?.let { s ->
+                        val sid = s.string("subscriptionId"); val nid = s.string("nodeId")
+                        if (sid.isNotEmpty() && nid.isNotEmpty()) refs.add(sid to nid)
+                    }
+                    "group" -> groupsById[target.string("groupId")]?.objects("members")?.forEach { m ->
+                        m.optJSONObject("server")?.let { s ->
+                            val sid = s.string("subscriptionId"); val nid = s.string("nodeId")
+                            if (sid.isNotEmpty() && nid.isNotEmpty()) refs.add(sid to nid)
+                        }
+                    }
+                }
+            }
+            if (refs.isEmpty()) return emptyList()
+            val byRef = HashMap<Pair<String, String>, JSONObject>()
+            sources.forEach { source ->
+                val sid = source.string("id")
+                source.objects("nodes").forEach { node ->
+                    if (node.string("format") == "xrayProfile") byRef[sid to node.string("id")] = node
+                }
+            }
+            return refs.mapNotNull(byRef::get)
+        }
         /** The lists of the geofiles that a routing profile ([route]) and the [servers] under it name, as their rules write
-         *  them: first the ones its Proxy rules and its servers need, then the ones Direct and Block rules and domestic DNS
+         *  them: first the ones its Proxy/policy rules and its servers need, then the ones Direct and Block rules and domestic DNS
          *  domains name, which the files may lack and the core then reads as empty ones. */
-        fun geodataNames(route: JSONObject, servers: List<JSONObject>): Pair<Set<String>, Set<String>> {
+        fun geodataNames(route: JSONObject, servers: List<JSONObject>, extraPolicyServers: List<JSONObject> = emptyList()): Pair<Set<String>, Set<String>> {
             val needed = mutableSetOf<String>(); val skipped = mutableSetOf<String>()
             fun collect(value: Any?, into: MutableSet<String> = needed) {
                 when (value) {
@@ -273,8 +303,21 @@ class Automation(saved: JSONObject) {
                     else -> collect(model.get(key))
                 }
             }
-            // The servers' own configurations; compiling them would also add this route's rules, Direct and Block ones included.
+            // Custom policy rules targeting servers/groups/proxy/unavailable (and any negated selector) require their geodata lists.
+            route.optJSONObject("policy")?.objects("rules")?.forEach { rule ->
+                if (rule.string("kind") != "custom") return@forEach
+                val targetKind = rule.optJSONObject("target")?.string("kind").orEmpty()
+                val allowSkip = targetKind in setOf("direct", "block")
+                for (key in listOf("domains", "ips")) {
+                    rule.strings(key).forEach { sel ->
+                        val negated = sel.startsWith("!") || sel.substringAfter(':', "").startsWith("!")
+                        collect(sel, if (allowSkip && !negated) skipped else needed)
+                    }
+                }
+            }
+            // The servers' own configurations (and cross-source policy target servers); compiling them would also add this route's rules.
             servers.forEach { collect(it.opt("config")) }
+            extraPolicyServers.forEach { collect(it.opt("config")) }
             return needed to skipped
         }
         /** The list of a geofile that a rule's [selector] names, as the files' preparation reports one it left empty
@@ -296,15 +339,18 @@ class Automation(saved: JSONObject) {
          *  in the files. None of them is needed here, and each is asked for by its name alone: the preparation refuses files
          *  that lack a list a rule negates, and this profile's must not fail for another's rule. The profile whose rule it is
          *  fails its own, and its servers then do not stand in. */
-        fun assetSelectors(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, id: String): Pair<Set<String>, Set<String>> {
+        fun assetSelectors(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, id: String,
+            policyGroups: List<JSONObject> = emptyList()): Pair<Set<String>, Set<String>> {
             val route = routes.first { it.string("id") == id }
             val enabled = route.optBoolean("enabled", true)
             // A profile that is off is nobody's: its servers run without it.
-            val (needed, skipped) = geodataNames(route, if (enabled) serversUnder(sources, assignments, id) else emptyList())
+            val (needed, skipped) = geodataNames(route, if (enabled) serversUnder(sources, assignments, id) else emptyList(),
+                if (enabled) policyReferencedServers(route, sources, policyGroups) else emptyList())
             val optional = skipped.toMutableSet()
             if (enabled) routes.forEach { other ->
                 if (!other.optBoolean("enabled", true) || other.string("id") == id || geofileLinks(other) != geofileLinks(route)) return@forEach
-                val (theirs, missing) = geodataNames(other, serversUnder(sources, assignments, other.string("id")))
+                val (theirs, missing) = geodataNames(other, serversUnder(sources, assignments, other.string("id")),
+                    policyReferencedServers(other, sources, policyGroups))
                 (theirs + missing).forEach { optional.add(geodataList(it) ?: it) }
             }
             return needed to optional
@@ -316,11 +362,16 @@ class Automation(saved: JSONObject) {
         /** Whether the reduced files routing profile [id] has were made for other lists than it is reduced to now
          *  ([assetSelectors]): another profile over the same links came, went or names other lists. A start reduces them
          *  again, from the download it has. Files from before the lists were kept with them were made for the profile's own. */
-        fun assetsStale(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, id: String): Boolean {
+        fun assetsStale(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, id: String,
+            policyGroups: List<JSONObject> = emptyList()): Boolean {
             val route = routes.first { it.string("id") == id }
             if (geofileLinks(route).all(String::isEmpty)) return false
-            val made = route.string("assetLists").ifEmpty { assetLists(geodataNames(route, if (route.optBoolean("enabled", true)) serversUnder(sources, assignments, id) else emptyList())) }
-            return made != assetLists(assetSelectors(sources, routes, assignments, id))
+            val enabled = route.optBoolean("enabled", true)
+            val made = route.string("assetLists").ifEmpty {
+                assetLists(geodataNames(route, if (enabled) serversUnder(sources, assignments, id) else emptyList(),
+                    if (enabled) policyReferencedServers(route, sources, policyGroups) else emptyList()))
+            }
+            return made != assetLists(assetSelectors(sources, routes, assignments, id, policyGroups))
         }
         /** The most those servers may weigh together, as the compiler's request writes them ([coreCandidates]). A routing
          *  profile with managed lists is megabytes, and the request writes it again for each server under it; the compiler
@@ -351,13 +402,37 @@ class Automation(saved: JSONObject) {
          *  when both take them from the same links, its own preparation found the ones it needs, and each list its rules name
          *  is in both profiles' files or in neither: the held files keep its lists ([assetSelectors]), with an empty one for a
          *  list the link's file lacked, where a rule matches nothing and a negated one everything. */
-        fun coreCandidates(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, settings: JSONObject, selected: String, backups: List<String>): List<JSONObject> =
-            coreMembers(sources, routes, assignments, settings, selected, backups).map { (node, route, preference, same) ->
+        fun coreCandidates(
+            sources: List<JSONObject>,
+            routes: List<JSONObject>,
+            assignments: JSONObject,
+            settings: JSONObject,
+            selected: String,
+            backups: List<String>,
+            policyMode: Boolean = false,
+            resolvePolicyRoute: ((Int, JSONObject) -> JSONObject)? = null,
+        ): List<JSONObject> {
+            val ownRouteId = coreRunnable(sources, routes, assignments)[selected]?.second?.string("id")
+            return coreMembers(sources, routes, assignments, settings, selected, backups).mapIndexed { candidateIndex, (node, route, preference, same) ->
                 obj("server" to node.opt("config"), "sameGeofiles" to same).apply {
-                    route?.let { put("routes", it.opt("routeModel")) }
+                    if (policyMode) {
+                        val routeId = route?.string("id")
+                        when {
+                            routeId == ownRouteId -> put("sameRoutes", true)
+                            route != null && PolicyRouting.isPolicyActive(route) -> {
+                                val resolved = resolvePolicyRoute?.invoke(candidateIndex, route)
+                                    ?: throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
+                                put("routesV2", resolved)
+                            }
+                            route != null -> PolicyRouting.stripNullFields(route.opt("routeModel"))?.let { put("routes", it) }
+                        }
+                    } else {
+                        route?.let { put("routes", it.opt("routeModel")) }
+                    }
                     preference?.let { put("preferredIp", it) }
                 }
             }
+        }
         private data class CoreMember(val node: JSONObject, val route: JSONObject?, val preference: String?, val sameGeofiles: Boolean)
         /** The SHA-256 digests of the original downloaded geofiles for each link configured on [route] (`geoip`, `geosite`);
          *  null when any configured link has no recorded digest. */
@@ -415,13 +490,37 @@ class Automation(saved: JSONObject) {
          *  its rules read the lists of the files the core holds. A tunnel whose catalog gives another value starts again. A
          *  config a refresh brought does not change it ([coreServersChanged] says when one does); empty for a server that is
          *  gone, which that also says. */
-        fun coreRules(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, settings: JSONObject, started: String, running: Collection<String>): String {
+        fun coreRules(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, settings: JSONObject, started: String, running: Collection<String>,
+            policyGroups: List<JSONObject> = emptyList()): String {
             val members = try { coreMembers(sources, routes, assignments, settings, started, running) } catch (_: AppFailure) { return "" }
             // A route model may be megabytes: each is written once, whichever of the servers run under it.
             val models = JSONObject()
-            members.forEach { member -> member.route?.let { models.put(it.string("id"), it.opt("routeModel")) } }
-            return Catalog.canonical(obj("routes" to models, "servers" to JSONArray(running.zip(members).map { (id, member) ->
-                obj("id" to id, "route" to member.route?.string("id").orEmpty(), "preferredIp" to member.preference.orEmpty(), "sameGeofiles" to member.sameGeofiles) })))
+            val policies = JSONObject(); val listRevs = JSONObject(); val policyTargets = JSONObject()
+            val referencedGroupIds = LinkedHashSet<String>()
+            members.forEach { member ->
+                member.route?.let { route ->
+                    val rid = route.string("id")
+                    models.put(rid, route.opt("routeModel"))
+                    route.optJSONObject("listRevisions")?.takeIf { it.length() > 0 }?.let { listRevs.put(rid, it) }
+                    route.optJSONObject("policy")?.let { pol ->
+                        policies.put(rid, pol)
+                        pol.objects("rules").forEach { r ->
+                            r.optJSONObject("target")?.takeIf { it.string("kind") == "group" }?.let { referencedGroupIds.add(it.string("groupId")) }
+                        }
+                        policyReferencedServers(route, sources, policyGroups).forEach { srv ->
+                            val sid = srv.string("id")
+                            policyTargets.put(sid, obj("rev" to srv.string("configurationRevision", sid), "ip" to srv.string("ipPreference")))
+                        }
+                    }
+                }
+            }
+            val payload = obj("routes" to models, "servers" to JSONArray(running.zip(members).map { (id, member) ->
+                obj("id" to id, "route" to member.route?.string("id").orEmpty(), "preferredIp" to member.preference.orEmpty(), "sameGeofiles" to member.sameGeofiles) }))
+            if (policies.length() > 0) payload.put("policies", policies)
+            if (listRevs.length() > 0) payload.put("listRevisions", listRevs)
+            if (referencedGroupIds.isNotEmpty()) payload.put("policyGroups", JSONArray(policyGroups.filter { it.string("id") in referencedGroupIds }))
+            if (policyTargets.length() > 0) payload.put("policyTargets", policyTargets)
+            return Catalog.canonical(payload)
         }
         /** Whether a tunnel whose core changes between the servers [running] ([CorePlan.nodes]) starts again under [config]
          *  with [selected] in use: the core keeps the servers it was started with, so one that recovery may no longer use, that
@@ -808,5 +907,228 @@ class DeadCore {
     fun checked(server: String, ok: Boolean): Boolean {
         if (ok) { failures = 0; passed = server; return false }
         return ++failures >= 2 && passed == server
+    }
+}
+
+/**
+ * F3 background retry backoff for failed non-primary endpoint preparation (Plan §2.4 F3).
+ *
+ * Runs independently of network loss (`checkMove`) so policy group members, fixed policy servers,
+ * and backup endpoints whose DNS lookup failed at startup recover automatically on a stable network
+ * using exponential backoff (30 s doubling to 5 min), with coalesced host lookups and strict
+ * cancellation/invalidation on network move, Doze, session stop/restart, or membership removal.
+ */
+class EndpointRecoveryBackoff(
+    private val initialDelaySeconds: Double = INITIAL_DELAY_SECONDS,
+    private val maxDelaySeconds: Double = MAX_DELAY_SECONDS,
+) {
+    data class Target(
+        val path: String,
+        val host: String,
+        val ownerTag: String,
+        val memberKey: String,
+        val retryable: Boolean = true,
+    )
+
+    data class Attempt(
+        val token: Long,
+        val sessionId: String,
+        val networkGeneration: Long,
+        val hosts: List<String>,
+        val targets: List<Target>,
+    )
+
+    private var epoch: Long = 0L
+    private var sessionId: String = ""
+    private var networkGeneration: Long = -1L
+    private var inDoze: Boolean = false
+    private var online: Boolean = true
+    private var attempts: Int = 0
+    private var inFlightToken: Long? = null
+    private val pendingTargets = LinkedHashMap<String, Target>()
+
+    /** Next scheduled retry in [Automation.clock] seconds; null while idle, offline, or in Doze. */
+    var nextRetryAt: Double? = null
+        private set
+
+    val activeSessionId: String get() = sessionId
+    val pendingPaths: Set<String> get() = pendingTargets.keys.toSet()
+    val hasPending: Boolean get() = pendingTargets.isNotEmpty()
+    val inFlight: Boolean get() = inFlightToken != null
+
+    private fun delayFor(attemptIndex: Int): Double {
+        val factor = 1L shl attemptIndex.coerceIn(0, 10)
+        return minOf(initialDelaySeconds * factor.toDouble(), maxDelaySeconds)
+    }
+
+    /** Arms recovery for a started policy/tunnel session with its initially failed retryable endpoints. */
+    fun arm(
+        sessionId: String,
+        networkGeneration: Long,
+        failedTargets: List<Target>,
+        now: Double,
+        online: Boolean = true,
+        doze: Boolean = false,
+    ) {
+        epoch++
+        this.sessionId = sessionId
+        this.networkGeneration = networkGeneration
+        this.online = online
+        this.inDoze = doze
+        this.inFlightToken = null
+        pendingTargets.clear()
+        failedTargets.filter { it.retryable && it.host.isNotEmpty() }.forEach { pendingTargets[it.path] = it }
+        if (pendingTargets.isEmpty()) {
+            attempts = 0
+            nextRetryAt = null
+        } else {
+            attempts = 1
+            nextRetryAt = if (online && !doze) now + delayFor(0) else null
+        }
+    }
+
+    /** Updates membership after a live reload; removes obsolete members and invalidates stale in-flight lookups. */
+    fun updateMembership(
+        sessionId: String,
+        activeMemberKeys: Set<String>,
+        failedTargets: List<Target>,
+        now: Double,
+        online: Boolean = this.online,
+    ) {
+        if (sessionId != this.sessionId || sessionId.isEmpty()) {
+            clear()
+            return
+        }
+        val removed = pendingTargets.values.any { it.memberKey !in activeMemberKeys }
+        val nextMap = LinkedHashMap<String, Target>()
+        failedTargets.filter { it.retryable && it.host.isNotEmpty() && it.memberKey in activeMemberKeys }
+            .forEach { nextMap[it.path] = it }
+        val changed = removed || nextMap.keys != pendingTargets.keys || nextMap != pendingTargets
+        if (!changed) return
+        epoch++
+        inFlightToken = null
+        pendingTargets.clear()
+        pendingTargets.putAll(nextMap)
+        this.online = online
+        if (pendingTargets.isEmpty()) {
+            attempts = 0
+            nextRetryAt = null
+        } else {
+            attempts = 1
+            nextRetryAt = if (online && !inDoze) now + delayFor(0) else null
+        }
+    }
+
+    /** Cancels in-flight retries on network change and schedules an immediate retry when online. */
+    fun onNetworkChanged(newNetworkGeneration: Long, now: Double, online: Boolean) {
+        val moved = newNetworkGeneration != networkGeneration
+        val onlineChanged = online != this.online
+        if (!moved && !onlineChanged) return
+        networkGeneration = newNetworkGeneration
+        this.online = online
+        if (moved || !online) {
+            epoch++
+            inFlightToken = null
+        }
+        if (pendingTargets.isEmpty() || !online || inDoze) {
+            nextRetryAt = null
+        } else {
+            attempts = 0
+            nextRetryAt = now
+        }
+    }
+
+    /** Cancels in-flight retries on Doze entry and schedules an immediate retry when leaving Doze. */
+    fun onDozeChanged(idle: Boolean, now: Double, online: Boolean = this.online) {
+        this.online = online
+        if (idle == inDoze) return
+        inDoze = idle
+        if (idle) {
+            epoch++
+            inFlightToken = null
+            nextRetryAt = null
+        } else if (pendingTargets.isNotEmpty() && online) {
+            attempts = 0
+            nextRetryAt = now
+        }
+    }
+
+    /** Clears all pending state and invalidates any in-flight work on session stop or restart. */
+    fun clear() {
+        epoch++
+        sessionId = ""
+        networkGeneration = -1L
+        inFlightToken = null
+        attempts = 0
+        nextRetryAt = null
+        pendingTargets.clear()
+    }
+
+    /** Whether a background retry wave should start now. */
+    fun due(now: Double, online: Boolean = this.online): Boolean =
+        sessionId.isNotEmpty() && online && !inDoze && inFlightToken == null &&
+            pendingTargets.isNotEmpty() && nextRetryAt != null && now >= nextRetryAt!!
+
+    /** Starts one coalesced background retry wave; null when not due. */
+    fun begin(now: Double, online: Boolean = this.online): Attempt? {
+        if (!due(now, online)) return null
+        val token = epoch
+        inFlightToken = token
+        val snapshot = pendingTargets.values.toList()
+        val coalescedHosts = snapshot.map { it.host }.distinct()
+        return Attempt(token, sessionId, networkGeneration, coalescedHosts, snapshot)
+    }
+
+    /** Whether [attempt] is still valid (not superseded by stop, network move, Doze, or membership edit). */
+    fun isCurrent(attempt: Attempt): Boolean =
+        inFlightToken == attempt.token &&
+            epoch == attempt.token &&
+            sessionId == attempt.sessionId &&
+            networkGeneration == attempt.networkGeneration &&
+            !inDoze
+
+    /**
+     * Releases an in-flight [attempt] without advancing backoff or mutating pending targets when
+     * cancelled or invalidated (e.g. command epoch change or network generation advance).
+     */
+    fun abort(attempt: Attempt): Boolean {
+        if (!isCurrent(attempt)) return false
+        inFlightToken = null
+        return true
+    }
+
+    /**
+     * Completes [attempt]. Returns false without mutating state when [attempt] was invalidated by
+     * session stop/restart, network move, Doze, or membership removal. Never resurrects removed targets.
+     */
+    fun complete(
+        attempt: Attempt,
+        stillFailed: List<Target>,
+        now: Double,
+        online: Boolean = this.online,
+    ): Boolean {
+        if (!isCurrent(attempt)) return false
+        inFlightToken = null
+        this.online = online
+        val allowedPaths = pendingTargets.keys
+        val remaining = LinkedHashMap<String, Target>()
+        stillFailed.filter { it.retryable && it.path in allowedPaths && it.host.isNotEmpty() }
+            .forEach { remaining[it.path] = it }
+        pendingTargets.clear()
+        pendingTargets.putAll(remaining)
+        if (pendingTargets.isEmpty()) {
+            attempts = 0
+            nextRetryAt = null
+        } else {
+            val delay = delayFor(attempts)
+            attempts++
+            nextRetryAt = if (online && !inDoze) now + delay else null
+        }
+        return true
+    }
+
+    companion object {
+        const val INITIAL_DELAY_SECONDS = 30.0
+        const val MAX_DELAY_SECONDS = 300.0
     }
 }
