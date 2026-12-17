@@ -99,6 +99,8 @@ type stack struct {
 	readWarnings warnings
 	// onReadFailure is StackOptions.OnReadFailure (Elarni)
 	onReadFailure func()
+	// readEnded is closed when the read loop Start began returns (Elarni: a hold waits for it, hold.go)
+	readEnded chan struct{}
 	// opening is how many of conns wait for the answer to their SYN or SYN-ACK
 	opening atomic.Int32
 	// fragments are the packets that are larger than a link on their way and come in parts.
@@ -159,7 +161,11 @@ func NewStack(ctx context.Context, options StackOptions, handler ConnectionHandl
 
 // Start is called by Handler to bring stack to life
 func (s *stack) Start() error {
-	go s.read()
+	s.readEnded = make(chan struct{})
+	go func() {
+		defer close(s.readEnded)
+		s.read()
+	}()
 	return nil
 }
 

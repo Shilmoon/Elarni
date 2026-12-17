@@ -1,6 +1,7 @@
 package dispatcher
 
 import (
+	"maps"
 	"sync"
 	"time"
 
@@ -82,4 +83,24 @@ func (q *quicNames) reset() {
 	q.Lock()
 	q.names = nil
 	q.Unlock()
+}
+
+// TakeQUICNames gives d the names of the QUIC connections previous knows, its expired ones too, each for a
+// lifetime from now. A switch of the tunnel's core calls it after d starts, which clears d's names: the apps'
+// connections go on through the new core with short headers.
+func (d *DefaultDispatcher) TakeQUICNames(previous *DefaultDispatcher) {
+	previous.quic.Lock()
+	names := maps.Clone(previous.quic.names)
+	previous.quic.Unlock()
+	expires := time.Now().Add(quicNameLifetime)
+	d.quic.Lock()
+	defer d.quic.Unlock()
+	if d.quic.names == nil {
+		d.quic.names = make(map[quicNameKey]quicName, len(names))
+	}
+	for key, name := range names {
+		if _, known := d.quic.names[key]; !known && len(d.quic.names) < quicNameLimit {
+			d.quic.names[key] = quicName{name.domain, expires}
+		}
+	}
 }
