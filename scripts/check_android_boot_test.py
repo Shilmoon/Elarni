@@ -66,6 +66,12 @@ if behavior == 'boot':
     time.sleep(float(os.environ.get('FAKE_BOOTED_AFTER', '0.4')))
     (state / f'booted-{port}').write_text(str(os.getpid()))
     note('booted')
+    if os.environ.get('FAKE_LIVE_LOG') and not attempt:
+        # Append while check-android is probing this guest, beyond the first scan limit.
+        while (state / f'probes-{port}-{attempt}').read_text() in ('', '0'):
+            time.sleep(0.01)
+        sys.stdout.write('continued emulator output\n' * 60000)
+        sys.stdout.flush()
 time.sleep(120)
 '''
 FAKE_ADB = r'''#!/usr/bin/env python3
@@ -92,6 +98,14 @@ if arguments == ['devices']:
 port, command = arguments[1][9:], ' '.join(arguments[2:])
 avd = (state / f'avd-{port}').read_text() if (state / f'avd-{port}').exists() else ''
 if command == 'emu kill' and running('listed', port):
+    if os.environ.get('FAKE_GROUP_QUIT'):
+        # Simulate two guests that need both stop requests before either can finish.
+        (state / f'quit-{port}').touch()
+        if all((state / f'quit-{p}').exists() for p in ('5554', '5556')):
+            for p in ('5554', '5556'):
+                if (pid := running('listed', p)):
+                    os.kill(pid, 9)
+        sys.exit()
     if os.environ.get('FAKE_ADB_KILL_TIMEOUT'):
         import time
         time.sleep(3)
@@ -165,10 +179,12 @@ elif '===BOOT===' in command:
         print('(nothing)')
     print('===WIN===')
     print('rc=1' if mode == 'win_failed' else 'rc=0')
+    print('filter_rc=0')
     print(focus)
     if mode == 'truncated':
         sys.exit(0)
     print('===POLICY===')
+    print('filter_rc=0')
     if mode == 'policy_failed':
         print('rc=1')
     elif mode == 'policy_empty':
@@ -185,13 +201,24 @@ elif '===BOOT===' in command:
         print('      showing=false')
         print('      occluded=false')
     print('===ANR===')
-    if mode == 'anr_failed':
+    if mode == 'anr_filter_error':
+        # Exercise the actual pipeline. The window dump and its header succeed,
+        # but the search for the active dialog fails instead of returning a match.
+        import subprocess
+        probe = command.split('echo ===ANR===;')[1].split('echo ===GLES===;')[0]
+        stubs = """
+        dumpsys() { echo 'WINDOW MANAGER WINDOWS'; echo 'Application Not Responding: com.android.systemui'; }
+        grep() { case "$*" in *AppNotResponding*) return 2 ;; *) command grep "$@" ;; esac; }
+        """
+        print(subprocess.check_output(['sh', '-c', stubs + probe], text=True), end='')
+    elif mode == 'anr_failed':
         print('rc=1')
     elif mode == 'anr_empty':
         print('rc=0')
     else:
         print('rc=0')
         print('WINDOW MANAGER WINDOWS (dumpsys window windows)')
+        print('filter_rc=0' if anr else 'filter_rc=1')
         if anr:
             print('Window{5468758 u0 Application Not Responding: com.android.systemui}')
     print('===GLES===')
@@ -223,6 +250,8 @@ elif '===DIAG===' in command:
         print('12-16 19:24:19.102  999  999 I ChatApp: Process crashed logcat-secret-7')
         print('12-16 19:24:19.103  999  999 I ChatApp: ClipboardService Denying logcat-secret-8')
         print('12-16 19:24:19.104  999  999 I ChatApp: SystemUIBootTiming StartServices logcat-secret-9')
+        print('12-16 19:24:19.105  999  999 E AndroidRuntime: Caused by: java.lang.IllegalStateException: exception-canary')
+        print('12-16 19:24:19.106  999  999 F DEBUG: Abort message: abort-canary')
     if 'anr' in mode:
         print('12-16 19:24:19.909  845 2106 E ActivityManager: ANR in com.android.systemui')
         print('12-16 19:24:19.909  845 2106 E ActivityManager: Reason: executing service com.android.systemui/.SystemUIService')
@@ -412,6 +441,13 @@ class EmulatorStartup(unittest.TestCase):
         self.assertNotEqual(code, 0, output)
         self.assertIn('taskkill', output)
         self.assertEqual(len(self.events('launch')), 1, output)
+
+    def test_windows_shutdown_requests_reach_all_guests_before_waiting_for_exit(self):
+        code, output, _ = self.check('', avds=('Elarni_API_36_16K',) * 2, windows=True,
+                                     waits='1.5,0.05,0.05', FAKE_GROUP_QUIT='1')
+        self.assertEqual(code, 0, output)
+        self.assertNotIn('Graceful shutdown failed', output)
+        self.assertFalse(any(alive(pid) for _, _, _, pid in self.events('launch')))
 
     def test_windows_hung_adb_shutdown_falls_back_to_owned_process_cleanup(self):
         code, output, _ = self.check('', avds=('Elarni_API_36_16K',), windows=True,
@@ -619,6 +655,13 @@ class EmulatorStartup(unittest.TestCase):
                 self.assertEqual(len([e for e in self.events('launch') if e[1] == 5554]), 2, output)
                 self.assertIn('failed_stage=pre-dispatch', output)
 
+    def test_windows_anr_filter_failure_cannot_be_mistaken_for_no_dialog(self):
+        code, output, _ = self.check('', avds=('Elarni_API_36_16K',), windows=True,
+                                     waits='1.5,0.05,0.05', FAKE_READINESS='5554=anr_filter_error,ready')
+        self.assertEqual(code, 0, output)
+        self.assertEqual(len(self.events('launch')), 2, output)
+        self.assertIn('window list scan failed', output)
+
     def test_diagnostics_filter_unrelated_emulator_and_logcat_lines_and_never_copy_raw_log(self):
         code, output, _ = self.check('5554=boot', avds=('Elarni_API_36_16K',), windows=True,
                                      waits='1.5,0.05,0.05', FAKE_QEMU='1',
@@ -632,9 +675,21 @@ class EmulatorStartup(unittest.TestCase):
         combined = output + '\n' + diag_file.read_text()
         self.assertIn('GPU mode: swiftshader_indirect', diag_file.read_text())
         self.assertIn('SystemUIBootTiming: StartServices', diag_file.read_text())
+        self.assertIn('Caused by: java.lang.IllegalStateException', diag_file.read_text())
+        self.assertIn('DEBUG: Abort message:', diag_file.read_text())
+        self.assertNotIn('exception-canary', combined)
+        self.assertNotIn('abort-canary', combined)
         for leaked in ('192.0.2.99', 'emu-secret-canary-1', 'emu-tail-secret-2', 'boot-secret-3', 'win-secret-4',
                        'logcat-secret-5', 'logcat-secret-6', 'logcat-secret-7', 'logcat-secret-8', 'logcat-secret-9'):
             self.assertNotIn(leaked, combined)
+
+    def test_live_log_scan_preserves_qemu_pid_when_emulator_keeps_writing(self):
+        code, output, _ = self.check('', avds=('Elarni_API_36_16K',), windows=True,
+                                     FAKE_QEMU='1', FAKE_LARGE_LOG='1', FAKE_LIVE_LOG='1',
+                                     FAKE_READINESS='5554=anr,ready')
+        self.assertEqual(code, 0, output)
+        self.assertEqual(len(self.events('qemu')), 2, output)
+        self.assertFalse(alive(self.events('qemu')[0][3]), output)
 
     def test_windows_large_emulator_log_bounds_diagnostics_and_still_stops_owned_qemu(self):
         code, output, _ = self.check('5554=hang,boot', avds=('Elarni_API_36_16K',), windows=True,

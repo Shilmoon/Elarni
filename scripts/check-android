@@ -107,14 +107,14 @@ READINESS_PROBE = (
     'dumpsys activity service com.android.systemui/.SystemUIService 2>&1 | head -n 5; '
     'echo ===WIN===; '
     'w=$(dumpsys window displays 2>&1); echo "rc=$?"; '
-    'printf "%s\\n" "$w" | grep -E "mCurrentFocus|mFocusedApp|Application Not Responding|Not Responding|Timed out|Error dumping|Can.t find service" | head -n 12 || true; '
+    'printf "%s\\n" "$w" | grep -m 12 -E "mCurrentFocus|mFocusedApp|Application Not Responding|Not Responding|Timed out|Error dumping|Can.t find service"; echo "filter_rc=$?"; '
     'echo ===POLICY===; '
     'p=$(dumpsys window policy 2>&1); echo "rc=$?"; '
-    'printf "%s\\n" "$p" | grep -E "mShowingLockscreen|isStatusBarKeyguard|mDreamingLockscreen|mInputRestricted|showing=|occluded=|Timed out|Error dumping|Can.t find service" | head -n 20 || true; '
+    'printf "%s\\n" "$p" | grep -m 20 -E "mShowingLockscreen|isStatusBarKeyguard|mDreamingLockscreen|mInputRestricted|showing=|occluded=|Timed out|Error dumping|Can.t find service"; echo "filter_rc=$?"; '
     'echo ===ANR===; '
     'a=$(dumpsys window windows 2>&1); echo "rc=$?"; '
     'printf "%s\\n" "$a" | grep -m 1 -E "WINDOW MANAGER WINDOWS|Window #0" || true; '
-    'printf "%s\\n" "$a" | grep -E "Application Not Responding|AppNotResponding|ErrorDialog|Timed out|Error dumping|Can.t find service" | head -n 10 || true; '
+    'printf "%s\\n" "$a" | grep -m 10 -E "Application Not Responding|AppNotResponding|ErrorDialog|Timed out|Error dumping|Can.t find service"; echo "filter_rc=$?"; '
     'echo ===GLES===; '
     'dumpsys SurfaceFlinger 2>&1 | grep -m 3 -E "GLES:|OpenGL" || true; '
     'echo ===END==='
@@ -135,11 +135,11 @@ DIAGNOSTIC_PROBE = (
 )
 LOGCAT_LINE_RE = re.compile(r'^(\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3}\s+\d+\s+\d+\s+[VDIWEFA])\s+([^\s:][^:]*?)\s*:\s*(.*)$')
 DIAG_LOGCAT_TAGS = {
-    'ActivityManager': re.compile(r'^(?:ANR in |Reason:|Force finishing |Process .+ has died|Slow operation\b)'),
-    'SystemUIBootTiming': re.compile(r'^StartServices\b'),
-    'AndroidRuntime': re.compile(r'^(?:FATAL EXCEPTION:|Process: com\.elarni\b|Caused by:|\s*at com\.elarni\.)'),
+    'ActivityManager': re.compile(r'^(?:ANR in [\w.:$]+|Reason:|Force finishing|Process [\w.:$]+ (?:\(pid \d+\) )?has died|Slow operation\b)'),
+    'SystemUIBootTiming': re.compile(r'^StartServices\b(?: took to complete: \d+ms)?'),
+    'AndroidRuntime': re.compile(r'^(?:FATAL EXCEPTION:|Process: com\.elarni(?:\.debug)?\b|Caused by:(?: [\w.$]+(?:Exception|Error)\b)?|\s*at com\.elarni\.[\w.$]+)'),
     'Instrumentation': re.compile(r'\b(?:crashed|died|FAIL)\b'),
-    'ClipboardService': re.compile(r'^Denying clipboard access to com\.elarni\b'),
+    'ClipboardService': re.compile(r'^Denying clipboard access to com\.elarni(?:\.debug)?\b'),
     'DEBUG': re.compile(r'^(?:signal \d+|Abort message:|backtrace:)'),
     'WindowManager': re.compile(r'^(?:ANR\b|Application Not Responding\b|Not Responding\b)'),
 }
@@ -270,12 +270,13 @@ def evaluate_readiness(output, emu_log_text=''):
     if not has_sysui_pid or not has_sysui_svc or any('(nothing)' in line or 'Timed out' in line for line in sysui_lines):
         return 'not_ready', 'SystemUI service not responsive', renderer
     anr_lines = [line.strip() for line in sections.get('ANR', ())]
-    if 'rc=0' not in anr_lines or any(DUMP_ERROR_RE.search(line) for line in anr_lines):
+    # Only grep status 1 means the complete search found no error dialog.
+    if 'rc=0' not in anr_lines or 'filter_rc=1' not in anr_lines or any(DUMP_ERROR_RE.search(line) for line in anr_lines):
         return 'not_ready', 'window list scan failed', renderer
     if not any('WINDOW MANAGER WINDOWS' in line or 'Window #0' in line for line in anr_lines):
         return 'not_ready', 'window list scan incomplete', renderer
     policy_lines = [line.strip() for line in sections.get('POLICY', ())]
-    if 'rc=0' not in policy_lines or any(DUMP_ERROR_RE.search(line) for line in policy_lines):
+    if 'rc=0' not in policy_lines or 'filter_rc=0' not in policy_lines or any(DUMP_ERROR_RE.search(line) for line in policy_lines):
         return 'not_ready', 'window policy scan failed', renderer
     policy_text = '\n'.join(policy_lines)
     for lock_flag in ('mShowingLockscreen=true', 'isStatusBarKeyguard=true', 'mDreamingLockscreen=true', 'mInputRestricted=true'):
@@ -286,7 +287,7 @@ def evaluate_readiness(output, emu_log_text=''):
     if not re.search(r'\b(?:showing|mShowingLockscreen|isStatusBarKeyguard)=false\b', policy_text):
         return 'not_ready', 'window policy missing unlocked state', renderer
     win_lines = [line.strip() for line in sections.get('WIN', ())]
-    if 'rc=0' not in win_lines or any(DUMP_ERROR_RE.search(line) for line in win_lines):
+    if 'rc=0' not in win_lines or 'filter_rc=0' not in win_lines or any(DUMP_ERROR_RE.search(line) for line in win_lines):
         return 'not_ready', 'window display scan failed', renderer
     focus_line = next((line for line in win_lines if 'mCurrentFocus=' in line), '')
     match = re.search(r'mCurrentFocus=Window\{([^}]+)\}', focus_line)
@@ -322,9 +323,11 @@ def filter_logcat_lines(raw_lines, limit=40):
         match = LOGCAT_LINE_RE.match(line)
         if not match:
             continue
-        tag_pattern = DIAG_LOGCAT_TAGS.get(match.group(2).strip())
-        if tag_pattern and tag_pattern.search(match.group(3)):
-            kept.append(line[:240])
+        tag = match.group(2).strip()
+        tag_pattern = DIAG_LOGCAT_TAGS.get(tag)
+        if tag_pattern and (event := tag_pattern.search(match.group(3))):
+            # Exception and abort messages can contain arbitrary input after the event.
+            kept.append(f'{match.group(1)} {tag}: {event.group()}'[:240])
             if len(kept) >= limit:
                 break
     return kept
@@ -448,13 +451,13 @@ def boot(avds):
         log = logs.get(serial)
         if log is None or log.closed:
             return
-        log.flush()
-        log.seek(info['scan_pos'])
         read_total = 0
         carry = info['scan_carry']
         while max_bytes is None or read_total < max_bytes:
             want = EMU_SCAN_CHUNK if max_bytes is None else min(EMU_SCAN_CHUNK, max_bytes - read_total)
-            chunk = log.read(want)
+            # stdout and stderr share this open file description with the emulator.
+            # Seeking it would let the next write overwrite an unread PID marker.
+            chunk = os.pread(log.fileno(), want, info['scan_pos'])
             if not chunk:
                 break
             read_total += len(chunk)
@@ -544,12 +547,22 @@ def boot(avds):
         previous_term = signal.signal(signal.SIGTERM, signal.SIG_IGN)
         clean = True
         try:
-            for serial in list(starts):
-                if not force:
+            # Request every shutdown before waiting. A slow exit on one guest
+            # must not delay the start of another guest's grace period.
+            deadlines = {}
+            grace = min(10, allowance)
+            if not force:
+                for serial in starts:
                     try:
                         subprocess.run([str(adb), '-s', serial, 'emu', 'kill'], env=env,
-                                       capture_output=True, timeout=min(10, allowance), check=True)
-                        starts[serial]['process'].wait(timeout=min(10, allowance))
+                                       capture_output=True, timeout=grace, check=True)
+                        deadlines[serial] = time.monotonic() + grace
+                    except (OSError, subprocess.SubprocessError) as error:
+                        print(f'Graceful shutdown failed for {serial}: {error}. Forcing shutdown.', file=sys.stderr)
+            for serial in list(starts):
+                if serial in deadlines:
+                    try:
+                        starts[serial]['process'].wait(timeout=max(0, deadlines[serial] - time.monotonic()))
                         del starts[serial]
                         continue
                     except (OSError, subprocess.SubprocessError) as error:
