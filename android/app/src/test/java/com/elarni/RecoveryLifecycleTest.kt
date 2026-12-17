@@ -4,19 +4,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
-import java.io.File
 
 class RecoveryLifecycleTest {
-    private fun fixtureFile(): File {
-        var dir = File(".").canonicalFile
-        repeat(5) {
-            val candidate = File(dir, "native/elarni-domain/tests/fixtures/recovery_lifecycle.json")
-            if (candidate.isFile) return candidate
-            dir = dir.parentFile ?: return@repeat
-        }
-        throw IllegalStateException("Could not locate native/elarni-domain/tests/fixtures/recovery_lifecycle.json")
-    }
-
     private fun canonicalNumber(value: Any?): Any? = when (value) {
         is JSONObject -> JSONObject().apply {
             value.keys().asSequence().sorted().forEach { k -> put(k, canonicalNumber(value.get(k))) }
@@ -30,7 +19,7 @@ class RecoveryLifecycleTest {
     }
 
     @Test fun allGoldenLifecycleCasesReplayThroughAutomation() {
-        val root = JSONObject(fixtureFile().readText())
+        val root = fixture("recovery_lifecycle.json")
         assertEquals(1, root.getInt("schemaVersion"))
         val cases = root.objects("cases")
         assertTrue("Expected at least 35 golden lifecycle cases", cases.size >= 35)

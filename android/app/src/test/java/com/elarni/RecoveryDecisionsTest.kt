@@ -3,25 +3,16 @@ package com.elarni
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
-import java.io.File
 import java.net.InetAddress
 
 class RecoveryDecisionsTest {
-    private fun fixtureFile(): File {
-        var dir = File(".").canonicalFile
-        repeat(5) {
-            val candidate = File(dir, "native/elarni-domain/tests/fixtures/recovery_decisions.json")
-            if (candidate.isFile) return candidate
-            dir = dir.parentFile ?: return@repeat
-        }
-        throw IllegalStateException("Could not locate native/elarni-domain/tests/fixtures/recovery_decisions.json")
-    }
-
     @Test fun allGoldenFixtureCasesReplayThroughAutomation() {
-        val root = JSONObject(fixtureFile().readText())
+        val root = fixture("recovery_decisions.json")
         assertEquals(1, root.getInt("schemaVersion"))
         val cases = root.objects("cases")
         assertTrue("Expected at least 60 golden cases", cases.size >= 60)
+        assertEquals("Duplicate fixture payloads", cases.size, cases.map { requestKey(it.getJSONObject("payload")) }.toSet().size)
+        val requests = FixtureRequests("recoveryDecision", cases)
         val opCounts = HashMap<String, Int>()
         var chooseReplayed = 0
 
@@ -32,8 +23,9 @@ class RecoveryDecisionsTest {
             val op = payload.getString("op")
             opCounts[op] = (opCounts[op] ?: 0) + 1
 
-            // 1. Automation.recoveryDecision asks the library (enforcing schemaVersion == 1).
-            val replayed = Automation.recoveryDecision(payload)
+            // 1. Automation.recoveryDecision asks the library (enforcing schemaVersion == 1); every request Automation sends must be a
+            //    fixture payload.
+            val replayed = Automation.recoveryDecision(payload, requests.domain)
             assertEquals(name, Catalog.canonical(expected), Catalog.canonical(replayed))
 
             // 2. Verify Automation public methods wire payloads & decode replies cleanly.
@@ -41,10 +33,10 @@ class RecoveryDecisionsTest {
                 "tcp443" -> assertEquals(
                     name,
                     expected.getBoolean("tcp443"),
-                    Automation.tcp443(payload.getJSONObject("config")),
+                    Automation.tcp443(payload.getJSONObject("config"), requests.domain),
                 )
                 "recoveryOrder" -> {
-                    val automation = Automation(JSONObject()).apply {
+                    val automation = Automation(JSONObject(), requests.domain).apply {
                         whitelist = payload.getBoolean("whitelist")
                     }
                     assertEquals(
@@ -59,7 +51,7 @@ class RecoveryDecisionsTest {
                     )
                 }
                 "observe" -> if (payload.strings("foreignFailures").isEmpty()) {
-                    val automation = Automation(JSONObject()).apply {
+                    val automation = Automation(JSONObject(), requests.domain).apply {
                         whitelist = payload.getBoolean("whitelist")
                     }
                     automation.observe(
@@ -75,7 +67,7 @@ class RecoveryDecisionsTest {
                     payload.has("lastSwitch")
                 ) {
                     chooseReplayed++
-                    val automation = Automation(JSONObject()).apply {
+                    val automation = Automation(JSONObject(), requests.domain).apply {
                         lastSwitch = payload.getDouble("lastSwitch")
                     }
                     val scores = HashMap<String, Double>()
