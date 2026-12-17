@@ -2933,16 +2933,30 @@ extension _HomeEditors on _ElarniHomeState {
       if (mounted) _set(() => _message = l10n.policyErrorRuntimeUnsupported);
       return;
     }
-    final groupsSnapshot = _effectivePolicyGroups;
-    final currentGroup = expectedRevision != null
-        ? group
-        : groupsSnapshot.where((g) => g.id == group.id).firstOrNull;
+    final ({int revision, List<PolicyGroup> groups}) snapshot;
+    try {
+      snapshot = await control.policyGroups();
+    } on Object catch (error) {
+      if (_isPolicyUnsupported(error)) {
+        _markPolicyUnsupported();
+        if (mounted) _set(() => _message = l10n.policyErrorRuntimeUnsupported);
+        return;
+      }
+      rethrow;
+    }
+    if (!mounted) return;
+    _set(() {
+      _policyGroupsOverride = snapshot.groups;
+      _policyRevisionOverride = snapshot.revision;
+    });
+    if (expectedRevision != null && snapshot.revision != expectedRevision) {
+      throw PlatformException(code: 'policy_revision_conflict');
+    }
+    final currentGroup = snapshot.groups
+        .where((g) => g.id == group.id)
+        .firstOrNull;
     if (currentGroup == null) return;
-    final groupRevision =
-        expectedRevision ??
-        (_policyGroupsOverride != null
-            ? (_policyRevisionOverride ?? _routing.revision)
-            : _routing.revision);
+    final groupRevision = snapshot.revision;
     final result = await showPolicyGroupEditor(
       context,
       initial: currentGroup,
@@ -2958,7 +2972,7 @@ extension _HomeEditors on _ElarniHomeState {
         required expectedRevision,
       }) async {
         final reply = await control.updatePolicyGroup(
-          group.id,
+          currentGroup.id,
           name: name,
           strategy: strategy,
           members: members,
@@ -2984,13 +2998,13 @@ extension _HomeEditors on _ElarniHomeState {
           });
         }
         final updated = reply.groups
-            .where((g) => g.id == group.id)
+            .where((g) => g.id == currentGroup.id)
             .firstOrNull;
         return (revision: reply.revision, group: updated);
       },
       onDelete: () => _deletePolicyGroup(
-        group,
-        expectedRevision: expectedRevision,
+        currentGroup,
+        expectedRevision: groupRevision,
         onRevisionAdvanced: onRevisionAdvanced,
       ),
     );
@@ -3062,6 +3076,15 @@ extension _HomeEditors on _ElarniHomeState {
       if (mounted) _set(() => _message = l10n.policyErrorRuntimeUnsupported);
       return;
     }
+    Future<Map<String, Object?>> repairStateWithGroups() async {
+      await _refreshRouting();
+      await _refreshPolicyState();
+      return {
+        ..._policyRepair,
+        'groups': _effectivePolicyGroups,
+      };
+    }
+
     await _refreshPolicyState();
     if (!mounted || _policyUnsupported) return;
     await showPolicyRepairDialog(
@@ -3075,9 +3098,7 @@ extension _HomeEditors on _ElarniHomeState {
           [confirmation],
           expectedRevision: expectedRevision,
         );
-        await _refreshRouting();
-        await _refreshPolicyState();
-        return _policyRepair;
+        return repairStateWithGroups();
       },
       onRepairRule: (item, replacement, expectedRevision) async {
         final profileId = item['profileId'] as String?;
@@ -3126,19 +3147,13 @@ extension _HomeEditors on _ElarniHomeState {
           RoutingPolicy(version: current.version, rules: nextRules),
           expectedRevision: expectedRevision,
         );
-        await _refreshRouting();
-        await _refreshPolicyState();
-        return _policyRepair;
+        return repairStateWithGroups();
       },
       onRepairGroup: (group, expectedRevision) async {
         await _editPolicyGroup(group, expectedRevision: expectedRevision);
-        return _policyRepair;
+        return repairStateWithGroups();
       },
-      onReload: () async {
-        await _refreshRouting();
-        await _refreshPolicyState();
-        return _policyRepair;
-      },
+      onReload: repairStateWithGroups,
     );
   }
 
@@ -3429,7 +3444,6 @@ extension _HomeEditors on _ElarniHomeState {
           ? null
           : (group) => _editPolicyGroup(
               group,
-              expectedRevision: editing.draft.openedRevision,
               onRevisionAdvanced: advanceIfContiguous,
             ),
       onDeleteGroup: !policyActive

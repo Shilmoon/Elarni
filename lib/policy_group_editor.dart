@@ -1461,6 +1461,7 @@ class PolicyRepairDialog extends StatefulWidget {
 
 class _PolicyRepairDialogState extends State<PolicyRepairDialog> {
   late Map<String, Object?> _state;
+  late List<PolicyGroup> _groups;
   String? _error;
   bool _revisionConflict = false;
   bool _busy = false;
@@ -1469,9 +1470,22 @@ class _PolicyRepairDialogState extends State<PolicyRepairDialog> {
   void initState() {
     super.initState();
     _state = Map<String, Object?>.from(widget.repairState);
+    _groups = List<PolicyGroup>.from(widget.groups);
   }
 
   int get _revision => _state['revision'] is int ? _state['revision']! as int : 0;
+
+  static List<PolicyGroup>? _groupsFromState(Map<String, Object?> state) {
+    final raw = state['groups'];
+    if (raw is! List) return null;
+    return [
+      for (final item in raw)
+        if (item is PolicyGroup)
+          item
+        else if (item is Map)
+          PolicyGroup.fromMap(Map<String, Object?>.from(item)),
+    ];
+  }
 
   Future<void> _run(Future<Map<String, Object?>> Function() op) async {
     if (_busy) return;
@@ -1482,7 +1496,13 @@ class _PolicyRepairDialogState extends State<PolicyRepairDialog> {
     });
     try {
       final next = await op();
-      if (mounted) setState(() => _state = Map<String, Object?>.from(next));
+      if (mounted) {
+        final nextGroups = _groupsFromState(next);
+        setState(() {
+          _state = Map<String, Object?>.from(next);
+          if (nextGroups != null) _groups = nextGroups;
+        });
+      }
     } on Object catch (error) {
       if (mounted) {
         setState(() {
@@ -1500,7 +1520,7 @@ class _PolicyRepairDialogState extends State<PolicyRepairDialog> {
     final brightness = Theme.of(context).brightness;
     final scheme = Theme.of(context).colorScheme;
     final serverNames = policyServerLabels(widget.servers);
-    final groupsById = {for (final g in widget.groups) g.id: g};
+    final groupsById = {for (final g in _groups) g.id: g};
     final diverged = _state['runningSnapshotDiverged'] == true;
     final pending = [
       for (final item in _state['pending'] as List? ?? const [])

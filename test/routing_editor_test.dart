@@ -1831,6 +1831,125 @@ void main() {
     );
 
     testWidgets(
+      'R2 #2e: repair dialog Reload refreshes group snapshot so group repair opens rev-6 group content with rev-6 revision',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1280, 860));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final control = _PolicyAppControl();
+        control.routingSnapshot = RoutingSnapshot(
+          catalogVersion: 2,
+          revision: 5,
+          policyGroups: const [
+            PolicyGroup(
+              id: 'g-media',
+              name: 'Media Group Rev 5',
+              strategy: 'fallback',
+              members: [],
+              blockedReason: 'missing',
+            ),
+          ],
+          profiles: control.routingSnapshot.profiles,
+          assignments: control.routingSnapshot.assignments,
+        );
+        control.repairStatePayload = {
+          'revision': 5,
+          'runningSnapshotDiverged': false,
+          'pending': const <Object?>[],
+          'items': const [
+            {
+              'kind': 'group',
+              'groupId': 'g-media',
+              'reason': 'missing',
+            },
+          ],
+        };
+
+        await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+        await tester.pumpAndSettle();
+        await openRoutingOverview(tester);
+        await tester.tap(find.byKey(const Key('routing-edit-rules')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('routing-open-repair')));
+        await tester.pumpAndSettle();
+        final repairDialog = find.byKey(const Key('policy-repair-dialog'));
+        expect(
+          find.descendant(
+            of: repairDialog,
+            matching: find.text('Media Group Rev 5'),
+          ),
+          findsOneWidget,
+        );
+
+        // Concurrent catalog advance 5 -> 6 renames the group.
+        control.routingSnapshot = RoutingSnapshot(
+          catalogVersion: 2,
+          revision: 6,
+          policyGroups: const [
+            PolicyGroup(
+              id: 'g-media',
+              name: 'Media Group Rev 6',
+              strategy: 'fallback',
+              members: [],
+              blockedReason: 'missing',
+            ),
+          ],
+          profiles: control.routingSnapshot.profiles,
+          assignments: control.routingSnapshot.assignments,
+        );
+        control.repairStatePayload = {
+          'revision': 6,
+          'runningSnapshotDiverged': false,
+          'pending': const <Object?>[],
+          'items': const [
+            {
+              'kind': 'group',
+              'groupId': 'g-media',
+              'reason': 'missing',
+            },
+          ],
+        };
+
+        // Attempting repair at stale rev 5 hits conflict and reveals Reload.
+        await tester.tap(find.byKey(const ValueKey('policy-repair-replace:0')));
+        await tester.pumpAndSettle();
+        expect(find.text(l10n.policyErrorRevisionConflict), findsOneWidget);
+        expect(find.byKey(const Key('policy-repair-reload')), findsOneWidget);
+
+        // Reload updates BOTH revision (6) and groups list (Media Group Rev 6).
+        await tester.tap(find.byKey(const Key('policy-repair-reload')));
+        await tester.pumpAndSettle();
+        expect(
+          find.descendant(
+            of: repairDialog,
+            matching: find.text('Media Group Rev 6'),
+          ),
+          findsOneWidget,
+        );
+
+        // Opening group repair now opens the rev-6 group content matching rev 6.
+        await tester.tap(find.byKey(const ValueKey('policy-repair-replace:0')));
+        await tester.pumpAndSettle();
+        final groupEditor = find.byKey(const Key('policy-group-editor-dialog'));
+        expect(groupEditor, findsOneWidget);
+        expect(
+          find.descendant(
+            of: groupEditor,
+            matching: find.text('Media Group Rev 6'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: groupEditor,
+            matching: find.text('Media Group Rev 5'),
+          ),
+          findsNothing,
+        );
+      },
+    );
+
+    testWidgets(
       'individual repair rejects stale state when target rule is no longer unavailable',
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(1280, 860));
