@@ -1409,7 +1409,7 @@ final class IOSAppModel {
           try store.commitRoutingRevision()
         }
       } catch {
-        if !mutated || IOSVPNController.keptPreviousPlan(error) {
+        if !mutated || IOSVPNController.keptPreviousPlan(error) || (!wasConnected && vpn.savedPlan == previousPlan) {
           policyRevisionHistory = previousRevisionHistory
         }
         if journaled {
@@ -1450,6 +1450,9 @@ final class IOSAppModel {
         } else if !vpn.active, !(automatic && killSwitchProtected) {
           try await vpn.clearSavedPlan()
         }
+        if !wasConnected && vpn.savedPlan == previousPlan {
+          policyRevisionHistory = previousRevisionHistory
+        }
         if ownsJournal && reconciled { try store.finishRuntimeReconciliation() }
         reload()
         throw error
@@ -1489,7 +1492,7 @@ final class IOSAppModel {
           try store.commitRoutingRevision()
         }
       } catch {
-        if !mutated || IOSVPNController.keptPreviousPlan(error) {
+        if !mutated || IOSVPNController.keptPreviousPlan(error) || (!wasConnected && vpn.savedPlan == previousPlan) {
           policyRevisionHistory = previousRevisionHistory
         }
         if journaled {
@@ -1529,6 +1532,9 @@ final class IOSAppModel {
           }
         } else if !vpn.active, !(automatic && killSwitchProtected) {
           try await vpn.clearSavedPlan()
+        }
+        if !wasConnected && vpn.savedPlan == previousPlan {
+          policyRevisionHistory = previousRevisionHistory
         }
         if ownsJournal && reconciled { try store.finishRuntimeReconciliation() }
         throw error

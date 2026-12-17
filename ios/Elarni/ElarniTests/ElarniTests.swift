@@ -11094,6 +11094,81 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(model.policyRevisionHistory.mapping(for: rev2)?.groupsBySlot[0]?.groupID, "g-manual-1",
                    "policyRevisionHistory must map rev2 to the surviving replacement group")
 
+    // --- 2b. Disconnected On Demand waiting save failure must restore policyRevisionHistory in both publication paths ---
+    var onDemandSettings = model.settings
+    onDemandSettings.onDemandEnabled = true
+    try await model.saveSettings(onDemandSettings)
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let waitingModel = IOSAppModel(storageDirectory: dir, userDefaults: defaults, watchesNetworkPath: false, policyGroupsEnabled: true)
+    await waitingModel.start()
+    tunnel.isOnDemandEnabled = true
+    tunnel.onDemandRules = [NEOnDemandRuleConnect()]
+    tunnel.session.fixtureStatus = .disconnected
+    waitingModel.vpn.manager = tunnel
+    try await waitingModel.vpn.refreshProvider()
+    defer { waitingModel.vpn.manager = nil }
+    let switchesBeforeWaiting = tunnel.session.switches
+    let savedPlanBeforeWaiting = try XCTUnwrap(waitingModel.vpn.savedPlan)
+
+    // Create a second healthy group g-wait to verify a subsequent commit at revWaitBase + 1 overwrites nothing stale.
+    var gWait = PolicyGroupDraft(newID: "g-wait")
+    gWait.name = "WaitGroup"
+    gWait.strategy = .select
+    try gWait.addMember(refAlt, eligibility: .eligible)
+    try waitingModel.saveEditedPolicyGroup(gWait, expectedRevision: rev2)
+    let revWaitBase = waitingModel.coordinatedRevision
+    XCTAssertEqual(revWaitBase, rev2 + 1)
+
+    // (i) Failed waiting save in commitCoordinatedRouting (`saveRoutingProfile`) restores history & revision.
+    let policyUsingWait = RoutingPolicyDocument(rules: [
+      .builtin(action: "block"),
+      .custom(id: "r-grp", domains: ["domain:r2grp.example.invalid"], ips: [], target: .group("g-wait")),
+      .builtin(action: "proxy"),
+      .builtin(action: "direct"),
+    ])
+    tunnel.failNextSave = true
+    do {
+      _ = try await waitingModel.saveRoutingProfile(
+        profileID: prof.id,
+        content: routeJSON,
+        policy: policyUsingWait,
+        expectedRevision: revWaitBase
+      )
+      XCTFail("failed waiting saveToPreferences should throw")
+    } catch {}
+    XCTAssertEqual(waitingModel.coordinatedRevision, revWaitBase)
+    XCTAssertEqual(waitingModel.vpn.savedPlan, savedPlanBeforeWaiting)
+    XCTAssertEqual(tunnel.session.switches, switchesBeforeWaiting)
+    XCTAssertNil(waitingModel.policyRevisionHistory.mapping(for: revWaitBase + 1),
+                 "failed On Demand waiting save in commitCoordinatedRouting must not leave stale history")
+
+    // (ii) Failed waiting save in commitRouting (`editRouting`) restores history & revision as well.
+    let editedWaitingJSON = #"{"Name":"R2Profile","GlobalProxy":"true","RouteOrder":"block-proxy-direct","BlockSites":[],"DirectSites":["domain:wait-edit.example"],"ProxySites":[],"BlockIp":[],"DirectIp":[],"ProxyIp":[]}"#
+    tunnel.failNextSave = true
+    do {
+      try await waitingModel.editRouting { _ = try $0.update(id: prof.id, content: editedWaitingJSON) }
+      XCTFail("failed waiting editRouting should throw")
+    } catch {}
+    XCTAssertEqual(waitingModel.coordinatedRevision, revWaitBase)
+    XCTAssertEqual(waitingModel.vpn.savedPlan, savedPlanBeforeWaiting)
+    XCTAssertNil(waitingModel.policyRevisionHistory.mapping(for: revWaitBase + 1),
+                 "failed On Demand waiting save in commitRouting must not leave stale history")
+
+    // (iii) Subsequent successful waiting save at revWaitBase + 1 installs & records its true mapping (`g-wait`).
+    _ = try await waitingModel.saveRoutingProfile(
+      profileID: prof.id,
+      content: routeJSON,
+      policy: policyUsingWait,
+      expectedRevision: revWaitBase
+    )
+    let revAfterWait = revWaitBase + 1
+    XCTAssertEqual(waitingModel.coordinatedRevision, revAfterWait)
+    let waitPlanData = try XCTUnwrap(waitingModel.vpn.savedPlan)
+    let waitPlan = try TunnelPlanEnvelope(payload: waitPlanData, digest: Data(SHA256.hash(data: waitPlanData))).validatedPlan(budget: .ios)
+    XCTAssertEqual(waitPlan.policy?.revision, revAfterWait)
+    XCTAssertEqual(waitingModel.policyRevisionHistory.mapping(for: revAfterWait)?.groupsBySlot[0]?.groupID, "g-wait",
+                   "subsequent commit after failed waiting save must record its real group mapping")
+
     // --- 3. Shared store 128-group catalog limit cannot be bypassed when an empty/blocked group exists ---
     let capDir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-35a-r2-cap-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: capDir) }
