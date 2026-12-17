@@ -11633,8 +11633,9 @@ final class ElarniTests: XCTestCase {
       if switchReads == 1 {
         delayedReply = complete // Hold pre-switch poll in flight!
       } else {
+        let activeRev = store.coordinatedRevision
         complete(["schemaVersion": 1, "code": "ok", "snapshot": [
-          "session": "s2-after-switch", "revision": installedRev, "policySequence": 11,
+          "session": "s2-after-switch", "revision": activeRev, "policySequence": 11,
           "groups": [["slot": 0, "generation": 2, "strategy": "select", "state": "ready", "active": 1,
                       "members": [["slot": 0, "state": "available"], ["slot": 1, "state": "active", "latencyMs": 14]]]],
         ]])
@@ -11643,6 +11644,8 @@ final class ElarniTests: XCTestCase {
     let preSwitchPoll = Task { await model.refreshLivePolicyGroups() }
     while delayedReply == nil { await Task.yield() }
     try await model.select(targetNodeB)
+    let postSwitchRev = store.coordinatedRevision
+    XCTAssertGreaterThan(postSwitchRev, installedRev)
     XCTAssertEqual(model.livePolicySnapshot?.session, "s2-after-switch")
     XCTAssertEqual(model.livePolicySnapshot?.policySequence, 11)
     // Deliver delayed pre-switch reply with higher seq=99: epoch fence MUST drop it!
@@ -11664,7 +11667,7 @@ final class ElarniTests: XCTestCase {
       guard req["operation"] as? String == "readPolicyGroups" else { return nil }
       rollbackReads += 1
       return ["schemaVersion": 1, "code": "ok", "snapshot": [
-        "session": "s2-after-rollback", "revision": installedRev, "policySequence": 12,
+        "session": "s2-after-rollback", "revision": postSwitchRev, "policySequence": 12,
         "groups": [["slot": 0, "generation": 2, "strategy": "select", "state": "ready", "active": 1,
                     "members": [["slot": 0, "state": "available"], ["slot": 1, "state": "active", "latencyMs": 16]]]],
       ]]
@@ -11678,14 +11681,15 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(model.livePolicySnapshot?.session, "s2-after-rollback")
     XCTAssertEqual(model.livePolicySnapshot?.policySequence, 12)
 
-    // 3. Foreground reconciliation updates blocked/lost member & active vs pending revision divergence banner.
+    // 3. Foreground reconciliation updates blocked/lost member & active vs pending revision divergence banner
+    // using real Go wire codes (`member_unavailable`, `unprepared`).
     tunnel.session.asyncLivePolicyHandler = nil
     tunnel.session.livePolicyHandler = { req in
       if req["operation"] as? String == "readPolicyGroups" {
         return ["schemaVersion": 1, "code": "ok", "snapshot": [
-          "session": "s1", "revision": installedRev, "policySequence": 15,
-          "groups": [["slot": 0, "generation": 3, "strategy": "select", "state": "blocked", "reason": "selectedMemberLost",
-                      "members": [["slot": 0, "state": "unavailable", "reason": "unresolved"],
+          "session": "s1", "revision": postSwitchRev, "policySequence": 15,
+          "groups": [["slot": 0, "generation": 3, "strategy": "select", "state": "blocked", "reason": "member_unavailable",
+                      "members": [["slot": 0, "state": "unavailable", "reason": "unprepared"],
                                   ["slot": 1, "state": "available", "latencyMs": 33, "sampleAgeMs": 5000]]]],
         ]]
       }
@@ -11698,8 +11702,8 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(liveGroups.count, 1)
     XCTAssertEqual(liveGroups[0].state, "blocked")
     XCTAssertTrue(liveGroups[0].isBlockedOrLost)
-    XCTAssertEqual(liveGroups[0].reason, "selectedMemberLost")
-    XCTAssertEqual(liveGroups[0].members[0].reason, "unresolved")
+    XCTAssertEqual(liveGroups[0].reason, "member_unavailable")
+    XCTAssertEqual(liveGroups[0].members[0].reason, "unprepared")
     XCTAssertEqual(liveGroups[0].members[1].sampleAgeMs, 5000)
     XCTAssertTrue(model.usingPreviousConfig)
     XCTAssertTrue(model.runningSnapshotDiverged)
@@ -11825,10 +11829,10 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(policyDiag["liveUnknown"] as? Bool, false)
 
     let exported = try model.performRoutingExport(profileID: profID, format: "json", acceptLoss: true, allowManagedSnapshot: false)
-    if let content = exported.exportedContent {
-      for sentinel in sentinels {
-        XCTAssertFalse(content.contains(sentinel), "portable export leaked sentinel \(sentinel)")
-      }
+    let exportedContent = try XCTUnwrap(exported.exportedContent)
+    XCTAssertFalse(exportedContent.isEmpty)
+    for sentinel in sentinels {
+      XCTAssertFalse(exportedContent.contains(sentinel), "portable export leaked sentinel \(sentinel)")
     }
 
     let rawLog = "dial elarni-policy-client-deadbeef rule elarni-rule-0-domain selector elarni-exact:elarni-policy-block"
@@ -11838,6 +11842,599 @@ final class ElarniTests: XCTestCase {
     XCTAssertFalse(scrubbed.contains("elarni-exact:"))
     let logLine = try XCTUnwrap(LogLine(["seq": 1, "time": 1_700_000_000_000, "level": "info", "text": rawLog]))
     XCTAssertFalse(logLine.text.contains("elarni-policy-"))
+
+    // Verify native diagnostics recording path: when compiled with ELARNI_RECORDING, inspect the exported ZIP
+    // and raw recording files for zero sentinels; in standard builds verify recording fails closed without writing catalog data.
+    let recDir = hostDir.appendingPathComponent("recording", isDirectory: true)
+    let recZip = hostDir.appendingPathComponent("recording-export.zip")
+    try FileManager.default.createDirectory(at: recDir, withIntermediateDirectories: true)
+    do {
+      try coreCall("diagnostics", ["action": "start", "directory": recDir.path, "role": "host"])
+      defer { try? coreCall("diagnostics", ["action": "stop"]) }
+      try coreCall("diagnostics", ["action": "event", "kind": "app_state", "values": ["build": 1]])
+      try coreCall("diagnostics", ["action": "mark"])
+      try coreCall("diagnostics", ["action": "export", "directory": recDir.path, "destination": recZip.path])
+      let recFiles = try FileManager.default.contentsOfDirectory(at: recDir, includingPropertiesForKeys: nil)
+      XCTAssertFalse(recFiles.isEmpty)
+      for fileURL in recFiles + [recZip] {
+        let rawText = String(decoding: try Data(contentsOf: fileURL), as: UTF8.self)
+        for sentinel in sentinels + [sentinelHiddenURL, "private.example.invalid", "evicted.example.invalid"] {
+          XCTAssertFalse(rawText.contains(sentinel), "recording artifact \(fileURL.lastPathComponent) leaked sentinel \(sentinel)")
+        }
+      }
+    } catch {
+      XCTAssertTrue(error.localizedDescription.contains("diagnostics unavailable"), "unexpected diagnostics error: \(error)")
+      XCTAssertFalse(FileManager.default.fileExists(atPath: recZip.path))
+    }
+  }
+
+  /// Round 1 Findings 1 & 4:
+  /// - Switching from subscription A to subscription B (each with a different group at slot 0) advances
+  ///   `coordinatedRevision` BEFORE `makePlan`, giving each distinct mapping its own immutable revision.
+  /// - Pre-activation refusal cleans up candidate history; post-activation rollback preserves candidate history
+  ///   AND prevents subsequent switches from reusing that revision.
+  /// - Live switch clears divergence flags cleanly (never stuck by mid-switch `refreshProvider`), acknowledged
+  ///   live manual selections do not falsely trigger divergence, while unsynchronized catalog/group edits DO
+  ///   flag `usingPreviousConfig` + `runningSnapshotDiverged`.
+  @MainActor
+  func testPR35BRound1SubscriptionSwitchDistinctRevisionsRollbackAndDivergence() async throws {
+    let hostDir = FileManager.default.temporaryDirectory.appendingPathComponent("pr35b-r1-f1f4-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: hostDir) }
+    let suite = "pr35b-r1-f1f4-\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    let model = IOSAppModel(storageDirectory: hostDir, userDefaults: defaults, watchesNetworkPath: false, policyGroupsEnabled: true)
+    await model.start()
+    let store = try XCTUnwrap(model.store)
+
+    // Two distinct subscriptions (hidden URL keeps them in separate subscriptions).
+    let vlessA1 = "vless://11111111-1111-4000-8000-000000000101@198.51.100.101:443?encryption=none&security=tls&sni=sa1.example.invalid&type=tcp#SubA-1"
+    let vlessA2 = "vless://11111111-1111-4000-8000-000000000102@198.51.100.102:443?encryption=none&security=tls&sni=sa2.example.invalid&type=tcp#SubA-2"
+    let vlessB1 = "vless://11111111-1111-4000-8000-000000000201@198.51.100.201:443?encryption=none&security=tls&sni=sb1.example.invalid&type=tcp#SubB-1"
+    let vlessB2 = "vless://11111111-1111-4000-8000-000000000202@198.51.100.202:443?encryption=none&security=tls&sni=sb2.example.invalid&type=tcp#SubB-2"
+    let subA = try await store.registerProfiles("#hide-url: yes\n\(vlessA1)\n\(vlessA2)")
+    _ = try await store.refresh(id: subA)
+    let subB = try await store.registerProfiles("#hide-url: yes\n\(vlessB1)\n\(vlessB2)")
+    _ = try await store.refresh(id: subB)
+
+    let subsRaw = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
+    let nodesA = (subsRaw.first(where: { $0["id"] as? String == subA })?["nodes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+    let nodesB = (subsRaw.first(where: { $0["id"] as? String == subB })?["nodes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+    let (nodeA1, nodeA2) = (nodesA[0], nodesA[1])
+    let (nodeB1, nodeB2) = (nodesB[0], nodesB[1])
+    try store.commitSelection(nodeID: nodeA1)
+
+    let grpA = PolicyGroup(
+      id: "grp-sub-a", name: "Group A", strategy: .select,
+      members: [
+        PolicyGroupMember(id: "ma-1", server: PolicyServerRef(subscriptionId: subA, nodeId: nodeA1)),
+        PolicyGroupMember(id: "ma-2", server: PolicyServerRef(subscriptionId: subA, nodeId: nodeA2)),
+      ],
+      selectedMemberId: "ma-1"
+    )
+    let grpB = PolicyGroup(
+      id: "grp-sub-b", name: "Group B", strategy: .select,
+      members: [
+        PolicyGroupMember(id: "mb-1", server: PolicyServerRef(subscriptionId: subB, nodeId: nodeB1)),
+        PolicyGroupMember(id: "mb-2", server: PolicyServerRef(subscriptionId: subB, nodeId: nodeB2)),
+      ],
+      selectedMemberId: "mb-1"
+    )
+    _ = try store.savePolicyGroup(grpA, expectedRevision: store.coordinatedRevision)
+    _ = try store.savePolicyGroup(grpB, expectedRevision: store.coordinatedRevision)
+
+    let profA = try store.routing.create(#"{"Name":"ProfA","GlobalProxy":"true","RouteOrder":"block-proxy-direct"}"#)
+    let profB = try store.routing.create(#"{"Name":"ProfB","GlobalProxy":"true","RouteOrder":"block-proxy-direct"}"#)
+    _ = try store.routing.assign(subscriptionID: subA, profileID: profA)
+    _ = try store.routing.assign(subscriptionID: subB, profileID: profB)
+    _ = try store.updateRoutingPolicy(
+      profileID: profA,
+      policy: RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-a", domains: ["domain:a.example.invalid"], ips: [], target: .group("grp-sub-a")),
+        .builtin(action: "proxy"), .builtin(action: "direct"),
+      ]),
+      expectedRevision: store.coordinatedRevision
+    )
+    _ = try store.updateRoutingPolicy(
+      profileID: profB,
+      policy: RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-b", domains: ["domain:b.example.invalid"], ips: [], target: .group("grp-sub-b")),
+        .builtin(action: "proxy"), .builtin(action: "direct"),
+      ]),
+      expectedRevision: store.coordinatedRevision
+    )
+    model.reload()
+
+    // Connect on Subscription A (slot 0 = grp-sub-a).
+    let planA = try await model.makePlan(nodeID: nodeA1)
+    let revA = try XCTUnwrap(IOSAppModel.policyRevision(in: planA))
+    model.reload()
+    let tunnel = FixtureTunnel(plan: planA)
+    model.vpn.manager = tunnel
+    model.runningPolicyPlanData = planA
+    tunnel.session.running = Data(SHA256.hash(data: planA)).base64EncodedString()
+    try await model.vpn.refreshProvider()
+    defer { model.vpn.manager = nil }
+
+    var liveRev = revA
+    var liveActive = 0
+    var liveGen: UInt64 = 1
+    var liveSeq: UInt64 = 1
+    tunnel.session.livePolicyHandler = { req in
+      switch req["operation"] as? String {
+      case "readPolicyGroups":
+        return ["schemaVersion": 1, "code": "ok", "snapshot": [
+          "session": "sess-switch", "revision": liveRev, "policySequence": liveSeq,
+          "groups": [["slot": 0, "generation": liveGen, "strategy": "select", "state": "ready", "active": liveActive,
+                      "members": [
+                        ["slot": 0, "state": liveActive == 0 ? "active" : "available"],
+                        ["slot": 1, "state": liveActive == 1 ? "active" : "available"],
+                      ]]],
+        ]]
+      case "selectPolicyMember":
+        liveActive = (req["member"] as? NSNumber)?.intValue ?? 0
+        liveGen += 1; liveSeq += 1
+        return ["schemaVersion": 1, "code": "ok", "snapshot": [
+          "session": "sess-switch", "revision": liveRev, "policySequence": liveSeq,
+          "groups": [["slot": 0, "generation": liveGen, "strategy": "select", "state": "ready", "active": liveActive,
+                      "members": [
+                        ["slot": 0, "state": liveActive == 0 ? "active" : "available"],
+                        ["slot": 1, "state": liveActive == 1 ? "active" : "available"],
+                      ]]],
+        ]]
+      case "connections":
+        return [
+          "epoch": 1, "seq": 2,
+          "connections": [
+            ["key": 1, "seq": 1, "time": 1_700_000_000_000, "network": "tcp", "host": "a.example.invalid", "port": 443,
+             "kind": "proxy", "policyRevision": revA, "policyGroupSlot": 0, "policyMemberSlot": 0, "policyRuleSlot": 0],
+            ["key": 2, "seq": 2, "time": 1_700_000_001_000, "network": "tcp", "host": "b.example.invalid", "port": 443,
+             "kind": "proxy", "policyRevision": liveRev, "policyGroupSlot": 0, "policyMemberSlot": 0, "policyRuleSlot": 0],
+          ],
+        ]
+      default: return nil
+      }
+    }
+
+    _ = await model.refreshLivePolicyGroups()
+    XCTAssertEqual(model.activeLivePolicyGroups().first?.groupID, "grp-sub-a")
+    XCTAssertFalse(model.usingPreviousConfig)
+    XCTAssertFalse(model.runningSnapshotDiverged)
+
+    // Switch live from Sub A -> Sub B!
+    let targetB1 = try XCTUnwrap(model.nodes.first(where: { $0.id == nodeB1 }))
+    liveRev = store.coordinatedRevision + 1 // Expected next revision for Sub B's plan
+    try await model.select(targetB1)
+    let revB = try XCTUnwrap(IOSAppModel.policyRevision(in: model.vpn.savedPlan))
+    XCTAssertGreaterThan(revB, revA, "switching subscription must assign a strictly distinct revision before makePlan")
+    XCTAssertEqual(revB, liveRev)
+    XCTAssertEqual(model.policyRevisionHistory.mapping(for: revA)?.groupsBySlot[0]?.groupID, "grp-sub-a")
+    XCTAssertEqual(model.policyRevisionHistory.mapping(for: revB)?.groupsBySlot[0]?.groupID, "grp-sub-b")
+    XCTAssertEqual(model.activeLivePolicyGroups().first?.groupID, "grp-sub-b")
+    // Finding 4: live switch (which ran refreshProvider before persist) must NOT leave stuck divergence!
+    XCTAssertFalse(model.usingPreviousConfig)
+    XCTAssertFalse(model.runningSnapshotDiverged)
+
+    // Connections at revA resolve to Group A, while connections at revB resolve to Group B!
+    let connReply = try await model.readConnections(epoch: 0, after: 0)
+    let connRows = (connReply["connections"] as? [[String: Any]] ?? []).compactMap(RecentConnectionRow.init)
+    XCTAssertEqual(connRows[0].exitLabel, "Group A · SubA-1")
+    XCTAssertEqual(connRows[1].exitLabel, "Group B · SubB-1")
+
+    // Finding 4: Acknowledged live manual selection on Sub B advances catalog rev WITHOUT false divergence!
+    try await model.selectPolicyMemberFromUI(groupID: "grp-sub-b", memberID: "mb-2")
+    XCTAssertFalse(model.usingPreviousConfig)
+    XCTAssertFalse(model.runningSnapshotDiverged)
+
+    // Finding 4: Unsynchronized policy group edit advances catalog rev past acknowledged -> MUST flag divergence!
+    var editedB = grpB; editedB.name = "Group B Edited"
+    _ = try store.savePolicyGroup(editedB, expectedRevision: store.coordinatedRevision)
+    model.reload()
+    XCTAssertTrue(model.usingPreviousConfig)
+    XCTAssertTrue(model.runningSnapshotDiverged)
+    XCTAssertEqual(model.policyRepairStatus.divergenceReason, "pending_catalog_revision")
+
+    // Finding 1 rollback: (a) refused pre-activation switch cleans up candidate history;
+    // (b) post-activation rollback (`failNextSave`) preserves activated candidate revision and
+    // forces the next switch to allocate a strictly higher revision without reusing it!
+    let targetA1 = try XCTUnwrap(model.nodes.first(where: { $0.id == nodeA1 }))
+    let refusedRev = store.coordinatedRevision + 1
+    tunnel.session.reply = "rejected"
+    do { try await model.select(targetA1); XCTFail("rejected switch must throw") } catch {}
+    tunnel.session.reply = "switched"
+    XCTAssertNil(model.policyRevisionHistory.mapping(for: refusedRev), "refused pre-activation revision must be cleaned up")
+
+    let postActRollbackRev = store.coordinatedRevision + 1
+    tunnel.failNextSave = true
+    do { try await model.select(targetA1); XCTFail("failNextSave switch must roll back") } catch {}
+    XCTAssertEqual(model.policyRevisionHistory.mapping(for: postActRollbackRev)?.groupsBySlot[0]?.groupID, "grp-sub-a",
+                   "activated candidate revision must remain immutable after post-activation rollback")
+
+    // Next switch to A1 MUST allocate > postActRollbackRev (never reusing postActRollbackRev)!
+    liveRev = postActRollbackRev + 1
+    liveSeq += 1
+    try await model.select(targetA1)
+    let revAfterRollback = try XCTUnwrap(IOSAppModel.policyRevision(in: model.vpn.savedPlan))
+    XCTAssertGreaterThan(revAfterRollback, postActRollbackRev)
+    XCTAssertEqual(model.policyRevisionHistory.mapping(for: revAfterRollback)?.groupsBySlot[0]?.groupID, "grp-sub-a")
+  }
+
+  /// Round 1 Findings 2 & 3:
+  /// - Structurally inconsistent live snapshots (extra member slot, empty groups against non-empty mapping,
+  ///   mismatched strategy) fail closed to `isLivePolicyUnknown == true` and disable live controls.
+  /// - Delayed `checkPolicyGroup` replies are fenced by epoch + session + revision + monotonic `policySequence`.
+  /// - Unsupported/malformed preflight, check reply, and persistence-rollback compensation replies fail closed
+  ///   to `isLivePolicyUnknown == true` instead of leaving stale controls actionable.
+  @MainActor
+  func testPR35BRound1InconsistentSnapshotsAndCheckFencingFailClosed() async throws {
+    let hostDir = FileManager.default.temporaryDirectory.appendingPathComponent("pr35b-r1-f2f3-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: hostDir) }
+    let suite = "pr35b-r1-f2f3-\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    let model = IOSAppModel(storageDirectory: hostDir, userDefaults: defaults, watchesNetworkPath: false, policyGroupsEnabled: true)
+    await model.start()
+    let store = try XCTUnwrap(model.store)
+    let vlessA = "vless://11111111-1111-4000-8000-000000000301@198.51.100.131:443?encryption=none&security=tls&sni=f2a.example.invalid&type=tcp#OneA"
+    let vlessB = "vless://11111111-1111-4000-8000-000000000302@198.51.100.132:443?encryption=none&security=tls&sni=f2b.example.invalid&type=tcp#OneB"
+    let subID = try await store.registerProfiles("\(vlessA)\n\(vlessB)")
+    _ = try await store.refresh(id: subID)
+    let nodes = ((store.snapshot()["subscriptions"] as? [[String: Any]])?.first(where: { $0["id"] as? String == subID })?["nodes"] as? [[String: Any]] ?? [])
+      .compactMap { $0["id"] as? String }
+    let (nodeA, nodeB) = (nodes[0], nodes[1])
+    try store.commitSelection(nodeID: nodeA)
+
+    let gManual = PolicyGroup(
+      id: "grp-one-man", name: "ManualOne", strategy: .select,
+      members: [
+        PolicyGroupMember(id: "mm-1", server: PolicyServerRef(subscriptionId: subID, nodeId: nodeA)),
+        PolicyGroupMember(id: "mm-2", server: PolicyServerRef(subscriptionId: subID, nodeId: nodeB)),
+      ],
+      selectedMemberId: "mm-1"
+    )
+    let gAuto = PolicyGroup(
+      id: "grp-one-auto", name: "AutoOne", strategy: .fallback,
+      members: [PolicyGroupMember(id: "fa-1", server: PolicyServerRef(subscriptionId: subID, nodeId: nodeA))]
+    )
+    _ = try store.savePolicyGroup(gManual, expectedRevision: store.coordinatedRevision)
+    _ = try store.savePolicyGroup(gAuto, expectedRevision: store.coordinatedRevision)
+    let profID = try store.routing.create(#"{"Name":"F2F3","GlobalProxy":"true","RouteOrder":"block-proxy-direct"}"#)
+    _ = try store.routing.assign(subscriptionID: subID, profileID: profID)
+    _ = try store.updateRoutingPolicy(
+      profileID: profID,
+      policy: RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-man", domains: ["domain:man.example.invalid"], ips: [], target: .group("grp-one-man")),
+        .custom(id: "r-auto", domains: ["domain:auto.example.invalid"], ips: [], target: .group("grp-one-auto")),
+        .builtin(action: "proxy"), .builtin(action: "direct"),
+      ]),
+      expectedRevision: store.coordinatedRevision
+    )
+    model.reload()
+
+    let planData = try await model.makePlan(nodeID: nodeA)
+    let installedRev = store.coordinatedRevision
+    model.reload()
+    let tunnel = FixtureTunnel(plan: planData)
+    model.vpn.manager = tunnel
+    model.runningPolicyPlanData = planData
+    tunnel.session.running = Data(SHA256.hash(data: planData)).base64EncodedString()
+    try await model.vpn.refreshProvider()
+    defer { model.vpn.manager = nil }
+
+    func validSnap(seq: UInt64, manActive: Int = 0, manGen: UInt64 = 1, autoGen: UInt64 = 1) -> [String: Any] {
+      [
+        "session": "sess-f23", "revision": installedRev, "policySequence": seq,
+        "groups": [
+          [
+            "slot": 0, "generation": manGen, "strategy": "select", "state": "ready", "active": manActive,
+            "members": [
+              ["slot": 0, "state": manActive == 0 ? "active" : "available"],
+              ["slot": 1, "state": manActive == 1 ? "active" : "available"],
+            ],
+          ],
+          [
+            "slot": 1, "generation": autoGen, "strategy": "fallback", "state": "ready", "active": 0,
+            "members": [["slot": 0, "state": "active"]],
+          ],
+        ],
+      ]
+    }
+
+    // Finding 2a: Two-member snapshot with active slot 1 against 1-member AutoOne mapping -> MUST fail closed!
+    tunnel.session.livePolicyHandler = { _ in
+      ["schemaVersion": 1, "code": "ok", "snapshot": [
+        "session": "sess-f23", "revision": installedRev, "policySequence": 1,
+        "groups": [
+          [
+            "slot": 0, "generation": 1, "strategy": "select", "state": "ready", "active": 0,
+            "members": [["slot": 0, "state": "active"], ["slot": 1, "state": "available"]],
+          ],
+          [
+            "slot": 1, "generation": 1, "strategy": "fallback", "state": "ready", "active": 1,
+            "members": [["slot": 0, "state": "available"], ["slot": 1, "state": "active"]],
+          ],
+        ],
+      ]]
+    }
+    _ = await model.refreshLivePolicyGroups()
+    XCTAssertTrue(model.isLivePolicyUnknown)
+    XCTAssertNil(model.livePolicySnapshot)
+    XCTAssertTrue(model.activeLivePolicyGroups().isEmpty)
+
+    // Finding 2b: Empty group array against non-empty installed mapping -> MUST fail closed!
+    tunnel.session.livePolicyHandler = { _ in
+      ["schemaVersion": 1, "code": "ok", "snapshot": [
+        "session": "sess-f23", "revision": installedRev, "policySequence": 2, "groups": [Any](),
+      ]]
+    }
+    _ = await model.refreshLivePolicyGroups()
+    XCTAssertTrue(model.isLivePolicyUnknown)
+    XCTAssertNil(model.livePolicySnapshot)
+
+    // Finding 2c: Strategy mismatch (`url-test` instead of `fallback`) -> MUST fail closed!
+    tunnel.session.livePolicyHandler = { _ in
+      ["schemaVersion": 1, "code": "ok", "snapshot": [
+        "session": "sess-f23", "revision": installedRev, "policySequence": 3,
+        "groups": [
+          ["slot": 0, "generation": 1, "strategy": "select", "state": "ready", "active": 0,
+           "members": [["slot": 0, "state": "active"], ["slot": 1, "state": "available"]]],
+          ["slot": 1, "generation": 1, "strategy": "url-test", "state": "ready", "active": 0,
+           "members": [["slot": 0, "state": "active"]]],
+        ],
+      ]]
+    }
+    _ = await model.refreshLivePolicyGroups()
+    XCTAssertTrue(model.isLivePolicyUnknown)
+
+    // Recover to valid state (seq = 1).
+    tunnel.session.livePolicyHandler = { _ in ["schemaVersion": 1, "code": "ok", "snapshot": validSnap(seq: 1)] }
+    _ = await model.refreshLivePolicyGroups()
+    XCTAssertFalse(model.isLivePolicyUnknown)
+    XCTAssertEqual(model.livePolicySnapshot?.policySequence, 1)
+
+    // Finding 3a: Delayed `checkPolicyGroup` reply with older seq=1 MUST NOT overwrite newer seq=2!
+    var heldCheckReply: (([String: Any]?) -> Void)?
+    var readSeq: UInt64 = 1
+    tunnel.session.livePolicyHandler = nil
+    tunnel.session.asyncLivePolicyHandler = { req, complete in
+      switch req["operation"] as? String {
+      case "readPolicyGroups":
+        complete(["schemaVersion": 1, "code": "ok", "snapshot": validSnap(seq: readSeq)])
+      case "checkPolicyGroup":
+        heldCheckReply = complete
+      default:
+        complete(nil)
+      }
+    }
+    let checkTask = Task {
+      try await model.checkPolicyGroup([
+        "groupId": "grp-one-auto", "session": "sess-f23", "expectedRevision": installedRev, "expectedGroupGeneration": 1,
+      ])
+    }
+    while heldCheckReply == nil { await Task.yield() }
+    // Concurrent poll advances live policySequence to 2!
+    readSeq = 2
+    _ = await model.refreshLivePolicyGroups()
+    XCTAssertEqual(model.livePolicySnapshot?.policySequence, 2)
+    // Deliver delayed check reply with seq=1 -> MUST NOT revert sequence 2 -> 1!
+    heldCheckReply?(["schemaVersion": 1, "code": "ok", "snapshot": validSnap(seq: 1, autoGen: 2)])
+    let checkResult = try await checkTask.value
+    XCTAssertEqual(checkResult["stale"] as? Bool, true)
+    XCTAssertEqual(model.livePolicySnapshot?.policySequence, 2)
+
+    // Finding 3b: Delayed `checkPolicyGroup` reply across epoch bump MUST throw `policy_session_changed` and not overwrite!
+    heldCheckReply = nil
+    let checkEpochTask = Task {
+      try await model.checkPolicyGroup([
+        "groupId": "grp-one-auto", "session": "sess-f23", "expectedRevision": installedRev, "expectedGroupGeneration": 1,
+      ])
+    }
+    while heldCheckReply == nil { await Task.yield() }
+    model.bumpLivePolicySessionEpoch()
+    heldCheckReply?(["schemaVersion": 1, "code": "ok", "snapshot": validSnap(seq: 99, autoGen: 5)])
+    do {
+      _ = try await checkEpochTask.value
+      XCTFail("checkPolicyGroup across epoch change must fail closed")
+    } catch let err as PolicyLiveControlError {
+      XCTAssertEqual(err.errorCode, "policy_session_changed")
+    }
+    XCTAssertEqual(model.livePolicySnapshot?.policySequence, 2)
+
+    // Finding 3c: Unsupported preflight `readPolicyGroups` in `checkPolicyGroup` MUST fail closed (`isLivePolicyUnknown == true`)!
+    tunnel.session.asyncLivePolicyHandler = nil
+    tunnel.session.livePolicyHandler = { req in
+      if req["operation"] as? String == "readPolicyGroups" {
+        return ["schemaVersion": 9, "code": "ok", "snapshot": validSnap(seq: 3)]
+      }
+      return nil
+    }
+    do {
+      _ = try await model.checkPolicyGroup([
+        "groupId": "grp-one-auto", "session": "sess-f23", "expectedRevision": installedRev, "expectedGroupGeneration": 1,
+      ])
+      XCTFail("unsupported preflight must throw")
+    } catch let err as PolicyLiveControlError {
+      XCTAssertEqual(err.errorCode, "policy_runtime_unsupported")
+    }
+    XCTAssertTrue(model.isLivePolicyUnknown, "unsupported preflight must disable stale controls")
+    XCTAssertTrue(model.activeLivePolicyGroups().isEmpty)
+
+    // Finding 3d: Recover, then unsupported `checkPolicyGroup` reply MUST fail closed (`isLivePolicyUnknown == true`)!
+    tunnel.session.livePolicyHandler = { req in
+      switch req["operation"] as? String {
+      case "readPolicyGroups": return ["schemaVersion": 1, "code": "ok", "snapshot": validSnap(seq: 3)]
+      case "checkPolicyGroup": return ["schemaVersion": 9, "code": "ok", "snapshot": validSnap(seq: 4)]
+      default: return nil
+      }
+    }
+    _ = await model.refreshLivePolicyGroups()
+    XCTAssertFalse(model.isLivePolicyUnknown)
+    do {
+      _ = try await model.checkPolicyGroup([
+        "groupId": "grp-one-auto", "session": "sess-f23", "expectedRevision": installedRev, "expectedGroupGeneration": 1,
+      ])
+      XCTFail("unsupported check reply must throw")
+    } catch let err as PolicyLiveControlError {
+      XCTAssertEqual(err.errorCode, "policy_runtime_unsupported")
+    }
+    XCTAssertTrue(model.isLivePolicyUnknown)
+
+    // Finding 3e: Recover, then persistence-rollback compensation returning unsupported version MUST fail closed!
+    var selectCount = 0
+    tunnel.session.livePolicyHandler = { req in
+      switch req["operation"] as? String {
+      case "readPolicyGroups": return ["schemaVersion": 1, "code": "ok", "snapshot": validSnap(seq: 5)]
+      case "selectPolicyMember":
+        selectCount += 1
+        if selectCount == 1 {
+          return ["schemaVersion": 1, "code": "ok", "snapshot": validSnap(seq: 6, manActive: 1, manGen: 2)]
+        }
+        return ["schemaVersion": 9, "code": "ok", "snapshot": validSnap(seq: 7, manActive: 0, manGen: 3)]
+      default: return nil
+      }
+    }
+    _ = await model.refreshLivePolicyGroups()
+    XCTAssertFalse(model.isLivePolicyUnknown)
+    model.liveSelectPersistenceFailure = { throw IOSAppError.providerUnavailable }
+    defer { model.liveSelectPersistenceFailure = nil }
+    do {
+      _ = try await model.selectPolicyMember(
+        groupID: "grp-one-man", memberID: "mm-2", session: "sess-f23",
+        expectedRevision: model.coordinatedRevision, expectedLiveRevision: installedRev,
+        expectedGroupGeneration: 1, requestID: "req-comp-badver"
+      )
+      XCTFail("injected persistence failure must throw")
+    } catch {}
+    XCTAssertTrue(model.isLivePolicyUnknown, "unsupported compensation reply must fail closed to unknown")
+    XCTAssertTrue(model.activeLivePolicyGroups().isEmpty)
+  }
+
+  /// Round 1 Findings 7 & 8:
+  /// - `policyOverviewCacheKey` computes cheaply from scalars without rebuilding explain catalog or reading Keychain,
+  ///   and `policyOverviewPayload` memoizes server metadata per `(catalogRevision, coordinatedRevision)`.
+  /// - `policyReplayCatalogRevisions` enforces the same 256-entry FIFO eviction cap as `PolicySelectionReplayCache`.
+  @MainActor
+  func testPR35BRound1ExplainCatalogCachingAndReplayCatalogRevisionEviction() async throws {
+    let hostDir = FileManager.default.temporaryDirectory.appendingPathComponent("pr35b-r1-f7f8-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: hostDir) }
+    let suite = "pr35b-r1-f7f8-\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    let model = IOSAppModel(storageDirectory: hostDir, userDefaults: defaults, watchesNetworkPath: false, policyGroupsEnabled: true)
+    await model.start()
+    let store = try XCTUnwrap(model.store)
+    let vlessA = "vless://11111111-1111-4000-8000-000000000401@198.51.100.141:443?encryption=none&security=tls&sni=c1.example.invalid&type=tcp#CacheA"
+    let vlessB = "vless://11111111-1111-4000-8000-000000000402@198.51.100.142:443?encryption=none&security=tls&sni=c2.example.invalid&type=tcp#CacheB"
+    let subID = try await store.registerProfiles("\(vlessA)\n\(vlessB)")
+    _ = try await store.refresh(id: subID)
+    let nodes = ((store.snapshot()["subscriptions"] as? [[String: Any]])?.first(where: { $0["id"] as? String == subID })?["nodes"] as? [[String: Any]] ?? [])
+      .compactMap { $0["id"] as? String }
+    let (nodeA, nodeB) = (nodes[0], nodes[1])
+    try store.commitSelection(nodeID: nodeA)
+
+    let grp = PolicyGroup(
+      id: "grp-cache", name: "CacheGroup", strategy: .select,
+      members: [
+        PolicyGroupMember(id: "m-a", server: PolicyServerRef(subscriptionId: subID, nodeId: nodeA)),
+        PolicyGroupMember(id: "m-b", server: PolicyServerRef(subscriptionId: subID, nodeId: nodeB)),
+      ],
+      selectedMemberId: "m-a"
+    )
+    _ = try store.savePolicyGroup(grp, expectedRevision: store.coordinatedRevision)
+    let profID = try store.routing.create(#"{"Name":"CacheProf","GlobalProxy":"true","RouteOrder":"block-proxy-direct"}"#)
+    _ = try store.routing.assign(subscriptionID: subID, profileID: profID)
+    _ = try store.updateRoutingPolicy(
+      profileID: profID,
+      policy: RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-c", domains: ["domain:cache.example.invalid"], ips: [], target: .group("grp-cache")),
+        .builtin(action: "proxy"), .builtin(action: "direct"),
+      ]),
+      expectedRevision: store.coordinatedRevision
+    )
+    model.reload()
+
+    // Finding 7: computing `policyOverviewCacheKey` 20x triggers ZERO explain catalog builds / Keychain scans.
+    let profile = try XCTUnwrap(model.routingProfiles.first(where: { $0.id == profID }))
+    let buildsBeforeKey = model.explainCatalogBuildCount
+    var key1: RoutingExplainCache.PolicyKey?
+    for _ in 0..<20 {
+      key1 = model.policyOverviewCacheKey(profile: profile, isViewedOnly: false)
+    }
+    XCTAssertEqual(model.explainCatalogBuildCount, buildsBeforeKey, "policyOverviewCacheKey must not build FFI payloads")
+    XCTAssertNotEqual(key1, model.policyOverviewCacheKey(profile: profile, isViewedOnly: true))
+
+    // Calling `policyOverviewPayload` twice at the same revision hits the memoized catalog (exactly 1 build).
+    _ = model.policyOverviewPayload(profile: profile, isViewedOnly: false)
+    XCTAssertEqual(model.explainCatalogBuildCount, buildsBeforeKey + 1)
+    _ = model.policyOverviewPayload(profile: profile, isViewedOnly: false)
+    XCTAssertEqual(model.explainCatalogBuildCount, buildsBeforeKey + 1)
+    // Reloading invalidates cache so next payload rebuilds once.
+    model.reload()
+    _ = model.policyOverviewPayload(profile: profile, isViewedOnly: false)
+    XCTAssertEqual(model.explainCatalogBuildCount, buildsBeforeKey + 2)
+
+    // Finding 8: `policyReplayCatalogRevisions` is bounded FIFO to `PolicySelectionReplayCache.maxEntries` (256).
+    let planData = try await model.makePlan(nodeID: nodeA)
+    let installedRev = store.coordinatedRevision
+    model.reload()
+    let tunnel = FixtureTunnel(plan: planData)
+    model.vpn.manager = tunnel
+    model.runningPolicyPlanData = planData
+    tunnel.session.running = Data(SHA256.hash(data: planData)).base64EncodedString()
+    try await model.vpn.refreshProvider()
+    defer { model.vpn.manager = nil }
+
+    var active = 0
+    var gen: UInt64 = 1
+    var seq: UInt64 = 1
+    tunnel.session.livePolicyHandler = { req in
+      switch req["operation"] as? String {
+      case "readPolicyGroups":
+        return ["schemaVersion": 1, "code": "ok", "snapshot": [
+          "session": "sess-evict", "revision": installedRev, "policySequence": seq,
+          "groups": [["slot": 0, "generation": gen, "strategy": "select", "state": "ready", "active": active,
+                      "members": [
+                        ["slot": 0, "state": active == 0 ? "active" : "available"],
+                        ["slot": 1, "state": active == 1 ? "active" : "available"],
+                      ]]],
+        ]]
+      case "selectPolicyMember":
+        active = (req["member"] as? NSNumber)?.intValue ?? 0
+        gen += 1; seq += 1
+        return ["schemaVersion": 1, "code": "ok", "snapshot": [
+          "session": "sess-evict", "revision": installedRev, "policySequence": seq,
+          "groups": [["slot": 0, "generation": gen, "strategy": "select", "state": "ready", "active": active,
+                      "members": [
+                        ["slot": 0, "state": active == 0 ? "active" : "available"],
+                        ["slot": 1, "state": active == 1 ? "active" : "available"],
+                      ]]],
+        ]]
+      default: return nil
+      }
+    }
+    _ = await model.refreshLivePolicyGroups()
+
+    let total = PolicySelectionReplayCache.maxEntries + 10
+    for i in 0..<total {
+      let memberID = (i % 2 == 0) ? "m-b" : "m-a"
+      _ = try await model.selectPolicyMember(
+        groupID: "grp-cache", memberID: memberID, session: "sess-evict",
+        expectedRevision: model.coordinatedRevision, expectedLiveRevision: installedRev,
+        expectedGroupGeneration: gen, requestID: "req-fifo-\(i)"
+      )
+    }
+    XCTAssertEqual(model.policyReplayCatalogRevisionCount, PolicySelectionReplayCache.maxEntries)
+    for evicted in 0..<10 {
+      XCTAssertNil(model.policyReplayCatalogRevision(for: "req-fifo-\(evicted)"), "oldest entry \(evicted) must be evicted FIFO")
+    }
+    XCTAssertNotNil(model.policyReplayCatalogRevision(for: "req-fifo-\(total - 1)"))
   }
 }
 

@@ -509,7 +509,25 @@ enum PolicyOverviewState: Equatable {
 @MainActor @Observable
 final class RoutingExplainCache {
   struct OverviewKey: Hashable { let profile: String; let files: RoutingFiles; let udp: Bool }
-  struct PolicyKey: Hashable { let fingerprint: Data; let profileID: String }
+  /// Lightweight scalar identity for cached v2 policy overviews; computed without building FFI payloads
+  /// or reading Keychain during SwiftUI body evaluation.
+  struct PolicyKey: Hashable {
+    let profileID: String
+    let profileJSON: String
+    let files: RoutingFiles
+    let isViewedOnly: Bool
+    let catalogRevision: Int
+    let coordinatedRevision: UInt64
+    let selectedID: String?
+    let serverCarriesUdp: Bool
+    let serverRouting: Bool
+    let systemDNSUnavailable: Bool
+    let liveSession: String?
+    let liveRevision: UInt64?
+    let livePolicySequence: UInt64?
+    let liveUnknown: Bool
+    let usingPreviousConfig: Bool
+  }
   private(set) var overviews: [OverviewKey: RoutingOverviewState] = [:]
   private(set) var policyOverviews: [PolicyKey: PolicyOverviewState] = [:]
   /// Rule counts by profile text, for the picker; nil for a profile the crate refuses.
@@ -533,11 +551,12 @@ final class RoutingExplainCache {
     if state == .invalid { counts[key.profile] = .some(nil) }
   }
 
-  func loadPolicy(_ key: PolicyKey, profileJSON: String, payload: [String: Any]) async {
+  func loadPolicy(_ key: PolicyKey, profileJSON: String, payload: () -> [String: Any]) async {
     if let known = policyOverviews[key], known != .failed { return }
     policyOverviews[key] = .loading
+    let builtPayload = payload()
     let state: PolicyOverviewState
-    do { state = .ready(try await RoutingExplain.policyOverview(payload)) }
+    do { state = .ready(try await RoutingExplain.policyOverview(builtPayload)) }
     catch RoutingExplain.Failure.invalidRouting { state = .invalid }
     catch RoutingExplain.Failure.unsupportedVersion { state = .unsupportedVersion }
     catch is CancellationError { policyOverviews[key] = nil; return }
@@ -1305,24 +1324,65 @@ extension RoutingWords {
     }
   }
 
+  /// Group-level blocked explanation mapping exact Go wire codes (`Vendor/libXray/xray/policy.go`)
+  /// and Rust explain/unavailable codes (`native/elarni-domain/src/routing_explain.rs`).
   static func blockedReason(_ reason: String?, groupName: String? = nil) -> String {
     switch reason {
-    case "noAvailableServers", "empty", "allUnavailable":
+    case "empty_group", "empty":
+      if let groupName, !groupName.isEmpty { return String(localized: "\(groupName) has no servers. Traffic is blocked.") }
+      return String(localized: "Group has no servers. Traffic is blocked.")
+    case "no_available_members", "noAvailableServers", "allUnavailable":
       if let groupName, !groupName.isEmpty { return String(localized: "\(groupName) has no available servers. Traffic is blocked.") }
       return String(localized: "No available servers. Traffic is blocked.")
-    case "missingSelection", "selectedMemberLost": return String(localized: "Selected server is no longer available. Traffic is blocked.")
+    case "all_members_failed":
+      if let groupName, !groupName.isEmpty { return String(localized: "All servers in \(groupName) failed health checks. Traffic is blocked.") }
+      return String(localized: "All servers failed health checks. Traffic is blocked.")
+    case "member_unavailable", "selectedMemberLost", "missingSelection":
+      return String(localized: "Selected server is no longer available. Traffic is blocked.")
+    case "unselected":
+      if let groupName, !groupName.isEmpty { return String(localized: "No server is selected in \(groupName). Traffic is blocked.") }
+      return String(localized: "No server is selected. Traffic is blocked.")
+    case "higher_priority_unavailable":
+      return degradedReason(reason)
     case "missing": return String(localized: "Server is missing. Traffic is blocked.")
     case "identityChanged": return String(localized: "Server identity changed and awaits confirmation. Traffic is blocked.")
     case "unsupportedChain": return String(localized: "Chained server is unsupported as a routing target. Traffic is blocked.")
     case "excluded": return String(localized: "Server was excluded during restore. Traffic is blocked.")
     case "unresolved": return String(localized: "Server address could not be resolved. Traffic is blocked.")
     case "unprepared": return String(localized: "Server is not prepared for this session. Traffic is blocked.")
-    case "timeout": return String(localized: "Health check timed out.")
-    case "stalled": return String(localized: "Transfer check stalled.")
-    case "cooldown": return String(localized: "Waiting before retrying.")
     default:
       if let groupName, !groupName.isEmpty { return String(localized: "\(groupName) is unavailable. Traffic is blocked.") }
       return String(localized: "Traffic is blocked.")
+    }
+  }
+
+  /// Group-level non-blocked degraded explanation (traffic still flows via a fallback server).
+  static func degradedReason(_ reason: String?) -> String {
+    switch reason {
+    case "higher_priority_unavailable":
+      return String(localized: "Higher-priority server is unavailable; using fallback server.")
+    default:
+      return String(localized: "Using a fallback server.")
+    }
+  }
+
+  /// Individual member failure reason; never implies whole-group traffic is blocked.
+  static func memberReason(_ reason: String) -> String {
+    switch reason {
+    case "unprepared": return String(localized: "Not prepared for this session")
+    case "unavailable": return String(localized: "Unavailable")
+    case "probe": return String(localized: "Health check failed")
+    case "stalled": return String(localized: "Transfer check stalled")
+    case "dial": return String(localized: "Connection failed")
+    case "silent": return String(localized: "No response from server")
+    case "timeout": return String(localized: "Health check timed out")
+    case "cooldown": return String(localized: "Waiting before retrying")
+    case "unresolved": return String(localized: "Address could not be resolved")
+    case "missing": return String(localized: "Server is missing")
+    case "identityChanged": return String(localized: "Server identity changed")
+    case "unsupportedChain": return String(localized: "Chained server is unsupported")
+    case "excluded": return String(localized: "Excluded during restore")
+    default: return String(localized: "Unavailable")
     }
   }
 

@@ -29,8 +29,27 @@ struct RoutingView: View {
   struct CheckKey: Equatable {
     let text: String
     let overviewKey: RoutingExplainCache.PolicyKey?
+    let overviewUnavailable: Bool
     let routes: RoutingNetworkRoutes
     let overview: PolicyOverviewData?
+  }
+
+  /// Determines how Check a site reacts to the current overview state; `.unsupportedVersion`
+  /// fails closed to `.unavailable` instead of falling back to a `nil` (empty/Default Proxy) profile.
+  enum CheckProfileDecision: Equatable {
+    case wait
+    case unavailable
+    case check(profileID: String?)
+  }
+
+  static func resolveCheckProfile(activeProfileID: String?, overviewState: PolicyOverviewState?) -> CheckProfileDecision {
+    guard let activeProfileID else { return .check(profileID: nil) }
+    switch overviewState {
+    case .loading: return .wait
+    case .unsupportedVersion: return .unavailable
+    case .invalid: return .check(profileID: nil)
+    case .ready, .failed, nil: return .check(profileID: activeProfileID)
+    }
   }
 
   // MARK: What the page shows
@@ -136,8 +155,9 @@ struct RoutingView: View {
     }
     .task(id: overviewKey) {
       if let overviewKey, let active {
-        await cache.loadPolicy(overviewKey, profileJSON: active.json,
-                               payload: model.policyOverviewPayload(profile: active, isViewedOnly: viewing))
+        await cache.loadPolicy(overviewKey, profileJSON: active.json) {
+          model.policyOverviewPayload(profile: active, isViewedOnly: viewing)
+        }
       }
     }
     // Asked again when the saved settings, selected server, routing, or live group selection changes.
@@ -150,6 +170,7 @@ struct RoutingView: View {
     }
     .task(id: model.routingProfiles.map(\.json)) { await cache.loadCounts(model.routingProfiles.map(\.json)) }
     .task(id: CheckKey(text: trimmed, overviewKey: overviewState == .invalid ? nil : overviewKey,
+                       overviewUnavailable: overviewState == .unsupportedVersion,
                        routes: networkRoutes, overview: rules)) { await runCheck() }
     // A profile made or copied here is the one to look at; an import picks its own (IOSAppModel.importInput).
     .onChange(of: model.routingProfiles.map(\.id)) { old, new in
@@ -165,6 +186,13 @@ struct RoutingView: View {
   private func runCheck() async {
     let text = trimmed
     guard !text.isEmpty else { check = nil; return }
+    let profileDecision = Self.resolveCheckProfile(activeProfileID: active?.id, overviewState: overviewState)
+    if case .unavailable = profileDecision {
+      // Unsupported overview schema must fail closed to Unavailable and clear stale check results
+      // instead of falling back to a nil profile (which would return a misleading Default Proxy answer).
+      check = CheckState(text: text, outcome: nil)
+      return
+    }
     if RoutingCheckOutcome.isWord(text) {
       check = CheckState(text: text, outcome: rules.flatMap { PolicyCheckOutcome.namedRule(text, in: $0) }.map { .named($0) } ?? .nothingNamed(text))
       return
@@ -173,8 +201,16 @@ struct RoutingView: View {
     try? await Task.sleep(for: .milliseconds(150))
     guard !Task.isCancelled else { return }
     // While the overview loads the check waits: it answers for the profile on the page.
-    if active != nil, overviewState == .loading { return }
-    let profileForCheck = (overviewState == .invalid || overviewState == .unsupportedVersion) ? nil : active
+    let currentDecision = Self.resolveCheckProfile(activeProfileID: active?.id, overviewState: overviewState)
+    let profileForCheck: RoutingProfile?
+    switch currentDecision {
+    case .wait: return
+    case .unavailable:
+      check = CheckState(text: text, outcome: nil)
+      return
+    case .check(let id):
+      profileForCheck = id == nil ? nil : active
+    }
     do {
       let data = try await model.checkPolicyRoute(profile: profileForCheck, isViewedOnly: viewing, target: text, routes: networkRoutes)
       check = CheckState(text: text, outcome: .site(data))

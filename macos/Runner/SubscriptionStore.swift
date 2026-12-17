@@ -1474,36 +1474,63 @@ final class SubscriptionStore {
     }
   }
 
-  func beginSelectionPublication() throws {
+  func beginSelectionPublication(minimumTargetRevision: UInt64? = nil) throws {
     guard transaction == nil, !publicationRecoveryRequired, !runtimeReconciliationRequired else {
       throw SubscriptionError.invalidState
     }
+    let targetRevision = max(coordinatedRevision + 1, minimumTargetRevision ?? 0)
     let marker = RefreshTransaction(schemaVersion: 2,
       subscriptions: try JSONEncoder().encode(catalog), routing: try routing.checkpoint(),
       subscriptionID: "", approvedChain: [], candidateSecretRefs: [],
       catalogReplacement: true, selection: true,
-      baseRevision: coordinatedRevision, targetRevision: coordinatedRevision + 1,
+      baseRevision: coordinatedRevision, targetRevision: targetRevision,
       phase: "prepared", touchesApprovalChain: false)
     try JSONEncoder().encode(marker).write(to: transactionURL, options: [.atomic])
     transaction = marker
   }
 
+  /// Applies the pending selection inside an open selection publication journal and advances
+  /// `coordinatedRevision` to the journal's `targetRevision` before plan compilation so distinct
+  /// subscription/policy slot mappings never share a revision; `rollbackPublication` restores
+  /// the prior selection and revision atomically on any failure.
+  func applyPreparedSelectionPublication(nodeID: String) throws {
+    guard let marker = transaction, marker.selection == true else { throw SubscriptionError.invalidState }
+    _ = try outboundRef(nodeID: nodeID)
+    let target = marker.targetRevision ?? (coordinatedRevision + 1)
+    let previous = catalog.selectedNodeID
+    catalog.selectedNodeID = nodeID
+    do { try saveCatalog(coordinatedTarget: target) }
+    catch {
+      catalog.selectedNodeID = previous
+      throw error
+    }
+  }
+
   func finishSelectionPublication(nodeID: String) throws {
-    guard transaction?.selection == true else { throw SubscriptionError.invalidState }
-    try commitSelection(nodeID: nodeID)
+    guard let marker = transaction, marker.selection == true else { throw SubscriptionError.invalidState }
+    _ = try outboundRef(nodeID: nodeID)
+    let target = marker.targetRevision ?? (coordinatedRevision + 1)
+    let previous = catalog.selectedNodeID
+    catalog.selectedNodeID = nodeID
+    do { try saveCatalog(coordinatedTarget: target) }
+    catch {
+      catalog.selectedNodeID = previous
+      throw error
+    }
     try FileManager.default.removeItem(at: transactionURL)
     transaction = nil
   }
 
-  func beginRoutingPublication(checkpoint: Data? = nil) throws {
+  func beginRoutingPublication(checkpoint: Data? = nil, minimumTargetRevision: UInt64? = nil) throws {
     guard transaction == nil, !publicationRecoveryRequired, !runtimeReconciliationRequired else {
       throw SubscriptionError.invalidState
     }
+    let targetRevision = max(coordinatedRevision + 1, minimumTargetRevision ?? 0)
     let marker = RefreshTransaction(schemaVersion: 2,
       subscriptions: try JSONEncoder().encode(catalog), routing: try checkpoint ?? routing.checkpoint(),
       subscriptionID: "", approvedChain: [], candidateSecretRefs: [],
       catalogReplacement: true, selection: false,
-      baseRevision: coordinatedRevision, targetRevision: coordinatedRevision + 1,
+      baseRevision: coordinatedRevision, targetRevision: targetRevision,
       phase: "prepared", touchesApprovalChain: false)
     try JSONEncoder().encode(marker).write(to: transactionURL, options: [.atomic])
     transaction = marker

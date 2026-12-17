@@ -116,6 +116,16 @@
         }
       }
     },
+    "%@ has no servers. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "В группе %@ нет серверов. Трафик заблокирован."
+          }
+        }
+      }
+    },
     "%@ in %@ also has it, but %@ is checked first." : {
       "localizations" : {
         "en" : {
@@ -1777,6 +1787,16 @@
         }
       }
     },
+    "Address could not be resolved" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не удалось определить адрес"
+          }
+        }
+      }
+    },
     "Addresses in %@." : {
       "localizations" : {
         "ru" : {
@@ -1893,6 +1913,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Все серверы"
+          }
+        }
+      }
+    },
+    "All servers failed health checks. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Все серверы не прошли проверку. Трафик заблокирован."
+          }
+        }
+      }
+    },
+    "All servers in %@ failed health checks. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Все серверы в группе %@ не прошли проверку. Трафик заблокирован."
           }
         }
       }
@@ -2585,6 +2625,16 @@
         }
       }
     },
+    "Chained server is unsupported" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Цепочка серверов не поддерживается"
+          }
+        }
+      }
+    },
     "Chained server is unsupported as a routing target. Traffic is blocked." : {
       "localizations" : {
         "ru" : {
@@ -3241,6 +3291,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Подключение"
+          }
+        }
+      }
+    },
+    "Connection failed" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ошибка подключения"
           }
         }
       }
@@ -4740,6 +4800,16 @@
         }
       }
     },
+    "Excluded during restore" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Исключён при восстановлении"
+          }
+        }
+      }
+    },
     "Excluded routes" : {
       "localizations" : {
         "ru" : {
@@ -5160,6 +5230,16 @@
         }
       }
     },
+    "Group has no servers. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "В группе нет серверов. Трафик заблокирован."
+          }
+        }
+      }
+    },
     "HTTP Host" : {
       "shouldTranslate" : false
     },
@@ -5223,12 +5303,32 @@
         }
       }
     },
+    "Health check failed" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Проверка не пройдена"
+          }
+        }
+      }
+    },
     "Health check failed %lld of 3" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Проверка не пройдена: %lld из 3"
+          }
+        }
+      }
+    },
+    "Health check timed out" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Превышено время проверки"
           }
         }
       }
@@ -5339,6 +5439,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Скрыть этот сервер?"
+          }
+        }
+      }
+    },
+    "Higher-priority server is unavailable; using fallback server." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Приоритетный сервер недоступен; используется резервный сервер."
           }
         }
       }
@@ -6851,6 +6961,16 @@
         }
       }
     },
+    "No response from server" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Нет ответа от сервера"
+          }
+        }
+      }
+    },
     "No routing profile: all traffic goes to the server, unless the server’s own configuration has rules." : {
       "localizations" : {
         "ru" : {
@@ -6907,6 +7027,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Нет групп серверов"
+          }
+        }
+      }
+    },
+    "No server is selected in %@. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "В группе %@ не выбран сервер. Трафик заблокирован."
+          }
+        }
+      }
+    },
+    "No server is selected. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сервер не выбран. Трафик заблокирован."
           }
         }
       }
@@ -7097,6 +7237,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Ещё не загружено"
+          }
+        }
+      }
+    },
+    "Not prepared for this session" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не подготовлен для этой сессии"
           }
         }
       }
@@ -9486,12 +9636,32 @@
         }
       }
     },
+    "Server identity changed" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Идентификатор сервера изменился"
+          }
+        }
+      }
+    },
     "Server identity changed and awaits confirmation. Traffic is blocked." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Идентичность сервера изменилась и ожидает подтверждения. Трафик заблокирован."
+          }
+        }
+      }
+    },
+    "Server is missing" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сервер отсутствует"
           }
         }
       }
@@ -11567,6 +11737,16 @@
         }
       }
     },
+    "Transfer check stalled" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Передача данных зависла"
+          }
+        }
+      }
+    },
     "Transfer check stalled." : {
       "localizations" : {
         "ru" : {
@@ -12192,6 +12372,16 @@
         }
       }
     },
+    "Using a fallback server." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Используется резервный сервер."
+          }
+        }
+      }
+    },
     "Using complete files: reduction could not preserve every reference." : {
       "localizations" : {
         "ru" : {
@@ -12248,6 +12438,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Дождитесь окончания текущей операции или остановите подключение."
+          }
+        }
+      }
+    },
+    "Waiting before retrying" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ожидание перед повтором"
           }
         }
       }

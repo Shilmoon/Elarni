@@ -407,11 +407,16 @@ struct LivePolicyGroupCard: View {
         VStack(alignment: .leading, spacing: 6) { titleBlock; stateAndCheck }
       }
       if group.isBlockedOrLost {
-        Text(RoutingWords.blockedReason(group.reason ?? (group.strategy == "select" ? "selectedMemberLost" : "noAvailableServers"),
+        Text(RoutingWords.blockedReason(group.reason ?? (group.strategy == "select" ? "member_unavailable" : "no_available_members"),
                                         groupName: group.name))
           .font(.caption).foregroundStyle(AppPalette.danger)
           .fixedSize(horizontal: false, vertical: true)
           .accessibilityIdentifier("routing.liveGroup.\(group.groupID).blocked")
+      } else if group.state == "degraded", let reason = group.reason {
+        Text(RoutingWords.degradedReason(reason))
+          .font(.caption).foregroundStyle(AppPalette.warning)
+          .fixedSize(horizontal: false, vertical: true)
+          .accessibilityIdentifier("routing.liveGroup.\(group.groupID).degraded")
       }
       VStack(spacing: 6) {
         ForEach(group.members) { member in
@@ -470,7 +475,7 @@ struct LivePolicyGroupCard: View {
             Text(RoutingWords.sampleAgeText(age)).foregroundStyle(AppPalette.secondary)
           }
           if let reason = member.reason {
-            Text(RoutingWords.blockedReason(reason)).foregroundStyle(AppPalette.warning).lineLimit(1)
+            Text(RoutingWords.memberReason(reason)).foregroundStyle(AppPalette.warning).lineLimit(1)
           }
         }
         .font(.caption2)

@@ -99,12 +99,66 @@ final class IOSAppModel {
   /// Digests of candidate plans rolled back during this connection, so a late provider reply
   /// from a failed candidate cannot clear or trigger stall state on the restored server.
   @ObservationIgnored var rolledBackPlanDigests: Set<String> = []
+  /// Bounded 256-entry FIFO map tracking optional catalog `expectedRevision` bound to each replayed
+  /// `requestId` in lockstep with `PolicySelectionReplayCache.maxEntries`.
+  private struct BoundedReplayCatalogRevisions {
+    static let maxEntries = PolicySelectionReplayCache.maxEntries
+    private var values: [String: UInt64] = [:]
+    private var order: [String] = []
+
+    var count: Int { values.count }
+    subscript(_ requestID: String) -> UInt64? { values[requestID] }
+
+    mutating func record(requestID: String, revision: UInt64) {
+      if values[requestID] == nil {
+        if order.count >= Self.maxEntries {
+          let evicted = order.removeFirst()
+          values.removeValue(forKey: evicted)
+        }
+        order.append(requestID)
+      }
+      values[requestID] = revision
+    }
+
+    mutating func remove(_ requestID: String) {
+      values.removeValue(forKey: requestID)
+      order.removeAll { $0 == requestID }
+    }
+
+    mutating func removeAll() {
+      values.removeAll()
+      order.removeAll()
+    }
+  }
+
+  /// Cached secret-free explain server metadata keyed by catalog/coordinated/group-import revisions
+  /// so SwiftUI renders and repeated explain calls avoid quadratic `store.snapshot()` and Keychain reads.
+  private struct CachedExplainCatalog {
+    let catalogRevision: Int
+    let coordinatedRevision: UInt64
+    let groupImportVersion: Int
+    let serversPayload: [[String: Any]]
+  }
+
   /// Session-scoped bounded logical-input replay cache for live `selectPolicyMember`.
   @ObservationIgnored var policyReplay = PolicySelectionReplayCache()
-  /// Tracks optional catalog `expectedRevision` bound to each replayed `requestId` so retries stay idempotent.
-  @ObservationIgnored private var policyReplayCatalogRevisions: [String: UInt64] = [:]
-  /// Monotonic session/state epoch fencing async `refreshLivePolicyGroups` polls and foreground reconciliations.
+  /// Bounded FIFO catalog revisions bound to replayed `requestId`s (max 256, matching `policyReplay`).
+  @ObservationIgnored private var policyReplayCatalogRevisions = BoundedReplayCatalogRevisions()
+  /// Exposed for regression tests verifying the 256-entry FIFO eviction cap.
+  var policyReplayCatalogRevisionCount: Int { policyReplayCatalogRevisions.count }
+  /// Returns the recorded catalog revision for a replayed `requestId`, if still retained.
+  func policyReplayCatalogRevision(for requestID: String) -> UInt64? { policyReplayCatalogRevisions[requestID] }
+  /// Monotonic session/state epoch fencing async live policy polls, checks, and foreground reconciliations.
   @ObservationIgnored private(set) var livePolicySessionEpoch: UInt64 = 0
+  /// Highest `policy.revision` activated on a tunnel in this session so post-rollback switches never reuse a revision.
+  @ObservationIgnored private var highestActivatedPolicyRevision: UInt64 = 0
+  /// Highest `store.coordinatedRevision` acknowledged by the running tunnel (including live manual `selectPolicyMember`
+  /// commits), distinguishing unsynchronized catalog/topology edits from acknowledged live member switches.
+  @ObservationIgnored private var acknowledgedLiveCatalogRevision: UInt64?
+  /// Memoized explain server metadata for the current catalog revision.
+  @ObservationIgnored private var cachedExplainCatalog: CachedExplainCatalog?
+  /// Number of times `cachedExplainCatalog` was rebuilt from the store (for performance regression tests).
+  @ObservationIgnored private(set) var explainCatalogBuildCount = 0
   /// Bounded immutable revision history for dispatch-time `readConnections` slot label resolution.
   @ObservationIgnored var policyRevisionHistory = PolicyRevisionHistory()
   /// Serialized v2 plan currently active on the provider (for topology matching across live `selectPolicyMember`).
@@ -292,12 +346,18 @@ final class IOSAppModel {
     vpn.onStatusChange = { [weak self] in self?.handleVPNStatusChangeForLogs() }
     vpn.onProviderRefreshed = { [weak self] in self?.reconcilePolicyDivergence() }
     vpn.onPersistedPlan = { [weak self] plan in
-      self?.rolledBackPlanDigests.remove(Self.planDigest(plan))
-      if let obj = try? JSONSerialization.jsonObject(with: plan) as? [String: Any],
-         (obj["schemaVersion"] as? NSNumber)?.intValue == TunnelPlan.policySchemaVersion {
-        self?.runningPolicyPlanData = plan
+      guard let self else { return }
+      self.rolledBackPlanDigests.remove(Self.planDigest(plan))
+      if let rev = Self.policyRevision(in: plan) {
+        self.runningPolicyPlanData = plan
+        self.highestActivatedPolicyRevision = max(self.highestActivatedPolicyRevision, rev)
+        self.acknowledgedLiveCatalogRevision = rev
       } else {
-        self?.runningPolicyPlanData = nil
+        self.runningPolicyPlanData = nil
+        self.acknowledgedLiveCatalogRevision = nil
+      }
+      if self.store?.publicationInProgress != true {
+        self.reconcilePolicyDivergence()
       }
     }
   }
@@ -788,6 +848,10 @@ final class IOSAppModel {
     policyGroupsList = store.routing.policyGroupsSnapshot()
     policyCatalogRevision = store.coordinatedRevision
     policyRepairSummary = store.routing.policyRepairSummary()
+    cachedExplainCatalog = nil
+    if !store.publicationInProgress {
+      reconcilePolicyDivergence()
+    }
   }
 
   // Allowed servers may come from any subscription.
@@ -1038,27 +1102,41 @@ final class IOSAppModel {
     let waiting = onDemandWaiting
     if vpn.connected || waiting {
       try await changingTunnel { [self] in
-        // For recovery as this choice leaves it, so that the tunnel is not switched a second time for it.
-        let plan = try await makePlan(nodeID: node.id, automation: manual ? Self.afterManualChoice(preferences.automation, node: node) : nil,
-                                      edited: manual)
         let previous = vpn.savedPlan
-        try store.beginSelectionPublication()
-        bumpLivePolicySessionEpoch()
+        let previousRevisionHistory = policyRevisionHistory
+        try store.beginSelectionPublication(minimumTargetRevision: nextMinimumPolicyRevision)
         var mutated = false
+        var attemptedPlan: Data?
         do {
+          try store.applyPreparedSelectionPublication(nodeID: node.id)
+          // For recovery as this choice leaves it, so that the tunnel is not switched a second time for it.
+          let plan = try await makePlan(nodeID: node.id, automation: manual ? Self.afterManualChoice(preferences.automation, node: node) : nil,
+                                        edited: manual)
+          attemptedPlan = plan
+          bumpLivePolicySessionEpoch()
           if !waiting { try await vpn.replacePlan(plan, settings: settings, onMutated: { mutated = true }) }
+          else { mutated = true }
           try await vpn.persist(plan, settings: settings, allowOnDemand: commands.intent == .connected)
           try store.finishSelectionPublication(nodeID: node.id)
+          if let rev = Self.policyRevision(in: plan) { highestActivatedPolicyRevision = max(highestActivatedPolicyRevision, rev) }
+          acknowledgedLiveCatalogRevision = store.coordinatedRevision
+          reconcilePolicyDivergence()
           bumpLivePolicySessionEpoch()
           if !waiting && vpn.connected && hasActiveLivePolicyContext { _ = await refreshLivePolicyGroups() }
         } catch {
+          if !mutated || IOSVPNController.keptPreviousPlan(error) || (waiting && vpn.savedPlan == previous) {
+            policyRevisionHistory = previousRevisionHistory
+          } else if let rev = Self.policyRevision(in: attemptedPlan) {
+            highestActivatedPolicyRevision = max(highestActivatedPolicyRevision, rev)
+          }
           try store.rollbackPublication(recoveringAfterInterruption: true)
           bumpLivePolicySessionEpoch()
-          if !waiting, mutated { noteRolledBackPlan(plan, restored: previous) }
+          if !waiting, mutated, let attemptedPlan { noteRolledBackPlan(attemptedPlan, restored: previous) }
           try Task.checkCancellation()
           // A refused switch left the previous plan running and saved; switching back would restart it.
-          if (!waiting && !mutated) || IOSVPNController.keptPreviousPlan(error) { try store.finishRuntimeReconciliation() }
-          else if let previous {
+          if (!waiting && !mutated) || (waiting && vpn.savedPlan == previous) || IOSVPNController.keptPreviousPlan(error) {
+            try store.finishRuntimeReconciliation()
+          } else if let previous {
             do {
               if !waiting { try await vpn.replacePlan(previous, settings: settings) }
               try await vpn.persist(previous, settings: settings, allowOnDemand: commands.intent == .connected)
@@ -1066,6 +1144,7 @@ final class IOSAppModel {
             } catch { throw IOSAppError.switchRestoreFailed }
           }
           if !waiting && vpn.connected && hasActiveLivePolicyContext { _ = await refreshLivePolicyGroups() }
+          reconcilePolicyDivergence()
           throw error
         }
       }
@@ -1119,50 +1198,76 @@ final class IOSAppModel {
         // whose failure fails no connection; Stop cancels it.
         await store.routing.downloadMissingManaged(subscriptionID: try? store.subscriptionID(nodeID: id))
         try Task.checkCancellation()
-        let plan = try await makePlan(nodeID: id)
-        if recoveringFailed {
-          // A core that stopped by itself leaves the provider reasserting behind its routes;
-          // live-switch when possible (unless bridgeLost/quarantined/resourceRecoveryRequired),
-          // otherwise disconnect and start the provider fresh.
-          let canLiveRestart = !vpn.bridgeLost
-            && vpn.provider["state"] as? String != "quarantinedFailClosed"
-            && vpn.provider["resourceRecoveryRequired"] as? Bool != true
-            && IOSVPNController.canSwitchLive(from: vpn.savedPlan, to: plan)
-          if canLiveRestart {
-            var liveRecovered = false
-            do {
-              try await vpn.switchPlan(plan)
-              liveRecovered = vpn.providerReady
-            } catch is CancellationError {
-              throw CancellationError()
-            } catch {
-              try? await vpn.refreshProvider()
-              liveRecovered = vpn.providerReady
-                && vpn.provider["configurationDigest"] as? String == Self.planDigest(plan)
-            }
-            try Task.checkCancellation()
-            if liveRecovered {
-              try await vpn.persist(plan, settings: settings, allowOnDemand: true)
-              reload()
-              recoveryStatus = String(localized: "Connected, awaiting check")
-              return
-            }
-          }
-          try await vpn.disconnect()
-          try Task.checkCancellation()
+        let previousRevisionHistory = policyRevisionHistory
+        let ownsSelectionJournal = id != original
+        if ownsSelectionJournal {
+          try store.beginSelectionPublication(minimumTargetRevision: nextMinimumPolicyRevision)
         }
-        if id != original { try store.beginSelectionPublication() }
+        var attemptedPlan: Data?
+        var startedTunnel = false
         do {
+          if ownsSelectionJournal {
+            try store.applyPreparedSelectionPublication(nodeID: id)
+          }
+          let plan = try await makePlan(nodeID: id)
+          attemptedPlan = plan
+          if recoveringFailed {
+            // A core that stopped by itself leaves the provider reasserting behind its routes;
+            // live-switch when possible (unless bridgeLost/quarantined/resourceRecoveryRequired),
+            // otherwise disconnect and start the provider fresh.
+            let canLiveRestart = !vpn.bridgeLost
+              && vpn.provider["state"] as? String != "quarantinedFailClosed"
+              && vpn.provider["resourceRecoveryRequired"] as? Bool != true
+              && IOSVPNController.canSwitchLive(from: vpn.savedPlan, to: plan)
+            if canLiveRestart {
+              var liveRecovered = false
+              do {
+                try await vpn.switchPlan(plan)
+                liveRecovered = vpn.providerReady
+              } catch is CancellationError {
+                throw CancellationError()
+              } catch {
+                try? await vpn.refreshProvider()
+                liveRecovered = vpn.providerReady
+                  && vpn.provider["configurationDigest"] as? String == Self.planDigest(plan)
+              }
+              try Task.checkCancellation()
+              if liveRecovered {
+                startedTunnel = true
+                try await vpn.persist(plan, settings: settings, allowOnDemand: true)
+                if ownsSelectionJournal { try store.finishSelectionPublication(nodeID: id) }
+                if let rev = Self.policyRevision(in: plan) { highestActivatedPolicyRevision = max(highestActivatedPolicyRevision, rev) }
+                acknowledgedLiveCatalogRevision = store.coordinatedRevision
+                reload()
+                bumpLivePolicySessionEpoch()
+                if vpn.connected && hasActiveLivePolicyContext { _ = await refreshLivePolicyGroups() }
+                recoveryStatus = String(localized: "Connected, awaiting check")
+                return
+              }
+            }
+            try await vpn.disconnect()
+            try Task.checkCancellation()
+          }
+          startedTunnel = true
           try await vpn.connect(plan, settings: settings)
           try Task.checkCancellation()
-          if id != original { try store.finishSelectionPublication(nodeID: id) }
+          if ownsSelectionJournal { try store.finishSelectionPublication(nodeID: id) }
+          if let rev = Self.policyRevision(in: plan) { highestActivatedPolicyRevision = max(highestActivatedPolicyRevision, rev) }
+          acknowledgedLiveCatalogRevision = store.coordinatedRevision
         } catch {
-          if id != original {
+          if !startedTunnel {
+            policyRevisionHistory = previousRevisionHistory
+          } else if let rev = Self.policyRevision(in: attemptedPlan) {
+            highestActivatedPolicyRevision = max(highestActivatedPolicyRevision, rev)
+          }
+          if ownsSelectionJournal {
             try store.rollbackPublication(recoveringAfterInterruption: true)
             // Cancellation leaves the durable journal for Stop/startup to reconcile.
             try Task.checkCancellation()
-            try await vpn.disconnect()
-            try await vpn.clearSavedPlan()
+            if startedTunnel {
+              try await vpn.disconnect()
+              try await vpn.clearSavedPlan()
+            }
             try store.finishRuntimeReconciliation()
           }
           throw error
@@ -1205,7 +1310,9 @@ final class IOSAppModel {
       let runningCatalogRevBefore = policyRepairStatus.runningCatalogRevision ?? store.coordinatedRevision
       let removed = try store.beginPublication(candidate)
       let repairsAfter = store.routing.policyRepairSummary()
-      let keepProtectedForPolicyRepair = policyRepairStatus.usingPreviousConfig || repairsAfter.hasRepairs
+      let keepProtectedForPolicyRepair =
+        (policyRepairStatus.usingPreviousConfig && policyRepairStatus.divergenceReason == "policy_repair_required")
+        || repairsAfter.hasRepairs
       var endedIntent = false
       var mutated = false
       var attemptedPlan: Data?
@@ -1253,7 +1360,11 @@ final class IOSAppModel {
           )
           notice = String(localized: "Some routing policy targets changed or became unavailable. The connection keeps its previous configuration until you review and repair those targets.")
         } else {
+          if let rev = Self.policyRevision(in: attemptedPlan) {
+            highestActivatedPolicyRevision = max(highestActivatedPolicyRevision, rev)
+          }
           if wasConnected && !repairsAfter.hasRepairs {
+            acknowledgedLiveCatalogRevision = store.coordinatedRevision
             policyRepairStatus = PolicyRepairStatus(
               usingPreviousConfig: false,
               runningSnapshotDiverged: false,
@@ -1409,7 +1520,7 @@ final class IOSAppModel {
       var attemptedPlan: Data?
       let previousRevisionHistory = policyRevisionHistory
       if ownsJournal {
-        try store.beginRoutingPublication(checkpoint: checkpoint)
+        try store.beginRoutingPublication(checkpoint: checkpoint, minimumTargetRevision: nextMinimumPolicyRevision)
         journaled = true
       }
       do {
@@ -1426,12 +1537,17 @@ final class IOSAppModel {
         } else if !store.publicationInProgress {
           try store.commitRoutingRevision()
         }
+        if let rev = Self.policyRevision(in: attemptedPlan) { highestActivatedPolicyRevision = max(highestActivatedPolicyRevision, rev) }
+        if vpn.connected { acknowledgedLiveCatalogRevision = store.coordinatedRevision }
+        reconcilePolicyDivergence()
         bumpLivePolicySessionEpoch()
         if vpn.connected && hasActiveLivePolicyContext { _ = await refreshLivePolicyGroups() }
       } catch {
         bumpLivePolicySessionEpoch()
         if !mutated || IOSVPNController.keptPreviousPlan(error) || (!wasConnected && vpn.savedPlan == previousPlan) {
           policyRevisionHistory = previousRevisionHistory
+        } else if let rev = Self.policyRevision(in: attemptedPlan) {
+          highestActivatedPolicyRevision = max(highestActivatedPolicyRevision, rev)
         }
         if journaled {
           try store.rollbackPublication(recoveringAfterInterruption: true)
@@ -1495,7 +1611,7 @@ final class IOSAppModel {
       var attemptedPlan: Data?
       let previousRevisionHistory = policyRevisionHistory
       if ownsJournal {
-        try store.beginRoutingPublication(checkpoint: checkpoint)
+        try store.beginRoutingPublication(checkpoint: checkpoint, minimumTargetRevision: nextMinimumPolicyRevision)
         journaled = true
       }
       do {
@@ -1511,12 +1627,17 @@ final class IOSAppModel {
         } else if !store.publicationInProgress {
           try store.commitRoutingRevision()
         }
+        if let rev = Self.policyRevision(in: attemptedPlan) { highestActivatedPolicyRevision = max(highestActivatedPolicyRevision, rev) }
+        if vpn.connected { acknowledgedLiveCatalogRevision = store.coordinatedRevision }
+        reconcilePolicyDivergence()
         bumpLivePolicySessionEpoch()
         if vpn.connected && hasActiveLivePolicyContext { _ = await refreshLivePolicyGroups() }
       } catch {
         bumpLivePolicySessionEpoch()
         if !mutated || IOSVPNController.keptPreviousPlan(error) || (!wasConnected && vpn.savedPlan == previousPlan) {
           policyRevisionHistory = previousRevisionHistory
+        } else if let rev = Self.policyRevision(in: attemptedPlan) {
+          highestActivatedPolicyRevision = max(highestActivatedPolicyRevision, rev)
         }
         if journaled {
           try store.rollbackPublication(recoveringAfterInterruption: true)
@@ -3908,14 +4029,71 @@ final class IOSAppModel {
       || policyRepairStatus.usingPreviousConfig || policyRepairStatus.runningSnapshotDiverged
   }
 
+  /// Extracts `policy.revision` from a serialized v2 `TunnelPlan`, or `nil` for legacy/missing plans.
+  static func policyRevision(in planData: Data?) -> UInt64? {
+    guard let planData,
+          let obj = try? JSONSerialization.jsonObject(with: planData) as? [String: Any],
+          (obj["schemaVersion"] as? NSNumber)?.intValue == TunnelPlan.policySchemaVersion,
+          let policy = obj["policy"] as? [String: Any] else { return nil }
+    return PolicyLiveSnapshot.strictUInt64(policy["revision"])
+  }
+
+  /// Ensures any new selection/routing publication receives a revision strictly greater than every
+  /// revision already activated on a tunnel in this session (even after a post-activation rollback).
+  private var nextMinimumPolicyRevision: UInt64? {
+    highestActivatedPolicyRevision > 0 ? highestActivatedPolicyRevision + 1 : nil
+  }
+
+  /// Verifies complete structural agreement between a decoded live snapshot and the installed
+  /// `PolicyRevisionMapping` (group count/slots, strategy, every member slot, and active member slot).
+  /// Any mismatch returns `nil` so callers fail closed to explicit `unknown` and disable live controls.
+  private func validatedLiveMapping(for snapshot: PolicyLiveSnapshot) -> PolicyRevisionMapping? {
+    guard let mapping = policyRevisionHistory.mapping(for: snapshot.revision) else {
+      return (snapshot.groups.isEmpty && savedPlanPolicyRevision() == nil)
+        ? PolicyRevisionMapping(policyRevision: snapshot.revision, groupsBySlot: [:], serversBySlot: [:], rulesBySlot: [:])
+        : nil
+    }
+    guard snapshot.groups.count == mapping.groupsBySlot.count else { return nil }
+    for group in snapshot.groups {
+      guard let meta = mapping.groupsBySlot[group.slot],
+            meta.strategy == group.strategy,
+            group.members.count == meta.membersBySlot.count else {
+        return nil
+      }
+      for member in group.members {
+        guard meta.membersBySlot[member.slot] != nil else { return nil }
+      }
+      if let activeSlot = group.active {
+        guard meta.membersBySlot[activeSlot] != nil else { return nil }
+      }
+    }
+    return mapping
+  }
+
+  private static func isFailClosedLiveError(_ code: String) -> Bool {
+    code == "policy_runtime_unsupported" || code == "policy_invalid"
+  }
+
+  private func isOlderSequence(_ candidate: PolicyLiveSnapshot, than current: PolicyLiveSnapshot?) -> Bool {
+    guard let current, current.session == candidate.session, current.revision == candidate.revision else {
+      return false
+    }
+    return candidate.policySequence < current.policySequence
+  }
+
+  private func failClosedLivePolicy(_ code: String) {
+    livePolicySnapshot = nil
+    livePolicyError = code
+    bumpLivePolicySessionEpoch()
+  }
+
   /// True when the tunnel is connected with an active policy context and live group status is unreadable,
-  /// unknown-version, or lacks an immutable slot mapping for the installed revision (fail-closed).
+  /// unknown-version, or structurally inconsistent with the installed revision mapping (fail-closed).
   var isLivePolicyUnknown: Bool {
     guard vpn.connected else { return false }
     if livePolicyError != nil { return true }
-    if let snap = livePolicySnapshot, !snap.groups.isEmpty,
-       policyRevisionHistory.mapping(for: snap.revision) == nil {
-      return true
+    if let snap = livePolicySnapshot {
+      return validatedLiveMapping(for: snap) == nil
     }
     return false
   }
@@ -3931,24 +4109,29 @@ final class IOSAppModel {
     livePolicySnapshot = nil
     livePolicyError = nil
     runningPolicyPlanData = nil
+    acknowledgedLiveCatalogRevision = nil
     policyRepairStatus.usingPreviousConfig = false
     policyRepairStatus.runningSnapshotDiverged = false
     policyRepairStatus.installedPolicyRevision = nil
     policyRepairStatus.divergenceReason = nil
   }
 
-  /// Resolves live active policy groups strictly from `livePolicySnapshot` and the immutable
-  /// `policyRevisionHistory` entry for `snapshot.revision` (never guessing from a newer catalog).
+  /// Resolves live active policy groups strictly from `livePolicySnapshot` and its structurally verified
+  /// `PolicyRevisionMapping` for `snapshot.revision` (never guessing or silently dropping unmapped slots).
   func activeLivePolicyGroups(forProfileID profileID: String? = nil) -> [LivePolicyGroupView] {
     guard vpn.connected, !isLivePolicyUnknown, let snap = livePolicySnapshot,
-          let mapping = policyRevisionHistory.mapping(for: snap.revision) else { return [] }
+          let mapping = validatedLiveMapping(for: snap) else { return [] }
     let referencedIDs: Set<String>? = profileID.flatMap { store?.routing.profilePolicy(id: $0)?.referencedGroupIDs }
-    return snap.groups.compactMap { group -> LivePolicyGroupView? in
-      guard let meta = mapping.groupsBySlot[group.slot] else { return nil }
-      if let referencedIDs, !referencedIDs.isEmpty, !referencedIDs.contains(meta.groupID) { return nil }
-      let members: [LivePolicyMemberView] = group.members.compactMap { member in
-        guard let mMeta = meta.membersBySlot[member.slot] else { return nil }
-        return LivePolicyMemberView(
+    var views: [LivePolicyGroupView] = []
+    views.reserveCapacity(snap.groups.count)
+    for group in snap.groups {
+      guard let meta = mapping.groupsBySlot[group.slot] else { return [] }
+      if let referencedIDs, !referencedIDs.isEmpty, !referencedIDs.contains(meta.groupID) { continue }
+      var members: [LivePolicyMemberView] = []
+      members.reserveCapacity(group.members.count)
+      for member in group.members {
+        guard let mMeta = meta.membersBySlot[member.slot] else { return [] }
+        members.append(LivePolicyMemberView(
           slot: member.slot,
           memberID: mMeta.memberID,
           label: mMeta.serverLabel,
@@ -3957,10 +4140,16 @@ final class IOSAppModel {
           reason: member.reason,
           latencyMs: member.latencyMs,
           sampleAgeMs: member.sampleAgeMs
-        )
+        ))
       }
-      let activeMeta = group.active.flatMap { meta.membersBySlot[$0] }
-      return LivePolicyGroupView(
+      let activeMeta: PolicyRevisionMapping.MemberMapping?
+      if let activeSlot = group.active {
+        guard let found = meta.membersBySlot[activeSlot] else { return [] }
+        activeMeta = found
+      } else {
+        activeMeta = nil
+      }
+      views.append(LivePolicyGroupView(
         slot: group.slot,
         groupID: meta.groupID,
         name: meta.name,
@@ -3972,8 +4161,9 @@ final class IOSAppModel {
         activeMemberLabel: activeMeta?.serverLabel,
         reason: group.reason,
         members: members
-      )
+      ))
     }
+    return views
   }
 
   /// Foreground reconciliation entry point: refreshes provider state, live policy group status,
@@ -4007,6 +4197,9 @@ final class IOSAppModel {
 
   func reconcilePolicyDivergence() {
     guard let store else { return }
+    // Never latch transient mid-switch digest mismatches while a journaled selection/routing publication
+    // is between `switchPlan` (which refreshes provider state) and `persist` + `finishPublication`.
+    guard !store.publicationInProgress else { return }
     let summary = store.routing.policyRepairSummary()
     policyRepairSummary = summary
     policyRepairStatus.pendingCatalogRevision = store.coordinatedRevision
@@ -4024,34 +4217,33 @@ final class IOSAppModel {
       return
     }
     let savedRev = savedPlanPolicyRevision()
+    let acknowledgedRev = acknowledgedLiveCatalogRevision ?? installedRev ?? savedRev
     let reportedDigest = vpn.provider["configurationDigest"] as? String
     let digestMatchesSaved = vpn.savedPlan.map { providerMatchesPlan(reportedDigest, plan: $0) } ?? true
     let revDivergedFromSaved = (installedRev != nil && savedRev != nil && installedRev != savedRev)
-    if revDivergedFromSaved || (reportedDigest != nil && !(reportedDigest?.isEmpty ?? true) && !digestMatchesSaved) {
+    let pendingCatalogDiverged = (acknowledgedRev != nil && store.coordinatedRevision > acknowledgedRev!)
+    if summary.hasRepairs && (savedRev != nil || livePolicySnapshot != nil) {
+      policyRepairStatus.usingPreviousConfig = true
+      policyRepairStatus.runningSnapshotDiverged = true
+      policyRepairStatus.divergenceReason = "policy_repair_required"
+    } else if revDivergedFromSaved || (reportedDigest != nil && !(reportedDigest?.isEmpty ?? true) && !digestMatchesSaved) {
       policyRepairStatus.usingPreviousConfig = true
       policyRepairStatus.runningSnapshotDiverged = true
       policyRepairStatus.divergenceReason = policyRepairStatus.divergenceReason ?? "running_snapshot_diverged"
-    } else if summary.hasRepairs && (savedRev != nil || livePolicySnapshot != nil) {
+    } else if pendingCatalogDiverged {
       policyRepairStatus.usingPreviousConfig = true
       policyRepairStatus.runningSnapshotDiverged = true
-      policyRepairStatus.divergenceReason = policyRepairStatus.divergenceReason ?? "policy_repair_required"
-    } else if policyRepairStatus.usingPreviousConfig && !summary.hasRepairs {
-      if installedRev == nil || installedRev == store.coordinatedRevision || (savedRev == store.coordinatedRevision && digestMatchesSaved) {
-        policyRepairStatus.usingPreviousConfig = false
-        policyRepairStatus.runningSnapshotDiverged = false
-        policyRepairStatus.runningCatalogRevision = store.coordinatedRevision
-        policyRepairStatus.divergenceReason = nil
-      }
+      policyRepairStatus.divergenceReason = policyRepairStatus.divergenceReason ?? "pending_catalog_revision"
+    } else {
+      policyRepairStatus.usingPreviousConfig = false
+      policyRepairStatus.runningSnapshotDiverged = false
+      policyRepairStatus.runningCatalogRevision = store.coordinatedRevision
+      policyRepairStatus.divergenceReason = nil
     }
   }
 
   func savedPlanPolicyRevision() -> UInt64? {
-    let data = runningPolicyPlanData ?? vpn.savedPlan
-    guard let data,
-          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-          (obj["schemaVersion"] as? NSNumber)?.intValue == TunnelPlan.policySchemaVersion,
-          let policy = obj["policy"] as? [String: Any] else { return nil }
-    return PolicyLiveSnapshot.strictUInt64(policy["revision"])
+    Self.policyRevision(in: runningPolicyPlanData ?? vpn.savedPlan)
   }
 
   func providerMatchesPlan(_ reportedDigest: String?, plan: Data) -> Bool {
@@ -4107,17 +4299,13 @@ final class IOSAppModel {
     case .valid(let snapshot):
       // Monotonic policySequence fence: never allow a delayed earlier poll on the same session/revision
       // to overwrite a newer observed live snapshot.
-      if let current = livePolicySnapshot,
-         current.session == snapshot.session,
-         current.revision == snapshot.revision,
-         snapshot.policySequence < current.policySequence {
-        return current.translatedMap(using: policyRevisionHistory.mapping(for: current.revision))
+      if isOlderSequence(snapshot, than: livePolicySnapshot), let current = livePolicySnapshot {
+        return current.translatedMap(using: validatedLiveMapping(for: current))
       }
-      let mapping = policyRevisionHistory.mapping(for: snapshot.revision)
-      if !snapshot.groups.isEmpty && mapping == nil {
-        livePolicySnapshot = nil
-        livePolicyError = "policy_revision_conflict"
-        return ["active": true, "unknown": true, "error": "policy_revision_conflict", "groups": [Any]()]
+      guard let mapping = validatedLiveMapping(for: snapshot) else {
+        let code = policyRevisionHistory.mapping(for: snapshot.revision) == nil ? "policy_revision_conflict" : "policy_invalid"
+        failClosedLivePolicy(code)
+        return ["active": true, "unknown": true, "error": code, "groups": [Any]()]
       }
       if policyReplay.session != snapshot.session {
         policyReplayCatalogRevisions.removeAll()
@@ -4129,8 +4317,7 @@ final class IOSAppModel {
       reconcilePolicyDivergence()
       return snapshot.translatedMap(using: mapping)
     case .unknown(let code):
-      livePolicySnapshot = nil
-      livePolicyError = code
+      failClosedLivePolicy(code)
       return ["active": true, "unknown": true, "error": code, "groups": [Any]()]
     }
   }
@@ -4242,6 +4429,7 @@ final class IOSAppModel {
     }
     let previousSelectedID = store.routing.policyGroupsSnapshot()
       .first(where: { $0.id == parsed.groupID })?.selectedMemberId
+    let requestEpoch = livePolicySessionEpoch
 
     let committedSnapshot: PolicyLiveSnapshot
     do {
@@ -4254,15 +4442,39 @@ final class IOSAppModel {
         memberSlot: memberSlot
       )
       switch PolicyLiveSnapshot.decodeEnvelope(raw) {
-      case .valid(let snap): committedSnapshot = snap
-      case .unknown(let code): throw PolicyLiveControlError.code(code)
+      case .valid(let snap):
+        guard validatedLiveMapping(for: snap) != nil else {
+          if requestEpoch == livePolicySessionEpoch && vpn.connected { failClosedLivePolicy("policy_invalid") }
+          throw PolicyLiveControlError.code("policy_invalid")
+        }
+        committedSnapshot = snap
+      case .unknown(let code):
+        if Self.isFailClosedLiveError(code), requestEpoch == livePolicySessionEpoch, vpn.connected {
+          failClosedLivePolicy(code)
+        }
+        throw PolicyLiveControlError.code(code)
       }
     } catch let error as PolicyLiveControlError {
       throw error
     } catch {
-      // Lost-reply recovery: verify fresh provider state before failing.
-      guard let freshRaw = try? await vpn.readPolicyGroups(),
-            case .valid(let fresh) = PolicyLiveSnapshot.decodeEnvelope(freshRaw),
+      // Lost-reply recovery: verify fresh provider state before failing, failing closed on unsupported/inconsistent replies.
+      guard let freshRaw = try? await vpn.readPolicyGroups() else {
+        throw PolicyLiveControlError.code("policy_session_changed")
+      }
+      let freshDecoded = PolicyLiveSnapshot.decodeEnvelope(freshRaw)
+      guard case .valid(let fresh) = freshDecoded else {
+        let code = if case .unknown(let err) = freshDecoded { err } else { "policy_invalid" }
+        if Self.isFailClosedLiveError(code), requestEpoch == livePolicySessionEpoch, vpn.connected {
+          failClosedLivePolicy(code)
+        }
+        throw PolicyLiveControlError.code(code)
+      }
+      guard validatedLiveMapping(for: fresh) != nil else {
+        if requestEpoch == livePolicySessionEpoch && vpn.connected { failClosedLivePolicy("policy_invalid") }
+        throw PolicyLiveControlError.code("policy_invalid")
+      }
+      guard requestEpoch == livePolicySessionEpoch, vpn.connected,
+            !isOlderSequence(fresh, than: livePolicySnapshot),
             fresh.session == policySession,
             fresh.revision == expectedLiveRev,
             let freshGroup = fresh.groups.first(where: { $0.slot == groupSlot }),
@@ -4293,9 +4505,20 @@ final class IOSAppModel {
     case .stale:
       throw PolicyLiveControlError.code("policy_revision_conflict")
     case .needsFreshRead:
-      guard let freshRaw = try? await vpn.readPolicyGroups(),
-            case .valid(let fresh) = PolicyLiveSnapshot.decodeEnvelope(freshRaw) else {
+      guard let freshRaw = try? await vpn.readPolicyGroups() else {
         throw PolicyLiveControlError.code("policy_revision_conflict")
+      }
+      let freshDecoded = PolicyLiveSnapshot.decodeEnvelope(freshRaw)
+      guard case .valid(let fresh) = freshDecoded else {
+        let code = if case .unknown(let err) = freshDecoded { err } else { "policy_invalid" }
+        if Self.isFailClosedLiveError(code), requestEpoch == livePolicySessionEpoch, vpn.connected {
+          failClosedLivePolicy(code)
+        }
+        throw PolicyLiveControlError.code(code)
+      }
+      guard validatedLiveMapping(for: fresh) != nil else {
+        if requestEpoch == livePolicySessionEpoch && vpn.connected { failClosedLivePolicy("policy_invalid") }
+        throw PolicyLiveControlError.code("policy_invalid")
       }
       guard PolicyLiveSnapshot.confirmFreshSelect(
         fresh: fresh,
@@ -4303,13 +4526,17 @@ final class IOSAppModel {
         groupSlot: groupSlot,
         memberSlot: memberSlot
       ) else {
-        bumpLivePolicySessionEpoch()
-        livePolicySnapshot = fresh
+        if requestEpoch == livePolicySessionEpoch, vpn.connected, !isOlderSequence(fresh, than: livePolicySnapshot) {
+          bumpLivePolicySessionEpoch()
+          livePolicySnapshot = fresh
+          livePolicyError = nil
+        }
         throw PolicyLiveControlError.code("policy_revision_conflict")
       }
       verifiedSnapshot = fresh
     }
 
+    let catalogRevBeforePersist = store.coordinatedRevision
     let updatedGroup: PolicyGroup
     let updatedGroups: [PolicyGroup]
     do {
@@ -4323,8 +4550,9 @@ final class IOSAppModel {
       updatedGroups = persisted.groups
     } catch {
       policyReplay.invalidate(requestID: reqID, key: logicalKey)
-      policyReplayCatalogRevisions.removeValue(forKey: reqID)
+      policyReplayCatalogRevisions.remove(reqID)
       bumpLivePolicySessionEpoch()
+      let compEpoch = livePolicySessionEpoch
       let prevSlot = previousSelectedID.flatMap { mapping.memberSlot(groupSlot: groupSlot, memberID: $0) }
         ?? livePolicySnapshot?.groups.first(where: { $0.slot == groupSlot })?.active
       if let prevSlot, prevSlot != memberSlot,
@@ -4336,10 +4564,35 @@ final class IOSAppModel {
           requestID: "compensate-\(UUID().uuidString.lowercased())",
           groupSlot: groupSlot,
           memberSlot: prevSlot
-        ), case .valid(let compSnap) = PolicyLiveSnapshot.decodeEnvelope(compRaw) {
-          livePolicySnapshot = compSnap
-          livePolicyError = nil
-          bumpLivePolicySessionEpoch()
+        ) {
+          switch PolicyLiveSnapshot.decodeEnvelope(compRaw) {
+          case .valid(let compSnap):
+            guard compEpoch == livePolicySessionEpoch, vpn.connected else { break }
+            guard validatedLiveMapping(for: compSnap) != nil else {
+              failClosedLivePolicy("policy_invalid")
+              break
+            }
+            if compSnap.session == verifiedSnapshot.session,
+               compSnap.revision == verifiedSnapshot.revision,
+               compSnap.policySequence >= verifiedSnapshot.policySequence,
+               !isOlderSequence(compSnap, than: livePolicySnapshot) {
+              livePolicySnapshot = compSnap
+              livePolicyError = nil
+              bumpLivePolicySessionEpoch()
+            } else {
+              livePolicySnapshot = nil
+              _ = await refreshLivePolicyGroups()
+            }
+          case .unknown(let code):
+            if compEpoch == livePolicySessionEpoch, vpn.connected {
+              if Self.isFailClosedLiveError(code) {
+                failClosedLivePolicy(code)
+              } else {
+                livePolicySnapshot = nil
+                _ = await refreshLivePolicyGroups()
+              }
+            }
+          }
         } else {
           livePolicySnapshot = nil
           _ = await refreshLivePolicyGroups()
@@ -4350,10 +4603,15 @@ final class IOSAppModel {
       throw error
     }
 
-    bumpLivePolicySessionEpoch()
-    livePolicySnapshot = verifiedSnapshot
-    livePolicyError = nil
-    policyRepairStatus.installedPolicyRevision = verifiedSnapshot.revision
+    if (acknowledgedLiveCatalogRevision ?? verifiedSnapshot.revision) == catalogRevBeforePersist {
+      acknowledgedLiveCatalogRevision = store.coordinatedRevision
+    }
+    if requestEpoch == livePolicySessionEpoch, vpn.connected, !isOlderSequence(verifiedSnapshot, than: livePolicySnapshot) {
+      bumpLivePolicySessionEpoch()
+      livePolicySnapshot = verifiedSnapshot
+      livePolicyError = nil
+      policyRepairStatus.installedPolicyRevision = verifiedSnapshot.revision
+    }
     reload()
     let encodedGroup = try RoutingDomainDecoder.encodeJSONObject(updatedGroup)
     let encodedGroups = try RoutingDomainDecoder.encodeJSONArray(updatedGroups)
@@ -4371,7 +4629,7 @@ final class IOSAppModel {
     ]
     if let data = try? JSONSerialization.data(withJSONObject: response, options: [.sortedKeys]) {
       policyReplay.record(requestID: reqID, key: logicalKey, responseJSON: data)
-      if let catalogRevArg { policyReplayCatalogRevisions[reqID] = catalogRevArg }
+      if let catalogRevArg { policyReplayCatalogRevisions.record(requestID: reqID, revision: catalogRevArg) }
     }
     return response
   }
@@ -4413,12 +4671,25 @@ final class IOSAppModel {
     // Rejects caller-supplied `url`, `target`, or any extra key strictly.
     let parsed = try LivePolicyGuardValidator.parseCheck(arguments)
     guard vpn.connected else { throw PolicyLiveControlError.code("policy_session_changed") }
+    let requestEpoch = livePolicySessionEpoch
     // Unconditionally verify guards against a fresh native `readPolicyGroups()` snapshot (never cached).
     let freshRaw = try await vpn.readPolicyGroups()
+    guard requestEpoch == livePolicySessionEpoch, vpn.connected else {
+      throw PolicyLiveControlError.code("policy_session_changed")
+    }
     let freshResult = PolicyLiveSnapshot.decodeEnvelope(freshRaw)
     guard case .valid(let fresh) = freshResult else {
-      if case .unknown(let code) = freshResult { throw PolicyLiveControlError.code(code) }
-      throw PolicyLiveControlError.code("policy_invalid")
+      let code = if case .unknown(let err) = freshResult { err } else { "policy_invalid" }
+      failClosedLivePolicy(code)
+      throw PolicyLiveControlError.code(code)
+    }
+    guard let mapping = validatedLiveMapping(for: fresh) else {
+      let code = policyRevisionHistory.mapping(for: fresh.revision) == nil ? "policy_revision_conflict" : "policy_invalid"
+      failClosedLivePolicy(code)
+      throw PolicyLiveControlError.code(code)
+    }
+    guard !isOlderSequence(fresh, than: livePolicySnapshot) else {
+      throw PolicyLiveControlError.code("policy_revision_conflict")
     }
     guard fresh.session == parsed.session else {
       throw PolicyLiveControlError.code("policy_session_changed")
@@ -4426,8 +4697,7 @@ final class IOSAppModel {
     guard fresh.revision == parsed.expectedRevision else {
       throw PolicyLiveControlError.code("policy_revision_conflict")
     }
-    guard let mapping = policyRevisionHistory.mapping(for: fresh.revision),
-          let groupSlot = mapping.groupSlot(for: parsed.groupID),
+    guard let groupSlot = mapping.groupSlot(for: parsed.groupID),
           let freshGroup = fresh.groups.first(where: { $0.slot == groupSlot }) else {
       throw PolicyLiveControlError.code("policy_invalid")
     }
@@ -4443,15 +4713,39 @@ final class IOSAppModel {
       expectedGroupGeneration: parsed.expectedGroupGeneration,
       groupSlot: groupSlot
     )
+    guard requestEpoch == livePolicySessionEpoch, vpn.connected else {
+      throw PolicyLiveControlError.code("policy_session_changed")
+    }
     switch PolicyLiveSnapshot.decodeEnvelope(reply) {
     case .valid(let updated):
+      guard updated.session == parsed.session else {
+        throw PolicyLiveControlError.code("policy_session_changed")
+      }
+      guard updated.revision == parsed.expectedRevision else {
+        throw PolicyLiveControlError.code("policy_revision_conflict")
+      }
+      guard let updatedMapping = validatedLiveMapping(for: updated) else {
+        failClosedLivePolicy("policy_invalid")
+        throw PolicyLiveControlError.code("policy_invalid")
+      }
+      if isOlderSequence(updated, than: livePolicySnapshot) {
+        if let current = livePolicySnapshot, let currentMapping = validatedLiveMapping(for: current) {
+          var stale = current.translatedMap(using: currentMapping)
+          stale["stale"] = true
+          return stale
+        }
+        throw PolicyLiveControlError.code("policy_revision_conflict")
+      }
       bumpLivePolicySessionEpoch()
       livePolicySnapshot = updated
       livePolicyError = nil
       policyRepairStatus.installedPolicyRevision = updated.revision
       reconcilePolicyDivergence()
-      return updated.translatedMap(using: mapping)
+      return updated.translatedMap(using: updatedMapping)
     case .unknown(let code):
+      if Self.isFailClosedLiveError(code) {
+        failClosedLivePolicy(code)
+      }
       throw PolicyLiveControlError.code(code)
     }
   }
@@ -4489,18 +4783,34 @@ final class IOSAppModel {
     return out.isEmpty ? fallback : out
   }
 
-  private func buildExplainCatalogAndRuntime(isViewedOnly: Bool) -> (catalog: [String: Any], runtimeSnapshot: [String: Any]?) {
+  /// Linear single-pass memoized explain server catalog keyed by `(catalogRevision, coordinatedRevision,
+  /// groupImportVersion)` so repeated explain calls never re-run `store.snapshot()` or re-read Keychain.
+  private func cachedExplainServersPayload() -> [[String: Any]] {
+    let coordRev = store?.coordinatedRevision ?? policyCatalogRevision
+    let groupCap = store?.trustedPolicyGroupImportVersion ?? 0
+    if let cached = cachedExplainCatalog,
+       cached.catalogRevision == catalogRevision,
+       cached.coordinatedRevision == coordRev,
+       cached.groupImportVersion == groupCap {
+      return cached.serversPayload
+    }
+    explainCatalogBuildCount += 1
     var seenRefs: Set<PolicyServerRef> = []
     var serversPayload: [[String: Any]] = []
     for sub in subscriptions {
       let subLabel = Self.sanitizeExplainLabel(sub.name, fallback: "Subscription")
-      let allNodes: [(id: String, name: String, hidden: Bool, carriesUdp: Bool)] =
-        sub.nodes.map { ($0.id, $0.name, false, $0.protocolName.uppercased() != "HTTP") }
-        + sub.hiddenNodes.map { ($0.id, $0.name, true, true) }
-      for entry in allNodes {
-        let ref = PolicyServerRef(subscriptionId: sub.id, nodeId: entry.id)
+      for node in sub.nodes {
+        let ref = PolicyServerRef(subscriptionId: sub.id, nodeId: node.id)
         guard seenRefs.insert(ref).inserted else { continue }
-        let eligString: String = switch classifyServerEligibility(ref) {
+        let eligibility: PolicyServerEligibility
+        if node.format == "telegram" {
+          eligibility = .unsupported(reason: "telegram")
+        } else if let outbound = try? store?.outbound(nodeID: node.id) {
+          eligibility = Self.classifyServerOutbound(outbound, format: node.format, groupImportVersion: groupCap)
+        } else {
+          eligibility = .unsupported(reason: "unreadable")
+        }
+        let eligString: String = switch eligibility {
         case .eligible: "eligible"
         case .chained: "chained"
         case .ambiguous: "ambiguous"
@@ -4508,15 +4818,38 @@ final class IOSAppModel {
         case .hidden, .unsupported, .missing: "ineligible"
         }
         serversPayload.append([
-          "server": ["subscriptionId": sub.id, "nodeId": entry.id],
-          "label": Self.sanitizeExplainLabel(entry.name, fallback: "Server"),
+          "server": ["subscriptionId": sub.id, "nodeId": node.id],
+          "label": Self.sanitizeExplainLabel(node.name, fallback: "Server"),
           "sourceLabel": subLabel,
-          "hidden": entry.hidden,
+          "hidden": false,
           "eligibility": eligString,
-          "carriesUdp": entry.carriesUdp,
+          "carriesUdp": node.protocolName.uppercased() != "HTTP",
+        ])
+      }
+      for hidden in sub.hiddenNodes {
+        let ref = PolicyServerRef(subscriptionId: sub.id, nodeId: hidden.id)
+        guard seenRefs.insert(ref).inserted else { continue }
+        serversPayload.append([
+          "server": ["subscriptionId": sub.id, "nodeId": hidden.id],
+          "label": Self.sanitizeExplainLabel(hidden.name, fallback: "Server"),
+          "sourceLabel": subLabel,
+          "hidden": true,
+          "eligibility": "ineligible",
+          "carriesUdp": true,
         ])
       }
     }
+    cachedExplainCatalog = CachedExplainCatalog(
+      catalogRevision: catalogRevision,
+      coordinatedRevision: coordRev,
+      groupImportVersion: groupCap,
+      serversPayload: serversPayload
+    )
+    return serversPayload
+  }
+
+  private func buildExplainCatalogAndRuntime(isViewedOnly: Bool) -> (catalog: [String: Any], runtimeSnapshot: [String: Any]?) {
+    let serversPayload = cachedExplainServersPayload()
     let groups = store?.routing.policyGroupsSnapshot() ?? policyGroupsList
     let encodedGroups = (try? RoutingDomainDecoder.encodeJSONArray(groups)) ?? []
     var catalogObj: [String: Any] = [:]
@@ -4526,7 +4859,7 @@ final class IOSAppModel {
     var runtimeObj: [String: Any]?
     if vpn.connected, !isViewedOnly, !isLivePolicyUnknown,
        let snap = livePolicySnapshot,
-       let mapping = policyRevisionHistory.mapping(for: snap.revision) {
+       let mapping = validatedLiveMapping(for: snap) {
       let catalogGroupsByID = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
       var rtGroups: [[String: Any]] = []
       for group in snap.groups {
@@ -4639,10 +4972,28 @@ final class IOSAppModel {
     return payload
   }
 
+  /// Lightweight scalar overview identity safe to evaluate inside SwiftUI `body` (zero FFI payloads,
+  /// zero `store.snapshot()`, and zero Keychain reads).
   func policyOverviewCacheKey(profile: RoutingProfile, isViewedOnly: Bool) -> RoutingExplainCache.PolicyKey {
-    let payload = policyOverviewPayload(profile: profile, isViewedOnly: isViewedOnly)
-    let data = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])) ?? Data()
-    return RoutingExplainCache.PolicyKey(fingerprint: Data(SHA256.hash(data: data)), profileID: profile.id)
+    let activeLive = vpn.connected && !isViewedOnly && !isLivePolicyUnknown
+    let snap = activeLive ? livePolicySnapshot : nil
+    return RoutingExplainCache.PolicyKey(
+      profileID: profile.id,
+      profileJSON: profile.json,
+      files: profile.explainFiles,
+      isViewedOnly: isViewedOnly,
+      catalogRevision: catalogRevision,
+      coordinatedRevision: store?.coordinatedRevision ?? policyCatalogRevision,
+      selectedID: selectedID,
+      serverCarriesUdp: selected?.protocolName.uppercased() != "HTTP",
+      serverRouting: selected?.serverRouting == true,
+      systemDNSUnavailable: settings.includeAllNetworks,
+      liveSession: snap?.session,
+      liveRevision: snap?.revision,
+      livePolicySequence: snap?.policySequence,
+      liveUnknown: vpn.connected && !isViewedOnly && isLivePolicyUnknown,
+      usingPreviousConfig: vpn.connected && !isViewedOnly && usingPreviousConfig
+    )
   }
 
   func loadPolicyOverview(profile: RoutingProfile, isViewedOnly: Bool) async throws -> PolicyOverviewData {
@@ -5406,12 +5757,16 @@ final class IOSAppModel {
   func replaceAutomatically(_ node: ServerNode) async throws {
     try await changingTunnel { [self] in
       let store = try catalog()
-      let plan = try await makePlan(nodeID: node.id)
       guard let previous = vpn.savedPlan else { throw IOSAppError.providerUnavailable }
-      try store.beginSelectionPublication()
+      let previousRevisionHistory = policyRevisionHistory
+      try store.beginSelectionPublication(minimumTargetRevision: nextMinimumPolicyRevision)
       var mutated = false
       var switched = false
+      var attemptedPlan: Data?
       do {
+        try store.applyPreparedSelectionPublication(nodeID: node.id)
+        let plan = try await makePlan(nodeID: node.id)
+        attemptedPlan = plan
         try await vpn.replacePlan(plan, settings: settings, automatic: true, allowBridgeRestart: {
           self.vpn.allowsAutomaticProviderRestart(settings: self.settings) && self.takeAutoBridgeRestart()
         }, onMutated: { mutated = true })
@@ -5426,21 +5781,38 @@ final class IOSAppModel {
         try Task.checkCancellation()
         try await vpn.persist(plan, settings: settings, allowOnDemand: commands.intent == .connected)
         try store.finishSelectionPublication(nodeID: node.id)
+        if let rev = Self.policyRevision(in: plan) { highestActivatedPolicyRevision = max(highestActivatedPolicyRevision, rev) }
+        acknowledgedLiveCatalogRevision = store.coordinatedRevision
+        reconcilePolicyDivergence()
+        bumpLivePolicySessionEpoch()
         reload()
+        if vpn.connected && hasActiveLivePolicyContext { _ = await refreshLivePolicyGroups() }
       } catch {
         bumpLivePolicySessionEpoch()
+        if !mutated || IOSVPNController.keptPreviousPlan(error) {
+          policyRevisionHistory = previousRevisionHistory
+        } else if let rev = Self.policyRevision(in: attemptedPlan) {
+          highestActivatedPolicyRevision = max(highestActivatedPolicyRevision, rev)
+        }
         try store.rollbackPublication(recoveringAfterInterruption: true)
-        if mutated { noteRolledBackPlan(plan, restored: previous) }
+        if mutated, let attemptedPlan { noteRolledBackPlan(attemptedPlan, restored: previous) }
         try Task.checkCancellation() // Stop owns cleanup; never reconnect after it.
         if !switched, case IOSAppError.bridgeLost = error {
           // Only finish reconciliation if bridgeLost refused BEFORE mutating the provider; mid-switch
           // bridgeLost (mutated == true) keeps runtimeReconciliationRequired pending.
           if !mutated, vpn.savedPlan == previous { try store.finishRuntimeReconciliation() }
+          reconcilePolicyDivergence()
           throw AutomationFailure.providerFailure
+        }
+        if !mutated, vpn.savedPlan == previous {
+          try store.finishRuntimeReconciliation()
+          reconcilePolicyDivergence()
+          throw error
         }
         if !switched, IOSVPNController.keptPreviousPlan(error), vpn.savedPlan == previous {
           // Candidate was refused by replacePlan before mutating the running tunnel or saved plan.
           try store.finishRuntimeReconciliation()
+          reconcilePolicyDivergence()
           throw error
         }
         if error as? AutomationFailure == .quarantine { throw error }
@@ -5458,6 +5830,10 @@ final class IOSAppModel {
           try await vpn.persist(previous, settings: settings, allowOnDemand: commands.intent == .connected)
           if !keptBlockingKillSwitch { try store.finishRuntimeReconciliation() }
         } catch { throw IOSAppError.switchRestoreFailed }
+        if !keptBlockingKillSwitch && vpn.connected && hasActiveLivePolicyContext {
+          _ = await refreshLivePolicyGroups()
+        }
+        reconcilePolicyDivergence()
         if keptBlockingKillSwitch { throw AutomationFailure.providerFailure }
         throw error
       }
@@ -5625,16 +6001,28 @@ final class IOSAppModel {
     if let held = coreHold, held.move == move, now < held.until { return }
     await perform(automatic: true, reportError: false) {
       try await self.changingTunnel { [self] in
-        let plan = try await makePlan(nodeID: id)
-        try store.beginSelectionPublication()
+        let previousRevisionHistory = policyRevisionHistory
+        try store.beginSelectionPublication(minimumTargetRevision: nextMinimumPolicyRevision)
         // Whether the extension runs this plan (true) or the one it had (false); nil while it did not say.
         var adopted: Bool?
+        var attemptedPlan: Data?
         do {
+          try store.applyPreparedSelectionPublication(nodeID: id)
+          let plan = try await makePlan(nodeID: id)
+          attemptedPlan = plan
           adopted = try await vpn.adoptPlan(plan, previousDigest: runningPolicyPlanData.map(Self.planDigest))
           guard adopted == true else { throw IOSAppError.switchFailed }
           try await vpn.persist(plan, settings: settings, allowOnDemand: commands.intent == .connected)
           try store.finishSelectionPublication(nodeID: id)
+          if let rev = Self.policyRevision(in: plan) { highestActivatedPolicyRevision = max(highestActivatedPolicyRevision, rev) }
+          acknowledgedLiveCatalogRevision = store.coordinatedRevision
+          reconcilePolicyDivergence()
         } catch {
+          if attemptedPlan == nil || adopted == false {
+            policyRevisionHistory = previousRevisionHistory
+          } else if let rev = Self.policyRevision(in: attemptedPlan) {
+            highestActivatedPolicyRevision = max(highestActivatedPolicyRevision, rev)
+          }
           // The catalog did not change, so this only closes the journal: the selection stays, and so does the
           // core, which runs on. After a refusal it runs the saved plan, and nothing is left to settle. After
           // any other failure it may run this plan while the selection, or the saved plan, is the old one: no
@@ -5646,6 +6034,7 @@ final class IOSAppModel {
         coreHold = nil
         bumpLivePolicySessionEpoch()
         reload()
+        if vpn.connected && hasActiveLivePolicyContext { _ = await refreshLivePolicyGroups() }
         // The retries that waited were the old server's (AutomationPolicy.followed).
         recovery.followed(now: ProcessInfo.processInfo.systemUptime)
         try? saveEpisode()

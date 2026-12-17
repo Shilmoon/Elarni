@@ -530,4 +530,71 @@ final class RoutingExplainTests: XCTestCase {
       XCTAssertNil(strictSettings.directWarning(resp.sources))
     }
   }
+
+  /// Round 1 Findings 5 & 6:
+  /// - Unsupported Overview fails closed to `.unavailable` (never falling back to `nil` profile / Default Proxy).
+  /// - Exact Go wire reason codes map to localized group/degraded/member copy without falsely marking
+  ///   individual member failures as whole-group traffic blocks.
+  @MainActor
+  func testUnsupportedOverviewDecisionFailsClosedAndWireReasonMappings() async throws {
+    // Finding 5: resolveCheckProfile fails closed on `.unsupportedVersion`, unlike `.invalid`.
+    XCTAssertEqual(RoutingView.resolveCheckProfile(activeProfileID: "p1", overviewState: .unsupportedVersion), .unavailable)
+    XCTAssertEqual(RoutingView.resolveCheckProfile(activeProfileID: "p1", overviewState: .loading), .wait)
+    XCTAssertEqual(RoutingView.resolveCheckProfile(activeProfileID: "p1", overviewState: .invalid), .check(profileID: nil))
+    XCTAssertEqual(RoutingView.resolveCheckProfile(activeProfileID: "p1", overviewState: .failed), .check(profileID: "p1"))
+    XCTAssertEqual(RoutingView.resolveCheckProfile(activeProfileID: nil, overviewState: .unsupportedVersion), .check(profileID: nil))
+
+    // Verify RoutingExplainCache transitions to `.unsupportedVersion` on an unsupported policyVersion via real Rust FFI,
+    // and that a subsequent `resolveCheckProfile` blocks calling `routingCheck` with a nil profile fallback.
+    let cache = RoutingExplainCache()
+    let profileJSON = #"{"Name":"BlockedRules","GlobalProxy":"true","RouteOrder":"block-direct-proxy","BlockSites":["domain:blocked.test"]}"#
+    let key = RoutingExplainCache.PolicyKey(
+      profileID: "p1", profileJSON: profileJSON, files: RoutingFiles(), isViewedOnly: false,
+      catalogRevision: 1, coordinatedRevision: 1, selectedID: nil, serverCarriesUdp: true,
+      serverRouting: false, systemDNSUnavailable: false, liveSession: nil, liveRevision: nil,
+      livePolicySequence: nil, liveUnknown: false, usingPreviousConfig: false
+    )
+    await cache.loadPolicy(key, profileJSON: profileJSON) {
+      ["policyVersion": 2, "profile": profileJSON, "files": RoutingFiles().payload]
+    }
+    XCTAssertEqual(cache.policyOverview(key), .unsupportedVersion)
+    XCTAssertEqual(RoutingView.resolveCheckProfile(activeProfileID: "p1", overviewState: cache.policyOverview(key)), .unavailable)
+
+    // Finding 6: exact Go wire group codes (`Vendor/libXray/xray/policy.go`) & member failure codes.
+    let genericBlocked = RoutingWords.blockedReason("unknown_code_xyz", groupName: "Media")
+    for (code, needle) in [
+      ("empty_group", "no servers"),
+      ("member_unavailable", "Selected server"),
+      ("no_available_members", "no available servers"),
+      ("all_members_failed", "failed health checks"),
+      ("unselected", "No server is selected"),
+    ] {
+      let text = RoutingWords.blockedReason(code, groupName: "Media")
+      XCTAssertNotEqual(text, genericBlocked, "wire code \(code) fell through to generic blocked text")
+      XCTAssertTrue(text.localizedCaseInsensitiveContains(needle), "\(code) -> \(text)")
+    }
+
+    // `higher_priority_unavailable` is a non-blocked degraded fallback state.
+    let degraded = RoutingWords.degradedReason("higher_priority_unavailable")
+    XCTAssertTrue(degraded.localizedCaseInsensitiveContains("fallback"), degraded)
+    XCTAssertFalse(degraded.localizedCaseInsensitiveContains("blocked"), degraded)
+    XCTAssertEqual(RoutingWords.blockedReason("higher_priority_unavailable"), degraded)
+
+    // Individual member failure reasons NEVER claim whole-group traffic is blocked.
+    for (code, expectedSubstring) in [
+      ("unprepared", "Not prepared"),
+      ("unavailable", "Unavailable"),
+      ("probe", "Health check failed"),
+      ("stalled", "stalled"),
+      ("dial", "Connection failed"),
+      ("silent", "No response"),
+      ("timeout", "timed out"),
+      ("cooldown", "retrying"),
+      ("unresolved", "resolved"),
+    ] {
+      let text = RoutingWords.memberReason(code)
+      XCTAssertTrue(text.localizedCaseInsensitiveContains(expectedSubstring), "\(code) -> \(text)")
+      XCTAssertFalse(text.localizedCaseInsensitiveContains("blocked"), "member failure \(code) falsely says blocked: \(text)")
+    }
+  }
 }
