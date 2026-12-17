@@ -20,7 +20,7 @@ final class RoutePlanContractTests: XCTestCase {
       var settings = IOSTunnelSettings()
       settings.includedRoutes = [input]
       let validIOS = (try? settings.validate(requireEffectiveRoutes: false)) != nil
-      let validFactory = TunnelSettingsFactory.hasEffectiveUserRoutes(included: [input], excluded: [])
+      let validFactory = DomainBridge.routePlan(includedRoutes: [input], keepDiscovery: true)?.hasEffectiveRoutes == true
 
       XCTAssertEqual(validIOS, expected != nil, "IOSTunnelSettings.validate mismatch for '\(input)'")
       XCTAssertEqual(validFactory, expected != nil, "TunnelSettingsFactory mismatch for '\(input)'")
@@ -67,14 +67,14 @@ final class RoutePlanContractTests: XCTestCase {
       let effectiveExcluded = excluded
         + (effectiveKeepDiscovery ? [] : TunnelSettingsFactory.discoveryRoutes)
         + (hideVPNIcon ? TunnelSettingsFactory.hideVPNIconRoutes : [])
+      // The route plan TunnelSettingsFactory.make asks for.
+      let factoryPlan = DomainBridge.routePlan(includedRoutes: included, excludedRoutes: excluded, hideVPNIcon: hideVPNIcon,
+                                               keepDiscovery: effectiveKeepDiscovery, extraProtectedDNS: extraProtectedDNS)
 
       if !ok {
         let error = response["error"] as? String
         if error == "noEffectiveRoutes" {
-          XCTAssertFalse(
-            TunnelSettingsFactory.hasEffectiveUserRoutes(included: included, excluded: effectiveExcluded),
-            "\(name): TunnelSettingsFactory should report no effective routes"
-          )
+          XCTAssertFalse(factoryPlan?.hasEffectiveRoutes == true, "\(name): TunnelSettingsFactory should report no effective routes")
         }
         if !extraProtectedDNS.isEmpty {
           var settings = IOSTunnelSettings()
@@ -104,10 +104,7 @@ final class RoutePlanContractTests: XCTestCase {
         continue
       }
 
-      XCTAssertTrue(
-        TunnelSettingsFactory.hasEffectiveUserRoutes(included: included, excluded: effectiveExcluded),
-        "\(name): expected effective routes"
-      )
+      XCTAssertTrue(factoryPlan?.hasEffectiveRoutes == true, "\(name): expected effective routes")
 
       let wantRoutesIPv6 = try XCTUnwrap(response["routesIpv6"] as? Bool)
       let gotRoutesIPv6 = TunnelSettingsFactory.routesIPv6(
@@ -123,14 +120,7 @@ final class RoutePlanContractTests: XCTestCase {
 
       let wantPreview = try XCTUnwrap(response["preview"] as? [String: Any])
       let wantPreviewExcluded = try XCTUnwrap(wantPreview["excluded"] as? [String])
-      let factoryExcluded = TunnelSettingsFactory.protectedExclusions(
-        excluded,
-        routesIPv6: gotRoutesIPv6,
-        dnsServers: extraProtectedDNS
-      )
-        + (effectiveKeepDiscovery ? [] : TunnelSettingsFactory.discoveryRoutes)
-        + (hideVPNIcon ? TunnelSettingsFactory.hideVPNIconRoutes : [])
-      XCTAssertEqual(factoryExcluded, wantPreviewExcluded, "\(name): protectedExclusions mismatch")
+      XCTAssertEqual(factoryPlan?.preview?.excluded, wantPreviewExcluded, "\(name): TunnelSettingsFactory exclusions mismatch")
 
       if platform == "ios" {
         var settings = IOSTunnelSettings()

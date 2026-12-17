@@ -11,11 +11,6 @@ enum TunnelSettingsFactory {
   /// The tunnel's own address ranges, as `make` sets them: a connection from them runs through it.
   static let tunnelPrefixes = ["192.0.2.0/30", "2001:db8::/126"]
 
-  /// What a custom route list always carries: the tunnel's DNS addresses (198.18.0.1 is inside the
-  /// first range) and the ranges FakeDNS answers from. Without them no name resolves, or every name
-  /// resolves to an address that leaves by the physical network.
-  static let requiredRoutes = ["198.18.0.0/15", "fc00::/18", "2001:2::1/128"]
-
   /// Extracts built-in discovery and hide-VPN-icon route groups when callers pre-append them to a
   /// user exclusion list, keeping up to 64 user exclusions within Rust's `MAX_ROUTE_ENTRIES` cap.
   private static func splitBuiltins(from excluded: [String]) -> (user: [String], keepDiscovery: Bool, hideVPNIcon: Bool) {
@@ -62,34 +57,6 @@ enum TunnelSettingsFactory {
       return included
     }
     return preview.includeAll ? planned.canonicalIncluded : preview.included
-  }
-
-  /// Subtracts required tunnel DNS and FakeDNS prefixes from user `excludedRoutes` so exclusions
-  /// (such as `fc00::/7` or `198.18.0.0/15`) cannot carve tunnel DNS or FakeDNS out of the VPN.
-  static func protectedExclusions(_ exclusions: [String], routesIPv6: Bool, dnsServers: [String] = []) -> [String] {
-    guard !exclusions.isEmpty else { return [] }
-    guard let planned = DomainBridge.routePlan(
-      includedRoutes: routesIPv6 ? ["0.0.0.0/0", "::/0"] : ["0.0.0.0/0"],
-      excludedRoutes: exclusions,
-      keepDiscovery: true,
-      extraProtectedDNS: dnsServers
-    ), planned.ok, let preview = planned.preview else {
-      return exclusions
-    }
-    return preview.excluded
-  }
-
-  /// Whether subtracting `excluded` from `included` (or the dual-stack defaults when `included`
-  /// is empty) leaves at least one effective user route.
-  static func hasEffectiveUserRoutes(included: [String], excluded: [String]) -> Bool {
-    let base = included.isEmpty ? ["0.0.0.0/0", "::/0"] : included
-    let split = splitBuiltins(from: excluded)
-    return DomainBridge.routePlan(
-      includedRoutes: base,
-      excludedRoutes: split.user,
-      hideVPNIcon: split.hideVPNIcon,
-      keepDiscovery: split.keepDiscovery
-    )?.hasEffectiveRoutes == true
   }
 
   static func make(plan: TunnelPlan, excludedEndpointAddresses: [String], keepDiscovery: Bool = false) throws -> NEPacketTunnelNetworkSettings {

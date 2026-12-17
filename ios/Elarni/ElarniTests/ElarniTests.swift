@@ -789,10 +789,9 @@ final class ElarniTests: XCTestCase {
     XCTAssertNil(ipv4Only.ipv6Settings)
     XCTAssertEqual(ipv4Only.dnsSettings?.servers, ["1.1.1.1"])
     XCTAssertEqual(ipv4Only.ipv4Settings?.includedRoutes?.map(\.destinationAddress), ["10.0.0.0", "198.18.0.0"])
-    XCTAssertTrue(
-      TunnelSettingsFactory.protectedExclusions(["2606:4700::/32"], routesIPv6: false, dnsServers: ["2606:4700:4700::1111"])
-        .contains("2606:4700::/32")
-    )
+    XCTAssertTrue(DomainBridge.routePlan(
+      includedRoutes: ["10.0.0.0/8"], excludedRoutes: ["1.0.0.0/8", "2606:4700::/32"], extraProtectedDNS: ["1.1.1.1", "2606:4700:4700::1111"]
+    )?.preview?.excluded.contains("2606:4700::/32") == true)
 
     // 3. keepDiscovery omits discovery routes while keeping custom included routes (without duplicating 198.18.0.0/15 under 0.0.0.0/0).
     let keepDiscovery = try TunnelSettingsFactory.make(
@@ -830,10 +829,9 @@ final class ElarniTests: XCTestCase {
     maxExclusions.excludedRoutes = (0..<64).map { "10.0.\($0).0/24" }
     maxExclusions.hideVPNIcon = true
     XCTAssertNoThrow(try maxExclusions.validate())
-    XCTAssertTrue(TunnelSettingsFactory.hasEffectiveUserRoutes(
-      included: maxExclusions.includedRoutes,
-      excluded: maxExclusions.effectiveExcludedRoutes
-    ))
+    XCTAssertTrue(DomainBridge.routePlan(
+      includedRoutes: maxExclusions.includedRoutes, excludedRoutes: maxExclusions.excludedRoutes, hideVPNIcon: true
+    )?.hasEffectiveRoutes == true)
     XCTAssertEqual(
       TunnelSettingsFactory.dnsServers(includedRoutes: maxExclusions.includedRoutes, excludedRoutes: maxExclusions.effectiveExcludedRoutes),
       ["198.18.0.1", "2001:2::1"]
@@ -7038,9 +7036,11 @@ final class ElarniTests: XCTestCase {
   }
 
   func testNetworkPathGatewaysEmptyFallback() {
-    XCTAssertEqual(IOSAppModel.gatewaysText([]), "None")
-    let gateway = Network.NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
-    XCTAssertEqual(IOSAppModel.gatewaysText([gateway]), "\(gateway)")
+    let model = IOSAppModel(watchesNetworkPath: false)
+    model.applyPhysicalPath(IOSAppModel.PhysicalPathSnapshot(available: false, interfaces: []), monitorIndex: 0)
+    XCTAssertEqual(model.networkInfo["Gateways"], "None")
+    model.applyPhysicalPath(IOSAppModel.PhysicalPathSnapshot(available: true, interfaces: [], gateways: ["198.51.100.1", "192.0.2.1"]), monitorIndex: 0)
+    XCTAssertEqual(model.networkInfo["Gateways"], "192.0.2.1, 198.51.100.1")
   }
 
   // Catch-22 in ConnectionEditor switch auto-save:

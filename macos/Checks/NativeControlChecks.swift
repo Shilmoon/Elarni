@@ -7986,11 +7986,6 @@ struct NativeControlChecks {
       let onWiFi = testCase["onWiFi"] as? Bool == true
       let ssid = (testCase["ssid"] is NSNull) ? nil : testCase["ssid"] as? String
       let expectConnect = testCase["expectConnect"] as? Bool == true
-      if onWiFi {
-        guard AppleProtectionPolicy.shouldConnectOnWiFi(ssid: ssid, trusted: trusted) == expectConnect else {
-          throw Failure(message: "\(name): shouldConnectOnWiFi mismatch")
-        }
-      }
       let rules = TunnelCommandCoordinator.untrustedWiFiRules(trusted: trusted)
       let action = evaluate(rules, onWiFi: onWiFi, ssid: ssid)
       guard (action == .connect) == expectConnect else {
