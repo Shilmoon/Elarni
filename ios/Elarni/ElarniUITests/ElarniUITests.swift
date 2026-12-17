@@ -1149,6 +1149,47 @@ final class ElarniSettingsUITests: XCTestCase {
     XCTAssertTrue(killSwitch.label.contains("Standard"), killSwitch.label)
   }
 
+  /// PR 35B: Standard Direct warning on Routing tab and Recent connections screen in Troubleshooting.
+  @MainActor
+  func testRoutingStandardDirectWarningAndRecentConnections() throws {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", UUID().uuidString]
+    app.launch()
+    func element(_ id: String) -> XCUIElement { app.descendants(matching: .any)[id] }
+
+    importClipboard(app, text: "socks://127.0.0.1:1080#Fixture")
+    XCTAssertTrue(app.buttons["selectedServer"].waitForExistence(timeout: 15))
+    importClipboard(app, text: #"{"Name":"Direct rules","DirectSites":["domain:example.com"],"RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#)
+    XCTAssertTrue(app.buttons["routing.use"].waitForExistence(timeout: 15))
+    app.buttons["routing.use"].tap()
+    XCTAssertTrue(element("routing.chip.domain:example.com").waitForExistence(timeout: 10))
+
+    // Enable Standard kill switch in Settings › Apps & routes -> Routing shows Standard Direct warning.
+    app.tabBars.buttons["Settings"].tap()
+    settingsCategory(app, "Apps & routes")
+    let killSwitch = app.buttons["killSwitch"]
+    XCTAssertTrue(killSwitch.waitForExistence(timeout: 5))
+    killSwitch.tap()
+    menuChoice(app, "Standard", forward: true)
+    app.tabBars.buttons["Routing"].tap()
+    XCTAssertTrue(element("routing.standardDirectWarning").waitForExistence(timeout: 10))
+    XCTAssertFalse(element("routing.strictWarning").exists)
+
+    // Open Settings › System info › Troubleshooting › Recent connections.
+    app.tabBars.buttons["Settings"].tap()
+    app.navigationBars["Apps & routes"].buttons["Settings"].tap()
+    settingsCategory(app, "System info")
+    let troubleshoot = app.buttons["Troubleshooting"]
+    reveal(troubleshoot, in: app)
+    troubleshoot.tap()
+    XCTAssertTrue(app.navigationBars["Troubleshooting"].waitForExistence(timeout: 5))
+    let recent = app.buttons["support.recentConnections"]
+    reveal(recent, in: app)
+    recent.tap()
+    XCTAssertTrue(app.navigationBars["Recent connections"].waitForExistence(timeout: 10))
+  }
+
   @MainActor
   func testDesktopSettingsCategoriesAndQRImagePlacement() throws {
     executionTimeAllowance = 600

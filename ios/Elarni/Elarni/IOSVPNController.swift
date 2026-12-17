@@ -27,6 +27,8 @@ final class IOSVPNController {
   @ObservationIgnored var untrustedWiFiArmed: () -> Bool = { false }
   /// Called when VPN status changes so the app model can flush or clear pending live updates.
   @ObservationIgnored var onStatusChange: (() -> Void)?
+  /// Called after `refreshProvider()` updates `provider` so the model can reconcile active-vs-pending revision banners.
+  @ObservationIgnored var onProviderRefreshed: (() -> Void)?
   /// Invoked after `persist()` saves a plan so the model can stop treating its digest as rolled back.
   @ObservationIgnored var onPersistedPlan: ((Data) -> Void)?
   /// Injectable preference loader so tests can exercise duplicate-manager load and repair without OS VPN preferences.
@@ -342,6 +344,7 @@ final class IOSVPNController {
     do { provider = try await message(Data("state".utf8), timeout: 5) }
     catch { provider = [:]; noTrafficSince = nil; throw error }
     noTrafficSince = noTraffic ? noTrafficSince ?? Date() : nil
+    onProviderRefreshed?()
   }
 
   /// The running extension's log after a line number; it also applies the level the app last chose.

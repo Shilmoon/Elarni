@@ -374,6 +374,7 @@ final class RoutingStore {
 #endif
   private var catalog: RoutingCatalog
   private(set) var currentRevision: UInt64 = 0
+  private(set) var persistedRoutingRevision: UInt64 = 0
   private let catalogURL: URL
   private let revisionsURL: URL
   var revisionsDirectory: URL { revisionsURL }
@@ -457,6 +458,7 @@ final class RoutingStore {
       try Self.validateCatalogSchema(decoded)
       catalog = decoded
       currentRevision = decoded.revision ?? 0
+      persistedRoutingRevision = decoded.routingMutationRevision ?? decoded.revision ?? 0
       // Assets/ is excluded from backup; after an iOS device restore, reconcile any missing asset
       // directories back to pending so plans are never published with dangling asset revisions.
       try reconcileAllMissingAssets()
@@ -487,6 +489,14 @@ final class RoutingStore {
 
   func setCoordinatedRevision(_ revision: UInt64) {
     currentRevision = max(currentRevision, revision)
+    if hasV2PolicyState || catalog.schemaVersion == 2 {
+      catalog.schemaVersion = 2
+      catalog.revision = currentRevision
+    }
+  }
+
+  func restoreCoordinatedRevision(_ revision: UInt64) {
+    currentRevision = revision
     if hasV2PolicyState || catalog.schemaVersion == 2 {
       catalog.schemaVersion = 2
       catalog.revision = currentRevision
@@ -944,9 +954,11 @@ final class RoutingStore {
       if hasV2PolicyState || catalog.schemaVersion == 2 {
         catalog.schemaVersion = 2
         catalog.revision = currentRevision
+        catalog.routingMutationRevision = currentRevision
       } else {
         catalog.schemaVersion = 1
         catalog.revision = nil
+        catalog.routingMutationRevision = nil
       }
       if persist { try save() }
     } catch {
@@ -1068,13 +1080,18 @@ final class RoutingStore {
     }
     if hasV2PolicyState || catalog.schemaVersion == 2 {
       catalog.schemaVersion = 2
+      catalog.routingMutationRevision = currentRevision
     }
   }
 
-  func persistCoordinatedRevision(_ revision: UInt64) throws {
+  func persistCoordinatedRevision(_ revision: UInt64, recordRoutingMutation: Bool = true) throws {
     let target = max(currentRevision, revision)
+    let priorMutationRev = catalog.routingMutationRevision ?? persistedRoutingRevision
     currentRevision = target
     if target > 0 { catalog.revision = target }
+    if hasV2PolicyState || catalog.schemaVersion == 2 {
+      catalog.routingMutationRevision = recordRoutingMutation ? target : priorMutationRev
+    }
     try save(notifyRevision: false)
   }
 
@@ -1083,9 +1100,11 @@ final class RoutingStore {
     if hasV2PolicyState || catalog.schemaVersion == 2 {
       snapshot.schemaVersion = 2
       snapshot.revision = currentRevision
+      snapshot.routingMutationRevision = catalog.routingMutationRevision ?? currentRevision
     } else {
       snapshot.schemaVersion = 1
       snapshot.revision = currentRevision > 0 ? currentRevision : catalog.revision
+      snapshot.routingMutationRevision = nil
       snapshot.policyGroups = nil
       snapshot.policyBindings = nil
     }
@@ -1233,6 +1252,9 @@ final class RoutingStore {
     catalog.policyGroups = policyGroups.isEmpty ? nil : policyGroups
     catalog.policyBindings = bindings.isEmpty ? nil : bindings
     currentRevision = revision
+    if hasV2PolicyState || catalog.schemaVersion == 2 {
+      catalog.routingMutationRevision = revision
+    }
     return try checkpoint()
   }
 
@@ -2838,12 +2860,16 @@ final class RoutingStore {
     let priorBytes = try? Data(contentsOf: catalogURL)
     let priorSchema = catalog.schemaVersion
     let priorRev = catalog.revision
+    let priorMutationRev = catalog.routingMutationRevision
+    let priorPersisted = persistedRoutingRevision
     let snapshot = preparedForPersistence()
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
     try encoder.encode(snapshot).write(to: catalogURL, options: [.atomic])
     catalog.schemaVersion = snapshot.schemaVersion
     catalog.revision = snapshot.revision
+    catalog.routingMutationRevision = snapshot.routingMutationRevision
+    persistedRoutingRevision = snapshot.routingMutationRevision ?? snapshot.revision ?? 0
     if notifyRevision {
       do {
         try onRevisionCommitted?(currentRevision)
@@ -2855,6 +2881,8 @@ final class RoutingStore {
         }
         catalog.schemaVersion = priorSchema
         catalog.revision = priorRev
+        catalog.routingMutationRevision = priorMutationRev
+        persistedRoutingRevision = priorPersisted
         throw error
       }
     }
@@ -3361,6 +3389,7 @@ enum RoutingDomainDecoder {
 private struct RoutingCatalog: Codable {
   var schemaVersion: Int
   var revision: UInt64?
+  var routingMutationRevision: UInt64?
   var profiles: [RoutingRecord]
   var assignments: [String: String]
   var publishedRevision: String?
@@ -3371,10 +3400,11 @@ private struct RoutingCatalog: Codable {
 
   init(schemaVersion: Int, profiles: [RoutingRecord], assignments: [String: String],
        publishedRevision: String? = nil, manualAssignments: [String]? = nil,
-       revision: UInt64? = nil, policyGroups: [PolicyGroup]? = nil,
-       policyBindings: [TrackedPolicyBinding]? = nil) {
+       revision: UInt64? = nil, routingMutationRevision: UInt64? = nil,
+       policyGroups: [PolicyGroup]? = nil, policyBindings: [TrackedPolicyBinding]? = nil) {
     self.schemaVersion = schemaVersion
     self.revision = revision
+    self.routingMutationRevision = routingMutationRevision
     self.profiles = profiles
     self.assignments = assignments
     self.publishedRevision = publishedRevision
@@ -3393,6 +3423,7 @@ private struct RoutingCatalog: Codable {
       throw RoutingStoreError.invalidCatalog
     }
     revision = try container.decodeIfPresent(UInt64.self, forKey: .revision)
+    routingMutationRevision = try container.decodeIfPresent(UInt64.self, forKey: .routingMutationRevision)
     var decoded = try container.decode([RoutingRecord].self, forKey: .profiles)
     for index in decoded.indices {
       decoded[index].reductionStatus = RoutingStore.normalizeReductionStatus(decoded[index].reductionStatus)

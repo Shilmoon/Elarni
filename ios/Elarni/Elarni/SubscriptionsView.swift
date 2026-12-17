@@ -50,6 +50,8 @@ struct SubscriptionDetailView: View {
   @State private var renaming = false
   @State private var name = ""
   @State private var deleting = false
+  @State private var deleteSubRevision: UInt64 = 0
+  @State private var deleteSubImpact: (snapshot: PolicyEditingSnapshot, impact: PolicyImpactPreview, source: ServerSubscription)?
   @State private var share: SharedText?
   @State private var pickingShare = false
   @State private var search = ""
@@ -63,6 +65,8 @@ struct SubscriptionDetailView: View {
   @State private var selecting = false
   @State private var chosen = Set<String>()
   @State private var removingChosen = false
+  @State private var removeChosenRevision: UInt64 = 0
+  @State private var removeChosenImpact: (snapshot: PolicyEditingSnapshot, impact: PolicyImpactPreview, nodes: [ServerNode])?
   static func actionTitle(_ action: String) -> String {
     switch action {
     case "support": String(localized: "Support")
@@ -186,7 +190,9 @@ struct SubscriptionDetailView: View {
             if source.local { pickingShare = true; return }
             do { share = SharedText(title: source.name, text: try model.share(id: source.id, subscription: true)) } catch { model.show(error) }
           }
-          AppActionRow(source.local ? String(localized: "Delete group") : String(localized: "Delete subscription"), systemImage: "trash", role: .destructive) { deleting = true }
+          AppActionRow(source.local ? String(localized: "Delete group") : String(localized: "Delete subscription"), systemImage: "trash", role: .destructive) {
+            beginDeleteSubscription(source)
+          }
         }.disabled(model.busy)
         Section {
           let visible = source.nodes.filter { $0.matches(search, provider: source.name) }
@@ -201,7 +207,9 @@ struct SubscriptionDetailView: View {
               let now = Date()
               chosen.formUnion(visible.filter { $0.id != model.selectedID && model.probes[$0.id]?.unreachable(for: $0, now: now) == true }.map(\.id))
             }
-            AppActionRow(source.local ? String(localized: "Delete \(servers(chosenCount))") : String(localized: "Hide \(servers(chosenCount))"), systemImage: source.local ? "trash" : "eye.slash", role: .destructive) { removingChosen = true }
+            AppActionRow(source.local ? String(localized: "Delete \(servers(chosenCount))") : String(localized: "Hide \(servers(chosenCount))"), systemImage: source.local ? "trash" : "eye.slash", role: .destructive) {
+              beginRemoveChosen(source)
+            }
               .disabled(model.busy || chosenCount == 0 || chosenCount >= source.nodes.count)
           } else if model.testingIDs.isEmpty {
             AppActionRow("Test servers", systemImage: "waveform.path.ecg") { model.testServers(visible) }.disabled(model.busy || model.vpn.active || visible.isEmpty)
@@ -278,7 +286,8 @@ struct SubscriptionDetailView: View {
       Button(source?.local == true ? String(localized: "Delete") : String(localized: "Hide"), role: .destructive) {
         guard let source else { return }
         let values = source.nodes.filter { chosen.contains($0.id) }
-        model.launch { try model.deleteNodes(values); selecting = false; chosen = [] }
+        let expected = removeChosenRevision
+        model.launch { try await model.deleteNodesWithResolution(values, expectedRevision: expected, resolution: nil); selecting = false; chosen = [] }
       }
     } message: {
       Text(source?.local == true ? String(localized: "They are removed from \(source?.name ?? String(localized: "this group")).") : String(localized: "They stay hidden after refreshes. Show them again from Hidden servers."))
@@ -287,10 +296,99 @@ struct SubscriptionDetailView: View {
       ForEach(source?.hiddenNodes ?? []) { hidden in Button(hidden.name) { model.launch { try model.showNode(id: hidden.id) } } }
     } message: { Text("Choose a server to show again.") }
     .confirmationDialog(source?.local == true ? String(localized: "Delete this group and its servers?") : String(localized: "Delete this subscription and its servers?"), isPresented: $deleting, titleVisibility: .visible) {
-      Button(source?.local == true ? String(localized: "Delete group") : String(localized: "Delete subscription"), role: .destructive) { if let source { model.launch { try await model.delete(source); dismiss() } } }
+      Button(source?.local == true ? String(localized: "Delete group") : String(localized: "Delete subscription"), role: .destructive) {
+        if let source {
+          let expected = deleteSubRevision
+          model.launch { try await model.deleteSubscriptionWithResolution(source, expectedRevision: expected, resolution: nil); dismiss() }
+        }
+      }
     } message: { Text(source?.local == true ? String(localized: "If it contains the selected server, the VPN will disconnect.") : String(localized: "If it contains the selected server, the VPN will disconnect. Provider routing owned by this subscription is removed too.")) }
+    .sheet(isPresented: Binding(get: { deleteSubImpact != nil }, set: { if !$0 { deleteSubImpact = nil } })) {
+      if let pending = deleteSubImpact {
+        let excluded = Set(pending.source.nodes.map { PolicyServerRef(subscriptionId: pending.source.id, nodeId: $0.id) })
+        PolicyImpactSheet(
+          title: String(localized: "Delete \(pending.source.name)?"),
+          subjectDescription: String(localized: "Servers in this subscription are used by the routing rules or server groups below."),
+          impact: pending.impact,
+          snapshot: pending.snapshot,
+          excludedServers: excluded,
+          excludedGroupIDs: [],
+          allowGroupTargetReplacement: false
+        ) { expectedRevision, resolution in
+          try await model.deleteSubscriptionWithResolution(pending.source, expectedRevision: expectedRevision, resolution: resolution)
+          deleteSubImpact = nil
+          dismiss()
+        } reloadImpact: {
+          let fresh = model.policyEditingSnapshot()
+          return (fresh, try model.previewPolicyImpact(mutations: [.removeSubscription(pending.source.id)]))
+        }
+      }
+    }
+    .sheet(isPresented: Binding(get: { removeChosenImpact != nil }, set: { if !$0 { removeChosenImpact = nil } })) {
+      if let pending = removeChosenImpact {
+        let excluded = Set(pending.nodes.map { PolicyServerRef(subscriptionId: $0.subscriptionID, nodeId: $0.id) })
+        let isLocal = source?.local == true
+        PolicyImpactSheet(
+          title: isLocal ? String(localized: "Delete \(servers(pending.nodes.count))?") : String(localized: "Hide \(servers(pending.nodes.count))?"),
+          subjectDescription: String(localized: "One or more selected servers are used by the routing rules or server groups below."),
+          impact: pending.impact,
+          snapshot: pending.snapshot,
+          excludedServers: excluded,
+          excludedGroupIDs: [],
+          allowGroupTargetReplacement: false
+        ) { expectedRevision, resolution in
+          try await model.deleteNodesWithResolution(pending.nodes, expectedRevision: expectedRevision, resolution: resolution)
+          removeChosenImpact = nil
+          selecting = false
+          chosen = []
+        } reloadImpact: {
+          let fresh = model.policyEditingSnapshot()
+          let mutations: [PolicyCatalogMutation] = pending.nodes.map { node in
+            let ref = PolicyServerRef(subscriptionId: node.subscriptionID, nodeId: node.id)
+            return isLocal ? .deleteServer(ref) : .hideServer(ref)
+          }
+          return (fresh, try model.previewPolicyImpact(mutations: mutations))
+        }
+      }
+    }
     .sheet(item: $share) { ShareView(item: $0) }
     .sheet(isPresented: $pickingShare) { if let source { ShareServersView(source: source) } }
+  }
+
+  private func beginDeleteSubscription(_ source: ServerSubscription) {
+    let snap = model.policyEditingSnapshot()
+    do {
+      let impact = try model.previewPolicyImpact(mutations: [.removeSubscription(source.id)])
+      if impact.hasImpact {
+        deleteSubImpact = (snap, impact, source)
+      } else {
+        deleteSubRevision = impact.revision
+        deleting = true
+      }
+    } catch {
+      model.show(error)
+    }
+  }
+
+  private func beginRemoveChosen(_ source: ServerSubscription) {
+    let values = source.nodes.filter { chosen.contains($0.id) }
+    guard !values.isEmpty else { return }
+    let snap = model.policyEditingSnapshot()
+    let mutations: [PolicyCatalogMutation] = values.map { node in
+      let ref = PolicyServerRef(subscriptionId: node.subscriptionID, nodeId: node.id)
+      return source.local ? .deleteServer(ref) : .hideServer(ref)
+    }
+    do {
+      let impact = try model.previewPolicyImpact(mutations: mutations)
+      if impact.hasImpact {
+        removeChosenImpact = (snap, impact, values)
+      } else {
+        removeChosenRevision = impact.revision
+        removingChosen = true
+      }
+    } catch {
+      model.show(error)
+    }
   }
 }
 
@@ -301,6 +399,8 @@ private struct SubscriptionMenu: ViewModifier {
   @State private var renaming = false
   @State private var name = ""
   @State private var deleting = false
+  @State private var deleteRevision: UInt64 = 0
+  @State private var deleteImpact: (snapshot: PolicyEditingSnapshot, impact: PolicyImpactPreview)?
   @State private var share: SharedText?
   @State private var pickingShare = false
   func body(content: Content) -> some View {
@@ -319,7 +419,14 @@ private struct SubscriptionMenu: ViewModifier {
             if source.local { pickingShare = true; return }
             do { share = SharedText(title: source.name, text: try model.share(id: source.id, subscription: true)) } catch { model.show(error) }
           }
-          Button(source.local ? String(localized: "Delete group") : String(localized: "Delete subscription"), systemImage: "trash", role: .destructive) { deleting = true }.foregroundStyle(AppPalette.danger)
+          Button(source.local ? String(localized: "Delete group") : String(localized: "Delete subscription"), systemImage: "trash", role: .destructive) {
+            let snap = model.policyEditingSnapshot()
+            do {
+              let impact = try model.previewPolicyImpact(mutations: [.removeSubscription(source.id)])
+              if impact.hasImpact { deleteImpact = (snap, impact) }
+              else { deleteRevision = impact.revision; deleting = true }
+            } catch { model.show(error) }
+          }.foregroundStyle(AppPalette.danger)
         }.disabled(model.busy)
       }
       .alert(source.local ? String(localized: "Rename group") : String(localized: "Rename subscription"), isPresented: $renaming) {
@@ -328,8 +435,31 @@ private struct SubscriptionMenu: ViewModifier {
         Button("Cancel", role: .cancel) {}
       }
       .confirmationDialog(source.local ? String(localized: "Delete this group and its servers?") : String(localized: "Delete this subscription and its servers?"), isPresented: $deleting, titleVisibility: .visible) {
-        Button(source.local ? String(localized: "Delete group") : String(localized: "Delete subscription"), role: .destructive) { model.launch { try await model.delete(source) } }
+        Button(source.local ? String(localized: "Delete group") : String(localized: "Delete subscription"), role: .destructive) {
+          let expected = deleteRevision
+          model.launch { try await model.deleteSubscriptionWithResolution(source, expectedRevision: expected, resolution: nil) }
+        }
       } message: { Text(source.local ? String(localized: "If it contains the selected server, the VPN will disconnect.") : String(localized: "If it contains the selected server, the VPN will disconnect. Provider routing owned by this subscription is removed too.")) }
+      .sheet(isPresented: Binding(get: { deleteImpact != nil }, set: { if !$0 { deleteImpact = nil } })) {
+        if let pending = deleteImpact {
+          let excluded = Set(source.nodes.map { PolicyServerRef(subscriptionId: source.id, nodeId: $0.id) })
+          PolicyImpactSheet(
+            title: String(localized: "Delete \(source.name)?"),
+            subjectDescription: String(localized: "Servers in this subscription are used by the routing rules or server groups below."),
+            impact: pending.impact,
+            snapshot: pending.snapshot,
+            excludedServers: excluded,
+            excludedGroupIDs: [],
+            allowGroupTargetReplacement: false
+          ) { expectedRevision, resolution in
+            try await model.deleteSubscriptionWithResolution(source, expectedRevision: expectedRevision, resolution: resolution)
+            deleteImpact = nil
+          } reloadImpact: {
+            let fresh = model.policyEditingSnapshot()
+            return (fresh, try model.previewPolicyImpact(mutations: [.removeSubscription(source.id)]))
+          }
+        }
+      }
       .sheet(item: $share) { ShareView(item: $0) }
       .sheet(isPresented: $pickingShare) { ShareServersView(source: source) }
   }
