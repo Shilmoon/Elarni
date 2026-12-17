@@ -45,14 +45,30 @@ type Health struct {
 	gaveUp atomic.Pointer[givenUp]
 
 	mu sync.Mutex
-	// The dials in flight, by the time each began, and the open connections; none of a probe.
-	dialing map[uint64]int64
+	// The dials in flight and the open connections; none of a probe.
+	dialing map[uint64]dialInFlight
 	next    uint64
 	open    map[*watched]struct{}
 	// The dials that failed in a row, and when the first of them failed.
 	failures int
 	failedAt int64
 }
+
+// dialInFlight is a dial in flight: when it began, and what ends it.
+type dialInFlight struct {
+	began  int64
+	cancel context.CancelFunc
+}
+
+// errGivenUp ends a dial the failover gave up (closeStalledCutoff). It is a timeout, which the
+// retry of a dial (common/retry) does not repeat: the server it waited for was left.
+var errGivenUp error = givenUpError{}
+
+type givenUpError struct{}
+
+func (givenUpError) Error() string   { return "the failover left the server this dial waited for" }
+func (givenUpError) Timeout() bool   { return true }
+func (givenUpError) Temporary() bool { return false }
 
 // givenUp is a wait that was given up: when it began and how long it lasted, in nanoseconds.
 type givenUp struct{ asked, waited int64 }
@@ -132,8 +148,8 @@ func (h *Health) View(after time.Time) HealthView {
 		}
 	}
 	h.mu.Lock()
-	for _, began := range h.dialing {
-		oldest(began)
+	for _, dial := range h.dialing {
+		oldest(dial.began)
 	}
 	for connection := range h.open {
 		if waiting := connection.waitingTicks(); waiting != 0 {
@@ -150,20 +166,31 @@ func (h *Health) View(after time.Time) HealthView {
 }
 
 // CloseStalled closes the open connections that wait for an answer since before since and, with
-// idle set, those that received nothing since. It returns how many.
+// idle set, those that received nothing since, and ends the dials in flight since before since.
+// It returns how many.
 func (h *Health) CloseStalled(since time.Time, idle bool) int {
 	return h.closeStalledCutoff(healthTicks(since), idle)
 }
 
 // CloseStalledOlderThan closes open connections waiting or idle longer than olderThan relative
-// to now, keeping the comparison on the monotonic clock even when now-olderThan precedes boot.
+// to now, and ends the dials in flight that long, keeping the comparison on the monotonic clock
+// even when now-olderThan precedes boot.
 func (h *Health) CloseStalledOlderThan(now time.Time, olderThan time.Duration, idle bool) int {
 	return h.closeStalledCutoff(healthTicks(now)-int64(olderThan), idle)
 }
 
 func (h *Health) closeStalledCutoff(cutoff int64, idle bool) int {
 	var stalled []*watched
+	var dials []context.CancelFunc
 	h.mu.Lock()
+	// Out of the account here, so a dial that connects meanwhile is ended by its Dial (dialEnded),
+	// and one that connected before is not reached.
+	for name, dial := range h.dialing {
+		if dial.began < cutoff {
+			delete(h.dialing, name)
+			dials = append(dials, dial.cancel)
+		}
+	}
 	for connection := range h.open {
 		waiting := connection.waitingTicks()
 		heard := connection.heard.Load()
@@ -177,7 +204,10 @@ func (h *Health) closeStalledCutoff(cutoff int64, idle bool) int {
 		connection.closed()
 		_ = connection.connection.Close()
 	}
-	return len(stalled)
+	for _, cancel := range dials {
+		cancel()
+	}
+	return len(stalled) + len(dials)
 }
 
 // left notes a wait that was given up, under mu.
@@ -187,28 +217,33 @@ func (h *Health) left(began int64) {
 	}
 }
 
-// dialBegan puts a dial among the ones in flight and returns its name there; 0 for a probe's,
-// which is not put there.
-func (h *Health) dialBegan(probe bool) uint64 {
+// dialBegan puts a dial among the ones in flight, with what ends it, and returns its name there;
+// 0 for a probe's, which is not put there.
+func (h *Health) dialBegan(probe bool, cancel context.CancelFunc) uint64 {
 	if probe {
 		return 0
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.dialing == nil {
-		h.dialing = map[uint64]int64{}
+		h.dialing = map[uint64]dialInFlight{}
 	}
 	h.next++
-	h.dialing[h.next] = healthNow()
+	h.dialing[h.next] = dialInFlight{began: healthNow(), cancel: cancel}
 	return h.next
 }
 
 // dialEnded takes a dial out of the ones in flight. said is false for a dial its own connection
-// gave up, which says nothing about the server but how long it was waited for.
-func (h *Health) dialEnded(dial uint64, said, connected bool) {
+// gave up, which says nothing about the server but how long it was waited for. It reports false
+// for a dial the failover gave up meanwhile (closeStalledCutoff), which says nothing either.
+func (h *Health) dialEnded(dial uint64, said, connected bool) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	began := h.dialing[dial] // 0 for a probe's
+	inFlight, found := h.dialing[dial]
+	if dial != 0 && !found {
+		return false
+	}
+	began := inFlight.began // 0 for a probe's
 	delete(h.dialing, dial)
 	switch {
 	case !said:
@@ -223,13 +258,15 @@ func (h *Health) dialEnded(dial uint64, said, connected bool) {
 		}
 		h.failures++
 	}
+	return true
 }
 
 // watch counts a connection's bytes into the account, and into the handler's own counters after
 // it. The result is the type the raw copy of proxy.CopyRawConnIfExist looks through, with its
 // counters. For a probe, the physical connection is also bound to ctx so an expiring probe closes
-// a stalled outbound handshake (such as an HTTP CONNECT that never replies).
-func (h *Health) watch(ctx context.Context, connection stat.Connection, downlink, uplink stats.Counter, probe bool) stat.Connection {
+// a stalled outbound handshake (such as an HTTP CONNECT that never replies). ended, when set, is
+// called once the connection is closed.
+func (h *Health) watch(ctx context.Context, connection stat.Connection, downlink, uplink stats.Counter, probe bool, ended func()) stat.Connection {
 	state := &watched{health: h, connection: connection, probe: probe}
 	state.heard.Store(healthNow())
 	var release func() bool
@@ -253,6 +290,9 @@ func (h *Health) watch(ctx context.Context, connection stat.Connection, downlink
 			}
 			if !probe {
 				state.closed()
+			}
+			if ended != nil {
+				ended()
 			}
 		},
 	}
