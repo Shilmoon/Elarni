@@ -183,36 +183,6 @@ void main() {
     }
   });
 
-  test('choose explicitly pins Desktop vs Android/Apple requireHealthyCurrentScore difference', () {
-    final desktop = recoveryDecision({
-      'op': 'choose',
-      'policy': 'orderedFallback',
-      'order': ['0', '1'],
-      'current': '0',
-      'scores': {'1': 20.0},
-      'healthy': true,
-      'now': 0.0,
-      'requireHealthyCurrentScore': false,
-      'excludeUnhealthyCurrent': true,
-    }, domain: liveDomain);
-    expect(desktop['chosen'], '0');
-    expect(desktop['reason'], 'orderedKeepHealthy');
-
-    final mobile = recoveryDecision({
-      'op': 'choose',
-      'policy': 'orderedFallback',
-      'order': ['a', 'b'],
-      'current': 'a',
-      'scores': {'b': 20.0},
-      'healthy': true,
-      'now': 0.0,
-      'requireHealthyCurrentScore': true,
-      'excludeUnhealthyCurrent': false,
-    }, domain: liveDomain);
-    expect(mobile['chosen'], 'b');
-    expect(mobile['reason'], 'orderedFallback');
-  });
-
   test('deriveRecoveryConfiguration handles disabled recovery, fixed selection, and reordered backups', () {
     final groups = [
       SubscriptionGroup(

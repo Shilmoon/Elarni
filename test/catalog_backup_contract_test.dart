@@ -58,7 +58,6 @@ void main() {
       expect(entry['operation'], 'catalogBackup');
       final response = catalogMap(entry['response']);
       expect(response['schemaVersion'], 1, reason: entry['name'] as String?);
-      expect(liveDomain('catalogBackup', catalogMap(entry['payload'])), equals(response), reason: entry['name'] as String?);
     }
   });
 

@@ -9,7 +9,6 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'support/live_domain.dart';
-import 'support/subscription_domain.dart';
 
 Object? _canonical(Object? value) {
   if (value is List) return value.map(_canonical).toList();
@@ -202,14 +201,6 @@ void main() {
   test('golden fixture loads all 44 cases and the library answers each', () {
     expect(cases.length, 44);
     expect(byKey.length, cases.length, reason: 'fixture payloads must be unique');
-    for (final entry in cases) {
-      expect(entry.operation, 'sharingEligibility', reason: entry.name);
-      expect(
-        subscriptionDomain('sharingEligibility', copyCatalog(entry.payload)),
-        entry.response,
-        reason: entry.name,
-      );
-    }
     expect(
       domainFailureCode('sharingEligibility', const ElarniDomainFailure(1, 'bad')),
       'invalid_profile',

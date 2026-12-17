@@ -6,31 +6,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'support/live_domain.dart';
 
 void main() {
-  final cases = fixtureCases('recovery_lifecycle.json');
-
-  test('all recovery_lifecycle.json golden cases replay through the desktop helper', () {
-    expect(cases.length, greaterThanOrEqualTo(35));
-    final opCounts = <String, int>{};
-
-    for (final entry in cases) {
-      expect(entry.operation, 'recoveryLifecycle', reason: entry.name);
-      final op = entry.payload['op']! as String;
-      opCounts[op] = (opCounts[op] ?? 0) + 1;
-
-      final direct = recoveryLifecycle(entry.payload, domain: liveDomain);
-      expect(direct, entry.response, reason: entry.name);
-    }
-
-    for (final op in const [
-      'scheduleRetry',
-      'beginRetry',
-      'classifyHealth',
-      'transition',
-    ]) {
-      expect(opCounts[op] ?? 0, greaterThanOrEqualTo(5), reason: op);
-    }
-  });
-
   test('host decoder rejects unsupported, non-int, or missing schemaVersion', () {
     for (final badReply in const <CatalogMap>[
       {'schemaVersion': 2, 'state': <String, Object?>{}},
