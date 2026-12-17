@@ -1517,6 +1517,9 @@ final class IOSAppModel {
     try FileManager.default.createDirectory(at: revisionsDir, withIntermediateDirectories: true)
 
     let primaryOutbound = try store.outbound(nodeID: nodeID)
+    guard !TunnelPlan.containsProcessRules(in: primaryOutbound) else {
+      throw IOSAppError.unsupportedProcessRouting
+    }
     let primaryOutboundBytes = try JSONSerialization.data(withJSONObject: primaryOutbound, options: [.sortedKeys]).count
     let groupsByID = Dictionary(uniqueKeysWithValues: store.routing.policyGroupsSnapshot().map { ($0.id, $0) })
     let routingSnapshot = store.routing.snapshot()
@@ -1543,6 +1546,9 @@ final class IOSAppModel {
       }
       let refKey = try store.outboundRef(nodeID: serverRef.nodeId)
       let outbound = try store.outbound(nodeID: serverRef.nodeId)
+      guard !TunnelPlan.containsProcessRules(in: outbound) else {
+        throw IOSAppError.unsupportedProcessRouting
+      }
       guard !SubscriptionStore.outboundDialsThrough(outbound) else {
         throw IOSAppError.invalidSettings
       }
@@ -1761,6 +1767,10 @@ final class IOSAppModel {
           continue
         }
         let backupBytes = try JSONSerialization.data(withJSONObject: backupOutbound, options: [.sortedKeys]).count
+        // Reject iOS process rules on every backup (policy or legacy, with or without a routing revision).
+        guard !TunnelPlan.containsProcessRules(in: backupOutbound) else {
+          throw IOSAppError.unsupportedProcessRouting
+        }
         backupServerInputs.append((key: backupRef, bytes: backupBytes))
         let backupHasPolicy = store.routing.assignedProfilePolicy(subscriptionID: backupSubID) != nil
         if backupSubID == sourceSubscriptionID {
@@ -1787,16 +1797,28 @@ final class IOSAppModel {
           if let pref = member.preferredIP { cand["preferredIp"] = pref }
           failoverCandidatePayloads.append(cand)
         } else {
+          var cand: [String: Any] = ["server": backupOutbound, "sameGeofiles": member.sameGeofiles]
           if let rev = member.routingRevision, let dig = member.routingDigest {
             let revURL = TunnelPlan.routeModelURL(revision: rev, container: rootDir)
             if let data = try? Data(contentsOf: revURL, options: [.mappedIfSafe]),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
               backupModelInputs.append((key: dig, bytes: data.count, sharesStorageWithPrimary: false))
-              var cand: [String: Any] = ["server": backupOutbound, "sameGeofiles": member.sameGeofiles, "routes": obj]
-              if let pref = member.preferredIP { cand["preferredIp"] = pref }
-              failoverCandidatePayloads.append(cand)
+              cand["routes"] = obj
+            } else {
+              backupModelInputs.append((key: nil, bytes: 0, sharesStorageWithPrimary: false))
             }
+          } else {
+            // Legacy backup without a routing revision still compiles with plain fallback routes in the extension.
+            backupModelInputs.append((key: nil, bytes: 0, sharesStorageWithPrimary: false))
+            cand["routes"] = [
+              "rules": [[String: Any]](),
+              "dnsServers": ["1.1.1.1"],
+              "staticHosts": [String: [String]](),
+              "fallbackAction": "proxy",
+            ]
           }
+          if let pref = member.preferredIP { cand["preferredIp"] = pref }
+          failoverCandidatePayloads.append(cand)
         }
         newMembers.append(member)
       }
@@ -1804,25 +1826,14 @@ final class IOSAppModel {
       updatedFailover = currentFailover
     }
 
-    let dependencyPayload: [String: Any] = [
-      "revision": store.coordinatedRevision,
-      "primarySecretRef": secretRef,
-      "primaryRoutingDigest": primaryV2.digest,
-      "servers": policyServers.map { [
-        "slot": $0.slot,
-        "secretRef": $0.secretRef,
-        "preferredIP": $0.preferredIP ?? "",
-        "configDigest": $0.configDigest ?? "",
-      ] as [String: Any] },
-      "groups": policyGroups.map { [
-        "slot": $0.slot,
-        "strategy": $0.strategy,
-        "members": $0.members,
-        "selected": $0.selected as Any? ?? NSNull(),
-      ] as [String: Any] },
-    ]
-    let catalogDigest = SHA256.hash(data: try JSONSerialization.data(withJSONObject: dependencyPayload, options: [.sortedKeys]))
-      .map { String(format: "%02x", $0) }.joined()
+    let catalogDigest = try TunnelPolicyRouting.canonicalCatalogDigest(
+      revision: store.coordinatedRevision,
+      primarySecretRef: secretRef,
+      primaryRoutingDigest: primaryV2.digest,
+      failover: updatedFailover,
+      servers: policyServers,
+      groups: policyGroups
+    )
     let policyRouting = TunnelPolicyRouting(
       version: TunnelPolicyRouting.supportedVersion,
       revision: store.coordinatedRevision,
@@ -1831,7 +1842,12 @@ final class IOSAppModel {
       groups: policyGroups
     )
     // Pre-allocation iOS policy topology and 768 KiB combined input budget checks.
-    try policyRouting.validate(primarySecretRef: secretRef, budget: budget)
+    try policyRouting.validate(
+      primarySecretRef: secretRef,
+      primaryRoutingDigest: primaryV2.digest,
+      failover: updatedFailover,
+      budget: budget
+    )
     let requiredBytes = try budget.validateCombinedInputBytes(
       primarySecretKey: secretRef,
       primarySecretBytes: primaryOutboundBytes,
@@ -1893,16 +1909,9 @@ final class IOSAppModel {
           let manifestObj = compiledReply["policyManifest"] as? [String: Any] else {
       throw IOSAppError.nativeFailure
     }
-    // Reject process rules strictly on iOS across primary and every backup rule set.
-    let primaryRules = (compiledObj["routing"] as? [String: Any])?["rules"] as? [[String: Any]] ?? []
-    guard !primaryRules.contains(where: { ($0["process"] as? [String])?.isEmpty == false }) else {
+    // Reject process rules strictly on iOS across primary and every backup rule set (string or array, any case).
+    guard !TunnelPlan.containsProcessRules(in: compiledObj) else {
       throw IOSAppError.unsupportedProcessRouting
-    }
-    for set in (compiledObj["elarniRuleSets"] as? [String: Any])?["sets"] as? [[String: Any]] ?? [] {
-      let setRules = (set["routing"] as? [String: Any])?["rules"] as? [[String: Any]] ?? []
-      guard !setRules.contains(where: { ($0["process"] as? [String])?.isEmpty == false }) else {
-        throw IOSAppError.unsupportedProcessRouting
-      }
     }
     // Check additional physical endpoints via Rust profileEndpoints before adding helpers.
     let epReply = try RoutingDomainDecoder.request("profileEndpoints", payload: [
@@ -1963,8 +1972,7 @@ final class IOSAppModel {
     let result = try RoutingDomainDecoder.request(request.operation, payload: request.payload)
     guard let json = result["configUtf8"] as? String,
           let compiled = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else { throw IOSAppError.nativeFailure }
-    let rules = (compiled["routing"] as? [String: Any])?["rules"] as? [[String: Any]] ?? []
-    guard !rules.contains(where: { ($0["process"] as? [String])?.isEmpty == false }) else { throw IOSAppError.unsupportedProcessRouting }
+    guard !TunnelPlan.containsProcessRules(in: compiled) else { throw IOSAppError.unsupportedProcessRouting }
     return compiled
   }
 

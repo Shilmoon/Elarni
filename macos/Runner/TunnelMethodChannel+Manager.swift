@@ -990,10 +990,10 @@ extension TunnelMethodChannel {
 
   private func routingRevisionsDirectory() throws -> URL {
     let base: URL
-    if let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.elarni.mac") {
-      base = container
-    } else if let logs = logsDirectory() {
+    if let logs = logsDirectory() {
       base = logs.deletingLastPathComponent()
+    } else if let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.elarni.mac") {
+      base = container
     } else {
       throw RoutingStoreError.sharedContainerUnavailable
     }
@@ -1183,9 +1183,10 @@ extension TunnelMethodChannel {
       updatedFailover = fo
     }
 
-    // Desktop topology and pre-allocation input bounds (32 servers / 16 groups / 16 members / 8 MiB).
+    // Desktop topology and pre-allocation bounds matching Rust `policy_budget.rs` & Plan §2.2
+    // (64 servers / 24 groups / 16 members / 256 additional physical endpoints / 1024 outbounds / 8 MiB).
     let uniqueExtra = Set(planServers.compactMap { $0["secretRef"] as? String }.filter { $0 != secretRef }).count
-    guard uniqueExtra <= 32, planGroups.count <= 16,
+    guard uniqueExtra <= 64, planGroups.count <= 24,
           planGroups.allSatisfy({ ($0["members"] as? [UInt32] ?? []).count <= 16 }),
           inputBytes <= maxBytes else {
       throw RunnerTunnelError.invalidSettings
@@ -1212,18 +1213,76 @@ extension TunnelMethodChannel {
       "runtime": runtime,
     ]
     if isProfile, let pref = settings.profilePreferredIP { compilePayload["preferredIp"] = pref }
-    let compiled = try Self.compiledConfig(isProfile ? "compileProfile" : "compileOutbound", compilePayload)
-    guard compiled.utf8.count <= maxBytes else { throw RunnerTunnelError.invalidSettings }
+    let compiledReply = try RoutingDomainDecoder.request(isProfile ? "compileProfile" : "compileOutbound", payload: compilePayload)
+    guard let compiled = compiledReply["configUtf8"] as? String,
+          let compiledObj = try JSONSerialization.jsonObject(with: Data(compiled.utf8)) as? [String: Any],
+          let manifestObj = compiledReply["policyManifest"] as? [String: Any] else {
+      throw RunnerTunnelError.invalidSettings
+    }
+    let outboundsCount = (compiledObj["outbounds"] as? [Any])?.count ?? 0
+    guard compiled.utf8.count <= maxBytes, outboundsCount <= 1_024 else {
+      throw RunnerTunnelError.invalidSettings
+    }
+    let epReply = try RoutingDomainDecoder.request("profileEndpoints", payload: [
+      "configUtf8": compiled,
+      "policyManifest": manifestObj,
+    ])
+    let additionalPhysical = (epReply["endpoints"] as? [[String: Any]] ?? []).filter { ep in
+      ep["physical"] as? Bool == true && (
+        ["policyFixed", "policyGroup"].contains(ep["ownerKind"] as? String ?? "")
+          || (ep["outboundTag"] as? String ?? "").hasPrefix("elarni-policy-")
+      )
+    }.count
+    guard additionalPhysical <= 256 else { throw RunnerTunnelError.invalidSettings }
 
+    // Canonical catalogDigest matching `TunnelPolicyRouting.canonicalCatalogDigest(...)` in TunnelPlan.swift.
+    let failoverServers = updatedFailover?["servers"] as? [String] ?? []
+    let failoverMembers = updatedFailover?["members"] as? [[String: Any]] ?? []
+    let failoverEntries: [[String: Any]] = failoverServers.enumerated().map { idx, ref in
+      let member = idx < failoverMembers.count ? failoverMembers[idx] : nil
+      return [
+        "secretRef": ref,
+        "routingDigest": member?["routingDigest"] as? String ?? "",
+        "routingVersion": (member?["routingVersion"] as? NSNumber)?.intValue ?? 0,
+        "preferredIP": member?["preferredIP"] as? String ?? "",
+      ]
+    }
+    let serverEntries: [[String: Any]] = planServers.map { srv in
+      [
+        "slot": srv["slot"] as Any,
+        "secretRef": srv["secretRef"] as? String ?? "",
+        "preferredIP": srv["preferredIP"] as? String ?? "",
+        "configDigest": srv["configDigest"] as? String ?? "",
+        "dnsHosts": srv["dnsHosts"] as? [String: [String]] ?? [:],
+      ]
+    }
+    let groupEntries: [[String: Any]] = planGroups.map { grp in
+      [
+        "slot": grp["slot"] as Any,
+        "strategy": grp["strategy"] as? String ?? "",
+        "members": grp["members"] as? [UInt32] ?? [],
+        "selected": grp["selected"] ?? NSNull(),
+      ]
+    }
     let depPayload: [String: Any] = [
+      "v": 1,
       "revision": store.coordinatedRevision,
       "primarySecretRef": secretRef,
       "primaryRoutingDigest": primaryV2.digest,
-      "servers": planServers,
-      "groups": planGroups,
+      "failover": failoverEntries,
+      "servers": serverEntries,
+      "groups": groupEntries,
     ]
-    let catalogDigest = SHA256.hash(data: try JSONSerialization.data(withJSONObject: depPayload, options: [.sortedKeys]))
-      .map { String(format: "%02x", $0) }.joined()
+    let catalogDigest = SHA256.hash(data: try JSONSerialization.data(
+      withJSONObject: depPayload,
+      options: [.sortedKeys, .withoutEscapingSlashes]
+    )).map { String(format: "%02x", $0) }.joined()
+
+    // Strip host-only manager settings so macOS v2 plans match `TunnelRuntimeSettings` cleanly.
+    var planSettings = try connectionPlanSettings(settings, store: store)
+    for hostOnly in ["disconnectOnSleep", "enforceRoutes", "includeAllNetworks", "onDemandEnabled", "socksPort"] {
+      planSettings.removeValue(forKey: hostOnly)
+    }
 
     var plan: [String: Any] = [
       "schemaVersion": 2,
@@ -1236,7 +1295,7 @@ extension TunnelMethodChannel {
       "outboundFormat": format,
       "routingRevision": primaryV2.name,
       "routingDigest": primaryV2.digest,
-      "settings": try connectionPlanSettings(settings, store: store),
+      "settings": planSettings,
       "policy": [
         "version": 1,
         "revision": store.coordinatedRevision,

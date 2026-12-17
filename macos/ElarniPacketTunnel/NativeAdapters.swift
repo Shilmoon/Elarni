@@ -9,6 +9,8 @@ enum NativeAdapterError: Error {
   case operationFailed
   case xrayFailure(ProviderBoundaryReason, ProviderBoundaryPath)
   case resolutionFailed
+  /// Explicit non-retryable DNS denial/block (e.g. blocked static mapping or policy refusal).
+  case dnsDenied
   case notRunning
   case stopTimeout
 }
@@ -358,7 +360,8 @@ struct CompiledEndpoint: Sendable {
   /// The configuration with its addresses resolved, F2 readiness validated, platform helpers injected,
   /// post-helper budgets rechecked, and `policyManifest.configDigest` bound to the final JSON bytes.
   func prepared(plan: TunnelPlan, resolved: [String: String], unavailable: [String], pin: Bool,
-                pinHosts: [String], budget: TunnelPolicyBudget = .current) throws -> PreparedResult {
+                pinHosts: [String], budget: TunnelPolicyBudget = .current,
+                nonRetryableUnavailable: Set<String> = []) throws -> PreparedResult {
     try autoreleasepool {
       guard let data = config.data(using: .utf8),
             let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -448,6 +451,16 @@ struct CompiledEndpoint: Sendable {
         }
       }
 
+      let enforceIOSProcessBan: Bool = {
+#if os(iOS)
+        return true
+#else
+        return budget.budgetClass == "ios"
+#endif
+      }()
+      if enforceIOSProcessBan && TunnelPlan.containsProcessRules(in: finalConfigObject) {
+        throw TunnelPlanError.invalidBounds
+      }
       if plan.isPolicyV2 {
         let finalBytes = finalConfigText.utf8.count
         let outboundsCount = (finalConfigObject["outbounds"] as? [Any])?.count ?? 0
@@ -477,10 +490,11 @@ struct CompiledEndpoint: Sendable {
       }
       let optionalPaths = optionalAddressPaths
       var retryable = Set<String>()
-      for outcome in pathOutcomes where outcome.physical && outcome.isOptionalPolicyOrBackup && outcome.status == "failed" {
+      for outcome in pathOutcomes where outcome.physical && outcome.isOptionalPolicyOrBackup
+        && outcome.status == "failed" && !nonRetryableUnavailable.contains(outcome.addressPath) {
         retryable.insert(outcome.addressPath)
       }
-      for path in unavailable where optionalPaths.contains(path) {
+      for path in unavailable where optionalPaths.contains(path) && !nonRetryableUnavailable.contains(path) {
         retryable.insert(path)
       }
       return PreparedResult(
@@ -573,7 +587,11 @@ private enum ElarniDomainCompiler {
     container: URL,
     maxBytes: Int
   ) throws -> (data: Data, object: [String: Any]) {
-    let data = try Data(contentsOf: TunnelPlan.routeModelURL(revision: revision, container: container), options: [.mappedIfSafe])
+    let url = TunnelPlan.routeModelURL(revision: revision, container: container)
+    if let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, fileSize > maxBytes {
+      throw TunnelPlanError.budgetExceeded("effectiveRouteModelBytes")
+    }
+    let data = try Data(contentsOf: url, options: [.mappedIfSafe])
     guard data.count <= maxBytes else {
       throw TunnelPlanError.budgetExceeded("effectiveRouteModelBytes")
     }
@@ -625,6 +643,13 @@ private enum ElarniDomainCompiler {
     }
     let plainRoutes = !plan.controlledRoutes.isEmpty || plan.fallbackAction != nil
     let isPolicyV2 = plan.isPolicyV2
+    let enforceIOSProcessBan: Bool = {
+#if os(iOS)
+      return true
+#else
+      return budget.budgetClass == "ios"
+#endif
+    }()
     var primaryRouteModelV2Data: Data?
     var primaryRouteModelV2Object: [String: Any]?
     var backupRouteModelsV2: [Int: Data] = [:]
@@ -639,7 +664,12 @@ private enum ElarniDomainCompiler {
             let routingDigest = plan.routingDigest else {
         throw TunnelPlanError.invalidRoutingRevision
       }
-      try policy.validate(primarySecretRef: plan.secretRef, budget: budget)
+      try policy.validate(
+        primarySecretRef: plan.secretRef,
+        primaryRoutingDigest: routingDigest,
+        failover: plan.failover,
+        budget: budget
+      )
       let loadedV2 = try loadVerifiedRouteModel(
         revision: routingRevision,
         digest: routingDigest,
@@ -690,6 +720,9 @@ private enum ElarniDomainCompiler {
         let secretBytes = server.secretRef == plan.secretRef ? endpoint.bytes : servers[server.secretRef]!.bytes
         guard let serverObj = try JSONSerialization.jsonObject(with: secretBytes) as? [String: Any] else {
           throw NativeAdapterError.invalidResponse
+        }
+        if enforceIOSProcessBan && TunnelPlan.containsProcessRules(in: serverObj) {
+          throw TunnelPlanError.invalidBounds
         }
         var entry: [String: Any] = [
           "slot": server.slot,
@@ -746,6 +779,9 @@ private enum ElarniDomainCompiler {
         for (index, ref) in failover.servers.enumerated() {
           guard let secret = servers[ref],
                 let server = try? JSONSerialization.jsonObject(with: secret.bytes) as? [String: Any] else { continue }
+          if enforceIOSProcessBan && TunnelPlan.containsProcessRules(in: server) {
+            throw TunnelPlanError.invalidBounds
+          }
           let secretCharge = chargedSecretRefs.contains(ref) ? 0 : secret.bytes.count
           let member = members.flatMap { $0.indices.contains(index) ? $0[index] : nil }
           let sharesPrimary = member == nil
@@ -802,6 +838,9 @@ private enum ElarniDomainCompiler {
         let ruledByRef = Dictionary(uniqueKeysWithValues: asked.ruled.map { ($0.ref, $0.member) })
         for ref in failover.servers {
           guard let secret = servers[ref], let server = try? JSONSerialization.jsonObject(with: secret.bytes) as? [String: Any] else { continue }
+          if enforceIOSProcessBan && TunnelPlan.containsProcessRules(in: server) {
+            throw TunnelPlanError.invalidBounds
+          }
           if shared.contains(ref) {
             var candidate: [String: Any] = ["server": server, "sameRoutes": true, "sameGeofiles": true]
             if let preference = plan.runtimeSettings.profilePreferredIP { candidate["preferredIp"] = preference }
@@ -833,6 +872,9 @@ private enum ElarniDomainCompiler {
     if plan.outboundFormat == .xrayProfile {
       guard let profile = try JSONSerialization.jsonObject(with: endpoint.bytes) as? [String: Any]
       else { throw NativeAdapterError.invalidResponse }
+      if enforceIOSProcessBan && TunnelPlan.containsProcessRules(in: profile) {
+        throw TunnelPlanError.invalidBounds
+      }
       operation = "compileProfile"
       operationPayload = ["profile": profile, "socksPort": plan.socksPort,
         "packetBackend": plan.effectiveBackend.rawValue, "tunMtu": plan.mtu, "runtime": runtime]
@@ -846,6 +888,9 @@ private enum ElarniDomainCompiler {
     } else if plan.outboundFormat == .xrayOutbound {
       guard let outbound = try JSONSerialization.jsonObject(with: endpoint.bytes) as? [String: Any]
       else { throw NativeAdapterError.invalidResponse }
+      if enforceIOSProcessBan && TunnelPlan.containsProcessRules(in: outbound) {
+        throw TunnelPlanError.invalidBounds
+      }
       operation = "compileOutbound"
       operationPayload = [
         "outbound": outbound,
@@ -884,6 +929,9 @@ private enum ElarniDomainCompiler {
       !compiledConfig.isEmpty,
       let configObject = try JSONSerialization.jsonObject(with: Data(compiledConfig.utf8)) as? [String: Any]
     else { throw NativeAdapterError.invalidResponse }
+    if enforceIOSProcessBan && TunnelPlan.containsProcessRules(in: configObject) {
+      throw TunnelPlanError.invalidBounds
+    }
 
     let policyManifestObj = response["policyManifest"] as? [String: Any]
     let policyManifestData = try policyManifestObj.map {
@@ -1173,6 +1221,7 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
     var addresses = Set<String>()
     var resolved: [String: String] = [:]
     var unavailable: [String] = []
+    var nonRetryableUnavailable = Set<String>()
     let endpoints = manifest.endpoints
     var pinHosts: Set<String> = []
     // The hosts resolve at the same time. One after another, each with its 10 s limit, a profile with several
@@ -1203,21 +1252,30 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
     if !lookups.isEmpty { ProviderBoundaryEvidence.begin(.endpointResolver, attempt: attempt) }
     func unanswered() { ProviderBoundaryEvidence.failure(.endpointResolver, code: .endpointResolutionFailed, attempt: attempt) }
     let found: [String: [String]]
+    let deniedKeys: Set<String>
     let resolve = lookup
     do {
-      found = try await withThrowingTaskGroup(of: (asked: String, candidates: [String]?).self) { group -> [String: [String]] in
+      (found, deniedKeys) = try await withThrowingTaskGroup(of: (asked: String, candidates: [String]?, denied: Bool).self) { group -> ([String: [String]], Set<String>) in
         for lookup in lookups {
           let key = asked(lookup.name, lookup.preferredIP), name = lookup.name, preferredIP = lookup.preferredIP
           group.addTask {
             do {
               let candidates = try await resolve(name, preferredIP)
-              return (key, candidates)
-            } catch NativeAdapterError.resolutionFailed { return (key, nil) }
+              return (key, candidates, false)
+            } catch NativeAdapterError.dnsDenied {
+              return (key, nil, true)
+            } catch NativeAdapterError.resolutionFailed {
+              return (key, nil, false)
+            }
           }
         }
         var found: [String: [String]] = [:]
-        for try await result in group { if let candidates = result.candidates { found[result.asked] = candidates } }
-        return found
+        var denied = Set<String>()
+        for try await result in group {
+          if let candidates = result.candidates { found[result.asked] = candidates }
+          else if result.denied { denied.insert(result.asked) }
+        }
+        return (found, denied)
       }
     } catch {
       unanswered()
@@ -1231,17 +1289,43 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
     for endpoint in endpoints {
       if manifest.failed.contains(endpoint.addressPath) {
         unavailable.append(endpoint.addressPath)
+        nonRetryableUnavailable.insert(endpoint.addressPath)
         continue
       }
       let mapping = manifest.mappings[endpoint.addressPath]
-      // A blocked host and one that did not resolve have no address.
+      if mapping?["blocked"] as? Bool == true {
+        // Explicit DNS denial from static/policy hosts stays closed and NEVER enters transient F3 retry.
+        unavailable.append(endpoint.addressPath)
+        nonRetryableUnavailable.insert(endpoint.addressPath)
+        continue
+      }
+      let pref = preference(endpoint)
+      if let staticAddresses = mapping?["addresses"] as? [String] {
+        pinHosts.insert(endpoint.host)
+        let candidates = TunnelSettingsFactory.endpointAddresses(staticAddresses, strategy: endpoint.domainStrategy, preferredIP: pref)
+        guard let first = candidates.first else {
+          // Deterministic static host vs IP-family mismatch will not change on network retry.
+          unavailable.append(endpoint.addressPath)
+          nonRetryableUnavailable.insert(endpoint.addressPath)
+          continue
+        }
+        resolved[endpoint.addressPath] = first
+        addresses.formUnion(candidates)
+        continue
+      }
+      let key = asked(mapping?["alias"] as? String ?? endpoint.host, pref)
+      if deniedKeys.contains(key) {
+        // Explicit DNS denial stays unavailable without scheduling transient F3 retry.
+        unavailable.append(endpoint.addressPath)
+        nonRetryableUnavailable.insert(endpoint.addressPath)
+        continue
+      }
       var known: [String] = []
-      if mapping?["blocked"] as? Bool != true,
-         let answer = mapping?["addresses"] as? [String] ?? found[asked(mapping?["alias"] as? String ?? endpoint.host, preference(endpoint))] {
+      if let answer = found[key] {
         known = answer
         if mapping != nil { pinHosts.insert(endpoint.host) }
       }
-      let candidates = TunnelSettingsFactory.endpointAddresses(known, strategy: endpoint.domainStrategy, preferredIP: preference(endpoint))
+      let candidates = TunnelSettingsFactory.endpointAddresses(known, strategy: endpoint.domainStrategy, preferredIP: pref)
       guard let first = candidates.first else { unavailable.append(endpoint.addressPath); continue }
       resolved[endpoint.addressPath] = first
       addresses.formUnion(candidates)
@@ -1251,8 +1335,13 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
     let source = try inputs.map { inputs -> Data in
       var digest = SHA256()
       digest.update(data: inputs)
-      digest.update(data: try JSONSerialization.data(withJSONObject: ["resolved": resolved, "unavailable": unavailable.sorted(),
-        "pin": pin, "pinHosts": pinHosts.sorted()], options: [.sortedKeys]))
+      digest.update(data: try JSONSerialization.data(withJSONObject: [
+        "resolved": resolved,
+        "unavailable": unavailable.sorted(),
+        "nonRetryable": nonRetryableUnavailable.sorted(),
+        "pin": pin,
+        "pinHosts": pinHosts.sorted(),
+      ], options: [.sortedKeys]))
       return Data(digest.finalize())
     }
     if let source, let current = lock.withLock({ started }), current.source == source {
@@ -1279,7 +1368,8 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
       unavailable: unavailable,
       pin: pin,
       pinHosts: pinHosts.sorted(),
-      budget: budget
+      budget: budget,
+      nonRetryableUnavailable: nonRetryableUnavailable
     )
     return PreparedXray(
       config: prepared.config,

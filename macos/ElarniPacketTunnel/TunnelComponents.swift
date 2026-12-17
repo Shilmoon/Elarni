@@ -1103,6 +1103,9 @@ final class EndpointRetryCoordinator: @unchecked Sendable {
   private var immediateWake: Bool = false
   private var sleepTask: Task<Void, Never>?
   private var loopTask: Task<Void, Never>?
+  /// Tracks every live retry loop task until its body (including any in-flight native startup/stop) finishes,
+  /// so provider cleanup can await and drain all in-flight retry work before the final native stop.
+  private var activeLoopTasks: [UInt64: Task<Void, Never>] = [:]
 
   init(
     backoffSeconds: [Double] = EndpointRetryCoordinator.defaultBackoffSeconds,
@@ -1147,9 +1150,12 @@ final class EndpointRetryCoordinator: @unchecked Sendable {
       unresolvedPaths = normalized
       attempt = 0
       immediateWake = false
-      loopTask = Task { [weak self] in
-        await self?.runLoop(epoch: myEpoch, onRetry: onRetry)
+      let task = Task<Void, Never> { [weak self] in
+        guard let self else { return }
+        await self.runLoop(epoch: myEpoch, onRetry: onRetry)
       }
+      loopTask = task
+      activeLoopTasks[myEpoch] = task
       return prev
     }
     toCancel?.0?.cancel()
@@ -1178,27 +1184,47 @@ final class EndpointRetryCoordinator: @unchecked Sendable {
     sleeper?.cancel()
   }
 
-  /// Cancels any active retry loop and invalidates in-flight attempts.
-  func cancel() {
-    let tasks: (Task<Void, Never>?, Task<Void, Never>?) = lock.withLock {
+  /// Cancels any active retry loop and returns all live loop tasks (including any in-flight attempt)
+  /// so shutdown can join them before stopping native resources.
+  @discardableResult
+  func cancelAndCaptureTasks() -> [Task<Void, Never>] {
+    let captured: (sleeper: Task<Void, Never>?, loops: [Task<Void, Never>]) = lock.withLock {
       epoch &+= 1
       armedContext = nil
       unresolvedPaths = []
       attempt = 0
       immediateWake = false
-      let prev = (sleepTask, loopTask)
+      let sleeper = sleepTask
       sleepTask = nil
       loopTask = nil
-      return prev
+      let loops = Array(activeLoopTasks.values)
+      return (sleeper, loops)
     }
-    tasks.0?.cancel()
-    tasks.1?.cancel()
+    captured.sleeper?.cancel()
+    for task in captured.loops { task.cancel() }
+    return captured.loops
+  }
+
+  /// Cancels any active retry loop and invalidates in-flight attempts without waiting.
+  func cancel() {
+    _ = cancelAndCaptureTasks()
+  }
+
+  /// Cancels any active retry loop and awaits completion of all in-flight attempts.
+  func cancelAndWait() async {
+    let tasks = cancelAndCaptureTasks()
+    for task in tasks { await task.value }
   }
 
   private func runLoop(
     epoch myEpoch: UInt64,
     onRetry: @escaping @Sendable (Context) async throws -> Outcome
   ) async {
+    defer {
+      lock.withLock {
+        _ = activeLoopTasks.removeValue(forKey: myEpoch)
+      }
+    }
     while !Task.isCancelled {
       let step: (delay: Double, skipSleep: Bool)? = lock.withLock {
         guard self.epoch == myEpoch, armedContext != nil, !unresolvedPaths.isEmpty else { return nil }
@@ -1280,9 +1306,14 @@ final class EndpointRetryCoordinator: @unchecked Sendable {
             loopTask = nil
             return false
           }
-          // Only advance if nothing invalidated this context (or if retry itself published a partial update).
-          if armedContext == context || nextContext.generation == context.generation {
-            armedContext = nextContext
+          // Preserve a newer path token if a path move woke us while this attempt was in flight.
+          if let current = armedContext, current.generation == nextContext.generation {
+            armedContext = Context(
+              generation: nextContext.generation,
+              session: nextContext.session,
+              planDigest: nextContext.planDigest,
+              pathToken: max(current.pathToken, nextContext.pathToken)
+            )
             unresolvedPaths = normalized
           }
           attempt += 1
@@ -1293,6 +1324,147 @@ final class EndpointRetryCoordinator: @unchecked Sendable {
         }
       }
       if !shouldContinue { return }
+    }
+  }
+}
+
+/// Incrementally loads primary, per-app, policy, and optional failover Keychain secrets while
+/// enforcing the active-policy combined input byte budget (768 KiB on iOS) BEFORE allocating
+/// remaining secrets or route files (Plan §2.2). Truly shared `secretRef`s and shared route models
+/// are charged once; exceeding the budget immediately clears loaded secrets and stops reading.
+enum TunnelPlanInputLoader {
+  struct LoadedInputs {
+    var endpoint: SecretValue
+    var servers: [String: SecretValue]
+    var chargedInputBytes: Int
+
+    mutating func clear() {
+      endpoint.clear()
+      for ref in Array(servers.keys) { servers[ref]?.clear() }
+      servers.removeAll()
+    }
+  }
+
+  static func load(
+    plan: TunnelPlan,
+    secretStore: KeychainSecretStore,
+    attempt: ProviderBoundaryAttempt,
+    budget: TunnelPolicyBudget = .current,
+    routingContainer: () -> URL? = { TunnelPlan.routingContainer },
+    onPrimaryResolved: (() -> Void)? = nil
+  ) async throws -> LoadedInputs {
+    let isPolicyV2 = plan.isPolicyV2
+    let container = routingContainer()
+    var runningBytes = 0
+    var chargedSecrets = Set<String>()
+
+    func statRouteModelBytes(_ revision: String) -> Int? {
+      guard let container else { return nil }
+      let url = TunnelPlan.routeModelURL(revision: revision, container: container)
+      return (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+    }
+
+    // Check primary route model file size via stat BEFORE allocating any Keychain secrets.
+    if isPolicyV2, let rev = plan.routingRevision, let modelSize = statRouteModelBytes(rev) {
+      guard modelSize <= budget.maxEffectiveRouteModelBytes else {
+        throw TunnelPlanError.budgetExceeded("effectiveRouteModelBytes")
+      }
+      guard modelSize <= budget.maxInputBytes else {
+        throw TunnelPlanError.budgetExceeded("inputBytes")
+      }
+      runningBytes += modelSize
+    }
+
+    var endpoint = try await ProviderLifecycleRuntime.runBlocking {
+      try secretStore.resolve(secretRef: plan.secretRef, attempt: attempt)
+    }
+    onPrimaryResolved?()
+    var servers: [String: SecretValue] = [:]
+
+    func clearAll() {
+      endpoint.clear()
+      for ref in Array(servers.keys) { servers[ref]?.clear() }
+      servers.removeAll()
+    }
+
+    do {
+      chargedSecrets.insert(plan.secretRef)
+      if isPolicyV2 {
+        runningBytes += endpoint.bytes.count
+        guard runningBytes <= budget.maxInputBytes else {
+          throw TunnelPlanError.budgetExceeded("inputBytes")
+        }
+      }
+
+      for ref in plan.runtimeSettings.perAppServerRefs where servers[ref] == nil {
+        servers[ref] = try await ProviderLifecycleRuntime.runBlocking {
+          try secretStore.resolve(secretRef: ref, attempt: attempt)
+        }
+      }
+
+      for server in plan.policy?.servers ?? [] {
+        if chargedSecrets.contains(server.secretRef) { continue }
+        var secret = try await ProviderLifecycleRuntime.runBlocking {
+          try secretStore.resolve(secretRef: server.secretRef, attempt: attempt)
+        }
+        if isPolicyV2 {
+          guard runningBytes + secret.bytes.count <= budget.maxInputBytes else {
+            secret.clear()
+            throw TunnelPlanError.budgetExceeded("inputBytes")
+          }
+          runningBytes += secret.bytes.count
+        }
+        chargedSecrets.insert(server.secretRef)
+        servers[server.secretRef] = secret
+      }
+
+      if let failover = plan.failover {
+        let mine = [plan.routingDigest, plan.assetRevision, plan.runtimeSettings.profilePreferredIP ?? "automatic"]
+        let members = failover.members
+        for (index, ref) in failover.servers.enumerated() {
+          if !isPolicyV2 {
+            if servers[ref] == nil {
+              servers[ref] = try await ProviderLifecycleRuntime.runBlocking { secretStore.find(secretRef: ref) }
+            }
+            continue
+          }
+          let member = members.flatMap { $0.indices.contains(index) ? $0[index] : nil }
+          let sharesPrimary = member == nil
+            || ([member!.routingDigest, member!.assetRevision, member!.preferredIP ?? "automatic"] == mine
+                && (member!.routingVersion == nil || member!.routingVersion == 2))
+          var modelCharge = 0
+          if !sharesPrimary, let rev = member?.routingRevision {
+            guard let bytes = statRouteModelBytes(rev),
+                  bytes <= budget.maxEffectiveRouteModelBytes,
+                  runningBytes + bytes <= budget.maxInputBytes else {
+              continue
+            }
+            modelCharge = bytes
+          }
+          if chargedSecrets.contains(ref) {
+            if runningBytes + modelCharge <= budget.maxInputBytes {
+              runningBytes += modelCharge
+            }
+            continue
+          }
+          // Skip reading optional backup secret if remaining budget cannot hold even 1 byte + its model.
+          guard runningBytes + modelCharge < budget.maxInputBytes else { continue }
+          if var optionalSecret = try await ProviderLifecycleRuntime.runBlocking({ secretStore.find(secretRef: ref) }) {
+            let secretBytes = optionalSecret.bytes.count
+            if runningBytes + secretBytes + modelCharge <= budget.maxInputBytes {
+              runningBytes += secretBytes + modelCharge
+              chargedSecrets.insert(ref)
+              servers[ref] = optionalSecret
+            } else {
+              optionalSecret.clear()
+            }
+          }
+        }
+      }
+      return LoadedInputs(endpoint: endpoint, servers: servers, chargedInputBytes: runningBytes)
+    } catch {
+      clearAll()
+      throw error
     }
   }
 }

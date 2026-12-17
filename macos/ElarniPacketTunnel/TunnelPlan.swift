@@ -70,9 +70,14 @@ struct TunnelPlan: Codable, Sendable {
     } else {
       guard let policy else { throw TunnelPlanError.invalidBounds }
       // Policy v2 plans always reference immutable digest-verified RouteModelV2 files, never inline rules.
-      guard routingRevision != nil, routingDigest != nil else { throw TunnelPlanError.invalidRoutingRevision }
+      guard routingRevision != nil, let routingDigest else { throw TunnelPlanError.invalidRoutingRevision }
       guard controlledRoutes.isEmpty else { throw TunnelPlanError.invalidBounds }
-      try policy.validate(primarySecretRef: secretRef, budget: budget)
+      try policy.validate(
+        primarySecretRef: secretRef,
+        primaryRoutingDigest: routingDigest,
+        failover: failover,
+        budget: budget
+      )
       if let members = failover?.members {
         guard members.allSatisfy({ $0.routingVersion == nil || $0.routingVersion == 1 || $0.routingVersion == 2 }) else {
           throw TunnelPlanError.invalidBounds
@@ -143,6 +148,66 @@ struct TunnelPlan: Codable, Sendable {
   /// A keychain entry's name.
   static func validRef(_ ref: String) -> Bool {
     (1...128).contains(ref.count) && ref.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || ".-_".contains($0)) }
+  }
+
+  /// Returns `true` if `configObject` (primary `routing.rules` or any `elarniRuleSets.sets[*].routing.rules`)
+  /// contains any non-empty `process` matcher. Matches Xray's case-insensitive JSON keys and `StringList`
+  /// semantics (accepting either a single string or an array of strings).
+  static func containsProcessRules(in configObject: [String: Any]) -> Bool {
+    func valuesCI(_ object: [String: Any], key needle: String) -> [Any] {
+      var result: [Any] = []
+      for (k, v) in object where k.lowercased() == needle {
+        result.append(v)
+      }
+      return result
+    }
+    func ruleHasProcess(_ rule: [String: Any]) -> Bool {
+      for (k, value) in rule where k.lowercased() == "process" {
+        if value is NSNull { continue }
+        if let text = value as? String {
+          if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        } else if let list = value as? [Any] {
+          if list.contains(where: { item in
+            if let s = item as? String {
+              return !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            return !(item is NSNull)
+          }) {
+            return true
+          }
+        } else {
+          // Unexpected non-null `process` value fails closed on iOS.
+          return true
+        }
+      }
+      return false
+    }
+    func routingHasProcess(_ routingAny: Any) -> Bool {
+      guard let routing = routingAny as? [String: Any] else { return false }
+      for rawRules in valuesCI(routing, key: "rules") {
+        guard let list = rawRules as? [Any] else { continue }
+        for entry in list {
+          if let rule = entry as? [String: Any], ruleHasProcess(rule) { return true }
+        }
+      }
+      return false
+    }
+    for routingAny in valuesCI(configObject, key: "routing") {
+      if routingHasProcess(routingAny) { return true }
+    }
+    for ruleSetsAny in valuesCI(configObject, key: "elarnirulesets") {
+      guard let ruleSets = ruleSetsAny as? [String: Any] else { continue }
+      for rawSets in valuesCI(ruleSets, key: "sets") {
+        guard let sets = rawSets as? [Any] else { continue }
+        for item in sets {
+          guard let set = item as? [String: Any] else { continue }
+          for routingAny in valuesCI(set, key: "routing") {
+            if routingHasProcess(routingAny) { return true }
+          }
+        }
+      }
+    }
+    return false
   }
 
   /// Whether this plan is `running`'s tunnel with its servers in other roles: the core that runs
@@ -632,7 +697,63 @@ struct TunnelPolicyRouting: Codable, Sendable, Equatable {
     return groups[index]
   }
 
-  func validate(primarySecretRef: String, budget: TunnelPolicyBudget = .current) throws {
+  static func canonicalCatalogDigest(
+    revision: UInt64,
+    primarySecretRef: String,
+    primaryRoutingDigest: String,
+    failover: TunnelFailover?,
+    servers: [Server],
+    groups: [Group]
+  ) throws -> String {
+    let failoverEntries: [[String: Any]] = (failover?.servers ?? []).enumerated().map { idx, ref in
+      let member = failover?.members.flatMap { $0.indices.contains(idx) ? $0[idx] : nil }
+      return [
+        "secretRef": ref,
+        "routingDigest": member?.routingDigest ?? "",
+        "routingVersion": member?.routingVersion ?? 0,
+        "preferredIP": member?.preferredIP ?? "",
+      ]
+    }
+    let serverEntries: [[String: Any]] = servers.map { server in
+      var hosts: [String: [String]] = [:]
+      if let rawHosts = server.dnsHosts {
+        for (k, v) in rawHosts { hosts[k] = v }
+      }
+      return [
+        "slot": server.slot,
+        "secretRef": server.secretRef,
+        "preferredIP": server.preferredIP ?? "",
+        "configDigest": server.configDigest ?? "",
+        "dnsHosts": hosts,
+      ]
+    }
+    let groupEntries: [[String: Any]] = groups.map { group in
+      return [
+        "slot": group.slot,
+        "strategy": group.strategy,
+        "members": group.members,
+        "selected": group.selected.map { NSNumber(value: $0) } ?? NSNull(),
+      ]
+    }
+    let payload: [String: Any] = [
+      "v": 1,
+      "revision": revision,
+      "primarySecretRef": primarySecretRef,
+      "primaryRoutingDigest": primaryRoutingDigest,
+      "failover": failoverEntries,
+      "servers": serverEntries,
+      "groups": groupEntries,
+    ]
+    let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .withoutEscapingSlashes])
+    return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+  }
+
+  func validate(
+    primarySecretRef: String,
+    primaryRoutingDigest: String? = nil,
+    failover: TunnelFailover? = nil,
+    budget: TunnelPolicyBudget = .current
+  ) throws {
     guard version == Self.supportedVersion else { throw TunnelPlanError.unsupportedSchema }
     guard Self.isValidSHA256Hex(catalogDigest) else { throw TunnelPlanError.staleDigest }
     for (index, server) in servers.enumerated() {
@@ -671,6 +792,17 @@ struct TunnelPolicyRouting: Codable, Sendable, Equatable {
         guard group.selected == nil else { throw TunnelPlanError.invalidBounds }
       }
     }
+    if let primaryRoutingDigest {
+      let expectedDigest = try Self.canonicalCatalogDigest(
+        revision: revision,
+        primarySecretRef: primarySecretRef,
+        primaryRoutingDigest: primaryRoutingDigest,
+        failover: failover,
+        servers: servers,
+        groups: groups
+      )
+      guard catalogDigest == expectedDigest else { throw TunnelPlanError.staleDigest }
+    }
     try budget.validatePolicyTopology(primarySecretRef: primarySecretRef, policy: self)
   }
 }
@@ -706,10 +838,10 @@ struct TunnelPolicyBudget: Equatable, Sendable {
     maxFinalConfigBytes: 8 * 1024 * 1024,
     maxFinalOutbounds: 1_024,
     maxEffectiveRouteModelBytes: 8 * 1024 * 1024,
-    maxAdditionalPolicyServers: 32,
-    maxReachableGroups: 16,
+    maxAdditionalPolicyServers: 64,
+    maxReachableGroups: 24,
     maxMembersPerGroup: 16,
-    maxAdditionalPhysicalEndpoints: 96
+    maxAdditionalPhysicalEndpoints: 256
   )
 
   static var current: TunnelPolicyBudget {
@@ -842,6 +974,11 @@ struct TunnelPlanEnvelope: Codable, Sendable {
     "udpMaxConnections", "sniffingEnabled", "monitoringEnabled", "hideVPNIcon",
     "includedRoutes", "excludedRoutes",
   ]
+  /// Additional `AppTunnelSettings` keys serialized by macOS `connectionPlanSettings` (including
+  /// `applyOnDemand` plan rewrites) that remain ignored by `TunnelRuntimeSettings` decoding.
+  private static let allowedDesktopManagerSettingsKeys: Set<String> = [
+    "disconnectOnSleep", "enforceRoutes", "includeAllNetworks", "onDemandEnabled", "socksPort",
+  ]
 
   private static func strictInt(_ value: Any?) -> Int? {
     guard let number = value as? NSNumber,
@@ -858,7 +995,7 @@ struct TunnelPlanEnvelope: Codable, Sendable {
     }
   }
 
-  private static func validateV2ClosedSchema(_ root: [String: Any]) throws {
+  private static func validateV2ClosedSchema(_ root: [String: Any], budget: TunnelPolicyBudget) throws {
     try validateClosedObject(root, allowed: allowedTopLevelKeys)
     guard let policy = root["policy"] as? [String: Any] else {
       throw TunnelPlanError.invalidBounds
@@ -889,7 +1026,10 @@ struct TunnelPlanEnvelope: Codable, Sendable {
     }
     if let settingsRaw = root["settings"], !(settingsRaw is NSNull) {
       guard let settings = settingsRaw as? [String: Any] else { throw TunnelPlanError.invalidBounds }
-      try validateClosedObject(settings, allowed: allowedSettingsKeys)
+      let allowed = budget.budgetClass == "desktop"
+        ? allowedSettingsKeys.union(allowedDesktopManagerSettingsKeys)
+        : allowedSettingsKeys
+      try validateClosedObject(settings, allowed: allowed)
     }
   }
 
@@ -908,7 +1048,7 @@ struct TunnelPlanEnvelope: Codable, Sendable {
       throw TunnelPlanError.unsupportedSchema
     }
     if version == TunnelPlan.policySchemaVersion {
-      try Self.validateV2ClosedSchema(rawObject)
+      try Self.validateV2ClosedSchema(rawObject, budget: budget)
     }
     let plan = try JSONDecoder().decode(TunnelPlan.self, from: payload)
     try plan.validate(budget: budget)

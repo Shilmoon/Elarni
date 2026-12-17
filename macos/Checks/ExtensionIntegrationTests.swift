@@ -349,6 +349,23 @@ final class ExtensionIntegrationTests: InstalledVPNTestCase {
     XCTAssertLessThanOrEqual(planData.count, AppTunnelSettings.maxPlanPayloadBytes)
     let planObj = try XCTUnwrap(JSONSerialization.jsonObject(with: planData) as? [String: Any])
     XCTAssertEqual(planObj["schemaVersion"] as? Int, 2)
+    // Finding #1: macOS v2 plan settings strip host-only manager fields and match TunnelRuntimeSettings closed keys.
+    let settingsObj = try XCTUnwrap(planObj["settings"] as? [String: Any])
+    for forbiddenHostKey in ["disconnectOnSleep", "enforceRoutes", "includeAllNetworks", "onDemandEnabled", "socksPort"] {
+      XCTAssertNil(settingsObj[forbiddenHostKey], "macOS v2 plan leaked host-only key: \(forbiddenHostKey)")
+    }
+    let allowedRuntimeSettingsKeys: Set<String> = [
+      "schemaVersion", "perAppMode", "perAppProcesses", "perAppTargets",
+      "fragmentationEnabled", "fragmentPackets", "fragmentLength", "fragmentInterval",
+      "muxEnabled", "preferredIP", "profilePreferredIP", "profileDNSMode", "customDNS",
+      "tlsFingerprint", "httpInboundEnabled", "httpPort", "allowLAN", "inboundAuthEnabled",
+      "inboundCredentialRef", "useDNSFromJSON", "resolveServer", "recordDiagnostics",
+      "xrayTunEnabled", "memoryLimitMB", "idleTimeoutSeconds", "tcpMaxConnections",
+      "udpMaxConnections", "sniffingEnabled", "monitoringEnabled", "hideVPNIcon",
+      "includedRoutes", "excludedRoutes",
+    ]
+    XCTAssertTrue(Set(settingsObj.keys).isSubset(of: allowedRuntimeSettingsKeys),
+                  "unexpected macOS v2 settings keys: \(Set(settingsObj.keys).subtracting(allowedRuntimeSettingsKeys))")
     let policyObj = try XCTUnwrap(planObj["policy"] as? [String: Any])
     let servers = try XCTUnwrap(policyObj["servers"] as? [[String: Any]])
     XCTAssertEqual(servers.count, 1)
@@ -356,6 +373,10 @@ final class ExtensionIntegrationTests: InstalledVPNTestCase {
     XCTAssertEqual(servers[0]["preferredIP"] as? String, "ipv6")
     XCTAssertNil(servers[0]["server"]) // No inline credentials in envelope!
     XCTAssertNil(planObj["routesV2"])  // RouteModelV2 lives in immutable file, not envelope!
+    // Finding #7: macOS v2 catalogDigest is canonical SHA-256 of policy/routing/server/group bindings.
+    let catalogDigest = try XCTUnwrap(policyObj["catalogDigest"] as? String)
+    XCTAssertEqual(catalogDigest.count, 64)
+    XCTAssertNotEqual(catalogDigest, String(repeating: "0", count: 64))
   }
 }
 

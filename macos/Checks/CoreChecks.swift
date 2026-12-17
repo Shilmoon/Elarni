@@ -738,12 +738,27 @@ struct CoreChecks {
       try plan(settings: perApp.merging(["perAppTargets": ["/Applications/A.app/": "server:subscription.s.node.n"]]) { $1 }).validate()
     }
 
-    try check("TunnelPlan v2 enforces 64 KiB envelope, closed schema, digests, and iOS resource bounds") {
+    try check("TunnelPlan v2 enforces 64 KiB envelope, closed schema, digests, and iOS/desktop resource bounds") {
       let digestHex = String(repeating: "a", count: 64)
+      let policyServer = TunnelPolicyRouting.Server(
+        slot: 0,
+        secretRef: "subscription.s1.node.n1",
+        preferredIP: "ipv6",
+        configDigest: digestHex
+      )
+      let policyGroup = TunnelPolicyRouting.Group(slot: 0, strategy: "select", members: [0], selected: 0)
+      let canonicalDigest = try TunnelPolicyRouting.canonicalCatalogDigest(
+        revision: 7,
+        primarySecretRef: "fixture.auth",
+        primaryRoutingDigest: digestHex,
+        failover: nil,
+        servers: [policyServer],
+        groups: [policyGroup]
+      )
       let policyDict: [String: Any] = [
         "version": 1,
         "revision": 7,
-        "catalogDigest": digestHex,
+        "catalogDigest": canonicalDigest,
         "servers": [
           ["slot": 0, "secretRef": "subscription.s1.node.n1", "preferredIP": "ipv6", "configDigest": digestHex],
         ],
@@ -772,6 +787,33 @@ struct CoreChecks {
       try rejects {
         _ = try TunnelPlanEnvelope(payload: over64KiB, digest: Data(SHA256.hash(data: over64KiB))).validatedPlan(budget: .ios)
       }
+      // Finding #1: macOS connectionPlanSettings keys pass desktop schema validation while unknown keys reject,
+      // and iOS keeps strict TunnelRuntimeSettings-only keys.
+      do {
+        var macObj = try JSONSerialization.jsonObject(with: v2Bytes) as! [String: Any]
+        var macSettings = (macObj["settings"] as? [String: Any]) ?? ["schemaVersion": 1, "preferredIP": "ipv4"]
+        macSettings["disconnectOnSleep"] = false
+        macSettings["enforceRoutes"] = false
+        macSettings["includeAllNetworks"] = true
+        macSettings["onDemandEnabled"] = true
+        macSettings["socksPort"] = 10890
+        macObj["settings"] = macSettings
+        let macData = try JSONSerialization.data(withJSONObject: macObj, options: [.sortedKeys])
+        let validatedMac = try TunnelPlanEnvelope(payload: macData, digest: Data(SHA256.hash(data: macData)))
+          .validatedPlan(budget: .desktop)
+        try expect(validatedMac.schemaVersion == 2, "desktop v2 plan with connectionPlanSettings keys failed")
+        // iOS rejects desktop-only manager settings keys.
+        try rejects {
+          _ = try TunnelPlanEnvelope(payload: macData, digest: Data(SHA256.hash(data: macData))).validatedPlan(budget: .ios)
+        }
+        // Actual unknown settings key rejects on BOTH desktop and iOS.
+        macSettings["rogueSetting"] = true
+        macObj["settings"] = macSettings
+        let badMacData = try JSONSerialization.data(withJSONObject: macObj, options: [.sortedKeys])
+        try rejects {
+          _ = try TunnelPlanEnvelope(payload: badMacData, digest: Data(SHA256.hash(data: badMacData))).validatedPlan(budget: .desktop)
+        }
+      }
       // Tampered digest, unknown schema, unknown top-level / nested fields, and inline secrets all reject.
       try rejects { _ = try TunnelPlanEnvelope(payload: v2Bytes, digest: Data(repeating: 0, count: 32)).validatedPlan(budget: .ios) }
       for badSchema: Any in [0, 3, "2", true] {
@@ -796,12 +838,27 @@ struct CoreChecks {
         let data = try JSONSerialization.data(withJSONObject: mutated)
         try rejects { _ = try TunnelPlanEnvelope(payload: data, digest: Data(SHA256.hash(data: data))).validatedPlan(budget: .ios) }
       }
-      // Stale/invalid catalogDigest or configDigest rejects; v2 never adopts v1/v2 Recovery directly.
-      try rejects {
-        var pol = policyDict; pol["catalogDigest"] = "not-a-digest"
-        try plan(v2Base.merging(["policy": pol]) { $1 }).validate(budget: .ios)
+      // Finding #7: syntactically valid all-zero OR mutated stale catalogDigest MUST reject with staleDigest.
+      for badCatalogDigest in ["not-a-digest", String(repeating: "0", count: 64), String(repeating: "f", count: 64)] {
+        var pol = policyDict
+        pol["catalogDigest"] = badCatalogDigest
+        let stalePlan = try plan(v2Base.merging(["policy": pol]) { $1 })
+        let staleData = try JSONEncoder().encode(stalePlan)
+        do {
+          _ = try TunnelPlanEnvelope(payload: staleData, digest: Data(SHA256.hash(data: staleData))).validatedPlan(budget: .ios)
+          throw Failure(message: "stale catalogDigest \(badCatalogDigest) was unexpectedly accepted")
+        } catch TunnelPlanError.staleDigest {}
       }
       try expect(!v2Plan.adopts(v2Plan), "v2 plan must not adopt via v1 Recovery adoption")
+
+      // Finding #2: process-rule detection covers string, array, case-insensitive keys, and backup elarniRuleSets.
+      try expect(TunnelPlan.containsProcessRules(in: ["routing": ["rules": [["process": ["curl"]]]]]), "array process")
+      try expect(TunnelPlan.containsProcessRules(in: ["routing": ["rules": [["process": "curl"]]]]), "string process")
+      try expect(TunnelPlan.containsProcessRules(in: ["routing": ["rules": [["Process": "curl"]]]]), "case-folded process")
+      try expect(TunnelPlan.containsProcessRules(in: [
+        "elarniRuleSets": ["sets": [["routing": ["rules": [["PROCESS": ["foo"]]]]]]],
+      ]), "backup rule-set process")
+      try expect(!TunnelPlan.containsProcessRules(in: ["routing": ["rules": [["process": [String]()], ["process": ""]]]]), "empty process")
 
       // Exact iOS active-policy resource bounds: 768 KiB ± 1 (786_432 pass / 786_433 reject),
       // shared-storage dedup vs unshared copies, 1 MiB final config, 32 outbounds, 2 MiB route model, 8/4/4/24.
@@ -852,6 +909,34 @@ struct CoreChecks {
         try TunnelPolicyRouting(version: 1, revision: 1, catalogDigest: digestHex, servers: eightServers, groups: fiveMembers)
           .validate(primarySecretRef: "primary", budget: .ios)
       }
+
+      // Finding #6: Desktop limits align with Rust `policy_budget.rs` & Plan §2.2 (64 servers, 24 groups, 16 members, 256 endpoints).
+      let desktop = TunnelPolicyBudget.desktop
+      let servers33 = (0..<33).map { TunnelPolicyRouting.Server(slot: UInt32($0), secretRef: "ds.\($0)") }
+      let groups17 = (0..<17).map { TunnelPolicyRouting.Group(slot: UInt32($0), strategy: "fallback", members: [0]) }
+      try TunnelPolicyRouting(version: 1, revision: 1, catalogDigest: digestHex, servers: servers33, groups: groups17)
+        .validate(primarySecretRef: "primary", budget: desktop)
+      let servers64 = (0..<64).map { TunnelPolicyRouting.Server(slot: UInt32($0), secretRef: "ds.\($0)") }
+      let groups24 = (0..<24).map { TunnelPolicyRouting.Group(slot: UInt32($0), strategy: "fallback", members: Array(0..<16).map(UInt32.init)) }
+      try TunnelPolicyRouting(version: 1, revision: 1, catalogDigest: digestHex, servers: servers64, groups: groups24)
+        .validate(primarySecretRef: "primary", budget: desktop)
+      let servers65 = (0..<65).map { TunnelPolicyRouting.Server(slot: UInt32($0), secretRef: "ds.\($0)") }
+      try rejects {
+        try TunnelPolicyRouting(version: 1, revision: 1, catalogDigest: digestHex, servers: servers65, groups: [])
+          .validate(primarySecretRef: "primary", budget: desktop)
+      }
+      let groups25 = (0..<25).map { TunnelPolicyRouting.Group(slot: UInt32($0), strategy: "fallback", members: [0]) }
+      try rejects {
+        try TunnelPolicyRouting(version: 1, revision: 1, catalogDigest: digestHex, servers: servers64, groups: groups25)
+          .validate(primarySecretRef: "primary", budget: desktop)
+      }
+      let members17 = [TunnelPolicyRouting.Group(slot: 0, strategy: "fallback", members: Array(0..<17).map(UInt32.init))]
+      try rejects {
+        try TunnelPolicyRouting(version: 1, revision: 1, catalogDigest: digestHex, servers: servers64, groups: members17)
+          .validate(primarySecretRef: "primary", budget: desktop)
+      }
+      try desktop.validateFinalConfig(configBytes: 8 * 1024 * 1024, outboundsCount: 1_024, additionalPhysicalEndpoints: 256)
+      try rejects { try desktop.validateFinalConfig(configBytes: 8 * 1024 * 1024, outboundsCount: 1_024, additionalPhysicalEndpoints: 257) }
     }
 
     try check("host exclusions refuse subnet expansion and per-member preparation detects shared-IP changes") {
@@ -898,6 +983,8 @@ struct CoreChecks {
     }
 
     try await checkEndpointRetryCoordinator()
+    passed += 1
+    try await checkIncrementalInputBudgetLoading()
     passed += 1
 
     try check("a plan's failover servers are bounded and belong to a profile tunnel on tun2proxy") {
@@ -2503,7 +2590,137 @@ struct CoreChecks {
     }
     try expect(seenGenerations.snapshot.contains(2) && !staleCoordinator.isInFlight,
                "stale generation completion interfered with newer F3 retry")
-    print("PASS F3 endpoint retry recovers on stable network, releases defer on error, and discards stale completions")
+
+    // 4. Finding #5: cancelAndWait joins in-flight retry callback before returning.
+    let entered = Signal(), release = Signal()
+    let order = Locked<[String]>([])
+    let drainCoord = EndpointRetryCoordinator(backoffSeconds: [0.001]) { _ in
+      try await Task.sleep(for: .milliseconds(1))
+    }
+    let drainCtx = EndpointRetryCoordinator.Context(generation: 9, session: 0, planDigest: "drain", pathToken: 1)
+    drainCoord.arm(context: drainCtx, unresolvedPaths: ["/outbounds/4/settings/vnext/0/address"]) { _ in
+      await entered.fire()
+      await release.wait()
+      order.withValue { $0.append("retry-finished") }
+      return .resolved
+    }
+    await entered.wait()
+    let stopper = Task {
+      await drainCoord.cancelAndWait()
+      order.withValue { $0.append("final-stop") }
+    }
+    try await Task.sleep(for: .milliseconds(10))
+    try expect(order.snapshot.isEmpty, "cancelAndWait returned before in-flight retry finished")
+    await release.fire()
+    await stopper.value
+    try expect(order.snapshot == ["retry-finished", "final-stop"], "shutdown did not join in-flight retry: \(order.snapshot)")
+    print("PASS F3 endpoint retry recovers on stable network, releases defer on error, discards stale completions, and joins shutdown")
+  }
+
+  /// Finding #8: Incremental input loading stops immediately when cumulative bytes exceed the 768 KiB iOS cap,
+  /// without reading remaining Keychain secrets or oversized route files.
+  static func checkIncrementalInputBudgetLoading() async throws {
+    final class CountingSecretStore: KeychainSecretStore, @unchecked Sendable {
+      let lock = NSLock()
+      let items: [String: Data]
+      var resolvedOrder: [String] = []
+      var foundOrder: [String] = []
+      init(items: [String: Data]) { self.items = items }
+      func resolve(secretRef: String, attempt: ProviderBoundaryAttempt) throws -> SecretValue {
+        lock.withLock { resolvedOrder.append(secretRef) }
+        guard let data = items[secretRef] else { throw KeychainError.invalidSecret }
+        return SecretValue(bytes: data)
+      }
+      func find(secretRef: String) -> SecretValue? {
+        lock.withLock { foundOrder.append(secretRef) }
+        return items[secretRef].map { SecretValue(bytes: $0) }
+      }
+    }
+
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("core-inc-budget-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let revDir = tmpDir.appendingPathComponent("Routing/Revisions", isDirectory: true)
+    try FileManager.default.createDirectory(at: revDir, withIntermediateDirectories: true)
+
+    let smallRM = Data("{\"version\":2,\"rules\":[]}".utf8)
+    let smallDig = SHA256.hash(data: smallRM).map { String(format: "%02x", $0) }.joined()
+    let smallName = "route-model-\(smallDig).json"
+    try smallRM.write(to: revDir.appendingPathComponent(smallName))
+
+    let servers: [TunnelPolicyRouting.Server] = [
+      .init(slot: 0, secretRef: "srv.p0"),
+      .init(slot: 1, secretRef: "srv.p1"),
+      .init(slot: 2, secretRef: "srv.p2"),
+    ]
+    let failover = TunnelFailover(servers: ["srv.b0"], targets: ["https://cp.cloudflare.com/generate_204"])
+    let catDig = try TunnelPolicyRouting.canonicalCatalogDigest(
+      revision: 1, primarySecretRef: "srv.primary", primaryRoutingDigest: smallDig,
+      failover: failover, servers: servers, groups: []
+    )
+    let v2Plan = TunnelPlan(
+      schemaVersion: 2, secretRef: "srv.primary", socksPort: 10890, mtu: 1500,
+      dnsServers: ["198.18.0.1"], controlledRoutes: [], staticHosts: [:],
+      outboundFormat: .xrayProfile, fallbackAction: .proxy,
+      routingRevision: smallName, routingDigest: smallDig, assetRevision: nil,
+      backend: .nativeTun2Proxy, settings: .defaults, failover: failover,
+      policy: TunnelPolicyRouting(version: 1, revision: 1, catalogDigest: catDig, servers: servers, groups: [])
+    )
+
+    // Primary (300 KiB) + srv.p0 (300 KiB) + srv.p1 (200 KiB -> 800 KiB > 768 KiB) MUST stop BEFORE reading srv.p2 or srv.b0!
+    let store = CountingSecretStore(items: [
+      "srv.primary": Data(repeating: 0x41, count: 300 * 1024),
+      "srv.p0": Data(repeating: 0x42, count: 300 * 1024),
+      "srv.p1": Data(repeating: 0x43, count: 200 * 1024),
+      "srv.p2": Data(repeating: 0x44, count: 10 * 1024),
+      "srv.b0": Data(repeating: 0x45, count: 10 * 1024),
+    ])
+    do {
+      _ = try await TunnelPlanInputLoader.load(
+        plan: v2Plan,
+        secretStore: store,
+        attempt: ProviderBoundaryEvidence.reset(),
+        budget: .ios,
+        routingContainer: { tmpDir }
+      )
+      throw Failure(message: "incremental loader did not reject combined input exceeding 768 KiB")
+    } catch TunnelPlanError.budgetExceeded("inputBytes") {}
+    let resolvedRefs = store.lock.withLock { store.resolvedOrder }
+    let foundRefs = store.lock.withLock { store.foundOrder }
+    try expect(resolvedRefs == ["srv.primary", "srv.p0", "srv.p1"],
+               "loader read past budget-exceeding secret: \(resolvedRefs)")
+    try expect(foundRefs.isEmpty, "loader read optional backups after required input budget overflow: \(foundRefs)")
+
+    // Oversized route model file (> 768 KiB) rejects via stat BEFORE reading even the primary Keychain secret!
+    let bigRM = Data(repeating: 0x20, count: 786_433)
+    let bigDig = SHA256.hash(data: bigRM).map { String(format: "%02x", $0) }.joined()
+    let bigName = "route-model-\(bigDig).json"
+    try bigRM.write(to: revDir.appendingPathComponent(bigName))
+    let bigCatDig = try TunnelPolicyRouting.canonicalCatalogDigest(
+      revision: 1, primarySecretRef: "srv.primary", primaryRoutingDigest: bigDig,
+      failover: nil, servers: [], groups: []
+    )
+    let bigRMPlan = TunnelPlan(
+      schemaVersion: 2, secretRef: "srv.primary", socksPort: 10890, mtu: 1500,
+      dnsServers: ["198.18.0.1"], controlledRoutes: [], staticHosts: [:],
+      outboundFormat: .xrayProfile, fallbackAction: .proxy,
+      routingRevision: bigName, routingDigest: bigDig, assetRevision: nil,
+      backend: .nativeTun2Proxy, settings: .defaults, failover: nil,
+      policy: TunnelPolicyRouting(version: 1, revision: 1, catalogDigest: bigCatDig, servers: [], groups: [])
+    )
+    let zeroReadStore = CountingSecretStore(items: ["srv.primary": Data(repeating: 0x41, count: 1024)])
+    do {
+      _ = try await TunnelPlanInputLoader.load(
+        plan: bigRMPlan,
+        secretStore: zeroReadStore,
+        attempt: ProviderBoundaryEvidence.reset(),
+        budget: .ios,
+        routingContainer: { tmpDir }
+      )
+      throw Failure(message: "oversized route model did not fail before keychain read")
+    } catch TunnelPlanError.budgetExceeded("inputBytes") {}
+    try expect(zeroReadStore.lock.withLock { zeroReadStore.resolvedOrder.isEmpty },
+               "keychain secret was read despite route model file already exceeding 768 KiB")
+    print("PASS incremental combined input loader enforces 768 KiB cap before reading remaining secrets")
   }
 
   static func cleanupChecks() async throws {
