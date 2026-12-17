@@ -2927,6 +2927,7 @@ extension _HomeEditors on _ElarniHomeState {
     PolicyGroup group, {
     int? expectedRevision,
     void Function(int revision)? onRevisionAdvanced,
+    bool rethrowErrors = false,
   }) async {
     final control = _policyControl;
     if (control == null || _policyUnsupported) {
@@ -2942,7 +2943,9 @@ extension _HomeEditors on _ElarniHomeState {
         if (mounted) _set(() => _message = l10n.policyErrorRuntimeUnsupported);
         return;
       }
-      rethrow;
+      if (rethrowErrors) rethrow;
+      if (mounted) _set(() => _message = policyErrorMessage(error));
+      return;
     }
     if (!mounted) return;
     _set(() {
@@ -2950,7 +2953,13 @@ extension _HomeEditors on _ElarniHomeState {
       _policyRevisionOverride = snapshot.revision;
     });
     if (expectedRevision != null && snapshot.revision != expectedRevision) {
-      throw PlatformException(code: 'policy_revision_conflict');
+      if (rethrowErrors) {
+        throw PlatformException(code: 'policy_revision_conflict');
+      }
+      if (mounted) {
+        _set(() => _message = l10n.policyErrorRevisionConflict);
+      }
+      return;
     }
     final currentGroup = snapshot.groups
         .where((g) => g.id == group.id)
@@ -3070,6 +3079,23 @@ extension _HomeEditors on _ElarniHomeState {
     }
   }
 
+  Future<({Map<String, Object?> repair, List<PolicyGroup> groups, int revision})>
+  _readConsistentRepairSnapshot(RoutingPolicyControl control) async {
+    for (var attempt = 0; attempt < 3; attempt++) {
+      final groupsReply = await control.policyGroups();
+      final repair = await control.policyRepairState();
+      final repairRev = repair['revision'];
+      if (repairRev is! int || groupsReply.revision == repairRev) {
+        return (
+          repair: repair,
+          groups: groupsReply.groups,
+          revision: repairRev is int ? repairRev : groupsReply.revision,
+        );
+      }
+    }
+    throw PlatformException(code: 'policy_revision_conflict');
+  }
+
   Future<void> _openPolicyRepair() async {
     final control = _policyControl;
     if (control == null || _policyUnsupported) {
@@ -3077,21 +3103,48 @@ extension _HomeEditors on _ElarniHomeState {
       return;
     }
     Future<Map<String, Object?>> repairStateWithGroups() async {
-      await _refreshRouting();
-      await _refreshPolicyState();
+      final consistent = await _readConsistentRepairSnapshot(control);
+      if (mounted) {
+        _set(() {
+          _policyGroupsOverride = consistent.groups;
+          _policyRevisionOverride = consistent.revision;
+          _policyRepair = consistent.repair;
+        });
+      }
+      unawaited(_refreshRouting());
       return {
-        ..._policyRepair,
-        'groups': _effectivePolicyGroups,
+        ...consistent.repair,
+        'groups': consistent.groups,
       };
     }
 
-    await _refreshPolicyState();
+    final ({
+      Map<String, Object?> repair,
+      List<PolicyGroup> groups,
+      int revision,
+    }) initial;
+    try {
+      initial = await _readConsistentRepairSnapshot(control);
+    } on Object catch (error) {
+      if (_isPolicyUnsupported(error)) {
+        _markPolicyUnsupported();
+        if (mounted) _set(() => _message = l10n.policyErrorRuntimeUnsupported);
+        return;
+      }
+      if (mounted) _set(() => _message = policyErrorMessage(error));
+      return;
+    }
     if (!mounted || _policyUnsupported) return;
+    _set(() {
+      _policyGroupsOverride = initial.groups;
+      _policyRevisionOverride = initial.revision;
+      _policyRepair = initial.repair;
+    });
     await showPolicyRepairDialog(
       context,
-      repairState: _policyRepair,
+      repairState: initial.repair,
       servers: policyServerOptionsFromSnapshot(_subscriptions),
-      groups: _effectivePolicyGroups,
+      groups: initial.groups,
       profileNames: _routingProfileNames,
       onConfirmTarget: (confirmation, expectedRevision) async {
         await control.confirmRoutingTarget(
@@ -3150,7 +3203,11 @@ extension _HomeEditors on _ElarniHomeState {
         return repairStateWithGroups();
       },
       onRepairGroup: (group, expectedRevision) async {
-        await _editPolicyGroup(group, expectedRevision: expectedRevision);
+        await _editPolicyGroup(
+          group,
+          expectedRevision: expectedRevision,
+          rethrowErrors: true,
+        );
         return repairStateWithGroups();
       },
       onReload: repairStateWithGroups,

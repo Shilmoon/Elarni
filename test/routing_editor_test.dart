@@ -1950,6 +1950,153 @@ void main() {
     );
 
     testWidgets(
+      'R2 #2f: repair dialog Reload retries when catalog advances between policyGroups and policyRepairState reads',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1280, 860));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final control = _PolicyAppControl();
+        void setCatalog(int rev, String groupName) {
+          control.routingSnapshot = RoutingSnapshot(
+            catalogVersion: 2,
+            revision: rev,
+            policyGroups: [
+              PolicyGroup(
+                id: 'g-media',
+                name: groupName,
+                strategy: 'fallback',
+                members: const [],
+                blockedReason: 'missing',
+              ),
+            ],
+            profiles: control.routingSnapshot.profiles,
+            assignments: control.routingSnapshot.assignments,
+          );
+          control.repairStatePayload = {
+            'revision': rev,
+            'runningSnapshotDiverged': false,
+            'pending': const <Object?>[],
+            'items': const [
+              {
+                'kind': 'group',
+                'groupId': 'g-media',
+                'reason': 'missing',
+              },
+            ],
+          };
+        }
+
+        setCatalog(5, 'Media Group Rev 5');
+
+        await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+        await tester.pumpAndSettle();
+        await openRoutingOverview(tester);
+        await tester.tap(find.byKey(const Key('routing-edit-rules')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('routing-open-repair')));
+        await tester.pumpAndSettle();
+
+        // Advance 5 -> 6 so the first repair tap hits revision conflict and exposes Reload.
+        setCatalog(6, 'Media Group Rev 6');
+        await tester.tap(find.byKey(const ValueKey('policy-repair-replace:0')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('policy-repair-reload')), findsOneWidget);
+
+        // Advance 6 -> 7 BETWEEN policyGroups() (returns rev 6) and policyRepairState() (returns rev 7).
+        var bumpedBetweenReads = false;
+        control.onPolicyRepairStateRead = () {
+          if (!bumpedBetweenReads) {
+            bumpedBetweenReads = true;
+            setCatalog(7, 'Media Group Rev 7');
+          }
+        };
+
+        await tester.tap(find.byKey(const Key('policy-repair-reload')));
+        await tester.pumpAndSettle();
+
+        final repairDialog = find.byKey(const Key('policy-repair-dialog'));
+        expect(bumpedBetweenReads, isTrue);
+        // Reload must NOT pair rev-6 group label with rev-7 repair state.
+        expect(
+          find.descendant(
+            of: repairDialog,
+            matching: find.text('Media Group Rev 7'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: repairDialog,
+            matching: find.text('Media Group Rev 6'),
+          ),
+          findsNothing,
+        );
+      },
+    );
+
+    testWidgets(
+      'R2 #2g: regular group Edit handles policyGroups lookup error without uncaught exception',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1280, 860));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final control = _PolicyAppControl();
+        control.routingSnapshot = RoutingSnapshot(
+          catalogVersion: 2,
+          revision: 5,
+          policyGroups: const [
+            PolicyGroup(
+              id: 'g-media',
+              name: 'Media Group',
+              strategy: 'select',
+              members: [
+                PolicyGroupMember(
+                  id: 'm1',
+                  server: ServerRef(
+                    subscriptionId: 'sub-1',
+                    nodeId: 'n1',
+                  ),
+                ),
+              ],
+              selectedMemberId: 'm1',
+            ),
+          ],
+          profiles: control.routingSnapshot.profiles,
+          assignments: control.routingSnapshot.assignments,
+        );
+
+        await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+        await tester.pumpAndSettle();
+        await openRoutingOverview(tester);
+        await tester.tap(find.byKey(const Key('routing-edit-rules')));
+        await tester.pumpAndSettle();
+
+        // Fail the fresh policyGroups() lookup invoked by the unawaited Edit callback.
+        var lookupCalls = 0;
+        control.onPolicyGroupsRead = () {
+          lookupCalls++;
+          throw PlatformException(
+            code: 'policy_read_failed',
+            message: 'Simulated policy read error',
+          );
+        };
+
+        final editButton = find.byKey(const ValueKey('policy-group-edit:g-media'));
+        await tester.ensureVisible(editButton);
+        await tester.pumpAndSettle();
+        await tester.tap(editButton);
+        await tester.pumpAndSettle();
+
+        expect(lookupCalls, 1);
+        expect(tester.takeException(), isNull);
+        expect(
+          find.byKey(const Key('policy-group-editor-dialog')),
+          findsNothing,
+        );
+      },
+    );
+
+    testWidgets(
       'individual repair rejects stale state when target rule is no longer unavailable',
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(1280, 860));
@@ -2730,6 +2877,7 @@ class _PolicyAppControl extends FakeTunnelControl
   }
 
   void Function()? onPolicyGroupsRead;
+  void Function()? onPolicyRepairStateRead;
   PlatformException? failNextRoutingProfiles;
 
   @override
@@ -2965,14 +3113,16 @@ class _PolicyAppControl extends FakeTunnelControl
   }
 
   @override
-  Future<Map<String, Object?>> policyRepairState() async =>
-      repairStatePayload ??
-      {
-        'revision': routingSnapshot.revision,
-        'runningSnapshotDiverged': false,
-        'pending': const <Object?>[],
-        'items': const <Object?>[],
-      };
+  Future<Map<String, Object?>> policyRepairState() async {
+    onPolicyRepairStateRead?.call();
+    return repairStatePayload ??
+        {
+          'revision': routingSnapshot.revision,
+          'runningSnapshotDiverged': false,
+          'pending': const <Object?>[],
+          'items': const <Object?>[],
+        };
+  }
 
   @override
   Future<Map<String, Object?>> confirmRoutingTarget(
