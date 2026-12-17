@@ -4,30 +4,18 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
-import java.io.File
 
-/** JNI-free JVM contract tests for Rust `catalogMutation` v1 fixture replay, strict `schemaVersion == 1`
+/** JVM contract tests for Rust `catalogMutation` v1 fixture replay, strict `schemaVersion == 1`
  *  decoding, `Catalog` mutation delegation, and cancelled/stale-revision refresh guards. */
 class CatalogMutationsContractTest {
-    private fun loadFixture(): JSONObject {
-        var dir: File? = File(System.getProperty("user.dir") ?: ".").absoluteFile
-        while (dir != null) {
-            val candidate = File(dir, "native/elarni-domain/tests/fixtures/catalog_mutations.json")
-            if (candidate.isFile) return JSONObject(candidate.readText())
-            dir = dir.parentFile
-        }
-        fail("Could not locate native/elarni-domain/tests/fixtures/catalog_mutations.json from ${System.getProperty("user.dir")}")
-        error("unreachable")
-    }
-
     /** The real library for the requests of the golden fixture only. */
-    private fun fixtureDomain() = FixtureRequests("catalogMutation", loadFixture().objects("cases")).domain
+    private fun fixtureDomain() = FixtureRequests("catalogMutation", fixture("catalog_mutations.json").objects("cases")).domain
 
     private fun jsonStringMap(obj: JSONObject): Map<String, String> =
         obj.keys().asSequence().associateWith { obj.getString(it) }
 
     @Test fun allGoldenCatalogMutationsFixtureCasesDecodeStrictlyWithSchemaVersion1() {
-        val fixture = loadFixture()
+        val fixture = fixture("catalog_mutations.json")
         assertEquals(1, fixture.getInt("schemaVersion"))
         val cases = fixture.objects("cases")
         assertTrue("Expected at least 40 golden cases, got ${cases.size}", cases.size >= 40)

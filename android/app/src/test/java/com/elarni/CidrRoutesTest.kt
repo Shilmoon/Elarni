@@ -25,7 +25,6 @@ class CidrRoutesTest {
     ): List<RoutePrefix> = RoutePlan.installedRoutes(
         settings(included, excluded, includeAll),
         keepDiscovery = keepDiscovery,
-        domain = RoutePlanFixture::domain,
         resolve = RoutePlanFixture::jvmNumericAddress,
     )
 
@@ -95,13 +94,12 @@ class CidrRoutesTest {
     @Test fun canonicalizeDeduplicatesAndMasksHostBitsViaRoutePlan() {
         val (included, excluded) = RoutePlan.canonicalize(
             settings(included = listOf("10.1.2.3/8", "10.9.9.9/8"), excluded = listOf("10.1.2.3/16")),
-            domain = RoutePlanFixture::domain,
         )
         assertEquals(listOf("10.0.0.0/8"), included)
         assertEquals(listOf("10.1.0.0/16"), excluded)
 
         val badCidr = runCatching {
-            RoutePlan.canonicalize(settings(included = listOf("10.0.0.0/33")), domain = RoutePlanFixture::domain)
+            RoutePlan.canonicalize(settings(included = listOf("10.0.0.0/33")))
         }.exceptionOrNull()
         assertEquals("invalid_settings", (badCidr as? AppFailure)?.code)
     }
