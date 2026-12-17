@@ -4,6 +4,12 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ## Unreleased
 
+### Changed
+
+- Windows Android acceptance tests use the host GPU with a software fallback and balance work across three emulators.
+  The runner checks guest readiness, records stage timings and failure diagnostics, rejects duplicate devices and
+  reports a failure if it cannot stop an emulator it started.
+
 ## 0.7.1 - 2026-12-16
 
 ### Changed
