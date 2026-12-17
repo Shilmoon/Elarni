@@ -20,6 +20,9 @@ class CatalogMutationsContractTest {
         error("unreachable")
     }
 
+    /** The real library for the requests of the golden fixture only. */
+    private fun fixtureDomain() = FixtureRequests("catalogMutation", loadFixture().objects("cases")).domain
+
     private fun jsonStringMap(obj: JSONObject): Map<String, String> =
         obj.keys().asSequence().associateWith { obj.getString(it) }
 
@@ -375,6 +378,7 @@ class CatalogMutationsContractTest {
                     ),
                 ),
             ),
+            domain = fixtureDomain(),
         )
         catalog.reconcileSelection(removedSourceId = "s2", applyPerAppTargets = true)
         val targets = catalog.data.mapObject("settings").getJSONObject("perAppTargets")
@@ -467,6 +471,7 @@ class CatalogMutationsContractTest {
             currentGeneration = 2L,
             expectedRevision = 6L,
             currentRevision = 6L,
+            domain = fixtureDomain(),
         )
     }
 }

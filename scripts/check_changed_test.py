@@ -171,9 +171,19 @@ class CheckChangedSelection(unittest.TestCase):
             if DESKTOP else ['android', 'flutter', 'go', 'ios', 'rust', 'swift'],
         )
         (self.root / path).unlink()
-        test_path = 'android/app/src/test/java/com/elarni/UpdateCheckTest.kt'
-        self.write(test_path)
-        self.assertEqual(self.selection(), (['android'], ''))
+
+    def test_the_android_jvm_tests_and_the_sources_of_their_library_run_them(self):
+        for path, others in (
+            ('android/app/src/test/java/com/elarni/UpdateCheckTest.kt', []),
+            ('android/app/src/test/java/com/elarni/RecoveryDecisionsTest.kt', []),
+            ('android/app/src/main/cpp/domain_jni.c', []),
+            ('include/elarni_ffi.h', []),
+            ('scripts/build-android-native', ['scripts']),
+        ):
+            with self.subTest(path=path):
+                self.write(path)
+                self.assertEqual(self.selection(), (['android'] + others, ''))
+                (self.root / path).unlink()
 
     def test_protection_and_wifi_fixture_selects_all_replaying_checks(self):
         path = 'native/elarni-domain/tests/fixtures/protection_and_wifi.json'
@@ -228,7 +238,6 @@ class CheckChangedSelection(unittest.TestCase):
     def test_shared_go_and_rust_policy_and_input_fixtures_run_both_suites(self):
         for path in (
             'Vendor/libXray/share/testdata/client_input_cases.json',
-            'Vendor/libXray/share/provider_policy_lists.json',
             'Vendor/libXray/share/testdata/provider_policy_cases.json',
             'Vendor/libXray/share/testdata/xdns_cases.json',
             'Vendor/libXray/share/testdata/xdns_capacity_cases.json',
@@ -241,6 +250,14 @@ class CheckChangedSelection(unittest.TestCase):
                     path,
                 )
                 (self.root / path).unlink()
+
+    def test_the_policy_lists_built_into_the_domain_run_its_jvm_tests_too(self):
+        self.write('Vendor/libXray/share/provider_policy_lists.json')
+        self.assertEqual(
+            self.selection()[0],
+            sorted(['android', 'go', 'rust', 'windows'] + LINT) if DESKTOP else ['android', 'go', 'ios', 'rust', 'swift'],
+        )
+
     def test_cmakelists_packaged_notices_and_native_tests_are_unmapped_not_quiet(self):
         for path in ('windows/CMakeLists.txt', 'linux/runner/CMakeLists.txt',
                      'test/linux_desktop_host_test.cc',

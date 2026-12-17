@@ -55,9 +55,9 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
     inputs.files(host)
     systemProperty("java.library.path", host.path)
     doFirst {
-        for (library in listOf("libelarni_jni.", "libelarni_domain."))
-            if (host.listFiles().orEmpty().none { it.name.startsWith(library) })
-                throw GradleException("No ${library}so or ${library}dylib in $host. Run: python3 scripts/build-android-native --host")
+        for (library in listOf("elarni_jni", "elarni_domain").map(System::mapLibraryName))
+            if (!host.resolve(library).isFile)
+                throw GradleException("No $library in $host. Run: python3 scripts/build-android-native --host")
     }
     inputs.file(rootProject.file("../native/elarni-domain/tests/fixtures/protection_and_wifi.json"))
     inputs.file(rootProject.file("../native/elarni-domain/tests/fixtures/recovery_decisions.json"))

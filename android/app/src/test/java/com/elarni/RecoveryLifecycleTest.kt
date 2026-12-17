@@ -23,6 +23,8 @@ class RecoveryLifecycleTest {
         assertEquals(1, root.getInt("schemaVersion"))
         val cases = root.objects("cases")
         assertTrue("Expected at least 35 golden lifecycle cases", cases.size >= 35)
+        assertEquals("Duplicate fixture request", cases.size, cases.distinctBy { requestKey(it.getJSONObject("payload")) }.size)
+        val requests = FixtureRequests("recoveryLifecycle", cases)
         val opCounts = HashMap<String, Int>()
         for (case in cases) {
             val name = case.getString("name")
@@ -31,7 +33,7 @@ class RecoveryLifecycleTest {
             val op = payload.getString("op")
             opCounts[op] = (opCounts[op] ?: 0) + 1
 
-            val replayed = Automation.recoveryLifecycle(payload)
+            val replayed = Automation.recoveryLifecycle(payload, requests.domain)
             assertEquals(name, Catalog.canonical(canonicalNumber(expected) as JSONObject), Catalog.canonical(canonicalNumber(replayed) as JSONObject))
         }
         for (op in listOf("scheduleRetry", "beginRetry", "classifyHealth", "transition")) {
