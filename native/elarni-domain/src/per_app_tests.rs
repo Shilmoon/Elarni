@@ -2,15 +2,13 @@ use std::collections::HashSet;
 
 use serde_json::{Value, json};
 
-use crate::ffi::{
-    ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ElarniBuffer, ElarniStatus,
-    elarni_buffer_free, elarni_handle_free, elarni_handle_new, elarni_request,
-};
+use crate::ffi::{ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ElarniStatus};
 use crate::model::{PacketBackend, RuntimeOptions};
 use crate::per_app::{
     MAX_PER_APP_NODE_ID_BYTES, MAX_PER_APP_PROFILE_BYTES, MAX_PER_APP_RULE_BYTES, MAX_PER_APP_RULES,
 };
 use crate::profile::compile_profile;
+use crate::test_support::{assert_golden, ffi, fixture_text};
 
 const PER_APP_FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -18,58 +16,8 @@ const PER_APP_FIXTURE: &str = concat!(
 );
 const PER_APP_FIXTURE_ABOUT: &str = "Golden cases for perAppRouting (validateProxy, validateSettings, decodeProfile, encodeProfile, deleteTargets, remapTargets). Regenerate with ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain per_app_routing_fixture.";
 
-struct TestHandle(*mut crate::ffi::ElarniHandle);
-
-impl TestHandle {
-    fn new() -> Self {
-        Self(elarni_handle_new())
-    }
-
-    fn call_raw(&self, envelope: Value) -> (ElarniStatus, Value) {
-        let bytes = serde_json::to_vec(&envelope).unwrap();
-        let mut output = ElarniBuffer::default();
-        let status = unsafe { elarni_request(self.0, bytes.as_ptr(), bytes.len(), &mut output) };
-        let response = if output.data.is_null() {
-            Value::Null
-        } else {
-            let slice = unsafe { std::slice::from_raw_parts(output.data, output.len) };
-            let parsed = serde_json::from_slice(slice).unwrap();
-            unsafe { elarni_buffer_free(output) };
-            parsed
-        };
-        (status, response)
-    }
-
-    fn call(&self, payload: Value) -> (ElarniStatus, Value) {
-        self.call_raw(json!({
-            "schemaVersion": 1,
-            "operation": "perAppRouting",
-            "payload": payload,
-        }))
-    }
-}
-
-impl Drop for TestHandle {
-    fn drop(&mut self) {
-        unsafe { elarni_handle_free(self.0) };
-    }
-}
-
-fn format_fixture(about: &str, cases: &[Value]) -> String {
-    let mut out = format!(
-        "{{\n \"about\": {},\n \"cases\": [\n",
-        serde_json::to_string(about).unwrap()
-    );
-    for (index, case) in cases.iter().enumerate() {
-        out.push_str("  ");
-        out.push_str(&serde_json::to_string(case).unwrap());
-        if index + 1 < cases.len() {
-            out.push(',');
-        }
-        out.push('\n');
-    }
-    out.push_str(" ]\n}\n");
-    out
+fn call(payload: Value) -> (ElarniStatus, Value) {
+    ffi("perAppRouting", payload)
 }
 
 fn golden_cases() -> Vec<(&'static str, Value)> {
@@ -985,7 +933,6 @@ fn golden_cases() -> Vec<(&'static str, Value)> {
 
 #[test]
 fn per_app_routing_fixture() {
-    let handle = TestHandle::new();
     let mut seen_names = HashSet::new();
     let mut seen_requests = HashSet::new();
     let mut expected_cases = Vec::new();
@@ -997,7 +944,7 @@ fn per_app_routing_fixture() {
             seen_requests.insert(key),
             "duplicate payload in fixture: {name}"
         );
-        let (status, response) = handle.call(payload.clone());
+        let (status, response) = call(payload.clone());
         assert_eq!(status, ELARNI_STATUS_OK, "{name}: {response}");
         assert_eq!(response["schemaVersion"], json!(1), "{name}: {response}");
         expected_cases.push(json!({
@@ -1008,41 +955,21 @@ fn per_app_routing_fixture() {
         }));
     }
 
-    let expected_text = format_fixture(PER_APP_FIXTURE_ABOUT, &expected_cases);
-    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
-        std::fs::write(PER_APP_FIXTURE, &expected_text).unwrap();
-    }
-
-    let committed_text = std::fs::read_to_string(PER_APP_FIXTURE).expect(
-        "missing fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain per_app_routing_fixture",
+    let expected_text = fixture_text(
+        &[("about", json!(PER_APP_FIXTURE_ABOUT))],
+        &[("cases", &expected_cases)],
+        1,
     );
-    let committed: Value = serde_json::from_str(&committed_text).unwrap();
-    let committed_cases = committed["cases"].as_array().unwrap();
-    assert_eq!(
-        committed_cases.len(),
-        expected_cases.len(),
-        "stale fixture case count: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain per_app_routing_fixture"
-    );
-    for (committed_case, expected_case) in committed_cases.iter().zip(&expected_cases) {
-        let name = expected_case["name"].as_str().unwrap();
-        assert_eq!(
-            committed_case, expected_case,
-            "stale fixture case '{name}': run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain per_app_routing_fixture"
-        );
-        let (status, actual) = handle.call(committed_case["payload"].clone());
-        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {actual}");
-        assert_eq!(actual, committed_case["response"], "{name}");
-    }
-    assert_eq!(
-        committed_text.replace("\r\n", "\n"),
-        expected_text,
-        "stale fixture formatting: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain per_app_routing_fixture"
+    assert_golden(
+        PER_APP_FIXTURE,
+        &expected_text,
+        "per_app_routing_fixture",
+        |case| call(case["payload"].clone()),
     );
 }
 
 #[test]
 fn compiler_and_per_app_proxy_parity() {
-    let handle = TestHandle::new();
     let profile = json!({
         "outbounds": [{
             "tag": "proxy",
@@ -1087,7 +1014,7 @@ fn compiler_and_per_app_proxy_parity() {
     ];
 
     for (proxy_url, http_enabled, expected_ok) in cases {
-        let (status, reply) = handle.call(json!({
+        let (status, reply) = call(json!({
             "op": "validateProxy",
             "text": proxy_url,
             "socksPort": socks_port,
@@ -1146,7 +1073,6 @@ fn compiler_and_per_app_proxy_parity() {
 
 #[test]
 fn compiler_and_per_app_process_rule_parity() {
-    let handle = TestHandle::new();
     let profile = json!({
         "outbounds": [{
             "tag": "proxy",
@@ -1177,7 +1103,7 @@ fn compiler_and_per_app_process_rule_parity() {
     ];
 
     for (rule, expected_ok) in rules {
-        let (status, reply) = handle.call(json!({
+        let (status, reply) = call(json!({
             "op": "validateSettings",
             "platform": "linux",
             "mode": "bypass",
@@ -1212,8 +1138,6 @@ fn compiler_and_per_app_process_rule_parity() {
 
 #[test]
 fn boundaries_count_node_id_and_profile_size() {
-    let handle = TestHandle::new();
-
     // 256 rules accepted; 257 rules refused with "count"; 257 + bad rule refused with rule error first.
     let valid_256: Vec<String> = (1..=MAX_PER_APP_RULES)
         .map(|i| format!("com.example.app{i}"))
@@ -1221,7 +1145,7 @@ fn boundaries_count_node_id_and_profile_size() {
     let valid_257: Vec<String> = (1..=MAX_PER_APP_RULES + 1)
         .map(|i| format!("com.example.app{i}"))
         .collect();
-    let (status, ok_256) = handle.call(json!({
+    let (status, ok_256) = call(json!({
         "op": "validateSettings",
         "platform": "android",
         "mode": "bypass",
@@ -1232,7 +1156,7 @@ fn boundaries_count_node_id_and_profile_size() {
     assert_eq!(status, ELARNI_STATUS_OK);
     assert_eq!(ok_256["ok"], json!(true));
 
-    let (_, too_many) = handle.call(json!({
+    let (_, too_many) = call(json!({
         "op": "validateSettings",
         "platform": "android",
         "mode": "bypass",
@@ -1245,7 +1169,7 @@ fn boundaries_count_node_id_and_profile_size() {
 
     let mut bad_after_257 = valid_257.clone();
     bad_after_257.push("bad name".to_owned());
-    let (_, bad_beats_count) = handle.call(json!({
+    let (_, bad_beats_count) = call(json!({
         "op": "validateSettings",
         "platform": "android",
         "mode": "bypass",
@@ -1260,7 +1184,7 @@ fn boundaries_count_node_id_and_profile_size() {
     // node:<id> 1..=128 bytes accepted; 129 bytes rejected.
     let node_128 = format!("node:{}", "x".repeat(MAX_PER_APP_NODE_ID_BYTES));
     let node_129 = format!("node:{}", "x".repeat(MAX_PER_APP_NODE_ID_BYTES + 1));
-    let (_, ok_node) = handle.call(json!({
+    let (_, ok_node) = call(json!({
         "op": "validateSettings",
         "platform": "android",
         "mode": "bypass",
@@ -1270,7 +1194,7 @@ fn boundaries_count_node_id_and_profile_size() {
     }));
     assert_eq!(ok_node["ok"], json!(true));
 
-    let (_, bad_node) = handle.call(json!({
+    let (_, bad_node) = call(json!({
         "op": "validateSettings",
         "platform": "android",
         "mode": "bypass",
@@ -1296,7 +1220,7 @@ fn boundaries_count_node_id_and_profile_size() {
         " ".repeat(MAX_PER_APP_PROFILE_BYTES - base.len())
     );
     assert_eq!(exact_max.len(), MAX_PER_APP_PROFILE_BYTES);
-    let (_, ok_max) = handle.call(json!({
+    let (_, ok_max) = call(json!({
         "op": "decodeProfile",
         "text": exact_max,
         "platform": "linux",
@@ -1304,7 +1228,7 @@ fn boundaries_count_node_id_and_profile_size() {
     assert_eq!(ok_max["ok"], json!(true));
 
     let over_max = format!("{exact_max} ");
-    let (_, too_large) = handle.call(json!({
+    let (_, too_large) = call(json!({
         "op": "decodeProfile",
         "text": over_max,
         "platform": "linux",
@@ -1318,7 +1242,7 @@ fn boundaries_count_node_id_and_profile_size() {
         "é".repeat(MAX_PER_APP_PROFILE_BYTES / 2)
     );
     assert!(multibyte_over.len() > MAX_PER_APP_PROFILE_BYTES);
-    let (_, utf8_over) = handle.call(json!({
+    let (_, utf8_over) = call(json!({
         "op": "decodeProfile",
         "text": multibyte_over,
         "platform": "android",
@@ -1329,7 +1253,6 @@ fn boundaries_count_node_id_and_profile_size() {
 
 #[test]
 fn ffi_rejects_malformed_shapes_with_invalid_argument() {
-    let handle = TestHandle::new();
     let bad_payloads = [
         // Non-object top-level payloads (positional arrays, null, primitives).
         json!([
@@ -1387,7 +1310,7 @@ fn ffi_rejects_malformed_shapes_with_invalid_argument() {
     ];
 
     for payload in bad_payloads {
-        let (status, response) = handle.call(payload.clone());
+        let (status, response) = call(payload.clone());
         assert_eq!(
             status, ELARNI_STATUS_INVALID_ARGUMENT,
             "expected INVALID_ARGUMENT for {payload}, got status={status} response={response}"

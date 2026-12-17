@@ -1,5 +1,6 @@
+use crate::compiler::{CompileError, compile_xray_outbound_config_with_options};
 use crate::model::{PacketBackend, PreferredIp, RouteModel, RuntimeOptions};
-use crate::profile::compile_profile;
+use crate::profile::{CompiledProfile, compile_profile};
 use serde_json::{Value, json};
 
 pub(crate) fn node(tag: &str, address: &str) -> Value {
@@ -8,17 +9,28 @@ pub(crate) fn node(tag: &str, address: &str) -> Value {
     }, "streamSettings": {"network": "raw", "security": "tls", "tlsSettings": {"serverName": "peer.example.com"}}})
 }
 
+/// [profile] compiled with [runtime] for the native TUN backend, SOCKS port 1080 and MTU 1500.
+pub(crate) fn compile_with(
+    profile: Value,
+    routes: Option<&RouteModel>,
+    runtime: &RuntimeOptions,
+) -> Result<CompiledProfile, CompileError> {
+    let backend = PacketBackend::NativeTun2Proxy;
+    compile_profile(profile, routes, 1080, backend, 1500, runtime, None)
+}
+
+/// [outbound] compiled alone, as [compile_with] compiles a profile.
+pub(crate) fn compile_outbound_with(
+    outbound: Value,
+    routes: &RouteModel,
+    runtime: &RuntimeOptions,
+) -> Result<(Vec<u8>, String), CompileError> {
+    let backend = PacketBackend::NativeTun2Proxy;
+    compile_xray_outbound_config_with_options(outbound, routes, 1080, backend, 1500, runtime)
+}
+
 fn compile(profile: Value, routes: Option<&RouteModel>) -> Value {
-    let result = compile_profile(
-        profile,
-        routes,
-        1080,
-        PacketBackend::NativeTun2Proxy,
-        1500,
-        &RuntimeOptions::default(),
-        None,
-    )
-    .unwrap();
+    let result = compile_with(profile, routes, &RuntimeOptions::default()).unwrap();
     serde_json::from_slice(&result.config).unwrap()
 }
 
@@ -202,18 +214,7 @@ fn per_app_policy_gates_tun_then_preserves_provider_and_app_routing() {
             .unwrap();
         assert_eq!(loopback["protocol"], "loopback");
         assert_eq!(loopback["settings"]["inboundTag"], entry);
-        assert!(
-            compile_profile(
-                profile.clone(),
-                None,
-                1080,
-                PacketBackend::NativeTun2Proxy,
-                1500,
-                &runtime,
-                None
-            )
-            .is_err()
-        );
+        assert!(compile_with(profile.clone(), None, &runtime).is_err());
     }
 }
 
@@ -1251,18 +1252,7 @@ fn clash_select_groups_resolve_nested_user_choices_without_mutating_members() {
     assert!(compiled.get("elarniGroups").is_none());
     profile["elarniGroups"][1]["options"] = json!(["PROXY"]);
     profile["elarniGroups"][1]["selected"] = json!("PROXY");
-    assert!(
-        compile_profile(
-            profile,
-            None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &RuntimeOptions::default(),
-            None
-        )
-        .is_err()
-    );
+    assert!(compile_with(profile, None, &RuntimeOptions::default()).is_err());
 }
 
 #[test]
@@ -1316,16 +1306,7 @@ fn provider_dns_inherits_independently_of_app_routing_rules() {
             profile_dns_mode: mode,
             ..RuntimeOptions::default()
         };
-        let compiled = compile_profile(
-            profile.clone(),
-            Some(&routes),
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &options,
-            None,
-        )
-        .unwrap();
+        let compiled = compile_with(profile.clone(), Some(&routes), &options).unwrap();
         let config: Value = serde_json::from_slice(&compiled.config).unwrap();
         assert_eq!(config["dns"]["servers"], json!([expected]));
         assert!(config.get("fakedns").is_none());
@@ -1465,16 +1446,7 @@ fn provider_hosts_survive_every_dns_mode_that_replaces_its_servers() {
             (None, json!("192.0.2.3")),
             (Some(&routes), json!(["198.51.100.3"])),
         ] {
-            let compiled = compile_profile(
-                profile.clone(),
-                routes,
-                1080,
-                PacketBackend::NativeTun2Proxy,
-                1500,
-                &options,
-                None,
-            )
-            .unwrap();
+            let compiled = compile_with(profile.clone(), routes, &options).unwrap();
             let config: Value = serde_json::from_slice(&compiled.config).unwrap();
             assert_ne!(config["dns"]["servers"], json!(["192.0.2.53"]), "{mode:?}");
             assert_eq!(
@@ -1518,18 +1490,7 @@ fn enabled_routing_profile_dns_outranks_provider_dns_and_keeps_provider_hosts() 
     );
     let mut invalid = profile;
     invalid["dns"]["hosts"] = json!(["192.0.2.3"]);
-    assert!(
-        compile_profile(
-            invalid,
-            Some(&routes),
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &RuntimeOptions::default(),
-            None,
-        )
-        .is_err()
-    );
+    assert!(compile_with(invalid, Some(&routes), &RuntimeOptions::default()).is_err());
 }
 
 #[test]
@@ -1542,14 +1503,10 @@ fn profile_runtime_fragmentation_and_mux_apply_without_forcing_ipv4() {
         mux_enabled: true,
         ..RuntimeOptions::default()
     };
-    let compiled = compile_profile(
+    let compiled = compile_with(
         json!({"outbounds": [node("server", "server.example.com")]}),
         None,
-        1080,
-        PacketBackend::NativeTun2Proxy,
-        1500,
         &options,
-        None,
     )
     .unwrap();
     let config: Value = serde_json::from_slice(&compiled.config).unwrap();
@@ -1572,14 +1529,10 @@ fn profile_runtime_fragmentation_and_mux_apply_without_forcing_ipv4() {
         let mut bad = options.clone();
         bad.fragment_length = invalid.into();
         assert!(
-            compile_profile(
+            compile_with(
                 json!({"outbounds": [node("server", "server.example.com")]}),
                 None,
-                1080,
-                PacketBackend::NativeTun2Proxy,
-                1500,
-                &bad,
-                None
+                &bad
             )
             .is_err()
         );
@@ -1667,16 +1620,7 @@ fn fragmentation_skips_backups_that_cannot_carry_it() {
     let backups = [ws, chained, trojan];
     let mut outbounds = vec![node("primary", "primary.example.com")];
     outbounds.extend(backups.iter().cloned());
-    let compiled = compile_profile(
-        json!({"outbounds": outbounds}),
-        None,
-        1080,
-        PacketBackend::NativeTun2Proxy,
-        1500,
-        &options,
-        None,
-    )
-    .unwrap();
+    let compiled = compile_with(json!({"outbounds": outbounds}), None, &options).unwrap();
     let config: Value = serde_json::from_slice(&compiled.config).unwrap();
     let tagged = |tag: &str| {
         config["outbounds"]
@@ -1699,16 +1643,7 @@ fn fragmentation_skips_backups_that_cannot_carry_it() {
     assert_eq!(tagged("ws")["mux"]["enabled"], true);
     // A primary that cannot carry fragments connects without them; mux still applies.
     let reversed = json!({"outbounds": backups.iter().rev().cloned().collect::<Vec<_>>()});
-    let compiled = compile_profile(
-        reversed.clone(),
-        None,
-        1080,
-        PacketBackend::NativeTun2Proxy,
-        1500,
-        &options,
-        None,
-    )
-    .unwrap();
+    let compiled = compile_with(reversed.clone(), None, &options).unwrap();
     let unfragmented: Value = serde_json::from_slice(&compiled.config).unwrap();
     let outbounds = unfragmented["outbounds"].as_array().unwrap();
     assert_eq!(outbounds[0]["tag"], "trojan");
@@ -1740,15 +1675,7 @@ fn fragmentation_skips_backups_that_cannot_carry_it() {
         ..options
     };
     assert!(matches!(
-        compile_profile(
-            reversed,
-            None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &invalid,
-            None,
-        ),
+        compile_with(reversed, None, &invalid),
         Err(crate::compiler::CompileError::InvalidFragmentation)
     ));
 }
@@ -1769,17 +1696,7 @@ fn fragmentation_follows_the_selected_group_member_not_the_first_outbound() {
             "routing": {"rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "PROXY"}]}
         })
     };
-    let compile = |profile: Value| {
-        compile_profile(
-            profile,
-            None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &options,
-            None,
-        )
-    };
+    let compile = |profile: Value| compile_with(profile, None, &options);
     let group = |members: [Value; 2], selected: &str| {
         let compiled = compile(profile(members, selected)).unwrap();
         let config: Value = serde_json::from_slice(&compiled.config).unwrap();
@@ -1827,16 +1744,7 @@ fn xhttp_fragmentation_covers_effective_download_stream_and_preserves_socket_opt
         if penetrate {
             upload.pointer_mut(download_path).unwrap()["sockopt"]["dialerProxy"] = json!("ignored");
         }
-        let compiled = compile_profile(
-            json!({"outbounds": [upload]}),
-            None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &options,
-            None,
-        )
-        .unwrap();
+        let compiled = compile_with(json!({"outbounds": [upload]}), None, &options).unwrap();
         let config: Value = serde_json::from_slice(&compiled.config).unwrap();
         let stream = &config["outbounds"][0]["streamSettings"];
         let tag = &stream["sockopt"]["dialerProxy"];
@@ -1977,14 +1885,10 @@ fn provider_policy_keeps_the_user_idle_timeout() {
             json!({"connIdle": 600, "downlinkOnly": 0}),
         ),
     ] {
-        let result = compile_profile(
+        let result = compile_with(
             json!({"outbounds": [node("server", "one.example.com")], "policy": policy.clone()}),
             None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
             &runtime,
-            None,
         )
         .unwrap();
         let config: Value = serde_json::from_slice(&result.config).unwrap();
@@ -2085,14 +1989,10 @@ fn chained_destinations_and_xhttp_download_hosts_have_distinct_endpoint_location
     edge["streamSettings"]["xhttpSettings"] = json!({"path": "/up", "extra": {"downloadSettings": {
         "address": "download.example.com", "port": 8443, "network": "xhttp", "security": "tls", "tlsSettings": {"serverName": "download-peer.example.com"}
     }}});
-    let result = compile_profile(
+    let result = compile_with(
         json!({"outbounds": [chained.clone(), edge.clone()]}),
         None,
-        1080,
-        PacketBackend::NativeTun2Proxy,
-        1500,
         &RuntimeOptions::default(),
-        None,
     )
     .unwrap();
     assert_eq!(result.endpoints.len(), 3);
@@ -2252,18 +2152,7 @@ fn broken_chains_and_duplicate_tags_are_rejected_before_activation() {
         json!({"outbounds": [first, second]}),
         json!({"outbounds": [node("same", "one.example.com"), node("same", "two.example.com")]}),
     ] {
-        assert!(
-            compile_profile(
-                profile,
-                None,
-                1080,
-                PacketBackend::NativeTun2Proxy,
-                1500,
-                &RuntimeOptions::default(),
-                None
-            )
-            .is_err()
-        );
+        assert!(compile_with(profile, None, &RuntimeOptions::default()).is_err());
     }
 }
 
@@ -2368,17 +2257,7 @@ fn provider_profiles_cannot_open_reverse_connections() {
 // lets the last duplicate win; such keys would slip past exact-key checks here.
 #[test]
 fn provider_keys_xray_reads_differently_are_rejected() {
-    let compile_result = |profile: Value| {
-        compile_profile(
-            profile,
-            None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &RuntimeOptions::default(),
-            None,
-        )
-    };
+    let compile_result = |profile: Value| compile_with(profile, None, &RuntimeOptions::default());
     let mut reverse = node("default", "one.example.com");
     reverse["settings"]["Reverse"] = json!({"tag": "portal"});
     let mut folded_settings = node("default", "one.example.com");
@@ -2870,8 +2749,7 @@ fn download_destinations_follow_effective_extra_and_transport_layer_dependencies
     let mut bad = node("bad", "bad.example.com");
     bad["proxySettings"] = json!({"tag":"edge", "transportLayer":true});
     bad["streamSettings"]["sockopt"] = json!({"dialerProxy":"other"});
-    assert!(compile_profile(json!({"outbounds":[bad, node("edge", "edge.example.com"), node("other", "other.example.com")]}),
-        None,1080,PacketBackend::NativeTun2Proxy,1500,&RuntimeOptions::default(),None).is_err());
+    assert!(compile_with(json!({"outbounds":[bad, node("edge", "edge.example.com"), node("other", "other.example.com")]}), None, &RuntimeOptions::default()).is_err());
 }
 
 #[test]
@@ -3082,16 +2960,7 @@ fn provider_strategy_is_kept_and_the_explicit_fallback_is_marked() {
                 {"type": "field", "IP": ["192.0.2.0/24"], "outboundTag": "direct"}]}}),
     ] {
         assert!(
-            compile_profile(
-                rejected.clone(),
-                None,
-                1080,
-                PacketBackend::NativeTun2Proxy,
-                1500,
-                &RuntimeOptions::default(),
-                None
-            )
-            .is_err(),
+            compile_with(rejected.clone(), None, &RuntimeOptions::default()).is_err(),
             "accepted {rejected}"
         );
     }
@@ -3174,14 +3043,10 @@ fn pinning_and_xray_agree_on_miscased_stream_keys() {
     ] {
         let mut source = node("default", "one.example.com");
         source["streamSettings"] = stream.clone();
-        let compiled = compile_profile(
+        let compiled = compile_with(
             json!({"outbounds": [source]}),
             None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
             &RuntimeOptions::default(),
-            None,
         );
         assert!(compiled.is_err(), "{stream} compiled");
     }
@@ -3214,14 +3079,10 @@ fn endpoints_and_xray_agree_on_miscased_server_keys() {
                 "xhttpSettings": settings}})
     };
     let profile = |outbound: Value| {
-        compile_profile(
+        compile_with(
             json!({"outbounds": [outbound]}),
             None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
             &RuntimeOptions::default(),
-            None,
         )
     };
     // Xray dials a flat Address instead of vnext, and reads download settings in any case.
@@ -3248,14 +3109,10 @@ fn endpoints_and_xray_agree_on_miscased_server_keys() {
 fn wireguard_hints_and_reality_names_follow_xray() {
     let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     let compile = |outbound: Value| {
-        compile_profile(
+        compile_with(
             json!({"outbounds": [outbound]}),
             None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
             &RuntimeOptions::default(),
-            None,
         )
     };
     // Xray's WireGuard reads only domainStrategy; targetStrategy belongs to freedom.
@@ -3293,16 +3150,8 @@ fn wireguard_hints_and_reality_names_follow_xray() {
             wg.as_object_mut()
                 .unwrap()
                 .extend(dial.as_object().unwrap().clone());
-            let endpoints = compile_profile(
-                json!({"outbounds": [wg,
-                    {"tag": "helper", "protocol": "freedom", "settings": {"domainStrategy": "ForceIPv6"}}]}),
-                None,
-                1080,
-                PacketBackend::NativeTun2Proxy,
-                1500,
-                &RuntimeOptions::default(),
-                None,
-            )
+            let endpoints = compile_with(json!({"outbounds": [wg,
+                    {"tag": "helper", "protocol": "freedom", "settings": {"domainStrategy": "ForceIPv6"}}]}), None, &RuntimeOptions::default())
             .unwrap()
             .endpoints;
             assert_eq!(endpoints[0].domain_strategy, strategy, "{protocol} {dial}");
@@ -3326,15 +3175,7 @@ fn wireguard_hints_and_reality_names_follow_xray() {
 #[test]
 fn endpoints_and_xray_agree_on_miscased_dial_keys() {
     let compile = |outbounds: Value, runtime: &RuntimeOptions| {
-        compile_profile(
-            json!({"outbounds": outbounds}),
-            None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            runtime,
-            None,
-        )
+        compile_with(json!({"outbounds": outbounds}), None, runtime)
     };
     let plain = RuntimeOptions::default();
     let fragmented = RuntimeOptions {
@@ -3434,14 +3275,10 @@ fn endpoints_and_xray_agree_on_miscased_dial_keys() {
 fn endpoints_and_xray_agree_on_miscased_chaining_keys() {
     let id = "00000000-0000-4000-8000-000000000001";
     let profile = |outbounds: Value| {
-        compile_profile(
+        compile_with(
             json!({"outbounds": outbounds}),
             None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
             &RuntimeOptions::default(),
-            None,
         )
     };
     let redirect = |key: &str| {
@@ -4144,16 +3981,7 @@ fn unknown_top_level_keys_are_dropped() {
         let mut profile = json!({"outbounds": [node("proxy", "edge.example.com")]});
         profile[key] = json!({});
         assert!(
-            compile_profile(
-                profile,
-                None,
-                1080,
-                PacketBackend::NativeTun2Proxy,
-                1500,
-                &RuntimeOptions::default(),
-                None,
-            )
-            .is_err(),
+            compile_with(profile, None, &RuntimeOptions::default()).is_err(),
             "{key} accepted"
         );
     }
@@ -4163,22 +3991,12 @@ fn unknown_top_level_keys_are_dropped() {
 // that is not an IP literal, and the bracketed form never parsed as one.
 #[test]
 fn bracketed_ipv6_server_addresses_are_ip_literals() {
-    use crate::compiler::compile_xray_outbound_config_with_options;
     let server = node("v6", "[2001:db8::10]");
     let profile = json!({"outbounds": [server]});
     let endpoints = crate::profile::profile_endpoints(&profile).unwrap();
     assert_eq!(endpoints[0].host, "2001:db8::10");
     assert_eq!(endpoints[0].addresses, ["2001:db8::10"]);
-    let compiled = compile_profile(
-        profile,
-        None,
-        1080,
-        PacketBackend::NativeTun2Proxy,
-        1500,
-        &RuntimeOptions::default(),
-        None,
-    )
-    .unwrap();
+    let compiled = compile_with(profile, None, &RuntimeOptions::default()).unwrap();
     assert_eq!(compiled.endpoints[0].host, "2001:db8::10");
     // An IP literal pins without a lookup.
     let pinned = crate::profile::prepare_config(
@@ -4195,12 +4013,9 @@ fn bracketed_ipv6_server_addresses_are_ip_literals() {
     );
     let routes: RouteModel =
         serde_json::from_value(json!({"rules": [], "dnsServers": ["1.1.1.1"]})).unwrap();
-    let (_, host) = compile_xray_outbound_config_with_options(
+    let (_, host) = compile_outbound_with(
         node("v6", "[2001:db8::10]"),
         &routes,
-        1080,
-        PacketBackend::NativeTun2Proxy,
-        1500,
         &RuntimeOptions::default(),
     )
     .unwrap();
@@ -4214,15 +4029,7 @@ fn fingerprint_runtime(value: &str) -> RuntimeOptions {
 fn compile_server(outbound: Value, runtime: &RuntimeOptions) -> Value {
     let routes: RouteModel =
         serde_json::from_value(json!({"rules": [], "dnsServers": ["1.1.1.1"]})).unwrap();
-    let (bytes, _) = crate::compiler::compile_xray_outbound_config_with_options(
-        outbound,
-        &routes,
-        1080,
-        PacketBackend::NativeTun2Proxy,
-        1500,
-        runtime,
-    )
-    .unwrap();
+    let (bytes, _) = compile_outbound_with(outbound, &routes, runtime).unwrap();
     serde_json::from_slice::<Value>(&bytes).unwrap()["outbounds"][0].clone()
 }
 
@@ -4406,16 +4213,7 @@ fn compile_failover_under(
     routes: Option<&RouteModel>,
     runtime: &RuntimeOptions,
 ) -> (Value, Option<Value>, Vec<String>) {
-    let compiled = compile_profile(
-        profile,
-        routes,
-        1080,
-        PacketBackend::NativeTun2Proxy,
-        1500,
-        runtime,
-        None,
-    )
-    .unwrap();
+    let compiled = compile_with(profile, routes, runtime).unwrap();
     (
         serde_json::from_slice(&compiled.config).unwrap(),
         compiled
@@ -5022,16 +4820,7 @@ fn a_backup_keeps_the_address_its_own_hosts_give_its_server() {
     let backup = json!({"outbounds": [node("b", "Backup.Invalid")],
         "dns": {"hosts": {"full:backup.invalid": "alias.invalid", "alias.invalid": ["127.0.0.2"]}}});
     let addresses = |profile: Value| {
-        let compiled = compile_profile(
-            profile,
-            None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &failover_runtime(json!([backup])),
-            None,
-        )
-        .unwrap();
+        let compiled = compile_with(profile, None, &failover_runtime(json!([backup]))).unwrap();
         let config: Value = serde_json::from_slice(&compiled.config).unwrap();
         let of = |endpoints: &[crate::profile::ProfileEndpoint]| {
             endpoints
@@ -5268,16 +5057,7 @@ fn compile_profile_rejects_lua_scripts() {
     ];
     for (name, profile) in cases {
         assert!(
-            compile_profile(
-                profile,
-                None,
-                1080,
-                PacketBackend::NativeTun2Proxy,
-                1500,
-                &RuntimeOptions::default(),
-                None,
-            )
-            .is_err(),
+            compile_with(profile, None, &RuntimeOptions::default()).is_err(),
             "{name} should be rejected"
         );
     }
@@ -5287,18 +5067,7 @@ fn compile_profile_rejects_lua_scripts() {
         "routing": {"script": null},
         "outbounds": [base_outbound]
     });
-    assert!(
-        compile_profile(
-            benign,
-            None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &RuntimeOptions::default(),
-            None,
-        )
-        .is_ok()
-    );
+    assert!(compile_with(benign, None, &RuntimeOptions::default()).is_ok());
 }
 
 #[test]
@@ -5702,17 +5471,11 @@ fn probe_lanes_normalize_literals_case_whitespace_deduplicate_and_handle_empty_o
 
 #[test]
 fn r2_2_1_xdrive_transport_and_settings_are_rejected() {
-    use crate::compiler::compile_xray_outbound_config_with_options;
-
     let try_profile = |outbound: Value| {
-        compile_profile(
+        compile_with(
             json!({"outbounds": [outbound]}),
             None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
             &RuntimeOptions::default(),
-            None,
         )
     };
     let routes: RouteModel =
@@ -5753,15 +5516,7 @@ fn r2_2_1_xdrive_transport_and_settings_are_rejected() {
         );
         bad.as_object_mut().unwrap().remove("tag");
         assert!(
-            compile_xray_outbound_config_with_options(
-                bad.clone(),
-                &routes,
-                1080,
-                PacketBackend::NativeTun2Proxy,
-                1500,
-                &RuntimeOptions::default(),
-            )
-            .is_err(),
+            compile_outbound_with(bad.clone(), &routes, &RuntimeOptions::default()).is_err(),
             "expected standalone outbound rejection for {bad}"
         );
     }
@@ -5779,17 +5534,7 @@ fn r2_2_2_observatory_and_burst_observatory_policy_is_enforced() {
             ]
         })
     };
-    let try_compile = |profile: Value| {
-        compile_profile(
-            profile,
-            None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &RuntimeOptions::default(),
-            None,
-        )
-    };
+    let try_compile = |profile: Value| compile_with(profile, None, &RuntimeOptions::default());
 
     // Reject untrusted burstObservatory.pingConfig.connectivity (direct http.Client bypass).
     let mut with_connectivity = base();
@@ -5907,15 +5652,7 @@ fn r2_2_3_ech_config_list_and_ech_sockopt_dependencies() {
     let with_ech = |ech: &str| {
         let mut ob = node("proxy", "a.example.com");
         ob["streamSettings"]["tlsSettings"]["echConfigList"] = json!(ech);
-        compile_profile(
-            json!({"outbounds": [ob]}),
-            None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &RuntimeOptions::default(),
-            None,
-        )
+        compile_with(json!({"outbounds": [ob]}), None, &RuntimeOptions::default())
     };
 
     // Valid RFC 9460 static Base64 ECHConfigList including '+' is accepted.
@@ -5945,14 +5682,10 @@ fn r2_2_3_ech_config_list_and_ech_sockopt_dependencies() {
     let mut miscased = node("proxy", "a.example.com");
     miscased["streamSettings"]["tlsSettings"]["EchSockopt"] = json!({"dialerProxy": "hop"});
     assert!(
-        compile_profile(
+        compile_with(
             json!({"outbounds": [miscased, node("hop", "hop.example.com")]}),
             None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &RuntimeOptions::default(),
-            None,
+            &RuntimeOptions::default()
         )
         .is_err()
     );
@@ -5961,14 +5694,10 @@ fn r2_2_3_ech_config_list_and_ech_sockopt_dependencies() {
     let mut missing = node("proxy", "a.example.com");
     missing["streamSettings"]["tlsSettings"]["echSockopt"] = json!({"dialerProxy": "ghost"});
     assert!(
-        compile_profile(
+        compile_with(
             json!({"outbounds": [missing]}),
             None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &RuntimeOptions::default(),
-            None,
+            &RuntimeOptions::default()
         )
         .is_err()
     );
@@ -5979,14 +5708,10 @@ fn r2_2_3_ech_config_list_and_ech_sockopt_dependencies() {
     let mut b = node("b", "b.example.com");
     b["streamSettings"]["sockopt"] = json!({"dialerProxy": "a"});
     assert!(
-        compile_profile(
+        compile_with(
             json!({"outbounds": [a, b]}),
             None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &RuntimeOptions::default(),
-            None,
+            &RuntimeOptions::default()
         )
         .is_err()
     );
@@ -6001,14 +5726,10 @@ fn r2_2_3_ech_config_list_and_ech_sockopt_dependencies() {
         }}}
     });
     assert!(
-        compile_profile(
+        compile_with(
             json!({"outbounds": [nested]}),
             None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &RuntimeOptions::default(),
-            None,
+            &RuntimeOptions::default()
         )
         .is_err()
     );
@@ -6017,14 +5738,10 @@ fn r2_2_3_ech_config_list_and_ech_sockopt_dependencies() {
     let mut chained = node("proxy", "a.example.com");
     chained["streamSettings"]["tlsSettings"]["echSockopt"] = json!({"dialerProxy": "hop"});
     assert!(
-        compile_profile(
+        compile_with(
             json!({"outbounds": [chained, node("hop", "hop.example.com")]}),
             None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &RuntimeOptions::default(),
-            None,
+            &RuntimeOptions::default()
         )
         .is_ok()
     );
@@ -6032,19 +5749,7 @@ fn r2_2_3_ech_config_list_and_ech_sockopt_dependencies() {
 
 #[test]
 fn r2_2_4_cross_platform_policy_parity_and_no_kernel_tun() {
-    use crate::compiler::compile_xray_outbound_config_with_options;
-
-    let try_profile = |profile: Value| {
-        compile_profile(
-            profile,
-            None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &RuntimeOptions::default(),
-            None,
-        )
-    };
+    let try_profile = |profile: Value| compile_with(profile, None, &RuntimeOptions::default());
 
     // customSockopt, interface, tproxy, useSystemHosts, external ext:, noKernelTun: false, unix transport & path.
     let mut with_custom_sockopt = node("proxy", "a.example.com");
@@ -6113,15 +5818,8 @@ fn r2_2_4_cross_platform_policy_parity_and_no_kernel_tun() {
         serde_json::from_value(json!({"rules": [], "dnsServers": ["1.1.1.1"]})).unwrap();
     let mut wg_standalone = wg;
     wg_standalone.as_object_mut().unwrap().remove("tag");
-    let (bytes, _) = compile_xray_outbound_config_with_options(
-        wg_standalone,
-        &routes,
-        1080,
-        PacketBackend::NativeTun2Proxy,
-        1500,
-        &RuntimeOptions::default(),
-    )
-    .unwrap();
+    let (bytes, _) =
+        compile_outbound_with(wg_standalone, &routes, &RuntimeOptions::default()).unwrap();
     let standalone: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(standalone["outbounds"][0]["settings"]["noKernelTun"], true);
 }
@@ -6400,16 +6098,8 @@ fn r2_2_5_remote_dns_and_doh_bootstrap_bypass_provider_direct_rules() {
     let mut failover_backup = provider_with_direct();
     failover_backup["outbounds"][0] = node("proxy", "b.example.com");
     let failover_rt = failover_runtime(json!([failover_backup]));
-    let failover_plain = compile_profile(
-        provider_with_direct(),
-        Some(&plain_routes),
-        1080,
-        PacketBackend::NativeTun2Proxy,
-        1500,
-        &failover_rt,
-        None,
-    )
-    .unwrap();
+    let failover_plain =
+        compile_with(provider_with_direct(), Some(&plain_routes), &failover_rt).unwrap();
     let balancer = failover_plain.failover.as_ref().unwrap().balancer.as_str();
     let failover_plain_cfg: Value = serde_json::from_slice(&failover_plain.config).unwrap();
     let pinned_plain = failover_plain_cfg["routing"]["rules"]
@@ -6423,16 +6113,8 @@ fn r2_2_5_remote_dns_and_doh_bootstrap_bypass_provider_direct_rules() {
         .expect("missing failover remote DNS rule");
     assert_eq!(pinned_plain["balancerTag"], balancer);
 
-    let failover_doh = compile_profile(
-        provider_with_direct(),
-        Some(&doh_routes),
-        1080,
-        PacketBackend::NativeTun2Proxy,
-        1500,
-        &failover_rt,
-        None,
-    )
-    .unwrap();
+    let failover_doh =
+        compile_with(provider_with_direct(), Some(&doh_routes), &failover_rt).unwrap();
     let doh_balancer = failover_doh.failover.as_ref().unwrap().balancer.as_str();
     let failover_doh_cfg: Value = serde_json::from_slice(&failover_doh.config).unwrap();
     let pinned_reentry = failover_doh_cfg["routing"]["rules"]
@@ -6475,16 +6157,7 @@ fn r2_2_5_remote_dns_and_doh_bootstrap_bypass_provider_direct_rules() {
         profile_dns_mode: ProfileDnsMode::Inherit,
         ..RuntimeOptions::default()
     };
-    let inherited = compile_profile(
-        inherit_profile,
-        None,
-        1080,
-        PacketBackend::NativeTun2Proxy,
-        1500,
-        &inherit_rt,
-        None,
-    )
-    .unwrap();
+    let inherited = compile_with(inherit_profile, None, &inherit_rt).unwrap();
     let inherited_cfg: Value = serde_json::from_slice(&inherited.config).unwrap();
     assert_eq!(inherited_cfg["dns"]["servers"], json!(["192.0.2.53"]));
     assert!(
@@ -6501,20 +6174,10 @@ fn r2_2_5_remote_dns_and_doh_bootstrap_bypass_provider_direct_rules() {
 
 #[test]
 fn r2_5_1_and_r2_5_7_finalmask_allowlist_and_send_through_stripping() {
-    use crate::compiler::compile_xray_outbound_config_with_options;
-
     let try_mask = |mask: Value| {
         let mut ob = node("proxy", "a.example.com");
         ob["streamSettings"]["finalmask"] = mask;
-        compile_profile(
-            json!({"outbounds": [ob]}),
-            None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &RuntimeOptions::default(),
-            None,
-        )
+        compile_with(json!({"outbounds": [ob]}), None, &RuntimeOptions::default())
     };
 
     for bad in [
@@ -6552,32 +6215,14 @@ fn r2_5_1_and_r2_5_7_finalmask_allowlist_and_send_through_stripping() {
     let routes: RouteModel =
         serde_json::from_value(json!({"rules": [], "dnsServers": ["1.1.1.1"]})).unwrap();
     ob.as_object_mut().unwrap().remove("tag");
-    let (bytes, _) = compile_xray_outbound_config_with_options(
-        ob,
-        &routes,
-        1080,
-        PacketBackend::NativeTun2Proxy,
-        1500,
-        &RuntimeOptions::default(),
-    )
-    .unwrap();
+    let (bytes, _) = compile_outbound_with(ob, &routes, &RuntimeOptions::default()).unwrap();
     let standalone: Value = serde_json::from_slice(&bytes).unwrap();
     assert!(standalone["outbounds"][0].get("sendThrough").is_none());
 }
 
 #[test]
 fn r2_2_9_checked_keys_and_arbitrary_header_host_map_preservation() {
-    let try_compile = |profile: Value| {
-        compile_profile(
-            profile,
-            None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &RuntimeOptions::default(),
-            None,
-        )
-    };
+    let try_compile = |profile: Value| compile_with(profile, None, &RuntimeOptions::default());
 
     for (label, profile) in [
         (
@@ -6704,8 +6349,6 @@ fn r2_2_11_per_app_server_outbound_empty_dialer_and_all_chain_paths() {
 
 #[test]
 fn r2_2_15_ipv6_doh_bootstrap_strips_brackets() {
-    use crate::compiler::compile_xray_outbound_config_with_options;
-
     let routes: RouteModel = serde_json::from_value(json!({
         "rules": [],
         "dnsServers": ["https://[2001:db8::1]/dns-query"],
@@ -6720,15 +6363,7 @@ fn r2_2_15_ipv6_doh_bootstrap_strips_brackets() {
     .unwrap();
     let mut outbound = node("proxy", "edge.example.com");
     outbound.as_object_mut().unwrap().remove("tag");
-    let (bytes, _) = compile_xray_outbound_config_with_options(
-        outbound,
-        &routes,
-        1080,
-        PacketBackend::NativeTun2Proxy,
-        1500,
-        &RuntimeOptions::default(),
-    )
-    .unwrap();
+    let (bytes, _) = compile_outbound_with(outbound, &routes, &RuntimeOptions::default()).unwrap();
     let config: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(
         config["dns"]["hosts"]["2001:db8::1"],
@@ -6768,21 +6403,12 @@ fn custom_dns_replaces_only_the_resolvers_while_chosen() {
     .unwrap();
     let profile = json!({"dns": {"servers": ["203.0.113.53"]},
         "outbounds": [node("proxy", "edge.example.com"), {"tag": "direct", "protocol": "freedom", "settings": {}}]});
-    let compile_with = |runtime: &RuntimeOptions, routes: Option<&RouteModel>| -> Value {
-        let result = compile_profile(
-            profile.clone(),
-            routes,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            runtime,
-            None,
-        )
-        .unwrap();
+    let config_with = |runtime: &RuntimeOptions, routes: Option<&RouteModel>| -> Value {
+        let result = compile_with(profile.clone(), routes, runtime).unwrap();
         serde_json::from_slice(&result.config).unwrap()
     };
     for routes in [None, Some(&routes)] {
-        let config = compile_with(&runtime("custom", Some(custom.clone())), routes);
+        let config = config_with(&runtime("custom", Some(custom.clone())), routes);
         let servers = config["dns"]["servers"].to_string();
         assert!(
             servers.contains("9.9.9.9") && servers.contains("77.88.8.8"),
@@ -6810,32 +6436,21 @@ fn custom_dns_replaces_only_the_resolvers_while_chosen() {
         }
         // Kept as a draft under another choice, it changes nothing.
         for mode in ["inherit", "routing", "default"] {
-            let other = compile_with(&runtime(mode, Some(custom.clone())), routes);
-            let plain = compile_with(&runtime(mode, None), routes);
+            let other = config_with(&runtime(mode, Some(custom.clone())), routes);
+            let plain = config_with(&runtime(mode, None), routes);
             assert_eq!(other["dns"], plain["dns"], "{mode}");
             assert!(!other["dns"].to_string().contains("9.9.9.9"), "{mode}");
         }
     }
     // Custom without resolvers is the app's default, as Default is.
     assert_eq!(
-        compile_with(&runtime("custom", None), None)["dns"],
-        compile_with(&runtime("default", None), None)["dns"]
+        config_with(&runtime("custom", None), None)["dns"],
+        config_with(&runtime("default", None), None)["dns"]
     );
     // Invalid resolvers are refused, never compiled.
     let invalid =
         json!({"RemoteDNSType": "DoH", "RemoteDNSDomain": "not a url", "RemoteDNSIP": "9.9.9.9"});
-    assert!(
-        compile_profile(
-            profile.clone(),
-            None,
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &runtime("custom", Some(invalid)),
-            None
-        )
-        .is_err()
-    );
+    assert!(compile_with(profile.clone(), None, &runtime("custom", Some(invalid))).is_err());
 }
 
 // A server link takes Custom DNS as a full configuration does.
@@ -6854,16 +6469,7 @@ fn custom_dns_keeps_ordered_lookups() {
         serde_json::from_value(json!({"profileDnsMode": "custom", "customDns": custom})).unwrap();
     let profile = json!({"outbounds": [node("proxy", "edge.example.com"),
         {"tag": "direct", "protocol": "freedom", "settings": {}}]});
-    let result = compile_profile(
-        profile,
-        None,
-        1080,
-        PacketBackend::NativeTun2Proxy,
-        1500,
-        &runtime,
-        None,
-    )
-    .unwrap();
+    let result = compile_with(profile, None, &runtime).unwrap();
     let config: Value = serde_json::from_slice(&result.config).unwrap();
     let servers = config["dns"]["servers"].to_string();
     let at = |ip: &str| {

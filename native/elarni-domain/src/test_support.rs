@@ -1,0 +1,111 @@
+//! What the tests share: requests through the C ABI and the golden fixture files.
+
+use serde_json::{Value, json};
+
+use crate::ffi::{
+    ELARNI_STATUS_OK, ELARNI_STATUS_RESPONSE_TOO_LARGE, ElarniBuffer, ElarniStatus,
+    elarni_buffer_free, elarni_handle_free, elarni_handle_new, elarni_request,
+};
+
+/// [request] through `elarni_request` on a handle of its own: the status and the response text,
+/// none without a buffer. The handle and the buffer are freed before the text is checked.
+pub(crate) fn ffi_raw(request: &[u8]) -> (ElarniStatus, Option<String>) {
+    let handle = elarni_handle_new();
+    assert!(!handle.is_null());
+    let mut output = ElarniBuffer::default();
+    // The call owns the handle, the request bytes and the returned buffer.
+    let (status, bytes) = unsafe {
+        let status = elarni_request(handle, request.as_ptr(), request.len(), &mut output);
+        let bytes = (!output.data.is_null())
+            .then(|| std::slice::from_raw_parts(output.data, output.len).to_vec());
+        elarni_buffer_free(output);
+        elarni_handle_free(handle);
+        (status, bytes)
+    };
+    let text = bytes.map(|bytes| String::from_utf8(bytes).expect("a UTF-8 response"));
+    (status, text)
+}
+
+/// [request] as [ffi_raw] sends it: the status and the response read as JSON, none without a
+/// buffer.
+pub(crate) fn ffi_json(request: &[u8]) -> (ElarniStatus, Option<Value>) {
+    let (status, text) = ffi_raw(request);
+    (
+        status,
+        text.map(|text| serde_json::from_str(&text).unwrap()),
+    )
+}
+
+/// [operation] with [payload] at schema version 1: the status and the response, null only when it
+/// is too large to answer.
+pub(crate) fn ffi(operation: &str, payload: Value) -> (ElarniStatus, Value) {
+    let request = json!({"schemaVersion": 1, "operation": operation, "payload": payload});
+    let (status, response) = ffi_json(request.to_string().as_bytes());
+    if status == ELARNI_STATUS_RESPONSE_TOO_LARGE {
+        return (status, response.unwrap_or_default());
+    }
+    (status, response.expect("a response"))
+}
+
+/// A golden fixture as the tests write it: the [header] fields, then each of [arrays] with one
+/// item per line, [indent] spaces deep per level.
+pub(crate) fn fixture_text(
+    header: &[(&str, Value)],
+    arrays: &[(&str, &[Value])],
+    indent: usize,
+) -> String {
+    let (field, item) = (" ".repeat(indent), " ".repeat(2 * indent));
+    let mut fields: Vec<String> = header
+        .iter()
+        .map(|(key, value)| format!("{field}{}: {value}", json!(key)))
+        .collect();
+    for (key, items) in arrays {
+        let lines: Vec<String> = items.iter().map(|value| format!("{item}{value}")).collect();
+        let lines = lines.join(",\n");
+        fields.push(format!("{field}{}: [\n{lines}\n{field}]", json!(key)));
+    }
+    format!("{{\n{}\n}}\n", fields.join(",\n"))
+}
+
+/// Checks the fixture at [path] against [expected_text], written there first under
+/// ELARNI_UPDATE_FIXTURES: each field and array item, each case's response again from [replay],
+/// then the bytes. [test] is the cargo test filter that rewrites it.
+pub(crate) fn assert_golden(
+    path: &str,
+    expected_text: &str,
+    test: &str,
+    replay: impl Fn(&Value) -> (ElarniStatus, Value),
+) {
+    let hint = format!("run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain {test}");
+    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
+        std::fs::write(path, expected_text).unwrap();
+    }
+    let committed_text =
+        std::fs::read_to_string(path).unwrap_or_else(|_| panic!("missing fixture {path}: {hint}"));
+    let committed: Value = serde_json::from_str(&committed_text)
+        .unwrap_or_else(|error| panic!("unreadable fixture {path}: {error}: {hint}"));
+    let expected: Value = serde_json::from_str(expected_text).unwrap();
+    for (key, want) in expected.as_object().unwrap() {
+        let got = &committed[key];
+        let (Some(got), Some(want)) = (got.as_array(), want.as_array()) else {
+            assert_eq!(got, want, "stale fixture field {key}: {hint}");
+            continue;
+        };
+        assert_eq!(got.len(), want.len(), "stale fixture {key} count: {hint}");
+        for (got, want) in got.iter().zip(want) {
+            let name = want.get("name").unwrap_or(want);
+            assert_eq!(got, want, "stale fixture {key} item {name}: {hint}");
+        }
+    }
+    let cases = expected.get("cases").and(committed["cases"].as_array());
+    for case in cases.into_iter().flatten() {
+        let (status, actual) = replay(case);
+        assert_eq!(status, ELARNI_STATUS_OK, "{}: {actual}", case["name"]);
+        assert_eq!(actual, case["response"], "{}", case["name"]);
+    }
+    assert_eq!(
+        committed_text.replace("\r\n", "\n"),
+        expected_text,
+        "stale fixture formatting: {hint}"
+    );
+}

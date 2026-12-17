@@ -2,6 +2,7 @@ use serde_json::{Value, json};
 
 use crate::compiler::{CompileError, compile_xray_outbound_config_with_options};
 use crate::model::{PacketBackend, RouteModel, RuntimeOptions};
+use crate::profile_tests::compile_outbound_with;
 
 fn compile_xray_outbound_config(
     outbound: Value,
@@ -113,15 +114,7 @@ fn vless_vision_keeps_runtime_mux_off_and_reverse_is_removed() {
         "flow": "xtls-rprx-vision", "reverse": {"tag": "portal"}
     }]}]});
     for source in [modern, legacy] {
-        let (bytes, _) = compile_xray_outbound_config_with_options(
-            source,
-            &routes(),
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &options,
-        )
-        .unwrap();
+        let (bytes, _) = compile_outbound_with(source, &routes(), &options).unwrap();
         let config: Value = serde_json::from_slice(&bytes).unwrap();
         // Vision servers reject mux connections that carry TCP.
         assert_eq!(config["outbounds"][0]["mux"]["enabled"], false);
@@ -154,15 +147,7 @@ fn vless_runtime_options_add_mux_and_supported_tls_fragmentation() {
         fragmentation_enabled: true,
         ..RuntimeOptions::default()
     };
-    let (bytes, _) = compile_xray_outbound_config_with_options(
-        outbound(),
-        &routes(),
-        1080,
-        PacketBackend::NativeTun2Proxy,
-        1500,
-        &options,
-    )
-    .unwrap();
+    let (bytes, _) = compile_outbound_with(outbound(), &routes(), &options).unwrap();
     let config: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(config["outbounds"][0]["mux"]["enabled"], true);
     assert_eq!(
@@ -181,15 +166,7 @@ fn vless_runtime_options_add_mux_and_supported_tls_fragmentation() {
     source["mux"] = json!({"enabled": false});
     source["streamSettings"]["network"] = json!("ws");
     // WebSocket cannot carry fragments, so the server connects without them.
-    let (bytes, _) = compile_xray_outbound_config_with_options(
-        source.clone(),
-        &routes(),
-        1080,
-        PacketBackend::NativeTun2Proxy,
-        1500,
-        &options,
-    )
-    .unwrap();
+    let (bytes, _) = compile_outbound_with(source.clone(), &routes(), &options).unwrap();
     let config: Value = serde_json::from_slice(&bytes).unwrap();
     assert!(
         config["outbounds"][0]
@@ -204,12 +181,9 @@ fn vless_runtime_options_add_mux_and_supported_tls_fragmentation() {
             .any(|outbound| outbound["tag"] == "elarni-fragment")
     );
     assert_eq!(config["outbounds"][0]["mux"]["enabled"], false);
-    let (bytes, _) = compile_xray_outbound_config_with_options(
+    let (bytes, _) = compile_outbound_with(
         source,
         &routes(),
-        1080,
-        PacketBackend::NativeTun2Proxy,
-        1500,
         &RuntimeOptions {
             mux_enabled: true,
             ..RuntimeOptions::default()
@@ -234,15 +208,7 @@ fn vless_xhttp_tls_and_reality_support_fragmentation() {
         source["streamSettings"]["sockopt"] = Value::Null;
         source["streamSettings"]["security"] = json!(security);
         source["streamSettings"]["xhttpSettings"] = json!({"path": "/fixture", "mode": "auto"});
-        let (bytes, _) = compile_xray_outbound_config_with_options(
-            source.clone(),
-            &routes(),
-            1080,
-            PacketBackend::NativeTun2Proxy,
-            1500,
-            &options,
-        )
-        .unwrap();
+        let (bytes, _) = compile_outbound_with(source.clone(), &routes(), &options).unwrap();
         let config: Value = serde_json::from_slice(&bytes).unwrap();
         let stream = &config["outbounds"][0]["streamSettings"];
         assert_eq!(stream["network"], "xhttp");

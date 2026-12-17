@@ -4,12 +4,10 @@ use std::collections::HashSet;
 use serde_json::{Map, Value, json};
 
 use crate::compiler::CompileError;
-use crate::ffi::{
-    ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ElarniBuffer, ElarniStatus,
-    elarni_buffer_free, elarni_handle_free, elarni_handle_new, elarni_request,
-};
+use crate::ffi::{ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK};
 use crate::model::{PacketBackend, PerAppMode, PerAppTarget, RuntimeOptions};
 use crate::profile::compile_profile;
+use crate::test_support::{assert_golden, ffi as call, fixture_text};
 
 const FIXTURE_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -18,21 +16,6 @@ const FIXTURE_PATH: &str = concat!(
 
 const FIXTURE_ABOUT: &str = "Golden cases for perAppTargetEligibility v1. Regenerate with \
 ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain per_app_target_eligibility_fixture.";
-
-fn call(operation: &str, payload: Value) -> (ElarniStatus, Value) {
-    let request =
-        json!({"schemaVersion": 1, "operation": operation, "payload": payload}).to_string();
-    let handle = elarni_handle_new();
-    let mut output = ElarniBuffer::default();
-    // The test owns the handle, the request bytes and the returned buffer.
-    unsafe {
-        let status = elarni_request(handle, request.as_ptr(), request.len(), &mut output);
-        let reply = std::slice::from_raw_parts(output.data, output.len).to_vec();
-        elarni_buffer_free(output);
-        elarni_handle_free(handle);
-        (status, serde_json::from_slice(&reply).unwrap())
-    }
-}
 
 fn bare(stream: Value) -> Value {
     json!({
@@ -62,23 +45,6 @@ fn batch(servers: Vec<(&str, Value)>, rules: Vec<(&str, &str)>) -> Value {
 fn self_rules(entries: Vec<(&str, Value)>) -> Value {
     let rules = entries.iter().map(|(id, _)| (*id, *id)).collect();
     batch(entries, rules)
-}
-
-fn format_fixture(about: &str, cases: &[Value]) -> String {
-    let mut out = format!(
-        "{{\n \"about\": {},\n \"cases\": [\n",
-        serde_json::to_string(about).unwrap()
-    );
-    for (index, case) in cases.iter().enumerate() {
-        out.push_str("  ");
-        out.push_str(&serde_json::to_string(case).unwrap());
-        if index + 1 < cases.len() {
-            out.push(',');
-        }
-        out.push('\n');
-    }
-    out.push_str(" ]\n}\n");
-    out
 }
 
 fn fixture_cases() -> Vec<(&'static str, Value)> {
@@ -518,33 +484,16 @@ fn per_app_target_eligibility_fixture() {
         }));
     }
 
-    let expected_text = format_fixture(FIXTURE_ABOUT, &expected_cases);
-    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
-        std::fs::write(FIXTURE_PATH, &expected_text).unwrap();
-    }
-
-    let committed_text = std::fs::read_to_string(FIXTURE_PATH).expect(
-        "missing fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain per_app_target_eligibility_fixture",
+    let expected_text = fixture_text(
+        &[("about", json!(FIXTURE_ABOUT))],
+        &[("cases", &expected_cases)],
+        1,
     );
-    let committed: Value = serde_json::from_str(&committed_text).unwrap();
-    let committed_cases = committed["cases"].as_array().unwrap();
-    assert_eq!(
-        committed_cases.len(),
-        expected_cases.len(),
-        "stale fixture case count"
-    );
-    for (committed_case, expected_case) in committed_cases.iter().zip(&expected_cases) {
-        let name = expected_case["name"].as_str().unwrap();
-        assert_eq!(committed_case, expected_case, "stale fixture case '{name}'");
-        let operation = committed_case["operation"].as_str().unwrap();
-        let (status, actual) = call(operation, committed_case["payload"].clone());
-        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {actual}");
-        assert_eq!(actual, committed_case["response"], "{name}");
-    }
-    assert_eq!(
-        committed_text.replace("\r\n", "\n"),
-        expected_text,
-        "stale fixture formatting"
+    assert_golden(
+        FIXTURE_PATH,
+        &expected_text,
+        "per_app_target_eligibility_fixture",
+        |case| call(case["operation"].as_str().unwrap(), case["payload"].clone()),
     );
 }
 

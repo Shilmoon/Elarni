@@ -6,10 +6,8 @@ use std::collections::HashSet;
 
 use serde_json::{Value, json};
 
-use crate::ffi::{
-    ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ElarniBuffer, ElarniStatus,
-    elarni_buffer_free, elarni_handle_free, elarni_handle_new, elarni_request,
-};
+use crate::ffi::{ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK};
+use crate::test_support::{assert_golden, ffi as call, ffi_json, fixture_text};
 
 const RECOVERY_FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -28,48 +26,6 @@ const LIFECYCLE_FIXTURE: &str = concat!(
 const LIFECYCLE_FIXTURE_ABOUT: &str = "Golden cases for recoveryLifecycle (scheduleRetry, \
     beginRetry, classifyHealth, transition). Regenerate with \
     ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain recovery_lifecycle_fixture.";
-
-fn call_raw(request: &str) -> (ElarniStatus, Option<Value>) {
-    let handle = elarni_handle_new();
-    let mut output = ElarniBuffer::default();
-    unsafe {
-        let status = elarni_request(handle, request.as_ptr(), request.len(), &mut output);
-        let reply = if output.data.is_null() {
-            None
-        } else {
-            let bytes = std::slice::from_raw_parts(output.data, output.len).to_vec();
-            elarni_buffer_free(output);
-            Some(serde_json::from_slice(&bytes).unwrap())
-        };
-        elarni_handle_free(handle);
-        (status, reply)
-    }
-}
-
-fn call(operation: &str, payload: Value) -> (ElarniStatus, Value) {
-    let request =
-        json!({"schemaVersion": 1, "operation": operation, "payload": payload}).to_string();
-    let (status, reply) = call_raw(&request);
-    (status, reply.unwrap())
-}
-
-fn format_fixture(about: &str, cases: &[Value]) -> String {
-    let mut out = String::from("{\n");
-    out.push_str("  \"schemaVersion\": 1,\n");
-    out.push_str("  \"about\": ");
-    out.push_str(&serde_json::to_string(about).unwrap());
-    out.push_str(",\n  \"cases\": [\n");
-    for (index, case) in cases.iter().enumerate() {
-        out.push_str("    ");
-        out.push_str(&serde_json::to_string(case).unwrap());
-        if index + 1 < cases.len() {
-            out.push(',');
-        }
-        out.push('\n');
-    }
-    out.push_str("  ]\n}\n");
-    out
-}
 
 fn target(id: &str, url: &str, status: i64, body: &str) -> Value {
     json!({
@@ -1042,33 +998,16 @@ fn recovery_decisions_fixture_matches_the_library() {
         );
     }
 
-    let expected_text = format_fixture(RECOVERY_FIXTURE_ABOUT, &expected_cases);
-    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
-        std::fs::write(RECOVERY_FIXTURE, &expected_text).unwrap();
-    }
-
-    let committed_text = std::fs::read_to_string(RECOVERY_FIXTURE).expect(
-        "missing fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain recovery_decisions_fixture",
-    );
-    let committed: Value = serde_json::from_str(&committed_text).unwrap();
-    assert_eq!(committed["schemaVersion"], 1);
-    let committed_cases = committed["cases"].as_array().unwrap();
-    assert_eq!(
-        committed_cases.len(),
-        expected_cases.len(),
-        "stale fixture case count: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain recovery_decisions_fixture"
-    );
-    for (committed_case, expected_case) in committed_cases.iter().zip(&expected_cases) {
-        let name = expected_case["name"].as_str().unwrap();
-        assert_eq!(committed_case, expected_case, "stale fixture case '{name}'");
-        let (status, actual) = call("recoveryDecision", committed_case["payload"].clone());
-        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {actual}");
-        assert_eq!(actual, committed_case["response"], "{name}");
-    }
-    assert_eq!(
-        committed_text.replace("\r\n", "\n"),
-        expected_text,
-        "stale fixture formatting: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain recovery_decisions_fixture"
+    let header = [
+        ("schemaVersion", json!(1)),
+        ("about", json!(RECOVERY_FIXTURE_ABOUT)),
+    ];
+    let expected_text = fixture_text(&header, &[("cases", &expected_cases)], 2);
+    assert_golden(
+        RECOVERY_FIXTURE,
+        &expected_text,
+        "recovery_decisions_fixture",
+        |case| call("recoveryDecision", case["payload"].clone()),
     );
 }
 
@@ -1135,7 +1074,8 @@ fn strict_ffi_rejects_malformed_shapes_missing_required_fields_unknown_fields_an
         r#"{"schemaVersion":1,"operation":"recoveryDecision","payload":{"op":"choose","policy":"lowestLatency","order":["a"],"scores":{"a":10},"healthy":true,"now":0,"lastSwitch":1e309}}"#,
         r#"{"schemaVersion":1,"operation":"recoveryDecision","payload":{"op":"choose","policy":"lowestLatency","order":["a"],"scores":{"a":NaN},"healthy":true,"now":0}}"#,
     ] {
-        let (status, _) = call_raw(raw);
+        let (status, reply) = ffi_json(raw.as_bytes());
+        assert!(reply.is_some(), "no response for raw {raw}");
         assert_eq!(
             status, ELARNI_STATUS_INVALID_ARGUMENT,
             "expected INVALID_ARGUMENT for raw {raw}"
@@ -1860,36 +1800,16 @@ fn recovery_lifecycle_fixture() {
         }));
     }
 
-    let expected_text = format_fixture(LIFECYCLE_FIXTURE_ABOUT, &rendered_cases);
-    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
-        std::fs::write(LIFECYCLE_FIXTURE, &expected_text).unwrap();
-        return;
-    }
-
-    let committed_text = std::fs::read_to_string(LIFECYCLE_FIXTURE).unwrap_or_else(|e| {
-        panic!("missing fixture {LIFECYCLE_FIXTURE}: {e} (run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain recovery_lifecycle_fixture)")
-    });
-    let committed: Value = serde_json::from_str(&committed_text).unwrap();
-    assert_eq!(committed["schemaVersion"], 1);
-    let committed_cases = committed["cases"].as_array().unwrap();
-    let expected: Value = serde_json::from_str(&expected_text).unwrap();
-    let expected_cases = expected["cases"].as_array().unwrap();
-    assert_eq!(
-        committed_cases.len(),
-        expected_cases.len(),
-        "stale fixture case count"
-    );
-    for (committed_case, expected_case) in committed_cases.iter().zip(expected_cases) {
-        let name = expected_case["name"].as_str().unwrap();
-        assert_eq!(committed_case, expected_case, "stale fixture case '{name}'");
-        let (status, actual) = call("recoveryLifecycle", committed_case["payload"].clone());
-        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {actual}");
-        assert_eq!(actual, committed_case["response"], "{name}");
-    }
-    assert_eq!(
-        committed_text.replace("\r\n", "\n"),
-        expected_text,
-        "stale fixture formatting"
+    let header = [
+        ("schemaVersion", json!(1)),
+        ("about", json!(LIFECYCLE_FIXTURE_ABOUT)),
+    ];
+    let expected_text = fixture_text(&header, &[("cases", &rendered_cases)], 2);
+    assert_golden(
+        LIFECYCLE_FIXTURE,
+        &expected_text,
+        "recovery_lifecycle_fixture",
+        |case| call("recoveryLifecycle", case["payload"].clone()),
     );
 }
 
@@ -2238,7 +2158,8 @@ fn strict_ffi_rejects_malformed_recovery_lifecycle_payloads() {
         format!(r#"{{"schemaVersion":1,"operation":"recoveryLifecycle","payload":{{"op":"transition","state":{sj},"event":"manualStop","now":1e309,"switchCountInEvent":0}}}}"#),
         r#"{"schemaVersion":1,"operation":"recoveryLifecycle","payload":{"op":"transition","state":{"epoch":1,"intent":true,"online":true,"sleeping":false,"attempts":0,"failures":0,"exhausted":false,"exhaustions":0,"interrupted":false,"episodeStarted":1e309,"retryAt":null,"healthAt":null,"status":"healthy"},"event":"manualStop","now":0,"switchCountInEvent":0}}"#.to_owned(),
     ] {
-        let (status, _) = call_raw(&raw);
+        let (status, reply) = ffi_json(raw.as_bytes());
+        assert!(reply.is_some(), "no response for raw {raw}");
         assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "expected INVALID_ARGUMENT for raw {raw}");
     }
 }
