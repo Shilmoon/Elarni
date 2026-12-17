@@ -540,8 +540,8 @@ struct IOSTunnelSettings: Codable, Equatable {
   }
 
   mutating func normalizeLegacyPersistedRoutes() {
-    includedRoutes = TunnelSettingsFactory.normalizeLegacyPersistedRoutes(includedRoutes)
-    excludedRoutes = TunnelSettingsFactory.normalizeLegacyPersistedRoutes(excludedRoutes)
+    includedRoutes = DomainBridge.normalizeLegacyPersistedRoutes(includedRoutes)
+    excludedRoutes = DomainBridge.normalizeLegacyPersistedRoutes(excludedRoutes)
   }
 
   func validate(requireEffectiveRoutes: Bool = true, allowLegacyRoutes: Bool = false) throws {
@@ -555,7 +555,7 @@ struct IOSTunnelSettings: Codable, Equatable {
     guard Self.isBoolTrue(reply["ok"]),
           !(enforceRoutes && includeAllNetworks)
     else { throw IOSAppError.invalidSettings }
-    guard let routePlan = TunnelSettingsFactory.routePlan(
+    guard let routePlan = DomainBridge.routePlan(
       platform: "ios",
       includedRoutes: includedRoutes,
       excludedRoutes: excludedRoutes,
@@ -567,7 +567,7 @@ struct IOSTunnelSettings: Codable, Equatable {
       throw IOSAppError.invalidSettings
     }
     let legacyUnsupported = allowLegacyRoutes && routePlan.error == "invalidCidr" &&
-      TunnelSettingsFactory.allowLegacyUnsupportedRoutes(
+      DomainBridge.allowLegacyUnsupportedRoutes(
         platform: "ios",
         included: includedRoutes,
         excluded: excludedRoutes,

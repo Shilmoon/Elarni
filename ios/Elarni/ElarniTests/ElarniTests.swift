@@ -886,10 +886,10 @@ final class ElarniTests: XCTestCase {
     XCTAssertThrowsError(try strictZero.validate())
 
     // 2. Legacy IPv4-mapped IPv6 routes (dotted and hexadecimal) load intact for correction, preserve protection, and refuse start/save until fixed.
-    XCTAssertTrue(TunnelSettingsFactory.isLegacyMappedIPv6CIDR("::ffff:192.0.2.1/128"))
-    XCTAssertTrue(TunnelSettingsFactory.isLegacyMappedIPv6CIDR("::ffff:c000:201/128"))
-    XCTAssertFalse(TunnelSettingsFactory.isLegacyMappedIPv6CIDR(":::::192.0.2.1/128"))
-    XCTAssertFalse(TunnelSettingsFactory.isLegacyMappedIPv6CIDR("2001:db8::1/128"))
+    XCTAssertTrue(DomainBridge.isLegacyMappedIPv6CIDR("::ffff:192.0.2.1/128"))
+    XCTAssertTrue(DomainBridge.isLegacyMappedIPv6CIDR("::ffff:c000:201/128"))
+    XCTAssertFalse(DomainBridge.isLegacyMappedIPv6CIDR(":::::192.0.2.1/128"))
+    XCTAssertFalse(DomainBridge.isLegacyMappedIPv6CIDR("2001:db8::1/128"))
     var mapped = IOSTunnelSettings()
     mapped.includeAllNetworks = true
     mapped.protectOnFailure = true
