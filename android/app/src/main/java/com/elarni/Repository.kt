@@ -96,8 +96,14 @@ data class AppState(
     val runningCatalogRevision: Long = 0L,
     /** Latest committed catalog v2 revision waiting for the next connect/repair. */
     val pendingCatalogRevision: Long = 0L,
+    /** Installed Go `PolicyManifest` revision for the running policy session (0 when inactive). */
+    val installedPolicyRevision: Long = 0L,
+    /** Whether the running core session is policy-managed (`Engine.isPolicySession`). */
+    val isPolicySession: Boolean = false,
     /** Tag- and secret-free runtime status of installed policy groups for the active core session. */
     val policyGroupsSnapshot: JSONObject? = null,
+    /** Explicit failure code when reading/decoding live policy group state failed on a running policy session. */
+    val policySnapshotError: String? = null,
 ) {
     /** What Home, the tile, the widget and the notification show: "noTraffic" first, then "stalled", else [liveness]. */
     val trafficState get() = if (liveness != "noTraffic" && stalled) "stalled" else liveness
@@ -772,7 +778,67 @@ class Repository(private val app: ElarniApplication) {
             trafficState: String?,
             privateDnsHost: String?,
             policySequence: Long = -1L,
-        ): String = listOf(loading, edits, approvalWarning, automationStatus, whitelist, connection, trafficState, privateDnsHost, policySequence).joinToString("\u0000")
+            usingPreviousConfig: Boolean = false,
+            runningCatalogRevision: Long = 0L,
+            pendingCatalogRevision: Long = 0L,
+            installedPolicyRevision: Long = 0L,
+            isPolicySession: Boolean = false,
+            policySnapshotError: String? = null,
+        ): String = listOf(
+            loading, edits, approvalWarning, automationStatus, whitelist, connection, trafficState, privateDnsHost,
+            policySequence, usingPreviousConfig, runningCatalogRevision, pendingCatalogRevision,
+            installedPolicyRevision, isPolicySession, policySnapshotError,
+        ).joinToString("\u0000")
+
+        /**
+         * Builds the redacted diagnostics export document (Plan §2.5).
+         * Carries ONLY allowlisted counters, strategies, states, and bounded reason codes;
+         * excludes server/group labels, IDs, endpoints, domains, IPs, URLs, credentials, and historical connection labels.
+         */
+        internal fun buildDiagnostics(
+            catalog: Catalog,
+            state: AppState,
+            coreVersion: String,
+            automationStatus: String,
+            settings: JSONObject = catalog.data.mapObject("settings"),
+            appVersion: String = BuildConfig.VERSION_NAME,
+            sdk: Int = Build.VERSION.SDK_INT,
+        ): JSONObject {
+            val live = PolicyLiveSnapshot.parse(
+                raw = state.policyGroupsSnapshot,
+                connected = state.connection == "connected",
+                expectPolicySession = state.isPolicySession,
+                catalogRevision = catalog.revision,
+                runningCatalogRevision = state.runningCatalogRevision,
+                installedPolicyRevision = state.installedPolicyRevision,
+                usingPreviousConfig = state.usingPreviousConfig,
+                snapshotError = state.policySnapshotError,
+            )
+            return obj(
+                "version" to 1,
+                "appVersion" to appVersion,
+                "platform" to "android",
+                "sdk" to sdk,
+                "core" to coreVersion,
+                "connection" to state.connection,
+                "error" to state.error,
+                "sourceCount" to catalog.sources.size,
+                "nodeCount" to catalog.nodes.size,
+                "routingCount" to catalog.routes.size,
+                "systemVPN" to settings.optBoolean("xrayTunEnabled", true),
+                "perAppMode" to settings.string("perAppMode", "off"),
+                "metrics" to state.metrics,
+                "automation" to automationStatus,
+                "recentIssues" to JSONArray(state.issues.map { it.copy().apply { remove("apps") } }),
+                "policy" to PolicyDiagnosticsSummary.build(
+                    catalog = catalog,
+                    liveSnapshot = live,
+                    usingPreviousConfig = state.usingPreviousConfig,
+                    runningCatalogRevision = state.runningCatalogRevision,
+                    pendingCatalogRevision = state.pendingCatalogRevision,
+                ),
+            )
+        }
 
         /** Runs a routing profile's managed domain list refresh (when [hasManaged] and not yet completed) followed by geofile
          *  refresh. Returns a [RoutingRefreshPause] if either step requires approval so resuming continues cleanly. */
@@ -973,12 +1039,37 @@ class Repository(private val app: ElarniApplication) {
     /** Clears the pending unresolved-target notice once the UI showed [event], or unconditionally when [event] is null. */
     fun clearPerAppTargetUnresolved(event: Long? = null) = mutable.update { clearedPerAppTargetUnresolved(it, event) }
     private var published: String? = null
+    /** Bounded private in-memory map of policy revision -> server/group display labels for immutable historical connection exits. */
+    private val revisionLabels = object : LinkedHashMap<Long, PolicyRevisionLabels>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, PolicyRevisionLabels>) = size > 16
+    }
+    private val directSourcesCache = object : LinkedHashMap<String, RoutingExplainResult<List<DirectSourceView>>>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, RoutingExplainResult<List<DirectSourceView>>>) = size > 8
+    }
+    private fun captureRevisionLabels(source: Catalog, manifestRevision: Long = 0L) {
+        if (!source.hasPolicyState && source.policyGroups.isEmpty() && manifestRevision <= 0L) return
+        synchronized(revisionLabels) {
+            if (source.revision > 0L) revisionLabels[source.revision] = PolicyRevisionLabels.capture(source, source.revision)
+            if (manifestRevision > 0L && manifestRevision != source.revision) {
+                revisionLabels[manifestRevision] = PolicyRevisionLabels.capture(source, manifestRevision)
+            }
+        }
+    }
+    internal fun revisionLabelsSnapshot(): Map<Long, PolicyRevisionLabels> = synchronized(revisionLabels) { LinkedHashMap(revisionLabels) }
+    /** Reads private connection history off the repository mutex and attaches immutable dispatch-time historical exit labels. */
+    fun readConnectionsSnapshot(epoch: Long = 0L, after: Long = 0L): JSONObject {
+        val raw = engine.readConnections(epoch, after)
+        return ConnectionHistoryResolver.annotateConnections(raw, revisionLabelsSnapshot(), Catalog(mutable.value.catalog))
+    }
     private fun publish(loading: Boolean = mutable.value.loading) {
         // The 2 s tick publishes too; an unchanged state must not re-parse the
         // catalog, recompose the UI or repost the tile and notification.
+        val snap = mutable.value
         val signature = publishSignature(loading, edits, approval?.warning, automation.status, automation.whitelist,
-            mutable.value.connection, mutable.value.trafficState, engine.privateDnsHost,
-            mutable.value.policyGroupsSnapshot?.optLong("policySequence", -1L) ?: -1L)
+            snap.connection, snap.trafficState, engine.privateDnsHost,
+            snap.policyGroupsSnapshot?.optLong("policySequence", -1L) ?: -1L,
+            snap.usingPreviousConfig, snap.runningCatalogRevision, snap.pendingCatalogRevision,
+            snap.installedPolicyRevision, snap.isPolicySession, snap.policySnapshotError)
         if (signature == published) return
         published = signature
         // The core reads its log level as it records, so the saved one applies without a reconnect.
@@ -1011,21 +1102,33 @@ class Repository(private val app: ElarniApplication) {
             if (value == "connected") transfer.started(Automation.clock(), runningServer()) else transfer.stopped()
         }
         // A new start counts from zero again; keep clearing the sampler and changing the connection atomic with [sampleTraffic].
+        val connected = value == "connected"
+        if (!connected) synchronized(revisionLabels) { revisionLabels.clear() }
         synchronized(sampling) {
-            val kept = value == "connected" && mutable.value.connection == "connected"
+            val kept = connected && mutable.value.connection == "connected"
             if (!kept) trafficSampler.reset()
+            val liveSnap = if (connected) engine.policyGroupsSnapshot?.copy() else null
             mutable.update {
                 val base = if (keepsUnresolvedNotice(value)) it else clearedPerAppTargetUnresolved(it)
-                base.copy(connection = value, liveness = base.liveness.takeIf { kept }, noTrafficSince = base.noTrafficSince.takeIf { kept }, rate = base.rate.takeIf { kept },
-                    stalled = base.stalled && kept, usingPreviousConfig = base.usingPreviousConfig && value == "connected",
-                    policyGroupsSnapshot = if (value == "connected") engine.policyGroupsSnapshot?.copy() else null)
+                base.copy(
+                    connection = value,
+                    liveness = base.liveness.takeIf { kept },
+                    noTrafficSince = base.noTrafficSince.takeIf { kept },
+                    rate = base.rate.takeIf { kept },
+                    stalled = base.stalled && kept,
+                    usingPreviousConfig = base.usingPreviousConfig && connected,
+                    isPolicySession = connected && engine.isPolicySession,
+                    installedPolicyRevision = if (connected) liveSnap?.optLong("revision", base.installedPolicyRevision) ?: 0L else 0L,
+                    policyGroupsSnapshot = liveSnap,
+                    policySnapshotError = if (connected) base.policySnapshotError else null,
+                )
             }
         }
         publish()
     }
     /** Whether the app's screen is in front (MainActivity sets it), where Home shows the speed. */
     @Volatile var inFront = false
-        set(value) { field = value; if (value) wake() }
+        set(value) { field = value; if (value) { wake(); reconcilePolicyGroups() } }
     /** Seconds the monitor's loops wait now ([tickWait]); a pass that could not look comes again after [TICK]. */
     @Volatile private var tickPause = TICK
     @Volatile private var trafficPause = TICK
@@ -1034,15 +1137,36 @@ class Repository(private val app: ElarniApplication) {
      *  changed, the app or the screen came on. It decides nothing itself: the tick reads everything again. Safe from any
      *  thread. */
     fun wake() { tickWakes.trySend(Unit); trafficWakes.trySend(Unit) }
-    /** Notified by Go's independent `PolicyListener`: refreshes `policyGroupsSnapshot` off the UI thread without
-     *  touching global Recovery (`followCore` / `selectedNodeId` / `livenessCheck`). */
-    fun policyChanged() {
+    /** Notified by Go's independent `PolicyListener` or foreground resume: refreshes `policyGroupsSnapshot` off the UI thread
+     *  without touching global Recovery (`followCore` / `selectedNodeId` / `livenessCheck`). */
+    fun policyChanged() = reconcilePolicyGroups()
+    fun reconcilePolicyGroups() {
         scope.launch {
             ready.await()
             mutex.withLock {
-                if (!engine.running || !engine.isPolicySession) return@withLock
-                val snap = runCatching { engine.readPolicyGroups() }.getOrNull() ?: return@withLock
-                mutable.update { it.copy(policyGroupsSnapshot = snap.copy()) }
+                if (!engine.running || !engine.isPolicySession) {
+                    if (mutable.value.isPolicySession || mutable.value.policyGroupsSnapshot != null || mutable.value.policySnapshotError != null) {
+                        mutable.update { it.copy(isPolicySession = false, installedPolicyRevision = 0L, policyGroupsSnapshot = null, policySnapshotError = null) }
+                        publish()
+                    }
+                    return@withLock
+                }
+                val read = runCatching { engine.readPolicyGroups() }
+                read.onSuccess { snap ->
+                    val rev = snap.optLong("revision", 0L)
+                    captureRevisionLabels(catalog, rev)
+                    mutable.update { it.copy(
+                        isPolicySession = true,
+                        installedPolicyRevision = if (rev > 0L) rev else it.installedPolicyRevision,
+                        policyGroupsSnapshot = snap.copy(),
+                        policySnapshotError = null,
+                    ) }
+                }.onFailure { err ->
+                    mutable.update { it.copy(
+                        isPolicySession = true,
+                        policySnapshotError = (err as? AppFailure)?.code ?: PolicyRouting.ERR_POLICY_INVALID,
+                    ) }
+                }
                 publish()
             }
         }
@@ -1390,6 +1514,7 @@ class Repository(private val app: ElarniApplication) {
         }
         check(generation)
         engine.start(value, keepTunnel, answers, decided = { decision?.check(); beforeStop() }, networkGeneration = watch.generation) { check(generation) }
+        captureRevisionLabels(value, engine.policyGroupsSnapshot?.optLong("revision", 0L) ?: 0L)
         resetSleepClock(running = true)
         if (engine.service?.splitsApps == true) clearError("per_app_lockdown_on")
         if (engine.perAppTargetUnresolved) reportPerAppTargetUnresolved()
@@ -1524,6 +1649,11 @@ class Repository(private val app: ElarniApplication) {
                 old.string("ipPreference") == node.string("ipPreference") && (result.string("protocol") != "activeProxy" || before.selected == candidate.selected)
         }
         val health = PolicyRouting.summarizePolicyHealth(candidate)
+        if (wasRunning) {
+            captureRevisionLabels(before, mutable.value.installedPolicyRevision)
+            if (runtimeChanged) captureRevisionLabels(candidate, engine.policyGroupsSnapshot?.optLong("revision", 0L) ?: 0L)
+        }
+        val liveSnapAfter = if (engine.running) engine.policyGroupsSnapshot?.copy() else null
         mutable.update { value ->
             value.copy(
                 pings = value.pings.filter { (id, result) -> current(id, result) },
@@ -1532,6 +1662,10 @@ class Repository(private val app: ElarniApplication) {
                 policyRepairSummary = health.takeIf { it.hasIssues }?.toJson(),
                 runningCatalogRevision = if (preserveLive) value.runningCatalogRevision.takeIf { it > 0L } ?: before.revision else if (runtimeChanged || !wasRunning) candidate.revision else value.runningCatalogRevision,
                 pendingCatalogRevision = candidate.revision,
+                isPolicySession = engine.running && engine.isPolicySession,
+                installedPolicyRevision = if (engine.running) liveSnapAfter?.optLong("revision", value.installedPolicyRevision) ?: 0L else 0L,
+                policyGroupsSnapshot = liveSnapAfter,
+                policySnapshotError = if (runtimeChanged || !engine.running) null else value.policySnapshotError,
             )
         }
         if (runtimeChanged) state(if (engine.running) "connected" else "disconnected")
@@ -1662,8 +1796,24 @@ class Repository(private val app: ElarniApplication) {
             "shareLinks" -> return catalog.shareLinks(args.strings("ids"))
             "policyCapabilities" -> return PolicyRouting.queryCapabilities().toJson()
             "readPolicyGroups" -> {
-                val snap = engine.readPolicyGroups()
-                mutable.update { it.copy(policyGroupsSnapshot = snap.copy()) }
+                val snap = try {
+                    engine.readPolicyGroups()
+                } catch (err: Exception) {
+                    if (engine.running && engine.isPolicySession) {
+                        mutable.update { it.copy(isPolicySession = true, policySnapshotError = (err as? AppFailure)?.code ?: PolicyRouting.ERR_POLICY_INVALID) }
+                        publish()
+                    }
+                    throw err
+                }
+                val rev = snap.optLong("revision", 0L)
+                captureRevisionLabels(catalog, rev)
+                mutable.update { it.copy(
+                    isPolicySession = engine.isPolicySession,
+                    installedPolicyRevision = if (rev > 0L) rev else it.installedPolicyRevision,
+                    policyGroupsSnapshot = snap.copy(),
+                    policySnapshotError = null,
+                ) }
+                publish()
                 return snap
             }
             "checkPolicyGroup" -> {
@@ -1673,10 +1823,18 @@ class Repository(private val app: ElarniApplication) {
                 val expectedSession = args.string("session").takeIf(String::isNotEmpty)
                 val expectedRev = if (args.has("expectedRevision") && !args.isNull("expectedRevision")) args.getLong("expectedRevision") else null
                 val snap = engine.checkPolicyGroup(groupId, expectedSession, expectedRev)
-                mutable.update { it.copy(policyGroupsSnapshot = snap.copy()) }
+                val rev = snap.optLong("revision", 0L)
+                mutable.update { it.copy(
+                    isPolicySession = engine.isPolicySession,
+                    installedPolicyRevision = if (rev > 0L) rev else it.installedPolicyRevision,
+                    policyGroupsSnapshot = snap.copy(),
+                    policySnapshotError = null,
+                ) }
+                publish()
                 return snap
             }
-            "readConnections" -> return engine.readConnections(args.optLong("epoch", 0L), args.optLong("after", 0L))
+            "readConnections" -> return readConnectionsSnapshot(args.optLong("epoch", 0L), args.optLong("after", 0L))
+            "directSources" -> return directSourcesJson(args.optBoolean("strictKillSwitch", false))
             "selectPolicyMember" -> {
                 val groupId = args.string("groupId").ifEmpty { id }
                 val memberId = args.string("memberId")
@@ -1689,6 +1847,7 @@ class Repository(private val app: ElarniApplication) {
                     val expectedSession = args.string("session").takeIf(String::isNotEmpty)
                     val expectedRev = if (args.has("expectedRevision") && !args.isNull("expectedRevision")) args.getLong("expectedRevision") else null
                     val expectedGen = if (args.has("expectedGroupGeneration") && !args.isNull("expectedGroupGeneration")) args.getLong("expectedGroupGeneration") else null
+                    captureRevisionLabels(catalog, engine.policyGroupsSnapshot?.optLong("revision", 0L) ?: 0L)
                     // Live selection switches the core's balancer directly without recreating VPN TUN or restarting Xray.
                     val outcome = try {
                         applyLivePolicySelection(
@@ -1711,11 +1870,16 @@ class Repository(private val app: ElarniApplication) {
                     }
                     outcome.nextCatalog?.let { nextCatalog ->
                         catalog = nextCatalog; revision++
+                        val snapRev = outcome.publishedSnapshot?.optLong("revision", 0L) ?: 0L
+                        captureRevisionLabels(nextCatalog, snapRev)
                         val health = PolicyRouting.summarizePolicyHealth(nextCatalog)
                         mutable.update { it.copy(
+                            isPolicySession = engine.isPolicySession,
+                            installedPolicyRevision = if (snapRev > 0L) snapRev else it.installedPolicyRevision,
                             policyGroupsSnapshot = outcome.publishedSnapshot,
+                            policySnapshotError = null,
                             policyRepairSummary = health.takeIf { h -> h.hasIssues }?.toJson(),
-                            runningCatalogRevision = nextCatalog.revision,
+                            runningCatalogRevision = if (it.usingPreviousConfig) it.runningCatalogRevision else nextCatalog.revision,
                             pendingCatalogRevision = nextCatalog.revision,
                         ) }
                         publish()
@@ -2136,12 +2300,98 @@ class Repository(private val app: ElarniApplication) {
             obj("package" to it.packageName, "name" to app.packageManager.getApplicationLabel(it).toString(), "uid" to it.uid)
         }.sortedBy { it.string("name").lowercase() }))
     }
-    // The export names no app, as before recent issues kept the apps they name.
-    private fun diagnostics() = obj("version" to 1, "appVersion" to BuildConfig.VERSION_NAME, "platform" to "android", "sdk" to Build.VERSION.SDK_INT,
-        "core" to Native.call("xrayVersion").string("version"), "connection" to mutable.value.connection, "error" to mutable.value.error,
-        "sourceCount" to catalog.sources.size, "nodeCount" to catalog.nodes.size, "routingCount" to catalog.routes.size,
-        "systemVPN" to catalog.settings.optBoolean("xrayTunEnabled"), "perAppMode" to catalog.settings.string("perAppMode"),
-        "metrics" to mutable.value.metrics, "automation" to automation.status, "recentIssues" to JSONArray(mutable.value.issues.map { it.copy().apply { remove("apps") } }))
+    // The export names no app, server/group label, ID, endpoint, domain, URL, credential, or historical connection label.
+    private fun diagnostics(): JSONObject = buildDiagnostics(
+        catalog = catalog,
+        state = mutable.value,
+        coreVersion = Native.call("xrayVersion").string("version"),
+        automationStatus = automation.status,
+        settings = catalog.settings,
+    )
+
+    /** Queries Rust `directSources` for the selected server's assigned routing off the repository mutex; returns null without a selected Xray server. */
+    suspend fun directSources(strictKillSwitch: Boolean = false): RoutingExplainResult<List<DirectSourceView>>? = withContext(Dispatchers.IO) {
+        ready.await()
+        if (storageFailure != null) return@withContext null
+        val snapshot = mutable.value
+        val publishedCatalog = Catalog(snapshot.catalog)
+        val node = publishedCatalog.nodeOrNull(publishedCatalog.selected)?.takeIf { it.string("format") == "xrayProfile" } ?: return@withContext null
+        val route = publishedCatalog.routeFor(publishedCatalog.selected)
+        val live = PolicyLiveSnapshot.parse(
+            raw = snapshot.policyGroupsSnapshot,
+            connected = snapshot.connection == "connected",
+            expectPolicySession = snapshot.isPolicySession,
+            catalogRevision = publishedCatalog.revision,
+            runningCatalogRevision = snapshot.runningCatalogRevision,
+            installedPolicyRevision = snapshot.installedPolicyRevision,
+            usingPreviousConfig = snapshot.usingPreviousConfig,
+            snapshotError = snapshot.policySnapshotError,
+        )
+        val built = runCatching {
+            publishedCatalog.buildCompileRequest(
+                node = node,
+                route = route,
+                setting = publishedCatalog.settings,
+                context = app,
+                vpn = publishedCatalog.settings.optBoolean("xrayTunEnabled", true),
+                inboundAuth = null,
+                backups = publishedCatalog.coreBackups(),
+                requireManagedLists = false,
+            )
+        }.getOrElse { err ->
+            return@withContext RoutingExplainResult.Error((err as? AppFailure)?.code ?: PolicyRouting.ERR_POLICY_INVALID)
+        }
+        val (request, policyActive, slotMap) = built
+        request.put("profile", node.getJSONObject("config"))
+        route?.let { assets.originals(it) }?.takeIf { it.length() > 0 }?.let { request.put("files", it) }
+        if (policyActive) {
+            if (strictKillSwitch) request.put("strictKillSwitch", true)
+            RoutingExplain.directSourcesLiveState(live, slotMap)?.let { request.put("liveState", it) }
+        }
+        val cacheKey = listOf(publishedCatalog.selected, publishedCatalog.revision, route?.string("id"), route?.string("assetRevision"),
+            snapshot.policyGroupsSnapshot?.optLong("policySequence", -1L), live?.unknown, strictKillSwitch, publishedCatalog.settings.toString()).joinToString("\u0000")
+        synchronized(directSourcesCache) { directSourcesCache[cacheKey]?.let { return@withContext it } }
+        val result = try {
+            RoutingExplainResult.Ok(RoutingExplain.directSources(Native.domain("directSources", request)))
+        } catch (err: AppFailure) {
+            RoutingExplainResult.Error(err.code)
+        } catch (_: Exception) {
+            RoutingExplainResult.Error(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
+        }
+        if (result is RoutingExplainResult.Ok) synchronized(directSourcesCache) { directSourcesCache[cacheKey] = result }
+        result
+    }
+
+    private fun directSourcesJson(strictKillSwitch: Boolean): JSONObject {
+        val node = catalog.nodeOrNull(catalog.selected)?.takeIf { it.string("format") == "xrayProfile" } ?: return obj("schemaVersion" to 1, "sources" to JSONArray())
+        val route = catalog.routeFor(catalog.selected)
+        val snap = mutable.value
+        val live = PolicyLiveSnapshot.parse(
+            raw = snap.policyGroupsSnapshot,
+            connected = snap.connection == "connected",
+            expectPolicySession = snap.isPolicySession,
+            catalogRevision = catalog.revision,
+            runningCatalogRevision = snap.runningCatalogRevision,
+            installedPolicyRevision = snap.installedPolicyRevision,
+            usingPreviousConfig = snap.usingPreviousConfig,
+            snapshotError = snap.policySnapshotError,
+        )
+        val (request, policyActive, slotMap) = catalog.buildCompileRequest(
+            node = node, route = route, setting = catalog.settings, context = app,
+            vpn = catalog.settings.optBoolean("xrayTunEnabled", true), inboundAuth = null,
+            backups = catalog.coreBackups(), requireManagedLists = false,
+        )
+        request.put("profile", node.getJSONObject("config"))
+        route?.let { assets.originals(it) }?.takeIf { it.length() > 0 }?.let { request.put("files", it) }
+        if (policyActive) {
+            if (strictKillSwitch) request.put("strictKillSwitch", true)
+            RoutingExplain.directSourcesLiveState(live, slotMap)?.let { request.put("liveState", it) }
+        }
+        val reply = Native.domain("directSources", request)
+        // Strict validation before returning to caller.
+        RoutingExplain.directSources(reply)
+        return reply
+    }
     /** What the System info and Route table pages show, read without the lock like the installed apps ([installedApps]):
      *  neither reads the catalog, and a recovery round, a refresh or a Connect that holds the lock kept the page on
      *  "Loading…" until it ended, up to a minute. */
@@ -2462,7 +2712,15 @@ class Repository(private val app: ElarniApplication) {
                             )
                         },
                         onRecovered = {
-                            mutable.update { it.copy(policyGroupsSnapshot = engine.policyGroupsSnapshot?.copy()) }
+                            val snap = engine.policyGroupsSnapshot?.copy()
+                            val rev = snap?.optLong("revision", 0L) ?: 0L
+                            captureRevisionLabels(catalog, rev)
+                            mutable.update { it.copy(
+                                isPolicySession = engine.isPolicySession,
+                                installedPolicyRevision = if (rev > 0L) rev else it.installedPolicyRevision,
+                                policyGroupsSnapshot = snap,
+                                policySnapshotError = null,
+                            ) }
                             publish()
                         },
                         rollbackCore = {

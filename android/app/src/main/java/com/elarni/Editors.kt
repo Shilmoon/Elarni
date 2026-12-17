@@ -828,7 +828,7 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
                         text = { Text(tr(R.string.recent_connections), maxLines = 1, overflow = TextOverflow.Ellipsis) }, unselectedContentColor = scheme.onSurfaceVariant)
                 }
                 if (addTab == "connections") {
-                    ConnectionsTab(apps, loading, packages, saved, servers, serverNames, { pkg -> select(pkg, true); ticked = ticked.filter { it != pkg } }, Modifier.weight(1f))
+                    ConnectionsTab(activity, apps, loading, packages, saved, servers, serverNames, { pkg -> select(pkg, true); ticked = ticked.filter { it != pkg } }, Modifier.weight(1f))
                 } else {
                     LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("per-app-installed-list"), contentPadding = PaddingValues(vertical = 8.dp)) {
                         // Above the list: with the permission denied, HyperOS and MIUI often still list their own apps, not the user's.
@@ -976,10 +976,21 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
         } })
 }
 
+/** Formats one private dispatch-time policy exit (never reconstructed from today's active group choice). */
+internal fun formatHistoricalExit(exit: HistoricalExitView): String = when {
+    exit.unavailable -> exit.groupName?.let { tr(R.string.connection_through_group_unavailable, it) } ?: tr(R.string.connection_exit_unavailable)
+    exit.groupName != null && exit.serverLabel != null -> tr(R.string.connection_through_group_member, exit.groupName, exit.serverLabel)
+    exit.serverLabel != null -> tr(R.string.connection_through_named, exit.serverLabel)
+    exit.groupName != null -> tr(R.string.connection_through_group_unavailable, exit.groupName)
+    else -> tr(R.string.connection_exit_unavailable)
+}
+
 // The core runs in this process, so the list reads its recent routing decisions directly. An entry
 // names its app by UID: the lookup per-app routing already made for it. A listed app's own server or proxy is named by
-// the [saved] settings, which the running core was built from, not by the draft.
+// the [saved] settings, which the running core was built from, not by the draft. Policy exits keep their immutable
+// dispatch-time labels resolved from the matching revision map rather than today's active member.
 @Composable private fun ConnectionsTab(
+    activity: MainActivity,
     apps: List<JSONObject>,
     loading: Boolean,
     packages: List<String>,
@@ -994,23 +1005,25 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
     val listed = remember(saved) { saved.strings("perAppProcesses") }
     val savedTargets = remember(saved) { targetMap(saved.optJSONObject("perAppTargets")) }
     val shown = remember(servers) { servers.mapTo(HashSet()) { it.id } }
+    val appState by activity.repository.state.collectAsState()
+    val catalog = remember(appState.catalog) { Catalog(appState.catalog) }
     var epoch by remember { mutableLongStateOf(0L) }
     var seq by remember { mutableLongStateOf(0L) }
     var read by remember { mutableStateOf(false) }
     var entries by remember { mutableStateOf(mapOf<Long, JSONObject>()) }
+    var exits by remember { mutableStateOf(mapOf<Long, HistoricalExitView>()) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
-                val result = withContext(Dispatchers.IO) { runCatching { Native.call("readConnections", obj("epoch" to epoch, "after" to seq)) }.getOrNull() }
+                val result = withContext(Dispatchers.IO) { runCatching { activity.repository.readConnectionsSnapshot(epoch, seq) }.getOrNull() }
                 if (result == null) {
-                    entries = emptyMap(); epoch = 0; seq = 0
+                    entries = emptyMap(); exits = emptyMap(); epoch = 0; seq = 0
                 } else {
-                    // Another core's list starts over; an entry changed again replaces its older copy.
-                    val kept = if (result.optLong("epoch") == epoch) entries else emptyMap()
-                    val merged = kept + result.objects("connections").associateBy { it.optLong("key") }
-                    entries = if (merged.size > 500) merged.toSortedMap().entries.drop(merged.size - 500).associate { it.key to it.value } else merged
-                    epoch = result.optLong("epoch"); seq = result.optLong("seq")
+                    val (nextEpoch, nextEntries, nextExits) = ConnectionHistoryResolver.mergePage(
+                        epoch, entries, exits, result, activity.repository.revisionLabelsSnapshot(), catalog,
+                    )
+                    entries = nextEntries; exits = nextExits; epoch = nextEpoch; seq = result.optLong("seq")
                 }
                 read = true
                 delay(1000)
@@ -1039,17 +1052,18 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
                     }
                     val host = entry.string("host").let { if (':' in it) "[$it]" else it }
                     val uidPackages = if (entry.string("owner") == "found") byUid[entry.string("name")].orEmpty().map { it.string("package") } else emptyList()
+                    val key = entry.optLong("key")
+                    val historical = exits[key]
                     val route = listOfNotNull(when (entry.string("kind")) {
                         "direct" -> tr(R.string.direct); "block" -> tr(R.string.connection_blocked); "dns" -> tr(R.string.connection_dns)
                         "routing" -> tr(R.string.connection_routing)
-                        else -> when (val through = PerAppList.connectionTarget(entry.string("outbound"), uidPackages, listed, savedTargets, shown)) {
+                        else -> historical?.let(::formatHistoricalExit) ?: when (val through = PerAppList.connectionTarget(entry.string("outbound"), uidPackages, listed, savedTargets, shown)) {
                             is PerAppList.Through.Server -> tr(R.string.connection_through_named, serverNames.getValue(through.id))
                             is PerAppList.Through.Proxy -> tr(R.string.connection_through_proxy, through.address)
                             null -> tr(R.string.connection_through_server)
                         }
                     }, tr(R.string.connection_per_app_rule).takeIf { listedRule },
                         tr(R.string.connection_not_listed).takeIf { "elarni-per-app-other" in rules }).joinToString(" · ")
-                    val key = entry.optLong("key")
                     val pkg = app?.string("package")
                     Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("per-app-connection-$key"), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1057,7 +1071,7 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
                             Text(title, style = MaterialTheme.typography.bodyLarge)
                             Text("$host:${entry.optInt("port")} · ${entry.string("network").uppercase()} · ${clock.format(java.util.Date(entry.optLong("time")))}",
                                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Text(route, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(route, Modifier.testTag("connection-exit-$key"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         if (pkg != null && pkg !in packages && !listedRule) {
                             TextButton({ add(pkg) }, modifier = Modifier.testTag("per-app-add-connection-$key")) { Text(tr(R.string.add_to_list)) }

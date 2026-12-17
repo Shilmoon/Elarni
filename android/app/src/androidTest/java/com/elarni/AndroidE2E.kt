@@ -2069,6 +2069,129 @@ class AndroidJournalSeedE2E {
     }
 }
 
+/**
+ * PR 35D live route display, v2 explanation, app-vs-site precedence, process recreation,
+ * safe share/backup, and diagnostics redaction instrumentation tests (kept in their own class
+ * so `AndroidE2E`'s pinned test count in `scripts/check-android` stays untouched).
+ */
+class AndroidPolicyRoutingDisplayE2E {
+    @get:Rule(order = 0) val battery = BatteryExemption()
+    @get:Rule(order = 1) val ui = createAndroidComposeRule<MainActivity>()
+    private val repo get() = ui.activity.repository
+    private fun call(command: String, args: JSONObject = JSONObject()) = runBlocking { repo.execute(command, args) }
+    private fun snapshot() = Catalog(call("read"))
+    private fun vless(name: String, port: Int, idSuffix: String) =
+        "vless://00000000-0000-4000-8000-0000000000$idSuffix@127.0.0.1:$port?encryption=none&security=none&type=tcp#${name.replace(" ", "%20")}"
+
+    @Before fun resetCatalog() {
+        ui.waitUntil(10_000) { !repo.state.value.loading }
+        repo.requestStop()
+        ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
+        snapshot().routes.forEach { runCatching { call("deleteRouting", obj("id" to it.getString("id"))) } }
+        snapshot().sources.forEach { runCatching { call("deleteSource", obj("id" to it.getString("id"))) } }
+        call("settings", obj("settings" to Settings.defaults()))
+    }
+
+    @After fun cleanup() {
+        repo.requestStop()
+        ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
+        snapshot().routes.forEach { runCatching { call("deleteRouting", obj("id" to it.getString("id"))) } }
+        snapshot().sources.forEach { runCatching { call("deleteSource", obj("id" to it.getString("id"))) } }
+        call("settings", obj("settings" to Settings.defaults()))
+    }
+
+    @Test fun v2OverviewCheckAppPrecedenceRecreationAndSafeRedaction() {
+        assertEquals(0, PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY)
+        call("import", obj("text" to vless("SENTINEL_OFFICE_E2E", 18101, "01") + "\n" + vless("SENTINEL_MEDIA_E2E", 18102, "02")))
+        val cat0 = snapshot()
+        val subId = cat0.sources.single().getString("id")
+        val officeId = cat0.nodes.first { it.string("name") == "SENTINEL_OFFICE_E2E" }.getString("id")
+        val mediaId = cat0.nodes.first { it.string("name") == "SENTINEL_MEDIA_E2E" }.getString("id")
+        call("select", obj("id" to officeId))
+        call("upsertPolicyGroup", obj("group" to obj(
+            "id" to "g-e2e-media", "name" to "SENTINEL_GROUP_E2E", "strategy" to "select", "selectedMemberId" to "m-e2e-1",
+            "members" to JSONArray(listOf(
+                obj("id" to "m-e2e-1", "server" to obj("subscriptionId" to subId, "nodeId" to mediaId)),
+                obj("id" to "m-e2e-2", "server" to obj("subscriptionId" to subId, "nodeId" to officeId)),
+            )),
+        )))
+        val profileJson = obj(
+            "Name" to "PolicyDisplayE2E", "GlobalProxy" to "true", "RouteOrder" to "block-proxy-direct",
+            "DirectSites" to JSONArray(listOf("domain:direct.test")),
+        ).toString()
+        call("saveRouting", obj("text" to profileJson))
+        val routeId = snapshot().routes.single().getString("id")
+        call("assignRouting", obj("id" to subId, "routeId" to routeId, "enable" to true))
+        call("updateRoutingPolicy", obj("id" to routeId, "policy" to obj("version" to 1, "rules" to JSONArray(listOf(
+            obj("kind" to "builtin", "action" to "block"),
+            obj("kind" to "custom", "id" to "r-media-e2e", "domains" to JSONArray(listOf("domain:media.test")), "ips" to JSONArray(),
+                "target" to obj("kind" to "group", "groupId" to "g-e2e-media")),
+            obj("kind" to "custom", "id" to "r-office-e2e", "domains" to JSONArray(listOf("domain:office.test")), "ips" to JSONArray(),
+                "target" to obj("kind" to "server", "server" to obj("subscriptionId" to subId, "nodeId" to officeId))),
+            obj("kind" to "builtin", "action" to "proxy"),
+            obj("kind" to "builtin", "action" to "direct"),
+        )))))
+
+        // 1. Real Rust JNI v2 routingOverview + routingCheck + directSources verification
+        val cat1 = snapshot()
+        val route1 = cat1.route(routeId)
+        val node1 = cat1.node(officeId)
+        val ovReq = RoutingExplain.policyOverviewRequest(cat1, route1, JSONObject(), node1, serverRouting = false, serverCarriesUdp = true)
+        val ovRes = RoutingExplain.policyOverviewResult(ovReq) { Native.domain("routingOverview", it) }
+        assertTrue("Expected real Rust v2 routingOverview Ok: $ovRes", ovRes is RoutingExplainResult.Ok)
+        val ov = (ovRes as RoutingExplainResult.Ok).value
+        assertEquals(1, ov.policyVersion)
+        assertTrue(ov.rules.any { it.id == "r-media-e2e" && it.target is PolicyExplainTarget.Group })
+        assertTrue(ov.rules.any { it.id == "r-office-e2e" && it.target is PolicyExplainTarget.Server })
+
+        val chkReq = RoutingExplain.policyCheckRequest(cat1, route1, JSONObject(), "watch.media.test", null, node1, false, true)
+        val chkRes = RoutingExplain.policyCheckResult(chkReq) { Native.domain("routingCheck", it) }
+        assertTrue("Expected real Rust v2 routingCheck Ok: $chkRes", chkRes is RoutingExplainResult.Ok)
+        val chk = (chkRes as RoutingExplainResult.Ok).value
+        assertEquals("r-media-e2e", chk.hit?.ruleId)
+        assertTrue(chk.decision?.target is PolicyExplainTarget.Group)
+
+        val ds = runBlocking { repo.directSources(strictKillSwitch = false) }
+        assertTrue("Expected real Rust directSources Ok: $ds", ds is RoutingExplainResult.Ok)
+        assertTrue((ds as RoutingExplainResult.Ok).value.any { it.id == "rules" })
+
+        // 2. App target vs site rule precedence (explicit Per-App target beats site rule at step 2)
+        val installed = call("apps").objects("apps").first()
+        val pkg = installed.getString("package")
+        call("settings", obj("settings" to obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf(pkg)), "perAppTargets" to obj(pkg to "block"))))
+        val apps = PathApps.of(snapshot().settings)
+        val appFound = RoutingPathCheck.findPolicy(pkg, apps, { installed.string("name") }, { null }, null)!!
+        assertEquals(2, appFound.step); assertFalse(appFound.pending)
+
+        // 3. Unknown response version / unknown target kind rejects explicitly
+        val badVer = RoutingExplain.policyOverviewResult(obj("k" to "v")) { obj("schemaVersion" to 1, "policyVersion" to 99) }
+        assertEquals(RoutingExplainResult.Error(PolicyRouting.ERR_RUNTIME_UNSUPPORTED), badVer)
+
+        // 4. Activity/process recreation keeps Routing tab query and live group UI intact
+        ui.onNodeWithText("Routing").performClick()
+        ui.waitUntil(10_000) { ui.onAllNodesWithTag("routing-live-groups").fetchSemanticsNodes().isNotEmpty() }
+        ui.onNodeWithTag("routing-check").performTextInput("watch.media.test")
+        ui.waitUntil(10_000) { ui.onAllNodesWithTag("routing-check-result").fetchSemanticsNodes().isNotEmpty() }
+        ui.activityRule.scenario.onActivity { it.viewModelStore.clear() }
+        ui.activityRule.scenario.recreate()
+        ui.waitUntil(10_000) { ui.onAllNodesWithTag("routing-check").fetchSemanticsNodes().isNotEmpty() }
+        ui.onNodeWithTag("routing-check").assertTextContains("watch.media.test")
+
+        // 5. Safe share export (exportRoutingProfile), encrypted backup v2, and diagnostics redaction leak ZERO sentinels
+        val exportPreview = call("exportRoutingProfile", obj("id" to routeId, "mode" to "preview", "format" to "json"))
+        assertTrue(exportPreview.getBoolean("representable"))
+        val exported = call("exportRoutingProfile", obj("id" to routeId, "mode" to "export", "format" to "json", "acceptLoss" to true))
+        val exportedContent = exported.getJSONObject("exported").getString("content")
+        assertTrue(PolicyRedactionGuard.leakedSentinels(exportedContent, cat1, listOf("00000000-0000-4000-8000-000000000001")).isEmpty())
+        val backupText = call("backup", obj("password" to "synthetic-35d-password")).getString("text")
+        assertFalse(backupText.contains("SENTINEL_OFFICE_E2E"))
+        assertFalse(backupText.contains("SENTINEL_GROUP_E2E"))
+        val diagText = call("diagnostics").getString("text")
+        assertTrue("Diagnostics leaked target metadata: ${PolicyRedactionGuard.leakedSentinels(diagText, cat1)}",
+            PolicyRedactionGuard.leakedSentinels(diagText, cat1, listOf("00000000-0000-4000-8000-000000000001", "media.test", "office.test")).isEmpty())
+    }
+}
+
 // Minimal entries encoded from common/geodata/geodat.proto. Two categories
 // make reduction observable independently of the reducer implementation.
 private fun field(tag: Int, bytes: ByteArray) = byteArrayOf(tag.toByte(), bytes.size.toByte()) + bytes

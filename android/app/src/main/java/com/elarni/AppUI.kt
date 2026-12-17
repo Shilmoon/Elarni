@@ -447,7 +447,14 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
     var tabs by rememberSaveable { mutableStateOf(emptyMap<String, String>()) }
     // The routing profile the Routing tab shows when it is not the one in use; empty shows that one.
     var routingViewed by rememberSaveable { mutableStateOf("") }
+    var routingConnectionsSheet by rememberSaveable { mutableStateOf(false) }
     var perAppSheet by rememberSaveable { mutableStateOf("") }
+    val uiLifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(uiLifecycle) {
+        uiLifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            activity.repository.reconcilePolicyGroups()
+        }
+    }
     var reselect by remember { mutableIntStateOf(0) }
     val screenStates = rememberSaveableStateHolder()
     var confirmation by remember { mutableStateOf<Confirmation?>(null) }
@@ -633,7 +640,8 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                                 if (detail.isEmpty() && (page == "home" || page == "sources")) ImportMenu(activity, !state.loading && !state.busy) { navigate("scanQR") }
                                 if (detail.isEmpty() && page == "routing" && !state.loading) {
                                     ImportMenu(activity, !state.busy) { navigate("scanQR") }
-                                    RoutingActions(catalog, routingViewed, { routingViewed = it }, state.busy, expanded, activity, ::navigate) { titleText, text, button, action -> confirmation = Confirmation(titleText, text, action, button) }
+                                    RoutingActions(catalog, routingViewed, { routingViewed = it }, state.busy, expanded, activity, ::navigate,
+                                        onShowConnections = { routingConnectionsSheet = true }) { titleText, text, button, action -> confirmation = Confirmation(titleText, text, action, button) }
                                 }
                                 if (detail == "scanQR") IconButton({ activity.pick("qr") }, enabled = !state.busy, colors = actionIconColors()) { RouteIcon("image", tr(R.string.choose_qr_image)) }
                                 if (detail == "perApp") {
@@ -732,6 +740,10 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                                         tunnelOpen = state.tunnelOpen,
                                         tunnelKeepDiscovery = state.keepDiscovery,
                                         lockdown = state.lockdown,
+                                        appState = state,
+                                        showConnections = routingConnectionsSheet,
+                                        onShowConnections = { routingConnectionsSheet = true },
+                                        onDismissConnections = { routingConnectionsSheet = false },
                                     )
                                     "settings" -> SettingsScreen(catalog, activity, ::navigate)
                                 } }
