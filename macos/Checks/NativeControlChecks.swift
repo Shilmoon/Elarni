@@ -64,6 +64,7 @@ struct NativeControlChecks {
 
   static func run() async throws {
     currentCheck = "startup"
+    AppTunnelSettings.unprobedPorts = [AppTunnelSettings.defaults.socksPort]
     let suite = "com.elarni.control-checks.\(UUID())"
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }

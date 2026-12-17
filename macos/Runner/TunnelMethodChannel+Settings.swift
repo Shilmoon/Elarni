@@ -642,7 +642,15 @@ struct AppTunnelSettings: Codable, Equatable {
     return result
   }
 
+  #if ELARNI_CONTROL_CHECKS
+  /// Ports the checks do not probe: a connected Elarni on the same Mac holds the default one.
+  nonisolated(unsafe) static var unprobedPorts: Set<Int> = []
+  #endif
+
   func checkListenerPorts(excluding occupied: Set<Int> = []) throws {
+    #if ELARNI_CONTROL_CHECKS
+    let occupied = occupied.union(Self.unprobedPorts)
+    #endif
     let listeners: [(Int, Int32)] = ([(socksPort, SOCK_STREAM), (socksPort, SOCK_DGRAM)]
       + (httpInboundEnabled ? [(httpPort, SOCK_STREAM)] : []))
       .filter { !occupied.contains($0.0) }
