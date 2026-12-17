@@ -755,6 +755,37 @@ void main() {
     stub = file.path;
   }
 
+  // Stub lines, indented for their place: the `else:` of a one-request stub
+  // that passes `line` to the real core and prints its reply ([passOn]); the
+  // same at the end of a stub's request loop ([passOnLast]); and runVPN's
+  // listeners on the SOCKS and HTTP inbounds of `config` ([bindInbounds]).
+  final popenCore =
+      'child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)';
+  final passOn =
+      '''
+    $popenCore
+    child.stdin.write(line)
+    child.stdin.flush()
+    print(child.stdout.readline(), end='', flush=True)
+    child.stdin.close()
+    child.wait(timeout=10)''';
+  final passOnLast =
+      '''
+        $popenCore
+        child.stdin.write(line)
+        child.stdin.flush()
+        print(child.stdout.readline(), end='', flush=True)
+        child.stdin.close()
+        child.wait(timeout=10)
+        break''';
+  const bindInbounds = '''
+        for inbound in config['inbounds']:
+            if inbound['protocol'] in ('socks', 'http'):
+                listener = socket.socket()
+                listener.bind(('127.0.0.1', inbound['port']))
+                listener.listen(32)
+                listeners.append(listener)''';
+
   // A core whose DNS guard clear is declined at the consent prompt. It fails
   // every other command and logs each method to the returned file.
   Future<File> declineGuardClear() async {
@@ -1620,12 +1651,7 @@ for line in sys.stdin:
             continue
         assert request['payload']['reuseSession']
         config = json.loads(request['payload']['configJSON'])
-        for inbound in config['inbounds']:
-            if inbound['protocol'] in ('socks', 'http'):
-                listener = socket.socket()
-                listener.bind(('127.0.0.1', inbound['port']))
-                listener.listen(32)
-                listeners.append(listener)
+$bindInbounds
         print(json.dumps({'success': True, 'data': {}}), flush=True)
     elif method == 'stopVPN':
         for listener in listeners: listener.close()
@@ -1634,13 +1660,7 @@ for line in sys.stdin:
         print(json.dumps({'event': 'metrics', 'data': {}}), flush=True)
         print(json.dumps({'success': True, 'data': {}}), flush=True)
     else:
-        child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        child.stdin.write(line)
-        child.stdin.flush()
-        print(child.stdout.readline(), end='', flush=True)
-        child.stdin.close()
-        child.wait(timeout=10)
-        break
+$passOnLast
 ''');
       await backend.control.connect();
       final owner = lastProcess!;
@@ -1790,12 +1810,7 @@ for line in sys.stdin:
     method = request['method']
     if method == 'runVPN':
         config = json.loads(request['payload']['configJSON'])
-        for inbound in config['inbounds']:
-            if inbound['protocol'] in ('socks', 'http'):
-                listener = socket.socket()
-                listener.bind(('127.0.0.1', inbound['port']))
-                listener.listen(32)
-                listeners.append(listener)
+$bindInbounds
         print(json.dumps({'success': True, 'data': {}}), flush=True)
     elif method == 'stopVPN':
         for listener in listeners: listener.close()
@@ -1806,13 +1821,7 @@ for line in sys.stdin:
         print(json.dumps({'success': True, 'data': {'addresses': ['127.0.0.1']}}), flush=True)
         break
     else:
-        child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        child.stdin.write(line)
-        child.stdin.flush()
-        print(child.stdout.readline(), end='', flush=True)
-        child.stdin.close()
-        child.wait(timeout=10)
-        break
+$passOnLast
 ''');
       await backend.control.connect();
       final imported = await backend.control.importClientProfiles(
@@ -1859,25 +1868,14 @@ for line in sys.stdin:
     with open(${jsonEncode(events.path)}, 'a') as events: print(method, file=events)
     if method == 'runVPN':
         config = json.loads(request['payload']['configJSON'])
-        for inbound in config['inbounds']:
-            if inbound['protocol'] in ('socks', 'http'):
-                listener = socket.socket()
-                listener.bind(('127.0.0.1', inbound['port']))
-                listener.listen(32)
-                listeners.append(listener)
+$bindInbounds
         print(json.dumps({'success': True, 'data': {}}), flush=True)
     elif method == 'stopVPN':
         for listener in listeners: listener.close()
         listeners.clear()
         print(json.dumps({'success': True, 'data': {}}), flush=True)
     else:
-        child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        child.stdin.write(line)
-        child.stdin.flush()
-        print(child.stdout.readline(), end='', flush=True)
-        child.stdin.close()
-        child.wait(timeout=10)
-        break
+$passOnLast
 ''');
       await backend.control.connect();
       final port = Uri.parse(profile).port;
@@ -1934,12 +1932,7 @@ for line in sys.stdin:
     if method == 'runVPN':
         note(method)
         config = json.loads(request['payload']['configJSON'])
-        for inbound in config['inbounds']:
-            if inbound['protocol'] in ('socks', 'http'):
-                listener = socket.socket()
-                listener.bind(('127.0.0.1', inbound['port']))
-                listener.listen(32)
-                listeners.append(listener)
+$bindInbounds
         print(json.dumps({'success': True, 'data': {}}), flush=True)
     elif method == 'stopVPN':
         note('stopVPN hold' if request['payload'].get('hold') else method)
@@ -1955,13 +1948,7 @@ for line in sys.stdin:
             print(json.dumps({'success': True, 'data': {'addresses': ['127.0.0.1']}}), flush=True)
         break
     else:
-        child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        child.stdin.write(line)
-        child.stdin.flush()
-        print(child.stdout.readline(), end='', flush=True)
-        child.stdin.close()
-        child.wait(timeout=10)
-        break
+$passOnLast
 ''');
     Future<String> named(String host, String name) async =>
         (await backend.control.importClientProfiles(
@@ -2085,12 +2072,7 @@ for line in sys.stdin:
         note(method)
         running = frame(request['payload'])
         config = json.loads(request['payload']['configJSON'])
-        for inbound in config['inbounds']:
-            if inbound['protocol'] in ('socks', 'http'):
-                listener = socket.socket()
-                listener.bind(('127.0.0.1', inbound['port']))
-                listener.listen(32)
-                listeners.append(listener)
+$bindInbounds
         print(json.dumps({'success': True, 'data': {}}), flush=True)
     elif method == 'reloadVPN':
         asked = frame(request['payload'])
@@ -2110,13 +2092,7 @@ for line in sys.stdin:
         print(json.dumps({'success': True, 'data': {'addresses': ['127.0.0.1']}}), flush=True)
         break
     else:
-        child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        child.stdin.write(line)
-        child.stdin.flush()
-        print(child.stdout.readline(), end='', flush=True)
-        child.stdin.close()
-        child.wait(timeout=10)
-        break
+$passOnLast
 ''');
       // A server by name: the reload must keep the address the tunnel started
       // with, and not look the name up again.
@@ -2281,12 +2257,7 @@ for line in sys.stdin:
         with open(${jsonEncode(events.path)}, 'a') as events: print(method, file=events)
     if method == 'runVPN':
         config = json.loads(request['payload']['configJSON'])
-        for inbound in config['inbounds']:
-            if inbound['protocol'] in ('socks', 'http'):
-                listener = socket.socket()
-                listener.bind(('127.0.0.1', inbound['port']))
-                listener.listen(32)
-                listeners.append(listener)
+$bindInbounds
         print(json.dumps({'success': True, 'data': {}}), flush=True)
     elif method in ('reloadVPN', 'stopVPN'):
         if method == 'stopVPN':
@@ -2294,13 +2265,7 @@ for line in sys.stdin:
             listeners.clear()
         print(json.dumps({'success': True, 'data': {}}), flush=True)
     else:
-        child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        child.stdin.write(line)
-        child.stdin.flush()
-        print(child.stdout.readline(), end='', flush=True)
-        child.stdin.close()
-        child.wait(timeout=10)
-        break
+$passOnLast
 ''');
       final notices = <String>[];
       final noticed = Completer<String>();
@@ -2507,25 +2472,14 @@ for line in sys.stdin:
         config = json.loads(request['payload']['configJSON'])
         with open(${jsonEncode(started.path)}, 'w') as started:
             json.dump([[outbound.get('tag'), outbound['protocol']] for outbound in config['outbounds']], started)
-        for inbound in config['inbounds']:
-            if inbound['protocol'] in ('socks', 'http'):
-                listener = socket.socket()
-                listener.bind(('127.0.0.1', inbound['port']))
-                listener.listen(32)
-                listeners.append(listener)
+$bindInbounds
         print(json.dumps({'success': True, 'data': {}}), flush=True)
     elif method == 'stopVPN':
         for listener in listeners: listener.close()
         listeners.clear()
         print(json.dumps({'success': True, 'data': {}}), flush=True)
     else:
-        child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        child.stdin.write(line)
-        child.stdin.flush()
-        print(child.stdout.readline(), end='', flush=True)
-        child.stdin.close()
-        child.wait(timeout=10)
-        break
+$passOnLast
 ''');
       final notices = <String>[];
       backend.control.setImportListener((notice) {
@@ -2870,12 +2824,7 @@ for line in sys.stdin:
     if method == 'runVPN':
         note(method)
         config = json.loads(request['payload']['configJSON'])
-        for inbound in config['inbounds']:
-            if inbound['protocol'] in ('socks', 'http'):
-                listener = socket.socket()
-                listener.bind(('127.0.0.1', inbound['port']))
-                listener.listen(32)
-                listeners.append(listener)
+$bindInbounds
         print(json.dumps({'success': True, 'data': {}}), flush=True)
     elif method == 'stopVPN':
         note(method)
@@ -2887,13 +2836,7 @@ for line in sys.stdin:
         print(json.dumps({'success': True, 'data': {}}), flush=True)
         break
     else:
-        child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        child.stdin.write(line)
-        child.stdin.flush()
-        print(child.stdout.readline(), end='', flush=True)
-        child.stdin.close()
-        child.wait(timeout=10)
-        break
+$passOnLast
 ''');
       staleGuard = true;
       await backend.control.connect();
@@ -2948,25 +2891,14 @@ for line in sys.stdin:
         while method == ${jsonEncode(gated)} and os.path.exists(${jsonEncode(gate.path)}): time.sleep(0.01)
     if method == 'runVPN':
         config = json.loads(request['payload']['configJSON'])
-        for inbound in config['inbounds']:
-            if inbound['protocol'] in ('socks', 'http'):
-                listener = socket.socket()
-                listener.bind(('127.0.0.1', inbound['port']))
-                listener.listen(32)
-                listeners.append(listener)
+$bindInbounds
         print(json.dumps({'success': True, 'data': {}}), flush=True)
     elif method == 'stopVPN':
         for listener in listeners: listener.close()
         listeners.clear()
         print(json.dumps({'success': True, 'data': {}}), flush=True)
     else:
-        child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        child.stdin.write(line)
-        child.stdin.flush()
-        print(child.stdout.readline(), end='', flush=True)
-        child.stdin.close()
-        child.wait(timeout=10)
-        break
+$passOnLast
 ''');
         await backend.control.connect();
         final id = (await backend.control.subscriptions()).selectedNodeId!;
@@ -7414,12 +7346,7 @@ for line in sys.stdin:
         note('runVPN with %d servers, %d of them under rules of their own' % (len(members), sum(len(item['members']) for item in sets)))
         running = frame(request['payload'])
         config = json.loads(request['payload']['configJSON'])
-        for inbound in config['inbounds']:
-            if inbound['protocol'] in ('socks', 'http'):
-                listener = socket.socket()
-                listener.bind(('127.0.0.1', inbound['port']))
-                listener.listen(32)
-                listeners.append(listener)
+$bindInbounds
         say({'success': True, 'data': {}})
     elif method == 'reloadVPN':
         asked = frame(request['payload'])
@@ -7761,12 +7688,7 @@ for line in sys.stdin:
         running = frame(request['payload'])
         note({'method': method, 'servers': len(members), 'sets': running[1], 'assets': request['payload'].get('assetRevision')})
         config = json.loads(request['payload']['configJSON'])
-        for inbound in config['inbounds']:
-            if inbound['protocol'] in ('socks', 'http'):
-                listener = socket.socket()
-                listener.bind(('127.0.0.1', inbound['port']))
-                listener.listen(32)
-                listeners.append(listener)
+$bindInbounds
         say({'success': True, 'data': {}})
     elif method == 'reloadVPN':
         asked = frame(request['payload'])
@@ -8136,12 +8058,7 @@ for line in sys.stdin:
         config = json.loads(payload['configJSON'])
         with open(${jsonEncode(started.path)}, 'w') as out:
             json.dump(payload, out)
-        for inbound in config['inbounds']:
-            if inbound['protocol'] in ('socks', 'http'):
-                listener = socket.socket()
-                listener.bind(('127.0.0.1', inbound['port']))
-                listener.listen(32)
-                listeners.append(listener)
+$bindInbounds
         print(json.dumps({'success': True, 'data': {}}), flush=True)
         continue
     elif method == 'getXrayState':
@@ -8294,12 +8211,7 @@ for line in sys.stdin:
         break
     elif method == 'runVPN':
         config = json.loads(payload['configJSON'])
-        for inbound in config['inbounds']:
-            if inbound['protocol'] in ('socks', 'http'):
-                listener = socket.socket()
-                listener.bind(('127.0.0.1', inbound['port']))
-                listener.listen(32)
-                listeners.append(listener)
+$bindInbounds
         print(json.dumps({'success': True, 'data': {}}), flush=True)
         continue
     elif method == 'stopVPN':
@@ -11121,12 +11033,7 @@ if method == 'prepareRoutingAssets':
 elif method == 'retireRoutingAssets':
     print(json.dumps({'success': True, 'data': {}}), flush=True)
 else:
-    child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    child.stdin.write(line)
-    child.stdin.flush()
-    print(child.stdout.readline(), end='', flush=True)
-    child.stdin.close()
-    child.wait(timeout=10)
+$passOn
 ''');
     await prepare();
     final route = {
@@ -11573,13 +11480,7 @@ for line in sys.stdin:
         print(json.dumps({'success': True, 'data': data}), flush=True)
         break
     else:
-        child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        child.stdin.write(line)
-        child.stdin.flush()
-        print(child.stdout.readline(), end='', flush=True)
-        child.stdin.close()
-        child.wait(timeout=10)
-        break
+$passOnLast
 ''');
     await prepare();
     final settings = await backend.control.tunnelSettings();
@@ -11618,12 +11519,7 @@ line = sys.stdin.readline()
 request = json.loads(line)
 payload = request.get('payload') or {}
 if request['method'] != 'prepareRoutingAssets':
-    child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    child.stdin.write(line)
-    child.stdin.flush()
-    print(child.stdout.readline(), end='', flush=True)
-    child.stdin.close()
-    child.wait(timeout=10)
+$passOn
 elif 'geoip:ru' in payload['selectors']:
     with open(${jsonEncode(requests.path)}, 'a') as log: print(json.dumps(payload), file=log)
     print(json.dumps({'success': False, 'error': 'missing_geodata', 'data': {'missing': ['geoip:ru']}}), flush=True)
@@ -11732,12 +11628,7 @@ if request['method'] == 'prepareRoutingAssets':
     with open(${jsonEncode(requests.path)}, 'a') as log: print(json.dumps(request['payload']), file=log)
     print(json.dumps({'success': True, 'data': {'assetRevision': uuid.uuid4().hex + uuid.uuid4().hex, 'geofileStatus': 'ready', 'reductionStatus': 'ready', 'geofiles': []}}), flush=True)
 else:
-    child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    child.stdin.write(line)
-    child.stdin.flush()
-    print(child.stdout.readline(), end='', flush=True)
-    child.stdin.close()
-    child.wait(timeout=10)
+$passOn
 ''');
       final imported = await backend.control.importClientProfiles(
         content: jsonEncode({
@@ -11862,12 +11753,7 @@ if request['method'] == 'prepareRoutingAssets':
     os.makedirs(os.path.join(${jsonEncode(assets)}, revision))
     print(json.dumps({'success': True, 'data': {'assetRevision': revision, 'geofileStatus': 'ready', 'reductionStatus': 'ready', 'geofiles': []}}), flush=True)
 else:
-    child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    child.stdin.write(line)
-    child.stdin.flush()
-    print(child.stdout.readline(), end='', flush=True)
-    child.stdin.close()
-    child.wait(timeout=10)
+$passOn
 ''');
       final assetStub = stub;
       var routingName = 'Stable routing';
@@ -12225,12 +12111,7 @@ if request['method'] == 'fetchSubscription':
         host = url.split('/')[2]
         print(json.dumps({'success': True, 'data': {'body': host + '\\n'}}), flush=True)
 else:
-    child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    child.stdin.write(line)
-    child.stdin.flush()
-    print(child.stdout.readline(), end='', flush=True)
-    child.stdin.close()
-    child.wait(timeout=10)
+$passOn
 ''');
       final imported = await backend.control.importRouting(
         jsonEncode({
