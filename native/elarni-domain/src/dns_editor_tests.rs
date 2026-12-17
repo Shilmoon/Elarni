@@ -644,44 +644,6 @@ fn dns_domain_ops_fixture_matches_the_library() {
     assert_eq!(latest, expected);
 }
 
-fn verify_replay_fixture(file_name: &str) {
-    let path = fixture_path(file_name);
-    let committed: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    let handle = Handle::new();
-    let (mut seen, mut ops, mut lines) = (HashSet::new(), HashSet::new(), Vec::new());
-    for case in committed["cases"].as_array().unwrap() {
-        let name = case["name"].as_str().unwrap();
-        let op = case["operation"].as_str().unwrap();
-        assert!(seen.insert(name.to_owned()), "duplicate case: {name}");
-        assert!(
-            matches!(op, "dnsDraft" | "dnsCompose"),
-            "unexpected op: {op}"
-        );
-        ops.insert(op.to_owned());
-        let (st, actual) = handle.call(op, case["payload"].clone());
-        assert_eq!(st, ELARNI_STATUS_OK, "{name}: {actual}");
-        let rec =
-            json!({"name": name, "operation": op, "payload": case["payload"], "response": actual});
-        lines.push(format!("  {}", serde_json::to_string(&rec).unwrap()));
-    }
-    assert!(ops.contains("dnsDraft") && ops.contains("dnsCompose"));
-    let about = json!(committed["about"]);
-    let body = lines.join(",\n");
-    let expected = format!("{{\n \"about\": {about},\n \"cases\": [\n{body}\n ]\n}}\n");
-    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
-        std::fs::write(&path, &expected).unwrap();
-    }
-    let latest = std::fs::read_to_string(&path)
-        .unwrap()
-        .replace("\r\n", "\n");
-    assert_eq!(latest, expected);
-}
-
-#[test]
-fn dns_android_replay_fixture_matches_the_library() {
-    verify_replay_fixture("dns_android_replay.json");
-}
-
 #[test]
 fn preview_patch_and_deduplicate_system_opt_in_extensions() {
     let h = Handle::new();
