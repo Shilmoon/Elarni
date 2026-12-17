@@ -170,192 +170,240 @@ func linuxWorkerFixture(mode string) *exec.Cmd {
 	return command
 }
 
+// linuxSupervisorFixture runs superviseLinuxTunnels on a host that reserves the networks
+// rv000000000001, rv000000000002, ..., starts workers in the given modes and records its calls.
+// A test may replace the host's functions before start.
+type linuxSupervisorFixture struct {
+	t        *testing.T
+	host     linuxTunnelHost
+	lock     string
+	env      []string // added to each worker's environment
+	workers  chan *linuxChild
+	mu       sync.Mutex
+	calls    []string
+	recorded map[string]bool // reserved and not forgotten
+	commands chan linuxCommand
+	closed   chan struct{}
+	replies  chan linuxReply
+	done     chan int
+}
+
+func newLinuxSupervisorFixture(t *testing.T, modes ...string) *linuxSupervisorFixture {
+	f := &linuxSupervisorFixture{t: t, lock: filepath.Join(t.TempDir(), "vpn.lock"), workers: make(chan *linuxChild, len(modes)),
+		recorded: map[string]bool{}, commands: make(chan linuxCommand), closed: make(chan struct{}),
+		replies: make(chan linuxReply, 4), done: make(chan int, 1)}
+	reserved := 0
+	f.host = linuxTunnelHost{
+		lock: func() (*os.File, error) { return acquireLinuxVPNLock(f.lock) },
+		reserve: func() (linuxNetwork, error) {
+			reserved++
+			network := linuxNetwork{Name: fmt.Sprintf("rv%012d", reserved), Table: 12000 + reserved, Priority: 12000 + reserved, Mark: 0x52560000 | uint32(12000+reserved), DNSPort: 5353}
+			f.mu.Lock()
+			f.recorded[network.Name] = true
+			f.mu.Unlock()
+			f.call("reserve %s", network.Name)
+			return network, nil
+		},
+		cleanup: func(network linuxNetwork) error { f.call("cleanup %s", network.Name); return nil },
+		forget: func(network linuxNetwork) {
+			f.mu.Lock()
+			delete(f.recorded, network.Name)
+			f.mu.Unlock()
+			f.call("forget %s", network.Name)
+		},
+		worker: func(events func(linuxReply)) (*linuxChild, error) {
+			command := linuxWorkerFixture(modes[0])
+			modes = modes[1:]
+			command.Env = append(command.Env, f.env...)
+			child, err := startLinuxChild(command, events)
+			f.workers <- child
+			return child, err
+		},
+	}
+	return f
+}
+
+func (f *linuxSupervisorFixture) start(ctx context.Context) {
+	go func() {
+		f.done <- superviseLinuxTunnels(ctx, f.commands, f.closed, func(reply linuxReply) error { f.replies <- reply; return nil }, os.Getuid(), f.host)
+	}()
+}
+
+func (f *linuxSupervisorFixture) call(format string, values ...any) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, fmt.Sprintf(format, values...))
+}
+
+// want checks the host calls since the last check.
+func (f *linuxSupervisorFixture) want(stage string, expected ...string) {
+	f.t.Helper()
+	f.mu.Lock()
+	got := f.calls
+	f.calls = nil
+	f.mu.Unlock()
+	if fmt.Sprint(got) != fmt.Sprint(expected) {
+		f.t.Fatalf("%s: host calls %v, want %v", stage, got, expected)
+	}
+}
+
+// locked tells whether a tunnel or a kept kill switch holds the tunnel lock.
+func (f *linuxSupervisorFixture) locked() bool {
+	file, err := acquireLinuxVPNLock(f.lock)
+	if err == nil {
+		file.Close()
+	}
+	return err != nil
+}
+
+func (f *linuxSupervisorFixture) order(stage string, command linuxCommand) {
+	f.t.Helper()
+	select {
+	case f.commands <- command:
+	case code := <-f.done:
+		f.t.Fatalf("%s: the supervisor exited with %d", stage, code)
+	}
+}
+
+func (f *linuxSupervisorFixture) reply(stage string) linuxReply {
+	f.t.Helper()
+	select {
+	case reply := <-f.replies:
+		return reply
+	case <-time.After(10 * time.Second):
+		f.t.Fatalf("%s: the supervisor did not answer", stage)
+		return linuxReply{}
+	}
+}
+
+func (f *linuxSupervisorFixture) ask(stage string, command linuxCommand) linuxReply {
+	f.t.Helper()
+	f.order(stage, command)
+	return f.reply(stage)
+}
+
+// step asks, and checks whether the command is answered ready and the host calls it makes.
+func (f *linuxSupervisorFixture) step(stage string, command linuxCommand, ready bool, expected ...string) {
+	f.t.Helper()
+	if reply := f.ask(stage, command); reply.Ready != ready {
+		f.t.Fatalf("%s answered %+v", stage, reply)
+	}
+	f.want(stage, expected...)
+}
+
+func (f *linuxSupervisorFixture) exit() int {
+	f.t.Helper()
+	select {
+	case code := <-f.done:
+		return code
+	case <-time.After(10 * time.Second):
+		f.t.Fatal("the supervisor did not exit")
+		return 0
+	}
+}
+
+// end closes the supervisor's input, as its owner does, and checks that it exits.
+func (f *linuxSupervisorFixture) end() {
+	f.t.Helper()
+	close(f.closed)
+	if code := f.exit(); code != 0 {
+		f.t.Fatalf("exit %d", code)
+	}
+}
+
 // Regression: a start failure or a worker that ended by itself (its core stopped)
 // ended the root supervisor, so the next connect asked for polkit consent again.
 func TestLinuxSupervisorOutlivesFailedAndLostTunnels(t *testing.T) {
 	for _, block := range []bool{false, true} {
 		t.Run(fmt.Sprint("blockWithoutVPN=", block), func(t *testing.T) {
-			lock := filepath.Join(t.TempDir(), "vpn.lock")
-			var calls []string
-			var mu sync.Mutex
-			call := func(format string, values ...any) {
-				mu.Lock()
-				defer mu.Unlock()
-				calls = append(calls, fmt.Sprintf(format, values...))
-			}
-			took := func() []string {
-				mu.Lock()
-				defer mu.Unlock()
-				taken := calls
-				calls = nil
-				return taken
-			}
-			modes := []string{"fail", "run", "run", "run"}
-			workers := make(chan *linuxChild, len(modes))
-			reserved := 0
-			host := linuxTunnelHost{
-				lock: func() (*os.File, error) { return acquireLinuxVPNLock(lock) },
-				reserve: func() (linuxNetwork, error) {
-					reserved++
-					network := linuxNetwork{Name: fmt.Sprintf("rv%012d", reserved), Table: 12000 + reserved, Priority: 12000 + reserved, Mark: 0x52560000 | uint32(12000+reserved), DNSPort: 5353}
-					call("reserve %s", network.Name)
-					return network, nil
-				},
-				cleanup: func(network linuxNetwork) error { call("cleanup %s", network.Name); return nil },
-				forget:  func(network linuxNetwork) { call("forget %s", network.Name) },
-				worker: func(events func(linuxReply)) (*linuxChild, error) {
-					child, err := startLinuxChild(linuxWorkerFixture(modes[0]), events)
-					modes = modes[1:]
-					workers <- child
-					return child, err
-				},
-			}
-			commands, closed, replies := make(chan linuxCommand), make(chan struct{}), make(chan linuxReply, 4)
-			done := make(chan int, 1)
-			go func() {
-				done <- superviseLinuxTunnels(context.Background(), commands, closed, func(reply linuxReply) error { replies <- reply; return nil }, os.Getuid(), host)
-			}()
-			reply := func() linuxReply {
-				t.Helper()
-				select {
-				case reply := <-replies:
-					return reply
-				case <-time.After(10 * time.Second):
-					t.Fatal("the supervisor did not answer")
-					return linuxReply{}
-				}
-			}
-			order := func(command linuxCommand) {
-				t.Helper()
-				select {
-				case commands <- command:
-				case code := <-done:
-					t.Fatalf("the supervisor exited with %d before %s", code, command.Action)
-				}
-			}
+			f := newLinuxSupervisorFixture(t, "fail", "run", "run", "run")
+			f.start(context.Background())
 			request := vpnRequest{Config: linuxConfigFixture}
 			if block {
 				request.RoutePolicy = &share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0"}, BlockWithoutVPN: true}
 			}
 			start := linuxCommand{Action: "start", Request: request}
 			stop, release := linuxCommand{Action: "stop"}, linuxCommand{Action: "stop", Release: true}
-			want := func(stage string, expected ...string) {
-				t.Helper()
-				if got := took(); fmt.Sprint(got) != fmt.Sprint(expected) {
-					t.Fatalf("%s: host calls %v, want %v", stage, got, expected)
-				}
-			}
-			locked := func() bool {
-				file, err := acquireLinuxVPNLock(lock)
-				if err == nil {
-					file.Close()
-				}
-				return err != nil
-			}
 
-			order(start)
-			if got := reply(); got.Ready || got.Error != "vpn_start_failed" {
+			if got := f.ask("failed start", start); got.Ready || got.Error != "vpn_start_failed" {
 				t.Fatalf("failed start answered %+v", got)
 			}
 			if block {
 				// What the failed start installed stays as the kill switch.
-				want("failed start", "reserve rv000000000001")
+				f.want("failed start", "reserve rv000000000001")
 			} else {
-				want("failed start", "reserve rv000000000001", "cleanup rv000000000001", "cleanup rv000000000001", "forget rv000000000001")
+				f.want("failed start", "reserve rv000000000001", "cleanup rv000000000001", "cleanup rv000000000001", "forget rv000000000001")
 			}
-			if locked() != block {
+			if f.locked() != block {
 				t.Fatal("the tunnel lock does not follow the kept network")
 			}
-			<-workers
+			<-f.workers
 
-			order(start)
-			if got := reply(); !got.Ready || got.Adapter != "rv000000000002" {
+			if got := f.ask("second start", start); !got.Ready || got.Adapter != "rv000000000002" {
 				t.Fatalf("the next start answered %+v", got)
 			}
 			if block {
 				// The kept kill switch goes only once the next tunnel has its own.
-				want("second start", "reserve rv000000000002", "cleanup rv000000000001", "forget rv000000000001")
+				f.want("second start", "reserve rv000000000002", "cleanup rv000000000001", "forget rv000000000001")
 			} else {
-				want("second start", "reserve rv000000000002")
+				f.want("second start", "reserve rv000000000002")
 			}
-			worker := <-workers
+			worker := <-f.workers
 			_ = worker.command.Process.Kill() // its core stopped
-			if got := reply(); !got.Lost {
+			if got := f.reply("lost tunnel"); !got.Lost {
 				t.Fatalf("a lost tunnel was reported as %+v", got)
 			}
 			if block {
-				want("lost tunnel")
+				f.want("lost tunnel")
 			} else {
-				want("lost tunnel", "cleanup rv000000000002", "cleanup rv000000000002", "forget rv000000000002")
+				f.want("lost tunnel", "cleanup rv000000000002", "cleanup rv000000000002", "forget rv000000000002")
 			}
-			if locked() != block {
+			if f.locked() != block {
 				t.Fatal("the tunnel lock does not follow the kept network")
 			}
 
 			// The app's cleanup stop after a loss keeps the kill switch.
-			order(stop)
-			if got := reply(); !got.Ready {
-				t.Fatalf("idle stop answered %+v", got)
-			}
-			want("idle stop")
+			f.step("idle stop", stop, true)
 
-			order(start)
-			if got := reply(); !got.Ready || got.Adapter != "rv000000000003" {
+			if got := f.ask("reconnect", start); !got.Ready || got.Adapter != "rv000000000003" {
 				t.Fatalf("reconnect answered %+v", got)
 			}
 			if block {
-				want("reconnect", "reserve rv000000000003", "cleanup rv000000000002", "forget rv000000000002")
+				f.want("reconnect", "reserve rv000000000003", "cleanup rv000000000002", "forget rv000000000002")
 			} else {
-				want("reconnect", "reserve rv000000000003")
+				f.want("reconnect", "reserve rv000000000003")
 			}
-			order(stop)
-			if got := reply(); !got.Ready {
-				t.Fatalf("stop answered %+v", got)
-			}
-			want("stop", "cleanup rv000000000003", "cleanup rv000000000003", "forget rv000000000003")
-			if locked() {
+			f.step("stop", stop, true, "cleanup rv000000000003", "cleanup rv000000000003", "forget rv000000000003")
+			if f.locked() {
 				t.Fatal("a stopped tunnel kept the lock")
 			}
 
 			// Regression: the user's Disconnect after a loss kept the kill switch too, and the
 			// device offline with Elarni disconnected. A stop that releases lifts it.
-			<-workers // the reconnect's
-			order(start)
-			if got := reply(); !got.Ready || got.Adapter != "rv000000000004" {
+			<-f.workers // the reconnect's
+			if got := f.ask("last start", start); !got.Ready || got.Adapter != "rv000000000004" {
 				t.Fatalf("the last start answered %+v", got)
 			}
-			want("last start", "reserve rv000000000004")
-			worker = <-workers
+			f.want("last start", "reserve rv000000000004")
+			worker = <-f.workers
 			_ = worker.command.Process.Kill()
-			if got := reply(); !got.Lost {
+			if got := f.reply("second lost tunnel"); !got.Lost {
 				t.Fatalf("a lost tunnel was reported as %+v", got)
 			}
 			if block {
-				want("second lost tunnel")
+				f.want("second lost tunnel")
 			} else {
-				want("second lost tunnel", "cleanup rv000000000004", "cleanup rv000000000004", "forget rv000000000004")
-			}
-			order(release)
-			if got := reply(); !got.Ready {
-				t.Fatalf("releasing stop answered %+v", got)
+				f.want("second lost tunnel", "cleanup rv000000000004", "cleanup rv000000000004", "forget rv000000000004")
 			}
 			if block {
-				want("releasing stop", "cleanup rv000000000004", "forget rv000000000004")
+				f.step("releasing stop", release, true, "cleanup rv000000000004", "forget rv000000000004")
 			} else {
-				want("releasing stop")
+				f.step("releasing stop", release, true)
 			}
-			if locked() {
+			if f.locked() {
 				t.Fatal("a releasing stop kept the lock")
 			}
-			close(closed)
-			select {
-			case code := <-done:
-				if code != 0 {
-					t.Fatalf("exit %d", code)
-				}
-			case <-time.After(10 * time.Second):
-				t.Fatal("the supervisor outlived its owner")
-			}
+			f.end()
 		})
 	}
 }
@@ -409,69 +457,31 @@ func TestLinuxBrokerKeepsItsSupervisorWhenNoTunnelTakesAReload(t *testing.T) {
 }
 
 func TestLinuxSupervisorPassesAReloadToItsWorker(t *testing.T) {
-	lock := filepath.Join(t.TempDir(), "vpn.lock")
-	host := linuxTunnelHost{
-		lock: func() (*os.File, error) { return acquireLinuxVPNLock(lock) },
-		reserve: func() (linuxNetwork, error) {
-			return linuxNetwork{Name: "rv000000000001", Table: 12001, Priority: 12001, Mark: 0x52560000 | 12001, DNSPort: 5353}, nil
-		},
-		cleanup: func(linuxNetwork) error { return nil },
-		forget:  func(linuxNetwork) {},
-		worker: func(events func(linuxReply)) (*linuxChild, error) {
-			return startLinuxChild(linuxWorkerFixture("run"), events)
-		},
-	}
-	commands, closed, replies := make(chan linuxCommand), make(chan struct{}), make(chan linuxReply, 4)
-	done := make(chan int, 1)
-	go func() {
-		done <- superviseLinuxTunnels(context.Background(), commands, closed, func(reply linuxReply) error { replies <- reply; return nil }, os.Getuid(), host)
-	}()
-	ask := func(stage string, command linuxCommand) linuxReply {
-		t.Helper()
-		select {
-		case commands <- command:
-		case code := <-done:
-			t.Fatalf("%s: the supervisor exited with %d", stage, code)
-		}
-		select {
-		case reply := <-replies:
-			return reply
-		case <-time.After(10 * time.Second):
-			t.Fatalf("%s: the supervisor did not answer", stage)
-		}
-		return linuxReply{}
-	}
+	f := newLinuxSupervisorFixture(t, "run")
+	f.start(context.Background())
 	request := vpnRequest{Config: linuxConfigFixture, RoutePolicy: &share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0"}}}
-	if reply := ask("reload without a tunnel", linuxCommand{Action: "reload", Request: request}); reply.Ready || reply.Error != "vpn_reload_restart" {
+	if reply := f.ask("reload without a tunnel", linuxCommand{Action: "reload", Request: request}); reply.Ready || reply.Error != "vpn_reload_restart" {
 		t.Fatalf("reload without a tunnel answered %+v", reply)
 	}
-	if reply := ask("start", linuxCommand{Action: "start", Request: request}); !reply.Ready {
+	if reply := f.ask("start", linuxCommand{Action: "start", Request: request}); !reply.Ready {
 		t.Fatalf("start answered %+v", reply)
 	}
-	if reply := ask("reload", linuxCommand{Action: "reload", Request: request}); !reply.Ready || reply.Adapter != "rv000000000001" || reply.Error != "" {
+	if reply := f.ask("reload", linuxCommand{Action: "reload", Request: request}); !reply.Ready || reply.Adapter != "rv000000000001" || reply.Error != "" {
 		t.Fatalf("reload answered %+v", reply)
 	}
 	refused := request
 	refused.MemoryLimitMB = 1
-	if reply := ask("refused reload", linuxCommand{Action: "reload", Request: refused}); !reply.Ready || reply.Adapter != "rv000000000001" || reply.Error != "vpn_reload_restart" {
+	if reply := f.ask("refused reload", linuxCommand{Action: "reload", Request: refused}); !reply.Ready || reply.Adapter != "rv000000000001" || reply.Error != "vpn_reload_restart" {
 		t.Fatalf("refused reload answered %+v", reply)
 	}
 	// The tunnel runs on: it takes another reload and a stop.
-	if reply := ask("reload after a refusal", linuxCommand{Action: "reload", Request: request}); !reply.Ready || reply.Error != "" {
+	if reply := f.ask("reload after a refusal", linuxCommand{Action: "reload", Request: request}); !reply.Ready || reply.Error != "" {
 		t.Fatalf("reload after a refusal answered %+v", reply)
 	}
-	if reply := ask("stop", linuxCommand{Action: "stop"}); !reply.Ready {
+	if reply := f.ask("stop", linuxCommand{Action: "stop"}); !reply.Ready {
 		t.Fatalf("stop answered %+v", reply)
 	}
-	close(closed)
-	select {
-	case code := <-done:
-		if code != 0 {
-			t.Fatalf("exit %d", code)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the supervisor did not end")
-	}
+	f.end()
 }
 
 // Regression: a stop deleted the table while the worker still ran, and its firewall keeper put it
@@ -480,72 +490,33 @@ func TestLinuxSupervisorPassesAReloadToItsWorker(t *testing.T) {
 func TestLinuxSupervisorPausesTheFirewallKeeperBeforeItsCleanup(t *testing.T) {
 	for _, block := range []bool{false, true} {
 		t.Run(fmt.Sprint("blockWithoutVPN=", block), func(t *testing.T) {
-			directory := t.TempDir()
-			lock, paused := filepath.Join(directory, "vpn.lock"), filepath.Join(directory, "paused")
-			var mu sync.Mutex
+			f := newLinuxSupervisorFixture(t, "run")
+			paused := filepath.Join(t.TempDir(), "paused")
+			f.env = []string{"ELARNI_LINUX_WORKER_PAUSED=" + paused}
 			var cleanups []bool
-			host := linuxTunnelHost{
-				lock: func() (*os.File, error) { return acquireLinuxVPNLock(lock) },
-				reserve: func() (linuxNetwork, error) {
-					return linuxNetwork{Name: "rv000000000001", Table: 12001, Priority: 12001, Mark: 0x52560000 | 12001, DNSPort: 5353}, nil
-				},
-				cleanup: func(linuxNetwork) error {
-					_, err := os.Stat(paused)
-					mu.Lock()
-					defer mu.Unlock()
-					cleanups = append(cleanups, err == nil)
-					return nil
-				},
-				forget: func(linuxNetwork) {},
-				worker: func(events func(linuxReply)) (*linuxChild, error) {
-					command := linuxWorkerFixture("run")
-					command.Env = append(command.Env, "ELARNI_LINUX_WORKER_PAUSED="+paused)
-					return startLinuxChild(command, events)
-				},
+			f.host.cleanup = func(linuxNetwork) error {
+				_, err := os.Stat(paused)
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				cleanups = append(cleanups, err == nil)
+				return nil
 			}
-			commands, closed, replies := make(chan linuxCommand), make(chan struct{}), make(chan linuxReply, 4)
-			done := make(chan int, 1)
-			go func() {
-				done <- superviseLinuxTunnels(context.Background(), commands, closed, func(reply linuxReply) error { replies <- reply; return nil }, os.Getuid(), host)
-			}()
-			ask := func(stage string, command linuxCommand) linuxReply {
-				t.Helper()
-				select {
-				case commands <- command:
-				case code := <-done:
-					t.Fatalf("%s: the supervisor exited with %d", stage, code)
-				}
-				select {
-				case reply := <-replies:
-					return reply
-				case <-time.After(10 * time.Second):
-					t.Fatalf("%s: the supervisor did not answer", stage)
-				}
-				return linuxReply{}
-			}
+			f.start(context.Background())
 			request := vpnRequest{Config: linuxConfigFixture, RoutePolicy: &share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0"}, BlockWithoutVPN: block}}
-			if reply := ask("start", linuxCommand{Action: "start", Request: request}); !reply.Ready {
+			if reply := f.ask("start", linuxCommand{Action: "start", Request: request}); !reply.Ready {
 				t.Fatalf("start answered %+v", reply)
 			}
-			if reply := ask("stop", linuxCommand{Action: "stop", Release: true}); !reply.Ready {
+			if reply := f.ask("stop", linuxCommand{Action: "stop", Release: true}); !reply.Ready {
 				t.Fatalf("stop answered %+v", reply)
 			}
-			mu.Lock()
+			f.mu.Lock()
 			got := fmt.Sprint(cleanups)
-			mu.Unlock()
+			f.mu.Unlock()
 			// Both cleanups of the release, the one before the worker's stop and the one after it.
 			if got != "[true true]" {
 				t.Fatalf("cleanups after a paused keeper: %s, want [true true]", got)
 			}
-			close(closed)
-			select {
-			case code := <-done:
-				if code != 0 {
-					t.Fatalf("exit %d", code)
-				}
-			case <-time.After(10 * time.Second):
-				t.Fatal("the supervisor did not end")
-			}
+			f.end()
 		})
 	}
 }
@@ -553,255 +524,100 @@ func TestLinuxSupervisorPausesTheFirewallKeeperBeforeItsCleanup(t *testing.T) {
 // A pause goes only from the supervisor to its worker: from the broker it is a protocol
 // violation, not a start that carries a request.
 func TestLinuxSupervisorTakesNoPauseFromTheBroker(t *testing.T) {
-	started := 0
-	host := linuxTunnelHost{
-		lock: func() (*os.File, error) { return acquireLinuxVPNLock(filepath.Join(t.TempDir(), "vpn.lock")) },
-		reserve: func() (linuxNetwork, error) {
-			return linuxNetwork{Name: "rv000000000001", Table: 12001, Priority: 12001, Mark: 0x52560000 | 12001, DNSPort: 5353}, nil
-		},
-		cleanup: func(linuxNetwork) error { return nil },
-		forget:  func(linuxNetwork) {},
-		worker: func(events func(linuxReply)) (*linuxChild, error) {
-			started++
-			return startLinuxChild(linuxWorkerFixture("run"), events)
-		},
-	}
-	commands, replies, done := make(chan linuxCommand, 1), make(chan linuxReply, 4), make(chan int, 1)
-	commands <- linuxCommand{Action: "pause", Request: vpnRequest{Config: linuxConfigFixture}}
-	go func() {
-		done <- superviseLinuxTunnels(context.Background(), commands, make(chan struct{}), func(reply linuxReply) error { replies <- reply; return nil }, os.Getuid(), host)
-	}()
-	select {
-	case code := <-done:
-		if reply := <-replies; code != 1 || reply.Error != "invalid_vpn_request" || started != 0 {
-			t.Fatalf("a pause from the broker: exit %d, %+v, %d workers started", code, reply, started)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the supervisor took a pause from the broker")
+	f := newLinuxSupervisorFixture(t, "run")
+	f.start(context.Background())
+	reply := f.ask("pause", linuxCommand{Action: "pause", Request: vpnRequest{Config: linuxConfigFixture}})
+	if code := f.exit(); code != 1 || reply.Error != "invalid_vpn_request" || len(f.workers) != 0 {
+		t.Fatalf("a pause from the broker: exit %d, %+v, %d workers started", code, reply, len(f.workers))
 	}
 }
 
 func TestLinuxSupervisorKeepsTheKillSwitchAcrossARestart(t *testing.T) {
-	lock := filepath.Join(t.TempDir(), "vpn.lock")
-	var calls []string
-	var mu sync.Mutex
-	call := func(format string, values ...any) {
-		mu.Lock()
-		defer mu.Unlock()
-		calls = append(calls, fmt.Sprintf(format, values...))
-	}
-	modes := []string{"run", "run", "run", "fail", "run", "run"}
-	reserved := 0
-	host := linuxTunnelHost{
-		lock: func() (*os.File, error) { return acquireLinuxVPNLock(lock) },
-		reserve: func() (linuxNetwork, error) {
-			reserved++
-			network := linuxNetwork{Name: fmt.Sprintf("rv%012d", reserved), Table: 12000 + reserved, Priority: 12000 + reserved, Mark: 0x52560000 | 12001, DNSPort: 5353}
-			call("reserve %s", network.Name)
-			return network, nil
-		},
-		cleanup: func(network linuxNetwork) error { call("cleanup %s", network.Name); return nil },
-		forget:  func(network linuxNetwork) { call("forget %s", network.Name) },
-		worker: func(events func(linuxReply)) (*linuxChild, error) {
-			child, err := startLinuxChild(linuxWorkerFixture(modes[0]), events)
-			modes = modes[1:]
-			return child, err
-		},
-	}
-	commands, closed, replies := make(chan linuxCommand), make(chan struct{}), make(chan linuxReply, 4)
-	done := make(chan int, 1)
-	go func() {
-		done <- superviseLinuxTunnels(context.Background(), commands, closed, func(reply linuxReply) error { replies <- reply; return nil }, os.Getuid(), host)
-	}()
-	// Each step is a command, whether it is answered ready, and the host calls it makes.
-	step := func(stage string, command linuxCommand, ready bool, expected ...string) {
-		t.Helper()
-		select {
-		case commands <- command:
-		case code := <-done:
-			t.Fatalf("%s: the supervisor exited with %d", stage, code)
-		}
-		select {
-		case reply := <-replies:
-			if reply.Ready != ready {
-				t.Fatalf("%s answered %+v", stage, reply)
-			}
-		case <-time.After(10 * time.Second):
-			t.Fatalf("%s: the supervisor did not answer", stage)
-		}
-		mu.Lock()
-		got := calls
-		calls = nil
-		mu.Unlock()
-		if fmt.Sprint(got) != fmt.Sprint(expected) {
-			t.Fatalf("%s: host calls %v, want %v", stage, got, expected)
-		}
-	}
-	locked := func() bool {
-		file, err := acquireLinuxVPNLock(lock)
-		if err == nil {
-			file.Close()
-		}
-		return err != nil
-	}
+	f := newLinuxSupervisorFixture(t, "run", "run", "run", "fail", "run", "run")
+	f.start(context.Background())
 	blocking := linuxCommand{Action: "start", Request: vpnRequest{Config: linuxConfigFixture,
 		RoutePolicy: &share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0"}, BlockWithoutVPN: true}}}
 	open := linuxCommand{Action: "start", Request: vpnRequest{Config: linuxConfigFixture}}
 	stop, hold := linuxCommand{Action: "stop"}, linuxCommand{Action: "stop", Hold: true}
 
-	step("start", blocking, true, "reserve rv000000000001")
-	step("restart stop", hold, true)
-	if !locked() {
+	f.step("start", blocking, true, "reserve rv000000000001")
+	f.step("restart stop", hold, true)
+	if !f.locked() {
 		t.Fatal("the kept kill switch gave up the tunnel lock")
 	}
-	step("restart start", blocking, true, "reserve rv000000000002", "cleanup rv000000000001", "forget rv000000000001")
+	f.step("restart start", blocking, true, "reserve rv000000000002", "cleanup rv000000000001", "forget rv000000000001")
 
 	// The user disconnects during a restart: the kept kill switch goes.
-	step("second restart stop", hold, true)
-	step("repeated restart stop", hold, true)
-	step("disconnect", stop, true, "cleanup rv000000000002", "forget rv000000000002")
-	if locked() {
+	f.step("second restart stop", hold, true)
+	f.step("repeated restart stop", hold, true)
+	f.step("disconnect", stop, true, "cleanup rv000000000002", "forget rv000000000002")
+	if f.locked() {
 		t.Fatal("a disconnect during a restart kept the tunnel lock")
 	}
 
 	// The replacement fails to start: what it installed goes, the whole kill switch stays.
-	step("third start", blocking, true, "reserve rv000000000003")
-	step("third restart stop", hold, true)
-	step("failed restart", blocking, false, "reserve rv000000000004", "cleanup rv000000000004", "cleanup rv000000000004", "forget rv000000000004")
-	if !locked() {
+	f.step("third start", blocking, true, "reserve rv000000000003")
+	f.step("third restart stop", hold, true)
+	f.step("failed restart", blocking, false, "reserve rv000000000004", "cleanup rv000000000004", "cleanup rv000000000004", "forget rv000000000004")
+	if !f.locked() {
 		t.Fatal("a failed restart gave up the tunnel lock")
 	}
 	// A failed start is a lost tunnel: only the next tunnel or Repair lifts its kill switch.
-	step("stop after the failure", stop, true)
-	step("retry", blocking, true, "reserve rv000000000005", "cleanup rv000000000003", "forget rv000000000003")
+	f.step("stop after the failure", stop, true)
+	f.step("retry", blocking, true, "reserve rv000000000005", "cleanup rv000000000003", "forget rv000000000003")
 
 	// Without Block traffic without VPN the replacement's failure must not block anything.
-	step("turning the kill switch off", hold, true)
-	step("open start", open, true, "reserve rv000000000006", "cleanup rv000000000005", "forget rv000000000005")
-	step("open restart stop", hold, true, "cleanup rv000000000006", "cleanup rv000000000006", "forget rv000000000006")
-	if locked() {
+	f.step("turning the kill switch off", hold, true)
+	f.step("open start", open, true, "reserve rv000000000006", "cleanup rv000000000005", "forget rv000000000005")
+	f.step("open restart stop", hold, true, "cleanup rv000000000006", "cleanup rv000000000006", "forget rv000000000006")
+	if f.locked() {
 		t.Fatal("a tunnel without the kill switch kept the lock through a restart")
 	}
-	close(closed)
-	select {
-	case code := <-done:
-		if code != 0 {
-			t.Fatalf("exit %d", code)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the supervisor outlived its owner")
-	}
+	f.end()
 }
 
 // Regression: a supervisor that died with its kill switch in place (its app was killed, or quit
 // for an update) had it reaped by the next supervisor before that one's tunnel was up, and
 // traffic left outside for the seconds the start took.
 func TestLinuxSupervisorTakesOverADeadSupervisorsKillSwitch(t *testing.T) {
-	lock := filepath.Join(t.TempDir(), "vpn.lock")
-	var calls []string
-	var mu sync.Mutex
-	call := func(format string, values ...any) {
-		mu.Lock()
-		defer mu.Unlock()
-		calls = append(calls, fmt.Sprintf(format, values...))
-	}
+	f := newLinuxSupervisorFixture(t, "run", "run", "fail", "run")
 	leftover := linuxNetwork{Name: "rv00000000dead", Table: 12900, Priority: 12900, Mark: 0x52560000 | 12900, DNSPort: 5353}
 	left := []linuxNetwork{leftover, leftover}
-	modes := []string{"run", "run", "fail", "run"}
-	reserved := 0
-	host := linuxTunnelHost{
-		lock: func() (*os.File, error) { return acquireLinuxVPNLock(lock) },
-		adopt: func() linuxNetwork {
-			call("adopt")
-			if len(left) == 0 {
-				return linuxNetwork{}
-			}
-			network := left[0]
-			left = left[1:]
-			return network
-		},
-		reserve: func() (linuxNetwork, error) {
-			reserved++
-			network := linuxNetwork{Name: fmt.Sprintf("rv%012d", reserved), Table: 12000 + reserved, Priority: 12000 + reserved, Mark: leftover.Mark, DNSPort: 5353}
-			call("reserve %s", network.Name)
-			return network, nil
-		},
-		cleanup: func(network linuxNetwork) error { call("cleanup %s", network.Name); return nil },
-		forget:  func(network linuxNetwork) { call("forget %s", network.Name) },
-		worker: func(events func(linuxReply)) (*linuxChild, error) {
-			child, err := startLinuxChild(linuxWorkerFixture(modes[0]), events)
-			modes = modes[1:]
-			return child, err
-		},
+	f.host.adopt = func() linuxNetwork {
+		f.call("adopt")
+		if len(left) == 0 {
+			return linuxNetwork{}
+		}
+		network := left[0]
+		left = left[1:]
+		return network
 	}
-	commands, closed, replies := make(chan linuxCommand), make(chan struct{}), make(chan linuxReply, 4)
-	done := make(chan int, 1)
-	go func() {
-		done <- superviseLinuxTunnels(context.Background(), commands, closed, func(reply linuxReply) error { replies <- reply; return nil }, os.Getuid(), host)
-	}()
-	step := func(stage string, command linuxCommand, ready bool, expected ...string) {
-		t.Helper()
-		select {
-		case commands <- command:
-		case code := <-done:
-			t.Fatalf("%s: the supervisor exited with %d", stage, code)
-		}
-		select {
-		case reply := <-replies:
-			if reply.Ready != ready {
-				t.Fatalf("%s answered %+v", stage, reply)
-			}
-		case <-time.After(10 * time.Second):
-			t.Fatalf("%s: the supervisor did not answer", stage)
-		}
-		mu.Lock()
-		got := calls
-		calls = nil
-		mu.Unlock()
-		if fmt.Sprint(got) != fmt.Sprint(expected) {
-			t.Fatalf("%s: host calls %v, want %v", stage, got, expected)
-		}
-	}
-	locked := func() bool {
-		file, err := acquireLinuxVPNLock(lock)
-		if err == nil {
-			file.Close()
-		}
-		return err != nil
-	}
+	f.start(context.Background())
 	blocking := linuxCommand{Action: "start", Request: vpnRequest{Config: linuxConfigFixture,
 		RoutePolicy: &share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0"}, BlockWithoutVPN: true}}}
 	open := linuxCommand{Action: "start", Request: vpnRequest{Config: linuxConfigFixture}}
 	stop, release := linuxCommand{Action: "stop"}, linuxCommand{Action: "stop", Release: true}
 
 	// A tunnel without the kill switch asks for none: reserve reaps what the dead supervisor left.
-	step("open start", open, true, "reserve rv000000000001")
-	step("open stop", stop, true, "cleanup rv000000000001", "cleanup rv000000000001", "forget rv000000000001")
+	f.step("open start", open, true, "reserve rv000000000001")
+	f.step("open stop", stop, true, "cleanup rv000000000001", "cleanup rv000000000001", "forget rv000000000001")
 
 	// The leftover goes only once this tunnel has its own kill switch.
-	step("start", blocking, true, "adopt", "reserve rv000000000002", "cleanup rv00000000dead", "forget rv00000000dead")
-	step("disconnect", release, true, "cleanup rv000000000002", "cleanup rv000000000002", "forget rv000000000002")
+	f.step("start", blocking, true, "adopt", "reserve rv000000000002", "cleanup rv00000000dead", "forget rv00000000dead")
+	f.step("disconnect", release, true, "cleanup rv000000000002", "cleanup rv000000000002", "forget rv000000000002")
 
 	// The tunnel fails to start: what it installed goes, the leftover stays as this supervisor's.
-	step("failed start", blocking, false, "adopt", "reserve rv000000000003", "cleanup rv000000000003", "cleanup rv000000000003", "forget rv000000000003")
-	if !locked() {
+	f.step("failed start", blocking, false, "adopt", "reserve rv000000000003", "cleanup rv000000000003", "cleanup rv000000000003", "forget rv000000000003")
+	if !f.locked() {
 		t.Fatal("a failed start gave up the tunnel lock under the kill switch it took over")
 	}
 	// It is kept like one of its own: the next tunnel replaces it without asking the host again.
-	step("retry", blocking, true, "reserve rv000000000004", "cleanup rv00000000dead", "forget rv00000000dead")
-	step("last disconnect", release, true, "cleanup rv000000000004", "cleanup rv000000000004", "forget rv000000000004")
-	if locked() {
+	f.step("retry", blocking, true, "reserve rv000000000004", "cleanup rv00000000dead", "forget rv00000000dead")
+	f.step("last disconnect", release, true, "cleanup rv000000000004", "cleanup rv000000000004", "forget rv000000000004")
+	if f.locked() {
 		t.Fatal("a disconnect kept the tunnel lock")
 	}
-	close(closed)
-	select {
-	case code := <-done:
-		if code != 0 {
-			t.Fatalf("exit %d", code)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the supervisor outlived its owner")
-	}
+	f.end()
 }
 
 // Regression: a frame with only log lines (metrics off) or a tunnel loss was taken
@@ -855,79 +671,13 @@ func TestLinuxSupervisorReconcilesPreviousNetworkOnExitDuringRestart(t *testing.
 		{name: "keep_broker_eof", nextBlock: true, viaCancel: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			lock := filepath.Join(dir, "vpn.lock")
-			startedMarker := filepath.Join(dir, "worker-started")
-			var mu sync.Mutex
-			var calls []string
-			recorded := map[string]bool{}
-			call := func(format string, values ...any) {
-				mu.Lock()
-				defer mu.Unlock()
-				calls = append(calls, fmt.Sprintf(format, values...))
-			}
-			modes := []string{"run", "hang"}
-			reserved := 0
-			host := linuxTunnelHost{
-				lock: func() (*os.File, error) { return acquireLinuxVPNLock(lock) },
-				reserve: func() (linuxNetwork, error) {
-					reserved++
-					network := linuxNetwork{
-						Name:     fmt.Sprintf("rv%012d", reserved),
-						Table:    12000 + reserved,
-						Priority: 12000 + reserved,
-						Mark:     0x52560000 | uint32(12000+reserved),
-						DNSPort:  5353,
-					}
-					mu.Lock()
-					recorded[network.Name] = true
-					mu.Unlock()
-					call("reserve %s", network.Name)
-					return network, nil
-				},
-				cleanup: func(network linuxNetwork) error {
-					call("cleanup %s", network.Name)
-					return nil
-				},
-				forget: func(network linuxNetwork) {
-					mu.Lock()
-					delete(recorded, network.Name)
-					mu.Unlock()
-					call("forget %s", network.Name)
-				},
-				worker: func(events func(linuxReply)) (*linuxChild, error) {
-					mode := modes[0]
-					modes = modes[1:]
-					cmd := linuxWorkerFixture(mode)
-					if mode == "hang" {
-						cmd.Env = append(cmd.Env, "ELARNI_LINUX_WORKER_STARTED="+startedMarker)
-					}
-					return startLinuxChild(cmd, events)
-				},
-			}
+			f := newLinuxSupervisorFixture(t, "run", "hang")
+			// Only the hanging worker notes its start.
+			startedMarker := filepath.Join(t.TempDir(), "worker-started")
+			f.env = []string{"ELARNI_LINUX_WORKER_STARTED=" + startedMarker}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			commands, closed, replies := make(chan linuxCommand), make(chan struct{}), make(chan linuxReply, 4)
-			done := make(chan int, 1)
-			go func() {
-				done <- superviseLinuxTunnels(ctx, commands, closed, func(reply linuxReply) error { replies <- reply; return nil }, os.Getuid(), host)
-			}()
-			step := func(stage string, command linuxCommand) {
-				t.Helper()
-				select {
-				case commands <- command:
-				case code := <-done:
-					t.Fatalf("%s: supervisor exited early with %d", stage, code)
-				}
-				select {
-				case reply := <-replies:
-					if !reply.Ready {
-						t.Fatalf("%s answered %+v", stage, reply)
-					}
-				case <-time.After(10 * time.Second):
-					t.Fatalf("%s: supervisor did not answer", stage)
-				}
-			}
+			f.start(ctx)
 			blocking := linuxCommand{Action: "start", Request: vpnRequest{
 				Config:      linuxConfigFixture,
 				RoutePolicy: &share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0"}, BlockWithoutVPN: true},
@@ -935,21 +685,14 @@ func TestLinuxSupervisorReconcilesPreviousNetworkOnExitDuringRestart(t *testing.
 			open := linuxCommand{Action: "start", Request: vpnRequest{Config: linuxConfigFixture}}
 			hold := linuxCommand{Action: "stop", Hold: true}
 
-			step("initial blocking start", blocking)
-			step("restart hold stop", hold)
-			mu.Lock()
-			calls = nil
-			mu.Unlock()
+			f.step("initial blocking start", blocking, true, "reserve rv000000000001")
+			f.step("restart hold stop", hold, true)
 
 			next := open
 			if tc.nextBlock {
 				next = blocking
 			}
-			select {
-			case commands <- next:
-			case code := <-done:
-				t.Fatalf("replacement start: supervisor exited early with %d", code)
-			}
+			f.order("replacement start", next)
 			deadline := time.Now().Add(10 * time.Second)
 			for {
 				if _, err := os.Stat(startedMarker); err == nil {
@@ -964,41 +707,27 @@ func TestLinuxSupervisorReconcilesPreviousNetworkOnExitDuringRestart(t *testing.
 			if tc.viaCancel {
 				cancel()
 			} else {
-				close(closed)
+				close(f.closed)
 			}
-			select {
-			case code := <-done:
-				if code != 0 {
-					t.Fatalf("supervisor exit = %d, want 0", code)
-				}
-			case <-time.After(10 * time.Second):
-				t.Fatal("supervisor did not exit after cancel/EOF during restart")
+			if code := f.exit(); code != 0 {
+				t.Fatalf("supervisor exit = %d, want 0", code)
 			}
 
-			mu.Lock()
-			gotCalls := append([]string(nil), calls...)
-			left := make([]string, 0, len(recorded))
-			for name := range recorded {
+			f.mu.Lock()
+			left := make([]string, 0, len(f.recorded))
+			for name := range f.recorded {
 				left = append(left, name)
 			}
-			mu.Unlock()
+			f.mu.Unlock()
 			if tc.nextBlock {
-				wantCalls := []string{"reserve rv000000000002", "cleanup rv000000000002", "forget rv000000000002"}
-				if fmt.Sprint(gotCalls) != fmt.Sprint(wantCalls) {
-					t.Fatalf("calls = %v, want %v", gotCalls, wantCalls)
-				}
+				f.want("exit during restart", "reserve rv000000000002", "cleanup rv000000000002", "forget rv000000000002")
 				if fmt.Sprint(left) != "[rv000000000001]" {
 					t.Fatalf("recorded networks left = %v, want only [rv000000000001]", left)
 				}
 			} else {
-				wantCalls := []string{
-					"reserve rv000000000002",
+				f.want("exit during restart", "reserve rv000000000002",
 					"cleanup rv000000000002", "forget rv000000000002",
-					"cleanup rv000000000001", "forget rv000000000001",
-				}
-				if fmt.Sprint(gotCalls) != fmt.Sprint(wantCalls) {
-					t.Fatalf("calls = %v, want %v", gotCalls, wantCalls)
-				}
+					"cleanup rv000000000001", "forget rv000000000001")
 				if len(left) != 0 {
 					t.Fatalf("recorded networks left = %v, want none", left)
 				}
@@ -1011,80 +740,32 @@ func TestLinuxSupervisorReconcilesPreviousNetworkOnExitDuringRestart(t *testing.
 // and cleaning up the previous network fails, the supervisor must exit 1 without
 // tearing down the healthy new network or reverting to the half-cleaned previous one.
 func TestLinuxSupervisorKeepsHealthyNewKillSwitchWhenPreviousCleanupFails(t *testing.T) {
-	dir := t.TempDir()
-	lock := filepath.Join(dir, "vpn.lock")
-	var mu sync.Mutex
-	var cleaned []string
-	recorded := map[string]bool{}
-	reserved := 0
-	host := linuxTunnelHost{
-		lock: func() (*os.File, error) { return acquireLinuxVPNLock(lock) },
-		reserve: func() (linuxNetwork, error) {
-			reserved++
-			network := linuxNetwork{
-				Name:     fmt.Sprintf("rv%012d", reserved),
-				Table:    12000 + reserved,
-				Priority: 12000 + reserved,
-				Mark:     0x52560000 | uint32(12000+reserved),
-				DNSPort:  5353,
-			}
-			mu.Lock()
-			recorded[network.Name] = true
-			mu.Unlock()
-			return network, nil
-		},
-		cleanup: func(network linuxNetwork) error {
-			mu.Lock()
-			cleaned = append(cleaned, network.Name)
-			mu.Unlock()
-			if network.Name == "rv000000000001" {
-				return fmt.Errorf("nft error removing previous")
-			}
-			return nil
-		},
-		forget: func(network linuxNetwork) {
-			mu.Lock()
-			delete(recorded, network.Name)
-			mu.Unlock()
-		},
-		worker: func(events func(linuxReply)) (*linuxChild, error) {
-			return startLinuxChild(linuxWorkerFixture("run"), events)
-		},
+	f := newLinuxSupervisorFixture(t, "run", "run")
+	cleanup := f.host.cleanup
+	f.host.cleanup = func(network linuxNetwork) error {
+		_ = cleanup(network)
+		if network.Name == "rv000000000001" {
+			return fmt.Errorf("nft error removing previous")
+		}
+		return nil
 	}
-	commands, closed, replies := make(chan linuxCommand), make(chan struct{}), make(chan linuxReply, 4)
-	done := make(chan int, 1)
-	go func() {
-		done <- superviseLinuxTunnels(context.Background(), commands, closed, func(reply linuxReply) error { replies <- reply; return nil }, os.Getuid(), host)
-	}()
+	f.start(context.Background())
 	blocking := linuxCommand{Action: "start", Request: vpnRequest{
 		Config:      linuxConfigFixture,
 		RoutePolicy: &share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0"}, BlockWithoutVPN: true},
 	}}
-	commands <- blocking
-	if r := <-replies; !r.Ready {
-		t.Fatalf("first start failed: %+v", r)
+	f.step("first start", blocking, true, "reserve rv000000000001")
+	f.step("hold stop", linuxCommand{Action: "stop", Hold: true}, true)
+	f.order("replacement start", blocking)
+	if code := f.exit(); code != 1 {
+		t.Fatalf("supervisor exit = %d, want 1", code)
 	}
-	commands <- linuxCommand{Action: "stop", Hold: true}
-	if r := <-replies; !r.Ready {
-		t.Fatalf("hold stop failed: %+v", r)
-	}
-	commands <- blocking
-	select {
-	case code := <-done:
-		if code != 1 {
-			t.Fatalf("supervisor exit = %d, want 1", code)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("supervisor did not exit after previous cleanup failure")
-	}
-	mu.Lock()
-	gotCleaned := append([]string(nil), cleaned...)
-	hasNew := recorded["rv000000000002"]
-	hasPrev := recorded["rv000000000001"]
-	mu.Unlock()
-	if fmt.Sprint(gotCleaned) != "[rv000000000001]" {
-		t.Fatalf("cleaned = %v, want only [rv000000000001] (healthy new network must stay intact)", gotCleaned)
-	}
+	// The healthy new network must stay intact.
+	f.want("replacement start", "reserve rv000000000002", "cleanup rv000000000001")
+	f.mu.Lock()
+	hasNew := f.recorded["rv000000000002"]
+	hasPrev := f.recorded["rv000000000001"]
+	f.mu.Unlock()
 	if !hasNew || !hasPrev {
 		t.Fatalf("expected healthy new network and failed-cleanup previous record to remain for Repair; got new=%v prev=%v", hasNew, hasPrev)
 	}
