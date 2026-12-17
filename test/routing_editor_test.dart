@@ -2976,6 +2976,7 @@ class _PolicyAppControl extends FakeTunnelControl
     String id,
     String memberId, {
     int? expectedRevision,
+    int? expectedLiveRevision,
     String? session,
     int? expectedGroupGeneration,
     String? requestId,

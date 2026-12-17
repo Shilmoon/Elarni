@@ -126,9 +126,11 @@ class RoutingOverview extends StatefulWidget {
     this.connected = false,
     this.policyGroups = const [],
     this.policyServers = const [],
+    this.policyRevision,
     this.livePolicyGroups,
     this.runningSnapshotDiverged = false,
     this.directSources,
+    this.strictKillSwitch,
     this.onSwitchToStandard,
     this.onSelectPolicyMember,
     this.onCheckPolicyGroup,
@@ -218,6 +220,9 @@ class RoutingOverview extends StatefulWidget {
   /// Secret-free server metadata passed to policy-aware Rust explain calls.
   final List<ExplainServerMeta> policyServers;
 
+  /// Current catalog revision for catalog-level optimistic concurrency checks.
+  final int? policyRevision;
+
   /// Strictly validated live runtime snapshot for policy groups.
   final LivePolicyGroupsSnapshot? livePolicyGroups;
 
@@ -226,14 +231,20 @@ class RoutingOverview extends StatefulWidget {
 
   /// Optional Rust `directSources` findings surfaced on the overview.
   final List<DirectSource>? directSources;
+
+  /// Whether Kill Switch is Strict (`true`) vs Standard (`false`); defaults to
+  /// `settings.killSwitchLevel == KillSwitchLevel.strict`.
+  final bool? strictKillSwitch;
   final VoidCallback? onSwitchToStandard;
 
-  /// Live manual group switch callback (concurrency-guarded).
+  /// Live manual group switch callback (concurrency-guarded on both catalog
+  /// revision and live runtime manifest revision).
   final Future<void> Function(
     String groupId,
     String memberId, {
     required String session,
     required int expectedRevision,
+    int? expectedLiveRevision,
     required int expectedGroupGeneration,
     required String requestId,
   })?
@@ -397,6 +408,13 @@ class _RoutingOverviewState extends State<RoutingOverview> {
         policy: active.policy?.toMap(),
         servers: widget.policyServers,
         groups: [for (final g in widget.policyGroups) g.toMap()],
+        managedLists: {
+          for (final MapEntry(:key, :value) in active.managedLists.entries)
+            key: ManagedListInput.ready(
+              domains: value,
+              revision: active.managedRevisions[key],
+            ),
+        },
         files: _activeFiles,
         defaultProxy: DefaultProxyMeta(
           kind: _serverRouting
@@ -2379,7 +2397,14 @@ class _RoutingOverviewState extends State<RoutingOverview> {
   Widget? _directSourcesBanner(BuildContext context) {
     final sources = widget.directSources;
     if (sources == null || sources.isEmpty) return null;
-    final strict = settings.killSwitchLevel == KillSwitchLevel.strict;
+    final strict =
+        widget.strictKillSwitch ??
+        settings.killSwitchLevel == KillSwitchLevel.strict;
+    if (!strict &&
+        widget.strictKillSwitch == null &&
+        settings.killSwitchLevel == KillSwitchLevel.off) {
+      return null;
+    }
     final brightness = Theme.of(context).brightness;
     final fg = strict
         ? ElarniPalette.warning.of(brightness)
@@ -2531,9 +2556,10 @@ class _RoutingOverviewState extends State<RoutingOverview> {
       LivePolicyGroupStatus live,
     ) async {
       final session = snap?.session;
-      final rev = snap?.revision;
+      final liveRev = snap?.revision;
       final onSelect = widget.onSelectPolicyMember;
-      if (session == null || rev == null || onSelect == null) return;
+      if (session == null || liveRev == null || onSelect == null) return;
+      final catalogRev = widget.policyRevision ?? liveRev;
       final reqId = 'live-select-${++_liveRequestSeq}-${group.id}-$memberId';
       setState(() {
         _liveActionBusy.add(group.id);
@@ -2544,7 +2570,8 @@ class _RoutingOverviewState extends State<RoutingOverview> {
           group.id,
           memberId,
           session: session,
-          expectedRevision: rev,
+          expectedRevision: catalogRev,
+          expectedLiveRevision: liveRev,
           expectedGroupGeneration: live.generation,
           requestId: reqId,
         );

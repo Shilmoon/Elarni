@@ -490,6 +490,11 @@ class _ElarniHomeState extends State<ElarniHome> {
   Map<String, Object?> _policyRepair = const <String, Object?>{};
   LivePolicyGroupsSnapshot _livePolicyGroups =
       const LivePolicyGroupsSnapshot.inactive();
+  int _livePolicyEpoch = 0;
+  int _livePolicyRequestSeq = 0;
+  int _livePolicyAppliedSeq = 0;
+  String? _livePolicyLastSession;
+  int? _livePolicyLastSequence;
   final PolicyRevisionLabelStore _policyRevisionLabels =
       PolicyRevisionLabelStore();
   bool _policyUnsupported = false;
@@ -1171,9 +1176,11 @@ class _ElarniHomeState extends State<ElarniHome> {
       connected: _state == TunnelState.connected,
       policyGroups: _effectivePolicyGroups,
       policyServers: policyExplainServers,
+      policyRevision: _effectivePolicyRevision,
       livePolicyGroups: _livePolicyGroups,
       runningSnapshotDiverged: _policyRepair['runningSnapshotDiverged'] == true,
       directSources: _directSources,
+      strictKillSwitch: _settings.killSwitchLevel == KillSwitchLevel.strict,
       onSwitchToStandard: () => _saveKillSwitchLevel(KillSwitchLevel.standard),
       onSelectPolicyMember: _policyControl == null || _policyUnsupported
           ? null

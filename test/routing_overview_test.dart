@@ -2666,6 +2666,7 @@ void main() {
                   enabled: true,
                   connected: connected,
                   policyGroups: const [mediaGroup, autoGroup],
+                  policyRevision: 45,
                   livePolicyGroups: liveSnap ?? live,
                   runningSnapshotDiverged: diverged,
                   directSources: directSources,
@@ -2673,6 +2674,7 @@ void main() {
                   onSelectPolicyMember: (groupId, memberId, {
                     required session,
                     required expectedRevision,
+                    int? expectedLiveRevision,
                     required expectedGroupGeneration,
                     required requestId,
                   }) async {
@@ -2681,6 +2683,7 @@ void main() {
                       'memberId': memberId,
                       'session': session,
                       'expectedRevision': expectedRevision,
+                      'expectedLiveRevision': expectedLiveRevision,
                       'expectedGroupGeneration': expectedGroupGeneration,
                       'requestId': requestId,
                     });
@@ -2732,7 +2735,8 @@ void main() {
       expect(selectCalls.single['groupId'], 'g-media');
       expect(selectCalls.single['memberId'], 'm2');
       expect(selectCalls.single['session'], 'sess-9');
-      expect(selectCalls.single['expectedRevision'], 42);
+      expect(selectCalls.single['expectedRevision'], 45);
+      expect(selectCalls.single['expectedLiveRevision'], 42);
       expect(selectCalls.single['expectedGroupGeneration'], 3);
       expect(selectCalls.single['requestId'], isA<String>().having((s) => s.isNotEmpty, 'nonEmpty', true));
 
@@ -2882,9 +2886,50 @@ void main() {
     });
 
     testWidgets('PerAppRoutingEditor retains historical policyRevision labels across rename/delete and never falls back to newer revision', (tester) async {
+      final liveRev1 = LivePolicyGroupsSnapshot.decode({
+        'active': true,
+        'session': 'sess-1',
+        'revision': 1,
+        'policySequence': 1,
+        'groups': [
+          {
+            'id': 'g1',
+            'slot': 0,
+            'generation': 1,
+            'strategy': 'select',
+            'state': 'ready',
+            'active': 0,
+            'activeMemberId': 'm1',
+            'members': [
+              {'id': 'm1', 'slot': 0, 'state': 'active'},
+            ],
+          },
+        ],
+      });
+      final liveRev2 = LivePolicyGroupsSnapshot.decode({
+        'active': true,
+        'session': 'sess-2',
+        'revision': 2,
+        'policySequence': 2,
+        'groups': [
+          {
+            'id': 'g1',
+            'slot': 0,
+            'generation': 1,
+            'strategy': 'select',
+            'state': 'ready',
+            'active': 0,
+            'activeMemberId': 'm2',
+            'members': [
+              {'id': 'm2', 'slot': 0, 'state': 'active'},
+            ],
+          },
+        ],
+      });
       final store = PolicyRevisionLabelStore()
         ..captureFromSnapshot(
           revision: 1,
+          catalogRevision: 1,
           groups: const [
             PolicyGroup(
               id: 'g1',
@@ -2897,10 +2942,12 @@ void main() {
             ),
           ],
           serverLabelsByNodeId: const {'n1': 'DE-Original'},
+          live: liveRev1,
         )
         // Revision 2 renames and deletes original labels.
         ..captureFromSnapshot(
           revision: 2,
+          catalogRevision: 2,
           groups: const [
             PolicyGroup(
               id: 'g1',
@@ -2913,6 +2960,7 @@ void main() {
             ),
           ],
           serverLabelsByNodeId: const {'n2': 'NL-New'},
+          live: liveRev2,
         );
       final connections = RecentConnections(1, 2, [
         RecentConnection.fromMap({
@@ -2980,29 +3028,510 @@ void main() {
       expect(find.textContaining('NL-New'), findsNothing);
       expect(find.textContaining('Previous route (unavailable)'), findsOneWidget);
     });
+
+    testWidgets('PR 34B R1 #2: RoutingOverview forwards profile managedLists into both Overview and Check a site requests', (tester) async {
+      final seenPayloads = <String, Map<String, Object?>>{};
+      final explainControl = NativeTunnelControl(
+        invoke: (method, args) async {
+          if (args != null) {
+            seenPayloads[method] = Map<String, Object?>.from(args);
+          }
+          if (method == 'routingOverview') return samplePolicyOverview();
+          if (method == 'routingCheck') return samplePolicyCheck();
+          throw MissingPluginException(method);
+        },
+      );
+      final managedProfile = RoutingProfile(
+        id: 'p-managed',
+        name: 'Managed Policy',
+        source: 'manual',
+        edited: true,
+        enabled: true,
+        geofileStatus: 'none',
+        json: '{"Name":"Managed Policy","RouteOrder":"proxy-direct-block","ManagedSources":[{"id":"list1","url":"https://lists.example.test/list1.txt","destination":"proxy","matchMode":"subdomains"}]}',
+        managedLists: const {'list1': ['domain:example.org']},
+        managedRevisions: const {'list1': 'rev-1'},
+        policy: RoutingPolicy.fromMap({
+          'version': 1,
+          'rules': [
+            {
+              'kind': 'managed',
+              'sourceId': 'list1',
+              'target': {'kind': 'group', 'groupId': 'g-media'},
+            },
+            {'kind': 'builtin', 'action': 'proxy'},
+            {'kind': 'builtin', 'action': 'direct'},
+            {'kind': 'builtin', 'action': 'block'},
+          ],
+        }),
+      );
+      await tester.binding.setSurfaceSize(const Size(1300, 1400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: RoutingOverview(
+                explain: RoutingExplainClient(explainControl),
+                checkSettle: Duration.zero,
+                settings: _vpn,
+                desktopCore: true,
+                profiles: [managedProfile],
+                assignedId: managedProfile.id,
+                subscriptionName: 'My provider',
+                servers: servers,
+                enabled: true,
+                connected: true,
+                policyGroups: const [mediaGroup],
+                livePolicyGroups: freshLive(),
+                onEditNetworkRoutes: () {},
+                onEditApps: () {},
+                onEditProfile: (_, {section = 0}) {},
+                onAssign: (_) {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(seenPayloads['routingOverview']?['managedLists'], {
+        'list1': {
+          'state': 'ready',
+          'domains': ['domain:example.org'],
+          'revision': 'rev-1',
+        },
+      });
+
+      await tester.enterText(find.byKey(const Key('routing-check')), 'example.org');
+      await tester.pumpAndSettle();
+      expect(seenPayloads['routingCheck']?['managedLists'], {
+        'list1': {
+          'state': 'ready',
+          'domains': ['domain:example.org'],
+          'revision': 'rev-1',
+        },
+      });
+    });
+
+    testWidgets('PR 34B R1 #1: consecutive A -> B -> A live selections through ElarniApp succeed without reconnecting', (tester) async {
+      final control = _LiveReconcileControl(
+        groups: const [mediaGroup],
+        initialLive: freshLive(activeMemberId: 'm1', activeSlot: 0, gen: 3),
+        enforceSelectConcurrency: true,
+      )
+        ..snapshot = const SubscriptionSnapshot(
+          selectedNodeId: 'n1',
+          revision: 42,
+          subscriptions: [
+            SubscriptionGroup(
+              id: 's1',
+              name: 'My provider',
+              status: 'ready',
+              nodes: [
+                SubscriptionNode(
+                  id: 'n1',
+                  name: 'DE-1',
+                  protocol: 'VLESS',
+                  transport: 'tcp',
+                  security: 'tls',
+                  selected: true,
+                ),
+                SubscriptionNode(
+                  id: 'n2',
+                  name: 'NL-2',
+                  protocol: 'VLESS',
+                  transport: 'tcp',
+                  security: 'tls',
+                  selected: false,
+                ),
+              ],
+            ),
+          ],
+        )
+        ..routingSnapshot = RoutingSnapshot(
+          revision: 42,
+          policyGroups: const [mediaGroup],
+          profiles: [policyProfile],
+          assignments: {'s1': policyProfile.id},
+        )
+        ..policyOverviewReply = samplePolicyOverview()
+        ..policyCheckReply = samplePolicyCheck();
+
+      await tester.binding.setSurfaceSize(const Size(1300, 1400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+      await tester.pumpAndSettle();
+      final initialConnects = control.connectCalls;
+
+      await tester.tap(find.byKey(const Key('nav-routing')));
+      await tester.pumpAndSettle();
+
+      // Switch 1: m1 -> m2 (catalog rev 42 -> 43, live rev stays 42, gen 3 -> 4).
+      final chipM2 = find.byKey(const ValueKey('routing-live-select:g-media:m2'));
+      await tester.ensureVisible(chipM2);
+      await tester.tap(chipM2);
+      await tester.pumpAndSettle();
+      expect(control.selectCalls, hasLength(1));
+      expect(control.selectCalls[0]['expectedRevision'], 42);
+      expect(control.selectCalls[0]['expectedLiveRevision'], 42);
+      expect(control.selectCalls[0]['expectedGroupGeneration'], 3);
+      expect(tester.widget<ChoiceChip>(chipM2).selected, isTrue);
+
+      // Switch 2: m2 -> m1 (catalog rev 43 -> 44, live rev still 42, gen 4 -> 5).
+      final chipM1 = find.byKey(const ValueKey('routing-live-select:g-media:m1'));
+      await tester.ensureVisible(chipM1);
+      await tester.tap(chipM1);
+      await tester.pumpAndSettle();
+      expect(control.selectCalls, hasLength(2));
+      expect(control.selectCalls[1]['expectedRevision'], 43);
+      expect(control.selectCalls[1]['expectedLiveRevision'], 42);
+      expect(control.selectCalls[1]['expectedGroupGeneration'], 4);
+      expect(tester.widget<ChoiceChip>(chipM1).selected, isTrue);
+      expect(control.connectCalls, initialConnects);
+    });
+
+    testWidgets('PR 34B R1 #5: late live policyGroupStatus responses cannot overwrite newer policySequence or survive disconnect/reconnect', (tester) async {
+      LivePolicyGroupsSnapshot makeLive({
+        required String session,
+        required int seq,
+        required String activeId,
+        required int activeSlot,
+        required int gen,
+      }) => LivePolicyGroupsSnapshot.decode({
+        'active': true,
+        'session': session,
+        'revision': 42,
+        'policySequence': seq,
+        'groups': [
+          {
+            'id': 'g-media',
+            'slot': 0,
+            'generation': gen,
+            'strategy': 'select',
+            'state': 'ready',
+            'active': activeSlot,
+            'activeMemberId': activeId,
+            'members': [
+              {'id': 'm1', 'slot': 0, 'state': activeSlot == 0 ? 'active' : 'available'},
+              {'id': 'm2', 'slot': 1, 'state': activeSlot == 1 ? 'active' : 'available'},
+            ],
+          },
+        ],
+      });
+
+      final statusCompleters = <Completer<LivePolicyGroupsSnapshot>>[];
+      final control = _LiveReconcileControl(
+        groups: const [mediaGroup],
+        initialLive: makeLive(session: 'sess-1', seq: 5, activeId: 'm1', activeSlot: 0, gen: 1),
+        onStatusRequest: () {
+          final c = Completer<LivePolicyGroupsSnapshot>();
+          statusCompleters.add(c);
+          return c.future;
+        },
+      )
+        ..snapshot = const SubscriptionSnapshot(
+          selectedNodeId: 'n1',
+          revision: 42,
+          subscriptions: [
+            SubscriptionGroup(
+              id: 's1',
+              name: 'My provider',
+              status: 'ready',
+              nodes: [
+                SubscriptionNode(
+                  id: 'n1',
+                  name: 'DE-1',
+                  protocol: 'VLESS',
+                  transport: 'tcp',
+                  security: 'tls',
+                  selected: true,
+                ),
+                SubscriptionNode(
+                  id: 'n2',
+                  name: 'NL-2',
+                  protocol: 'VLESS',
+                  transport: 'tcp',
+                  security: 'tls',
+                  selected: false,
+                ),
+              ],
+            ),
+          ],
+        )
+        ..routingSnapshot = RoutingSnapshot(
+          revision: 42,
+          policyGroups: const [mediaGroup],
+          profiles: [policyProfile],
+          assignments: {'s1': policyProfile.id},
+        )
+        ..policyOverviewReply = samplePolicyOverview()
+        ..policyCheckReply = samplePolicyCheck();
+
+      addTearDown(
+        () => tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed),
+      );
+      await tester.binding.setSurfaceSize(const Size(1300, 1400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      // Navigate to Routing Overview while initial status request #0 is still pending.
+      await tester.tap(find.byKey(const Key('nav-routing')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(statusCompleters, isNotEmpty);
+      final slowOldPoll = statusCompleters.first;
+
+      // Trigger foreground resume -> starts newer status request #last.
+      final beforeResumeCount = statusCompleters.length;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(statusCompleters.length, greaterThan(beforeResumeCount));
+      final newerPoll = statusCompleters.last;
+
+      // Complete NEWER request first (policySequence: 6, active: m2).
+      newerPoll.complete(
+        makeLive(session: 'sess-1', seq: 6, activeId: 'm2', activeSlot: 1, gen: 2),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<ChoiceChip>(find.byKey(const ValueKey('routing-live-select:g-media:m2'))).selected,
+        isTrue,
+      );
+
+      // Now complete DELAYED OLDER request (policySequence: 5, active: m1) AFTER newerPoll!
+      slowOldPoll.complete(
+        makeLive(session: 'sess-1', seq: 5, activeId: 'm1', activeSlot: 0, gen: 1),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<ChoiceChip>(find.byKey(const ValueKey('routing-live-select:g-media:m2'))).selected,
+        isTrue,
+        reason: 'Delayed lower-sequence status response must NOT overwrite newer live selection',
+      );
+      expect(
+        tester.widget<ChoiceChip>(find.byKey(const ValueKey('routing-live-select:g-media:m1'))).selected,
+        isFalse,
+      );
+
+      // Start another slow poll BEFORE disconnect/reconnect.
+      final beforePreDisconnectCount = statusCompleters.length;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(statusCompleters.length, greaterThan(beforePreDisconnectCount));
+      final preDisconnectPoll = statusCompleters.last;
+
+      // Disconnect: state leaves connected, live controls disable.
+      control.phase = 'disconnected';
+      control.stateListener?.call();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(
+        tester.widget<ChoiceChip>(find.byKey(const ValueKey('routing-live-select:g-media:m2'))).onSelected,
+        isNull,
+      );
+
+      // Reconnect into a NEW session 'sess-2' (policySequence: 1, active: m2).
+      final beforeReconnectCount = statusCompleters.length;
+      control.phase = 'connected';
+      control.stateListener?.call();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(statusCompleters.length, greaterThan(beforeReconnectCount));
+      statusCompleters.last.complete(
+        makeLive(session: 'sess-2', seq: 1, activeId: 'm2', activeSlot: 1, gen: 1),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<ChoiceChip>(find.byKey(const ValueKey('routing-live-select:g-media:m2'))).selected,
+        isTrue,
+      );
+
+      // Delayed pre-disconnect completion from 'sess-1' with higher seq (99) must
+      // STILL be rejected by the connection epoch fence!
+      preDisconnectPoll.complete(
+        makeLive(session: 'sess-1', seq: 99, activeId: 'm1', activeSlot: 0, gen: 9),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<ChoiceChip>(find.byKey(const ValueKey('routing-live-select:g-media:m2'))).selected,
+        isTrue,
+        reason: 'Pre-disconnect status read from prior epoch/session must never overwrite reconnected session',
+      );
+      for (final c in statusCompleters) {
+        if (!c.isCompleted) {
+          c.complete(makeLive(session: 'sess-2', seq: 1, activeId: 'm2', activeSlot: 1, gen: 1));
+        }
+      }
+      await tester.pumpAndSettle();
+    });
+
+    testWidgets('PR 34B R1 #3(a): ElarniApp does not attribute pending catalog renames to an older running policyRevision', (tester) async {
+      // Running live snapshot is on revision 5 while catalog has moved to
+      // revision 6 with a renamed group and server (`runningSnapshotDiverged: true`).
+      const pendingRenamedGroup = PolicyGroup(
+        id: 'g-media',
+        name: 'Pending Renamed Media',
+        strategy: 'select',
+        selectedMemberId: 'm1',
+        members: [
+          PolicyGroupMember(id: 'm1', server: ServerRef(subscriptionId: 's1', nodeId: 'n1')),
+        ],
+      );
+      final control = _LiveReconcileControl(
+        groups: const [pendingRenamedGroup],
+        catalogRevision: 6,
+        repairState: const {'runningSnapshotDiverged': true},
+        initialLive: LivePolicyGroupsSnapshot.decode({
+          'active': true,
+          'session': 'sess-rev5',
+          'revision': 5,
+          'policySequence': 1,
+          'groups': [
+            {
+              'id': 'g-media',
+              'slot': 0,
+              'generation': 1,
+              'strategy': 'select',
+              'state': 'ready',
+              'active': 0,
+              'activeMemberId': 'm1',
+              'members': [
+                {'id': 'm1', 'slot': 0, 'state': 'active'},
+              ],
+            },
+          ],
+        }),
+      )
+        ..settings = _vpn
+        ..snapshot = const SubscriptionSnapshot(
+          selectedNodeId: 'n1',
+          revision: 6,
+          subscriptions: [
+            SubscriptionGroup(
+              id: 's1',
+              name: 'My provider',
+              status: 'ready',
+              nodes: [
+                SubscriptionNode(
+                  id: 'n1',
+                  name: 'DE-Pending-Rename',
+                  protocol: 'VLESS',
+                  transport: 'tcp',
+                  security: 'tls',
+                  selected: true,
+                ),
+              ],
+            ),
+          ],
+        )
+        ..routingSnapshot = RoutingSnapshot(
+          revision: 6,
+          policyGroups: const [pendingRenamedGroup],
+          profiles: [policyProfile],
+          assignments: {'s1': policyProfile.id},
+        )
+        ..recentConnectionsReply = RecentConnections(1, 1, [
+          RecentConnection.fromMap({
+            'key': 1,
+            'seq': 1,
+            'time': 1700000000000,
+            'network': 'tcp',
+            'host': 'hist.example',
+            'port': 443,
+            'outbound': 'elarni-policy-client',
+            'kind': 'proxy',
+            'owner': 'found',
+            'name': 'chrome.exe',
+            'path': 'C:/chrome.exe',
+            'policyRevision': 5,
+            'policyGroupSlot': 0,
+            'policyMemberSlot': 0,
+          })!,
+        ]);
+
+      await tester.binding.setSurfaceSize(const Size(1300, 1400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('nav-routing')));
+      await tester.pumpAndSettle();
+      final editApps = find.byKey(const Key('routing-edit-apps'));
+      await tester.ensureVisible(editApps);
+      await tester.tap(editApps);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Recent connections'));
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('Previous route (unavailable)'), findsOneWidget);
+      expect(find.textContaining('Pending Renamed Media'), findsNothing);
+      expect(find.textContaining('DE-Pending-Rename'), findsNothing);
+    });
   });
 }
 
 class _LiveReconcileControl extends FakeTunnelControl
-    implements RoutingPolicyControl {
+    implements RoutingPolicyControl, PolicyRoutingExplain {
   _LiveReconcileControl({
     required this.groups,
     required LivePolicyGroupsSnapshot initialLive,
-  }) : liveSnapshot = initialLive {
+    int? catalogRevision,
+    this.repairState = const {},
+    this.enforceSelectConcurrency = false,
+    this.onStatusRequest,
+  }) : liveSnapshot = initialLive,
+       _catalogRevision = catalogRevision ?? initialLive.revision ?? 1 {
     phase = 'connected';
   }
 
   final List<PolicyGroup> groups;
   LivePolicyGroupsSnapshot liveSnapshot;
+  int _catalogRevision;
+  final Map<String, Object?> repairState;
+  final bool enforceSelectConcurrency;
+  final Future<LivePolicyGroupsSnapshot> Function()? onStatusRequest;
+  Map<String, Object?>? policyOverviewReply;
+  Map<String, Object?>? policyCheckReply;
+  RecentConnections? recentConnectionsReply;
   int policyStatusCalls = 0;
+  final List<Map<String, Object?>> selectCalls = [];
+
+  @override
+  Future<RecentConnections> readConnections({int epoch = 0, int after = 0}) async =>
+      recentConnectionsReply ?? await super.readConnections(epoch: epoch, after: after);
+
+  @override
+  Future<PolicyOverviewData> policyRoutingOverview(Map<String, Object?> payload) async {
+    if (policyOverviewReply != null) {
+      return PolicyOverviewData.fromMap(policyOverviewReply!);
+    }
+    throw PlatformException(code: 'policy_runtime_unsupported');
+  }
+
+  @override
+  Future<PolicyCheckData> policyRoutingCheck(Map<String, Object?> payload) async {
+    if (policyCheckReply != null) {
+      return PolicyCheckData.fromMap(policyCheckReply!);
+    }
+    throw PlatformException(code: 'policy_runtime_unsupported');
+  }
 
   @override
   Future<({int revision, List<PolicyGroup> groups})> policyGroups() async =>
-      (revision: liveSnapshot.revision ?? 1, groups: groups);
+      (revision: _catalogRevision, groups: groups);
 
   @override
   Future<LivePolicyGroupsSnapshot> policyGroupStatus() async {
     policyStatusCalls++;
+    if (onStatusRequest != null) return onStatusRequest!();
     return liveSnapshot;
   }
 
@@ -3020,18 +3549,78 @@ class _LiveReconcileControl extends FakeTunnelControl
     String id,
     String memberId, {
     int? expectedRevision,
+    int? expectedLiveRevision,
     String? session,
     int? expectedGroupGeneration,
     String? requestId,
-  }) async => (
-    revision: (liveSnapshot.revision ?? 1) + 1,
-    group: groups.first,
-    groups: groups,
-    live: liveSnapshot,
-  );
+  }) async {
+    selectCalls.add({
+      'id': id,
+      'memberId': memberId,
+      'expectedRevision': expectedRevision,
+      'expectedLiveRevision': expectedLiveRevision,
+      'session': session,
+      'expectedGroupGeneration': expectedGroupGeneration,
+      'requestId': requestId,
+    });
+    if (enforceSelectConcurrency) {
+      if (expectedRevision != _catalogRevision) {
+        throw PlatformException(code: 'policy_revision_conflict');
+      }
+      if (expectedLiveRevision != null &&
+          expectedLiveRevision != liveSnapshot.revision) {
+        throw PlatformException(code: 'policy_revision_conflict');
+      }
+      final g = liveSnapshot.groups.firstWhere((g) => g.id == id);
+      if (expectedGroupGeneration != null &&
+          expectedGroupGeneration != g.generation) {
+        throw PlatformException(code: 'policy_revision_conflict');
+      }
+      _catalogRevision++;
+      final mSlot = g.members.firstWhere((m) => m.id == memberId).slot;
+      liveSnapshot = LivePolicyGroupsSnapshot.decode({
+        'active': true,
+        'session': liveSnapshot.session,
+        'revision': liveSnapshot.revision,
+        'policySequence': (liveSnapshot.policySequence ?? 0) + 1,
+        'groups': [
+          {
+            'id': g.id,
+            'slot': g.slot,
+            'generation': g.generation + 1,
+            'strategy': g.strategy,
+            'state': 'ready',
+            'active': mSlot,
+            'activeMemberId': memberId,
+            'members': [
+              for (final m in g.members)
+                {
+                  'id': m.id,
+                  'slot': m.slot,
+                  'state': m.slot == mSlot ? 'active' : 'available',
+                },
+            ],
+          },
+        ],
+      });
+      return (
+        revision: _catalogRevision,
+        group: groups.first,
+        groups: groups,
+        live: liveSnapshot,
+      );
+    }
+    _catalogRevision++;
+    return (
+      revision: _catalogRevision,
+      group: groups.first,
+      groups: groups,
+      live: liveSnapshot,
+    );
+  }
 
   @override
-  Future<Map<String, Object?>> policyRepairState() async => const {};
+  Future<Map<String, Object?>> policyRepairState() async => repairState;
 
   @override
   Future<({int revision, PolicyGroup group, List<PolicyGroup> groups})>

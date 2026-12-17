@@ -1139,12 +1139,42 @@ final class RuntimeExplainSnapshot extends _Value {
   ];
 }
 
+/// Managed domain list state passed to policy-aware explain operations
+/// (`native/elarni-domain/src/routing_explain.rs` `ManagedListInput`).
+final class ManagedListInput extends _Value {
+  const ManagedListInput.ready({required this.domains, this.revision})
+    : missing = false;
+
+  const ManagedListInput.missing({this.revision})
+    : missing = true,
+      domains = const [];
+
+  final bool missing;
+  final List<String> domains;
+  final String? revision;
+
+  Map<String, Object?> toMap() => missing
+      ? {
+          'state': 'missing',
+          if (revision != null) 'revision': revision,
+        }
+      : {
+          'state': 'ready',
+          'domains': domains,
+          if (revision != null) 'revision': revision,
+        };
+
+  @override
+  List<Object?> get _props => [missing, domains, revision];
+}
+
 /// Builds a secret-free `policyVersion: 1` payload for `routingOverview`.
 Map<String, Object?> policyRoutingOverviewPayload({
   String? profile,
   Map<String, Object?>? policy,
   List<ExplainServerMeta> servers = const [],
   List<Map<String, Object?>> groups = const [],
+  Map<String, ManagedListInput> managedLists = const {},
   GeoFilePaths files = GeoFilePaths.none,
   DefaultProxyMeta? defaultProxy,
   bool serverCarriesUdp = true,
@@ -1161,6 +1191,11 @@ Map<String, Object?> policyRoutingOverviewPayload({
       if (servers.isNotEmpty) 'servers': [for (final s in servers) s.toMap()],
       if (groups.isNotEmpty) 'groups': groups,
     },
+  if (managedLists.isNotEmpty)
+    'managedLists': {
+      for (final MapEntry(:key, :value) in managedLists.entries)
+        key: value.toMap(),
+    },
   'files': files.toMap(),
   if (defaultProxy != null) 'defaultProxy': defaultProxy.toMap(),
   'serverCarriesUdp': serverCarriesUdp,
@@ -1176,6 +1211,7 @@ Map<String, Object?> policyRoutingCheckPayload({
   Map<String, Object?>? policy,
   List<ExplainServerMeta> servers = const [],
   List<Map<String, Object?>> groups = const [],
+  Map<String, ManagedListInput> managedLists = const {},
   GeoFilePaths files = GeoFilePaths.none,
   required String target,
   NetworkRoutes? routes,
@@ -1191,6 +1227,7 @@ Map<String, Object?> policyRoutingCheckPayload({
     policy: policy,
     servers: servers,
     groups: groups,
+    managedLists: managedLists,
     files: files,
     defaultProxy: defaultProxy,
     serverCarriesUdp: serverCarriesUdp,

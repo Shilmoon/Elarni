@@ -385,11 +385,12 @@ extension _HomeController on _ElarniHomeState {
     }
   }
 
-  /// macOS under Strict: asks where traffic goes Direct when what the answer
-  /// depends on changed, and says it once while something does.
+  /// macOS under Strict or Standard: asks where traffic goes Direct when what
+  /// the answer depends on changed, surfaces Standard-mode info on Routing
+  /// Overview, and offers the one-time Strict popup only in Strict mode.
   void _followDirectSources() {
     if (!mounted || widget.desktopCore || !_firstLoaded) return;
-    if (_settings.killSwitchLevel != KillSwitchLevel.strict) {
+    if (_settings.killSwitchLevel == KillSwitchLevel.off) {
       if (_directSourcesAsked != null) {
         _directSourcesRun++;
         _set(() {
@@ -512,7 +513,8 @@ extension _HomeController on _ElarniHomeState {
   /// another dialog is over the page, it waits and is offered every second.
   void _offerStrictNotice() {
     final sources = _directSources;
-    if (_strictNoticeOpen ||
+    if (_settings.killSwitchLevel != KillSwitchLevel.strict ||
+        _strictNoticeOpen ||
         _busy ||
         !_windowShown ||
         sources == null ||
@@ -2242,6 +2244,7 @@ extension _HomeController on _ElarniHomeState {
       _busy = true;
       _message = null;
       _connectNotice = null;
+      _resetLivePolicySession();
     });
     final revision = _stateRevision;
     try {
@@ -2287,6 +2290,9 @@ extension _HomeController on _ElarniHomeState {
               _ => _message,
             };
           });
+          if (_state == TunnelState.connected) {
+            unawaited(_refreshLivePolicyGroups());
+          }
         }
       }
     } on Object catch (error) {
@@ -2319,6 +2325,7 @@ extension _HomeController on _ElarniHomeState {
       _connectFailed = false;
       _state = TunnelState.disconnecting;
       _busy = true;
+      _resetLivePolicySession();
     });
     final revision = _stateRevision;
     try {
@@ -2403,7 +2410,7 @@ extension _HomeController on _ElarniHomeState {
           _stateAvailable = available;
           if (_stateAvailable) _lastKnownState = state;
           if (state != TunnelState.connected) {
-            _livePolicyGroups = const LivePolicyGroupsSnapshot.inactive();
+            _resetLivePolicySession();
           }
         });
         if (state == TunnelState.connected &&
@@ -2462,21 +2469,60 @@ extension _HomeController on _ElarniHomeState {
     _captureCurrentPolicyRevisionLabels();
   }
 
+  void _resetLivePolicySession() {
+    _livePolicyEpoch++;
+    _livePolicyAppliedSeq = 0;
+    _livePolicyLastSession = null;
+    _livePolicyLastSequence = null;
+    _livePolicyGroups = const LivePolicyGroupsSnapshot.inactive();
+  }
+
+  bool _acceptLivePolicySnapshot(
+    LivePolicyGroupsSnapshot next, {
+    required int epoch,
+    required int requestSeq,
+  }) {
+    if (!mounted || epoch != _livePolicyEpoch || _state != TunnelState.connected) {
+      return false;
+    }
+    if (next.isFresh) {
+      if (_livePolicyLastSession != null &&
+          next.session == _livePolicyLastSession) {
+        if (next.policySequence! < _livePolicyLastSequence!) return false;
+        if (next.policySequence == _livePolicyLastSequence &&
+            requestSeq < _livePolicyAppliedSeq) {
+          return false;
+        }
+      } else if (requestSeq < _livePolicyAppliedSeq) {
+        return false;
+      }
+      _livePolicyLastSession = next.session;
+      _livePolicyLastSequence = next.policySequence;
+    } else if (requestSeq < _livePolicyAppliedSeq) {
+      return false;
+    }
+    _livePolicyAppliedSeq = max(_livePolicyAppliedSeq, requestSeq);
+    _livePolicyGroups = next;
+    return true;
+  }
+
   void _captureCurrentPolicyRevisionLabels({LivePolicyGroupsSnapshot? live}) {
     final activeLive = live ?? _livePolicyGroups;
+    if (!activeLive.isFresh || activeLive.revision == null) return;
+    if (_policyRepair['runningSnapshotDiverged'] == true) return;
+    final catalogRev = _effectivePolicyRevision;
+    final liveRev = activeLive.revision!;
+    if (catalogRev <= 0 || catalogRev != liveRev) return;
     final serverNames = <String, String>{
       for (final group in _subscriptions.subscriptions)
         for (final node in group.nodes) node.id: node.name,
     };
-    final rev = activeLive.isFresh && activeLive.revision != null
-        ? activeLive.revision!
-        : _effectivePolicyRevision;
-    if (rev <= 0) return;
     _policyRevisionLabels.captureFromSnapshot(
-      revision: rev,
+      revision: liveRev,
+      catalogRevision: catalogRev,
       groups: _effectivePolicyGroups,
       serverLabelsByNodeId: serverNames,
-      live: activeLive.isFresh ? activeLive : null,
+      live: activeLive,
     );
   }
 
@@ -2485,36 +2531,63 @@ extension _HomeController on _ElarniHomeState {
     if (control == null || _policyUnsupported) return;
     if (_state != TunnelState.connected) {
       if (!_livePolicyGroups.isInactive && mounted) {
-        _set(() => _livePolicyGroups = const LivePolicyGroupsSnapshot.inactive());
+        _set(_resetLivePolicySession);
       }
       return;
     }
+    final epoch = _livePolicyEpoch;
+    final requestSeq = ++_livePolicyRequestSeq;
     try {
       final snap = await control.policyGroupStatus();
-      if (!mounted) return;
+      if (!mounted || epoch != _livePolicyEpoch || _state != TunnelState.connected) {
+        return;
+      }
+      var accepted = false;
       _set(() {
-        _livePolicyGroups = snap;
+        accepted = _acceptLivePolicySnapshot(
+          snap,
+          epoch: epoch,
+          requestSeq: requestSeq,
+        );
       });
-      _captureCurrentPolicyRevisionLabels(live: snap);
+      if (!accepted) return;
       if (snap.isFresh) {
         try {
           final repair = await control.policyRepairState();
-          if (mounted) _set(() => _policyRepair = repair);
+          if (mounted &&
+              epoch == _livePolicyEpoch &&
+              _state == TunnelState.connected &&
+              requestSeq >= _livePolicyAppliedSeq) {
+            _set(() => _policyRepair = repair);
+          }
         } on Object catch (e) {
           if (!_isPolicyUnsupported(e)) {
             // Non-fatal repair read failure; keep live snapshot.
           }
         }
+        if (mounted &&
+            epoch == _livePolicyEpoch &&
+            _state == TunnelState.connected &&
+            requestSeq >= _livePolicyAppliedSeq) {
+          _captureCurrentPolicyRevisionLabels(live: snap);
+        }
       }
     } on Object catch (error) {
+      if (!mounted || epoch != _livePolicyEpoch || _state != TunnelState.connected) {
+        return;
+      }
       if (_isPolicyUnsupported(error)) {
-        if (mounted && !_livePolicyGroups.isInactive) {
-          _set(() => _livePolicyGroups = const LivePolicyGroupsSnapshot.inactive());
+        if (!_livePolicyGroups.isInactive && requestSeq >= _livePolicyAppliedSeq) {
+          _set(() {
+            _livePolicyAppliedSeq = max(_livePolicyAppliedSeq, requestSeq);
+            _livePolicyGroups = const LivePolicyGroupsSnapshot.inactive();
+          });
         }
         return;
       }
-      if (!mounted) return;
+      if (requestSeq < _livePolicyAppliedSeq) return;
       _set(() {
+        _livePolicyAppliedSeq = max(_livePolicyAppliedSeq, requestSeq);
         _livePolicyGroups = _livePolicyGroups.isFresh
             ? _livePolicyGroups.markStale()
             : const LivePolicyGroupsSnapshot.unknown('status_unavailable');
@@ -2527,6 +2600,7 @@ extension _HomeController on _ElarniHomeState {
     String memberId, {
     required String session,
     required int expectedRevision,
+    int? expectedLiveRevision,
     required int expectedGroupGeneration,
     required String requestId,
   }) async {
@@ -2534,27 +2608,35 @@ extension _HomeController on _ElarniHomeState {
     if (control == null || _policyUnsupported) {
       throw PlatformException(code: 'unsupported_operation');
     }
+    final epoch = _livePolicyEpoch;
+    final requestSeq = ++_livePolicyRequestSeq;
     try {
       final reply = await control.selectPolicyMember(
         groupId,
         memberId,
         expectedRevision: expectedRevision,
+        expectedLiveRevision: expectedLiveRevision,
         session: session,
         expectedGroupGeneration: expectedGroupGeneration,
         requestId: requestId,
       );
       if (!mounted) return;
       _explainClient.clearCache();
+      var acceptedLive = false;
       _set(() {
         _policyGroupsOverride = reply.groups;
         _policyRevisionOverride = reply.revision;
         if (reply.live != null) {
-          _livePolicyGroups = reply.live!;
+          acceptedLive = _acceptLivePolicySnapshot(
+            reply.live!,
+            epoch: epoch,
+            requestSeq: requestSeq,
+          );
         }
       });
       if (reply.live == null) {
         await _refreshLivePolicyGroups();
-      } else {
+      } else if (acceptedLive) {
         _captureCurrentPolicyRevisionLabels(live: reply.live);
       }
     } on MissingPluginException {
@@ -2582,6 +2664,8 @@ extension _HomeController on _ElarniHomeState {
     if (control == null || _policyUnsupported) {
       throw PlatformException(code: 'unsupported_operation');
     }
+    final epoch = _livePolicyEpoch;
+    final requestSeq = ++_livePolicyRequestSeq;
     try {
       final snap = await control.checkPolicyGroup(
         groupId,
@@ -2591,8 +2675,15 @@ extension _HomeController on _ElarniHomeState {
       );
       if (!mounted) return;
       _explainClient.clearCache();
-      _set(() => _livePolicyGroups = snap);
-      _captureCurrentPolicyRevisionLabels(live: snap);
+      var accepted = false;
+      _set(() {
+        accepted = _acceptLivePolicySnapshot(
+          snap,
+          epoch: epoch,
+          requestSeq: requestSeq,
+        );
+      });
+      if (accepted) _captureCurrentPolicyRevisionLabels(live: snap);
     } on MissingPluginException {
       _markPolicyUnsupported();
       throw PlatformException(code: 'unsupported_operation');

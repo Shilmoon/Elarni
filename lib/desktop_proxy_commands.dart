@@ -915,6 +915,12 @@ extension _ProxyCommands on DesktopProxy {
     final expectedRevision = args['expectedRevision'] is int
         ? args['expectedRevision'] as int
         : null;
+    if (method == 'selectPolicyMember' &&
+        args['expectedLiveRevision'] != null &&
+        (args['expectedLiveRevision'] is! int ||
+            (args['expectedLiveRevision']! as int) < 0)) {
+      throw desktopError('policy_invalid');
+    }
     if (!automatic) {
       _automation.invalidate();
       if (_automationBusy) await _operation?.future;
@@ -1556,6 +1562,10 @@ extension _ProxyCommands on DesktopProxy {
           : null,
       selectSession: method == 'selectPolicyMember' && args['session'] is String
           ? args['session']! as String
+          : null,
+      selectExpectedLiveRevision:
+          method == 'selectPolicyMember' && args['expectedLiveRevision'] is int
+          ? args['expectedLiveRevision']! as int
           : null,
       selectExpectedGroupGeneration:
           method == 'selectPolicyMember' &&

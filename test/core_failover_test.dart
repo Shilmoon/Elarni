@@ -3191,6 +3191,459 @@ void main() {
         reason: 'Recovery candidate hitting wrapped probe_busy must NOT be recorded in candidateFailures',
       );
     });
+
+    // PR 34B R1 Finding 1: Consecutive live selections (A -> B -> A) must
+    // succeed without reconnecting when catalog revision advances while Go
+    // retains the installed manifest revision, while still enforcing concurrency
+    // guards on both catalog expectedRevision and live expectedLiveRevision/gen.
+    test('PR 34B R1 #1: consecutive live selectPolicyMember A -> B -> A succeeds without reconnecting and enforces both revision guards', () async {
+      final ports = await allocPorts();
+      ServerSocket? listener;
+      var coreStarts = 0;
+      _RuntimeFakeCore? liveCore;
+
+      var storedRevision = 1;
+      CatalogMap storedEnvelope = {
+        'version': 1,
+        'committed': buildPolicyCatalog(
+          socksPort: ports.socks,
+          httpPort: ports.http,
+          tun: false,
+          memBHost: '127.0.0.1',
+        ),
+      };
+
+      final proxy = DesktopProxy(
+        corePath: '/fake/core',
+        domainPath: '/fake/domain',
+        coreFailover: false,
+        livenessTargets: const [],
+        transferTargets: const [],
+        hostLookup: (_) async => [InternetAddress('127.0.0.1')],
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
+          }
+          if (method == 'saveCatalog') {
+            storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
+            storedRevision++;
+            return {'revision': '$storedRevision'};
+          }
+          return {'stale': false};
+        },
+        domainIO: makeFakeDomain(),
+        domainSync: fakeDomainSync,
+        startProcess: (_) async {
+          late _RuntimeFakeCore proc;
+          proc = _RuntimeFakeCore((method, payload) async {
+            switch (method) {
+              case 'policyCapabilities':
+                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
+              case 'validateConfig':
+                return {'valid': true};
+              case 'runXrayFromJson':
+                coreStarts++;
+                await listener?.close();
+                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
+                unawaited(proc.exitCode.then((_) => listener?.close()));
+                proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-r1-f1');
+                liveCore = proc;
+                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+              case 'readPolicyGroups':
+                return proc.snapshot();
+              case 'selectPolicyMember':
+                return proc.selectMember(payload);
+              default:
+                return {};
+            }
+          }, keepAliveOn: const {'runXrayFromJson'});
+          return proc;
+        },
+      );
+      addTearDown(() async {
+        await proxy.dispose();
+        await listener?.close();
+      });
+
+      await proxy.request('connect');
+      expect(coreStarts, 1);
+      final initialGroups = await proxy.request('policyGroups');
+      final initialCatalogRev = (initialGroups['revision']! as num).toInt();
+      final initialLive = await proxy.request('readPolicyGroups');
+      final manifestRev = (initialLive['revision']! as num).toInt();
+      expect(manifestRev, initialCatalogRev);
+      expect(catalogList(initialLive['groups']).single['activeMemberId'], 'mA');
+      expect(catalogList(initialLive['groups']).single['generation'], 1);
+
+      // First switch A -> B: catalog revision bumps, manifest revision stays pinned.
+      final first = await proxy.request('selectPolicyMember', {
+        'id': 'g1',
+        'memberId': 'mB',
+        'session': 'sess-r1-f1',
+        'expectedRevision': initialCatalogRev,
+        'expectedLiveRevision': manifestRev,
+        'expectedGroupGeneration': 1,
+        'requestId': 'req-a-to-b',
+      });
+      expect(coreStarts, 1);
+      final revAfterFirst = (first['revision']! as num).toInt();
+      expect(revAfterFirst, initialCatalogRev + 1);
+      final firstLive = catalogMap(first['live']);
+      expect(firstLive['revision'], manifestRev);
+      expect(catalogList(firstLive['groups']).single['activeMemberId'], 'mB');
+      expect(catalogList(firstLive['groups']).single['generation'], 2);
+
+      // Second switch B -> A: passes bumped catalog revision + pinned live revision.
+      final second = await proxy.request('selectPolicyMember', {
+        'id': 'g1',
+        'memberId': 'mA',
+        'session': 'sess-r1-f1',
+        'expectedRevision': revAfterFirst,
+        'expectedLiveRevision': manifestRev,
+        'expectedGroupGeneration': 2,
+        'requestId': 'req-b-to-a',
+      });
+      expect(coreStarts, 1, reason: 'Repeated A -> B -> A live selections must never reconnect');
+      final revAfterSecond = (second['revision']! as num).toInt();
+      expect(revAfterSecond, initialCatalogRev + 2);
+      final secondLive = catalogMap(second['live']);
+      expect(secondLive['revision'], manifestRev);
+      expect(catalogList(secondLive['groups']).single['activeMemberId'], 'mA');
+      expect(catalogList(secondLive['groups']).single['generation'], 3);
+      expect(liveCore!.activeMember, 0);
+
+      // Stale catalog expectedRevision must still be rejected.
+      await expectLater(
+        proxy.request('selectPolicyMember', {
+          'id': 'g1',
+          'memberId': 'mB',
+          'session': 'sess-r1-f1',
+          'expectedRevision': revAfterFirst,
+          'expectedLiveRevision': manifestRev,
+          'expectedGroupGeneration': 3,
+          'requestId': 'req-stale-cat',
+        }),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'policy_revision_conflict')),
+      );
+      // Stale live expectedLiveRevision must still be rejected.
+      await expectLater(
+        proxy.request('selectPolicyMember', {
+          'id': 'g1',
+          'memberId': 'mB',
+          'session': 'sess-r1-f1',
+          'expectedRevision': revAfterSecond,
+          'expectedLiveRevision': manifestRev + 99,
+          'expectedGroupGeneration': 3,
+          'requestId': 'req-stale-live',
+        }),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'policy_revision_conflict')),
+      );
+      // Stale expectedGroupGeneration must still be rejected.
+      await expectLater(
+        proxy.request('selectPolicyMember', {
+          'id': 'g1',
+          'memberId': 'mB',
+          'session': 'sess-r1-f1',
+          'expectedRevision': revAfterSecond,
+          'expectedLiveRevision': manifestRev,
+          'expectedGroupGeneration': 2,
+          'requestId': 'req-stale-gen',
+        }),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'policy_revision_conflict')),
+      );
+      expect(coreStarts, 1);
+    });
+
+    // PR 34B R1 Finding 4: checkPolicyGroup must unconditionally read fresh
+    // native policyGroups status before dispatching and fail closed on mismatch
+    // (cached gen 3 vs fresh native gen 4 => 1 fresh read, 0 check dispatches).
+    test('PR 34B R1 #4: checkPolicyGroup reads fresh native generation and fails closed on stale cache', () async {
+      final ports = await allocPorts();
+      ServerSocket? listener;
+      _RuntimeFakeCore? liveCore;
+      var readPolicyGroupsCalls = 0;
+      var checkPolicyGroupCalls = 0;
+      var failFreshRead = false;
+
+      var storedRevision = 1;
+      CatalogMap storedEnvelope = {
+        'version': 1,
+        'committed': buildPolicyCatalog(
+          socksPort: ports.socks,
+          httpPort: ports.http,
+          tun: false,
+          memBHost: '127.0.0.1',
+          groupStrategy: 'fallback',
+        ),
+      };
+
+      final proxy = DesktopProxy(
+        corePath: '/fake/core',
+        domainPath: '/fake/domain',
+        coreFailover: false,
+        livenessTargets: const [],
+        transferTargets: const [],
+        hostLookup: (_) async => [InternetAddress('127.0.0.1')],
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
+          }
+          if (method == 'saveCatalog') {
+            storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
+            storedRevision++;
+            return {'revision': '$storedRevision'};
+          }
+          return {'stale': false};
+        },
+        domainIO: makeFakeDomain(),
+        domainSync: fakeDomainSync,
+        startProcess: (_) async {
+          late _RuntimeFakeCore proc;
+          proc = _RuntimeFakeCore((method, payload) async {
+            switch (method) {
+              case 'policyCapabilities':
+                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
+              case 'validateConfig':
+                return {'valid': true};
+              case 'runXrayFromJson':
+                await listener?.close();
+                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
+                unawaited(proc.exitCode.then((_) => listener?.close()));
+                proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-r1-f4');
+                proc.groupGen = 3;
+                liveCore = proc;
+                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+              case 'readPolicyGroups':
+                readPolicyGroupsCalls++;
+                if (failFreshRead) {
+                  throw PlatformException(code: 'operation_failed');
+                }
+                return proc.snapshot();
+              case 'checkPolicyGroup':
+                checkPolicyGroupCalls++;
+                return proc.snapshot();
+              default:
+                return {};
+            }
+          }, keepAliveOn: const {'runXrayFromJson'});
+          return proc;
+        },
+      );
+      addTearDown(() async {
+        await proxy.dispose();
+        await listener?.close();
+      });
+
+      await proxy.request('connect');
+      final cachedSnap = await proxy.request('readPolicyGroups');
+      final rev = (cachedSnap['revision']! as num).toInt();
+      expect(catalogList(cachedSnap['groups']).single['generation'], 3);
+
+      // Native core silently advances to generation 4 while DesktopProxy's cache holds gen 3.
+      liveCore!.groupGen = 4;
+      readPolicyGroupsCalls = 0;
+      checkPolicyGroupCalls = 0;
+
+      await expectLater(
+        proxy.request('checkPolicyGroup', {
+          'id': 'g1',
+          'session': 'sess-r1-f4',
+          'expectedRevision': rev,
+          'expectedGroupGeneration': 3,
+        }),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'policy_revision_conflict')),
+      );
+      expect(readPolicyGroupsCalls, 1, reason: 'Must perform 1 fresh native read');
+      expect(checkPolicyGroupCalls, 0, reason: 'Must dispatch 0 checks when generation mismatches');
+
+      // Positive case: fresh gen 4 passes and dispatches 1 check.
+      readPolicyGroupsCalls = 0;
+      checkPolicyGroupCalls = 0;
+      final checked = await proxy.request('checkPolicyGroup', {
+        'id': 'g1',
+        'session': 'sess-r1-f4',
+        'expectedRevision': rev,
+        'expectedGroupGeneration': 4,
+      });
+      expect(readPolicyGroupsCalls, 1);
+      expect(checkPolicyGroupCalls, 1);
+      expect(catalogList(checked['groups']).single['generation'], 4);
+
+      // Unreadable fresh status fails closed without dispatching check.
+      failFreshRead = true;
+      readPolicyGroupsCalls = 0;
+      checkPolicyGroupCalls = 0;
+      await expectLater(
+        proxy.request('checkPolicyGroup', {
+          'id': 'g1',
+          'session': 'sess-r1-f4',
+          'expectedRevision': rev,
+          'expectedGroupGeneration': 4,
+        }),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'policy_revision_conflict')),
+      );
+      expect(readPolicyGroupsCalls, 1);
+      expect(checkPolicyGroupCalls, 0);
+    });
+
+    // PR 34B R1 Finding 3(c): DesktopProxy._capturePolicyRevisionLabels must map
+    // authoritative manifest group/member slots and PolicyRuleManifest {slot, tags, group}
+    // (NOT catalog order and NOT nonexistent `server` field) for [unused, used] catalogs.
+    test('PR 34B R1 #3: DesktopProxy resolves historical connection labels from real manifest slots for [unused, used] catalog', () async {
+      final ports = await allocPorts();
+      ServerSocket? listener;
+      _RuntimeFakeCore? liveCore;
+
+      final cat = buildPolicyCatalog(
+        socksPort: ports.socks,
+        httpPort: ports.http,
+        tun: false,
+        memBHost: '127.0.0.1',
+      );
+      // Prepend an unused group in catalog order BEFORE the actually compiled group `g1`.
+      final usedGroup = catalogList(cat['policyGroups']).single;
+      usedGroup['name'] = 'Used Media Group';
+      cat['policyGroups'] = [
+        {
+          'id': 'g-unused',
+          'name': 'Unused First Group',
+          'strategy': 'select',
+          'selectedMemberId': 'mUnused',
+          'members': [
+            {'id': 'mUnused', 'server': {'subscriptionId': 'sub1', 'nodeId': 'memA'}},
+          ],
+        },
+        usedGroup,
+      ];
+      // Give memA a manualName so install-time display name is verified too.
+      for (final node in ((cat['subscriptions']! as List).single as Map)['nodes'] as List) {
+        final map = node as Map;
+        if (map['id'] == 'memA') map['manualName'] = 'DE-Install-Time';
+        if (map['id'] == 'memB') map['name'] = 'NL-Install-Time';
+      }
+
+      var storedRevision = 1;
+      CatalogMap storedEnvelope = {'version': 1, 'committed': cat};
+
+      final baseDomain = makeFakeDomain();
+      final proxy = DesktopProxy(
+        corePath: '/fake/core',
+        domainPath: '/fake/domain',
+        coreFailover: false,
+        livenessTargets: const [],
+        transferTargets: const [],
+        hostLookup: (_) async => [InternetAddress('127.0.0.1')],
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
+          }
+          if (method == 'saveCatalog') {
+            storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
+            storedRevision++;
+            return {'revision': '$storedRevision'};
+          }
+          return {'stale': false};
+        },
+        domainIO: (op, payload) async {
+          if (op == 'compileProfile' || op == 'compileTunnel') {
+            // Compile ONLY the referenced group `g1` into runtime slot 0 (matching Rust),
+            // leaving `g-unused` out of the manifest, and emit PolicyRuleManifest
+            // `{slot: 2, tags: [...], group: 0}` matching `policy_manifest.rs:268`.
+            final c = copyCatalog(catalogMap(payload['catalog']));
+            c['policyGroups'] = [
+              for (final g in catalogList(c['policyGroups']))
+                if (g['id'] == 'g1') g,
+            ];
+            final compiled = await baseDomain(op, {...payload, 'catalog': c});
+            final manifest = copyCatalog(catalogMap(compiled['policyManifest']));
+            manifest['rules'] = [
+              {'slot': 2, 'tags': ['elarni-policy-r2'], 'group': 0},
+            ];
+            compiled['policyManifest'] = manifest;
+            return compiled;
+          }
+          return baseDomain(op, payload);
+        },
+        domainSync: fakeDomainSync,
+        startProcess: (_) async {
+          late _RuntimeFakeCore proc;
+          proc = _RuntimeFakeCore((method, payload) async {
+            switch (method) {
+              case 'policyCapabilities':
+                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
+              case 'validateConfig':
+                return {'valid': true};
+              case 'runXrayFromJson':
+                await listener?.close();
+                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
+                unawaited(proc.exitCode.then((_) => listener?.close()));
+                proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-r1-f3');
+                liveCore = proc;
+                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+              case 'readPolicyGroups':
+                return proc.snapshot();
+              default:
+                return {};
+            }
+          }, keepAliveOn: const {'runXrayFromJson'});
+          return proc;
+        },
+      );
+      addTearDown(() async {
+        await proxy.dispose();
+        await listener?.close();
+      });
+
+      await proxy.request('connect');
+      final installedRev = liveCore!.revision;
+
+      // Rename the server node AFTER connect; installed revision labels must stay frozen.
+      await proxy.request('renameNode', {'nodeId': 'memA', 'name': 'DE-Renamed-Later'});
+
+      // Emit two connections under installedRev:
+      // 1) Group-slot ownership: slot 0 must resolve to Used Media Group (NOT Unused First Group).
+      // 2) Rule-slot-only ownership: rule slot 2 maps via PolicyRuleManifest {slot: 2, group: 0}.
+      liveCore!.emitEvent('connections', {
+        'epoch': 1,
+        'connections': [
+          {
+            'key': 1,
+            'seq': 1,
+            'time': 1700000000000,
+            'network': 'tcp',
+            'host': 'media.example',
+            'port': 443,
+            'outbound': 'elarni-policy-client',
+            'kind': 'proxy',
+            'policyRevision': installedRev,
+            'policyGroupSlot': 0,
+            'policyMemberSlot': 0,
+          },
+          {
+            'key': 2,
+            'seq': 2,
+            'time': 1700000001000,
+            'network': 'tcp',
+            'host': 'rule.example',
+            'port': 443,
+            'outbound': 'elarni-policy-client',
+            'kind': 'proxy',
+            'policyRevision': installedRev,
+            'policyRuleSlot': 2,
+            'policyMemberSlot': 1,
+          },
+        ],
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      final read = await proxy.request('readConnections', {'epoch': 0, 'after': 0});
+      final rows = catalogList(read['connections']);
+      expect(rows, hasLength(2));
+      expect(rows[0]['policyGroupLabel'], 'Used Media Group');
+      expect(rows[0]['policyMemberLabel'], 'DE-Install-Time');
+      expect(rows[1]['policyGroupLabel'], 'Used Media Group');
+      expect(rows[1]['policyMemberLabel'], 'NL-Install-Time');
+    });
   });
 }
 

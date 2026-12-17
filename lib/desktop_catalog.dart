@@ -1987,6 +1987,12 @@ final class DesktopCatalog {
           'json': jsonEncode(item['profile']),
           if (item['policy'] is Map)
             'policy': copyCatalog(catalogMap(item['policy'])),
+          if (_snapshotManagedLists(item) case final managed
+              when managed.isNotEmpty)
+            'managedLists': managed,
+          if (_snapshotManagedRevisions(item) case final revs
+              when revs.isNotEmpty)
+            'managedRevisions': revs,
           if (item['managedError'] case final String code) ...{
             'managedError': desktopError(code).message,
             'managedErrorCode': code,
@@ -1994,6 +2000,39 @@ final class DesktopCatalog {
         },
     ],
   };
+
+  static Map<String, List<String>> _snapshotManagedLists(CatalogMap item) {
+    final rawLists = item['lists'];
+    if (rawLists is! Map || rawLists.isEmpty) return const {};
+    final profile = item['profile'];
+    if (profile is! Map) return const {};
+    final out = <String, List<String>>{};
+    for (final src in catalogList(profile['ManagedSources'])) {
+      final sid = src['id'];
+      if (sid is String && rawLists[sid] is List) {
+        out[sid] = [
+          for (final d in rawLists[sid] as List)
+            if (d is String) d,
+        ];
+      }
+    }
+    return out;
+  }
+
+  static Map<String, String> _snapshotManagedRevisions(CatalogMap item) {
+    final rawRevs = item['managedRevisions'];
+    if (rawRevs is! Map || rawRevs.isEmpty) return const {};
+    final profile = item['profile'];
+    if (profile is! Map) return const {};
+    final out = <String, String>{};
+    for (final src in catalogList(profile['ManagedSources'])) {
+      final sid = src['id'];
+      if (sid is String && rawRevs[sid] is String) {
+        out[sid] = rawRevs[sid] as String;
+      }
+    }
+    return out;
+  }
 
   List<CatalogMap> policyGroupsSnapshot() => [
     for (final group in policyGroups) copyCatalog(group),

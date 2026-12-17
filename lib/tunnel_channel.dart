@@ -411,6 +411,7 @@ abstract interface class RoutingPolicyControl {
     String id,
     String memberId, {
     int? expectedRevision,
+    int? expectedLiveRevision,
     String? session,
     int? expectedGroupGeneration,
     String? requestId,
@@ -1381,6 +1382,7 @@ final class NativeTunnelControl
     String id,
     String memberId, {
     int? expectedRevision,
+    int? expectedLiveRevision,
     String? session,
     int? expectedGroupGeneration,
     String? requestId,
@@ -1391,6 +1393,8 @@ final class NativeTunnelControl
         'id': id,
         'memberId': memberId,
         if (expectedRevision != null) 'expectedRevision': expectedRevision,
+        if (expectedLiveRevision != null)
+          'expectedLiveRevision': expectedLiveRevision,
         if (session != null) 'session': session,
         if (expectedGroupGeneration != null)
           'expectedGroupGeneration': expectedGroupGeneration,
@@ -2214,11 +2218,13 @@ final class PolicyRevisionLabels {
     required this.revision,
     this.groupsBySlot = const {},
     this.ruleServerLabels = const {},
+    this.ruleGroupSlots = const {},
   });
 
   final int revision;
   final Map<int, PolicyGroupLabelSnapshot> groupsBySlot;
   final Map<int, String> ruleServerLabels;
+  final Map<int, int> ruleGroupSlots;
 }
 
 /// Resolved historical connection policy exit label.
@@ -2251,51 +2257,45 @@ final class PolicyRevisionLabelStore {
     }
   }
 
-  /// Captures immutable group and member labels for [revision] using the
-  /// active live snapshot's slot ordering when available.
+  /// Captures immutable group and member labels for [revision] strictly from an
+  /// authoritative live runtime snapshot whose revision matches BOTH [revision]
+  /// and [catalogRevision]. Never guesses runtime slots from catalog order and
+  /// never attributes a newer/pending catalog's labels to an older revision.
   void captureFromSnapshot({
     required int revision,
+    required int catalogRevision,
     required List<PolicyGroup> groups,
     required Map<String, String> serverLabelsByNodeId,
-    LivePolicyGroupsSnapshot? live,
+    required LivePolicyGroupsSnapshot live,
     Map<int, String> ruleServerLabels = const {},
+    Map<int, int> ruleGroupSlots = const {},
   }) {
-    if (revision < 0 || _revisions.containsKey(revision)) return;
+    if (revision < 0 ||
+        catalogRevision != revision ||
+        _revisions.containsKey(revision) ||
+        !live.isFresh ||
+        live.revision != revision ||
+        live.groups.isEmpty) {
+      return;
+    }
     final groupsById = {for (final g in groups) g.id: g};
     final groupsBySlot = <int, PolicyGroupLabelSnapshot>{};
-    if (live != null && live.revision == revision && live.groups.isNotEmpty) {
-      for (final liveGroup in live.groups) {
-        final cfg = liveGroup.id == null ? null : groupsById[liveGroup.id!];
-        if (cfg == null) continue;
-        final cfgMembers = {for (final m in cfg.members) m.id: m};
-        final memberLabels = <int, String>{};
-        for (final lm in liveGroup.members) {
-          final cm = lm.id == null ? null : cfgMembers[lm.id!];
-          final label = cm == null ? null : serverLabelsByNodeId[cm.server.nodeId];
-          if (label != null && label.isNotEmpty) {
-            memberLabels[lm.slot] = label;
-          }
+    for (final liveGroup in live.groups) {
+      final cfg = liveGroup.id == null ? null : groupsById[liveGroup.id!];
+      if (cfg == null) continue;
+      final cfgMembers = {for (final m in cfg.members) m.id: m};
+      final memberLabels = <int, String>{};
+      for (final lm in liveGroup.members) {
+        final cm = lm.id == null ? null : cfgMembers[lm.id!];
+        final label = cm == null ? null : serverLabelsByNodeId[cm.server.nodeId];
+        if (label != null && label.isNotEmpty) {
+          memberLabels[lm.slot] = label;
         }
-        groupsBySlot[liveGroup.slot] = PolicyGroupLabelSnapshot(
-          name: cfg.name,
-          memberLabels: Map.unmodifiable(memberLabels),
-        );
       }
-    } else {
-      for (var i = 0; i < groups.length; i++) {
-        final cfg = groups[i];
-        final memberLabels = <int, String>{};
-        for (var j = 0; j < cfg.members.length; j++) {
-          final label = serverLabelsByNodeId[cfg.members[j].server.nodeId];
-          if (label != null && label.isNotEmpty) {
-            memberLabels[j] = label;
-          }
-        }
-        groupsBySlot[i] = PolicyGroupLabelSnapshot(
-          name: cfg.name,
-          memberLabels: Map.unmodifiable(memberLabels),
-        );
-      }
+      groupsBySlot[liveGroup.slot] = PolicyGroupLabelSnapshot(
+        name: cfg.name,
+        memberLabels: Map.unmodifiable(memberLabels),
+      );
     }
     if (groupsBySlot.isEmpty && ruleServerLabels.isEmpty) return;
     record(
@@ -2303,6 +2303,7 @@ final class PolicyRevisionLabelStore {
         revision: revision,
         groupsBySlot: Map.unmodifiable(groupsBySlot),
         ruleServerLabels: Map.unmodifiable(ruleServerLabels),
+        ruleGroupSlots: Map.unmodifiable(ruleGroupSlots),
       ),
     );
   }
@@ -2335,6 +2336,17 @@ final class PolicyRevisionLabelStore {
       final server = labels.ruleServerLabels[rSlot];
       if (server != null) {
         return ResolvedConnectionPolicyLabel(serverName: server);
+      }
+      final gSlot = labels.ruleGroupSlots[rSlot];
+      if (gSlot != null) {
+        final group = labels.groupsBySlot[gSlot];
+        if (group != null) {
+          final mSlot = connection.policyMemberSlot;
+          return ResolvedConnectionPolicyLabel(
+            groupName: group.name,
+            memberName: mSlot == null ? null : group.memberLabels[mSlot],
+          );
+        }
       }
     }
     return null;
@@ -3382,6 +3394,8 @@ final class RoutingProfile {
     this.providerSubscriptionId,
     this.managedError,
     this.managedErrorCode,
+    this.managedLists = const {},
+    this.managedRevisions = const {},
     this.policy,
   });
 
@@ -3440,12 +3454,68 @@ final class RoutingProfile {
     providerSubscriptionId: value['providerSubscriptionId'] as String?,
     managedError: managedError,
     managedErrorCode: managedErrorCode,
+    managedLists: _parseManagedLists(value['managedLists'] ?? value['lists']),
+    managedRevisions: _parseManagedRevisions(
+      value['managedRevisions'],
+      value['managedLists'] ?? value['lists'],
+    ),
     policy: value['policy'] is Map
         ? RoutingPolicy.fromMap(
             Map<String, Object?>.from(value['policy']! as Map),
           )
         : null,
   );
+
+  static Map<String, List<String>> _parseManagedLists(Object? raw) {
+    if (raw is! Map || raw.isEmpty) return const {};
+    final out = <String, List<String>>{};
+    for (final MapEntry(:key, :value) in raw.entries) {
+      if (key is! String || key.isEmpty) continue;
+      if (value is List) {
+        out[key] = List.unmodifiable([
+          for (final item in value)
+            if (item is String) item,
+        ]);
+      } else if (value is Map &&
+          value['state'] == 'ready' &&
+          value['domains'] is List) {
+        out[key] = List.unmodifiable([
+          for (final item in value['domains']! as List)
+            if (item is String) item,
+        ]);
+      }
+    }
+    return out.isEmpty ? const {} : Map.unmodifiable(out);
+  }
+
+  static Map<String, String> _parseManagedRevisions(
+    Object? rawRevs,
+    Object? rawLists,
+  ) {
+    final out = <String, String>{};
+    if (rawLists is Map) {
+      for (final MapEntry(:key, :value) in rawLists.entries) {
+        if (key is String &&
+            key.isNotEmpty &&
+            value is Map &&
+            value['revision'] is String &&
+            (value['revision']! as String).isNotEmpty) {
+          out[key] = value['revision']! as String;
+        }
+      }
+    }
+    if (rawRevs is Map) {
+      for (final MapEntry(:key, :value) in rawRevs.entries) {
+        if (key is String &&
+            key.isNotEmpty &&
+            value is String &&
+            value.isNotEmpty) {
+          out[key] = value;
+        }
+      }
+    }
+    return out.isEmpty ? const {} : Map.unmodifiable(out);
+  }
 
   final String id;
   final String name;
@@ -3466,6 +3536,8 @@ final class RoutingProfile {
   // Why the last managed list refresh failed; the lists in use are kept.
   final String? managedError;
   final String? managedErrorCode;
+  final Map<String, List<String>> managedLists;
+  final Map<String, String> managedRevisions;
   final RoutingPolicy? policy;
 }
 

@@ -1,10 +1,14 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 import 'dart:ui' show Locale;
 
+import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/domain_ffi.dart';
 import 'package:elarni/platform_services.dart';
 import 'package:elarni/routing_explain.dart';
+import 'package:elarni/routing_policy.dart';
 import 'package:elarni/routing_rule_text.dart';
 import 'package:elarni/src/generated/elarni_ffi.g.dart';
 import 'package:elarni/strings.dart';
@@ -850,6 +854,210 @@ void main() {
         decodeDirectSources({'schemaVersion': 1, 'policyVersion': 2, 'sources': const []}),
         isNull,
       );
+    });
+
+    test('DesktopCatalog.routingSnapshot + real Rust FFI resolve downloaded managedLists to configured group with uncertain: false', () {
+      String? resolveDomainLibPath() {
+        final env = Platform.environment['ELARNI_TEST_DOMAIN'];
+        if (env != null && env.isNotEmpty && File(env).existsSync()) {
+          return env;
+        }
+        final libName = Platform.isWindows
+            ? 'elarni_domain.dll'
+            : (Platform.isMacOS
+                  ? 'libelarni_domain.dylib'
+                  : 'libelarni_domain.so');
+        final path = '.build/domain-ffi/debug/$libName';
+        if (File(path).existsSync()) return path;
+        final build = Process.runSync('cargo', [
+          'build',
+          '-p',
+          'elarni-domain',
+          '--locked',
+          '--target-dir',
+          '.build/domain-ffi',
+        ]);
+        if (build.exitCode != 0) return null;
+        return File(path).existsSync() ? path : null;
+      }
+
+      final libPath = resolveDomainLibPath();
+      expect(libPath, isNotNull, reason: 'elarni-domain FFI library must be available');
+      final ffi = ElarniDomainFfi.openLibrary(libPath!);
+      addTearDown(ffi.dispose);
+
+      Map<String, Object?> realDomain(String operation, Map<String, Object?> payload) =>
+          ffi.request({
+            'schemaVersion': 1,
+            'operation': operation,
+            'payload': payload,
+          });
+
+      const serverRef = ServerRef(subscriptionId: 'sub-1', nodeId: 'n1');
+      final profileJson = jsonEncode({
+        'Name': 'Managed Policy',
+        'RouteOrder': 'proxy-direct-block',
+        'ManagedSources': [
+          {
+            'id': 'list1',
+            'url': 'https://lists.example.test/list1.txt',
+            'destination': 'proxy',
+            'matchMode': 'subdomains',
+          },
+        ],
+      });
+      final catalog = DesktopCatalog({
+        'version': 2,
+        'revision': 3,
+        'sources': [
+          {
+            'id': 'sub-1',
+            'name': 'My provider',
+            'nodes': [
+              {'id': 'n1', 'name': 'DE-1', 'protocol': 'VLESS'},
+            ],
+          },
+        ],
+        'policyGroups': [
+          {
+            'id': 'g-media',
+            'name': 'Media',
+            'strategy': 'select',
+            'selectedMemberId': 'm1',
+            'members': [
+              {
+                'id': 'm1',
+                'server': {'subscriptionId': 'sub-1', 'nodeId': 'n1'},
+              },
+            ],
+          },
+        ],
+        'profiles': [
+          {
+            'id': 'rp-1',
+            'name': 'Managed Policy',
+            'source': 'manual',
+            'edited': true,
+            'enabled': true,
+            'geofileStatus': 'none',
+            'profile': jsonDecode(profileJson),
+            'lists': {
+              'list1': ['domain:example.org'],
+              // Orphan list not declared in ManagedSources must be filtered out.
+              'orphan-list': ['domain:ignored.example'],
+            },
+            'managedRevisions': {
+              'list1': 'rev-42',
+              'orphan-list': 'rev-orphan',
+            },
+            'policy': {
+              'version': 1,
+              'rules': [
+                {
+                  'kind': 'managed',
+                  'sourceId': 'list1',
+                  'target': {'kind': 'group', 'groupId': 'g-media'},
+                },
+                {'kind': 'builtin', 'action': 'proxy'},
+                {'kind': 'builtin', 'action': 'direct'},
+                {'kind': 'builtin', 'action': 'block'},
+              ],
+            },
+          },
+        ],
+        'assignments': {'sub-1': 'rp-1'},
+      }, (_, _) async => const {}, realDomain);
+
+      final routingSnap = RoutingSnapshot.fromMap(catalog.routingSnapshot());
+      final profile = routingSnap.profiles.single;
+      expect(profile.managedLists, {'list1': ['domain:example.org']});
+      expect(profile.managedRevisions, {'list1': 'rev-42'});
+
+      final servers = [
+        ExplainServerMeta(
+          subscriptionId: serverRef.subscriptionId,
+          nodeId: serverRef.nodeId,
+          label: 'DE-1',
+          sourceLabel: 'My provider',
+          carriesUdp: true,
+        ),
+      ];
+      final groups = [for (final g in routingSnap.policyGroups) g.toMap()];
+      final managedLists = {
+        for (final MapEntry(:key, :value) in profile.managedLists.entries)
+          key: ManagedListInput.ready(
+            domains: value,
+            revision: profile.managedRevisions[key],
+          ),
+      };
+
+      // Regression baseline: omitting managedLists causes Rust FFI to fall back
+      // to Proxy with missingManagedList + uncertain: true.
+      final withoutListsPayload = policyRoutingCheckPayload(
+        profile: profile.json,
+        policy: profile.policy?.toMap(),
+        servers: servers,
+        groups: groups,
+        target: 'example.org',
+      );
+      final withoutListsCheck = PolicyCheckData.fromMap(
+        realDomain('routingCheck', withoutListsPayload),
+      );
+      expect(withoutListsCheck.uncertain, isTrue);
+      expect(
+        withoutListsCheck.unchecked.any((u) => u.reason == UncheckedReason.missingManagedList),
+        isTrue,
+      );
+
+      // Fixed path: passing resolved managedLists from RoutingProfile resolves
+      // Overview and Check a site to the configured group with uncertain: false.
+      final overviewPayload = policyRoutingOverviewPayload(
+        profile: profile.json,
+        policy: profile.policy?.toMap(),
+        servers: servers,
+        groups: groups,
+        managedLists: managedLists,
+      );
+      final overviewRaw = realDomain('routingOverview', overviewPayload);
+      final overview = PolicyOverviewData.fromMap(overviewRaw);
+      final rawManaged = (overviewRaw['assets'] as Map?)?['managedLists'] as List? ?? const [];
+      expect(
+        rawManaged.any(
+          (m) =>
+              m is Map &&
+              m['sourceId'] == 'list1' &&
+              m['status'] == 'ready' &&
+              m['count'] == 1 &&
+              m['revision'] == 'rev-42',
+        ),
+        isTrue,
+      );
+      expect(
+        overview.warnings.any((w) => w.code == 'missing_managed_list'),
+        isFalse,
+      );
+      expect(
+        overview.rules.any(
+          (r) => r.target.kind == ExplainTargetKind.group && r.target.groupId == 'g-media',
+        ),
+        isTrue,
+      );
+
+      final checkPayload = policyRoutingCheckPayload(
+        profile: profile.json,
+        policy: profile.policy?.toMap(),
+        servers: servers,
+        groups: groups,
+        managedLists: managedLists,
+        target: 'example.org',
+      );
+      final check = PolicyCheckData.fromMap(
+        realDomain('routingCheck', checkPayload),
+      );
+      expect(check.uncertain, isFalse);
+      expect(check.unchecked, isEmpty);
+      expect(check.decision?.target.kind, ExplainTargetKind.group);
+      expect(check.decision?.target.groupId, 'g-media');
     });
   });
 }

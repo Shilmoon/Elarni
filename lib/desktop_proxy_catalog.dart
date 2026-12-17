@@ -682,6 +682,7 @@ extension _ProxyCatalog on DesktopProxy {
     // it touches the running core.
     int? automationEpoch,
     String? selectSession,
+    int? selectExpectedLiveRevision,
     int? selectExpectedGroupGeneration,
     String? selectRequestId,
   }) async {
@@ -1031,20 +1032,51 @@ extension _ProxyCatalog on DesktopProxy {
             snap = await _readPolicyGroupsLive();
             _policyGroupsSnapshot = snap;
           }
-          final rev =
+          var rev =
               (snap['revision'] as num?)?.toInt() ??
               (_runningPolicyManifest?['revision'] as num?)?.toInt() ??
               0;
-          final liveGroup = catalogList(snap['groups'])
+          if (selectExpectedLiveRevision != null &&
+              selectExpectedLiveRevision != rev) {
+            throw desktopError('policy_revision_conflict');
+          }
+          var liveGroup = catalogList(snap['groups'])
               .where((g) => (g['slot'] as num?)?.toInt() == switched.groupSlot)
               .firstOrNull;
           if (liveGroup != null) {
-            final expectedGroupGen =
+            var expectedGroupGen =
                 (liveGroup['generation'] as num?)?.toInt() ?? 0;
             if (selectExpectedGroupGeneration != null &&
                 selectExpectedGroupGeneration != expectedGroupGen) {
-              throw desktopError('policy_revision_conflict');
+              snap = await _readPolicyGroupsLive();
+              _policyGroupsSnapshot = snap;
+              if (_state != 'connected' ||
+                  _coreSessionId != session ||
+                  snap['session'] != session) {
+                throw desktopError('policy_session_changed');
+              }
+              rev =
+                  (snap['revision'] as num?)?.toInt() ??
+                  (_runningPolicyManifest?['revision'] as num?)?.toInt() ??
+                  0;
+              if (selectExpectedLiveRevision != null &&
+                  selectExpectedLiveRevision != rev) {
+                throw desktopError('policy_revision_conflict');
+              }
+              liveGroup = catalogList(snap['groups'])
+                  .where(
+                    (g) => (g['slot'] as num?)?.toInt() == switched.groupSlot,
+                  )
+                  .firstOrNull;
+              expectedGroupGen =
+                  (liveGroup?['generation'] as num?)?.toInt() ?? -1;
+              if (liveGroup == null ||
+                  selectExpectedGroupGeneration != expectedGroupGen) {
+                throw desktopError('policy_revision_conflict');
+              }
             }
+            final wireGroupGen =
+                selectExpectedGroupGeneration ?? expectedGroupGen;
             final requestId = selectRequestId != null && selectRequestId.isNotEmpty
                 ? selectRequestId
                 : desktopID();
@@ -1056,7 +1088,7 @@ extension _ProxyCatalog on DesktopProxy {
                 applied = await _selectPolicyMemberLive(
                   session: session,
                   revision: rev,
-                  expectedGroupGeneration: expectedGroupGen,
+                  expectedGroupGeneration: wireGroupGen,
                   requestId: requestId,
                   groupSlot: switched.groupSlot,
                   memberSlot: switched.newMemberSlot,

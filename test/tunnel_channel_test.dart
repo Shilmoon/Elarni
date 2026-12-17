@@ -1040,7 +1040,8 @@ void main() {
       final selected = await control.selectPolicyMember(
         'g-media',
         'm2',
-        expectedRevision: 5,
+        expectedRevision: 6,
+        expectedLiveRevision: 5,
         session: 'sess-1',
         expectedGroupGeneration: 3,
         requestId: 'req-42',
@@ -1049,7 +1050,8 @@ void main() {
       expect(calls.single.arguments, {
         'id': 'g-media',
         'memberId': 'm2',
-        'expectedRevision': 5,
+        'expectedRevision': 6,
+        'expectedLiveRevision': 5,
         'session': 'sess-1',
         'expectedGroupGeneration': 3,
         'requestId': 'req-42',
@@ -1149,10 +1151,33 @@ void main() {
           ],
         ),
       ];
+      final liveRev3 = LivePolicyGroupsSnapshot.decode({
+        'active': true,
+        'session': 'sess-3',
+        'revision': 3,
+        'policySequence': 1,
+        'groups': [
+          {
+            'id': 'g1',
+            'slot': 0,
+            'generation': 1,
+            'strategy': 'select',
+            'state': 'ready',
+            'active': 1,
+            'activeMemberId': 'm2',
+            'members': [
+              {'id': 'm1', 'slot': 0, 'state': 'available'},
+              {'id': 'm2', 'slot': 1, 'state': 'active'},
+            ],
+          },
+        ],
+      });
       store.captureFromSnapshot(
         revision: 3,
+        catalogRevision: 3,
         groups: rev3Groups,
         serverLabelsByNodeId: const {'n1': 'DE-1', 'n2': 'NL-Original'},
+        live: liveRev3,
       );
       // Later revision renames, reorders, and deletes original entries.
       final rev4Groups = [
@@ -1166,10 +1191,32 @@ void main() {
           ],
         ),
       ];
+      final liveRev4 = LivePolicyGroupsSnapshot.decode({
+        'active': true,
+        'session': 'sess-4',
+        'revision': 4,
+        'policySequence': 2,
+        'groups': [
+          {
+            'id': 'g1',
+            'slot': 0,
+            'generation': 1,
+            'strategy': 'select',
+            'state': 'ready',
+            'active': 0,
+            'activeMemberId': 'm1',
+            'members': [
+              {'id': 'm1', 'slot': 0, 'state': 'active'},
+            ],
+          },
+        ],
+      });
       store.captureFromSnapshot(
         revision: 4,
+        catalogRevision: 4,
         groups: rev4Groups,
         serverLabelsByNodeId: const {'n1': 'DE-Renamed'},
+        live: liveRev4,
       );
 
       // Historical row under rev 3 retains its original dispatch-time label.
@@ -1192,6 +1239,142 @@ void main() {
         'policyMemberSlot': 0,
       })!;
       expect(store.resolve(unknownRevConn), isNull);
+    });
+
+    test('PolicyRevisionLabelStore never guesses catalog order for [unused, used] slots and isolates pending renames', () {
+      const catalogGroups = [
+        PolicyGroup(
+          id: 'g-unused',
+          name: 'Unused Group',
+          strategy: 'select',
+          selectedMemberId: 'm-unused',
+          members: [
+            PolicyGroupMember(id: 'm-unused', server: ServerRef(subscriptionId: 's1', nodeId: 'n-unused')),
+          ],
+        ),
+        PolicyGroup(
+          id: 'g-used',
+          name: 'Used Group',
+          strategy: 'select',
+          selectedMemberId: 'm-used',
+          members: [
+            PolicyGroupMember(id: 'm-used', server: ServerRef(subscriptionId: 's1', nodeId: 'n-used')),
+          ],
+        ),
+      ];
+      final slot0Conn = RecentConnection.fromMap({
+        'key': 10,
+        'seq': 1,
+        'time': 1700000002000,
+        'network': 'tcp',
+        'host': 'used.example',
+        'port': 443,
+        'outbound': 'elarni-policy-client',
+        'kind': 'proxy',
+        'policyRevision': 5,
+        'policyGroupSlot': 0,
+        'policyMemberSlot': 0,
+      })!;
+
+      final store = PolicyRevisionLabelStore();
+      // Before live status arrives (inactive/unknown/stale), capture must refuse
+      // to guess slot 0 = Unused Group from catalog order.
+      for (final unauthoritative in [
+        const LivePolicyGroupsSnapshot.inactive(),
+        const LivePolicyGroupsSnapshot.unknown('pending'),
+      ]) {
+        store.captureFromSnapshot(
+          revision: 5,
+          catalogRevision: 5,
+          groups: catalogGroups,
+          serverLabelsByNodeId: const {'n-unused': 'Unused-Node', 'n-used': 'Used-Node'},
+          live: unauthoritative,
+        );
+      }
+      expect(store.resolve(slot0Conn), isNull);
+
+      // Authoritative live snapshot arrives with runtime slot 0 = g-used.
+      final freshLive = LivePolicyGroupsSnapshot.decode({
+        'active': true,
+        'session': 'sess-5',
+        'revision': 5,
+        'policySequence': 1,
+        'groups': [
+          {
+            'id': 'g-used',
+            'slot': 0,
+            'generation': 1,
+            'strategy': 'select',
+            'state': 'ready',
+            'active': 0,
+            'activeMemberId': 'm-used',
+            'members': [
+              {'id': 'm-used', 'slot': 0, 'state': 'active'},
+            ],
+          },
+        ],
+      });
+      // Stale snapshot is also rejected.
+      store.captureFromSnapshot(
+        revision: 5,
+        catalogRevision: 5,
+        groups: catalogGroups,
+        serverLabelsByNodeId: const {'n-unused': 'Unused-Node', 'n-used': 'Used-Node'},
+        live: freshLive.markStale(),
+      );
+      expect(store.resolve(slot0Conn), isNull);
+
+      // Pending rename (catalogRevision 6 != live revision 5) is NEVER attributed to rev 5.
+      final pendingStore = PolicyRevisionLabelStore();
+      pendingStore.captureFromSnapshot(
+        revision: 5,
+        catalogRevision: 6,
+        groups: const [
+          PolicyGroup(
+            id: 'g-used',
+            name: 'Pending Renamed Group',
+            strategy: 'select',
+            selectedMemberId: 'm-used',
+            members: [
+              PolicyGroupMember(id: 'm-used', server: ServerRef(subscriptionId: 's1', nodeId: 'n-used')),
+            ],
+          ),
+        ],
+        serverLabelsByNodeId: const {'n-used': 'Pending-Renamed-Node'},
+        live: freshLive,
+      );
+      expect(pendingStore.resolve(slot0Conn), isNull);
+
+      // Matching authoritative live snapshot (rev 5 == catalogRev 5) binds slot 0 strictly to Used Group.
+      store.captureFromSnapshot(
+        revision: 5,
+        catalogRevision: 5,
+        groups: catalogGroups,
+        serverLabelsByNodeId: const {'n-unused': 'Unused-Node', 'n-used': 'Used-Node'},
+        live: freshLive,
+        ruleGroupSlots: const {2: 0},
+      );
+      final resolved = store.resolve(slot0Conn);
+      expect(resolved?.groupName, 'Used Group');
+      expect(resolved?.memberName, 'Used-Node');
+
+      // Rule-slot-only ownership resolves through PolicyRuleManifest {slot, group}.
+      final ruleOnlyConn = RecentConnection.fromMap({
+        'key': 11,
+        'seq': 2,
+        'time': 1700000003000,
+        'network': 'tcp',
+        'host': 'rule.example',
+        'port': 443,
+        'outbound': 'elarni-policy-client',
+        'kind': 'proxy',
+        'policyRevision': 5,
+        'policyRuleSlot': 2,
+        'policyMemberSlot': 0,
+      })!;
+      final ruleResolved = store.resolve(ruleOnlyConn);
+      expect(ruleResolved?.groupName, 'Used Group');
+      expect(ruleResolved?.memberName, 'Used-Node');
     });
   });
 }

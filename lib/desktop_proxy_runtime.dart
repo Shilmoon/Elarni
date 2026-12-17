@@ -59,37 +59,61 @@ extension _ProxyRuntime on DesktopProxy {
       if (info.strategy != 'fallback' && info.strategy != 'url-test') {
         throw desktopError('policy_strategy_unsupported');
       }
-      final rev =
-          (_policyGroupsSnapshot?['revision'] as num?)?.toInt() ??
-          (_runningPolicyManifest?['revision'] as num?)?.toInt() ??
-          0;
       final expectedRev = arguments?['expectedRevision'];
-      if (expectedRev != null &&
-          (expectedRev is! int || expectedRev != rev)) {
-        throw desktopError('policy_revision_conflict');
+      if (expectedRev != null && (expectedRev is! int || expectedRev < 0)) {
+        throw desktopError('policy_invalid');
       }
       final expectedGen = arguments?['expectedGroupGeneration'];
-      if (expectedGen != null) {
-        if (expectedGen is! int || expectedGen < 0) {
-          throw desktopError('policy_invalid');
-        }
-        final cached = _policyGroupsSnapshot;
-        if (cached != null && cached['session'] == _coreSessionId) {
-          final currentGroup = catalogList(cached['groups'])
-              .where((g) => (g['slot'] as num?)?.toInt() == info.slot)
-              .firstOrNull;
-          final currentGen = (currentGroup?['generation'] as num?)?.toInt();
-          if (currentGen != null && currentGen != expectedGen) {
-            throw desktopError('policy_revision_conflict');
-          }
-        }
+      if (expectedGen != null && (expectedGen is! int || expectedGen < 0)) {
+        throw desktopError('policy_invalid');
+      }
+      final sessionId = _coreSessionId!;
+      // Unconditionally read fresh native policy group status before
+      // dispatching checkPolicyGroup so stale cached generations never bypass
+      // concurrency validation (fail closed if unreadable or mismatched).
+      final CatalogMap fresh;
+      try {
+        fresh = await _readPolicyGroupsLive();
+      } on PlatformException catch (error) {
+        if (error.code == 'policy_session_changed') rethrow;
+        throw desktopError('policy_revision_conflict');
+      } on Object {
+        throw desktopError('policy_revision_conflict');
+      }
+      if (_disposed) throw desktopError('cancelled');
+      if (_state != 'connected' ||
+          _coreSessionId != sessionId ||
+          fresh['session'] != sessionId) {
+        throw desktopError('policy_session_changed');
+      }
+      _policyGroupsSnapshot = fresh;
+      final freshRev = (fresh['revision'] as num?)?.toInt();
+      if (freshRev == null ||
+          (expectedRev is int && expectedRev != freshRev)) {
+        throw desktopError('policy_revision_conflict');
+      }
+      final currentInfo = _runningPolicySlotMap[groupId];
+      if (currentInfo == null || currentInfo.slot != info.slot) {
+        throw desktopError('policy_revision_conflict');
+      }
+      final freshGroup = catalogList(fresh['groups'])
+          .where((g) => (g['slot'] as num?)?.toInt() == info.slot)
+          .firstOrNull;
+      final freshGen = (freshGroup?['generation'] as num?)?.toInt();
+      if (freshGroup == null ||
+          freshGen == null ||
+          (expectedGen is int && freshGen != expectedGen)) {
+        throw desktopError('policy_revision_conflict');
       }
       final live = await _checkPolicyGroupLive(
-        session: _coreSessionId!,
-        revision: rev,
+        session: sessionId,
+        revision: freshRev,
         groupSlot: info.slot,
       );
-      _policyGroupsSnapshot = live;
+      if (_disposed) throw desktopError('cancelled');
+      if (_state == 'connected' && _coreSessionId == sessionId) {
+        _policyGroupsSnapshot = live;
+      }
       return _translatePolicyGroupsSnapshot(live);
     }
     return _invoke(method, arguments, automatic: automatic);
@@ -160,14 +184,21 @@ extension _ProxyRuntime on DesktopProxy {
     _Prepared ready,
     int? revision,
   ) {
-    if (revision == null || revision < 0 || ready.policyManifest == null) {
-      return;
-    }
+    final manifest = ready.policyManifest;
+    if (manifest == null) return;
+    final manifestRev = (manifest['revision'] as num?)?.toInt() ?? revision;
+    if (manifestRev == null || manifestRev < 0) return;
     final nodeNames = <String, String>{};
     for (final source in catalog.sources) {
-      for (final node in catalogList(source['nodes'])) {
+      for (final node in [
+        ...catalogList(source['nodes']),
+        ...catalogList(source['hiddenNodes'] ?? const []),
+      ]) {
         final id = node['id'] as String?;
-        final name = node['name'] as String?;
+        final manual = node['manualName'] as String?;
+        final name = (manual != null && manual.isNotEmpty)
+            ? manual
+            : node['name'] as String?;
         if (id != null && name != null && name.isNotEmpty) {
           nodeNames[id] = name;
         }
@@ -177,46 +208,50 @@ extension _ProxyRuntime on DesktopProxy {
       for (final g in catalog.policyGroups)
         if (g['id'] is String) g['id']! as String: g,
     };
+    final slotInfoBySlot = {
+      for (final info in ready.policySlotMap.values) info.slot: info,
+    };
     final groupsBySlot = <int, PolicyGroupLabelSnapshot>{};
-    for (final info in ready.policySlotMap.values) {
-      final raw = groupsById[info.groupId];
-      final groupName = raw?['name'] as String?;
+    for (final rawGroup in catalogList(manifest['groups'])) {
+      final slot = (rawGroup['slot'] as num?)?.toInt();
+      if (slot == null || slot < 0) continue;
+      final info = slotInfoBySlot[slot];
+      if (info == null) continue;
+      final rawCfg = groupsById[info.groupId];
+      final groupName = rawCfg?['name'] as String?;
       if (groupName == null || groupName.isEmpty) continue;
-      final memberNodeById = <String, String>{};
-      for (final m in catalogList(raw?['members'])) {
-        final mId = m['id'] as String?;
-        final server = m['server'] is Map ? catalogMap(m['server']) : null;
-        final nId = server?['nodeId'] as String?;
-        if (mId != null && nId != null) memberNodeById[mId] = nId;
-      }
       final memberLabels = <int, String>{};
-      for (final MapEntry(key: mSlot, value: mId) in info.memberBySlot.entries) {
-        final nId = memberNodeById[mId];
+      for (final rawMember in catalogList(rawGroup['members'])) {
+        final mSlot = (rawMember['slot'] as num?)?.toInt();
+        if (mSlot == null || mSlot < 0) continue;
+        final nId = info.memberNodes[mSlot];
         final label = nId == null ? null : nodeNames[nId];
         if (label != null && label.isNotEmpty) memberLabels[mSlot] = label;
       }
-      groupsBySlot[info.slot] = PolicyGroupLabelSnapshot(
+      groupsBySlot[slot] = PolicyGroupLabelSnapshot(
         name: groupName,
         memberLabels: Map.unmodifiable(memberLabels),
       );
     }
-    final ruleServerLabels = <int, String>{};
-    final serverNodes = ready.repairSeed?.serverNodes ?? const <int, String>{};
-    for (final r in catalogList(ready.policyManifest!['rules'])) {
+    // Rust `PolicyRuleManifest` (`policy_manifest.rs:268`) maps `{slot, tags, group}`
+    // for policy-group rules; map rule slots strictly to their owning manifest group slot.
+    final ruleGroupSlots = <int, int>{};
+    for (final r in catalogList(manifest['rules'])) {
       final rSlot = (r['slot'] as num?)?.toInt();
-      final sSlot = (r['server'] as num?)?.toInt();
-      if (rSlot != null && sSlot != null) {
-        final nId = serverNodes[sSlot];
-        final label = nId == null ? null : nodeNames[nId];
-        if (label != null && label.isNotEmpty) ruleServerLabels[rSlot] = label;
+      final gSlot = (r['group'] as num?)?.toInt();
+      if (rSlot != null &&
+          rSlot >= 0 &&
+          gSlot != null &&
+          groupsBySlot.containsKey(gSlot)) {
+        ruleGroupSlots[rSlot] = gSlot;
       }
     }
-    if (groupsBySlot.isEmpty && ruleServerLabels.isEmpty) return;
+    if (groupsBySlot.isEmpty) return;
     _policyRevisionLabels.record(
       PolicyRevisionLabels(
-        revision: revision,
+        revision: manifestRev,
         groupsBySlot: Map.unmodifiable(groupsBySlot),
-        ruleServerLabels: Map.unmodifiable(ruleServerLabels),
+        ruleGroupSlots: Map.unmodifiable(ruleGroupSlots),
       ),
     );
   }
