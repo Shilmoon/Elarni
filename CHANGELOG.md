@@ -12,6 +12,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   The runner checks guest readiness, records stage timings and failure diagnostics, rejects duplicate devices and
   reports a failure if it cannot stop an emulator it started.
 
+### Fixed
+
+- Windows and Linux: picking another server, Connect or a settings change no longer waits up to 16 s for the background check that the server can carry downloads; the check stops and runs again shortly after.
+
 ## 0.7.1 - 2026-12-16
 
 ### Changed
