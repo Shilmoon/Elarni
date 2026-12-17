@@ -2813,98 +2813,51 @@ fn catalog_mutation_rejects_malformed_and_positional_payloads() {
     ];
 
     // Nested feed mutations: positional arrays, non-string action, unknown keys, missing required fields, bad refs
-    {
+    let bad_feed = |change: fn(&mut Value)| {
         let mut feed = valid_feed.clone();
-        feed["previousNodes"] = json!([["n1", "xrayProfile", false, false]]);
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed["previousNodes"][0]["groupOverrides"] = json!([]);
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed["mergedNodes"] = json!([[0, "n1", false, true, "xrayProfile", "US 1"]]);
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed["mergeSelection"] = json!(["keep", []]);
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed["mergeSelection"] = json!({"action": 0, "candidates": []});
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed["mergeSelection"] =
-            json!({"action": "replace", "candidates": [{"id": "a", "position": 0}]});
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed["mergeSelection"] = json!({"action": "replace", "candidates": [{"position": 5}]});
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed["recovery"] = json!([false, [], []]);
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed["skipped"] = json!([0, []]);
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed["previousFormatLinks"] = json!([]);
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed["feedFormatLinks"] = json!([]);
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed.as_object_mut().unwrap().remove("importedCount");
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed.as_object_mut().unwrap().remove("providerHideURL");
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed["extra"] = json!(1);
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed["mergedNodes"][0]["previousId"] = json!("missing-prev");
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed["mergedNodes"][0]["previousId"] = Value::Null;
-        feed["newNodeIds"] = json!([]);
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed["importedCount"] = json!(2);
-        feed["mergedNodes"] = json!([
-            {"position": 0, "previousId": "n1", "hidden": false, "unchanged": true, "format": "xrayProfile", "name": "A"},
-            {"position": 1, "previousId": null, "hidden": false, "unchanged": false, "format": "xrayProfile", "name": "B"}
-        ]);
-        feed["newNodeIds"] = json!(["n1"]);
-        bad_payloads.push(feed_request(feed));
-    }
+        change(&mut feed);
+        feed_request(feed)
+    };
+    bad_payloads.extend([
+        bad_feed(|feed| feed["previousNodes"] = json!([["n1", "xrayProfile", false, false]])),
+        bad_feed(|feed| feed["previousNodes"][0]["groupOverrides"] = json!([])),
+        bad_feed(|feed| {
+            feed["mergedNodes"] = json!([[0, "n1", false, true, "xrayProfile", "US 1"]]);
+        }),
+        bad_feed(|feed| feed["mergeSelection"] = json!(["keep", []])),
+        bad_feed(|feed| feed["mergeSelection"] = json!({"action": 0, "candidates": []})),
+        bad_feed(|feed| {
+            feed["mergeSelection"] =
+                json!({"action": "replace", "candidates": [{"id": "a", "position": 0}]});
+        }),
+        bad_feed(|feed| {
+            feed["mergeSelection"] = json!({"action": "replace", "candidates": [{"position": 5}]});
+        }),
+        bad_feed(|feed| feed["recovery"] = json!([false, [], []])),
+        bad_feed(|feed| feed["skipped"] = json!([0, []])),
+        bad_feed(|feed| feed["previousFormatLinks"] = json!([])),
+        bad_feed(|feed| feed["feedFormatLinks"] = json!([])),
+        bad_feed(|feed| {
+            feed.as_object_mut().unwrap().remove("importedCount");
+        }),
+        bad_feed(|feed| {
+            feed.as_object_mut().unwrap().remove("providerHideURL");
+        }),
+        bad_feed(|feed| feed["extra"] = json!(1)),
+        bad_feed(|feed| feed["mergedNodes"][0]["previousId"] = json!("missing-prev")),
+        bad_feed(|feed| {
+            feed["mergedNodes"][0]["previousId"] = Value::Null;
+            feed["newNodeIds"] = json!([]);
+        }),
+        bad_feed(|feed| {
+            feed["importedCount"] = json!(2);
+            feed["mergedNodes"] = json!([
+                {"position": 0, "previousId": "n1", "hidden": false, "unchanged": true, "format": "xrayProfile", "name": "A"},
+                {"position": 1, "previousId": null, "hidden": false, "unchanged": false, "format": "xrayProfile", "name": "B"}
+            ]);
+            feed["newNodeIds"] = json!(["n1"]);
+        }),
+    ]);
     {
         let mut req = valid_delete.clone();
         req["automation"].as_object_mut().unwrap().remove("enabled");
