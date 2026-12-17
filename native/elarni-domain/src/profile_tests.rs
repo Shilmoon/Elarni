@@ -1,6 +1,7 @@
 use crate::compiler::{CompileError, compile_xray_outbound_config_with_options};
 use crate::model::{PacketBackend, PreferredIp, RouteModel, RuntimeOptions};
 use crate::profile::{CompiledProfile, compile_profile};
+use crate::test_support::outbound;
 use serde_json::{Value, json};
 
 pub(crate) fn node(tag: &str, address: &str) -> Value {
@@ -206,12 +207,7 @@ fn per_app_policy_gates_tun_then_preserves_provider_and_app_routing() {
             assert!(ingress.contains(&json!("elarni-socks")));
             assert!(!ingress.contains(&json!("elarni-tun")));
         }
-        let loopback = config["outbounds"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|outbound| outbound["tag"] == entry)
-            .unwrap();
+        let loopback = outbound(&config, entry);
         assert_eq!(loopback["protocol"], "loopback");
         assert_eq!(loopback["settings"]["inboundTag"], entry);
         assert!(compile_with(profile.clone(), None, &runtime).is_err());
@@ -236,12 +232,7 @@ fn after_own_subnet_block(config: &Value) -> &[Value] {
             "{subnet} is not blocked"
         );
     }
-    let block = config["outbounds"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|outbound| outbound["tag"] == rules[0]["outboundTag"])
-        .unwrap();
+    let block = outbound(config, rules[0]["outboundTag"].as_str().unwrap());
     assert_eq!(block["protocol"], "blackhole");
     &rules[1..]
 }
@@ -480,12 +471,7 @@ fn per_app_outbound_of<'a>(config: &'a Value, process: &str) -> &'a Value {
         .into_iter()
         .find(|(processes, _)| processes.as_array().unwrap().contains(&json!(process)))
         .unwrap();
-    config["outbounds"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|outbound| outbound["tag"] == tag.as_str())
-        .unwrap()
+    outbound(config, &tag)
 }
 
 fn server_target(process: &str, address: &str) -> Value {
@@ -954,16 +940,10 @@ fn per_app_targets_send_each_listed_app_to_its_own_outbound() {
         assert_eq!(rule["inboundTag"], json!(["elarni-tun"]));
         rule["outboundTag"].as_str().unwrap().to_owned()
     };
-    let outbound = |tag: &str| {
-        config["outbounds"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|o| o["tag"] == tag)
-            .unwrap()
-            .clone()
-    };
-    assert_eq!(outbound(&target("game.exe"))["protocol"], "blackhole");
+    assert_eq!(
+        outbound(&config, &target("game.exe"))["protocol"],
+        "blackhole"
+    );
     assert_eq!(target("steam"), reentry);
     // Xray refuses two rules with one tag.
     let tags: Vec<&str> = rules
@@ -974,13 +954,13 @@ fn per_app_targets_send_each_listed_app_to_its_own_outbound() {
     assert_eq!(unique.len(), tags.len(), "{tags:?}");
     // Unlisted targets keep the mode's: bypass sends them directly.
     assert_eq!(target("curl"), "elarni-direct");
-    let nl = outbound(&target("telegram"));
+    let nl = outbound(&config, &target("telegram"));
     assert_eq!(
         (nl["protocol"].as_str(), nl["settings"]["address"].as_str()),
         (Some("vless"), Some("nl.example.com"))
     );
     assert!(nl["tag"] != "proxy" && nl["tag"] != "elarni-proxy");
-    let local = outbound(&target("browser"));
+    let local = outbound(&config, &target("browser"));
     assert_eq!(local["protocol"], "socks");
     assert_eq!(
         local["settings"]["servers"],
@@ -1513,12 +1493,7 @@ fn profile_runtime_fragmentation_and_mux_apply_without_forcing_ipv4() {
     let client = &config["outbounds"][0];
     assert_eq!(client["mux"]["enabled"], true);
     let fragment_tag = &client["streamSettings"]["sockopt"]["dialerProxy"];
-    let helper = config["outbounds"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["tag"] == *fragment_tag)
-        .unwrap();
+    let helper = outbound(&config, fragment_tag.as_str().unwrap());
     assert_eq!(
         helper["settings"]["fragment"],
         json!({"packets":"1-3", "length":"50-150", "interval":"2-5"})
@@ -1622,15 +1597,7 @@ fn fragmentation_skips_backups_that_cannot_carry_it() {
     outbounds.extend(backups.iter().cloned());
     let compiled = compile_with(json!({"outbounds": outbounds}), None, &options).unwrap();
     let config: Value = serde_json::from_slice(&compiled.config).unwrap();
-    let tagged = |tag: &str| {
-        config["outbounds"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|outbound| outbound["tag"] == tag)
-            .unwrap()
-            .clone()
-    };
+    let tagged = |tag: &str| outbound(&config, tag).clone();
     assert!(tagged("primary")["streamSettings"]["sockopt"]["dialerProxy"].is_string());
     for backup in &backups {
         let tag = backup["tag"].as_str().unwrap();
@@ -1700,13 +1667,7 @@ fn fragmentation_follows_the_selected_group_member_not_the_first_outbound() {
     let group = |members: [Value; 2], selected: &str| {
         let compiled = compile(profile(members, selected)).unwrap();
         let config: Value = serde_json::from_slice(&compiled.config).unwrap();
-        config["outbounds"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|outbound| outbound["tag"] == "PROXY")
-            .unwrap()
-            .clone()
+        outbound(&config, "PROXY").clone()
     };
     // A selected server that cannot carry fragments connects without them.
     let proxy = group([node("A", "a.example.com"), trojan.clone()], "B");
@@ -2045,15 +2006,7 @@ fn proxy_settings_chains_compile_to_dialer_proxies() {
         "{}",
         config["outbounds"]
     );
-    let tagged = |tag: &str| {
-        config["outbounds"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|outbound| outbound["tag"] == tag)
-            .unwrap()
-            .clone()
-    };
+    let tagged = |tag: &str| outbound(&config, tag).clone();
     for tag in ["plain", "layered", "wg-layered"] {
         assert_eq!(
             tagged(tag)["streamSettings"]["sockopt"]["dialerProxy"],
@@ -2118,15 +2071,7 @@ fn quic_params_port_hopping_compiles_to_the_udphop_mask() {
         ]}),
         None,
     );
-    let mask = |tag: &str| {
-        config["outbounds"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|outbound| outbound["tag"] == tag)
-            .unwrap()["streamSettings"]["finalmask"]
-            .clone()
-    };
+    let mask = |tag: &str| outbound(&config, tag)["streamSettings"]["finalmask"].clone();
     assert_eq!(
         mask("both"),
         json!({"quicParams": {"congestion": "brutal", "brutalUp": "10 Mbps"}, "udp": [salamander,
@@ -3261,12 +3206,7 @@ fn endpoints_and_xray_agree_on_miscased_dial_keys() {
     for outbounds in [flow("flow"), mux("mux")] {
         let config: Value =
             serde_json::from_slice(&compile(outbounds, &muxed).unwrap().config).unwrap();
-        let proxy = config["outbounds"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|outbound| outbound["tag"] == "proxy")
-            .unwrap();
+        let proxy = outbound(&config, "proxy");
         assert_eq!(proxy["mux"], json!({"enabled": false}));
     }
 }
@@ -3362,12 +3302,7 @@ fn an_inherited_dns_without_a_tag_takes_the_dns_client_tag() {
         );
         assert_eq!(config["dns"]["tag"], "elarni-dns-client");
         assert_eq!(config["dns"]["servers"], json!(["8.8.8.8"]));
-        let forward = config["outbounds"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|outbound| outbound["tag"] == "elarni-dns-forward")
-            .unwrap();
+        let forward = outbound(&config, "elarni-dns-forward");
         assert_eq!(forward["settings"]["inboundTag"], "elarni-dns-client");
     }
 }
@@ -4898,12 +4833,7 @@ fn a_backup_answers_no_name_for_the_apps() {
         &Default::default(),
     )
     .unwrap();
-    let outbound = prepared["outbounds"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|outbound| outbound["tag"] == tags[0].as_str())
-        .unwrap();
+    let outbound = outbound(&prepared, tags[0].as_str());
     assert_eq!(outbound["settings"]["address"], "127.0.0.9");
     assert_eq!(
         outbound["streamSettings"]["tlsSettings"]["serverName"],
@@ -4984,14 +4914,7 @@ fn a_backup_without_an_address_is_closed_and_the_failover_stands() {
         "b.example.com",
     )
     .unwrap();
-    let tagged = |tag: &str| {
-        prepared["outbounds"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|outbound| outbound["tag"] == tag)
-            .unwrap()
-    };
+    let tagged = |tag: &str| outbound(&prepared, tag);
     assert_eq!(tagged("proxy")["settings"]["address"], "192.0.2.1");
     assert_eq!(tagged(&tags[0])["protocol"], "blackhole");
     assert_eq!(tagged(&tags[1])["settings"]["address"], "192.0.2.3");

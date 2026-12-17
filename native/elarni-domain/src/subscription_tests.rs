@@ -10,7 +10,7 @@ use crate::subscription::{
     ManagedScheduleRequest, RefreshHours, SubscriptionError, approval_eligibility,
     managed_refresh_schedule, refresh_hours, valid_fallback_host, valid_refresh_hours,
 };
-use crate::test_support::{assert_golden, ffi as call, ffi_json, ffi_raw, fixture_text};
+use crate::test_support::{assert_golden, ffi as call, ffi_json, ffi_raw, fixture_text, outbound};
 
 const SCHEDULE: &str = include_str!("../tests/fixtures/subscription_schedule.json");
 const MERGE: &str = include_str!("../tests/fixtures/subscription_merge.json");
@@ -3125,12 +3125,7 @@ fn catalog_backup_cross_writer_profile_compiles_with_select_group() {
     );
     assert_eq!(status, ELARNI_STATUS_OK, "{compiled}");
     let cfg: Value = serde_json::from_str(compiled["configUtf8"].as_str().unwrap()).unwrap();
-    let proxy = cfg["outbounds"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|o| o["tag"] == "PROXY")
-        .unwrap();
+    let proxy = outbound(&cfg, "PROXY");
     assert_eq!(proxy["settings"]["servers"][0]["port"], json!(1082));
 }
 

@@ -10,6 +10,7 @@ use crate::ffi::ELARNI_STATUS_OK;
 use crate::model::{PacketBackend, RouteModel, RuntimeOptions};
 use crate::routing::{RoutingError, RoutingImport, decode_routing, merge_managed_routing};
 use crate::routing_explain_tests::Handle;
+use crate::test_support::outbound;
 
 fn exact(name: &str) -> Option<DnsName> {
     Some(DnsName::Exact(name.to_owned()))
@@ -165,12 +166,7 @@ fn listed_resolvers_are_asked_in_their_order_and_scoped_ones_only_for_their_site
     assert!(config["dns"].get("systemLookup").is_none());
     // Lookups other than A and AAAA go to the first resolver for every name that has an address,
     // as with the remote and domestic pair.
-    let forward = config["outbounds"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|outbound| outbound["tag"] == "elarni-dns")
-        .unwrap();
+    let forward = outbound(&config, "elarni-dns");
     assert_eq!(forward["settings"]["address"], "9.9.9.9");
 }
 

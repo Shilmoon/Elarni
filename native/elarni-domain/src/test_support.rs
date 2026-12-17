@@ -109,3 +109,15 @@ pub(crate) fn assert_golden(
         "stale fixture formatting: {hint}"
     );
 }
+
+/// The one outbound tagged `tag` in a compiled Xray config.
+pub(crate) fn outbound<'a>(config: &'a Value, tag: &str) -> &'a Value {
+    let found: Vec<&Value> = config["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|outbound| outbound["tag"] == tag)
+        .collect();
+    assert_eq!(found.len(), 1, "outbounds tagged {tag}");
+    found[0]
+}

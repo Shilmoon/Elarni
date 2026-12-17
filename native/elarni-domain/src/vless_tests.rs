@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use crate::compiler::{CompileError, compile_xray_outbound_config_with_options};
 use crate::model::{PacketBackend, RouteModel, RuntimeOptions};
 use crate::profile_tests::compile_outbound_with;
+use crate::test_support::outbound as tagged_outbound;
 
 fn compile_xray_outbound_config(
     outbound: Value,
@@ -154,12 +155,7 @@ fn vless_runtime_options_add_mux_and_supported_tls_fragmentation() {
         config["outbounds"][0]["streamSettings"]["sockopt"]["dialerProxy"],
         "elarni-fragment"
     );
-    let fragment = config["outbounds"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|outbound| outbound["tag"] == "elarni-fragment")
-        .unwrap();
+    let fragment = tagged_outbound(&config, "elarni-fragment");
     assert_eq!(fragment["settings"]["fragment"]["packets"], "tlshello");
 
     let mut source = outbound();
@@ -218,12 +214,7 @@ fn vless_xhttp_tls_and_reality_support_fragmentation() {
             source["streamSettings"]["xhttpSettings"]
         );
         assert_eq!(stream["sockopt"]["dialerProxy"], "elarni-fragment");
-        let helper = config["outbounds"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|outbound| outbound["tag"] == "elarni-fragment")
-            .unwrap();
+        let helper = tagged_outbound(&config, "elarni-fragment");
         assert_eq!(helper["settings"]["fragment"]["packets"], "tlshello");
     }
 }
