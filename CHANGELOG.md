@@ -7,6 +7,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 ### Changed
 
 - For contributors: the Flutter tests run on the real `elarni-domain` library instead of Dart copies of its rules. `scripts/check-tests flutter` builds it.
+- For contributors: the generated `lib/l10n/app_localizations*.dart` are no longer tracked. `flutter pub get`, `flutter gen-l10n` and every `flutter build` write them from the `.arb` files; run `flutter pub get` after a clone or an `.arb` change before a bare `flutter test` or `flutter analyze`.
 
 ## 0.7.1 - 2026-12-16
 
