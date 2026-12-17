@@ -155,11 +155,4 @@ enum AppleProtectionPolicy {
       trustedWiFiNetworks: settings.trustedWiFiNetworks
     )
   }
-
-  /// Whether joining a Wi-Fi network with `ssid` should trigger a connection.
-  /// An unavailable/hidden SSID (`nil`) counts as untrusted; an empty `trusted` list trusts nothing.
-  static func shouldConnectOnWiFi(ssid: String?, trusted: [String]) -> Bool {
-    guard let ssid else { return true }
-    return !trusted.contains(ssid)
-  }
 }

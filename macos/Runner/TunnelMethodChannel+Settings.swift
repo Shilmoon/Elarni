@@ -340,10 +340,10 @@ struct AppTunnelSettings: Codable, Equatable {
       throw RunnerTunnelError.invalidSettings
     }
     if base == nil {
-      value.includedRoutes = Self.normalizeLegacyPersistedRoutes(value.includedRoutes)
-      value.excludedRoutes = Self.normalizeLegacyPersistedRoutes(value.excludedRoutes)
+      value.includedRoutes = DomainBridge.normalizeLegacyPersistedRoutes(value.includedRoutes)
+      value.excludedRoutes = DomainBridge.normalizeLegacyPersistedRoutes(value.excludedRoutes)
     }
-    guard let routePlan = Self.routePlan(
+    guard let routePlan = DomainBridge.routePlan(
       includedRoutes: value.includedRoutes,
       excludedRoutes: value.excludedRoutes,
       includeAllNetworks: false,
@@ -354,7 +354,7 @@ struct AppTunnelSettings: Codable, Equatable {
       throw RunnerTunnelError.invalidSettings
     }
     let legacyUnsupported = base == nil && routePlan.error == "invalidCidr" &&
-      Self.allowLegacyUnsupportedRoutes(
+      DomainBridge.allowLegacyUnsupportedRoutes(
         included: value.includedRoutes,
         excluded: value.excludedRoutes,
         hideVPNIcon: value.hideVPNIcon,
@@ -395,20 +395,20 @@ struct AppTunnelSettings: Codable, Equatable {
   }
 
   var routesIPv6: Bool {
-    Self.routePlan(
+    DomainBridge.routePlan(
       includedRoutes: includedRoutes,
       excludedRoutes: excludedRoutes,
       includeAllNetworks: false,
       hideVPNIcon: hideVPNIcon,
       keepDiscovery: includeAllNetworks,
       enforceRoutes: false
-    )?.routesIPv6 == true
+    )?.routesIpv6 == true
   }
 
   func validateRoutePolicy() throws {
     guard enforceRoutes else { return }
     guard !includeAllNetworks,
-          let plan = Self.routePlan(
+          let plan = DomainBridge.routePlan(
             includedRoutes: includedRoutes,
             excludedRoutes: excludedRoutes,
             includeAllNetworks: false,
@@ -429,43 +429,9 @@ struct AppTunnelSettings: Codable, Equatable {
     return result
   }
 
-  private static func isSchemaV1(_ reply: [String: Any]) -> Bool {
-    guard let version = reply["schemaVersion"] as? NSNumber,
-          CFGetTypeID(version) != CFBooleanGetTypeID() else { return false }
-    return version.intValue == 1 && Double(version.intValue) == version.doubleValue
-  }
-
-  private static func isBoolTrue(_ value: Any?) -> Bool {
-    guard let flag = value as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else { return false }
-    return flag.boolValue
-  }
-
-  /// Injectable test hook for `settingsPlan`; production defaults to live Rust FFI.
-  static var domainPlan: (([String: Any]) throws -> [String: Any])?
-
-  /// Portable settings keys allowed across the Rust `settingsPlan` boundary.
-  static let portableKeys: Set<String> = [
-    "schemaVersion", "socksPort", "httpPort", "httpInboundEnabled", "allowLAN", "inboundAuthEnabled",
-    "subscriptionAutoUpdateHours", "preferredIP", "profilePreferredIP", "profileDNSMode", "useDNSFromJSON",
-    "customDNS", "probeMode", "sniffingEnabled", "fragmentationEnabled", "fragmentPackets", "fragmentLength",
-    "fragmentInterval", "muxEnabled", "tlsFingerprint", "memoryLimitMB", "idleTimeoutSeconds",
-    "tcpMaxConnections", "udpMaxConnections", "logLevel", "includedRoutes", "excludedRoutes", "trustedWiFiNetworks",
-  ]
-
   /// Calls the shared Rust `"settingsPlan"` operation and enforces `schemaVersion == 1`.
   static func settingsPlan(_ payload: [String: Any]) throws -> [String: Any] {
-    let reply: [String: Any]
-    if let hook = domainPlan {
-      reply = try hook(payload)
-    } else if let live = try? RoutingDomainDecoder.request("settingsPlan", payload: payload) {
-      reply = live
-    } else {
-      throw RunnerTunnelError.invalidSettings
-    }
-    guard isSchemaV1(reply) else {
-      throw RunnerTunnelError.invalidSettings
-    }
-    return reply
+    try SettingsPlanDomain.request(payload, failure: RunnerTunnelError.invalidSettings)
   }
 
   /// Resolves portable defaults from Rust `settingsPlan(op: "defaults")`, keeping macOS-only defaults local.
@@ -502,17 +468,7 @@ struct AppTunnelSettings: Codable, Equatable {
 
   /// Portable settings payload with credentials and OS-only fields stripped locally.
   func portableSettingsPayload(allowInvalidCustomDNS: Bool = false) -> [String: Any] {
-    var map = planMap.filter { Self.portableKeys.contains($0.key) }
-    if let customDNS {
-      if let fields = RoutingDomainDecoder.customDNSFields(customDNS) {
-        map["customDNS"] = fields
-      } else if allowInvalidCustomDNS {
-        map["customDNS"] = customDNS
-      } else {
-        map.removeValue(forKey: "customDNS")
-      }
-    }
-    return map
+    SettingsPlanDomain.portable(planMap, customDNS: customDNS, allowInvalidCustomDNS: allowInvalidCustomDNS)
   }
 
   private mutating func validateAndMigrate(
@@ -527,11 +483,11 @@ struct AppTunnelSettings: Codable, Equatable {
       "hasCredentials": inboundCredentialRef != nil,
       "initialLoad": initialLoad,
     ])
-    guard Self.isBoolTrue(reply["ok"]),
+    guard SettingsPlanDomain.isBoolTrue(reply["ok"]),
           let normalized = reply["normalized"] as? [String: Any] else {
       throw RunnerTunnelError.invalidSettings
     }
-    if initialLoad, Self.isBoolTrue(reply["migratedMemoryLimit"]),
+    if initialLoad, SettingsPlanDomain.isBoolTrue(reply["migratedMemoryLimit"]),
        let migrated = normalized["memoryLimitMB"] as? Int {
       memoryLimitMB = migrated
     }
@@ -557,7 +513,7 @@ struct AppTunnelSettings: Codable, Equatable {
       "hasCredentials": inboundCredentialRef != nil,
       "initialLoad": false,
     ])
-    guard Self.isBoolTrue(reply["ok"]) else {
+    guard SettingsPlanDomain.isBoolTrue(reply["ok"]) else {
       throw RunnerTunnelError.invalidSettings
     }
     try validateLocal(requireEffectiveRoutes: requireEffectiveRoutes, allowLegacyRoutes: allowLegacyRoutes)
@@ -584,7 +540,7 @@ struct AppTunnelSettings: Codable, Equatable {
     if !perAppOK && perAppCause != "ownPort" {
       throw RunnerTunnelError.invalidSettings
     }
-    guard let routePlan = Self.routePlan(
+    guard let routePlan = DomainBridge.routePlan(
       includedRoutes: includedRoutes,
       excludedRoutes: excludedRoutes,
       includeAllNetworks: false,
@@ -595,7 +551,7 @@ struct AppTunnelSettings: Codable, Equatable {
       throw RunnerTunnelError.invalidSettings
     }
     let legacyUnsupported = allowLegacyRoutes && routePlan.error == "invalidCidr" &&
-      Self.allowLegacyUnsupportedRoutes(
+      DomainBridge.allowLegacyUnsupportedRoutes(
         included: includedRoutes,
         excluded: excludedRoutes,
         hideVPNIcon: hideVPNIcon,
@@ -787,148 +743,6 @@ struct AppTunnelSettings: Codable, Equatable {
     runtime["perAppMode"] = perAppMode ?? "off"
     runtime["perAppProcesses"] = perAppProcesses ?? []
     return runtime
-  }
-
-  private struct RoutePlanReply {
-    let ok: Bool
-    let error: String?
-    let canonicalIncluded: [String]
-    let canonicalExcluded: [String]
-    let routesIPv6: Bool
-  }
-
-  private static func routePlan(
-    includedRoutes: [String],
-    excludedRoutes: [String],
-    includeAllNetworks: Bool,
-    hideVPNIcon: Bool,
-    keepDiscovery: Bool,
-    enforceRoutes: Bool
-  ) -> RoutePlanReply? {
-    guard let reply = try? RoutingDomainDecoder.request("routePlan", payload: [
-      "platform": "macos",
-      "includedRoutes": includedRoutes,
-      "excludedRoutes": excludedRoutes,
-      "includeAllNetworks": includeAllNetworks,
-      "hideVpnIcon": hideVPNIcon,
-      "keepDiscovery": keepDiscovery,
-      "enforceRoutes": enforceRoutes,
-    ]),
-    let schemaVersion = reply["schemaVersion"] as? NSNumber,
-    CFGetTypeID(schemaVersion) != CFBooleanGetTypeID(),
-    !CFNumberIsFloatType(schemaVersion),
-    { var v: Int64 = 0; return CFNumberGetValue(schemaVersion, .sInt64Type, &v) && v == 1 }(),
-    let okRaw = reply["ok"] as? NSNumber, CFGetTypeID(okRaw) == CFBooleanGetTypeID(),
-    let canonicalIncluded = reply["canonicalIncluded"] as? [String],
-    let canonicalExcluded = reply["canonicalExcluded"] as? [String],
-    let routesIPv6Raw = reply["routesIpv6"] as? NSNumber, CFGetTypeID(routesIPv6Raw) == CFBooleanGetTypeID() else {
-      return nil
-    }
-    let ok = okRaw.boolValue
-    let routesIPv6 = routesIPv6Raw.boolValue
-    return RoutePlanReply(
-      ok: ok,
-      error: reply["error"] as? String,
-      canonicalIncluded: canonicalIncluded,
-      canonicalExcluded: canonicalExcluded,
-      routesIPv6: routesIPv6
-    )
-  }
-
-  /// Normalizes safely equivalent leading-zero decimal prefix lengths (e.g. `10.0.0.0/08` ->
-  /// `10.0.0.0/8`) at persisted-settings load while leaving all other syntax untouched.
-  private static func normalizeLegacyPersistedRoutes(_ routes: [String]) -> [String] {
-    var out: [String] = []
-    var seen = Set<String>()
-    for raw in routes {
-      let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-      let normalized: String
-      if let slash = trimmed.firstIndex(of: "/"),
-         trimmed.lastIndex(of: "/") == slash {
-        let host = trimmed[..<slash]
-        let prefix = trimmed[trimmed.index(after: slash)...]
-        if prefix.count > 1, prefix.hasPrefix("0"),
-           prefix.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) {
-          let stripped = prefix.drop(while: { $0 == "0" })
-          normalized = "\(host)/\(stripped.isEmpty ? "0" : String(stripped))"
-        } else {
-          normalized = trimmed
-        }
-      } else {
-        normalized = trimmed
-      }
-      if seen.insert(normalized).inserted {
-        out.append(normalized)
-      }
-    }
-    return out
-  }
-
-  /// Identifies legacy IPv4-mapped IPv6 CIDR syntax (both dotted `::ffff:192.0.2.1/128` and
-  /// hexadecimal `::ffff:c000:201/128`) accepted by the former `inet_pton` parser so persisted
-  /// settings load intact without falling back to `.defaults`, while strict save and connect still
-  /// refuse it via Rust `routePlan`.
-  private static func isLegacyMappedIPv6CIDR(_ entry: String) -> Bool {
-    let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty, trimmed.utf8.count <= 64,
-          trimmed.unicodeScalars.allSatisfy({ $0.value > 0x20 && $0.value < 0x7f }),
-          let slash = trimmed.firstIndex(of: "/"),
-          trimmed.lastIndex(of: "/") == slash else {
-      return false
-    }
-    let addr = String(trimmed[..<slash])
-    let prefix = trimmed[trimmed.index(after: slash)...]
-    guard !prefix.isEmpty, prefix.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
-          let bits = Int(prefix), (0...128).contains(bits) else {
-      return false
-    }
-    var raw = in6_addr()
-    guard inet_pton(AF_INET6, addr, &raw) == 1 else { return false }
-    return withUnsafeBytes(of: &raw) { bytes in
-      bytes.count == 16 &&
-        bytes[0..<10].allSatisfy({ $0 == 0 }) &&
-        bytes[10] == 0xff && bytes[11] == 0xff
-    }
-  }
-
-  private static func allowLegacyUnsupportedRoutes(
-    included: [String],
-    excluded: [String],
-    hideVPNIcon: Bool,
-    keepDiscovery: Bool
-  ) -> Bool {
-    var sawLegacy = false
-    func sanitize(_ list: [String]) -> [String] {
-      var out: [String] = []
-      var seen = Set<String>()
-      var index = 0
-      for item in list {
-        let replacement: String
-        if isLegacyMappedIPv6CIDR(item) {
-          sawLegacy = true
-          index += 1
-          replacement = "2001:db8::\(index)/128"
-        } else {
-          replacement = item
-        }
-        if seen.insert(replacement).inserted { out.append(replacement) }
-      }
-      return out
-    }
-    let safeIncluded = sanitize(included)
-    let safeExcluded = sanitize(excluded)
-    guard sawLegacy, !safeIncluded.isEmpty,
-          let plan = Self.routePlan(
-            includedRoutes: safeIncluded,
-            excludedRoutes: safeExcluded,
-            includeAllNetworks: false,
-            hideVPNIcon: hideVPNIcon,
-            keepDiscovery: keepDiscovery,
-            enforceRoutes: false
-          ) else {
-      return false
-    }
-    return plan.ok || plan.error == "noEffectiveRoutes"
   }
 }
 final class TunnelSettingsStore {

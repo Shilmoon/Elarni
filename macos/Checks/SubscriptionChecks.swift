@@ -13,6 +13,11 @@ struct SubscriptionChecks {
     if try !condition() { throw Failure(message: message) }
   }
 
+  // The selected server's credentials, as the app reads them for the tunnel plan.
+  static func selectedRef(_ store: SubscriptionStore) -> String? {
+    store.selectedNodeID().flatMap { try? store.outboundRef(nodeID: $0) }
+  }
+
   static var currentCheck = "startup"
 
   static func main() async {
@@ -1063,7 +1068,7 @@ struct SubscriptionChecks {
       try expect(try tuicStore.outboundRef(nodeID: tuicNodeID) == tuicRef, "unchanged TUIC refresh replaced credentials")
       let reopened = try SubscriptionStore(directory: tuicRoot,
         routing: RoutingStore(directory: tuicRoot.appendingPathComponent("routing")), secretAccess: tuicSecrets.access())
-      try expect(reopened.selectedNodeID() == tuicNodeID && reopened.selectedOutboundRef() == tuicRef, "TUIC selection did not survive relaunch")
+      try expect(reopened.selectedNodeID() == tuicNodeID && selectedRef(reopened) == tuicRef, "TUIC selection did not survive relaunch")
       let shared = try reopened.sharingText(id: tuicNodeID, subscription: false)
       let parsed = try reopened.parseImport(Data(shared.utf8)).nodes
       try expect(parsed.count == 1 && parsed[0].name == "TUIC ✓", "TUIC share cannot be reimported")
@@ -4122,7 +4127,7 @@ struct SubscriptionChecks {
       }
       do { _ = try await store.refresh(id: id); throw Failure(message: "publication failure succeeded") }
       catch SubscriptionError.fetchFailed { }
-      try expect(store.selectedNodeID() == selected && store.selectedOutboundRef() == originalRef, "rollback changed selected node")
+      try expect(store.selectedNodeID() == selected && selectedRef(store) == originalRef, "rollback changed selected node")
       try expect((store.routing.snapshot() as NSDictionary).isEqual(originalRouting), "rollback changed routing")
       try expect(secrets.data(approvalsRef) == originalApprovals && secrets.data(originalRef) == originalData, "rollback changed approval/active secret")
       try store.reclaimRetiredSecrets()
@@ -4139,7 +4144,7 @@ struct SubscriptionChecks {
     catch SubscriptionError.fetchFailed { }
     try expect(store.publicationInProgress, "pending transaction marker missing")
     let recovered = try open()
-    try expect(!recovered.publicationInProgress && recovered.selectedOutboundRef() == originalRef, "relaunch did not recover transaction")
+    try expect(!recovered.publicationInProgress && selectedRef(recovered) == originalRef, "relaunch did not recover transaction")
     try expect((recovered.routing.snapshot() as NSDictionary).isEqual(originalRouting), "relaunch routing rollback")
     try expect(recovered.runtimeReconciliationRequired && (try open()).runtimeReconciliationRequired,
       "relaunch forgot that a candidate provider or saved plan may still be active")
@@ -4172,7 +4177,7 @@ struct SubscriptionChecks {
       do { _ = try await recovered.refresh(id: id); throw Failure(message: "invalid feed published") }
       catch is Failure { throw Failure(message: "invalid feed published") }
       catch { caught = error }
-      try expect(recovered.selectedOutboundRef() == updatedRef && secrets.data(updatedRef) != nil, "invalid feed discarded last working node")
+      try expect(selectedRef(recovered) == updatedRef && secrets.data(updatedRef) != nil, "invalid feed discarded last working node")
       if value == "malformed" {
         let group = (recovered.snapshot()["subscriptions"] as! [[String: Any]])[0]
         let nextAt = group["nextRefreshAt"] as? Double ?? 0
@@ -4219,7 +4224,7 @@ struct SubscriptionChecks {
     catch SubscriptionError.invalidState { }
     secrets.failApprovalWrites = false
     let repaired = try open()
-    try expect(!repaired.publicationRecoveryRequired && repaired.selectedOutboundRef() == updatedRef, "recovery could not retry after secret store recovered")
+    try expect(!repaired.publicationRecoveryRequired && selectedRef(repaired) == updatedRef, "recovery could not retry after secret store recovered")
     try repaired.finishRuntimeReconciliation()
     print("PASS unconfirmed rollback blocks refresh until durable recovery succeeds")
 
@@ -4247,7 +4252,7 @@ struct SubscriptionChecks {
     do { _ = try await refresh.value; throw Failure(message: "cancelled publication succeeded") }
     catch is CancellationError { }
     enteredContinuation.finish()
-    try expect(!repaired.publicationInProgress && repaired.selectedOutboundRef() == updatedRef, "cancelled publication retained candidate")
+    try expect(!repaired.publicationInProgress && selectedRef(repaired) == updatedRef, "cancelled publication retained candidate")
     try repaired.reclaimRetiredSecrets()
     try expect(secrets.data(updatedRef) != nil, "cancellation reclaimed active secret")
     print("PASS cancellation during publication rolls back before reclaiming candidates")
