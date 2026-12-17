@@ -60,6 +60,8 @@ case "${1:-}" in
     # The tests ask the real shared library (test/support/live_domain.dart).
     cargo build --locked -p elarni-domain --target-dir target
     "$flutter" pub get --offline
+    # pub get skips a localization file added since its last run here.
+    "$flutter" gen-l10n
     "$flutter" analyze --no-pub
     "$flutter" test --no-pub --reporter "${ELARNI_FLUTTER_REPORTER:-expanded}"
     # The same tests again as a build made with the connection recording option.

@@ -117,7 +117,7 @@ def select(paths):
             # scripts/version_folder_test.py compiles native/shared/version_folder.h against version_folder_cases.json.
             if path.startswith('native/shared/') or path == 'native/elarni-domain/tests/fixtures/version_folder_cases.json':
                 hits.add('scripts')
-        if path.startswith(('lib/', 'bin/')) or path in ('pubspec.yaml', 'pubspec.lock', 'analysis_options.yaml'):
+        if path.startswith(('lib/', 'bin/')) or path in ('pubspec.yaml', 'pubspec.lock', 'analysis_options.yaml', 'l10n.yaml'):
             hits |= {'flutter', 'windows'}
         if path == 'test/fixtures/desktop_snapshot_contract.json':
             hits |= {'flutter', 'windows', 'swift'}
