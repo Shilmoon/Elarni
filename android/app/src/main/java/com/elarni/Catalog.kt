@@ -35,35 +35,16 @@ class CatalogBackup(private val domain: (String, JSONObject) -> JSONObject = Nat
         val restoredTargetNodeIds: Map<String, String>, val remappedPerAppTargets: Map<String, String>, val movedApps: List<String>,
     )
 
-    private fun invoke(payload: JSONObject): JSONObject {
-        val reply = domain("catalogBackup", payload)
-        val version = reply.opt("schemaVersion")
-        if ((version !is Int && version !is Long) || (version as Number).toLong() != 1L || reply.opt("ok") !is Boolean) {
-            throw AppFailure("invalid_backup")
-        }
-        return reply
-    }
-    private fun stringList(obj: JSONObject, key: String): List<String> {
-        val array = obj.optJSONArray(key) ?: throw AppFailure("invalid_backup")
-        return List(array.length()) { array.opt(it) as? String ?: throw AppFailure("invalid_backup") }
-    }
-    private fun stringMap(obj: JSONObject, key: String): Map<String, String> {
-        val map = obj.optJSONObject(key) ?: throw AppFailure("invalid_backup")
-        return LinkedHashMap<String, String>(map.length()).apply {
-            map.keys().forEach { k -> put(k, map.opt(k) as? String ?: throw AppFailure("invalid_backup")) }
-        }
-    }
-    private fun optionalString(obj: JSONObject, key: String): String? =
-        if (!obj.has(key) || obj.isNull(key)) null else obj.opt(key) as? String ?: throw AppFailure("invalid_backup")
+    private fun invoke(payload: JSONObject): JSONObject =
+        domain("catalogBackup", payload).apply { requireSchemaV1("invalid_backup"); strictBoolean("ok", "invalid_backup") }
+    private fun stringList(obj: JSONObject, key: String) = obj.strictStringList(key, "invalid_backup")
+    private fun stringMap(obj: JSONObject, key: String) = obj.strictStringMap(key, "invalid_backup")
+    private fun optionalString(obj: JSONObject, key: String) = obj.strictOptionalString(key, "invalid_backup")
 
     fun exportPlan(payload: JSONObject): ExportPlan {
         val r = invoke(payload)
-        val rawExc = r.optJSONArray("excluded") ?: throw AppFailure("invalid_backup")
-        val exc = List(rawExc.length()) { i ->
-            val o = rawExc.optJSONObject(i) ?: throw AppFailure("invalid_backup")
-            Excluded(o.opt("id") as? String ?: throw AppFailure("invalid_backup"),
-                o.opt("name") as? String ?: throw AppFailure("invalid_backup"),
-                o.opt("reason") as? String ?: throw AppFailure("invalid_backup"))
+        val exc = r.strictArray("excluded", "invalid_backup").strictObjects("invalid_backup").map { o ->
+            Excluded(o.strictString("id", "invalid_backup"), o.strictString("name", "invalid_backup"), o.strictString("reason", "invalid_backup"))
         }
         return ExportPlan(r.getBoolean("ok"), optionalString(r, "error"), stringList(r, "includedSourceIds"),
             exc, stringList(r, "keptRouteIds"), stringMap(r, "keptAssignments"), optionalString(r, "selectedNodeId"))
@@ -1740,32 +1721,6 @@ object CatalogMutation {
         val assignments: Map<String, String>,
     )
 
-    internal fun validateSchemaVersion(reply: JSONObject) {
-        val raw = reply.opt("schemaVersion")
-        if ((raw !is Int && raw !is Long) || (raw as Number).toLong() != 1L) {
-            throw AppFailure("invalid_input")
-        }
-    }
-
-    private fun requiredString(obj: JSONObject, key: String): String {
-        val raw = obj.opt(key)
-        if (raw !is String) throw AppFailure("invalid_input")
-        return raw
-    }
-
-    private fun optionalString(obj: JSONObject, key: String): String? {
-        if (!obj.has(key) || obj.isNull(key)) return null
-        val raw = obj.opt(key)
-        if (raw !is String) throw AppFailure("invalid_input")
-        return raw
-    }
-
-    private fun requiredBool(obj: JSONObject, key: String): Boolean {
-        val raw = obj.opt(key)
-        if (raw !is Boolean) throw AppFailure("invalid_input")
-        return raw
-    }
-
     private fun requiredInt(obj: JSONObject, key: String): Int {
         val raw = obj.opt(key)
         if (raw !is Int && raw !is Long) throw AppFailure("invalid_input")
@@ -1788,43 +1743,18 @@ object CatalogMutation {
         return value
     }
 
-    private fun requiredStringList(obj: JSONObject, key: String): List<String> {
-        val arr = obj.optJSONArray(key) ?: throw AppFailure("invalid_input")
-        return (0 until arr.length()).map { idx ->
-            val raw = arr.opt(idx)
-            if (raw !is String) throw AppFailure("invalid_input")
-            raw
-        }
-    }
-
-    private fun requiredStringMap(obj: JSONObject, key: String): Map<String, String> {
-        val map = obj.optJSONObject(key) ?: throw AppFailure("invalid_input")
-        val out = LinkedHashMap<String, String>()
-        map.keys().forEach { k ->
-            val raw = map.opt(k)
-            if (raw !is String) throw AppFailure("invalid_input")
-            out[k] = raw
-        }
-        return out
-    }
-
-    private fun optionalStringMap(obj: JSONObject, key: String): Map<String, String>? {
-        if (!obj.has(key) || obj.isNull(key)) return null
-        return requiredStringMap(obj, key)
-    }
-
     private fun decodeAutomation(obj: JSONObject, key: String): AutomationState {
-        val raw = obj.optJSONObject(key) ?: throw AppFailure("invalid_input")
+        val raw = obj.strictObject(key)
         return AutomationState(
-            enabled = requiredBool(raw, "enabled"),
-            nodeIds = requiredStringList(raw, "nodeIds"),
-            russianEntryNodeIds = requiredStringList(raw, "russianEntryNodeIds"),
+            enabled = raw.strictBoolean("enabled"),
+            nodeIds = raw.strictStringList("nodeIds"),
+            russianEntryNodeIds = raw.strictStringList("russianEntryNodeIds"),
         )
     }
 
     fun call(payload: JSONObject, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject {
         val reply = domain("catalogMutation", payload)
-        validateSchemaVersion(reply)
+        reply.requireSchemaV1()
         return reply
     }
 
@@ -1847,10 +1777,10 @@ object CatalogMutation {
         decodeRefreshPlan(call(payload, domain))
 
     fun decodeRefreshPlan(reply: JSONObject): RefreshPlanResult {
-        validateSchemaVersion(reply)
-        val action = requiredString(reply, "action")
-        val apply = requiredBool(reply, "apply")
-        val error = optionalString(reply, "error")
+        reply.requireSchemaV1()
+        val action = reply.strictString("action")
+        val apply = reply.strictBoolean("apply")
+        val error = reply.strictOptionalString("error")
         if (!apply) {
             return RefreshPlanResult(action = action, apply = false, error = error)
         }
@@ -1859,19 +1789,19 @@ object CatalogMutation {
             val item = plansArr.optJSONObject(idx) ?: throw AppFailure("invalid_input")
             NodePlan(
                 position = requiredInt(item, "position"),
-                id = requiredString(item, "id"),
-                previousId = optionalString(item, "previousId"),
+                id = item.strictString("id"),
+                previousId = item.strictOptionalString("previousId"),
                 feedIndex = requiredInt(item, "feedIndex"),
-                hidden = requiredBool(item, "hidden"),
-                keepRevision = requiredBool(item, "keepRevision"),
-                favorite = requiredBool(item, "favorite"),
-                groupOverrides = optionalStringMap(item, "groupOverrides"),
-                ipPreference = optionalString(item, "ipPreference"),
-                manualName = optionalString(item, "manualName"),
-                providerName = requiredString(item, "providerName"),
+                hidden = item.strictBoolean("hidden"),
+                keepRevision = item.strictBoolean("keepRevision"),
+                favorite = item.strictBoolean("favorite"),
+                groupOverrides = if (item.isNull("groupOverrides")) null else item.strictStringMap("groupOverrides"),
+                ipPreference = item.strictOptionalString("ipPreference"),
+                manualName = item.strictOptionalString("manualName"),
+                providerName = item.strictString("providerName"),
                 lastSuccessAt = optionalDouble(item, "lastSuccessAt"),
-                lastSuccessRevision = optionalString(item, "lastSuccessRevision"),
-                lastSuccessSession = optionalString(item, "lastSuccessSession"),
+                lastSuccessRevision = item.strictOptionalString("lastSuccessRevision"),
+                lastSuccessSession = item.strictOptionalString("lastSuccessSession"),
             )
         }
         return RefreshPlanResult(
@@ -1879,14 +1809,14 @@ object CatalogMutation {
             apply = true,
             error = error,
             nodePlans = nodePlans,
-            selectedAction = requiredString(reply, "selectedAction"),
-            selectedNodeId = optionalString(reply, "selectedNodeId"),
-            replacementCandidates = requiredStringList(reply, "replacementCandidates"),
-            endedSelection = requiredBool(reply, "endedSelection"),
-            hideURL = requiredBool(reply, "hideURL"),
+            selectedAction = reply.strictString("selectedAction"),
+            selectedNodeId = reply.strictOptionalString("selectedNodeId"),
+            replacementCandidates = reply.strictStringList("replacementCandidates"),
+            endedSelection = reply.strictBoolean("endedSelection"),
+            hideURL = reply.strictBoolean("hideURL"),
             skippedServers = optionalLong(reply, "skippedServers"),
-            skippedKinds = optionalString(reply, "skippedKinds"),
-            formatLinks = requiredStringMap(reply, "formatLinks"),
+            skippedKinds = reply.strictOptionalString("skippedKinds"),
+            formatLinks = reply.strictStringMap("formatLinks"),
         )
     }
 
@@ -1894,27 +1824,27 @@ object CatalogMutation {
         decodeDeleteNodes(call(payload, domain))
 
     fun decodeDeleteNodes(reply: JSONObject): DeleteNodesResult {
-        validateSchemaVersion(reply)
-        val ok = requiredBool(reply, "ok")
+        reply.requireSchemaV1()
+        val ok = reply.strictBoolean("ok")
         if (!ok) {
-            return DeleteNodesResult(ok = false, error = optionalString(reply, "error"))
+            return DeleteNodesResult(ok = false, error = reply.strictOptionalString("error"))
         }
         val subsArr = reply.optJSONArray("subscriptions") ?: throw AppFailure("invalid_input")
         val subscriptions = (0 until subsArr.length()).map { idx ->
             val item = subsArr.optJSONObject(idx) ?: throw AppFailure("invalid_input")
             DeleteSubscriptionPlan(
-                id = requiredString(item, "id"),
-                hideIds = requiredStringList(item, "hideIds"),
-                removeIds = requiredStringList(item, "removeIds"),
-                nodeIds = requiredStringList(item, "nodeIds"),
-                hiddenNodeIds = requiredStringList(item, "hiddenNodeIds"),
+                id = item.strictString("id"),
+                hideIds = item.strictStringList("hideIds"),
+                removeIds = item.strictStringList("removeIds"),
+                nodeIds = item.strictStringList("nodeIds"),
+                hiddenNodeIds = item.strictStringList("hiddenNodeIds"),
             )
         }
         return DeleteNodesResult(
             ok = true,
-            selectedNodeId = optionalString(reply, "selectedNodeId"),
+            selectedNodeId = reply.strictOptionalString("selectedNodeId"),
             subscriptions = subscriptions,
-            remappedPerAppTargets = requiredStringMap(reply, "remappedPerAppTargets"),
+            remappedPerAppTargets = reply.strictStringMap("remappedPerAppTargets"),
             automation = decodeAutomation(reply, "automation"),
         )
     }
@@ -1923,16 +1853,16 @@ object CatalogMutation {
         decodeShowNode(call(payload, domain))
 
     fun decodeShowNode(reply: JSONObject): ShowNodeResult {
-        validateSchemaVersion(reply)
-        val ok = requiredBool(reply, "ok")
+        reply.requireSchemaV1()
+        val ok = reply.strictBoolean("ok")
         if (!ok) {
-            return ShowNodeResult(ok = false, error = optionalString(reply, "error"))
+            return ShowNodeResult(ok = false, error = reply.strictOptionalString("error"))
         }
         return ShowNodeResult(
             ok = true,
-            subscriptionId = requiredString(reply, "subscriptionId"),
-            nodeIds = requiredStringList(reply, "nodeIds"),
-            hiddenNodeIds = requiredStringList(reply, "hiddenNodeIds"),
+            subscriptionId = reply.strictString("subscriptionId"),
+            nodeIds = reply.strictStringList("nodeIds"),
+            hiddenNodeIds = reply.strictStringList("hiddenNodeIds"),
         )
     }
 
@@ -1940,13 +1870,13 @@ object CatalogMutation {
         decodeReconcileCatalog(call(payload, domain))
 
     fun decodeReconcileCatalog(reply: JSONObject): ReconcileCatalogResult {
-        validateSchemaVersion(reply)
+        reply.requireSchemaV1()
         return ReconcileCatalogResult(
-            knownNodeIds = requiredStringList(reply, "knownNodeIds"),
-            selectedNodeId = optionalString(reply, "selectedNodeId"),
+            knownNodeIds = reply.strictStringList("knownNodeIds"),
+            selectedNodeId = reply.strictOptionalString("selectedNodeId"),
             automation = decodeAutomation(reply, "automation"),
-            perAppTargets = requiredStringMap(reply, "perAppTargets"),
-            assignments = requiredStringMap(reply, "assignments"),
+            perAppTargets = reply.strictStringMap("perAppTargets"),
+            assignments = reply.strictStringMap("assignments"),
         )
     }
 }

@@ -212,16 +212,6 @@ class UpdateCheckTest {
         }
     }
 
-    private fun loadSharedUpdateFixture(): JSONObject {
-        var dir = File(System.getProperty("user.dir") ?: ".").canonicalFile
-        repeat(5) {
-            val candidate = File(dir, "native/elarni-domain/tests/fixtures/update_and_url_checks.json")
-            if (candidate.isFile) return JSONObject(candidate.readText(Charsets.UTF_8))
-            dir = dir.parentFile ?: return@repeat
-        }
-        error("Could not locate native/elarni-domain/tests/fixtures/update_and_url_checks.json")
-    }
-
     private fun resolveFixtureUrl(item: JSONObject): String {
         val spec = item.optJSONObject("urlSpec")
         return if (spec != null) {
@@ -232,7 +222,7 @@ class UpdateCheckTest {
     }
 
     @Test fun sharedFixturePolicyAndUrlCasesReplayAgainstAndroidValidators() {
-        val fixture = loadSharedUpdateFixture()
+        val fixture = fixture("update_and_url_checks.json")
         val policy = fixture.getJSONObject("policy")
         assertEquals(policy.getLong("checkIntervalSeconds") * 1000L, UpdateCheck.CHECK_INTERVAL_MS)
         assertEquals(policy.getLong("retryIntervalSeconds") * 1000L, UpdateCheck.RETRY_INTERVAL_MS)
@@ -300,7 +290,7 @@ class UpdateCheckTest {
     }
 
     @Test fun sharedFixtureUpdateScheduleCasesReplayAgainstUpdateCheck() = runBlocking {
-        val fixture = loadSharedUpdateFixture()
+        val fixture = fixture("update_and_url_checks.json")
         val cases = fixture.getJSONArray("updateScheduleCases")
         assertTrue(cases.length() > 0)
 

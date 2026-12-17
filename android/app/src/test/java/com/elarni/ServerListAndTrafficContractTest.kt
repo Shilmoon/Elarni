@@ -4,17 +4,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
-import java.io.File
 
 class ServerListAndTrafficContractTest {
     private val clock = 1_700_000_000.0
 
-    private fun loadFixture(): JSONObject {
-        val file = generateSequence(File(System.getProperty("user.dir") ?: ".").canonicalFile) { it.parentFile }
-            .map { File(it, "test/fixtures/server_list_and_traffic.json") }
-            .first { it.isFile }
-        return JSONObject(file.readText())
-    }
+    private fun loadFixture() = JSONObject(repoFile("test/fixtures/server_list_and_traffic.json").readText())
 
     private fun fnv1a32(ids: List<String>): String {
         var hash = 0x811c9dc5L

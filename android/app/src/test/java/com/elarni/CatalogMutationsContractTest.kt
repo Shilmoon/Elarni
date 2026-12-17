@@ -4,47 +4,18 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
-import java.io.File
 
-/** JNI-free JVM contract tests for Rust `catalogMutation` v1 fixture replay, strict `schemaVersion == 1`
+/** JVM contract tests for Rust `catalogMutation` v1 fixture replay, strict `schemaVersion == 1`
  *  decoding, `Catalog` mutation delegation, and cancelled/stale-revision refresh guards. */
 class CatalogMutationsContractTest {
-    private fun loadFixture(): JSONObject {
-        var dir: File? = File(System.getProperty("user.dir") ?: ".").absoluteFile
-        while (dir != null) {
-            val candidate = File(dir, "native/elarni-domain/tests/fixtures/catalog_mutations.json")
-            if (candidate.isFile) return JSONObject(candidate.readText())
-            dir = dir.parentFile
-        }
-        fail("Could not locate native/elarni-domain/tests/fixtures/catalog_mutations.json from ${System.getProperty("user.dir")}")
-        error("unreachable")
-    }
-
-    private fun fixtureDomain(): (String, JSONObject) -> JSONObject {
-        val cases = loadFixture().objects("cases")
-        val byPayload = HashMap<String, JSONObject>(cases.size)
-        cases.forEach { entry ->
-            byPayload[Catalog.canonical(entry.getJSONObject("payload"))] = entry.getJSONObject("response")
-        }
-        return { op, payload ->
-            assertEquals("catalogMutation", op)
-            val key = Catalog.canonical(payload)
-            byPayload[key]?.copy() ?: when {
-                payload.string("op") == "refreshPlan" && payload.string("outcome") == "cancelled" ->
-                    obj("schemaVersion" to 1, "action" to "discardCancelled", "apply" to false)
-                payload.string("op") == "refreshPlan" &&
-                    (payload.string("outcome") == "staleRevision" || payload.optLong("expectedRevision") != payload.optLong("currentRevision")) ->
-                    obj("schemaVersion" to 1, "action" to "discardStale", "apply" to false)
-                else -> fail("Unexpected payload not in golden fixture: $payload").let { error("unreachable") }
-            }
-        }
-    }
+    /** The real library for the requests of the golden fixture only. */
+    private fun fixtureDomain() = FixtureRequests("catalogMutation", fixture("catalog_mutations.json").objects("cases")).domain
 
     private fun jsonStringMap(obj: JSONObject): Map<String, String> =
         obj.keys().asSequence().associateWith { obj.getString(it) }
 
     @Test fun allGoldenCatalogMutationsFixtureCasesDecodeStrictlyWithSchemaVersion1() {
-        val fixture = loadFixture()
+        val fixture = fixture("catalog_mutations.json")
         assertEquals(1, fixture.getInt("schemaVersion"))
         val cases = fixture.objects("cases")
         assertTrue("Expected at least 40 golden cases, got ${cases.size}", cases.size >= 40)
@@ -375,7 +346,6 @@ class CatalogMutationsContractTest {
     }
 
     @Test fun reconcileSelectionWithRemovedSourcePreservesUnrelatedMissingPerAppTargets() {
-        val domain = fixtureDomain()
         val catalog = Catalog(
             obj(
                 "version" to 1,
@@ -396,7 +366,7 @@ class CatalogMutationsContractTest {
                     ),
                 ),
             ),
-            domain = domain,
+            domain = fixtureDomain(),
         )
         catalog.reconcileSelection(removedSourceId = "s2", applyPerAppTargets = true)
         val targets = catalog.data.mapObject("settings").getJSONObject("perAppTargets")
@@ -406,7 +376,6 @@ class CatalogMutationsContractTest {
     }
 
     @Test fun cancelledOrStaleRevisionRefreshNeverReplacesNewerCatalogOrDiscardsLastUsableServer() {
-        val domain = fixtureDomain()
         val catalog = Catalog(
             obj(
                 "version" to 1,
@@ -435,7 +404,6 @@ class CatalogMutationsContractTest {
                     ),
                 ),
             ),
-            domain = domain,
         )
         val before = Catalog.canonical(catalog.data)
 
@@ -446,7 +414,6 @@ class CatalogMutationsContractTest {
                 currentGeneration = 2L,
                 expectedRevision = 5L,
                 currentRevision = 5L,
-                domain = domain,
             )
             null
         } catch (err: AppFailure) {
@@ -461,7 +428,6 @@ class CatalogMutationsContractTest {
                 currentGeneration = 2L,
                 expectedRevision = 5L,
                 currentRevision = 6L,
-                domain = domain,
             )
             null
         } catch (err: AppFailure) {
@@ -493,7 +459,7 @@ class CatalogMutationsContractTest {
             currentGeneration = 2L,
             expectedRevision = 6L,
             currentRevision = 6L,
-            domain = domain,
+            domain = fixtureDomain(),
         )
     }
 }

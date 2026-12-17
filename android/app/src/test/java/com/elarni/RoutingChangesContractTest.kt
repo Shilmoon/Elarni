@@ -4,7 +4,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
-import java.io.File
 
 /**
  * Pure-JVM (100% JNI-free) contract test replaying all 34 cases of the shared Rust fixture
@@ -12,9 +11,7 @@ import java.io.File
  * [RoutingChanges], and [RoutingDraft] with zero divergences.
  */
 class RoutingChangesContractTest {
-    private val fixture: JSONObject by lazy {
-        JSONObject(locateFixture().readText())
-    }
+    private val fixture: JSONObject by lazy { fixture("routing_changes.json") }
 
     private val cases: List<JSONObject> by lazy {
         val array = fixture.getJSONArray("cases")
@@ -40,16 +37,6 @@ class RoutingChangesContractTest {
 
     private fun canonicalKey(operation: String, payload: JSONObject): String =
         "$operation:${Catalog.canonical(payload)}"
-
-    private fun locateFixture(): File {
-        var dir: File? = File(System.getProperty("user.dir") ?: ".").absoluteFile
-        while (dir != null) {
-            val candidate = File(dir, "native/elarni-domain/tests/fixtures/routing_changes.json")
-            if (candidate.isFile) return candidate
-            dir = dir.parentFile
-        }
-        error("Could not locate native/elarni-domain/tests/fixtures/routing_changes.json from ${System.getProperty("user.dir")}")
-    }
 
     private fun expectedLine(change: JSONObject): String {
         val sign = change.getString("sign")

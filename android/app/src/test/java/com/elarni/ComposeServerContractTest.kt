@@ -5,15 +5,9 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 
 class ComposeServerContractTest {
-    private fun loadFixture(): JSONObject {
-        val file = generateSequence(File(System.getProperty("user.dir") ?: ".").absoluteFile) { it.parentFile }
-            .map { File(it, "Vendor/libXray/share/testdata/compose_server_cases.json") }
-            .first { it.isFile }
-        return JSONObject(file.readText())
-    }
+    private fun loadFixture() = JSONObject(repoFile("Vendor/libXray/share/testdata/compose_server_cases.json").readText())
 
     private fun JSONArray.toStringList(): List<String> = List(length()) { getString(it) }
 

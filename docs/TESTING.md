@@ -54,7 +54,7 @@ These use loopback fixtures and never change routes, DNS or adapters.
 | Dart under `lib/`, `bin/`, `test/` | `sh scripts/check-tests flutter` (builds `elarni-domain`, whose real library answers the tests; before a bare `flutter test`, run `cargo build --locked -p elarni-domain`) |
 | Swift under `macos/` (macOS only) | `sh scripts/check-tests swift`, and the iPhone build below: the iPhone app links these sources |
 | Swift under `ios/` (macOS only) | `sh scripts/check-ios --build` compiles the app, its extensions and its tests; a simulator runs them (below) |
-| Kotlin logic under `android/` (needs the Android SDK and native build) | `android/gradlew -p android :app:testDebugUnitTest` |
+| Kotlin logic under `android/` (needs the Android SDK and native build) | `android/gradlew -p android :app:testDebugUnitTest` (the tests ask the real `elarni-domain` library: `python3 scripts/build-android-native` builds it for this machine too, `--host` only that) |
 | Tooling in `scripts/` | `python -m unittest discover -s scripts -p '*_test.py'` |
 | Windows local proxy | `python scripts/check-windows` |
 | Everything CI runs on this OS | `python scripts/check-changed --all` |

@@ -6,75 +6,17 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 
 class CatalogScheduleTest {
     companion object {
         private val fixtureCases: List<JSONObject> by lazy {
-            val file = listOf(
-                File("../../native/elarni-domain/tests/fixtures/managed_refresh_schedule.json"),
-                File("native/elarni-domain/tests/fixtures/managed_refresh_schedule.json"),
-            ).firstOrNull(File::isFile) ?: error("managed_refresh_schedule.json not found")
-            JSONObject(file.readText()).objects("cases")
-        }
-
-        private val fixtureByKey: Map<String, JSONObject> by lazy {
-            fixtureCases.associate { entry ->
-                canonicalKey(entry.getJSONObject("payload")) to entry.getJSONObject("response")
-            }
-        }
-
-        private fun canonicalKey(value: Any?): String = when (value) {
-            null, JSONObject.NULL -> "null"
-            is JSONObject -> value.keys().asSequence().sorted().joinToString(",", "{", "}") {
-                "${JSONObject.quote(it)}:${canonicalKey(value.get(it))}"
-            }
-            is JSONArray -> (0 until value.length()).joinToString(",", "[", "]") { canonicalKey(value.get(it)) }
-            is Number -> value.toDouble().toString()
-            is String -> JSONObject.quote(value)
-            else -> value.toString()
-        }
-
-        internal fun fixtureDomain(hits: MutableSet<String>? = null): (String, JSONObject) -> JSONObject = { op, payload ->
-            assertEquals("managedRefreshSchedule", op)
-            val key = canonicalKey(payload)
-            hits?.add(key)
-            fixtureByKey[key]?.copy() ?: error("Unexpected managedRefreshSchedule payload: $payload")
-        }
-
-        /** Stand-in for CatalogTest cases using arbitrary test timestamps; scheduling rules are pinned in the fixture test below. */
-        internal fun standInDomain(): (String, JSONObject) -> JSONObject = { op, payload ->
-            assertEquals("managedRefreshSchedule", op)
-            when (val step = payload.getString("op")) {
-                "retryDelay" -> fixtureDomain()(op, payload)
-                "clockCheck" -> {
-                    val at = if (payload.isNull("at")) null else payload.getDouble("at")
-                    val now = payload.getDouble("now"); val longest = payload.getDouble("longest")
-                    val clamped = at != null && at > now + longest + 3600.0
-                    obj("schemaVersion" to 1, "due" to (at != null && (at <= now || clamped)), "effectiveAt" to if (clamped) now else at)
-                }
-                "approvalWait" -> {
-                    val now = payload.getDouble("now"); val base = now + minOf(7200.0, payload.optDouble("interval", 86400.0))
-                    val existing = if (payload.isNull("existingAt")) null else payload.getDouble("existingAt")
-                    obj("schemaVersion" to 1, "retryAt" to if (existing != null && existing > base) existing else base)
-                }
-                "managedOutcome" -> {
-                    val now = payload.getDouble("now"); val interval = payload.optDouble("interval", 86400.0)
-                    val failed = payload.getBoolean("failed"); val failures = if (failed) payload.optInt("previousFailures") + 1 else 0
-                    val delay = if (failed) fixtureDomain()(op, obj("op" to "retryDelay", "failures" to failures, "mode" to "cap")).getDouble("delay") else interval
-                    val computed = now + delay; val existing = if (payload.isNull("existingNextAt")) null else payload.getDouble("existingNextAt")
-                    val keep = payload.optBoolean("hasApprovalRequired") && existing != null && existing <= now + interval &&
-                        (payload.optBoolean("preserveExistingApproval") || existing > computed)
-                    obj("schemaVersion" to 1, "failures" to failures, "nextRefreshAt" to if (keep) existing else computed)
-                }
-                else -> error("Unexpected op: $step")
-            }
+            fixtureCases("managed_refresh_schedule.json")
         }
     }
 
-    @Test fun replaysSharedFixtureThroughCatalogHelpersWithoutJni() {
-        val hits = mutableSetOf<String>()
-        val domain = fixtureDomain(hits)
+    @Test fun replaysSharedFixtureThroughCatalogHelpers() {
+        val requests = FixtureRequests("managedRefreshSchedule", fixtureCases)
+        val domain = requests.domain
         fun source(id: String, url: String) = obj("id" to id, "url" to url, "destination" to "proxy", "matchMode" to "exact")
         for (entry in fixtureCases) {
             val name = entry.getString("name")
@@ -137,8 +79,8 @@ class CatalogScheduleTest {
             val p = entry.getJSONObject("payload"); val op = p.getString("op")
             val hostManagedOutcome = op == "managedOutcome" && !(p.getBoolean("hasApprovalRequired") && !p.getBoolean("failed"))
             val covered = op == "clockCheck" || hostManagedOutcome || (op == "retryDelay" && p.optString("mode") == "cap") || (op == "approvalWait" && p.has("interval"))
-            if (covered) assertTrue("Missed fixture case: ${entry.getString("name")}", canonicalKey(p) in hits)
+            if (covered) assertTrue("Missed fixture case: ${entry.getString("name")}", requestKey(p) in requests.sent)
         }
-        assertFalse("Fixture must not be empty", hits.isEmpty())
+        assertFalse("Fixture must not be empty", requests.sent.isEmpty())
     }
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the checkout's Rust domain and single Go runtime for the Android app."""
+"""Build the checkout's Rust domain and single Go runtime for the Android app, and the JVM unit tests' library."""
 import argparse
 import os
 from pathlib import Path
@@ -30,13 +30,38 @@ def go_toolchain(root):
 ABIS = {'arm64-v8a': ('aarch64-linux-android', 'android/arm64'), 'x86_64': ('x86_64-linux-android', 'android/amd64')}
 
 
+def build_host(root):
+    """The JVM unit tests' JNI library: domain_jni.c over this machine's elarni-domain (android/app/build.gradle.kts).
+    Both land in one folder, which Gradle reads as the tests' input, so a changed library runs the tests again."""
+    subprocess.run(['cargo', 'build', '--locked', '-p', 'elarni-domain'], cwd=root, check=True)
+    darwin = sys.platform == 'darwin'
+    domain = f'libelarni_domain.{"dylib" if darwin else "so"}'
+    output = root / '.build/android-native/host'
+    output.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(root / os.environ.get('CARGO_TARGET_DIR', 'target') / 'debug' / domain, output)
+    if darwin:
+        subprocess.run(['install_name_tool', '-id', f'@loader_path/{domain}', str(output / domain)], check=True)
+    java = os.environ.get('JAVA_HOME') or re.search(r'java\.home = (.+)', subprocess.run(
+        ['java', '-XshowSettings:properties', '-version'], capture_output=True, text=True).stderr)[1]
+    subprocess.run([os.environ.get('CC', 'cc'), '-shared', '-fPIC', '-Wall', '-Wextra', '-Werror', '-I', 'include',
+        '-I', f'{java}/include', '-I', f'{java}/include/{"darwin" if darwin else "linux"}',
+        'android/app/src/main/cpp/domain_jni.c', '-L', str(output), '-lelarni_domain',
+        *([] if darwin else ['-Wl,--no-undefined', '-Wl,-rpath,$ORIGIN']),
+        '-o', str(output / f'libelarni_jni.{"dylib" if darwin else "so"}')], cwd=root, check=True)
+    print('JVM test library built from this checkout:', output)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--abi', choices=ABIS, default='arm64-v8a',
                         help='x86_64 only for emulators on x86_64 hosts; releases ship arm64-v8a')
-    abi = parser.parse_args().abi
-    target, gomobile_target = ABIS[abi]
+    parser.add_argument('--host', action='store_true', help="only the JVM unit tests' library for this machine")
+    arguments = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
+    if arguments.host:
+        return build_host(root)
+    abi = arguments.abi
+    target, gomobile_target = ABIS[abi]
     sdk = Path(os.environ.get('ANDROID_HOME', Path.home() / 'Library/Android/sdk'))
     ndk = sdk / 'ndk/28.2.13676358'
     host = 'darwin-x86_64' if sys.platform == 'darwin' else 'linux-x86_64'
@@ -79,6 +104,7 @@ def main():
         'android/app/src/main/cpp/domain_jni.c', '-L', str(libraries), '-lelarni_domain',
         '-Wl,--no-undefined', '-Wl,-z,max-page-size=16384', '-o', str(libraries / 'libelarni_jni.so')])
     print(f'Android native libraries ({abi}) built from this checkout:', output)
+    build_host(root)
 
 
 if __name__ == '__main__':

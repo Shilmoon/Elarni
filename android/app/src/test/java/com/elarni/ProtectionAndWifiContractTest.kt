@@ -7,19 +7,13 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 
 /**
  * Replays the shared cross-platform Wi-Fi trust and selection contract fixture
  * (`native/elarni-domain/tests/fixtures/protection_and_wifi.json`) purely on the JVM (zero JNI).
  */
 class ProtectionAndWifiContractTest {
-    private fun loadFixture(): JSONObject {
-        val file = generateSequence(File(System.getProperty("user.dir") ?: ".").absoluteFile) { it.parentFile }
-            .map { File(it, "native/elarni-domain/tests/fixtures/protection_and_wifi.json") }
-            .firstOrNull { it.isFile } ?: error("protection_and_wifi.json not found")
-        return JSONObject(file.readText()).also { assertEquals(1, it.getInt("schemaVersion")) }
-    }
+    private fun loadFixture() = fixture("protection_and_wifi.json").also { assertEquals(1, it.getInt("schemaVersion")) }
 
     private fun JSONArray.strings(): List<String> = (0 until length()).map { getString(it) }
 
