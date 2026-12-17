@@ -5,32 +5,11 @@ use serde_json::{Value, json};
 use crate::direct_sources::{Certainty, Source, Sources, classified};
 use crate::ffi::{
     ELARNI_STATUS_COMPILE_ERROR, ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK,
-    ELARNI_STATUS_RESPONSE_TOO_LARGE, ElarniBuffer, ElarniStatus, elarni_buffer_free,
-    elarni_handle_free, elarni_handle_new, elarni_request,
+    ELARNI_STATUS_RESPONSE_TOO_LARGE,
 };
 use crate::geodata_tests::{TempDir, networks_file};
 use crate::profile_tests::node;
-
-fn call(operation: &str, payload: &Value) -> (ElarniStatus, Value) {
-    let request =
-        json!({"schemaVersion": 1, "operation": operation, "payload": payload}).to_string();
-    let mut output = ElarniBuffer::default();
-    // The handle, the request bytes and the output buffer live for the call.
-    unsafe {
-        let handle = elarni_handle_new();
-        let status = elarni_request(handle, request.as_ptr(), request.len(), &mut output);
-        // A response too large to answer comes without a buffer.
-        let response = match output.data.is_null() {
-            true => Value::Null,
-            false => {
-                serde_json::from_slice(std::slice::from_raw_parts(output.data, output.len)).unwrap()
-            }
-        };
-        elarni_buffer_free(output);
-        elarni_handle_free(handle);
-        (status, response)
-    }
-}
+use crate::test_support::ffi;
 
 /// The compile operation [payload] is for: compileProfile with a "profile", else compileOutbound.
 fn operation(payload: &Value) -> &'static str {
@@ -44,7 +23,7 @@ fn operation(payload: &Value) -> &'static str {
 fn compiled(payload: &Value) -> Value {
     let mut payload = payload.clone();
     payload.as_object_mut().unwrap().remove("files");
-    let (status, response) = call(operation(&payload), &payload);
+    let (status, response) = ffi(operation(&payload), payload);
     assert_eq!(status, ELARNI_STATUS_OK, "{response}");
     serde_json::from_str(response["configUtf8"].as_str().unwrap()).unwrap()
 }
@@ -52,7 +31,7 @@ fn compiled(payload: &Value) -> Value {
 /// That the sources of [payload] are [expected] ("rules:certain dns:possible"), and that every
 /// rule of its config that may send Direct is classified.
 fn check(payload: &Value, expected: &str) {
-    let (status, response) = call("directSources", payload);
+    let (status, response) = ffi("directSources", payload.clone());
     assert_eq!(status, ELARNI_STATUS_OK, "{response}");
     let profile = payload.get("profile").is_some();
     for (rule, source) in classified(&compiled(payload), "elarni-", profile) {
@@ -404,20 +383,24 @@ fn what_a_compile_refuses_is_refused_alike() {
         both_kinds,
         json!("text"),
     ] {
-        let answer = call("directSources", &payload);
+        let answer = ffi("directSources", payload.clone());
         assert_ne!(answer.0, ELARNI_STATUS_OK, "{payload}");
-        assert_eq!(answer, call(operation(&payload), &payload), "{payload}");
+        assert_eq!(
+            answer,
+            ffi(operation(&payload), payload.clone()),
+            "{payload}"
+        );
         if payload.is_object() {
             let mut with_files = payload.clone();
             with_files["files"] = json!({});
-            assert_eq!(call("directSources", &with_files), answer, "{payload}");
+            assert_eq!(ffi("directSources", with_files), answer, "{payload}");
         }
     }
-    let no_apps = call("directSources", &per_app(json!({"perAppMode": "bypass"})));
+    let no_apps = ffi("directSources", per_app(json!({"perAppMode": "bypass"})));
     assert_eq!(no_apps.0, ELARNI_STATUS_COMPILE_ERROR);
     let mut bad_files = good;
     bad_files["files"] = json!({"geoip": "/x"});
-    let answer = call("directSources", &bad_files);
+    let answer = ffi("directSources", bad_files);
     assert_eq!(answer.0, ELARNI_STATUS_INVALID_ARGUMENT);
 }
 
@@ -735,8 +718,8 @@ fn a_compile_too_large_to_answer_is_refused_alike() {
     let spare = json!({"tag": "spare", "protocol": "freedom", "settings": {"note": note}});
     let payload = profile(json!({"outbounds": [vless(), spare]}), None);
     let refused = (ELARNI_STATUS_RESPONSE_TOO_LARGE, Value::Null);
-    assert_eq!(call("compileProfile", &payload), refused);
-    assert_eq!(call("directSources", &payload), refused);
+    assert_eq!(ffi("compileProfile", payload.clone()), refused);
+    assert_eq!(ffi("directSources", payload), refused);
 }
 
 /// A DNS outbound that sends on to 1.1.1.1, with [dialer] as its socket dialer.

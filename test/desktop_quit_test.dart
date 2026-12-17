@@ -18,9 +18,8 @@ import 'package:elarni/main.dart'
         showWindowForQuit;
 import 'package:elarni/system_proxy.dart';
 
-import 'support/recovery_domain.dart';
-import 'support/routing_explain_fixture.dart';
-import 'support/subscription_domain.dart';
+import 'support/live_domain.dart';
+import 'support/tun_guard_fixture.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -414,124 +413,14 @@ void main() {
       bool blockWithoutVPN = true,
       Duration helperExitGrace = const Duration(milliseconds: 120),
     }) async {
-      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-      final socksPort = probe.port;
-      await probe.close();
+      final socksPort = await freeLoopbackPort();
       ServerSocket? socksServer;
-
-      final catalog = DesktopCatalog(
-        DesktopCatalog.empty(),
-        (_, _) async => {},
-        (_, _) => {},
-      );
-      catalog.putSource({
-        'id': 'source',
-        'name': 'Provider',
-        'format': 'source',
-        'status': 'ready',
-        'nodes': [
-          {
-            'id': 'node-a',
-            'name': 'Node A',
-            'format': 'xrayProfile',
-            'configurationRevision': 'rev-a',
-            'config': {'protocol': 'vless'},
-          },
-        ],
-      });
-      catalog.data['selectedNodeId'] = 'node-a';
-      final settings = catalog.settings.copyWith(
-        xrayTunEnabled: true,
-        blockWithoutVPN: blockWithoutVPN,
+      final proxy = TunGuardFixture(
         socksPort: socksPort,
-        httpInboundEnabled: false,
-      );
-      catalog.data['settings'] = settings.toMap();
-      var committed = copyCatalog(catalog.data);
-      var revision = 1;
-
-      final compiledConfig = {
-        'inbounds': [
-          {'tag': 'elarni-tun', 'protocol': 'tun', 'settings': {}},
-          {
-            'tag': 'socks-in',
-            'protocol': 'socks',
-            'listen': '127.0.0.1',
-            'port': socksPort,
-          },
-        ],
-        'outbounds': [
-          {
-            'tag': 'proxy',
-            'protocol': 'socks',
-            'settings': {
-              'servers': [
-                {'address': '127.0.0.1', 'port': 1080},
-              ],
-            },
-          },
-        ],
-      };
-
-      final proxy = DesktopProxy(
-        corePath: 'unused-core',
-        domainPath: 'unused-domain',
-        replyTimeout: const Duration(seconds: 2),
         helperExitGrace: helperExitGrace,
-        catalogIO: (method, payload) async {
-          if (method == 'loadCatalog') {
-            return {
-              'revision': '$revision',
-              'catalog': {'version': 1, 'committed': copyCatalog(committed)},
-            };
-          }
-          if (method == 'saveCatalog') {
-            committed = copyCatalog(
-              catalogMap(catalogMap(payload['catalog'])['committed']),
-            );
-            revision++;
-            return {'revision': '$revision'};
-          }
-          if (method == 'staleVPNGuard') {
-            return {'stale': staleGuard?.call() ?? false};
-          }
-          return {'revision': '$revision'};
-        },
-        platformIO: (_, _) async => {},
-        domainSync: (operation, payload) {
-          if (operation == 'routePlan') {
-            return RoutePlanFixture.shared.domain(operation, payload);
-          }
-          if (operation == 'perAppRouting') {
-            return {
-              'schemaVersion': 1,
-              'ok': true,
-              'ownPortRules': const <String>[],
-              'cleanedMode': payload['mode'],
-              'cleanedProcesses': payload['processes'],
-              'cleanedTargets': payload['targets'],
-            };
-          }
-          return settingsPlanDomain(operation, payload);
-        },
-        domainIO: (operation, payload) async {
-          if (operation == 'compileTunnel' || operation == 'compileProfile') {
-            return {'configUtf8': jsonEncode(compiledConfig)};
-          }
-          if (operation == 'profileEndpoints') {
-            return {'endpoints': <Object?>[]};
-          }
-          if (operation == 'digests') {
-            final ids = (payload['nodeIds'] as List).cast<String>();
-            final perApp =
-                ((payload['catalog'] as Map)['settings'] as Map)['perAppMode'];
-            return {for (final id in ids) id: '$id-$perApp'};
-          }
-          if (operation == 'prepareConfig') {
-            return {'config': payload['config']};
-          }
-          return {};
-        },
+        blockWithoutVPN: blockWithoutVPN,
+        stale: staleGuard,
+        domainSync: liveDomain,
         startProcess: (_) async => _FakeQuitSessionProcess(
           (request) async {
             final method = request['method'] as String;
@@ -554,7 +443,7 @@ void main() {
             'stopVPN',
           }.contains(request['method']),
         ),
-      );
+      ).proxy;
       return (
         proxy: proxy,
         socksPort: socksPort,
@@ -789,103 +678,13 @@ void main() {
         final events = <String>[];
         var stale = false;
         _FakeQuitSessionProcess? sessionProcess;
-        final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-        final socksPort = probe.port;
-        await probe.close();
+        final socksPort = await freeLoopbackPort();
         ServerSocket? socksServer;
-
-        final catalog = DesktopCatalog(
-          DesktopCatalog.empty(),
-          (_, _) async => {},
-          (_, _) => {},
-        );
-        catalog.putSource({
-          'id': 'source',
-          'name': 'Provider',
-          'format': 'source',
-          'status': 'ready',
-          'nodes': [
-            {
-              'id': 'node-a',
-              'name': 'Node A',
-              'format': 'xrayProfile',
-              'configurationRevision': 'rev-a',
-              'config': {'protocol': 'vless'},
-            },
-          ],
-        });
-        catalog.data['selectedNodeId'] = 'node-a';
-        catalog.data['settings'] = catalog.settings
-            .copyWith(
-              xrayTunEnabled: true,
-              blockWithoutVPN: true,
-              socksPort: socksPort,
-              httpInboundEnabled: false,
-            )
-            .toMap();
-        var committed = copyCatalog(catalog.data);
-        var revision = 1;
-        final compiledConfig = {
-          'inbounds': [
-            {'tag': 'elarni-tun', 'protocol': 'tun', 'settings': {}},
-            {
-              'tag': 'socks-in',
-              'protocol': 'socks',
-              'listen': '127.0.0.1',
-              'port': socksPort,
-            },
-          ],
-          'outbounds': [
-            {
-              'tag': 'proxy',
-              'protocol': 'socks',
-              'settings': {
-                'servers': [
-                  {'address': '127.0.0.1', 'port': 1080},
-                ],
-              },
-            },
-          ],
-        };
-        final proxy = DesktopProxy(
-          corePath: 'unused-core',
-          domainPath: 'unused-domain',
-          replyTimeout: const Duration(seconds: 2),
+        final proxy = TunGuardFixture(
+          socksPort: socksPort,
           helperExitGrace: const Duration(milliseconds: 120),
-          catalogIO: (method, payload) async {
-            if (method == 'loadCatalog') {
-              return {
-                'revision': '$revision',
-                'catalog': {'version': 1, 'committed': copyCatalog(committed)},
-              };
-            }
-            if (method == 'saveCatalog') {
-              committed = copyCatalog(
-                catalogMap(catalogMap(payload['catalog'])['committed']),
-              );
-              revision++;
-              return {'revision': '$revision'};
-            }
-            if (method == 'staleVPNGuard') return {'stale': stale};
-            return {'revision': '$revision'};
-          },
-          platformIO: (_, _) async => {},
-          domainIO: (operation, payload) async {
-            if (operation == 'compileTunnel' || operation == 'compileProfile') {
-              return {'configUtf8': jsonEncode(compiledConfig)};
-            }
-            if (operation == 'profileEndpoints') {
-              return {'endpoints': <Object?>[]};
-            }
-            if (operation == 'digests') {
-              final ids = (payload['nodeIds'] as List).cast<String>();
-              return {for (final id in ids) id: '$id-off'};
-            }
-            if (operation == 'prepareConfig') {
-              return {'config': payload['config']};
-            }
-            return {};
-          },
+          blockWithoutVPN: true,
+          stale: () => stale,
           startProcess: (_) async {
             late _FakeQuitSessionProcess proc;
             proc = _FakeQuitSessionProcess((request) async {
@@ -909,7 +708,7 @@ void main() {
             }, keepOpen: (req) => req['method'] == 'runVPN');
             return proc;
           },
-        );
+        ).proxy;
         addTearDown(() => socksServer?.close());
 
         await proxy.request('connect');
@@ -1101,29 +900,7 @@ void main() {
           return {'revision': '$revision'};
         },
         platformIO: (_, _) async => {},
-        domainSync: (operation, payload) {
-          if (operation == 'settingsPlan') {
-            return settingsPlanDomain(operation, payload);
-          }
-          if (operation == 'routePlan') {
-            return routePlanTestDomain(payload);
-          }
-          if (operation == 'recoveryLifecycle' ||
-              operation == 'recoveryDecision') {
-            return recoveryTestDomain(operation, payload);
-          }
-          if (operation == 'perAppRouting') {
-            return {
-              'schemaVersion': 1,
-              'ok': true,
-              'ownPortRules': const <String>[],
-              'cleanedMode': payload['mode'],
-              'cleanedProcesses': payload['processes'],
-              'cleanedTargets': payload['targets'],
-            };
-          }
-          throw StateError('unexpected sync domain op: $operation');
-        },
+        domainSync: liveDomain,
         domainIO: (operation, payload) async {
           if (operation == 'compileTunnel' || operation == 'compileProfile') {
             return {

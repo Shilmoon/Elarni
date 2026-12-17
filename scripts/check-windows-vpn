@@ -396,6 +396,8 @@ try:
             flutter = str(flutter) if flutter.is_file() else shutil.which('flutter')
             if not flutter:
                 raise SystemExit('Flutter is required for the per-app case.')
+            # flutter test does not write lib/l10n/app_localizations*.dart from the .arb files.
+            subprocess.run([flutter, 'gen-l10n'], cwd=root, check=True)
             subprocess.run([flutter, 'test', 'test/windows_vpn_features.dart'], cwd=root, check=True)
             wait_clean(session_adapter)
             print('per-app: per-app TCP/UDP routing, repair and cleanup passed', flush=True)

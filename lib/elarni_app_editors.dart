@@ -611,25 +611,11 @@ extension _HomeEditors on _ElarniHomeState {
     }
   }
 
-  Future<bool> _confirmICMP() async =>
-      await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: Text(l10n.runIcmpTestQuestion),
-          content: Text(l10n.icmpDisconnectsTunnel),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: Text(l10n.cancel),
-            ),
-            ElarniDangerButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: Text(l10n.continueAction),
-            ),
-          ],
-        ),
-      ) ??
-      false;
+  Future<bool> _confirmICMP() => _confirm(
+    l10n.runIcmpTestQuestion,
+    Text(l10n.icmpDisconnectsTunnel),
+    l10n.continueAction,
+  );
 
   /// Edits the included or excluded routes; Save saves the list alone, on the
   /// route checkboxes as saved: ones flipped stay in the save bar. A list the
@@ -1657,29 +1643,37 @@ extension _HomeEditors on _ElarniHomeState {
     interval.dispose();
   }
 
-  Future<void> _renameSubscription(SubscriptionGroup group) async {
-    final controller = TextEditingController(text: group.name);
+  /// Edits [text] in one field, [label] above it, in a dialog titled [title];
+  /// [save] saves what the field holds, and a refusal shows in the dialog. A
+  /// [wide] dialog scrolls, for a field as tall as a document.
+  Future<void> _editText(
+    String title,
+    String label,
+    String text,
+    TextField Function(TextEditingController controller) field,
+    Future<bool> Function(String text) save, {
+    String? action,
+    bool wide = false,
+  }) async {
+    final controller = TextEditingController(text: text);
     String? error;
     await _showEditorDialog<void>(
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, update) => AlertDialog(
-          title: Text(l10n.renameSubscription),
+          constraints: wide
+              ? const BoxConstraints(minWidth: 280, maxWidth: 768)
+              : null,
+          title: Text(title),
+          // The label above the field leaves it no height limit of its own.
+          scrollable: wide,
           content: SizedBox(
-            width: 360,
+            width: wide ? 720 : 360,
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                ElarniField(
-                  label: l10n.name,
-                  child: TextField(
-                    controller: controller,
-                    autofocus: true,
-                    maxLength: 256,
-                    buildCounter: _noCounter,
-                  ),
-                ),
+                ElarniField(label: label, child: field(controller)),
                 if (error != null) _dialogError(context, error!),
               ],
             ),
@@ -1690,21 +1684,14 @@ extension _HomeEditors on _ElarniHomeState {
               onPressed: () async {
                 if (_busy) return;
                 if (error != null) update(() => error = null);
-                final name = controller.text;
-                final saved = await _commitEditor(
-                  context,
-                  () => _saveSubscription(
-                    () =>
-                        widget.tunnelControl.renameSubscription(group.id, name),
-                    l10n.renameFailed,
-                  ),
-                );
+                final value = controller.text;
+                final saved = await _commitEditor(context, () => save(value));
                 if (saved == false && context.mounted) {
                   final failure = _takeDialogError();
                   if (failure != null) update(() => error = failure);
                 }
               },
-              child: Text(l10n.save),
+              child: Text(action ?? l10n.save),
             ),
           ],
         ),
@@ -1713,65 +1700,42 @@ extension _HomeEditors on _ElarniHomeState {
     controller.dispose();
   }
 
-  Future<void> _renameNode(SubscriptionNode node) async {
-    final controller = TextEditingController(text: node.name);
-    String? error;
-    await _showEditorDialog<void>(
-      context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, update) => AlertDialog(
-          title: Text(l10n.renameServer),
-          content: SizedBox(
-            width: 360,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                ElarniField(
-                  label: l10n.name,
-                  child: TextField(
-                    controller: controller,
-                    autofocus: true,
-                    maxLength: 256,
-                    buildCounter: _noCounter,
-                    decoration: InputDecoration(
-                      // helperText keeps the muted helper colour in both themes.
-                      helperText: l10n.emptyUsesProviderName,
-                      helperMaxLines: 3,
-                    ),
-                  ),
-                ),
-                if (error != null) _dialogError(context, error!),
-              ],
-            ),
-          ),
-          actions: <Widget>[
-            _EditorCancelButton(saving: _editorSaving),
-            FilledButton(
-              onPressed: () async {
-                if (_busy) return;
-                if (error != null) update(() => error = null);
-                final name = controller.text;
-                final saved = await _commitEditor(
-                  context,
-                  () => _saveSubscription(
-                    () => widget.tunnelControl.renameNode(node.id, name),
-                    l10n.renameFailed,
-                  ),
-                );
-                if (saved == false && context.mounted) {
-                  final failure = _takeDialogError();
-                  if (failure != null) update(() => error = failure);
-                }
-              },
-              child: Text(l10n.save),
-            ),
-          ],
-        ),
+  Future<void> _renameSubscription(SubscriptionGroup group) => _editText(
+    l10n.renameSubscription,
+    l10n.name,
+    group.name,
+    (controller) => TextField(
+      controller: controller,
+      autofocus: true,
+      maxLength: 256,
+      buildCounter: _noCounter,
+    ),
+    (name) => _saveSubscription(
+      () => widget.tunnelControl.renameSubscription(group.id, name),
+      l10n.renameFailed,
+    ),
+  );
+
+  Future<void> _renameNode(SubscriptionNode node) => _editText(
+    l10n.renameServer,
+    l10n.name,
+    node.name,
+    (controller) => TextField(
+      controller: controller,
+      autofocus: true,
+      maxLength: 256,
+      buildCounter: _noCounter,
+      decoration: InputDecoration(
+        // helperText keeps the muted helper colour in both themes.
+        helperText: l10n.emptyUsesProviderName,
+        helperMaxLines: 3,
       ),
-    );
-    controller.dispose();
-  }
+    ),
+    (name) => _saveSubscription(
+      () => widget.tunnelControl.renameNode(node.id, name),
+      l10n.renameFailed,
+    ),
+  );
 
   Future<void> _editNodeConfig(
     SubscriptionNode node,
@@ -2000,30 +1964,16 @@ extension _HomeEditors on _ElarniHomeState {
     SubscriptionGroup group,
   ) async {
     final ids = [node.id];
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(
-          group.isLocal ? l10n.deleteServerQuestion : l10n.hideServerQuestion,
-        ),
-        scrollable: true,
-        content: _deleteQuestion(
-          group.isLocal
-              ? l10n.deleteNamedQuestion(node.name)
-              : l10n.serverStaysHidden(node.name),
-          _perAppRulesThrough(ids),
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: Text(l10n.cancel),
-          ),
-          ElarniDangerButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(group.isLocal ? l10n.delete : l10n.hide),
-          ),
-        ],
+    final confirmed = await _confirm(
+      group.isLocal ? l10n.deleteServerQuestion : l10n.hideServerQuestion,
+      _deleteQuestion(
+        group.isLocal
+            ? l10n.deleteNamedQuestion(node.name)
+            : l10n.serverStaysHidden(node.name),
+        _perAppRulesThrough(ids),
       ),
+      group.isLocal ? l10n.delete : l10n.hide,
+      scrollable: true,
     );
     if (!mounted || confirmed != true || _busy) return;
     await _deleteMovingApps(
@@ -2044,32 +1994,18 @@ extension _HomeEditors on _ElarniHomeState {
     ];
     if (ids.isEmpty) return;
     final count = l10n.serverCount(ids.length);
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(
-          group.isLocal
-              ? l10n.deleteCountQuestion(count)
-              : l10n.hideCountQuestion(count),
-        ),
-        scrollable: true,
-        content: _deleteQuestion(
-          group.isLocal
-              ? l10n.serversRemovedFrom(group.name)
-              : l10n.serversStayHidden,
-          _perAppRulesThrough(ids),
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: Text(l10n.cancel),
-          ),
-          ElarniDangerButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(group.isLocal ? l10n.delete : l10n.hide),
-          ),
-        ],
+    final confirmed = await _confirm(
+      group.isLocal
+          ? l10n.deleteCountQuestion(count)
+          : l10n.hideCountQuestion(count),
+      _deleteQuestion(
+        group.isLocal
+            ? l10n.serversRemovedFrom(group.name)
+            : l10n.serversStayHidden,
+        _perAppRulesThrough(ids),
       ),
+      group.isLocal ? l10n.delete : l10n.hide,
+      scrollable: true,
     );
     if (!mounted || confirmed != true || _busy) return;
     if (await _deleteMovingApps(
@@ -2163,22 +2099,10 @@ extension _HomeEditors on _ElarniHomeState {
   }
 
   Future<void> _resetDeviceID(SubscriptionGroup group) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(l10n.resetDeviceIdQuestion(group.name)),
-        content: Text(l10n.deviceIdResetHelp(group.name)),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: Text(l10n.cancel),
-          ),
-          ElarniDangerButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(l10n.reset),
-          ),
-        ],
-      ),
+    final confirmed = await _confirm(
+      l10n.resetDeviceIdQuestion(group.name),
+      Text(l10n.deviceIdResetHelp(group.name)),
+      l10n.reset,
     );
     if (!mounted || confirmed != true || _busy) return;
     if (await _saveSubscription(
@@ -2232,26 +2156,14 @@ extension _HomeEditors on _ElarniHomeState {
 
   Future<void> _deleteSubscription(SubscriptionGroup group) async {
     final ids = [for (final node in group.nodes) node.id];
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(l10n.deleteSubscriptionQuestion),
-        scrollable: true,
-        content: _deleteQuestion(
-          l10n.deleteSubscriptionNamedQuestion(group.name),
-          _perAppRulesThrough(ids),
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: Text(l10n.cancel),
-          ),
-          ElarniDangerButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(l10n.delete),
-          ),
-        ],
+    final confirmed = await _confirm(
+      l10n.deleteSubscriptionQuestion,
+      _deleteQuestion(
+        l10n.deleteSubscriptionNamedQuestion(group.name),
+        _perAppRulesThrough(ids),
       ),
+      l10n.delete,
+      scrollable: true,
     );
     // A tray Connect may have started while the dialog was open.
     if (!mounted || confirmed != true || _busy) return;
@@ -2272,65 +2184,24 @@ extension _HomeEditors on _ElarniHomeState {
     });
   }
 
-  Future<void> _editRouting(RoutingProfile profile) async {
+  Future<void> _editRouting(RoutingProfile profile) {
     _routingOpenEpoch++;
-    final controller = TextEditingController(text: profile.json);
-    String? error;
-    await _showEditorDialog<void>(
-      context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, update) => AlertDialog(
-          constraints: const BoxConstraints(minWidth: 280, maxWidth: 768),
-          title: Text(l10n.editNamed(profile.name)),
-          // The label above the field leaves it no height limit of its own.
-          scrollable: true,
-          content: SizedBox(
-            width: 720,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                ElarniField(
-                  label: l10n.happRoutingJson,
-                  child: TextField(
-                    controller: controller,
-                    maxLines: 22,
-                    minLines: 12,
-                    style: elarniMonoStyle.copyWith(fontSize: 13),
-                  ),
-                ),
-                if (error != null) _dialogError(context, error!),
-              ],
-            ),
-          ),
-          actions: <Widget>[
-            _EditorCancelButton(saving: _editorSaving),
-            FilledButton(
-              onPressed: () async {
-                if (_busy) return;
-                if (error != null) update(() => error = null);
-                final content = controller.text;
-                final saved = await _commitEditor(
-                  context,
-                  () => _runRouting(
-                    () => widget.tunnelControl.updateRoutingProfile(
-                      profile.id,
-                      content,
-                    ),
-                  ),
-                );
-                if (saved == false && context.mounted) {
-                  final failure = _takeDialogError();
-                  if (failure != null) update(() => error = failure);
-                }
-              },
-              child: Text(l10n.validateAndSave),
-            ),
-          ],
-        ),
+    return _editText(
+      l10n.editNamed(profile.name),
+      l10n.happRoutingJson,
+      profile.json,
+      (controller) => TextField(
+        controller: controller,
+        maxLines: 22,
+        minLines: 12,
+        style: elarniMonoStyle.copyWith(fontSize: 13),
       ),
+      (content) => _runRouting(
+        () => widget.tunnelControl.updateRoutingProfile(profile.id, content),
+      ),
+      action: l10n.validateAndSave,
+      wide: true,
     );
-    controller.dispose();
   }
 
   Future<RoutingPresetsData?> _loadRoutingPresets({required int open}) async {
@@ -2596,16 +2467,23 @@ extension _HomeEditors on _ElarniHomeState {
     }
   }
 
-  Future<bool> _confirmRouting(
+  Future<bool> _confirmRouting(String title, String message, String action) =>
+      _confirm(title, Text(message), action);
+
+  /// Asks [title] over [content], with Cancel and the red [action]: true when
+  /// [action] was chosen.
+  Future<bool> _confirm(
     String title,
-    String message,
-    String action,
-  ) async =>
+    Widget content,
+    String action, {
+    bool scrollable = false,
+  }) async =>
       await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
           title: Text(title),
-          content: Text(message),
+          scrollable: scrollable,
+          content: content,
           actions: <Widget>[
             TextButton(
               onPressed: () => Navigator.pop(context, false),

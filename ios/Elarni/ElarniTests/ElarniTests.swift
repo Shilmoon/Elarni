@@ -9,6 +9,13 @@ import SwiftUI
 import UserNotifications
 @testable import Elarni
 
+/// The JSON object of the shared domain fixture `native/elarni-domain/tests/fixtures/<name>`.
+func domainFixture(_ name: String) throws -> [String: Any] {
+  let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+    .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("native/elarni-domain/tests/fixtures/\(name)")
+  return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+}
+
 /// Real Swift catalog → Go importer → Rust compiler. No VPN activation.
 @MainActor
 final class ElarniTests: XCTestCase {
@@ -136,49 +143,6 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(IOSQuotaPresentation.expireSeconds(stored), 0)
   }
 
-  private final class StallingProbeFramer: NWProtocolFramerImplementation {
-    static let definition = NWProtocolFramer.Definition(implementation: StallingProbeFramer.self)
-    static var label: String { "ElarniIOSStallingProbeFramer" }
-    required init(framer: NWProtocolFramer.Instance) {}
-    func start(framer: NWProtocolFramer.Instance) -> NWProtocolFramer.StartResult { .willMarkReady }
-    func handleInput(framer: NWProtocolFramer.Instance) -> Int { 0 }
-    func handleOutput(framer: NWProtocolFramer.Instance, message: NWProtocolFramer.Message, messageLength: Int, isComplete: Bool) {}
-    func wakeup(framer: NWProtocolFramer.Instance) {}
-    func stop(framer: NWProtocolFramer.Instance) -> Bool { true }
-    func cleanup(framer: NWProtocolFramer.Instance) {}
-  }
-
-  func testICMPReplyCorrelationAndOddChecksum() {
-    func ipv4Reply(ihl: UInt8 = 5, version: UInt8 = 4, proto: UInt8 = UInt8(IPPROTO_ICMP), type: UInt8 = 0, code: UInt8 = 0,
-                   id: UInt16 = 0x1234, seq: UInt16 = 7, payload: [UInt8] = [1, 2, 3], badSum: Bool = false, trailing: [UInt8] = []) -> [UInt8] {
-      var ip = [UInt8](repeating: 0, count: Int(ihl) * 4); ip[0] = (version << 4) | (ihl & 0x0f); ip[9] = proto
-      var icmp: [UInt8] = [type, code, 0, 0, UInt8(id >> 8), UInt8(id & 0xff), UInt8(seq >> 8), UInt8(seq & 0xff)] + payload + trailing
-      let sum = DarwinNetworkProbe.checksum(icmp); icmp[2] = UInt8(sum >> 8); icmp[3] = UInt8(sum & 0xff)
-      if badSum { icmp[2] ^= 0xff }
-      return ip + icmp
-    }
-    let reply: [UInt8] = [129, 0, 0, 0, 0x12, 0x34, 0, 7, 1, 2, 3]
-    XCTAssertTrue(DarwinNetworkProbe.matches(reply, family: AF_INET6, identifier: 0x1234, sequence: 7, payload: [1, 2, 3]))
-    for bad in [[128, 0, 0, 0, 0x12, 0x34, 0, 7, 1, 2, 3], [129, 1, 0, 0, 0x12, 0x34, 0, 7, 1, 2, 3],
-                [129, 0, 0, 0, 0x12, 0x35, 0, 7, 1, 2, 3], [129, 0, 0, 0, 0x12, 0x34, 0, 8, 1, 2, 3],
-                [129, 0, 0, 0, 0x12, 0x34, 0, 7, 1, 2, 4], reply + [0], Array(reply.dropLast())] as [[UInt8]] {
-      XCTAssertFalse(DarwinNetworkProbe.matches(bad, family: AF_INET6, identifier: 0x1234, sequence: 7, payload: [1, 2, 3]))
-    }
-    XCTAssertTrue(DarwinNetworkProbe.matches(ipv4Reply(), family: AF_INET, identifier: 0x1234, sequence: 7, payload: [1, 2, 3]))
-    XCTAssertTrue(DarwinNetworkProbe.matches(ipv4Reply(ihl: 6), family: AF_INET, identifier: 0x1234, sequence: 7, payload: [1, 2, 3]))
-    for bad in [ipv4Reply(type: 8), ipv4Reply(code: 1), ipv4Reply(id: 0x1235), ipv4Reply(seq: 8), ipv4Reply(payload: [1, 2, 4]),
-                ipv4Reply(badSum: true), ipv4Reply(trailing: [0]), Array(ipv4Reply().dropLast()), [0x45, 0]] {
-      XCTAssertFalse(DarwinNetworkProbe.matches(bad, family: AF_INET, identifier: 0x1234, sequence: 7, payload: [1, 2, 3]))
-    }
-    XCTAssertFalse(DarwinNetworkProbe.matches(ipv4Reply(), family: AF_UNSPEC, identifier: 0x1234, sequence: 7, payload: [1, 2, 3]))
-    XCTAssertEqual(DarwinNetworkProbe.checksum([0x00, 0x01, 0xf2, 0x03, 0xf4]), 0x19fa)
-    for payload in [[UInt8]([1, 2, 3, 4]), [UInt8]([1, 2, 3, 4, 5])] {
-      var pkt: [UInt8] = [8, 0, 0, 0, 0x12, 0x34, 0, 7] + payload
-      let sum = DarwinNetworkProbe.checksum(pkt); pkt[2] = UInt8(sum >> 8); pkt[3] = UInt8(sum & 0xff)
-      XCTAssertEqual(DarwinNetworkProbe.checksum(pkt), 0)
-    }
-  }
-
   func testNativeICMPLoopbackBothFamilies() async throws {
     let v4 = try await DarwinNetworkProbe.icmp(host: "127.0.0.1", timeout: 3, preference: "ipv4", minimumMilliseconds: 0)
     let v6 = try await DarwinNetworkProbe.icmp(host: "::1", timeout: 3, preference: "ipv6", minimumMilliseconds: 0)
@@ -213,92 +177,6 @@ final class ElarniTests: XCTestCase {
     } catch is CancellationError {
       XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - cancelStart, 1.5)
     }
-  }
-
-  func testDarwinNetworkProbeTCPFreePortTimeoutAndCancellation() async throws {
-    let port = try DarwinNetworkProbe.freePort()
-    XCTAssertTrue((1...65_535).contains(port))
-    let listener = socket(AF_INET, SOCK_STREAM, 0); XCTAssertGreaterThanOrEqual(listener, 0); defer { Darwin.close(listener) }
-    var one: Int32 = 1; _ = setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
-    var addr = sockaddr_in()
-    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); addr.sin_family = sa_family_t(AF_INET)
-    addr.sin_addr.s_addr = inet_addr("127.0.0.1"); addr.sin_port = UInt16(port).bigEndian
-    XCTAssertTrue(withUnsafePointer(to: &addr) {
-      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(listener, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0 }
-    })
-    XCTAssertEqual(listen(listener, 8), 0)
-    let ms = try await DarwinNetworkProbe.tcp(host: "127.0.0.1", port: UInt16(port), timeout: 2, preference: "ipv4", prohibitedInterfaceTypes: [])
-    XCTAssertGreaterThanOrEqual(ms, 0)
-    do { _ = try await DarwinNetworkProbe.tcp(host: "127.0.0.1", port: 0, timeout: 1, preference: "ipv4"); XCTFail("port 0") }
-    catch DarwinNetworkProbe.Failure.invalidPort {}
-    let closedPort = try DarwinNetworkProbe.freePort()
-    do { _ = try await DarwinNetworkProbe.tcp(host: "127.0.0.1", port: UInt16(closedPort), timeout: 2, preference: "ipv4"); XCTFail("closed port") }
-    catch DarwinNetworkProbe.Failure.unavailable {}
-    func stalledConn() -> NWConnection {
-      let params = NWParameters.tcp
-      params.defaultProtocolStack.applicationProtocols.insert(NWProtocolFramer.Options(definition: StallingProbeFramer.definition), at: 0)
-      return NWConnection(host: .init("127.0.0.1"), port: NWEndpoint.Port(rawValue: UInt16(port))!, using: params)
-    }
-    do { _ = try await DarwinNetworkProbe.runTCP(connection: stalledConn(), timeout: .milliseconds(120)); XCTFail("timeout") }
-    catch DarwinNetworkProbe.Failure.timedOut {}
-    let cancelTask = Task { try await DarwinNetworkProbe.runTCP(connection: stalledConn(), timeout: .seconds(10)) }
-    try await Task.sleep(for: .milliseconds(50)); cancelTask.cancel()
-    do { _ = try await cancelTask.value; XCTFail("cancel") } catch is CancellationError {}
-  }
-
-  func testProbeScheduleContractFixture() throws {
-    var cursor = URL(fileURLWithPath: #filePath).deletingLastPathComponent(); var fixtureURL: URL?
-    for _ in 0..<8 {
-      let candidate = cursor.appendingPathComponent("native/elarni-domain/tests/fixtures/probe_schedule.json")
-      if FileManager.default.fileExists(atPath: candidate.path) { fixtureURL = candidate; break }
-      cursor.deleteLastPathComponent()
-    }
-    let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: try XCTUnwrap(fixtureURL))) as? [String: Any])
-    XCTAssertEqual(root["schemaVersion"] as? Int, 1)
-    var spacingChecked = 0, lanesChecked = 0, budgetChecked = 0, deadlineChecked = 0
-    for testCase in try XCTUnwrap(root["scheduleCases"] as? [[String: Any]]) {
-      let name = testCase["name"] as? String ?? "unnamed"
-      switch testCase["kind"] as? String {
-      case "spacing":
-        spacingChecked += 1; let starts = ProbeStartSpacing()
-        for (idx, step) in (testCase["steps"] as? [[String: Any]] ?? []).enumerated() {
-          let now = Double((step["nowMs"] as? NSNumber)?.intValue ?? 0) / 1000.0, keys = Set(step["keys"] as? [String] ?? [])
-          if step["op"] as? String == "check" {
-            let earliest = starts.earliestStart(keys)
-            let actual = earliest.isFinite ? max(0, Int(((earliest - now) * 1000.0).rounded())) : 0
-            XCTAssertEqual(actual, (step["expectDelayMs"] as? NSNumber)?.intValue, "\(name) step \(idx)")
-          } else { starts.started(keys, at: now) }
-        }
-      case "lanes":
-        lanesChecked += 1; let starts = ProbeStartSpacing()
-        let items = (testCase["items"] as? [[String: Any]] ?? []).map { (id: $0["id"] as? String ?? "", keys: Set($0["keys"] as? [String] ?? [])) }
-        var lanes = ProbeLanes(items, starts: starts) { $0.keys }
-        for (idx, step) in (testCase["steps"] as? [[String: Any]] ?? []).enumerated() {
-          let now = Double((step["nowMs"] as? NSNumber)?.intValue ?? 0) / 1000.0
-          switch step["op"] as? String {
-          case "externalStart": starts.started(Set(step["keys"] as? [String] ?? []), at: now)
-          case "next": XCTAssertEqual(lanes.next(at: now)?.item.id, step["expectId"] as? String, "\(name) step \(idx)")
-          case "nextDelay":
-            let actual = lanes.nextStart().map { $0.isFinite ? max(0, Int((($0 - now) * 1000.0).rounded())) : 0 }
-            XCTAssertEqual(actual, (step["expectDelayMs"] as? NSNumber)?.intValue, "\(name) step \(idx)")
-          case "finish": lanes.finish(Set(step["keys"] as? [String] ?? []))
-          default: XCTFail("unexpected op in \(name)")
-          }
-        }
-      case "budget":
-        for e in testCase["cases"] as? [[String: Any]] ?? [] {
-          budgetChecked += 1
-          XCTAssertEqual(AutomationPolicy.probeSeconds(timeout: (e["timeout"] as? NSNumber)?.intValue ?? 0, samples: (e["samples"] as? NSNumber)?.intValue ?? 0), Double((e["expectSeconds"] as? NSNumber)?.intValue ?? 0))
-        }
-      case "deadline":
-        for e in testCase["cases"] as? [[String: Any]] ?? [] {
-          deadlineChecked += 1
-          XCTAssertEqual(AutomationPolicy.probeFits(now: (e["nowSec"] as? NSNumber)?.doubleValue ?? 0, deadline: (e["deadlineSec"] as? NSNumber)?.doubleValue, timeout: (e["timeout"] as? NSNumber)?.intValue ?? 0, samples: (e["samples"] as? NSNumber)?.intValue ?? 0), e["fitsStrict"] as? Bool ?? false)
-        }
-      default: break
-      }
-    }
-    XCTAssertTrue(spacingChecked > 0 && lanesChecked > 0 && budgetChecked > 0 && deadlineChecked > 0)
   }
 
   // Provider labels are not geolocation. Conflicting labels must stay unknown.
@@ -483,28 +361,7 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual((restored.routing.snapshot()["assignments"] as? [String: String])?.count, 1)
   }
 
-  func testCatalogBackupContractSchemaValidationHiddenFallbackAndCrossWriterRoundTrip() async throws {
-    let validExport: [String: Any] = [
-      "schemaVersion": 1, "ok": true, "error": NSNull(),
-      "includedSourceIds": ["s1"], "excluded": [[String: Any]](), "keptRouteIds": ["r1"],
-      "keptAssignments": ["s1": "r1"], "selectedNodeId": "n1",
-    ]
-    let validRestore: [String: Any] = [
-      "schemaVersion": 1, "ok": true, "error": NSNull(),
-      "sourceIdMap": ["s1": "ns1"], "shownNodeIdMap": ["n1": "nn1"], "allNodeIdMap": ["n1": "nn1"],
-      "routeIdMap": ["r1": "nr1"], "routeProviderMap": [String: String](), "assignments": ["ns1": "nr1"],
-      "manualRoutingSourceIds": [String](), "selectedNodeId": "nn1",
-      "restoredTargetNodeIds": [String: String](), "remappedPerAppTargets": [String: String](), "movedApps": [String](),
-    ]
-    _ = try RoutingDomainDecoder.decodeCatalogBackupExportPlan(validExport)
-    _ = try RoutingDomainDecoder.decodeCatalogBackupRestorePlan(validRestore)
-    for bad: Any? in [nil, NSNull(), 0, 2, "1", true, 1.5] {
-      var badExport = validExport, badRestore = validRestore
-      if let value = bad { badExport["schemaVersion"] = value; badRestore["schemaVersion"] = value }
-      else { badExport.removeValue(forKey: "schemaVersion"); badRestore.removeValue(forKey: "schemaVersion") }
-      XCTAssertThrowsError(try RoutingDomainDecoder.decodeCatalogBackupExportPlan(badExport))
-      XCTAssertThrowsError(try RoutingDomainDecoder.decodeCatalogBackupRestorePlan(badRestore))
-    }
+  func testCatalogBackupContractHiddenFallbackAndCrossWriterRoundTrip() async throws {
     let plan = try RoutingDomainDecoder.catalogBackupRestorePlan([
       "op": "restorePlan", "routes": [], "assignments": [:], "selectedNodeId": "dev-h",
       "subscriptions": [
@@ -932,10 +789,9 @@ final class ElarniTests: XCTestCase {
     XCTAssertNil(ipv4Only.ipv6Settings)
     XCTAssertEqual(ipv4Only.dnsSettings?.servers, ["1.1.1.1"])
     XCTAssertEqual(ipv4Only.ipv4Settings?.includedRoutes?.map(\.destinationAddress), ["10.0.0.0", "198.18.0.0"])
-    XCTAssertTrue(
-      TunnelSettingsFactory.protectedExclusions(["2606:4700::/32"], routesIPv6: false, dnsServers: ["2606:4700:4700::1111"])
-        .contains("2606:4700::/32")
-    )
+    XCTAssertTrue(DomainBridge.routePlan(
+      includedRoutes: ["10.0.0.0/8"], excludedRoutes: ["1.0.0.0/8", "2606:4700::/32"], extraProtectedDNS: ["1.1.1.1", "2606:4700:4700::1111"]
+    )?.preview?.excluded.contains("2606:4700::/32") == true)
 
     // 3. keepDiscovery omits discovery routes while keeping custom included routes (without duplicating 198.18.0.0/15 under 0.0.0.0/0).
     let keepDiscovery = try TunnelSettingsFactory.make(
@@ -973,10 +829,9 @@ final class ElarniTests: XCTestCase {
     maxExclusions.excludedRoutes = (0..<64).map { "10.0.\($0).0/24" }
     maxExclusions.hideVPNIcon = true
     XCTAssertNoThrow(try maxExclusions.validate())
-    XCTAssertTrue(TunnelSettingsFactory.hasEffectiveUserRoutes(
-      included: maxExclusions.includedRoutes,
-      excluded: maxExclusions.effectiveExcludedRoutes
-    ))
+    XCTAssertTrue(DomainBridge.routePlan(
+      includedRoutes: maxExclusions.includedRoutes, excludedRoutes: maxExclusions.excludedRoutes, hideVPNIcon: true
+    )?.hasEffectiveRoutes == true)
     XCTAssertEqual(
       TunnelSettingsFactory.dnsServers(includedRoutes: maxExclusions.includedRoutes, excludedRoutes: maxExclusions.effectiveExcludedRoutes),
       ["198.18.0.1", "2001:2::1"]
@@ -1036,10 +891,10 @@ final class ElarniTests: XCTestCase {
     XCTAssertThrowsError(try strictZero.validate())
 
     // 2. Legacy IPv4-mapped IPv6 routes (dotted and hexadecimal) load intact for correction, preserve protection, and refuse start/save until fixed.
-    XCTAssertTrue(TunnelSettingsFactory.isLegacyMappedIPv6CIDR("::ffff:192.0.2.1/128"))
-    XCTAssertTrue(TunnelSettingsFactory.isLegacyMappedIPv6CIDR("::ffff:c000:201/128"))
-    XCTAssertFalse(TunnelSettingsFactory.isLegacyMappedIPv6CIDR(":::::192.0.2.1/128"))
-    XCTAssertFalse(TunnelSettingsFactory.isLegacyMappedIPv6CIDR("2001:db8::1/128"))
+    XCTAssertTrue(DomainBridge.isLegacyMappedIPv6CIDR("::ffff:192.0.2.1/128"))
+    XCTAssertTrue(DomainBridge.isLegacyMappedIPv6CIDR("::ffff:c000:201/128"))
+    XCTAssertFalse(DomainBridge.isLegacyMappedIPv6CIDR(":::::192.0.2.1/128"))
+    XCTAssertFalse(DomainBridge.isLegacyMappedIPv6CIDR("2001:db8::1/128"))
     var mapped = IOSTunnelSettings()
     mapped.includeAllNetworks = true
     mapped.protectOnFailure = true
@@ -1165,12 +1020,7 @@ final class ElarniTests: XCTestCase {
   }
 
   func testSettingsPlanGoldenFixtureReplayAndIOSSettingsParity() throws {
-    let fixtureURL = URL(fileURLWithPath: #filePath)
-      .deletingLastPathComponent().deletingLastPathComponent()
-      .deletingLastPathComponent().deletingLastPathComponent()
-      .appendingPathComponent("native/elarni-domain/tests/fixtures/settings_plan.json")
-    let fixtureData = try Data(contentsOf: fixtureURL)
-    let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: fixtureData) as? [String: Any])
+    let fixture = try domainFixture("settings_plan.json")
     XCTAssertEqual(fixture["schemaVersion"] as? Int, 1)
     let cases = try XCTUnwrap(fixture["cases"] as? [[String: Any]])
     XCTAssertGreaterThanOrEqual(cases.count, 50)
@@ -1261,8 +1111,8 @@ final class ElarniTests: XCTestCase {
 
     // 2. Fresh iOS install consumes injected Rust settingsPlan defaults while preserving local onDemandEnabled: true.
     let freshFixture = try makeStorageFixture(); defer { freshFixture.cleanup() }
-    defer { IOSTunnelSettings.domainPlan = nil }
-    IOSTunnelSettings.domainPlan = { payload in
+    defer { SettingsPlanDomain.hook = nil }
+    SettingsPlanDomain.hook = { payload in
       var reply = try RoutingDomainDecoder.request("settingsPlan", payload: payload)
       if payload["op"] as? String == "defaults" {
         reply["socksPort"] = 10_999
@@ -1917,22 +1767,24 @@ final class ElarniTests: XCTestCase {
   }
 
 #if targetEnvironment(simulator)
-  func testLostBridgeRestartsProviderAtMostTwiceInTenMinutes() async throws {
-    let model = IOSAppModel()
-    await model.start()
-    let previousPrefs = model.preferences
+  /// Puts back what [lostBridgeFixture] and its test changed: the bridge-restart budget, the preferences, the tunnel.
+  private func endLostBridgeFixture(_ model: IOSAppModel, _ previousPrefs: IOSPreferences) {
+    model.resetBridgeRestarts()
+    try? model.savePreferences(previousPrefs)
+    model.vpn.allowSimulatorConnect = false
+    model.vpn.manager = nil
+  }
+
+  /// A connected fixture tunnel on the first server of `links` in the started `model`, with the kill switch off and
+  /// the bridge-restart budget reset.
+  private func lostBridgeFixture(_ model: IOSAppModel, _ links: String) async throws
+    -> (group: ServerSubscription, first: ServerNode, tunnel: FixtureTunnel, previousSettings: IOSTunnelSettings, noKillSwitch: IOSTunnelSettings) {
     let previousSettings = model.settings
     model.resetBridgeRestarts()
-    defer {
-      model.resetBridgeRestarts()
-      try? model.savePreferences(previousPrefs)
-      model.vpn.allowSimulatorConnect = false
-      model.vpn.manager = nil
-    }
     var noKillSwitch = previousSettings
     noKillSwitch.includeAllNetworks = false
     if noKillSwitch != model.settings { try await model.saveSettings(noKillSwitch) }
-    let group = try await importLocal(model, "socks://127.0.0.1:1080#Bridge%20A")
+    let group = try await importLocal(model, links)
     let first = try XCTUnwrap(group.nodes.first)
     try await model.select(first)
     let tunnel = FixtureTunnel(plan: try await model.makePlan(nodeID: first.id))
@@ -1941,6 +1793,15 @@ final class ElarniTests: XCTestCase {
     // Establish connected intent without triggering iOS's interactive notification-permission prompt.
     let established = await model.perform(intent: .connected) { try await model.vpn.refreshProvider() }
     XCTAssertTrue(established)
+    return (group, first, tunnel, previousSettings, noKillSwitch)
+  }
+
+  func testLostBridgeRestartsProviderAtMostTwiceInTenMinutes() async throws {
+    let model = IOSAppModel()
+    await model.start()
+    let previousPrefs = model.preferences
+    defer { endLostBridgeFixture(model, previousPrefs) }
+    let (group, first, tunnel, previousSettings, noKillSwitch) = try await lostBridgeFixture(model, "socks://127.0.0.1:1080#Bridge%20A")
     XCTAssertTrue(model.vpn.providerReady)
 
     func loseBridge() async throws {
@@ -2030,26 +1891,10 @@ final class ElarniTests: XCTestCase {
     let model = IOSAppModel()
     await model.start()
     let previousPrefs = model.preferences
-    let previousSettings = model.settings
-    model.resetBridgeRestarts()
-    defer {
-      model.resetBridgeRestarts()
-      try? model.savePreferences(previousPrefs)
-      model.vpn.allowSimulatorConnect = false
-      model.vpn.manager = nil
-    }
-    var noKillSwitch = previousSettings
-    noKillSwitch.includeAllNetworks = false
-    if noKillSwitch != model.settings { try await model.saveSettings(noKillSwitch) }
-    let group = try await importLocal(model, "socks://127.0.0.1:1080#Bridge%20First\nsocks://127.0.0.1:1081#Bridge%20Second")
-    let first = try XCTUnwrap(group.nodes.first), second = try XCTUnwrap(group.nodes.last)
-    try await model.select(first)
-    let firstPlan = try await model.makePlan(nodeID: first.id)
-    let tunnel = FixtureTunnel(plan: firstPlan)
-    model.vpn.manager = tunnel
-    model.vpn.allowSimulatorConnect = true
-    let established = await model.perform(intent: .connected) { try await model.vpn.refreshProvider() }
-    XCTAssertTrue(established)
+    defer { endLostBridgeFixture(model, previousPrefs) }
+    let (group, first, tunnel, previousSettings, noKillSwitch) = try await lostBridgeFixture(model,
+      "socks://127.0.0.1:1080#Bridge%20First\nsocks://127.0.0.1:1081#Bridge%20Second")
+    let second = try XCTUnwrap(group.nodes.last)
 
     // 1. Manual select interrupted by bridge loss recovers via full provider restart to the intended plan.
     tunnel.session.switchBridgeLost = true
@@ -2632,15 +2477,14 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(model.settings, changed)
   }
 
-  // #6: Crashed core (reasserting + protectedFailure, !bridgeLost) live-restarts up to 2x/10m when Recovery is off
-  // (including under Kill Switch), skips quarantined/bridgeLost/reconciliation/Recovery-on, and connect() recovers it.
-  func testStoppedCoreLiveRestartsWithinBudgetAndConnectRecoversFailedProvider() async throws {
-    let model = IOSAppModel()
+  /// A Strict fixture tunnel with On Demand on one imported server, Recovery off and a fresh core-restart budget
+  /// timed by `now`; returns a step that crashes its core (reasserting, protectedFailure, bridge intact).
+  private func crashedCoreFixture(_ model: IOSAppModel, _ name: String, now: @escaping () -> Double) async throws
+    -> (group: ServerSubscription, node: ServerNode, tunnel: FixtureTunnel, crashCore: () async throws -> Void) {
     await model.start(); restoreSavedState(of: model)
     let originalSettings = model.settings, originalPrefs = model.preferences
-    var clock = 1_000.0
-    model.coreRestartNow = { clock }; model.coreRestarts = CoreRestartBudget()
-    let group = try await importLocal(model, "socks://127.0.0.1:1080#CoreRestart%20Node")
+    model.coreRestartNow = now; model.coreRestarts = CoreRestartBudget()
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#\(name)%20Node")
     let node = try XCTUnwrap(group.nodes.first)
     try await model.select(node)
     var strict = originalSettings; strict.includeAllNetworks = true; strict.onDemandEnabled = true
@@ -2656,11 +2500,18 @@ final class ElarniTests: XCTestCase {
       if model.settings != originalSettings { try? await model.saveSettings(originalSettings) }
       try? await model.delete(group)
     }
-
-    func crashCore() async throws {
+    return (group, node, tunnel, {
       tunnel.session.fixtureStatus = .reasserting; tunnel.session.providerState = "protectedFailure"; tunnel.session.bridgeLost = false
       try await model.vpn.refreshProvider(); XCTAssertTrue(model.vpn.failed)
-    }
+    })
+  }
+
+  // #6: Crashed core (reasserting + protectedFailure, !bridgeLost) live-restarts up to 2x/10m when Recovery is off
+  // (including under Kill Switch), skips quarantined/bridgeLost/reconciliation/Recovery-on, and connect() recovers it.
+  func testStoppedCoreLiveRestartsWithinBudgetAndConnectRecoversFailedProvider() async throws {
+    let model = IOSAppModel()
+    var clock = 1_000.0
+    let (group, node, tunnel, crashCore) = try await crashedCoreFixture(model, "CoreRestart") { clock }
     let stopsBefore = tunnel.session.stops, switchesBefore = tunnel.session.switches
 
     // 1st and 2nd crashes within 10m live-restart via switchPlan under Kill Switch with 0 stops.
@@ -4320,13 +4171,7 @@ final class ElarniTests: XCTestCase {
 
   // Routing presets and Custom DNS defaults match both the Rust golden fixture and the live FFI operation.
   func testRoutingPresetsMatchDomainFixtureAndLiveFFI() throws {
-    let repoRoot = URL(fileURLWithPath: #filePath)
-      .deletingLastPathComponent()
-      .deletingLastPathComponent()
-      .deletingLastPathComponent()
-      .deletingLastPathComponent()
-    let fixtureURL = repoRoot.appendingPathComponent("native/elarni-domain/tests/fixtures/routing_presets.json")
-    let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: fixtureURL)) as? [String: Any])
+    let fixture = try domainFixture("routing_presets.json")
     let live = try RoutingDomainDecoder.request("routingPresets", payload: [:])
     XCTAssertEqual(
       try JSONSerialization.data(withJSONObject: live, options: [.sortedKeys]),
@@ -4714,16 +4559,7 @@ final class ElarniTests: XCTestCase {
   }
 
   func testProtectionAndWifiContractFixture() async throws {
-    var cursor = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-    var fixtureURL: URL?
-    for _ in 0..<8 {
-      let candidate = cursor.appendingPathComponent("native/elarni-domain/tests/fixtures/protection_and_wifi.json")
-      if FileManager.default.fileExists(atPath: candidate.path) { fixtureURL = candidate; break }
-      cursor.deleteLastPathComponent()
-    }
-    let root = try XCTUnwrap(
-      JSONSerialization.jsonObject(with: Data(contentsOf: try XCTUnwrap(fixtureURL))) as? [String: Any]
-    )
+    let root = try domainFixture("protection_and_wifi.json")
     XCTAssertEqual(root["schemaVersion"] as? Int, 1)
 
     func parseLevel(_ value: Any?) throws -> AppleKillSwitchLevel {
@@ -4740,23 +4576,6 @@ final class ElarniTests: XCTestCase {
       if let ssids = raw["ssidMatch"] as? [String] { rule.ssidMatch = ssids }
       return rule
     }
-    func evaluate(_ rules: [NEOnDemandRule], onWiFi: Bool, ssid: String?) -> NEOnDemandRuleAction {
-      for rule in rules {
-        let interfaceOK: Bool
-        switch rule.interfaceTypeMatch {
-        case .any: interfaceOK = true
-        case .wiFi: interfaceOK = onWiFi
-        default: interfaceOK = false
-        }
-        guard interfaceOK else { continue }
-        if let allowed = rule.ssidMatch {
-          guard onWiFi, let ssid, allowed.contains(ssid) else { continue }
-        }
-        return rule.action
-      }
-      return .ignore
-    }
-
     var killSwitchChecked = 0
     for testCase in try XCTUnwrap(root["killSwitchCases"] as? [[String: Any]]) {
       killSwitchChecked += 1
@@ -4769,8 +4588,6 @@ final class ElarniTests: XCTestCase {
       case "derive":
         let includeAll = testCase["includeAllNetworks"] as? Bool == true
         let protect = optionalBool(testCase["protectOnFailure"])
-        XCTAssertEqual(AppleKillSwitchLevel.level(includeAllNetworks: includeAll, protectOnFailure: protect), expectedLevel, name)
-        XCTAssertEqual(AppleKillSwitchLevel.retainsProtection(includeAllNetworks: includeAll, protectOnFailure: protect), expectedRetains, name)
         var settings = IOSTunnelSettings()
         settings.includeAllNetworks = includeAll
         settings.protectOnFailure = protect
@@ -4850,40 +4667,8 @@ final class ElarniTests: XCTestCase {
       XCTAssertEqual(installed.disconnectOnSleep, expectedProto["disconnectOnSleep"] as? Bool == true, name)
     }
 
-    var wifiTrustChecked = 0
-    for testCase in try XCTUnwrap(root["wifiTrustCases"] as? [[String: Any]]) {
-      wifiTrustChecked += 1
-      let name = testCase["name"] as? String ?? "unnamed"
-      let trusted = testCase["trusted"] as? [String] ?? []
-      let onWiFi = testCase["onWiFi"] as? Bool == true
-      let ssid = (testCase["ssid"] is NSNull) ? nil : testCase["ssid"] as? String
-      let expectConnect = testCase["expectConnect"] as? Bool == true
-      if onWiFi {
-        XCTAssertEqual(AppleProtectionPolicy.shouldConnectOnWiFi(ssid: ssid, trusted: trusted), expectConnect, name)
-      }
-      let rules = TunnelCommandCoordinator.untrustedWiFiRules(trusted: trusted)
-      XCTAssertEqual(evaluate(rules, onWiFi: onWiFi, ssid: ssid) == .connect, expectConnect, name)
-    }
-
-    // Exercise manual Stop + relaunch persistence through TunnelCommandCoordinator + AppleProtectionPolicy.
-    let suite = "com.elarni.ios.protection-wifi.\(UUID())"
-    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-    defer { defaults.removePersistentDomain(forName: suite) }
-    TunnelCommandCoordinator(defaults: defaults).armUntrustedWiFi()
-    let relaunchedArmed = TunnelCommandCoordinator(defaults: defaults)
-    XCTAssertTrue(AppleProtectionPolicy.isUntrustedWiFiArmed(
-      connectOnUntrustedWiFi: true, coordinatorArmed: relaunchedArmed.untrustedWiFiArmed,
-      intentConnected: relaunchedArmed.intent == .connected, recoveryEnabled: false
-    ))
-    try relaunchedArmed.persist(.disconnected)
-    let relaunchedStopped = TunnelCommandCoordinator(defaults: defaults)
-    XCTAssertFalse(AppleProtectionPolicy.isUntrustedWiFiArmed(
-      connectOnUntrustedWiFi: true, coordinatorArmed: relaunchedStopped.untrustedWiFiArmed,
-      intentConnected: relaunchedStopped.intent == .connected, recoveryEnabled: false
-    ))
     XCTAssertGreaterThanOrEqual(killSwitchChecked, 15)
     XCTAssertGreaterThanOrEqual(onDemandChecked, 15)
-    XCTAssertGreaterThanOrEqual(wifiTrustChecked, 10)
   }
 
   // The editor treats both fields as one choice: a draft back on its saved level is not dirty (nil and false alike),
@@ -5531,34 +5316,8 @@ final class ElarniTests: XCTestCase {
     let app = IOSAppModel.shared, model = IOSAppModel()
     IOSAppModel.shared = model
     defer { IOSAppModel.shared = app }
-    await model.start(); restoreSavedState(of: model)
-    let originalSettings = model.settings, originalPrefs = model.preferences
     var clock = 2_000.0
-    model.coreRestartNow = { clock }; model.coreRestarts = CoreRestartBudget()
-    let group = try await importLocal(model, "socks://127.0.0.1:1080#IntentRecover%20Node")
-    let node = try XCTUnwrap(group.nodes.first)
-    try await model.select(node)
-    var strict = originalSettings; strict.includeAllNetworks = true; strict.onDemandEnabled = true
-    if strict != model.settings { try await model.saveSettings(strict) }
-    var recoveryOff = originalPrefs; recoveryOff.automation.enabled = false
-    try model.savePreferences(recoveryOff)
-    let tunnel = try await fixtureTunnel(model, on: node)
-    (tunnel.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks = true
-    model.vpn.allowSimulatorConnect = true
-    addTeardownBlock { @MainActor in
-      model.vpn.allowSimulatorConnect = false; await model.disconnect(); model.vpn.manager = nil
-      try? model.savePreferences(originalPrefs)
-      if model.settings != originalSettings { try? await model.saveSettings(originalSettings) }
-      try? await model.delete(group)
-    }
-
-    func crashCore() async throws {
-      tunnel.session.fixtureStatus = .reasserting
-      tunnel.session.providerState = "protectedFailure"
-      tunnel.session.bridgeLost = false
-      try await model.vpn.refreshProvider()
-      XCTAssertTrue(model.vpn.failed)
-    }
+    let (_, _, tunnel, crashCore) = try await crashedCoreFixture(model, "IntentRecover") { clock }
 
     // Exhaust the 2-per-10m automatic core restart budget, leaving the 3rd crash in reasserting protectedFailure.
     try await crashCore(); await model.restartStoppedCoreIfNeeded(requireForeground: false)
@@ -6407,33 +6166,6 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(ToggleConnectionIntent.authenticationPolicy, .requiresLocalDeviceAuthentication)
   }
 
-  func testClassifyLinkActionMatchesSharedFixture() throws {
-    let fixtureURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-      .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("native/elarni-domain/tests/fixtures/link_actions.json")
-    let root = try XCTUnwrap(JSONSerialization.jsonObject(with: try Data(contentsOf: fixtureURL)) as? [String: Any])
-    let cases = try XCTUnwrap(root["cases"] as? [[String: Any]])
-    XCTAssertGreaterThanOrEqual(cases.count, 40)
-    var seenActions = Set<String>(), nonCommands = 0
-    for item in cases {
-      let name = try XCTUnwrap(item["name"] as? String)
-      XCTAssertEqual(item["operation"] as? String, "classifyLinkAction", name)
-      let link = try XCTUnwrap((item["payload"] as? [String: Any])?["link"] as? String)
-      let response = try XCTUnwrap(item["response"] as? [String: Any])
-      let expected: String? = try XCTUnwrap(response["kind"] as? String) == "action" ? try XCTUnwrap(response["action"] as? String) : nil
-      if let expected { seenActions.insert(expected) } else { nonCommands += 1 }
-      XCTAssertEqual(RoutingDomainDecoder.classifyLinkAction(link), expected, name)
-    }
-    XCTAssertEqual(seenActions, ["connect", "disconnect", "toggle", "status"])
-    XCTAssertGreaterThanOrEqual(nonCommands, 15)
-    for bad: [String: Any] in [
-      [:], ["schemaVersion": 2, "kind": "action", "action": "connect"], ["schemaVersion": true, "kind": "action", "action": "connect"],
-      ["schemaVersion": 1.0, "kind": "action", "action": "connect"], ["schemaVersion": "1", "kind": "action", "action": "connect"],
-      ["schemaVersion": 1, "kind": "other", "action": NSNull()], ["schemaVersion": 1, "kind": "action", "action": NSNull()],
-      ["schemaVersion": 1, "kind": "action", "action": "open"], ["schemaVersion": 1, "kind": "action", "action": "unknown"],
-      ["schemaVersion": 1, "kind": "nonCommand", "action": "connect"],
-    ] { XCTAssertNil(RoutingDomainDecoder.decodeLinkAction(bad), "\(bad)") }
-  }
-
   func testExternalConnectionURLsRequireConfirmation() async throws {
     let model = IOSAppModel()
     await model.start()
@@ -6866,153 +6598,17 @@ final class ElarniTests: XCTestCase {
     try offEdited.validate()
   }
 
-  func testRecoveryDecisionsFixtureReplayAndSchemaGuard() throws {
-    var dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-    var fixtureURL: URL?
-    for _ in 0..<8 {
-      let candidate = dir.appendingPathComponent("native/elarni-domain/tests/fixtures/recovery_decisions.json")
-      if FileManager.default.fileExists(atPath: candidate.path) {
-        fixtureURL = candidate
-        break
-      }
-      dir.deleteLastPathComponent()
-    }
-    let resolvedURL = try XCTUnwrap(fixtureURL, "recovery_decisions.json not found relative to \(#filePath)")
-    let raw = try Data(contentsOf: resolvedURL)
-    let doc = try XCTUnwrap(JSONSerialization.jsonObject(with: raw) as? [String: Any])
-    XCTAssertEqual(doc["schemaVersion"] as? Int, 1)
-    let cases = try XCTUnwrap(doc["cases"] as? [[String: Any]])
-    XCTAssertGreaterThanOrEqual(cases.count, 60)
-
-    var opCounts: [String: Int] = [:]
-    for entry in cases {
-      let name = entry["name"] as? String ?? "unnamed"
-      let payload = try XCTUnwrap(entry["payload"] as? [String: Any], name)
-      let expected = try XCTUnwrap(entry["response"] as? [String: Any], name)
-      let op = payload["op"] as? String ?? ""
-      opCounts[op, default: 0] += 1
-      let actual = try RecoveryDecisionBridge.call(payload)
-      XCTAssertTrue(NSDictionary(dictionary: actual).isEqual(to: expected), "\(name): got \(actual), want \(expected)")
-    }
-    for op in ["round", "observe", "recoveryOrder", "recoveryCandidates", "choose", "tcp443", "planEditor"] {
-      XCTAssertGreaterThanOrEqual(opCounts[op] ?? 0, 3, op)
-    }
-
-    for badJSON in [#"{"schemaVersion":2,"tcp443":true}"#, #"{"schemaVersion":0,"tcp443":true}"#, #"{"tcp443":true}"#] {
-      let bytes = Array(badJSON.utf8)
-      let badHooks = DomainBridge.Hooks(
-        abiVersion: { DomainBridge.expectedABIVersion },
-        handleNew: { OpaquePointer(bitPattern: 0x1000) },
-        handleFree: { _ in },
-        request: { _, _, _, out in
-          let ptr = UnsafeMutablePointer<UInt8>.allocate(capacity: max(bytes.count, 1))
-          bytes.withUnsafeBufferPointer { ptr.initialize(from: $0.baseAddress!, count: bytes.count) }
-          out = DomainBridge.OutputBuffer(data: ptr, len: bytes.count, capacity: max(bytes.count, 1))
-          return DomainBridge.okStatus
-        },
-        bufferFree: { $0.data?.deallocate() }
-      )
-      XCTAssertThrowsError(try RecoveryDecisionBridge.call(["op": "tcp443", "config": [:]], hooks: badHooks)) {
-        XCTAssertEqual($0 as? RecoveryDecisionBridge.Failure, .invalidSchemaVersion)
-      }
-    }
-  }
-
-  func testRecoveryLifecycleFixtureReplayAndSchemaGuard() throws {
-    var dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-    var fixtureURL: URL?
-    for _ in 0..<8 {
-      let candidate = dir.appendingPathComponent("native/elarni-domain/tests/fixtures/recovery_lifecycle.json")
-      if FileManager.default.fileExists(atPath: candidate.path) {
-        fixtureURL = candidate
-        break
-      }
-      dir.deleteLastPathComponent()
-    }
-    let resolvedURL = try XCTUnwrap(fixtureURL, "recovery_lifecycle.json not found relative to \(#filePath)")
-    let raw = try Data(contentsOf: resolvedURL)
-    let doc = try XCTUnwrap(JSONSerialization.jsonObject(with: raw) as? [String: Any])
-    XCTAssertEqual(doc["schemaVersion"] as? Int, 1)
-    let cases = try XCTUnwrap(doc["cases"] as? [[String: Any]])
-    XCTAssertGreaterThanOrEqual(cases.count, 35)
-
-    var opCounts: [String: Int] = [:]
-    for entry in cases {
-      let name = entry["name"] as? String ?? "unnamed"
-      let payload = try XCTUnwrap(entry["payload"] as? [String: Any], name)
-      let expected = try XCTUnwrap(entry["response"] as? [String: Any], name)
-      let op = payload["op"] as? String ?? ""
-      opCounts[op, default: 0] += 1
-      let actual = try RecoveryLifecycleBridge.call(payload)
-      XCTAssertTrue(NSDictionary(dictionary: actual).isEqual(to: expected), "\(name): got \(actual), want \(expected)")
-    }
-    for op in ["scheduleRetry", "beginRetry", "classifyHealth", "transition"] {
-      XCTAssertGreaterThanOrEqual(opCounts[op] ?? 0, 5, op)
-    }
-
-    for badJSON in [#"{"schemaVersion":2,"state":{}}"#, #"{"schemaVersion":0,"state":{}}"#, #"{"schemaVersion":1.5,"state":{}}"#, #"{"schemaVersion":true,"state":{}}"#, #"{"schemaVersion":"1","state":{}}"#, #"{"state":{}}"#] {
-      let bytes = Array(badJSON.utf8)
-      let badHooks = DomainBridge.Hooks(
-        abiVersion: { DomainBridge.expectedABIVersion },
-        handleNew: { OpaquePointer(bitPattern: 0x1000) },
-        handleFree: { _ in },
-        request: { _, _, _, out in
-          let ptr = UnsafeMutablePointer<UInt8>.allocate(capacity: max(bytes.count, 1))
-          bytes.withUnsafeBufferPointer { ptr.initialize(from: $0.baseAddress!, count: bytes.count) }
-          out = DomainBridge.OutputBuffer(data: ptr, len: bytes.count, capacity: max(bytes.count, 1))
-          return DomainBridge.okStatus
-        },
-        bufferFree: { $0.data?.deallocate() }
-      )
-      XCTAssertThrowsError(try RecoveryLifecycleBridge.call(["op": "transition"], hooks: badHooks)) {
-        XCTAssertEqual($0 as? RecoveryLifecycleBridge.Failure, .invalidSchemaVersion)
-      }
-    }
-
-    var policy = AutomationPolicy()
-    _ = policy.pathChanged("wifi", available: true, now: 0)
-    XCTAssertEqual(policy.scheduleRetry(now: 0, jitter: -1.0), 0.8)
-    let staleEpoch = policy.epoch
-    policy.stop()
-    XCTAssertGreaterThan(policy.epoch, staleEpoch)
-    let stale = policy.acceptCompletion(epoch: staleEpoch, now: 1, intent: false)
-    XCTAssertFalse(stale.accepted)
-    XCTAssertFalse(stale.allowSwitch)
-    policy.rearm(now: 5)
-    XCTAssertTrue(policy.coreSwitch(now: 6, switchCountInEvent: 0))
-    XCTAssertFalse(policy.coreSwitch(now: 6, switchCountInEvent: 1))
-    XCTAssertTrue(policy.switched(now: 7, switchCountInEvent: 0))
-    XCTAssertFalse(policy.switched(now: 7, switchCountInEvent: 1))
-    XCTAssertTrue(policy.followed(now: 8, switchCountInEvent: 0))
-    XCTAssertFalse(policy.followed(now: 8, switchCountInEvent: 1))
-
-    // Negative restored attempts are sanitized and Stop still clears episode & bumps epoch when lifecycle bridge rejects.
-    var sanitized = AutomationPolicy(savedEpisode: AutomationPolicy.Episode(schemaVersion: 1, attempts: -1, exhausted: false, interrupted: false))
-    XCTAssertEqual(sanitized.episode.attempts, 0)
-    _ = sanitized.pathChanged("wifi", available: true, now: 0)
-    _ = sanitized.scheduleRetry(now: 0, jitter: 0)
-    sanitized.domainHooks = DomainBridge.Hooks(
-      abiVersion: { DomainBridge.expectedABIVersion },
-      handleNew: { OpaquePointer(bitPattern: 0x1000) },
-      handleFree: { _ in },
-      request: { _, _, _, _ in 1 },
-      bufferFree: { _ in }
-    )
-    let beforeFailStop = sanitized.epoch
-    sanitized.stop()
-    XCTAssertGreaterThan(sanitized.epoch, beforeFailStop)
-    XCTAssertNil(sanitized.retryAt)
-    XCTAssertNil(sanitized.healthAt)
-    XCTAssertEqual(sanitized.episode.attempts, 0)
-  }
-
-  func testIOSRecoveryIgnoresStaleReplacementAfterPathChange() async throws {
+  /// Strict recovery over two servers on a fixture tunnel, the first selected: after two endpoint failures the next
+  /// failed check confirms failure and replaces the server. The path changes while the replacement's save waits;
+  /// returns the recovery still running and the recovery epoch of the new path.
+  private func staleReplacement(_ names: String) async throws
+    -> (model: IOSAppModel, first: ServerNode, second: ServerNode, tunnel: FixtureTunnel, recovery: Task<Void, Never>, epoch: UInt64) {
     let model = IOSAppModel(watchesNetworkPath: false)
     await model.start()
     restoreSavedState(of: model)
     let originalSettings = model.settings
     let originalPrefs = model.preferences
-    let group = try await importLocal(model, "socks://127.0.0.1:1080#Stale%20A\nsocks://127.0.0.1:1081#Stale%20B")
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#\(names)%20A\nsocks://127.0.0.1:1081#\(names)%20B")
     let first = try XCTUnwrap(group.nodes.first), second = try XCTUnwrap(group.nodes.last)
     try await model.select(first)
 
@@ -7079,11 +6675,14 @@ final class ElarniTests: XCTestCase {
     tunnel.pauseSave = true
     let recoveryTask = Task { await model.recoverIfNeeded() }
     while tunnel.pendingSave == nil { await Task.yield() }
+    XCTAssertTrue(model.applyPhysicalPath(cellUp, monitorIndex: 1, now: ProcessInfo.processInfo.systemUptime))
+    return (model, first, second, tunnel, recoveryTask, model.recovery.epoch)
+  }
 
+  func testIOSRecoveryIgnoresStaleReplacementAfterPathChange() async throws {
     // A network path change occurs mid-replacement: changingTunnel still finishes publication,
     // but the post-replacement acceptCompletion check must discard stale lifecycle success.
-    XCTAssertTrue(model.applyPhysicalPath(cellUp, monitorIndex: 1, now: ProcessInfo.processInfo.systemUptime))
-    let epochAfterPathChange = model.recovery.epoch
+    let (model, _, second, tunnel, recoveryTask, epochAfterPathChange) = try await staleReplacement("Stale")
     tunnel.resumeSave(error: nil)
     await recoveryTask.value
 
@@ -7094,81 +6693,8 @@ final class ElarniTests: XCTestCase {
   }
 
   func testIOSRecoveryIgnoresStaleReplacementFailureAfterPathChange() async throws {
-    let model = IOSAppModel(watchesNetworkPath: false)
-    await model.start()
-    restoreSavedState(of: model)
-    let originalSettings = model.settings
-    let originalPrefs = model.preferences
-    let group = try await importLocal(model, "socks://127.0.0.1:1080#StaleFail%20A\nsocks://127.0.0.1:1081#StaleFail%20B")
-    let first = try XCTUnwrap(group.nodes.first), second = try XCTUnwrap(group.nodes.last)
-    try await model.select(first)
-
-    var strict = model.settings
-    strict.includeAllNetworks = true
-    strict.onDemandEnabled = true
-    strict.excludedRoutes = []
-    strict.includedRoutes = ["0.0.0.0/0", "::/0"]
-    if strict != model.settings { try await model.saveSettings(strict) }
-
-    let tunnel = try await fixtureTunnel(model, on: first)
-    tunnel.isOnDemandEnabled = true
-    tunnel.onDemandRules = [NEOnDemandRuleConnect()]
-    (tunnel.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks = true
-    tunnel.session.reply = "switched"
-
-    var prefs = model.preferences
-    prefs.automation = AutomationConfiguration(
-      enabled: true, policy: .orderedFallback, subscriptionID: group.id,
-      nodeIDs: [first.id, second.id],
-      targets: [
-        AutomationConfiguration.Target(id: "t1", url: "https://probe-a.invalid/204", expectedStatus: 204, expectedBody: ""),
-        AutomationConfiguration.Target(id: "t2", url: "https://probe-b.invalid/204", expectedStatus: 204, expectedBody: ""),
-      ]
-    )
-    try model.savePreferences(prefs)
-    model.probeSleep = { _ in }
-    addTeardownBlock { @MainActor in
-      model.probeReplyOverride = nil
-      tunnel.pauseSave = false
-      model.foreground = false
-      await model.disconnect()
-      model.vpn.manager = nil
-      model.vpn.loadPreferences = nil
-      try? model.savePreferences(originalPrefs)
-      if model.settings != originalSettings { try? await model.saveSettings(originalSettings) }
-      model.reload()
-      for source in model.subscriptions where source.id == group.id { try? await model.delete(source) }
-    }
-
-    let wifi = IOSAppModel.PhysicalInterface(index: 12, type: .wifi, name: "en0")
-    let cellular = IOSAppModel.PhysicalInterface(index: 14, type: .cellular, name: "pdp_ip0")
-    let wifiOnly = IOSAppModel.PhysicalPathSnapshot(available: true, supportsIPv4: true, supportsIPv6: true, interfaces: [wifi], gateways: ["192.0.2.1"])
-    let down = IOSAppModel.PhysicalPathSnapshot(available: false, supportsIPv4: false, supportsIPv6: false, interfaces: [])
-    let cellUp = IOSAppModel.PhysicalPathSnapshot(available: true, supportsIPv4: true, supportsIPv6: false, interfaces: [cellular], gateways: ["198.51.100.1"])
-    let baseNow = ProcessInfo.processInfo.systemUptime
-    _ = model.applyPhysicalPath(wifiOnly, monitorIndex: 0, now: baseNow)
-    _ = model.applyPhysicalPath(down, monitorIndex: 1, now: baseNow)
-    XCTAssertTrue(model.applyPhysicalPath(down, monitorIndex: 2, now: baseNow))
-    XCTAssertFalse(model.recovery.failedHealth(.endpointFailure))
-    XCTAssertFalse(model.recovery.failedHealth(.endpointFailure))
-
-    var probeCalls = 0
-    model.probeReplyOverride = { _ in
-      probeCalls += 1
-      if probeCalls <= 2 {
-        throw IOSProbeFailure(code: "timeout", stage: "target_request", cleanupPending: false, receivedHTTP: false)
-      }
-      return ["delay": 10, "verdict": "ok"]
-    }
-
-    model.foreground = true
-    tunnel.pauseSave = true
-    let recoveryTask = Task { await model.recoverIfNeeded() }
-    while tunnel.pendingSave == nil { await Task.yield() }
-
     // Path changes mid-replacement; the candidate save then fails and rollback restores the original plan.
-    XCTAssertTrue(model.applyPhysicalPath(cellUp, monitorIndex: 1, now: ProcessInfo.processInfo.systemUptime))
-    let epochAfterPathChange = model.recovery.epoch
+    let (model, first, second, tunnel, recoveryTask, epochAfterPathChange) = try await staleReplacement("StaleFail")
     let healthAtAfterPathChange = try XCTUnwrap(model.recovery.healthAt)
     tunnel.pauseSave = false
     tunnel.resumeSave(error: IOSAppError.providerUnavailable)
@@ -7180,40 +6706,6 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(model.recovery.healthAt, healthAtAfterPathChange, "new path health deadline must remain intact")
     XCTAssertFalse(model.recovery.episode.interrupted, "stale replacement failure must not mark the new episode interrupted")
     XCTAssertNil(model.recovery.cooldown[second.id], "stale replacement failure must not cool down the candidate")
-  }
-
-  func testAfterManualChoiceSharedAcrossDisabledFixedAndReorderedBackups() throws {
-    let target = AutomationConfiguration.defaultPrimaryTarget
-    let disabled = AutomationConfiguration(
-      enabled: false, policy: .orderedFallback, subscriptionID: "s1",
-      nodeIDs: ["a", "b", "c"], targets: [target], russianEntryNodeIDs: ["b"]
-    )
-    XCTAssertEqual(disabled.afterManualChoice(nodeID: "d", subscriptionID: "s2"), disabled)
-
-    let fixed = AutomationConfiguration(
-      enabled: true, policy: .fixed, subscriptionID: "s1",
-      nodeIDs: ["a", "b"], targets: [target], russianEntryNodeIDs: ["a", "b"]
-    )
-    let fixedNext = fixed.afterManualChoice(nodeID: "c", subscriptionID: "s2")
-    XCTAssertEqual(fixedNext.nodeIDs, ["c"])
-    XCTAssertEqual(fixedNext.subscriptionID, "s2")
-    XCTAssertEqual(fixedNext.russianEntryNodeIDs, [])
-    try fixedNext.validate()
-
-    let reordered = AutomationConfiguration(
-      enabled: true, policy: .orderedFallback, subscriptionID: "s1",
-      nodeIDs: ["a", "c", "b"], targets: [target], russianEntryNodeIDs: ["c", "b"]
-    )
-    let promoted = reordered.afterManualChoice(nodeID: "b", subscriptionID: "s2")
-    XCTAssertEqual(promoted.nodeIDs, ["b", "a", "c"])
-    XCTAssertEqual(promoted.subscriptionID, "s2")
-    XCTAssertEqual(promoted.russianEntryNodeIDs, ["c", "b"])
-    try promoted.validate()
-
-    let newServer = reordered.afterManualChoice(nodeID: "d", subscriptionID: "s3")
-    XCTAssertEqual(newServer.nodeIDs, ["d", "a", "c", "b"])
-    XCTAssertEqual(newServer.subscriptionID, "s3")
-    try newServer.validate()
   }
 
   func testRecoveryDraftIgnoresOldFixedServerAsBackup() throws {
@@ -7544,9 +7036,11 @@ final class ElarniTests: XCTestCase {
   }
 
   func testNetworkPathGatewaysEmptyFallback() {
-    XCTAssertEqual(IOSAppModel.gatewaysText([]), "None")
-    let gateway = Network.NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
-    XCTAssertEqual(IOSAppModel.gatewaysText([gateway]), "\(gateway)")
+    let model = IOSAppModel(watchesNetworkPath: false)
+    model.applyPhysicalPath(IOSAppModel.PhysicalPathSnapshot(available: false, interfaces: []), monitorIndex: 0)
+    XCTAssertEqual(model.networkInfo["Gateways"], "None")
+    model.applyPhysicalPath(IOSAppModel.PhysicalPathSnapshot(available: true, interfaces: [], gateways: ["198.51.100.1", "192.0.2.1"]), monitorIndex: 0)
+    XCTAssertEqual(model.networkInfo["Gateways"], "192.0.2.1, 198.51.100.1")
   }
 
   // Catch-22 in ConnectionEditor switch auto-save:
@@ -8200,42 +7694,6 @@ final class ElarniTests: XCTestCase {
   }
 
   func testCatalogMutationContractAndCancellationSafety() async throws {
-    var dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-    var fixtureURL: URL?
-    while dir.path != "/" {
-      let candidate = dir.appendingPathComponent("native/elarni-domain/tests/fixtures/catalog_mutations.json")
-      if FileManager.default.fileExists(atPath: candidate.path) { fixtureURL = candidate; break }
-      dir.deleteLastPathComponent()
-    }
-    let url = try XCTUnwrap(fixtureURL, "catalog_mutations.json fixture not found from \(#filePath)")
-    let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
-    try SubscriptionStore.validateCatalogMutationSchemaVersion(fixture)
-    let cases = try XCTUnwrap(fixture["cases"] as? [[String: Any]])
-    XCTAssertGreaterThanOrEqual(cases.count, 40)
-
-    var ops = Set<String>()
-    for entry in cases {
-      let name = try XCTUnwrap(entry["name"] as? String)
-      let payload = try XCTUnwrap(entry["payload"] as? [String: Any])
-      let expected = try XCTUnwrap(entry["response"] as? [String: Any])
-      let op = try XCTUnwrap(payload["op"] as? String)
-      ops.insert(op)
-      let actual = try SubscriptionStore.catalogMutation(payload)
-      let actualData = try JSONSerialization.data(withJSONObject: actual, options: [.sortedKeys])
-      let expectedData = try JSONSerialization.data(withJSONObject: expected, options: [.sortedKeys])
-      XCTAssertEqual(actualData, expectedData, "catalogMutation mismatch for \(name)")
-    }
-    XCTAssertEqual(ops, Set(["refreshPlan", "deleteNodes", "showNode", "reconcileCatalog"]))
-
-    let invalidVersions: [Any?] = [nil, NSNull(), 0, 2, "1", true, false, 1.0, 1.5]
-    for bad in invalidVersions {
-      var reply: [String: Any] = ["action": "discardCancelled", "apply": false]
-      if let bad { reply["schemaVersion"] = bad }
-      XCTAssertThrowsError(try SubscriptionStore.validateCatalogMutationSchemaVersion(reply)) { error in
-        XCTAssertEqual(error as? SubscriptionError, .invalidFeed)
-      }
-    }
-
     // Cancelled refresh protection on SubscriptionStore: never replaces newer catalog or discards last usable server.
     let catalogFixture = try CatalogFixture()
     defer { catalogFixture.remove() }

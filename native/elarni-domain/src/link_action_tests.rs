@@ -2,10 +2,8 @@ use std::collections::HashSet;
 
 use serde_json::{Value, json};
 
-use crate::ffi::{
-    ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ElarniBuffer, ElarniStatus,
-    elarni_buffer_free, elarni_handle_free, elarni_handle_new, elarni_request,
-};
+use crate::ffi::{ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ElarniStatus};
+use crate::test_support::{assert_golden, ffi, fixture_text};
 
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -100,18 +98,7 @@ const CASES: &[(&str, &str, Option<&str>)] = &[
 ];
 
 fn call(payload: Value) -> (ElarniStatus, Value) {
-    let request =
-        json!({"schemaVersion": 1, "operation": "classifyLinkAction", "payload": payload})
-            .to_string();
-    let handle = elarni_handle_new();
-    let mut output = ElarniBuffer::default();
-    unsafe {
-        let status = elarni_request(handle, request.as_ptr(), request.len(), &mut output);
-        let reply = std::slice::from_raw_parts(output.data, output.len).to_vec();
-        elarni_buffer_free(output);
-        elarni_handle_free(handle);
-        (status, serde_json::from_slice(&reply).unwrap())
-    }
+    ffi("classifyLinkAction", payload)
 }
 
 #[test]
@@ -130,35 +117,10 @@ fn link_action_fixture_matches_the_library() {
         assert_eq!(response, expected, "{name}");
         cases.push(json!({"name": name, "operation": "classifyLinkAction", "payload": payload, "response": response}));
     }
-    let body = cases
-        .iter()
-        .map(|case| format!("  {}", serde_json::to_string(case).unwrap()))
-        .collect::<Vec<_>>()
-        .join(",\n");
-    let expected_text = format!(
-        "{{\n \"about\": {},\n \"cases\": [\n{body}\n ]\n}}\n",
-        serde_json::to_string(FIXTURE_ABOUT).unwrap()
-    );
-    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
-        std::fs::write(FIXTURE, &expected_text).unwrap();
-    }
-    let committed_text = std::fs::read_to_string(FIXTURE).expect(
-        "missing fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain link_action_fixture",
-    );
-    let committed: Value = serde_json::from_str(&committed_text).unwrap();
-    let committed_cases = committed["cases"].as_array().unwrap();
-    assert_eq!(committed_cases.len(), cases.len());
-    for (committed_case, expected_case) in committed_cases.iter().zip(&cases) {
-        let name = expected_case["name"].as_str().unwrap();
-        assert_eq!(committed_case, expected_case, "{name}");
-        let (status, actual) = call(committed_case["payload"].clone());
-        assert_eq!(
-            (status, actual),
-            (ELARNI_STATUS_OK, committed_case["response"].clone()),
-            "{name}"
-        );
-    }
-    assert_eq!(committed_text.replace("\r\n", "\n"), expected_text);
+    let expected_text = fixture_text(&[("about", json!(FIXTURE_ABOUT))], &[("cases", &cases)], 1);
+    assert_golden(FIXTURE, &expected_text, "link_action_fixture", |case| {
+        call(case["payload"].clone())
+    });
 }
 
 #[test]

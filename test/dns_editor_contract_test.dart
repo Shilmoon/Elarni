@@ -52,7 +52,7 @@ List<String> _chipValues(WidgetTester t, Finder scope, String prefix) => [
 
 Future<String? Function()> _mountEditor(WidgetTester t, Map<String, dynamic> profile, {bool customDns = false}) async {
   String? saved;
-  final explain = RoutingExplainClient(StandaloneFakeRoutingExplain(handler: editorDraftOverview));
+  final explain = RoutingExplainClient(StandaloneFakeRoutingExplain());
   await t.pumpWidget(MaterialApp(home: Scaffold(body: RoutingEditor(
     key: UniqueKey(), json: jsonEncode(profile), explain: explain, initialSection: 1,
     customDns: customDns, overviewSettle: Duration.zero,

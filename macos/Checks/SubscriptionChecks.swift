@@ -13,6 +13,17 @@ struct SubscriptionChecks {
     if try !condition() { throw Failure(message: message) }
   }
 
+  // The selected server's credentials, as the app reads them for the tunnel plan.
+  static func selectedRef(_ store: SubscriptionStore) -> String? {
+    store.selectedNodeID().flatMap { try? store.outboundRef(nodeID: $0) }
+  }
+
+  // A store in `directory` with its routing store beside it and its secrets in memory.
+  static func memoryStore(_ directory: URL, _ secrets: MemorySecrets = MemorySecrets()) throws -> SubscriptionStore {
+    try SubscriptionStore(directory: directory,
+      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.access())
+  }
+
   static var currentCheck = "startup"
 
   static func main() async {
@@ -125,8 +136,7 @@ struct SubscriptionChecks {
     try check("failed subscription rename preserves memory, disk and later publication") {
       let root = directory.appendingPathComponent("rename-failure")
       let secrets = MemorySecrets()
-      let candidate = try SubscriptionStore(directory: root,
-        routing: RoutingStore(directory: root.appendingPathComponent("routing")), secretAccess: secrets.access())
+      let candidate = try memoryStore(root, secrets)
       candidate.now = { Date(timeIntervalSince1970: 1_700_000_000) }
       let id = try candidate.register(urlText: "https://example.org/fixture")
       _ = try candidate.rename(id: id, name: "Original")
@@ -137,8 +147,7 @@ struct SubscriptionChecks {
       try expect((candidate.snapshot() as NSDictionary).isEqual(original), "failed rename changed memory")
       try expect(Data(contentsOf: file) == bytes, "failed rename changed disk")
       _ = try candidate.register(urlText: "https://example.org/another-fixture")
-      let reopened = try SubscriptionStore(directory: root,
-        routing: RoutingStore(directory: root.appendingPathComponent("routing")), secretAccess: secrets.access())
+      let reopened = try memoryStore(root, secrets)
       let groups = reopened.snapshot()["subscriptions"] as! [[String: Any]]
       try expect(groups.first { $0["id"] as? String == id }?["name"] as? String == "Original",
         "later save committed a rejected rename")
@@ -166,8 +175,7 @@ struct SubscriptionChecks {
 
       let root = directory.appendingPathComponent("fetch-options-parity")
       let secrets = MemorySecrets()
-      let candidate = try SubscriptionStore(directory: root,
-        routing: RoutingStore(directory: root.appendingPathComponent("routing")), secretAccess: secrets.access())
+      let candidate = try memoryStore(root, secrets)
       let id = try candidate.register(urlText: "https://provider.example/feed")
 
       let currentGroup: () -> [String: Any] = {
@@ -223,8 +231,7 @@ struct SubscriptionChecks {
       // Secrets stay on their device, so a restored catalog can name sources the Keychain lacks.
       let root = directory.appendingPathComponent("missing-source")
       let secrets = MemorySecrets()
-      let candidate = try SubscriptionStore(directory: root,
-        routing: RoutingStore(directory: root.appendingPathComponent("routing")), secretAccess: secrets.access())
+      let candidate = try memoryStore(root, secrets)
       let restored = try candidate.register(urlText: "https://example.org/restored")
       secrets.values.removeValue(forKey: "true:subscription.\(restored).source")
       let added = try candidate.register(urlText: "https://example.org/added")
@@ -277,8 +284,7 @@ struct SubscriptionChecks {
       ]
       try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "subscriptions": [record]])
         .write(to: root.appendingPathComponent("subscriptions-v1.json"))
-      let opened = try SubscriptionStore(directory: root,
-        routing: RoutingStore(directory: root.appendingPathComponent("routing")), secretAccess: MemorySecrets().access())
+      let opened = try memoryStore(root)
       let snapshotNodes = ((opened.snapshot()["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]]) ?? []
       try expect(snapshotNodes.count == 4097, "expected 4097 snapshot nodes")
       let firstLocation = snapshotNodes.first?["location"] as? [String: Any]
@@ -1037,16 +1043,14 @@ struct SubscriptionChecks {
     passed += try reclamationChecks(directory: directory.appendingPathComponent("reclamation"))
     let localSecrets = MemorySecrets()
     let localDirectory = directory.appendingPathComponent("local")
-    let localStore = try SubscriptionStore(directory: localDirectory,
-      routing: RoutingStore(directory: localDirectory.appendingPathComponent("routing")), secretAccess: localSecrets.access())
+    let localStore = try memoryStore(localDirectory, localSecrets)
     localStore.publishRefresh = { candidate in
       _ = try localStore.beginPublication(candidate)
       try localStore.finishPublication(candidate)
     }
     let tuicRoot = directory.appendingPathComponent("tuic")
     let tuicSecrets = MemorySecrets()
-    let tuicStore = try SubscriptionStore(directory: tuicRoot,
-      routing: RoutingStore(directory: tuicRoot.appendingPathComponent("routing")), secretAccess: tuicSecrets.access())
+    let tuicStore = try memoryStore(tuicRoot, tuicSecrets)
     tuicStore.publishRefresh = { candidate in
       _ = try tuicStore.beginPublication(candidate)
       try tuicStore.finishPublication(candidate)
@@ -1061,9 +1065,8 @@ struct SubscriptionChecks {
     try check("TUIC encrypted catalog, unchanged refresh and share retain TLS identity") {
       try expect(tuicNode["protocol"] as? String == "TUIC" && tuicNode["transport"] as? String == "QUIC" && tuicNode["security"] as? String == "TLS", "TUIC labels changed")
       try expect(try tuicStore.outboundRef(nodeID: tuicNodeID) == tuicRef, "unchanged TUIC refresh replaced credentials")
-      let reopened = try SubscriptionStore(directory: tuicRoot,
-        routing: RoutingStore(directory: tuicRoot.appendingPathComponent("routing")), secretAccess: tuicSecrets.access())
-      try expect(reopened.selectedNodeID() == tuicNodeID && reopened.selectedOutboundRef() == tuicRef, "TUIC selection did not survive relaunch")
+      let reopened = try memoryStore(tuicRoot, tuicSecrets)
+      try expect(reopened.selectedNodeID() == tuicNodeID && selectedRef(reopened) == tuicRef, "TUIC selection did not survive relaunch")
       let shared = try reopened.sharingText(id: tuicNodeID, subscription: false)
       let parsed = try reopened.parseImport(Data(shared.utf8)).nodes
       try expect(parsed.count == 1 && parsed[0].name == "TUIC ✓", "TUIC share cannot be reimported")
@@ -1115,8 +1118,7 @@ struct SubscriptionChecks {
       let names = localStore.names(nodeID: vpnID)
       try expect(names?.server == "Test" && names?.subscription == group["name"] as? String && localStore.names(nodeID: "gone") == nil,
         "a server's name or its subscription's was not the one the window shows")
-      let reopened = try SubscriptionStore(directory: localDirectory,
-        routing: RoutingStore(directory: localDirectory.appendingPathComponent("routing")), secretAccess: localSecrets.access())
+      let reopened = try memoryStore(localDirectory, localSecrets)
       try expect(reopened.selectedNodeID() == vpnID && reopened.dueSubscriptions().isEmpty, "local profiles did not survive relaunch")
     }
     let hiddenID = try await localStore.registerProfiles("#hide-url: yes\n" + vless)
@@ -1142,8 +1144,7 @@ struct SubscriptionChecks {
     }
     let repeatRoot = directory.appendingPathComponent("repeat")
     let repeatSecrets = MemorySecrets()
-    let repeatStore = try SubscriptionStore(directory: repeatRoot,
-      routing: RoutingStore(directory: repeatRoot.appendingPathComponent("routing")), secretAccess: repeatSecrets.access())
+    let repeatStore = try memoryStore(repeatRoot, repeatSecrets)
     repeatStore.publishRefresh = { candidate in
       _ = try repeatStore.beginPublication(candidate)
       try repeatStore.finishPublication(candidate)
@@ -1164,8 +1165,7 @@ struct SubscriptionChecks {
     // A name the core keeps, here an emoji family joined by U+200D, reads back from the joined group's container and
     // from a backup. The user's local import selects its first server (D-6).
     let joinerRoot = directory.appendingPathComponent("joiner")
-    let joinerStore = try SubscriptionStore(directory: joinerRoot,
-      routing: RoutingStore(directory: joinerRoot.appendingPathComponent("routing")), secretAccess: MemorySecrets().access())
+    let joinerStore = try memoryStore(joinerRoot)
     joinerStore.publishRefresh = { candidate in
       _ = try joinerStore.beginPublication(candidate)
       try joinerStore.finishPublication(candidate)
@@ -1212,8 +1212,7 @@ struct SubscriptionChecks {
     }
     let wireRoot = directory.appendingPathComponent("wireguard")
     let wireSecrets = MemorySecrets()
-    let wireStore = try SubscriptionStore(directory: wireRoot,
-      routing: RoutingStore(directory: wireRoot.appendingPathComponent("routing")), secretAccess: wireSecrets.access())
+    let wireStore = try memoryStore(wireRoot, wireSecrets)
     wireStore.publishRefresh = { candidate in
       _ = try wireStore.beginPublication(candidate)
       try wireStore.finishPublication(candidate)
@@ -1247,8 +1246,7 @@ struct SubscriptionChecks {
       let choices = clashNode()["groups"] as! [[String: Any]]
       try expect(choices[0]["selected"] as? String == "two" && localStore.selectedNodeID() == clashNodeID, "refresh reset the group choice")
       try expect(clashNode()["ipPreference"] as? String == "ipv4", "refresh reset server IP preference")
-      let reopened = try SubscriptionStore(directory: localDirectory,
-        routing: RoutingStore(directory: localDirectory.appendingPathComponent("routing")), secretAccess: localSecrets.access())
+      let reopened = try memoryStore(localDirectory, localSecrets)
       try expect(try reopened.ipPreference(nodeID: clashNodeID) == "ipv4", "IP preference did not survive relaunch")
       let profile = try localStore.outbound(nodeID: clashNodeID)
       let compiled = try RoutingDomainDecoder.request("compileProfile", payload: ["profile": profile, "socksPort": 1080])
@@ -1293,8 +1291,7 @@ struct SubscriptionChecks {
     passed += 1
     let infoDirectory = directory.appendingPathComponent("info-input")
     let infoSecrets = MemorySecrets()
-    let infoStore = try SubscriptionStore(directory: infoDirectory,
-      routing: RoutingStore(directory: infoDirectory.appendingPathComponent("routing")), secretAccess: infoSecrets.access())
+    let infoStore = try memoryStore(infoDirectory, infoSecrets)
     infoStore.publishRefresh = { candidate in
       _ = try infoStore.beginPublication(candidate)
       try infoStore.finishPublication(candidate)
@@ -2423,8 +2420,7 @@ struct SubscriptionChecks {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-reserve-\(UUID())")
     defer { try? FileManager.default.removeItem(at: directory) }
     let secrets = MemorySecrets()
-    let store = try SubscriptionStore(directory: directory,
-      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.access())
+    let store = try memoryStore(directory, secrets)
     // The local HTTP fixture supplies the body. Simulate the metadata from a final HTTPS response
     // at the fetch/import boundary. The Go fetch tests exercise the transport restriction.
     let invoke = store.invokeCore
@@ -2508,8 +2504,7 @@ struct SubscriptionChecks {
     defer { try? FileManager.default.removeItem(at: directory) }
     let secrets = MemorySecrets()
     func openStore() throws -> SubscriptionStore {
-      let store = try SubscriptionStore(directory: directory,
-        routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.access())
+      let store = try memoryStore(directory, secrets)
       store.publishRefresh = { [weak store] candidate in
         guard let store else { throw Failure(message: "name fixture store released") }
         _ = try store.beginPublication(candidate)
@@ -2695,8 +2690,7 @@ struct SubscriptionChecks {
     let secrets = MemorySecrets()
     var publications = 0
     func openStore() throws -> SubscriptionStore {
-      let store = try SubscriptionStore(directory: directory,
-        routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.access())
+      let store = try memoryStore(directory, secrets)
       store.publishRefresh = { [weak store] candidate in
         guard let store else { throw Failure(message: "refresh store released") }
         _ = try store.beginPublication(candidate)
@@ -2951,8 +2945,7 @@ struct SubscriptionChecks {
   /// server; the main actor serves other work while the core works; a failure publishes nothing.
   static func batchChecks(directory: URL) async throws -> Int {
     let secrets = MemorySecrets()
-    let store = try SubscriptionStore(directory: directory,
-      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.access())
+    let store = try memoryStore(directory, secrets)
     store.publishRefresh = { candidate in
       _ = try store.beginPublication(candidate)
       try store.finishPublication(candidate)
@@ -3088,8 +3081,7 @@ struct SubscriptionChecks {
     publication.release()
     _ = try await pendingRefresh.value
     store.publishRefresh = publish
-    let reopened = try SubscriptionStore(directory: directory,
-      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.access())
+    let reopened = try memoryStore(directory, secrets)
     reopened.publishRefresh = { [unowned reopened] candidate in
       _ = try reopened.beginPublication(candidate)
       try reopened.finishPublication(candidate)
@@ -3150,8 +3142,7 @@ struct SubscriptionChecks {
 
   static func deletionChecks(directory: URL, profile: String) async throws -> Int {
     let secrets = MemorySecrets()
-    let store = try SubscriptionStore(directory: directory,
-      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.access())
+    let store = try memoryStore(directory, secrets)
     store.publishRefresh = { candidate in
       _ = try store.beginPublication(candidate)
       try store.finishPublication(candidate)
@@ -3176,8 +3167,7 @@ struct SubscriptionChecks {
       (store.routing.snapshot() as NSDictionary).isEqual(routingBefore) && secrets.values == secretsBefore,
       "failed deletion lost source, routing or credentials")
     _ = try await store.delete(id: first)
-    let reopened = try SubscriptionStore(directory: directory,
-      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.access())
+    let reopened = try memoryStore(directory, secrets)
     try expect((reopened.snapshot()["subscriptions"] as! [[String: Any]]).map { $0["id"] as! String } == [second],
       "deleted source survived relaunch")
     try expect((reopened.routing.snapshot()["profiles"] as! [[String: Any]]).map { $0["id"] as! String } == [independent] &&
@@ -3189,8 +3179,7 @@ struct SubscriptionChecks {
 
   static func revisionChecks(directory: URL, profile: String) async throws -> Int {
     let secrets = MemorySecrets()
-    let store = try SubscriptionStore(directory: directory,
-      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.access())
+    let store = try memoryStore(directory, secrets)
     store.publishRefresh = { candidate in
       _ = try store.beginPublication(candidate)
       try store.finishPublication(candidate)
@@ -3419,8 +3408,7 @@ struct SubscriptionChecks {
     defer { try? FileManager.default.removeItem(at: directory) }
     let secrets = MemorySecrets()
     func open() throws -> SubscriptionStore {
-      let store = try SubscriptionStore(directory: directory,
-        routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.access())
+      let store = try memoryStore(directory, secrets)
       store.publishRefresh = { [weak store] candidate in
         guard let store else { throw SubscriptionError.invalidState }
         _ = try store.beginPublication(candidate)
@@ -3544,8 +3532,7 @@ struct SubscriptionChecks {
   static func scheduledRetryChecks(fixture: URL) async throws -> Int {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-retries-\(UUID())")
     defer { try? FileManager.default.removeItem(at: directory) }
-    let store = try SubscriptionStore(directory: directory,
-      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: MemorySecrets().access())
+    let store = try memoryStore(directory)
     store.publishRefresh = { [weak store] candidate in
       guard let store else { throw Failure(message: "retry fixture store released") }
       _ = try store.beginPublication(candidate)
@@ -3605,8 +3592,7 @@ struct SubscriptionChecks {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-refresh-queue-\(UUID())")
     defer { try? FileManager.default.removeItem(at: directory) }
     let secrets = MemorySecrets()
-    let store = try SubscriptionStore(directory: directory,
-      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.access())
+    let store = try memoryStore(directory, secrets)
     var blockNext = false
     var release: CheckedContinuation<Void, Never>?
     let (entered, enteredEvents) = AsyncStream<Void>.makeStream()
@@ -3717,8 +3703,7 @@ struct SubscriptionChecks {
     defer { try? FileManager.default.removeItem(at: directory) }
     let secrets = MemorySecrets()
     func open() throws -> SubscriptionStore {
-      let store = try SubscriptionStore(directory: directory,
-        routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.access())
+      let store = try memoryStore(directory, secrets)
       store.publishRefresh = { [weak store] candidate in
         guard let store else { throw SubscriptionError.invalidState }
         _ = try store.beginPublication(candidate)
@@ -3767,8 +3752,7 @@ struct SubscriptionChecks {
     defer { try? FileManager.default.removeItem(at: directory) }
     let secrets = MemorySecrets()
     func open() throws -> SubscriptionStore {
-      let store = try SubscriptionStore(directory: directory,
-        routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.access())
+      let store = try memoryStore(directory, secrets)
       store.publishRefresh = { [weak store] candidate in
         guard let store else { throw SubscriptionError.invalidState }
         _ = try store.beginPublication(candidate)
@@ -3836,8 +3820,7 @@ struct SubscriptionChecks {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-panel-\(UUID())")
     defer { try? FileManager.default.removeItem(at: directory) }
     let secrets = MemorySecrets()
-    let store = try SubscriptionStore(directory: directory,
-      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.access())
+    let store = try memoryStore(directory, secrets)
     store.publishRefresh = { [weak store] candidate in
       guard let store else { throw SubscriptionError.invalidState }
       _ = try store.beginPublication(candidate)
@@ -3894,8 +3877,7 @@ struct SubscriptionChecks {
     defer { try? FileManager.default.removeItem(at: directory) }
     let secrets = MemorySecrets()
     func opened() throws -> SubscriptionStore {
-      let store = try SubscriptionStore(directory: directory,
-        routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.access())
+      let store = try memoryStore(directory, secrets)
       store.publishRefresh = { [weak store] candidate in
         guard let store else { throw SubscriptionError.invalidState }
         _ = try store.beginPublication(candidate)
@@ -3973,8 +3955,7 @@ struct SubscriptionChecks {
     defer { try? FileManager.default.removeItem(at: directory) }
     let secrets = MemorySecrets()
     func open() throws -> SubscriptionStore {
-      try SubscriptionStore(directory: directory,
-        routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.access())
+      try memoryStore(directory, secrets)
     }
     var store = try open()
     store.publishRefresh = { [weak store] candidate in
@@ -4027,7 +4008,7 @@ struct SubscriptionChecks {
     defer { try? FileManager.default.removeItem(at: directory) }
     let secrets = MemorySecrets()
     func open() throws -> SubscriptionStore {
-      try SubscriptionStore(directory: directory, routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.access())
+      try memoryStore(directory, secrets)
     }
     let store = try open()
     // The middle of the shared schedule's draw, which lands on the interval itself (D-9e).
@@ -4122,7 +4103,7 @@ struct SubscriptionChecks {
       }
       do { _ = try await store.refresh(id: id); throw Failure(message: "publication failure succeeded") }
       catch SubscriptionError.fetchFailed { }
-      try expect(store.selectedNodeID() == selected && store.selectedOutboundRef() == originalRef, "rollback changed selected node")
+      try expect(store.selectedNodeID() == selected && selectedRef(store) == originalRef, "rollback changed selected node")
       try expect((store.routing.snapshot() as NSDictionary).isEqual(originalRouting), "rollback changed routing")
       try expect(secrets.data(approvalsRef) == originalApprovals && secrets.data(originalRef) == originalData, "rollback changed approval/active secret")
       try store.reclaimRetiredSecrets()
@@ -4139,7 +4120,7 @@ struct SubscriptionChecks {
     catch SubscriptionError.fetchFailed { }
     try expect(store.publicationInProgress, "pending transaction marker missing")
     let recovered = try open()
-    try expect(!recovered.publicationInProgress && recovered.selectedOutboundRef() == originalRef, "relaunch did not recover transaction")
+    try expect(!recovered.publicationInProgress && selectedRef(recovered) == originalRef, "relaunch did not recover transaction")
     try expect((recovered.routing.snapshot() as NSDictionary).isEqual(originalRouting), "relaunch routing rollback")
     try expect(recovered.runtimeReconciliationRequired && (try open()).runtimeReconciliationRequired,
       "relaunch forgot that a candidate provider or saved plan may still be active")
@@ -4172,7 +4153,7 @@ struct SubscriptionChecks {
       do { _ = try await recovered.refresh(id: id); throw Failure(message: "invalid feed published") }
       catch is Failure { throw Failure(message: "invalid feed published") }
       catch { caught = error }
-      try expect(recovered.selectedOutboundRef() == updatedRef && secrets.data(updatedRef) != nil, "invalid feed discarded last working node")
+      try expect(selectedRef(recovered) == updatedRef && secrets.data(updatedRef) != nil, "invalid feed discarded last working node")
       if value == "malformed" {
         let group = (recovered.snapshot()["subscriptions"] as! [[String: Any]])[0]
         let nextAt = group["nextRefreshAt"] as? Double ?? 0
@@ -4219,7 +4200,7 @@ struct SubscriptionChecks {
     catch SubscriptionError.invalidState { }
     secrets.failApprovalWrites = false
     let repaired = try open()
-    try expect(!repaired.publicationRecoveryRequired && repaired.selectedOutboundRef() == updatedRef, "recovery could not retry after secret store recovered")
+    try expect(!repaired.publicationRecoveryRequired && selectedRef(repaired) == updatedRef, "recovery could not retry after secret store recovered")
     try repaired.finishRuntimeReconciliation()
     print("PASS unconfirmed rollback blocks refresh until durable recovery succeeds")
 
@@ -4247,7 +4228,7 @@ struct SubscriptionChecks {
     do { _ = try await refresh.value; throw Failure(message: "cancelled publication succeeded") }
     catch is CancellationError { }
     enteredContinuation.finish()
-    try expect(!repaired.publicationInProgress && repaired.selectedOutboundRef() == updatedRef, "cancelled publication retained candidate")
+    try expect(!repaired.publicationInProgress && selectedRef(repaired) == updatedRef, "cancelled publication retained candidate")
     try repaired.reclaimRetiredSecrets()
     try expect(secrets.data(updatedRef) != nil, "cancellation reclaimed active secret")
     print("PASS cancellation during publication rolls back before reclaiming candidates")
@@ -4425,8 +4406,7 @@ struct SubscriptionChecks {
 
     currentCheck = "sharingEligibility SubscriptionStore parity"
     let secrets = MemorySecrets()
-    let store = try SubscriptionStore(directory: directory,
-      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.access())
+    let store = try memoryStore(directory, secrets)
     store.publishRefresh = { candidate in
       _ = try store.beginPublication(candidate)
       try store.finishPublication(candidate)
@@ -4493,8 +4473,7 @@ struct SubscriptionChecks {
 
     // Missing provider metadata (restored remote never refreshed) refuses sharingText, nodeConfig, replaceNodeConfig, and empty backup.
     let remoteDir = directory.appendingPathComponent("unrefreshed")
-    let remoteStore = try SubscriptionStore(directory: remoteDir,
-      routing: RoutingStore(directory: remoteDir.appendingPathComponent("routing")), secretAccess: MemorySecrets().access())
+    let remoteStore = try memoryStore(remoteDir)
     remoteStore.publishRefresh = { candidate in
       _ = try remoteStore.beginPublication(candidate)
       try remoteStore.finishPublication(candidate)

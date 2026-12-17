@@ -10,7 +10,6 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
-import java.io.File
 
 class ProbeLanesTest {
     @Test fun limitsSharedAddressWithDistinctSni() {
@@ -78,12 +77,7 @@ class ProbeLanesTest {
         assertEquals("No second target should start after a deadline cut", listOf("t1"), tried)
     }
 
-    private fun loadFixture(): JSONObject {
-        val file = generateSequence(File(System.getProperty("user.dir") ?: ".").absoluteFile) { it.parentFile }
-            .map { File(it, "native/elarni-domain/tests/fixtures/probe_schedule.json") }
-            .firstOrNull { it.isFile } ?: error("probe_schedule.json not found")
-        return JSONObject(file.readText()).also { assertEquals(1, it.getInt("schemaVersion")) }
-    }
+    private fun loadFixture() = fixture("probe_schedule.json").also { assertEquals(1, it.getInt("schemaVersion")) }
 
     private fun JSONArray.strings(): List<String> = (0 until length()).map { getString(it) }
 

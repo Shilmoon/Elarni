@@ -14,13 +14,13 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'support/routing_explain_fixture.dart';
 
-String _fixtureProfile(String name) => RoutingExplainFixture.shared.cases
+String _fixtureProfile(String name) => explainCases
     .singleWhere((e) => e.name == name)
     .payload['profile']! as String;
 
 Map<String, Object?> _fixtureResponse(String name) => jsonDecode(
   jsonEncode(
-    RoutingExplainFixture.shared.cases.singleWhere((e) => e.name == name).response,
+    explainCases.singleWhere((e) => e.name == name).response,
   ),
 ) as Map<String, Object?>;
 
@@ -94,22 +94,6 @@ RuleView _view(
   String text, RuleLabelKind kind, String value, {RuleField field = RuleField.sites, RuleListView? list, bool inverted = false}
 ) => (text: text, field: field, label: (kind: kind, value: value), list: list, inverted: inverted, plain: false);
 
-/// Replays domain-target checks from the golden fixture even when effective
-/// tunnel routes were passed (routes only affect IP address targets).
-RoutingExplainHandler _withSiteFixtureFallback(RoutingExplainHandler? inner) =>
-    (operation, payload) async {
-      if (await inner?.call(operation, payload) case final handled?) return handled;
-      if (operation == 'routingCheck' && payload.containsKey('routes')) {
-        final hit = RoutingExplainFixture.shared.lookup(
-          operation, Map<String, Object?>.of(payload)..remove('routes'),
-        );
-        if (hit != null && (hit['target'] == null || (hit['target']! as Map).containsKey('name'))) {
-          return hit;
-        }
-      }
-      return null;
-    };
-
 void main() {
   Future<({StandaloneFakeRoutingExplain fake, RoutingExplainClient client})> pump(
     WidgetTester tester, {
@@ -142,7 +126,7 @@ void main() {
     VoidCallback? onCustomDns,
   }) async {
     final explainFake = fake ?? StandaloneFakeRoutingExplain(
-      handler: _withSiteFixtureFallback(explainHandler), gate: explainGate,
+      handler: explainHandler, gate: explainGate,
     );
     final explainClient = client ?? RoutingExplainClient(explainFake);
     await tester.binding.setSurfaceSize(size);

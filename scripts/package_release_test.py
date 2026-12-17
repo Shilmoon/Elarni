@@ -1,8 +1,6 @@
 """Process-level checks of candidate packaging and public source selection."""
 import ctypes
 import hashlib
-import importlib.machinery
-import importlib.util
 import json
 from pathlib import Path
 import re
@@ -20,16 +18,9 @@ import zipfile
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'scripts'))
 from release_support import version  # noqa: E402
+from script_loader import load_script  # noqa: E402
 # elarni.exe imports all three and elarni_domain.dll imports vcruntime140.dll; a clean Windows has none.
 VC_RUNTIME = ('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
-
-
-def package_linux():
-    """scripts/package-linux as a module, to run one of its steps."""
-    loader = importlib.machinery.SourceFileLoader('package_linux', str(ROOT / 'scripts/package-linux'))
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-    loader.exec_module(module)
-    return module
 
 
 def tray_library(soname, package, version, source, source_version, root):
@@ -260,7 +251,7 @@ class PackageReleaseChecks(unittest.TestCase):
             self.skipTest(f'the AppImage takes its tray libraries from the Ubuntu build container: {missing}')
 
     def test_appimage_libraries_come_with_their_packages_licence_files(self):
-        packager = package_linux()
+        packager = load_script('package-linux')
         libraries = self.tray_libraries(packager)
         self.assertEqual([library['soname'] for library in libraries], list(packager.BUNDLED_LIBRARIES))
         for library in libraries:
@@ -276,7 +267,7 @@ class PackageReleaseChecks(unittest.TestCase):
             self.assertIn('Missing licence file of bundled libayatana-appindicator3.so.1', str(refused.exception))
 
     def test_tray_library_package_is_read_for_the_architecture_that_installed_it(self):
-        packager = package_linux()
+        packager = load_script('package-linux')
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             known, calls = [], []
@@ -310,7 +301,7 @@ class PackageReleaseChecks(unittest.TestCase):
         self.assertTrue(all(command[-1].endswith(':amd64') for command in calls if command[1] == '-W'), calls)
 
     def test_notices_must_name_the_versions_the_appimage_carries(self):
-        packager = package_linux()
+        packager = load_script('package-linux')
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             libraries = [tray_library('libfixture.so.1', 'libfixture1', '1.0-1ubuntu2', 'fixture', '1.0-1ubuntu2', root),
@@ -335,7 +326,7 @@ class PackageReleaseChecks(unittest.TestCase):
                                   str(refused.exception))
 
     def test_appimage_sources_come_from_the_build_image_without_a_package_archive(self):
-        packager = package_linux()
+        packager = load_script('package-linux')
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             cache = root / 'cache'
@@ -371,9 +362,9 @@ class PackageReleaseChecks(unittest.TestCase):
                         self.assertEqual(fetched[-1], ['apt-get', 'source', '--download-only', '-qq', 'fixture=1:1.0-1'])
             self.assertFalse((root / 'refused.tar').exists())
 
-    @unittest.skipUnless(package_linux().BUNDLED_SOURCES_CACHE.is_dir(), 'the build image keeps the tray sources')
+    @unittest.skipUnless(load_script('package-linux').BUNDLED_SOURCES_CACHE.is_dir(), 'the build image keeps the tray sources')
     def test_build_image_keeps_the_source_packages_of_the_tray_libraries(self):
-        packager = package_linux()
+        packager = load_script('package-linux')
         libraries = self.tray_libraries(packager)
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)
@@ -516,7 +507,7 @@ class PackageReleaseChecks(unittest.TestCase):
             self.assertEqual(selected, {'README.md', 'lib/app.dart'})
 
     def test_appimage_tool_verifies_sha256_before_caching_and_prerm_disables_service(self):
-        packager = package_linux()
+        packager = load_script('package-linux')
         with tempfile.TemporaryDirectory() as temporary:
             fake_root = Path(temporary)
             class _Response:

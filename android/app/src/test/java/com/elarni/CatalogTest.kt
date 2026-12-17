@@ -1,75 +1,18 @@
 package com.elarni
 
-import java.io.File
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
-/** Replays Rust-pinned verdicts from `native/elarni-domain/tests/fixtures/per_app_target_eligibility.json` without JNI or chain logic. */
-internal class PerAppEligibilityFixture private constructor(
-    val cases: List<JSONObject>,
-    private val chainedByConfig: Map<String, Boolean>,
-) {
-    fun byName(name: String): JSONObject = cases.single { it.getString("name") == name }
+/** The Rust-pinned cases of `native/elarni-domain/tests/fixtures/per_app_target_eligibility.json`. */
+internal object PerAppEligibilityFixture {
+    val cases: List<JSONObject> by lazy {
+        fixtureCases("per_app_target_eligibility.json")
+    }
 
     fun server(caseName: String, serverId: String): JSONObject =
-        byName(caseName).getJSONObject("payload").getJSONObject("servers").getJSONObject(serverId)
-
-    fun replay(payload: JSONObject): JSONObject {
-        val servers = payload.getJSONObject("servers")
-        val rules = payload.getJSONArray("rules")
-        val chainedServerSet = LinkedHashSet<String>()
-        servers.keys().forEach { serverId ->
-            val key = Catalog.canonical(servers.get(serverId))
-            val isChained = chainedByConfig[key]
-                ?: error("Server config not pinned in fixture for $serverId: $key")
-            if (isChained) chainedServerSet.add(serverId)
-        }
-        val chained = mutableListOf<String>()
-        val missing = mutableListOf<String>()
-        for (index in 0 until rules.length()) {
-            val rule = rules.getJSONObject(index)
-            val id = rule.getString("id")
-            val serverId = rule.getString("serverId")
-            when {
-                !servers.has(serverId) -> missing.add(id)
-                serverId in chainedServerSet -> chained.add(id)
-            }
-        }
-        return obj(
-            "schemaVersion" to 1,
-            "chained" to JSONArray(chained),
-            "missing" to JSONArray(missing),
-            "chainedServers" to JSONArray(chainedServerSet.sorted()),
-        )
-    }
-
-    companion object {
-        val shared: PerAppEligibilityFixture by lazy { load() }
-
-        private fun load(): PerAppEligibilityFixture {
-            val file = generateSequence(File(System.getProperty("user.dir") ?: ".").absoluteFile) { it.parentFile }
-                .map { File(it, "native/elarni-domain/tests/fixtures/per_app_target_eligibility.json") }
-                .first { it.isFile }
-            val root = JSONObject(file.readText())
-            val cases = root.objects("cases")
-            val byConfig = HashMap<String, Boolean>()
-            for (entry in cases) {
-                val servers = entry.getJSONObject("payload").getJSONObject("servers")
-                val chainedServers = entry.getJSONObject("response").strings("chainedServers").toSet()
-                servers.keys().forEach { serverId ->
-                    val canonical = Catalog.canonical(servers.get(serverId))
-                    val isChained = serverId in chainedServers
-                    val previous = byConfig.putIfAbsent(canonical, isChained)
-                    if (previous != null && previous != isChained) {
-                        error("Conflicting fixture verdict for $serverId")
-                    }
-                }
-            }
-            return PerAppEligibilityFixture(cases, byConfig)
-        }
-    }
+        cases.single { it.getString("name") == caseName }.getJSONObject("payload").getJSONObject("servers").getJSONObject(serverId)
 }
 
 class CatalogTest {
@@ -278,14 +221,14 @@ class CatalogTest {
         assertEquals("Off keeps the targets, which a later mode uses", listOf("com.c", "com.a"),
             Catalog.appsRoutedThrough(JSONObject(settings.toString()).put("perAppMode", "off"), listOf("s1")))
         val saved = settings.toString()
-        val moved = Catalog.routeInstead(settings, listOf("s1"), ::perAppTestDomain)
+        val moved = Catalog.routeInstead(settings, listOf("s1"))
         // In Bypass an app without an entry would leave the VPN, so the entry stays and follows the routing rules.
         assertEquals(mapOf("com.a" to "routing", "com.b" to "node:s2", "com.c" to "routing", "com.d" to "direct", "com.e" to "proxy:socks5://127.0.0.1:1080"), targets(moved))
         assertEquals("The settings it was given stay as they were", saved, settings.toString())
         assertEquals("The rest of the settings stay", settings.getJSONArray("perAppProcesses").toString(), moved.getJSONArray("perAppProcesses").toString())
-        assertSame("Nothing to move leaves the settings themselves", settings, Catalog.routeInstead(settings, listOf("s3"), ::perAppTestDomain))
+        assertSame("Nothing to move leaves the settings themselves", settings, Catalog.routeInstead(settings, listOf("s3")))
         val bare = obj("perAppMode" to "off")
-        assertSame("Settings without targets", bare, Catalog.routeInstead(bare, listOf("s1"), ::perAppTestDomain))
+        assertSame("Settings without targets", bare, Catalog.routeInstead(bare, listOf("s1")))
     }
 
     // A target whose server is not among the shown servers fails the tunnel's compile (per_app_target_missing).
@@ -334,13 +277,12 @@ class CatalogTest {
     // native/elarni-domain/tests/fixtures/catalog_backup.json & CatalogBackupContractTest.kt.
 
     @Test fun refreshWrittenUnderAClockThatWasAheadIsDue() {
-        val domain = CatalogScheduleTest.standInDomain()
         val time = 1_800_000_000.0; val interval = 4 * 3600.0; val longest = interval * 1.1
-        assertTrue("A time that has passed", Catalog.refreshDue(time - 1, time, longest, domain))
-        assertTrue(Catalog.refreshDue(time, time, longest, domain))
-        assertFalse("The furthest time the schedule writes", Catalog.refreshDue(time + longest, time, longest, domain))
-        assertFalse("A clock corrected by minutes", Catalog.refreshDue(time + longest + 3600, time, longest, domain))
-        assertTrue("Written under a clock a year ahead", Catalog.refreshDue(time + 365 * 86400, time, longest, domain))
+        assertTrue("A time that has passed", Catalog.refreshDue(time - 1, time, longest))
+        assertTrue(Catalog.refreshDue(time, time, longest))
+        assertFalse("The furthest time the schedule writes", Catalog.refreshDue(time + longest, time, longest))
+        assertFalse("A clock corrected by minutes", Catalog.refreshDue(time + longest + 3600, time, longest))
+        assertTrue("Written under a clock a year ahead", Catalog.refreshDue(time + 365 * 86400, time, longest))
     }
 
     @Test fun lastSuccessfulServerIsTheLatestCurrentSuccess() {
@@ -389,7 +331,6 @@ class CatalogTest {
     private fun backupCatalog(selected: String?, sources: List<JSONObject>, routes: List<JSONObject> = emptyList(), assignments: JSONObject = JSONObject()) =
         Catalog(
             obj("subscriptions" to JSONArray(sources), "profiles" to JSONArray(routes), "assignments" to assignments).apply { if (selected != null) put("selectedNodeId", selected) },
-            domain = ::sharingEligibilityTestDomain,
         )
 
     // One subscription whose provider forbids backups, or that was never updated, used to refuse the backup of everything else.
@@ -404,7 +345,7 @@ class CatalogTest {
             backupSource("fresh", "Never updated", listOf(backupNode("fresh-1", "fresh.example")), "https://fresh.example/sub"),
         ), listOf(backupRoute("route-local"), backupRoute("route-provider", "provider"), backupRoute("route-forbidden", "forbidden"), backupRoute("route-fresh", "fresh")),
             obj("local" to "route-forbidden", "provider" to "route-provider", "forbidden" to "route-forbidden", "fresh" to "route-local"))
-        val bridge = CatalogBackupContractTest.fakeBackupBridge()
+        val bridge = CatalogBackup()
         val (document, excluded) = catalog.backup(bridge)
         assertEquals(listOf("No backups" to "sharing_disabled", "Hidden import" to "sharing_disabled", "Never updated" to "sharing_refresh_required"),
             excluded.map { it.getString("name") to it.getString("reason") })
@@ -426,7 +367,7 @@ class CatalogTest {
     @Test fun aBackupWithNothingLeftToSaveFailsWithTheFirstRefusal() {
         val forbidden = backupSource("forbidden", "No backups", listOf(backupNode("forbidden-1", "forbidden.example")), "https://forbidden.example/sub", true)
         val fresh = backupSource("fresh", "Never updated", listOf(backupNode("fresh-1", "fresh.example")), "https://fresh.example/sub")
-        val bridge = CatalogBackupContractTest.fakeBackupBridge()
+        val bridge = CatalogBackup()
         fun refusal(catalog: Catalog) = (runCatching { catalog.backup(bridge) }.exceptionOrNull() as? AppFailure)?.code
         // A left-out provider's routing profile is not left to save.
         assertEquals("sharing_disabled", refusal(backupCatalog(null, listOf(forbidden, fresh), listOf(backupRoute("route-forbidden", "forbidden")), obj("forbidden" to "route-forbidden"))))
@@ -441,8 +382,7 @@ class CatalogTest {
     }
 
     @Test fun retryDelayAndCanonicalForm() {
-        val domain = CatalogScheduleTest.standInDomain()
-        assertEquals(listOf(60, 60, 300, 1800, 1800), listOf(0, 1, 2, 3, 9).map { Catalog.retryDelay(it, domain) })
+        assertEquals(listOf(60, 60, 300, 1800, 1800), listOf(0, 1, 2, 3, 9).map { Catalog.retryDelay(it) })
         assertEquals(Catalog.canonical(JSONObject("""{"b":[1,{"y":2,"x":"s"}],"a":null}""")), Catalog.canonical(JSONObject("""{"a":null,"b":[1,{"x":"s","y":2}]}""")))
         assertNotEquals(Catalog.canonical(JSONArray("[1,2]")), Catalog.canonical(JSONArray("[2,1]")))
     }
@@ -465,7 +405,7 @@ class CatalogTest {
     }
 
     @Test fun chainedTargetsReplaysSharedGoldenFixtureAndNamesAffectedApps() {
-        val fixture = PerAppEligibilityFixture.shared
+        val fixture = PerAppEligibilityFixture
         assertTrue("Expected comprehensive golden fixture", fixture.cases.size >= 14)
 
         // Replay every Rust-pinned golden fixture case through Catalog.perAppTargetEligibility.
@@ -500,7 +440,9 @@ class CatalogTest {
             var batchCalls = 0
             val chained = Catalog.chainedTargets(settings, nodes, domain = { sent ->
                 batchCalls++
-                fixture.replay(sent)
+                // The batch sends the case's server configs as the fixture holds them.
+                sent.getJSONObject("servers").let { servers -> servers.keys().forEach { assertEquals(name, Catalog.canonical(serversJson.get(it)), Catalog.canonical(servers.get(it))) } }
+                Native.domain("perAppTargetEligibility", sent)
             })
             assertEquals(name, expectedCalls, batchCalls)
             assertEquals(name, expected.strings("chained"), chained)
@@ -545,13 +487,13 @@ class CatalogTest {
         )
         val settings = obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(processes), "perAppTargets" to targets)
         val expected = listOf("com.direct", "com.ech", "com.dl-ech")
-        assertEquals(expected, Catalog.chainedTargets(settings, nodes, domain = fixture::replay))
+        assertEquals(expected, Catalog.chainedTargets(settings, nodes))
         // UID sharing: second app on same UID inherits first app's unchained rule.
         val uids = mapOf("com.plain" to 10100, "com.direct" to 10100)
-        assertEquals(listOf("com.ech", "com.dl-ech"), Catalog.chainedTargets(settings, nodes, uids::get, fixture::replay))
+        assertEquals(listOf("com.ech", "com.dl-ech"), Catalog.chainedTargets(settings, nodes, uids::get))
         // perAppTargets throws per_app_target_chained naming affected apps; missing still wins when present (without calling domain).
         val catalog = Catalog(obj("subscriptions" to JSONArray(listOf(obj("id" to "s", "nodes" to JSONArray(nodes))))))
-        val err = runCatching { catalog.perAppTargets(settings, { it }, fixture::replay) }.exceptionOrNull() as? AppFailure
+        val err = runCatching { catalog.perAppTargets(settings, { it }) }.exceptionOrNull() as? AppFailure
         assertEquals("per_app_target_chained", err?.code)
         assertEquals(expected, err?.apps)
         val withMissing = JSONObject(settings.toString())
@@ -563,8 +505,8 @@ class CatalogTest {
         // newChainedTargets allows unchanged saves but rejects switching an app from chained A to chained B.
         val onA = obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf("com.a")), "perAppTargets" to obj("com.a" to "node:direct-c"))
         val onB = obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf("com.a")), "perAppTargets" to obj("com.a" to "node:ech-c"))
-        assertEquals(emptyList<String>(), Catalog.newChainedTargets(onA, onA, nodes, domain = fixture::replay))
-        assertEquals(listOf("com.a"), Catalog.newChainedTargets(onA, onB, nodes, domain = fixture::replay))
+        assertEquals(emptyList<String>(), Catalog.newChainedTargets(onA, onA, nodes))
+        assertEquals(listOf("com.a"), Catalog.newChainedTargets(onA, onB, nodes))
         // importText distinguishes re-importing an existing saved subscription URL from adding a new one.
         val existingCatalog = Catalog(obj("subscriptions" to JSONArray(listOf(obj("id" to "sub-1", "url" to "https://example.com/sub", "nodes" to JSONArray())))))
         val calls = mutableListOf<Pair<String, Boolean>>()
@@ -574,7 +516,6 @@ class CatalogTest {
     }
 
     @Test fun managedListAwaitingApprovalIsSkippedOnStartAndClearedOnSourceChange() {
-        val domain = CatalogScheduleTest.standInDomain()
         fun source(url: String, id: String = "m1") = obj("id" to id, "url" to url, "destination" to "proxy", "matchMode" to "exact")
         val route = obj(
             "id" to "r1",
@@ -583,7 +524,7 @@ class CatalogTest {
             "nextManagedRefreshAt" to 100.0,
         )
         assertTrue("Missing managed list fetches on start", Catalog.needsManagedFetchOnStart(route))
-        Catalog.markManagedApprovalRequired(route, "https://a.example/list", time = 1000.0, domain = domain)
+        Catalog.markManagedApprovalRequired(route, "https://a.example/list", time = 1000.0)
         assertEquals("approval_required", route.string("managedError"))
         assertEquals(8200.0, route.getDouble("nextManagedRefreshAt"), 0.0)
         assertFalse("Approval-required route is skipped on start", Catalog.needsManagedFetchOnStart(route))
@@ -597,30 +538,29 @@ class CatalogTest {
         assertTrue(Catalog.needsManagedFetchOnStart(route))
 
         // Manual refresh / approval clearing approval wait and populating lists leaves nothing to fetch on start.
-        Catalog.markManagedApprovalRequired(route, "https://b.example/list", time = 1000.0, domain = domain)
+        Catalog.markManagedApprovalRequired(route, "https://b.example/list", time = 1000.0)
         Catalog.clearManagedApprovalRequired(route, "https://b.example/list")
         route.getJSONObject("lists").put("m1", JSONArray(listOf("full:a.example")))
         assertFalse(Catalog.needsManagedFetchOnStart(route))
     }
 
     @Test fun rejectingOneManagedListStillLetsConnectFetchSiblingAndPreservesBackoff() {
-        val domain = CatalogScheduleTest.standInDomain()
         fun source(id: String, url: String) = obj("id" to id, "url" to url, "destination" to "proxy", "matchMode" to "exact")
         val route = obj("id" to "r1", "profile" to obj("ManagedSources" to JSONArray(listOf(source("a", "https://a.example/list"), source("b", "https://b.example/list")))), "lists" to JSONObject(), "nextManagedRefreshAt" to 100.0)
         val catalog = Catalog(obj("profiles" to JSONArray(listOf(route))))
-        Catalog.markManagedApprovalRequired(route, "https://a.example/list", time = 1000.0, domain = domain)
+        Catalog.markManagedApprovalRequired(route, "https://a.example/list", time = 1000.0)
         assertEquals(listOf("b"), Catalog.missingManagedSourcesOnStart(route))
         val fetched = mutableListOf<String>()
-        catalog.refreshManaged("r1", onlyMissing = true, time = 1010.0, fetch = { _, u -> fetched += u; throw AppFailure("fetch_failed") }, parse = { t, _ -> JSONArray(listOf("full:$t")) }, merge = { _, l -> obj("lists" to l) }, domain = domain)
+        catalog.refreshManaged("r1", onlyMissing = true, time = 1010.0, fetch = { _, u -> fetched += u; throw AppFailure("fetch_failed") }, parse = { t, _ -> JSONArray(listOf("full:$t")) }, merge = { _, l -> obj("lists" to l) })
         assertEquals(listOf("https://b.example/list"), fetched)
         assertEquals(8200.0, route.getDouble("nextManagedRefreshAt"), 0.0)
         // A sibling failure just before the approval retry deadline must not postpone it.
         fetched.clear()
-        catalog.refreshManaged("r1", onlyMissing = true, time = 8190.0, fetch = { _, u -> fetched += u; throw AppFailure("fetch_failed") }, parse = { t, _ -> JSONArray(listOf("full:$t")) }, merge = { _, l -> obj("lists" to l) }, domain = domain)
+        catalog.refreshManaged("r1", onlyMissing = true, time = 8190.0, fetch = { _, u -> fetched += u; throw AppFailure("fetch_failed") }, parse = { t, _ -> JSONArray(listOf("full:$t")) }, merge = { _, l -> obj("lists" to l) })
         assertEquals(listOf("https://b.example/list"), fetched)
         assertEquals(8200.0, route.getDouble("nextManagedRefreshAt"), 0.0)
         fetched.clear()
-        catalog.refreshManaged("r1", onlyMissing = true, time = 8195.0, fetch = { _, u -> fetched += u; "b.example" }, parse = { t, _ -> JSONArray(listOf("full:$t")) }, merge = { _, l -> obj("lists" to l) }, domain = domain)
+        catalog.refreshManaged("r1", onlyMissing = true, time = 8195.0, fetch = { _, u -> fetched += u; "b.example" }, parse = { t, _ -> JSONArray(listOf("full:$t")) }, merge = { _, l -> obj("lists" to l) })
         assertEquals(listOf("https://b.example/list"), fetched)
         assertEquals(listOf("full:b.example"), route.mapObject("lists").strings("b"))
         assertFalse(route.mapObject("lists").has("a"))

@@ -196,7 +196,7 @@ void main() {
       'BlockIp': ['192.0.2.0/24'],
     });
     final explain = RoutingExplainClient(
-      StandaloneFakeRoutingExplain(handler: editorDraftOverview),
+      StandaloneFakeRoutingExplain(),
     );
     for (var section = 0; section < 3; section++) {
       await tester.pumpWidget(

@@ -1,24 +1,13 @@
 """Which environment variables let scripts/native-build reuse its last outputs."""
-import importlib.machinery
-import importlib.util
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
-SCRIPT = Path(__file__).with_name('native-build')
-
-
-def load():
-    loader = importlib.machinery.SourceFileLoader('native_build', str(SCRIPT))
-    spec = importlib.util.spec_from_loader('native_build', loader)
-    assert spec is not None
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
-
-
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from script_loader import load_script  # noqa: E402
 try:
-    native_build = load()
+    native_build = load_script('native-build')
 except ImportError:  # fcntl: the script builds the Mac's native libraries
     native_build = None
 BASE = {'PATH': '/usr/bin', 'HOME': '/Users/test'}
@@ -87,17 +76,8 @@ class EnvironmentReuse(unittest.TestCase):
 
 
 class BuildAndroidNativeGoToolchain(unittest.TestCase):
-    def _load(self):
-        path = Path(__file__).with_name('build-android-native')
-        loader = importlib.machinery.SourceFileLoader('build_android_native', str(path))
-        spec = importlib.util.spec_from_loader('build_android_native', loader)
-        assert spec is not None
-        module = importlib.util.module_from_spec(spec)
-        loader.exec_module(module)
-        return module
-
     def test_prefers_mise_three_part_version_and_rejects_two_part_go_work(self):
-        mod = self._load()
+        mod = load_script('build-android-native')
         with tempfile.TemporaryDirectory(prefix='elarni-android-go-') as tmp:
             root = Path(tmp)
             # Two-part go.work alone must be rejected rather than emitting invalid GOTOOLCHAIN=go1.28.

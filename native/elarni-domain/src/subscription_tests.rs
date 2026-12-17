@@ -4,15 +4,13 @@ use std::collections::HashSet;
 
 use serde_json::{Value, json};
 
-use crate::ffi::{
-    ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ElarniBuffer, ElarniStatus,
-    elarni_buffer_free, elarni_handle_free, elarni_handle_new, elarni_request,
-};
+use crate::ffi::{ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK};
 use crate::subscription::{
     AppleFailureKind, AppleScheduleState, AppleStepAction, ApprovalEligibilityRequest,
     ManagedScheduleRequest, RefreshHours, SubscriptionError, approval_eligibility,
     managed_refresh_schedule, refresh_hours, valid_fallback_host, valid_refresh_hours,
 };
+use crate::test_support::{assert_golden, ffi as call, ffi_json, ffi_raw, fixture_text, outbound};
 
 const SCHEDULE: &str = include_str!("../tests/fixtures/subscription_schedule.json");
 const MERGE: &str = include_str!("../tests/fixtures/subscription_merge.json");
@@ -29,21 +27,6 @@ const MANAGED_FIXTURE: &str = concat!(
 );
 const MANAGED_FIXTURE_ABOUT: &str = "Golden cases for managedRefreshSchedule (v1). Regenerate \
 with ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain managed_refresh_schedule_fixture.";
-
-fn call(operation: &str, payload: Value) -> (ElarniStatus, Value) {
-    let request =
-        json!({"schemaVersion": 1, "operation": operation, "payload": payload}).to_string();
-    let handle = elarni_handle_new();
-    let mut output = ElarniBuffer::default();
-    // The test owns the handle, the request bytes and the returned buffer.
-    unsafe {
-        let status = elarni_request(handle, request.as_ptr(), request.len(), &mut output);
-        let reply = std::slice::from_raw_parts(output.data, output.len).to_vec();
-        elarni_buffer_free(output);
-        elarni_handle_free(handle);
-        (status, serde_json::from_slice(&reply).unwrap())
-    }
-}
 
 /// Expected keys only, each present (a null too); numbers within a millisecond.
 fn assert_subset(case: &str, path: &str, want: &Value, got: &Value) {
@@ -426,17 +409,9 @@ fn times_read_back_exactly() {
             "op": "next", "state": {"status": "needsApproval", "nextRefreshAt": stored},
             "hours": {"setting": 4}, "now": 1_767_225_600.0}})
         .to_string();
-        let handle = elarni_handle_new();
-        let mut output = ElarniBuffer::default();
-        // The test owns the handle, the request bytes and the returned buffer.
-        let text = unsafe {
-            let status = elarni_request(handle, request.as_ptr(), request.len(), &mut output);
-            assert_eq!(status, ELARNI_STATUS_OK);
-            let reply = std::slice::from_raw_parts(output.data, output.len).to_vec();
-            elarni_buffer_free(output);
-            elarni_handle_free(handle);
-            String::from_utf8(reply).unwrap()
-        };
+        let (status, text) = ffi_raw(request.as_bytes());
+        assert_eq!(status, ELARNI_STATUS_OK);
+        let text = text.unwrap();
         let number = text.split("\"at\":").nth(1).unwrap();
         let end = number.find([',', '}']).unwrap();
         number[..end].parse().unwrap()
@@ -631,40 +606,6 @@ fn a_reserve_member_that_cannot_join_failover_refuses_the_policy() {
         assert_eq!(reply["selection"]["action"], "keep", "{reply}");
         assert_eq!(reply["nodes"].as_array().unwrap().len(), 5, "{reply}");
     }
-}
-
-fn format_fetch_options_fixture(
-    about: &str,
-    refresh_hours_cases: &[Value],
-    fallback_host_cases: &[Value],
-    cases: &[Value],
-) -> String {
-    let mut out = String::from("{\n");
-    out.push_str(&format!(
-        " \"about\": {},\n",
-        serde_json::to_string(about).unwrap()
-    ));
-    for (index, (label, items)) in [
-        ("refreshHoursCases", refresh_hours_cases),
-        ("fallbackHostCases", fallback_host_cases),
-        ("cases", cases),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        out.push_str(&format!(" \"{label}\": [\n"));
-        for (i, item) in items.iter().enumerate() {
-            out.push_str("  ");
-            out.push_str(&serde_json::to_string(item).unwrap());
-            if i + 1 < items.len() {
-                out.push(',');
-            }
-            out.push('\n');
-        }
-        out.push_str(if index < 2 { " ],\n" } else { " ]\n" });
-    }
-    out.push_str("}\n");
-    out
 }
 
 #[test]
@@ -942,44 +883,20 @@ fn subscription_fetch_options_fixture() {
         }));
     }
 
-    let expected_text = format_fetch_options_fixture(
-        FETCH_OPTIONS_ABOUT,
-        &refresh_hours_cases,
-        &fallback_host_cases,
-        &expected_cases,
+    let expected_text = fixture_text(
+        &[("about", json!(FETCH_OPTIONS_ABOUT))],
+        &[
+            ("refreshHoursCases", &refresh_hours_cases),
+            ("fallbackHostCases", &fallback_host_cases),
+            ("cases", &expected_cases),
+        ],
+        1,
     );
-    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
-        std::fs::write(FETCH_OPTIONS_FIXTURE, &expected_text).unwrap();
-    }
-
-    let committed_text = std::fs::read_to_string(FETCH_OPTIONS_FIXTURE).expect(
-        "missing fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain subscription_fetch_options_fixture",
-    );
-    let committed: Value = serde_json::from_str(&committed_text).unwrap();
-    assert_eq!(
-        committed["refreshHoursCases"].as_array().unwrap(),
-        &refresh_hours_cases
-    );
-    assert_eq!(
-        committed["fallbackHostCases"].as_array().unwrap(),
-        &fallback_host_cases
-    );
-    let committed_cases = committed["cases"].as_array().unwrap();
-    assert_eq!(committed_cases.len(), expected_cases.len());
-    for (committed_case, expected_case) in committed_cases.iter().zip(&expected_cases) {
-        let name = expected_case["name"].as_str().unwrap();
-        assert_eq!(committed_case, expected_case, "stale fixture case '{name}'");
-        let (status, actual) = call(
-            "subscriptionFetchOptions",
-            committed_case["payload"].clone(),
-        );
-        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {actual}");
-        assert_eq!(actual, committed_case["response"], "{name}");
-    }
-    assert_eq!(
-        committed_text.replace("\r\n", "\n"),
-        expected_text,
-        "stale fixture formatting: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain subscription_fetch_options_fixture"
+    assert_golden(
+        FETCH_OPTIONS_FIXTURE,
+        &expected_text,
+        "subscription_fetch_options_fixture",
+        |case| call("subscriptionFetchOptions", case["payload"].clone()),
     );
 }
 
@@ -1047,35 +964,6 @@ fn subscription_fetch_options_malformed_requests_and_boundaries() {
     assert_eq!(status, ELARNI_STATUS_OK, "{optional_null}");
     assert_eq!(optional_null["ok"], true, "{optional_null}");
     assert_eq!(optional_null["fallbackHosts"], json!([]), "{optional_null}");
-}
-
-fn call_raw(request: &str) -> (ElarniStatus, Value) {
-    let handle = elarni_handle_new();
-    let mut output = ElarniBuffer::default();
-    // The test owns the handle, the request bytes and the returned buffer.
-    unsafe {
-        let status = elarni_request(handle, request.as_ptr(), request.len(), &mut output);
-        let reply = std::slice::from_raw_parts(output.data, output.len).to_vec();
-        elarni_buffer_free(output);
-        elarni_handle_free(handle);
-        (status, serde_json::from_slice(&reply).unwrap())
-    }
-}
-
-fn format_managed_fixture(about: &str, cases: &[Value]) -> String {
-    let mut out = String::from("{\n \"about\": ");
-    out.push_str(&serde_json::to_string(about).unwrap());
-    out.push_str(",\n \"cases\": [\n");
-    for (index, case) in cases.iter().enumerate() {
-        out.push_str("  ");
-        out.push_str(&serde_json::to_string(case).unwrap());
-        if index + 1 < cases.len() {
-            out.push(',');
-        }
-        out.push('\n');
-    }
-    out.push_str(" ]\n}\n");
-    out
 }
 
 fn managed_fixture_cases() -> Vec<(String, Value)> {
@@ -1184,35 +1072,16 @@ fn managed_refresh_schedule_fixture_matches_the_library() {
     assert_eq!(clock_back["due"], json!(true));
     assert_eq!(clock_back["effectiveAt"], json!(1_767_225_600.0));
 
-    let expected_text = format_managed_fixture(MANAGED_FIXTURE_ABOUT, &expected_cases);
-    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
-        std::fs::write(MANAGED_FIXTURE, &expected_text).unwrap();
-    }
-
-    let committed_text = std::fs::read_to_string(MANAGED_FIXTURE).expect(
-        "missing fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain managed_refresh_schedule_fixture",
+    let expected_text = fixture_text(
+        &[("about", json!(MANAGED_FIXTURE_ABOUT))],
+        &[("cases", &expected_cases)],
+        1,
     );
-    let committed: Value = serde_json::from_str(&committed_text).unwrap();
-    let committed_cases = committed["cases"].as_array().unwrap();
-    assert_eq!(
-        committed_cases.len(),
-        expected_cases.len(),
-        "stale fixture case count: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain managed_refresh_schedule_fixture"
-    );
-    for (committed_case, expected_case) in committed_cases.iter().zip(&expected_cases) {
-        let name = expected_case["name"].as_str().unwrap();
-        assert_eq!(
-            committed_case, expected_case,
-            "stale fixture case '{name}': run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain managed_refresh_schedule_fixture"
-        );
-        let (status, actual) = call("managedRefreshSchedule", committed_case["payload"].clone());
-        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {actual}");
-        assert_eq!(actual, committed_case["response"], "{name}");
-    }
-    assert_eq!(
-        committed_text.replace("\r\n", "\n"),
-        expected_text,
-        "stale fixture formatting: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain managed_refresh_schedule_fixture"
+    assert_golden(
+        MANAGED_FIXTURE,
+        &expected_text,
+        "managed_refresh_schedule_fixture",
+        |case| call("managedRefreshSchedule", case["payload"].clone()),
     );
 }
 
@@ -1297,7 +1166,9 @@ fn managed_refresh_schedule_rejects_invalid_positional_and_non_finite_payloads()
         r#"{"schemaVersion":1,"operation":"managedRefreshSchedule","payload":{"op":"clockCheck","now":1e309,"longest":100}}"#,
         r#"{"schemaVersion":1,"operation":"managedRefreshSchedule","payload":{"op":"clockCheck","at":100,"now":1e308,"longest":1e308}}"#,
     ] {
-        let (status, reply) = call_raw(raw);
+        // A refusal comes with its JSON error.
+        let (status, reply) = ffi_json(raw.as_bytes());
+        let reply = reply.unwrap();
         assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{reply}");
     }
     let base = AppleScheduleState {
@@ -1834,47 +1705,16 @@ fn sharing_eligibility_fixture() {
         }));
     }
 
-    let mut expected_text = String::from("{\n \"about\": ");
-    expected_text.push_str(&serde_json::to_string(SHARING_FIXTURE_ABOUT).unwrap());
-    expected_text.push_str(",\n \"cases\": [\n");
-    for (index, case) in expected_cases.iter().enumerate() {
-        expected_text.push_str("  ");
-        expected_text.push_str(&serde_json::to_string(case).unwrap());
-        if index + 1 < expected_cases.len() {
-            expected_text.push(',');
-        }
-        expected_text.push('\n');
-    }
-    expected_text.push_str(" ]\n}\n");
-    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
-        std::fs::write(SHARING_FIXTURE, &expected_text).unwrap();
-    }
-
-    let committed_text = std::fs::read_to_string(SHARING_FIXTURE).expect(
-        "missing fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain sharing_eligibility_fixture",
+    let expected_text = fixture_text(
+        &[("about", json!(SHARING_FIXTURE_ABOUT))],
+        &[("cases", &expected_cases)],
+        1,
     );
-    let committed: Value = serde_json::from_str(&committed_text).unwrap();
-    let committed_cases = committed["cases"].as_array().unwrap();
-    assert_eq!(
-        committed_cases.len(),
-        expected_cases.len(),
-        "stale fixture case count: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain sharing_eligibility_fixture"
-    );
-    for (committed_case, expected_case) in committed_cases.iter().zip(&expected_cases) {
-        let name = expected_case["name"].as_str().unwrap();
-        assert_eq!(
-            committed_case, expected_case,
-            "stale fixture case '{name}': run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain sharing_eligibility_fixture"
-        );
-        let operation = committed_case["operation"].as_str().unwrap();
-        let (status, actual) = call(operation, committed_case["payload"].clone());
-        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {actual}");
-        assert_eq!(actual, committed_case["response"], "{name}");
-    }
-    assert_eq!(
-        committed_text.replace("\r\n", "\n"),
-        expected_text,
-        "stale fixture formatting: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain sharing_eligibility_fixture"
+    assert_golden(
+        SHARING_FIXTURE,
+        &expected_text,
+        "sharing_eligibility_fixture",
+        |case| call(case["operation"].as_str().unwrap(), case["payload"].clone()),
     );
 }
 
@@ -2045,42 +1885,16 @@ fn approval_eligibility_fixture_matches_the_library() {
         expected_cases.push(json!({"name": name, "payload": payload, "response": reply}));
     }
 
-    let body = expected_cases
-        .iter()
-        .map(|case| format!("  {}", serde_json::to_string(case).unwrap()))
-        .collect::<Vec<_>>()
-        .join(",\n");
-    let expected_text = format!(
-        "{{\n \"about\": {},\n \"operation\": \"approvalEligibility\",\n \"cases\": [\n{body}\n ]\n}}\n",
-        serde_json::to_string(APPROVAL_FIXTURE_ABOUT).unwrap()
-    );
-    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
-        std::fs::write(APPROVAL_FIXTURE, &expected_text).unwrap();
-    }
-
-    let hint =
-        "run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain approval_eligibility_fixture";
-    let committed_text = std::fs::read_to_string(APPROVAL_FIXTURE)
-        .unwrap_or_else(|_| panic!("missing fixture: {hint}"));
-    let committed: Value = serde_json::from_str(&committed_text).unwrap();
-    assert_eq!(committed["operation"], "approvalEligibility");
-    let committed_cases = committed["cases"].as_array().unwrap();
-    assert_eq!(
-        committed_cases.len(),
-        expected_cases.len(),
-        "stale count: {hint}"
-    );
-    for (committed_case, expected_case) in committed_cases.iter().zip(&expected_cases) {
-        let name = expected_case["name"].as_str().unwrap();
-        assert_eq!(committed_case, expected_case, "stale case '{name}': {hint}");
-        let (status, actual) = call("approvalEligibility", committed_case["payload"].clone());
-        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {actual}");
-        assert_eq!(actual, committed_case["response"], "{name}");
-    }
-    assert_eq!(
-        committed_text.replace("\r\n", "\n"),
-        expected_text,
-        "stale format: {hint}"
+    let header = [
+        ("about", json!(APPROVAL_FIXTURE_ABOUT)),
+        ("operation", json!("approvalEligibility")),
+    ];
+    let expected_text = fixture_text(&header, &[("cases", &expected_cases)], 1);
+    assert_golden(
+        APPROVAL_FIXTURE,
+        &expected_text,
+        "approval_eligibility_fixture",
+        |case| call("approvalEligibility", case["payload"].clone()),
     );
 }
 
@@ -2113,14 +1927,7 @@ fn approval_eligibility_rejects_malformed_requests() {
         assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{payload}: {reply}");
     }
     let raw = r#"{"schemaVersion":1,"operation":"approvalEligibility","payload":{"hasEntry":true,"subjectMatches":true,"now":1e309,"expiresAt":1300.0}}"#;
-    let (handle, mut output) = (elarni_handle_new(), ElarniBuffer::default());
-    let status = unsafe {
-        let s = elarni_request(handle, raw.as_ptr(), raw.len(), &mut output);
-        elarni_buffer_free(output);
-        elarni_handle_free(handle);
-        s
-    };
-    assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT);
+    assert_eq!(ffi_raw(raw.as_bytes()).0, ELARNI_STATUS_INVALID_ARGUMENT);
     let base: ApprovalEligibilityRequest = serde_json::from_value(valid).unwrap();
     for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let mut r = base.clone();
@@ -2202,26 +2009,6 @@ fn feed_request(feed: Value) -> Value {
         "currentRevision": 1,
         "feed": feed
     })
-}
-
-fn format_catalog_mutations_fixture(cases: &[Value]) -> String {
-    let mut out = String::from("{\n");
-    out.push_str(" \"schemaVersion\": 1,\n");
-    out.push_str(&format!(
-        " \"about\": {},\n",
-        serde_json::to_string(CATALOG_MUTATIONS_ABOUT).unwrap()
-    ));
-    out.push_str(" \"cases\": [\n");
-    for (idx, case) in cases.iter().enumerate() {
-        out.push_str("  ");
-        out.push_str(&serde_json::to_string(case).unwrap());
-        if idx + 1 < cases.len() {
-            out.push(',');
-        }
-        out.push('\n');
-    }
-    out.push_str(" ]\n}\n");
-    out
 }
 
 fn catalog_mutation_cases() -> Vec<(&'static str, Value)> {
@@ -2943,36 +2730,16 @@ fn catalog_mutation_fixture() {
         }));
     }
 
-    let expected_text = format_catalog_mutations_fixture(&expected_cases);
-    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
-        std::fs::write(CATALOG_MUTATIONS_FIXTURE, &expected_text).unwrap();
-    }
-
-    let committed_text = std::fs::read_to_string(CATALOG_MUTATIONS_FIXTURE).expect(
-        "missing fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain --locked catalog_mutation_fixture",
-    );
-    let committed: Value = serde_json::from_str(&committed_text).unwrap();
-    assert_eq!(committed["schemaVersion"], 1);
-    let committed_cases = committed["cases"].as_array().unwrap();
-    assert_eq!(
-        committed_cases.len(),
-        expected_cases.len(),
-        "stale fixture case count: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain --locked catalog_mutation_fixture"
-    );
-    for (committed_case, expected_case) in committed_cases.iter().zip(&expected_cases) {
-        let name = expected_case["name"].as_str().unwrap();
-        assert_eq!(
-            committed_case, expected_case,
-            "stale fixture case '{name}': run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain --locked catalog_mutation_fixture"
-        );
-        let (status, actual) = call("catalogMutation", committed_case["payload"].clone());
-        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {actual}");
-        assert_eq!(actual, committed_case["response"], "{name}");
-    }
-    assert_eq!(
-        committed_text.replace("\r\n", "\n"),
-        expected_text,
-        "stale fixture formatting: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain --locked catalog_mutation_fixture"
+    let header = [
+        ("schemaVersion", json!(1)),
+        ("about", json!(CATALOG_MUTATIONS_ABOUT)),
+    ];
+    let expected_text = fixture_text(&header, &[("cases", &expected_cases)], 1);
+    assert_golden(
+        CATALOG_MUTATIONS_FIXTURE,
+        &expected_text,
+        "catalog_mutation_fixture",
+        |case| call("catalogMutation", case["payload"].clone()),
     );
 }
 
@@ -3046,98 +2813,51 @@ fn catalog_mutation_rejects_malformed_and_positional_payloads() {
     ];
 
     // Nested feed mutations: positional arrays, non-string action, unknown keys, missing required fields, bad refs
-    {
+    let bad_feed = |change: fn(&mut Value)| {
         let mut feed = valid_feed.clone();
-        feed["previousNodes"] = json!([["n1", "xrayProfile", false, false]]);
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed["previousNodes"][0]["groupOverrides"] = json!([]);
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed["mergedNodes"] = json!([[0, "n1", false, true, "xrayProfile", "US 1"]]);
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed["mergeSelection"] = json!(["keep", []]);
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed["mergeSelection"] = json!({"action": 0, "candidates": []});
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed["mergeSelection"] =
-            json!({"action": "replace", "candidates": [{"id": "a", "position": 0}]});
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed["mergeSelection"] = json!({"action": "replace", "candidates": [{"position": 5}]});
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed["recovery"] = json!([false, [], []]);
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed["skipped"] = json!([0, []]);
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed["previousFormatLinks"] = json!([]);
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed["feedFormatLinks"] = json!([]);
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed.as_object_mut().unwrap().remove("importedCount");
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed.as_object_mut().unwrap().remove("providerHideURL");
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed["extra"] = json!(1);
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed["mergedNodes"][0]["previousId"] = json!("missing-prev");
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed["mergedNodes"][0]["previousId"] = Value::Null;
-        feed["newNodeIds"] = json!([]);
-        bad_payloads.push(feed_request(feed));
-    }
-    {
-        let mut feed = valid_feed.clone();
-        feed["importedCount"] = json!(2);
-        feed["mergedNodes"] = json!([
-            {"position": 0, "previousId": "n1", "hidden": false, "unchanged": true, "format": "xrayProfile", "name": "A"},
-            {"position": 1, "previousId": null, "hidden": false, "unchanged": false, "format": "xrayProfile", "name": "B"}
-        ]);
-        feed["newNodeIds"] = json!(["n1"]);
-        bad_payloads.push(feed_request(feed));
-    }
+        change(&mut feed);
+        feed_request(feed)
+    };
+    bad_payloads.extend([
+        bad_feed(|feed| feed["previousNodes"] = json!([["n1", "xrayProfile", false, false]])),
+        bad_feed(|feed| feed["previousNodes"][0]["groupOverrides"] = json!([])),
+        bad_feed(|feed| {
+            feed["mergedNodes"] = json!([[0, "n1", false, true, "xrayProfile", "US 1"]]);
+        }),
+        bad_feed(|feed| feed["mergeSelection"] = json!(["keep", []])),
+        bad_feed(|feed| feed["mergeSelection"] = json!({"action": 0, "candidates": []})),
+        bad_feed(|feed| {
+            feed["mergeSelection"] =
+                json!({"action": "replace", "candidates": [{"id": "a", "position": 0}]});
+        }),
+        bad_feed(|feed| {
+            feed["mergeSelection"] = json!({"action": "replace", "candidates": [{"position": 5}]});
+        }),
+        bad_feed(|feed| feed["recovery"] = json!([false, [], []])),
+        bad_feed(|feed| feed["skipped"] = json!([0, []])),
+        bad_feed(|feed| feed["previousFormatLinks"] = json!([])),
+        bad_feed(|feed| feed["feedFormatLinks"] = json!([])),
+        bad_feed(|feed| {
+            feed.as_object_mut().unwrap().remove("importedCount");
+        }),
+        bad_feed(|feed| {
+            feed.as_object_mut().unwrap().remove("providerHideURL");
+        }),
+        bad_feed(|feed| feed["extra"] = json!(1)),
+        bad_feed(|feed| feed["mergedNodes"][0]["previousId"] = json!("missing-prev")),
+        bad_feed(|feed| {
+            feed["mergedNodes"][0]["previousId"] = Value::Null;
+            feed["newNodeIds"] = json!([]);
+        }),
+        bad_feed(|feed| {
+            feed["importedCount"] = json!(2);
+            feed["mergedNodes"] = json!([
+                {"position": 0, "previousId": "n1", "hidden": false, "unchanged": true, "format": "xrayProfile", "name": "A"},
+                {"position": 1, "previousId": null, "hidden": false, "unchanged": false, "format": "xrayProfile", "name": "B"}
+            ]);
+            feed["newNodeIds"] = json!(["n1"]);
+        }),
+    ]);
     {
         let mut req = valid_delete.clone();
         req["automation"].as_object_mut().unwrap().remove("enabled");
@@ -3222,23 +2942,6 @@ const CATALOG_BACKUP_FIXTURE: &str = concat!(
     "/tests/fixtures/catalog_backup.json"
 );
 
-fn format_catalog_backup_fixture(about: &str, cases: &[Value]) -> String {
-    let mut out = format!(
-        "{{\n \"schemaVersion\": 1,\n \"about\": {},\n \"cases\": [\n",
-        serde_json::to_string(about).unwrap()
-    );
-    for (index, case) in cases.iter().enumerate() {
-        out.push_str("  ");
-        out.push_str(&serde_json::to_string(case).unwrap());
-        if index + 1 < cases.len() {
-            out.push(',');
-        }
-        out.push('\n');
-    }
-    out.push_str(" ]\n}\n");
-    out
-}
-
 #[test]
 fn catalog_backup_fixture_matches_the_library() {
     let committed_text = std::fs::read_to_string(CATALOG_BACKUP_FIXTURE)
@@ -3287,25 +2990,13 @@ fn catalog_backup_fixture_matches_the_library() {
         "missing hidden-direct-ID shown-identity fallback regression case"
     );
 
-    let expected_text = format_catalog_backup_fixture(about, &regenerated);
-    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
-        std::fs::write(CATALOG_BACKUP_FIXTURE, &expected_text).unwrap();
-    }
-    let final_text = std::fs::read_to_string(CATALOG_BACKUP_FIXTURE).unwrap();
-    let final_doc: Value = serde_json::from_str(&final_text).unwrap();
-    for (committed_case, expected_case) in final_doc["cases"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .zip(&regenerated)
-    {
-        let name = expected_case["name"].as_str().unwrap();
-        assert_eq!(committed_case, expected_case, "stale fixture case '{name}'");
-    }
-    assert_eq!(
-        final_text.replace("\r\n", "\n"),
-        expected_text,
-        "stale fixture formatting"
+    let header = [("schemaVersion", json!(1)), ("about", json!(about))];
+    let expected_text = fixture_text(&header, &[("cases", &regenerated)], 1);
+    assert_golden(
+        CATALOG_BACKUP_FIXTURE,
+        &expected_text,
+        "catalog_backup_fixture",
+        |case| call("catalogBackup", case["payload"].clone()),
     );
 }
 
@@ -3434,12 +3125,7 @@ fn catalog_backup_cross_writer_profile_compiles_with_select_group() {
     );
     assert_eq!(status, ELARNI_STATUS_OK, "{compiled}");
     let cfg: Value = serde_json::from_str(compiled["configUtf8"].as_str().unwrap()).unwrap();
-    let proxy = cfg["outbounds"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|o| o["tag"] == "PROXY")
-        .unwrap();
+    let proxy = outbound(&cfg, "PROXY");
     assert_eq!(proxy["settings"]["servers"][0]["port"], json!(1082));
 }
 

@@ -4,16 +4,15 @@ import 'package:elarni/routing_explain.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'support/fake_tunnel_control.dart';
-import 'support/routing_explain_fixture.dart';
-import 'support/subscription_domain.dart';
+import 'support/live_domain.dart';
 
 void main() {
-  final fixture = RoutePlanFixture.shared;
+  final cases = fixtureCases('route_plans.json');
 
   test('decodeRoutePlan validates schemaVersion == 1 and decodes all fixture cases', () {
-    expect(fixture.cases.length, greaterThanOrEqualTo(53));
+    expect(cases.length, greaterThanOrEqualTo(53));
 
-    for (final entry in fixture.cases) {
+    for (final entry in cases) {
       final decoded = decodeRoutePlan(entry.response);
       final raw = entry.response;
       expect(decoded.ok, raw['ok'], reason: entry.name);
@@ -41,7 +40,7 @@ void main() {
     }
 
     final valid = Map<String, Object?>.of(
-      fixture.cases.firstWhere((c) => c.response['ok'] == true).response,
+      cases.firstWhere((c) => c.response['ok'] == true).response,
     );
     for (final bad in <Object?>[
       null,
@@ -60,7 +59,7 @@ void main() {
   test('RoutingExplainClient replays and caches Windows, Linux, and macOS routePlan cases', () async {
     final control = FakeTunnelControl();
     final client = RoutingExplainClient(control, capacity: 128);
-    final relevant = fixture.cases
+    final relevant = cases
         .where(
           (c) => const {'windows', 'linux', 'macos'}.contains(c.payload['platform']),
         )
@@ -153,9 +152,8 @@ void main() {
         },
         platformIO: (_, _) async => {},
         domainSync: (op, payload) {
-          if (op == 'settingsPlan') return settingsPlanDomain(op, payload);
           if (op == 'routePlan') seenPayloads.add(Map<String, Object?>.of(payload));
-          return fixture.domain(op, payload);
+          return liveDomain(op, payload);
         },
       );
       addTearDown(proxy.dispose);
@@ -217,8 +215,8 @@ void main() {
       },
       platformIO: (_, _) async => {},
       domainSync: (op, payload) {
-        if (op == 'settingsPlan') return settingsPlanDomain(op, payload);
-        final reply = fixture.domain(op, payload);
+        if (op == 'settingsPlan') return liveDomain(op, payload);
+        final reply = liveDomain(op, payload);
         return {...reply, 'schemaVersion': 2};
       },
     );

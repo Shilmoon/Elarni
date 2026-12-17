@@ -3,41 +3,9 @@ import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-import 'support/recovery_domain.dart';
-import 'support/subscription_domain.dart';
+import 'support/live_domain.dart';
 
 void main() {
-  final fixture = RecoveryLifecycleFixture.shared;
-
-  test('all recovery_lifecycle.json golden cases replay and pin the Dart stand-in', () {
-    expect(fixture.cases.length, greaterThanOrEqualTo(35));
-    final opCounts = <String, int>{};
-
-    for (final entry in fixture.cases) {
-      expect(entry.operation, 'recoveryLifecycle', reason: entry.name);
-      final op = entry.payload['op']! as String;
-      opCounts[op] = (opCounts[op] ?? 0) + 1;
-
-      final direct = recoveryLifecycle(entry.payload, domain: fixture.call);
-      expect(direct, entry.response, reason: entry.name);
-
-      expect(
-        recoveryTestDomain('recoveryLifecycle', entry.payload),
-        entry.response,
-        reason: 'stand-in drift on ${entry.name}',
-      );
-    }
-
-    for (final op in const [
-      'scheduleRetry',
-      'beginRetry',
-      'classifyHealth',
-      'transition',
-    ]) {
-      expect(opCounts[op] ?? 0, greaterThanOrEqualTo(5), reason: op);
-    }
-  });
-
   test('host decoder rejects unsupported, non-int, or missing schemaVersion', () {
     for (final badReply in const <CatalogMap>[
       {'schemaVersion': 2, 'state': <String, Object?>{}},
@@ -59,7 +27,7 @@ void main() {
   });
 
   test('DesktopAutomation replays continueSelected past 6 attempts and 120 s', () {
-    final policy = DesktopAutomation({}, domain: recoveryTestDomain)..intent = true;
+    final policy = DesktopAutomation({}, domain: liveDomain)..intent = true;
     policy.pathChanged('ethernet', true, 0);
     var now = 0.0;
     final delays = <double>[];
@@ -76,7 +44,7 @@ void main() {
   });
 
   test('DesktopAutomation replays Stop during reconnect, stale completions, core switch, sleep/wake, offline recovery, and stalls', () {
-    final policy = DesktopAutomation({}, domain: recoveryTestDomain);
+    final policy = DesktopAutomation({}, domain: liveDomain);
     policy.manualConnect(0);
     policy.pathChanged('wifi', true, 0);
     policy.scheduleRetry(0);
@@ -141,7 +109,7 @@ void main() {
 
   test('DesktopAutomation preserves pending retry with consumed attempt across sleep/wake and uses 60 s delay after 120 s exhaustion', () {
     // Connected-host sleep/wake with 1 consumed attempt and pending retry must not stall recovery.
-    final sleeper = DesktopAutomation({}, domain: recoveryTestDomain)..intent = true;
+    final sleeper = DesktopAutomation({}, domain: liveDomain)..intent = true;
     sleeper.pathChanged('eth0', true, 0);
     sleeper.scheduleRetry(0);
     expect(sleeper.beginRetry(1), isTrue);
@@ -158,7 +126,7 @@ void main() {
     expect(sleeper.attempts, 2);
 
     // Time-budget exhaustion before 6 attempts immediately switches to 60 s retries.
-    final slow = DesktopAutomation({}, domain: recoveryTestDomain)..intent = true;
+    final slow = DesktopAutomation({}, domain: liveDomain)..intent = true;
     slow.pathChanged('eth0', true, 0);
     slow.scheduleRetry(0);
     expect(slow.beginRetry(125), isTrue);
@@ -167,7 +135,7 @@ void main() {
     expect(slow.retryAt, 186.0);
 
     // Negative saved attempts are sanitized on restore.
-    final sanitized = DesktopAutomation({'attempts': -1}, domain: recoveryTestDomain);
+    final sanitized = DesktopAutomation({'attempts': -1}, domain: liveDomain);
     expect(sanitized.attempts, 0);
     sanitized.manualStop();
     expect(sanitized.intent, isFalse);
@@ -200,7 +168,7 @@ void main() {
       platformIO: (_, _) async => {},
       domainSync: (op, p) {
         if (op == 'settingsPlan') {
-          return settingsPlanDomain(op, p);
+          return liveDomain(op, p);
         }
         if (op == 'recoveryLifecycle') {
           return {'schemaVersion': 99, 'state': <String, Object?>{}};
@@ -224,7 +192,7 @@ void main() {
       if (op == 'recoveryLifecycle' && payload['op'] == 'classifyHealth') {
         recordedKinds.add(payload['failureKind']! as String);
       }
-      return recoveryTestDomain(op, payload);
+      return liveDomain(op, payload);
     };
     addTearDown(() => recoveryDomainOverride = previousOverride);
 

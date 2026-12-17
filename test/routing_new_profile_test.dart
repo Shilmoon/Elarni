@@ -11,7 +11,6 @@ import 'package:elarni/tunnel_channel.dart';
 import 'elarni_app_test.dart'
     show openRoutingOverview, openSettings, openSubscriptions, selectCategory;
 import 'support/fake_tunnel_control.dart';
-import 'support/routing_explain_fixture.dart';
 
 /// A catalog with a subscription and no routing profile. New profile's save
 /// stores what the backend returns: one more profile, named as saved.
@@ -22,7 +21,6 @@ Future<FakeTunnelControl> mount(
   await tester.binding.setSurfaceSize(const Size(1280, 800));
   addTearDown(() => tester.binding.setSurfaceSize(null));
   final control = FakeTunnelControl()
-    ..explainHandler = editorDraftOverview
     ..snapshot = fixtureSubscriptions
     ..settings = settings
     ..routingSnapshot = const RoutingSnapshot(profiles: [], assignments: {});
@@ -280,7 +278,6 @@ void main() {
       addTearDown(() => tester.binding.setSurfaceSize(null));
       final gate = Completer<void>();
       final control = FakeTunnelControl()
-        ..explainHandler = editorDraftOverview
         ..explainGate = ((op, _) =>
             op == 'routingPresets' ? gate.future : Future<void>.value())
         ..snapshot = fixtureSubscriptions
@@ -344,7 +341,6 @@ void main() {
       addTearDown(() => tester.binding.setSurfaceSize(null));
       final gate = Completer<void>();
       final control = FakeTunnelControl()
-        ..explainHandler = editorDraftOverview
         ..explainGate = ((op, _) =>
             op == 'routingPresets' ? gate.future : Future<void>.value())
         ..snapshot = fixtureSubscriptions

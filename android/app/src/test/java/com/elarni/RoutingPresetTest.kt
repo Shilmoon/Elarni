@@ -6,14 +6,6 @@ import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
-import java.io.File
-
-internal fun loadRoutingPresetsFixture(): JSONObject {
-    val file = generateSequence(File(System.getProperty("user.dir") ?: ".").absoluteFile) { it.parentFile }
-        .map { File(it, "native/elarni-domain/tests/fixtures/routing_presets.json") }
-        .first { it.isFile }
-    return JSONObject(file.readText())
-}
 
 class RoutingPresetTest {
     private fun JSONArray.toStringList(): List<String> = List(length()) { getString(it) }
@@ -21,7 +13,7 @@ class RoutingPresetTest {
     private fun JSONObject.toMap(): Map<String, Any?> = keys().asSequence().associateWith { get(it) }
 
     @Before fun installFixture() {
-        RoutingPresets.setLoaderForTest(::loadRoutingPresetsFixture)
+        RoutingPresets.setLoaderForTest { fixture("routing_presets.json") }
     }
 
     @After fun resetPresets() {
@@ -29,7 +21,7 @@ class RoutingPresetTest {
     }
 
     @Test fun russianSitesMatchTheDomainPreset() {
-        val fixture = loadRoutingPresetsFixture()
+        val fixture = fixture("routing_presets.json")
         assertEquals(1, fixture.getInt("schemaVersion"))
         val expected = fixture.getJSONObject("presets").getJSONArray("russianSites").toStringList()
         assertEquals(38, expected.size)
@@ -39,7 +31,7 @@ class RoutingPresetTest {
     }
 
     @Test fun defaultsMatchTheDomainFixtureAndDefensivelyCopy() {
-        val defaults = loadRoutingPresetsFixture().getJSONObject("defaults")
+        val defaults = fixture("routing_presets.json").getJSONObject("defaults")
         val loaded = RoutingPresets.load()
         assertEquals(defaults.getJSONObject("profile").toMap(), loaded.profileDefaults.toMap())
         assertEquals(defaults.getJSONArray("customDnsFields").toStringList(), loaded.customDnsFields)
@@ -59,13 +51,13 @@ class RoutingPresetTest {
         val once = withSites(input, sites)
         assertEquals(expected, once.lines())
         assertEquals("Applying it again adds nothing", once, withSites(once, sites))
-        val applied = RoutingDraft.open(null, domain = DnsReplayFixture.routingDomain).text(PathAction.Direct, input, "").addRussianSites()
+        val applied = RoutingDraft.open(null).text(PathAction.Direct, input, "").addRussianSites()
         assertEquals(expected, applied.list("DirectSites"))
         assertEquals(expected, applied.addRussianSites().list("DirectSites"))
     }
 
     @Test fun decodeRejectsUnsupportedSchemaAndMalformedResponses() {
-        fun valid() = loadRoutingPresetsFixture()
+        fun valid() = fixture("routing_presets.json")
         val cases = listOf(
             valid().put("schemaVersion", 2),
             valid().put("schemaVersion", "1"),
@@ -95,7 +87,7 @@ class RoutingPresetTest {
         RoutingPresets.setLoaderForTest {
             calls++
             if (fail) throw AppFailure("invalid_input")
-            loadRoutingPresetsFixture()
+            fixture("routing_presets.json")
         }
         assertNull(RoutingPresets.peek())
         assertThrows(AppFailure::class.java) { RoutingPresets.load() }

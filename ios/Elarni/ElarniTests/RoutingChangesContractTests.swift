@@ -7,18 +7,7 @@ import XCTest
 @MainActor
 final class RoutingChangesContractTests: XCTestCase {
   private func loadCases() throws -> [[String: Any]] {
-    var dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-    for _ in 0..<8 {
-      let candidate = dir.appendingPathComponent("native/elarni-domain/tests/fixtures/routing_changes.json")
-      if FileManager.default.fileExists(atPath: candidate.path) {
-        let data = try Data(contentsOf: candidate)
-        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
-        return try XCTUnwrap(root["cases"] as? [[String: Any]])
-      }
-      dir = dir.deletingLastPathComponent()
-    }
-    XCTFail("Could not locate native/elarni-domain/tests/fixtures/routing_changes.json from \(#filePath)")
-    return []
+    try XCTUnwrap(try domainFixture("routing_changes.json")["cases"] as? [[String: Any]])
   }
 
   private func destinationLabel(_ value: String) -> String {

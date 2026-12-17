@@ -5,7 +5,8 @@ import 'desktop_catalog.dart';
 import 'domain_ffi.dart';
 import 'tunnel_channel.dart';
 
-/// Test-only override for [defaultRecoveryDomain] when running pure-Dart tests
+/// Test-only override for [defaultRecoveryDomain], and for DesktopProxy's
+/// `settingsPlan` calls without a library file, when running pure-Dart tests
 /// without a compiled native library. Production always invokes Rust FFI.
 DomainRequest? recoveryDomainOverride;
 
@@ -30,7 +31,8 @@ ElarniDomainFfi _openDefaultRecoveryFfi() {
   return ElarniDomainFfi.openProcess();
 }
 
-/// Default synchronous domain dispatcher for recovery decisions (Rust FFI).
+/// Default synchronous domain dispatcher (Rust FFI), for recovery decisions
+/// and DesktopIntegration's `settingsPlan` calls.
 CatalogMap defaultRecoveryDomain(String operation, CatalogMap payload) {
   if (recoveryDomainOverride case final override?) {
     return override(operation, payload);

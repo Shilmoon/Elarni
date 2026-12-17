@@ -284,15 +284,8 @@ fn stop_joins_worker_even_after_it_publishes_stopped() {
 
 #[test]
 fn worker_shutdown_preserves_latched_failure() {
-    let bridge = elarni_packet_bridge_new(10809, 1500, 1, 1, 1, 1500);
-    assert!(!bridge.is_null());
+    let bridge = started(elarni_packet_bridge_new(10809, 1500, 1, 1, 1, 1500));
     unsafe {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while elarni_packet_bridge_state(bridge) == ElarniPacketState::Starting
-            && Instant::now() < deadline
-        {
-            thread::sleep(Duration::from_millis(1));
-        }
         assert_eq!(
             elarni_packet_bridge_state(bridge),
             ElarniPacketState::Running
@@ -310,8 +303,8 @@ fn worker_shutdown_preserves_latched_failure() {
     }
 }
 
-fn started_bridge(port: u16) -> *mut ElarniPacketBridge {
-    let bridge = elarni_packet_bridge_new(port, 1500, 4, 4, 8, 1500);
+// Checks that `bridge` was created and waits until it has left Starting.
+fn started(bridge: *mut ElarniPacketBridge) -> *mut ElarniPacketBridge {
     assert!(!bridge.is_null());
     let deadline = Instant::now() + Duration::from_secs(5);
     while unsafe { elarni_packet_bridge_state(bridge) } == ElarniPacketState::Starting
@@ -320,6 +313,10 @@ fn started_bridge(port: u16) -> *mut ElarniPacketBridge {
         thread::sleep(Duration::from_millis(1));
     }
     bridge
+}
+
+fn started_bridge(port: u16) -> *mut ElarniPacketBridge {
+    started(elarni_packet_bridge_new(port, 1500, 4, 4, 8, 1500))
 }
 
 fn wait_in_thread(bridge: *mut ElarniPacketBridge) -> JoinHandle<(ElarniPacketStatus, Duration)> {
@@ -515,17 +512,11 @@ fn bytes_that_arrive_with_the_socks_reply_reach_the_client() {
             .unwrap();
         let _ = wait.recv_timeout(Duration::from_secs(10));
     });
-    let bridge = elarni_packet_bridge_new(port, 1500, 4, 4, 8, 1500);
-    assert!(!bridge.is_null());
+    let bridge = started(elarni_packet_bridge_new(port, 1500, 4, 4, 8, 1500));
     let (client, target) = ([10, 0, 0, 2], [192, 0, 2, 10]);
     let mut data = Vec::new();
     unsafe {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while elarni_packet_bridge_state(bridge) == ElarniPacketState::Starting
-            && Instant::now() < deadline
-        {
-            thread::sleep(Duration::from_millis(1));
-        }
         let syn = tcp_syn(client, target, 40_000, 22);
         assert_eq!(
             elarni_packet_bridge_submit(bridge, syn.as_ptr(), syn.len()),
@@ -650,7 +641,7 @@ fn authenticated_bridge_logs_in_and_returns_the_reply() {
         (field(&mut stream), field(&mut stream))
     });
     let (user, pass) = ("us:er@%/".as_bytes(), "p@ss:w%rd \u{fc}".as_bytes());
-    let bridge = unsafe {
+    let bridge = started(unsafe {
         elarni_packet_bridge_new_authenticated(
             port,
             1500,
@@ -663,15 +654,9 @@ fn authenticated_bridge_logs_in_and_returns_the_reply() {
             pass.as_ptr(),
             pass.len(),
         )
-    };
-    assert!(!bridge.is_null());
+    });
     unsafe {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while elarni_packet_bridge_state(bridge) == ElarniPacketState::Starting
-            && Instant::now() < deadline
-        {
-            thread::sleep(Duration::from_millis(1));
-        }
         let syn = tcp_syn([10, 0, 0, 2], [192, 0, 2, 10], 40_000, 80);
         assert_eq!(
             elarni_packet_bridge_submit(bridge, syn.as_ptr(), syn.len()),
@@ -765,8 +750,7 @@ fn udp_datagram_with(
 // platforms: a dropped ping made apps that check the network with one report it offline.
 #[test]
 fn a_ping_is_answered() {
-    let bridge = elarni_packet_bridge_new(1, 1500, 1, 1, 8, 1500);
-    assert!(!bridge.is_null());
+    let bridge = started(elarni_packet_bridge_new(1, 1500, 1, 1, 8, 1500));
     let mut icmp = [&[8, 0, 0, 0, 0x12, 0x34, 0, 7][..], b"elarni"].concat();
     let sum = checksum(&[&icmp]);
     icmp[2..4].copy_from_slice(&sum);
@@ -781,11 +765,6 @@ fn a_ping_is_answered() {
     let mut written = 0;
     unsafe {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while elarni_packet_bridge_state(bridge) == ElarniPacketState::Starting
-            && Instant::now() < deadline
-        {
-            thread::sleep(Duration::from_millis(1));
-        }
         assert_eq!(
             elarni_packet_bridge_submit(bridge, request.as_ptr(), request.len()),
             ElarniPacketStatus::Ok
@@ -827,16 +806,10 @@ fn sessions_refused_at_the_limit_are_counted() {
         let _ = wait.recv_timeout(Duration::from_secs(10));
         drop(held);
     });
-    let bridge = elarni_packet_bridge_new(port, 1500, 1, 1, 8, 1500);
-    assert!(!bridge.is_null());
+    let bridge = started(elarni_packet_bridge_new(port, 1500, 1, 1, 8, 1500));
     let mut counters = ElarniPacketCounters::default();
     unsafe {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while elarni_packet_bridge_state(bridge) == ElarniPacketState::Starting
-            && Instant::now() < deadline
-        {
-            thread::sleep(Duration::from_millis(1));
-        }
         for source_port in [40_000, 40_001] {
             let datagram = udp_datagram([10, 0, 0, 2], [192, 0, 2, 10], source_port, 443);
             assert_eq!(
@@ -881,16 +854,10 @@ fn packets_to_many_hosts_open_no_sessions() {
         let _ = wait.recv_timeout(Duration::from_secs(10));
         drop(held);
     });
-    let bridge = elarni_packet_bridge_new(port, 1500, 1, 1, 8, 1500);
-    assert!(!bridge.is_null());
+    let bridge = started(elarni_packet_bridge_new(port, 1500, 1, 1, 8, 1500));
     let mut counters = ElarniPacketCounters::default();
     unsafe {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while elarni_packet_bridge_state(bridge) == ElarniPacketState::Starting
-            && Instant::now() < deadline
-        {
-            thread::sleep(Duration::from_millis(1));
-        }
         for (source_port, destination, port) in [
             (40_000, [224, 0, 0, 251], 5353),
             (40_001, [239, 255, 255, 250], 1900),
@@ -949,17 +916,11 @@ fn dns_gets_through_a_full_udp_cap() {
             }
         }
     });
-    let bridge = elarni_packet_bridge_new(port, 1500, 1, 1, 8, 1500);
-    assert!(!bridge.is_null());
+    let bridge = started(elarni_packet_bridge_new(port, 1500, 1, 1, 8, 1500));
     let mut counters = ElarniPacketCounters::default();
     let (dns_connected, other_refused);
     unsafe {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while elarni_packet_bridge_state(bridge) == ElarniPacketState::Starting
-            && Instant::now() < deadline
-        {
-            thread::sleep(Duration::from_millis(1));
-        }
         let submit = |datagram: Vec<u8>| {
             assert_eq!(
                 elarni_packet_bridge_submit(bridge, datagram.as_ptr(), datagram.len()),
@@ -1067,16 +1028,9 @@ fn large_udp_relay_replies_arrive_whole() {
             });
         }
     });
-    let bridge = elarni_packet_bridge_new(port, 1500, 4, 4, 256, 65_535);
-    assert!(!bridge.is_null());
+    let bridge = started(elarni_packet_bridge_new(port, 1500, 4, 4, 256, 65_535));
     let mut replies = Vec::new();
     unsafe {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while elarni_packet_bridge_state(bridge) == ElarniPacketState::Starting
-            && Instant::now() < deadline
-        {
-            thread::sleep(Duration::from_millis(1));
-        }
         let datagram = udp_datagram([10, 0, 0, 2], [192, 0, 2, 10], 40_000, 443);
         for _ in SIZES {
             assert_eq!(
@@ -1452,14 +1406,7 @@ fn control_ended(events: &[SocksEvent], id: usize) -> Option<Instant> {
 // without a datagram.
 fn udp_bridge(port: u16, udp_timeout: u64) -> *mut ElarniPacketBridge {
     let bridge = elarni_packet_bridge_new_with_udp_timeout(port, 1500, 4, 8, 64, 1500, udp_timeout);
-    assert!(!bridge.is_null());
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while unsafe { elarni_packet_bridge_state(bridge) } == ElarniPacketState::Starting
-        && Instant::now() < deadline
-    {
-        thread::sleep(Duration::from_millis(1));
-    }
-    bridge
+    started(bridge)
 }
 
 // Hands the stack one datagram from the app socket 10.0.0.2:`source_port` to `destination`.
@@ -1821,14 +1768,9 @@ fn the_next_datagram_replaces_an_association_the_proxy_ended() {
 fn a_receive_only_udp_association_stays_counted_against_the_session_cap() {
     let socks = FakeSocks::start();
     // udp_max_sessions = 1, udp_timeout = 1 s
-    let bridge = elarni_packet_bridge_new_with_udp_timeout(socks.port, 1500, 4, 1, 64, 1500, 1);
-    assert!(!bridge.is_null());
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while unsafe { elarni_packet_bridge_state(bridge) } == ElarniPacketState::Starting
-        && Instant::now() < deadline
-    {
-        thread::sleep(Duration::from_millis(1));
-    }
+    let bridge = started(elarni_packet_bridge_new_with_udp_timeout(
+        socks.port, 1500, 4, 1, 64, 1500, 1,
+    ));
 
     send_from_app(bridge, 40_000, "192.0.2.10:39001", b"subscribe");
     let events = socks.events_until(Duration::from_secs(5), |events| {
@@ -2083,17 +2025,11 @@ fn a_dns_session_ends_once_every_query_is_answered() {
         assert_eq!(control.read(&mut [0; 1])?, 0, "data instead of the close");
         Ok((early_close, answered.elapsed()))
     });
-    let bridge = elarni_packet_bridge_new(port, 1500, 4, 4, 64, 1500);
-    assert!(!bridge.is_null());
+    let bridge = started(elarni_packet_bridge_new(port, 1500, 4, 4, 64, 1500));
     let mut answers = Vec::new();
     let mut counters = ElarniPacketCounters::default();
     unsafe {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while elarni_packet_bridge_state(bridge) == ElarniPacketState::Starting
-            && Instant::now() < deadline
-        {
-            thread::sleep(Duration::from_millis(1));
-        }
         for id in [1, 2] {
             let datagram = udp_datagram_with(
                 [10, 0, 0, 2],

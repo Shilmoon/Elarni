@@ -9,6 +9,7 @@ use crate::model::{PacketBackend, PerAppMode, PreferredIp, RouteModel, RuntimeOp
 use crate::profile::{
     compile_profile, prepare_config, prepare_config_with_failover, profile_endpoints,
 };
+use crate::test_support::assert_golden;
 
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -443,18 +444,8 @@ fn reserve_missing_anchor_fixture() -> Value {
 
 #[test]
 fn go_router_fixture_matches_the_compiler() {
-    let expected = compiled_fixtures();
-    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
-        std::fs::write(
-            FIXTURE,
-            serde_json::to_string_pretty(&expected).unwrap() + "\n",
-        )
-        .unwrap();
-    }
-    let committed: Value =
-        serde_json::from_str(&std::fs::read_to_string(FIXTURE).unwrap()).unwrap();
-    assert_eq!(
-        committed, expected,
-        "stale fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain go_router_fixture"
-    );
+    let expected = serde_json::to_string_pretty(&compiled_fixtures()).unwrap() + "\n";
+    assert_golden(FIXTURE, &expected, "go_router_fixture", |_| {
+        unreachable!("no request cases")
+    });
 }

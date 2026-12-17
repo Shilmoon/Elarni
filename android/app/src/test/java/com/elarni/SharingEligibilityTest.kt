@@ -8,145 +8,9 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
-import java.io.File
-
-private fun loadSharingEligibilityFixture(): JSONObject {
-    val file = generateSequence(File(System.getProperty("user.dir") ?: ".").absoluteFile) { it.parentFile }
-        .map { File(it, "native/elarni-domain/tests/fixtures/sharing_eligibility.json") }
-        .first { it.isFile }
-    return JSONObject(file.readText())
-}
-
-// Derived from the Rust-pinned golden fixture so JVM tests never hardcode a duplicate protocol list.
-private val fixtureLinkableProtocols: Set<String> by lazy {
-    val cases = loadSharingEligibilityFixture().objects("cases")
-    val protoCase = cases.first {
-        it.getJSONObject("payload").string("action") == "linkableNodes" &&
-            it.string("name").contains("all nine")
-    }
-    protoCase.getJSONObject("payload").objects("nodes")
-        .mapNotNull { it.string("protocol").ifEmpty { null } }
-        .toSet()
-}
-
-internal fun sharingEligibilityTestDomain(operation: String, payload: JSONObject): JSONObject {
-    assertEquals("sharingEligibility", operation)
-    fun isLinkable(node: JSONObject): Boolean =
-        !node.optBoolean("hideUrl") && (
-            node.string("format") == "telegram" || (
-                !node.isNull("outboundCount") &&
-                    node.optInt("outboundCount", -1) == 1 &&
-                    node.string("protocol") in fixtureLinkableProtocols
-                )
-            )
-    return when (payload.string("action")) {
-        "shareSubscription" -> {
-            val source = payload.getJSONObject("source")
-            val hideUrl = if (source.isNull("metadataHideUrl")) null else source.optBoolean("metadataHideUrl")
-            val reason = when {
-                hideUrl == true -> "sharing_disabled"
-                !source.optBoolean("isLocal") && hideUrl == null -> "sharing_refresh_required"
-                source.optBoolean("isLocal") -> "invalid_profile"
-                else -> null
-            }
-            obj("schemaVersion" to 1, "allowed" to (reason == null), "reason" to reason)
-        }
-        "shareNode" -> {
-            val source = payload.getJSONObject("source")
-            val node = payload.getJSONObject("node")
-            val hideUrl = if (source.isNull("metadataHideUrl")) null else source.optBoolean("metadataHideUrl")
-            val reason = when {
-                hideUrl == true -> "sharing_disabled"
-                !source.optBoolean("isLocal") && hideUrl == null -> "sharing_refresh_required"
-                node.optBoolean("hideUrl") -> "sharing_disabled"
-                else -> null
-            }
-            obj("schemaVersion" to 1, "allowed" to (reason == null), "reason" to reason)
-        }
-        "nodeConfig" -> {
-            val source = payload.getJSONObject("source")
-            val node = payload.getJSONObject("node")
-            val formatFirst = payload.optBoolean("formatFirst")
-            val hideUrl = if (source.isNull("metadataHideUrl")) null else source.optBoolean("metadataHideUrl")
-            val reason = when {
-                formatFirst && node.string("format") != "xrayProfile" -> "unsupported_profile"
-                hideUrl == true || node.optBoolean("hideUrl") -> "sharing_disabled"
-                !source.optBoolean("isLocal") && hideUrl == null -> "sharing_refresh_required"
-                !formatFirst && node.string("format") != "xrayProfile" -> "unsupported_profile"
-                else -> null
-            }
-            obj("schemaVersion" to 1, "allowed" to (reason == null), "reason" to reason)
-        }
-        "shareLinks" -> {
-            val source = payload.getJSONObject("source")
-            val nodes = payload.objects("nodes")
-            val checkLinkable = payload.optBoolean("checkLinkable")
-            val hideUrl = if (source.isNull("metadataHideUrl")) null else source.optBoolean("metadataHideUrl")
-            if (!source.optBoolean("isLocal")) {
-                return obj("schemaVersion" to 1, "allowed" to false, "reason" to "invalid_profile", "nodeId" to null, "nodeName" to null, "linkableIds" to JSONArray())
-            }
-            if (hideUrl == true) {
-                return obj("schemaVersion" to 1, "allowed" to false, "reason" to "sharing_disabled", "nodeId" to null, "nodeName" to null, "linkableIds" to JSONArray())
-            }
-            val linkableIds = JSONArray(nodes.filter(::isLinkable).map { it.string("id") })
-            if (nodes.isEmpty()) {
-                return obj("schemaVersion" to 1, "allowed" to false, "reason" to "invalid_profile", "nodeId" to null, "nodeName" to null, "linkableIds" to JSONArray())
-            }
-            for (node in nodes) {
-                if (node.optBoolean("hideUrl")) {
-                    return obj("schemaVersion" to 1, "allowed" to false, "reason" to "sharing_disabled", "nodeId" to node.string("id"), "nodeName" to node.string("name"), "linkableIds" to linkableIds)
-                }
-                val singleOutbound = !node.isNull("outboundCount") && node.optInt("outboundCount", -1) == 1
-                if (node.string("format") != "telegram" && (!singleOutbound || (checkLinkable && node.string("protocol") !in fixtureLinkableProtocols))) {
-                    return obj("schemaVersion" to 1, "allowed" to false, "reason" to "no_share_link", "nodeId" to node.string("id"), "nodeName" to node.string("name"), "linkableIds" to linkableIds)
-                }
-            }
-            obj("schemaVersion" to 1, "allowed" to true, "reason" to null, "nodeId" to null, "nodeName" to null, "linkableIds" to linkableIds)
-        }
-        "linkableNodes" -> {
-            val ids = payload.objects("nodes").filter(::isLinkable).map { it.string("id") }
-            obj("schemaVersion" to 1, "linkableIds" to JSONArray(ids))
-        }
-        "backup" -> {
-            val includedIds = mutableListOf<String>()
-            val excludedIds = mutableSetOf<String>()
-            val excluded = mutableListOf<JSONObject>()
-            for (source in payload.objects("sources")) {
-                val hideUrl = if (source.isNull("metadataHideUrl")) null else source.optBoolean("metadataHideUrl")
-                val reason = when {
-                    hideUrl == true || source.optBoolean("hasHiddenNode") -> "sharing_disabled"
-                    !source.optBoolean("isLocal") && hideUrl == null -> "sharing_refresh_required"
-                    else -> null
-                }
-                if (reason != null) {
-                    val id = source.string("id")
-                    excludedIds.add(id)
-                    excluded.add(obj("id" to id, "name" to source.string("name"), "reason" to reason))
-                } else {
-                    includedIds.add(source.string("id"))
-                }
-            }
-            val routes = payload.optJSONArray("routeProviderIds") ?: JSONArray()
-            var keptRoutes = 0
-            for (i in 0 until routes.length()) {
-                val providerId = if (routes.isNull(i)) "" else routes.optString(i, "")
-                if (providerId.isEmpty() || providerId !in excludedIds) keptRoutes++
-            }
-            val emptyRefusal = if (excluded.isNotEmpty() && includedIds.isEmpty() && keptRoutes == 0) excluded.first().string("reason") else null
-            obj(
-                "schemaVersion" to 1,
-                "allowed" to (emptyRefusal == null),
-                "reason" to emptyRefusal,
-                "includedIds" to JSONArray(includedIds),
-                "excluded" to JSONArray(excluded),
-            )
-        }
-        else -> throw IllegalArgumentException("unexpected action: ${payload.string("action")}")
-    }
-}
 
 class SharingEligibilityTest {
-    private val cases = loadSharingEligibilityFixture().objects("cases")
+    private val cases = fixtureCases("sharing_eligibility.json")
     private val byPayload = cases.associateBy { Catalog.canonical(it.getJSONObject("payload")) }
 
     private fun strictFixtureDomain(seen: MutableList<JSONObject>): (String, JSONObject) -> JSONObject = { op, payload ->
@@ -203,13 +67,13 @@ class SharingEligibilityTest {
         }
     }
 
-    @Test fun goldenFixtureHasUniqueCasesAndStandInMatchesEveryCase() {
+    @Test fun goldenFixtureHasUniqueCasesAndTheLibraryMatchesEveryCase() {
         assertEquals(44, cases.size)
         assertEquals("fixture payloads must be unique", cases.size, byPayload.size)
         for (entry in cases) {
             val name = entry.string("name")
             assertEquals(name, "sharingEligibility", entry.string("operation"))
-            val actual = sharingEligibilityTestDomain("sharingEligibility", entry.getJSONObject("payload").copy())
+            val actual = Native.domain("sharingEligibility", entry.getJSONObject("payload").copy())
             assertEquals(name, Catalog.canonical(entry.getJSONObject("response")), Catalog.canonical(actual))
         }
     }
@@ -281,7 +145,7 @@ class SharingEligibilityTest {
             assertEquals(name, expected, catalog.linkableIds(nodes))
             assertEquals(name, 1, seen.size)
             // Single-node linkable() agrees on every node in the batch.
-            val singleCatalog = Catalog(obj("subscriptions" to JSONArray()), domain = ::sharingEligibilityTestDomain)
+            val singleCatalog = Catalog(obj("subscriptions" to JSONArray()))
             for (node in nodes) {
                 assertEquals("$name (${node.string("id")})", node.string("id") in expected, singleCatalog.linkable(node))
             }
@@ -388,7 +252,7 @@ class SharingEligibilityTest {
             "hideUrl" to true, "outboundCount" to 1, "protocol" to "vless",
         ))
         val hiddenGroup = obj("id" to "local-hidden", "name" to "Local", "nodes" to JSONArray(listOf(hiddenNode)))
-        val catalog = Catalog(obj("subscriptions" to JSONArray(listOf(hiddenGroup))), domain = ::sharingEligibilityTestDomain)
+        val catalog = Catalog(obj("subscriptions" to JSONArray(listOf(hiddenGroup))))
         val hiddenLinkable = catalog.linkableIds(hiddenGroup.objects("nodes"))
         assertTrue(hiddenLinkable.isEmpty())
         assertEquals(R.string.the_provider_disabled_sharing_for_this, shareServersNotice(hiddenGroup, hiddenLinkable))

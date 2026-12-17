@@ -18,6 +18,24 @@ internal fun JSONObject.strings(key: String) = optJSONArray(key)?.strings() ?: e
 internal fun JSONObject.mapObject(key: String) = optJSONObject(key) ?: JSONObject()
 internal fun JSONObject.string(key: String, fallback: String = ""): String = if (isNull(key)) fallback else optString(key, fallback)
 internal fun JSONObject.merge(other: JSONObject) = apply { other.keys().forEach { put(it, other.get(it)) } }
+// Strict readers of a domain reply: a missing value, or one of another type, fails with [code].
+internal fun JSONObject.requireSchemaV1(code: String = "invalid_input") {
+    val version = opt("schemaVersion")
+    if ((version !is Int && version !is Long) || (version as Number).toLong() != 1L) throw AppFailure(code)
+}
+internal fun JSONObject.strictString(key: String, code: String = "invalid_input"): String = opt(key) as? String ?: throw AppFailure(code)
+internal fun JSONObject.strictOptionalString(key: String, code: String = "invalid_input"): String? = if (isNull(key)) null else strictString(key, code)
+internal fun JSONObject.strictBoolean(key: String, code: String = "invalid_input"): Boolean = opt(key) as? Boolean ?: throw AppFailure(code)
+internal fun JSONObject.strictArray(key: String, code: String = "invalid_input"): JSONArray = opt(key) as? JSONArray ?: throw AppFailure(code)
+internal fun JSONObject.strictObject(key: String, code: String = "invalid_input"): JSONObject = opt(key) as? JSONObject ?: throw AppFailure(code)
+internal fun JSONObject.strictStringList(key: String, code: String = "invalid_input"): List<String> = strictArray(key, code).strictStrings(code)
+internal fun JSONObject.strictStringMap(key: String, code: String = "invalid_input"): Map<String, String> =
+    strictObject(key, code).let { map -> map.keys().asSequence().associateWith { map.opt(it) as? String ?: throw AppFailure(code) } }
+internal fun JSONArray.strictStrings(code: String = "invalid_input"): List<String> = List(length()) { opt(it) as? String ?: throw AppFailure(code) }
+internal fun JSONArray.strictObjects(code: String = "invalid_input"): List<JSONObject> = List(length()) { opt(it) as? JSONObject ?: throw AppFailure(code) }
+/** Runs [decode] over a domain reply; a reply that does not parse fails with [code]. */
+internal inline fun <T> strictReply(code: String = "invalid_input", decode: () -> T): T =
+    try { decode() } catch (error: org.json.JSONException) { throw AppFailure(code, error) }
 internal fun newId(): String = ByteArray(32).also(SecureRandom()::nextBytes).joinToString("") { "%02x".format(it.toInt() and 255) }
 internal fun now() = System.currentTimeMillis() / 1000.0
 internal fun java.io.InputStream.readBounded(limit: Int): ByteArray {

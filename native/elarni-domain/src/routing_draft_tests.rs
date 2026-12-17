@@ -8,9 +8,9 @@ use serde_json::{Value, json};
 
 use crate::ffi::{
     ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ELARNI_STATUS_RESPONSE_TOO_LARGE,
-    ElarniBuffer, ElarniStatus, elarni_buffer_free, elarni_handle_free, elarni_handle_new,
-    elarni_request,
+    ElarniStatus,
 };
+use crate::test_support::{assert_golden, ffi, fixture_text};
 
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -21,49 +21,8 @@ const FIXTURE_ABOUT: &str = "Golden cross-platform contract cases for routingDra
     describe, undo, matchPending). Regenerate with ELARNI_UPDATE_FIXTURES=1 cargo test -p \
     elarni-domain routing_changes_fixture.";
 
-struct Handle(*mut crate::ffi::ElarniHandle);
-
-impl Handle {
-    fn new() -> Self {
-        Self(elarni_handle_new())
-    }
-
-    fn call_raw(&self, request_json: &[u8]) -> (ElarniStatus, Value) {
-        let mut output = ElarniBuffer::default();
-        let status = unsafe {
-            elarni_request(
-                self.0,
-                request_json.as_ptr(),
-                request_json.len(),
-                &mut output,
-            )
-        };
-        let value = if output.data.is_null() {
-            Value::Null
-        } else {
-            let bytes = unsafe { std::slice::from_raw_parts(output.data, output.len) };
-            let parsed = serde_json::from_slice(bytes).expect("valid JSON response");
-            unsafe { elarni_buffer_free(output) };
-            parsed
-        };
-        (status, value)
-    }
-
-    fn call(&self, payload: Value) -> (ElarniStatus, Value) {
-        let request = serde_json::to_vec(&json!({
-            "schemaVersion": 1,
-            "operation": "routingDraft",
-            "payload": payload,
-        }))
-        .unwrap();
-        self.call_raw(&request)
-    }
-}
-
-impl Drop for Handle {
-    fn drop(&mut self) {
-        unsafe { elarni_handle_free(self.0) };
-    }
+fn call(payload: Value) -> (ElarniStatus, Value) {
+    ffi("routingDraft", payload)
 }
 
 fn base_profile() -> Value {
@@ -678,54 +637,14 @@ fn fixture_cases() -> Vec<(&'static str, Value)> {
 const KEY_REORDER_CASE: &str =
     "describe: no change on key-reordered nested objects and managed sources";
 
-fn format_fixture(about: &str, cases: &[Value]) -> String {
-    let mut out = String::from("{\n");
-    out.push_str(&format!(
-        " \"about\": {},\n",
-        serde_json::to_string(about).unwrap()
-    ));
-    out.push_str(" \"cases\": [\n");
-    for (index, case) in cases.iter().enumerate() {
-        let mut line = serde_json::to_string(case).unwrap();
-        // Preserve a genuinely key-reordered `after` object in the fixture JSON text so
-        // insertion-order-preserving parsers (Dart) exercise real reordered keys.
-        if case["name"].as_str() == Some(KEY_REORDER_CASE) {
-            let sorted_after = concat!(
-                r#""after":{"DnsHosts":{"a.lan":"1.1.1.1","b.lan":"2.2.2.2"},"#,
-                r#""ManagedSources":[{"destination":"block","id":"m1","matchMode":"subdomains","url":"https://lists.example/a.txt"}],"#,
-                r#""ProviderNote":{"a":1,"b":2}}"#
-            );
-            let reordered_after = concat!(
-                r#""after":{"ProviderNote":{"b":2,"a":1},"#,
-                r#""ManagedSources":[{"url":"https://lists.example/a.txt","matchMode":"subdomains","id":"m1","destination":"block"}],"#,
-                r#""DnsHosts":{"b.lan":"2.2.2.2","a.lan":"1.1.1.1"}}"#
-            );
-            assert!(
-                line.contains(sorted_after),
-                "expected sorted key-reorder needle in fixture line"
-            );
-            line = line.replacen(sorted_after, reordered_after, 1);
-        }
-        out.push_str("  ");
-        out.push_str(&line);
-        if index + 1 < cases.len() {
-            out.push(',');
-        }
-        out.push('\n');
-    }
-    out.push_str(" ]\n}\n");
-    out
-}
-
 #[test]
 fn routing_changes_fixture_matches_the_library() {
-    let handle = Handle::new();
     let mut seen_names = HashSet::new();
     let mut expected_cases = Vec::new();
 
     for (name, payload) in fixture_cases() {
         assert!(seen_names.insert(name), "duplicate fixture case: {name}");
-        let (status, response) = handle.call(payload.clone());
+        let (status, response) = call(payload.clone());
         assert_eq!(status, ELARNI_STATUS_OK, "{name}: {response}");
         assert_eq!(response["schemaVersion"], json!(1), "{name}");
 
@@ -766,42 +685,44 @@ fn routing_changes_fixture_matches_the_library() {
         }));
     }
 
-    let expected_text = format_fixture(FIXTURE_ABOUT, &expected_cases);
-    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
-        std::fs::write(FIXTURE, &expected_text).unwrap();
-    }
-
-    let committed_text = std::fs::read_to_string(FIXTURE).expect(
-        "missing fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_changes_fixture",
+    // Keep a genuinely key-reordered `after` object in the fixture JSON text so
+    // insertion-order-preserving parsers (Dart) exercise real reordered keys.
+    let sorted_after = concat!(
+        r#""after":{"DnsHosts":{"a.lan":"1.1.1.1","b.lan":"2.2.2.2"},"#,
+        r#""ManagedSources":[{"destination":"block","id":"m1","matchMode":"subdomains","url":"https://lists.example/a.txt"}],"#,
+        r#""ProviderNote":{"a":1,"b":2}}"#
     );
-    let committed: Value = serde_json::from_str(&committed_text).unwrap();
-    let committed_cases = committed["cases"].as_array().unwrap();
-    assert_eq!(
-        committed_cases.len(),
-        expected_cases.len(),
-        "stale fixture case count: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_changes_fixture"
+    let reordered_after = concat!(
+        r#""after":{"ProviderNote":{"b":2,"a":1},"#,
+        r#""ManagedSources":[{"url":"https://lists.example/a.txt","matchMode":"subdomains","id":"m1","destination":"block"}],"#,
+        r#""DnsHosts":{"b.lan":"2.2.2.2","a.lan":"1.1.1.1"}}"#
     );
-    for (committed_case, expected_case) in committed_cases.iter().zip(&expected_cases) {
-        let name = expected_case["name"].as_str().unwrap();
-        assert_eq!(committed_case, expected_case, "stale fixture case '{name}'");
-        let (status, actual) = handle.call(committed_case["payload"].clone());
-        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {actual}");
-        assert_eq!(actual, committed_case["response"], "{name}");
-    }
-    assert_eq!(
-        committed_text.replace("\r\n", "\n"),
-        expected_text,
-        "stale fixture formatting: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_changes_fixture"
+    let text = fixture_text(
+        &[("about", json!(FIXTURE_ABOUT))],
+        &[("cases", &expected_cases)],
+        1,
     );
+    let reorder_line = text
+        .lines()
+        .find(|line| line.contains(KEY_REORDER_CASE))
+        .unwrap();
+    assert!(
+        reorder_line.contains(sorted_after),
+        "expected sorted key-reorder needle in fixture line"
+    );
+    let reordered_line = reorder_line.replacen(sorted_after, reordered_after, 1);
+    let expected_text = text.replacen(reorder_line, &reordered_line, 1);
+    assert_golden(FIXTURE, &expected_text, "routing_changes_fixture", |case| {
+        call(case["payload"].clone())
+    });
 }
 
 #[test]
 fn independent_undo_drops_only_the_undone_change_and_converges_to_empty() {
-    let handle = Handle::new();
     let before = base_profile();
     let after = multi_change_after();
 
-    let (status, described) = handle.call(json!({
+    let (status, described) = call(json!({
         "op": "describe",
         "before": before,
         "after": after,
@@ -813,14 +734,14 @@ fn independent_undo_drops_only_the_undone_change_and_converges_to_empty() {
     // Undoing each individual change removes ONLY that change from the diff.
     for (index, change) in changes.iter().enumerate() {
         let id = change["id"].as_str().unwrap();
-        let (undo_status, undone) = handle.call(json!({
+        let (undo_status, undone) = call(json!({
             "op": "undo",
             "before": before,
             "after": after,
             "changeId": id,
         }));
         assert_eq!(undo_status, ELARNI_STATUS_OK, "undo {id}: {undone}");
-        let (redesc_status, remaining) = handle.call(json!({
+        let (redesc_status, remaining) = call(json!({
             "op": "describe",
             "before": before,
             "after": undone["profile"],
@@ -843,7 +764,7 @@ fn independent_undo_drops_only_the_undone_change_and_converges_to_empty() {
     let mut current = after;
     for change in &changes {
         let id = change["id"].as_str().unwrap();
-        let (undo_status, undone) = handle.call(json!({
+        let (undo_status, undone) = call(json!({
             "op": "undo",
             "before": before,
             "after": current,
@@ -852,7 +773,7 @@ fn independent_undo_drops_only_the_undone_change_and_converges_to_empty() {
         assert_eq!(undo_status, ELARNI_STATUS_OK, "sequential undo {id}");
         current = undone["profile"].clone();
     }
-    let (final_status, final_desc) = handle.call(json!({
+    let (final_status, final_desc) = call(json!({
         "op": "describe",
         "before": before,
         "after": current,
@@ -863,7 +784,6 @@ fn independent_undo_drops_only_the_undone_change_and_converges_to_empty() {
 
 #[test]
 fn large_five_thousand_rule_list_diffs_in_linear_time() {
-    let handle = Handle::new();
     let count = 5_000usize;
     let before_direct: Vec<String> = (0..count).map(|i| format!("domain:s{i}.example")).collect();
     let mut after_direct = before_direct[..count - 2].to_vec();
@@ -881,7 +801,7 @@ fn large_five_thousand_rule_list_diffs_in_linear_time() {
     });
 
     let started = Instant::now();
-    let (status, response) = handle.call(json!({
+    let (status, response) = call(json!({
         "op": "describe",
         "before": before,
         "after": after,
@@ -926,8 +846,6 @@ fn large_five_thousand_rule_list_diffs_in_linear_time() {
 
 #[test]
 fn ffi_rejects_malformed_shapes_positional_arrays_externally_tagged_enums_and_unknown_ids() {
-    let handle = Handle::new();
-
     let invalid_payloads = [
         // Non-object top-level payloads and positional arrays.
         json!(null),
@@ -980,7 +898,7 @@ fn ffi_rejects_malformed_shapes_positional_arrays_externally_tagged_enums_and_un
     ];
 
     for payload in invalid_payloads {
-        let (status, response) = handle.call(payload.clone());
+        let (status, response) = call(payload.clone());
         assert_eq!(
             status, ELARNI_STATUS_INVALID_ARGUMENT,
             "expected INVALID_ARGUMENT for {payload}, got {status}: {response}"
@@ -992,7 +910,7 @@ fn ffi_rejects_malformed_shapes_positional_arrays_externally_tagged_enums_and_un
     }
 
     // Unknown changeId in undo returns ELARNI_STATUS_INVALID_ARGUMENT with code "unknownChangeId".
-    let (status, response) = handle.call(json!({
+    let (status, response) = call(json!({
         "op": "undo",
         "before": {"Name": "A"},
         "after": {"Name": "B"},
@@ -1004,16 +922,9 @@ fn ffi_rejects_malformed_shapes_positional_arrays_externally_tagged_enums_and_un
 
 #[test]
 fn regression_dns_source_undo_provider_collisions_source_order_and_edge_cases() {
-    let handle = Handle::new();
     let assert_valid_profile = |profile: &Value, label: &str| {
         let content = serde_json::to_string(profile).unwrap();
-        let req = serde_json::to_vec(&json!({
-            "schemaVersion": 1,
-            "operation": "decodeRouting",
-            "payload": {"content": content}
-        }))
-        .unwrap();
-        let (status, body) = handle.call_raw(&req);
+        let (status, body) = ffi("decodeRouting", json!({"content": content}));
         assert_eq!(
             status, ELARNI_STATUS_OK,
             "{label}: decodeRouting failed ({status}): {body}"
@@ -1056,7 +967,7 @@ fn regression_dns_source_undo_provider_collisions_source_order_and_edge_cases() 
     });
     assert_valid_profile(&dns_base, "dns_base");
     assert_valid_profile(&dns_added, "dns_added");
-    let (status, undo_add) = handle.call(json!({
+    let (status, undo_add) = call(json!({
         "op": "undo",
         "before": dns_base,
         "after": dns_added,
@@ -1109,7 +1020,7 @@ fn regression_dns_source_undo_provider_collisions_source_order_and_edge_cases() 
     });
     assert_valid_profile(&block_before, "block_before");
     assert_valid_profile(&moved_to_dns, "moved_to_dns");
-    let (status, undo_move) = handle.call(json!({
+    let (status, undo_move) = call(json!({
         "op": "undo",
         "before": block_before,
         "after": moved_to_dns,
@@ -1138,7 +1049,7 @@ fn regression_dns_source_undo_provider_collisions_source_order_and_edge_cases() 
         "ManagedSources": [{"id": "b1", "url": "https://lists.example/b1.txt", "destination": "block", "matchMode": "exact"}],
         "DnsLookups": {"Version": 1, "Resolvers": [{"Type": "DoU", "IP": "1.1.1.1", "Domains": ["domain:a.example"], "Lists": []}]}
     });
-    let (status, undo_unrelated) = handle.call(json!({
+    let (status, undo_unrelated) = call(json!({
         "op": "undo", "before": empty_lists_before, "after": empty_lists_after, "changeId": "source:add:b1"
     }));
     assert_eq!(status, ELARNI_STATUS_OK);
@@ -1162,7 +1073,7 @@ fn regression_dns_source_undo_provider_collisions_source_order_and_edge_cases() 
         "DnsLookups": {"Version": 1, "Resolvers": [{"Type": "DoU", "IP": "1.1.1.1"}]},
         "dnsLookups": 2
     });
-    let (status, desc) = handle.call(json!({
+    let (status, desc) = call(json!({
         "op": "describe",
         "before": collide_before,
         "after": collide_after
@@ -1183,7 +1094,7 @@ fn regression_dns_source_undo_provider_collisions_source_order_and_edge_cases() 
             "setting:raw:raw:profileName",
         ]
     );
-    let (status, undone_dns_raw) = handle.call(json!({
+    let (status, undone_dns_raw) = call(json!({
         "op": "undo",
         "before": collide_before,
         "after": collide_after,
@@ -1193,7 +1104,7 @@ fn regression_dns_source_undo_provider_collisions_source_order_and_edge_cases() 
     assert_eq!(undone_dns_raw["profile"]["dnsLookups"], json!(1));
     assert_eq!(undone_dns_raw["profile"]["Name"], json!("B"));
     assert_eq!(undone_dns_raw["profile"]["profileName"], json!("rawB"));
-    let (status, undone_name) = handle.call(json!({
+    let (status, undone_name) = call(json!({
         "op": "undo",
         "before": collide_before,
         "after": collide_after,
@@ -1202,7 +1113,7 @@ fn regression_dns_source_undo_provider_collisions_source_order_and_edge_cases() 
     assert_eq!(status, ELARNI_STATUS_OK);
     assert_eq!(undone_name["profile"]["Name"], json!("A"));
     assert_eq!(undone_name["profile"]["profileName"], json!("rawB"));
-    let (status, undone_raw_name) = handle.call(json!({
+    let (status, undone_raw_name) = call(json!({
         "op": "undo",
         "before": collide_before,
         "after": collide_after,
@@ -1226,7 +1137,7 @@ fn regression_dns_source_undo_provider_collisions_source_order_and_edge_cases() 
             {"id": "c", "url": "https://c.example/c.txt", "destination": "proxy", "matchMode": "subdomains"}
         ]
     });
-    let (status, restored_b) = handle.call(json!({
+    let (status, restored_b) = call(json!({
         "op": "undo",
         "before": three_before,
         "after": one_after,
@@ -1240,7 +1151,7 @@ fn regression_dns_source_undo_provider_collisions_source_order_and_edge_cases() 
         .map(|s| s["id"].as_str().unwrap())
         .collect();
     assert_eq!(restored_ids, vec!["b", "c"]);
-    let (status, remaining_desc) = handle.call(json!({
+    let (status, remaining_desc) = call(json!({
         "op": "describe",
         "before": three_before,
         "after": restored_b["profile"]
@@ -1255,14 +1166,14 @@ fn regression_dns_source_undo_provider_collisions_source_order_and_edge_cases() 
     assert_eq!(remaining_ids, vec!["source:remove:a"]);
 
     // 4. RouteOrder underscore normalization matches decoder (`DIRECT_BLOCK_PROXY` == `direct-block-proxy`).
-    let (status, order_same) = handle.call(json!({
+    let (status, order_same) = call(json!({
         "op": "describe",
         "before": {"RouteOrder": "direct-block-proxy"},
         "after": {"RouteOrder": "DIRECT_BLOCK_PROXY"}
     }));
     assert_eq!(status, ELARNI_STATUS_OK);
     assert_eq!(order_same["changes"], json!([]));
-    let (status, order_diff) = handle.call(json!({
+    let (status, order_diff) = call(json!({
         "op": "describe",
         "before": {"RouteOrder": "block-proxy-direct"},
         "after": {"RouteOrder": "DIRECT_BLOCK_PROXY"}
@@ -1275,7 +1186,7 @@ fn regression_dns_source_undo_provider_collisions_source_order_and_edge_cases() 
     );
 
     // 5. Mixed integer vs float comparison preserves precision beyond 2^53.
-    let (status, precise_diff) = handle.call(json!({
+    let (status, precise_diff) = call(json!({
         "op": "describe",
         "before": {"BigCounter": 9007199254740993_i64},
         "after": {"BigCounter": 9007199254740992.0_f64}
@@ -1286,7 +1197,7 @@ fn regression_dns_source_undo_provider_collisions_source_order_and_edge_cases() 
         precise_diff["changes"][0]["id"],
         json!("setting:BigCounter")
     );
-    let (status, exact_equal) = handle.call(json!({
+    let (status, exact_equal) = call(json!({
         "op": "describe",
         "before": {"BigCounter": 9007199254740992_i64},
         "after": {"BigCounter": 9007199254740992.0_f64}
@@ -1297,7 +1208,6 @@ fn regression_dns_source_undo_provider_collisions_source_order_and_edge_cases() 
 
 #[test]
 fn large_valid_100k_additions_describe_via_pagination_and_undo_independently() {
-    let handle = Handle::new();
     let total_rules = 100_000usize;
     let rules: Vec<Value> = (0..total_rules)
         .map(|i| Value::String(format!("domain:s{i}.example")))
@@ -1316,17 +1226,12 @@ fn large_valid_100k_additions_describe_via_pagination_and_undo_independently() {
     });
 
     // Confirm decodeRouting accepts the 100,000-rule profile.
-    let decode_req = serde_json::to_vec(&json!({
-        "schemaVersion": 1,
-        "operation": "decodeRouting",
-        "payload": {"content": serde_json::to_string(&after).unwrap()}
-    }))
-    .unwrap();
-    let (decode_status, _) = handle.call_raw(&decode_req);
+    let content = serde_json::to_string(&after).unwrap();
+    let (decode_status, _) = ffi("decodeRouting", json!({"content": content}));
     assert_eq!(decode_status, ELARNI_STATUS_OK);
 
     // Unpaginated describe exceeds the 12 MiB FFI response cap.
-    let (single_status, single_body) = handle.call(json!({
+    let (single_status, single_body) = call(json!({
         "op": "describe",
         "before": before,
         "after": after
@@ -1340,7 +1245,7 @@ fn large_valid_100k_additions_describe_via_pagination_and_undo_independently() {
     let mut collected: Vec<Value> = Vec::with_capacity(total_rules);
     let mut pages = 0usize;
     loop {
-        let (status, page) = handle.call(json!({
+        let (status, page) = call(json!({
             "op": "describe",
             "before": before,
             "after": after,
@@ -1369,7 +1274,7 @@ fn large_valid_100k_additions_describe_via_pagination_and_undo_independently() {
 
     // Undoing one rule from the 100,000-rule edit succeeds and drops only that rule.
     let target_id = collected[42_000]["id"].as_str().unwrap().to_owned();
-    let (undo_status, undone) = handle.call(json!({
+    let (undo_status, undone) = call(json!({
         "op": "undo",
         "before": before,
         "after": after,
@@ -1392,7 +1297,7 @@ fn large_valid_100k_additions_describe_via_pagination_and_undo_independently() {
     );
 
     // Unpaginated small describe omits total and hasMore to keep the v1 shape intact.
-    let (small_status, small_body) = handle.call(json!({
+    let (small_status, small_body) = call(json!({
         "op": "describe",
         "before": {"DirectSites": []},
         "after": {"DirectSites": ["example.com"]}

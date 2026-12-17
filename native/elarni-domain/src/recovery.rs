@@ -276,6 +276,11 @@ fn check_finite_map(name: &str, map: &BTreeMap<String, f64>) -> Result<(), Strin
     Ok(())
 }
 
+/// [payload] as the request of [op], or the error naming it.
+fn read_request<T: serde::de::DeserializeOwned>(op: &str, payload: Value) -> Result<T, String> {
+    serde_json::from_value(payload).map_err(|e| format!("invalid {op} payload: {e}"))
+}
+
 /// Dispatch one `"recoveryDecision"` FFI payload with strict shape validation.
 pub fn handle_request(payload: Value) -> Result<Value, String> {
     let Some(obj) = payload.as_object() else {
@@ -285,27 +290,23 @@ pub fn handle_request(payload: Value) -> Result<Value, String> {
     match op {
         "round" => {
             require_object(obj, "cooldown")?;
-            let req: RoundRequest = serde_json::from_value(payload)
-                .map_err(|e| format!("invalid round payload: {e}"))?;
+            let req: RoundRequest = read_request("round", payload)?;
             check_finite("now", req.now)?;
             check_finite_map("cooldown", &req.cooldown)?;
             serde_json::to_value(round(req)).map_err(|e| e.to_string())
         }
         "observe" => {
-            let req: ObserveRequest = serde_json::from_value(payload)
-                .map_err(|e| format!("invalid observe payload: {e}"))?;
+            let req: ObserveRequest = read_request("observe", payload)?;
             serde_json::to_value(observe(req)).map_err(|e| e.to_string())
         }
         "recoveryOrder" => {
-            let req: RecoveryOrderRequest = serde_json::from_value(payload)
-                .map_err(|e| format!("invalid recoveryOrder payload: {e}"))?;
+            let req: RecoveryOrderRequest = read_request("recoveryOrder", payload)?;
             serde_json::to_value(recovery_order(req)).map_err(|e| e.to_string())
         }
         "recoveryCandidates" => {
             require_string(obj, "policy")?;
             require_object(obj, "cooldown")?;
-            let req: RecoveryCandidatesRequest = serde_json::from_value(payload)
-                .map_err(|e| format!("invalid recoveryCandidates payload: {e}"))?;
+            let req: RecoveryCandidatesRequest = read_request("recoveryCandidates", payload)?;
             check_finite("now", req.now)?;
             check_finite_map("cooldown", &req.cooldown)?;
             serde_json::to_value(recovery_candidates(req)).map_err(|e| e.to_string())
@@ -313,8 +314,7 @@ pub fn handle_request(payload: Value) -> Result<Value, String> {
         "choose" => {
             require_string(obj, "policy")?;
             require_object(obj, "scores")?;
-            let req: ChooseRequest = serde_json::from_value(payload)
-                .map_err(|e| format!("invalid choose payload: {e}"))?;
+            let req: ChooseRequest = read_request("choose", payload)?;
             check_finite("now", req.now)?;
             if let Some(last_switch) = req.last_switch {
                 check_finite("lastSwitch", last_switch)?;
@@ -324,8 +324,7 @@ pub fn handle_request(payload: Value) -> Result<Value, String> {
         }
         "tcp443" => {
             require_object(obj, "config")?;
-            let req: Tcp443Request = serde_json::from_value(payload)
-                .map_err(|e| format!("invalid tcp443 payload: {e}"))?;
+            let req: Tcp443Request = read_request("tcp443", payload)?;
             Ok(json!({
                 "schemaVersion": 1,
                 "tcp443": is_tcp443(&req.config),
@@ -340,8 +339,7 @@ pub fn handle_request(payload: Value) -> Result<Value, String> {
             {
                 return Err("typedTarget must be an object or null".to_owned());
             }
-            let req: PlanEditorRequest = serde_json::from_value(payload)
-                .map_err(|e| format!("invalid planEditor payload: {e}"))?;
+            let req: PlanEditorRequest = read_request("planEditor", payload)?;
             serde_json::to_value(plan_editor(req)).map_err(|e| e.to_string())
         }
         other => Err(format!("unknown recoveryDecision op: {other}")),
@@ -1132,8 +1130,7 @@ pub fn handle_lifecycle_request(payload: Value) -> Result<Value, String> {
         "scheduleRetry" => {
             validate_state_object(obj)?;
             require_string(obj, "exhaustionMode")?;
-            let req: ScheduleRetryRequest = serde_json::from_value(payload)
-                .map_err(|e| format!("invalid scheduleRetry payload: {e}"))?;
+            let req: ScheduleRetryRequest = read_request("scheduleRetry", payload)?;
             check_finite("now", req.now)?;
             check_finite("jitter", req.jitter)?;
             validate_state_floats(&req.state)?;
@@ -1142,8 +1139,7 @@ pub fn handle_lifecycle_request(payload: Value) -> Result<Value, String> {
         "beginRetry" => {
             validate_state_object(obj)?;
             require_string(obj, "exhaustionMode")?;
-            let req: BeginRetryRequest = serde_json::from_value(payload)
-                .map_err(|e| format!("invalid beginRetry payload: {e}"))?;
+            let req: BeginRetryRequest = read_request("beginRetry", payload)?;
             check_finite("now", req.now)?;
             validate_state_floats(&req.state)?;
             serde_json::to_value(begin_retry(req)).map_err(|e| e.to_string())
@@ -1151,8 +1147,7 @@ pub fn handle_lifecycle_request(payload: Value) -> Result<Value, String> {
         "classifyHealth" => {
             validate_state_object(obj)?;
             require_string(obj, "failureKind")?;
-            let req: ClassifyHealthRequest = serde_json::from_value(payload)
-                .map_err(|e| format!("invalid classifyHealth payload: {e}"))?;
+            let req: ClassifyHealthRequest = read_request("classifyHealth", payload)?;
             check_finite("now", req.now)?;
             check_finite("healthInterval", req.health_interval)?;
             if req.health_interval < 0.0 {
@@ -1168,8 +1163,7 @@ pub fn handle_lifecycle_request(payload: Value) -> Result<Value, String> {
         "transition" => {
             validate_state_object(obj)?;
             require_string(obj, "event")?;
-            let req: TransitionRequest = serde_json::from_value(payload)
-                .map_err(|e| format!("invalid transition payload: {e}"))?;
+            let req: TransitionRequest = read_request("transition", payload)?;
             check_finite("now", req.now)?;
             validate_state_floats(&req.state)?;
             serde_json::to_value(transition(req)).map_err(|e| e.to_string())

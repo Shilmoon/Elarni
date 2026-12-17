@@ -3,7 +3,6 @@ import SwiftUI
 // The shared palette (design/palette.json, generated into Shared/Palette.swift) under the names the iPhone screens use.
 typealias AppPalette = Palette
 extension Palette {
-  typealias AccentHex = Accent
   static func accentHex(_ name: String) -> Accent { accent(name) }
   static var surface: Color { groupedRow }
   static var inset: Color { groupedBackground }
