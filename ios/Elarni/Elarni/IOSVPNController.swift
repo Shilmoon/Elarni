@@ -349,6 +349,66 @@ final class IOSVPNController {
     try await message(try JSONSerialization.data(withJSONObject: ["operation": "logs", "after": after]), timeout: 5)
   }
 
+  /// Recent routing decisions with dispatch-time policy revision and slot indices.
+  func connections(epoch: Int64, after: UInt64) async throws -> [String: Any] {
+    try await message(try JSONSerialization.data(withJSONObject: [
+      "operation": "connections", "epoch": epoch, "after": after,
+    ]), timeout: 5)
+  }
+
+  /// Live policy capability vector supported by the running extension core.
+  func policyCapabilities() async throws -> [String: Any] {
+    try await message(try JSONSerialization.data(withJSONObject: [
+      "schemaVersion": 1, "operation": "policyCapabilities",
+    ]), timeout: 5)
+  }
+
+  /// Live runtime status of installed policy groups for the active provider session.
+  func readPolicyGroups() async throws -> [String: Any] {
+    try await message(try JSONSerialization.data(withJSONObject: [
+      "schemaVersion": 1, "operation": "readPolicyGroups",
+    ]), timeout: 5)
+  }
+
+  /// Switches a `select` policy group's active member in place without restarting Xray, bridge, or settings.
+  func selectPolicyMember(
+    session: String,
+    revision: UInt64,
+    expectedGroupGeneration: UInt64,
+    requestID: String,
+    groupSlot: Int,
+    memberSlot: Int
+  ) async throws -> [String: Any] {
+    try await message(try JSONSerialization.data(withJSONObject: [
+      "schemaVersion": 1,
+      "operation": "selectPolicyMember",
+      "session": session,
+      "revision": revision,
+      "expectedGroupGeneration": expectedGroupGeneration,
+      "requestId": requestID,
+      "group": groupSlot,
+      "member": memberSlot,
+    ]), timeout: 10)
+  }
+
+  /// Requests an on-demand check of an automatic policy group (`fallback`/`url-test`). Strictly sends
+  /// closed session/revision/generation/group fields (never `url` or `target`).
+  func checkPolicyGroup(
+    session: String,
+    revision: UInt64,
+    expectedGroupGeneration: UInt64,
+    groupSlot: Int
+  ) async throws -> [String: Any] {
+    try await message(try JSONSerialization.data(withJSONObject: [
+      "schemaVersion": 1,
+      "operation": "checkPolicyGroup",
+      "session": session,
+      "revision": revision,
+      "expectedGroupGeneration": expectedGroupGeneration,
+      "group": groupSlot,
+    ]), timeout: 15)
+  }
+
   /// Marks or flushes the running provider's recording; false when it records nothing.
   func recording(mark: Bool) async -> Bool {
     guard connected, let reply = try? await message(Data((mark ? "diagnostics_mark" : "diagnostics_flush").utf8), timeout: 5) else { return false }
@@ -448,7 +508,7 @@ final class IOSVPNController {
   /// Asks the running extension to take `data` for its plan without starting its core again: the plan of the server
   /// its core already moved to (the provider's "adopt"). False when it refuses, which changes nothing. With no
   /// answer, the plan the extension says it runs decides; one that cannot say leaves the error.
-  func adoptPlan(_ data: Data) async throws -> Bool {
+  func adoptPlan(_ data: Data, previousDigest: String? = nil) async throws -> Bool {
     let digest = Data(SHA256.hash(data: data)).base64EncodedString()
     let request = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "operation": "adopt",
       "envelope": ["payload": data.base64EncodedString(), "digest": digest]])
@@ -460,7 +520,7 @@ final class IOSVPNController {
       provider = try await message(Data("state".utf8), timeout: 5)
       let running = provider["configurationDigest"] as? String
       if running == digest { return true }
-      if let running, running == saved { return false }
+      if let running, running == saved || (previousDigest != nil && running == previousDigest) { return false }
       throw error
     }
   }

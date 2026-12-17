@@ -986,6 +986,10 @@ struct CoreChecks {
     passed += 1
     try await checkIncrementalInputBudgetLoading()
     passed += 1
+    try await checkLivePolicyControlAndStrictDecode()
+    passed += 1
+    try await checkV2AdoptionAndPathRetryFencing()
+    passed += 1
 
     try check("a plan's failover servers are bounded and belong to a profile tunnel on tun2proxy") {
       let failover: [String: Any] = ["servers": ["fixture.backup"], "targets": ["https://probe.invalid/"]]
@@ -2721,6 +2725,406 @@ struct CoreChecks {
     try expect(zeroReadStore.lock.withLock { zeroReadStore.resolvedOrder.isEmpty },
                "keychain secret was read despite route model file already exceeding 768 KiB")
     print("PASS incremental combined input loader enforces 768 KiB cap before reading remaining secrets")
+  }
+
+  static func checkLivePolicyControlAndStrictDecode() async throws {
+    // 1. Strict snapshot decode: valid ready/degraded/blocked + unknown version + malformed rejection.
+    let validObj: [String: Any] = [
+      "session": "sess-1",
+      "revision": 42,
+      "policySequence": 7,
+      "groups": [
+        [
+          "slot": 0, "generation": 3, "strategy": "select", "state": "ready", "active": 1,
+          "members": [
+            ["slot": 0, "state": "available", "latencyMs": 45, "sampleAgeMs": 1200],
+            ["slot": 1, "state": "active", "latencyMs": 18, "sampleAgeMs": 500],
+          ],
+        ],
+        [
+          "slot": 1, "generation": 1, "strategy": "fallback", "state": "blocked", "reason": "no_available_member",
+          "members": [["slot": 0, "state": "unavailable", "reason": "unresolved"]],
+        ],
+      ],
+    ]
+    let parsedProvider = try ProviderPolicySnapshot.parseStrict(validObj)
+    try expect(parsedProvider.session == "sess-1" && parsedProvider.revision == 42 && parsedProvider.groups.count == 2
+               && parsedProvider.groups[0].active == 1 && parsedProvider.groups[1].active == nil,
+               "valid strict policy snapshot failed to parse")
+    guard case .valid(let parsedHost) = PolicyLiveSnapshot.decode(validObj),
+          parsedHost.session == "sess-1", parsedHost.groups[0].active == 1 else {
+      throw Failure(message: "host strict decoder rejected valid live policy snapshot")
+    }
+    var unknownVersion = validObj; unknownVersion["version"] = 2
+    do {
+      _ = try ProviderPolicySnapshot.parseStrict(unknownVersion)
+      throw Failure(message: "unknown snapshot version was accepted")
+    } catch ProviderPolicyError.code("policy_runtime_unsupported") {}
+    if case .unknown(let code) = PolicyLiveSnapshot.decodeEnvelope(["schemaVersion": 2, "code": "ok", "snapshot": validObj]) {
+      try expect(code == "policy_runtime_unsupported", "unexpected unknown-version code: \(code)")
+    } else {
+      throw Failure(message: "host envelope decoder accepted schemaVersion 2")
+    }
+    let badSnapshots: [[String: Any]] = [
+      // Ready group whose chosen member is not "active"
+      ["session": "s", "revision": 1, "policySequence": 1, "groups": [
+        ["slot": 0, "generation": 1, "strategy": "select", "state": "ready", "active": 0,
+         "members": [["slot": 0, "state": "available"]]],
+      ]],
+      // Blocked group with an active member
+      ["session": "s", "revision": 1, "policySequence": 1, "groups": [
+        ["slot": 0, "generation": 1, "strategy": "select", "state": "blocked", "active": 0,
+         "members": [["slot": 0, "state": "active"]]],
+      ]],
+      // Out-of-bounds active member slot
+      ["session": "s", "revision": 1, "policySequence": 1, "groups": [
+        ["slot": 0, "generation": 1, "strategy": "select", "state": "ready", "active": 2,
+         "members": [["slot": 0, "state": "active"]]],
+      ]],
+      // Unknown extra key
+      ["session": "s", "revision": 1, "policySequence": 1, "groups": [], "extra": true],
+    ]
+    for bad in badSnapshots {
+      try rejects { _ = try ProviderPolicySnapshot.parseStrict(bad) }
+      guard case .unknown = PolicyLiveSnapshot.decode(bad) else {
+        throw Failure(message: "host decoder accepted malformed snapshot: \(bad)")
+      }
+    }
+
+    // 2. ProviderLivePolicyController: zero restart/bridge/settings, rejects url/target on checkPolicyGroup.
+    final class MockPolicyCore: XrayCore, @unchecked Sendable {
+      let state: Locked<(starts: Int, stops: Int, checks: Int, selects: Int, snap: ProviderPolicySnapshot)>
+      init(initial: ProviderPolicySnapshot) {
+        self.state = Locked((0, 0, 0, 0, initial))
+      }
+      func prepare(plan: TunnelPlan, endpoint: inout SecretValue, servers: [String: SecretValue],
+                   inboundCredentials: InboundCredentials?, attempt: ProviderBoundaryAttempt) async throws -> PreparedXray {
+        PreparedXray(config: "", addresses: [], memoryLimitBytes: 0)
+      }
+      func start(_ prepared: PreparedXray, attempt: ProviderBoundaryAttempt) async throws { state.withValue { $0.starts += 1 } }
+      func stop() async throws { state.withValue { $0.stops += 1 } }
+      func runningState() async -> CoreRunningState { .running }
+      func metrics() async -> [String: UInt64] { [:] }
+      func passesTraffic(url: String, timeout: Int) async -> Bool { true }
+      func transfer(url: String, timeout: Int, idleMs: Int?) async -> String { "passed" }
+      func failover() async -> ProviderFailoverStatus? { nil }
+      func socketPathChanged() async -> Bool { false }
+      func moveOpenedConnections(shouldRun: @escaping @Sendable () -> Bool) async {}
+      #if DEBUG
+      func injectExit() {}
+      #endif
+      func policyCapabilities() async throws -> ProviderPolicyCapabilities {
+        ProviderPolicyCapabilities(manifest: 1, selection: 1, reload: 1, dns: 1, clashGroupImport: 0)
+      }
+      func readPolicyGroups() async throws -> ProviderPolicySnapshot { state.snapshot.snap }
+      func selectPolicyMember(session: String, revision: UInt64, expectedGroupGeneration: UInt64,
+                              requestID: String, groupSlot: Int, memberSlot: Int) async throws -> ProviderPolicySnapshot {
+        state.withValue { s in
+          s.selects += 1
+          let updatedGroup = ProviderPolicyGroupSnapshot(
+            slot: 0, generation: expectedGroupGeneration + 1, strategy: "select", state: "ready",
+            active: memberSlot, reason: nil,
+            members: [
+              ProviderPolicyMemberSnapshot(slot: 0, state: memberSlot == 0 ? "active" : "available", reason: nil, latencyMs: 12, sampleAgeMs: 100),
+              ProviderPolicyMemberSnapshot(slot: 1, state: memberSlot == 1 ? "active" : "available", reason: nil, latencyMs: 18, sampleAgeMs: 100),
+            ]
+          )
+          s.snap = ProviderPolicySnapshot(session: session, revision: revision, policySequence: s.snap.policySequence + 1,
+                                          groups: [updatedGroup, s.snap.groups[1]])
+          return s.snap
+        }
+      }
+      func checkPolicyGroup(session: String, revision: UInt64, expectedGroupGeneration: UInt64, groupSlot: Int) async throws -> ProviderPolicySnapshot {
+        state.withValue { $0.checks += 1; return $0.snap }
+      }
+      func readConnections(epoch: Int64, after: UInt64) async throws -> Data {
+        try JSONSerialization.data(withJSONObject: ["epoch": 1, "seq": 1, "connections": [["seq": 1, "policyRevision": 42, "policyGroupSlot": 0, "policyMemberSlot": 1, "policyRuleSlot": 0]]])
+      }
+    }
+    let mockCore = MockPolicyCore(initial: parsedProvider)
+    let selectedCallback = Locked<(Int, Int)?>(nil)
+    let runningFlag = Locked(true)
+    let controller = ProviderLivePolicyController(
+      xray: mockCore,
+      isRunning: { runningFlag.snapshot },
+      onSelected: { g, m, _ in selectedCallback.withValue { $0 = (g, m) } }
+    )
+    func call(_ payload: [String: Any]) async throws -> [String: Any] {
+      let data = try JSONSerialization.data(withJSONObject: payload)
+      guard let reply = await controller.tryHandle(data),
+            let obj = try JSONSerialization.jsonObject(with: reply) as? [String: Any] else {
+        throw Failure(message: "controller did not handle \(payload)")
+      }
+      return obj
+    }
+    let capsReply = try await call(["schemaVersion": 1, "operation": "policyCapabilities"])
+    try expect(capsReply["code"] as? String == "ok" && (capsReply["capabilities"] as? [String: Any])?["clashGroupImport"] as? Int == 0,
+               "unexpected policyCapabilities reply: \(capsReply)")
+    let selectReply = try await call([
+      "schemaVersion": 1, "operation": "selectPolicyMember", "session": "sess-1", "revision": 42,
+      "expectedGroupGeneration": 3, "requestId": "req-1", "group": 0, "member": 0,
+    ])
+    try expect(selectReply["code"] as? String == "ok" && selectedCallback.snapshot?.0 == 0 && selectedCallback.snapshot?.1 == 0, "live select failed")
+    try expect(mockCore.state.snapshot.starts == 0 && mockCore.state.snapshot.stops == 0 && mockCore.state.snapshot.selects == 1,
+               "live select restarted core")
+    for forbidden in ["url", "target"] {
+      let badCheck = try await call([
+        "schemaVersion": 1, "operation": "checkPolicyGroup", "session": "sess-1", "revision": 42,
+        "expectedGroupGeneration": 1, "group": 1, forbidden: "https://evil.invalid/",
+      ])
+      try expect(badCheck["code"] as? String == "error" && badCheck["error"] as? String == "policy_invalid",
+                 "checkPolicyGroup accepted caller-supplied \(forbidden): \(badCheck)")
+    }
+    try expect(mockCore.state.snapshot.checks == 0, "rejected checkPolicyGroup reached core")
+    let okCheck = try await call([
+      "schemaVersion": 1, "operation": "checkPolicyGroup", "session": "sess-1", "revision": 42,
+      "expectedGroupGeneration": 1, "group": 1,
+    ])
+    try expect(okCheck["code"] as? String == "ok" && mockCore.state.snapshot.checks == 1, "valid checkPolicyGroup failed")
+    runningFlag.withValue { $0 = false }
+    let stoppedRead = try await call(["schemaVersion": 1, "operation": "readPolicyGroups"])
+    try expect(stoppedRead["error"] as? String == "policy_session_changed", "stopped read did not report policy_session_changed")
+
+    // 3. PolicySelectionReplayCache: logical-input keying, conflict, session isolation, rollback invalidation, 256 FIFO bound.
+    var replay = PolicySelectionReplayCache()
+    let k1 = PolicySelectionReplayCache.LogicalKey(session: "s1", expectedRevision: 10, expectedGroupGeneration: 1, groupID: "g1", memberID: "m1")
+    let k2 = PolicySelectionReplayCache.LogicalKey(session: "s1", expectedRevision: 10, expectedGroupGeneration: 1, groupID: "g1", memberID: "m2")
+    let kOtherSession = PolicySelectionReplayCache.LogicalKey(session: "s2", expectedRevision: 10, expectedGroupGeneration: 1, groupID: "g1", memberID: "m2")
+    replay.record(requestID: "req-a", key: k1, responseJSON: Data("{\"ok\":1}".utf8))
+    try expect(replay.lookup(requestID: "req-a", key: k1) == .hit(Data("{\"ok\":1}".utf8)), "replay hit failed")
+    try expect(replay.lookup(requestID: "req-a", key: k2) == .conflict, "replay conflict failed")
+    try expect(replay.lookup(requestID: "req-a", key: kOtherSession) == .miss, "different session falsely conflicted with old session")
+    replay.invalidate(requestID: "req-a")
+    try expect(replay.lookup(requestID: "req-a", key: k1) == .miss, "replay invalidation failed")
+    for idx in 0..<260 {
+      let key = PolicySelectionReplayCache.LogicalKey(session: "s1", expectedRevision: 10, expectedGroupGeneration: UInt64(idx), groupID: "g1", memberID: "m1")
+      replay.record(requestID: "r-\(idx)", key: key, responseJSON: Data("\(idx)".utf8))
+    }
+    let firstKey = PolicySelectionReplayCache.LogicalKey(session: "s1", expectedRevision: 10, expectedGroupGeneration: 0, groupID: "g1", memberID: "m1")
+    let lastKey = PolicySelectionReplayCache.LogicalKey(session: "s1", expectedRevision: 10, expectedGroupGeneration: 259, groupID: "g1", memberID: "m1")
+    try expect(replay.lookup(requestID: "r-0", key: firstKey) == .miss && replay.lookup(requestID: "r-259", key: lastKey) == .hit(Data("259".utf8)),
+               "replay cache did not enforce 256 FIFO bound")
+
+    // 4. PolicyRevisionHistory: immutable dispatch-time labels, never falls back to newer revision, 64 FIFO eviction.
+    var history = PolicyRevisionHistory()
+    let rev1 = PolicyRevisionMapping(
+      policyRevision: 1,
+      groupsBySlot: [0: PolicyRevisionMapping.GroupMapping(
+        slot: 0, groupID: "g1", name: "Old Group", strategy: "select",
+        membersBySlot: [0: PolicyRevisionMapping.MemberMapping(slot: 0, memberID: "m1", subscriptionID: "s1", nodeID: "n1", serverLabel: "Old Exit")]
+      )],
+      serversBySlot: [:],
+      rulesBySlot: [0: PolicyRevisionMapping.RuleMapping(slot: 0, ruleID: "rule-old", label: "Old Rule")]
+    )
+    let rev1Overwrite = PolicyRevisionMapping(
+      policyRevision: 1,
+      groupsBySlot: [0: PolicyRevisionMapping.GroupMapping(
+        slot: 0, groupID: "g1", name: "Mutated Group", strategy: "select",
+        membersBySlot: [0: PolicyRevisionMapping.MemberMapping(slot: 0, memberID: "m1", subscriptionID: "s1", nodeID: "n1", serverLabel: "Mutated Exit")]
+      )],
+      serversBySlot: [:],
+      rulesBySlot: [0: PolicyRevisionMapping.RuleMapping(slot: 0, ruleID: "rule-mutated", label: "Mutated Rule")]
+    )
+    let rev2 = PolicyRevisionMapping(
+      policyRevision: 2,
+      groupsBySlot: [0: PolicyRevisionMapping.GroupMapping(
+        slot: 0, groupID: "g1", name: "New Group", strategy: "select",
+        membersBySlot: [0: PolicyRevisionMapping.MemberMapping(slot: 0, memberID: "m1", subscriptionID: "s1", nodeID: "n1", serverLabel: "New Exit")]
+      )],
+      serversBySlot: [:],
+      rulesBySlot: [0: PolicyRevisionMapping.RuleMapping(slot: 0, ruleID: "rule-new", label: "New Rule")]
+    )
+    history.record(rev1)
+    history.record(rev1Overwrite) // Must NOT overwrite immutable revision 1.
+    history.record(rev2)
+    let enriched = history.enrichConnections([
+      "epoch": 1, "seq": 2,
+      "connections": [
+        ["seq": 1, "policyRevision": 1, "policyGroupSlot": 0, "policyMemberSlot": 0, "policyRuleSlot": 0],
+        ["seq": 2, "policyRevision": 999, "policyGroupSlot": 0, "policyMemberSlot": 0, "policyRuleSlot": 0],
+      ],
+    ])
+    let entries = enriched["connections"] as? [[String: Any]] ?? []
+    try expect(entries.count == 2
+               && entries[0]["policyGroupName"] as? String == "Old Group"
+               && entries[0]["policyMemberLabel"] as? String == "Old Exit"
+               && entries[0]["policyRuleId"] as? String == "rule-old"
+               && entries[0]["policyLabelUnavailable"] == nil,
+               "historical revision 1 label was overwritten or lost: \(entries)")
+    try expect(entries[1]["policyLabelUnavailable"] as? Bool == true
+               && entries[1]["policyGroupName"] == nil,
+               "unknown revision fell back to newer catalog instead of marking unavailable: \(entries)")
+    for r in UInt64(3)...UInt64(70) {
+      history.record(PolicyRevisionMapping(policyRevision: r, groupsBySlot: [:], serversBySlot: [:], rulesBySlot: [:]))
+    }
+    try expect(history.mapping(for: 1) == nil && history.mapping(for: 70) != nil,
+               "revision history did not enforce 64 FIFO bound")
+    print("PASS live policy strict decode, provider control guards, replay cache, and immutable revision history")
+  }
+
+  static func checkV2AdoptionAndPathRetryFencing() async throws {
+    let failover = TunnelFailover(servers: ["srv.b"], targets: ["https://cp.cloudflare.com/generate_204"])
+    let failoverSwapped = TunnelFailover(servers: ["srv.a"], targets: ["https://cp.cloudflare.com/generate_204"])
+    let servers: [TunnelPolicyRouting.Server] = [.init(slot: 0, secretRef: "srv.p0"), .init(slot: 1, secretRef: "srv.p1")]
+    let gSel0: [TunnelPolicyRouting.Group] = [.init(slot: 0, strategy: "select", members: [0, 1], selected: 0)]
+    let gSel1: [TunnelPolicyRouting.Group] = [.init(slot: 0, strategy: "select", members: [0, 1], selected: 1)]
+    let gDiffMembers: [TunnelPolicyRouting.Group] = [.init(slot: 0, strategy: "select", members: [0], selected: 0)]
+    let rmDig = String(repeating: "a", count: 64)
+
+    func makeV2(primary: String, fo: TunnelFailover, rev: UInt64, groups: [TunnelPolicyRouting.Group]) throws -> TunnelPlan {
+      let dig = try TunnelPolicyRouting.canonicalCatalogDigest(
+        revision: rev, primarySecretRef: primary, primaryRoutingDigest: rmDig, failover: fo, servers: servers, groups: groups
+      )
+      return TunnelPlan(
+        schemaVersion: 2, secretRef: primary, socksPort: 10890, mtu: 1500, dnsServers: ["198.18.0.1"],
+        controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile, fallbackAction: .proxy,
+        routingRevision: "route-model-\(rmDig).json", routingDigest: rmDig, assetRevision: nil,
+        backend: .nativeTun2Proxy, settings: .defaults, failover: fo,
+        policy: TunnelPolicyRouting(version: 1, revision: rev, catalogDigest: dig, servers: servers, groups: groups)
+      )
+    }
+
+    let running = try makeV2(primary: "srv.a", fo: failover, rev: 10, groups: gSel0)
+    let adopted = try makeV2(primary: "srv.b", fo: failoverSwapped, rev: 11, groups: gSel1)
+    let olderRev = try makeV2(primary: "srv.b", fo: failoverSwapped, rev: 9, groups: gSel1)
+    let changedGroup = try makeV2(primary: "srv.b", fo: failoverSwapped, rev: 11, groups: gDiffMembers)
+
+    try expect(adopted.adopts(running), "v2 plan with same topology after live select failed to adopt")
+    try expect(!olderRev.adopts(running), "v2 plan with older policy revision was wrongly adopted")
+    try expect(!changedGroup.adopts(running), "v2 plan with changed group membership was wrongly adopted")
+    let runningData = try JSONEncoder().encode(running)
+    let sameTopoDifferentSelectData = try JSONEncoder().encode(try makeV2(primary: "srv.a", fo: failover, rev: 12, groups: gSel1))
+    let changedTopoData = try JSONEncoder().encode(try makeV2(primary: "srv.a", fo: failover, rev: 12, groups: gDiffMembers))
+    try expect(TunnelPlan.sameTopologyForLiveSelect(runningData, sameTopoDifferentSelectData),
+               "sameTopologyForLiveSelect rejected select-only revision bump")
+    try expect(!TunnelPlan.sameTopologyForLiveSelect(runningData, changedTopoData),
+               "sameTopologyForLiveSelect accepted changed group membership")
+
+    // ProviderAdoptionCoordinator fencing: succeeds beside live select, rejects after path move or path-retry configEpoch bump.
+    final class FailoverCore: XrayCore, @unchecked Sendable {
+      let activeRef: String
+      let enteredFailover = Signal()
+      let releaseFailover = Signal()
+      let pause: Bool
+      init(activeRef: String, pause: Bool = false) { self.activeRef = activeRef; self.pause = pause }
+      func prepare(plan: TunnelPlan, endpoint: inout SecretValue, servers: [String: SecretValue],
+                   inboundCredentials: InboundCredentials?, attempt: ProviderBoundaryAttempt) async throws -> PreparedXray {
+        PreparedXray(config: "", addresses: [], memoryLimitBytes: 0)
+      }
+      func start(_ prepared: PreparedXray, attempt: ProviderBoundaryAttempt) async throws {}
+      func stop() async throws {}
+      func runningState() async -> CoreRunningState { .running }
+      func metrics() async -> [String: UInt64] { [:] }
+      func passesTraffic(url: String, timeout: Int) async -> Bool { true }
+      func transfer(url: String, timeout: Int, idleMs: Int?) async -> String { "passed" }
+      func failover() async -> ProviderFailoverStatus? {
+        if pause {
+          await enteredFailover.fire()
+          await releaseFailover.wait()
+        }
+        return ProviderFailoverStatus(active: activeRef, switches: 1, exhausted: false, members: [])
+      }
+      func socketPathChanged() async -> Bool { false }
+      func moveOpenedConnections(shouldRun: @escaping @Sendable () -> Bool) async {}
+      #if DEBUG
+      func injectExit() {}
+      #endif
+    }
+
+    struct FenceState {
+      var plan: TunnelPlan
+      var digest = Data([1])
+      var coreStops: UInt64 = 0
+      var configEpoch: UInt64 = 1
+      var pathToken = ProviderPathTracker().token()
+      var pathMoved = false
+    }
+    let gen = ProviderLifecycleGeneration(rawValue: 1)
+    let preparedFailover = PreparedFailover(
+      compiled: ["balancer": "b", "members": [["tag": "m0"], ["tag": "m1", "server": 0]]],
+      config: ["outbounds": [["tag": "m0", "protocol": "vless"], ["tag": "m1", "protocol": "vless"]]],
+      selected: "srv.a", backups: ["srv.b"], targets: ["https://cp.cloudflare.com/generate_204"], transfers: []
+    )
+    let preparedCore = PreparedXray(
+      config: "{}", addresses: ["198.51.100.1"], memoryLimitBytes: 0,
+      failover: preparedFailover
+    )
+
+    // Case A: simultaneous live select (updates plan.policy.selected without changing configEpoch) -> adopts cleanly.
+    let stateA = Locked(FenceState(plan: running))
+    let coreA = FailoverCore(activeRef: "srv.b", pause: true)
+    let coordA = ProviderAdoptionCoordinator(xray: coreA, hooks: .init(
+      capture: {
+        let s = stateA.snapshot
+        return .init(generation: gen, plan: s.plan, core: preparedCore, digest: s.digest,
+                     coreStops: s.coreStops, configEpoch: s.configEpoch, pathToken: s.pathToken, pathMoved: s.pathMoved)
+      },
+      commit: { cap, nextPlan, _, nextDigest in
+        stateA.withValue { s in
+          guard s.digest == cap.digest, s.coreStops == cap.coreStops, s.configEpoch == cap.configEpoch,
+                s.pathToken == cap.pathToken, !s.pathMoved else { return false }
+          s.plan = nextPlan; s.digest = nextDigest; s.configEpoch += 1; return true
+        }
+      }
+    ))
+    let adoptA = Task { await coordA.adopt(plan: adopted, digest: Data([2])) }
+    await coreA.enteredFailover.wait()
+    stateA.withValue { $0.plan.policy?.groups[0].selected = 1 }
+    await coreA.releaseFailover.fire()
+    guard case .adopted = await adoptA.value else {
+      throw Failure(message: "independent Recovery adoption failed during concurrent live G1 select")
+    }
+
+    // Case B: path retry commits (configEpoch increments) while adopt is in flight -> stale adoption MUST reject.
+    let stateB = Locked(FenceState(plan: running))
+    let coreB = FailoverCore(activeRef: "srv.b", pause: true)
+    let coordB = ProviderAdoptionCoordinator(xray: coreB, hooks: .init(
+      capture: {
+        let s = stateB.snapshot
+        return .init(generation: gen, plan: s.plan, core: preparedCore, digest: s.digest,
+                     coreStops: s.coreStops, configEpoch: s.configEpoch, pathToken: s.pathToken, pathMoved: s.pathMoved)
+      },
+      commit: { cap, nextPlan, _, nextDigest in
+        stateB.withValue { s in
+          guard s.digest == cap.digest, s.coreStops == cap.coreStops, s.configEpoch == cap.configEpoch,
+                s.pathToken == cap.pathToken, !s.pathMoved else { return false }
+          s.plan = nextPlan; s.digest = nextDigest; s.configEpoch += 1; return true
+        }
+      }
+    ))
+    let adoptB = Task { await coordB.adopt(plan: adopted, digest: Data([2])) }
+    await coreB.enteredFailover.wait()
+    stateB.withValue { $0.configEpoch += 1 } // Simulated path-retry atomic reload commit
+    await coreB.releaseFailover.fire()
+    guard case .rejected = await adoptB.value else {
+      throw Failure(message: "stale adoption committed after path retry bumped configEpoch")
+    }
+
+    // Case C: network path moved while adopt is in flight -> stale adoption MUST reject.
+    let stateC = Locked(FenceState(plan: running))
+    let coreC = FailoverCore(activeRef: "srv.b", pause: true)
+    let coordC = ProviderAdoptionCoordinator(xray: coreC, hooks: .init(
+      capture: {
+        let s = stateC.snapshot
+        return .init(generation: gen, plan: s.plan, core: preparedCore, digest: s.digest,
+                     coreStops: s.coreStops, configEpoch: s.configEpoch, pathToken: s.pathToken, pathMoved: s.pathMoved)
+      },
+      commit: { cap, nextPlan, _, nextDigest in
+        stateC.withValue { s in
+          guard s.digest == cap.digest, s.coreStops == cap.coreStops, s.configEpoch == cap.configEpoch,
+                s.pathToken == cap.pathToken, !s.pathMoved else { return false }
+          s.plan = nextPlan; s.digest = nextDigest; s.configEpoch += 1; return true
+        }
+      }
+    ))
+    let adoptC = Task { await coordC.adopt(plan: adopted, digest: Data([2])) }
+    await coreC.enteredFailover.wait()
+    stateC.withValue { $0.pathMoved = true }
+    await coreC.releaseFailover.fire()
+    guard case .rejected = await adoptC.value else {
+      throw Failure(message: "stale adoption committed after network path move")
+    }
+    print("PASS v2 plan adoption accepts live select and fences stale adoptions after path retry or network move")
   }
 
   static func cleanupChecks() async throws {

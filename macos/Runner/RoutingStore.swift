@@ -376,6 +376,7 @@ final class RoutingStore {
   private(set) var currentRevision: UInt64 = 0
   private let catalogURL: URL
   private let revisionsURL: URL
+  var revisionsDirectory: URL { revisionsURL }
   private let assetsURL: URL
   var catalogSchemaVersion: Int { catalog.schemaVersion }
   var hasV2PolicyState: Bool {
@@ -554,6 +555,81 @@ final class RoutingStore {
   func policyGroupsSnapshot() -> [PolicyGroup] { catalog.policyGroups ?? [] }
 
   func policyBindingsSnapshot() -> [TrackedPolicyBinding] { catalog.policyBindings ?? [] }
+
+  struct PolicyRepairSummary {
+    let pendingIdentityChanges: Int
+    let pendingIdentityChangeDetails: [[String: Any]]
+    let unavailableRules: Int
+    let blockedGroups: Int
+    let emptyGroups: Int
+
+    var affectedCount: Int {
+      pendingIdentityChanges + unavailableRules + blockedGroups + emptyGroups
+    }
+    var hasRepairs: Bool { affectedCount > 0 }
+  }
+
+  /// Computes current catalog policy repair items across pending identity changes, unavailable rules,
+  /// blocked manual groups, and empty groups (optionally scoped to one subscription's active profile).
+  func policyRepairSummary(forSubscriptionID subscriptionID: String? = nil) -> PolicyRepairSummary {
+    let targetProfiles: [RoutingRecord]
+    if let subscriptionID {
+      if let active = enabledProfile(subscriptionID) {
+        targetProfiles = [active]
+      } else {
+        targetProfiles = []
+      }
+    } else {
+      targetProfiles = catalog.profiles
+    }
+    let profileIDs = Set(targetProfiles.map(\.id))
+    let referencedGroups: Set<String>? = subscriptionID == nil ? nil : Set(targetProfiles.flatMap {
+      $0.policy?.referencedGroupIDs ?? []
+    })
+    let pendingDetails = pendingIdentityChangeDetails().filter { item in
+      guard subscriptionID != nil else { return true }
+      guard let locator = item["locator"] as? [String: Any],
+            let kind = locator["kind"] as? String else { return false }
+      switch kind {
+      case "customRule", "managedRule":
+        return (locator["profileId"] as? String).map { profileIDs.contains($0) } ?? false
+      case "groupMember":
+        guard let gid = locator["groupId"] as? String else { return false }
+        return referencedGroups?.contains(gid) ?? true
+      default:
+        return false
+      }
+    }
+    var unavailableRules = 0
+    for record in targetProfiles {
+      guard let policy = record.policy else { continue }
+      for rule in policy.rules {
+        switch rule {
+        case .custom(_, _, _, .unavailable), .managed(_, .unavailable):
+          unavailableRules += 1
+        default:
+          break
+        }
+      }
+    }
+    var blockedGroups = 0
+    var emptyGroups = 0
+    for group in catalog.policyGroups ?? [] {
+      if let referencedGroups, !referencedGroups.contains(group.id) { continue }
+      if group.members.isEmpty {
+        emptyGroups += 1
+      } else if group.blockedReason != nil || (group.strategy == .select && group.selectedMemberId == nil) {
+        blockedGroups += 1
+      }
+    }
+    return PolicyRepairSummary(
+      pendingIdentityChanges: pendingDetails.count,
+      pendingIdentityChangeDetails: pendingDetails,
+      unavailableRules: unavailableRules,
+      blockedGroups: blockedGroups,
+      emptyGroups: emptyGroups
+    )
+  }
 
   func profilePolicy(id: String) -> RoutingPolicyDocument? {
     catalog.profiles.first(where: { $0.id == id })?.policy

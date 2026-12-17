@@ -4229,6 +4229,53 @@ final class SubscriptionStore {
     return routing.snapshot()
   }
 
+  /// Updates a `select` policy group's persisted `selectedMemberId` and binding `wasSelected` markers.
+  /// Enforces optimistic `expectedRevision` when supplied and never accepts non-select groups or unknown members.
+  func selectPolicyMember(
+    groupID: String,
+    memberID: String,
+    expectedRevision: UInt64?
+  ) throws -> (revision: UInt64, group: PolicyGroup, groups: [PolicyGroup]) {
+    guard transaction == nil, !publicationRecoveryRequired, !runtimeReconciliationRequired else {
+      throw SubscriptionError.invalidState
+    }
+    if let expectedRevision, expectedRevision != coordinatedRevision {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
+    }
+    var groups = routing.policyGroupsSnapshot()
+    guard let idx = groups.firstIndex(where: { $0.id == groupID }) else {
+      if !trustedPolicyGroupsEnabled {
+        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "policyGroupsDisabled"))
+      }
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid", reason: "groupNotFound"))
+    }
+    guard groups[idx].strategy == .select else {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_strategy_unsupported", reason: "notSelectGroup"))
+    }
+    guard groups[idx].members.contains(where: { $0.id == memberID }) else {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_member_unavailable", reason: "memberNotFound"))
+    }
+    groups[idx].selectedMemberId = memberID
+    groups[idx].blockedReason = nil
+    let updatedGroup = groups[idx]
+    var bindings = routing.policyBindingsSnapshot()
+    for bIdx in bindings.indices {
+      if case .groupMember(let gid, let mid) = bindings[bIdx].locator, gid == groupID {
+        bindings[bIdx].wasSelected = (mid == memberID)
+      }
+    }
+    try stageAndCommitPolicyState(groups: groups, bindings: bindings)
+    return (coordinatedRevision, updatedGroup, groups)
+  }
+
+  func nodeDisplayName(subscriptionID: String, nodeID: String) -> String? {
+    catalog.subscriptions
+      .first(where: { $0.id == subscriptionID })?
+      .allNodes
+      .first(where: { $0.id == nodeID })?
+      .displayName
+  }
+
   func updateRoutingPolicy(profileID: String, policy: RoutingPolicyDocument?, expectedRevision: UInt64) throws -> [String: Any] {
     guard transaction == nil, !publicationRecoveryRequired, !runtimeReconciliationRequired else {
       throw SubscriptionError.invalidState

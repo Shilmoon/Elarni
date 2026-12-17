@@ -221,18 +221,34 @@ struct TunnelPlan: Codable, Sendable {
   /// whichever of them is the plan's own. A profile whose files were made again is another tunnel: what its rules
   /// find in them may have changed.
   func adopts(_ running: TunnelPlan) -> Bool {
-    guard schemaVersion == Self.schemaVersion, running.schemaVersion == Self.schemaVersion else { return false }
+    guard schemaVersion == running.schemaVersion,
+          schemaVersion == Self.schemaVersion || schemaVersion == Self.policySchemaVersion else { return false }
     guard let failover, let was = running.failover, failover.targets == was.targets,
           Set(failover.servers + [secretRef]) == Set(was.servers + [running.secretRef]),
           (failover.members == nil) == (was.members == nil) else { return false }
     let ruled = failover.members != nil
     guard ruled ? serverRules == running.serverRules : (assetRevision == nil) == (running.assetRevision == nil) else { return false }
+    if schemaVersion == Self.policySchemaVersion {
+      guard let myPolicy = policy, let runningPolicy = running.policy,
+            myPolicy.version == runningPolicy.version,
+            myPolicy.revision >= runningPolicy.revision,
+            myPolicy.servers == runningPolicy.servers,
+            myPolicy.groups.count == runningPolicy.groups.count else { return false }
+      for (lhs, rhs) in zip(myPolicy.groups, runningPolicy.groups) {
+        guard lhs.slot == rhs.slot, lhs.strategy == rhs.strategy, lhs.members == rhs.members else {
+          return false
+        }
+      }
+    }
     func rest(_ plan: TunnelPlan) -> Data? {
       guard let data = try? JSONEncoder().encode(plan),
             var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
       object["secretRef"] = nil
       object["failover"] = nil
       object["assetRevision"] = nil
+      if plan.schemaVersion == Self.policySchemaVersion {
+        object["policy"] = nil
+      }
       if var settings = object["settings"] as? [String: Any] {
         // UI-only preference never read by the provider.
         settings["monitoringEnabled"] = nil
@@ -253,6 +269,35 @@ struct TunnelPlan: Codable, Sendable {
     return mine == its
   }
 
+  /// Whether two serialized plans represent the same running tunnel topology up to live manual
+  /// policy selection (`policy.revision`, `policy.catalogDigest`, and `select` group `selected` slots).
+  static func sameTopologyForLiveSelect(_ a: Data?, _ b: Data) -> Bool {
+    if sameEffectivePlan(a, b) { return true }
+    guard let a else { return false }
+    func normalized(_ data: Data) -> Data? {
+      guard var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            (object["schemaVersion"] as? NSNumber)?.intValue == Self.policySchemaVersion,
+            var policy = object["policy"] as? [String: Any],
+            var groups = policy["groups"] as? [[String: Any]] else { return nil }
+      policy["revision"] = nil
+      policy["catalogDigest"] = nil
+      for index in groups.indices {
+        if groups[index]["strategy"] as? String == "select" {
+          groups[index]["selected"] = nil
+        }
+      }
+      policy["groups"] = groups
+      object["policy"] = policy
+      if var settings = object["settings"] as? [String: Any] {
+        settings["monitoringEnabled"] = nil
+        object["settings"] = settings
+      }
+      return try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+    }
+    guard let left = normalized(a), let right = normalized(b) else { return false }
+    return left == right
+  }
+
   /// Whether two serialized plans are identical for the provider (ignoring UI-only `monitoringEnabled`).
   static func sameEffectivePlan(_ a: Data?, _ b: Data) -> Bool {
     guard let a else { return false }
@@ -271,9 +316,18 @@ struct TunnelPlan: Codable, Sendable {
 
   /// The rules each server of a plan that names them runs under, by server: the plan's own and its backups'.
   private var serverRules: [String: [String?]] {
-    var rules = [secretRef: [routingDigest, assetRevision, runtimeSettings.profilePreferredIP]]
-    for (server, member) in zip(failover?.servers ?? [], failover?.members ?? []) {
-      rules[server] = [member.routingDigest, member.assetRevision, member.preferredIP]
+    var rules: [String: [String?]]
+    if isPolicyV2 {
+      rules = [secretRef: [routingDigest, assetRevision, runtimeSettings.profilePreferredIP, "2"]]
+      for (server, member) in zip(failover?.servers ?? [], failover?.members ?? []) {
+        let ver = member.routingVersion.map(String.init) ?? (member.routingDigest == routingDigest ? "2" : "1")
+        rules[server] = [member.routingDigest, member.assetRevision, member.preferredIP, ver]
+      }
+    } else {
+      rules = [secretRef: [routingDigest, assetRevision, runtimeSettings.profilePreferredIP]]
+      for (server, member) in zip(failover?.servers ?? [], failover?.members ?? []) {
+        rules[server] = [member.routingDigest, member.assetRevision, member.preferredIP]
+      }
     }
     return rules
   }
@@ -649,7 +703,7 @@ struct TunnelPolicyRouting: Codable, Sendable, Equatable {
   let revision: UInt64
   let catalogDigest: String
   let servers: [Server]
-  let groups: [Group]
+  var groups: [Group]
 
   struct Server: Codable, Sendable, Equatable {
     let slot: UInt32

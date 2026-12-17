@@ -155,6 +155,7 @@ extension TunnelMethodChannel {
       try commands.requireReadableIntent()
       rolledBackPlanDigests.removeAll()
       perAppUnresolvedNotified = nil
+      clearLivePolicySessionState()
       return
     }
     try await prepareProviderStop(selected)
@@ -165,6 +166,7 @@ extension TunnelMethodChannel {
     try await disconnectAndWait(selected, since: stopRequestedAt)
     rolledBackPlanDigests.removeAll()
     perAppUnresolvedNotified = nil
+    clearLivePolicySessionState()
     if suspensionFailed { throw RunnerTunnelError.onDemandSuspensionFailed }
     try commands.requireReadableIntent()
     try? subscriptions?.reclaimRetiredSecrets()
@@ -209,6 +211,7 @@ extension TunnelMethodChannel {
     observedProviderStatus = .disconnected
     rolledBackPlanDigests.removeAll()
     perAppUnresolvedNotified = nil
+    clearLivePolicySessionState()
     let generation = currentManagerCacheGeneration()
     let remaining = try await loadAllOwnedManagers()
     guard remaining.isEmpty else { throw firstError ?? RunnerTunnelError.invalidState }
@@ -466,7 +469,30 @@ extension TunnelMethodChannel {
     try Task.checkCancellation()
     let candidate = try JSONSerialization.jsonObject(with: plan) as? [String: Any]
     let saved = (selected.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data
-    if candidate?["backend"] as? String == "xrayTun" ||
+    let savedObj = saved.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    let isXrayTun = candidate?["backend"] as? String == "xrayTun"
+    let canAttemptXrayTunAtomicReload = isXrayTun && !refreshOnly && debugFault == nil &&
+      (savedObj?["schemaVersion"] as? NSNumber)?.intValue == 2 &&
+      (candidate?["schemaVersion"] as? NSNumber)?.intValue == 2 &&
+      Self.canSwitchLive(from: saved, to: candidate)
+    if canAttemptXrayTunAtomicReload, let session = selected.connection as? NETunnelProviderSession {
+      let digest = Data(SHA256.hash(data: plan)).base64EncodedString()
+      let operationID = UUID().uuidString
+      let req = try JSONSerialization.data(withJSONObject: [
+        "schemaVersion": 1, "operation": "switch", "operationID": operationID,
+        "envelope": ["payload": plan.base64EncodedString(), "digest": digest],
+      ])
+      if let data = try? await sendProviderMessage(req, session: session, timeout: 20),
+         let response = try? JSONSerialization.jsonObject(with: data) as? [String: String],
+         response["code"] == "switched", response["digest"] == digest {
+        onMutated()
+        runningPolicyPlanData = plan
+        return
+      }
+      // Provider declined atomic reload (e.g. settings/exclusions changed or restart_needed);
+      // fall through to protected reconnect below.
+    }
+    if isXrayTun ||
        (!refreshOnly && debugFault == nil && !Self.canSwitchLive(from: saved, to: candidate)) {
       guard debugFault == nil, !refreshOnly, let previous = saved else {
         throw RunnerTunnelError.invalidState
@@ -678,6 +704,12 @@ extension TunnelMethodChannel {
       configurationChanged: configurationChanged, untrustedWiFi: untrustedWiFiArmed)
     manager = selected
     rolledBackPlanDigests.remove(Self.planDigest(plan))
+    if let obj = try? JSONSerialization.jsonObject(with: plan) as? [String: Any],
+       (obj["schemaVersion"] as? NSNumber)?.intValue == 2 {
+      runningPolicyPlanData = plan
+    } else {
+      runningPolicyPlanData = nil
+    }
   }
   @MainActor
   func disconnectAndWait(since stopRequestedAt: Date = Date()) async throws {
@@ -988,36 +1020,33 @@ extension TunnelMethodChannel {
     return data
   }
 
-  private func routingRevisionsDirectory() throws -> URL {
-    let base: URL
-    if let logs = logsDirectory() {
-      base = logs.deletingLastPathComponent()
-    } else if let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.elarni.mac") {
-      base = container
-    } else {
-      throw RoutingStoreError.sharedContainerUnavailable
-    }
-    let dir = base.appendingPathComponent("Routing", isDirectory: true)
-      .appendingPathComponent("Revisions", isDirectory: true)
-    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    return dir
+  struct PolicyV2CompileInputs {
+    let primaryV2Name: String
+    let primaryV2Digest: String
+    let primaryV2Data: Data
+    let primaryV2Object: [String: Any]
+    let planServers: [[String: Any]]
+    let runtimeServers: [[String: Any]]
+    let planGroups: [[String: Any]]
+    let runtimeGroups: [[String: Any]]
+    let updatedFailover: [String: Any]?
+    let failoverCandidates: [[String: Any]]
+    let inputBytes: Int
+    let revisionMapping: PolicyRevisionMapping
   }
 
-  /// Builds a TunnelPlan v2 (`schemaVersion == 2`) with immutable digest-verified `RouteModelV2`
-  /// files, Keychain-only `secretRef`s, per-server `ipPreference`, and desktop resource bounds.
-  private func makePolicyPlanV2(
+  /// Builds v2 policy routing inputs (`routesV2`, `policyRouting` servers/groups, failover candidates,
+  /// and immutable `PolicyRevisionMapping`) for both `makePolicyPlanV2` and v2 `directSourcesRequest`.
+  func buildPolicyV2CompileInputs(
     nodeID: String,
     sourceSubscriptionID: String,
     secretRef: String,
-    format: String,
-    routingRevision: RuntimeRoutingRevision?,
     failover: [String: Any]?,
-    baseSettings: AppTunnelSettings,
-    settings: AppTunnelSettings,
-    store: SubscriptionStore
-  ) throws -> Data {
+    store: SubscriptionStore,
+    writeRevisionFiles: Bool
+  ) throws -> PolicyV2CompileInputs {
     let maxBytes = 8 * 1024 * 1024
-    let revisionsDir = try routingRevisionsDirectory()
+    let revisionsDir: URL? = writeRevisionFiles ? store.routing.revisionsDirectory : nil
     let primaryOutbound = try store.outbound(nodeID: nodeID)
     let primaryBytes = try JSONSerialization.data(withJSONObject: primaryOutbound, options: [.sortedKeys]).count
     let groupsByID = Dictionary(uniqueKeysWithValues: store.routing.policyGroupsSnapshot().map { ($0.id, $0) })
@@ -1029,9 +1058,12 @@ extension TunnelMethodChannel {
     var serverSlotByRef: [PolicyServerRef: UInt32] = [:]
     var planServers: [[String: Any]] = []
     var runtimeServers: [[String: Any]] = []
+    var serverMappings: [Int: PolicyRevisionMapping.ServerMapping] = [:]
     var groupSlotByID: [String: UInt32] = [:]
     var planGroups: [[String: Any]] = []
     var runtimeGroups: [[String: Any]] = []
+    var groupMappings: [Int: PolicyRevisionMapping.GroupMapping] = [:]
+    var ruleMappings: [Int: PolicyRevisionMapping.RuleMapping] = [:]
     var chargedSecrets: Set<String> = [secretRef]
     var inputBytes = primaryBytes
 
@@ -1060,6 +1092,13 @@ extension TunnelMethodChannel {
       }
       planServers.append(planItem)
       runtimeServers.append(rtItem)
+      let label = store.nodeDisplayName(subscriptionID: sRef.subscriptionId, nodeID: sRef.nodeId) ?? sRef.nodeId
+      serverMappings[Int(slot)] = PolicyRevisionMapping.ServerMapping(
+        slot: Int(slot),
+        subscriptionID: sRef.subscriptionId,
+        nodeID: sRef.nodeId,
+        label: label
+      )
       return slot
     }
 
@@ -1067,10 +1106,20 @@ extension TunnelMethodChannel {
       if let slot = groupSlotByID[gid] { return slot }
       guard let group = groupsByID[gid], !group.members.isEmpty else { throw RunnerTunnelError.invalidSettings }
       var members: [UInt32] = [], seen = Set<UInt32>()
-      for member in group.members {
+      var memberMappings: [Int: PolicyRevisionMapping.MemberMapping] = [:]
+      for (mIdx, member) in group.members.enumerated() {
         let sSlot = try registerServer(member.server)
         guard seen.insert(sSlot).inserted else { throw RunnerTunnelError.invalidSettings }
         members.append(sSlot)
+        let label = store.nodeDisplayName(subscriptionID: member.server.subscriptionId, nodeID: member.server.nodeId)
+          ?? member.server.nodeId
+        memberMappings[mIdx] = PolicyRevisionMapping.MemberMapping(
+          slot: mIdx,
+          memberID: member.id,
+          subscriptionID: member.server.subscriptionId,
+          nodeID: member.server.nodeId,
+          serverLabel: label
+        )
       }
       var selected: UInt32?
       if group.strategy == .select, let sid = group.selectedMemberId {
@@ -1083,6 +1132,13 @@ extension TunnelMethodChannel {
       if let selected { item["selected"] = selected }
       planGroups.append(item)
       runtimeGroups.append(item)
+      groupMappings[Int(slot)] = PolicyRevisionMapping.GroupMapping(
+        slot: Int(slot),
+        groupID: group.id,
+        name: group.name,
+        strategy: group.strategy.rawValue,
+        membersBySlot: memberMappings
+      )
       return slot
     }
 
@@ -1097,7 +1153,7 @@ extension TunnelMethodChannel {
       }
     }
 
-    func materializeV2(subID: String) throws -> (name: String, digest: String, data: Data, object: [String: Any]) {
+    func materializeV2(subID: String, recordRuleMappings: Bool) throws -> (name: String, digest: String, data: Data, object: [String: Any]) {
       let legacy = try store.routing.previewRoutes(subscriptionID: subID)
       var rules: [[String: Any]] = []
       var fallback = (legacy?["fallbackAction"] as? String) ?? "proxy"
@@ -1120,15 +1176,24 @@ extension TunnelMethodChannel {
           switch rule {
           case .builtin(let action):
             if let (d, i) = byAction[action], !d.isEmpty || !i.isEmpty {
+              if recordRuleMappings {
+                ruleMappings[rules.count] = PolicyRevisionMapping.RuleMapping(slot: rules.count, ruleID: "builtin:\(action)", label: action)
+              }
               rules.append(["id": "builtin:\(action)", "target": ["kind": action], "domains": d, "ips": i,
                             "origin": ["kind": "builtin", "action": action, "index": idx]])
             }
           case .custom(let id, let d, let i, let target) where !d.isEmpty || !i.isEmpty:
+            if recordRuleMappings {
+              ruleMappings[rules.count] = PolicyRevisionMapping.RuleMapping(slot: rules.count, ruleID: id, label: id)
+            }
             rules.append(["id": id, "target": try encodeTarget(target), "domains": d, "ips": i,
                           "origin": ["kind": "custom", "index": idx]])
           case .managed(let sid, let target):
             if let st = managed[sid], st["state"] as? String == "ready",
                let d = st["domains"] as? [String], !d.isEmpty {
+              if recordRuleMappings {
+                ruleMappings[rules.count] = PolicyRevisionMapping.RuleMapping(slot: rules.count, ruleID: "managed:\(sid)", label: sid)
+              }
               rules.append(["id": "managed:\(sid)", "target": try encodeTarget(target), "domains": d, "ips": [String](),
                             "origin": ["kind": "managed", "sourceId": sid, "index": idx]])
             }
@@ -1140,6 +1205,9 @@ extension TunnelMethodChannel {
           guard let action = row["action"] as? String else { continue }
           let d = row["domains"] as? [String] ?? [], i = row["ips"] as? [String] ?? []
           guard !d.isEmpty || !i.isEmpty else { continue }
+          if recordRuleMappings {
+            ruleMappings[rules.count] = PolicyRevisionMapping.RuleMapping(slot: rules.count, ruleID: "builtin:\(action)", label: action)
+          }
           rules.append(["id": "builtin:\(action)", "target": ["kind": action], "domains": d, "ips": i,
                         "origin": ["kind": "builtin", "action": action, "index": idx]])
         }
@@ -1154,34 +1222,101 @@ extension TunnelMethodChannel {
       guard data.count <= maxBytes else { throw RoutingStoreError.routeModelTooLarge }
       let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
       let name = "route-model-\(digest).json"
-      let fileURL = revisionsDir.appendingPathComponent(name, isDirectory: false)
-      if !FileManager.default.fileExists(atPath: fileURL.path) { try data.write(to: fileURL, options: [.atomic]) }
+      if let revisionsDir {
+        let fileURL = revisionsDir.appendingPathComponent(name, isDirectory: false)
+        if !FileManager.default.fileExists(atPath: fileURL.path) { try data.write(to: fileURL, options: [.atomic]) }
+      }
       return (name, digest, data, model)
     }
 
-    let primaryV2 = try materializeV2(subID: sourceSubscriptionID)
+    let primaryV2 = try materializeV2(subID: sourceSubscriptionID, recordRuleMappings: true)
     inputBytes += primaryV2.data.count
     var updatedFailover = failover
+    var failoverCandidates: [[String: Any]] = []
     var v2BySub: [String: (name: String, digest: String, data: Data, object: [String: Any])] = [sourceSubscriptionID: primaryV2]
     if var fo = failover, let servers = fo["servers"] as? [String], var members = fo["members"] as? [[String: Any]] {
       for (idx, bRef) in servers.enumerated() where idx < members.count {
         guard let bNode = try? store.nodeID(secretRef: bRef),
-              let bSub = try? store.subscriptionID(nodeID: bNode) else { continue }
+              let bSub = try? store.subscriptionID(nodeID: bNode),
+              let bOutbound = try? store.outbound(nodeID: bNode) else { continue }
+        var cand: [String: Any] = ["server": bOutbound, "sameGeofiles": members[idx]["sameGeofiles"] as? Bool ?? false]
+        if let pref = members[idx]["preferredIP"] as? String { cand["preferredIp"] = pref }
         if bSub == sourceSubscriptionID {
           members[idx]["routingRevision"] = primaryV2.name
           members[idx]["routingDigest"] = primaryV2.digest
           members[idx]["routingVersion"] = 2
+          cand["sameRoutes"] = true
+          cand["sameGeofiles"] = true
         } else if store.routing.assignedProfilePolicy(subscriptionID: bSub) != nil {
-          let bv2 = try v2BySub[bSub] ?? materializeV2(subID: bSub)
+          let bv2 = try v2BySub[bSub] ?? materializeV2(subID: bSub, recordRuleMappings: false)
           v2BySub[bSub] = bv2
           members[idx]["routingRevision"] = bv2.name
           members[idx]["routingDigest"] = bv2.digest
           members[idx]["routingVersion"] = 2
+          cand["routesV2"] = bv2.object
+        } else if let legacyBackup = try? store.routing.previewRoutes(subscriptionID: bSub) {
+          cand["routes"] = legacyBackup
+        } else {
+          cand["routes"] = ["rules": [[String: Any]](), "dnsServers": ["1.1.1.1"], "staticHosts": [String: [String]](), "fallbackAction": "proxy"]
         }
+        failoverCandidates.append(cand)
       }
       fo["members"] = members
       updatedFailover = fo
     }
+
+    let mapping = PolicyRevisionMapping(
+      policyRevision: store.coordinatedRevision,
+      groupsBySlot: groupMappings,
+      serversBySlot: serverMappings,
+      rulesBySlot: ruleMappings
+    )
+    return PolicyV2CompileInputs(
+      primaryV2Name: primaryV2.name,
+      primaryV2Digest: primaryV2.digest,
+      primaryV2Data: primaryV2.data,
+      primaryV2Object: primaryV2.object,
+      planServers: planServers,
+      runtimeServers: runtimeServers,
+      planGroups: planGroups,
+      runtimeGroups: runtimeGroups,
+      updatedFailover: updatedFailover,
+      failoverCandidates: failoverCandidates,
+      inputBytes: inputBytes,
+      revisionMapping: mapping
+    )
+  }
+
+  /// Builds a TunnelPlan v2 (`schemaVersion == 2`) with immutable digest-verified `RouteModelV2`
+  /// files, Keychain-only `secretRef`s, per-server `ipPreference`, and desktop resource bounds.
+  private func makePolicyPlanV2(
+    nodeID: String,
+    sourceSubscriptionID: String,
+    secretRef: String,
+    format: String,
+    routingRevision: RuntimeRoutingRevision?,
+    failover: [String: Any]?,
+    baseSettings: AppTunnelSettings,
+    settings: AppTunnelSettings,
+    store: SubscriptionStore
+  ) throws -> Data {
+    let maxBytes = 8 * 1024 * 1024
+    let primaryOutbound = try store.outbound(nodeID: nodeID)
+    let built = try buildPolicyV2CompileInputs(
+      nodeID: nodeID,
+      sourceSubscriptionID: sourceSubscriptionID,
+      secretRef: secretRef,
+      failover: failover,
+      store: store,
+      writeRevisionFiles: true
+    )
+    let primaryV2 = (name: built.primaryV2Name, digest: built.primaryV2Digest, data: built.primaryV2Data, object: built.primaryV2Object)
+    let planServers = built.planServers
+    let runtimeServers = built.runtimeServers
+    let planGroups = built.planGroups
+    let runtimeGroups = built.runtimeGroups
+    let updatedFailover = built.updatedFailover
+    let inputBytes = built.inputBytes
 
     // Desktop topology and pre-allocation bounds matching Rust `policy_budget.rs` & Plan §2.2
     // (64 servers / 24 groups / 16 members / 256 additional physical endpoints / 1024 outbounds / 8 MiB).
@@ -1234,6 +1369,9 @@ extension TunnelMethodChannel {
       )
     }.count
     guard additionalPhysical <= 256 else { throw RunnerTunnelError.invalidSettings }
+
+    // Capture immutable slot-to-label revision mapping for historical readConnections and live control.
+    policyRevisionHistory.record(built.revisionMapping)
 
     // Canonical catalogDigest matching `TunnelPolicyRouting.canonicalCatalogDigest(...)` in TunnelPlan.swift.
     let failoverServers = updatedFailover?["servers"] as? [String] ?? []

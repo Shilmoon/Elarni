@@ -1204,6 +1204,14 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
   /// Whether System DNS cannot be used: the kill switch (includeAllNetworks) holds every lookup in the tunnel.
   /// The provider sets it.
   var systemDNSUnavailable: @Sendable () -> Bool = { false }
+  /// Policy-control invoke hook (defaults to `CGoInvoke` with exact policy error classification).
+  var invokePolicy: @Sendable (_ method: String, _ payloadJSON: Data) throws -> Data = { method, payloadJSON in
+    guard let payload = try JSONSerialization.jsonObject(with: payloadJSON) as? [String: Any] else {
+      throw ProviderPolicyError.code("policy_invalid")
+    }
+    let data = try NativeXrayCore.invokePolicyObject(method: method, payload: payload)
+    return try JSONSerialization.data(withJSONObject: data, options: [.sortedKeys])
+  }
 
   func prepare(
     plan: TunnelPlan,
@@ -1623,6 +1631,204 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
   func moveOpenedConnections(shouldRun: @escaping @Sendable () -> Bool) async {
     guard lock.withLock({ running }) else { return }
     await moveOpened.run(shouldRun: shouldRun)
+  }
+
+  func policyCapabilities() async throws -> ProviderPolicyCapabilities {
+    let raw = try await ProviderLifecycleRuntime.runBlocking {
+      try self.invokePolicy("policyCapabilities", Data("{}".utf8))
+    }
+    guard let object = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else {
+      throw ProviderPolicyError.code("policy_invalid")
+    }
+    return try ProviderPolicyCapabilities.parseStrict(object)
+  }
+
+  func readPolicyGroups() async throws -> ProviderPolicySnapshot {
+    guard lock.withLock({ running }) else {
+      throw ProviderPolicyError.code("policy_session_changed")
+    }
+    let raw = try await ProviderLifecycleRuntime.runBlocking {
+      try self.invokePolicy("readPolicyGroups", Data("{}".utf8))
+    }
+    guard let object = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else {
+      throw ProviderPolicyError.code("policy_invalid")
+    }
+    return try ProviderPolicySnapshot.parseStrict(object)
+  }
+
+  func selectPolicyMember(
+    session: String,
+    revision: UInt64,
+    expectedGroupGeneration: UInt64,
+    requestID: String,
+    groupSlot: Int,
+    memberSlot: Int
+  ) async throws -> ProviderPolicySnapshot {
+    guard lock.withLock({ running }) else {
+      throw ProviderPolicyError.code("policy_session_changed")
+    }
+    let payload: [String: Any] = [
+      "session": session,
+      "revision": revision,
+      "expectedGroupGeneration": expectedGroupGeneration,
+      "requestId": requestID,
+      "group": groupSlot,
+      "member": memberSlot,
+    ]
+    let payloadData = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+    let raw = try await ProviderLifecycleRuntime.runBlocking {
+      try self.invokePolicy("selectPolicyMember", payloadData)
+    }
+    guard let object = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else {
+      throw ProviderPolicyError.code("policy_invalid")
+    }
+    return try ProviderPolicySnapshot.parseStrict(object)
+  }
+
+  func checkPolicyGroup(
+    session: String,
+    revision: UInt64,
+    expectedGroupGeneration: UInt64,
+    groupSlot: Int
+  ) async throws -> ProviderPolicySnapshot {
+    guard lock.withLock({ running }) else {
+      throw ProviderPolicyError.code("policy_session_changed")
+    }
+    // Unconditionally verify against a fresh native `readPolicyGroups()` snapshot before checking.
+    let fresh = try await readPolicyGroups()
+    guard fresh.session == session else {
+      throw ProviderPolicyError.code("policy_session_changed")
+    }
+    guard fresh.revision == revision else {
+      throw ProviderPolicyError.code("policy_revision_conflict")
+    }
+    guard let group = fresh.groups.first(where: { $0.slot == groupSlot }) else {
+      throw ProviderPolicyError.code("policy_invalid")
+    }
+    guard group.strategy == "fallback" || group.strategy == "url-test" else {
+      throw ProviderPolicyError.code("policy_strategy_unsupported")
+    }
+    guard group.generation == expectedGroupGeneration else {
+      throw ProviderPolicyError.code("policy_revision_conflict")
+    }
+    let payloadData = try JSONSerialization.data(withJSONObject: [
+      "session": session,
+      "revision": revision,
+      "group": groupSlot,
+    ], options: [.sortedKeys])
+    let raw = try await ProviderLifecycleRuntime.runBlocking {
+      try self.invokePolicy("checkPolicyGroup", payloadData)
+    }
+    guard let object = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else {
+      throw ProviderPolicyError.code("policy_invalid")
+    }
+    return try ProviderPolicySnapshot.parseStrict(object)
+  }
+
+  func reloadRoutingWithPolicy(
+    configJSON: String,
+    policyManifest: Data,
+    session: String,
+    expectedRevision: UInt64
+  ) async throws -> ProviderPolicySnapshot {
+    guard lock.withLock({ running }) else {
+      throw ProviderPolicyError.code("policy_session_changed")
+    }
+    guard let manifestObj = try? JSONSerialization.jsonObject(with: policyManifest) as? [String: Any] else {
+      throw ProviderPolicyError.code("policy_invalid")
+    }
+    let payloadData = try JSONSerialization.data(withJSONObject: [
+      "configJSON": configJSON,
+      "policyManifest": manifestObj,
+      "session": session,
+      "expectedRevision": expectedRevision,
+    ], options: [.sortedKeys])
+    let raw = try await ProviderLifecycleRuntime.runBlocking {
+      try self.invokePolicy("reloadRoutingWithPolicy", payloadData)
+    }
+    guard let object = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else {
+      throw ProviderPolicyError.code("policy_invalid")
+    }
+    let snapshot = try ProviderPolicySnapshot.parseStrict(object)
+    lock.withLock {
+      if let current = started {
+        started = PreparedXray(
+          config: configJSON,
+          addresses: current.addresses,
+          memoryLimitBytes: current.memoryLimitBytes,
+          source: nil,
+          failover: current.failover,
+          perAppTargetUnresolved: current.perAppTargetUnresolved,
+          policyManifest: policyManifest,
+          preparationDigest: current.preparationDigest,
+          readiness: current.readiness,
+          pathOutcomes: current.pathOutcomes,
+          retryableOptionalPaths: current.retryableOptionalPaths
+        )
+      }
+    }
+    return snapshot
+  }
+
+  func readConnections(epoch: Int64, after: UInt64) async throws -> Data {
+    let payloadData = try JSONSerialization.data(withJSONObject: [
+      "epoch": epoch,
+      "after": after,
+    ], options: [.sortedKeys])
+    return try await ProviderLifecycleRuntime.runBlocking {
+      try self.invokePolicy("readConnections", payloadData)
+    }
+  }
+
+  static func classifyPolicyError(_ nativeError: String) -> String {
+    let lowered = nativeError.lowercased()
+    let known = [
+      "policy_session_changed",
+      "policy_revision_conflict",
+      "policy_strategy_unsupported",
+      "policy_member_unavailable",
+      "policy_manifest_required",
+      "policy_manifest_oversized",
+      "policy_manifest_unsupported_version",
+      "policy_install_failed",
+      "policy_runtime_unsupported",
+      "restart_needed",
+      "policy_invalid",
+    ]
+    for code in known where lowered.contains(code) { return code }
+    if lowered.contains("unknown method") || lowered.contains("unsupported") {
+      return "policy_runtime_unsupported"
+    }
+    if lowered.contains("not running") {
+      return "policy_session_changed"
+    }
+    return "policy_invalid"
+  }
+
+  static func invokePolicyObject(method: String, payload: [String: Any]) throws -> [String: Any] {
+    let request = try JSONSerialization.data(withJSONObject: [
+      "apiVersion": 1,
+      "method": method,
+      "payload": payload,
+    ])
+    guard let requestText = String(data: request, encoding: .utf8),
+          let requestPointer = strdup(requestText) else {
+      throw ProviderPolicyError.code("policy_invalid")
+    }
+    defer { free(requestPointer) }
+    guard let responsePointer = CGoInvoke(requestPointer) else {
+      throw ProviderPolicyError.code("policy_invalid")
+    }
+    defer { CGoFree(responsePointer) }
+    let responseData = Data(bytes: responsePointer, count: strlen(responsePointer))
+    guard let response = try JSONSerialization.jsonObject(with: responseData) as? [String: Any] else {
+      throw ProviderPolicyError.code("policy_invalid")
+    }
+    guard response["success"] as? Bool == true else {
+      let nativeError = response["error"] as? String ?? ""
+      throw ProviderPolicyError.code(classifyPolicyError(nativeError))
+    }
+    return response["data"] as? [String: Any] ?? [:]
   }
 
   #if DEBUG

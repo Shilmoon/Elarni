@@ -27,6 +27,36 @@ protocol XrayCore: AnyObject, Sendable {
   /// Lists the listed apps' connections that were open before the tunnel started and still run
   /// outside it, for the connections view; macOS lets no program reset another's connections.
   func moveOpenedConnections(shouldRun: @escaping @Sendable () -> Bool) async
+  /// Closed policy capability vector supported by the running core.
+  func policyCapabilities() async throws -> ProviderPolicyCapabilities
+  /// Live, secret-free runtime status of all installed policy groups for the active core session.
+  func readPolicyGroups() async throws -> ProviderPolicySnapshot
+  /// Switches a `select` policy group's active member in place without restarting Xray, bridge, or settings.
+  func selectPolicyMember(
+    session: String,
+    revision: UInt64,
+    expectedGroupGeneration: UInt64,
+    requestID: String,
+    groupSlot: Int,
+    memberSlot: Int
+  ) async throws -> ProviderPolicySnapshot
+  /// Requests an on-demand health/latency check for a `fallback` or `url-test` policy group after
+  /// verifying `session`, `revision`, and `expectedGroupGeneration` against a fresh `readPolicyGroups()` read.
+  func checkPolicyGroup(
+    session: String,
+    revision: UInt64,
+    expectedGroupGeneration: UInt64,
+    groupSlot: Int
+  ) async throws -> ProviderPolicySnapshot
+  /// Atomically replaces routing rules and PolicyManifest on the running core without restarting Xray.
+  func reloadRoutingWithPolicy(
+    configJSON: String,
+    policyManifest: Data,
+    session: String,
+    expectedRevision: UInt64
+  ) async throws -> ProviderPolicySnapshot
+  /// Recent routing decisions with dispatch-time pinned policy revision and slot indices (JSON UTF-8).
+  func readConnections(epoch: Int64, after: UInt64) async throws -> Data
   #if DEBUG
   func injectExit()
   #endif
@@ -38,10 +68,340 @@ enum CoreRunningState: Equatable, Sendable {
   case unknown
 }
 
+enum ProviderPolicyError: Error, Equatable, Sendable {
+  case code(String)
+
+  var errorCode: String {
+    switch self {
+    case .code(let value): value
+    }
+  }
+}
+
+struct ProviderPolicyCapabilities: Equatable, Sendable {
+  let manifest: Int
+  let selection: Int
+  let reload: Int
+  let dns: Int
+  let clashGroupImport: Int
+
+  var map: [String: Any] {
+    [
+      "manifest": manifest,
+      "selection": selection,
+      "reload": reload,
+      "dns": dns,
+      "clashGroupImport": clashGroupImport,
+    ]
+  }
+
+  static func parseStrict(_ object: [String: Any]) throws -> ProviderPolicyCapabilities {
+    let allowed: Set<String> = ["manifest", "selection", "reload", "dns", "clashGroupImport"]
+    for key in object.keys where !allowed.contains(key) {
+      throw ProviderPolicyError.code("policy_invalid")
+    }
+    guard let manifest = ProviderPolicySnapshot.strictInt(object["manifest"]), manifest >= 0,
+          let selection = ProviderPolicySnapshot.strictInt(object["selection"]), selection >= 0,
+          let reload = ProviderPolicySnapshot.strictInt(object["reload"]), reload >= 0,
+          let dns = ProviderPolicySnapshot.strictInt(object["dns"]), dns >= 0,
+          let clashGroupImport = ProviderPolicySnapshot.strictInt(object["clashGroupImport"]), clashGroupImport >= 0 else {
+      throw ProviderPolicyError.code("policy_invalid")
+    }
+    return ProviderPolicyCapabilities(
+      manifest: manifest,
+      selection: selection,
+      reload: reload,
+      dns: dns,
+      clashGroupImport: clashGroupImport
+    )
+  }
+}
+
+struct ProviderPolicyMemberSnapshot: Equatable, Sendable {
+  let slot: Int
+  let state: String
+  let reason: String?
+  let latencyMs: Int64?
+  let sampleAgeMs: Int64?
+
+  var map: [String: Any] {
+    var out: [String: Any] = ["slot": slot, "state": state]
+    if let reason { out["reason"] = reason }
+    if let latencyMs { out["latencyMs"] = latencyMs }
+    if let sampleAgeMs { out["sampleAgeMs"] = sampleAgeMs }
+    return out
+  }
+}
+
+struct ProviderPolicyGroupSnapshot: Equatable, Sendable {
+  let slot: Int
+  let generation: UInt64
+  let strategy: String
+  let state: String
+  let active: Int?
+  let reason: String?
+  let members: [ProviderPolicyMemberSnapshot]
+
+  var map: [String: Any] {
+    var out: [String: Any] = [
+      "slot": slot,
+      "generation": generation,
+      "strategy": strategy,
+      "state": state,
+      "members": members.map(\.map),
+    ]
+    if let active { out["active"] = active }
+    if let reason { out["reason"] = reason }
+    return out
+  }
+}
+
+struct ProviderPolicySnapshot: Equatable, Sendable {
+  static let maxGroups = 128
+  static let maxMembersPerGroup = 64
+  static let maxIdentifierBytes = 128
+
+  let session: String
+  let revision: UInt64
+  let policySequence: UInt64
+  let groups: [ProviderPolicyGroupSnapshot]
+
+  var map: [String: Any] {
+    [
+      "session": session,
+      "revision": revision,
+      "policySequence": policySequence,
+      "groups": groups.map(\.map),
+    ]
+  }
+
+  static func validToken(_ value: Any?, maxBytes: Int = maxIdentifierBytes) -> String? {
+    guard let text = value as? String, !text.isEmpty, text.utf8.count <= maxBytes,
+          !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) || CharacterSet.whitespacesAndNewlines.contains($0) }) else {
+      return nil
+    }
+    return text
+  }
+
+  static func validReason(_ value: Any?) -> String? {
+    guard let text = value as? String, text.utf8.count <= maxIdentifierBytes,
+          !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+      return nil
+    }
+    return text.isEmpty ? nil : text
+  }
+
+  static func strictInt(_ value: Any?) -> Int? {
+    guard let number = value as? NSNumber,
+          CFGetTypeID(number) != CFBooleanGetTypeID(),
+          !CFNumberIsFloatType(number),
+          number.doubleValue.isFinite,
+          number.doubleValue == Double(number.intValue) else { return nil }
+    return number.intValue
+  }
+
+  static func strictUInt64(_ value: Any?) -> UInt64? {
+    guard let number = value as? NSNumber,
+          CFGetTypeID(number) != CFBooleanGetTypeID(),
+          !CFNumberIsFloatType(number),
+          number.doubleValue.isFinite,
+          number.int64Value >= 0,
+          Double(number.uint64Value) == number.doubleValue || number.uint64Value > 9_007_199_254_740_992 else {
+      return nil
+    }
+    return number.uint64Value
+  }
+
+  static func strictInt64(_ value: Any?) -> Int64? {
+    guard let number = value as? NSNumber,
+          CFGetTypeID(number) != CFBooleanGetTypeID(),
+          !CFNumberIsFloatType(number),
+          number.doubleValue.isFinite else { return nil }
+    return number.int64Value
+  }
+
+  /// Strictly decodes and validates a runtime `PolicyGroupsSnapshot` object.
+  /// Rejects unknown schema/contract versions as `policy_runtime_unsupported` and any malformed,
+  /// out-of-bounds, or state-inconsistent snapshot as `policy_invalid`.
+  static func parseStrict(_ object: [String: Any]) throws -> ProviderPolicySnapshot {
+    for versionKey in ["version", "schemaVersion"] {
+      if let raw = object[versionKey], !(raw is NSNull) {
+        guard strictInt(raw) == 1 else {
+          throw ProviderPolicyError.code("policy_runtime_unsupported")
+        }
+      }
+    }
+    let allowedTop: Set<String> = ["session", "revision", "policySequence", "groups", "version", "schemaVersion"]
+    for key in object.keys where !allowedTop.contains(key) {
+      throw ProviderPolicyError.code("policy_invalid")
+    }
+    guard let session = validToken(object["session"]),
+          let revision = strictUInt64(object["revision"]),
+          let policySequence = strictUInt64(object["policySequence"]),
+          let rawGroups = object["groups"] as? [[String: Any]],
+          rawGroups.count <= maxGroups else {
+      throw ProviderPolicyError.code("policy_invalid")
+    }
+    let allowedGroupKeys: Set<String> = ["slot", "generation", "strategy", "state", "active", "reason", "members"]
+    let allowedMemberKeys: Set<String> = ["slot", "state", "reason", "latencyMs", "sampleAgeMs"]
+    let validStrategies: Set<String> = ["select", "fallback", "url-test"]
+    let validGroupStates: Set<String> = ["inactive", "checking", "ready", "degraded", "blocked"]
+    let validMemberStates: Set<String> = ["available", "active", "unavailable"]
+
+    var seenGroupSlots = Set<Int>()
+    var groups: [ProviderPolicyGroupSnapshot] = []
+    groups.reserveCapacity(rawGroups.count)
+
+    for rawGroup in rawGroups {
+      for key in rawGroup.keys where !allowedGroupKeys.contains(key) {
+        throw ProviderPolicyError.code("policy_invalid")
+      }
+      guard let slot = strictInt(rawGroup["slot"]), slot >= 0, slot < rawGroups.count,
+            seenGroupSlots.insert(slot).inserted,
+            let generation = strictUInt64(rawGroup["generation"]),
+            let strategy = rawGroup["strategy"] as? String, validStrategies.contains(strategy),
+            let state = rawGroup["state"] as? String, validGroupStates.contains(state),
+            let rawMembers = rawGroup["members"] as? [[String: Any]],
+            rawMembers.count <= maxMembersPerGroup else {
+        throw ProviderPolicyError.code("policy_invalid")
+      }
+      var activeSlot: Int?
+      if let rawActive = rawGroup["active"], !(rawActive is NSNull) {
+        guard let parsed = strictInt(rawActive), parsed >= 0, parsed < rawMembers.count else {
+          throw ProviderPolicyError.code("policy_invalid")
+        }
+        activeSlot = parsed
+      }
+      var groupReason: String?
+      if let rawReason = rawGroup["reason"], !(rawReason is NSNull) {
+        guard rawReason is String else { throw ProviderPolicyError.code("policy_invalid") }
+        let text = rawReason as! String
+        guard text.utf8.count <= maxIdentifierBytes,
+              !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+          throw ProviderPolicyError.code("policy_invalid")
+        }
+        groupReason = text.isEmpty ? nil : text
+      }
+
+      var seenMemberSlots = Set<Int>()
+      var members: [ProviderPolicyMemberSnapshot] = []
+      members.reserveCapacity(rawMembers.count)
+      var activeMemberSlots: [Int] = []
+
+      for rawMember in rawMembers {
+        for key in rawMember.keys where !allowedMemberKeys.contains(key) {
+          throw ProviderPolicyError.code("policy_invalid")
+        }
+        guard let memberSlot = strictInt(rawMember["slot"]), memberSlot >= 0, memberSlot < rawMembers.count,
+              seenMemberSlots.insert(memberSlot).inserted,
+              let memberState = rawMember["state"] as? String, validMemberStates.contains(memberState) else {
+          throw ProviderPolicyError.code("policy_invalid")
+        }
+        var memberReason: String?
+        if let rawReason = rawMember["reason"], !(rawReason is NSNull) {
+          guard rawReason is String else { throw ProviderPolicyError.code("policy_invalid") }
+          let text = rawReason as! String
+          guard text.utf8.count <= maxIdentifierBytes,
+                !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+            throw ProviderPolicyError.code("policy_invalid")
+          }
+          memberReason = text.isEmpty ? nil : text
+        }
+        var latencyMs: Int64?
+        if let rawLat = rawMember["latencyMs"], !(rawLat is NSNull) {
+          guard let parsed = strictInt64(rawLat), parsed >= 0 else {
+            throw ProviderPolicyError.code("policy_invalid")
+          }
+          latencyMs = parsed
+        }
+        var sampleAgeMs: Int64?
+        if let rawAge = rawMember["sampleAgeMs"], !(rawAge is NSNull) {
+          guard let parsed = strictInt64(rawAge), parsed >= 0 else {
+            throw ProviderPolicyError.code("policy_invalid")
+          }
+          sampleAgeMs = parsed
+        }
+        if memberState == "active" { activeMemberSlots.append(memberSlot) }
+        members.append(ProviderPolicyMemberSnapshot(
+          slot: memberSlot,
+          state: memberState,
+          reason: memberReason,
+          latencyMs: latencyMs,
+          sampleAgeMs: sampleAgeMs
+        ))
+      }
+
+      if state == "ready" || state == "degraded" {
+        guard let activeSlot,
+              activeMemberSlots == [activeSlot],
+              members.first(where: { $0.slot == activeSlot })?.state == "active" else {
+          throw ProviderPolicyError.code("policy_invalid")
+        }
+      } else {
+        guard activeSlot == nil, activeMemberSlots.isEmpty else {
+          throw ProviderPolicyError.code("policy_invalid")
+        }
+      }
+
+      groups.append(ProviderPolicyGroupSnapshot(
+        slot: slot,
+        generation: generation,
+        strategy: strategy,
+        state: state,
+        active: activeSlot,
+        reason: groupReason,
+        members: members
+      ))
+    }
+
+    return ProviderPolicySnapshot(
+      session: session,
+      revision: revision,
+      policySequence: policySequence,
+      groups: groups
+    )
+  }
+}
+
 extension XrayCore {
   func isRunning() async -> Bool { await runningState() == .running }
   func clearPreparedCache() {}
   func moveOpenedConnections() async { await moveOpenedConnections(shouldRun: { true }) }
+  func policyCapabilities() async throws -> ProviderPolicyCapabilities {
+    throw ProviderPolicyError.code("policy_runtime_unsupported")
+  }
+  func readPolicyGroups() async throws -> ProviderPolicySnapshot {
+    throw ProviderPolicyError.code("policy_runtime_unsupported")
+  }
+  func selectPolicyMember(
+    session: String,
+    revision: UInt64,
+    expectedGroupGeneration: UInt64,
+    requestID: String,
+    groupSlot: Int,
+    memberSlot: Int
+  ) async throws -> ProviderPolicySnapshot {
+    throw ProviderPolicyError.code("policy_runtime_unsupported")
+  }
+  func checkPolicyGroup(
+    session: String,
+    revision: UInt64,
+    expectedGroupGeneration: UInt64,
+    groupSlot: Int
+  ) async throws -> ProviderPolicySnapshot {
+    throw ProviderPolicyError.code("policy_runtime_unsupported")
+  }
+  func reloadRoutingWithPolicy(
+    configJSON: String,
+    policyManifest: Data,
+    session: String,
+    expectedRevision: UInt64
+  ) async throws -> ProviderPolicySnapshot {
+    throw ProviderPolicyError.code("restart_needed")
+  }
+  func readConnections(epoch: Int64, after: UInt64) async throws -> Data {
+    Data("{}".utf8)
+  }
 }
 
 /// Serializes `moveOpenedConnections` passes and binds each queued pass to a monotonic core
@@ -1468,6 +1828,204 @@ enum TunnelPlanInputLoader {
       clearAll()
       throw error
     }
+  }
+}
+
+/// Handles bounded, session-scoped live policy control messages (`policyCapabilities`,
+/// `readPolicyGroups`/`policyGroups`, `selectPolicyMember`, `checkPolicyGroup`, `connections`)
+/// strictly without restarting Xray, recreating the packet bridge, or replacing tunnel network settings.
+final class ProviderLivePolicyController: @unchecked Sendable {
+  private static let maxControlMessageBytes = 16 * 1024
+  private static let handledOperations: Set<String> = [
+    "policyCapabilities", "readPolicyGroups", "policyGroups",
+    "selectPolicyMember", "checkPolicyGroup", "connections",
+  ]
+
+  private let xray: XrayCore
+  private let isRunning: @Sendable () -> Bool
+  private let onSelected: @Sendable (Int, Int, ProviderPolicySnapshot) -> Void
+
+  init(
+    xray: XrayCore,
+    isRunning: @escaping @Sendable () -> Bool,
+    onSelected: @escaping @Sendable (Int, Int, ProviderPolicySnapshot) -> Void = { _, _, _ in }
+  ) {
+    self.xray = xray
+    self.isRunning = isRunning
+    self.onSelected = onSelected
+  }
+
+  /// Returns `nil` when `messageData` is not a live policy / connections control message so
+  /// `handleAppMessage` continues with normal switch/adopt/state dispatch.
+  func tryHandle(_ messageData: Data) async -> Data? {
+    guard messageData.count <= Self.maxControlMessageBytes,
+          let request = try? JSONSerialization.jsonObject(with: messageData) as? [String: Any],
+          let operation = request["operation"] as? String,
+          Self.handledOperations.contains(operation) else {
+      return nil
+    }
+    if let rawVersion = request["schemaVersion"], !(rawVersion is NSNull) {
+      guard ProviderPolicySnapshot.strictInt(rawVersion) == 1 else {
+        return Self.errorResponse("policy_runtime_unsupported")
+      }
+    }
+    do {
+      switch operation {
+      case "policyCapabilities":
+        try Self.requireClosedKeys(request, allowed: ["operation", "schemaVersion"])
+        let caps = try await xray.policyCapabilities()
+        return Self.jsonData(["schemaVersion": 1, "code": "ok", "capabilities": caps.map])
+
+      case "readPolicyGroups", "policyGroups":
+        try Self.requireClosedKeys(request, allowed: ["operation", "schemaVersion"])
+        guard isRunning() else { throw ProviderPolicyError.code("policy_session_changed") }
+        let snapshot = try await xray.readPolicyGroups()
+        return Self.jsonData(["schemaVersion": 1, "code": "ok", "snapshot": snapshot.map])
+
+      case "selectPolicyMember":
+        let allowed: Set<String> = [
+          "operation", "schemaVersion", "session", "revision", "expectedRevision",
+          "expectedGroupGeneration", "requestId", "group", "member",
+        ]
+        try Self.requireClosedKeys(request, allowed: allowed)
+        guard isRunning() else { throw ProviderPolicyError.code("policy_session_changed") }
+        guard let session = ProviderPolicySnapshot.validToken(request["session"]),
+              let requestID = ProviderPolicySnapshot.validToken(request["requestId"]),
+              let expectedGen = ProviderPolicySnapshot.strictUInt64(request["expectedGroupGeneration"]),
+              let groupSlot = ProviderPolicySnapshot.strictInt(request["group"]), groupSlot >= 0,
+              let memberSlot = ProviderPolicySnapshot.strictInt(request["member"]), memberSlot >= 0 else {
+          throw ProviderPolicyError.code("policy_invalid")
+        }
+        let revision = try Self.parseRevision(request)
+        let snapshot = try await xray.selectPolicyMember(
+          session: session,
+          revision: revision,
+          expectedGroupGeneration: expectedGen,
+          requestID: requestID,
+          groupSlot: groupSlot,
+          memberSlot: memberSlot
+        )
+        onSelected(groupSlot, memberSlot, snapshot)
+        return Self.jsonData(["schemaVersion": 1, "code": "ok", "snapshot": snapshot.map])
+
+      case "checkPolicyGroup":
+        // Reject caller-supplied `url`, `target`, or any extra key strictly.
+        let allowed: Set<String> = [
+          "operation", "schemaVersion", "session", "revision", "expectedRevision",
+          "expectedGroupGeneration", "group",
+        ]
+        try Self.requireClosedKeys(request, allowed: allowed)
+        guard isRunning() else { throw ProviderPolicyError.code("policy_session_changed") }
+        guard let session = ProviderPolicySnapshot.validToken(request["session"]),
+              let expectedGen = ProviderPolicySnapshot.strictUInt64(request["expectedGroupGeneration"]),
+              let groupSlot = ProviderPolicySnapshot.strictInt(request["group"]), groupSlot >= 0 else {
+          throw ProviderPolicyError.code("policy_invalid")
+        }
+        let revision = try Self.parseRevision(request)
+        let snapshot = try await xray.checkPolicyGroup(
+          session: session,
+          revision: revision,
+          expectedGroupGeneration: expectedGen,
+          groupSlot: groupSlot
+        )
+        return Self.jsonData(["schemaVersion": 1, "code": "ok", "snapshot": snapshot.map])
+
+      case "connections":
+        guard messageData.count <= 256 else { return Self.jsonData([:]) }
+        let epoch = (request["epoch"] as? NSNumber)?.int64Value ?? 0
+        let after = (request["after"] as? NSNumber)?.uint64Value ?? 0
+        return (try? await xray.readConnections(epoch: epoch, after: after)) ?? Self.jsonData([:])
+
+      default:
+        return nil
+      }
+    } catch let error as ProviderPolicyError {
+      return Self.errorResponse(error.errorCode)
+    } catch {
+      return Self.errorResponse("policy_invalid")
+    }
+  }
+
+  private static func requireClosedKeys(_ object: [String: Any], allowed: Set<String>) throws {
+    for key in object.keys where !allowed.contains(key) {
+      throw ProviderPolicyError.code("policy_invalid")
+    }
+  }
+
+  private static func parseRevision(_ object: [String: Any]) throws -> UInt64 {
+    let revA = object["revision"].flatMap { $0 is NSNull ? nil : ProviderPolicySnapshot.strictUInt64($0) }
+    let revB = object["expectedRevision"].flatMap { $0 is NSNull ? nil : ProviderPolicySnapshot.strictUInt64($0) }
+    if object["revision"] != nil && !(object["revision"] is NSNull) && revA == nil {
+      throw ProviderPolicyError.code("policy_invalid")
+    }
+    if object["expectedRevision"] != nil && !(object["expectedRevision"] is NSNull) && revB == nil {
+      throw ProviderPolicyError.code("policy_invalid")
+    }
+    if let revA, let revB {
+      guard revA == revB else { throw ProviderPolicyError.code("policy_invalid") }
+      return revA
+    }
+    if let rev = revA ?? revB { return rev }
+    throw ProviderPolicyError.code("policy_invalid")
+  }
+
+  private static func errorResponse(_ code: String) -> Data {
+    jsonData(["schemaVersion": 1, "code": "error", "error": code])
+  }
+
+  private static func jsonData(_ object: [String: Any]) -> Data {
+    (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
+  }
+}
+
+/// Coordinates independent Recovery adoption (`operation == "adopt"`) with strict path-move,
+/// path-retry, core-stop, and configuration-epoch fencing so stale adoptions never commit after
+/// a network path move, retry reload, or concurrent switch.
+final class ProviderAdoptionCoordinator: @unchecked Sendable {
+  struct Snapshot: Sendable {
+    let generation: ProviderLifecycleGeneration
+    let plan: TunnelPlan
+    let core: PreparedXray
+    let digest: Data?
+    let coreStops: UInt64
+    let configEpoch: UInt64
+    let pathToken: ProviderPathTracker.Token
+    let pathMoved: Bool
+  }
+
+  struct Hooks: Sendable {
+    let capture: @Sendable () -> Snapshot?
+    let commit: @Sendable (Snapshot, TunnelPlan, PreparedXray, Data) -> Bool
+  }
+
+  enum Outcome: Sendable {
+    case adopted(generation: ProviderLifecycleGeneration, plan: TunnelPlan, core: PreparedXray)
+    case rejected
+  }
+
+  private let xray: XrayCore
+  private let hooks: Hooks
+
+  init(xray: XrayCore, hooks: Hooks) {
+    self.xray = xray
+    self.hooks = hooks
+  }
+
+  func adopt(plan: TunnelPlan, digest: Data) async -> Outcome {
+    guard let read = hooks.capture(),
+          !read.pathMoved,
+          plan.adopts(read.plan) else {
+      return .rejected
+    }
+    guard await xray.failover()?.active == plan.secretRef else {
+      return .rejected
+    }
+    var updatedCore = read.core
+    updatedCore.failover = updatedCore.failover?.starting(on: plan.secretRef)
+    guard hooks.commit(read, plan, updatedCore, digest) else {
+      return .rejected
+    }
+    return .adopted(generation: read.generation, plan: plan, core: updatedCore)
   }
 }
 
