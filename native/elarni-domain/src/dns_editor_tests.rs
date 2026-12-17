@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{Value, json};
 
-use crate::compiler::{CUSTOM_DNS_FIELDS, validate_custom_dns};
+use crate::compiler::CUSTOM_DNS_FIELDS;
 use crate::dns_editor::ISSUE_CODES;
 use crate::dns_lookups_tests::compile_editor_dns;
 use crate::ffi::{
@@ -273,17 +273,16 @@ fn all_51_dns_editor_fixture_cases_replay_through_ffi_and_compile() {
         let composed = drv.patched(&reply);
         assert_eq!(&composed, &case["outcome"]["saved"], "{name}: saved");
 
-        let compiled = compile_editor_dns(&composed, &lists).expect(name);
-        assert_eq!(&compiled, &case["compiledDns"], "{name}: compiledDns");
+        // dns_editor_fixture_matches_compiler_and_format pins compiledDns to the saved profile, which
+        // this composed, and validates expectedCustomDns.
         if case.get("unchangedLegacy") == Some(&json!(true)) {
             let base = compile_editor_dns(&initial, &lists).expect(name);
-            assert_eq!(base, compiled, "{name}");
+            assert_eq!(&base, &case["compiledDns"], "{name}");
         }
         if case.get("projectCustomDns") == Some(&json!(true)) {
             let custom = drv.compose(true);
             assert_eq!(custom["ok"], true, "{name}");
             assert_eq!(custom["set"], case["expectedCustomDns"], "{name}");
-            validate_custom_dns(&custom["set"]).expect(name);
         }
     }
 }
@@ -619,19 +618,10 @@ fn dns_domain_ops_fixture_matches_the_library() {
     assert!(ops.contains("dnsDraft") && ops.contains("dnsCompose"));
     // `tooManyDnsTargets` requires >100,000 targets (>1 MiB JSON), so it is generated and pinned
     // in `compiler_invariants_reject_invalid_and_accept_boundaries` instead of committed verbatim
-    // in `dns_domain_ops.json`. Every other code emitted by `dns_editor` must appear here.
-    const RUST_ONLY_CODE: &str = "tooManyDnsTargets";
-    for &req in ISSUE_CODES {
-        if req != RUST_ONLY_CODE {
-            assert!(codes.contains(req), "fixture missing issue {req}");
-        }
-    }
-    for got in &codes {
-        assert!(
-            ISSUE_CODES.contains(&got.as_str()),
-            "fixture has unlisted issue {got}"
-        );
-    }
+    // in `dns_domain_ops.json`. Every other code emitted by `dns_editor` must appear here, and no other.
+    let mut listed: HashSet<String> = ISSUE_CODES.iter().map(|&code| code.to_owned()).collect();
+    listed.remove("tooManyDnsTargets");
+    assert_eq!(codes, listed);
     let about = json!(committed["about"]);
     let body = lines.join(",\n");
     let expected = format!("{{\n \"about\": {about},\n \"cases\": [\n{body}\n ]\n}}\n");
