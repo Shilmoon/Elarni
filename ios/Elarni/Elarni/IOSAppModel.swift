@@ -4257,18 +4257,20 @@ final class IOSAppModel {
       let expectedSession = livePolicySnapshot?.session
       Task { @MainActor [weak self] in
         guard let self, self.vpn.connected, self.hasActiveLivePolicyContext,
-              self.livePolicySessionEpoch == capEpoch else { return }
-        if let reply = try? await self.vpn.policyCapabilities(),
-           self.vpn.connected,
-           self.hasActiveLivePolicyContext,
-           self.livePolicySessionEpoch == capEpoch,
-           (expectedSession == nil || self.livePolicySnapshot?.session == expectedSession),
+              self.livePolicySessionEpoch == capEpoch,
+              self.livePolicySnapshot?.session == expectedSession else { return }
+        let reply = try? await self.vpn.policyCapabilities()
+        guard self.vpn.connected,
+              self.hasActiveLivePolicyContext,
+              self.livePolicySessionEpoch == capEpoch,
+              self.livePolicySnapshot?.session == expectedSession else { return }
+        if let reply,
            reply["code"] as? String == "ok",
            let caps = reply["capabilities"] as? [String: Any],
            (caps["manifest"] as? Int) == 1,
            let extCap = caps["clashGroupImport"] as? Int {
           self.negotiatedExtensionGroupImportVersion = max(0, min(1, extCap))
-        } else if self.livePolicySessionEpoch == capEpoch {
+        } else {
           self.negotiatedExtensionGroupImportVersion = 0
         }
       }

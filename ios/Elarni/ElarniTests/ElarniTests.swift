@@ -13072,6 +13072,60 @@ final class ElarniTests: XCTestCase {
     for _ in 0..<20 { await Task.yield() }
     XCTAssertEqual(capModel.negotiatedExtensionGroupImportVersion, 0, "delayed policyCapabilities reply after session reset must not restore capability 1")
     XCTAssertEqual(capStore.trustedPolicyGroupImportVersion, 0)
+
+    // Delayed policyCapabilities reply captured while `livePolicySnapshot?.session == nil` must also be
+    // discarded after the first live snapshot establishes a session WITHOUT bumping `livePolicySessionEpoch`!
+    capModel.runningPolicyPlanData = capPlan
+    let capPlanRev = try XCTUnwrap(IOSAppModel.policyRevision(in: capPlan))
+    var capReplies: [([String: Any]?) -> Void] = []
+    capTunnel.session.asyncLivePolicyHandler = { req, complete in
+      switch req["operation"] as? String {
+      case "policyCapabilities":
+        capReplies.append(complete)
+      case "readPolicyGroups":
+        complete(["schemaVersion": 1, "code": "ok", "snapshot": [
+          "session": "sess-first-established", "revision": capPlanRev, "policySequence": 1, "groups": [Any](),
+        ]])
+      default:
+        complete(nil)
+      }
+    }
+    XCTAssertNil(capModel.livePolicySnapshot)
+    let epochBeforeFirstSnap = capModel.livePolicySessionEpoch
+    try await capModel.vpn.refreshProvider()
+    try await capModel.vpn.refreshProvider()
+    yieldCount = 0
+    while capReplies.count < 2 && yieldCount < 100 {
+      await Task.yield()
+      yieldCount += 1
+    }
+    XCTAssertEqual(capReplies.count, 2)
+    let nilSessionCapReply = capReplies[0]
+    let nilSessionLateFailureReply = capReplies[1]
+    // First live snapshot establishes `sess-first-established` WITHOUT incrementing `livePolicySessionEpoch`.
+    _ = await capModel.refreshLivePolicyGroups()
+    XCTAssertEqual(capModel.livePolicySnapshot?.session, "sess-first-established")
+    XCTAssertEqual(capModel.livePolicySessionEpoch, epochBeforeFirstSnap)
+    yieldCount = 0
+    while capReplies.count < 3 && yieldCount < 100 {
+      await Task.yield()
+      yieldCount += 1
+    }
+    XCTAssertEqual(capReplies.count, 3)
+    let establishedSessionCapReply = capReplies[2]
+    // 1) Delivering the older `nil`-session reply (`clashGroupImport: 1`) must NOT overwrite the established session!
+    nilSessionCapReply(["schemaVersion": 1, "code": "ok", "capabilities": ["manifest": 1, "selection": 1, "reload": 1, "dns": 1, "clashGroupImport": 1]])
+    for _ in 0..<20 { await Task.yield() }
+    XCTAssertEqual(capModel.negotiatedExtensionGroupImportVersion, 0, "delayed nil-session policyCapabilities reply must not overwrite established session")
+    XCTAssertEqual(capStore.trustedPolicyGroupImportVersion, 0)
+    // 2) Delivering the current established-session reply (`clashGroupImport: 1`) DOES update the cache,
+    //    and a delayed `nil`-session failure arriving afterwards must NOT clobber it back to `0`!
+    establishedSessionCapReply(["schemaVersion": 1, "code": "ok", "capabilities": ["manifest": 1, "selection": 1, "reload": 1, "dns": 1, "clashGroupImport": 1]])
+    for _ in 0..<20 { await Task.yield() }
+    XCTAssertEqual(capModel.negotiatedExtensionGroupImportVersion, 1, "matching established-session policyCapabilities reply updates negotiated capability")
+    nilSessionLateFailureReply(nil)
+    for _ in 0..<20 { await Task.yield() }
+    XCTAssertEqual(capModel.negotiatedExtensionGroupImportVersion, 1, "delayed nil-session failure must not clobber established session capability")
   }
 }
 
