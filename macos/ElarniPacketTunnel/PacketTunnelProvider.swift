@@ -1779,6 +1779,7 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
     generation: ProviderLifecycleGeneration,
     attempt: ProviderBoundaryAttempt
   ) async -> String {
+    var monitorPaused = false
     var coreStopped = false
     var settingsAttempted = false
 
@@ -1800,6 +1801,7 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
           )
         : nil
       await runtime.pauseMonitor(generation)
+      monitorPaused = true
       try requireActive(generation)
       try requirePathCurrent()
       hooks.beginCoreStop(generation)
@@ -1857,7 +1859,7 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
       }
       guard lifecycle.finishSwitch(generation, restored: true, started: coreStopped) else { return "cancelled" }
       hooks.setReasserting(lifecycle.state != .running(generation))
-      if coreStopped {
+      if coreStopped || monitorPaused {
         hooks.launchMonitor(generation, attempt)
       }
       if pathMoved || hooks.pathMoved() {

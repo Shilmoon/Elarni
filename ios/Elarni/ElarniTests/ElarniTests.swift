@@ -8370,20 +8370,24 @@ final class ElarniTests: XCTestCase {
     var coreStops: UInt64 = 0
     var switchCommitted: ProviderLifecycleGeneration?
     var pathCheckScheduledCount = 0
+    var monitorLaunchCount = 0
     var sessionCredentials: InboundCredentials? = try? InboundCredentials(data: Data(#"{"username":"u","password":"p"}"#.utf8))
     var engine: ProviderEndpointRetryEngine!
+    let onMonitorPaused: (@Sendable () -> Void)?
 
     init(
       secretStore: KeychainSecretStore,
       xray: XrayCore,
       endpointRetry: EndpointRetryCoordinator,
       routingContainer: @escaping () -> URL?,
-      applySettings: @escaping @Sendable (NEPacketTunnelNetworkSettings) async throws -> Void
+      applySettings: @escaping @Sendable (NEPacketTunnelNetworkSettings) async throws -> Void,
+      onMonitorPaused: (@Sendable () -> Void)? = nil
     ) {
       self.secretStore = secretStore
       self.xray = xray
       self.endpointRetry = endpointRetry
       self.routingContainer = routingContainer
+      self.onMonitorPaused = onMonitorPaused
       self.engine = ProviderEndpointRetryEngine(
         lifecycle: lifecycle,
         runtime: runtime,
@@ -8470,7 +8474,9 @@ final class ElarniTests: XCTestCase {
           includeAllNetworks: { false },
           setReasserting: { _ in },
           applySettings: applySettings,
-          launchMonitor: { _, _ in },
+          launchMonitor: { [weak self] generation, _ in
+            self?.startTestMonitor(generation: generation)
+          },
           resolveInputs: { [weak self] plan, attempt in
             guard let self else { throw ProviderError.startCancelled }
             return try await TunnelPlanInputLoader.load(
@@ -8510,7 +8516,19 @@ final class ElarniTests: XCTestCase {
         activeConfiguration = (plan, prepared)
       }
       guard lifecycle.markRunning(generation) else { throw ProviderError.startCancelled }
+      startTestMonitor(generation: generation)
       engine.update(generation: generation, plan: plan, prepared: prepared)
+    }
+
+    private func startTestMonitor(generation: ProviderLifecycleGeneration) {
+      lock.withLock { monitorLaunchCount += 1 }
+      guard let onMonitorPaused else { return }
+      _ = runtime.launchMonitor(generation: generation) {
+        while !Task.isCancelled {
+          try? await Task.sleep(for: .milliseconds(5))
+        }
+        onMonitorPaused()
+      }
     }
 
     func simulatePathChange(signature: String, satisfied: Bool) {
@@ -8558,6 +8576,7 @@ final class ElarniTests: XCTestCase {
 
     var isPathMoved: Bool { lock.withLock { pathTracker.moved } }
     var pathCheckScheduled: Int { lock.withLock { pathCheckScheduledCount } }
+    var monitorLaunches: Int { lock.withLock { monitorLaunchCount } }
     var retryArmed: Bool { endpointRetry.isArmed }
     var retryContext: EndpointRetryCoordinator.Context? { endpointRetry.currentContext }
     var activePrepared: PreparedXray? { lock.withLock { activeConfiguration?.1 } }
@@ -8774,6 +8793,64 @@ final class ElarniTests: XCTestCase {
       XCTAssertEqual(harness.activePrepared?.config, "old-on-A", "\(movePhase): stale candidate A was published as active on B")
       XCTAssertTrue(harness.isPathMoved, "\(movePhase): noteCorePath cleared pending network move A -> B")
       XCTAssertGreaterThan(harness.pathCheckScheduled, 0, "\(movePhase): pending network refresh was not scheduled")
+      await blockNextRetry.open()
+      await harness.stopAndWait()
+    }
+
+    // --- Finding #4c: move to B while pauseMonitor is awaiting -> provider returns to .running WITH monitor relaunched ---
+    do {
+      final class PauseRaceState: @unchecked Sendable {
+        let lock = NSLock()
+        var prepareCalls = 0
+        var stopCalls = 0
+        var moved = false
+        weak var harness: PR30ProviderHarness?
+      }
+      let state = PauseRaceState()
+      let moveTriggered = PR30AsyncGate()
+      let blockNextRetry = PR30AsyncGate()
+      let retryCoord = EndpointRetryCoordinator(backoffSeconds: [0.002, 0.002]) { _ in
+        let hold = state.lock.withLock { state.moved }
+        if hold { await blockNextRetry.wait() }
+        try await Task.sleep(for: .milliseconds(2))
+      }
+      let mockCore = PR30MockXrayCore(
+        onPrepare: {
+          let call = state.lock.withLock { state.prepareCalls += 1; return state.prepareCalls }
+          return call == 1 ? oldPrepared : candidateOnA
+        },
+        onStop: {
+          state.lock.withLock { state.stopCalls += 1 }
+        }
+      )
+      let harness = PR30ProviderHarness(
+        secretStore: secrets, xray: mockCore, endpointRetry: retryCoord, routingContainer: { tmpDir },
+        applySettings: { _ in },
+        onMonitorPaused: {
+          let shouldMove = state.lock.withLock { () -> Bool in
+            guard !state.moved else { return false }
+            state.moved = true
+            return true
+          }
+          if shouldMove {
+            state.lock.withLock { state.harness }?.simulatePathChange(signature: "cell-B", satisfied: true)
+            Task { await moveTriggered.open() }
+          }
+        }
+      )
+      state.lock.withLock { state.harness = harness }
+
+      harness.simulatePathChange(signature: "wifi-A", satisfied: true)
+      try await harness.start(plan: plan, digest: planDigest)
+      await moveTriggered.wait()
+      for _ in 0..<40 where harness.monitorLaunches < 2 {
+        try await Task.sleep(for: .milliseconds(5))
+      }
+      XCTAssertEqual(state.lock.withLock { state.stopCalls }, 0, "core should not stop when path moved during pauseMonitor")
+      XCTAssertEqual(harness.activePrepared?.config, "old-on-A", "stale candidate A was published after pauseMonitor move")
+      XCTAssertGreaterThanOrEqual(harness.monitorLaunches, 2, "monitor was NOT relaunched after path moved during pauseMonitor")
+      XCTAssertTrue(harness.isPathMoved, "pending network move A -> B was cleared")
+      XCTAssertGreaterThan(harness.pathCheckScheduled, 0, "pending network refresh was not scheduled")
       await blockNextRetry.open()
       await harness.stopAndWait()
     }
