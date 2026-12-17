@@ -175,11 +175,16 @@ extension _ProxyCatalog on DesktopProxy {
     final compiled = await _compileTunnel(catalog, node, backups);
     final raw = compiled.raw;
     final config = catalogMap(jsonDecode(raw));
-    final endpoints = catalogList(
-      (await _domainOffCall('profileEndpoints', {
+    final compiledManifest = compiled.policyManifest;
+    final endpointsReply = await _domainOffCall('profileEndpoints', {
+      if (compiledManifest != null) ...{
+        'configUtf8': raw,
+        'policyManifest': compiledManifest,
+        if (compiled.failover != null) 'failover': compiled.failover,
+      } else
         'config': config,
-      }))['endpoints'],
-    );
+    });
+    final endpoints = catalogList(endpointsReply['endpoints']);
     // The outbounds of the backups, and the server each is of.
     final standby = DesktopAutomation.coreServers(compiled.failover, backups);
     final outbounds = config['outbounds'] as List? ?? const [];
@@ -202,6 +207,56 @@ extension _ProxyCatalog on DesktopProxy {
       return standby[tag] ?? ruleSetOwners[tag];
     }
 
+    final slotByNumber = {
+      for (final info in compiled.policySlotMap.values) info.slot: info,
+    };
+    final fixedNodeByTag = _ProxyCatalog._policyFixedNodeByTag(
+      catalog,
+      node,
+      config,
+    );
+    final policyServerTagRe = RegExp(r'^elarni\d*-policy-s(\d+)$');
+    String? policyNodeIdForEndpoint(CatalogMap endpoint) {
+      if (endpoint['memberSlots'] case final List members
+          when members.isNotEmpty) {
+        for (final item in members) {
+          if (item is Map) {
+            final gSlot = (item['group'] as num?)?.toInt();
+            final mSlot = (item['member'] as num?)?.toInt();
+            final found = gSlot == null || mSlot == null
+                ? null
+                : slotByNumber[gSlot]?.memberNodes[mSlot];
+            if (found != null) return found;
+          }
+        }
+      }
+      final tag =
+          endpoint['outboundTag'] as String? ??
+          _ProxyProbes._endpointOutbound(outbounds, endpoint) as String?;
+      if (tag != null) {
+        if (fixedNodeByTag[tag] case final fixedNodeId?) return fixedNodeId;
+        if (policyServerTagRe.firstMatch(tag) case final match?) {
+          final slot = int.tryParse(match.group(1)!);
+          if (slot != null) return compiled.policyServerNodes[slot];
+        }
+      }
+      return null;
+    }
+
+    bool isPolicyEndpoint(CatalogMap endpoint) {
+      final kind = endpoint['ownerKind'] as String?;
+      return kind == 'policyFixed' || kind == 'policyGroup';
+    }
+
+    bool isOptionalEndpoint(CatalogMap endpoint) {
+      if (backup(endpoint) != null) return true;
+      final kind = endpoint['ownerKind'] as String?;
+      return kind == 'policyFixed' ||
+          kind == 'policyGroup' ||
+          kind == 'recovery' ||
+          kind == 'perApp';
+    }
+
     final resolved = <String, Object?>{}, unavailable = <String>[];
     // The servers with an endpoint that cannot have an address on any
     // network: its name blocked by the hosts it is found under, those hosts
@@ -222,6 +277,10 @@ extension _ProxyCatalog on DesktopProxy {
     final names = stageAddresses == null
         ? null
         : <String, List<InternetAddress>>{};
+    final unresolvedPolicyPaths = <String>{};
+    final staticUnavailable = <String>{};
+    final endpointMeta = <String, CatalogMap>{};
+    final endpointNodeIds = <String, String?>{};
     // A start begins anew: only what this tunnel resolved may be given to its
     // reloads, never an address an earlier tunnel had for the host.
     final addresses = <String, String>{if (reload) ..._tunnelAddresses};
@@ -235,19 +294,32 @@ extension _ProxyCatalog on DesktopProxy {
         catalog,
         nodeId: node['id'] as String?,
       ),
-      optional: (endpoint) => backup(endpoint) != null,
+      optional: isOptionalEndpoint,
       manualProbe: manualProbe,
     );
-    // A backup's endpoint is optional, and reached as that server's own
-    // settings say: the address family the user chose for the server in
-    // front of it says nothing of this one.
+    // A backup's or policy target's endpoint is optional, and reached as that
+    // server's own settings say: the address family chosen for the primary
+    // server says nothing of this one.
     Future<void> resolve(CatalogMap endpoint) async {
-      final owner = backup(endpoint), optional = owner != null;
+      final ownerBackup = backup(endpoint);
+      final policyEp = isPolicyEndpoint(endpoint);
+      final ownerPolicy = policyEp ? policyNodeIdForEndpoint(endpoint) : null;
+      final optional = isOptionalEndpoint(endpoint);
       final path = endpoint['addressPath']! as String;
-      final server = owner ?? node['id']! as String;
+      final server = ownerBackup ?? node['id']! as String;
+      endpointMeta[path] = endpoint;
+      final ownerNodeId = ownerBackup ?? ownerPolicy;
+      endpointNodeIds[path] = ownerNodeId;
       if (failedMappings.contains(path)) {
         unavailable.add(path);
-        structural.add(server);
+        if (!policyEp) structural.add(server);
+        if (policyEp) unresolvedPolicyPaths.add(path);
+        return;
+      }
+      if (mappings[path]?['blocked'] == true) {
+        unavailable.add(path);
+        if (!policyEp) structural.add(server);
+        if (policyEp) staticUnavailable.add(path);
         return;
       }
       // The endpoint as a whole, not only its host: its own address hints
@@ -256,15 +328,18 @@ extension _ProxyCatalog on DesktopProxy {
         {...endpoint}..remove('addressPath'),
         mappings[path],
       ]);
+      final targetSettings = _ProxyCatalog._resolveEndpointSettings(
+        catalog,
+        node,
+        endpoint,
+        ownerNodeId,
+      );
       try {
         addresses[key] = resolved[path] =
             (reload ? addresses[key] : null) ??
             (await _endpointAddresses(
               endpoint,
-              DesktopProxy._nodeSettings(
-                catalog,
-                optional ? catalog.node(owner) : node,
-              ),
+              targetSettings,
               mapping: mappings[path],
               optional: optional || keepGuard,
               manualProbe: manualProbe,
@@ -280,28 +355,30 @@ extension _ProxyCatalog on DesktopProxy {
           rethrow;
         unavailable.add(path);
         final mapping = mappings[path];
-        if (mapping?['blocked'] == true ||
-            (mapping?['addresses'] as List? ??
-                    endpoint['addresses'] as List? ??
-                    const [])
-                .isNotEmpty ||
-            InternetAddress.tryParse(
-                  mapping?['alias'] as String? ?? endpoint['host']! as String,
-                ) !=
-                null)
+        if (!policyEp &&
+            (mapping?['blocked'] == true ||
+                (mapping?['addresses'] as List? ??
+                        endpoint['addresses'] as List? ??
+                        const [])
+                    .isNotEmpty ||
+                InternetAddress.tryParse(
+                      mapping?['alias'] as String? ?? endpoint['host']! as String,
+                    ) !=
+                    null))
           structural.add(server);
+        if (policyEp) unresolvedPolicyPaths.add(path);
       }
     }
 
-    // The backups' names are looked up together, beside the server's own: a
-    // resolver that answers none of them delays the start by one wait, not by
-    // one for each.
+    // Optional endpoints (backups and policy members) are looked up together
+    // beside the primary server's own so one slow resolver does not serialize
+    // startup.
     final beside = Future.wait([
       for (final endpoint in physical)
-        if (backup(endpoint) != null) resolve(endpoint),
+        if (isOptionalEndpoint(endpoint)) resolve(endpoint),
     ]);
     try {
-      for (final endpoint in physical.where((e) => backup(e) == null)) {
+      for (final endpoint in physical.where((e) => !isOptionalEndpoint(e))) {
         await resolve(endpoint);
       }
     } finally {
@@ -319,7 +396,15 @@ extension _ProxyCatalog on DesktopProxy {
     final CatalogMap prepared;
     try {
       prepared = await _domainOffCall('prepareConfig', {
-        'config': config,
+        if (compiledManifest != null) ...{
+          'configUtf8': raw,
+          'policyManifest': compiledManifest,
+          if (compiled.failover != null) 'failover': compiled.failover,
+          if (kept != null) 'preserveFailoverMembers': true,
+        } else ...{
+          'config': config,
+          'failover': ?kept,
+        },
         'resolved': resolved,
         'unavailable': unavailable,
         'pin': catalog.settings.resolveServer,
@@ -327,13 +412,38 @@ extension _ProxyCatalog on DesktopProxy {
           for (final endpoint in physical)
             if (mappings.containsKey(endpoint['addressPath'])) endpoint['host'],
         }.toList(),
-        'failover': ?kept,
       });
     } on PlatformException catch (error) {
       // Without the servers that did not resolve, nothing is left to connect
       // through; that is a failed connection, which failover moves on from.
       if (unavailable.isEmpty || error.code != 'invalid_routing') rethrow;
       throw desktopError('connection_failed');
+    }
+    if (prepared['readiness'] case final Map readiness
+        when readiness['defaultReady'] == false) {
+      throw desktopError('connection_failed');
+    }
+    final String preparedConfigUtf8;
+    final CatalogMap preparedConfigMap;
+    final CatalogMap? preparedManifest = prepared['policyManifest'] is Map
+        ? catalogMap(prepared['policyManifest'])
+        : null;
+    if (prepared['configUtf8'] case final String utf8Text) {
+      preparedConfigUtf8 = utf8Text;
+      preparedConfigMap = catalogMap(jsonDecode(utf8Text));
+    } else if (prepared['config'] case final Map cfg) {
+      preparedConfigMap = catalogMap(cfg);
+      preparedConfigUtf8 = jsonEncode(preparedConfigMap);
+    } else {
+      preparedConfigMap = const {};
+      preparedConfigUtf8 = jsonEncode(prepared['config']);
+    }
+    // Recheck post-TUN-DNS budgets before touching a running tunnel or
+    // starting an elevated helper.
+    if (catalog.settings.xrayTunEnabled &&
+        preparedManifest != null &&
+        manualProbe == null) {
+      await _recheckPostTunBudget(preparedConfigUtf8, preparedConfigMap);
     }
     // The tunnel closes a server an app is routed through that did not
     // resolve: that app has no network, the others connect as before.
@@ -342,7 +452,7 @@ extension _ProxyCatalog on DesktopProxy {
     final plan = backups.isEmpty
         ? null
         : DesktopAutomation.corePlan(
-            prepared: catalogMap(prepared['config']),
+            prepared: preparedConfigMap,
             compiled: compiled.failover,
             selected: node['id']! as String,
             backups: backups,
@@ -359,7 +469,7 @@ extension _ProxyCatalog on DesktopProxy {
     // while the entry is closed.
     if (kept != null && plan?.spec['reserve'] == null) {
       final anchor = (kept['members'] as List).firstOrNull;
-      final outbounds = catalogList(catalogMap(prepared['config'])['outbounds']);
+      final outbounds = catalogList(preparedConfigMap['outbounds']);
       if (anchor == null || !outbounds.any((outbound) =>
           outbound['tag'] == anchor &&
           !const {'blackhole', 'block'}.contains(
@@ -387,12 +497,86 @@ extension _ProxyCatalog on DesktopProxy {
     } else {
       stageAddresses(publishAddresses);
     }
+    final preparedOutbounds =
+        preparedConfigMap['outbounds'] as List? ?? const [];
+    final primaryTag = preparedOutbounds.isNotEmpty &&
+            preparedOutbounds.first is Map &&
+            (preparedOutbounds.first as Map)['tag'] is String
+        ? (preparedOutbounds.first as Map)['tag']! as String
+        : null;
+    String? neutralTag = preparedManifest?['blockTag'] as String?;
+    if (neutralTag == null) {
+      for (final item in preparedOutbounds) {
+        if (item is Map &&
+            item['tag'] is String &&
+            const {'blackhole', 'freedom'}.contains(item['protocol'])) {
+          neutralTag = item['tag']! as String;
+          break;
+        }
+      }
+    }
+    final policySpecs = _policyControllerSpecs(catalog, preparedManifest);
+    final policyFallback = policySpecs.fallback;
+    final policyLatency = policySpecs.latency;
+    final repairSeed =
+        compiledManifest != null &&
+            preparedManifest != null &&
+            unresolvedPolicyPaths.isNotEmpty &&
+            manualProbe == null
+        ? (
+            rawConfig: raw,
+            rawManifest: compiledManifest,
+            failoverCompiled: compiled.failover,
+            resolvedEndpoints: {
+              for (final MapEntry(:key, :value) in resolved.entries)
+                if (value is String) key: value,
+            },
+            unresolvedPaths: unresolvedPolicyPaths,
+            staticUnavailable: staticUnavailable,
+            endpointMeta: endpointMeta,
+            endpointMappings: mappings,
+            endpointNodeIds: endpointNodeIds,
+            slotMap: compiled.policySlotMap,
+            serverNodes: compiled.policyServerNodes,
+            preparedDigest: prepared['preparationDigest'] as String? ?? '',
+          )
+        : null;
     return (
-      config: jsonEncode(prepared['config']),
+      config: preparedConfigUtf8,
       server: node['id']! as String,
       backups: backups,
       failover: plan,
+      policyManifest: preparedManifest,
+      policyFallback: policyFallback,
+      policyLatency: policyLatency,
+      policySlotMap: compiled.policySlotMap,
+      policyServerNodes: compiled.policyServerNodes,
+      primaryTag: primaryTag,
+      neutralTag: neutralTag,
+      repairSeed: repairSeed,
     );
+  }
+
+  Future<void> _recheckPostTunBudget(
+    String preparedConfigUtf8,
+    CatalogMap preparedConfigMap,
+  ) async {
+    final reply = await _domainOffCall('routingPolicyBudget', {
+      'policyVersion': routingPolicyVersion,
+      'deviceClass': 'desktop',
+      'policyActive': true,
+      'baseConfig': {'kind': 'jsonString', 'text': preparedConfigUtf8},
+      'helpers': DesktopCatalog.desktopTunBudgetHelpers(
+        preparedConfigMap,
+        linux: _linux,
+      ),
+    });
+    assertPolicyVersion(reply);
+    if (reply['admitted'] != true) {
+      throw desktopError(
+        reply['code'] as String? ?? 'policy_budget_exceeded',
+      );
+    }
   }
 
   Future<String> _importContent(String source, Object? text) async {
@@ -561,6 +745,9 @@ extension _ProxyCatalog on DesktopProxy {
     // A subscription refresh, which may take a server per-app routing names.
     bool Function()? isSubscriptionRefresh,
     bool automatic = false,
+    int? expectedRevision,
+    String? journalKind,
+    String? journalSubscriptionId,
     Future<void> Function(DesktopCatalog)? verifyRuntime,
     // Failover: the server to start instead of one that failed to start or
     // verify, or null to roll back.
@@ -572,6 +759,11 @@ extension _ProxyCatalog on DesktopProxy {
     // change or sleep since then moves it, and the change then stops before
     // it touches the running core.
     int? automationEpoch,
+    String? selectGroupId,
+    String? selectSession,
+    int? selectExpectedLiveRevision,
+    int? selectExpectedGroupGeneration,
+    String? selectRequestId,
   }) async {
     if (_operation != null || {'connecting', 'disconnecting'}.contains(_state))
       throw desktopError('busy');
@@ -581,7 +773,16 @@ extension _ProxyCatalog on DesktopProxy {
     final previousState = _state;
     final wasConnected = previousState == 'connected';
     var checkpoint = false, runtimeChanged = false;
+    ({
+      String session,
+      int revision,
+      int groupSlot,
+      int newMemberSlot,
+      int? previousMemberSlot,
+      int appliedGeneration,
+    })? livePolicySwitch;
     try {
+      before.checkExpectedRevision(expectedRevision);
       generation = await _interruptManualProbes();
       _checkGeneration(generation);
       final result = await edit(candidate);
@@ -590,6 +791,71 @@ extension _ProxyCatalog on DesktopProxy {
       // Validate before fetching assets, journaling, or touching the runtime.
       candidate.validate();
       _validateSettings(candidate);
+      // Background refreshes must never silently downgrade a v2 catalog,
+      // drop a profile's local routing policy, or strip active policy
+      // protection from any subscription or the selected server.
+      if (automatic) {
+        if (before.isV2 && !candidate.isV2) {
+          throw desktopError('policy_revision_conflict');
+        }
+        if (subscriptionRefresh) {
+          final candidateRoutes = {
+            for (final r in candidate.routes) r['id']: r,
+          };
+          for (final r in before.routes) {
+            if (r['policy'] is Map &&
+                candidateRoutes.containsKey(r['id']) &&
+                candidateRoutes[r['id']]?['policy'] is! Map) {
+              throw desktopError('policy_revision_conflict');
+            }
+          }
+          String? activeAssignedPolicyId(DesktopCatalog cat, String subId) {
+            final rid = cat.assignments[subId];
+            if (rid is! String) return null;
+            final assigned = cat.routes
+                .where((r) => r['id'] == rid)
+                .firstOrNull;
+            return assigned != null &&
+                    assigned['enabled'] == true &&
+                    assigned['policy'] is Map
+                ? rid
+                : null;
+          }
+
+          final candidateSubIds = {
+            for (final s in candidate.sources) s['id'],
+          };
+          for (final s in before.sources) {
+            final subId = s['id'] as String?;
+            final beforePid = subId == null
+                ? null
+                : activeAssignedPolicyId(before, subId);
+            if (subId != null &&
+                candidateSubIds.contains(subId) &&
+                beforePid != null &&
+                activeAssignedPolicyId(candidate, subId) != beforePid) {
+              throw desktopError('policy_revision_conflict');
+            }
+          }
+          if (before.selected case final String beforeSelectedId) {
+            final beforeNode = before.findNodeById(beforeSelectedId);
+            final beforePid = beforeNode == null
+                ? null
+                : activeAssignedPolicyId(before, beforeNode.subscriptionId);
+            if (beforePid != null) {
+              final candSelectedId = candidate.selected;
+              final candNode = candSelectedId == null
+                  ? null
+                  : candidate.findNodeById(candSelectedId);
+              if (candNode != null &&
+                  activeAssignedPolicyId(candidate, candNode.subscriptionId) !=
+                      beforePid) {
+                throw desktopError('policy_revision_conflict');
+              }
+            }
+          }
+        }
+      }
       // Never tear down an active Kill Switch (TUN, kept guard, or System proxy
       // fail-closed block) during an automatic refresh with no replacement.
       final killSwitchActive =
@@ -666,6 +932,7 @@ extension _ProxyCatalog on DesktopProxy {
         if (old != null &&
             (old.assetRevision != node.assetRevision ||
                 old.compiled != node.compiled ||
+                old.dependencyKey != node.dependencyKey ||
                 old.key != node.key &&
                     DesktopCatalog.identity(old.config) !=
                         DesktopCatalog.identity(node.config))) {
@@ -682,9 +949,31 @@ extension _ProxyCatalog on DesktopProxy {
       if (!forceRestart &&
           jsonEncode(candidate.data) == jsonEncode(before.data))
         return result;
-      // Loading discards an interrupted change, so a marker is enough; a second
-      // catalog copy would push large catalogs past the core's save limit.
-      await _save({'version': 1, 'committed': before.data, 'pending': true});
+      if (candidate.isV2 && candidate.revision == before.revision) {
+        candidate.bumpRevision();
+      }
+      // Write a crash-safe refresh/mutation journal while keeping committed
+      // intact so a failure between writes leaves prior state recoverable.
+      final Object pendingJournal = journalKind != null || candidate.isV2
+          ? <String, Object?>{
+              'kind':
+                  journalKind ??
+                  (subscriptionRefresh ? 'subscription_refresh' : 'mutation'),
+              'fromRevision': before.revision,
+              'targetRevision': candidate.revision,
+              if (journalSubscriptionId != null)
+                'subscriptionId': journalSubscriptionId,
+              if (automatic) 'automatic': true,
+              'candidateDigest': sha256
+                  .convert(utf8.encode(jsonEncode(candidate.data)))
+                  .toString(),
+            }
+          : true;
+      await _save({
+        'version': 1,
+        'committed': before.data,
+        'pending': pendingJournal,
+      });
       checkpoint = true;
       _checkGeneration(generation);
       final sameAssets =
@@ -728,6 +1017,50 @@ extension _ProxyCatalog on DesktopProxy {
       // before the tunnel stops.
       var targetGone = false;
       var chainedKept = const <String>[];
+      String? policyNotice;
+      final beforeRepair = before.policyRepairSummary();
+      final candidateRepair = candidate.policyRepairSummary();
+      final newPendingIdentity =
+          (candidateRepair['pendingConfirmations'] as int? ?? 0) >
+          (beforeRepair['pendingConfirmations'] as int? ?? 0);
+      final newPolicyRepair =
+          newPendingIdentity ||
+          (candidateRepair['unavailableRules'] as int? ?? 0) >
+              (beforeRepair['unavailableRules'] as int? ?? 0) ||
+          (candidateRepair['blockedGroups'] as int? ?? 0) >
+              (beforeRepair['blockedGroups'] as int? ?? 0);
+      final selectedPolicyError = candidate.selected == null
+          ? null
+          : switch (candidateSemantics[candidate.selected!]?.compiled) {
+              final String code when policyErrorCodes.contains(code) => code,
+              _ => null,
+            };
+      // Protected background/subscription refresh while connected: never drop
+      // the running tunnel or silently weaken routing into Direct/Proxy when a
+      // refresh introduces policy repair or identity-confirmation states.
+      if (restart &&
+          wasConnected &&
+          (automatic || subscriptionRefresh) &&
+          (newPolicyRepair ||
+              selectedPolicyError != null ||
+              (automatic &&
+                  selectedGeoFailure != null &&
+                  candidate.compiledDependencyKey(
+                    candidate.selected ?? '',
+                  ).isNotEmpty))) {
+        restart = false;
+        _runningSnapshotDiverged = true;
+        policyNotice = newPendingIdentity
+            ? 'policy_identity_changed'
+            : selectedPolicyError ??
+                  (selectedGeoFailure != null
+                      ? 'policy_assets_missing'
+                      : 'policy_reference_missing');
+      } else if (newPolicyRepair) {
+        policyNotice = newPendingIdentity
+            ? 'policy_identity_changed'
+            : 'policy_reference_missing';
+      }
       if (restart && candidate.selected != null) {
         try {
           final targets = candidate.perAppTargets(candidate.settings);
@@ -760,6 +1093,219 @@ extension _ProxyCatalog on DesktopProxy {
           throw selectedGeoFailure!;
         }
         throw desktopError('assets_missing');
+      }
+      // Live manual policy group switch: apply directly via idempotent
+      // selectPolicyMember IPC without reloading or restarting the tunnel,
+      // reconcile ambiguous transport/timeout outcomes via requestId replay and
+      // live snapshot reads, and compensate or restart on persistence failure.
+      final hasLiveSelectGuards =
+          selectSession != null ||
+          selectExpectedLiveRevision != null ||
+          selectExpectedGroupGeneration != null;
+      if (journalKind == 'selectPolicyMember' &&
+          hasLiveSelectGuards &&
+          (!wasConnected ||
+              _coreSessionId == null ||
+              _runningPolicyManifest == null ||
+              (selectSession != null && selectSession != _coreSessionId))) {
+        throw desktopError('policy_session_changed');
+      }
+      if (journalKind == 'selectPolicyMember' &&
+          wasConnected &&
+          !forceRestart &&
+          verifyRuntime == null &&
+          _runningPolicyManifest != null &&
+          _coreSessionId != null) {
+        final switched = _findLiveManualPolicySwitch(before, candidate);
+        if (switched == null && hasLiveSelectGuards) {
+          final session = _coreSessionId!;
+          final snap = await _readPolicyGroupsLive();
+          _policyGroupsSnapshot = snap;
+          if (_state != 'connected' ||
+              _coreSessionId != session ||
+              snap['session'] != session) {
+            throw desktopError('policy_session_changed');
+          }
+          final rev =
+              (snap['revision'] as num?)?.toInt() ??
+              (_runningPolicyManifest?['revision'] as num?)?.toInt() ??
+              0;
+          if (selectExpectedLiveRevision != null &&
+              selectExpectedLiveRevision != rev) {
+            throw desktopError('policy_revision_conflict');
+          }
+          if (selectExpectedGroupGeneration != null) {
+            final groupSlot = selectGroupId == null
+                ? null
+                : _runningPolicySlotMap[selectGroupId]?.slot;
+            final liveGroup = groupSlot == null
+                ? null
+                : catalogList(snap['groups'])
+                      .where((g) => (g['slot'] as num?)?.toInt() == groupSlot)
+                      .firstOrNull;
+            final liveGen = (liveGroup?['generation'] as num?)?.toInt() ?? -1;
+            if (liveGroup == null || selectExpectedGroupGeneration != liveGen) {
+              throw desktopError('policy_revision_conflict');
+            }
+          }
+          result['live'] = _translatePolicyGroupsSnapshot(snap);
+        }
+        if (switched != null) {
+          final session = _coreSessionId!;
+          var snap = _policyGroupsSnapshot;
+          if (snap == null || snap['session'] != session) {
+            snap = await _readPolicyGroupsLive();
+            _policyGroupsSnapshot = snap;
+          }
+          var rev =
+              (snap['revision'] as num?)?.toInt() ??
+              (_runningPolicyManifest?['revision'] as num?)?.toInt() ??
+              0;
+          if (selectExpectedLiveRevision != null &&
+              selectExpectedLiveRevision != rev) {
+            throw desktopError('policy_revision_conflict');
+          }
+          var liveGroup = catalogList(snap['groups'])
+              .where((g) => (g['slot'] as num?)?.toInt() == switched.groupSlot)
+              .firstOrNull;
+          if (liveGroup == null && selectExpectedGroupGeneration != null) {
+            throw desktopError('policy_revision_conflict');
+          }
+          if (liveGroup != null) {
+            var expectedGroupGen =
+                (liveGroup['generation'] as num?)?.toInt() ?? 0;
+            if (selectExpectedGroupGeneration != null &&
+                selectExpectedGroupGeneration != expectedGroupGen) {
+              snap = await _readPolicyGroupsLive();
+              _policyGroupsSnapshot = snap;
+              if (_state != 'connected' ||
+                  _coreSessionId != session ||
+                  snap['session'] != session) {
+                throw desktopError('policy_session_changed');
+              }
+              rev =
+                  (snap['revision'] as num?)?.toInt() ??
+                  (_runningPolicyManifest?['revision'] as num?)?.toInt() ??
+                  0;
+              if (selectExpectedLiveRevision != null &&
+                  selectExpectedLiveRevision != rev) {
+                throw desktopError('policy_revision_conflict');
+              }
+              liveGroup = catalogList(snap['groups'])
+                  .where(
+                    (g) => (g['slot'] as num?)?.toInt() == switched.groupSlot,
+                  )
+                  .firstOrNull;
+              expectedGroupGen =
+                  (liveGroup?['generation'] as num?)?.toInt() ?? -1;
+              if (liveGroup == null ||
+                  selectExpectedGroupGeneration != expectedGroupGen) {
+                throw desktopError('policy_revision_conflict');
+              }
+            }
+            final wireGroupGen =
+                selectExpectedGroupGeneration ?? expectedGroupGen;
+            final requestId = selectRequestId != null && selectRequestId.isNotEmpty
+                ? selectRequestId
+                : desktopID();
+            CatalogMap? applied;
+            PlatformException? lastError;
+            var ambiguous = false;
+            for (var attempt = 0; attempt < 2; attempt++) {
+              try {
+                applied = await _selectPolicyMemberLive(
+                  session: session,
+                  revision: rev,
+                  expectedGroupGeneration: wireGroupGen,
+                  requestId: requestId,
+                  groupSlot: switched.groupSlot,
+                  memberSlot: switched.newMemberSlot,
+                );
+                break;
+              } on PlatformException catch (error) {
+                lastError = error;
+                final retryable =
+                    _state == 'connected' &&
+                    _coreSessionId == session &&
+                    error.code == 'operation_failed';
+                if (attempt == 0 && retryable) {
+                  ambiguous = true;
+                  continue;
+                }
+                if (ambiguous &&
+                    _state == 'connected' &&
+                    _coreSessionId == session &&
+                    (error.code == 'operation_failed' ||
+                        error.code == 'policy_revision_conflict')) {
+                  break;
+                }
+                rethrow;
+              }
+            }
+            if (applied == null && ambiguous) {
+              if (_state == 'connected' && _coreSessionId == session) {
+                try {
+                  final liveSnap = await _readPolicyGroupsLive();
+                  _policyGroupsSnapshot = liveSnap;
+                  final reconciledGroup = catalogList(liveSnap['groups'])
+                      .where(
+                        (g) =>
+                            (g['slot'] as num?)?.toInt() == switched.groupSlot,
+                      )
+                      .firstOrNull;
+                  final liveActive =
+                      (reconciledGroup?['active'] as num?)?.toInt();
+                  final liveGen =
+                      (reconciledGroup?['generation'] as num?)?.toInt() ?? -1;
+                  if (liveSnap['session'] == session &&
+                      reconciledGroup != null &&
+                      liveActive == switched.newMemberSlot &&
+                      liveGen >= expectedGroupGen) {
+                    applied = liveSnap;
+                  } else if (liveSnap['session'] == session &&
+                      reconciledGroup != null &&
+                      liveGen == expectedGroupGen &&
+                      liveActive != switched.newMemberSlot) {
+                    throw lastError ?? desktopError('operation_failed');
+                  } else {
+                    runtimeChanged = true;
+                    throw lastError ?? desktopError('operation_failed');
+                  }
+                } on PlatformException catch (error) {
+                  if (identical(error, lastError)) rethrow;
+                  runtimeChanged = true;
+                  throw lastError ?? error;
+                } on Object {
+                  runtimeChanged = true;
+                  throw lastError ?? desktopError('operation_failed');
+                }
+              } else {
+                throw lastError ?? desktopError('policy_session_changed');
+              }
+            }
+            if (applied != null) {
+              _policyGroupsSnapshot = applied;
+              result['live'] = _translatePolicyGroupsSnapshot(applied);
+              final appliedGroup = catalogList(applied['groups'])
+                  .where(
+                    (g) => (g['slot'] as num?)?.toInt() == switched.groupSlot,
+                  )
+                  .firstOrNull;
+              final appliedGen =
+                  (appliedGroup?['generation'] as num?)?.toInt() ??
+                  expectedGroupGen;
+              livePolicySwitch = (
+                session: session,
+                revision: (applied['revision'] as num?)?.toInt() ?? rev,
+                groupSlot: switched.groupSlot,
+                newMemberSlot: switched.newMemberSlot,
+                previousMemberSlot: switched.previousMemberSlot,
+                appliedGeneration: appliedGen,
+              );
+              restart = false;
+            }
+          }
+        }
       }
       // A change of routing rules alone, as per-app routing makes, goes to the
       // running tunnel, which keeps its connections; a restart cuts them all.
@@ -827,6 +1373,8 @@ extension _ProxyCatalog on DesktopProxy {
               prepared = await _prepareTunnel(candidate, automatic: automatic);
               final validation = await _native('validateConfig', {
                 'configJSON': prepared.config,
+                if (prepared.policyManifest != null)
+                  'policyManifest': prepared.policyManifest,
                 ...DesktopProxy._runtimeAssets(candidate),
               });
               if (validation['valid'] != true)
@@ -854,11 +1402,39 @@ extension _ProxyCatalog on DesktopProxy {
       if (restart &&
           runtimeChanged &&
           candidate.selected != null &&
-          _state == 'connected')
+          _state == 'connected') {
         _recordConnection(candidate);
+        _runningPolicyRevision = candidate.revision;
+        _runningSnapshotDiverged = false;
+      }
       await _save({'version': 1, 'committed': candidate.data});
       _checkGeneration(generation);
       _catalog = candidate;
+      // Invalidate any in-flight F3 repair lookup/preparation from before this
+      // mutation so a stale manifest copy (including one captured before a live
+      // manual selection) can never overwrite or reverse the committed choice.
+      _policyRepairToken++;
+      if (livePolicySwitch == null) {
+        if (_policyRepair case final repair? when !restart && !runtimeChanged) {
+          if (repair.revision != candidate.revision &&
+              !_policyMembershipMatchesCatalog(repair, candidate)) {
+            _policyRepair = null;
+          }
+        }
+      } else if (_policyRepair case final repair?) {
+        _syncManifestManualSelection(
+          repair.rawManifest,
+          livePolicySwitch.groupSlot,
+          livePolicySwitch.newMemberSlot,
+        );
+        // If an attempt was already mid-flight with the pre-switch manifest,
+        // its token is now stale and will drop cleanly; schedule an immediate
+        // fresh attempt with the updated manifest once it unwinds.
+        if (_policyRepairBusy) {
+          repair.nextRetryAt = _now;
+        }
+      }
+      if (!wasConnected) _runningSnapshotDiverged = false;
       // A failure stays reported until Connect, Disconnect or Repair: a dead
       // TUN helper leaves its fail-closed DNS guard.
       if (!wasConnected && !runtimeChanged && previousState != 'failed')
@@ -881,10 +1457,42 @@ extension _ProxyCatalog on DesktopProxy {
           'per_app_target_gone',
         if (chainedRules.isNotEmpty)
           '${wasConnected ? 'per_app_target_chained_kept' : 'per_app_target_chained'}:${jsonEncode(chainedRules)}',
+        if (policyNotice != null) policyNotice,
       ];
       _listener?.call(notices.isEmpty ? null : notices.join('\n'));
       return _currentResult(result, candidate);
     } on Object catch (error) {
+      // If a live manual selection succeeded in the core before ANY failure or
+      // cancellation (including sleep invalidating generation during replay or
+      // a catalog save failure), compensate back to the prior member ONLY if it
+      // is selectable and groupGeneration still matches; otherwise mark the
+      // runtime changed so rollback stops the unauthorized live choice.
+      if (livePolicySwitch case final sw?) {
+        var compensated = false;
+        if (sw.previousMemberSlot != null) {
+          try {
+            final restored = await _selectPolicyMemberLive(
+              session: sw.session,
+              revision: sw.revision,
+              expectedGroupGeneration: sw.appliedGeneration,
+              requestId: desktopID(),
+              groupSlot: sw.groupSlot,
+              memberSlot: sw.previousMemberSlot!,
+            );
+            _policyGroupsSnapshot = restored;
+            final restoredGroup = catalogList(restored['groups'])
+                .where((g) => (g['slot'] as num?)?.toInt() == sw.groupSlot)
+                .firstOrNull;
+            final activeAfter = (restoredGroup?['active'] as num?)?.toInt();
+            compensated = activeAfter == sw.previousMemberSlot;
+          } on Object {
+            compensated = false;
+          }
+        }
+        if (!compensated) {
+          runtimeChanged = true;
+        }
+      }
       if (checkpoint) {
         try {
           // The restore below starts the old tunnel again; a cancelled change
@@ -902,13 +1510,20 @@ extension _ProxyCatalog on DesktopProxy {
           if (runtimeChanged &&
               wasConnected &&
               generation == _generation &&
-              !_disposed)
+              !_disposed) {
             await _start(before, generation, automatic: automatic);
+          } else if (runtimeChanged &&
+              _process == null &&
+              _state == 'connected') {
+            _state = 'disconnected';
+            _listener?.call(null);
+          }
           if (runtimeChanged &&
               !wasConnected &&
               generation == _generation &&
-              !_disposed)
+              !_disposed) {
             _state = previousState;
+          }
         } on Object {
           // After a Stop, a newer operation may already own the runtime.
           if (generation == _generation) {
@@ -966,9 +1581,13 @@ extension _ProxyCatalog on DesktopProxy {
             ? ''
             : shared[input.context!] ??= jsonEncode(input.context),
         input.assetRevision,
+        dependencyKey: input.dependencyKey,
       )..compiled = input.error;
       if (input.context == null) continue;
-      final known = (_compiledMemo[node.shared] ??= {})[node.key];
+      final memoShared = node.dependencyKey.isEmpty
+          ? node.shared
+          : '${node.shared}\n${node.dependencyKey}';
+      final known = (_compiledMemo[memoShared] ??= {})[node.key];
       known?.pass = pass;
       node.compiled = known?.digest;
       if (known == null) missing.add(id);
@@ -986,10 +1605,15 @@ extension _ProxyCatalog on DesktopProxy {
               catalog.data,
               missing,
               portableDefaults: catalog.portableDefaults,
+              policyGroupImportVersion: catalog.policyGroupImportVersion,
+              releaseCheckpoint: catalog.releaseCheckpoint,
             );
       for (final MapEntry(key: id, value: digest) in digests.entries) {
         final node = nodes[id]!..compiled = digest;
-        (_compiledMemo[node.shared] ??= {})[node.key] = _Compiled(digest, pass);
+        final memoShared = node.dependencyKey.isEmpty
+            ? node.shared
+            : '${node.shared}\n${node.dependencyKey}';
+        (_compiledMemo[memoShared] ??= {})[node.key] = _Compiled(digest, pass);
       }
     }
     // An edit compares the catalog before it with the one after it.
@@ -1008,6 +1632,7 @@ extension _ProxyCatalog on DesktopProxy {
     DesktopCatalog candidate,
     _Semantics node,
   ) async {
+    if (old.dependencyKey != node.dependencyKey) return true;
     if (old.shared == node.shared && old.key == node.key) return false;
     if (old.compiled != node.compiled || node.compiled == null) return true;
     if (old.shared.isEmpty) return false;
@@ -1163,31 +1788,401 @@ extension _ProxyCatalog on DesktopProxy {
       ? _domainIO(operation, payload)
       : DesktopProxy._domainOff(domainPath, operation, payload);
 
-  Future<String> _compile(DesktopCatalog catalog, CatalogMap node) async {
+  ({CatalogMap? fallback, CatalogMap? latency}) _policyControllerSpecs(
+    DesktopCatalog catalog,
+    CatalogMap? manifest,
+  ) {
+    if (manifest == null) return (fallback: null, latency: null);
+    final manifestGroups = catalogList(manifest['groups']);
+    final hasFallback = manifestGroups.any((g) => g['strategy'] == 'fallback');
+    final hasLatency = manifestGroups.any((g) => g['strategy'] == 'url-test');
+    final autoTargets = catalogList(
+      catalogMap(catalog.data['automation'] ?? const {})['targets'],
+    );
+    final probeTargets = autoTargets.isNotEmpty
+        ? autoTargets
+        : _livenessTargets;
+    return (
+      fallback: hasFallback && probeTargets.isNotEmpty
+          ? {
+              'targets': probeTargets,
+              if (_transferTargets.isNotEmpty) 'transfers': _transferTargets,
+            }
+          : null,
+      latency: hasLatency && probeTargets.isNotEmpty
+          ? {
+              'targets': probeTargets,
+              if (_transferTargets.isNotEmpty) 'transfers': _transferTargets,
+            }
+          : null,
+    );
+  }
+
+  static void _syncManifestManualSelection(
+    CatalogMap manifest,
+    int groupSlot,
+    int memberSlot,
+  ) {
+    final groups = manifest['groups'];
+    if (groups is! List) return;
+    for (final item in groups) {
+      if (item is Map &&
+          item['strategy'] == 'select' &&
+          (item['slot'] as num?)?.toInt() == groupSlot) {
+        item['selected'] = memberSlot;
+        break;
+      }
+    }
+  }
+
+  CatalogMap _manifestWithCurrentManualSelections(
+    CatalogMap baseManifest,
+    DesktopCatalog catalog,
+    Map<String, _PolicyGroupSlotInfo> slotMap,
+  ) {
+    final next = copyCatalog(baseManifest);
+    final groups = next['groups'];
+    if (groups is! List) return next;
+    final bySlot = {for (final info in slotMap.values) info.slot: info};
+    final catalogGroups = {
+      for (final g in catalog.policyGroups) g['id']! as String: g,
+    };
+    final liveSnap =
+        _policyGroupsSnapshot != null &&
+            _policyGroupsSnapshot!['session'] == _coreSessionId
+        ? _policyGroupsSnapshot
+        : null;
+    final liveActiveBySlot = <int, int>{};
+    if (liveSnap != null) {
+      for (final item in liveSnap['groups'] as List? ?? const []) {
+        if (item is Map && item['slot'] is num && item['active'] is num) {
+          final slot = (item['slot']! as num).toInt();
+          final active = (item['active']! as num).toInt();
+          if (active >= 0) liveActiveBySlot[slot] = active;
+        }
+      }
+    }
+    for (final item in groups) {
+      if (item is! Map || item['strategy'] != 'select') continue;
+      final slot = (item['slot'] as num?)?.toInt();
+      if (slot == null) continue;
+      final info = bySlot[slot];
+      int? chosen = liveActiveBySlot[slot];
+      if (chosen == null && info != null) {
+        final saved = catalogGroups[info.groupId];
+        final savedMemberId = saved?['selectedMemberId'] as String?;
+        if (savedMemberId != null) {
+          chosen = info.memberSlots[savedMemberId];
+        }
+      }
+      if (chosen != null) {
+        item['selected'] = chosen;
+      }
+    }
+    return next;
+  }
+
+  static final _policyFixedRuleTagRe = RegExp(
+    r'^elarni-policy-fixed-rule-(\d+)-',
+  );
+
+  // Maps compiled fixed-server outbound tags (e.g. `elarni-policy-fixed-<hash>`)
+  // back to their catalog node IDs using the compiler's `elarni-policy-fixed-rule-<idx>-*`
+  // rule tags and the assigned routing profile's logical policy rules.
+  static Map<String, String> _policyFixedNodeByTag(
+    DesktopCatalog catalog,
+    CatalogMap primaryNode,
+    CatalogMap config,
+  ) {
+    final found = catalog.findNodeById(primaryNode['id']! as String);
+    final routeId = found == null
+        ? null
+        : catalog.assignments[found.subscriptionId] as String?;
+    final route = routeId == null
+        ? null
+        : catalog.routes.where((r) => r['id'] == routeId).firstOrNull;
+    if (route == null || route['enabled'] != true || route['policy'] is! Map) {
+      return const {};
+    }
+    final policy = RoutingPolicy.fromMap(catalogMap(route['policy']));
+    final routing = config['routing'];
+    final rules = routing is Map ? routing['rules'] : null;
+    if (rules is! List) return const {};
+    final map = <String, String>{};
+    for (final item in rules) {
+      if (item is! Map) continue;
+      final ruleTag = item['ruleTag'];
+      final outboundTag = item['outboundTag'];
+      if (ruleTag is! String || outboundTag is! String || outboundTag.isEmpty) {
+        continue;
+      }
+      final match = _policyFixedRuleTagRe.firstMatch(ruleTag);
+      if (match == null) continue;
+      final idx = int.tryParse(match.group(1)!);
+      if (idx == null || idx < 0 || idx >= policy.rules.length) continue;
+      final target = policy.rules[idx].target;
+      if (target != null && target.kind == 'server' && target.server != null) {
+        map[outboundTag] = target.server!.nodeId;
+      }
+    }
+    return map;
+  }
+
+  // Resolves the effective IP-preference settings for one physical endpoint
+  // without letting a fixed policy target or policy group member inherit the
+  // primary server's per-profile IP family override.
+  static TunnelSettings _resolveEndpointSettings(
+    DesktopCatalog catalog,
+    CatalogMap primaryNode,
+    CatalogMap endpoint,
+    String? ownerNodeId,
+  ) {
+    final ownerKind = endpoint['ownerKind'] as String?;
+    final isPolicy = ownerKind == 'policyFixed' || ownerKind == 'policyGroup';
+    if (ownerNodeId != null && catalog.findNodeById(ownerNodeId) != null) {
+      final targetNode = catalog.node(ownerNodeId);
+      if (targetNode['ipPreference'] is String || !isPolicy) {
+        return DesktopProxy._nodeSettings(catalog, targetNode);
+      }
+      final strategy = (endpoint['domainStrategy'] as String? ?? '').trim();
+      if (strategy.isNotEmpty) {
+        return catalog.settings.copyWith(
+          preferredIP: 'automatic',
+          profilePreferredIP: 'automatic',
+        );
+      }
+      return DesktopProxy._nodeSettings(catalog, targetNode);
+    }
+    if (isPolicy) {
+      final strategy = (endpoint['domainStrategy'] as String? ?? '').trim();
+      if (strategy.isNotEmpty) {
+        return catalog.settings.copyWith(
+          preferredIP: 'automatic',
+          profilePreferredIP: 'automatic',
+        );
+      }
+      return catalog.settings.copyWith(profilePreferredIP: 'inherit');
+    }
+    return DesktopProxy._nodeSettings(catalog, primaryNode);
+  }
+
+  static bool _nodeHasActivePolicy(DesktopCatalog catalog, CatalogMap node) {
+    final found = catalog.findNodeById(node['id']! as String);
+    if (found == null) return false;
+    final routeId = catalog.assignments[found.subscriptionId];
+    if (routeId is! String) return false;
+    final assigned = catalog.routes
+        .where((r) => r['id'] == routeId)
+        .firstOrNull;
+    return assigned != null &&
+        assigned['enabled'] == true &&
+        assigned['policy'] is Map;
+  }
+
+  ({int groupSlot, int newMemberSlot, int? previousMemberSlot})?
+  _findLiveManualPolicySwitch(
+    DesktopCatalog before,
+    DesktopCatalog candidate,
+  ) {
+    final beforeGroups = {
+      for (final g in before.policyGroups) g['id']! as String: g,
+    };
+    String? changedGroupId;
+    String? newMemberId;
+    String? previousMemberId;
+    for (final g in candidate.policyGroups) {
+      final id = g['id']! as String;
+      final prev = beforeGroups[id];
+      if (prev == null) return null;
+      if (g['selectedMemberId'] == prev['selectedMemberId']) continue;
+      if (changedGroupId != null) return null;
+      changedGroupId = id;
+      newMemberId = g['selectedMemberId'] as String?;
+      previousMemberId = prev['selectedMemberId'] as String?;
+    }
+    if (changedGroupId == null || newMemberId == null) return null;
+    final info = _runningPolicySlotMap[changedGroupId];
+    if (info == null || info.strategy != 'select') return null;
+    final newSlot = info.memberSlots[newMemberId];
+    if (newSlot == null) return null;
+    final prevSlot = previousMemberId == null
+        ? null
+        : info.memberSlots[previousMemberId];
+    return (
+      groupSlot: info.slot,
+      newMemberSlot: newSlot,
+      previousMemberSlot: prevSlot,
+    );
+  }
+
+  static bool _policyMembershipMatchesCatalog(
+    _PolicyRepairState repair,
+    DesktopCatalog catalog,
+  ) {
+    final groupsById = {
+      for (final g in catalog.policyGroups) g['id']! as String: g,
+    };
+    for (final entry in repair.slotMap.entries) {
+      final current = groupsById[entry.key];
+      if (current == null) return false;
+      final currentMembers = catalogList(current['members']);
+      if (currentMembers.length != entry.value.memberBySlot.length) {
+        return false;
+      }
+      for (var i = 0; i < currentMembers.length; i++) {
+        final member = currentMembers[i];
+        if (entry.value.memberBySlot[i] != member['id']) return false;
+        final server = member['server'];
+        if (server is! Map || entry.value.memberNodes[i] != server['nodeId']) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  static ({
+    Map<String, _PolicyGroupSlotInfo> slotMap,
+    Map<int, String> serverNodes,
+  })
+  _extractPolicySlotMap(
+    DesktopCatalog catalog,
+    CatalogMap node,
+    CatalogMap reply,
+  ) {
+    final manifest = reply['policyManifest'];
+    if (manifest is! Map) {
+      return (slotMap: const {}, serverNodes: const {});
+    }
+    var groupSlots = List<String>.from(
+      reply['policyGroupSlots'] as List? ?? const [],
+    );
+    var serverSlots = [
+      for (final item in catalogList(reply['policyServerSlots']))
+        ServerRef.fromMap(item),
+    ];
+    if (groupSlots.isEmpty && serverSlots.isEmpty) {
+      final found = catalog.findNodeById(node['id']! as String);
+      final routeId = found == null
+          ? null
+          : catalog.assignments[found.subscriptionId] as String?;
+      final route = routeId == null
+          ? null
+          : catalog.routes.where((r) => r['id'] == routeId).firstOrNull;
+      if (route != null && route['enabled'] == true && route['policy'] is Map) {
+        final policy = RoutingPolicy.fromMap(catalogMap(route['policy']));
+        final groupById = {
+          for (final g in catalog.policyGroups)
+            g['id']! as String: PolicyGroup.fromMap(g),
+        };
+        final seenServer = <ServerRef>{};
+        final seenGroup = <String>{};
+        void internServer(ServerRef ref) {
+          if (seenServer.add(ref)) serverSlots.add(ref);
+        }
+
+        void internGroup(String gid) {
+          if (!seenGroup.add(gid)) return;
+          groupSlots.add(gid);
+          final g = groupById[gid];
+          if (g != null) {
+            for (final m in g.members) {
+              internServer(m.server);
+            }
+          }
+        }
+
+        for (final rule in policy.rules) {
+          final target = rule.target;
+          if (target == null) continue;
+          if (target.kind == 'server' && target.server != null) {
+            internServer(target.server!);
+          } else if (target.kind == 'group' && target.groupId != null) {
+            internGroup(target.groupId!);
+          }
+        }
+      }
+    }
+    final groupById = {
+      for (final g in catalog.policyGroups)
+        g['id']! as String: PolicyGroup.fromMap(g),
+    };
+    final slotMap = <String, _PolicyGroupSlotInfo>{};
+    for (var slot = 0; slot < groupSlots.length; slot++) {
+      final gid = groupSlots[slot];
+      final group = groupById[gid];
+      if (group == null) continue;
+      final memberSlots = <String, int>{};
+      final memberBySlot = <int, String>{};
+      final memberNodes = <int, String>{};
+      for (var m = 0; m < group.members.length; m++) {
+        final member = group.members[m];
+        memberSlots[member.id] = m;
+        memberBySlot[m] = member.id;
+        memberNodes[m] = member.server.nodeId;
+      }
+      slotMap[gid] = (
+        groupId: gid,
+        slot: slot,
+        strategy: group.strategy,
+        memberSlots: memberSlots,
+        memberBySlot: memberBySlot,
+        memberNodes: memberNodes,
+      );
+    }
+    final serverNodes = <int, String>{
+      for (var s = 0; s < serverSlots.length; s++) s: serverSlots[s].nodeId,
+    };
+    return (slotMap: slotMap, serverNodes: serverNodes);
+  }
+
+  Future<String> _compile(DesktopCatalog catalog, CatalogMap node) async =>
+      (await _compileFull(catalog, node)).raw;
+
+  Future<_CompiledTunnel> _compileFull(
+    DesktopCatalog catalog,
+    CatalogMap node,
+  ) async {
+    final CatalogMap reply;
     if (_domainIO case final io?) {
-      final reply = await io('compileProfile', {
+      reply = await io('compileProfile', {
         'nodeId': node['id']! as String,
         'catalog': catalog.data,
       });
-      return reply['configUtf8']! as String;
+      if (_nodeHasActivePolicy(catalog, node)) {
+        assertPolicyVersion(reply);
+      }
+    } else {
+      reply = await DesktopProxy._compileOff(
+        domainPath,
+        catalog.data,
+        node['id']! as String,
+        portableDefaults: catalog.portableDefaults,
+        policyGroupImportVersion: catalog.policyGroupImportVersion,
+        releaseCheckpoint: catalog.releaseCheckpoint,
+      );
     }
-    return DesktopProxy._compileOff(
-      domainPath,
-      catalog.data,
-      node['id']! as String,
-      portableDefaults: catalog.portableDefaults,
+    final slots = _extractPolicySlotMap(catalog, node, reply);
+    return (
+      raw: reply['configUtf8']! as String,
+      failover: reply['failover'],
+      policyManifest: reply['policyManifest'] is Map
+          ? catalogMap(reply['policyManifest'])
+          : null,
+      policySlotMap: slots.slotMap,
+      policyServerNodes: slots.serverNodes,
+      budget: reply['budget'] is Map ? catalogMap(reply['budget']) : null,
     );
   }
 
   // A tunnel's config: with [backups] behind the server, and what the
   // compiler made of them.
-  Future<({String raw, Object? failover})> _compileTunnel(
+  Future<_CompiledTunnel> _compileTunnel(
     DesktopCatalog catalog,
     CatalogMap node,
     List<String> backups,
   ) async {
-    if (backups.isEmpty)
-      return (raw: await _compile(catalog, node), failover: null);
+    if (backups.isEmpty) return _compileFull(catalog, node);
     final reply = _domainIO != null
         ? await _domainIO('compileTunnel', {
             'nodeId': node['id']! as String,
@@ -1200,7 +2195,22 @@ extension _ProxyCatalog on DesktopProxy {
             node['id']! as String,
             backups,
             portableDefaults: catalog.portableDefaults,
+            policyGroupImportVersion: catalog.policyGroupImportVersion,
+            releaseCheckpoint: catalog.releaseCheckpoint,
           );
-    return (raw: reply['configUtf8']! as String, failover: reply['failover']);
+    if (_domainIO != null && _nodeHasActivePolicy(catalog, node)) {
+      assertPolicyVersion(reply);
+    }
+    final slots = _extractPolicySlotMap(catalog, node, reply);
+    return (
+      raw: reply['configUtf8']! as String,
+      failover: reply['failover'],
+      policyManifest: reply['policyManifest'] is Map
+          ? catalogMap(reply['policyManifest'])
+          : null,
+      policySlotMap: slots.slotMap,
+      policyServerNodes: slots.serverNodes,
+      budget: reply['budget'] is Map ? catalogMap(reply['budget']) : null,
+    );
   }
 }

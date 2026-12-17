@@ -43,6 +43,9 @@ type ClientImport struct {
 	FallbackURL  string            `json:"fallbackURL,omitempty"`
 	// SystemResolverDNS: a profile's DNS would ask the system resolver, outside the tunnel.
 	SystemResolverDNS bool `json:"systemResolverDNS,omitempty"`
+	// BuiltinProbeSubstituted reports that one or more Clash automatic groups had a custom probe
+	// url stripped and replaced with Elarni's approved built-in checks under explicit caller consent.
+	BuiltinProbeSubstituted bool `json:"builtinProbeSubstituted,omitempty"`
 	// Skipped lists the first maxSkippedListed members that could not be imported; SkippedCount counts them all.
 	Skipped      []SkippedProfile `json:"skipped,omitempty"`
 	SkippedCount int              `json:"skippedCount,omitempty"`
@@ -306,17 +309,57 @@ func streamHosts(stream *conf.StreamConfig) []string {
 	return slices.DeleteFunc(hosts, func(host string) bool { return strings.TrimSpace(host) == "" })
 }
 
+const (
+	// PolicyGroupImportDisabled is the default F7 capability level (select-only).
+	PolicyGroupImportDisabled = 0
+	// PolicyGroupImportV1 enables parsing supported Clash fallback/url-test groups into
+	// provider-local elarniGroups DTOs behind explicit trusted caller admission (Plan §3.7).
+	PolicyGroupImportV1 = 1
+)
+
+var (
+	// ErrUnsupportedPolicyGroupImport indicates an unknown or out-of-range F7 capability version.
+	ErrUnsupportedPolicyGroupImport = errors.New("unsupported policyGroupImportVersion")
+	// ErrClashCustomProbeURLRequiresConsent indicates a Clash url-test/fallback group specified
+	// a custom probe url without explicit caller consent to substitute approved built-in checks.
+	ErrClashCustomProbeURLRequiresConsent = errors.New("clash_probe_url_consent_required: Clash group custom probe url requires explicit substitution consent")
+	// ErrInvalidElarniGroups indicates invalid, unsupported, or capability-gated elarniGroups.
+	ErrInvalidElarniGroups = errors.New("invalid or unsupported elarniGroups")
+)
+
+// ClientImportOptions carries trusted host-supplied import capabilities and consent flags (F7).
+// These values must never be populated from untrusted YAML, JSON, HTTP headers, or provider directives.
+type ClientImportOptions struct {
+	PolicyGroupImportVersion      int
+	AllowBuiltinProbeSubstitution bool
+}
+
+func (o ClientImportOptions) validate() error {
+	if o.PolicyGroupImportVersion != PolicyGroupImportDisabled && o.PolicyGroupImportVersion != PolicyGroupImportV1 {
+		return fmt.Errorf("%w: %d", ErrUnsupportedPolicyGroupImport, o.PolicyGroupImportVersion)
+	}
+	return nil
+}
+
 // ImportClientProfiles imports every member of a feed it can and reports the rest in Skipped:
 // one unsupported line used to cost the user every server of the subscription. A feed with
 // nothing left to import fails with its first member's error; one Xray object, one WireGuard
 // configuration and a Clash file's structure still stand or fall as a whole.
 func ImportClientProfiles(text string) (*ClientImport, error) {
+	return ImportClientProfilesWithOptions(text, ClientImportOptions{})
+}
+
+// ImportClientProfilesWithOptions runs ImportClientProfiles with trusted caller-supplied F7 options.
+func ImportClientProfilesWithOptions(text string, opts ClientImportOptions) (*ClientImport, error) {
+	if err := opts.validate(); err != nil {
+		return nil, err
+	}
 	input, err := NormalizeClientInput(text)
 	if err != nil {
 		return nil, err
 	}
 	text = input.Text
-	result, err := importClientProfiles(text)
+	result, err := importClientProfilesWithOptions(text, opts)
 	if err == nil {
 		for index, profile := range result.Profiles {
 			result.SystemResolverDNS = result.SystemResolverDNS || systemResolverDNS(profile.Config)
@@ -357,7 +400,15 @@ const maxNotices = 5
 // provider's messages (see noticeOutbounds) leave Profiles for Notices; a feed served from this
 // device or a documentation address (a test or lab feed) lists real servers there.
 func ImportFeedProfiles(text, sourceURL string) (*ClientImport, error) {
-	result, err := ImportClientProfiles(text)
+	return ImportFeedProfilesWithOptions(text, sourceURL, ClientImportOptions{})
+}
+
+// ImportFeedProfilesWithOptions runs ImportFeedProfiles with trusted caller-supplied F7 options.
+func ImportFeedProfilesWithOptions(text, sourceURL string, opts ClientImportOptions) (*ClientImport, error) {
+	if err := opts.validate(); err != nil {
+		return nil, err
+	}
+	result, err := ImportClientProfilesWithOptions(text, opts)
 	if err != nil {
 		return result, err
 	}
@@ -425,7 +476,7 @@ const (
 	maxImportRecords    = 4096
 )
 
-func importClientProfiles(text string) (*ClientImport, error) {
+func importClientProfilesWithOptions(text string, opts ClientImportOptions) (*ClientImport, error) {
 	if len(text) > 4*1024*1024 {
 		return nil, fmt.Errorf("profile input exceeds 4 MiB")
 	}
@@ -475,11 +526,15 @@ func importClientProfiles(text string) (*ClientImport, error) {
 			if name == "" {
 				_ = json.Unmarshal(root["name"], &name)
 			}
+			hasPolicyGroupInput := rawJSONMentionsElarniGroupsOrCapabilities(raw)
 			if _, ok := root["protocol"]; ok {
 				raw, _ = json.Marshal(map[string]any{"outbounds": []json.RawMessage{raw}})
 			}
-			notice, err := checkClientProfile(raw)
+			notice, err := checkClientProfileWithOptions(raw, opts)
 			if err != nil {
+				if errors.Is(err, ErrInvalidElarniGroups) || errors.Is(err, ErrUnsupportedPolicyGroupImport) || hasPolicyGroupInput {
+					return nil, err
+				}
 				unencrypted := errors.Is(err, ErrUnencryptedServer)
 				err := fmt.Errorf("profile %d has invalid or unsupported outbound settings", index+1)
 				if unencrypted {
@@ -499,7 +554,7 @@ func importClientProfiles(text string) (*ClientImport, error) {
 			}
 		}
 	} else if hasTopLevelClashProxiesKey(text) {
-		return importClashProfiles(text)
+		return importClashProfilesWithOptions(text, opts)
 	} else {
 		processed := 0
 		for index, line := range strings.Split(text, "\n") {
@@ -599,7 +654,14 @@ func validateClientProfile(raw json.RawMessage) error {
 // checkClientProfile validates a profile as validateClientProfile does and reports, from the same
 // decode, whether it is a provider's message (noticeOutbounds).
 func checkClientProfile(raw json.RawMessage) (notice bool, err error) {
-	if err := validateImportClientPolicy(raw); err != nil {
+	return checkClientProfileWithOptions(raw, ClientImportOptions{})
+}
+
+func checkClientProfileWithOptions(raw json.RawMessage, opts ClientImportOptions) (notice bool, err error) {
+	if err := opts.validate(); err != nil {
+		return false, err
+	}
+	if err := validateImportClientPolicyWithOptions(raw, opts); err != nil {
 		return false, err
 	}
 	var config conf.Config
@@ -632,7 +694,7 @@ func checkClientProfile(raw json.RawMessage) (notice bool, err error) {
 // ValidateClientFileAccess guards runtime startup, probe, and reload before Xray
 // configuration building can execute untrusted settings or open local files.
 func ValidateClientFileAccess(raw []byte) error {
-	value, err := decodeStrictJSON(raw)
+	value, err := DecodeStrictJSONNumbers(raw)
 	if err != nil {
 		return err
 	}
@@ -645,12 +707,23 @@ func ValidateClientFileAccess(raw []byte) error {
 // validateImportClientPolicy validates untrusted raw profiles at import time before
 // elarni-domain discards provider inbounds and rewrites WireGuard noKernelTun and observatory wildcards.
 func validateImportClientPolicy(raw []byte) error {
-	value, err := decodeStrictJSON(raw)
+	return validateImportClientPolicyWithOptions(raw, ClientImportOptions{})
+}
+
+func validateImportClientPolicyWithOptions(raw []byte, opts ClientImportOptions) error {
+	if err := opts.validate(); err != nil {
+		return err
+	}
+	value, err := DecodeStrictJSONNumbers(raw)
 	if err != nil {
+		if rawJSONMentionsElarniGroupsOrCapabilities(raw) {
+			return fmt.Errorf("%w: duplicate or malformed JSON", ErrInvalidElarniGroups)
+		}
 		return err
 	}
 	return validateClientPolicy(value, "", clientPolicyOptions{
-		ignoreTopLevelInbounds: true,
+		ignoreTopLevelInbounds:   true,
+		policyGroupImportVersion: opts.PolicyGroupImportVersion,
 	})
 }
 

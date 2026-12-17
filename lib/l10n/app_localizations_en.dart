@@ -5265,4 +5265,686 @@ class AppLocalizationsEn extends AppLocalizations {
     );
     return '$_temp0';
   }
+
+  @override
+  String get policyDefaultProxy => 'Default proxy';
+
+  @override
+  String get policyTargetServer => 'Server';
+
+  @override
+  String get policyTargetServerGroup => 'Server group';
+
+  @override
+  String get policyServerGroups => 'Server groups';
+
+  @override
+  String get policyStrategySelect => 'Manual selection';
+
+  @override
+  String get policyStrategyFallback => 'Ordered fallback';
+
+  @override
+  String get policyStrategyUrlTest => 'Fastest available';
+
+  @override
+  String get policyActiveServer => 'Active server';
+
+  @override
+  String get policyNoAvailableServers => 'No available servers';
+
+  @override
+  String get policyTrafficIsBlocked => 'Traffic is blocked';
+
+  @override
+  String get policyChooseReplacement => 'Choose a replacement';
+
+  @override
+  String get policyUsingPreviousConfiguration => 'Using previous configuration';
+
+  @override
+  String get policyConfirmServerChange => 'Confirm server change';
+
+  @override
+  String get policyManageGroups => 'Manage server groups';
+
+  @override
+  String get policyNewGroup => 'New server group';
+
+  @override
+  String get policyEditGroup => 'Edit server group';
+
+  @override
+  String get policyGroupName => 'Group name';
+
+  @override
+  String get policyGroupNameHint => 'Media, Office, …';
+
+  @override
+  String get policyGroupNameInvalid =>
+      'Enter a group name up to 128 UTF-8 bytes without control characters.';
+
+  @override
+  String policyGroupNameBytes(int used, int limit) {
+    return '$used / $limit bytes';
+  }
+
+  @override
+  String get policyGroupStrategy => 'Selection strategy';
+
+  @override
+  String get policyGroupMembers => 'Servers';
+
+  @override
+  String get policyGroupAddServer => 'Add server';
+
+  @override
+  String get policyGroupEmptyError =>
+      'Add at least one eligible server to the group.';
+
+  @override
+  String get policyGroupNeedsSelection =>
+      'Choose an active server for manual selection.';
+
+  @override
+  String get policyGroupLastMemberWarning =>
+      'A group must keep at least one server. Delete the group instead if you no longer need it.';
+
+  @override
+  String policyGroupLinkedProfiles(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Used by $count routing profiles',
+      one: 'Used by 1 routing profile',
+      zero: 'Not used by any routing profile',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String policyGroupMemberCount(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count servers',
+      one: '1 server',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String policyGroupBlockedBanner(String name) {
+    return '$name has no available servers. Traffic is blocked.';
+  }
+
+  @override
+  String get policyGroupNoneYet =>
+      'No server groups yet. Create one to share manual selection, fallback, or latency switching across profiles.';
+
+  @override
+  String get policyPickServer => 'Choose a server';
+
+  @override
+  String get policyEmptyCatalog =>
+      'No servers in your catalog yet. Add a subscription or server first.';
+
+  @override
+  String get policyNoMatchingServers => 'No matching servers.';
+
+  @override
+  String get policyServerDisabledChained =>
+      'Unavailable: chained server (dialer proxy, ECH sockopt, or split-HTTP download proxy).';
+
+  @override
+  String get policyServerDisabledAmbiguous =>
+      'Unavailable: multi-outbound or balancer profile cannot be targeted directly.';
+
+  @override
+  String get policyServerDisabledHidden => 'Unavailable: hidden server.';
+
+  @override
+  String get policyServerDisabledIneligible =>
+      'Unavailable: unsupported server type for per-rule routing.';
+
+  @override
+  String get policyServerDisabledIdentityChanged =>
+      'Unavailable: server identity changed and needs confirmation.';
+
+  @override
+  String get policyServerAlreadyInGroup => 'Already in this group.';
+
+  @override
+  String get policyAddCustomRule => 'Add custom rule';
+
+  @override
+  String get policyEditCustomRule => 'Edit custom rule';
+
+  @override
+  String get policyCustomRuleTitle => 'Custom rule';
+
+  @override
+  String get policyCustomRuleMatchersHint =>
+      'Domains, geosite:…, IPs, CIDRs, or geoip:…';
+
+  @override
+  String get policyCustomRuleNeedsMatcher =>
+      'Add at least one valid domain, geosite, IP, CIDR, or geoip rule.';
+
+  @override
+  String get policyDestination => 'Destination';
+
+  @override
+  String get policyChangeDestination => 'Change destination';
+
+  @override
+  String get policyRedo => 'Redo';
+
+  @override
+  String policyPendingChanges(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count unsaved changes',
+      one: '1 unsaved change',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String policyChangeCustomAdded(String target) {
+    return 'Custom rule → $target';
+  }
+
+  @override
+  String policyChangeCustomRemoved(String target) {
+    return 'Custom rule ($target)';
+  }
+
+  @override
+  String policyChangeTargetChanged(String rule, String from, String to) {
+    return '$rule: $from → $to';
+  }
+
+  @override
+  String get policyChangeRuleOrder => 'Rule order changed';
+
+  @override
+  String get policyReasonMissing => 'Server missing';
+
+  @override
+  String get policyReasonIdentityChanged => 'Server identity changed';
+
+  @override
+  String get policyReasonUnsupportedChain => 'Unsupported chained server';
+
+  @override
+  String get policyReasonExcluded => 'Excluded server';
+
+  @override
+  String get policyTargetMissingServer => 'Missing server';
+
+  @override
+  String get policyTargetMissingGroup => 'Missing server group';
+
+  @override
+  String get policyRepairTitle => 'Repair routing targets';
+
+  @override
+  String get policyRepairAction => 'Repair';
+
+  @override
+  String policyRepairSummary(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count targets need attention',
+      one: '1 target needs attention',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get policyRepairKeepBlocked => 'Block matching traffic';
+
+  @override
+  String policyRepairConfirmCandidate(String name) {
+    return 'Confirm server change to $name';
+  }
+
+  @override
+  String get policyRepairNoPending => 'All routing targets are valid.';
+
+  @override
+  String get policyImpactTitle => 'Affected routing rules';
+
+  @override
+  String get policyImpactSummary =>
+      'This change affects saved routing rules or server groups.';
+
+  @override
+  String policyImpactAffectedProfiles(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count routing profiles affected',
+      one: '1 routing profile affected',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String policyImpactAffectedGroups(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count server groups affected',
+      one: '1 server group affected',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String policyImpactGroupContinues(String name) {
+    return '$name: continues with remaining servers';
+  }
+
+  @override
+  String policyImpactGroupSelectedLost(String name) {
+    return '$name: active server lost (traffic will be blocked until repaired)';
+  }
+
+  @override
+  String policyImpactGroupEmpty(String name) {
+    return '$name: becomes empty (traffic will be blocked until repaired)';
+  }
+
+  @override
+  String policyImpactProfileLine(String name, int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count rules',
+      one: '1 rule',
+    );
+    return '$name ($_temp0)';
+  }
+
+  @override
+  String get policyImpactChooseResolution =>
+      'Choose what should happen to affected rules:';
+
+  @override
+  String get policyImpactResolutionBlock => 'Block matching traffic';
+
+  @override
+  String get policyImpactResolutionReplace => 'Choose a replacement';
+
+  @override
+  String policyImpactReplacementSelected(String name) {
+    return 'Replacement: $name';
+  }
+
+  @override
+  String get policyExportConsentTitle => 'Export portable routing profile';
+
+  @override
+  String get policyExportConsentIntro =>
+      'Public export removes local servers, server groups, labels, and private metadata. The saved profile is not changed.';
+
+  @override
+  String policyExportDowngradeServers(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count fixed server rules will become Block.',
+      one: '1 fixed server rule will become Block.',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String policyExportDowngradeGroups(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count server group rules will become Block.',
+      one: '1 server group rule will become Block.',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String policyExportDowngradeUnavailable(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count unavailable rules will become Block.',
+      one: '1 unavailable rule will become Block.',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String policyExportDowngradeManaged(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count downloaded list rules',
+      one: '1 downloaded list rule',
+    );
+    return 'Includes $_temp0.';
+  }
+
+  @override
+  String get policyExportAcceptLoss =>
+      'I understand that local server and group rules will be exported as Block.';
+
+  @override
+  String policyExportAcceptSnapshot(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          'Include a static snapshot of $count downloaded lists in the exported profile.',
+      one:
+          'Include a static snapshot of 1 downloaded list in the exported profile.',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get policyExportContinue => 'Export';
+
+  @override
+  String policyResetPreviewDetails(String name, int custom, int managed) {
+    String _temp0 = intl.Intl.pluralLogic(
+      custom,
+      locale: localeName,
+      other: '$custom custom rules',
+      one: '1 custom rule',
+      zero: 'no custom rules',
+    );
+    String _temp1 = intl.Intl.pluralLogic(
+      managed,
+      locale: localeName,
+      other: '$managed local list bindings',
+      one: '1 local list binding',
+      zero: 'no local list bindings',
+    );
+    return 'Resetting $name discards $_temp0 and $_temp1.';
+  }
+
+  @override
+  String get policyRawEditNotice =>
+      'Raw JSON edits apply to the portable Happ profile only. Local server and group rules stay separate.';
+
+  @override
+  String get policyRawEditDiscardTitle => 'Discard local routing rules?';
+
+  @override
+  String policyRawEditDiscardBody(String name) {
+    return 'These JSON changes conflict with local server or group rules on $name. Save anyway and discard the local rules?';
+  }
+
+  @override
+  String get policyRawEditDiscardAction => 'Discard local rules';
+
+  @override
+  String get policyReload => 'Reload';
+
+  @override
+  String get policyErrorBudgetExceeded =>
+      'Routing policy limit exceeded. Reduce the number of groups, servers, or rules and try again.';
+
+  @override
+  String get policyErrorRevisionConflict =>
+      'The routing configuration changed elsewhere. Reload to get the latest version before saving.';
+
+  @override
+  String get policyErrorDnsConflict =>
+      'Selected server transport is incompatible with the profile\'s UDP-only DNS resolver. Configure a DoH or TCP resolver first.';
+
+  @override
+  String get policyErrorGroupInUse =>
+      'This server group is still used by routing rules. Choose a replacement or block those rules before deleting.';
+
+  @override
+  String get policyErrorExportNotRepresentable =>
+      'This routing profile cannot be exported safely in portable Happ format without changing rule precedence or exposing private data.';
+
+  @override
+  String get policyErrorTargetChained =>
+      'Chained servers cannot be used as per-rule or group targets.';
+
+  @override
+  String get policyErrorTargetAmbiguous =>
+      'Ambiguous multi-outbound servers cannot be used as per-rule or group targets.';
+
+  @override
+  String get policyErrorReferenceMissing =>
+      'One or more referenced servers or groups are missing or hidden.';
+
+  @override
+  String get policyErrorIdentityChanged =>
+      'A referenced server changed identity and must be confirmed or replaced before saving.';
+
+  @override
+  String get policyErrorMemberUnavailable =>
+      'The selected group member is unavailable.';
+
+  @override
+  String get policyErrorStrategyUnsupported =>
+      'This group selection strategy is not supported.';
+
+  @override
+  String get policyErrorGroupCycle =>
+      'Server groups cannot reference each other in a cycle.';
+
+  @override
+  String get policyErrorAssetsMissing =>
+      'Required routing lists or geodata are missing. Refresh them and try again.';
+
+  @override
+  String get policyErrorRuntimeUnsupported =>
+      'This runtime version does not support the requested routing policy feature.';
+
+  @override
+  String get policyErrorAutoGroupImportDisabled =>
+      'Importing automatic Clash/Mihomo server groups (fallback or url-test) is disabled in this build.';
+
+  @override
+  String get policyErrorInvalid =>
+      'The routing policy or group settings are invalid. Check your entries and try again.';
+
+  @override
+  String get policyErrorSessionChanged =>
+      'The active tunnel session changed. Refresh and try again.';
+
+  @override
+  String connectionPolicyGroupExit(String group, String server) {
+    return '$group → $server';
+  }
+
+  @override
+  String connectionPolicyGroupBlocked(String group) {
+    return '$group · Blocked';
+  }
+
+  @override
+  String connectionPolicyServerBlocked(String server) {
+    return '$server · Blocked';
+  }
+
+  @override
+  String get policyConnectionHistoricalUnavailable =>
+      'Previous route (unavailable)';
+
+  @override
+  String get policyLiveSnapshotStale =>
+      'Live server group status may be out of date. Refresh before changing selections.';
+
+  @override
+  String get policyLiveSnapshotUnknown =>
+      'Live server group status is unavailable or unreadable. Live controls are disabled.';
+
+  @override
+  String get policyLiveUsingPreviousDetail =>
+      'Pending routing changes are not yet active in the running tunnel. Live group switching is paused until applied.';
+
+  @override
+  String get policyLivePreviewDisabled =>
+      'Previewing another profile. Live server group controls apply only to the assigned profile.';
+
+  @override
+  String get policyLiveCheckNow => 'Check now';
+
+  @override
+  String get policyLiveChecking => 'Checking…';
+
+  @override
+  String get policyLiveStateReady => 'Ready';
+
+  @override
+  String get policyLiveStateDegraded => 'Degraded';
+
+  @override
+  String get policyLiveStateChecking => 'Checking';
+
+  @override
+  String get policyLiveStateBlocked => 'Blocked';
+
+  @override
+  String get policyLiveStateInactive => 'Inactive';
+
+  @override
+  String get policyLiveStateUnknown => 'Unknown';
+
+  @override
+  String get policyMemberStateActive => 'Active';
+
+  @override
+  String get policyMemberStateAvailable => 'Available';
+
+  @override
+  String get policyMemberStateUnavailable => 'Unavailable';
+
+  @override
+  String policyLiveLatencyMs(int ms) {
+    return '$ms ms';
+  }
+
+  @override
+  String get policyRuleOriginBuiltin => 'Built-in';
+
+  @override
+  String get policyRuleOriginCustom => 'Custom';
+
+  @override
+  String get policyRuleOriginManaged => 'Managed list';
+
+  @override
+  String policyOverlapConflict(String rule) {
+    return 'Conflicts with earlier rule ($rule) using another destination.';
+  }
+
+  @override
+  String policyOverlapShadowed(String rule) {
+    return 'Partly or fully shadowed by earlier rule ($rule).';
+  }
+
+  @override
+  String policyOverlapDuplicate(String rule) {
+    return 'Duplicate of earlier rule ($rule) with the same destination.';
+  }
+
+  @override
+  String policyCheckAlsoMatches(String summary) {
+    return 'Also matches later rules: $summary';
+  }
+
+  @override
+  String get policyCheckPerAppOverlapBypass =>
+      'Apps with their own Per-App target stop at step 2 before site rules run.';
+
+  @override
+  String get policyCheckPerAppOverlapProxyOnly =>
+      'Listed apps with their own target stop at step 2; apps set to follow routing rules use this rule.';
+
+  @override
+  String get policyCheckSiteErrorKept =>
+      'Site rules could not be read, so only step 2 (Apps) could be evaluated.';
+
+  @override
+  String policyDnsPathFixed(String name, String address) {
+    return 'DNS: fixed address $address for $name.';
+  }
+
+  @override
+  String get policyDnsPathFake => 'DNS: answered locally by FakeDNS.';
+
+  @override
+  String policyDnsPathPinned(String target) {
+    return 'DNS: pinned through $target.';
+  }
+
+  @override
+  String get policyDnsPathPreliminary =>
+      'DNS: preliminary remote lookup before routing.';
+
+  @override
+  String get policyDnsPathBlocked => 'DNS: blocked by policy.';
+
+  @override
+  String policyDnsSystemSuppressed(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count System DNS domains suppressed for protected routing',
+      one: '1 System DNS domain suppressed for protected routing',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get policyDnsPreliminaryNote =>
+      'Some rules may trigger a preliminary remote DNS lookup.';
+
+  @override
+  String get directSourcesUserLabel => 'Your routing & app rules';
+
+  @override
+  String get directSourcesProfileOwnLabel =>
+      'Provider profile\'s own Direct routes';
+
+  @override
+  String get directSourcesPossibleLoopbackNote =>
+      'Includes possible indirect paths (such as profile loopback re-entry, unread lists, or alternate group choices).';
+
+  @override
+  String get directSourcesStandardTitle =>
+      'Direct traffic is allowed in Standard mode';
+
+  @override
+  String directSourcesStandardBody(String sources) {
+    return 'Going Direct: $sources. Standard mode keeps Direct routes working; Strict mode would block them.';
+  }
+
+  @override
+  String policyGroupBlockedShort(String name) {
+    return '$name · Traffic is blocked';
+  }
+
+  @override
+  String policyLiveActiveLabel(String server) {
+    return 'Active server: $server';
+  }
+
+  @override
+  String policyLiveSavedChoice(String server) {
+    return 'Saved choice: $server';
+  }
+
+  @override
+  String get policyLiveRefresh => 'Refresh';
 }

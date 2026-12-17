@@ -9,13 +9,19 @@ pub mod ffi;
 pub mod geodata;
 pub mod link_action;
 pub mod model;
+pub mod outbound_registry;
 pub mod parser;
 mod per_app;
+pub mod policy;
+pub mod policy_budget;
+pub mod policy_manifest;
+pub mod policy_references;
 pub mod profile;
 pub mod recovery;
 pub mod routing;
 pub mod routing_draft;
 pub mod routing_explain;
+pub mod routing_export;
 mod rule_sets;
 pub mod server_location;
 pub mod settings;
@@ -91,3 +97,9 @@ mod dns_editor_tests;
 
 #[cfg(test)]
 mod routing_draft_tests;
+
+#[cfg(test)]
+mod policy_tests;
+
+#[cfg(test)]
+mod outbound_registry_tests;

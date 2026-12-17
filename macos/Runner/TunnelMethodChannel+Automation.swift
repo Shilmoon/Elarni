@@ -180,6 +180,11 @@ extension TunnelMethodChannel {
       if requirePerAppTargetSync && runningTunnel { throw RunnerTunnelError.invalidState }; return
     }
     let active = commands.intent == .connected && [.connected, .reasserting].contains(status)
+    if active && policyRepairStatus.usingPreviousConfig && !requirePerAppTargetSync {
+      // Never replace a protected running tunnel configuration during background reconciliation
+      // while policy repair divergence remains active.
+      return
+    }
     if requirePerAppTargetSync && runningTunnel && !active {
       throw [.connected, .reasserting].contains(status) ? RunnerTunnelError.connectionIntentRequired : RunnerTunnelError.busy
     }
@@ -273,7 +278,8 @@ extension TunnelMethodChannel {
       // No answer is no refusal: the plan the provider runs tells.
       if adopted == nil, let runs = (try? await self.runtimeMetrics())?["configurationDigest"] as? String {
         if runs == digest { adopted = true }
-        else if runs == saved.map({ Data(SHA256.hash(data: $0)).base64EncodedString() }) { adopted = false }
+        else if runs == saved.map({ Data(SHA256.hash(data: $0)).base64EncodedString() })
+             || runs == self.runningPolicyPlanData.map(Self.planDigest) { adopted = false }
       }
       do {
         switch adopted {
@@ -460,12 +466,18 @@ extension TunnelMethodChannel {
     channel.invokeMethod("stateChanged", arguments: nil)
     if connection.status == .connected {
       self.bridgeRestartFailed = false
+      self.invalidateNegotiatedExtensionCapabilities()
+      Task { @MainActor [weak self] in
+        _ = try? await self?.readPolicyCapabilities()
+      }
     }
     // A stopped provider's core failover state is never valid for the next core; keep skipping
     // automation invalidation only while an intentional restart owns the lifecycle transition.
     if [.disconnected, .invalid].contains(connection.status) {
       self.coreFailover = nil
+      self.invalidateNegotiatedExtensionCapabilities()
       if self.providerRestartDepth == 0 {
+        self.clearLivePolicySessionState()
         self.invalidateAutomation()
       }
     }
@@ -896,7 +908,7 @@ extension TunnelMethodChannel {
     if CoreRestartBudget.bridgeLost(before) { throw AutomationFailure.providerFailure }
     guard before["resourceRecoveryRequired"] as? Bool != true else { throw AutomationFailure.quarantine }
     guard before["state"] as? String == "connected",
-          before["configurationDigest"] as? String == Data(SHA256.hash(data: context.plan)).base64EncodedString(),
+          providerMatchesPlan(before["configurationDigest"] as? String, plan: context.plan),
           let generation = before["generation"] as? UInt64,
           let instance = before["instanceID"] as? String, !instance.isEmpty else { throw AutomationFailure.providerFailure }
     // A core that moved to another server, which was not followed (yet), carries the probes through that

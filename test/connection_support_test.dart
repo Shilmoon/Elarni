@@ -1,5 +1,8 @@
+import 'dart:convert';
+
 import 'package:elarni/connection_support.dart';
 import 'package:elarni/desktop_catalog.dart';
+import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/strings.dart' show appLocale;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -347,5 +350,181 @@ void main() {
       ConnectionIssue.from(PlatformException(code: 'per_app_proxy_own_port', details: ['/Applications/Telegram.app/'])).description,
       startsWith('Telegram: адрес прокси'),
     );
+  });
+
+  group('policy error codes and redacted diagnostics/recordings', () {
+    test('Plan 3.8 policy error codes localize in EN and RU and stay allowlisted', () {
+      const codes = [
+        'policy_invalid',
+        'policy_reference_missing',
+        'policy_identity_changed',
+        'policy_target_chained',
+        'policy_target_ambiguous',
+        'policy_group_cycle',
+        'policy_group_empty',
+        'policy_group_in_use',
+        'policy_member_unavailable',
+        'policy_strategy_unsupported',
+        'policy_budget_exceeded',
+        'policy_assets_missing',
+        'policy_dns_conflict',
+        'policy_runtime_unsupported',
+        'policy_revision_conflict',
+        'policy_session_changed',
+        'routing_export_not_representable',
+      ];
+      for (final code in codes) {
+        expect(supportIssueCodes, contains(code), reason: code);
+        expect(supportIssueCode(code), code, reason: code);
+        appLocale = const Locale('en');
+        final en = ConnectionIssue.forCode(code).description;
+        expect(en, isNotEmpty, reason: code);
+        expect(listenerNotice(code), en, reason: code);
+        appLocale = const Locale('ru');
+        final ru = ConnectionIssue.forCode(code).description;
+        expect(ru, isNotEmpty, reason: code);
+        expect(ru, isNot(en), reason: code);
+      }
+    });
+
+    test('normal diagnostics and recording evidence strip credentials, URLs, labels, and forbidden target metadata', () async {
+      const sentinels = [
+        'SECRET_UUID_9911',
+        'SECRET_PBK_VALUE',
+        'https://user:pass@secret-provider.example.invalid/feed',
+        'vless://SECRET_UUID_9911@203.0.113.77:443?pbk=SECRET_PBK_VALUE',
+        'SECRET_GROUP_NAME',
+        'SECRET_SERVER_LABEL',
+        'secret.internal.corp',
+        '203.0.113.77',
+        'elarni-policy-client-deadbeef',
+        'SECRET_SESSION_TOKEN',
+      ];
+      final diag = connectionDiagnostics(
+        platform: 'windows',
+        state: 'connected',
+        provider: {
+          'uptimeSeconds': 42,
+          'rawUrl': sentinels[2],
+          'secret': sentinels[0],
+        },
+        automation: {
+          'enabled': true,
+          'policy': 'orderedFallback',
+          'status': 'healthy',
+          'serverLabel': sentinels[5],
+        },
+        issueCodes: [
+          'policy_member_unavailable',
+          'vless://SECRET_UUID_9911@203.0.113.77:443?pbk=SECRET_PBK_VALUE',
+        ],
+        policy: {
+          'snapshotState': 'active',
+          'diverged': false,
+          'groupCount': 1,
+          'pendingRepairCount': 0,
+          'session': sentinels[9],
+          'groups': [
+            {
+              'id': 'g-secret',
+              'name': sentinels[4],
+              'strategy': 'select',
+              'state': 'degraded',
+              'reason': 'probe_failed',
+              'outboundTag': sentinels[8],
+              'domain': sentinels[6],
+              'url': sentinels[2],
+              'members': [
+                {
+                  'id': 'm-secret',
+                  'label': sentinels[5],
+                  'state': 'active',
+                  'uri': sentinels[3],
+                  'address': sentinels[7],
+                },
+                {
+                  'id': 'm-down',
+                  'label': 'SECRET_BACKUP',
+                  'state': 'unavailable',
+                  'reason': sentinels[1],
+                },
+              ],
+            },
+          ],
+        },
+      );
+      final encoded = jsonEncode(diag);
+      for (final sentinel in sentinels) {
+        expect(encoded, isNot(contains(sentinel)), reason: 'leaked $sentinel');
+      }
+      final policy = diag['policy']! as Map<String, Object?>;
+      expect(policy['snapshotState'], 'active');
+      expect(policy['groupCount'], 1);
+      final group = (policy['groups']! as List).single as Map<String, Object?>;
+      expect(group, {
+        'strategy': 'select',
+        'state': 'degraded',
+        'memberCount': 2,
+        'availableCount': 1,
+        'reasonCode': 'probe_failed',
+      });
+      // Arbitrary non-allowlisted reason codes are stripped (recording/normal parity).
+      final arbitraryReason = redactedPolicyDiagnostics({
+        'snapshotState': 'active',
+        'groups': [
+          {
+            'strategy': 'fallback',
+            'state': 'blocked',
+            'reason': sentinels[3],
+            'members': const [],
+          },
+        ],
+      });
+      expect(jsonEncode(arbitraryReason), isNot(contains(sentinels[0])));
+      expect(
+        ((arbitraryReason['groups']! as List).single as Map).containsKey('reasonCode'),
+        isFalse,
+      );
+
+      // End-to-end DesktopProxy headless exportEvidence redaction check (normal + recording setting).
+      var saveCount = 0;
+      Map<String, Object?>? savedDoc;
+      final proxy = DesktopProxy(
+        corePath: 'unused',
+        domainPath: 'unused',
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'catalog': savedDoc, 'revision': 'r$saveCount'};
+          }
+          if (method == 'saveCatalog') {
+            savedDoc = Map<String, Object?>.from(payload['catalog']! as Map);
+            return {'revision': 'r${++saveCount}'};
+          }
+          return const <String, Object?>{};
+        },
+      );
+      addTearDown(proxy.dispose);
+      final evidence = await proxy.request('exportEvidence', {
+        'headless': true,
+        'issueCodes': ['policy_revision_conflict', sentinels[3]],
+      });
+      final evidenceJson = jsonEncode(evidence);
+      for (final sentinel in sentinels) {
+        expect(evidenceJson, isNot(contains(sentinel)), reason: 'exportEvidence leaked $sentinel');
+      }
+      expect(evidence['endpoint'], '[REDACTED]');
+      expect(evidence['recentIssues'], ['policy_revision_conflict', 'operation_failed']);
+
+      // checkPolicyGroup strictly rejects caller-supplied url or target payloads.
+      for (final forbidden in const ['url', 'target']) {
+        await expectLater(
+          proxy.request('checkPolicyGroup', {
+            'id': 'g1',
+            forbidden: 'https://probe.secret.invalid/test',
+          }),
+          throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'policy_invalid')),
+        );
+      }
+    });
   });
 }

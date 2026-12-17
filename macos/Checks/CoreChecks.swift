@@ -735,6 +735,261 @@ struct CoreChecks {
       try plan(settings: perApp.merging(["perAppTargets": ["/Applications/A.app/": "server:subscription.s.node.n"]]) { $1 }).validate()
     }
 
+    try check("TunnelPlan v2 enforces 64 KiB envelope, closed schema, digests, and iOS/desktop resource bounds") {
+      let digestHex = String(repeating: "a", count: 64)
+      let policyServer = TunnelPolicyRouting.Server(
+        slot: 0,
+        secretRef: "subscription.s1.node.n1",
+        preferredIP: "ipv6",
+        configDigest: digestHex
+      )
+      let policyGroup = TunnelPolicyRouting.Group(slot: 0, strategy: "select", members: [0], selected: 0)
+      let canonicalDigest = try TunnelPolicyRouting.canonicalCatalogDigest(
+        revision: 7,
+        primarySecretRef: "fixture.auth",
+        primaryRoutingDigest: digestHex,
+        failover: nil,
+        servers: [policyServer],
+        groups: [policyGroup]
+      )
+      let policyDict: [String: Any] = [
+        "version": 1,
+        "revision": 7,
+        "catalogDigest": canonicalDigest,
+        "servers": [
+          ["slot": 0, "secretRef": "subscription.s1.node.n1", "preferredIP": "ipv6", "configDigest": digestHex],
+        ],
+        "groups": [
+          ["slot": 0, "strategy": "select", "members": [0], "selected": 0],
+        ],
+      ]
+      let v2Base: [String: Any] = [
+        "schemaVersion": 2,
+        "outboundFormat": "xrayProfile",
+        "routingRevision": "route-model-\(digestHex).json",
+        "routingDigest": digestHex,
+        "policy": policyDict,
+      ]
+      let v2Plan = try plan(v2Base)
+      let v2Bytes = try JSONEncoder().encode(v2Plan)
+      // 64 KiB ceiling: exact 65_536 passes; 65_537 rejects.
+      let pad65536 = Data(repeating: 0x20, count: TunnelPlanEnvelope.maxPayloadBytes - v2Bytes.count)
+      let exact64KiB = v2Bytes + pad65536
+      try expect(exact64KiB.count == 65_536, "expected 65_536-byte payload")
+      let decodedExact = try TunnelPlanEnvelope(payload: exact64KiB, digest: Data(SHA256.hash(data: exact64KiB)))
+        .validatedPlan(budget: .ios)
+      try expect(decodedExact.schemaVersion == 2 && decodedExact.policy?.servers.count == 1, "65_536 v2 plan failed")
+      let over64KiB = exact64KiB + Data([0x20])
+      try expect(over64KiB.count == 65_537, "expected 65_537-byte payload")
+      try rejects {
+        _ = try TunnelPlanEnvelope(payload: over64KiB, digest: Data(SHA256.hash(data: over64KiB))).validatedPlan(budget: .ios)
+      }
+      // Finding #1: macOS connectionPlanSettings keys pass desktop schema validation while unknown keys reject,
+      // and iOS keeps strict TunnelRuntimeSettings-only keys.
+      do {
+        var macObj = try JSONSerialization.jsonObject(with: v2Bytes) as! [String: Any]
+        var macSettings = (macObj["settings"] as? [String: Any]) ?? ["schemaVersion": 1, "preferredIP": "ipv4"]
+        macSettings["disconnectOnSleep"] = false
+        macSettings["enforceRoutes"] = false
+        macSettings["includeAllNetworks"] = true
+        macSettings["onDemandEnabled"] = true
+        macSettings["socksPort"] = 10890
+        macObj["settings"] = macSettings
+        let macData = try JSONSerialization.data(withJSONObject: macObj, options: [.sortedKeys])
+        let validatedMac = try TunnelPlanEnvelope(payload: macData, digest: Data(SHA256.hash(data: macData)))
+          .validatedPlan(budget: .desktop)
+        try expect(validatedMac.schemaVersion == 2, "desktop v2 plan with connectionPlanSettings keys failed")
+        // iOS rejects desktop-only manager settings keys.
+        try rejects {
+          _ = try TunnelPlanEnvelope(payload: macData, digest: Data(SHA256.hash(data: macData))).validatedPlan(budget: .ios)
+        }
+        // Actual unknown settings key rejects on BOTH desktop and iOS.
+        macSettings["rogueSetting"] = true
+        macObj["settings"] = macSettings
+        let badMacData = try JSONSerialization.data(withJSONObject: macObj, options: [.sortedKeys])
+        try rejects {
+          _ = try TunnelPlanEnvelope(payload: badMacData, digest: Data(SHA256.hash(data: badMacData))).validatedPlan(budget: .desktop)
+        }
+      }
+      // Tampered digest, unknown schema, unknown top-level / nested fields, and inline secrets all reject.
+      try rejects { _ = try TunnelPlanEnvelope(payload: v2Bytes, digest: Data(repeating: 0, count: 32)).validatedPlan(budget: .ios) }
+      for badSchema: Any in [0, 3, "2", true] {
+        var mutated = try JSONSerialization.jsonObject(with: v2Bytes) as! [String: Any]
+        mutated["schemaVersion"] = badSchema
+        let data = try JSONSerialization.data(withJSONObject: mutated)
+        try rejects { _ = try TunnelPlanEnvelope(payload: data, digest: Data(SHA256.hash(data: data))).validatedPlan(budget: .ios) }
+      }
+      for unknownKey in ["unexpectedField", "routesV2", "credentials", "config"] {
+        var mutated = try JSONSerialization.jsonObject(with: v2Bytes) as! [String: Any]
+        mutated[unknownKey] = "forged"
+        let data = try JSONSerialization.data(withJSONObject: mutated)
+        try rejects { _ = try TunnelPlanEnvelope(payload: data, digest: Data(SHA256.hash(data: data))).validatedPlan(budget: .ios) }
+      }
+      do {
+        var mutated = try JSONSerialization.jsonObject(with: v2Bytes) as! [String: Any]
+        var pol = mutated["policy"] as! [String: Any]
+        var srvs = pol["servers"] as! [[String: Any]]
+        srvs[0]["password"] = "inline-secret"
+        pol["servers"] = srvs
+        mutated["policy"] = pol
+        let data = try JSONSerialization.data(withJSONObject: mutated)
+        try rejects { _ = try TunnelPlanEnvelope(payload: data, digest: Data(SHA256.hash(data: data))).validatedPlan(budget: .ios) }
+      }
+      // Finding #7: syntactically valid all-zero OR mutated stale catalogDigest MUST reject with staleDigest.
+      for badCatalogDigest in ["not-a-digest", String(repeating: "0", count: 64), String(repeating: "f", count: 64)] {
+        var pol = policyDict
+        pol["catalogDigest"] = badCatalogDigest
+        let stalePlan = try plan(v2Base.merging(["policy": pol]) { $1 })
+        let staleData = try JSONEncoder().encode(stalePlan)
+        do {
+          _ = try TunnelPlanEnvelope(payload: staleData, digest: Data(SHA256.hash(data: staleData))).validatedPlan(budget: .ios)
+          throw Failure(message: "stale catalogDigest \(badCatalogDigest) was unexpectedly accepted")
+        } catch TunnelPlanError.staleDigest {}
+      }
+      try expect(!v2Plan.adopts(v2Plan), "v2 plan must not adopt via v1 Recovery adoption")
+
+      // Finding #2: process-rule detection covers string, array, case-insensitive keys, and backup elarniRuleSets.
+      try expect(TunnelPlan.containsProcessRules(in: ["routing": ["rules": [["process": ["curl"]]]]]), "array process")
+      try expect(TunnelPlan.containsProcessRules(in: ["routing": ["rules": [["process": "curl"]]]]), "string process")
+      try expect(TunnelPlan.containsProcessRules(in: ["routing": ["rules": [["Process": "curl"]]]]), "case-folded process")
+      try expect(TunnelPlan.containsProcessRules(in: [
+        "elarniRuleSets": ["sets": [["routing": ["rules": [["PROCESS": ["foo"]]]]]]],
+      ]), "backup rule-set process")
+      try expect(!TunnelPlan.containsProcessRules(in: ["routing": ["rules": [["process": [String]()], ["process": ""]]]]), "empty process")
+
+      // Exact iOS active-policy resource bounds: 768 KiB ± 1 (786_432 pass / 786_433 reject),
+      // shared-storage dedup vs unshared copies, 1 MiB final config, 32 outbounds, 2 MiB route model, 8/4/4/24.
+      let ios = TunnelPolicyBudget.ios
+      try expect(ios.validateCombinedInputBytes(
+        primarySecretKey: "p", primarySecretBytes: 100_000,
+        primaryRouteModelKey: "m1", primaryRouteModelBytes: 400_000,
+        extraPolicyServers: [("s1", 286_432), ("s1", 286_432)], // shared secretRef counted once
+        backupModels: [("m1", 400_000, sharesStorageWithPrimary: true)]
+      ) == 786_432, "exact 786_432 iOS combined input budget failed")
+      try rejects {
+        _ = try ios.validateCombinedInputBytes(
+          primarySecretKey: "p", primarySecretBytes: 100_000,
+          primaryRouteModelKey: "m1", primaryRouteModelBytes: 400_000,
+          extraPolicyServers: [("s1", 286_433)]
+        )
+      }
+      // Same model NOT sharing storage is charged separately and exceeds 768 KiB.
+      try rejects {
+        _ = try ios.validateCombinedInputBytes(
+          primarySecretKey: "p", primarySecretBytes: 100_000,
+          primaryRouteModelKey: "m1", primaryRouteModelBytes: 400_000,
+          extraPolicyServers: [],
+          backupModels: [("m1", 400_000, sharesStorageWithPrimary: false)]
+        )
+      }
+      try ios.validateFinalConfig(configBytes: 1_048_576, outboundsCount: 32, additionalPhysicalEndpoints: 24)
+      try rejects { try ios.validateFinalConfig(configBytes: 1_048_577, outboundsCount: 32, additionalPhysicalEndpoints: 24) }
+      try rejects { try ios.validateFinalConfig(configBytes: 1_048_576, outboundsCount: 33, additionalPhysicalEndpoints: 24) }
+      try rejects { try ios.validateFinalConfig(configBytes: 1_048_576, outboundsCount: 32, additionalPhysicalEndpoints: 25) }
+      // 8 unique additional servers, 4 groups, 4 members/group pass; 9th server / 5th group / 5th member reject.
+      let eightServers = (0..<8).map { TunnelPolicyRouting.Server(slot: UInt32($0), secretRef: "s.\($0)") }
+      let fourGroups = (0..<4).map { TunnelPolicyRouting.Group(slot: UInt32($0), strategy: "fallback", members: [0, 1, 2, 3]) }
+      try TunnelPolicyRouting(version: 1, revision: 1, catalogDigest: digestHex, servers: eightServers, groups: fourGroups)
+        .validate(primarySecretRef: "primary", budget: .ios)
+      let nineServers = (0..<9).map { TunnelPolicyRouting.Server(slot: UInt32($0), secretRef: "s.\($0)") }
+      try rejects {
+        try TunnelPolicyRouting(version: 1, revision: 1, catalogDigest: digestHex, servers: nineServers, groups: [])
+          .validate(primarySecretRef: "primary", budget: .ios)
+      }
+      let fiveGroups = (0..<5).map { TunnelPolicyRouting.Group(slot: UInt32($0), strategy: "fallback", members: [0]) }
+      try rejects {
+        try TunnelPolicyRouting(version: 1, revision: 1, catalogDigest: digestHex, servers: eightServers, groups: fiveGroups)
+          .validate(primarySecretRef: "primary", budget: .ios)
+      }
+      let fiveMembers = [TunnelPolicyRouting.Group(slot: 0, strategy: "fallback", members: [0, 1, 2, 3, 4])]
+      try rejects {
+        try TunnelPolicyRouting(version: 1, revision: 1, catalogDigest: digestHex, servers: eightServers, groups: fiveMembers)
+          .validate(primarySecretRef: "primary", budget: .ios)
+      }
+
+      // Finding #6: Desktop limits align with Rust `policy_budget.rs` & Plan §2.2 (64 servers, 24 groups, 16 members, 256 endpoints).
+      let desktop = TunnelPolicyBudget.desktop
+      let servers33 = (0..<33).map { TunnelPolicyRouting.Server(slot: UInt32($0), secretRef: "ds.\($0)") }
+      let groups17 = (0..<17).map { TunnelPolicyRouting.Group(slot: UInt32($0), strategy: "fallback", members: [0]) }
+      try TunnelPolicyRouting(version: 1, revision: 1, catalogDigest: digestHex, servers: servers33, groups: groups17)
+        .validate(primarySecretRef: "primary", budget: desktop)
+      let servers64 = (0..<64).map { TunnelPolicyRouting.Server(slot: UInt32($0), secretRef: "ds.\($0)") }
+      let groups24 = (0..<24).map { TunnelPolicyRouting.Group(slot: UInt32($0), strategy: "fallback", members: Array(0..<16).map(UInt32.init)) }
+      try TunnelPolicyRouting(version: 1, revision: 1, catalogDigest: digestHex, servers: servers64, groups: groups24)
+        .validate(primarySecretRef: "primary", budget: desktop)
+      let servers65 = (0..<65).map { TunnelPolicyRouting.Server(slot: UInt32($0), secretRef: "ds.\($0)") }
+      try rejects {
+        try TunnelPolicyRouting(version: 1, revision: 1, catalogDigest: digestHex, servers: servers65, groups: [])
+          .validate(primarySecretRef: "primary", budget: desktop)
+      }
+      let groups25 = (0..<25).map { TunnelPolicyRouting.Group(slot: UInt32($0), strategy: "fallback", members: [0]) }
+      try rejects {
+        try TunnelPolicyRouting(version: 1, revision: 1, catalogDigest: digestHex, servers: servers64, groups: groups25)
+          .validate(primarySecretRef: "primary", budget: desktop)
+      }
+      let members17 = [TunnelPolicyRouting.Group(slot: 0, strategy: "fallback", members: Array(0..<17).map(UInt32.init))]
+      try rejects {
+        try TunnelPolicyRouting(version: 1, revision: 1, catalogDigest: digestHex, servers: servers64, groups: members17)
+          .validate(primarySecretRef: "primary", budget: desktop)
+      }
+      try desktop.validateFinalConfig(configBytes: 8 * 1024 * 1024, outboundsCount: 1_024, additionalPhysicalEndpoints: 256)
+      try rejects { try desktop.validateFinalConfig(configBytes: 8 * 1024 * 1024, outboundsCount: 1_024, additionalPhysicalEndpoints: 257) }
+    }
+
+    try check("host exclusions refuse subnet expansion and per-member preparation detects shared-IP changes") {
+      let validPlan = try plan()
+      // Never expand /32 or /128 endpoint exclusions into subnets; reject CIDRs in excludedEndpointAddresses.
+      try rejects { _ = try TunnelSettingsFactory.make(plan: validPlan, excludedEndpointAddresses: ["203.0.113.0/24"]) }
+      try rejects { _ = try TunnelSettingsFactory.make(plan: validPlan, excludedEndpointAddresses: ["2001:db8::/64"]) }
+      let settings = try TunnelSettingsFactory.make(
+        plan: validPlan,
+        excludedEndpointAddresses: ["203.0.113.10", "203.0.113.10", "2001:db8:0:0::1", "2001:db8::1"]
+      )
+      let v4HostExclusions = (settings.ipv4Settings?.excludedRoutes ?? []).filter { $0.destinationAddress == "203.0.113.10" }
+      let v6HostExclusions = (settings.ipv6Settings?.excludedRoutes ?? []).filter { $0.destinationAddress == "2001:db8::1" }
+      try expect(v4HostExclusions.count == 1 && v4HostExclusions[0].destinationSubnetMask == "255.255.255.255", "IPv4 /32 dedup failed")
+      try expect(v6HostExclusions.count == 1 && v6HostExclusions[0].destinationNetworkPrefixLength == 128, "IPv6 /128 dedup failed")
+
+      // Identical exclusion union ["203.0.113.10"], but member B transitions from failed -> prepared on the same IP.
+      let sharedA = EndpointPreparationOutcome(
+        addressPath: "/outbounds/0/settings/vnext/0/address", outboundTag: "proxy", host: "a.test", port: 443,
+        physical: true, ownerKind: "defaultPrimary", groupSlots: [], memberSlots: [],
+        status: "prepared", reason: nil, resolvedAddress: "203.0.113.10", pinned: false, domainStrategy: "AsIs", staticAddresses: nil
+      )
+      let memberBFailed = EndpointPreparationOutcome(
+        addressPath: "/outbounds/4/settings/vnext/0/address", outboundTag: "elarni-policy-g0-m1", host: "b.test", port: 443,
+        physical: true, ownerKind: "policyGroup", groupSlots: [0], memberSlots: [.init(group: 0, member: 1)],
+        status: "failed", reason: "dns", resolvedAddress: nil, pinned: false, domainStrategy: "AsIs", staticAddresses: nil
+      )
+      let memberBReadySameIP = EndpointPreparationOutcome(
+        addressPath: "/outbounds/4/settings/vnext/0/address", outboundTag: "elarni-policy-g0-m1", host: "b.test", port: 443,
+        physical: true, ownerKind: "policyGroup", groupSlots: [0], memberSlots: [.init(group: 0, member: 1)],
+        status: "prepared", reason: nil, resolvedAddress: "203.0.113.10", pinned: false, domainStrategy: "AsIs", staticAddresses: nil
+      )
+      let before = PreparedXray(
+        config: "{}", addresses: ["203.0.113.10"], memoryLimitBytes: 0, source: Data([1]),
+        preparationDigest: "aaa", pathOutcomes: [sharedA, memberBFailed], retryableOptionalPaths: [memberBFailed.addressPath]
+      )
+      let after = PreparedXray(
+        config: "{}", addresses: ["203.0.113.10"], memoryLimitBytes: 0, source: Data([2]),
+        preparationDigest: "bbb", pathOutcomes: [sharedA, memberBReadySameIP], retryableOptionalPaths: []
+      )
+      try expect(before.addresses == after.addresses, "exclusion union must be identical")
+      try expect(!before.preparationMatches(after), "shared-IP member availability change must not be treated as unchanged")
+      try expect(after.preparationMatches(after), "identical preparation must match")
+    }
+
+    try await checkEndpointRetryCoordinator()
+    passed += 1
+    try await checkIncrementalInputBudgetLoading()
+    passed += 1
+    try await checkLivePolicyControlAndStrictDecode()
+    passed += 1
+    try await checkV2AdoptionAndPathRetryFencing()
+    passed += 1
+    try await checkAtomicReloadCancellationAndPathMoveFencing()
+    passed += 1
+
     try check("a plan's failover servers are bounded and belong to a profile tunnel on tun2proxy") {
       let failover: [String: Any] = ["servers": ["fixture.backup"], "targets": ["https://probe.invalid/"]]
       let base: [String: Any] = ["outboundFormat": "xrayProfile", "failover": failover]
@@ -2820,6 +3075,942 @@ struct CoreChecks {
     await finish.fire()
     for task in [slow, next] { try await task.value }
     try expect(order == ["read", "round"], "automatic work did not follow the read before it: \(order)")
+  }
+
+  static func checkEndpointRetryCoordinator() async throws {
+    // 1. Default bounded backoff schedule: 30, 60, 120, 240, 300 (capped).
+    let defaultCoordinator = EndpointRetryCoordinator()
+    let schedule = (0..<7).map { defaultCoordinator.nextDelay(forAttempt: $0) }
+    try expect(schedule == [30, 60, 120, 240, 300, 300, 300], "unexpected F3 backoff schedule: \(schedule)")
+
+    // 2. Stable-network recovery without moving networks + defer release on thrown error (never wedges).
+    struct SyntheticRetryError: Error {}
+    let sleeps = Locked<[Double]>([])
+    let attempts = Locked<Int>(0)
+    let recovered = Signal()
+    let coordinator = EndpointRetryCoordinator(backoffSeconds: [0.005, 0.01, 0.02]) { delay in
+      sleeps.withValue { $0.append(delay) }
+      try await Task.sleep(for: .milliseconds(2))
+    }
+    let ctx = EndpointRetryCoordinator.Context(generation: 1, session: 0, planDigest: "dig1", pathToken: 10)
+    coordinator.arm(context: ctx, unresolvedPaths: ["/outbounds/4/settings/vnext/0/address"]) { received in
+      let count = attempts.withValue { $0 += 1; return $0 }
+      if count == 1 { return .stillUnresolved(received, ["/outbounds/4/settings/vnext/0/address"]) }
+      if count == 2 { throw SyntheticRetryError() } // Must release inFlight in defer and keep retrying!
+      await recovered.fire()
+      return .resolved
+    }
+    await recovered.wait()
+    for _ in 0..<20 where coordinator.isArmed || coordinator.isInFlight {
+      try await Task.sleep(for: .milliseconds(2))
+    }
+    try expect(attempts.snapshot == 3 && !coordinator.isArmed && !coordinator.isInFlight,
+               "F3 retry did not recover cleanly after thrown error (attempts=\(attempts.snapshot))")
+    try expect(sleeps.snapshot == [0.005, 0.01, 0.02], "F3 backoff steps mismatch: \(sleeps.snapshot)")
+
+    // 3. Stale completion across generation/path change is discarded and never disarms newer context.
+    let inFlightEntered = Signal(), releaseOld = Signal(), newResolved = Signal()
+    let seenGenerations = Locked<[UInt64]>([])
+    let staleCoordinator = EndpointRetryCoordinator(backoffSeconds: [0.002]) { _ in
+      try await Task.sleep(for: .milliseconds(1))
+    }
+    let oldCtx = EndpointRetryCoordinator.Context(generation: 1, session: 0, planDigest: "old", pathToken: 1)
+    let newCtx = EndpointRetryCoordinator.Context(generation: 2, session: 1, planDigest: "new", pathToken: 2)
+    staleCoordinator.arm(context: oldCtx, unresolvedPaths: ["/outbounds/5/settings/vnext/0/address"]) { received in
+      seenGenerations.withValue { $0.append(received.generation) }
+      await inFlightEntered.fire()
+      await releaseOld.wait()
+      return .resolved // Late completion from generation 1
+    }
+    await inFlightEntered.wait()
+    staleCoordinator.arm(context: newCtx, unresolvedPaths: ["/outbounds/6/settings/vnext/0/address"]) { received in
+      seenGenerations.withValue { $0.append(received.generation) }
+      await newResolved.fire()
+      return .resolved
+    }
+    await releaseOld.fire()
+    await newResolved.wait()
+    for _ in 0..<20 where staleCoordinator.isArmed || staleCoordinator.isInFlight {
+      try await Task.sleep(for: .milliseconds(2))
+    }
+    try expect(seenGenerations.snapshot.contains(2) && !staleCoordinator.isInFlight,
+               "stale generation completion interfered with newer F3 retry")
+
+    // 4. Finding #5: cancelAndWait joins in-flight retry callback before returning.
+    let entered = Signal(), release = Signal()
+    let order = Locked<[String]>([])
+    let drainCoord = EndpointRetryCoordinator(backoffSeconds: [0.001]) { _ in
+      try await Task.sleep(for: .milliseconds(1))
+    }
+    let drainCtx = EndpointRetryCoordinator.Context(generation: 9, session: 0, planDigest: "drain", pathToken: 1)
+    drainCoord.arm(context: drainCtx, unresolvedPaths: ["/outbounds/4/settings/vnext/0/address"]) { _ in
+      await entered.fire()
+      await release.wait()
+      order.withValue { $0.append("retry-finished") }
+      return .resolved
+    }
+    await entered.wait()
+    let stopper = Task {
+      await drainCoord.cancelAndWait()
+      order.withValue { $0.append("final-stop") }
+    }
+    try await Task.sleep(for: .milliseconds(10))
+    try expect(order.snapshot.isEmpty, "cancelAndWait returned before in-flight retry finished")
+    await release.fire()
+    await stopper.value
+    try expect(order.snapshot == ["retry-finished", "final-stop"], "shutdown did not join in-flight retry: \(order.snapshot)")
+    print("PASS F3 endpoint retry recovers on stable network, releases defer on error, discards stale completions, and joins shutdown")
+  }
+
+  /// Finding #8: Incremental input loading stops immediately when cumulative bytes exceed the 768 KiB iOS cap,
+  /// without reading remaining Keychain secrets or oversized route files.
+  static func checkIncrementalInputBudgetLoading() async throws {
+    final class CountingSecretStore: KeychainSecretStore, @unchecked Sendable {
+      let lock = NSLock()
+      let items: [String: Data]
+      var resolvedOrder: [String] = []
+      var foundOrder: [String] = []
+      init(items: [String: Data]) { self.items = items }
+      func resolve(secretRef: String, attempt: ProviderBoundaryAttempt) throws -> SecretValue {
+        lock.withLock { resolvedOrder.append(secretRef) }
+        guard let data = items[secretRef] else { throw KeychainError.invalidSecret }
+        return SecretValue(bytes: data)
+      }
+      func find(secretRef: String) -> SecretValue? {
+        lock.withLock { foundOrder.append(secretRef) }
+        return items[secretRef].map { SecretValue(bytes: $0) }
+      }
+    }
+
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("core-inc-budget-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let revDir = tmpDir.appendingPathComponent("Routing/Revisions", isDirectory: true)
+    try FileManager.default.createDirectory(at: revDir, withIntermediateDirectories: true)
+
+    let smallRM = Data("{\"version\":2,\"rules\":[]}".utf8)
+    let smallDig = SHA256.hash(data: smallRM).map { String(format: "%02x", $0) }.joined()
+    let smallName = "route-model-\(smallDig).json"
+    try smallRM.write(to: revDir.appendingPathComponent(smallName))
+
+    let servers: [TunnelPolicyRouting.Server] = [
+      .init(slot: 0, secretRef: "srv.p0"),
+      .init(slot: 1, secretRef: "srv.p1"),
+      .init(slot: 2, secretRef: "srv.p2"),
+    ]
+    let failover = TunnelFailover(servers: ["srv.b0"], targets: ["https://cp.cloudflare.com/generate_204"])
+    let catDig = try TunnelPolicyRouting.canonicalCatalogDigest(
+      revision: 1, primarySecretRef: "srv.primary", primaryRoutingDigest: smallDig,
+      failover: failover, servers: servers, groups: []
+    )
+    let v2Plan = TunnelPlan(
+      schemaVersion: 2, secretRef: "srv.primary", socksPort: 10890, mtu: 1500,
+      dnsServers: ["198.18.0.1"], controlledRoutes: [], staticHosts: [:],
+      outboundFormat: .xrayProfile, fallbackAction: .proxy,
+      routingRevision: smallName, routingDigest: smallDig, assetRevision: nil,
+      backend: .nativeTun2Proxy, settings: .defaults, failover: failover,
+      policy: TunnelPolicyRouting(version: 1, revision: 1, catalogDigest: catDig, servers: servers, groups: [])
+    )
+
+    // Primary (300 KiB) + srv.p0 (300 KiB) + srv.p1 (200 KiB -> 800 KiB > 768 KiB) MUST stop BEFORE reading srv.p2 or srv.b0!
+    let store = CountingSecretStore(items: [
+      "srv.primary": Data(repeating: 0x41, count: 300 * 1024),
+      "srv.p0": Data(repeating: 0x42, count: 300 * 1024),
+      "srv.p1": Data(repeating: 0x43, count: 200 * 1024),
+      "srv.p2": Data(repeating: 0x44, count: 10 * 1024),
+      "srv.b0": Data(repeating: 0x45, count: 10 * 1024),
+    ])
+    do {
+      _ = try await TunnelPlanInputLoader.load(
+        plan: v2Plan,
+        secretStore: store,
+        attempt: ProviderBoundaryEvidence.reset(),
+        budget: .ios,
+        routingContainer: { tmpDir }
+      )
+      throw Failure(message: "incremental loader did not reject combined input exceeding 768 KiB")
+    } catch TunnelPlanError.budgetExceeded("inputBytes") {}
+    let resolvedRefs = store.lock.withLock { store.resolvedOrder }
+    let foundRefs = store.lock.withLock { store.foundOrder }
+    try expect(resolvedRefs == ["srv.primary", "srv.p0", "srv.p1"],
+               "loader read past budget-exceeding secret: \(resolvedRefs)")
+    try expect(foundRefs.isEmpty, "loader read optional backups after required input budget overflow: \(foundRefs)")
+
+    // Oversized route model file (> 768 KiB) rejects via stat BEFORE reading even the primary Keychain secret!
+    let bigRM = Data(repeating: 0x20, count: 786_433)
+    let bigDig = SHA256.hash(data: bigRM).map { String(format: "%02x", $0) }.joined()
+    let bigName = "route-model-\(bigDig).json"
+    try bigRM.write(to: revDir.appendingPathComponent(bigName))
+    let bigCatDig = try TunnelPolicyRouting.canonicalCatalogDigest(
+      revision: 1, primarySecretRef: "srv.primary", primaryRoutingDigest: bigDig,
+      failover: nil, servers: [], groups: []
+    )
+    let bigRMPlan = TunnelPlan(
+      schemaVersion: 2, secretRef: "srv.primary", socksPort: 10890, mtu: 1500,
+      dnsServers: ["198.18.0.1"], controlledRoutes: [], staticHosts: [:],
+      outboundFormat: .xrayProfile, fallbackAction: .proxy,
+      routingRevision: bigName, routingDigest: bigDig, assetRevision: nil,
+      backend: .nativeTun2Proxy, settings: .defaults, failover: nil,
+      policy: TunnelPolicyRouting(version: 1, revision: 1, catalogDigest: bigCatDig, servers: [], groups: [])
+    )
+    let zeroReadStore = CountingSecretStore(items: ["srv.primary": Data(repeating: 0x41, count: 1024)])
+    do {
+      _ = try await TunnelPlanInputLoader.load(
+        plan: bigRMPlan,
+        secretStore: zeroReadStore,
+        attempt: ProviderBoundaryEvidence.reset(),
+        budget: .ios,
+        routingContainer: { tmpDir }
+      )
+      throw Failure(message: "oversized route model did not fail before keychain read")
+    } catch TunnelPlanError.budgetExceeded("inputBytes") {}
+    try expect(zeroReadStore.lock.withLock { zeroReadStore.resolvedOrder.isEmpty },
+               "keychain secret was read despite route model file already exceeding 768 KiB")
+    print("PASS incremental combined input loader enforces 768 KiB cap before reading remaining secrets")
+  }
+
+  static func checkLivePolicyControlAndStrictDecode() async throws {
+    // 1. Strict snapshot decode: valid ready/degraded/blocked + unknown version + malformed rejection.
+    let validObj: [String: Any] = [
+      "session": "sess-1",
+      "revision": 42,
+      "policySequence": 7,
+      "groups": [
+        [
+          "slot": 0, "generation": 3, "strategy": "select", "state": "ready", "active": 1,
+          "members": [
+            ["slot": 0, "state": "available", "latencyMs": 45, "sampleAgeMs": 1200],
+            ["slot": 1, "state": "active", "latencyMs": 18, "sampleAgeMs": 500],
+          ],
+        ],
+        [
+          "slot": 1, "generation": 1, "strategy": "fallback", "state": "blocked", "reason": "no_available_member",
+          "members": [["slot": 0, "state": "unavailable", "reason": "unresolved"]],
+        ],
+      ],
+    ]
+    let parsedProvider = try ProviderPolicySnapshot.parseStrict(validObj)
+    try expect(parsedProvider.session == "sess-1" && parsedProvider.revision == 42 && parsedProvider.groups.count == 2
+               && parsedProvider.groups[0].active == 1 && parsedProvider.groups[1].active == nil,
+               "valid strict policy snapshot failed to parse")
+    guard case .valid(let parsedHost) = PolicyLiveSnapshot.decode(validObj),
+          parsedHost.session == "sess-1", parsedHost.groups[0].active == 1 else {
+      throw Failure(message: "host strict decoder rejected valid live policy snapshot")
+    }
+    var unknownVersion = validObj; unknownVersion["version"] = 2
+    do {
+      _ = try ProviderPolicySnapshot.parseStrict(unknownVersion)
+      throw Failure(message: "unknown snapshot version was accepted")
+    } catch ProviderPolicyError.code("policy_runtime_unsupported") {}
+    if case .unknown(let code) = PolicyLiveSnapshot.decodeEnvelope(["schemaVersion": 2, "code": "ok", "snapshot": validObj]) {
+      try expect(code == "policy_runtime_unsupported", "unexpected unknown-version code: \(code)")
+    } else {
+      throw Failure(message: "host envelope decoder accepted schemaVersion 2")
+    }
+    let badSnapshots: [[String: Any]] = [
+      // Ready group whose chosen member is not "active"
+      ["session": "s", "revision": 1, "policySequence": 1, "groups": [
+        ["slot": 0, "generation": 1, "strategy": "select", "state": "ready", "active": 0,
+         "members": [["slot": 0, "state": "available"]]],
+      ]],
+      // Blocked group with an active member
+      ["session": "s", "revision": 1, "policySequence": 1, "groups": [
+        ["slot": 0, "generation": 1, "strategy": "select", "state": "blocked", "active": 0,
+         "members": [["slot": 0, "state": "active"]]],
+      ]],
+      // Out-of-bounds active member slot
+      ["session": "s", "revision": 1, "policySequence": 1, "groups": [
+        ["slot": 0, "generation": 1, "strategy": "select", "state": "ready", "active": 2,
+         "members": [["slot": 0, "state": "active"]]],
+      ]],
+      // Unknown extra key
+      ["session": "s", "revision": 1, "policySequence": 1, "groups": [], "extra": true],
+    ]
+    for bad in badSnapshots {
+      try rejects { _ = try ProviderPolicySnapshot.parseStrict(bad) }
+      guard case .unknown = PolicyLiveSnapshot.decode(bad) else {
+        throw Failure(message: "host decoder accepted malformed snapshot: \(bad)")
+      }
+    }
+
+    // 2. ProviderLivePolicyController: zero restart/bridge/settings, rejects url/target on checkPolicyGroup,
+    //    and rejects stale Go requestId replays after compensation before mutating the provider's running plan.
+    final class MockPolicyCore: XrayCore, @unchecked Sendable {
+      let state: Locked<(starts: Int, stops: Int, checks: Int, selects: Int, snap: ProviderPolicySnapshot, replayCache: [String: ProviderPolicySnapshot])>
+      init(initial: ProviderPolicySnapshot) {
+        self.state = Locked((0, 0, 0, 0, initial, [:]))
+      }
+      func prepare(plan: TunnelPlan, endpoint: inout SecretValue, servers: [String: SecretValue],
+                   inboundCredentials: InboundCredentials?, attempt: ProviderBoundaryAttempt) async throws -> PreparedXray {
+        PreparedXray(config: "", addresses: [], memoryLimitBytes: 0)
+      }
+      func start(_ prepared: PreparedXray, attempt: ProviderBoundaryAttempt) async throws { state.withValue { $0.starts += 1 } }
+      func stop() async throws { state.withValue { $0.stops += 1 } }
+      func runningState() async -> CoreRunningState { .running }
+      func metrics() async -> [String: UInt64] { [:] }
+      func passesTraffic(url: String, timeout: Int) async -> Bool { true }
+      func transfer(url: String, timeout: Int, idleMs: Int?) async -> String { "passed" }
+      func failover() async -> ProviderFailoverStatus? { nil }
+      func socketPathChanged() async -> Bool { false }
+      func moveOpenedConnections(shouldRun: @escaping @Sendable () -> Bool) async {}
+      #if DEBUG
+      func injectExit() {}
+      #endif
+      func policyCapabilities() async throws -> ProviderPolicyCapabilities {
+        ProviderPolicyCapabilities(manifest: 1, selection: 1, reload: 1, dns: 1, clashGroupImport: 0)
+      }
+      func readPolicyGroups() async throws -> ProviderPolicySnapshot { state.snapshot.snap }
+      func selectPolicyMember(session: String, revision: UInt64, expectedGroupGeneration: UInt64,
+                              requestID: String, groupSlot: Int, memberSlot: Int) async throws -> ProviderPolicySnapshot {
+        state.withValue { s in
+          // Mirror Go policy.go:1845: return cached replay BEFORE checking expectedGroupGeneration.
+          if let cached = s.replayCache[requestID] {
+            return cached
+          }
+          s.selects += 1
+          let updatedGroup = ProviderPolicyGroupSnapshot(
+            slot: 0, generation: expectedGroupGeneration + 1, strategy: "select", state: "ready",
+            active: memberSlot, reason: nil,
+            members: [
+              ProviderPolicyMemberSnapshot(slot: 0, state: memberSlot == 0 ? "active" : "available", reason: nil, latencyMs: 12, sampleAgeMs: 100),
+              ProviderPolicyMemberSnapshot(slot: 1, state: memberSlot == 1 ? "active" : "available", reason: nil, latencyMs: 18, sampleAgeMs: 100),
+            ]
+          )
+          s.snap = ProviderPolicySnapshot(session: session, revision: revision, policySequence: s.snap.policySequence + 1,
+                                          groups: [updatedGroup, s.snap.groups[1]])
+          s.replayCache[requestID] = s.snap
+          return s.snap
+        }
+      }
+      func checkPolicyGroup(session: String, revision: UInt64, expectedGroupGeneration: UInt64, groupSlot: Int) async throws -> ProviderPolicySnapshot {
+        state.withValue { $0.checks += 1; return $0.snap }
+      }
+      func readConnections(epoch: Int64, after: UInt64) async throws -> Data {
+        try JSONSerialization.data(withJSONObject: ["epoch": 1, "seq": 1, "connections": [["seq": 1, "policyRevision": 42, "policyGroupSlot": 0, "policyMemberSlot": 1, "policyRuleSlot": 0]]])
+      }
+    }
+    let mockCore = MockPolicyCore(initial: parsedProvider)
+    let selectedCallback = Locked<(group: Int, member: Int, calls: Int)>((-1, -1, 0))
+    let runningFlag = Locked(true)
+    let controller = ProviderLivePolicyController(
+      xray: mockCore,
+      isRunning: { runningFlag.snapshot },
+      onSelected: { g, m, _ in selectedCallback.withValue { $0 = (g, m, $0.calls + 1) } }
+    )
+    func call(_ payload: [String: Any]) async throws -> [String: Any] {
+      let data = try JSONSerialization.data(withJSONObject: payload)
+      guard let reply = await controller.tryHandle(data),
+            let obj = try JSONSerialization.jsonObject(with: reply) as? [String: Any] else {
+        throw Failure(message: "controller did not handle \(payload)")
+      }
+      return obj
+    }
+    let capsReply = try await call(["schemaVersion": 1, "operation": "policyCapabilities"])
+    try expect(capsReply["code"] as? String == "ok" && (capsReply["capabilities"] as? [String: Any])?["clashGroupImport"] as? Int == 0,
+               "unexpected policyCapabilities reply: \(capsReply)")
+    let selectReply = try await call([
+      "schemaVersion": 1, "operation": "selectPolicyMember", "session": "sess-1", "revision": 42,
+      "expectedGroupGeneration": 3, "requestId": "req-1", "group": 0, "member": 0,
+    ])
+    try expect(selectReply["code"] as? String == "ok" && selectedCallback.snapshot.group == 0 && selectedCallback.snapshot.member == 0 && selectedCallback.snapshot.calls == 1,
+               "live select failed")
+    try expect(mockCore.state.snapshot.starts == 0 && mockCore.state.snapshot.stops == 0 && mockCore.state.snapshot.selects == 1,
+               "live select restarted core")
+    // R2 Finding 2: A -> B ("req-comp", gen 4 -> 5), then compensation B -> A ("req-undo", gen 5 -> 6),
+    // then replaying "req-comp" (simulating host replay-cache clearing) hits Go's stale cached B snapshot.
+    // ProviderLivePolicyController MUST verify fresh native state, reject with policy_revision_conflict,
+    // and NEVER invoke onSelected to overwrite the running plan with B.
+    let compApply = try await call([
+      "schemaVersion": 1, "operation": "selectPolicyMember", "session": "sess-1", "revision": 42,
+      "expectedGroupGeneration": 4, "requestId": "req-comp", "group": 0, "member": 1,
+    ])
+    try expect(compApply["code"] as? String == "ok" && selectedCallback.snapshot.member == 1 && selectedCallback.snapshot.calls == 2,
+               "A -> B before compensation failed")
+    let compUndo = try await call([
+      "schemaVersion": 1, "operation": "selectPolicyMember", "session": "sess-1", "revision": 42,
+      "expectedGroupGeneration": 5, "requestId": "req-undo", "group": 0, "member": 0,
+    ])
+    try expect(compUndo["code"] as? String == "ok" && selectedCallback.snapshot.member == 0 && selectedCallback.snapshot.calls == 3,
+               "compensation B -> A failed")
+    let staleReplay = try await call([
+      "schemaVersion": 1, "operation": "selectPolicyMember", "session": "sess-1", "revision": 42,
+      "expectedGroupGeneration": 4, "requestId": "req-comp", "group": 0, "member": 1,
+    ])
+    try expect(staleReplay["code"] as? String == "error" && staleReplay["error"] as? String == "policy_revision_conflict",
+               "stale compensated Go replay was not rejected by ProviderLivePolicyController: \(staleReplay)")
+    try expect(selectedCallback.snapshot.member == 0 && selectedCallback.snapshot.calls == 3,
+               "stale compensated Go replay mutated provider running plan via onSelected")
+    // Current idempotent replay ("req-undo" still matching live A at gen 6) continues to succeed.
+    let validReplay = try await call([
+      "schemaVersion": 1, "operation": "selectPolicyMember", "session": "sess-1", "revision": 42,
+      "expectedGroupGeneration": 5, "requestId": "req-undo", "group": 0, "member": 0,
+    ])
+    try expect(validReplay["code"] as? String == "ok" && selectedCallback.snapshot.member == 0,
+               "valid current idempotent replay failed: \(validReplay)")
+    for forbidden in ["url", "target"] {
+      let badCheck = try await call([
+        "schemaVersion": 1, "operation": "checkPolicyGroup", "session": "sess-1", "revision": 42,
+        "expectedGroupGeneration": 1, "group": 1, forbidden: "https://evil.invalid/",
+      ])
+      try expect(badCheck["code"] as? String == "error" && badCheck["error"] as? String == "policy_invalid",
+                 "checkPolicyGroup accepted caller-supplied \(forbidden): \(badCheck)")
+    }
+    try expect(mockCore.state.snapshot.checks == 0, "rejected checkPolicyGroup reached core")
+    let okCheck = try await call([
+      "schemaVersion": 1, "operation": "checkPolicyGroup", "session": "sess-1", "revision": 42,
+      "expectedGroupGeneration": 1, "group": 1,
+    ])
+    try expect(okCheck["code"] as? String == "ok" && mockCore.state.snapshot.checks == 1, "valid checkPolicyGroup failed")
+    runningFlag.withValue { $0 = false }
+    let stoppedRead = try await call(["schemaVersion": 1, "operation": "readPolicyGroups"])
+    try expect(stoppedRead["error"] as? String == "policy_session_changed", "stopped read did not report policy_session_changed")
+
+    // 3. PolicySelectionReplayCache: logical-input keying, conflict, session isolation, compensated tombstones, 256 FIFO bound.
+    var replay = PolicySelectionReplayCache()
+    let k1 = PolicySelectionReplayCache.LogicalKey(session: "s1", expectedRevision: 10, expectedGroupGeneration: 1, groupID: "g1", memberID: "m1")
+    let k2 = PolicySelectionReplayCache.LogicalKey(session: "s1", expectedRevision: 10, expectedGroupGeneration: 1, groupID: "g1", memberID: "m2")
+    let kOtherSession = PolicySelectionReplayCache.LogicalKey(session: "s2", expectedRevision: 10, expectedGroupGeneration: 1, groupID: "g1", memberID: "m2")
+    replay.record(requestID: "req-a", key: k1, responseJSON: Data("{\"ok\":1}".utf8))
+    try expect(replay.lookup(requestID: "req-a", key: k1) == .hit(Data("{\"ok\":1}".utf8)), "replay hit failed")
+    try expect(replay.lookup(requestID: "req-a", key: k2) == .conflict, "replay conflict failed")
+    try expect(replay.lookup(requestID: "req-a", key: kOtherSession) == .miss, "different session falsely conflicted with old session")
+    replay.invalidate(requestID: "req-a", key: k1)
+    try expect(replay.lookup(requestID: "req-a", key: k1) == .compensated, "compensated tombstone did not fail closed")
+    try expect(replay.lookup(requestID: "req-a", key: k2) == .conflict, "compensated tombstone did not detect key mismatch")
+    try expect(replay.lookup(requestID: "req-a", key: kOtherSession) == .miss, "compensated tombstone leaked across sessions")
+    // Recording over a compensated tombstone in the same session must not revive it.
+    replay.record(requestID: "req-a", key: k1, responseJSON: Data("{\"ok\":2}".utf8))
+    try expect(replay.lookup(requestID: "req-a", key: k1) == .compensated, "record overwrote compensated tombstone")
+    for idx in 0..<260 {
+      let key = PolicySelectionReplayCache.LogicalKey(session: "s1", expectedRevision: 10, expectedGroupGeneration: UInt64(idx), groupID: "g1", memberID: "m1")
+      replay.record(requestID: "r-\(idx)", key: key, responseJSON: Data("\(idx)".utf8))
+    }
+    let firstKey = PolicySelectionReplayCache.LogicalKey(session: "s1", expectedRevision: 10, expectedGroupGeneration: 0, groupID: "g1", memberID: "m1")
+    let lastKey = PolicySelectionReplayCache.LogicalKey(session: "s1", expectedRevision: 10, expectedGroupGeneration: 259, groupID: "g1", memberID: "m1")
+    try expect(replay.lookup(requestID: "r-0", key: firstKey) == .miss && replay.lookup(requestID: "r-259", key: lastKey) == .hit(Data("259".utf8)),
+               "replay cache did not enforce 256 FIFO bound")
+    // Normal replay entries must not evict compensated tombstones.
+    try expect(replay.lookup(requestID: "req-a", key: k1) == .compensated, "normal replay traffic evicted compensated tombstone")
+    replay.syncSession("s2")
+    try expect(replay.lookup(requestID: "req-a", key: kOtherSession) == .miss, "session change did not reset tombstones")
+
+    // 3b. Stale replay snapshot guard: detects sequence/generation regression and requires fresh read without baseline.
+    let snapSeq11Gen2 = PolicyLiveSnapshot(
+      session: "s1", revision: 10, policySequence: 11,
+      groups: [PolicyLiveGroupStatus(slot: 0, generation: 2, strategy: "select", state: "ready", active: 1, reason: nil, members: [])]
+    )
+    let snapSeq12Gen3 = PolicyLiveSnapshot(
+      session: "s1", revision: 10, policySequence: 12,
+      groups: [PolicyLiveGroupStatus(slot: 0, generation: 3, strategy: "select", state: "ready", active: 0, reason: nil, members: [])]
+    )
+    let snapSeq10Gen1 = PolicyLiveSnapshot(
+      session: "s1", revision: 10, policySequence: 10,
+      groups: [PolicyLiveGroupStatus(slot: 0, generation: 1, strategy: "select", state: "ready", active: 0, reason: nil, members: [])]
+    )
+    try expect(PolicyLiveSnapshot.verifySelectResult(
+      snapSeq11Gen2, expectedSession: "s1", expectedRevision: 10, expectedGroupGeneration: 1,
+      groupSlot: 0, memberSlot: 1, previousSnapshot: snapSeq10Gen1
+    ) == .verified, "normal advancing select did not verify")
+    try expect(PolicyLiveSnapshot.verifySelectResult(
+      snapSeq11Gen2, expectedSession: "s1", expectedRevision: 10, expectedGroupGeneration: 1,
+      groupSlot: 0, memberSlot: 1, previousSnapshot: snapSeq12Gen3
+    ) == .stale, "regressed policySequence replay was not rejected as stale")
+    try expect(PolicyLiveSnapshot.verifySelectResult(
+      snapSeq11Gen2, expectedSession: "s1", expectedRevision: 10, expectedGroupGeneration: 1,
+      groupSlot: 0, memberSlot: 1, previousSnapshot: nil
+    ) == .needsFreshRead, "select without prior baseline did not demand fresh readPolicyGroups")
+    try expect(!PolicyLiveSnapshot.confirmFreshSelect(
+      fresh: snapSeq12Gen3, committed: snapSeq11Gen2, groupSlot: 0, memberSlot: 1
+    ), "fresh readPolicyGroups disagreement did not fail closed")
+    try expect(PolicyLiveSnapshot.confirmFreshSelect(
+      fresh: snapSeq11Gen2, committed: snapSeq11Gen2, groupSlot: 0, memberSlot: 1
+    ), "matching fresh readPolicyGroups did not confirm")
+
+    // 4. PolicyRevisionHistory: immutable dispatch-time labels, never falls back to newer revision, 64 FIFO eviction.
+    var history = PolicyRevisionHistory()
+    let rev1 = PolicyRevisionMapping(
+      policyRevision: 1,
+      groupsBySlot: [0: PolicyRevisionMapping.GroupMapping(
+        slot: 0, groupID: "g1", name: "Old Group", strategy: "select",
+        membersBySlot: [0: PolicyRevisionMapping.MemberMapping(slot: 0, memberID: "m1", subscriptionID: "s1", nodeID: "n1", serverLabel: "Old Exit")]
+      )],
+      serversBySlot: [:],
+      rulesBySlot: [0: PolicyRevisionMapping.RuleMapping(slot: 0, ruleID: "rule-old", label: "Old Rule")]
+    )
+    let rev1Overwrite = PolicyRevisionMapping(
+      policyRevision: 1,
+      groupsBySlot: [0: PolicyRevisionMapping.GroupMapping(
+        slot: 0, groupID: "g1", name: "Mutated Group", strategy: "select",
+        membersBySlot: [0: PolicyRevisionMapping.MemberMapping(slot: 0, memberID: "m1", subscriptionID: "s1", nodeID: "n1", serverLabel: "Mutated Exit")]
+      )],
+      serversBySlot: [:],
+      rulesBySlot: [0: PolicyRevisionMapping.RuleMapping(slot: 0, ruleID: "rule-mutated", label: "Mutated Rule")]
+    )
+    let rev2 = PolicyRevisionMapping(
+      policyRevision: 2,
+      groupsBySlot: [0: PolicyRevisionMapping.GroupMapping(
+        slot: 0, groupID: "g1", name: "New Group", strategy: "select",
+        membersBySlot: [0: PolicyRevisionMapping.MemberMapping(slot: 0, memberID: "m1", subscriptionID: "s1", nodeID: "n1", serverLabel: "New Exit")]
+      )],
+      serversBySlot: [:],
+      rulesBySlot: [0: PolicyRevisionMapping.RuleMapping(slot: 0, ruleID: "rule-new", label: "New Rule")]
+    )
+    history.record(rev1)
+    history.record(rev1Overwrite) // Must NOT overwrite immutable revision 1.
+    history.record(rev2)
+    let enriched = history.enrichConnections([
+      "epoch": 1, "seq": 2,
+      "connections": [
+        ["seq": 1, "policyRevision": 1, "policyGroupSlot": 0, "policyMemberSlot": 0, "policyRuleSlot": 0],
+        ["seq": 2, "policyRevision": 999, "policyGroupSlot": 0, "policyMemberSlot": 0, "policyRuleSlot": 0],
+      ],
+    ])
+    let entries = enriched["connections"] as? [[String: Any]] ?? []
+    try expect(entries.count == 2
+               && entries[0]["policyGroupName"] as? String == "Old Group"
+               && entries[0]["policyMemberLabel"] as? String == "Old Exit"
+               && entries[0]["policyRuleId"] as? String == "rule-old"
+               && entries[0]["policyLabelUnavailable"] == nil,
+               "historical revision 1 label was overwritten or lost: \(entries)")
+    try expect(entries[1]["policyLabelUnavailable"] as? Bool == true
+               && entries[1]["policyGroupName"] == nil,
+               "unknown revision fell back to newer catalog instead of marking unavailable: \(entries)")
+    for r in UInt64(3)...UInt64(70) {
+      history.record(PolicyRevisionMapping(policyRevision: r, groupsBySlot: [:], serversBySlot: [:], rulesBySlot: [:]))
+    }
+    try expect(history.mapping(for: 1) == nil && history.mapping(for: 70) != nil,
+               "revision history did not enforce 64 FIFO bound")
+    print("PASS live policy strict decode, provider control guards, replay cache, and immutable revision history")
+  }
+
+  static func checkV2AdoptionAndPathRetryFencing() async throws {
+    let failover = TunnelFailover(servers: ["srv.b"], targets: ["https://cp.cloudflare.com/generate_204"])
+    let failoverSwapped = TunnelFailover(servers: ["srv.a"], targets: ["https://cp.cloudflare.com/generate_204"])
+    let servers: [TunnelPolicyRouting.Server] = [.init(slot: 0, secretRef: "srv.p0"), .init(slot: 1, secretRef: "srv.p1")]
+    let gSel0: [TunnelPolicyRouting.Group] = [.init(slot: 0, strategy: "select", members: [0, 1], selected: 0)]
+    let gSel1: [TunnelPolicyRouting.Group] = [.init(slot: 0, strategy: "select", members: [0, 1], selected: 1)]
+    let gDiffMembers: [TunnelPolicyRouting.Group] = [.init(slot: 0, strategy: "select", members: [0], selected: 0)]
+    let rmDig = String(repeating: "a", count: 64)
+
+    func makeV2(primary: String, fo: TunnelFailover, rev: UInt64, groups: [TunnelPolicyRouting.Group]) throws -> TunnelPlan {
+      let dig = try TunnelPolicyRouting.canonicalCatalogDigest(
+        revision: rev, primarySecretRef: primary, primaryRoutingDigest: rmDig, failover: fo, servers: servers, groups: groups
+      )
+      return TunnelPlan(
+        schemaVersion: 2, secretRef: primary, socksPort: 10890, mtu: 1500, dnsServers: ["198.18.0.1"],
+        controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile, fallbackAction: .proxy,
+        routingRevision: "route-model-\(rmDig).json", routingDigest: rmDig, assetRevision: nil,
+        backend: .nativeTun2Proxy, settings: .defaults, failover: fo,
+        policy: TunnelPolicyRouting(version: 1, revision: rev, catalogDigest: dig, servers: servers, groups: groups)
+      )
+    }
+
+    let running = try makeV2(primary: "srv.a", fo: failover, rev: 10, groups: gSel0)
+    let adopted = try makeV2(primary: "srv.b", fo: failoverSwapped, rev: 11, groups: gSel1)
+    let olderRev = try makeV2(primary: "srv.b", fo: failoverSwapped, rev: 9, groups: gSel1)
+    let changedGroup = try makeV2(primary: "srv.b", fo: failoverSwapped, rev: 11, groups: gDiffMembers)
+
+    try expect(adopted.adopts(running), "v2 plan with same topology after live select failed to adopt")
+    try expect(!olderRev.adopts(running), "v2 plan with older policy revision was wrongly adopted")
+    try expect(!changedGroup.adopts(running), "v2 plan with changed group membership was wrongly adopted")
+
+    // Finding 1 pinning: live selection & adoption live-select preservation MUST recompute catalogDigest
+    // so subsequent plan.validate(budget:) and re-preparation never fail with staleDigest.
+    var liveSelected = running
+    let digestBeforeSelect = liveSelected.policy?.catalogDigest
+    try expect(liveSelected.applyLiveSelection(groupSlot: 0, memberSlot: 1), "applyLiveSelection returned false")
+    try expect(liveSelected.policy?.groups[0].selected == 1, "applyLiveSelection did not update selected slot")
+    try expect(liveSelected.policy?.catalogDigest != digestBeforeSelect, "applyLiveSelection did not recompute catalogDigest")
+    try liveSelected.validate(budget: .desktop)
+    var adoptedSameRev = try makeV2(primary: "srv.b", fo: failoverSwapped, rev: 10, groups: gSel0)
+    adoptedSameRev.preservingLiveSelections(from: liveSelected.policy)
+    try expect(adoptedSameRev.policy?.groups[0].selected == 1, "preservingLiveSelections did not carry live selection")
+    try adoptedSameRev.validate(budget: .desktop)
+    let runningData = try JSONEncoder().encode(running)
+    let sameTopoDifferentSelectData = try JSONEncoder().encode(try makeV2(primary: "srv.a", fo: failover, rev: 12, groups: gSel1))
+    let changedTopoData = try JSONEncoder().encode(try makeV2(primary: "srv.a", fo: failover, rev: 12, groups: gDiffMembers))
+    try expect(TunnelPlan.sameTopologyForLiveSelect(runningData, sameTopoDifferentSelectData),
+               "sameTopologyForLiveSelect rejected select-only revision bump")
+    try expect(!TunnelPlan.sameTopologyForLiveSelect(runningData, changedTopoData),
+               "sameTopologyForLiveSelect accepted changed group membership")
+
+    // ProviderAdoptionCoordinator fencing: succeeds beside live select, rejects after path move or path-retry configEpoch bump.
+    final class FailoverCore: XrayCore, @unchecked Sendable {
+      let activeRef: String
+      let enteredFailover = Signal()
+      let releaseFailover = Signal()
+      let pause: Bool
+      init(activeRef: String, pause: Bool = false) { self.activeRef = activeRef; self.pause = pause }
+      func prepare(plan: TunnelPlan, endpoint: inout SecretValue, servers: [String: SecretValue],
+                   inboundCredentials: InboundCredentials?, attempt: ProviderBoundaryAttempt) async throws -> PreparedXray {
+        PreparedXray(config: "", addresses: [], memoryLimitBytes: 0)
+      }
+      func start(_ prepared: PreparedXray, attempt: ProviderBoundaryAttempt) async throws {}
+      func stop() async throws {}
+      func runningState() async -> CoreRunningState { .running }
+      func metrics() async -> [String: UInt64] { [:] }
+      func passesTraffic(url: String, timeout: Int) async -> Bool { true }
+      func transfer(url: String, timeout: Int, idleMs: Int?) async -> String { "passed" }
+      func failover() async -> ProviderFailoverStatus? {
+        if pause {
+          await enteredFailover.fire()
+          await releaseFailover.wait()
+        }
+        return ProviderFailoverStatus(active: activeRef, switches: 1, exhausted: false, members: [])
+      }
+      func socketPathChanged() async -> Bool { false }
+      func moveOpenedConnections(shouldRun: @escaping @Sendable () -> Bool) async {}
+      #if DEBUG
+      func injectExit() {}
+      #endif
+    }
+
+    struct FenceState {
+      var plan: TunnelPlan
+      var digest = Data([1])
+      var coreStops: UInt64 = 0
+      var configEpoch: UInt64 = 1
+      var pathToken = ProviderPathTracker().token()
+      var pathMoved = false
+    }
+    let gen = ProviderLifecycleGeneration(rawValue: 1)
+    let preparedFailover = PreparedFailover(
+      compiled: ["balancer": "b", "members": [["tag": "m0"], ["tag": "m1", "server": 0]]],
+      config: ["outbounds": [["tag": "m0", "protocol": "vless"], ["tag": "m1", "protocol": "vless"]]],
+      selected: "srv.a", backups: ["srv.b"], targets: ["https://cp.cloudflare.com/generate_204"], transfers: []
+    )
+    let preparedCore = PreparedXray(
+      config: "{}", addresses: ["198.51.100.1"], memoryLimitBytes: 0,
+      failover: preparedFailover
+    )
+
+    // Case A: simultaneous live select (updates plan.policy.selected without changing configEpoch) -> adopts cleanly.
+    let stateA = Locked(FenceState(plan: running))
+    let coreA = FailoverCore(activeRef: "srv.b", pause: true)
+    let coordA = ProviderAdoptionCoordinator(xray: coreA, hooks: .init(
+      capture: {
+        let s = stateA.snapshot
+        return .init(generation: gen, plan: s.plan, core: preparedCore, digest: s.digest,
+                     coreStops: s.coreStops, configEpoch: s.configEpoch, pathToken: s.pathToken, pathMoved: s.pathMoved)
+      },
+      commit: { cap, nextPlan, _, nextDigest in
+        stateA.withValue { s in
+          guard s.digest == cap.digest, s.coreStops == cap.coreStops, s.configEpoch == cap.configEpoch,
+                s.pathToken == cap.pathToken, !s.pathMoved else { return false }
+          s.plan = nextPlan; s.digest = nextDigest; s.configEpoch += 1; return true
+        }
+      }
+    ))
+    let adoptA = Task { await coordA.adopt(plan: adopted, digest: Data([2])) }
+    await coreA.enteredFailover.wait()
+    stateA.withValue { $0.plan.policy?.groups[0].selected = 1 }
+    await coreA.releaseFailover.fire()
+    guard case .adopted = await adoptA.value else {
+      throw Failure(message: "independent Recovery adoption failed during concurrent live G1 select")
+    }
+
+    // Case B: path retry commits (configEpoch increments) while adopt is in flight -> stale adoption MUST reject.
+    let stateB = Locked(FenceState(plan: running))
+    let coreB = FailoverCore(activeRef: "srv.b", pause: true)
+    let coordB = ProviderAdoptionCoordinator(xray: coreB, hooks: .init(
+      capture: {
+        let s = stateB.snapshot
+        return .init(generation: gen, plan: s.plan, core: preparedCore, digest: s.digest,
+                     coreStops: s.coreStops, configEpoch: s.configEpoch, pathToken: s.pathToken, pathMoved: s.pathMoved)
+      },
+      commit: { cap, nextPlan, _, nextDigest in
+        stateB.withValue { s in
+          guard s.digest == cap.digest, s.coreStops == cap.coreStops, s.configEpoch == cap.configEpoch,
+                s.pathToken == cap.pathToken, !s.pathMoved else { return false }
+          s.plan = nextPlan; s.digest = nextDigest; s.configEpoch += 1; return true
+        }
+      }
+    ))
+    let adoptB = Task { await coordB.adopt(plan: adopted, digest: Data([2])) }
+    await coreB.enteredFailover.wait()
+    stateB.withValue { $0.configEpoch += 1 } // Simulated path-retry atomic reload commit
+    await coreB.releaseFailover.fire()
+    guard case .rejected = await adoptB.value else {
+      throw Failure(message: "stale adoption committed after path retry bumped configEpoch")
+    }
+
+    // Case C: network path moved while adopt is in flight -> stale adoption MUST reject.
+    let stateC = Locked(FenceState(plan: running))
+    let coreC = FailoverCore(activeRef: "srv.b", pause: true)
+    let coordC = ProviderAdoptionCoordinator(xray: coreC, hooks: .init(
+      capture: {
+        let s = stateC.snapshot
+        return .init(generation: gen, plan: s.plan, core: preparedCore, digest: s.digest,
+                     coreStops: s.coreStops, configEpoch: s.configEpoch, pathToken: s.pathToken, pathMoved: s.pathMoved)
+      },
+      commit: { cap, nextPlan, _, nextDigest in
+        stateC.withValue { s in
+          guard s.digest == cap.digest, s.coreStops == cap.coreStops, s.configEpoch == cap.configEpoch,
+                s.pathToken == cap.pathToken, !s.pathMoved else { return false }
+          s.plan = nextPlan; s.digest = nextDigest; s.configEpoch += 1; return true
+        }
+      }
+    ))
+    let adoptC = Task { await coordC.adopt(plan: adopted, digest: Data([2])) }
+    await coreC.enteredFailover.wait()
+    stateC.withValue { $0.pathMoved = true }
+    await coreC.releaseFailover.fire()
+    guard case .rejected = await adoptC.value else {
+      throw Failure(message: "stale adoption committed after network path move")
+    }
+    print("PASS v2 plan adoption accepts live select and fences stale adoptions after path retry or network move")
+  }
+
+  /// Finding 3 pinning: atomic routing reload (`ProviderAtomicReloadCoordinator`) MUST fence against
+  /// prepared path token and cancellation, track mutation BEFORE invoking Go, roll back cleanly if
+  /// cancelled or path-moved mid-invoke, and NEVER falsely report the old config untouched when rollback fails.
+  static func checkAtomicReloadCancellationAndPathMoveFencing() async throws {
+    final class ReloadCore: XrayCore, @unchecked Sendable {
+      struct State {
+        var calls = 0
+        var activeConfig = "old-config"
+        var revision: UInt64 = 10
+        var failRollback = false
+        var pauseFirstReload = false
+      }
+      let state = Locked(State())
+      let enteredReload = Signal()
+      let releaseReload = Signal()
+      init(pauseFirstReload: Bool = false, failRollback: Bool = false) {
+        state.withValue {
+          $0.pauseFirstReload = pauseFirstReload
+          $0.failRollback = failRollback
+        }
+      }
+      func prepare(plan: TunnelPlan, endpoint: inout SecretValue, servers: [String: SecretValue],
+                   inboundCredentials: InboundCredentials?, attempt: ProviderBoundaryAttempt) async throws -> PreparedXray {
+        PreparedXray(config: "", addresses: [], memoryLimitBytes: 0)
+      }
+      func start(_ prepared: PreparedXray, attempt: ProviderBoundaryAttempt) async throws {}
+      func stop() async throws {}
+      func runningState() async -> CoreRunningState { .running }
+      func metrics() async -> [String: UInt64] { [:] }
+      func passesTraffic(url: String, timeout: Int) async -> Bool { true }
+      func transfer(url: String, timeout: Int, idleMs: Int?) async -> String { "passed" }
+      func failover() async -> ProviderFailoverStatus? { nil }
+      func socketPathChanged() async -> Bool { false }
+      func moveOpenedConnections(shouldRun: @escaping @Sendable () -> Bool) async {}
+      func readPolicyGroups() async throws -> ProviderPolicySnapshot {
+        let rev = state.snapshot.revision
+        return ProviderPolicySnapshot(session: "sess-atomic", revision: rev, policySequence: rev, groups: [])
+      }
+      func reloadRoutingWithPolicy(
+        configJSON: String, policyManifest: Data, session: String, expectedRevision: UInt64
+      ) async throws -> ProviderPolicySnapshot {
+        let callNum = state.withValue { s -> Int in s.calls += 1; return s.calls }
+        if callNum == 1 && state.snapshot.pauseFirstReload {
+          await enteredReload.fire()
+          await releaseReload.wait()
+        }
+        if callNum >= 2 && state.snapshot.failRollback {
+          throw ProviderPolicyError.code("restart_needed")
+        }
+        return state.withValue { s in
+          s.activeConfig = configJSON
+          s.revision += 1
+          return ProviderPolicySnapshot(session: session, revision: s.revision, policySequence: s.revision, groups: [])
+        }
+      }
+      #if DEBUG
+      func injectExit() {}
+      #endif
+    }
+
+    let manifestA = Data("{\"version\":1,\"revision\":10}".utf8)
+    let manifestB = Data("{\"version\":1,\"revision\":11}".utf8)
+    let oldCore = PreparedXray(config: "old-config", addresses: ["198.51.100.1"], memoryLimitBytes: 0, policyManifest: manifestA)
+    let newCore = PreparedXray(config: "new-config", addresses: ["198.51.100.1"], memoryLimitBytes: 0, policyManifest: manifestB)
+
+    struct HarnessState {
+      var tracker = ProviderPathTracker()
+      var committedConfig = "old-config"
+      var switchCommitted: ProviderLifecycleGeneration? = nil
+    }
+
+    func makeHooks(
+      lifecycle: ProviderLifecycleCoordinator,
+      box: Locked<HarnessState>
+    ) -> ProviderAtomicReloadCoordinator.Hooks {
+      ProviderAtomicReloadCoordinator.Hooks(
+        isActive: { gen in lifecycle.isActive(gen) && !lifecycle.bridgeLost(gen) },
+        isPathCurrent: { gen, token in
+          box.withValue { s in !lifecycle.bridgeLost(gen) && s.tracker.token() == token && s.tracker.satisfied }
+        },
+        markMutated: { gen in box.withValue { $0.switchCommitted = gen } },
+        clearMutated: { gen in box.withValue { if $0.switchCommitted == gen { $0.switchCommitted = nil } } },
+        commitCandidate: { gen, token in
+          box.withValue { s in
+            guard lifecycle.isActive(gen), !Task.isCancelled, !lifecycle.bridgeLost(gen),
+                  s.tracker.token() == token, s.tracker.satisfied else { return false }
+            s.tracker.noteCore(token)
+            s.committedConfig = newCore.config
+            if s.switchCommitted == gen { s.switchCommitted = nil }
+            return true
+          }
+        }
+      )
+    }
+
+    // 1. Path moved BEFORE reloadRoutingWithPolicy -> never invokes Go, preserves pathMoved, old config intact.
+    do {
+      let lifecycle = ProviderLifecycleCoordinator()
+      let gen = lifecycle.beginStart()!
+      lifecycle.markRunning(gen)
+      guard case .admitted(gen) = lifecycle.beginSwitch() else { throw Failure(message: "switch not admitted") }
+      let box = Locked(HarnessState())
+      let initialPath = box.withValue { s -> ProviderPathTracker.Token in
+        s.tracker.pathChanged(signature: "wifi-1", satisfied: true, running: true)
+        s.tracker.noteCore(s.tracker.token())
+        return s.tracker.token()
+      }
+      box.withValue { $0.tracker.pathChanged(signature: "cell-2", satisfied: true, running: true) }
+      let core = ReloadCore()
+      let outcome = await ProviderAtomicReloadCoordinator.attemptReload(
+        xray: core, generation: gen, oldCore: oldCore, candidate: newCore,
+        expectedPath: initialPath, hooks: makeHooks(lifecycle: lifecycle, box: box)
+      )
+      try expect(outcome == .pathMoved(needsRestartRollback: false)
+                 && core.state.snapshot.calls == 0
+                 && box.snapshot.switchCommitted == nil
+                 && box.snapshot.tracker.moved
+                 && box.snapshot.committedConfig == "old-config",
+                 "pre-invoke path move violated fencing: outcome=\(outcome), calls=\(core.state.snapshot.calls)")
+    }
+
+    // 2. Path moved DURING blocking reloadRoutingWithPolicy, atomic rollback SUCCEEDS -> never commits candidate,
+    //    preserves pathMoved, restores old-config in Go, clears switchCommitted.
+    do {
+      let lifecycle = ProviderLifecycleCoordinator()
+      let gen = lifecycle.beginStart()!
+      lifecycle.markRunning(gen)
+      guard case .admitted(gen) = lifecycle.beginSwitch() else { throw Failure(message: "switch not admitted") }
+      let box = Locked(HarnessState())
+      let initialPath = box.withValue { s -> ProviderPathTracker.Token in
+        s.tracker.pathChanged(signature: "wifi-1", satisfied: true, running: true)
+        s.tracker.noteCore(s.tracker.token())
+        return s.tracker.token()
+      }
+      let core = ReloadCore(pauseFirstReload: true, failRollback: false)
+      let task = Task {
+        await ProviderAtomicReloadCoordinator.attemptReload(
+          xray: core, generation: gen, oldCore: oldCore, candidate: newCore,
+          expectedPath: initialPath, hooks: makeHooks(lifecycle: lifecycle, box: box)
+        )
+      }
+      await core.enteredReload.wait()
+      try expect(box.snapshot.switchCommitted == gen, "switchCommitted was not marked BEFORE blocking reload invoke")
+      box.withValue { $0.tracker.pathChanged(signature: "cell-2", satisfied: true, running: true) }
+      await core.releaseReload.fire()
+      let outcome = await task.value
+      try expect(outcome == .pathMoved(needsRestartRollback: false)
+                 && core.state.snapshot.calls == 2
+                 && core.state.snapshot.activeConfig == "old-config"
+                 && box.snapshot.switchCommitted == nil
+                 && box.snapshot.tracker.moved
+                 && box.snapshot.committedConfig == "old-config",
+                 "mid-invoke path move rollback failed: outcome=\(outcome), active=\(core.state.snapshot.activeConfig)")
+    }
+
+    // 3. Path moved DURING blocking reloadRoutingWithPolicy, atomic rollback FAILS -> requests restart rollback
+    //    (or protectedFailure on xrayTun) with switchCommitted STILL armed and pathMoved preserved.
+    do {
+      let lifecycle = ProviderLifecycleCoordinator()
+      let gen = lifecycle.beginStart()!
+      lifecycle.markRunning(gen)
+      guard case .admitted(gen) = lifecycle.beginSwitch() else { throw Failure(message: "switch not admitted") }
+      let box = Locked(HarnessState())
+      let initialPath = box.withValue { s -> ProviderPathTracker.Token in
+        s.tracker.pathChanged(signature: "wifi-1", satisfied: true, running: true)
+        s.tracker.noteCore(s.tracker.token())
+        return s.tracker.token()
+      }
+      let core = ReloadCore(pauseFirstReload: true, failRollback: true)
+      let task = Task {
+        await ProviderAtomicReloadCoordinator.attemptReload(
+          xray: core, generation: gen, oldCore: oldCore, candidate: newCore,
+          expectedPath: initialPath, hooks: makeHooks(lifecycle: lifecycle, box: box)
+        )
+      }
+      await core.enteredReload.wait()
+      box.withValue { $0.tracker.pathChanged(signature: "cell-2", satisfied: true, running: true) }
+      await core.releaseReload.fire()
+      let outcome = await task.value
+      try expect(outcome == .pathMoved(needsRestartRollback: true)
+                 && box.snapshot.switchCommitted == gen
+                 && box.snapshot.tracker.moved
+                 && box.snapshot.committedConfig == "old-config",
+                 "mid-invoke path move with failed rollback did not keep mutation armed: outcome=\(outcome)")
+    }
+
+    // 4. Cancellation DURING blocking reloadRoutingWithPolicy, atomic rollback SUCCEEDS -> restores old-config
+    //    and clears switchCommitted so boundedSwitch accurately reports restored: true.
+    do {
+      let lifecycle = ProviderLifecycleCoordinator()
+      let gen = lifecycle.beginStart()!
+      lifecycle.markRunning(gen)
+      guard case .admitted(gen) = lifecycle.beginSwitch() else { throw Failure(message: "switch not admitted") }
+      let box = Locked(HarnessState())
+      let initialPath = box.withValue { s -> ProviderPathTracker.Token in
+        s.tracker.pathChanged(signature: "wifi-1", satisfied: true, running: true)
+        s.tracker.noteCore(s.tracker.token())
+        return s.tracker.token()
+      }
+      let core = ReloadCore(pauseFirstReload: true, failRollback: false)
+      let task = Task {
+        await ProviderAtomicReloadCoordinator.attemptReload(
+          xray: core, generation: gen, oldCore: oldCore, candidate: newCore,
+          expectedPath: initialPath, hooks: makeHooks(lifecycle: lifecycle, box: box)
+        )
+      }
+      await core.enteredReload.wait()
+      task.cancel()
+      await core.releaseReload.fire()
+      let outcome = await task.value
+      try expect(outcome == .cancelled(restored: true)
+                 && core.state.snapshot.activeConfig == "old-config"
+                 && box.snapshot.switchCommitted == nil
+                 && box.snapshot.committedConfig == "old-config",
+                 "mid-invoke cancellation rollback did not restore old config: outcome=\(outcome)")
+    }
+
+    // 5. Cancellation DURING blocking reloadRoutingWithPolicy, atomic rollback FAILS -> keeps switchCommitted
+    //    armed so boundedSwitch transitions lifecycle to protectedFailure instead of claiming old config restored!
+    do {
+      let lifecycle = ProviderLifecycleCoordinator()
+      let gen = lifecycle.beginStart()!
+      lifecycle.markRunning(gen)
+      guard case .admitted(gen) = lifecycle.beginSwitch() else { throw Failure(message: "switch not admitted") }
+      let box = Locked(HarnessState())
+      let initialPath = box.withValue { s -> ProviderPathTracker.Token in
+        s.tracker.pathChanged(signature: "wifi-1", satisfied: true, running: true)
+        s.tracker.noteCore(s.tracker.token())
+        return s.tracker.token()
+      }
+      let core = ReloadCore(pauseFirstReload: true, failRollback: true)
+      let task = Task {
+        await ProviderAtomicReloadCoordinator.attemptReload(
+          xray: core, generation: gen, oldCore: oldCore, candidate: newCore,
+          expectedPath: initialPath, hooks: makeHooks(lifecycle: lifecycle, box: box)
+        )
+      }
+      await core.enteredReload.wait()
+      task.cancel()
+      await core.releaseReload.fire()
+      let outcome = await task.value
+      let committed = box.snapshot.switchCommitted == gen
+      lifecycle.finishSwitch(gen, restored: !committed)
+      if committed { lifecycle.protectFailure(gen) }
+      try expect(outcome == .cancelled(restored: false)
+                 && committed
+                 && lifecycle.state == .protectedFailure(gen)
+                 && box.snapshot.committedConfig == "old-config",
+                 "mid-invoke cancellation with failed rollback falsely reported restored: outcome=\(outcome), state=\(lifecycle.state)")
+    }
+    print("PASS atomic routing reload fences cancellation and path moves and never falsely reports old config restored")
   }
 
   static func cleanupChecks() async throws {

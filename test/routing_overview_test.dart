@@ -1,9 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:elarni/elarni_app.dart';
 import 'package:elarni/elarni_widgets.dart';
+import 'package:elarni/per_app_routing.dart';
 import 'package:elarni/routing_explain.dart';
 import 'package:elarni/routing_overview.dart';
+import 'package:elarni/routing_policy.dart';
 import 'package:elarni/routing_rule_text.dart';
 import 'package:elarni/strings.dart';
 import 'package:elarni/tunnel_channel.dart';
@@ -12,6 +15,7 @@ import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/fake_tunnel_control.dart';
 import 'support/routing_explain_fixture.dart';
 
 String _fixtureProfile(String name) => RoutingExplainFixture.shared.cases
@@ -2410,4 +2414,1652 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(find.textContaining('Stops at step 4:'), findsOneWidget);
   });
+
+  group('PR 34B live policy routes, checks, warnings, reconciliation, and history', () {
+    const mediaGroup = PolicyGroup(
+      id: 'g-media',
+      name: 'Media',
+      strategy: 'select',
+      selectedMemberId: 'm1',
+      members: [
+        PolicyGroupMember(id: 'm1', server: ServerRef(subscriptionId: 's1', nodeId: 'n1')),
+        PolicyGroupMember(id: 'm2', server: ServerRef(subscriptionId: 's1', nodeId: 'n2')),
+      ],
+    );
+    const autoGroup = PolicyGroup(
+      id: 'g-auto',
+      name: 'Fast Auto',
+      strategy: 'url-test',
+      members: [
+        PolicyGroupMember(id: 'm3', server: ServerRef(subscriptionId: 's1', nodeId: 'n1')),
+        PolicyGroupMember(id: 'm4', server: ServerRef(subscriptionId: 's1', nodeId: 'n2')),
+      ],
+    );
+    const servers = [
+      ('n1', 'DE-1', 'My provider', 'vless'),
+      ('n2', 'NL-1', 'My provider', 'vless'),
+    ];
+    final policyProfile = RoutingProfile(
+      id: 'p-policy',
+      name: 'Policy profile',
+      source: 'custom',
+      edited: true,
+      enabled: true,
+      geofileStatus: 'ready',
+      json: jsonEncode({'Name': 'Policy profile', 'GlobalProxy': 'true'}),
+      policy: const RoutingPolicy(
+        version: 1,
+        rules: [
+          PolicyRule(
+            kind: 'custom',
+            id: 'r1',
+            domains: ['geosite:youtube'],
+            ips: [],
+            target: PolicyTarget(kind: 'group', groupId: 'g-media'),
+          ),
+          PolicyRule(kind: 'builtin', action: 'direct'),
+        ],
+      ),
+    );
+    final previewProfile = RoutingProfile(
+      id: 'p-preview',
+      name: 'Preview profile',
+      source: 'custom',
+      edited: true,
+      enabled: true,
+      geofileStatus: 'ready',
+      json: jsonEncode({'Name': 'Preview profile', 'GlobalProxy': 'false'}),
+      policy: const RoutingPolicy(
+        version: 1,
+        rules: [PolicyRule(kind: 'builtin', action: 'direct')],
+      ),
+    );
+
+    LivePolicyGroupsSnapshot freshLive({
+      String activeMemberId = 'm1',
+      int activeSlot = 0,
+      int gen = 3,
+      String autoState = 'ready',
+    }) => LivePolicyGroupsSnapshot.decode({
+      'active': true,
+      'session': 'sess-9',
+      'revision': 42,
+      'policySequence': 7,
+      'groups': [
+        {
+          'id': 'g-media',
+          'slot': 0,
+          'generation': gen,
+          'strategy': 'select',
+          'state': 'ready',
+          'active': activeSlot,
+          'activeMemberId': activeMemberId,
+          'members': [
+            {
+              'id': 'm1',
+              'slot': 0,
+              'state': activeSlot == 0 ? 'active' : 'available',
+              'latencyMs': 35,
+            },
+            {
+              'id': 'm2',
+              'slot': 1,
+              'state': activeSlot == 1 ? 'active' : 'available',
+              'latencyMs': 52,
+            },
+          ],
+        },
+        {
+          'id': 'g-auto',
+          'slot': 1,
+          'generation': 5,
+          'strategy': 'url-test',
+          'state': autoState,
+          if (autoState == 'ready') 'active': 0,
+          if (autoState == 'ready') 'activeMemberId': 'm3',
+          if (autoState == 'blocked') 'reason': 'no_available_member',
+          'members': [
+            {
+              'id': 'm3',
+              'slot': 0,
+              'state': autoState == 'ready' ? 'active' : 'unavailable',
+              if (autoState == 'ready') 'latencyMs': 24,
+            },
+            {
+              'id': 'm4',
+              'slot': 1,
+              'state': autoState == 'ready' ? 'available' : 'unavailable',
+            },
+          ],
+        },
+      ],
+    });
+
+    Map<String, Object?> samplePolicyOverview({bool usingPrev = false}) => {
+      'schemaVersion': 1,
+      'policyVersion': 1,
+      'rules': [
+        {
+          'id': 'r1',
+          'origin': {'kind': 'custom', 'index': 0},
+          'target': {
+            'kind': 'group',
+            'groupId': 'g-media',
+            'name': 'Media',
+            'strategy': 'select',
+            'state': 'ready',
+            'blocked': false,
+            'activeMember': {'memberId': 'm1', 'slot': 0, 'label': 'DE-1', 'state': 'active'},
+            'members': const [],
+          },
+          'matchers': [
+            {
+              'text': 'geosite:youtube',
+              'normalized': 'geosite:youtube',
+              'field': 'sites',
+              'label': {'kind': 'brand', 'value': 'YouTube'},
+              'list': {'kind': 'sites', 'code': 'youtube', 'state': 'read', 'count': 5},
+              'inverted': false,
+              'plain': false,
+            },
+          ],
+          'matcherCount': 1,
+        },
+        {
+          'id': 'r2',
+          'origin': {'kind': 'builtin', 'action': 'direct', 'index': 1},
+          'target': {'kind': 'direct'},
+          'matchers': [
+            {
+              'text': 'domain:local.test',
+              'normalized': 'domain:local.test',
+              'field': 'sites',
+              'label': {'kind': 'site', 'value': 'local.test'},
+              'list': null,
+              'inverted': false,
+              'plain': false,
+            },
+          ],
+          'matcherCount': 1,
+        },
+      ],
+      'fallback': {'kind': 'proxy', 'defaultProxyKind': 'node', 'label': 'DE-1'},
+      'domainStrategy': 'IPIfNonMatch',
+      'networkNote': 'IPIfNonMatch',
+      'dns': {
+        'resolvers': [
+          {
+            'type': 'Tcp',
+            'address': '1.1.1.1',
+            'host': '1.1.1.1',
+            'route': {'kind': 'group', 'groupId': 'g-media', 'name': 'Media', 'state': 'ready', 'blocked': false, 'memberCount': 2},
+            'forced': false,
+            'answers': 'all',
+            'sites': const [],
+            'lists': const [],
+          },
+        ],
+        'system': {'names': ['corp.lan']},
+        'systemSuppressed': [{'code': 'system_suppressed'}],
+        'systemDisabledByStrict': false,
+        'hosts': const [],
+        'fakeDns': false,
+        'preliminaryLookupPossible': true,
+      },
+      'overlaps': const [],
+      'overlapsComplete': true,
+      'warnings': const [],
+      'runtime': {'revision': 42, 'policySequence': 7, 'usingPreviousConfig': usingPrev},
+      'cacheKey': 'ov-1',
+    };
+
+    Map<String, Object?> samplePolicyCheck() => {
+      'schemaVersion': 1,
+      'policyVersion': 1,
+      'target': {'name': 'youtube.com'},
+      'outsideVpn': false,
+      'decision': {
+        'target': {
+          'kind': 'group',
+          'groupId': 'g-media',
+          'name': 'Media',
+          'strategy': 'select',
+          'state': 'ready',
+          'blocked': false,
+          'activeMember': {'memberId': 'm1', 'slot': 0, 'label': 'DE-1', 'state': 'active'},
+          'members': const [],
+        },
+        'blocked': false,
+        'origin': {'kind': 'custom', 'index': 0},
+        'actualChoice': {
+          'kind': 'groupMember',
+          'groupId': 'g-media',
+          'groupName': 'Media',
+          'member': {'memberId': 'm1', 'slot': 0, 'label': 'DE-1', 'state': 'active'},
+        },
+        'possibleChoices': const [],
+      },
+      'hit': {
+        'ruleId': 'r1',
+        'origin': {'kind': 'custom', 'index': 0},
+        'target': {'kind': 'group', 'groupId': 'g-media', 'name': 'Media', 'state': 'ready', 'blocked': false, 'members': const []},
+        'field': 'sites',
+        'matcher': 'geosite:youtube',
+        'normalizedMatcher': 'geosite:youtube',
+      },
+      'alsoMatch': [
+        {
+          'ruleId': 'r2',
+          'origin': {'kind': 'builtin', 'action': 'direct', 'index': 1},
+          'target': {'kind': 'direct'},
+          'field': 'sites',
+          'matcher': 'domain:youtube.com',
+          'normalizedMatcher': 'domain:youtube.com',
+          'kind': 'shadowed',
+          'identicalMatcher': false,
+        },
+      ],
+      'unchecked': const [],
+      'note': null,
+      'uncertain': false,
+      'uncertaintyReasons': const [],
+      'dns': {
+        'fixed': null,
+        'system': null,
+        'systemSuppressed': false,
+        'systemDisabledByStrict': false,
+        'fake': false,
+        'resolvers': [0],
+        'path': 'pinnedToTarget',
+        'preliminaryLookup': false,
+        'pinnedTarget': {'kind': 'group', 'groupId': 'g-media', 'name': 'Media', 'state': 'ready', 'blocked': false, 'members': const []},
+        'uncertain': false,
+        'warnings': const [],
+      },
+      'runtime': {'revision': 42, 'policySequence': 7, 'usingPreviousConfig': false},
+      'cacheKey': 'chk-1',
+    };
+
+    testWidgets('policy overview, check a site, overlaps, DNS, and live manual/check controls work without reconnect', (tester) async {
+      final seenExplainPayloads = <Map<String, Object?>>[];
+      final selectCalls = <Map<String, Object?>>[];
+      final checkCalls = <Map<String, Object?>>[];
+      final explainControl = NativeTunnelControl(
+        invoke: (method, args) async {
+          if (method == 'routePlan') {
+            return RoutePlanFixture.shared.lookup(args ?? const {}) ??
+                const {'schemaVersion': 1, 'ok': false};
+          }
+          if (args != null) seenExplainPayloads.add(Map<String, Object?>.from(args));
+          if (method == 'routingOverview') return samplePolicyOverview();
+          if (method == 'routingCheck') return samplePolicyCheck();
+          throw MissingPluginException(method);
+        },
+      );
+      final client = RoutingExplainClient(explainControl);
+      var live = freshLive();
+
+      Future<void> pumpPolicy({
+        String? viewedId,
+        bool connected = true,
+        bool diverged = false,
+        LivePolicyGroupsSnapshot? liveSnap,
+        List<DirectSource>? directSources,
+        TunnelSettings? settings,
+        VoidCallback? onSwitchToStandard,
+      }) async {
+        await tester.binding.setSurfaceSize(const Size(1300, 1600));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await tester.pumpWidget(
+          MaterialApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: Scaffold(
+              body: SingleChildScrollView(
+                child: RoutingOverview(
+                  explain: client,
+                  checkSettle: Duration.zero,
+                  settings: settings ??
+                      _vpn.copyWith(
+                        perAppMode: 'bypass',
+                        perAppProcesses: ['Discord.exe'],
+                        perAppTargets: const {'Discord.exe': 'direct'},
+                      ),
+                  desktopCore: true,
+                  profiles: [policyProfile, previewProfile],
+                  assignedId: policyProfile.id,
+                  viewedId: viewedId,
+                  subscriptionName: 'My provider',
+                  servers: servers,
+                  enabled: true,
+                  connected: connected,
+                  policyGroups: const [mediaGroup, autoGroup],
+                  policyRevision: 45,
+                  livePolicyGroups: liveSnap ?? live,
+                  runningSnapshotDiverged: diverged,
+                  directSources: directSources,
+                  onSwitchToStandard: onSwitchToStandard,
+                  onSelectPolicyMember: (groupId, memberId, {
+                    required session,
+                    required expectedRevision,
+                    int? expectedLiveRevision,
+                    required expectedGroupGeneration,
+                    required requestId,
+                  }) async {
+                    selectCalls.add({
+                      'groupId': groupId,
+                      'memberId': memberId,
+                      'session': session,
+                      'expectedRevision': expectedRevision,
+                      'expectedLiveRevision': expectedLiveRevision,
+                      'expectedGroupGeneration': expectedGroupGeneration,
+                      'requestId': requestId,
+                    });
+                    live = freshLive(activeMemberId: memberId, activeSlot: 1, gen: expectedGroupGeneration + 1);
+                  },
+                  onCheckPolicyGroup: (groupId, {
+                    required session,
+                    required expectedRevision,
+                    required expectedGroupGeneration,
+                  }) async {
+                    checkCalls.add({
+                      'groupId': groupId,
+                      'session': session,
+                      'expectedRevision': expectedRevision,
+                      'expectedGroupGeneration': expectedGroupGeneration,
+                    });
+                  },
+                  onEditNetworkRoutes: () {},
+                  onEditApps: () {},
+                  onEditProfile: (_, {section = 0}) {},
+                  onAssign: (_) {},
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      await pumpPolicy();
+      expect(find.byKey(const Key('routing-live-groups')), findsOneWidget);
+      expect(find.byKey(const ValueKey('routing-policy-rule:r1')), findsOneWidget);
+      expect(find.byKey(const Key('routing-dns-suppressed')), findsOneWidget);
+      expect(find.byKey(const Key('routing-dns-preliminary')), findsOneWidget);
+      expect(find.text('1.1.1.1 · TCP'), findsOneWidget);
+
+      // Check a site renders policy decision, overlaps, pinned DNS path, and Per-App overlap.
+      await tester.enterText(find.byKey(const Key('routing-check')), 'youtube.com');
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('routing-check-active-member')), findsOneWidget);
+      expect(find.byKey(const Key('routing-check-overlaps')), findsOneWidget);
+      expect(find.byKey(const Key('routing-check-dns')), findsOneWidget);
+      expect(find.byKey(const Key('routing-check-per-app-overlap')), findsOneWidget);
+
+      // Manual selection passes session, expectedRevision, expectedGroupGeneration, and requestId.
+      await tester.tap(find.byKey(const ValueKey('routing-live-select:g-media:m2')));
+      await tester.pumpAndSettle();
+      expect(selectCalls, hasLength(1));
+      expect(selectCalls.single['groupId'], 'g-media');
+      expect(selectCalls.single['memberId'], 'm2');
+      expect(selectCalls.single['session'], 'sess-9');
+      expect(selectCalls.single['expectedRevision'], 45);
+      expect(selectCalls.single['expectedLiveRevision'], 42);
+      expect(selectCalls.single['expectedGroupGeneration'], 3);
+      expect(selectCalls.single['requestId'], isA<String>().having((s) => s.isNotEmpty, 'nonEmpty', true));
+
+      // Coalesced group check passes session, expectedRevision, expectedGroupGeneration.
+      await tester.tap(find.byKey(const ValueKey('routing-live-check:g-auto')));
+      await tester.pumpAndSettle();
+      expect(checkCalls, hasLength(1));
+      expect(checkCalls.single, {
+        'groupId': 'g-auto',
+        'session': 'sess-9',
+        'expectedRevision': 42,
+        'expectedGroupGeneration': 5,
+      });
+
+      // Previewing another profile disables live controls and omits runtimeSnapshot.
+      seenExplainPayloads.clear();
+      await pumpPolicy(viewedId: previewProfile.id);
+      expect(find.byKey(const Key('routing-live-preview-note')), findsOneWidget);
+      expect(
+        tester.widget<ChoiceChip>(find.byKey(const ValueKey('routing-live-select:g-media:m1'))).onSelected,
+        isNull,
+      );
+      expect(
+        tester.widget<OutlinedButton>(find.byKey(const ValueKey('routing-live-check:g-auto'))).onPressed,
+        isNull,
+      );
+      expect(seenExplainPayloads.every((p) => !p.containsKey('runtimeSnapshot')), isTrue);
+
+      // Unknown / stale / diverged / blocked states disable live controls and never fabricate active members.
+      await pumpPolicy(liveSnap: const LivePolicyGroupsSnapshot.unknown('malformed'));
+      expect(find.byKey(const Key('routing-live-status-banner')), findsOneWidget);
+      expect(find.textContaining('Unknown'), findsWidgets);
+      expect(
+        tester.widget<ChoiceChip>(find.byKey(const ValueKey('routing-live-select:g-media:m1'))).onSelected,
+        isNull,
+      );
+
+      await pumpPolicy(liveSnap: freshLive().markStale());
+      expect(find.byKey(const Key('routing-live-status-banner')), findsOneWidget);
+      expect(
+        tester.widget<OutlinedButton>(find.byKey(const ValueKey('routing-live-check:g-auto'))).onPressed,
+        isNull,
+      );
+
+      await pumpPolicy(diverged: true, liveSnap: freshLive(autoState: 'blocked'));
+      expect(find.byKey(const Key('routing-running-diverged')), findsOneWidget);
+      expect(find.byKey(const ValueKey('routing-live-blocked:g-auto')), findsOneWidget);
+      expect(
+        tester.widget<ChoiceChip>(find.byKey(const ValueKey('routing-live-select:g-media:m2'))).onSelected,
+        isNull,
+      );
+
+      // Direct-source warnings: Strict vs Standard distinguishing user rules, profile-owned, and possible loopback re-entry.
+      var switched = false;
+      const directFindings = [
+        DirectSource(DirectSourceId.rules, DirectCertainty.certain),
+        DirectSource(DirectSourceId.profileOwn, DirectCertainty.possible),
+      ];
+      await pumpPolicy(
+        settings: const TunnelSettings(xrayTunEnabled: true, includeAllNetworks: true),
+        directSources: directFindings,
+        onSwitchToStandard: () => switched = true,
+      );
+      expect(find.byKey(const Key('routing-direct-sources-strict')), findsOneWidget);
+      expect(find.byKey(const Key('direct-sources-user')), findsOneWidget);
+      expect(find.byKey(const Key('direct-sources-profile-own')), findsOneWidget);
+      expect(find.byKey(const Key('direct-sources-possible-note')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('routing-direct-switch-standard')));
+      expect(switched, isTrue);
+
+      await pumpPolicy(
+        settings: const TunnelSettings(xrayTunEnabled: true, protectOnFailure: true),
+        directSources: directFindings,
+      );
+      expect(find.byKey(const Key('routing-direct-sources-standard')), findsOneWidget);
+      expect(find.byKey(const Key('direct-sources-user')), findsOneWidget);
+      expect(find.byKey(const Key('direct-sources-profile-own')), findsOneWidget);
+      expect(find.byKey(const Key('direct-sources-possible-note')), findsOneWidget);
+    });
+
+    testWidgets('Step-2 Per-App verdict is prioritized over site-overview error while keeping site error visible', (tester) async {
+      await pump(
+        tester,
+        settings: _vpn.copyWith(
+          perAppMode: 'proxyOnly',
+          perAppProcesses: ['/Applications/Discord.app/', '/Applications/iTerm.app/'],
+          perAppTargets: const {'/Applications/iTerm.app/': 'direct'},
+        ),
+        explainHandler: (_, _) => throw PlatformException(code: 'invalid_routing'),
+      );
+      // Listed app with explicit Step-2 target wins while site-overview error stays visible.
+      await tester.enterText(find.byKey(const Key('routing-check')), 'iterm');
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Stops at step 2:'), findsOneWidget);
+      expect(find.byKey(const Key('routing-check-site-error')), findsOneWidget);
+
+      // Listed app set to Follow routing rules still shows its Step-2 verdict alongside site error.
+      await tester.enterText(find.byKey(const Key('routing-check')), 'discord');
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('routing-check-result')), findsOneWidget);
+      expect(find.byKey(const Key('routing-check-site-error')), findsOneWidget);
+
+      // Unlisted app in proxyOnly mode still gives its Step-2 Direct verdict alongside site error.
+      await tester.enterText(find.byKey(const Key('routing-check')), 'safari');
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Stops at step 2:'), findsOneWidget);
+      expect(find.byKey(const Key('routing-check-site-error')), findsOneWidget);
+    });
+
+    testWidgets('window restore and foreground focus reconcile live policyGroups without reconnecting', (tester) async {
+      final control = _LiveReconcileControl(
+        groups: const [mediaGroup],
+        initialLive: freshLive(activeMemberId: 'm1', activeSlot: 0, gen: 3),
+      );
+      addTearDown(
+        () => tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed),
+      );
+      await tester.binding.setSurfaceSize(const Size(1280, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        ElarniApp(tunnelControl: control, windows: true),
+      );
+      await tester.pumpAndSettle();
+      final initialConnects = control.connectCalls;
+      expect(control.policyStatusCalls, greaterThanOrEqualTo(1));
+
+      // Background live switch happens while window is hidden; restoring reconciles without reconnecting.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      await tester.pump();
+      control.liveSnapshot = freshLive(activeMemberId: 'm2', activeSlot: 1, gen: 4);
+      final beforeRestore = control.policyStatusCalls;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(control.policyStatusCalls, greaterThan(beforeRestore));
+      expect(control.connectCalls, initialConnects);
+
+      // Focus regain (resumed -> inactive -> resumed) also reconciles live state without reconnecting.
+      final beforeFocus = control.policyStatusCalls;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(control.policyStatusCalls, greaterThan(beforeFocus));
+      expect(control.connectCalls, initialConnects);
+    });
+
+    testWidgets('PerAppRoutingEditor retains historical policyRevision labels across rename/delete and never falls back to newer revision', (tester) async {
+      final liveRev1 = LivePolicyGroupsSnapshot.decode({
+        'active': true,
+        'session': 'sess-1',
+        'revision': 1,
+        'policySequence': 1,
+        'groups': [
+          {
+            'id': 'g1',
+            'slot': 0,
+            'generation': 1,
+            'strategy': 'select',
+            'state': 'ready',
+            'active': 0,
+            'activeMemberId': 'm1',
+            'members': [
+              {'id': 'm1', 'slot': 0, 'state': 'active'},
+            ],
+          },
+        ],
+      });
+      final liveRev2 = LivePolicyGroupsSnapshot.decode({
+        'active': true,
+        'session': 'sess-2',
+        'revision': 2,
+        'policySequence': 2,
+        'groups': [
+          {
+            'id': 'g1',
+            'slot': 0,
+            'generation': 1,
+            'strategy': 'select',
+            'state': 'ready',
+            'active': 0,
+            'activeMemberId': 'm2',
+            'members': [
+              {'id': 'm2', 'slot': 0, 'state': 'active'},
+            ],
+          },
+        ],
+      });
+      final store = PolicyRevisionLabelStore()
+        ..captureFromSnapshot(
+          revision: 1,
+          catalogRevision: 1,
+          groups: const [
+            PolicyGroup(
+              id: 'g1',
+              name: 'Old Media',
+              strategy: 'select',
+              selectedMemberId: 'm1',
+              members: [
+                PolicyGroupMember(id: 'm1', server: ServerRef(subscriptionId: 's1', nodeId: 'n1')),
+              ],
+            ),
+          ],
+          serverLabelsByNodeId: const {'n1': 'DE-Original'},
+          live: liveRev1,
+        )
+        // Revision 2 renames and deletes original labels.
+        ..captureFromSnapshot(
+          revision: 2,
+          catalogRevision: 2,
+          groups: const [
+            PolicyGroup(
+              id: 'g1',
+              name: 'New Renamed Group',
+              strategy: 'select',
+              selectedMemberId: 'm2',
+              members: [
+                PolicyGroupMember(id: 'm2', server: ServerRef(subscriptionId: 's1', nodeId: 'n2')),
+              ],
+            ),
+          ],
+          serverLabelsByNodeId: const {'n2': 'NL-New'},
+          live: liveRev2,
+        );
+      final connections = RecentConnections(1, 2, [
+        RecentConnection.fromMap({
+          'key': 1,
+          'seq': 1,
+          'time': 1700000000000,
+          'network': 'tcp',
+          'host': 'video.example',
+          'port': 443,
+          'outbound': 'elarni-policy-client',
+          'kind': 'proxy',
+          'owner': 'found',
+          'name': 'chrome.exe',
+          'path': 'C:/chrome.exe',
+          'policyRevision': 1,
+          'policyGroupSlot': 0,
+          'policyMemberSlot': 0,
+        })!,
+        RecentConnection.fromMap({
+          'key': 2,
+          'seq': 2,
+          'time': 1700000001000,
+          'network': 'tcp',
+          'host': 'stale.example',
+          'port': 443,
+          'outbound': 'elarni-policy-client',
+          'kind': 'proxy',
+          'owner': 'found',
+          'name': 'firefox.exe',
+          'path': 'C:/firefox.exe',
+          'policyRevision': 9, // uncaptured revision != catalog revision 2
+          'policyGroupSlot': 0,
+          'policyMemberSlot': 0,
+        })!,
+      ]);
+
+      await tester.binding.setSurfaceSize(const Size(1100, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: PerAppRoutingEditor(
+                settings: _vpn,
+                windows: true,
+                connected: true,
+                servers: const [('n2', 'NL-New', 'My provider', 'vless')],
+                policyRevisionLabels: store,
+                readConnections: ({epoch = 0, after = 0}) async => connections,
+                onSave: (_) async {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Recent connections'));
+      await tester.pumpAndSettle();
+      // Historical row retains original revision 1 labels despite revision 2 rename/delete.
+      expect(find.textContaining('Old Media → DE-Original'), findsOneWidget);
+      // Uncaptured revision 9 NEVER falls back to revision 2's "New Renamed Group" / "NL-New".
+      expect(find.textContaining('New Renamed Group'), findsNothing);
+      expect(find.textContaining('NL-New'), findsNothing);
+      expect(find.textContaining('Previous route (unavailable)'), findsOneWidget);
+    });
+
+    testWidgets('PR 34B R1 #2: RoutingOverview forwards profile managedLists into both Overview and Check a site requests', (tester) async {
+      final seenPayloads = <String, Map<String, Object?>>{};
+      final explainControl = NativeTunnelControl(
+        invoke: (method, args) async {
+          if (method == 'routePlan') {
+            return RoutePlanFixture.shared.lookup(args ?? const {}) ??
+                const {'schemaVersion': 1, 'ok': false};
+          }
+          if (args != null) {
+            seenPayloads[method] = Map<String, Object?>.from(args);
+          }
+          if (method == 'routingOverview') return samplePolicyOverview();
+          if (method == 'routingCheck') return samplePolicyCheck();
+          throw MissingPluginException(method);
+        },
+      );
+      final managedProfile = RoutingProfile(
+        id: 'p-managed',
+        name: 'Managed Policy',
+        source: 'manual',
+        edited: true,
+        enabled: true,
+        geofileStatus: 'none',
+        json: '{"Name":"Managed Policy","RouteOrder":"proxy-direct-block","ManagedSources":[{"id":"list1","url":"https://lists.example.test/list1.txt","destination":"proxy","matchMode":"subdomains"}]}',
+        managedLists: const {'list1': ['domain:example.org']},
+        managedRevisions: const {'list1': 'rev-1'},
+        policy: RoutingPolicy.fromMap({
+          'version': 1,
+          'rules': [
+            {
+              'kind': 'managed',
+              'sourceId': 'list1',
+              'target': {'kind': 'group', 'groupId': 'g-media'},
+            },
+            {'kind': 'builtin', 'action': 'proxy'},
+            {'kind': 'builtin', 'action': 'direct'},
+            {'kind': 'builtin', 'action': 'block'},
+          ],
+        }),
+      );
+      await tester.binding.setSurfaceSize(const Size(1300, 1400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: RoutingOverview(
+                explain: RoutingExplainClient(explainControl),
+                checkSettle: Duration.zero,
+                settings: _vpn,
+                desktopCore: true,
+                profiles: [managedProfile],
+                assignedId: managedProfile.id,
+                subscriptionName: 'My provider',
+                servers: servers,
+                enabled: true,
+                connected: true,
+                policyGroups: const [mediaGroup],
+                livePolicyGroups: freshLive(),
+                onEditNetworkRoutes: () {},
+                onEditApps: () {},
+                onEditProfile: (_, {section = 0}) {},
+                onAssign: (_) {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(seenPayloads['routingOverview']?['managedLists'], {
+        'list1': {
+          'state': 'ready',
+          'domains': ['domain:example.org'],
+          'revision': 'rev-1',
+        },
+      });
+
+      await tester.enterText(find.byKey(const Key('routing-check')), 'example.org');
+      await tester.pumpAndSettle();
+      expect(seenPayloads['routingCheck']?['managedLists'], {
+        'list1': {
+          'state': 'ready',
+          'domains': ['domain:example.org'],
+          'revision': 'rev-1',
+        },
+      });
+    });
+
+    testWidgets('PR 34B R1 #1: consecutive A -> B -> A live selections through ElarniApp succeed without reconnecting', (tester) async {
+      final control = _LiveReconcileControl(
+        groups: const [mediaGroup],
+        initialLive: freshLive(activeMemberId: 'm1', activeSlot: 0, gen: 3),
+        enforceSelectConcurrency: true,
+      )
+        ..snapshot = const SubscriptionSnapshot(
+          selectedNodeId: 'n1',
+          revision: 42,
+          subscriptions: [
+            SubscriptionGroup(
+              id: 's1',
+              name: 'My provider',
+              status: 'ready',
+              nodes: [
+                SubscriptionNode(
+                  id: 'n1',
+                  name: 'DE-1',
+                  protocol: 'VLESS',
+                  transport: 'tcp',
+                  security: 'tls',
+                  selected: true,
+                ),
+                SubscriptionNode(
+                  id: 'n2',
+                  name: 'NL-2',
+                  protocol: 'VLESS',
+                  transport: 'tcp',
+                  security: 'tls',
+                  selected: false,
+                ),
+              ],
+            ),
+          ],
+        )
+        ..routingSnapshot = RoutingSnapshot(
+          revision: 42,
+          policyGroups: const [mediaGroup],
+          profiles: [policyProfile],
+          assignments: {'s1': policyProfile.id},
+        )
+        ..policyOverviewReply = samplePolicyOverview()
+        ..policyCheckReply = samplePolicyCheck();
+
+      await tester.binding.setSurfaceSize(const Size(1300, 1400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+      await tester.pumpAndSettle();
+      final initialConnects = control.connectCalls;
+
+      await tester.tap(find.byKey(const Key('nav-routing')));
+      await tester.pumpAndSettle();
+
+      // Switch 1: m1 -> m2 (catalog rev 42 -> 43, live rev stays 42, gen 3 -> 4).
+      final chipM2 = find.byKey(const ValueKey('routing-live-select:g-media:m2'));
+      await tester.ensureVisible(chipM2);
+      await tester.tap(chipM2);
+      await tester.pumpAndSettle();
+      expect(control.selectCalls, hasLength(1));
+      expect(control.selectCalls[0]['expectedRevision'], 42);
+      expect(control.selectCalls[0]['expectedLiveRevision'], 42);
+      expect(control.selectCalls[0]['expectedGroupGeneration'], 3);
+      expect(tester.widget<ChoiceChip>(chipM2).selected, isTrue);
+
+      // Switch 2: m2 -> m1 (catalog rev 43 -> 44, live rev still 42, gen 4 -> 5).
+      final chipM1 = find.byKey(const ValueKey('routing-live-select:g-media:m1'));
+      await tester.ensureVisible(chipM1);
+      await tester.tap(chipM1);
+      await tester.pumpAndSettle();
+      expect(control.selectCalls, hasLength(2));
+      expect(control.selectCalls[1]['expectedRevision'], 43);
+      expect(control.selectCalls[1]['expectedLiveRevision'], 42);
+      expect(control.selectCalls[1]['expectedGroupGeneration'], 4);
+      expect(tester.widget<ChoiceChip>(chipM1).selected, isTrue);
+      expect(control.connectCalls, initialConnects);
+    });
+
+    testWidgets('PR 34B R1 #5: late live policyGroupStatus responses cannot overwrite newer policySequence or survive disconnect/reconnect', (tester) async {
+      LivePolicyGroupsSnapshot makeLive({
+        required String session,
+        required int seq,
+        required String activeId,
+        required int activeSlot,
+        required int gen,
+      }) => LivePolicyGroupsSnapshot.decode({
+        'active': true,
+        'session': session,
+        'revision': 42,
+        'policySequence': seq,
+        'groups': [
+          {
+            'id': 'g-media',
+            'slot': 0,
+            'generation': gen,
+            'strategy': 'select',
+            'state': 'ready',
+            'active': activeSlot,
+            'activeMemberId': activeId,
+            'members': [
+              {'id': 'm1', 'slot': 0, 'state': activeSlot == 0 ? 'active' : 'available'},
+              {'id': 'm2', 'slot': 1, 'state': activeSlot == 1 ? 'active' : 'available'},
+            ],
+          },
+        ],
+      });
+
+      final statusCompleters = <Completer<LivePolicyGroupsSnapshot>>[];
+      final control = _LiveReconcileControl(
+        groups: const [mediaGroup],
+        initialLive: makeLive(session: 'sess-1', seq: 5, activeId: 'm1', activeSlot: 0, gen: 1),
+        onStatusRequest: () {
+          final c = Completer<LivePolicyGroupsSnapshot>();
+          statusCompleters.add(c);
+          return c.future;
+        },
+      )
+        ..snapshot = const SubscriptionSnapshot(
+          selectedNodeId: 'n1',
+          revision: 42,
+          subscriptions: [
+            SubscriptionGroup(
+              id: 's1',
+              name: 'My provider',
+              status: 'ready',
+              nodes: [
+                SubscriptionNode(
+                  id: 'n1',
+                  name: 'DE-1',
+                  protocol: 'VLESS',
+                  transport: 'tcp',
+                  security: 'tls',
+                  selected: true,
+                ),
+                SubscriptionNode(
+                  id: 'n2',
+                  name: 'NL-2',
+                  protocol: 'VLESS',
+                  transport: 'tcp',
+                  security: 'tls',
+                  selected: false,
+                ),
+              ],
+            ),
+          ],
+        )
+        ..routingSnapshot = RoutingSnapshot(
+          revision: 42,
+          policyGroups: const [mediaGroup],
+          profiles: [policyProfile],
+          assignments: {'s1': policyProfile.id},
+        )
+        ..policyOverviewReply = samplePolicyOverview()
+        ..policyCheckReply = samplePolicyCheck();
+
+      addTearDown(
+        () => tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed),
+      );
+      await tester.binding.setSurfaceSize(const Size(1300, 1400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      // Navigate to Routing Overview while initial status request #0 is still pending.
+      await tester.tap(find.byKey(const Key('nav-routing')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(statusCompleters, isNotEmpty);
+      final slowOldPoll = statusCompleters.first;
+
+      // Trigger foreground resume -> starts newer status request #last.
+      final beforeResumeCount = statusCompleters.length;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(statusCompleters.length, greaterThan(beforeResumeCount));
+      final newerPoll = statusCompleters.last;
+
+      // Complete NEWER request first (policySequence: 6, active: m2).
+      newerPoll.complete(
+        makeLive(session: 'sess-1', seq: 6, activeId: 'm2', activeSlot: 1, gen: 2),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<ChoiceChip>(find.byKey(const ValueKey('routing-live-select:g-media:m2'))).selected,
+        isTrue,
+      );
+
+      // Now complete DELAYED OLDER request (policySequence: 5, active: m1) AFTER newerPoll!
+      slowOldPoll.complete(
+        makeLive(session: 'sess-1', seq: 5, activeId: 'm1', activeSlot: 0, gen: 1),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<ChoiceChip>(find.byKey(const ValueKey('routing-live-select:g-media:m2'))).selected,
+        isTrue,
+        reason: 'Delayed lower-sequence status response must NOT overwrite newer live selection',
+      );
+      expect(
+        tester.widget<ChoiceChip>(find.byKey(const ValueKey('routing-live-select:g-media:m1'))).selected,
+        isFalse,
+      );
+
+      // Start another slow poll BEFORE disconnect/reconnect.
+      final beforePreDisconnectCount = statusCompleters.length;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(statusCompleters.length, greaterThan(beforePreDisconnectCount));
+      final preDisconnectPoll = statusCompleters.last;
+
+      // Disconnect: state leaves connected, live controls disable.
+      control.phase = 'disconnected';
+      control.stateListener?.call();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(
+        tester.widget<ChoiceChip>(find.byKey(const ValueKey('routing-live-select:g-media:m2'))).onSelected,
+        isNull,
+      );
+
+      // Reconnect into a NEW session 'sess-2' (policySequence: 1, active: m2).
+      final beforeReconnectCount = statusCompleters.length;
+      control.phase = 'connected';
+      control.stateListener?.call();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(statusCompleters.length, greaterThan(beforeReconnectCount));
+      statusCompleters.last.complete(
+        makeLive(session: 'sess-2', seq: 1, activeId: 'm2', activeSlot: 1, gen: 1),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<ChoiceChip>(find.byKey(const ValueKey('routing-live-select:g-media:m2'))).selected,
+        isTrue,
+      );
+
+      // Delayed pre-disconnect completion from 'sess-1' with higher seq (99) must
+      // STILL be rejected by the connection epoch fence!
+      preDisconnectPoll.complete(
+        makeLive(session: 'sess-1', seq: 99, activeId: 'm1', activeSlot: 0, gen: 9),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<ChoiceChip>(find.byKey(const ValueKey('routing-live-select:g-media:m2'))).selected,
+        isTrue,
+        reason: 'Pre-disconnect status read from prior epoch/session must never overwrite reconnected session',
+      );
+      for (final c in statusCompleters) {
+        if (!c.isCompleted) {
+          c.complete(makeLive(session: 'sess-2', seq: 1, activeId: 'm2', activeSlot: 1, gen: 1));
+        }
+      }
+      await tester.pumpAndSettle();
+    });
+
+    testWidgets('PR 34B R2 #5: server selection resets live policy epoch and refreshes status even without intermediate disconnected notification', (tester) async {
+      LivePolicyGroupsSnapshot makeLive({
+        required String session,
+        required int seq,
+        required String activeId,
+        required int activeSlot,
+        required int gen,
+      }) => LivePolicyGroupsSnapshot.decode({
+        'active': true,
+        'session': session,
+        'revision': 42,
+        'policySequence': seq,
+        'groups': [
+          {
+            'id': 'g-media',
+            'slot': 0,
+            'generation': gen,
+            'strategy': 'select',
+            'state': 'ready',
+            'active': activeSlot,
+            'activeMemberId': activeId,
+            'members': [
+              {'id': 'm1', 'slot': 0, 'state': activeSlot == 0 ? 'active' : 'available'},
+              {'id': 'm2', 'slot': 1, 'state': activeSlot == 1 ? 'active' : 'available'},
+            ],
+          },
+        ],
+      });
+
+      final statusCompleters = <Completer<LivePolicyGroupsSnapshot>>[];
+      final control = _LiveReconcileControl(
+        groups: const [mediaGroup],
+        initialLive: makeLive(session: 'sess-1', seq: 1, activeId: 'm1', activeSlot: 0, gen: 1),
+        onStatusRequest: () {
+          final c = Completer<LivePolicyGroupsSnapshot>();
+          statusCompleters.add(c);
+          return c.future;
+        },
+      )
+        ..snapshot = const SubscriptionSnapshot(
+          selectedNodeId: 'n1',
+          revision: 42,
+          subscriptions: [
+            SubscriptionGroup(
+              id: 's1',
+              name: 'My provider',
+              status: 'ready',
+              nodes: [
+                SubscriptionNode(
+                  id: 'n1',
+                  name: 'DE-1',
+                  protocol: 'VLESS',
+                  transport: 'tcp',
+                  security: 'tls',
+                  selected: true,
+                ),
+                SubscriptionNode(
+                  id: 'n2',
+                  name: 'NL-2',
+                  protocol: 'VLESS',
+                  transport: 'tcp',
+                  security: 'tls',
+                  selected: false,
+                ),
+              ],
+            ),
+          ],
+        )
+        ..routingSnapshot = RoutingSnapshot(
+          revision: 42,
+          policyGroups: const [mediaGroup],
+          profiles: [policyProfile],
+          assignments: {'s1': policyProfile.id},
+        )
+        ..policyOverviewReply = samplePolicyOverview()
+        ..policyCheckReply = samplePolicyCheck();
+
+      await tester.binding.setSurfaceSize(const Size(1300, 1400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      // Capture the in-flight status poll from sess-1 before switching servers.
+      expect(statusCompleters, isNotEmpty);
+      final preSwitchPoll = statusCompleters.last;
+      final beforeSelectCount = statusCompleters.length;
+
+      // Select server NL-2 on Home while connected; selectNode returns 'connected'
+      // directly with NO intermediate disconnected stateListener notification.
+      await tester.tap(find.text('NL-2'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(control.selectedIDs, contains('n2'));
+
+      // A fresh policyGroupStatus request must have been issued for the new session.
+      expect(
+        statusCompleters.length,
+        greaterThan(beforeSelectCount),
+        reason: 'Connected server switch must refresh live policy status',
+      );
+      final postSwitchPoll = statusCompleters.last;
+
+      // Open Routing Overview and complete the stale pre-switch sess-1 poll.
+      await tester.tap(find.byKey(const Key('nav-routing')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      preSwitchPoll.complete(
+        makeLive(session: 'sess-1', seq: 99, activeId: 'm2', activeSlot: 1, gen: 9),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      // Stale pre-switch sess-1 response MUST be ignored; live controls remain disabled
+      // until the new session's status arrives.
+      final chipM1 = find.byKey(const ValueKey('routing-live-select:g-media:m1'));
+      final chipM2 = find.byKey(const ValueKey('routing-live-select:g-media:m2'));
+      expect(
+        tester.widget<ChoiceChip>(chipM1).onSelected,
+        isNull,
+        reason: 'Delayed pre-switch poll must never enable controls or adopt old session state',
+      );
+      expect(tester.widget<ChoiceChip>(chipM2).onSelected, isNull);
+      expect(tester.widget<ChoiceChip>(chipM2).selected, isFalse);
+
+      // Now complete the post-switch sess-2 poll (active: m1).
+      postSwitchPoll.complete(
+        makeLive(session: 'sess-2', seq: 1, activeId: 'm1', activeSlot: 0, gen: 1),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.widget<ChoiceChip>(chipM1).selected, isTrue);
+      expect(tester.widget<ChoiceChip>(chipM2).onSelected, isNotNull);
+
+      for (final c in statusCompleters) {
+        if (!c.isCompleted) {
+          c.complete(makeLive(session: 'sess-2', seq: 1, activeId: 'm1', activeSlot: 0, gen: 1));
+        }
+      }
+      await tester.pumpAndSettle();
+    });
+
+    testWidgets('PR 34B R2 #5b: connected profile-group rollback refreshes live policy status and restores live controls without state notification', (tester) async {
+      final live = LivePolicyGroupsSnapshot.decode({
+        'active': true,
+        'session': 'sess-1',
+        'revision': 42,
+        'policySequence': 2,
+        'groups': [
+          {
+            'id': 'g-media',
+            'slot': 0,
+            'generation': 1,
+            'strategy': 'select',
+            'state': 'ready',
+            'active': 0,
+            'activeMemberId': 'm1',
+            'members': [
+              {'id': 'm1', 'slot': 0, 'state': 'active'},
+              {'id': 'm2', 'slot': 1, 'state': 'available'},
+            ],
+          },
+        ],
+      });
+      final control = _LiveReconcileControl(
+        groups: const [mediaGroup],
+        initialLive: live,
+      )
+        ..failProfileGroupSelect = true
+        ..snapshot = const SubscriptionSnapshot(
+          selectedNodeId: 'n1',
+          revision: 42,
+          subscriptions: [
+            SubscriptionGroup(
+              id: 's1',
+              name: 'My provider',
+              status: 'ready',
+              nodes: [
+                SubscriptionNode(
+                  id: 'n1',
+                  name: 'DE-1',
+                  protocol: 'VLESS',
+                  transport: 'tcp',
+                  security: 'tls',
+                  selected: true,
+                  format: 'xrayProfile',
+                  groups: [
+                    ProfileGroupChoice(
+                      name: 'PROXY',
+                      options: ['one', 'two'],
+                      selected: 'one',
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ],
+        )
+        ..routingSnapshot = RoutingSnapshot(
+          revision: 42,
+          policyGroups: const [mediaGroup],
+          profiles: [policyProfile],
+          assignments: {'s1': policyProfile.id},
+        )
+        ..policyOverviewReply = samplePolicyOverview()
+        ..policyCheckReply = samplePolicyCheck();
+
+      await tester.binding.setSurfaceSize(const Size(1300, 1400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+      await tester.pumpAndSettle();
+
+      // Open Subscriptions -> My provider and trigger failing selectProfileGroup while connected.
+      await tester.tap(find.byKey(const Key('nav-subscriptions')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('My provider'));
+      await tester.pumpAndSettle();
+
+      final callsBefore = control.policyStatusCalls;
+      final groupSelect = find.byKey(const ValueKey('n1:PROXY'));
+      await tester.ensureVisible(groupSelect);
+      await tester.pumpAndSettle();
+      await tester.tap(groupSelect);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('two').last);
+      await tester.pumpAndSettle();
+
+      expect(control.groupChoices, [
+        ['n1', 'PROXY', 'two'],
+      ]);
+      expect(
+        control.policyStatusCalls,
+        greaterThan(callsBefore),
+        reason: 'Connected profile-group rollback must refresh live policy status',
+      );
+
+      // Navigate to Routing Overview and verify live controls remain enabled and active.
+      await tester.tap(find.byKey(const Key('nav-routing')));
+      await tester.pumpAndSettle();
+      final chipM1 = find.byKey(const ValueKey('routing-live-select:g-media:m1'));
+      final chipM2 = find.byKey(const ValueKey('routing-live-select:g-media:m2'));
+      expect(tester.widget<ChoiceChip>(chipM1).selected, isTrue);
+      expect(
+        tester.widget<ChoiceChip>(chipM2).onSelected,
+        isNotNull,
+        reason: 'Live controls must be restored after connected profile-group rollback',
+      );
+    });
+
+    testWidgets('PR 34B R1 #3(a): ElarniApp does not attribute pending catalog renames to an older running policyRevision', (tester) async {
+      // Running live snapshot is on revision 5 while catalog has moved to
+      // revision 6 with a renamed group and server (`runningSnapshotDiverged: true`).
+      const pendingRenamedGroup = PolicyGroup(
+        id: 'g-media',
+        name: 'Pending Renamed Media',
+        strategy: 'select',
+        selectedMemberId: 'm1',
+        members: [
+          PolicyGroupMember(id: 'm1', server: ServerRef(subscriptionId: 's1', nodeId: 'n1')),
+        ],
+      );
+      final control = _LiveReconcileControl(
+        groups: const [pendingRenamedGroup],
+        catalogRevision: 6,
+        repairState: const {'runningSnapshotDiverged': true},
+        initialLive: LivePolicyGroupsSnapshot.decode({
+          'active': true,
+          'session': 'sess-rev5',
+          'revision': 5,
+          'policySequence': 1,
+          'groups': [
+            {
+              'id': 'g-media',
+              'slot': 0,
+              'generation': 1,
+              'strategy': 'select',
+              'state': 'ready',
+              'active': 0,
+              'activeMemberId': 'm1',
+              'members': [
+                {'id': 'm1', 'slot': 0, 'state': 'active'},
+              ],
+            },
+          ],
+        }),
+      )
+        ..settings = _vpn
+        ..snapshot = const SubscriptionSnapshot(
+          selectedNodeId: 'n1',
+          revision: 6,
+          subscriptions: [
+            SubscriptionGroup(
+              id: 's1',
+              name: 'My provider',
+              status: 'ready',
+              nodes: [
+                SubscriptionNode(
+                  id: 'n1',
+                  name: 'DE-Pending-Rename',
+                  protocol: 'VLESS',
+                  transport: 'tcp',
+                  security: 'tls',
+                  selected: true,
+                ),
+              ],
+            ),
+          ],
+        )
+        ..routingSnapshot = RoutingSnapshot(
+          revision: 6,
+          policyGroups: const [pendingRenamedGroup],
+          profiles: [policyProfile],
+          assignments: {'s1': policyProfile.id},
+        )
+        ..recentConnectionsReply = RecentConnections(1, 1, [
+          RecentConnection.fromMap({
+            'key': 1,
+            'seq': 1,
+            'time': 1700000000000,
+            'network': 'tcp',
+            'host': 'hist.example',
+            'port': 443,
+            'outbound': 'elarni-policy-client',
+            'kind': 'proxy',
+            'owner': 'found',
+            'name': 'chrome.exe',
+            'path': 'C:/chrome.exe',
+            'policyRevision': 5,
+            'policyGroupSlot': 0,
+            'policyMemberSlot': 0,
+          })!,
+        ]);
+
+      await tester.binding.setSurfaceSize(const Size(1300, 1400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('nav-routing')));
+      await tester.pumpAndSettle();
+      final editApps = find.byKey(const Key('routing-edit-apps'));
+      await tester.ensureVisible(editApps);
+      await tester.tap(editApps);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Recent connections'));
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('Previous route (unavailable)'), findsOneWidget);
+      expect(find.textContaining('Pending Renamed Media'), findsNothing);
+      expect(find.textContaining('DE-Pending-Rename'), findsNothing);
+    });
+  });
+}
+
+class _LiveReconcileControl extends FakeTunnelControl
+    implements RoutingPolicyControl, PolicyRoutingExplain {
+  _LiveReconcileControl({
+    required this.groups,
+    required LivePolicyGroupsSnapshot initialLive,
+    int? catalogRevision,
+    this.repairState = const {},
+    this.enforceSelectConcurrency = false,
+    this.onStatusRequest,
+  }) : liveSnapshot = initialLive,
+       _catalogRevision = catalogRevision ?? initialLive.revision ?? 1 {
+    phase = 'connected';
+  }
+
+  final List<PolicyGroup> groups;
+  LivePolicyGroupsSnapshot liveSnapshot;
+  int _catalogRevision;
+  final Map<String, Object?> repairState;
+  final bool enforceSelectConcurrency;
+  final Future<LivePolicyGroupsSnapshot> Function()? onStatusRequest;
+  Map<String, Object?>? policyOverviewReply;
+  Map<String, Object?>? policyCheckReply;
+  RecentConnections? recentConnectionsReply;
+  int policyStatusCalls = 0;
+  bool failProfileGroupSelect = false;
+  final List<Map<String, Object?>> selectCalls = [];
+
+  @override
+  Future<SubscriptionOperationResult> selectProfileGroup(
+    String nodeID,
+    String group,
+    String choice,
+  ) async {
+    groupChoices.add([nodeID, group, choice]);
+    if (failProfileGroupSelect) {
+      throw PlatformException(code: 'operation_failed');
+    }
+    return SubscriptionOperationResult(snapshot: snapshot);
+  }
+
+  @override
+  Future<RecentConnections> readConnections({int epoch = 0, int after = 0}) async =>
+      recentConnectionsReply ?? await super.readConnections(epoch: epoch, after: after);
+
+  @override
+  Future<PolicyOverviewData> policyRoutingOverview(Map<String, Object?> payload) async {
+    if (policyOverviewReply != null) {
+      return PolicyOverviewData.fromMap(policyOverviewReply!);
+    }
+    throw PlatformException(code: 'policy_runtime_unsupported');
+  }
+
+  @override
+  Future<PolicyCheckData> policyRoutingCheck(Map<String, Object?> payload) async {
+    if (policyCheckReply != null) {
+      return PolicyCheckData.fromMap(policyCheckReply!);
+    }
+    throw PlatformException(code: 'policy_runtime_unsupported');
+  }
+
+  @override
+  Future<({int revision, List<PolicyGroup> groups})> policyGroups() async =>
+      (revision: _catalogRevision, groups: groups);
+
+  @override
+  Future<LivePolicyGroupsSnapshot> policyGroupStatus() async {
+    policyStatusCalls++;
+    if (onStatusRequest != null) return onStatusRequest!();
+    return liveSnapshot;
+  }
+
+  @override
+  Future<LivePolicyGroupsSnapshot> checkPolicyGroup(
+    String id, {
+    required String session,
+    required int expectedRevision,
+    required int expectedGroupGeneration,
+  }) async => liveSnapshot;
+
+  @override
+  Future<({int revision, PolicyGroup group, List<PolicyGroup> groups, LivePolicyGroupsSnapshot? live})>
+  selectPolicyMember(
+    String id,
+    String memberId, {
+    int? expectedRevision,
+    int? expectedLiveRevision,
+    String? session,
+    int? expectedGroupGeneration,
+    String? requestId,
+  }) async {
+    selectCalls.add({
+      'id': id,
+      'memberId': memberId,
+      'expectedRevision': expectedRevision,
+      'expectedLiveRevision': expectedLiveRevision,
+      'session': session,
+      'expectedGroupGeneration': expectedGroupGeneration,
+      'requestId': requestId,
+    });
+    if (enforceSelectConcurrency) {
+      if (expectedRevision != _catalogRevision) {
+        throw PlatformException(code: 'policy_revision_conflict');
+      }
+      if (expectedLiveRevision != null &&
+          expectedLiveRevision != liveSnapshot.revision) {
+        throw PlatformException(code: 'policy_revision_conflict');
+      }
+      final g = liveSnapshot.groups.firstWhere((g) => g.id == id);
+      if (expectedGroupGeneration != null &&
+          expectedGroupGeneration != g.generation) {
+        throw PlatformException(code: 'policy_revision_conflict');
+      }
+      _catalogRevision++;
+      final mSlot = g.members.firstWhere((m) => m.id == memberId).slot;
+      liveSnapshot = LivePolicyGroupsSnapshot.decode({
+        'active': true,
+        'session': liveSnapshot.session,
+        'revision': liveSnapshot.revision,
+        'policySequence': (liveSnapshot.policySequence ?? 0) + 1,
+        'groups': [
+          {
+            'id': g.id,
+            'slot': g.slot,
+            'generation': g.generation + 1,
+            'strategy': g.strategy,
+            'state': 'ready',
+            'active': mSlot,
+            'activeMemberId': memberId,
+            'members': [
+              for (final m in g.members)
+                {
+                  'id': m.id,
+                  'slot': m.slot,
+                  'state': m.slot == mSlot ? 'active' : 'available',
+                },
+            ],
+          },
+        ],
+      });
+      return (
+        revision: _catalogRevision,
+        group: groups.first,
+        groups: groups,
+        live: liveSnapshot,
+      );
+    }
+    _catalogRevision++;
+    return (
+      revision: _catalogRevision,
+      group: groups.first,
+      groups: groups,
+      live: liveSnapshot,
+    );
+  }
+
+  @override
+  Future<Map<String, Object?>> policyRepairState() async => repairState;
+
+  @override
+  Future<({int revision, PolicyGroup group, List<PolicyGroup> groups})>
+  createPolicyGroup({
+    required String name,
+    required String strategy,
+    required List<PolicyGroupMember> members,
+    String? selectedMemberId,
+    int? expectedRevision,
+  }) => throw UnimplementedError();
+
+  @override
+  Future<({int revision, PolicyGroup group, List<PolicyGroup> groups})>
+  updatePolicyGroup(
+    String id, {
+    String? name,
+    String? strategy,
+    List<PolicyGroupMember>? members,
+    String? selectedMemberId,
+    bool clearSelectedMember = false,
+    int? expectedRevision,
+  }) => throw UnimplementedError();
+
+  @override
+  Future<({int revision, Map<String, Object?> impact, List<PolicyGroup> groups})>
+  deletePolicyGroup(
+    String id, {
+    int? expectedRevision,
+    Map<String, Object?>? policyResolution,
+  }) => throw UnimplementedError();
+
+  @override
+  Future<({String id, int revision, RoutingPolicy? policy})> routingPolicy(String id) =>
+      throw UnimplementedError();
+
+  @override
+  Future<Map<String, Object?>> validateRoutingPolicy(String id, RoutingPolicy policy) =>
+      throw UnimplementedError();
+
+  @override
+  Future<Map<String, Object?>> updateRoutingPolicy(String id, RoutingPolicy policy, {int? expectedRevision}) =>
+      throw UnimplementedError();
+
+  @override
+  Future<Map<String, Object?>> routingPolicyImpact(Map<String, Object?> mutation) =>
+      throw UnimplementedError();
+
+  @override
+  Future<Map<String, Object?>> routingPolicyBatchImpact(List<Map<String, Object?>> mutations) =>
+      throw UnimplementedError();
+
+  @override
+  Future<Map<String, Object?>> exportRoutingProfile(
+    String id, {
+    String mode = 'preview',
+    String format = 'json',
+    bool acceptLoss = false,
+    bool allowManagedSnapshot = false,
+  }) => throw UnimplementedError();
+
+  @override
+  Future<Map<String, Object?>> confirmRoutingTarget(
+    List<Map<String, Object?>> confirmations, {
+    int? expectedRevision,
+  }) => throw UnimplementedError();
+
+  @override
+  Future<Map<String, Object?>> resetRoutingProfilePreview(String id) =>
+      throw UnimplementedError();
+
+  @override
+  Future<SubscriptionSnapshot> deleteNodeWithPolicy(
+    String nodeId, {
+    int? expectedRevision,
+    Map<String, Object?>? policyResolution,
+  }) => throw UnimplementedError();
+
+  @override
+  Future<SubscriptionSnapshot> deleteNodesWithPolicy(
+    List<String> nodeIds, {
+    int? expectedRevision,
+    Map<String, Object?>? policyResolution,
+  }) => throw UnimplementedError();
+
+  @override
+  Future<SubscriptionSnapshot> deleteSubscriptionWithPolicy(
+    String id, {
+    int? expectedRevision,
+    Map<String, Object?>? policyResolution,
+  }) => throw UnimplementedError();
+
+  @override
+  Future<RoutingSnapshot> updateRoutingProfileWithPolicy(
+    String id,
+    String content, {
+    RoutingPolicy? policy,
+    int? expectedRevision,
+    bool overwritePolicy = false,
+    bool discardPolicy = false,
+  }) => throw UnimplementedError();
+
+  @override
+  Future<RoutingSnapshot> createRoutingProfileWithPolicy(
+    String content, {
+    RoutingPolicy? policy,
+    int? expectedRevision,
+  }) => throw UnimplementedError();
 }

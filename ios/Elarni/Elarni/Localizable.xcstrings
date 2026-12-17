@@ -106,6 +106,26 @@
         }
       }
     },
+    "%@ has no available servers. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "У группы %@ нет доступных серверов. Трафик заблокирован."
+          }
+        }
+      }
+    },
+    "%@ has no servers. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "В группе %@ нет серверов. Трафик заблокирован."
+          }
+        }
+      }
+    },
     "%@ in %@ also has it, but %@ is checked first." : {
       "localizations" : {
         "en" : {
@@ -158,6 +178,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Профиль «%@» выключен, его правила не действуют."
+          }
+        }
+      }
+    },
+    "%@ is unavailable. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ недоступен. Трафик заблокирован."
           }
         }
       }
@@ -215,6 +245,39 @@
     "%@ · %@" : {
       "shouldTranslate" : false
     },
+    "%@ · %@ · %@" : {
+      "shouldTranslate" : false
+    },
+    "%@ · Custom rule" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ · Своё правило"
+          }
+        }
+      }
+    },
+    "%@ · Downloaded list" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ · Скачиваемый список"
+          }
+        }
+      }
+    },
+    "%@ · Group server" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ · Сервер в группе"
+          }
+        }
+      }
+    },
     "%@ · Local group" : {
       "localizations" : {
         "ru" : {
@@ -234,6 +297,9 @@
           }
         }
       }
+    },
+    "%@, %@%@" : {
+      "shouldTranslate" : false
     },
     "%@, from %@" : {
       "localizations" : {
@@ -273,6 +339,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%1$@, длина префикса %2$@"
+          }
+        }
+      }
+    },
+    "%@, to %@" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@, в «%2$@»"
           }
         }
       }
@@ -433,6 +509,58 @@
                 "stringUnit" : {
                   "state" : "translated",
                   "value" : "%lld раньше уходят в другую группу"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld matchers" : {
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld matcher"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld matchers"
+                }
+              }
+            }
+          }
+        },
+        "ru" : {
+          "variations" : {
+            "plural" : {
+              "few" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld условия"
+                }
+              },
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld условий"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld условие"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld условия"
                 }
               }
             }
@@ -710,6 +838,58 @@
         }
       }
     },
+    "%lld profiles" : {
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld profile"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld profiles"
+                }
+              }
+            }
+          }
+        },
+        "ru" : {
+          "variations" : {
+            "plural" : {
+              "few" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld профиля"
+                }
+              },
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld профилей"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld профиль"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld профиля"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "%lld rules" : {
       "localizations" : {
         "en" : {
@@ -834,6 +1014,58 @@
         }
       }
     },
+    "%lld servers will remain." : {
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld server will remain."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld servers will remain."
+                }
+              }
+            }
+          }
+        },
+        "ru" : {
+          "variations" : {
+            "plural" : {
+              "few" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Останется %lld сервера."
+                }
+              },
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Останется %lld серверов."
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Останется %lld сервер."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Останется %lld сервера."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "%lld set" : {
       "localizations" : {
         "ru" : {
@@ -948,6 +1180,26 @@
         }
       }
     },
+    "%lldm ago" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld мин назад"
+          }
+        }
+      }
+    },
+    "%llds ago" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld с назад"
+          }
+        }
+      }
+    },
     ".ru, .рф, .su and these services' other domains" : {
       "localizations" : {
         "ru" : {
@@ -960,6 +1212,16 @@
     },
     "0-1" : {
       "shouldTranslate" : false
+    },
+    "1 matcher" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1 условие"
+          }
+        }
+      }
     },
     "1.1.1.1" : {
       "shouldTranslate" : false
@@ -1145,6 +1407,56 @@
         }
       }
     },
+    "A referenced server, group, or downloaded list is missing." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Указанный сервер, группа или скачиваемый список отсутствует."
+          }
+        }
+      }
+    },
+    "A server changed its identity. Review and confirm the change in Repair." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сервер изменил идентификатор. Проверьте и подтвердите замену в разделе «Исправить маршрутизацию»."
+          }
+        }
+      }
+    },
+    "A server group exceeds iPhone’s limit (%lld of %lld servers per group)." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Группа серверов превышает лимит iPhone (%1$lld из %2$lld серверов в группе)."
+          }
+        }
+      }
+    },
+    "A server group must include at least one server." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "В группе серверов должен быть хотя бы один сервер."
+          }
+        }
+      }
+    },
+    "A single fixed server needs no group. Chained, ambiguous, or unsupported servers cannot be picked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Для одного фиксированного сервера группа не нужна. Цепочки, неоднозначные и неподдерживаемые серверы выбрать нельзя."
+          }
+        }
+      }
+    },
     "A small request to Google through the connection." : {
       "localizations" : {
         "ru" : {
@@ -1205,12 +1517,32 @@
         }
       }
     },
+    "Action" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Действие"
+          }
+        }
+      }
+    },
     "Actions for %@" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Действия для %@"
+          }
+        }
+      }
+    },
+    "Actions for custom rule" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Действия для своего правила"
           }
         }
       }
@@ -1231,6 +1563,36 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "HTTP через активное подключение"
+          }
+        }
+      }
+    },
+    "Active server" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Активный сервер"
+          }
+        }
+      }
+    },
+    "Active server groups" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Активные группы серверов"
+          }
+        }
+      }
+    },
+    "Active server: %@." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Активный сервер: %@."
           }
         }
       }
@@ -1315,12 +1677,42 @@
         }
       }
     },
+    "Add at least one domain or IP matcher." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Добавьте хотя бы один домен или IP."
+          }
+        }
+      }
+    },
+    "Add at least one eligible server." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Добавьте хотя бы один подходящий сервер."
+          }
+        }
+      }
+    },
     "Add by name" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Добавить по имени"
+          }
+        }
+      }
+    },
+    "Add custom rule" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Добавить своё правило"
           }
         }
       }
@@ -1355,6 +1747,16 @@
         }
       }
     },
+    "Add or unhide an eligible server first." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сначала добавьте или верните из скрытых подходящий сервер."
+          }
+        }
+      }
+    },
     "Add preset" : {
       "localizations" : {
         "ru" : {
@@ -1365,12 +1767,32 @@
         }
       }
     },
+    "Add server" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Добавить сервер"
+          }
+        }
+      }
+    },
     "Address" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Адрес"
+          }
+        }
+      }
+    },
+    "Address could not be resolved" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не удалось определить адрес"
           }
         }
       }
@@ -1401,6 +1823,36 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Дополнительные сетевые маршруты"
+          }
+        }
+      }
+    },
+    "Affected routing assignments" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Затронутые назначения маршрутизации"
+          }
+        }
+      }
+    },
+    "Affected rules (%lld)" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Затронутые правила (%lld)"
+          }
+        }
+      }
+    },
+    "Affected server groups (%lld)" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Затронутые группы серверов (%lld)"
           }
         }
       }
@@ -1445,12 +1897,42 @@
         }
       }
     },
+    "All routing targets are ready" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Все цели маршрутизации готовы"
+          }
+        }
+      }
+    },
     "All servers" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Все серверы"
+          }
+        }
+      }
+    },
+    "All servers failed health checks. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Все серверы не прошли проверку. Трафик заблокирован."
+          }
+        }
+      }
+    },
+    "All servers in %@ failed health checks. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Все серверы в группе %@ не прошли проверку. Трафик заблокирован."
           }
         }
       }
@@ -1563,6 +2045,76 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Также проверять IP сайта, если по имени ни одно правило не сработало"
+          }
+        }
+      }
+    },
+    "Also matches %@" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Также совпадает с %@"
+          }
+        }
+      }
+    },
+    "Also matches %@ (duplicate)" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Также совпадает с %@ (дубликат)"
+          }
+        }
+      }
+    },
+    "Also matches %@ (same matcher)" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Также совпадает с %@ (то же правило)"
+          }
+        }
+      }
+    },
+    "An earlier downloaded domain list is not downloaded yet." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Загружаемый список доменов выше ещё не скачан."
+          }
+        }
+      }
+    },
+    "An earlier external list file cannot be inspected here." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Внешний файл списка выше нельзя проверить здесь."
+          }
+        }
+      }
+    },
+    "An earlier routing list file is not downloaded yet." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Файл списков маршрутизации выше ещё не скачан."
+          }
+        }
+      }
+    },
+    "An earlier rule with the same matcher goes to another destination." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Правило выше с тем же шаблоном ведёт к другому назначению."
           }
         }
       }
@@ -1769,6 +2321,16 @@
         }
       }
     },
+    "Automatically picks the fastest working server in the group." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Автоматически выбирает самый быстрый рабочий сервер в группе."
+          }
+        }
+      }
+    },
     "Available" : {
       "localizations" : {
         "ru" : {
@@ -1953,6 +2515,26 @@
         }
       }
     },
+    "Block affected routes" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Блокировать затронутые маршруты"
+          }
+        }
+      }
+    },
+    "Blocked" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Заблокировано"
+          }
+        }
+      }
+    },
     "Blue" : {
       "localizations" : {
         "ru" : {
@@ -2023,12 +2605,72 @@
         }
       }
     },
+    "Cannot export safely" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Безопасный экспорт невозможен"
+          }
+        }
+      }
+    },
     "Cellular" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Сотовая сеть"
+          }
+        }
+      }
+    },
+    "Chained server is unsupported" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Цепочка серверов не поддерживается"
+          }
+        }
+      }
+    },
+    "Chained server is unsupported as a routing target. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сервер с цепочкой не поддерживается как цель маршрутизации. Трафик заблокирован."
+          }
+        }
+      }
+    },
+    "Chained server · Traffic is blocked" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сервер с цепочкой · Трафик заблокирован"
+          }
+        }
+      }
+    },
+    "Chains through another server and cannot be used as a routing target." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Работает через другой сервер и не может быть целью маршрутизации."
+          }
+        }
+      }
+    },
+    "Change destination" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Изменить назначение"
           }
         }
       }
@@ -2049,6 +2691,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Изменения в «%@» ещё не сохранены."
+          }
+        }
+      }
+    },
+    "Changes to this server group are not saved yet." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Изменения в этой группе серверов ещё не сохранены."
           }
         }
       }
@@ -2089,6 +2741,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Проверка не дала результата; подключение сохранено"
+          }
+        }
+      }
+    },
+    "Check now" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Проверить сейчас"
           }
         }
       }
@@ -2143,12 +2805,32 @@
         }
       }
     },
+    "Checking" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Проверка"
+          }
+        }
+      }
+    },
     "Checking VPN status" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Проверка состояния VPN"
+          }
+        }
+      }
+    },
+    "Checks server availability for this group" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Проверяет доступность серверов в этой группе"
           }
         }
       }
@@ -2169,6 +2851,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Выберите профиль, чтобы увидеть его правила"
+          }
+        }
+      }
+    },
+    "Choose a replacement" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выбрать замену"
           }
         }
       }
@@ -2203,6 +2895,26 @@
         }
       }
     },
+    "Choose a standard action, a single server (no group needed), or a shared server group." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выберите стандартное действие, один сервер (группа не нужна) или общую группу серверов."
+          }
+        }
+      }
+    },
+    "Choose a valid destination before saving." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выберите допустимое назначение перед сохранением."
+          }
+        }
+      }
+    },
     "Choose an image containing a configuration QR code, or scan with the camera." : {
       "localizations" : {
         "ru" : {
@@ -2213,12 +2925,32 @@
         }
       }
     },
+    "Choose as default" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выбрать по умолчанию"
+          }
+        }
+      }
+    },
     "Choose direct DNS by domain" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Выбирать прямой DNS по домену"
+          }
+        }
+      }
+    },
+    "Choose how to update the routing rules that use this group before deleting it." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выберите, как обновить правила маршрутизации, использующие эту группу, перед её удалением."
           }
         }
       }
@@ -2239,6 +2971,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Выберите основной и разрешённые серверы из одной подписки. Для автовыбора нужны как минимум два сервера и цели проверки с разными именами хостов."
+          }
+        }
+      }
+    },
+    "Chooses among multiple servers and cannot be used as a single target." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выбирает из нескольких серверов и не может быть отдельной целью."
+          }
+        }
+      }
+    },
+    "Choose…" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выбрать…"
           }
         }
       }
@@ -2333,12 +3085,32 @@
         }
       }
     },
+    "Confirm" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Подтвердить"
+          }
+        }
+      }
+    },
     "Confirm password for export" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Подтвердите пароль для экспорта"
+          }
+        }
+      }
+    },
+    "Confirm server change" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Подтвердить замену сервера"
           }
         }
       }
@@ -2409,6 +3181,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Подключаться в недоверенных сетях Wi-Fi"
+          }
+        }
+      }
+    },
+    "Connect outside the VPN" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Подключаться напрямую без VPN"
           }
         }
       }
@@ -2513,6 +3295,16 @@
         }
       }
     },
+    "Connection failed" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ошибка подключения"
+          }
+        }
+      }
+    },
     "Connection idle timeout (seconds)" : {
       "localizations" : {
         "ru" : {
@@ -2580,6 +3372,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Экономия данных"
+          }
+        }
+      }
+    },
+    "Contains a group cycle and cannot be used as a routing target." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Содержит цикл в группах и не может быть целью маршрутизации."
           }
         }
       }
@@ -2664,6 +3466,16 @@
         }
       }
     },
+    "Create a shared server group to reuse a manual, fallback, or fastest-available pool across rules." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Создайте общую группу серверов, чтобы использовать ручной выбор, резерв или самый быстрый сервер в разных правилах."
+          }
+        }
+      }
+    },
     "Create encrypted backup" : {
       "localizations" : {
         "ru" : {
@@ -2714,8 +3526,28 @@
         }
       }
     },
+    "Custom rule" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Своё правило"
+          }
+        }
+      }
+    },
     "DNS" : {
       "shouldTranslate" : false
+    },
+    "DNS conflict: TCP-only target requires a TCP or DoH resolver." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Конфликт DNS: для цели только по TCP требуется TCP- или DoH-резолвер."
+          }
+        }
+      }
     },
     "DNS over HTTPS" : {
       "localizations" : {
@@ -2857,6 +3689,26 @@
         }
       }
     },
+    "Default proxy" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Прокси по умолчанию"
+          }
+        }
+      }
+    },
+    "Degraded" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ограничено"
+          }
+        }
+      }
+    },
     "Delete" : {
       "localizations" : {
         "ru" : {
@@ -2927,6 +3779,16 @@
         }
       }
     },
+    "Delete server group" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Удалить группу серверов"
+          }
+        }
+      }
+    },
     "Delete subscription" : {
       "localizations" : {
         "ru" : {
@@ -2957,6 +3819,16 @@
         }
       }
     },
+    "Delete this server group?" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Удалить эту группу серверов?"
+          }
+        }
+      }
+    },
     "Delete this server?" : {
       "localizations" : {
         "ru" : {
@@ -2973,6 +3845,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Удалить эту подписку и её серверы?"
+          }
+        }
+      }
+    },
+    "Deleting this server group affects the routing profiles below." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Удаление этой группы серверов затронет указанные ниже профили маршрутизации."
+          }
+        }
+      }
+    },
+    "Destination" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Назначение"
           }
         }
       }
@@ -3370,12 +4262,22 @@
         }
       }
     },
-    "Downloaded lists — checked after the rules above, in this order" : {
+    "Downloaded list rule" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Скачиваемые списки — после правил выше, по порядку"
+            "value" : "Правило скачиваемого списка"
+          }
+        }
+      }
+    },
+    "Downloaded list rules projected to Block" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Правил скачиваемых списков преобразовано в «Блокировать»"
           }
         }
       }
@@ -3396,12 +4298,52 @@
         }
       }
     },
+    "Downloaded lists — checked after the rules above, in this order" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Скачиваемые списки — после правил выше, по порядку"
+          }
+        }
+      }
+    },
+    "Drop matching traffic" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Блокировать подходящий трафик"
+          }
+        }
+      }
+    },
     "Duplicate" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Дублировать"
+          }
+        }
+      }
+    },
+    "Duplicate of an earlier rule with the same destination." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Дубликат правила выше с тем же назначением."
+          }
+        }
+      }
+    },
+    "Duplicate server names show their subscription to tell them apart." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Для серверов с одинаковыми названиями указана подписка."
           }
         }
       }
@@ -3476,6 +4418,16 @@
         }
       }
     },
+    "Edit custom rule" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Изменить своё правило"
+          }
+        }
+      }
+    },
     "Edit profile DNS" : {
       "localizations" : {
         "ru" : {
@@ -3502,6 +4454,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Изменить маршрутизацию и DNS"
+          }
+        }
+      }
+    },
+    "Edit rule" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Изменить правило"
           }
         }
       }
@@ -3578,6 +4540,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Elarni был обновлён"
+          }
+        }
+      }
+    },
+    "Empty" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Пусто"
           }
         }
       }
@@ -3838,12 +4810,32 @@
         }
       }
     },
+    "Excluded during restore" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Исключён при восстановлении"
+          }
+        }
+      }
+    },
     "Excluded routes" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Исключённые маршруты"
+          }
+        }
+      }
+    },
+    "Excluded server · Traffic is blocked" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Исключённый сервер · Трафик заблокирован"
           }
         }
       }
@@ -3949,6 +4941,16 @@
         }
       }
     },
+    "Export local server and group rules as Block" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Экспортировать локальные правила серверов и групп как «Блокировать»"
+          }
+        }
+      }
+    },
     "Failed" : {
       "comment" : "Shown at run time through LocalizedStringKey; keep it although Xcode marks it stale.",
       "localizations" : {
@@ -3969,6 +4971,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Резервные хосты"
+          }
+        }
+      }
+    },
+    "Fastest available" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Быстрейший доступный"
           }
         }
       }
@@ -4228,6 +5240,16 @@
         }
       }
     },
+    "Group has no servers. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "В группе нет серверов. Трафик заблокирован."
+          }
+        }
+      }
+    },
     "HTTP Host" : {
       "shouldTranslate" : false
     },
@@ -4291,6 +5313,16 @@
         }
       }
     },
+    "Health check failed" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Проверка не пройдена"
+          }
+        }
+      }
+    },
     "Health check failed %lld of 3" : {
       "localizations" : {
         "ru" : {
@@ -4301,12 +5333,42 @@
         }
       }
     },
+    "Health check timed out" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Превышено время проверки"
+          }
+        }
+      }
+    },
+    "Health check timed out." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Истекло время проверки доступности."
+          }
+        }
+      }
+    },
     "Healthy" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Работает"
+          }
+        }
+      }
+    },
+    "Hidden server. Show it again before using it as a target." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Скрытый сервер. Верните его из скрытых, чтобы использовать как цель."
           }
         }
       }
@@ -4387,6 +5449,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Скрыть этот сервер?"
+          }
+        }
+      }
+    },
+    "Higher-priority server is unavailable; using fallback server." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Приоритетный сервер недоступен; используется резервный сервер."
+          }
+        }
+      }
+    },
+    "Historical exits keep the server and group names from when each connection started and are never exported." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "В истории сохраняются имена серверов и групп на момент начала каждого подключения; эти данные никогда не экспортируются."
           }
         }
       }
@@ -4667,6 +5749,16 @@
         }
       }
     },
+    "In Standard mode, Direct connections leave outside the VPN. Going Direct now: %@." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "В стандартном режиме прямые подключения идут мимо VPN. Сейчас напрямую: %@."
+          }
+        }
+      }
+    },
     "In Strict mode iOS blocks Direct connections. Going Direct now: %@. Standard removes the system-level block and keeps Direct working." : {
       "localizations" : {
         "ru" : {
@@ -4683,6 +5775,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Используется"
+          }
+        }
+      }
+    },
+    "Inactive" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Неактивна"
+          }
+        }
+      }
+    },
+    "Include static snapshots of downloaded lists" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Включить статические снимки скачиваемых списков"
           }
         }
       }
@@ -4784,6 +5896,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "При входе в доверенную сеть VPN остаётся как есть."
+          }
+        }
+      }
+    },
+    "Keep at least one server in the group, or delete the group instead." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Оставьте в группе хотя бы один сервер или удалите саму группу."
           }
         }
       }
@@ -4991,6 +6113,26 @@
         }
       }
     },
+    "Live server group status could not be verified. Live selection and check controls are disabled." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не удалось проверить текущее состояние групп серверов. Переключение и проверка отключены."
+          }
+        }
+      }
+    },
+    "Live server group status unknown" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Состояние групп серверов неизвестно"
+          }
+        }
+      }
+    },
     "Loading" : {
       "localizations" : {
         "ru" : {
@@ -5163,6 +6305,16 @@
         }
       }
     },
+    "Manage server groups" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Управление группами серверов"
+          }
+        }
+      }
+    },
     "Managed domain lists" : {
       "localizations" : {
         "ru" : {
@@ -5189,6 +6341,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Вручную"
+          }
+        }
+      }
+    },
+    "Manual selection" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ручной выбор"
           }
         }
       }
@@ -5273,6 +6435,16 @@
         }
       }
     },
+    "Media" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Медиа"
+          }
+        }
+      }
+    },
     "Message" : {
       "localizations" : {
         "ru" : {
@@ -5309,6 +6481,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Мониторинг"
+          }
+        }
+      }
+    },
+    "Move above rules" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Переместить выше правил"
           }
         }
       }
@@ -5405,6 +6587,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Имена без точки, в которых есть «%@»."
+          }
+        }
+      }
+    },
+    "Needs repair · Traffic is blocked" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Требуется исправление · Трафик заблокирован"
           }
         }
       }
@@ -5539,6 +6731,26 @@
         }
       }
     },
+    "Never applies: an earlier rule takes all of it." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Никогда не срабатывает: правило выше забирает всё."
+          }
+        }
+      }
+    },
+    "New custom rule" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Новое правило"
+          }
+        }
+      }
+    },
     "New profile" : {
       "localizations" : {
         "ru" : {
@@ -5569,6 +6781,16 @@
         }
       }
     },
+    "New server group" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Новая группа серверов"
+          }
+        }
+      }
+    },
     "Newest first" : {
       "localizations" : {
         "ru" : {
@@ -5595,6 +6817,46 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Нет"
+          }
+        }
+      }
+    },
+    "No available servers will remain. Traffic is blocked until repaired." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не останется доступных серверов. Трафик заблокирован до исправления."
+          }
+        }
+      }
+    },
+    "No available servers · Traffic is blocked" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Нет доступных серверов · Трафик заблокирован"
+          }
+        }
+      }
+    },
+    "No available servers. Traffic is blocked until you add a server." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Нет доступных серверов. Трафик заблокирован, пока вы не добавите сервер."
+          }
+        }
+      }
+    },
+    "No available servers. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Нет доступных серверов. Трафик заблокирован."
           }
         }
       }
@@ -5679,6 +6941,46 @@
         }
       }
     },
+    "No pending server changes or unavailable rules remain." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Нет неподтверждённых замен серверов и недоступных правил."
+          }
+        }
+      }
+    },
+    "No profiles" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Нет профилей"
+          }
+        }
+      }
+    },
+    "No recent connections yet." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Недавних подключений пока нет."
+          }
+        }
+      }
+    },
+    "No response from server" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Нет ответа от сервера"
+          }
+        }
+      }
+    },
     "No routing profile: all traffic goes to the server, unless the server’s own configuration has rules." : {
       "localizations" : {
         "ru" : {
@@ -5729,12 +7031,52 @@
         }
       }
     },
+    "No server groups" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Нет групп серверов"
+          }
+        }
+      }
+    },
+    "No server is selected in %@. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "В группе %@ не выбран сервер. Трафик заблокирован."
+          }
+        }
+      }
+    },
+    "No server is selected. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сервер не выбран. Трафик заблокирован."
+          }
+        }
+      }
+    },
     "No server selected" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Сервер не выбран"
+          }
+        }
+      }
+    },
+    "No servers available" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Нет доступных серверов"
           }
         }
       }
@@ -5749,12 +7091,32 @@
         }
       }
     },
+    "No servers in your catalog yet." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "В каталоге пока нет серверов."
+          }
+        }
+      }
+    },
     "No shareable servers in this group." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "В этой группе нет серверов, которыми можно поделиться."
+          }
+        }
+      }
+    },
+    "No shared server groups yet. Create one to share a manual, fallback, or fastest-available pool across rules." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Общих групп серверов пока нет. Создайте группу для ручного выбора, резерва по порядку или быстрейшего доступного сервера."
           }
         }
       }
@@ -5889,6 +7251,16 @@
         }
       }
     },
+    "Not prepared for this session" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не подготовлен для этой сессии"
+          }
+        }
+      }
+    },
     "Not provided" : {
       "localizations" : {
         "ru" : {
@@ -5989,12 +7361,32 @@
         }
       }
     },
+    "One IPv4/IPv6 address, CIDR, or geoip: matcher per line." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "По одному адресу IPv4/IPv6, подсети CIDR или правилу geoip: на строку."
+          }
+        }
+      }
+    },
     "One IPv4/IPv6 address, CIDR, or geoip: target per line." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Один адрес IPv4/IPv6, CIDR или цель geoip: на строку."
+          }
+        }
+      }
+    },
+    "One domain, full:, domain:, regexp:, or geosite: matcher per line." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "По одному домену или правилу full:, domain:, regexp:, geosite: на строку."
           }
         }
       }
@@ -6015,6 +7407,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "По одному хосту в строке"
+          }
+        }
+      }
+    },
+    "One or more selected servers are unavailable or cannot be used as a routing target." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Один или несколько выбранных серверов недоступны или не могут использоваться как цель маршрутизации."
+          }
+        }
+      }
+    },
+    "One or more selected servers are used by the routing rules or server groups below." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Один или несколько выбранных серверов используются указанными ниже правилами или группами серверов."
           }
         }
       }
@@ -6105,6 +7517,16 @@
         }
       }
     },
+    "Open server group" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Открыть группу серверов"
+          }
+        }
+      }
+    },
     "Open server list" : {
       "localizations" : {
         "ru" : {
@@ -6161,6 +7583,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Порядок: %@"
+          }
+        }
+      }
+    },
+    "Ordered fallback" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Резерв по порядку"
           }
         }
       }
@@ -6346,6 +7778,36 @@
         }
       }
     },
+    "Portable export excludes local server IDs, server groups, and credentials. Your saved profile is unchanged." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Переносимый экспорт не включает локальные идентификаторы серверов, группы серверов и учётные данные. Сохранённый профиль не изменится."
+          }
+        }
+      }
+    },
+    "Portable export summary" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сводка переносимого экспорта"
+          }
+        }
+      }
+    },
+    "Possible servers (preview): %@." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Возможные серверы (предпросмотр): %@."
+          }
+        }
+      }
+    },
     "Preferences" : {
       "localizations" : {
         "ru" : {
@@ -6356,12 +7818,52 @@
         }
       }
     },
+    "Prepare portable export" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Подготовить переносимый экспорт"
+          }
+        }
+      }
+    },
     "Press Connect. iOS asks once to allow the VPN configuration." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Нажмите «Подключить». iOS один раз попросит разрешить конфигурацию VPN."
+          }
+        }
+      }
+    },
+    "Previous server" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Предыдущий сервер"
+          }
+        }
+      }
+    },
+    "Previous: %@ → Candidate: %@" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Был: %1$@ → Кандидат: %2$@"
+          }
+        }
+      }
+    },
+    "Private fields omitted" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Исключено приватных полей"
           }
         }
       }
@@ -6392,6 +7894,52 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Название профиля"
+          }
+        }
+      }
+    },
+    "Protected DNS" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Защищённый DNS"
+          }
+        }
+      }
+    },
+    "Protected DNS: blocked because the destination has no available server." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Защищённый DNS: заблокирован, так как у назначения нет доступного сервера."
+          }
+        }
+      }
+    },
+    "Protected DNS: pinned via %@%@." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Protected DNS: pinned via %1$@%2$@."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Защищённый DNS: закреплён через %1$@%2$@."
+          }
+        }
+      }
+    },
+    "Protected DNS: preliminary lookup via primary remote resolver%@ before IP rules." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Защищённый DNS: предварительный запрос через основной удалённый резолвер%@ перед правилами по IP."
           }
         }
       }
@@ -6646,6 +8194,16 @@
         }
       }
     },
+    "Raw JSON edits the portable part only. Local server and group rules remain attached unless a bound downloaded list is removed." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Редактор JSON меняет только переносимую часть. Локальные правила для серверов и групп сохраняются, если не удалить связанный скачиваемый список."
+          }
+        }
+      }
+    },
     "Reaches the internet in" : {
       "localizations" : {
         "ru" : {
@@ -6682,6 +8240,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Готово, пока приложение открыто"
+          }
+        }
+      }
+    },
+    "Recent connections" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Недавние подключения"
           }
         }
       }
@@ -6796,6 +8364,16 @@
         }
       }
     },
+    "Redo" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Повторить"
+          }
+        }
+      }
+    },
     "Reduce routing-data size" : {
       "localizations" : {
         "ru" : {
@@ -6886,6 +8464,16 @@
         }
       }
     },
+    "Refresh the profile’s downloaded lists before exporting so their contents can be safely verified." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Обновите скачиваемые списки профиля перед экспортом, чтобы безопасно проверить их содержимое."
+          }
+        }
+      }
+    },
     "Refresh the subscription once before viewing this server’s configuration." : {
       "localizations" : {
         "ru" : {
@@ -6946,12 +8534,32 @@
         }
       }
     },
+    "Reload" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Обновить"
+          }
+        }
+      }
+    },
     "Remote DNS" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Удалённый DNS"
+          }
+        }
+      }
+    },
+    "Remove" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Удалить"
           }
         }
       }
@@ -6982,6 +8590,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Убрать системный DNS"
+          }
+        }
+      }
+    },
+    "Remove and save" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Удалить и сохранить"
+          }
+        }
+      }
+    },
+    "Remove bound downloaded list rules?" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Удалить связанные правила скачиваемых списков?"
           }
         }
       }
@@ -7026,12 +8654,42 @@
         }
       }
     },
+    "Remove server" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Удалить сервер"
+          }
+        }
+      }
+    },
     "Removes only Elarni’s VPN configuration in iOS; your servers stay. Connect again afterward." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Удаляет только конфигурацию VPN Elarni в iOS; серверы остаются. Затем подключитесь снова."
+          }
+        }
+      }
+    },
+    "Removing a downloaded list from JSON will also discard its local server or group rule binding." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Удаление скачиваемого списка из JSON также удалит его локальную привязку к серверу или группе."
+          }
+        }
+      }
+    },
+    "Removing this downloaded list will also remove its server or group routing binding." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Удаление этого скачиваемого списка также удалит его привязку к серверу или группе."
           }
         }
       }
@@ -7096,6 +8754,16 @@
         }
       }
     },
+    "Repair routing" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Исправить маршрутизацию"
+          }
+        }
+      }
+    },
     "Replace with backup" : {
       "localizations" : {
         "ru" : {
@@ -7126,6 +8794,16 @@
         }
       }
     },
+    "Replacement" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Замена"
+          }
+        }
+      }
+    },
     "Require SOCKS5 and HTTP authentication" : {
       "localizations" : {
         "ru" : {
@@ -7142,6 +8820,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Обязательное поле"
+          }
+        }
+      }
+    },
+    "Required routing list files are missing. Refresh routing data and try again." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Отсутствуют нужные файлы списков маршрутизации. Обновите данные маршрутизации и попробуйте снова."
           }
         }
       }
@@ -7192,6 +8880,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Вернуть версию из подписки"
+          }
+        }
+      }
+    },
+    "Resets to the provider’s version and removes %lld custom rules and %lld downloaded list bindings." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сбросит профиль к версии провайдера и удалит свои правила (%1$lld) и привязки скачиваемых списков (%2$lld)."
+          }
+        }
+      }
+    },
+    "Resolution" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Решение"
           }
         }
       }
@@ -7326,6 +9034,16 @@
         }
       }
     },
+    "Review affected routing rules and server groups before continuing." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Проверьте затронутые правила маршрутизации и группы серверов перед продолжением."
+          }
+        }
+      }
+    },
     "Route table" : {
       "localizations" : {
         "ru" : {
@@ -7356,12 +9074,74 @@
         }
       }
     },
+    "Routing changed since you opened this screen. Reload to see the latest version." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Маршрутизация изменилась после открытия этого экрана. Обновите, чтобы увидеть актуальную версию."
+          }
+        }
+      }
+    },
     "Routing data" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Данные маршрутизации"
+          }
+        }
+      }
+    },
+    "Routing needs attention · %lld items" : {
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Routing needs attention · %lld item"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Routing needs attention · %lld items"
+                }
+              }
+            }
+          }
+        },
+        "ru" : {
+          "variations" : {
+            "plural" : {
+              "few" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Маршрутизация требует внимания · %lld пункта"
+                }
+              },
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Маршрутизация требует внимания · %lld пунктов"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Маршрутизация требует внимания · %lld пункт"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Маршрутизация требует внимания · %lld пункта"
+                }
+              }
+            }
           }
         }
       }
@@ -7402,6 +9182,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Порядок правил"
+          }
+        }
+      }
+    },
+    "Rule order changed" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Порядок правил изменён"
           }
         }
       }
@@ -7536,6 +9326,16 @@
         }
       }
     },
+    "Search servers or groups" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Поиск серверов или групп"
+          }
+        }
+      }
+    },
     "Second check, added automatically: %@" : {
       "localizations" : {
         "ru" : {
@@ -7616,6 +9416,16 @@
         }
       }
     },
+    "Select an available server below to unblock this group." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выберите доступный сервер ниже, чтобы разблокировать эту группу."
+          }
+        }
+      }
+    },
     "Select servers" : {
       "localizations" : {
         "ru" : {
@@ -7646,12 +9456,92 @@
         }
       }
     },
+    "Selected default" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выбран по умолчанию"
+          }
+        }
+      }
+    },
+    "Selected server (preview): %@." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выбранный сервер (предпросмотр): %@."
+          }
+        }
+      }
+    },
+    "Selected server is no longer available. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выбранный сервер больше недоступен. Трафик заблокирован."
+          }
+        }
+      }
+    },
+    "Selected server unavailable. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выбранный сервер недоступен. Трафик заблокирован."
+          }
+        }
+      }
+    },
+    "Selected server will be removed. Traffic is blocked until repaired." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Выбранный сервер будет удалён. Трафик заблокирован до исправления."
+          }
+        }
+      }
+    },
+    "Send specific sites or lists to a single server (no group needed) or a shared server group." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Направляйте отдельные сайты или списки на один сервер (группа не нужна) или в общую группу серверов."
+          }
+        }
+      }
+    },
+    "Send to server or group…" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Направить на сервер или в группу…"
+          }
+        }
+      }
+    },
     "Server" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Сервер"
+          }
+        }
+      }
+    },
+    "Server address could not be resolved. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не удалось определить адрес сервера. Трафик заблокирован."
           }
         }
       }
@@ -7666,12 +9556,162 @@
         }
       }
     },
+    "Server changed · Confirm server change" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сервер изменился · Подтвердить замену сервера"
+          }
+        }
+      }
+    },
+    "Server group" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Группа серверов"
+          }
+        }
+      }
+    },
+    "Server group creation is not enabled in this build." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Создание групп серверов отключено в этой сборке."
+          }
+        }
+      }
+    },
+    "Server group rules projected to Block" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Правил групп серверов преобразовано в «Блокировать»"
+          }
+        }
+      }
+    },
+    "Server groups" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Группы серверов"
+          }
+        }
+      }
+    },
+    "Server groups (%lld)" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Группы серверов (%lld)"
+          }
+        }
+      }
+    },
+    "Server groups are not enabled in this build." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Группы серверов отключены в этой сборке."
+          }
+        }
+      }
+    },
+    "Server groups are not enabled in this build. Choose a single server below without creating a group." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Группы серверов отключены в этой сборке. Выберите один сервер ниже — группа не нужна."
+          }
+        }
+      }
+    },
+    "Server groups needing attention" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Группы серверов, требующие внимания"
+          }
+        }
+      }
+    },
+    "Server identity changed" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Идентификатор сервера изменился"
+          }
+        }
+      }
+    },
+    "Server identity changed and awaits confirmation. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Идентичность сервера изменилась и ожидает подтверждения. Трафик заблокирован."
+          }
+        }
+      }
+    },
+    "Server is missing" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сервер отсутствует"
+          }
+        }
+      }
+    },
+    "Server is missing. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сервер отсутствует. Трафик заблокирован."
+          }
+        }
+      }
+    },
+    "Server is not prepared for this session. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сервер не подготовлен для этого сеанса. Трафик заблокирован."
+          }
+        }
+      }
+    },
     "Server link or Xray configuration" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Ссылка на сервер или конфигурация Xray"
+          }
+        }
+      }
+    },
+    "Server missing · Traffic is blocked" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сервер отсутствует · Трафик заблокирован"
           }
         }
       }
@@ -7706,6 +9746,16 @@
         }
       }
     },
+    "Server rules projected to Block" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Правил для серверов преобразовано в «Блокировать»"
+          }
+        }
+      }
+    },
     "Server tests" : {
       "comment" : "Shown at run time through LocalizedStringKey; keep it although Xcode marks it stale.",
       "localizations" : {
@@ -7727,12 +9777,42 @@
         }
       }
     },
+    "Server was excluded during restore. Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сервер был исключён при восстановлении. Трафик заблокирован."
+          }
+        }
+      }
+    },
     "Servers" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Серверы"
+          }
+        }
+      }
+    },
+    "Servers (%lld of %lld)" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Серверы (%1$lld из %2$lld)"
+          }
+        }
+      }
+    },
+    "Servers in this subscription are used by the routing rules or server groups below." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Серверы из этой подписки используются указанными ниже правилами маршрутизации или группами серверов."
           }
         }
       }
@@ -7911,6 +9991,16 @@
         }
       }
     },
+    "Shared server groups (%lld of %lld)" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Общие группы серверов (%1$lld из %2$lld)"
+          }
+        }
+      }
+    },
     "Short ID" : {
       "localizations" : {
         "ru" : {
@@ -8031,12 +10121,42 @@
         }
       }
     },
+    "Standard destinations" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Стандартные назначения"
+          }
+        }
+      }
+    },
+    "Standard kill switch" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Стандартный kill switch"
+          }
+        }
+      }
+    },
     "Static DNS hosts" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Статические DNS-хосты"
+          }
+        }
+      }
+    },
+    "Static domain list snapshots" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Статических снимков списков доменов"
           }
         }
       }
@@ -8113,6 +10233,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Останавливается на шаге %lld:"
+          }
+        }
+      }
+    },
+    "Strategy" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Стратегия"
           }
         }
       }
@@ -8247,6 +10377,16 @@
         }
       }
     },
+    "Switches active server for %@" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Переключает активный сервер для %@"
+          }
+        }
+      }
+    },
     "System DNS" : {
       "localizations" : {
         "ru" : {
@@ -8257,12 +10397,52 @@
         }
       }
     },
+    "System DNS is disabled under Strict kill switch." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Системный DNS отключён в строгом режиме kill switch."
+          }
+        }
+      }
+    },
+    "System DNS names omitted" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Исключено имён системного DNS"
+          }
+        }
+      }
+    },
     "System DNS needs at least one name." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Для системного DNS нужно хотя бы одно имя."
+          }
+        }
+      }
+    },
+    "System DNS suppressed for protected domains: %@." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Системный DNS подавлен для защищённых доменов: %@."
+          }
+        }
+      }
+    },
+    "System DNS suppressed for this protected domain." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Системный DNS подавлен для этого защищённого домена."
           }
         }
       }
@@ -8343,6 +10523,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Бирюзовый"
+          }
+        }
+      }
+    },
+    "Telegram proxies cannot be used as routing targets." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Прокси Telegram нельзя использовать как цель маршрутизации."
           }
         }
       }
@@ -8483,6 +10673,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "VPN неожиданно остановился. Откройте Elarni, чтобы переподключиться."
+          }
+        }
+      }
+    },
+    "The active tunnel session changed. Refresh and try again." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Активная сессия туннеля изменилась. Обновите и попробуйте снова."
           }
         }
       }
@@ -8637,6 +10837,26 @@
         }
       }
     },
+    "The portable export exceeds the maximum supported profile size." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Переносимый экспорт превышает максимально допустимый размер профиля."
+          }
+        }
+      }
+    },
+    "The portable projection did not match the original routing decisions and was blocked for safety." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Переносимая проекция не совпала с исходными решениями маршрутизации и была заблокирована для безопасности."
+          }
+        }
+      }
+    },
     "The profile’s file has no list named %@, so this rule matches nothing." : {
       "localizations" : {
         "ru" : {
@@ -8767,12 +10987,52 @@
         }
       }
     },
+    "The routing policy configuration is invalid. Check its rules and targets." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Конфигурация политики маршрутизации некорректна. Проверьте правила и цели."
+          }
+        }
+      }
+    },
     "The rules as edited can’t be read, so the check can’t run." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Правила в этом виде не удаётся прочитать, поэтому проверка не выполняется."
+          }
+        }
+      }
+    },
+    "The running tunnel returned an unsupported status version. Live group controls are disabled." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Активный туннель вернул неподдерживаемую версию состояния. Управление группами отключено."
+          }
+        }
+      }
+    },
+    "The running tunnel uses an earlier configuration than your latest saved changes." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Активный туннель использует более раннюю конфигурацию, чем ваши последние сохранённые изменения."
+          }
+        }
+      }
+    },
+    "The selected server’s transport is incompatible with the profile’s UDP-only DNS resolver. Use a TCP or DoH resolver." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Транспорт выбранного сервера несовместим с DNS-резолвером профиля, работающим только по UDP. Используйте TCP или DoH."
           }
         }
       }
@@ -8907,6 +11167,16 @@
         }
       }
     },
+    "The tunnel keeps its previous configuration while %lld policy items await review." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Туннель сохраняет предыдущую конфигурацию, пока %lld элементов политики ожидают проверки."
+          }
+        }
+      }
+    },
     "Theme" : {
       "localizations" : {
         "ru" : {
@@ -8987,6 +11257,16 @@
         }
       }
     },
+    "This group strategy is not supported." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Эта стратегия группы не поддерживается."
+          }
+        }
+      }
+    },
     "This is not a subscription link. A link without a path is an HTTP proxy, and a server’s link goes in through Import." : {
       "localizations" : {
         "ru" : {
@@ -9007,6 +11287,16 @@
         }
       }
     },
+    "This profile comes from a restricted subscription or contains a protected URL and cannot be exported." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Этот профиль получен из ограниченной подписки или содержит защищённую ссылку и не может быть экспортирован."
+          }
+        }
+      }
+    },
     "This profile contains desktop process rules. Remove those rules or use domain and IP routing on iPhone." : {
       "localizations" : {
         "ru" : {
@@ -9017,12 +11307,112 @@
         }
       }
     },
+    "This profile is too large for a single QR code. Copy it or save it to Files." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Этот профиль слишком велик для одного QR-кода. Скопируйте его или сохраните в Файлы."
+          }
+        }
+      }
+    },
+    "This profile name cannot be safely exported. Rename the profile and try again." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Это название профиля нельзя безопасно экспортировать. Переименуйте профиль и попробуйте снова."
+          }
+        }
+      }
+    },
+    "This profile uses a selector that cannot be represented safely in a portable export." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Этот профиль использует селектор, который нельзя безопасно представить при переносимом экспорте."
+          }
+        }
+      }
+    },
+    "This profile’s DNS rules would change behavior in portable format and cannot be safely exported." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Правила DNS этого профиля изменили бы поведение в переносимом формате, поэтому экспорт заблокирован."
+          }
+        }
+      }
+    },
+    "This profile’s rule order cannot be safely converted to a portable Happ profile without changing which rule matches first." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Порядок правил этого профиля нельзя безопасно перенести в формат Happ без изменения первого срабатывающего правила."
+          }
+        }
+      }
+    },
     "This provider requires device registration. Open your provider account or contact support." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Этот провайдер требует регистрации устройства. Откройте аккаунт у провайдера или обратитесь в поддержку."
+          }
+        }
+      }
+    },
+    "This routing configuration exceeds iPhone’s policy budget (%lld of %lld)." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Эта конфигурация маршрутизации превышает лимит политики iPhone (%1$lld из %2$lld)."
+          }
+        }
+      }
+    },
+    "This routing configuration exceeds iPhone’s policy budget." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Эта конфигурация маршрутизации превышает лимит политики iPhone."
+          }
+        }
+      }
+    },
+    "This routing policy feature is not supported by this version of Elarni." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Эта функция политики маршрутизации не поддерживается данной версией Elarni."
+          }
+        }
+      }
+    },
+    "This routing profile cannot be safely exported in portable format." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Этот профиль маршрутизации нельзя безопасно экспортировать в переносимом формате."
+          }
+        }
+      }
+    },
+    "This routing profile exceeds iPhone’s 2 MB policy route limit." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Этот профиль маршрутизации превышает лимит iPhone в 2 МБ для правил политики."
           }
         }
       }
@@ -9047,12 +11437,82 @@
         }
       }
     },
+    "This routing profile requires a newer version of Elarni." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Для этого профиля маршрутизации требуется более новая версия Elarni."
+          }
+        }
+      }
+    },
+    "This routing profile was deleted." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Этот профиль маршрутизации был удалён."
+          }
+        }
+      }
+    },
     "This server" : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Этот сервер"
+          }
+        }
+      }
+    },
+    "This server chains through another server and cannot be used as a routing target." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Этот сервер работает через другой сервер и не может быть целью маршрутизации."
+          }
+        }
+      }
+    },
+    "This server configuration chooses among multiple servers and cannot be used as a single routing target." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Эта конфигурация выбирает из нескольких серверов и не может быть отдельной целью маршрутизации."
+          }
+        }
+      }
+    },
+    "This server configuration contains a group cycle and cannot be used as a routing target." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Эта конфигурация сервера содержит цикл в группах и не может быть целью маршрутизации."
+          }
+        }
+      }
+    },
+    "This server group is used by a routing profile. Replace or block its references before deleting it." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Эта группа серверов используется профилем маршрутизации. Замените или заблокируйте ссылки на неё перед удалением."
+          }
+        }
+      }
+    },
+    "This server group was deleted." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Эта группа серверов была удалена."
           }
         }
       }
@@ -9067,12 +11527,32 @@
         }
       }
     },
+    "This server is no longer available." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Этот сервер больше недоступен."
+          }
+        }
+      }
+    },
     "This server is no longer in your list." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Этого сервера больше нет в списке."
+          }
+        }
+      }
+    },
+    "This server is used by the routing rules or server groups below." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Этот сервер используется указанными ниже правилами маршрутизации или группами серверов."
           }
         }
       }
@@ -9167,6 +11647,36 @@
         }
       }
     },
+    "Too many policy servers for iPhone (%lld of %lld). Remove a server or share a server group." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Слишком много серверов политики для iPhone (%1$lld из %2$lld). Удалите сервер или используйте общую группу серверов."
+          }
+        }
+      }
+    },
+    "Too many rules in this profile (%lld of %lld)." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Слишком много правил в этом профиле (%1$lld из %2$lld)."
+          }
+        }
+      }
+    },
+    "Too many server groups in this profile (%lld of %lld)." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Слишком много групп серверов в этом профиле (%1$lld из %2$lld)."
+          }
+        }
+      }
+    },
     "Touch and hold a server to add it to Favorites." : {
       "localizations" : {
         "ru" : {
@@ -9197,6 +11707,66 @@
         }
       }
     },
+    "Traffic is blocked for affected rules or server groups until repaired." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Трафик заблокирован для затронутых правил и групп серверов до исправления."
+          }
+        }
+      }
+    },
+    "Traffic is blocked for affected targets until you confirm server changes or choose replacements." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Трафик заблокирован для затронутых целей, пока вы не подтвердите замены серверов или не выберете новые цели."
+          }
+        }
+      }
+    },
+    "Traffic is blocked until you confirm this server change, choose a replacement, or switch the rule to Block." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Трафик заблокирован, пока вы не подтвердите замену сервера, не выберете другой сервер или не переключите правило на «Блокировать»."
+          }
+        }
+      }
+    },
+    "Traffic is blocked." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Трафик заблокирован."
+          }
+        }
+      }
+    },
+    "Transfer check stalled" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Передача данных зависла"
+          }
+        }
+      }
+    },
+    "Transfer check stalled." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Проверка передачи данных зависла."
+          }
+        }
+      }
+    },
     "Transport" : {
       "localizations" : {
         "ru" : {
@@ -9213,6 +11783,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Используются, если основной адрес недоступен. Им передаётся токен подписки."
+          }
+        }
+      }
+    },
+    "Tries servers in order and fails back when a higher-priority server recovers." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Проверяет серверы по порядку и возвращается к более приоритетному после восстановления."
           }
         }
       }
@@ -9380,6 +11960,36 @@
         }
       }
     },
+    "Unavailable group" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Недоступная группа"
+          }
+        }
+      }
+    },
+    "Unavailable rules" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Недоступные правила"
+          }
+        }
+      }
+    },
+    "Unavailable rules projected to Block" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Недоступных правил преобразовано в «Блокировать»"
+          }
+        }
+      }
+    },
     "Unavailable server" : {
       "localizations" : {
         "ru" : {
@@ -9400,6 +12010,16 @@
         }
       }
     },
+    "Unknown" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Неизвестно"
+          }
+        }
+      }
+    },
     "Unlimited" : {
       "localizations" : {
         "ru" : {
@@ -9416,6 +12036,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Открепить"
+          }
+        }
+      }
+    },
+    "Unsupported server configuration for per-rule routing." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Неподдерживаемая конфигурация сервера для маршрутизации по правилам."
+          }
+        }
+      }
+    },
+    "Up to %lld servers per group on iPhone." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "До %lld серверов в группе на iPhone."
           }
         }
       }
@@ -9500,6 +12140,16 @@
         }
       }
     },
+    "Use for Direct DNS instead" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Использовать для Direct DNS"
+          }
+        }
+      }
+    },
     "Use it only for some sites" : {
       "localizations" : {
         "ru" : {
@@ -9560,12 +12210,84 @@
         }
       }
     },
+    "Use the selected server on Home" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Использовать сервер, выбранный на главном экране"
+          }
+        }
+      }
+    },
     "Use up to 64 names of at most 32 bytes each, without tabs." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Не больше 64 имён, каждое до 32 байт, без табуляций."
+          }
+        }
+      }
+    },
+    "Used by" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Используется"
+          }
+        }
+      }
+    },
+    "Used by %lld profiles" : {
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Used by %lld profile"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Used by %lld profiles"
+                }
+              }
+            }
+          }
+        },
+        "ru" : {
+          "variations" : {
+            "plural" : {
+              "few" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Используется в %lld профилях"
+                }
+              },
+              "many" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Используется в %lld профилях"
+                }
+              },
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Используется в %lld профиле"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Используется в %lld профилях"
+                }
+              }
+            }
           }
         }
       }
@@ -9640,12 +12362,52 @@
         }
       }
     },
+    "Uses an automatic provider group that is not enabled in this build." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Использует автоматическую группу провайдера, отключённую в этой сборке."
+          }
+        }
+      }
+    },
+    "Uses the server you pick from the group. Traffic is blocked if that server is unavailable." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Использует выбранный вами сервер из группы. Трафик заблокирован, если этот сервер недоступен."
+          }
+        }
+      }
+    },
+    "Using a fallback server." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Используется резервный сервер."
+          }
+        }
+      }
+    },
     "Using complete files: reduction could not preserve every reference." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Используются полные файлы: при сокращении не удалось сохранить все ссылки."
+          }
+        }
+      }
+    },
+    "Using previous configuration" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Используется предыдущая конфигурация"
           }
         }
       }
@@ -9686,6 +12448,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Дождитесь окончания текущей операции или остановите подключение."
+          }
+        }
+      }
+    },
+    "Waiting before retrying" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ожидание перед повтором"
+          }
+        }
+      }
+    },
+    "Waiting before retrying." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ожидание перед повторной попыткой."
           }
         }
       }
@@ -9898,6 +12680,36 @@
         }
       }
     },
+    "You can save at most %lld shared server groups." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Можно сохранить не более %lld общих групп серверов."
+          }
+        }
+      }
+    },
+    "You reached the limit of %lld server groups. Delete an unused group before creating another." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Достигнут лимит в %lld групп серверов. Удалите неиспользуемую группу, чтобы создать новую."
+          }
+        }
+      }
+    },
+    "Your edits to this profile will be replaced with the provider’s version." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ваши правки этого профиля будут заменены версией провайдера."
+          }
+        }
+      }
+    },
     "Your override" : {
       "localizations" : {
         "ru" : {
@@ -9988,6 +12800,16 @@
         }
       }
     },
+    "conflict" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "конфликт"
+          }
+        }
+      }
+    },
     "contains" : {
       "localizations" : {
         "ru" : {
@@ -10004,6 +12826,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "загружаемый список"
+          }
+        }
+      }
+    },
+    "duplicate" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "дубликат"
           }
         }
       }
@@ -10484,6 +13316,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "собственные правила профиля провайдера"
+          }
+        }
+      }
+    },
+    "the selected target" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "выбранное назначение"
           }
         }
       }

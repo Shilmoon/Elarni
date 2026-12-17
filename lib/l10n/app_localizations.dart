@@ -8539,6 +8539,930 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'{count, plural, =1{1 subscription expires within three days. Open Elarni for details.} other{{count} subscriptions expire within three days. Open Elarni for details.}}'**
   String expiryReminderBody(int count);
+
+  /// No description provided for @policyDefaultProxy.
+  ///
+  /// In en, this message translates to:
+  /// **'Default proxy'**
+  String get policyDefaultProxy;
+
+  /// No description provided for @policyTargetServer.
+  ///
+  /// In en, this message translates to:
+  /// **'Server'**
+  String get policyTargetServer;
+
+  /// No description provided for @policyTargetServerGroup.
+  ///
+  /// In en, this message translates to:
+  /// **'Server group'**
+  String get policyTargetServerGroup;
+
+  /// No description provided for @policyServerGroups.
+  ///
+  /// In en, this message translates to:
+  /// **'Server groups'**
+  String get policyServerGroups;
+
+  /// No description provided for @policyStrategySelect.
+  ///
+  /// In en, this message translates to:
+  /// **'Manual selection'**
+  String get policyStrategySelect;
+
+  /// No description provided for @policyStrategyFallback.
+  ///
+  /// In en, this message translates to:
+  /// **'Ordered fallback'**
+  String get policyStrategyFallback;
+
+  /// No description provided for @policyStrategyUrlTest.
+  ///
+  /// In en, this message translates to:
+  /// **'Fastest available'**
+  String get policyStrategyUrlTest;
+
+  /// No description provided for @policyActiveServer.
+  ///
+  /// In en, this message translates to:
+  /// **'Active server'**
+  String get policyActiveServer;
+
+  /// No description provided for @policyNoAvailableServers.
+  ///
+  /// In en, this message translates to:
+  /// **'No available servers'**
+  String get policyNoAvailableServers;
+
+  /// No description provided for @policyTrafficIsBlocked.
+  ///
+  /// In en, this message translates to:
+  /// **'Traffic is blocked'**
+  String get policyTrafficIsBlocked;
+
+  /// No description provided for @policyChooseReplacement.
+  ///
+  /// In en, this message translates to:
+  /// **'Choose a replacement'**
+  String get policyChooseReplacement;
+
+  /// No description provided for @policyUsingPreviousConfiguration.
+  ///
+  /// In en, this message translates to:
+  /// **'Using previous configuration'**
+  String get policyUsingPreviousConfiguration;
+
+  /// No description provided for @policyConfirmServerChange.
+  ///
+  /// In en, this message translates to:
+  /// **'Confirm server change'**
+  String get policyConfirmServerChange;
+
+  /// No description provided for @policyManageGroups.
+  ///
+  /// In en, this message translates to:
+  /// **'Manage server groups'**
+  String get policyManageGroups;
+
+  /// No description provided for @policyNewGroup.
+  ///
+  /// In en, this message translates to:
+  /// **'New server group'**
+  String get policyNewGroup;
+
+  /// No description provided for @policyEditGroup.
+  ///
+  /// In en, this message translates to:
+  /// **'Edit server group'**
+  String get policyEditGroup;
+
+  /// No description provided for @policyGroupName.
+  ///
+  /// In en, this message translates to:
+  /// **'Group name'**
+  String get policyGroupName;
+
+  /// No description provided for @policyGroupNameHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Media, Office, …'**
+  String get policyGroupNameHint;
+
+  /// No description provided for @policyGroupNameInvalid.
+  ///
+  /// In en, this message translates to:
+  /// **'Enter a group name up to 128 UTF-8 bytes without control characters.'**
+  String get policyGroupNameInvalid;
+
+  /// No description provided for @policyGroupNameBytes.
+  ///
+  /// In en, this message translates to:
+  /// **'{used} / {limit} bytes'**
+  String policyGroupNameBytes(int used, int limit);
+
+  /// No description provided for @policyGroupStrategy.
+  ///
+  /// In en, this message translates to:
+  /// **'Selection strategy'**
+  String get policyGroupStrategy;
+
+  /// No description provided for @policyGroupMembers.
+  ///
+  /// In en, this message translates to:
+  /// **'Servers'**
+  String get policyGroupMembers;
+
+  /// No description provided for @policyGroupAddServer.
+  ///
+  /// In en, this message translates to:
+  /// **'Add server'**
+  String get policyGroupAddServer;
+
+  /// No description provided for @policyGroupEmptyError.
+  ///
+  /// In en, this message translates to:
+  /// **'Add at least one eligible server to the group.'**
+  String get policyGroupEmptyError;
+
+  /// No description provided for @policyGroupNeedsSelection.
+  ///
+  /// In en, this message translates to:
+  /// **'Choose an active server for manual selection.'**
+  String get policyGroupNeedsSelection;
+
+  /// No description provided for @policyGroupLastMemberWarning.
+  ///
+  /// In en, this message translates to:
+  /// **'A group must keep at least one server. Delete the group instead if you no longer need it.'**
+  String get policyGroupLastMemberWarning;
+
+  /// No description provided for @policyGroupLinkedProfiles.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =0{Not used by any routing profile} =1{Used by 1 routing profile} other{Used by {count} routing profiles}}'**
+  String policyGroupLinkedProfiles(int count);
+
+  /// No description provided for @policyGroupMemberCount.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{1 server} other{{count} servers}}'**
+  String policyGroupMemberCount(int count);
+
+  /// No description provided for @policyGroupBlockedBanner.
+  ///
+  /// In en, this message translates to:
+  /// **'{name} has no available servers. Traffic is blocked.'**
+  String policyGroupBlockedBanner(String name);
+
+  /// No description provided for @policyGroupNoneYet.
+  ///
+  /// In en, this message translates to:
+  /// **'No server groups yet. Create one to share manual selection, fallback, or latency switching across profiles.'**
+  String get policyGroupNoneYet;
+
+  /// No description provided for @policyPickServer.
+  ///
+  /// In en, this message translates to:
+  /// **'Choose a server'**
+  String get policyPickServer;
+
+  /// No description provided for @policyEmptyCatalog.
+  ///
+  /// In en, this message translates to:
+  /// **'No servers in your catalog yet. Add a subscription or server first.'**
+  String get policyEmptyCatalog;
+
+  /// No description provided for @policyNoMatchingServers.
+  ///
+  /// In en, this message translates to:
+  /// **'No matching servers.'**
+  String get policyNoMatchingServers;
+
+  /// No description provided for @policyServerDisabledChained.
+  ///
+  /// In en, this message translates to:
+  /// **'Unavailable: chained server (dialer proxy, ECH sockopt, or split-HTTP download proxy).'**
+  String get policyServerDisabledChained;
+
+  /// No description provided for @policyServerDisabledAmbiguous.
+  ///
+  /// In en, this message translates to:
+  /// **'Unavailable: multi-outbound or balancer profile cannot be targeted directly.'**
+  String get policyServerDisabledAmbiguous;
+
+  /// No description provided for @policyServerDisabledHidden.
+  ///
+  /// In en, this message translates to:
+  /// **'Unavailable: hidden server.'**
+  String get policyServerDisabledHidden;
+
+  /// No description provided for @policyServerDisabledIneligible.
+  ///
+  /// In en, this message translates to:
+  /// **'Unavailable: unsupported server type for per-rule routing.'**
+  String get policyServerDisabledIneligible;
+
+  /// No description provided for @policyServerDisabledIdentityChanged.
+  ///
+  /// In en, this message translates to:
+  /// **'Unavailable: server identity changed and needs confirmation.'**
+  String get policyServerDisabledIdentityChanged;
+
+  /// No description provided for @policyServerAlreadyInGroup.
+  ///
+  /// In en, this message translates to:
+  /// **'Already in this group.'**
+  String get policyServerAlreadyInGroup;
+
+  /// No description provided for @policyAddCustomRule.
+  ///
+  /// In en, this message translates to:
+  /// **'Add custom rule'**
+  String get policyAddCustomRule;
+
+  /// No description provided for @policyEditCustomRule.
+  ///
+  /// In en, this message translates to:
+  /// **'Edit custom rule'**
+  String get policyEditCustomRule;
+
+  /// No description provided for @policyCustomRuleTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Custom rule'**
+  String get policyCustomRuleTitle;
+
+  /// No description provided for @policyCustomRuleMatchersHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Domains, geosite:…, IPs, CIDRs, or geoip:…'**
+  String get policyCustomRuleMatchersHint;
+
+  /// No description provided for @policyCustomRuleNeedsMatcher.
+  ///
+  /// In en, this message translates to:
+  /// **'Add at least one valid domain, geosite, IP, CIDR, or geoip rule.'**
+  String get policyCustomRuleNeedsMatcher;
+
+  /// No description provided for @policyDestination.
+  ///
+  /// In en, this message translates to:
+  /// **'Destination'**
+  String get policyDestination;
+
+  /// No description provided for @policyChangeDestination.
+  ///
+  /// In en, this message translates to:
+  /// **'Change destination'**
+  String get policyChangeDestination;
+
+  /// No description provided for @policyRedo.
+  ///
+  /// In en, this message translates to:
+  /// **'Redo'**
+  String get policyRedo;
+
+  /// No description provided for @policyPendingChanges.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{1 unsaved change} other{{count} unsaved changes}}'**
+  String policyPendingChanges(int count);
+
+  /// No description provided for @policyChangeCustomAdded.
+  ///
+  /// In en, this message translates to:
+  /// **'Custom rule → {target}'**
+  String policyChangeCustomAdded(String target);
+
+  /// No description provided for @policyChangeCustomRemoved.
+  ///
+  /// In en, this message translates to:
+  /// **'Custom rule ({target})'**
+  String policyChangeCustomRemoved(String target);
+
+  /// No description provided for @policyChangeTargetChanged.
+  ///
+  /// In en, this message translates to:
+  /// **'{rule}: {from} → {to}'**
+  String policyChangeTargetChanged(String rule, String from, String to);
+
+  /// No description provided for @policyChangeRuleOrder.
+  ///
+  /// In en, this message translates to:
+  /// **'Rule order changed'**
+  String get policyChangeRuleOrder;
+
+  /// No description provided for @policyReasonMissing.
+  ///
+  /// In en, this message translates to:
+  /// **'Server missing'**
+  String get policyReasonMissing;
+
+  /// No description provided for @policyReasonIdentityChanged.
+  ///
+  /// In en, this message translates to:
+  /// **'Server identity changed'**
+  String get policyReasonIdentityChanged;
+
+  /// No description provided for @policyReasonUnsupportedChain.
+  ///
+  /// In en, this message translates to:
+  /// **'Unsupported chained server'**
+  String get policyReasonUnsupportedChain;
+
+  /// No description provided for @policyReasonExcluded.
+  ///
+  /// In en, this message translates to:
+  /// **'Excluded server'**
+  String get policyReasonExcluded;
+
+  /// No description provided for @policyTargetMissingServer.
+  ///
+  /// In en, this message translates to:
+  /// **'Missing server'**
+  String get policyTargetMissingServer;
+
+  /// No description provided for @policyTargetMissingGroup.
+  ///
+  /// In en, this message translates to:
+  /// **'Missing server group'**
+  String get policyTargetMissingGroup;
+
+  /// No description provided for @policyRepairTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Repair routing targets'**
+  String get policyRepairTitle;
+
+  /// No description provided for @policyRepairAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Repair'**
+  String get policyRepairAction;
+
+  /// No description provided for @policyRepairSummary.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{1 target needs attention} other{{count} targets need attention}}'**
+  String policyRepairSummary(int count);
+
+  /// No description provided for @policyRepairKeepBlocked.
+  ///
+  /// In en, this message translates to:
+  /// **'Block matching traffic'**
+  String get policyRepairKeepBlocked;
+
+  /// No description provided for @policyRepairConfirmCandidate.
+  ///
+  /// In en, this message translates to:
+  /// **'Confirm server change to {name}'**
+  String policyRepairConfirmCandidate(String name);
+
+  /// No description provided for @policyRepairNoPending.
+  ///
+  /// In en, this message translates to:
+  /// **'All routing targets are valid.'**
+  String get policyRepairNoPending;
+
+  /// No description provided for @policyImpactTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Affected routing rules'**
+  String get policyImpactTitle;
+
+  /// No description provided for @policyImpactSummary.
+  ///
+  /// In en, this message translates to:
+  /// **'This change affects saved routing rules or server groups.'**
+  String get policyImpactSummary;
+
+  /// No description provided for @policyImpactAffectedProfiles.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{1 routing profile affected} other{{count} routing profiles affected}}'**
+  String policyImpactAffectedProfiles(int count);
+
+  /// No description provided for @policyImpactAffectedGroups.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{1 server group affected} other{{count} server groups affected}}'**
+  String policyImpactAffectedGroups(int count);
+
+  /// No description provided for @policyImpactGroupContinues.
+  ///
+  /// In en, this message translates to:
+  /// **'{name}: continues with remaining servers'**
+  String policyImpactGroupContinues(String name);
+
+  /// No description provided for @policyImpactGroupSelectedLost.
+  ///
+  /// In en, this message translates to:
+  /// **'{name}: active server lost (traffic will be blocked until repaired)'**
+  String policyImpactGroupSelectedLost(String name);
+
+  /// No description provided for @policyImpactGroupEmpty.
+  ///
+  /// In en, this message translates to:
+  /// **'{name}: becomes empty (traffic will be blocked until repaired)'**
+  String policyImpactGroupEmpty(String name);
+
+  /// No description provided for @policyImpactProfileLine.
+  ///
+  /// In en, this message translates to:
+  /// **'{name} ({count, plural, =1{1 rule} other{{count} rules}})'**
+  String policyImpactProfileLine(String name, int count);
+
+  /// No description provided for @policyImpactChooseResolution.
+  ///
+  /// In en, this message translates to:
+  /// **'Choose what should happen to affected rules:'**
+  String get policyImpactChooseResolution;
+
+  /// No description provided for @policyImpactResolutionBlock.
+  ///
+  /// In en, this message translates to:
+  /// **'Block matching traffic'**
+  String get policyImpactResolutionBlock;
+
+  /// No description provided for @policyImpactResolutionReplace.
+  ///
+  /// In en, this message translates to:
+  /// **'Choose a replacement'**
+  String get policyImpactResolutionReplace;
+
+  /// No description provided for @policyImpactReplacementSelected.
+  ///
+  /// In en, this message translates to:
+  /// **'Replacement: {name}'**
+  String policyImpactReplacementSelected(String name);
+
+  /// No description provided for @policyExportConsentTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Export portable routing profile'**
+  String get policyExportConsentTitle;
+
+  /// No description provided for @policyExportConsentIntro.
+  ///
+  /// In en, this message translates to:
+  /// **'Public export removes local servers, server groups, labels, and private metadata. The saved profile is not changed.'**
+  String get policyExportConsentIntro;
+
+  /// No description provided for @policyExportDowngradeServers.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{1 fixed server rule will become Block.} other{{count} fixed server rules will become Block.}}'**
+  String policyExportDowngradeServers(int count);
+
+  /// No description provided for @policyExportDowngradeGroups.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{1 server group rule will become Block.} other{{count} server group rules will become Block.}}'**
+  String policyExportDowngradeGroups(int count);
+
+  /// No description provided for @policyExportDowngradeUnavailable.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{1 unavailable rule will become Block.} other{{count} unavailable rules will become Block.}}'**
+  String policyExportDowngradeUnavailable(int count);
+
+  /// No description provided for @policyExportDowngradeManaged.
+  ///
+  /// In en, this message translates to:
+  /// **'Includes {count, plural, =1{1 downloaded list rule} other{{count} downloaded list rules}}.'**
+  String policyExportDowngradeManaged(int count);
+
+  /// No description provided for @policyExportAcceptLoss.
+  ///
+  /// In en, this message translates to:
+  /// **'I understand that local server and group rules will be exported as Block.'**
+  String get policyExportAcceptLoss;
+
+  /// No description provided for @policyExportAcceptSnapshot.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{Include a static snapshot of 1 downloaded list in the exported profile.} other{Include a static snapshot of {count} downloaded lists in the exported profile.}}'**
+  String policyExportAcceptSnapshot(int count);
+
+  /// No description provided for @policyExportContinue.
+  ///
+  /// In en, this message translates to:
+  /// **'Export'**
+  String get policyExportContinue;
+
+  /// No description provided for @policyResetPreviewDetails.
+  ///
+  /// In en, this message translates to:
+  /// **'Resetting {name} discards {custom, plural, =0{no custom rules} =1{1 custom rule} other{{custom} custom rules}} and {managed, plural, =0{no local list bindings} =1{1 local list binding} other{{managed} local list bindings}}.'**
+  String policyResetPreviewDetails(String name, int custom, int managed);
+
+  /// No description provided for @policyRawEditNotice.
+  ///
+  /// In en, this message translates to:
+  /// **'Raw JSON edits apply to the portable Happ profile only. Local server and group rules stay separate.'**
+  String get policyRawEditNotice;
+
+  /// No description provided for @policyRawEditDiscardTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Discard local routing rules?'**
+  String get policyRawEditDiscardTitle;
+
+  /// No description provided for @policyRawEditDiscardBody.
+  ///
+  /// In en, this message translates to:
+  /// **'These JSON changes conflict with local server or group rules on {name}. Save anyway and discard the local rules?'**
+  String policyRawEditDiscardBody(String name);
+
+  /// No description provided for @policyRawEditDiscardAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Discard local rules'**
+  String get policyRawEditDiscardAction;
+
+  /// No description provided for @policyReload.
+  ///
+  /// In en, this message translates to:
+  /// **'Reload'**
+  String get policyReload;
+
+  /// No description provided for @policyErrorBudgetExceeded.
+  ///
+  /// In en, this message translates to:
+  /// **'Routing policy limit exceeded. Reduce the number of groups, servers, or rules and try again.'**
+  String get policyErrorBudgetExceeded;
+
+  /// No description provided for @policyErrorRevisionConflict.
+  ///
+  /// In en, this message translates to:
+  /// **'The routing configuration changed elsewhere. Reload to get the latest version before saving.'**
+  String get policyErrorRevisionConflict;
+
+  /// No description provided for @policyErrorDnsConflict.
+  ///
+  /// In en, this message translates to:
+  /// **'Selected server transport is incompatible with the profile\'s UDP-only DNS resolver. Configure a DoH or TCP resolver first.'**
+  String get policyErrorDnsConflict;
+
+  /// No description provided for @policyErrorGroupInUse.
+  ///
+  /// In en, this message translates to:
+  /// **'This server group is still used by routing rules. Choose a replacement or block those rules before deleting.'**
+  String get policyErrorGroupInUse;
+
+  /// No description provided for @policyErrorExportNotRepresentable.
+  ///
+  /// In en, this message translates to:
+  /// **'This routing profile cannot be exported safely in portable Happ format without changing rule precedence or exposing private data.'**
+  String get policyErrorExportNotRepresentable;
+
+  /// No description provided for @policyErrorTargetChained.
+  ///
+  /// In en, this message translates to:
+  /// **'Chained servers cannot be used as per-rule or group targets.'**
+  String get policyErrorTargetChained;
+
+  /// No description provided for @policyErrorTargetAmbiguous.
+  ///
+  /// In en, this message translates to:
+  /// **'Ambiguous multi-outbound servers cannot be used as per-rule or group targets.'**
+  String get policyErrorTargetAmbiguous;
+
+  /// No description provided for @policyErrorReferenceMissing.
+  ///
+  /// In en, this message translates to:
+  /// **'One or more referenced servers or groups are missing or hidden.'**
+  String get policyErrorReferenceMissing;
+
+  /// No description provided for @policyErrorIdentityChanged.
+  ///
+  /// In en, this message translates to:
+  /// **'A referenced server changed identity and must be confirmed or replaced before saving.'**
+  String get policyErrorIdentityChanged;
+
+  /// No description provided for @policyErrorMemberUnavailable.
+  ///
+  /// In en, this message translates to:
+  /// **'The selected group member is unavailable.'**
+  String get policyErrorMemberUnavailable;
+
+  /// No description provided for @policyErrorStrategyUnsupported.
+  ///
+  /// In en, this message translates to:
+  /// **'This group selection strategy is not supported.'**
+  String get policyErrorStrategyUnsupported;
+
+  /// No description provided for @policyErrorGroupCycle.
+  ///
+  /// In en, this message translates to:
+  /// **'Server groups cannot reference each other in a cycle.'**
+  String get policyErrorGroupCycle;
+
+  /// No description provided for @policyErrorAssetsMissing.
+  ///
+  /// In en, this message translates to:
+  /// **'Required routing lists or geodata are missing. Refresh them and try again.'**
+  String get policyErrorAssetsMissing;
+
+  /// No description provided for @policyErrorRuntimeUnsupported.
+  ///
+  /// In en, this message translates to:
+  /// **'This runtime version does not support the requested routing policy feature.'**
+  String get policyErrorRuntimeUnsupported;
+
+  /// No description provided for @policyErrorAutoGroupImportDisabled.
+  ///
+  /// In en, this message translates to:
+  /// **'Importing automatic Clash/Mihomo server groups (fallback or url-test) is disabled in this build.'**
+  String get policyErrorAutoGroupImportDisabled;
+
+  /// No description provided for @policyErrorInvalid.
+  ///
+  /// In en, this message translates to:
+  /// **'The routing policy or group settings are invalid. Check your entries and try again.'**
+  String get policyErrorInvalid;
+
+  /// No description provided for @policyErrorSessionChanged.
+  ///
+  /// In en, this message translates to:
+  /// **'The active tunnel session changed. Refresh and try again.'**
+  String get policyErrorSessionChanged;
+
+  /// No description provided for @connectionPolicyGroupExit.
+  ///
+  /// In en, this message translates to:
+  /// **'{group} → {server}'**
+  String connectionPolicyGroupExit(String group, String server);
+
+  /// No description provided for @connectionPolicyGroupBlocked.
+  ///
+  /// In en, this message translates to:
+  /// **'{group} · Blocked'**
+  String connectionPolicyGroupBlocked(String group);
+
+  /// No description provided for @connectionPolicyServerBlocked.
+  ///
+  /// In en, this message translates to:
+  /// **'{server} · Blocked'**
+  String connectionPolicyServerBlocked(String server);
+
+  /// No description provided for @policyConnectionHistoricalUnavailable.
+  ///
+  /// In en, this message translates to:
+  /// **'Previous route (unavailable)'**
+  String get policyConnectionHistoricalUnavailable;
+
+  /// No description provided for @policyLiveSnapshotStale.
+  ///
+  /// In en, this message translates to:
+  /// **'Live server group status may be out of date. Refresh before changing selections.'**
+  String get policyLiveSnapshotStale;
+
+  /// No description provided for @policyLiveSnapshotUnknown.
+  ///
+  /// In en, this message translates to:
+  /// **'Live server group status is unavailable or unreadable. Live controls are disabled.'**
+  String get policyLiveSnapshotUnknown;
+
+  /// No description provided for @policyLiveUsingPreviousDetail.
+  ///
+  /// In en, this message translates to:
+  /// **'Pending routing changes are not yet active in the running tunnel. Live group switching is paused until applied.'**
+  String get policyLiveUsingPreviousDetail;
+
+  /// No description provided for @policyLivePreviewDisabled.
+  ///
+  /// In en, this message translates to:
+  /// **'Previewing another profile. Live server group controls apply only to the assigned profile.'**
+  String get policyLivePreviewDisabled;
+
+  /// No description provided for @policyLiveCheckNow.
+  ///
+  /// In en, this message translates to:
+  /// **'Check now'**
+  String get policyLiveCheckNow;
+
+  /// No description provided for @policyLiveChecking.
+  ///
+  /// In en, this message translates to:
+  /// **'Checking…'**
+  String get policyLiveChecking;
+
+  /// No description provided for @policyLiveStateReady.
+  ///
+  /// In en, this message translates to:
+  /// **'Ready'**
+  String get policyLiveStateReady;
+
+  /// No description provided for @policyLiveStateDegraded.
+  ///
+  /// In en, this message translates to:
+  /// **'Degraded'**
+  String get policyLiveStateDegraded;
+
+  /// No description provided for @policyLiveStateChecking.
+  ///
+  /// In en, this message translates to:
+  /// **'Checking'**
+  String get policyLiveStateChecking;
+
+  /// No description provided for @policyLiveStateBlocked.
+  ///
+  /// In en, this message translates to:
+  /// **'Blocked'**
+  String get policyLiveStateBlocked;
+
+  /// No description provided for @policyLiveStateInactive.
+  ///
+  /// In en, this message translates to:
+  /// **'Inactive'**
+  String get policyLiveStateInactive;
+
+  /// No description provided for @policyLiveStateUnknown.
+  ///
+  /// In en, this message translates to:
+  /// **'Unknown'**
+  String get policyLiveStateUnknown;
+
+  /// No description provided for @policyMemberStateActive.
+  ///
+  /// In en, this message translates to:
+  /// **'Active'**
+  String get policyMemberStateActive;
+
+  /// No description provided for @policyMemberStateAvailable.
+  ///
+  /// In en, this message translates to:
+  /// **'Available'**
+  String get policyMemberStateAvailable;
+
+  /// No description provided for @policyMemberStateUnavailable.
+  ///
+  /// In en, this message translates to:
+  /// **'Unavailable'**
+  String get policyMemberStateUnavailable;
+
+  /// No description provided for @policyLiveLatencyMs.
+  ///
+  /// In en, this message translates to:
+  /// **'{ms} ms'**
+  String policyLiveLatencyMs(int ms);
+
+  /// No description provided for @policyRuleOriginBuiltin.
+  ///
+  /// In en, this message translates to:
+  /// **'Built-in'**
+  String get policyRuleOriginBuiltin;
+
+  /// No description provided for @policyRuleOriginCustom.
+  ///
+  /// In en, this message translates to:
+  /// **'Custom'**
+  String get policyRuleOriginCustom;
+
+  /// No description provided for @policyRuleOriginManaged.
+  ///
+  /// In en, this message translates to:
+  /// **'Managed list'**
+  String get policyRuleOriginManaged;
+
+  /// No description provided for @policyOverlapConflict.
+  ///
+  /// In en, this message translates to:
+  /// **'Conflicts with earlier rule ({rule}) using another destination.'**
+  String policyOverlapConflict(String rule);
+
+  /// No description provided for @policyOverlapShadowed.
+  ///
+  /// In en, this message translates to:
+  /// **'Partly or fully shadowed by earlier rule ({rule}).'**
+  String policyOverlapShadowed(String rule);
+
+  /// No description provided for @policyOverlapDuplicate.
+  ///
+  /// In en, this message translates to:
+  /// **'Duplicate of earlier rule ({rule}) with the same destination.'**
+  String policyOverlapDuplicate(String rule);
+
+  /// No description provided for @policyCheckAlsoMatches.
+  ///
+  /// In en, this message translates to:
+  /// **'Also matches later rules: {summary}'**
+  String policyCheckAlsoMatches(String summary);
+
+  /// No description provided for @policyCheckPerAppOverlapBypass.
+  ///
+  /// In en, this message translates to:
+  /// **'Apps with their own Per-App target stop at step 2 before site rules run.'**
+  String get policyCheckPerAppOverlapBypass;
+
+  /// No description provided for @policyCheckPerAppOverlapProxyOnly.
+  ///
+  /// In en, this message translates to:
+  /// **'Listed apps with their own target stop at step 2; apps set to follow routing rules use this rule.'**
+  String get policyCheckPerAppOverlapProxyOnly;
+
+  /// No description provided for @policyCheckSiteErrorKept.
+  ///
+  /// In en, this message translates to:
+  /// **'Site rules could not be read, so only step 2 (Apps) could be evaluated.'**
+  String get policyCheckSiteErrorKept;
+
+  /// No description provided for @policyDnsPathFixed.
+  ///
+  /// In en, this message translates to:
+  /// **'DNS: fixed address {address} for {name}.'**
+  String policyDnsPathFixed(String name, String address);
+
+  /// No description provided for @policyDnsPathFake.
+  ///
+  /// In en, this message translates to:
+  /// **'DNS: answered locally by FakeDNS.'**
+  String get policyDnsPathFake;
+
+  /// No description provided for @policyDnsPathPinned.
+  ///
+  /// In en, this message translates to:
+  /// **'DNS: pinned through {target}.'**
+  String policyDnsPathPinned(String target);
+
+  /// No description provided for @policyDnsPathPreliminary.
+  ///
+  /// In en, this message translates to:
+  /// **'DNS: preliminary remote lookup before routing.'**
+  String get policyDnsPathPreliminary;
+
+  /// No description provided for @policyDnsPathBlocked.
+  ///
+  /// In en, this message translates to:
+  /// **'DNS: blocked by policy.'**
+  String get policyDnsPathBlocked;
+
+  /// No description provided for @policyDnsSystemSuppressed.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{1 System DNS domain suppressed for protected routing} other{{count} System DNS domains suppressed for protected routing}}'**
+  String policyDnsSystemSuppressed(int count);
+
+  /// No description provided for @policyDnsPreliminaryNote.
+  ///
+  /// In en, this message translates to:
+  /// **'Some rules may trigger a preliminary remote DNS lookup.'**
+  String get policyDnsPreliminaryNote;
+
+  /// No description provided for @directSourcesUserLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Your routing & app rules'**
+  String get directSourcesUserLabel;
+
+  /// No description provided for @directSourcesProfileOwnLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Provider profile\'s own Direct routes'**
+  String get directSourcesProfileOwnLabel;
+
+  /// No description provided for @directSourcesPossibleLoopbackNote.
+  ///
+  /// In en, this message translates to:
+  /// **'Includes possible indirect paths (such as profile loopback re-entry, unread lists, or alternate group choices).'**
+  String get directSourcesPossibleLoopbackNote;
+
+  /// No description provided for @directSourcesStandardTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Direct traffic is allowed in Standard mode'**
+  String get directSourcesStandardTitle;
+
+  /// No description provided for @directSourcesStandardBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Going Direct: {sources}. Standard mode keeps Direct routes working; Strict mode would block them.'**
+  String directSourcesStandardBody(String sources);
+
+  /// No description provided for @policyGroupBlockedShort.
+  ///
+  /// In en, this message translates to:
+  /// **'{name} · Traffic is blocked'**
+  String policyGroupBlockedShort(String name);
+
+  /// No description provided for @policyLiveActiveLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Active server: {server}'**
+  String policyLiveActiveLabel(String server);
+
+  /// No description provided for @policyLiveSavedChoice.
+  ///
+  /// In en, this message translates to:
+  /// **'Saved choice: {server}'**
+  String policyLiveSavedChoice(String server);
+
+  /// No description provided for @policyLiveRefresh.
+  ///
+  /// In en, this message translates to:
+  /// **'Refresh'**
+  String get policyLiveRefresh;
 }
 
 class _AppLocalizationsDelegate

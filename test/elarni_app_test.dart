@@ -3343,6 +3343,83 @@ void main() {
       expect(find.text(warningTitle), findsNothing);
     });
 
+    testWidgets('PR 34B R1 #6: Standard mode loads directSources and renders Standard Direct warning on Routing Overview via production controller', (
+      tester,
+    ) async {
+      final stored = desktopPreferences(tester);
+      final control = FakeTunnelControl()
+        ..settings = const TunnelSettings(protectOnFailure: true)
+        ..directSourceReply = const [
+          DirectSource(DirectSourceId.rules, DirectCertainty.certain),
+          DirectSource(DirectSourceId.profileOwn, DirectCertainty.possible),
+        ];
+      await pumpApp(tester, control);
+      expect(control.directSourceCalls, greaterThanOrEqualTo(1));
+      // Standard mode must NEVER trigger the Strict one-time modal or Strict warning.
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(stored()['strictDirectNoticeShown'], isNot(true));
+
+      await openKillSwitch(tester);
+      expect(find.text(warningTitle), findsNothing);
+
+      await openRoutingOverview(tester);
+      final overview = find.byKey(const Key('routing-overview'));
+      expect(
+        find.descendant(
+          of: overview,
+          matching: find.byKey(const Key('routing-direct-sources-standard')),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: overview,
+          matching: find.text('Direct traffic is allowed in Standard mode'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: overview,
+          matching: find.byKey(const Key('direct-sources-user')),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: overview,
+          matching: find.byKey(const Key('direct-sources-profile-own')),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: overview,
+          matching: find.byKey(const Key('direct-sources-possible-note')),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: overview,
+          matching: find.byKey(const Key('routing-direct-sources-strict')),
+        ),
+        findsNothing,
+      );
+      expect(find.text(warningTitle), findsNothing);
+
+      // Switching Kill Switch Off clears the Standard Direct banner.
+      await openKillSwitch(tester);
+      await reveal(tester, level(KillSwitchLevel.off));
+      await tester.tap(level(KillSwitchLevel.off));
+      await tester.pumpAndSettle();
+      await openRoutingOverview(tester);
+      expect(
+        find.byKey(const Key('routing-direct-sources-standard')),
+        findsNothing,
+      );
+    });
+
     testWidgets('the answer is asked again on a change, never polled', (
       tester,
     ) async {

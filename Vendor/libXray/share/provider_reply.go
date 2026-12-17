@@ -31,7 +31,8 @@ type ProviderReply struct {
 	// over other clients' (3x-ui sends its Happ routing to every client). The app applies the last
 	// one it accepts.
 	Routing []string `json:"routing"`
-	// Notices are codes the app words: unsupported_directives, system_resolver_dns.
+	// Notices are codes the app words: unsupported_directives, system_resolver_dns,
+	// builtin_probe_substituted.
 	Notices []string `json:"notices"`
 	// Reserve is the provider's reserve policy resolved against the feed's servers (provider_reserve.go).
 	Reserve *ProviderReserve `json:"reserve,omitempty"`
@@ -55,6 +56,8 @@ type ProviderLinks struct {
 const maxProviderText = 16 * 1024
 
 // ReadProviderReply reads the lowercased headers fetchSubscription returned and the feed's import.
+// Provider headers and body directives are untrusted and never control policyGroupImportVersion or
+// probe-substitution consent.
 func ReadProviderReply(headers map[string]string, imported *ClientImport) *ProviderReply {
 	reply := &ProviderReply{Routing: []string{}, Notices: []string{}}
 	reply.Title, _ = providerTitle(headers["profile-title"])
@@ -98,6 +101,9 @@ func ReadProviderReply(headers map[string]string, imported *ClientImport) *Provi
 	}
 	if imported.SystemResolverDNS {
 		reply.Notices = append(reply.Notices, "system_resolver_dns")
+	}
+	if imported.BuiltinProbeSubstituted {
+		reply.Notices = append(reply.Notices, "builtin_probe_substituted")
 	}
 	if reply.RoutingEnabled == nil || *reply.RoutingEnabled {
 		own := []string{}

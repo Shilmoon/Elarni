@@ -21,6 +21,7 @@ import (
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/policy"
 	routing_session "github.com/xtls/xray-core/features/routing/session"
@@ -208,15 +209,40 @@ func (h *Handler) Tag() string {
 	return h.tag
 }
 
+// PreferredIPStrategy returns this outbound's configured per-member IP preference strategy
+// (Elarni F6), inspecting sockopt.domainStrategy, targetStrategy, and protocol domain_strategy
+// (e.g. WireGuard).
+func (h *Handler) PreferredIPStrategy() internet.DomainStrategy {
+	if h.streamSettings != nil && h.streamSettings.SocketSettings != nil &&
+		h.streamSettings.SocketSettings.DomainStrategy != internet.DomainStrategy_AS_IS {
+		return h.streamSettings.SocketSettings.DomainStrategy
+	}
+	if h.senderSettings != nil && h.senderSettings.TargetStrategy != internet.DomainStrategy_AS_IS {
+		return h.senderSettings.TargetStrategy
+	}
+	if h.proxyConfig != nil {
+		ref := h.proxyConfig.ProtoReflect()
+		if fd := ref.Descriptor().Fields().ByName("domain_strategy"); fd != nil && fd.Enum() != nil {
+			if ev := fd.Enum().Values().ByNumber(ref.Get(fd).Enum()); ev != nil {
+				switch string(ev.Name()) {
+				case "FORCE_IP4", "USE_IP4":
+					return internet.DomainStrategy_FORCE_IP4
+				case "FORCE_IP6", "USE_IP6":
+					return internet.DomainStrategy_FORCE_IP6
+				}
+			}
+		}
+	}
+	return internet.DomainStrategy_AS_IS
+}
+
 // Dispatch implements proxy.Outbound.Dispatch.
 func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 	// Elarni: a connection given to the server is use of it, whatever its proxy dials with. TUIC,
 	// WireGuard, ShadowQUIC and Hysteria open their own carriers: the account sees no bytes of
 	// theirs, and would take a server that carries everything for one nobody uses.
 	if health := h.health.Load(); health != nil {
-		if !session.IsProbe(ctx) {
-			health.used.Store(healthNow())
-		}
+		health.noteDispatch(ctx)
 	}
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
@@ -248,7 +274,7 @@ func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 				probe.Emit(ctx, "outbound_dns", err, 0)
 			}
 			errors.LogInfoInner(ctx, err, "failed to resolve ip for target ", ob.Target.Address.Domain())
-			if h.senderSettings.TargetStrategy.ForceIP() {
+			if h.senderSettings.TargetStrategy.ForceIP() || dns.IsTerminalContextError(err) {
 				err := errors.New("failed to resolve ip for target ", ob.Target.Address.Domain()).Base(err)
 				session.SubmitOutboundErrorToOriginator(ctx, err)
 				common.Interrupt(link.Writer)
@@ -381,12 +407,12 @@ func (h *Handler) Dial(ctx context.Context, dest net.Destination) (stat.Connecti
 	probe := session.IsProbe(ctx)
 	var dial uint64
 	if health != nil {
-		dial = health.dialBegan(probe)
+		dial = health.dialBeganCtx(ctx, probe)
 	}
 	conn, err := internet.Dial(ctx, dest, h.streamSettings)
 	if health != nil {
 		// A dial that ended because its own connection did says nothing about the server.
-		health.dialEnded(dial, err == nil || ctx.Err() == nil, err == nil)
+		health.dialEndedCtx(ctx, dial, err == nil || ctx.Err() == nil, err == nil)
 		if err == nil {
 			return health.watch(ctx, conn, h.downlinkCounter, h.uplinkCounter, probe), nil
 		}

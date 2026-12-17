@@ -83,9 +83,14 @@ flags="-target $triple -isysroot $sdk"
 # the ELARNI_RECORDING Swift condition too (docs/DIAGNOSTICS.md).
 tags=-tags=elarni_shadowquic_static
 [ "${ELARNI_RECORDING:-}" != 1 ] || tags=-tags=elarni_shadowquic_static,elarni_recording
+case "${ELARNI_POLICY_RELEASE:-legacy}" in
+  legacy|fixed|groups) policy_release="${ELARNI_POLICY_RELEASE:-legacy}" ;;
+  *) policy_release=legacy ;;
+esac
 cd "$root/Vendor/libXray"
 GOWORK="$root/go.work" GOTOOLCHAIN=local GOFLAGS= GOOS=ios GOARCH=arm64 CGO_ENABLED=1 \
   CC="$compiler" CGO_CFLAGS="$flags" CGO_CXXFLAGS="$flags" CGO_LDFLAGS="$flags" \
-  "$go_command" build $tags ${overlay:+"-overlay=$overlay"} -mod=readonly -trimpath -ldflags '-s -w -buildid=' \
+  "$go_command" build $tags ${overlay:+"-overlay=$overlay"} -mod=readonly -trimpath \
+  -ldflags "-s -w -buildid= -X github.com/xtls/libxray.policyReleaseStage=$policy_release" \
   -buildmode=c-archive -o "$output/libXray.a" ./cgo_bridge
 printf 'Built native libraries for %s (Rust profile %s)\n' "$platform" "$profile"

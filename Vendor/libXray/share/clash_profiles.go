@@ -7,27 +7,41 @@ import (
 	"net"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/xtls/xray-core/infra/conf"
 	"gopkg.in/yaml.v3"
 )
 
 type clashGroup struct {
-	Name     string   `yaml:"name" json:"name"`
-	Type     string   `yaml:"type" json:"type"`
-	Options  []string `yaml:"proxies" json:"options"`
-	Selected string   `yaml:"selected" json:"selected"`
+	Name            string   `yaml:"name" json:"name"`
+	Type            string   `yaml:"type" json:"type"`
+	Options         []string `yaml:"proxies" json:"options"`
+	Selected        string   `yaml:"selected" json:"selected,omitempty"`
+	IntervalSeconds *int     `yaml:"-" json:"intervalSeconds,omitempty"`
+	ToleranceMs     *int     `yaml:"-" json:"toleranceMs,omitempty"`
 }
 
 const (
-	maxClashGroups       = 1024
-	maxClashRules        = 100_000
-	maxClashGroupOptions = 1024
-	maxClashDNSServers   = 16
+	maxClashGroups               = 1024
+	maxClashRules                = 100_000
+	maxClashGroupOptions         = 1024
+	maxClashDNSServers           = 16
+	minClashGroupIntervalSeconds = 60
+	maxClashGroupIntervalSeconds = 3600
+	maxClashGroupToleranceMs     = 60_000
 )
 
 func importClashProfiles(text string) (*ClientImport, error) {
+	return importClashProfilesWithOptions(text, ClientImportOptions{})
+}
+
+func importClashProfilesWithOptions(text string, opts ClientImportOptions) (*ClientImport, error) {
+	if err := opts.validate(); err != nil {
+		return nil, err
+	}
 	var doc yaml.Node
 	if yaml.Unmarshal([]byte(text), &doc) != nil {
 		return nil, fmt.Errorf("invalid Clash profile")
@@ -36,6 +50,9 @@ func importClashProfiles(text string) (*ClientImport, error) {
 	// proxies) cannot amplify work beyond the alias budget while large alias-free profiles
 	// (up to 100k rules + 1024x1024 groups + 1024 proxies) remain within the total node cap.
 	if err := validateClashYAMLTree(&doc); err != nil {
+		return nil, err
+	}
+	if err := validateClashRootMapping(&doc); err != nil {
 		return nil, err
 	}
 	var top map[string]yaml.Node
@@ -51,13 +68,12 @@ func importClashProfiles(text string) (*ClientImport, error) {
 	}
 	var source struct {
 		Proxies []yaml.Node    `yaml:"proxies"`
-		Groups  []clashGroup   `yaml:"proxy-groups"`
 		Rules   []string       `yaml:"rules"`
 		DNS     map[string]any `yaml:"dns"`
 		Mode    string         `yaml:"mode"`
 	}
 	if err := doc.Decode(&source); err != nil || len(source.Proxies) == 0 || len(source.Proxies) > 1024 ||
-		len(source.Groups) > maxClashGroups || len(source.Rules) > maxClashRules {
+		len(source.Rules) > maxClashRules {
 		return nil, fmt.Errorf("invalid Clash profile")
 	}
 	// Global mode sends everything through what the GLOBAL group selects: the file's rules do not apply.
@@ -65,24 +81,31 @@ func importClashProfiles(text string) (*ClientImport, error) {
 	if source.Mode != "" && source.Mode != "rule" && !global {
 		return nil, fmt.Errorf("unsupported Clash mode")
 	}
-	if groups, ok := top["proxy-groups"]; ok {
-		var fields []map[string]any
-		if groups.Decode(&fields) != nil {
-			return nil, fmt.Errorf("invalid Clash groups")
-		}
-		for _, group := range fields {
-			for key := range group {
-				if key != "name" && key != "type" && key != "proxies" && key != "selected" {
-					return nil, fmt.Errorf("unsupported Clash group field %s", key)
-				}
-			}
+	var (
+		sourceGroups            []clashGroup
+		builtinProbeSubstituted bool
+	)
+	if groupsNode, ok := top["proxy-groups"]; ok {
+		var err error
+		sourceGroups, builtinProbeSubstituted, err = parseClashProxyGroups(groupsNode, opts)
+		if err != nil {
+			return nil, err
 		}
 	}
 	outbounds := []map[string]any{}
 	names := map[string]bool{"DIRECT": true, "REJECT": true, "REJECT-DROP": true}
+	clientProxies := map[string]bool{}
 	var skipped skippedMembers
 	dropped := map[string]bool{}
 	for _, node := range source.Proxies {
+		var rawMeta struct {
+			Name string `yaml:"name"`
+			Type string `yaml:"type"`
+		}
+		_ = node.Decode(&rawMeta)
+		if isReservedClashTag(rawMeta.Name) {
+			return nil, fmt.Errorf("reserved Clash proxy name")
+		}
 		outbound, err := clashClientOutbound(node)
 		if err == nil {
 			// Checked alone too, so a proxy the core refuses is skipped instead of failing the file.
@@ -92,21 +115,18 @@ func importClashProfiles(text string) (*ClientImport, error) {
 			}
 		}
 		if err != nil {
-			var fields map[string]any
-			_ = node.Decode(&fields)
-			name, _ := fields["name"].(string)
-			kind, _ := fields["type"].(string)
-			skipped.add(name, kind, "clash", err)
-			if name != "" {
-				dropped[name] = true
+			skipped.add(rawMeta.Name, rawMeta.Type, "clash", err)
+			if rawMeta.Name != "" {
+				dropped[rawMeta.Name] = true
 			}
 			continue
 		}
 		name, _ := outbound["tag"].(string)
-		if name == "" || names[name] {
-			return nil, fmt.Errorf("duplicate or empty Clash proxy name")
+		if name == "" || len(name) > 256 || strings.IndexFunc(name, unicode.IsControl) >= 0 || names[name] || isReservedClashTag(name) {
+			return nil, fmt.Errorf("duplicate, empty, or reserved Clash proxy name")
 		}
 		names[name] = true
+		clientProxies[name] = true
 		outbounds = append(outbounds, outbound)
 	}
 	if len(outbounds) == 0 {
@@ -115,57 +135,133 @@ func importClashProfiles(text string) (*ClientImport, error) {
 	for name := range names {
 		delete(dropped, name) // a kept proxy of the same name stays reachable
 	}
-	for _, group := range source.Groups {
-		if group.Name == "" || names[group.Name] || dropped[group.Name] || len(group.Options) == 0 || len(group.Options) > maxClashGroupOptions {
+	groupByName := make(map[string]clashGroup, len(sourceGroups))
+	for _, group := range sourceGroups {
+		if group.Name == "" || len(group.Name) > 256 || strings.IndexFunc(group.Name, unicode.IsControl) >= 0 ||
+			names[group.Name] || dropped[group.Name] || isReservedClashTag(group.Name) ||
+			len(group.Options) == 0 || len(group.Options) > maxClashGroupOptions {
 			return nil, fmt.Errorf("invalid Clash group")
 		}
 		names[group.Name] = true
+		groupByName[group.Name] = group
 	}
-	for _, group := range source.Groups {
-		if group.Type != "select" {
-			return nil, fmt.Errorf("unsupported Clash group type %s", group.Type)
+	// Validate ALL branches (including unselected ones and automatic-group restrictions) before pruning
+	// so skipped proxies cannot mask dangling references, nested automatic groups, DIRECT/REJECT inside
+	// automatic groups, or hidden cycles.
+	prePruneOptions := make(map[string][]string, len(sourceGroups))
+	for _, group := range sourceGroups {
+		seenAutoOpts := map[string]bool{}
+		for _, option := range group.Options {
+			if option == "" || len(option) > 256 || strings.IndexFunc(option, unicode.IsControl) >= 0 || isReservedClashTag(option) {
+				return nil, fmt.Errorf("invalid Clash group")
+			}
+			if !names[option] && !dropped[option] {
+				return nil, fmt.Errorf("Clash group refers to a missing proxy")
+			}
+			if group.Type != "select" {
+				if seenAutoOpts[option] {
+					return nil, fmt.Errorf("Clash automatic group has duplicate proxy")
+				}
+				seenAutoOpts[option] = true
+				if _, isGroup := groupByName[option]; isGroup {
+					return nil, fmt.Errorf("Clash automatic group cannot reference nested group")
+				}
+				if option == "DIRECT" || option == "REJECT" || option == "REJECT-DROP" {
+					return nil, fmt.Errorf("Clash automatic group cannot include %s", option)
+				}
+				if !dropped[option] && !clientProxies[option] {
+					return nil, fmt.Errorf("Clash automatic group can only include terminal client proxies")
+				}
+			}
+		}
+		if group.Type == "select" && group.Selected != "" && !slices.Contains(group.Options, group.Selected) {
+			return nil, fmt.Errorf("Clash group selected member is not in proxies")
+		}
+		prePruneOptions[group.Name] = group.Options
+	}
+	if err := validateClashGroupCycles(prePruneOptions); err != nil {
+		return nil, err
+	}
+	prePruneResolvesDirect := resolveClashSelectDirectTargets(sourceGroups, groupByName)
+	hasExplicitGlobal := slices.ContainsFunc(sourceGroups, func(group clashGroup) bool { return group.Name == "GLOBAL" })
+	prePruneGlobalDirect := false
+	if global {
+		if hasExplicitGlobal {
+			prePruneGlobalDirect = prePruneResolvesDirect["GLOBAL"]
+		} else if len(sourceGroups) > 0 {
+			prePruneGlobalDirect = prePruneResolvesDirect[sourceGroups[0].Name]
 		}
 	}
-	groups := pruneClashGroups(source.Groups, dropped, names)
+
+	groups := pruneClashGroups(sourceGroups, dropped, names)
 	groupOptions := make(map[string][]string, len(groups))
+	postGroupByName := make(map[string]clashGroup, len(groups))
 	for i := range groups {
 		group := &groups[i]
 		for _, option := range group.Options {
 			if !names[option] {
 				return nil, fmt.Errorf("Clash group refers to a missing proxy")
 			}
+			if group.Type != "select" && !clientProxies[option] {
+				return nil, fmt.Errorf("Clash automatic group can only include terminal client proxies")
+			}
 		}
-		if group.Selected == "" {
-			group.Selected = group.Options[0]
-		} else if !slices.Contains(group.Options, group.Selected) {
-			return nil, fmt.Errorf("Clash group selected member is not in proxies")
+		if group.Type == "select" {
+			if group.Selected == "" {
+				group.Selected = group.Options[0]
+			} else if !slices.Contains(group.Options, group.Selected) {
+				return nil, fmt.Errorf("Clash group selected member is not in proxies")
+			}
+		} else if group.Selected != "" {
+			return nil, fmt.Errorf("Clash automatic group does not support selected")
 		}
 		groupOptions[group.Name] = group.Options
+		postGroupByName[group.Name] = *group
 		// Group aliases are resolved from the selected member by the profile compiler.
 		outbounds = append(outbounds, map[string]any{"tag": group.Name, "protocol": "blackhole", "settings": map[string]any{}})
 	}
 	if err := validateClashGroupCycles(groupOptions); err != nil {
 		return nil, err
 	}
+	postResolvesDirect := resolveClashSelectDirectTargets(groups, postGroupByName)
+	for _, group := range groups {
+		if group.Type == "select" && postResolvesDirect[group.Name] && !prePruneResolvesDirect[group.Name] {
+			return nil, fmt.Errorf("Clash group pruning cannot fall back to DIRECT")
+		}
+	}
 	globalGroup := "GLOBAL"
-	if global && !slices.ContainsFunc(groups, func(group clashGroup) bool { return group.Name == globalGroup }) {
-		// A file without a GLOBAL group gets the one mihomo builds: every proxy, every group and DIRECT.
-		// mihomo's starts on DIRECT, which a client that cannot store a choice before the import would
-		// keep; this one starts on the file's first group, or on its first proxy when it has none.
-		for names[globalGroup] {
-			globalGroup += "_" // a proxy by that name
+	if global {
+		if hasExplicitGlobal {
+			// An explicit GLOBAL group emptied by pruning must fail instead of synthesizing a
+			// replacement that could silently route catch-all traffic to DIRECT or another group.
+			if !slices.ContainsFunc(groups, func(group clashGroup) bool { return group.Name == globalGroup }) {
+				return nil, fmt.Errorf("Clash GLOBAL group refers to skipped proxies")
+			}
+		} else {
+			// A file without a GLOBAL group gets the one mihomo builds: every proxy, every group and DIRECT.
+			// mihomo's starts on DIRECT, which a client that cannot store a choice before the import would
+			// keep; this one starts on the file's first group, or on its first proxy when it has none.
+			for names[globalGroup] {
+				globalGroup += "_" // a proxy by that name
+			}
+			options := make([]string, 0, len(groups)+len(outbounds)+1)
+			for _, group := range groups {
+				options = append(options, group.Name)
+			}
+			for _, outbound := range outbounds[:len(outbounds)-len(groups)] {
+				options = append(options, outbound["tag"].(string))
+			}
+			options = append(options, "DIRECT")
+			if len(options) > maxClashGroupOptions {
+				return nil, fmt.Errorf("invalid Clash group")
+			}
+			if (options[0] == "DIRECT" || postResolvesDirect[options[0]]) && !prePruneGlobalDirect {
+				return nil, fmt.Errorf("Clash group pruning cannot fall back to DIRECT")
+			}
+			groups = append([]clashGroup{{Name: globalGroup, Type: "select", Options: options, Selected: options[0]}}, groups...)
+			names[globalGroup] = true
+			outbounds = append(outbounds, map[string]any{"tag": globalGroup, "protocol": "blackhole", "settings": map[string]any{}})
 		}
-		options := make([]string, 0, len(groups)+len(outbounds)+1)
-		for _, group := range groups {
-			options = append(options, group.Name)
-		}
-		for _, outbound := range outbounds[:len(outbounds)-len(groups)] {
-			options = append(options, outbound["tag"].(string))
-		}
-		options = append(options, "DIRECT")
-		groups = append([]clashGroup{{Name: globalGroup, Type: "select", Options: options, Selected: options[0]}}, groups...)
-		names[globalGroup] = true
-		outbounds = append(outbounds, map[string]any{"tag": globalGroup, "protocol": "blackhole", "settings": map[string]any{}})
 	}
 	outbounds = append(outbounds, map[string]any{"tag": "DIRECT", "protocol": "freedom", "settings": map[string]any{}},
 		map[string]any{"tag": "REJECT", "protocol": "blackhole", "settings": map[string]any{}},
@@ -235,14 +331,253 @@ func importClashProfiles(text string) (*ClientImport, error) {
 	raw, err := json.Marshal(root)
 	notice := false
 	if err == nil {
-		notice, err = checkClientProfile(raw)
+		notice, err = checkClientProfileWithOptions(raw, opts)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("invalid Clash client settings")
 	}
-	result := &ClientImport{Profiles: []ClientProfile{{Format: "xrayProfile", Name: "Clash profile", Config: raw, notice: notice}}}
+	result := &ClientImport{
+		Profiles:                []ClientProfile{{Format: "xrayProfile", Name: "Clash profile", Config: raw, notice: notice}},
+		BuiltinProbeSubstituted: builtinProbeSubstituted,
+	}
 	skipped.report(result)
 	return result, nil
+}
+
+func derefClashYAMLNode(node *yaml.Node) *yaml.Node {
+	for depth := 0; node != nil && node.Kind == yaml.AliasNode && node.Alias != nil && depth <= maxClashYAMLDepth; depth++ {
+		node = node.Alias
+	}
+	return node
+}
+
+func validateClashRootMapping(doc *yaml.Node) error {
+	if doc == nil || doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 {
+		return fmt.Errorf("invalid Clash profile")
+	}
+	root := derefClashYAMLNode(doc.Content[0])
+	if root == nil || root.Kind != yaml.MappingNode || len(root.Content)%2 != 0 {
+		return fmt.Errorf("invalid Clash profile")
+	}
+	seen := make(map[string]bool, len(root.Content)/2)
+	for i := 0; i < len(root.Content); i += 2 {
+		keyNode := derefClashYAMLNode(root.Content[i])
+		if keyNode == nil || keyNode.Kind != yaml.ScalarNode || keyNode.Tag != "!!str" {
+			return fmt.Errorf("invalid Clash profile")
+		}
+		if seen[keyNode.Value] {
+			return fmt.Errorf("invalid Clash profile")
+		}
+		seen[keyNode.Value] = true
+	}
+	return nil
+}
+
+func parseStrictClashYAMLInt(node *yaml.Node) (int, bool) {
+	node = derefClashYAMLNode(node)
+	if node == nil || node.Kind != yaml.ScalarNode || node.Tag != "!!int" {
+		return 0, false
+	}
+	raw := node.Value
+	if raw == "" {
+		return 0, false
+	}
+	start := 0
+	if raw[0] == '-' {
+		start = 1
+		if len(raw) == 1 || raw[1] == '0' {
+			return 0, false
+		}
+	}
+	if len(raw)-start > 1 && raw[start] == '0' {
+		return 0, false
+	}
+	for i := start; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, false
+		}
+	}
+	val, err := strconv.ParseInt(raw, 10, 32)
+	if err != nil {
+		return 0, false
+	}
+	return int(val), true
+}
+
+// decodeClashYAMLScalarString decodes a non-null YAML scalar (including unquoted numbers,
+// timestamps, and booleans like 123, 2025-01-01, true) to its string representation as yaml.v3
+// does for Go string struct fields, while rejecting sequences, mappings, and explicit nulls.
+func decodeClashYAMLScalarString(node *yaml.Node) (string, bool) {
+	node = derefClashYAMLNode(node)
+	if node == nil || node.Kind != yaml.ScalarNode || node.Tag == "!!null" {
+		return "", false
+	}
+	var s string
+	if err := node.Decode(&s); err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+func parseClashProxyGroups(node yaml.Node, opts ClientImportOptions) ([]clashGroup, bool, error) {
+	seq := derefClashYAMLNode(&node)
+	if seq == nil || (seq.Kind == yaml.ScalarNode && seq.Tag == "!!null") {
+		return nil, false, nil
+	}
+	if seq.Kind != yaml.SequenceNode || len(seq.Content) > maxClashGroups {
+		return nil, false, fmt.Errorf("invalid Clash groups")
+	}
+	groups := make([]clashGroup, 0, len(seq.Content))
+	builtinProbeSubstituted := false
+	for _, rawEntry := range seq.Content {
+		entry := derefClashYAMLNode(rawEntry)
+		if entry == nil || entry.Kind != yaml.MappingNode || len(entry.Content)%2 != 0 {
+			return nil, false, fmt.Errorf("invalid Clash groups")
+		}
+		fields := make(map[string]*yaml.Node, len(entry.Content)/2)
+		for i := 0; i < len(entry.Content); i += 2 {
+			keyNode := derefClashYAMLNode(entry.Content[i])
+			if keyNode == nil || keyNode.Kind != yaml.ScalarNode || keyNode.Tag != "!!str" {
+				return nil, false, fmt.Errorf("invalid Clash groups")
+			}
+			key := keyNode.Value
+			if _, dup := fields[key]; dup {
+				return nil, false, fmt.Errorf("invalid Clash groups")
+			}
+			if opts.PolicyGroupImportVersion == PolicyGroupImportDisabled {
+				if key != "name" && key != "type" && key != "proxies" && key != "selected" {
+					return nil, false, fmt.Errorf("unsupported Clash group field")
+				}
+			} else {
+				switch key {
+				case "name", "type", "proxies", "selected", "interval", "tolerance", "url":
+				default:
+					return nil, false, fmt.Errorf("unsupported Clash group field")
+				}
+			}
+			fields[key] = derefClashYAMLNode(entry.Content[i+1])
+		}
+		nameNode, ok := fields["name"]
+		name, nameOK := decodeClashYAMLScalarString(nameNode)
+		if !ok || !nameOK || name == "" {
+			return nil, false, fmt.Errorf("invalid Clash group")
+		}
+		typeNode, ok := fields["type"]
+		if !ok || typeNode == nil || typeNode.Kind != yaml.ScalarNode || typeNode.Tag != "!!str" {
+			return nil, false, fmt.Errorf("invalid Clash group")
+		}
+		proxiesNode, ok := fields["proxies"]
+		if !ok || proxiesNode == nil || proxiesNode.Kind != yaml.SequenceNode ||
+			len(proxiesNode.Content) == 0 || len(proxiesNode.Content) > maxClashGroupOptions {
+			return nil, false, fmt.Errorf("invalid Clash group")
+		}
+		options := make([]string, 0, len(proxiesNode.Content))
+		for _, item := range proxiesNode.Content {
+			opt, optOK := decodeClashYAMLScalarString(item)
+			if !optOK || opt == "" {
+				return nil, false, fmt.Errorf("invalid Clash group")
+			}
+			options = append(options, opt)
+		}
+		group := clashGroup{
+			Name:    name,
+			Type:    typeNode.Value,
+			Options: options,
+		}
+		if opts.PolicyGroupImportVersion == PolicyGroupImportDisabled {
+			if group.Type != "select" {
+				return nil, false, fmt.Errorf("unsupported Clash group type")
+			}
+		} else {
+			switch group.Type {
+			case "select", "fallback", "url-test":
+			default:
+				return nil, false, fmt.Errorf("unsupported Clash group type")
+			}
+		}
+		if selectedNode, hasSelected := fields["selected"]; hasSelected {
+			if group.Type != "select" {
+				return nil, false, fmt.Errorf("Clash automatic group does not support selected")
+			}
+			if selectedNode != nil && selectedNode.Kind == yaml.ScalarNode && selectedNode.Tag == "!!null" {
+				group.Selected = ""
+			} else {
+				sel, selOK := decodeClashYAMLScalarString(selectedNode)
+				if !selOK {
+					return nil, false, fmt.Errorf("invalid Clash group")
+				}
+				group.Selected = sel
+			}
+		}
+		if intervalNode, hasInterval := fields["interval"]; hasInterval {
+			if group.Type == "select" {
+				return nil, false, fmt.Errorf("unsupported Clash group field interval")
+			}
+			interval, ok := parseStrictClashYAMLInt(intervalNode)
+			if !ok || interval < minClashGroupIntervalSeconds || interval > maxClashGroupIntervalSeconds {
+				return nil, false, fmt.Errorf("invalid Clash group interval")
+			}
+			group.IntervalSeconds = &interval
+		}
+		if toleranceNode, hasTolerance := fields["tolerance"]; hasTolerance {
+			if group.Type != "url-test" {
+				return nil, false, fmt.Errorf("unsupported Clash group field tolerance")
+			}
+			tolerance, ok := parseStrictClashYAMLInt(toleranceNode)
+			if !ok || tolerance < 0 || tolerance > maxClashGroupToleranceMs {
+				return nil, false, fmt.Errorf("invalid Clash group tolerance")
+			}
+			group.ToleranceMs = &tolerance
+		}
+		if urlNode, hasURL := fields["url"]; hasURL {
+			if group.Type == "select" {
+				return nil, false, fmt.Errorf("unsupported Clash group field url")
+			}
+			if urlNode == nil || urlNode.Kind != yaml.ScalarNode || urlNode.Tag != "!!str" {
+				return nil, false, fmt.Errorf("invalid Clash group url")
+			}
+			if _, valid := ProviderURL(urlNode.Value, false); !valid {
+				return nil, false, fmt.Errorf("invalid Clash group url")
+			}
+			if !opts.AllowBuiltinProbeSubstitution {
+				return nil, false, ErrClashCustomProbeURLRequiresConsent
+			}
+			// Explicitly strip and discard the provider's custom probe URL; never store it.
+			builtinProbeSubstituted = true
+		}
+		groups = append(groups, group)
+	}
+	return groups, builtinProbeSubstituted, nil
+}
+
+// resolveClashSelectDirectTargets reports, for every select group in an acyclic group graph,
+// whether its effective selection resolves transitively to DIRECT.
+func resolveClashSelectDirectTargets(groups []clashGroup, byName map[string]clashGroup) map[string]bool {
+	direct := make(map[string]bool, len(groups))
+	for _, group := range groups {
+		if group.Type != "select" || len(group.Options) == 0 {
+			continue
+		}
+		target := group.Selected
+		if target == "" {
+			target = group.Options[0]
+		}
+		for steps := 0; steps <= len(groups); steps++ {
+			next, isGroup := byName[target]
+			if !isGroup || next.Type != "select" || len(next.Options) == 0 {
+				break
+			}
+			if next.Selected != "" {
+				target = next.Selected
+			} else {
+				target = next.Options[0]
+			}
+		}
+		if target == "DIRECT" {
+			direct[group.Name] = true
+		}
+	}
+	return direct
 }
 
 // pruneClashGroups takes skipped proxies out of the groups, and a group they leave empty out of the
@@ -258,7 +593,7 @@ func pruneClashGroups(groups []clashGroup, dropped, names map[string]bool) []cla
 				delete(names, group.Name)
 				continue
 			}
-			if dropped[group.Selected] {
+			if group.Type == "select" && dropped[group.Selected] {
 				group.Selected = ""
 			}
 			kept = append(kept, group)
@@ -303,63 +638,95 @@ const (
 	maxClashExpandedNodes = 250_000
 	// Total AST node cap: covers 100k rules + 1024x1024 proxy-groups + 1024 proxies without aliases.
 	maxClashTotalNodes = 2_000_000
+	// Maximum YAML AST nesting depth (including across alias expansions).
+	maxClashYAMLDepth = 128
 )
 
-// validateClashYAMLTree bounds both total YAML AST nodes and alias-expanded nodes separately
-// so large alias-free Clash profiles are accepted while YAML alias bombs are rejected in bounded memory.
+type clashYAMLFrame struct {
+	node  *yaml.Node
+	depth int
+}
+
+// validateClashYAMLTree bounds YAML AST depth, total nodes, and alias-expanded nodes separately
+// so large alias-free Clash profiles are accepted while deeply nested YAML or alias bombs are
+// rejected in bounded memory.
 func validateClashYAMLTree(root *yaml.Node) error {
 	totalBudget := maxClashTotalNodes
 	aliasBudget := maxClashExpandedNodes
-	pending := []*yaml.Node{root}
+	pending := []clashYAMLFrame{{node: root, depth: 0}}
 	for len(pending) > 0 {
-		node := pending[len(pending)-1]
+		frame := pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
+		if frame.depth > maxClashYAMLDepth {
+			return fmt.Errorf("invalid Clash profile: YAML exceeds depth limit")
+		}
 		if totalBudget--; totalBudget < 0 {
 			return fmt.Errorf("invalid Clash profile: YAML exceeds node limit")
 		}
+		node := frame.node
 		if node.Kind == yaml.AliasNode && node.Alias != nil {
-			if !clashAliasNodesWithin(node.Alias, &aliasBudget, &totalBudget) {
-				if aliasBudget < 0 || totalBudget >= 0 {
-					return fmt.Errorf("invalid Clash profile: aliases expand too far")
-				}
-				return fmt.Errorf("invalid Clash profile: YAML exceeds node limit")
+			if err := clashAliasNodesWithin(node.Alias, frame.depth+1, &aliasBudget, &totalBudget); err != nil {
+				return err
 			}
 		}
 		if len(node.Content) > 0 {
+			if frame.depth+1 > maxClashYAMLDepth {
+				return fmt.Errorf("invalid Clash profile: YAML exceeds depth limit")
+			}
 			if len(pending)+len(node.Content) > totalBudget {
 				return fmt.Errorf("invalid Clash profile: YAML exceeds node limit")
 			}
-			pending = append(pending, node.Content...)
+			for _, child := range node.Content {
+				pending = append(pending, clashYAMLFrame{node: child, depth: frame.depth + 1})
+			}
 		}
 	}
 	return nil
 }
 
-func clashAliasNodesWithin(start *yaml.Node, aliasBudget, totalBudget *int) bool {
-	pending := []*yaml.Node{start}
+func clashAliasNodesWithin(start *yaml.Node, startDepth int, aliasBudget, totalBudget *int) error {
+	pending := []clashYAMLFrame{{node: start, depth: startDepth}}
 	for len(pending) > 0 {
-		node := pending[len(pending)-1]
+		frame := pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
+		if frame.depth > maxClashYAMLDepth {
+			return fmt.Errorf("invalid Clash profile: aliases expand too far")
+		}
 		if *aliasBudget--; *aliasBudget < 0 {
-			return false
+			return fmt.Errorf("invalid Clash profile: aliases expand too far")
 		}
 		if *totalBudget--; *totalBudget < 0 {
-			return false
+			return fmt.Errorf("invalid Clash profile: YAML exceeds node limit")
 		}
+		node := frame.node
 		if node.Kind == yaml.AliasNode && node.Alias != nil {
-			if len(pending)+1 > *aliasBudget || len(pending)+1 > *totalBudget {
-				return false
+			if frame.depth+1 > maxClashYAMLDepth {
+				return fmt.Errorf("invalid Clash profile: aliases expand too far")
 			}
-			pending = append(pending, node.Alias)
+			if len(pending)+1 > *aliasBudget {
+				return fmt.Errorf("invalid Clash profile: aliases expand too far")
+			}
+			if len(pending)+1 > *totalBudget {
+				return fmt.Errorf("invalid Clash profile: YAML exceeds node limit")
+			}
+			pending = append(pending, clashYAMLFrame{node: node.Alias, depth: frame.depth + 1})
 		}
 		if len(node.Content) > 0 {
-			if len(pending)+len(node.Content) > *aliasBudget || len(pending)+len(node.Content) > *totalBudget {
-				return false
+			if frame.depth+1 > maxClashYAMLDepth {
+				return fmt.Errorf("invalid Clash profile: aliases expand too far")
 			}
-			pending = append(pending, node.Content...)
+			if len(pending)+len(node.Content) > *aliasBudget {
+				return fmt.Errorf("invalid Clash profile: aliases expand too far")
+			}
+			if len(pending)+len(node.Content) > *totalBudget {
+				return fmt.Errorf("invalid Clash profile: YAML exceeds node limit")
+			}
+			for _, child := range node.Content {
+				pending = append(pending, clashYAMLFrame{node: child, depth: frame.depth + 1})
+			}
 		}
 	}
-	return true
+	return nil
 }
 
 func clashClientOutbound(node yaml.Node) (map[string]any, error) {

@@ -216,9 +216,14 @@ type DefaultDispatcher struct {
 	// Elarni: the open connections that the router routed, the lock that one check of them
 	// against changed rules holds, and the number of such checks begun; dispatch takes the lock
 	// only for a connection that a check may have missed (open_connections.go).
-	open       openConnections
-	rerouting  sync.Mutex
-	generation atomic.Uint64
+	open           openConnections
+	rerouting      sync.Mutex
+	generation     atomic.Uint64
+	reapSeq        atomic.Uint64
+	revocations    []ownerRevocation // under rerouting
+	inFlightMu     sync.Mutex        // leaf lock: never acquire another lock under inFlightMu
+	hasRevocations bool              // under inFlightMu (updated under rerouting -> inFlightMu)
+	inFlight       map[uint64]int    // pinned reapSeq -> count of active pre-registration/loopback dispatches
 }
 
 func init() {
@@ -254,6 +259,7 @@ func (*DefaultDispatcher) Type() interface{} {
 func (d *DefaultDispatcher) Start() error {
 	d.recent.reset()
 	d.quic.reset()
+	d.resetRevocations()
 	return nil
 }
 
@@ -434,6 +440,10 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 	if !destination.IsValid() {
 		panic("Dispatcher: Invalid destination.")
 	}
+	// Elarni: read before pinning the router snapshot, so a per-app rule reload or owner-scoped
+	// reap that runs during sniffing or before registration is always caught by dispatchTracked.
+	generation := d.generation.Load()
+	reapSeq, finishInFlight := d.beginInFlightDispatch()
 	ctx = d.pinned(ctx)
 	outbounds := session.OutboundsFromContext(ctx)
 	if len(outbounds) == 0 {
@@ -452,7 +462,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 	sniffingRequest := content.SniffingRequest
 	inbound, outbound := d.getLink(ctx)
 	if !sniffingRequest.Enabled {
-		go d.routedDispatch(ctx, outbound, destination)
+		go d.routedDispatchAt(ctx, outbound, destination, generation, reapSeq, finishInFlight)
 	} else {
 		go func() {
 			cReader := &cachedReader{
@@ -486,7 +496,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 			} else if err != nil {
 				destination = d.resumedQUIC(ctx, ob, sniffingRequest, destination)
 			}
-			d.routedDispatch(ctx, outbound, destination)
+			d.routedDispatchAt(ctx, outbound, destination, generation, reapSeq, finishInFlight)
 		}()
 	}
 	return inbound, nil
@@ -497,6 +507,10 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 	if !destination.IsValid() {
 		return errors.New("Dispatcher: Invalid destination.")
 	}
+	// Elarni: read before pinning the router snapshot, so a per-app rule reload or owner-scoped
+	// reap that runs during sniffing or before registration is always caught by dispatchTracked.
+	generation := d.generation.Load()
+	reapSeq, finishInFlight := d.beginInFlightDispatch()
 	ctx = d.pinned(ctx)
 	outbounds := session.OutboundsFromContext(ctx)
 	if len(outbounds) == 0 {
@@ -514,7 +528,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 	outbound = WrapLink(ctx, d.policy, d.stats, outbound)
 	sniffingRequest := content.SniffingRequest
 	if !sniffingRequest.Enabled {
-		d.routedDispatch(ctx, outbound, destination)
+		d.routedDispatchAt(ctx, outbound, destination, generation, reapSeq, finishInFlight)
 	} else {
 		cReader := &cachedReader{
 			reader: outbound.Reader.(buf.TimeoutReader),
@@ -547,7 +561,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 		} else if err != nil {
 			destination = d.resumedQUIC(ctx, ob, sniffingRequest, destination)
 		}
-		d.routedDispatch(ctx, outbound, destination)
+		d.routedDispatchAt(ctx, outbound, destination, generation, reapSeq, finishInFlight)
 	}
 
 	return nil
@@ -621,6 +635,12 @@ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, dest
 }
 
 func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.Link, destination net.Destination) {
+	reapSeq, finishInFlight := d.beginInFlightDispatch()
+	d.routedDispatchAt(ctx, link, destination, d.generation.Load(), reapSeq, finishInFlight)
+}
+
+func (d *DefaultDispatcher) routedDispatchAt(ctx context.Context, link *transport.Link, destination net.Destination, generation, reapSeq uint64, finishInFlight func()) {
+	defer finishInFlight()
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 
@@ -630,8 +650,7 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 	inTag := routingLink.GetInboundTag()
 	isPickRoute := 0
 	ruleTag := ""
-	// Elarni: read before the rules are, so that a change of them that comes in between is seen.
-	generation := d.generation.Load()
+	var pickedRoute routing.Route
 	if forcedOutboundTag := session.GetForcedOutboundTagFromContext(ctx); forcedOutboundTag != "" {
 		ctx = session.SetForcedOutboundTagToContext(ctx, "")
 		if h := d.ohm.GetHandler(forcedOutboundTag); h != nil {
@@ -661,6 +680,7 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 			outTag := route.GetOutboundTag()
 			if handler != nil {
 				isPickRoute = 2
+				pickedRoute = route
 				ruleTag = route.GetRuleTag()
 				if route.GetRuleTag() == "" {
 					errors.LogInfo(ctx, "taking detour [", outTag, "] for [", destination, "]")
@@ -693,8 +713,13 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 	}
 
 	ob.Tag = handler.Tag()
+	// Elarni: capture the pinned decision's immutable logical ownership at dispatch time so
+	// outbound health, open-connection reaping, UDP flow routes, and connection history all
+	// attribute the flow to its logical owner rather than mutable active state.
+	ownership := buildFlowOwnership(ctx, pickedRoute, ruleTag, handler, isPickRoute)
+	ctx = routing.ContextWithFlowOwner(ctx, ownership.OwnerKey())
 	if flow := routing_session.FlowRouteFromContext(ctx); flow != nil {
-		noteFlowRoute(flow, routingLink, handler)
+		noteFlowRoute(flow, routingLink, handler, ownership)
 	}
 	if accessMessage := log.AccessMessageFromContext(ctx); accessMessage != nil {
 		if tag := handler.Tag(); tag != "" {
@@ -712,13 +737,91 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 	}
 
 	if decision, ok := routingLink.(*routing_session.Context); ok {
-		d.recent.record(uint32(c.IDFromContext(ctx)), decision, destination, handler, ruleTag)
+		isProbe := session.IsProbe(ctx)
+		if !isProbe {
+			d.recent.recordOwned(uint32(c.IDFromContext(ctx)), decision, destination, handler, ruleTag, ownership)
+		}
 		// Elarni: a live per-app change ends the open connections whose route it moves. Only the
-		// router's decisions are kept: a platform's detour does not follow the rules.
-		if d.router != nil && isPickRoute != 1 {
-			d.dispatchTracked(ctx, decision, generation, strings.HasPrefix(ruleTag, perAppRulePrefix), handler, link)
+		// router's user decisions are kept: a platform's detour or probe does not follow the rules.
+		if d.router != nil && isPickRoute != 1 && !isProbe {
+			d.dispatchTracked(ctx, decision, generation, reapSeq, finishInFlight, strings.HasPrefix(ruleTag, perAppRulePrefix), ownership, handler, link)
 			return
 		}
 	}
+	finishInFlight()
 	handler.Dispatch(ctx, link)
+}
+
+func isDirectHandler(handler outbound.Handler) bool {
+	if handler == nil {
+		return false
+	}
+	if settings := handler.ProxySettings(); settings != nil {
+		return settings.Type == "xray.proxy.freedom.Config"
+	}
+	return strings.EqualFold(handler.Tag(), "direct") || strings.EqualFold(handler.Tag(), "elarni-direct")
+}
+
+// buildFlowOwnership captures the immutable pinned logical owner of a single routing hop from
+// ctx's pinned snapshot, the matched route, and the resolved outbound handler.
+func buildFlowOwnership(ctx context.Context, route routing.Route, ruleTag string, handler outbound.Handler, isPickRoute int) routing.FlowOwnership {
+	selectedTag := ""
+	if handler != nil {
+		selectedTag = handler.Tag()
+	}
+	ownership := routing.FlowOwnership{
+		SelectedTag: selectedTag,
+		RuleTag:     ruleTag,
+	}
+	var recoveryBalancer string
+	if pinned := routing.PolicyPinnedFromContext(ctx); pinned != nil {
+		ownership.RuleSet = pinned.RuleSet()
+		ownership.RecoverySequence = pinned.RecoverySequence()
+		ownership.RouteGeneration = pinned.RouteGeneration()
+		if pinned.HasPolicies() {
+			ownership.HasPolicies = true
+			ownership.ManifestRevision = pinned.ManifestRevision()
+		}
+		recoveryBalancer = pinned.RecoveryBalancer()
+	} else if pinned, ok := routing.PinnedFromContext(ctx).(routing.Pinned); ok && pinned != nil {
+		ownership.RuleSet = pinned.RuleSet()
+		ownership.RecoverySequence = pinned.Move()
+	}
+
+	if pr, ok := route.(routing.PolicyRoute); ok && pr != nil {
+		ownership.Balancer = pr.BalancerTag()
+		ownership.PolicyGroup = pr.PolicyGroup()
+		ownership.GroupGeneration = pr.GroupGeneration()
+		if rg := pr.RouteGeneration(); rg != 0 {
+			ownership.RouteGeneration = rg
+		}
+	}
+
+	switch {
+	case isPickRoute == 1:
+		if existing, ok := routing.FlowOwnerFromContext(ctx); ok && existing.Role != routing.FlowOwnerUnknown {
+			ownership.Role = existing.Role
+			if ownership.PolicyGroup == "" {
+				ownership.PolicyGroup = existing.PolicyGroup
+			}
+			if ownership.Balancer == "" {
+				ownership.Balancer = existing.Balancer
+			}
+		} else if isDirectHandler(handler) {
+			ownership.Role = routing.FlowOwnerDirect
+		} else {
+			ownership.Role = routing.FlowOwnerFixed
+		}
+	case ownership.PolicyGroup != "":
+		ownership.Role = routing.FlowOwnerPolicyGroup
+	case strings.HasPrefix(ruleTag, perAppRulePrefix):
+		ownership.Role = routing.FlowOwnerPerApp
+	case ownership.Balancer != "" && (recoveryBalancer == "" || ownership.Balancer == recoveryBalancer):
+		ownership.Role = routing.FlowOwnerRecovery
+	case isDirectHandler(handler):
+		ownership.Role = routing.FlowOwnerDirect
+	default:
+		ownership.Role = routing.FlowOwnerFixed
+	}
+	return ownership
 }

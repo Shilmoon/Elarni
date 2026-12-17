@@ -174,6 +174,12 @@ type failoverTimings struct {
 	// waits for the network change it leads to before it checks the path again: the watcher reads
 	// the path once it settled.
 	moveWait time.Duration
+	// Optional overrides for deterministic scheduler and fake-clock tests.
+	scheduler    *ProbeScheduler
+	memberKeys   map[string][]string
+	maxQueueWait time.Duration
+	onDialStart  func(memberTag string, dialAt time.Time, queueWait time.Duration)
+	onHedgeArmed func()
 }
 
 // A reserve policy's group: its ordinary and its reserve servers at most (docs/PROVIDERS.md).
@@ -191,9 +197,9 @@ const (
 var defaultFailoverTimings = failoverTimings{
 	tick:       250 * time.Millisecond,
 	stall:      3 * time.Second,
-	probe:      3 * time.Second,
+	probe:      DefaultProbeNetworkTimeout,
 	hedge:      time.Second,
-	spacing:    50 * time.Millisecond,
+	spacing:    DefaultProbeKeySpacing,
 	idle:       30 * time.Second,
 	gap:        5 * time.Second,
 	cooldown:   time.Minute,
@@ -220,6 +226,10 @@ type failoverMember struct {
 	// Its rule set, "" for the tunnel's own rules.
 	set    string
 	health *proxyman.Health
+	// In-memory normalized probe keys and compatibility metadata (never exposed externally).
+	keys      []string
+	identity  string
+	transport string
 	// The start of its last probe that passed: evidence from before it is stale.
 	cleared time.Time
 	// When its last probe ended.
@@ -272,9 +282,9 @@ type failover struct {
 	// The tags of the missing servers whose outbounds RestoreFailover has not put in place yet.
 	missingTags map[string]bool
 
-	// When the selector last opened a connection, or will: its probes ask their pages apart.
-	pacing sync.Mutex
-	dialAt time.Time
+	// Shared core-owned ProbeScheduler (or a test-scoped scheduler when custom spacing is requested).
+	scheduler     *ProbeScheduler
+	ownsScheduler bool
 
 	// What follows is the loop's own.
 
@@ -369,6 +379,16 @@ func startFailover(spec FailoverSpec, timings failoverTimings) (err error) {
 		len(spec.Targets) == 0 || len(spec.Targets) > failoverPages || len(spec.Transfers) > failoverPages {
 		return errors.New("failover_invalid")
 	}
+	if corePolicy != nil {
+		if corePolicy.OwnsBalancer(spec.Balancer) || corePolicy.OwnsOutbound(spec.Balancer) || hasPolicyPrefixFold(spec.Balancer) {
+			return errors.New("failover_invalid")
+		}
+		for _, tag := range spec.Members {
+			if corePolicy.OwnsOutbound(tag) || corePolicy.OwnsBalancer(tag) || hasPolicyPrefixFold(tag) {
+				return errors.New("failover_invalid")
+			}
+		}
+	}
 	for index, target := range append(append([]FailoverTarget{}, spec.Targets...), spec.Transfers...) {
 		page, err := url.Parse(target.URL)
 		if err != nil || page.Scheme != "http" && page.Scheme != "https" || page.Hostname() == "" ||
@@ -400,11 +420,42 @@ func startFailover(spec FailoverSpec, timings failoverTimings) (err error) {
 		}
 		missing[tag] = true
 	}
+	sched := timings.scheduler
+	ownsScheduler := false
+	if sched == nil {
+		if coreProbeScheduler != nil && timings.spacing == coreProbeScheduler.MinKeySpacing() {
+			if runningConfig != "" {
+				coreProbeScheduler.UpdateConfigDescriptorsVersioned(runningConfig, coreConfigSeq)
+			}
+			sched = coreProbeScheduler
+		} else {
+			opts := DefaultProbeSchedulerOptions(coreSessionID, internet.PathGeneration())
+			opts.MinKeySpacing = timings.spacing
+			opts.AllowZeroSpacing = timings.spacing == 0
+			if timings.probe > 0 {
+				opts.DefaultNetworkTimeout = timings.probe
+			}
+			if timings.maxQueueWait > 0 {
+				opts.DefaultMaxQueueWait = timings.maxQueueWait
+			}
+			sched = NewProbeScheduler(opts)
+			if runningConfig != "" {
+				sched.UpdateConfigDescriptorsVersioned(runningConfig, coreConfigSeq)
+			}
+			ownsScheduler = true
+		}
+	}
+	stopOwnedScheduler := func() {
+		if ownsScheduler && sched != nil {
+			sched.Stop()
+		}
+	}
 	identity := make([]byte, 8)
 	_, _ = rand.Read(identity)
 	f := &failover{spec: spec, timings: timings, server: coreServer, routes: routes, open: open, done: make(chan struct{}),
 		turn: make(chan struct{}), backFirst: -1, backs: make(chan failoverBack, 1),
-		restored: make(chan failoverRestored, failoverMembers), missingTags: missing, instance: hex.EncodeToString(identity)}
+		restored: make(chan failoverRestored, failoverMembers), missingTags: missing, instance: hex.EncodeToString(identity),
+		scheduler: sched, ownsScheduler: ownsScheduler}
 	f.observeFromNow()
 	// A missing server's outbound is closed, and only a missing server's is: any other closed one
 	// is a server the policy cannot count on, and an open one named missing one it cannot restore.
@@ -415,6 +466,7 @@ func startFailover(spec FailoverSpec, timings failoverTimings) (err error) {
 		// Only the core's own handlers keep an account of their server.
 		handler, watched := manager.GetHandler(tag).(*proxyman.Handler)
 		if !watched || seen[tag] {
+			stopOwnedScheduler()
 			return errors.New("failover_invalid")
 		}
 		seen[tag] = true
@@ -429,6 +481,7 @@ func startFailover(spec FailoverSpec, timings failoverTimings) (err error) {
 		}
 		if err != nil {
 			if i == 0 {
+				stopOwnedScheduler()
 				return errors.New("failover_invalid")
 			}
 			log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: fmt.Sprintf(
@@ -436,8 +489,21 @@ func startFailover(spec FailoverSpec, timings failoverTimings) (err error) {
 			leftOut = true
 			continue
 		}
-		f.members = append(f.members, &failoverMember{tag: tag, set: set, health: handler.Health(), reserve: reserve[tag],
-			missing: missing[tag]})
+		desc, _ := sched.OutboundDescriptor(tag)
+		keys := desc.Keys
+		if override, ok := timings.memberKeys[tag]; ok && len(override) > 0 {
+			if norm, err := normalizeInternalProbeKeys(override); err == nil && len(norm) > 0 {
+				keys = norm
+			}
+		}
+		if len(keys) == 0 {
+			keys = []string{"outbound:" + strings.ToLower(tag)}
+		}
+		f.members = append(f.members, &failoverMember{
+			tag: tag, set: set, health: handler.Health(),
+			keys: keys, identity: desc.EffectiveServerIdentity, transport: desc.Transport,
+			reserve: reserve[tag], missing: missing[tag],
+		})
 	}
 	// A reserve policy holds only for its whole group: with a server left out, the ordinary ones
 	// carry on without the reserve rather than spend metered traffic the provider did not plan.
@@ -451,9 +517,11 @@ func startFailover(spec FailoverSpec, timings failoverTimings) (err error) {
 	}
 	// A policy with no server whose outbound is open has nothing to start on.
 	if len(spec.Reserve) != 0 && !slices.ContainsFunc(f.members, func(member *failoverMember) bool { return !closed[member.tag] }) {
+		stopOwnedScheduler()
 		return ErrFailoverNoServer
 	}
 	if len(f.members) < 2 {
+		stopOwnedScheduler()
 		return errors.New("failover_invalid")
 	}
 	if len(spec.Reserve) != 0 && !f.policy {
@@ -486,15 +554,17 @@ func startFailover(spec FailoverSpec, timings failoverTimings) (err error) {
 			f.active = slices.IndexFunc(f.members, takes)
 		}
 		if f.active < 0 {
+			stopOwnedScheduler()
 			return ErrFailoverNoServer
 		}
 		if _, err := routes.Select(spec.Balancer, f.members[f.active].tag, f.members[f.active].set); err != nil {
+			stopOwnedScheduler()
 			return errors.New("failover_invalid")
 		}
 	}
 	// The app checked the server it connects with: no probe at the start. A reserve policy's start
 	// checks it strictly at once, and the host waits for that verdict (AwaitFailoverVerdict).
-	f.since = time.Now()
+	f.since = f.now()
 	f.transferAt, f.due = f.since.Add(timings.transferDelay), true
 	f.pending, f.qualifying = f.policy, f.policy
 	if slices.ContainsFunc(f.members, func(member *failoverMember) bool { return member.missing }) {
@@ -503,7 +573,12 @@ func startFailover(spec FailoverSpec, timings failoverTimings) (err error) {
 	f.publish()
 	ctx, cancel := context.WithCancel(context.Background())
 	// The host tells the core's sockets of a network change or a wake, on every platform.
-	forget := internet.OnSocketPathChange(f.pathMoved)
+	forget := internet.OnSocketPathChange(func() {
+		f.pathMoved()
+		if f.ownsScheduler && f.scheduler != nil {
+			f.scheduler.SyncNetworkGeneration(internet.PathGeneration())
+		}
+	})
 	// A lookup that fails while the server in use is failing is made again once the traffic moved.
 	lookups := proxydns.OnFailedLookup(f.lookupRetry)
 	f.cancel = func() {
@@ -529,6 +604,9 @@ func (f *failover) stop() {
 	if f != nil {
 		f.cancel()
 		<-f.done
+		if f.ownsScheduler && f.scheduler != nil {
+			f.scheduler.Stop()
+		}
 	}
 }
 
@@ -553,9 +631,24 @@ func ReadFailover() (status FailoverStatus, running bool) {
 func FailoverNetworkChanged() {
 	coreServerMu.Lock()
 	f := coreFailover
+	fb := corePolicyFallback
+	lt := corePolicyLatency
+	sched := coreProbeScheduler
 	coreServerMu.Unlock()
 	if f != nil {
 		f.pathChanged()
+		if f.ownsScheduler && f.scheduler != nil {
+			f.scheduler.NotifyNetworkChanged()
+		}
+	}
+	if sched != nil {
+		sched.NotifyNetworkChanged()
+	}
+	if fb != nil {
+		fb.notifyNetworkChanged(sched)
+	}
+	if lt != nil {
+		lt.notifyNetworkChanged(sched)
 	}
 }
 
@@ -797,41 +890,39 @@ func (c *checkConnection) Close() error {
 	return c.Conn.Close()
 }
 
-// pace waits until the selector may open its next connection, or check ends: a censor counts the
-// handshakes that come together, whichever page, check or server of the same name they are for.
-func (f *failover) pace(check context.Context) error {
-	if f.timings.spacing <= 0 {
-		return check.Err()
+func (f *failover) clock() ProbeClock {
+	if f.scheduler != nil {
+		return f.scheduler.Clock()
 	}
-	f.pacing.Lock()
-	now := time.Now()
-	at := f.dialAt.Add(f.timings.spacing)
-	if at.Before(now) {
-		at = now
-	}
-	f.dialAt = at
-	f.pacing.Unlock()
-	timer := time.NewTimer(at.Sub(now))
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return nil
-	case <-check.Done():
-		return check.Err()
-	}
+	return realProbeClock{}
 }
 
-// client fetches through a member, the outbound tag under its rule set, a new connection for each
-// request, for a check that ends with check. heard, when set, is told of any byte that comes back.
-func (f *failover) client(check context.Context, tag, set string, heard *atomic.Bool) *http.Client {
+func (f *failover) now() time.Time {
+	return f.clock().Now()
+}
+
+func (member *failoverMember) probeKeys() []string {
+	if len(member.keys) > 0 {
+		return member.keys
+	}
+	return []string{"outbound:" + strings.ToLower(member.tag)}
+}
+
+// owner returns the logical health/reaping owner key for this global Recovery controller.
+func (f *failover) owner() routing.FlowOwnerKey {
+	return proxyman.RecoveryHealthOwner(f.spec.Balancer)
+}
+
+// client fetches through a member, a new connection for each request, for a check that ends
+// with check. heard, when set, is told of any byte that comes back. Admission and spacing are
+// enforced by ProbeScheduler before client.Do is invoked; dialObs, when set, runs immediately
+// before the physical socket connect to stamp actual dial start and resolved IP overlap.
+func (f *failover) client(check context.Context, member *failoverMember, heard *atomic.Bool, dialObs session.ProbeDialObserver) *http.Client {
 	return &http.Client{
 		Transport: &http.Transport{DisableKeepAlives: true, TLSClientConfig: &tls.Config{RootCAs: failoverRoots},
 			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 				destination, err := xnet.ParseDestination(network + ":" + address)
 				if err != nil {
-					return nil, err
-				}
-				if err := f.pace(check); err != nil {
 					return nil, err
 				}
 				// Bind the outbound's lifetime to check rather than http.Transport's dial ctx (which
@@ -843,13 +934,17 @@ func (f *failover) client(check context.Context, tag, set string, heard *atomic.
 				// The server resolves the name, no rule may send the fetch elsewhere, and the
 				// server's account takes it for what it is.
 				dialCtx = session.ContextWithContent(dialCtx, &session.Content{SkipDNSResolve: true})
-				dialCtx = session.SetForcedOutboundTagToContext(dialCtx, tag)
+				dialCtx = session.SetForcedOutboundTagToContext(dialCtx, member.tag)
 				// It goes as the server's traffic would, by that server's rules and DNS, whichever
 				// server is in use: the DNS in use may not know where a backup's server is.
-				dialCtx, err = f.routes.PinTo(dialCtx, f.spec.Balancer, tag, set)
+				dialCtx, err = f.routes.PinTo(dialCtx, f.spec.Balancer, member.tag, member.set)
 				if err != nil {
 					dialCancel()
 					return nil, err
+				}
+				dialCtx = routing.ContextWithFlowOwner(dialCtx, f.owner())
+				if dialObs != nil {
+					dialCtx = session.ContextWithProbeDialObserver(dialCtx, dialObs)
 				}
 				connection, err := core.Dial(proxyman.ContextWithProbe(dialCtx), f.server, destination)
 				if err != nil {
@@ -870,71 +965,229 @@ func (f *failover) client(check context.Context, tag, set string, heard *atomic.
 	}
 }
 
-// probe fetches the targets through a member and reports whether one of them sent anything back:
-// an answer the page did not expect, or a certificate that does not verify, still came through
-// the server. A strict probe, which qualifies a server under a reserve policy, passes only on
-// the status the page expects, over a certificate that verifies, and without a redirect. Each
-// fetch is a new connection to the server, and a censor counts the handshakes that come
-// together: one target is asked at a time, the next when the one before it failed or has not
-// answered for hedge, and none once one answered; pace keeps them apart.
-func (f *failover) probe(parent context.Context, member *failoverMember, strict bool) bool {
-	began := time.Now()
-	passed := f.ask(parent, member.tag, member.set, strict)
-	member.probed = time.Now()
-	if passed {
+// probe fetches the targets through a member via the shared ProbeScheduler and reports a
+// classified ProbeOutcome. Queue wait is separated from the 3 s network timeout (which begins
+// only at admission), and a queue timeout, rate-limit refusal, or cancellation NEVER counts as
+// server failure evidence.
+func (f *failover) probe(parent context.Context, member *failoverMember, priority ProbePriority) ProbeOutcome {
+	return f.probeStrict(parent, member, priority, false)
+}
+
+func (f *failover) probeStrict(parent context.Context, member *failoverMember, priority ProbePriority, strict bool) ProbeOutcome {
+	began := f.now()
+	outcome := f.ask(parent, member, priority, strict)
+	if outcome == ProbeOutcomeSuccess {
+		member.probed = f.now()
 		member.cleared = began
+	} else if outcome.IsFailureEvidence() {
+		member.probed = f.now()
 	}
-	return passed
+	return outcome
 }
 
 // ask is the probe itself, which changes nothing of the member's: the way back from a reserve asks
-// apart from the selector's loop.
-func (f *failover) ask(parent context.Context, tag, set string, strict bool) bool {
-	ctx, cancel := context.WithTimeout(parent, f.timings.probe)
-	defer cancel()
-	var heard atomic.Bool
-	listen := &heard
-	if strict {
-		listen = nil
+// apart from the selector's loop. A strict probe, which qualifies a server under a reserve policy,
+// passes only on the status the page expects, over a certificate that verifies, and without a redirect.
+func (f *failover) ask(parent context.Context, member *failoverMember, priority ProbePriority, strict bool) ProbeOutcome {
+	if len(f.spec.Targets) == 0 {
+		return ProbeOutcomeInconclusive
 	}
-	client := f.client(ctx, tag, set, listen)
-	answers := make(chan bool, len(f.spec.Targets))
-	fetch := func(target FailoverTarget) {
-		request, err := http.NewRequestWithContext(ctx, http.MethodGet, target.URL, nil)
-		if err != nil {
-			answers <- false
-			return
+	probeCtx, probeCancel := context.WithCancel(parent)
+	defer probeCancel()
+
+	runAttempt := func(target FailoverTarget, admittedCh chan<- struct{}) ProbeOutcome {
+		eval := func(dialCtx context.Context, dialObs session.ProbeDialObserver) ProbeRunResult {
+			var heard atomic.Bool
+			listen := &heard
+			if strict {
+				listen = nil
+			}
+			client := f.client(dialCtx, member, listen, dialObs)
+			request, err := http.NewRequestWithContext(dialCtx, http.MethodGet, target.URL, nil)
+			if err != nil {
+				return ProbeRunResult{Outcome: ProbeOutcomeInconclusive, Err: err}
+			}
+			response, err := client.Do(request)
+			if err == nil {
+				_ = response.Body.Close()
+			}
+			if strict {
+				if err == nil && response.StatusCode == target.ExpectedStatus {
+					return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+				}
+			} else if err == nil || heard.Load() {
+				return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+			}
+			if mapped, nonFailure := ClassifyProbeSchedulerError(err); nonFailure {
+				return ProbeRunResult{Outcome: mapped, Err: err}
+			}
+			if probeCtx.Err() != nil {
+				return ProbeRunResult{Outcome: ProbeOutcomeCancelled, Err: probeCtx.Err()}
+			}
+			return ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: err}
 		}
-		response, err := client.Do(request)
-		if err == nil {
-			_ = response.Body.Close()
+		if f.scheduler != nil {
+			res := f.scheduler.Run(probeCtx, ProbeRequest{
+				Keys:           member.probeKeys(),
+				OutboundTag:    member.tag,
+				Priority:       priority,
+				NetworkTimeout: f.timings.probe,
+				MaxQueueWait:   f.timings.maxQueueWait,
+				TrackDialStart: true,
+				Compat: ProbeCompatibility{
+					EffectiveServerIdentity: member.identity,
+					DNSView:                 member.set,
+					Transport:               member.transport,
+					ProbeTarget:             target.URL,
+					ProbeType:               ProbeTypeOrdinary,
+				},
+				BypassCache:    true,
+				BypassCoalesce: true,
+				OnAdmitted: func(_ ProbeAdmission) {
+					select {
+					case admittedCh <- struct{}{}:
+					default:
+					}
+				},
+			}, func(dialCtx context.Context, adm ProbeAdmission) ProbeRunResult {
+				var dialObs session.ProbeDialObserver
+				if f.timings.onDialStart != nil {
+					dialObs = adm.DialObserver(func(_ string) {
+						f.timings.onDialStart(member.tag, f.now(), adm.QueueWait)
+					})
+				} else {
+					dialObs = adm.DialObserver()
+				}
+				return eval(dialCtx, dialObs)
+			})
+			return res.Outcome
 		}
-		answers <- err == nil && (!strict || response.StatusCode == target.ExpectedStatus)
+
+		// Bare struct-literal fallback (used by direct unit tests without startFailover).
+		select {
+		case admittedCh <- struct{}{}:
+		default:
+		}
+		dialCtx, dialCancel := context.WithTimeout(probeCtx, f.timings.probe)
+		defer dialCancel()
+		return eval(dialCtx, nil).Outcome
 	}
-	passed := false
-	for asked, answered := 0, 0; !passed; {
-		if asked == answered {
-			if asked == len(f.spec.Targets) || ctx.Err() != nil {
+
+	answers := make(chan ProbeOutcome, len(f.spec.Targets))
+	var wg sync.WaitGroup
+	launch := func(target FailoverTarget) chan struct{} {
+		admittedCh := make(chan struct{}, 1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			answers <- runAttempt(target, admittedCh)
+		}()
+		return admittedCh
+	}
+
+	var (
+		passed         bool
+		sawFailure     bool
+		lastNonFailure ProbeOutcome
+		admittedCh     chan struct{}
+		hedgeTimer     ProbeTimer
+		hedgeC         <-chan time.Time
+		launched       int
+		answered       int
+	)
+	stopHedge := func() {
+		if hedgeTimer != nil {
+			hedgeTimer.Stop()
+			hedgeTimer = nil
+		}
+		hedgeC = nil
+	}
+	defer stopHedge()
+
+probeLoop:
+	for !passed {
+		if launched == answered {
+			if launched == len(f.spec.Targets) || probeCtx.Err() != nil || f.changed.Load() {
 				break
 			}
-			go fetch(f.spec.Targets[asked])
-			asked++
+			stopHedge()
+			admittedCh = launch(f.spec.Targets[launched])
+			launched++
 		}
-		var hedge <-chan time.Time
-		if asked < len(f.spec.Targets) {
-			hedge = time.After(f.timings.hedge)
-		}
-		select {
-		case passed = <-answers:
-			answered++
-		case <-hedge:
-			go fetch(f.spec.Targets[asked])
-			asked++
+		if launched < len(f.spec.Targets) {
+			select {
+			case outcome := <-answers:
+				answered++
+				if outcome == ProbeOutcomeSuccess {
+					passed = true
+					break probeLoop
+				}
+				if outcome.IsFailureEvidence() {
+					sawFailure = true
+				} else {
+					lastNonFailure = outcome
+				}
+				if outcome == ProbeOutcomeCancelled && (parent.Err() != nil || f.changed.Load()) {
+					break probeLoop
+				}
+			case <-admittedCh:
+				admittedCh = nil
+				if f.timings.hedge > 0 {
+					stopHedge()
+					hedgeTimer = f.clock().NewTimer(f.timings.hedge)
+					hedgeC = hedgeTimer.C()
+					if f.timings.onHedgeArmed != nil {
+						f.timings.onHedgeArmed()
+					}
+				}
+			case <-hedgeC:
+				stopHedge()
+				if probeCtx.Err() != nil || f.changed.Load() {
+					break probeLoop
+				}
+				admittedCh = launch(f.spec.Targets[launched])
+				launched++
+			case <-parent.Done():
+				break probeLoop
+			}
+		} else {
+			select {
+			case outcome := <-answers:
+				answered++
+				if outcome == ProbeOutcomeSuccess {
+					passed = true
+					break probeLoop
+				}
+				if outcome.IsFailureEvidence() {
+					sawFailure = true
+				} else {
+					lastNonFailure = outcome
+				}
+				if outcome == ProbeOutcomeCancelled && (parent.Err() != nil || f.changed.Load()) {
+					break probeLoop
+				}
+			case <-parent.Done():
+				break probeLoop
+			}
 		}
 	}
-	// The fetches still under way are not waited for.
-	cancel()
-	return passed || !strict && heard.Load()
+	stopHedge()
+	probeCancel()
+	wg.Wait()
+
+	if passed {
+		return ProbeOutcomeSuccess
+	}
+	if parent.Err() != nil || f.changed.Load() {
+		return ProbeOutcomeCancelled
+	}
+	if sawFailure {
+		return ProbeOutcomeFailed
+	}
+	if lastNonFailure != "" {
+		return lastNonFailure
+	}
+	return ProbeOutcomeInconclusive
 }
 
 // downloads are the transfer pages a check of member asks, in order: all of them, or under a reserve
@@ -953,48 +1206,74 @@ func (f *failover) downloads(member *failoverMember) []FailoverTarget {
 // hosts' deadlines (failoverStartBound), the member's next page and, when that says nothing, the
 // others, all within the time of one download. A page that takes the connection and does not
 // answer within a probe's time leaves the pages after it the rest of that time.
-func (f *failover) qualifies(ctx context.Context, member *failoverMember) string {
+func (f *failover) qualifies(ctx context.Context, member *failoverMember, priority ProbePriority) string {
 	if !f.policy {
-		return f.transfer(ctx, member.tag, member.set, f.spec.Transfers, 0)
+		return f.transferTargets(ctx, member, priority, f.spec.Transfers, 0)
 	}
 	within, cancel := context.WithTimeout(ctx, f.timings.probe+f.timings.transfer.Total)
 	defer cancel()
-	return f.transfer(within, member.tag, member.set, f.downloads(member), f.timings.probe)
+	return f.transferTargets(within, member, priority, f.downloads(member), f.timings.probe)
 }
 
-// answeredTransport tells answered when the headers of an answer came.
-type answeredTransport struct {
-	http.RoundTripper
-	answered func()
+// transfer downloads through a member via ProbeScheduler, one target after another: ok when one
+// passed, stalled when none did and one hung after its answer began, and else inconclusive, which
+// says nothing about the server (including queue timeouts or cancellations).
+func (f *failover) transfer(parent context.Context, member *failoverMember, priority ProbePriority) string {
+	return f.transferTargets(parent, member, priority, f.spec.Transfers, 0)
 }
 
-func (t answeredTransport) RoundTrip(request *http.Request) (*http.Response, error) {
-	response, err := t.RoundTripper.RoundTrip(request)
-	if err == nil {
-		t.answered()
-	}
-	return response, err
-}
-
-// transfer downloads through a member, one target after another: ok when one passed, stalled
-// when none did and one hung after its answer began, and else inconclusive, which says nothing
-// about the server. answer, when above 0, is how long a target with another after it may take
-// to begin its answer.
-func (f *failover) transfer(parent context.Context, tag, set string, targets []FailoverTarget, answer time.Duration) string {
+func (f *failover) transferTargets(parent context.Context, member *failoverMember, priority ProbePriority, targets []FailoverTarget, answer time.Duration) string {
 	verdict := nodep.TransferInconclusive
 	for i, target := range targets {
-		// The limit of a probe for the connection and the request, then the transfer's own.
-		ctx, cancel := context.WithTimeout(parent, f.timings.probe+f.timings.transfer.Total)
-		client := f.client(ctx, tag, set, nil)
-		var waiting *time.Timer
+		if parent.Err() != nil || f.changed.Load() {
+			break
+		}
+		headerTimeout := f.timings.probe
 		if answer > 0 && i < len(targets)-1 {
-			waiting = time.AfterFunc(answer, cancel)
-			client.Transport = answeredTransport{RoundTripper: client.Transport, answered: func() { waiting.Stop() }}
+			headerTimeout = answer
 		}
-		result := nodep.TransferHTTPRequestContext(ctx, client, target.URL, f.timings.transfer)
-		if waiting != nil {
-			waiting.Stop()
+		if f.scheduler != nil {
+			res := f.scheduler.Run(parent, ProbeRequest{
+				Keys:           member.probeKeys(),
+				OutboundTag:    member.tag,
+				Priority:       priority,
+				NetworkTimeout: f.timings.probe + f.timings.transfer.Total,
+				MaxQueueWait:   f.timings.maxQueueWait,
+				TrackDialStart: true,
+				Compat: ProbeCompatibility{
+					EffectiveServerIdentity: member.identity,
+					DNSView:                 member.set,
+					Transport:               member.transport,
+					ProbeTarget:             target.URL,
+					ProbeType:               ProbeTypeTransfer,
+				},
+				BypassCache:    true,
+				BypassCoalesce: true,
+			}, func(dialCtx context.Context, adm ProbeAdmission) ProbeRunResult {
+				result := nodep.TransferHTTPRequestWithHeaderTimeout(dialCtx, f.client(dialCtx, member, nil, adm.DialObserver()), target.URL, headerTimeout, f.timings.transfer)
+				switch result.Verdict {
+				case nodep.TransferOK:
+					return ProbeRunResult{Outcome: ProbeOutcomeSuccess, TransferVerdict: result.Verdict, TransferBytes: result.Bytes}
+				case nodep.TransferStalled:
+					return ProbeRunResult{Outcome: ProbeOutcomeStalled, TransferVerdict: result.Verdict, TransferBytes: result.Bytes}
+				default:
+					return ProbeRunResult{Outcome: ProbeOutcomeInconclusive, TransferVerdict: result.Verdict, TransferBytes: result.Bytes, Err: result.Err}
+				}
+			})
+			if res.Outcome == ProbeOutcomeSuccess || res.TransferVerdict == nodep.TransferOK {
+				return nodep.TransferOK
+			}
+			if res.Outcome == ProbeOutcomeStalled && res.TransferVerdict == nodep.TransferStalled {
+				verdict = nodep.TransferStalled
+			}
+			if !res.Outcome.IsFailureEvidence() && (parent.Err() != nil || f.changed.Load()) {
+				break
+			}
+			continue
 		}
+		// Bare struct-literal fallback without a scheduler.
+		ctx, cancel := context.WithTimeout(parent, f.timings.probe+f.timings.transfer.Total)
+		result := nodep.TransferHTTPRequestWithHeaderTimeout(ctx, f.client(ctx, member, nil, nil), target.URL, headerTimeout, f.timings.transfer)
 		cancel()
 		if result.Verdict == nodep.TransferOK {
 			return nodep.TransferOK
@@ -1002,27 +1281,30 @@ func (f *failover) transfer(parent context.Context, tag, set string, targets []F
 		if result.Verdict == nodep.TransferStalled {
 			verdict = nodep.TransferStalled
 		}
-		if parent.Err() != nil {
-			break
-		}
 	}
 	return verdict
 }
 
 // check probes the server in use: loosely, as its own traffic is the first evidence, unless
 // strict, which qualifies it.
-func (f *failover) check(ctx context.Context, strict bool) bool {
-	f.checks++
-	return f.probe(ctx, f.members[f.active], strict)
+func (f *failover) check(ctx context.Context, priority ProbePriority) ProbeOutcome {
+	return f.checkStrict(ctx, priority, false)
+}
+
+func (f *failover) checkStrict(ctx context.Context, priority ProbePriority, strict bool) ProbeOutcome {
+	outcome := f.probeStrict(ctx, f.members[f.active], priority, strict)
+	if outcome == ProbeOutcomeSuccess || outcome.IsFailureEvidence() {
+		f.checks++
+	}
+	return outcome
 }
 
 // transferCheck checks a transfer through the server in use; the next one is transferEvery away
 // unless the caller says otherwise.
-func (f *failover) transferCheck(ctx context.Context) string {
-	active := f.members[f.active]
-	verdict := f.transfer(ctx, active.tag, active.set, f.spec.Transfers, 0)
+func (f *failover) transferCheck(ctx context.Context, priority ProbePriority) string {
+	verdict := f.transfer(ctx, f.members[f.active], priority)
 	f.transfers++
-	f.transferred = time.Now()
+	f.transferred = f.now()
 	f.transferAt = f.transferred.Add(f.timings.transferEvery)
 	f.due, f.suspected = false, false
 	if verdict == nodep.TransferOK {
@@ -1067,17 +1349,20 @@ func (f *failover) evidence(member *failoverMember, view proxyman.HealthView, no
 // server in use: the connections that have waited long for an answer, all of them on a server
 // whose transfers hang but the ones that still get bytes, and everything on a server that went
 // silent and sent nothing since (doubted). A server that only takes no new connections keeps the
-// ones it has, the idle ones too, and so does one nothing is held against.
+// ones it has, the idle ones too, and so does one nothing is held against. Reaping is scoped
+// strictly to Recovery's own logical owner (F1), never touching policy-group, Per-App, Direct, or
+// fixed-outbound connections.
 func (f *failover) reap(now time.Time) {
+	owner := f.owner()
 	for i, member := range f.members {
 		if i == f.active || member.failedAt.IsZero() {
 			continue
 		}
-		ended := member.health.CloseStalledOlderThan(now, f.timings.stall, member.reason == "stalled")
+		ended := member.health.CloseStalledOlderThanForOwner(owner, now, f.timings.stall, member.reason == "stalled")
 		if !member.ended && !member.doubted.IsZero() && now.Sub(member.doubted) >= f.timings.stall &&
-			!member.health.View(time.Time{}).Heard.After(member.doubted) {
+			!member.health.ViewOwner(owner, time.Time{}).Heard.After(member.doubted) {
 			member.ended = true
-			ended += f.open.CloseConnectionsThrough(member.tag)
+			ended += f.open.CloseRecoveryConnections(f.spec.Balancer, member.tag)
 		}
 		if ended > 0 {
 			log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: fmt.Sprintf(
@@ -1086,12 +1371,12 @@ func (f *failover) reap(now time.Time) {
 	}
 }
 
-// fail marks a member failed.
-func (member *failoverMember) fail(reason string, doubted time.Time) {
+// fail marks a member failed at now.
+func (member *failoverMember) fail(reason string, doubted, now time.Time) {
 	if member.failedAt.IsZero() {
 		member.doubted, member.ended = doubted, false
 	}
-	member.failedAt, member.reason = time.Now(), reason
+	member.failedAt, member.reason = now, reason
 }
 
 func (member *failoverMember) recovered() {
@@ -1157,9 +1442,9 @@ func (f *failover) round(ctx context.Context, reason string, doubted time.Time) 
 	// first one that passed.
 	f.stopBack()
 	f.epoch, f.backFirst = f.epoch+1, -1
-	now := time.Now()
+	now := f.now()
 	failed := f.members[f.active]
-	failed.fail(reason, doubted)
+	failed.fail(reason, doubted, now)
 	failed.carried = true
 	// First the servers that did not fail lately, in the user's order; with none of them to take
 	// the traffic, those that failed at least revisit ago. One that failed in this round waits.
@@ -1184,15 +1469,21 @@ func (f *failover) round(ctx context.Context, reason string, doubted time.Time) 
 		if ctx.Err() != nil || f.changed.Load() {
 			return
 		}
-		if !f.probe(ctx, member, f.policy) {
-			member.fail("probe", time.Time{})
-			member.carried = false
+		outcome := f.probeStrict(ctx, member, ProbePriorityOutage, f.policy)
+		if outcome == ProbeOutcomeCancelled {
+			return
+		}
+		if outcome != ProbeOutcomeSuccess {
+			if outcome.IsFailureEvidence() {
+				member.fail("probe", time.Time{}, f.now())
+				member.carried = false
+			}
 			continue
 		}
 		if len(f.spec.Transfers) != 0 {
-			switch verdict := f.qualifies(ctx, member); {
+			switch verdict := f.qualifies(ctx, member, ProbePriorityOutage); {
 			case verdict == nodep.TransferStalled:
-				member.fail("stalled", time.Time{})
+				member.fail("stalled", time.Time{}, f.now())
 				member.carried = false
 				continue
 			case f.policy && (member.reserve || failed.reserve) && verdict != nodep.TransferOK:
@@ -1211,14 +1502,14 @@ func (f *failover) round(ctx context.Context, reason string, doubted time.Time) 
 			f.path.Unlock()
 			log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: fmt.Sprintf(
 				"Failover: server [%s] could not be selected (%v); skipping it.", member.tag, err)})
-			member.fail("select", time.Time{})
+			member.fail("select", time.Time{}, f.now())
 			member.carried = false
 			continue
 		}
 		log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: fmt.Sprintf(
 			"Failover: server [%s] failed (%s); new connections go through [%s].", failed.tag, reason, member.tag)})
 		member.recovered()
-		f.active, f.since, f.switches, f.epoch = i, time.Now(), f.switches+1, f.epoch+1
+		f.active, f.since, f.switches, f.epoch = i, f.now(), f.switches+1, f.epoch+1
 		f.exhausted, f.rounds, f.failures, f.passes, f.unchecked, f.pending = false, 0, 0, 0, false, false
 		if member.reserve && !failed.reserve {
 			f.enterReserve(f.since)
@@ -1248,7 +1539,7 @@ func (f *failover) round(ctx context.Context, reason string, doubted time.Time) 
 		}
 	}
 	f.exhausted, f.pending = true, false
-	f.retryAt = time.Now().Add(f.timings.retries[min(f.rounds, len(f.timings.retries)-1)])
+	f.retryAt = f.now().Add(f.timings.retries[min(f.rounds, len(f.timings.retries)-1)])
 	// A server the traffic left that failed too lately to be asked in this round may be back: it is
 	// asked once its failure is revisit old, not at the next retry step. One that a round asked and
 	// that failed keeps the spacing of the retries.
@@ -1292,7 +1583,7 @@ func (f *failover) run(ctx context.Context) {
 		if !f.server.IsHealthy() {
 			return
 		}
-		now := time.Now()
+		now := f.now()
 		member := f.members[f.active]
 		// A commit under way takes up what changed itself.
 		if f.path.TryLock() {
@@ -1327,7 +1618,8 @@ func (f *failover) run(ctx context.Context) {
 			// A reserve qualifies with a transfer that passed too, and a check made on the path
 			// before a network change qualifies nothing.
 			f.qualifying, f.unchecked = false, false
-			passed := f.check(ctx, true) && (!member.reserve || f.qualifies(ctx, member) == nodep.TransferOK)
+			outcome := f.checkStrict(ctx, ProbePriorityOutage, true)
+			passed := outcome == ProbeOutcomeSuccess && (!member.reserve || f.qualifies(ctx, member, ProbePriorityOutage) == nodep.TransferOK)
 			if !f.settled() {
 				f.qualifying = true
 				continue
@@ -1353,12 +1645,16 @@ func (f *failover) run(ctx context.Context) {
 			}
 			reason := member.reason
 			// Under a reserve policy the server the traffic stays with qualifies as any other does.
-			recovered := f.check(ctx, f.policy)
+			outcome := f.checkStrict(ctx, ProbePriorityOutage, f.policy)
+			if !outcome.IsFailureEvidence() && outcome != ProbeOutcomeSuccess {
+				continue
+			}
+			recovered := outcome == ProbeOutcomeSuccess
 			// Its small probes passed all along: only a transfer that passes says the stall is
 			// over, and a check that says nothing leaves it as it was. A reserve qualifies with
 			// one that passed too.
 			if recovered && (reason == "stalled" && transfers || f.policy && member.reserve) {
-				recovered = f.transferCheck(ctx) == nodep.TransferOK
+				recovered = f.transferCheck(ctx, ProbePriorityOutage) == nodep.TransferOK
 			}
 			// A check made on the path before a network change speaks for nothing.
 			if recovered {
@@ -1379,7 +1675,7 @@ func (f *failover) run(ctx context.Context) {
 		}
 		f.goBack(ctx, now)
 		f.reap(now)
-		view := member.health.View(member.cleared)
+		view := member.health.ViewOwner(f.owner(), member.cleared)
 		reason, began, alive := f.evidence(member, view, now)
 		// For lookupRetry; it stays through the probe and the round that may follow.
 		f.doubt(reason != "" || f.failures > 0)
@@ -1392,9 +1688,12 @@ func (f *failover) run(ctx context.Context) {
 			if !member.asked.IsZero() && now.Sub(member.asked) < gap {
 				continue
 			}
-			passed := f.check(ctx, false)
+			outcome := f.check(ctx, ProbePriorityOutage)
+			if !outcome.IsFailureEvidence() && outcome != ProbeOutcomeSuccess {
+				continue
+			}
 			member.asked = member.probed
-			if !passed {
+			if outcome != ProbeOutcomeSuccess {
 				// A server that takes no new connections may carry the ones it has: nothing
 				// is held against those.
 				if reason == "dial" {
@@ -1407,8 +1706,8 @@ func (f *failover) run(ctx context.Context) {
 			// Something waits for a server that answers small probes: a path that drops each
 			// connection past its first packets looks like that, and so does a slow site.
 			if transfers && reason == "silent" {
-				if wait := doubled(f.timings.suspect, f.doubts, f.timings.transferEvery); f.transferred.IsZero() || time.Since(f.transferred) >= wait {
-					switch f.transferCheck(ctx) {
+				if wait := doubled(f.timings.suspect, f.doubts, f.timings.transferEvery); f.transferred.IsZero() || f.now().Sub(f.transferred) >= wait {
+					switch f.transferCheck(ctx, ProbePriorityOutage) {
 					case nodep.TransferStalled:
 						f.round(ctx, "stalled", time.Time{})
 						continue
@@ -1433,7 +1732,11 @@ func (f *failover) run(ctx context.Context) {
 				f.transferAt = now.Add(f.timings.transferEvery)
 			} else {
 				suspected := f.suspected
-				switch f.transferCheck(ctx) {
+				priority := ProbePriorityBackground
+				if suspected || f.stalls > 0 {
+					priority = ProbePriorityOutage
+				}
+				switch f.transferCheck(ctx, priority) {
 				case nodep.TransferStalled:
 					if f.stalls++; suspected || f.stalls >= 2 {
 						f.round(ctx, "stalled", time.Time{})
@@ -1462,8 +1765,16 @@ func (f *failover) run(ctx context.Context) {
 		if !f.unchecked && f.failures == 0 && now.Sub(heard) < f.timings.idle {
 			continue
 		}
-		began = time.Now()
-		if f.check(ctx, false) {
+		began = f.now()
+		priority := ProbePriorityBackground
+		if f.unchecked || f.failures > 0 {
+			priority = ProbePriorityOutage
+		}
+		outcome := f.check(ctx, priority)
+		if !outcome.IsFailureEvidence() && outcome != ProbeOutcomeSuccess {
+			continue
+		}
+		if outcome == ProbeOutcomeSuccess {
 			f.failures, f.unchecked = 0, false
 			f.publish()
 			continue
@@ -1577,6 +1888,10 @@ func RestoreFailover(token string, outbounds []json.RawMessage) error {
 	swap.closeReplaced()
 	for _, item := range all {
 		runningConfig = withOutbound(runningConfig, item.tag, raws[item.tag])
+	}
+	coreConfigSeq++
+	if coreProbeScheduler != nil {
+		coreProbeScheduler.UpdateConfigDescriptorsVersioned(runningConfig, coreConfigSeq)
 	}
 	f.restoredAll(swap.done)
 	return nil
@@ -1802,6 +2117,13 @@ func (f *failover) restore(restored failoverRestored, now time.Time) {
 	}
 	member := f.members[i]
 	member.missing, member.health = false, restored.health
+	if f.scheduler != nil {
+		desc, _ := f.scheduler.OutboundDescriptor(member.tag)
+		if len(desc.Keys) > 0 {
+			member.keys = desc.Keys
+		}
+		member.identity, member.transport = desc.EffectiveServerIdentity, desc.Transport
+	}
 	member.recovered()
 	member.probed, member.cleared = time.Time{}, time.Time{}
 	log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: fmt.Sprintf(
@@ -1874,7 +2196,7 @@ func (f *failover) goBack(ctx context.Context, now time.Time) {
 		candidate = places[f.backNext%len(places)]
 	}
 	member := f.members[candidate]
-	tag, set, transfer := member.tag, member.set, f.backFirst >= 0
+	transfer := f.backFirst >= 0
 	var downloads []FailoverTarget
 	if transfer {
 		// One download for each check of the way back.
@@ -1888,9 +2210,9 @@ func (f *failover) goBack(ctx context.Context, now time.Time) {
 	go func() {
 		defer f.backDone.Done()
 		defer cancel()
-		back.passed = f.ask(work, tag, set, true)
+		back.passed = f.ask(work, member, ProbePriorityBackground, true) == ProbeOutcomeSuccess
 		if back.passed && transfer {
-			back.transferred, back.verdict = true, f.transfer(work, tag, set, downloads, 0)
+			back.transferred, back.verdict = true, f.transferTargets(work, member, ProbePriorityBackground, downloads, 0)
 		}
 		if work.Err() != nil {
 			return

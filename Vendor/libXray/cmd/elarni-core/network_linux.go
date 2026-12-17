@@ -207,80 +207,8 @@ func linuxSupervisorRunning() bool {
 	return false
 }
 
-func linuxPolicy(policy *share.WindowsRoutePolicy) *share.WindowsRoutePolicy {
-	if policy == nil {
-		return nil
-	}
-	copy := *policy
-	copy.HideVPNIcon = false // Linux has no hide-icon route workaround.
-	return &copy
-}
-
 func linuxTunnelConfig(raw []byte, network linuxNetwork, policy *share.WindowsRoutePolicy) ([]byte, error) {
-	validated, err := share.WindowsTunnelConfig(raw, network.Name, linuxPolicy(policy))
-	if err != nil {
-		return nil, err
-	}
-	var config map[string]any
-	if json.Unmarshal(validated, &config) != nil {
-		return nil, errors.New("invalid_vpn_config")
-	}
-	outbounds := config["outbounds"].([]any)
-	for i, entry := range outbounds {
-		outbound := entry.(map[string]any)
-		if outbound["tag"] == "elarni-linux-dns" {
-			return nil, errors.New("invalid_vpn_config")
-		}
-		if i == len(outbounds)-1 {
-			outbound["tag"] = "elarni-linux-dns"
-		}
-	}
-	inbounds := config["inbounds"].([]any)
-	settings := inbounds[0].(map[string]any)["settings"].(map[string]any)
-	settings["autoSystemRoutingTable"] = []string{} // Only the owned policy table captures traffic.
-	dnsAddresses := []string{"127.0.0.1", "::1"}
-	dnsTags := []string{"elarni-tun", "elarni-linux-dns0", "elarni-linux-dns1"}
-	if network.NoIPv6 {
-		// The kernel refuses IPv6 addresses and listeners; IPv4 still works.
-		for _, key := range []string{"gateway", "dns"} {
-			values, _ := settings[key].([]any)
-			kept := []any{}
-			for _, value := range values {
-				if address, _ := value.(string); !strings.Contains(address, ":") {
-					kept = append(kept, value)
-				}
-			}
-			settings[key] = kept
-		}
-		dnsAddresses, dnsTags = dnsAddresses[:1], dnsTags[:2]
-	}
-	for i, address := range dnsAddresses {
-		inbounds = append(inbounds, map[string]any{"tag": fmt.Sprintf("elarni-linux-dns%d", i), "protocol": "dokodemo-door", "listen": address,
-			"port": network.DNSPort, "settings": map[string]any{"address": share.TunDNS4, "port": 53, "network": "tcp,udp"}})
-	}
-	config["inbounds"] = inbounds
-	rules := config["routing"].(map[string]any)["rules"].([]any)
-	dnsRule := rules[0].(map[string]any)
-	dnsRule["outboundTag"] = "elarni-linux-dns"
-	dnsRule["inboundTag"] = dnsTags
-	// Under a backup's rule set (xray/rule_sets.go) the DNS is captured as under the tunnel's
-	// own rules; the validation above gave every rule set that rule and the outbound's settings.
-	if section, _ := config["elarniRuleSets"].(map[string]any); section != nil {
-		sets, _ := section["sets"].([]any)
-		for _, entry := range sets {
-			set := entry.(map[string]any)
-			its := set["dnsOutbounds"].(map[string]any)
-			if _, taken := its["elarni-linux-dns"]; taken {
-				return nil, errors.New("invalid_vpn_config")
-			}
-			its["elarni-linux-dns"] = its["elarni-windows-dns"]
-			delete(its, "elarni-windows-dns")
-			setRule := set["routing"].(map[string]any)["rules"].([]any)[0].(map[string]any)
-			setRule["outboundTag"] = "elarni-linux-dns"
-			setRule["inboundTag"] = dnsTags
-		}
-	}
-	return json.Marshal(config)
+	return buildLinuxTunnelConfig(raw, network.Name, network.DNSPort, network.NoIPv6, policy)
 }
 
 var errLinuxFirewallUnavailable = errors.New("vpn_firewall_unavailable")

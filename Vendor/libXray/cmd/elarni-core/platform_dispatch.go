@@ -56,6 +56,8 @@ type desktopPlatform struct {
 	runVPN               func(json.RawMessage) (any, error)
 	reloadVPN            func(json.RawMessage) (any, error)
 	stopVPN              func(json.RawMessage) (any, error)
+	tunnelUp             func() bool
+	controlVPN           func(string, json.RawMessage) (any, error)
 	otherVPNNames        func() []string
 	otherVPNs            func() []otherVPN
 	staleVPNGuard        func() bool
@@ -114,6 +116,13 @@ func dispatchDesktopRequest(p desktopPlatform, method string, payload json.RawMe
 		}
 		data, err := p.stopVPN(payload)
 		return data, err, true
+	case "readPolicyGroups", "selectPolicyMember", "checkPolicyGroup",
+		"reserveProbeStart", "releaseProbeStart", "readConnections", "readFailover":
+		if p.tunnelUp != nil && p.tunnelUp() && p.controlVPN != nil {
+			data, err := p.controlVPN(method, payload)
+			return data, err, true
+		}
+		return nil, nil, false
 	case "otherVPNNames":
 		if p.otherVPNNames == nil {
 			return nil, nil, false

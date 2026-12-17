@@ -628,4 +628,123 @@ class CatalogTest {
         assertEquals(8200.0, route.getDouble("nextManagedRefreshAt"), 0.0)
         assertFalse(Catalog.needsManagedFetchOnStart(route))
     }
+
+    @Test fun managedListRevisionsReuseOnTargetOnlyChangeAndSameNameImportProtectsLocalPolicy() {
+        val mockDomain: (String, JSONObject) -> JSONObject = { op, payload ->
+            when (op) {
+                "decodeRouting" -> obj("import" to obj("action" to "add", "profile" to JSONObject(payload.getString("content"))))
+                "mergeManagedRouting" -> {
+                    val profile = payload.getJSONObject("profile"); val lists = payload.mapObject("lists")
+                    val rules = JSONArray()
+                    profile.objects("ManagedSources").forEach { src ->
+                        val domains = lists.optJSONArray(src.string("id"))
+                        if (src.string("destination") != "dns" && domains != null && domains.length() > 0) {
+                            rules.put(obj("action" to src.string("destination"), "domains" to domains))
+                        }
+                    }
+                    obj("routeModel" to obj("rules" to rules))
+                }
+                "routingPolicyBudget" -> obj("policyVersion" to 1, "deviceClass" to "android", "policyActive" to true, "admitted" to true, "counts" to JSONObject())
+                else -> error("unexpected $op")
+            }
+        }
+        val cat = Catalog(obj("version" to 1, "installationID" to "b".repeat(64),
+            "subscriptions" to JSONArray(listOf(obj("id" to "sub-1", "name" to "Sub", "nodes" to JSONArray(listOf(backupNode("n1", "n1.example")))))),
+            "profiles" to JSONArray(), "assignments" to JSONObject()))
+        val m1 = obj("id" to "m1", "url" to "https://lists.example/a.txt", "destination" to "proxy", "matchMode" to "exact")
+        val initialProfile = obj("Name" to "Work", "RouteOrder" to "block-proxy-direct", "ManagedSources" to JSONArray(listOf(m1)))
+        val rid = cat.importRouting(initialProfile.toString(), own = true, domain = mockDomain)!!
+
+        // refreshManaged records digest, count, url, matchMode, status="ready" vs "empty".
+        cat.refreshManaged(rid, time = 100.0, fetch = { _, _ -> "a.example" },
+            parse = { t, _ -> if (t.isEmpty()) JSONArray() else JSONArray(listOf("full:$t")) },
+            merge = { _, _ -> obj("rules" to JSONArray()) })
+        val rev1 = cat.route(rid).mapObject("listRevisions").getJSONObject("m1")
+        assertEquals("ready", rev1.getString("status"))
+        assertEquals(1, rev1.getInt("count"))
+        assertEquals(RoutingAssets.managedListDigest(JSONArray(listOf("full:a.example"))), rev1.getString("digest"))
+
+        // Target-only change (destination proxy -> direct) reuses cached list AND listRevisions!
+        val targetOnly = obj("Name" to "Work", "RouteOrder" to "block-proxy-direct",
+            "ManagedSources" to JSONArray(listOf(m1.copy().put("destination", "direct"))))
+        cat.importRouting(targetOnly.toString(), update = rid, own = true, domain = mockDomain)
+        assertEquals(listOf("full:a.example"), cat.route(rid).mapObject("lists").strings("m1"))
+        assertEquals(rev1.getString("digest"), cat.route(rid).mapObject("listRevisions").getJSONObject("m1").getString("digest"))
+
+        // URL change invalidates cached list and listRevisions.
+        val urlChanged = obj("Name" to "Work", "RouteOrder" to "block-proxy-direct",
+            "ManagedSources" to JSONArray(listOf(m1.copy().put("url", "https://lists.example/b.txt"))))
+        cat.importRouting(urlChanged.toString(), update = rid, own = true, domain = mockDomain)
+        assertFalse(cat.route(rid).mapObject("lists").has("m1"))
+        assertFalse(cat.route(rid).mapObject("listRevisions").has("m1"))
+
+        // Valid empty list distinguishes status="empty" from missing.
+        cat.refreshManaged(rid, time = 200.0, fetch = { _, _ -> "" }, parse = { _, _ -> JSONArray() }, merge = { _, _ -> obj("rules" to JSONArray()) })
+        assertEquals("empty", cat.route(rid).mapObject("listRevisions").getJSONObject("m1").getString("status"))
+        assertTrue(cat.route(rid).mapObject("lists").has("m1"))
+
+        // Attach local policy -> same-name external import MUST allocate fresh name instead of overwriting!
+        val policy = obj("version" to 1, "rules" to JSONArray(listOf(
+            obj("kind" to "builtin", "action" to "block"),
+            obj("kind" to "managed", "sourceId" to "m1", "target" to obj("kind" to "server", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n1"))),
+            obj("kind" to "builtin", "action" to "proxy"),
+            obj("kind" to "builtin", "action" to "direct"),
+        )))
+        cat.updateRoutingPolicy(rid, policy, releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS, domain = mockDomain)
+        val importedId = cat.importRouting(obj("Name" to "Work", "RouteOrder" to "block-proxy-direct").toString(), domain = mockDomain)!!
+        assertNotEquals("Same-name import must not overwrite route with local policy", rid, importedId)
+        assertEquals("Work 2", cat.route(importedId).getString("name"))
+        assertTrue(cat.route(rid).has("policy"))
+
+        // Duplicate assigns fresh custom rule IDs and reset previews/clears policy bindings.
+        val dupId = cat.duplicateRouting(rid, domain = mockDomain)
+        assertNotEquals(rid, dupId)
+        assertTrue(cat.route(dupId).has("policy"))
+        val preview = cat.resetRouting(rid, preview = true, domain = mockDomain)
+        assertEquals(1, preview.getInt("removedPolicyBindings"))
+        assertTrue(cat.route(rid).has("policy"))
+        cat.resetRouting(rid, preview = false, domain = mockDomain)
+        assertFalse(cat.route(rid).has("policy"))
+    }
+
+    @Test fun mergeNodesPolicyEvidenceOmitsEmptySelectedAndSelectGroupRejectsAutomaticStrategies() {
+        val autoNode = backupNode("n1", "n1.example").apply {
+            getJSONObject("config").put("elarniGroups", JSONArray(listOf(
+                obj("name" to "Auto", "type" to "url-test", "options" to JSONArray(listOf("a", "b")), "selected" to "a"),
+            )))
+        }
+        val cat = Catalog(obj("version" to 2, "revision" to 1L, "installationID" to "c".repeat(64),
+            "subscriptions" to JSONArray(listOf(obj("id" to "sub-1", "name" to "S", "nodes" to JSONArray(listOf(autoNode))))),
+            "profiles" to JSONArray(), "assignments" to JSONObject()))
+        assertEquals(PolicyRouting.ERR_STRATEGY_UNSUPPORTED, assertThrows(AppFailure::class.java) {
+            cat.selectGroup("n1", "Auto", "b")
+        }.code)
+
+        var seenReq: JSONObject? = null
+        val merged = cat.mergeNodes(
+            imported = obj("profiles" to JSONArray(listOf(obj("name" to "n1", "format" to "xrayProfile", "config" to autoNode.getJSONObject("config"))))),
+            previous = listOf(autoNode),
+            hidden = emptySet(),
+            refused = emptySet(),
+            explicitImport = false,
+            policyEvidence = true,
+            domain = { op, req ->
+                assertEquals("subscriptionMerge", op)
+                seenReq = req
+                obj("policyVersion" to 1, "nodes" to JSONArray(listOf(obj(
+                    "position" to 0, "previousId" to "n1", "unchanged" to false, "hidden" to false,
+                    "matchQuality" to "nameOnly", "ambiguous" to true,
+                    "identityDigest" to "1".repeat(64), "stableIdentityDigest" to "2".repeat(64),
+                ))), "selection" to obj("action" to "keep"), "skipped" to obj("count" to 0, "kinds" to JSONArray()))
+            },
+        )
+        val req = seenReq!!
+        assertFalse("StrictMergeRequest must omit empty selected instead of sending JSONObject.NULL", req.has("selected"))
+        assertEquals(1, req.getInt("policyVersion"))
+        assertEquals(0, req.getInt("policyGroupImportVersion"))
+        val ev = merged.evidenceByNodeId["n1"]!!
+        assertEquals("nameOnly", ev.getString("matchQuality"))
+        assertTrue(ev.getBoolean("ambiguous"))
+        assertEquals("1".repeat(64), ev.getString("identityDigest"))
+    }
 }

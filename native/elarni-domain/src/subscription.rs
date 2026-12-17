@@ -1,17 +1,23 @@
 //! What a subscription's catalog does with a refresh, once for every app: when to refresh next
 //! (`schedule`) and which stored server each fetched one continues (`merge`). Time, the jitter
 //! draw and new IDs come from the caller, so the same input always gives the same answer.
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Value, json};
 
-use crate::catalog::{identity, keep_short_ids, node_identity, stable_node_identity};
+use crate::catalog::{
+    identity, keep_short_ids, node_identity, node_identity_digest, stable_node_identity,
+    stable_node_identity_digest,
+};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum SubscriptionError {
     #[error("invalid subscription payload: {0}")]
     Invalid(&'static str),
+    #[error("unsupported policyVersion: {0}")]
+    UnsupportedPolicyVersion(u32),
     /// The feed listed servers and the app refused every one: a failed refresh, not an empty feed.
     #[error("every_server_refused")]
     EveryServerRefused,
@@ -221,57 +227,143 @@ fn next_refresh(state: &ScheduleState, interval: f64, now: f64) -> f64 {
     state.next_refresh_at.unwrap_or(now)
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+fn deserialize_unique_json_value<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Value, D::Error> {
+    crate::policy::UniqueJsonValue::deserialize(deserializer).map(|value| value.0)
+}
+
+#[derive(Clone)]
 pub struct PreviousNode {
     pub id: String,
-    #[serde(default)]
     pub format: String,
     pub config: Value,
     /// The provider's name, not the user's rename.
-    #[serde(default)]
     pub name: String,
-    #[serde(default)]
     pub hidden: bool,
-    #[serde(default)]
     pub feed_index: Option<i64>,
-    #[serde(default)]
     pub last_success_at: Option<f64>,
-    #[serde(default)]
     pub group_overrides: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawPreviousNode {
+    id: String,
+    #[serde(default)]
+    format: String,
+    #[serde(deserialize_with = "deserialize_unique_json_value")]
+    config: Value,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    hidden: bool,
+    #[serde(default)]
+    feed_index: Option<i64>,
+    #[serde(default)]
+    last_success_at: Option<f64>,
+    #[serde(default, deserialize_with = "crate::policy::deserialize_unique_map")]
+    group_overrides: BTreeMap<String, String>,
+}
+
+impl<'de> Deserialize<'de> for PreviousNode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawPreviousNode = crate::policy::deserialize_object(deserializer)?;
+        Ok(Self {
+            id: raw.id,
+            format: raw.format,
+            config: raw.config,
+            name: raw.name,
+            hidden: raw.hidden,
+            feed_index: raw.feed_index,
+            last_success_at: raw.last_success_at,
+            group_overrides: raw.group_overrides,
+        })
+    }
+}
+
+impl fmt::Debug for PreviousNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "PreviousNode([REDACTED], hidden={}, has_feed_index={}, overrides={})",
+            self.hidden,
+            self.feed_index.is_some(),
+            self.group_overrides.len()
+        )
+    }
+}
+
+#[derive(Clone)]
 pub struct ImportedNode {
     pub format: String,
     pub config: Value,
-    #[serde(default)]
     pub name: String,
     /// The app's compiler refused it with the current settings.
-    #[serde(default)]
     pub refused: bool,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawImportedNode {
+    format: String,
+    #[serde(deserialize_with = "deserialize_unique_json_value")]
+    config: Value,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    refused: bool,
+}
+
+impl<'de> Deserialize<'de> for ImportedNode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawImportedNode = crate::policy::deserialize_object(deserializer)?;
+        Ok(Self {
+            format: raw.format,
+            config: raw.config,
+            name: raw.name,
+            refused: raw.refused,
+        })
+    }
+}
+
+impl fmt::Debug for ImportedNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ImportedNode([REDACTED], refused={})", self.refused)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 pub struct Skipped {
-    #[serde(default)]
     pub count: u64,
-    #[serde(default)]
     pub kinds: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Automation {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSkipped {
     #[serde(default)]
+    count: u64,
+    #[serde(default)]
+    kinds: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for Skipped {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawSkipped = crate::policy::deserialize_object(deserializer)?;
+        Ok(Self {
+            count: raw.count,
+            kinds: raw.kinds,
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Automation {
     pub enabled: bool,
     /// The recovery list, in its order.
-    #[serde(default, rename = "nodeIDs")]
     pub node_ids: Vec<String>,
     /// The listed servers of other subscriptions that recovery may use now.
-    #[serde(default)]
     pub eligible_elsewhere: Vec<String>,
 }
 
@@ -285,30 +377,295 @@ pub struct ReserveGroup {
     pub reserve: Vec<usize>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct MergeRequest {
+struct RawAutomation {
     #[serde(default)]
+    enabled: bool,
+    #[serde(default, rename = "nodeIDs")]
+    node_ids: Vec<String>,
+    #[serde(default)]
+    eligible_elsewhere: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for Automation {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawAutomation = crate::policy::deserialize_object(deserializer)?;
+        Ok(Self {
+            enabled: raw.enabled,
+            node_ids: raw.node_ids,
+            eligible_elsewhere: raw.eligible_elsewhere,
+        })
+    }
+}
+
+impl fmt::Debug for Automation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Automation(enabled={}, node_ids={}, elsewhere={})",
+            self.enabled,
+            self.node_ids.len(),
+            self.eligible_elsewhere.len()
+        )
+    }
+}
+
+/// Match quality reported per accepted node when `policyVersion: 1` is requested (Plan §2.4).
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum MergeMatchQuality {
+    Exact,
+    StableIdentity,
+    UniqueTransportAndName,
+    UniqueName,
+    New,
+}
+
+impl<'de> Deserialize<'de> for MergeMatchQuality {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match String::deserialize(deserializer)?.as_str() {
+            "exact" => Ok(Self::Exact),
+            "stableIdentity" => Ok(Self::StableIdentity),
+            "uniqueTransportAndName" => Ok(Self::UniqueTransportAndName),
+            "uniqueName" => Ok(Self::UniqueName),
+            "new" => Ok(Self::New),
+            other => Err(de::Error::unknown_variant(
+                other,
+                &[
+                    "exact",
+                    "stableIdentity",
+                    "uniqueTransportAndName",
+                    "uniqueName",
+                    "new",
+                ],
+            )),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct MergeRequest {
     pub previous: Vec<PreviousNode>,
     pub imported: Vec<ImportedNode>,
-    #[serde(default)]
     pub import_skipped: Skipped,
-    #[serde(default)]
     pub selected: Option<String>,
-    #[serde(default)]
     pub automation: Automation,
-    #[serde(default)]
     pub explicit_import: bool,
     pub now: f64,
     /// The feed's reserve policy, as the provider reply resolved it.
-    #[serde(default)]
     pub reserve: Option<ReserveGroup>,
     /// The stored ID of the automatic entry of this subscription's last policy.
-    #[serde(default)]
     pub previous_anchor: Option<String>,
+    /// Opt-in policy version (`1`) to include match quality, ambiguity, and identity digests
+    /// while preserving v1 response shape when absent (Plan §2.4, §3.5).
+    pub policy_version: Option<u32>,
+    /// Trusted F7 capability version for raw `elarniGroups` admission (`0` = select-only default;
+    /// `1` = allow validated `fallback`/`url-test` DTOs). Never read from provider configs.
+    pub policy_group_import_version: u32,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawMergeRequest {
+    #[serde(default)]
+    previous: Vec<PreviousNode>,
+    imported: Vec<ImportedNode>,
+    #[serde(default)]
+    import_skipped: Skipped,
+    #[serde(default)]
+    selected: Option<String>,
+    #[serde(default)]
+    automation: Automation,
+    #[serde(default)]
+    explicit_import: bool,
+    now: f64,
+    #[serde(default)]
+    reserve: Option<ReserveGroup>,
+    #[serde(default)]
+    previous_anchor: Option<String>,
+    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+    policy_version: Option<u32>,
+    #[serde(default)]
+    policy_group_import_version: u32,
+}
+
+impl<'de> Deserialize<'de> for MergeRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawMergeRequest = crate::policy::deserialize_object(deserializer)?;
+        Ok(Self {
+            previous: raw.previous,
+            imported: raw.imported,
+            import_skipped: raw.import_skipped,
+            selected: raw.selected,
+            automation: raw.automation,
+            explicit_import: raw.explicit_import,
+            now: raw.now,
+            reserve: raw.reserve,
+            previous_anchor: raw.previous_anchor,
+            policy_version: raw.policy_version,
+            policy_group_import_version: raw.policy_group_import_version,
+        })
+    }
+}
+
+impl fmt::Debug for MergeRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "MergeRequest(previous={}, imported={}, has_selected={}, explicit={}, has_reserve={}, has_previous_anchor={}, policy_version={:?}, policy_group_import_version={})",
+            self.previous.len(),
+            self.imported.len(),
+            self.selected.is_some(),
+            self.explicit_import,
+            self.reserve.is_some(),
+            self.previous_anchor.is_some(),
+            self.policy_version,
+            self.policy_group_import_version
+        )
+    }
+}
+
+/// Strict closed-JSON decoder for opt-in `policyVersion` `subscriptionMerge` payloads:
+/// rejects positional arrays on every struct/map, rejects explicit `null` on optional fields,
+/// and rejects duplicate keys anywhere inside `config` or `groupOverrides`.
+pub(crate) struct StrictMergeRequest(pub(crate) MergeRequest);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawStrictPreviousNode {
+    id: String,
+    #[serde(default)]
+    format: String,
+    config: crate::policy::UniqueJsonValue,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    hidden: bool,
+    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+    feed_index: Option<i64>,
+    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+    last_success_at: Option<f64>,
+    #[serde(default, deserialize_with = "crate::policy::deserialize_unique_map")]
+    group_overrides: BTreeMap<String, String>,
+}
+
+struct StrictPreviousNode(PreviousNode);
+
+impl<'de> Deserialize<'de> for StrictPreviousNode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawStrictPreviousNode = crate::policy::deserialize_object(deserializer)?;
+        Ok(Self(PreviousNode {
+            id: raw.id,
+            format: raw.format,
+            config: raw.config.0,
+            name: raw.name,
+            hidden: raw.hidden,
+            feed_index: raw.feed_index,
+            last_success_at: raw.last_success_at,
+            group_overrides: raw.group_overrides,
+        }))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawStrictImportedNode {
+    format: String,
+    config: crate::policy::UniqueJsonValue,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    refused: bool,
+}
+
+struct StrictImportedNode(ImportedNode);
+
+impl<'de> Deserialize<'de> for StrictImportedNode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawStrictImportedNode = crate::policy::deserialize_object(deserializer)?;
+        Ok(Self(ImportedNode {
+            format: raw.format,
+            config: raw.config.0,
+            name: raw.name,
+            refused: raw.refused,
+        }))
+    }
+}
+
+#[derive(Default)]
+struct StrictMergeSkipped(Skipped);
+
+impl<'de> Deserialize<'de> for StrictMergeSkipped {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self(crate::policy::deserialize_object(deserializer)?))
+    }
+}
+
+#[derive(Default)]
+struct StrictAutomation(Automation);
+
+impl<'de> Deserialize<'de> for StrictAutomation {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self(crate::policy::deserialize_object(deserializer)?))
+    }
+}
+
+struct StrictReserveGroup(ReserveGroup);
+
+impl<'de> Deserialize<'de> for StrictReserveGroup {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self(crate::policy::deserialize_object(deserializer)?))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawStrictMergeRequest {
+    #[serde(default)]
+    previous: Vec<StrictPreviousNode>,
+    imported: Vec<StrictImportedNode>,
+    #[serde(default)]
+    import_skipped: StrictMergeSkipped,
+    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+    selected: Option<String>,
+    #[serde(default)]
+    automation: StrictAutomation,
+    #[serde(default)]
+    explicit_import: bool,
+    now: f64,
+    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+    reserve: Option<StrictReserveGroup>,
+    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+    previous_anchor: Option<String>,
+    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+    policy_version: Option<u32>,
+    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+    policy_group_import_version: Option<u32>,
+}
+
+impl<'de> Deserialize<'de> for StrictMergeRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawStrictMergeRequest = crate::policy::deserialize_object(deserializer)?;
+        Ok(Self(MergeRequest {
+            previous: raw.previous.into_iter().map(|n| n.0).collect(),
+            imported: raw.imported.into_iter().map(|n| n.0).collect(),
+            import_skipped: raw.import_skipped.0,
+            selected: raw.selected,
+            automation: raw.automation.0,
+            explicit_import: raw.explicit_import,
+            now: raw.now,
+            reserve: raw.reserve.map(|r| r.0),
+            previous_anchor: raw.previous_anchor,
+            policy_version: raw.policy_version,
+            policy_group_import_version: raw
+                .policy_group_import_version
+                .unwrap_or(crate::profile::POLICY_GROUP_IMPORT_DISABLED),
+        }))
+    }
+}
+
+#[derive(Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct MergedNode {
     pub position: usize,
@@ -319,13 +676,51 @@ pub struct MergedNode {
     /// values kept.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<Value>,
+    /// Present when `policyVersion: 1` is requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub match_quality: Option<MergeMatchQuality>,
+    /// True when multiple old or multiple new nodes share the same exact or stable identity key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ambiguous: Option<bool>,
+    /// Secret-free SHA-256 hex digest of post-merge effective canonical identity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity_digest: Option<String>,
+    /// Secret-free SHA-256 hex digest of post-merge effective canonical stable identity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stable_identity_digest: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq, Hash)]
+impl fmt::Debug for MergedNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "MergedNode(pos={}, has_prev={}, unchanged={}, hidden={}, has_config={}, quality={:?}, ambiguous={:?}, has_digest={})",
+            self.position,
+            self.previous_id.is_some(),
+            self.unchanged,
+            self.hidden,
+            self.config.is_some(),
+            self.match_quality,
+            self.ambiguous,
+            self.identity_digest.is_some()
+        )
+    }
+}
+
+#[derive(Clone, Serialize, PartialEq, Eq, Hash)]
 #[serde(untagged)]
 pub enum Candidate {
     Elsewhere { id: String },
     Here { position: usize },
+}
+
+impl fmt::Debug for Candidate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Elsewhere { .. } => f.write_str("Candidate::Elsewhere([REDACTED])"),
+            Self::Here { position } => write!(f, "Candidate::Here({position})"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -337,14 +732,31 @@ pub struct Selection {
     pub candidates: Vec<Candidate>,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct MergeReply {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_version: Option<u32>,
     pub nodes: Vec<MergedNode>,
     pub selection: Selection,
     pub skipped: Skipped,
     /// The reserve policy over the kept servers; absent when the feed has none that holds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reserve: Option<ReserveGroup>,
+}
+
+impl fmt::Debug for MergeReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "MergeReply(policy_version={:?}, nodes={}, selection={}, candidates={}, skipped={})",
+            self.policy_version,
+            self.nodes.len(),
+            self.selection.action,
+            self.selection.candidates.len(),
+            self.skipped.count
+        )
+    }
 }
 
 /// Apple stored a bare outbound without a format, or as "xrayOutbound"; it is an Xray profile.
@@ -400,44 +812,437 @@ fn logical_key(format: &str, name: &str, config: &Value) -> LogicalKey {
     (format.to_owned(), name.to_owned(), class, network, security)
 }
 
-/// Applies a stored group choice while the group still offers it.
-fn apply_group_overrides(config: &mut Value, overrides: &BTreeMap<String, String>) {
-    if overrides.is_empty() {
-        return;
-    }
+/// Applies a single stored manual group choice when the group is still `select` and offers it.
+fn apply_single_group_override(config: &mut Value, group_name: &str, choice: &str) -> bool {
     let Some(groups) = config.get_mut("elarniGroups").and_then(Value::as_array_mut) else {
-        return;
+        return false;
     };
     for group in groups {
-        let Some(name) = group.get("name").and_then(Value::as_str) else {
+        if group.get("type").and_then(Value::as_str) != Some("select") {
             continue;
-        };
-        let Some(choice) = overrides.get(name) else {
+        }
+        if group.get("name").and_then(Value::as_str) != Some(group_name) {
             continue;
-        };
+        }
         let offered = group
             .get("options")
             .and_then(Value::as_array)
             .is_some_and(|options| options.iter().any(|option| option.as_str() == Some(choice)));
         if offered && let Some(group) = group.as_object_mut() {
-            group.insert("selected".into(), Value::String(choice.clone()));
+            group.insert("selected".into(), Value::String(choice.to_owned()));
+            return true;
         }
+    }
+    false
+}
+
+/// Applies all stored manual group choices while each group is still `select` and offers its choice.
+/// Never writes `selected` onto automatic (`fallback` / `url-test`) groups.
+fn apply_group_overrides(config: &mut Value, overrides: &BTreeMap<String, String>) {
+    if overrides.is_empty() {
+        return;
+    }
+    for (name, choice) in overrides {
+        apply_single_group_override(config, name, choice);
     }
 }
 
-/// Whether a profile compiles with neutral settings: the app compiled the provider's choice of each
-/// group with its own; a restored choice is checked against that choice here.
-fn compiles(profile: &Value) -> bool {
+fn group_map(config: &Value) -> BTreeMap<String, (String, Option<String>)> {
+    config
+        .get("elarniGroups")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|group| {
+            let name = group.get("name").and_then(Value::as_str)?.to_owned();
+            let kind = group.get("type").and_then(Value::as_str)?.to_owned();
+            let selected = group
+                .get("selected")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            Some((name, (kind, selected)))
+        })
+        .collect()
+}
+
+/// Effective previous group state used to determine which groups were previously non-Direct.
+///
+/// Explicit user `"DIRECT"` overrides take precedence over stale `old.config` selections on
+/// `select` groups. Non-`"DIRECT"` overrides are applied only when they resolve to a non-Direct
+/// destination (closing the loophole where a `DIRECT` default in `old.config` hid a non-Direct
+/// override, while preventing a previously rejected indirect override like `PROXY -> one` after
+/// `one` became `freedom` from fabricating prior consent to `DIRECT` on subsequent refreshes).
+fn previous_effective_groups(old: &PreviousNode) -> BTreeMap<String, (String, Option<String>)> {
+    let mut groups = group_map(&old.config);
+    for (name, choice) in &old.group_overrides {
+        if choice != "DIRECT" {
+            continue;
+        }
+        match groups.get_mut(name) {
+            Some((kind, selected)) if kind == "select" => {
+                *selected = Some(choice.clone());
+            }
+            Some(_) => {}
+            None => {
+                groups.insert(name.clone(), ("select".to_owned(), Some(choice.clone())));
+            }
+        }
+    }
+    let non_direct_overrides: Vec<(&String, &String)> = old
+        .group_overrides
+        .iter()
+        .filter(|(_, choice)| choice.as_str() != "DIRECT")
+        .collect();
+    for _pass in 0..non_direct_overrides.len() {
+        let mut changed = false;
+        for &(name, choice) in &non_direct_overrides {
+            if target_resolves_to_direct_with_groups(&old.config, &groups, choice) {
+                continue;
+            }
+            match groups.get_mut(name) {
+                Some((kind, selected)) if kind == "select" => {
+                    if selected.as_deref() != Some(choice.as_str()) {
+                        *selected = Some(choice.clone());
+                        changed = true;
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    groups.insert(name.clone(), ("select".to_owned(), Some(choice.clone())));
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    groups
+}
+
+/// Whether `start_tag` transitively resolves (through `select` groups in `groups`) to a `freedom`
+/// (`DIRECT`) outbound. Automatic groups never contain `DIRECT`, so they return `false`.
+fn target_resolves_to_direct_with_groups(
+    config: &Value,
+    groups: &BTreeMap<String, (String, Option<String>)>,
+    start_tag: &str,
+) -> bool {
+    let mut current = start_tag;
+    let mut seen = BTreeSet::new();
+    while let Some((kind, selected)) = groups.get(current) {
+        if !seen.insert(current) {
+            return false;
+        }
+        if kind != "select" {
+            return false;
+        }
+        let Some(next) = selected.as_deref() else {
+            return false;
+        };
+        current = next;
+    }
+    if let Some(outbounds) = config.get("outbounds").and_then(Value::as_array)
+        && let Some(ob) = outbounds
+            .iter()
+            .find(|ob| ob.get("tag").and_then(Value::as_str) == Some(current))
+    {
+        return ob
+            .get("protocol")
+            .and_then(Value::as_str)
+            .is_some_and(|proto| proto.eq_ignore_ascii_case("freedom"));
+    }
+    current == "DIRECT"
+}
+
+fn target_resolves_to_direct(config: &Value, start_tag: &str) -> bool {
+    let groups = group_map(config);
+    target_resolves_to_direct_with_groups(config, &groups, start_tag)
+}
+
+fn is_group_name(config: &Value, tag: &str) -> bool {
+    config
+        .get("elarniGroups")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|group| group.get("name").and_then(Value::as_str) == Some(tag))
+}
+
+/// Whether `tag` names a true terminal `blackhole` outbound (and NOT an `elarniGroups` placeholder
+/// outbound whose group selection could alias to `DIRECT` or another group).
+fn outbound_is_terminal_blackhole(config: &Value, tag: &str) -> bool {
+    !is_group_name(config, tag)
+        && config
+            .get("outbounds")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|ob| ob.get("tag").and_then(Value::as_str) == Some(tag))
+            .and_then(|ob| ob.get("protocol").and_then(Value::as_str))
+            .is_some_and(|proto| proto.eq_ignore_ascii_case("blackhole"))
+}
+
+fn ensure_fail_closed_blackhole_tag(config: &mut Value) -> Option<String> {
+    let outbounds = config.get("outbounds")?.as_array()?;
+    for preferred in ["REJECT", "REJECT-DROP"] {
+        if outbound_is_terminal_blackhole(config, preferred) {
+            return Some(preferred.to_owned());
+        }
+    }
+    if outbounds.len() >= 1024 {
+        return outbounds
+            .iter()
+            .filter_map(|ob| ob.get("tag").and_then(Value::as_str))
+            .find(|tag| outbound_is_terminal_blackhole(config, tag))
+            .map(str::to_owned);
+    }
+    let mut existing: BTreeSet<String> = outbounds
+        .iter()
+        .filter_map(|ob| ob.get("tag").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    if let Some(groups) = config.get("elarniGroups").and_then(Value::as_array) {
+        for group in groups {
+            if let Some(name) = group.get("name").and_then(Value::as_str) {
+                existing.insert(name.to_owned());
+            }
+        }
+    }
+    let mut tag = "elarni-refresh-block".to_owned();
+    let mut suffix = 2usize;
+    while existing.contains(&tag) {
+        tag = format!("elarni-refresh-block-{suffix}");
+        suffix += 1;
+    }
+    config
+        .get_mut("outbounds")?
+        .as_array_mut()?
+        .push(json!({"tag": tag, "protocol": "blackhole", "settings": {}}));
+    Some(tag)
+}
+
+/// Whether a profile compiles with neutral settings under the trusted `policy_group_import_version`
+/// capability: the app compiled the provider's choice of each group with its own; a restored choice
+/// is checked against that choice here.
+fn compiles_with_version(profile: &Value, policy_group_import_version: u32) -> bool {
+    let runtime = crate::model::RuntimeOptions {
+        policy_group_import_version,
+        ..Default::default()
+    };
     crate::profile::compile_profile(
         profile.clone(),
         None,
         1080,
         crate::model::PacketBackend::NativeTun2Proxy,
         1500,
-        &crate::model::RuntimeOptions::default(),
+        &runtime,
         None,
     )
     .is_ok()
+}
+
+/// Restores valid manual `groupOverrides` onto a refreshed profile while validating group changes
+/// (`select -> select`, `select -> fallback/url-test`, strategy changes, member removal, and
+/// target retargeting). Never writes `selected` onto automatic groups, preserves explicit user
+/// `DIRECT` overrides when still offered, and refuses to silently switch any previously non-Direct
+/// group to `DIRECT` (replacing with a non-Direct option or true terminal blackhole, or failing the
+/// refresh when no safe replacement fits within protocol/limit bounds).
+fn restore_group_overrides(
+    old: &PreviousNode,
+    imported: &Value,
+    policy_group_import_version: u32,
+) -> Result<Value, SubscriptionError> {
+    let mut config = imported.clone();
+    if config
+        .get("elarniGroups")
+        .and_then(Value::as_array)
+        .is_none()
+    {
+        return Ok(config);
+    }
+    let imported_compiles = compiles_with_version(imported, policy_group_import_version);
+    let candidate_ok = |candidate: &Value| -> bool {
+        crate::profile::validate_elarni_groups(candidate, policy_group_import_version).is_ok()
+            && (compiles_with_version(candidate, policy_group_import_version) || !imported_compiles)
+    };
+
+    if !old.group_overrides.is_empty() {
+        apply_group_overrides(&mut config, &old.group_overrides);
+        if config != *imported && !candidate_ok(&config) {
+            // Fall back to applying valid overrides one by one so one stale/cyclic override does
+            // not discard unrelated valid manual choices.
+            config = imported.clone();
+            for (name, choice) in &old.group_overrides {
+                let mut trial = config.clone();
+                if apply_single_group_override(&mut trial, name, choice) && candidate_ok(&trial) {
+                    config = trial;
+                }
+            }
+        }
+    }
+
+    // Resolve each previous group's effective destination (with explicit user `groupOverrides`
+    // taking precedence over stale `old.config` selections). Any group whose prior effective
+    // destination was non-Direct must NEVER silently resolve to `DIRECT` after refresh.
+    let old_effective = previous_effective_groups(old);
+    let previously_non_direct: BTreeSet<String> = old_effective
+        .iter()
+        .filter_map(|(name, (kind, _))| {
+            let was_direct = kind == "select"
+                && target_resolves_to_direct_with_groups(&old.config, &old_effective, name);
+            (!was_direct).then(|| name.clone())
+        })
+        .collect();
+
+    let imported_defaults: BTreeMap<String, String> = imported
+        .get("elarniGroups")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|group| {
+            if group.get("type").and_then(Value::as_str) != Some("select") {
+                return None;
+            }
+            let name = group.get("name").and_then(Value::as_str)?.to_owned();
+            let sel = group.get("selected").and_then(Value::as_str)?.to_owned();
+            Some((name, sel))
+        })
+        .collect();
+
+    let group_count = config
+        .get("elarniGroups")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    for _pass in 0..group_count.max(1) {
+        let mut changed = false;
+        let select_groups: Vec<(usize, String, String, Vec<String>)> = config
+            .get("elarniGroups")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(idx, group)| {
+                if group.get("type").and_then(Value::as_str) != Some("select") {
+                    return None;
+                }
+                let name = group.get("name").and_then(Value::as_str)?.to_owned();
+                let selected = group.get("selected").and_then(Value::as_str)?.to_owned();
+                let options: Vec<String> = group
+                    .get("options")
+                    .and_then(Value::as_array)?
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                Some((idx, name, selected, options))
+            })
+            .collect();
+
+        let needing_fix: BTreeSet<&str> = select_groups
+            .iter()
+            .filter(|(_, name, _, _)| {
+                previously_non_direct.contains(name) && target_resolves_to_direct(&config, name)
+            })
+            .map(|(_, name, _, _)| name.as_str())
+            .collect();
+        if needing_fix.is_empty() {
+            break;
+        }
+        // Fix leaf-most offending select groups first so fixing an inner select group can
+        // naturally keep an outer `select -> select` reference non-Direct without discarding it.
+        let has_leaf = select_groups.iter().any(|(_, name, selected, _)| {
+            needing_fix.contains(name.as_str()) && !needing_fix.contains(selected.as_str())
+        });
+
+        for &(idx, ref name, ref current_selected, ref options) in &select_groups {
+            if !needing_fix.contains(name.as_str()) {
+                continue;
+            }
+            if has_leaf && needing_fix.contains(current_selected.as_str()) {
+                continue;
+            }
+            if !target_resolves_to_direct(&config, name) {
+                continue;
+            }
+
+            // Pick a safe non-Direct replacement: prefer the provider's non-Direct default when
+            // valid, then any other surviving non-blackhole option, then a surviving terminal
+            // blackhole option (e.g. REJECT), otherwise synthesize a true terminal blackhole
+            // outbound and option so traffic never silently leaks to DIRECT.
+            let mut non_blackhole_candidates = Vec::new();
+            let mut blackhole_candidates = Vec::new();
+            if let Some(default_opt) = imported_defaults.get(name)
+                && options.iter().any(|o| o == default_opt)
+                && !target_resolves_to_direct(&config, default_opt)
+                && !outbound_is_terminal_blackhole(&config, default_opt)
+            {
+                non_blackhole_candidates.push(default_opt.as_str());
+            }
+            for opt in options {
+                if target_resolves_to_direct(&config, opt) {
+                    continue;
+                }
+                if outbound_is_terminal_blackhole(&config, opt) {
+                    if !blackhole_candidates.contains(&opt.as_str()) {
+                        blackhole_candidates.push(opt.as_str());
+                    }
+                } else if !non_blackhole_candidates.contains(&opt.as_str()) {
+                    non_blackhole_candidates.push(opt.as_str());
+                }
+            }
+            let mut replaced = false;
+            for candidate_opt in non_blackhole_candidates
+                .into_iter()
+                .chain(blackhole_candidates)
+            {
+                let mut trial = config.clone();
+                if let Some(obj) = trial["elarniGroups"][idx].as_object_mut() {
+                    obj.insert("selected".into(), Value::String(candidate_opt.to_owned()));
+                }
+                if !target_resolves_to_direct(&trial, name) && candidate_ok(&trial) {
+                    config = trial;
+                    replaced = true;
+                    changed = true;
+                    break;
+                }
+            }
+            if !replaced {
+                let mut trial = config.clone();
+                if let Some(block_tag) = ensure_fail_closed_blackhole_tag(&mut trial) {
+                    if let Some(opts) = trial["elarniGroups"][idx]["options"].as_array_mut()
+                        && !opts.iter().any(|o| o.as_str() == Some(block_tag.as_str()))
+                    {
+                        opts.push(Value::String(block_tag.clone()));
+                    }
+                    if let Some(obj) = trial["elarniGroups"][idx].as_object_mut() {
+                        obj.insert("selected".into(), Value::String(block_tag));
+                    }
+                    if !target_resolves_to_direct(&trial, name) && candidate_ok(&trial) {
+                        config = trial;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Fail closed if any previously non-Direct group still resolves to DIRECT (e.g., 1,024-option
+    // ceiling prevented inserting a terminal blackhole replacement).
+    if let Some(groups) = config.get("elarniGroups").and_then(Value::as_array) {
+        for group in groups {
+            if group.get("type").and_then(Value::as_str) != Some("select") {
+                continue;
+            }
+            if let Some(name) = group.get("name").and_then(Value::as_str)
+                && previously_non_direct.contains(name)
+                && target_resolves_to_direct(&config, name)
+            {
+                return Err(SubscriptionError::Invalid("elarniGroups"));
+            }
+        }
+    }
+    Ok(config)
 }
 
 /// Apple stored an Xray server as its bare outbound; it is the profile wrapping that outbound.
@@ -482,6 +1287,17 @@ fn refused_kind(node: &ImportedNode) -> String {
 /// the same name, protocol, transport and security; one fetched and one stored server of the same
 /// name. Every stage keeps formats apart.
 pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError> {
+    let policy_version = match request.policy_version {
+        None => None,
+        Some(v) if v == crate::policy::ROUTING_POLICY_VERSION => Some(v),
+        Some(v) => return Err(SubscriptionError::UnsupportedPolicyVersion(v)),
+    };
+    if !matches!(
+        request.policy_group_import_version,
+        crate::profile::POLICY_GROUP_IMPORT_DISABLED | crate::profile::POLICY_GROUP_IMPORT_V1
+    ) {
+        return Err(SubscriptionError::Invalid("policyGroupImportVersion"));
+    }
     if !request.now.is_finite() {
         return Err(SubscriptionError::Invalid("now"));
     }
@@ -511,6 +1327,19 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
     let mut skipped = request.import_skipped.clone();
     let mut accepted: Vec<&ImportedNode> = Vec::new();
     for node in &request.imported {
+        let is_xray = normalized_format(&node.format) == "xrayProfile";
+        let has_policy_group_input =
+            crate::profile::config_mentions_elarni_groups_or_capabilities(&node.config);
+        if ((!node.refused && is_xray) || has_policy_group_input)
+            && (!is_xray
+                || crate::profile::validate_elarni_groups(
+                    &node.config,
+                    request.policy_group_import_version,
+                )
+                .is_err())
+        {
+            return Err(SubscriptionError::Invalid("elarniGroups"));
+        }
         if node.refused {
             skipped.count = skipped
                 .count
@@ -543,26 +1372,32 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
         .map(|node| normalized_format(&node.format))
         .collect();
     let mut matches: Vec<Option<usize>> = vec![None; accepted.len()];
+    let mut match_qualities: Vec<MergeMatchQuality> = vec![MergeMatchQuality::New; accepted.len()];
     let mut claimed = vec![false; previous.len()];
 
+    // Precompute exact canonical identities once so Stage 1 and optional ambiguity checks share them.
+    let old_exact_canons: Vec<String> = previous
+        .iter()
+        .map(|node| canonical(&node_identity(node.config.clone())))
+        .collect();
+    let new_exact_canons: Vec<String> = accepted
+        .iter()
+        .map(|node| canonical(&node_identity(node.config.clone())))
+        .collect();
+
     // Equal configs. Within one config the selected server pairs first, then stored order.
-    let mut exact: HashMap<(&str, String), VecDeque<usize>> = HashMap::new();
+    let mut exact: HashMap<(&str, &str), VecDeque<usize>> = HashMap::new();
     let mut order: Vec<usize> = (0..previous.len()).collect();
     order.sort_by_key(|&index| Some(previous[index].id.as_str()) != selected);
     for index in order {
-        let key = (
-            old_formats[index],
-            canonical(&node_identity(previous[index].config.clone())),
-        );
+        let key = (old_formats[index], old_exact_canons[index].as_str());
         exact.entry(key).or_default().push_back(index);
     }
-    for (position, node) in accepted.iter().enumerate() {
-        let key = (
-            formats[position],
-            canonical(&node_identity(node.config.clone())),
-        );
+    for position in 0..accepted.len() {
+        let key = (formats[position], new_exact_canons[position].as_str());
         if let Some(index) = exact.get_mut(&key).and_then(VecDeque::pop_front) {
             matches[position] = Some(index);
+            match_qualities[position] = MergeMatchQuality::Exact;
             claimed[index] = true;
         }
     }
@@ -602,12 +1437,14 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
             .collect();
         for (position, index) in pair_by_stable_identity(&fresh, &stale) {
             matches[position] = Some(index);
+            match_qualities[position] = MergeMatchQuality::StableIdentity;
             claimed[index] = true;
         }
     }
 
     // One fetched and one stored server of a key, among those still unpaired.
-    let mut pair_unique = |key_of_new: &dyn Fn(usize) -> LogicalKey,
+    let mut pair_unique = |quality: MergeMatchQuality,
+                           key_of_new: &dyn Fn(usize) -> LogicalKey,
                            key_of_old: &dyn Fn(usize) -> LogicalKey| {
         let mut fresh_counts: HashMap<LogicalKey, usize> = HashMap::new();
         for position in (0..accepted.len()).filter(|&position| matches[position].is_none()) {
@@ -626,11 +1463,13 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
                 && let Some([index]) = stale.get(&key).map(Vec::as_slice)
             {
                 *matched = Some(*index);
+                match_qualities[position] = quality;
                 claimed[*index] = true;
             }
         }
     };
     pair_unique(
+        MergeMatchQuality::UniqueTransportAndName,
         &|position| {
             logical_key(
                 formats[position],
@@ -647,6 +1486,7 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
         },
     );
     pair_unique(
+        MergeMatchQuality::UniqueName,
         &|position| {
             (
                 formats[position].to_owned(),
@@ -667,18 +1507,26 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
         },
     );
 
+    let ambiguity_flags = policy_version.map(|_| {
+        compute_ambiguity_flags(
+            previous,
+            &accepted,
+            &old_formats,
+            &formats,
+            &old_exact_canons,
+            &new_exact_canons,
+            &matches,
+        )
+    });
+
     let mut nodes = Vec::with_capacity(accepted.len());
     for (position, node) in accepted.iter().enumerate() {
         let old = matches[position].map(|index| &previous[index]);
         let mut config = node.config.clone();
         let mut unchanged = false;
         if let Some(old) = old {
-            apply_group_overrides(&mut config, &old.group_overrides);
-            // A restored choice the provider's feed no longer supports (a member that now dials
-            // through its own group, say) gives way to the provider's choice, which the app accepted.
-            if config != node.config && !compiles(&config) && compiles(&node.config) {
-                config = node.config.clone();
-            }
+            config =
+                restore_group_overrides(old, &node.config, request.policy_group_import_version)?;
             let before = identity(old.config.clone());
             unchanged = before == identity(config.clone());
             if !unchanged && old.last_success_at.is_some() {
@@ -686,12 +1534,27 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
                 unchanged = before == identity(config.clone());
             }
         }
+        let (match_quality, ambiguous, identity_digest, stable_identity_digest) =
+            if let Some(flags) = ambiguity_flags.as_ref() {
+                (
+                    Some(match_qualities[position]),
+                    Some(flags[position]),
+                    Some(node_identity_digest(&config)),
+                    Some(stable_node_identity_digest(&config)),
+                )
+            } else {
+                (None, None, None, None)
+            };
         nodes.push(MergedNode {
             position,
             previous_id: old.map(|old| old.id.clone()),
             unchanged,
             hidden: old.is_some_and(|old| old.hidden),
             config: (config != node.config).then_some(config),
+            match_quality,
+            ambiguous,
+            identity_digest,
+            stable_identity_digest,
         });
     }
 
@@ -715,6 +1578,7 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
         follow_anchor(&request, &nodes, anchor, &mut selection);
     }
     Ok(MergeReply {
+        policy_version,
         nodes,
         selection,
         skipped,
@@ -796,6 +1660,70 @@ fn follow_anchor(
             candidates: vec![first],
         };
     }
+}
+
+fn compute_ambiguity_flags(
+    previous: &[PreviousNode],
+    accepted: &[&ImportedNode],
+    old_formats: &[&str],
+    formats: &[&str],
+    old_exact: &[String],
+    new_exact: &[String],
+    matches: &[Option<usize>],
+) -> Vec<bool> {
+    let old_stable: Vec<String> = previous
+        .iter()
+        .map(|node| canonical(&stable_node_identity(node.config.clone())))
+        .collect();
+    let new_stable: Vec<String> = accepted
+        .iter()
+        .map(|node| canonical(&stable_node_identity(node.config.clone())))
+        .collect();
+
+    fn count_keys<'a>(fmts: &[&'a str], keys: &'a [String]) -> HashMap<(&'a str, &'a str), usize> {
+        let mut counts = HashMap::with_capacity(keys.len());
+        for (&fmt, key) in fmts.iter().zip(keys.iter()) {
+            *counts.entry((fmt, key.as_str())).or_default() += 1;
+        }
+        counts
+    }
+    let old_exact_counts = count_keys(old_formats, old_exact);
+    let new_exact_counts = count_keys(formats, new_exact);
+    let old_stable_counts = count_keys(old_formats, &old_stable);
+    let new_stable_counts = count_keys(formats, &new_stable);
+
+    let duplicated = |fmt: &str, exact_k: &str, stable_k: &str| {
+        old_exact_counts.get(&(fmt, exact_k)).copied().unwrap_or(0) > 1
+            || new_exact_counts.get(&(fmt, exact_k)).copied().unwrap_or(0) > 1
+            || old_stable_counts
+                .get(&(fmt, stable_k))
+                .copied()
+                .unwrap_or(0)
+                > 1
+            || new_stable_counts
+                .get(&(fmt, stable_k))
+                .copied()
+                .unwrap_or(0)
+                > 1
+    };
+
+    (0..accepted.len())
+        .map(|position| {
+            let new_dup = duplicated(
+                formats[position],
+                new_exact[position].as_str(),
+                new_stable[position].as_str(),
+            );
+            let old_dup = matches[position].is_some_and(|index| {
+                duplicated(
+                    old_formats[index],
+                    old_exact[index].as_str(),
+                    old_stable[index].as_str(),
+                )
+            });
+            new_dup || old_dup
+        })
+        .collect()
 }
 
 /// An unpaired fetched server for [`pair_by_stable_identity`].

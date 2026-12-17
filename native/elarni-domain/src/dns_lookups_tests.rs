@@ -806,3 +806,366 @@ fn dns_editor_fixture_matches_compiler_and_format() {
         "stale fixture formatting: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain dns_editor_fixture"
     );
 }
+
+#[test]
+fn pr21_system_domains_overlap_suppresses_warns_refuses_opaque_and_honors_strict() {
+    use crate::compiler::{CompileError, compile_xray_outbound_config_v2_with_manifest};
+    use crate::model::{
+        DeviceClass, DnsLookup, DnsPolicy, EffectiveRouteOrigin, EffectiveRuleV2, EffectiveTarget,
+        PolicyRoutingRuntime, PolicyServerTarget, ROUTE_MODEL_V2_VERSION, RouteAction,
+        RouteDomainStrategy, RouteModelV2,
+    };
+    use crate::policy::{
+        PolicyError, PolicyErrorCode, ROUTING_POLICY_VERSION, validate_policy_routing,
+    };
+    use crate::profile::compile_profile_v2;
+
+    let vless = |tag: &str, host: &str, uuid: &str| {
+        json!({
+            "tag": tag,
+            "protocol": "vless",
+            "settings": {"vnext": [{"address": host, "port": 443, "users": [{"id": uuid, "encryption": "none"}]}]},
+            "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": host}}
+        })
+    };
+    let dns_policy = |sys: &[&str]| {
+        Some(DnsPolicy {
+            remote: crate::model::DnsResolver {
+                address: "https://1.1.1.1/dns-query".into(),
+                bootstrap_ips: vec![],
+            },
+            domestic: crate::model::DnsResolver {
+                address: "https://1.1.1.1/dns-query".into(),
+                bootstrap_ips: vec![],
+            },
+            domestic_domains: None,
+            lookups: vec![DnsLookup {
+                address: "https://1.1.1.1/dns-query".into(),
+                bootstrap_ips: vec![],
+                domains: None,
+                lists: vec![],
+            }],
+            system_domains: sys.iter().map(|s| (*s).to_owned()).collect(),
+        })
+    };
+    let rt = RuntimeOptions {
+        policy_routing: Some(PolicyRoutingRuntime {
+            version: ROUTING_POLICY_VERSION,
+            revision: Some(1),
+            budget_class: DeviceClass::Desktop,
+            servers: vec![PolicyServerTarget {
+                slot: 0,
+                server: vless(
+                    "srv0",
+                    "srv0.example",
+                    "00000000-0000-4000-8000-000000000010",
+                ),
+                preferred_ip: None,
+                dns_hosts: BTreeMap::new(),
+            }],
+            groups: vec![],
+        }),
+        ..RuntimeOptions::default()
+    };
+
+    // Definite overlaps suppress local resolution with structured warnings; disjoint & Direct-covered stay.
+    let routes = RouteModelV2 {
+        version: ROUTE_MODEL_V2_VERSION,
+        rules: vec![
+            EffectiveRuleV2 {
+                id: "direct-safe".into(),
+                target: EffectiveTarget::Direct,
+                domains: vec!["domain:safe.lan".into()],
+                ips: vec![],
+                origin: EffectiveRouteOrigin::Custom { index: 0 },
+            },
+            EffectiveRuleV2 {
+                id: "protect-secret".into(),
+                target: EffectiveTarget::Server { slot: 0 },
+                domains: vec!["full:secret.corp.lan".into(), "full:sub.safe.lan".into()],
+                ips: vec![],
+                origin: EffectiveRouteOrigin::Custom { index: 1 },
+            },
+            EffectiveRuleV2 {
+                id: "block-nas".into(),
+                target: EffectiveTarget::Block,
+                domains: vec!["full:nas.home".into()],
+                ips: vec![],
+                origin: EffectiveRouteOrigin::Custom { index: 2 },
+            },
+        ],
+        dns_servers: vec!["https://1.1.1.1/dns-query".into()],
+        static_hosts: BTreeMap::new(),
+        fallback_action: Some(RouteAction::Proxy),
+        domain_strategy: Some(RouteDomainStrategy::IpIfNonMatch),
+        fake_dns: false,
+        dns_policy: dns_policy(&["*.corp.lan", "nas.home", "*.safe.lan", "printer.home"]),
+    };
+    let primary = vless(
+        "primary",
+        "primary.example",
+        "00000000-0000-4000-8000-000000000001",
+    );
+    let (compiled, _) = compile_xray_outbound_config_v2_with_manifest(
+        primary.clone(),
+        &routes,
+        10890,
+        PacketBackend::XrayTun,
+        1500,
+        &rt,
+    )
+    .unwrap();
+    let cfg: Value = serde_json::from_slice(&compiled.config).unwrap();
+    assert_eq!(
+        cfg["dns"]["systemLookup"],
+        json!({"domains": ["*.safe.lan", "printer.home"]})
+    );
+    assert_eq!(compiled.dns_warnings.len(), 2);
+    assert_eq!(compiled.dns_warnings[0].code, "system_domain_suppressed");
+    assert_eq!(compiled.dns_warnings[0].domain, "*.corp.lan");
+    assert_eq!(compiled.dns_warnings[0].rule_id, "protect-secret");
+    assert_eq!(compiled.dns_warnings[1].domain, "nas.home");
+    assert_eq!(compiled.dns_warnings[1].rule_id, "block-nas");
+
+    // FFI surfaces dnsWarnings on v2 compile.
+    let handle = Handle::new();
+    let (status, resp) = handle.call(
+        "compileOutbound",
+        json!({
+            "policyVersion": ROUTING_POLICY_VERSION,
+            "outbound": primary,
+            "routesV2": routes,
+            "socksPort": 10890,
+            "packetBackend": "xrayTun",
+            "tunMtu": 1500,
+            "runtime": {"policyRouting": rt.policy_routing.as_ref().unwrap()},
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{resp}");
+    assert_eq!(resp["dnsWarnings"].as_array().unwrap().len(), 2);
+
+    // Strict mode disables system DNS cleanly without error or warnings.
+    let mut strict_rt = rt.clone();
+    strict_rt.system_dns_unavailable = true;
+    let strict_profile = compile_profile_v2(
+        json!({"outbounds": [primary.clone()]}),
+        &routes,
+        10890,
+        PacketBackend::XrayTun,
+        1500,
+        &strict_rt,
+        None,
+    )
+    .unwrap();
+    let strict_cfg: Value = serde_json::from_slice(&strict_profile.config).unwrap();
+    assert!(strict_cfg["dns"].get("systemLookup").is_none());
+    assert!(strict_profile.dns_warnings.is_empty());
+
+    // Ambiguous opaque protected rule (`geosite:` / `regexp:`) overlapping SystemDomains is refused.
+    for opaque in ["geosite:corp", "regexp:^secret\\."] {
+        let mut ambiguous = routes.clone();
+        ambiguous.rules = vec![EffectiveRuleV2 {
+            id: "opaque-rule".into(),
+            target: EffectiveTarget::Server { slot: 0 },
+            domains: vec![opaque.into()],
+            ips: vec![],
+            origin: EffectiveRouteOrigin::Custom { index: 0 },
+        }];
+        ambiguous.dns_policy = dns_policy(&["*.corp.lan"]);
+        assert_eq!(
+            validate_policy_routing(&ambiguous, rt.policy_routing.as_ref()),
+            Err(PolicyError::Code(PolicyErrorCode::PolicyDnsConflict)),
+            "save/validate must refuse opaque overlap {opaque}"
+        );
+        assert!(matches!(
+            compile_profile_v2(
+                json!({"outbounds": [primary.clone()]}),
+                &ambiguous,
+                10890,
+                PacketBackend::XrayTun,
+                1500,
+                &rt,
+                None,
+            ),
+            Err(CompileError::PolicyDnsConflict(_))
+        ));
+    }
+
+    // Strict mode disables systemLookup cleanly even when opaque rules exist (no system DNS active).
+    let mut opaque_strict = routes.clone();
+    opaque_strict.rules = vec![EffectiveRuleV2 {
+        id: "opaque-rule".into(),
+        target: EffectiveTarget::Server { slot: 0 },
+        domains: vec!["geosite:corp".into()],
+        ips: vec![],
+        origin: EffectiveRouteOrigin::Custom { index: 0 },
+    }];
+    opaque_strict.dns_policy = dns_policy(&["*.corp.lan"]);
+    let strict_ok = compile_profile_v2(
+        json!({"outbounds": [primary]}),
+        &opaque_strict,
+        10890,
+        PacketBackend::XrayTun,
+        1500,
+        &strict_rt,
+        None,
+    )
+    .unwrap();
+    let strict_ok_cfg: Value = serde_json::from_slice(&strict_ok.config).unwrap();
+    assert!(strict_ok_cfg["dns"].get("systemLookup").is_none());
+}
+
+#[test]
+fn pr21_dns_managed_list_hosts_skip_fallback_and_provider_match_direct_protection() {
+    use crate::model::{DeviceClass, PolicyRoutingRuntime, PolicyServerTarget, RouteAction};
+    use crate::policy::{
+        ManagedListState, PolicyRule, PolicyTarget, ROUTING_POLICY_VERSION, RouteModelV2Options,
+        RoutingPolicy, ServerRef, resolve_effective_route_model_v2,
+    };
+    use crate::profile::compile_profile_v2;
+
+    let mut raw_profile = lookups_profile(json!({
+        "Version": 1,
+        "Resolvers": [
+            {"Type": "DoH", "Url": "https://1.1.1.1/dns-query"},
+            {"Type": "DoH", "Url": "https://9.9.9.9/dns-query", "Domains": ["domain:corp.example"], "Lists": ["corp"]}
+        ]
+    }));
+    raw_profile["ManagedSources"] = json!([dns_list("corp")]);
+    raw_profile["DnsHosts"] = json!({"alias.corp.example": "198.51.100.77"});
+    let (happ_profile, _) = decoded(&raw_profile).unwrap();
+    let policy = RoutingPolicy {
+        version: ROUTING_POLICY_VERSION,
+        rules: vec![
+            PolicyRule::Builtin {
+                action: RouteAction::Block,
+            },
+            PolicyRule::Custom {
+                id: "r-corp".into(),
+                domains: vec!["domain:corp.example".into()],
+                ips: vec![],
+                target: PolicyTarget::Server {
+                    server: ServerRef {
+                        subscription_id: "sub1".into(),
+                        node_id: "node1".into(),
+                    },
+                },
+            },
+            PolicyRule::Builtin {
+                action: RouteAction::Proxy,
+            },
+            PolicyRule::Builtin {
+                action: RouteAction::Direct,
+            },
+        ],
+    };
+    let lists = BTreeMap::from([(
+        "corp".to_owned(),
+        ManagedListState::Ready(vec!["domain:list.corp.example".to_owned()]),
+    )]);
+    let resolved = resolve_effective_route_model_v2(
+        &happ_profile,
+        Some(&policy),
+        &lists,
+        &RouteModelV2Options::default(),
+    )
+    .unwrap();
+
+    let vless = |tag: &str, host: &str, uuid: &str| {
+        json!({
+            "tag": tag,
+            "protocol": "vless",
+            "settings": {"vnext": [{"address": host, "port": 443, "users": [{"id": uuid, "encryption": "none"}]}]},
+            "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": host}}
+        })
+    };
+    // Provider profile with MATCH,DIRECT and inherited/custom DNS must still pin remote DNS to proxy.
+    let provider = json!({
+        "outbounds": [
+            vless("proxy", "primary.example", "00000000-0000-4000-8000-000000000001"),
+            {"tag": "direct", "protocol": "freedom", "settings": {}}
+        ],
+        "routing": {
+            "domainStrategy": "IPIfNonMatch",
+            "rules": [
+                {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
+            ]
+        }
+    });
+    let rt = RuntimeOptions {
+        policy_routing: Some(PolicyRoutingRuntime {
+            version: ROUTING_POLICY_VERSION,
+            revision: Some(2),
+            budget_class: DeviceClass::Desktop,
+            servers: vec![PolicyServerTarget {
+                slot: 0,
+                server: vless(
+                    "fixed",
+                    "fixed.example",
+                    "00000000-0000-4000-8000-000000000022",
+                ),
+                preferred_ip: None,
+                dns_hosts: BTreeMap::new(),
+            }],
+            groups: vec![],
+        }),
+        ..RuntimeOptions::default()
+    };
+    let compiled = compile_profile_v2(
+        provider,
+        &resolved.route_model,
+        10890,
+        PacketBackend::XrayTun,
+        1500,
+        &rt,
+        None,
+    )
+    .unwrap();
+    let cfg: Value = serde_json::from_slice(&compiled.config).unwrap();
+    assert_eq!(cfg["dns"]["disableFallbackIfMatch"], true);
+    assert_eq!(
+        cfg["dns"]["hosts"]["alias.corp.example"],
+        json!(["198.51.100.77"])
+    );
+    let servers = cfg["dns"]["servers"].as_array().unwrap();
+    assert_eq!(servers[0]["address"], "https://1.1.1.1/dns-query");
+    assert_eq!(servers[1]["address"], "https://9.9.9.9/dns-query");
+    assert_eq!(servers[1]["skipFallback"], true);
+    assert_eq!(
+        servers[1]["domains"],
+        json!(["domain:corp.example", "domain:list.corp.example"])
+    );
+    let rules = cfg["routing"]["rules"].as_array().unwrap();
+    let idx_pin = rules
+        .iter()
+        .position(|r| {
+            r["inboundTag"] == json!(["elarni-dns-client"])
+                && r["outboundTag"] == "proxy"
+                && r["ip"] == json!(["1.1.1.1"])
+        })
+        .expect("primary remote DNS pinned to proxy ahead of provider MATCH,DIRECT");
+    let idx_match_direct = rules
+        .iter()
+        .position(|r| {
+            r["outboundTag"] == "direct"
+                && r["network"] == "tcp,udp"
+                && r.get("inboundTag").is_none()
+        })
+        .unwrap();
+    assert!(idx_pin < idx_match_direct);
+    // Explicit Hijack (A/AAAA), Return (HTTPS/SVCB), and Direct (forward) DNS rules preserved.
+    let dns_out = cfg["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["tag"] == "elarni-dns")
+        .unwrap();
+    assert_eq!(
+        dns_out["settings"]["rules"],
+        json!([
+            {"action": "hijack", "qType": "1,28"},
+            {"action": "return", "qType": "64,65"},
+            {"action": "direct"}
+        ])
+    );
+}

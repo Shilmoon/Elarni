@@ -114,12 +114,20 @@ struct TroubleshootingView: View {
         }
       }
       Section {
-        AppActionRow("Refresh status", systemImage: "arrow.clockwise") { model.launch { try await model.vpn.load(); try await model.vpn.refreshProvider() } }.disabled(model.busy)
+        AppActionRow("Refresh status", systemImage: "arrow.clockwise") {
+          model.launch {
+            try await model.vpn.load()
+            try await model.vpn.refreshProvider()
+            await model.reconcileForegroundState()
+          }
+        }.disabled(model.busy)
         AppActionRow("Test selected server", systemImage: "waveform.path.ecg") { if let node = model.selected { model.testServers([node]) } }.disabled(model.selected == nil || model.busy)
         if !model.testingIDs.isEmpty { AppActionRow("Cancel tests", systemImage: "xmark.circle") { model.cancelTests() } }
         AppActionRow(model.vpn.active ? String(localized: "Disconnect") : String(localized: "Retry connection"), systemImage: model.vpn.active ? "stop.circle" : "arrow.triangle.2.circlepath") { Task { if model.vpn.active { await model.disconnect() } else { await model.connect() } } }
           .disabled(!model.vpn.active && model.selected == nil)
         AppActionRow("Export diagnostics", systemImage: "square.and.arrow.up") { do { diagnostics = SharedText(title: String(localized: "Diagnostics"), text: try model.diagnostics()) } catch { model.show(error) } }
+        NavigationLink("Recent connections") { RecentConnectionsView() }
+          .accessibilityIdentifier("support.recentConnections")
         NavigationLink("Logs") { LogsView() }
       }
       if !model.recentIssues.isEmpty {
@@ -257,7 +265,146 @@ struct LogLine: Identifiable {
     id = seq
     self.time = Date(timeIntervalSince1970: time / 1000)
     self.level = level
-    self.text = text
+    self.text = IOSAppModel.sanitizeLogText(text)
+  }
+}
+
+/// One routed connection row enriched strictly from its dispatch-time `policyRevision`.
+struct RecentConnectionRow: Identifiable, Equatable {
+  let id: UInt64
+  let seq: UInt64
+  let time: Date?
+  let network: String
+  let host: String
+  let port: Int
+  let kind: String
+  let policyRevision: UInt64?
+  let policyTargetLabel: String?
+  let policyRuleLabel: String?
+  let policyLabelUnavailable: Bool
+
+  init?(_ raw: [String: Any]) {
+    guard let seq = PolicyLiveSnapshot.strictUInt64(raw["seq"]) else { return nil }
+    let key = PolicyLiveSnapshot.strictUInt64(raw["key"]) ?? seq
+    self.id = key
+    self.seq = seq
+    if let ms = (raw["time"] as? NSNumber)?.doubleValue, ms > 0 {
+      self.time = Date(timeIntervalSince1970: ms / 1000)
+    } else {
+      self.time = nil
+    }
+    self.network = (raw["network"] as? String ?? "").uppercased()
+    self.host = raw["host"] as? String ?? ""
+    self.port = (raw["port"] as? NSNumber)?.intValue ?? 0
+    self.kind = raw["kind"] as? String ?? ""
+    self.policyRevision = PolicyLiveSnapshot.strictUInt64(raw["policyRevision"])
+    self.policyLabelUnavailable = raw["policyLabelUnavailable"] as? Bool == true
+    // Strictly honor dispatch-time unavailability; never reconstruct from a newer catalog.
+    if self.policyLabelUnavailable {
+      self.policyTargetLabel = nil
+      self.policyRuleLabel = nil
+    } else {
+      self.policyTargetLabel = raw["policyTargetLabel"] as? String
+      self.policyRuleLabel = raw["policyRuleLabel"] as? String
+    }
+  }
+
+  var destinationText: String {
+    if host.isEmpty { return port > 0 ? ":\(port)" : String(localized: "Connection") }
+    return port > 0 ? "\(host):\(port)" : host
+  }
+
+  var exitLabel: String {
+    if policyLabelUnavailable { return String(localized: "Unavailable") }
+    if let label = policyTargetLabel, !label.isEmpty { return label }
+    switch kind {
+    case "block": return RoutingWords.action(.block)
+    case "direct": return RoutingWords.action(.direct)
+    case "proxy": return RoutingWords.action(.proxy)
+    case "dns": return "DNS"
+    default: return String(localized: "Unavailable")
+    }
+  }
+
+  var exitColors: (background: Color, foreground: Color) {
+    if policyLabelUnavailable { return RoutingColors.caution }
+    if let label = policyTargetLabel, !label.isEmpty { return RoutingColors.tag(.proxy) }
+    switch kind {
+    case "block": return RoutingColors.tag(.block)
+    case "direct": return RoutingColors.tag(.direct)
+    case "proxy": return RoutingColors.tag(.proxy)
+    default: return (background: AppPalette.field, foreground: AppPalette.secondary)
+    }
+  }
+}
+
+/// On-device view of recent routed connection exits; never included in Share sheets or exported diagnostics.
+struct RecentConnectionsView: View {
+  @Environment(IOSAppModel.self) private var model
+  @State private var epoch: Int64 = 0
+  @State private var after: UInt64 = 0
+  @State private var rows: [RecentConnectionRow] = []
+
+  var body: some View {
+    AppList {
+      if !model.vpn.connected {
+        Section {
+          Text("Shown while the VPN is connected.").foregroundStyle(AppPalette.secondary)
+        }
+      } else if rows.isEmpty {
+        Section {
+          Text("No recent connections yet.").foregroundStyle(AppPalette.secondary)
+        }
+      } else {
+        Section {
+          ForEach(rows.reversed()) { row in
+            VStack(alignment: .leading, spacing: 4) {
+              HStack(spacing: 8) {
+                Text(row.destinationText).font(.footnote.monospaced()).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 4)
+                RoutingPill(text: row.exitLabel, colors: row.exitColors)
+              }
+              HStack(spacing: 6) {
+                if !row.network.isEmpty { Text(row.network) }
+                if let rule = row.policyRuleLabel, !rule.isEmpty { Text(rule) }
+                if let time = row.time { Text(time.formatted(date: .omitted, time: .standard)) }
+              }
+              .font(.caption2).foregroundStyle(AppPalette.secondary)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("support.connection.\(row.id)")
+          }
+        } header: { Text("Newest first") } footer: {
+          Text("Historical exits keep the server and group names from when each connection started and are never exported.")
+        }
+      }
+    }
+    .navigationTitle("Recent connections").navigationBarTitleDisplayMode(.inline)
+    .task(id: model.vpn.connected) {
+      guard model.vpn.connected else { epoch = 0; after = 0; rows = []; return }
+      while !Task.isCancelled && model.vpn.connected {
+        await refresh()
+        try? await Task.sleep(for: .seconds(1))
+      }
+    }
+  }
+
+  private func refresh() async {
+    guard let reply = try? await model.readConnections(epoch: epoch, after: after) else { return }
+    let nextEpoch = (reply["epoch"] as? NSNumber)?.int64Value ?? 0
+    if nextEpoch != epoch {
+      epoch = nextEpoch
+      after = 0
+      rows = []
+    }
+    let nextSeq = PolicyLiveSnapshot.strictUInt64(reply["seq"]) ?? after
+    let incoming = (reply["connections"] as? [[String: Any]] ?? []).compactMap(RecentConnectionRow.init)
+    if !incoming.isEmpty {
+      var byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+      for row in incoming { byID[row.id] = row }
+      rows = Array(byID.values.sorted { $0.seq < $1.seq }.suffix(500))
+    }
+    after = max(after, nextSeq)
   }
 }
 

@@ -283,13 +283,19 @@ struct DirectSource: Equatable, Sendable {
 /// it, so the answer is not known; a source this version does not know is left out.
 struct DirectSourcesData: Decodable, Sendable {
   let sources: [DirectSource]
+  let policyVersion: Int?
   private struct Item: Decodable { let id: String; let certainty: DirectSource.Certainty }
-  private enum Keys: CodingKey { case schemaVersion, sources }
+  private enum Keys: CodingKey { case schemaVersion, policyVersion, sources }
+  init(sources: [DirectSource], policyVersion: Int? = nil) {
+    self.sources = sources
+    self.policyVersion = policyVersion
+  }
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: Keys.self)
     guard try container.decode(Int.self, forKey: .schemaVersion) == 1 else {
       throw DecodingError.dataCorruptedError(forKey: .schemaVersion, in: container, debugDescription: "unsupported schemaVersion")
     }
+    policyVersion = try container.decodeIfPresent(Int.self, forKey: .policyVersion)
     sources = try container.decode([Item].self, forKey: .sources).compactMap { item in
       DirectSource.ID(rawValue: item.id).map { DirectSource(id: $0, certainty: item.certainty) }
     }
@@ -355,6 +361,8 @@ enum RoutingExplain {
     case invalidRouting
     /// `routingEntries` of a rule that names no list.
     case notAList
+    /// Domain crate or payload reported an unsupported policy explain version.
+    case unsupportedVersion
     case failed
   }
 
@@ -371,6 +379,7 @@ enum RoutingExplain {
     }
     guard let data = reply.data else { throw Failure.failed }
     guard reply.status == ELARNI_STATUS_OK else {
+      if reply.status == ELARNI_STATUS_UNSUPPORTED_VERSION { throw Failure.unsupportedVersion }
       guard reply.status == ELARNI_STATUS_PARSE_ERROR else { throw Failure.failed }
       switch reply.jsonObject()?["code"] as? String {
       case "invalidRouting": throw Failure.invalidRouting
@@ -381,17 +390,42 @@ enum RoutingExplain {
     return data
   }
 
-  static func decode<Value: Decodable>(_ data: Data, as type: Value.Type = Value.self) throws -> Value {
-    do { return try JSONDecoder().decode(Value.self, from: data) } catch { throw Failure.failed }
+  /// Policy-aware Rust domain explain request routed through `RoutingDomainDecoder`.
+  nonisolated static func policyRequest(_ operation: String, payload: [String: Any]) throws -> Data {
+    let reply: (status: ElarniStatus, response: [String: Any]?)
+    do { reply = try RoutingDomainDecoder.requestStatus(operation, payload: payload) }
+    catch { throw Failure.failed }
+    guard reply.status == ELARNI_STATUS_OK, let response = reply.response,
+          JSONSerialization.isValidJSONObject(response),
+          let data = try? JSONSerialization.data(withJSONObject: response) else {
+      if reply.status == ELARNI_STATUS_UNSUPPORTED_VERSION { throw Failure.unsupportedVersion }
+      if reply.status == ELARNI_STATUS_PARSE_ERROR, reply.response?["code"] as? String == "invalidRouting" {
+        throw Failure.invalidRouting
+      }
+      throw Failure.failed
+    }
+    return data
   }
 
-  private static func perform<Value: Decodable & Sendable>(_ operation: String, _ payload: [String: Any], as type: Value.Type) async throws -> Value {
+  static func decode<Value: Decodable>(_ data: Data, as type: Value.Type = Value.self) throws -> Value {
+    do { return try JSONDecoder().decode(Value.self, from: data) }
+    catch let failure as Failure { throw failure }
+    catch { throw Failure.failed }
+  }
+
+  private static func perform<Value: Decodable & Sendable>(
+    _ operation: String,
+    _ payload: [String: Any],
+    as type: Value.Type,
+    policy: Bool = false
+  ) async throws -> Value {
     let body = try JSONSerialization.data(withJSONObject: payload)
     let value: Value = try await withCheckedThrowingContinuation { continuation in
       queue.async {
         continuation.resume(with: Result {
           guard let payload = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { throw Failure.failed }
-          return try decode(request(operation, payload: payload), as: Value.self)
+          let data = policy ? try policyRequest(operation, payload: payload) : try request(operation, payload: payload)
+          return try decode(data, as: Value.self)
         })
       }
     }
@@ -402,6 +436,16 @@ enum RoutingExplain {
   static func overview(profile: String, files: RoutingFiles, serverCarriesUdp: Bool) async throws -> RoutingOverviewData {
     try await perform("routingOverview", ["profile": profile, "files": files.payload, "serverCarriesUdp": serverCarriesUdp],
       as: RoutingOverviewData.self)
+  }
+
+  /// Policy-aware v2 `routingOverview` (`policyVersion: 1`, secret-free).
+  static func policyOverview(_ payload: [String: Any]) async throws -> PolicyOverviewData {
+    try await perform("routingOverview", payload, as: PolicyOverviewData.self, policy: true)
+  }
+
+  /// Policy-aware v2 `routingCheck` (`policyVersion: 1`, secret-free).
+  static func policyCheck(_ payload: [String: Any]) async throws -> PolicyCheckData {
+    try await perform("routingCheck", payload, as: PolicyCheckData.self, policy: true)
   }
 
   /// `directSources` of a compile payload with its `files`; fails when the domain refuses the compile.
@@ -443,16 +487,47 @@ enum RoutingOverviewState: Equatable {
   var data: RoutingOverviewData? { if case .ready(let data) = self { data } else { nil } }
 }
 
+/// The v2 policy-aware overview of a profile, as the Routing page renders it.
+enum PolicyOverviewState: Equatable {
+  case loading
+  case ready(PolicyOverviewData)
+  case invalid
+  case unsupportedVersion
+  case failed
+  var data: PolicyOverviewData? { if case .ready(let data) = self { data } else { nil } }
+}
+
 /// What the page has asked the crate, kept while the app runs so going back to a profile or retyping a check does
 /// not read its lists again. Keys hold the profile text and the files' paths, which change with every download.
 @MainActor @Observable
 final class RoutingExplainCache {
   struct OverviewKey: Hashable { let profile: String; let files: RoutingFiles; let udp: Bool }
+  /// Lightweight scalar identity for cached v2 policy overviews; computed without building FFI payloads
+  /// or reading Keychain during SwiftUI body evaluation.
+  struct PolicyKey: Hashable {
+    let profileID: String
+    let profileJSON: String
+    let files: RoutingFiles
+    let isViewedOnly: Bool
+    let catalogRevision: Int
+    let coordinatedRevision: UInt64
+    let selectedID: String?
+    let serverCarriesUdp: Bool
+    let serverRouting: Bool
+    let systemDNSUnavailable: Bool
+    let liveSession: String?
+    let liveRevision: UInt64?
+    let livePolicySequence: UInt64?
+    let liveUnknown: Bool
+    let usingPreviousConfig: Bool
+  }
   private(set) var overviews: [OverviewKey: RoutingOverviewState] = [:]
+  private(set) var policyOverviews: [PolicyKey: PolicyOverviewState] = [:]
   /// Rule counts by profile text, for the picker; nil for a profile the crate refuses.
   private(set) var counts: [String: Int?] = [:]
 
   func overview(_ key: OverviewKey) -> RoutingOverviewState? { overviews[key] }
+  func policyOverview(_ key: PolicyKey) -> PolicyOverviewState? { policyOverviews[key] }
 
   func load(_ key: OverviewKey) async {
     if let known = overviews[key], known != .failed { return }
@@ -467,6 +542,22 @@ final class RoutingExplainCache {
     overviews[key] = state
     if case .ready(let data) = state { counts[key.profile] = data.ruleCount }
     if state == .invalid { counts[key.profile] = .some(nil) }
+  }
+
+  func loadPolicy(_ key: PolicyKey, profileJSON: String, payload: () -> [String: Any]) async {
+    if let known = policyOverviews[key], known != .failed { return }
+    policyOverviews[key] = .loading
+    let builtPayload = payload()
+    let state: PolicyOverviewState
+    do { state = .ready(try await RoutingExplain.policyOverview(builtPayload)) }
+    catch RoutingExplain.Failure.invalidRouting { state = .invalid }
+    catch RoutingExplain.Failure.unsupportedVersion { state = .unsupportedVersion }
+    catch is CancellationError { policyOverviews[key] = nil; return }
+    catch { state = .failed }
+    if policyOverviews.count > 24 { policyOverviews = policyOverviews.filter { $0.key == key || $0.value == .loading } }
+    policyOverviews[key] = state
+    if case .ready(let data) = state { counts[profileJSON] = data.ruleCount }
+    if state == .invalid { counts[profileJSON] = .some(nil) }
   }
 
   /// The picker's rule counts; without files, so no list is read.
@@ -654,8 +745,18 @@ struct RuleChip: Identifiable, Equatable {
   let name: String
   let detail: String?
   let overlap: OverlapView?
-  var id: String { rule }
+  let policyOverlap: PolicyOverlapView?
+  let field: String
+  let normalized: String
+  init(rule: String, name: String, detail: String?, overlap: OverlapView?,
+       policyOverlap: PolicyOverlapView? = nil, field: String = "sites", normalized: String? = nil) {
+    self.rule = rule; self.name = name; self.detail = detail
+    self.overlap = overlap; self.policyOverlap = policyOverlap
+    self.field = field; self.normalized = normalized ?? rule
+  }
+  var id: String { "\(field):\(rule)" }
   var text: String { detail.map { "\(name) · \($0)" } ?? name }
+  var hasOverlap: Bool { overlap != nil || policyOverlap != nil }
 }
 
 enum RuleChips {
@@ -764,5 +865,604 @@ enum RoutingCheckOutcome: Equatable {
     }
     return overview.managed.first { RoutingWords.managedList($0.url).lowercased().contains(query) }
       .map { RuleHit(action: $0.action, rule: $0.url) }
+  }
+}
+
+// MARK: - Policy v2 Explain DTOs (`policyVersion: 1`, Plan §3.5)
+
+enum PolicyExplainGroupState: String, Decodable, Equatable, Sendable { case inactive, checking, ready, degraded, blocked }
+enum PolicyExplainMemberState: String, Decodable, Equatable, Sendable { case available, active, unavailable }
+
+enum PolicyExplainRuleOrigin: Decodable, Equatable, Sendable {
+  case builtin(action: RuleAction, index: Int)
+  case custom(index: Int)
+  case managed(sourceId: String, url: String?, index: Int)
+  case fallback
+  private enum Keys: String, CodingKey { case kind, action, index, sourceId, url }
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: Keys.self)
+    switch try c.decode(String.self, forKey: .kind) {
+    case "builtin": self = .builtin(action: try c.decode(RuleAction.self, forKey: .action), index: try c.decode(Int.self, forKey: .index))
+    case "custom": self = .custom(index: try c.decode(Int.self, forKey: .index))
+    case "managed": self = .managed(sourceId: try c.decode(String.self, forKey: .sourceId), url: try c.decodeIfPresent(String.self, forKey: .url), index: try c.decode(Int.self, forKey: .index))
+    case "fallback": self = .fallback
+    case let other: throw DecodingError.dataCorruptedError(forKey: .kind, in: c, debugDescription: "unknown origin: \(other)")
+    }
+  }
+}
+
+struct PolicyExplainGroupMember: Decodable, Equatable, Sendable {
+  let memberId: String?; let slot: Int?; let server: PolicyServerRef?
+  let label: String?; let sourceLabel: String?
+  let state: PolicyExplainMemberState?; let reason: String?
+  let latencyMs: Int64?; let sampleAgeMs: Int64?
+}
+
+indirect enum PolicyExplainTarget: Decodable, Equatable, Sendable {
+  case block
+  case direct
+  case proxy(defaultProxyKind: String, label: String?, sourceLabel: String?)
+  case server(slot: Int?, server: PolicyServerRef?, label: String?, sourceLabel: String?, available: Bool, blocked: Bool, reason: String?)
+  case group(slot: Int?, groupId: String?, name: String?, strategy: PolicyGroupStrategy?, state: PolicyExplainGroupState,
+             blocked: Bool, reason: String?, generation: UInt64?, activeMember: PolicyExplainGroupMember?,
+             intendedMember: PolicyExplainGroupMember?, members: [PolicyExplainGroupMember], memberCount: Int?)
+  case unavailable(reason: String, blocked: Bool)
+
+  private enum Keys: String, CodingKey {
+    case kind, defaultProxyKind, label, sourceLabel, slot, server, available, blocked, reason
+    case groupId, name, strategy, state, generation, activeMember, intendedMember, members, memberCount
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: Keys.self)
+    switch try c.decode(String.self, forKey: .kind) {
+    case "block": self = .block
+    case "direct": self = .direct
+    case "proxy":
+      self = .proxy(defaultProxyKind: try c.decodeIfPresent(String.self, forKey: .defaultProxyKind) ?? "node",
+                    label: try c.decodeIfPresent(String.self, forKey: .label),
+                    sourceLabel: try c.decodeIfPresent(String.self, forKey: .sourceLabel))
+    case "server":
+      self = .server(slot: try c.decodeIfPresent(Int.self, forKey: .slot),
+                     server: try c.decodeIfPresent(PolicyServerRef.self, forKey: .server),
+                     label: try c.decodeIfPresent(String.self, forKey: .label),
+                     sourceLabel: try c.decodeIfPresent(String.self, forKey: .sourceLabel),
+                     available: try c.decode(Bool.self, forKey: .available),
+                     blocked: try c.decode(Bool.self, forKey: .blocked),
+                     reason: try c.decodeIfPresent(String.self, forKey: .reason))
+    case "group":
+      self = .group(slot: try c.decodeIfPresent(Int.self, forKey: .slot),
+                    groupId: try c.decodeIfPresent(String.self, forKey: .groupId),
+                    name: try c.decodeIfPresent(String.self, forKey: .name),
+                    strategy: try c.decodeIfPresent(PolicyGroupStrategy.self, forKey: .strategy),
+                    state: try c.decode(PolicyExplainGroupState.self, forKey: .state),
+                    blocked: try c.decode(Bool.self, forKey: .blocked),
+                    reason: try c.decodeIfPresent(String.self, forKey: .reason),
+                    generation: try c.decodeIfPresent(UInt64.self, forKey: .generation),
+                    activeMember: try c.decodeIfPresent(PolicyExplainGroupMember.self, forKey: .activeMember),
+                    intendedMember: try c.decodeIfPresent(PolicyExplainGroupMember.self, forKey: .intendedMember),
+                    members: try c.decodeIfPresent([PolicyExplainGroupMember].self, forKey: .members) ?? [],
+                    memberCount: try c.decodeIfPresent(Int.self, forKey: .memberCount))
+    case "unavailable":
+      self = .unavailable(reason: try c.decode(String.self, forKey: .reason), blocked: try c.decode(Bool.self, forKey: .blocked))
+    case let other:
+      throw DecodingError.dataCorruptedError(forKey: .kind, in: c, debugDescription: "unknown target: \(other)")
+    }
+  }
+
+  var isBlocked: Bool {
+    switch self {
+    case .block, .unavailable: true
+    case .server(_, _, _, _, _, let blocked, _), .group(_, _, _, _, _, let blocked, _, _, _, _, _, _): blocked
+    case .direct, .proxy: false
+    }
+  }
+  var blockedReason: String? {
+    switch self {
+    case .unavailable(let r, _): r
+    case .server(_, _, _, _, _, true, let r), .group(_, _, _, _, _, true, let r, _, _, _, _, _): r
+    default: nil
+    }
+  }
+  var ruleAction: RuleAction? {
+    switch self { case .block: .block; case .direct: .direct; case .proxy: .proxy; default: nil }
+  }
+}
+
+enum PolicyExplainChoice: Decodable, Equatable, Sendable {
+  case block, direct
+  case proxy(defaultProxyKind: String, label: String?, sourceLabel: String?)
+  case server(label: String?, sourceLabel: String?)
+  case groupMember(groupId: String?, groupName: String?, member: PolicyExplainGroupMember)
+  case blocked(reason: String?, groupId: String?, groupName: String?)
+  private enum Keys: String, CodingKey { case kind, defaultProxyKind, label, sourceLabel, groupId, groupName, member, reason }
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: Keys.self)
+    switch try c.decode(String.self, forKey: .kind) {
+    case "block": self = .block
+    case "direct": self = .direct
+    case "proxy": self = .proxy(defaultProxyKind: try c.decodeIfPresent(String.self, forKey: .defaultProxyKind) ?? "node",
+                                label: try c.decodeIfPresent(String.self, forKey: .label),
+                                sourceLabel: try c.decodeIfPresent(String.self, forKey: .sourceLabel))
+    case "server": self = .server(label: try c.decodeIfPresent(String.self, forKey: .label), sourceLabel: try c.decodeIfPresent(String.self, forKey: .sourceLabel))
+    case "groupMember": self = .groupMember(groupId: try c.decodeIfPresent(String.self, forKey: .groupId),
+                                            groupName: try c.decodeIfPresent(String.self, forKey: .groupName),
+                                            member: try c.decode(PolicyExplainGroupMember.self, forKey: .member))
+    case "blocked": self = .blocked(reason: try c.decodeIfPresent(String.self, forKey: .reason),
+                                    groupId: try c.decodeIfPresent(String.self, forKey: .groupId),
+                                    groupName: try c.decodeIfPresent(String.self, forKey: .groupName))
+    case let other: throw DecodingError.dataCorruptedError(forKey: .kind, in: c, debugDescription: "unknown choice: \(other)")
+    }
+  }
+}
+
+struct PolicyListView: Decodable, Equatable, Sendable { let kind: RuleListKind; let code: String; let state: String; let count: Int? }
+
+struct PolicyMatcherView: Decodable, Equatable, Sendable {
+  let text: String; let normalized: String; let field: String; let label: RuleLabel
+  let list: PolicyListView?; let inverted: Bool; let plain: Bool
+  var legacyView: RuleView {
+    RuleView(text: text, field: field, label: label,
+             list: list.map { RuleListView(kind: $0.kind, code: $0.code, count: $0.count) }, inverted: inverted, plain: plain)
+  }
+}
+
+struct PolicyRuleOverview: Decodable, Equatable, Sendable, Identifiable {
+  let id: String; let origin: PolicyExplainRuleOrigin; let target: PolicyExplainTarget
+  let matchers: [PolicyMatcherView]; let matcherCount: Int; let managedStatus: String?
+}
+
+struct PolicyOverlapExampleView: Decodable, Equatable, Sendable {
+  let item: String; let ruleId: String; let origin: PolicyExplainRuleOrigin
+  let target: PolicyExplainTarget; let matcher: String; let normalizedMatcher: String
+}
+
+struct PolicyOverlapView: Decodable, Equatable, Sendable {
+  let ruleId: String; let origin: PolicyExplainRuleOrigin; let target: PolicyExplainTarget
+  let field: String; let matcher: String; let normalizedMatcher: String
+  let kind: String; let identicalMatcher: Bool; let sites: Bool
+  let taken: Int; let whole: Int; let checked: Int; let complete: Bool; let never: Bool
+  let examples: [PolicyOverlapExampleView]
+}
+
+struct PolicyExplainDiagnostic: Decodable, Equatable, Sendable {
+  let code: String; let ruleId: String?; let groupId: String?; let sourceId: String?; let domain: String?
+}
+struct PolicyDnsWarningView: Decodable, Equatable, Sendable { let code: String; let domain: String; let ruleId: String }
+struct PolicyResolverView: Decodable, Equatable, Sendable {
+  let type: String; let address: String; let host: String; let route: PolicyExplainTarget?
+  let forced: Bool; let answers: String; let sites: [PolicyMatcherView]; let lists: [String]
+}
+
+struct PolicyDnsOverview: Decodable, Equatable, Sendable {
+  let resolvers: [PolicyResolverView]; let system: DNSSystemView?
+  let systemSuppressed: [PolicyDnsWarningView]; let systemDisabledByStrict: Bool
+  let hosts: [HostView]; let fakeDns: Bool; let preliminaryLookupPossible: Bool
+  private enum CodingKeys: String, CodingKey { case resolvers, system, systemSuppressed, systemDisabledByStrict, hosts, fakeDns, preliminaryLookupPossible }
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    resolvers = try c.decode([PolicyResolverView].self, forKey: .resolvers)
+    system = try c.decodeIfPresent(DNSSystemView.self, forKey: .system)
+    systemSuppressed = try c.decodeIfPresent([PolicyDnsWarningView].self, forKey: .systemSuppressed) ?? []
+    systemDisabledByStrict = try c.decodeIfPresent(Bool.self, forKey: .systemDisabledByStrict) ?? false
+    hosts = try c.decodeIfPresent([HostView].self, forKey: .hosts) ?? []
+    fakeDns = try c.decode(Bool.self, forKey: .fakeDns)
+    preliminaryLookupPossible = try c.decodeIfPresent(Bool.self, forKey: .preliminaryLookupPossible) ?? false
+  }
+}
+
+struct PolicyRuntimeOverviewMeta: Decodable, Equatable, Sendable {
+  let revision: UInt64?; let policySequence: UInt64?; let routeGeneration: UInt64?; let usingPreviousConfig: Bool
+}
+
+struct PolicyOverviewData: Decodable, Equatable, Sendable {
+  let policyVersion: Int; let rules: [PolicyRuleOverview]; let fallback: PolicyExplainTarget
+  let domainStrategy: String; let networkNote: String?; let dns: PolicyDnsOverview
+  let overlaps: [PolicyOverlapView]; let overlapsComplete: Bool
+  let warnings: [PolicyExplainDiagnostic]; let runtime: PolicyRuntimeOverviewMeta?; let cacheKey: String
+  private enum CodingKeys: String, CodingKey {
+    case policyVersion, rules, fallback, domainStrategy, networkNote, dns, overlaps, overlapsComplete, warnings, runtime, cacheKey
+  }
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let version = try c.decode(Int.self, forKey: .policyVersion)
+    guard version == 1 else { throw RoutingExplain.Failure.unsupportedVersion }
+    policyVersion = version; rules = try c.decode([PolicyRuleOverview].self, forKey: .rules)
+    fallback = try c.decode(PolicyExplainTarget.self, forKey: .fallback)
+    domainStrategy = try c.decode(String.self, forKey: .domainStrategy)
+    networkNote = try c.decodeIfPresent(String.self, forKey: .networkNote)
+    dns = try c.decode(PolicyDnsOverview.self, forKey: .dns)
+    overlaps = try c.decodeIfPresent([PolicyOverlapView].self, forKey: .overlaps) ?? []
+    overlapsComplete = try c.decodeIfPresent(Bool.self, forKey: .overlapsComplete) ?? false
+    warnings = try c.decodeIfPresent([PolicyExplainDiagnostic].self, forKey: .warnings) ?? []
+    runtime = try c.decodeIfPresent(PolicyRuntimeOverviewMeta.self, forKey: .runtime)
+    cacheKey = try c.decode(String.self, forKey: .cacheKey)
+  }
+  var ruleCount: Int { rules.reduce(0) { sum, r in if case .managed = r.origin { sum + 1 } else { sum + r.matcherCount } } }
+  func overlap(ruleID: String, field: String, normalized: String) -> PolicyOverlapView? {
+    overlaps.first { $0.ruleId == ruleID && $0.field == field && $0.normalizedMatcher == normalized }
+  }
+}
+
+struct PolicyRuleHit: Decodable, Equatable, Sendable {
+  let ruleId: String; let origin: PolicyExplainRuleOrigin; let target: PolicyExplainTarget
+  let field: String; let matcher: String; let normalizedMatcher: String
+}
+struct PolicyAlternateHit: Decodable, Equatable, Sendable {
+  let ruleId: String; let origin: PolicyExplainRuleOrigin; let target: PolicyExplainTarget
+  let field: String; let matcher: String; let normalizedMatcher: String; let kind: String; let identicalMatcher: Bool
+}
+struct PolicyUncheckedEntry: Decodable, Equatable, Sendable {
+  let ruleId: String; let origin: PolicyExplainRuleOrigin; let target: PolicyExplainTarget; let matcher: String; let reason: String
+}
+
+struct PolicyDnsCheckView: Decodable, Equatable, Sendable {
+  let fixed: HostView?; let system: String?; let systemSuppressed: Bool; let systemSuppressedByRuleId: String?
+  let systemDisabledByStrict: Bool; let fake: Bool; let resolvers: [Int]; let path: String
+  let preliminaryLookup: Bool; let pinnedTarget: PolicyExplainTarget?; let uncertain: Bool; let warnings: [PolicyExplainDiagnostic]
+  private enum CodingKeys: String, CodingKey {
+    case fixed, system, systemSuppressed, systemSuppressedByRuleId, systemDisabledByStrict
+    case fake, resolvers, path, preliminaryLookup, pinnedTarget, uncertain, warnings
+  }
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    fixed = try c.decodeIfPresent(HostView.self, forKey: .fixed)
+    system = try c.decodeIfPresent(String.self, forKey: .system)
+    systemSuppressed = try c.decodeIfPresent(Bool.self, forKey: .systemSuppressed) ?? false
+    systemSuppressedByRuleId = try c.decodeIfPresent(String.self, forKey: .systemSuppressedByRuleId)
+    systemDisabledByStrict = try c.decodeIfPresent(Bool.self, forKey: .systemDisabledByStrict) ?? false
+    fake = try c.decodeIfPresent(Bool.self, forKey: .fake) ?? false
+    resolvers = try c.decodeIfPresent([Int].self, forKey: .resolvers) ?? []
+    path = try c.decode(String.self, forKey: .path)
+    preliminaryLookup = try c.decodeIfPresent(Bool.self, forKey: .preliminaryLookup) ?? false
+    pinnedTarget = try c.decodeIfPresent(PolicyExplainTarget.self, forKey: .pinnedTarget)
+    uncertain = try c.decodeIfPresent(Bool.self, forKey: .uncertain) ?? false
+    warnings = try c.decodeIfPresent([PolicyExplainDiagnostic].self, forKey: .warnings) ?? []
+  }
+}
+
+struct PolicyCheckDecision: Decodable, Equatable, Sendable {
+  let target: PolicyExplainTarget; let blocked: Bool; let blockedReason: String?
+  let origin: PolicyExplainRuleOrigin; let actualChoice: PolicyExplainChoice?
+  let intendedChoice: PolicyExplainChoice?; let possibleChoices: [PolicyExplainChoice]
+  private enum CodingKeys: String, CodingKey { case target, blocked, blockedReason, origin, actualChoice, intendedChoice, possibleChoices }
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    target = try c.decode(PolicyExplainTarget.self, forKey: .target)
+    blocked = try c.decode(Bool.self, forKey: .blocked)
+    blockedReason = try c.decodeIfPresent(String.self, forKey: .blockedReason)
+    origin = try c.decode(PolicyExplainRuleOrigin.self, forKey: .origin)
+    actualChoice = try c.decodeIfPresent(PolicyExplainChoice.self, forKey: .actualChoice)
+    intendedChoice = try c.decodeIfPresent(PolicyExplainChoice.self, forKey: .intendedChoice)
+    possibleChoices = try c.decodeIfPresent([PolicyExplainChoice].self, forKey: .possibleChoices) ?? []
+  }
+}
+
+struct PolicyCheckData: Decodable, Equatable, Sendable {
+  let policyVersion: Int; let target: RoutingCheckData.Target?; let outsideVpn: Bool
+  let decision: PolicyCheckDecision?; let hit: PolicyRuleHit?; let alsoMatch: [PolicyAlternateHit]
+  let unchecked: [PolicyUncheckedEntry]; let note: String?; let uncertain: Bool
+  let uncertaintyReasons: [String]; let dns: PolicyDnsCheckView?
+  let runtime: PolicyRuntimeOverviewMeta?; let cacheKey: String
+  private enum CodingKeys: String, CodingKey {
+    case policyVersion, target, outsideVpn, decision, hit, alsoMatch, unchecked, note, uncertain, uncertaintyReasons, dns, runtime, cacheKey
+  }
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let version = try c.decode(Int.self, forKey: .policyVersion)
+    guard version == 1 else { throw RoutingExplain.Failure.unsupportedVersion }
+    policyVersion = version
+    target = try c.decodeIfPresent(RoutingCheckData.Target.self, forKey: .target)
+    outsideVpn = try c.decode(Bool.self, forKey: .outsideVpn)
+    decision = try c.decodeIfPresent(PolicyCheckDecision.self, forKey: .decision)
+    hit = try c.decodeIfPresent(PolicyRuleHit.self, forKey: .hit)
+    alsoMatch = try c.decodeIfPresent([PolicyAlternateHit].self, forKey: .alsoMatch) ?? []
+    unchecked = try c.decodeIfPresent([PolicyUncheckedEntry].self, forKey: .unchecked) ?? []
+    note = try c.decodeIfPresent(String.self, forKey: .note)
+    uncertain = try c.decodeIfPresent(Bool.self, forKey: .uncertain) ?? false
+    uncertaintyReasons = try c.decodeIfPresent([String].self, forKey: .uncertaintyReasons) ?? []
+    dns = try c.decodeIfPresent(PolicyDnsCheckView.self, forKey: .dns)
+    runtime = try c.decodeIfPresent(PolicyRuntimeOverviewMeta.self, forKey: .runtime)
+    cacheKey = try c.decode(String.self, forKey: .cacheKey)
+  }
+}
+
+/// Checked site/address/word result backed by Rust `PolicyCheckData` (no Swift matcher).
+enum PolicyCheckOutcome: Equatable {
+  case named(PolicyRuleHit)
+  case nothingNamed(String)
+  case site(PolicyCheckData)
+
+  var step: Int? {
+    switch self {
+    case .named: 2
+    case .nothingNamed: nil
+    case .site(let check): check.target == nil ? nil : check.outsideVpn ? 1 : check.hit == nil ? 3 : 2
+    }
+  }
+  var markedHit: PolicyRuleHit? {
+    switch self { case .named(let h): h; case .site(let c): c.hit; case .nothingNamed: nil }
+  }
+  /// Display-label search for a single word (not a site/IP) over Rust-resolved rules.
+  static func namedRule(_ word: String, in overview: PolicyOverviewData) -> PolicyRuleHit? {
+    let query = word.lowercased()
+    let prefix = try! NSRegularExpression(pattern: "^(geosite|geoip|domain|full|keyword|regexp|ext:[^:]*):", options: .caseInsensitive)
+    for rule in overview.rules {
+      if case .managed(_, let url, _) = rule.origin {
+        if let url, RoutingWords.managedList(url).lowercased().contains(query) {
+          return PolicyRuleHit(ruleId: rule.id, origin: rule.origin, target: rule.target, field: "sites", matcher: url, normalizedMatcher: url)
+        }
+        continue
+      }
+      for matcher in rule.matchers where !matcher.inverted {
+        let range = NSRange(matcher.text.startIndex..., in: matcher.text)
+        let value = prefix.stringByReplacingMatches(in: matcher.text, range: range, withTemplate: "")
+        if value.lowercased().contains(query) || RoutingWords.name(matcher.legacyView).lowercased().contains(query) {
+          return PolicyRuleHit(ruleId: rule.id, origin: rule.origin, target: rule.target,
+                               field: matcher.field, matcher: matcher.text, normalizedMatcher: matcher.normalized)
+        }
+      }
+    }
+    return nil
+  }
+}
+
+extension RuleChips {
+  static func policyChips(_ rule: PolicyRuleOverview, overview: PolicyOverviewData) -> [RuleChip] {
+    if case .managed(_, let url, _) = rule.origin {
+      let label = RoutingWords.managedList(url ?? rule.id)
+      let detail: String? = switch rule.managedStatus {
+      case "missing": String(localized: "Not downloaded")
+      case "empty": String(localized: "Empty")
+      case "ready": rule.matcherCount > 0 ? String(localized: "\(rule.matcherCount) sites") : String(localized: "Empty")
+      default: nil
+      }
+      return [RuleChip(rule: url ?? rule.id, name: label, detail: detail, overlap: nil,
+                       policyOverlap: nil, field: "sites", normalized: url ?? rule.id)]
+    }
+    var named: [RuleChip] = [], single: [RuleChip] = []
+    for matcher in rule.matchers {
+      let legacy = matcher.legacyView
+      let name = RoutingWords.label(legacy), detail = RoutingWords.size(legacy.list)
+      let policyOverlap = overview.overlap(ruleID: rule.id, field: matcher.field, normalized: matcher.normalized)
+      let chip = RuleChip(rule: matcher.text, name: name, detail: detail, overlap: nil,
+                          policyOverlap: policyOverlap, field: matcher.field, normalized: matcher.normalized)
+      if detail == nil && name == plainPrefix(matcher.text) { single.append(chip) } else { named.append(chip) }
+    }
+    return named + single
+  }
+
+  private static func plainPrefix(_ rule: String) -> String {
+    for prefix in ["domain:", "full:"] where rule.lowercased().hasPrefix(prefix) { return String(rule.dropFirst(prefix.count)) }
+    return rule
+  }
+}
+
+extension IOSTunnelSettings {
+  /// Under Standard kill switch, what `directSources` says leaves outside the VPN; nil for Off/Strict or empty/unknown.
+  func standardDirectWarning(_ sources: [DirectSource]?) -> String? {
+    guard killSwitch == .standard, let sources, !sources.isEmpty else { return nil }
+    let names = sources.map { source in
+      let name = switch source.id {
+      case .rules: String(localized: "routing rules")
+      case .defaultRoute: String(localized: "the default route")
+      case .dns: String(localized: "DNS")
+      case .perApp: String(localized: "per-app rules")
+      case .profileOwn: String(localized: "the provider profile’s own rules")
+      }
+      return source.certainty == .possible ? String(localized: "\(name) (possibly)") : name
+    }
+    return String(localized: "In Standard mode, Direct connections leave outside the VPN. Going Direct now: \(names.joined(separator: ", ")).")
+  }
+
+  /// Unified Direct warning for BOTH Standard and Strict kill-switch modes.
+  func directWarning(_ sources: [DirectSource]?) -> (mode: KillSwitch, text: String)? {
+    if let strict = strictDirectWarning(sources) { return (.strict, strict) }
+    if let standard = standardDirectWarning(sources) { return (.standard, standard) }
+    return nil
+  }
+}
+
+extension RoutingWords {
+  static func targetLabel(_ target: PolicyExplainTarget) -> String {
+    switch target {
+    case .block: return action(.block)
+    case .direct: return action(.direct)
+    case .proxy(let kind, let label, _):
+      if kind == "providerProfile" { return String(localized: "By the server configuration’s rules") }
+      return label.map { "\(String(localized: "Default proxy")) · \($0)" } ?? action(.proxy)
+    case .server(_, _, let label, let source, _, _, _):
+      let base = label ?? String(localized: "Server")
+      return source.map { "\(base) · \($0)" } ?? base
+    case .group(_, _, let name, _, let state, _, _, _, let active, let intended, _, _):
+      let base = name ?? String(localized: "Server group")
+      if (state == .ready || state == .degraded), let member = active?.label { return "\(base) · \(member)" }
+      if state == .inactive, let member = intended?.label { return "\(base) · \(member)" }
+      return base
+    case .unavailable: return String(localized: "Unavailable")
+    }
+  }
+
+  static func choiceLabel(_ choice: PolicyExplainChoice) -> String {
+    switch choice {
+    case .block: return action(.block)
+    case .direct: return action(.direct)
+    case .proxy(let kind, let label, _):
+      return kind == "providerProfile" ? String(localized: "By the server configuration’s rules") : (label ?? String(localized: "Default proxy"))
+    case .server(let label, _): return label ?? String(localized: "Server")
+    case .groupMember(_, let groupName, let member):
+      let memberName = member.label ?? String(localized: "Server")
+      return groupName.map { "\($0) · \(memberName)" } ?? memberName
+    case .blocked(let reason, _, let groupName): return blockedReason(reason, groupName: groupName)
+    }
+  }
+
+  static func groupState(_ state: String) -> String {
+    switch state {
+    case "ready": String(localized: "Ready")
+    case "degraded": String(localized: "Degraded")
+    case "blocked": String(localized: "Blocked")
+    case "checking": String(localized: "Checking")
+    case "inactive": String(localized: "Inactive")
+    default: String(localized: "Unknown")
+    }
+  }
+
+  static func memberState(_ state: String) -> String {
+    switch state {
+    case "active": String(localized: "Active server")
+    case "available": String(localized: "Available")
+    case "unavailable": String(localized: "Unavailable")
+    default: String(localized: "Unknown")
+    }
+  }
+
+  /// Group-level blocked explanation mapping exact Go wire codes (`Vendor/libXray/xray/policy.go`)
+  /// and Rust explain/unavailable codes (`native/elarni-domain/src/routing_explain.rs`).
+  static func blockedReason(_ reason: String?, groupName: String? = nil) -> String {
+    switch reason {
+    case "empty_group", "empty":
+      if let groupName, !groupName.isEmpty { return String(localized: "\(groupName) has no servers. Traffic is blocked.") }
+      return String(localized: "Group has no servers. Traffic is blocked.")
+    case "no_available_members", "noAvailableServers", "allUnavailable":
+      if let groupName, !groupName.isEmpty { return String(localized: "\(groupName) has no available servers. Traffic is blocked.") }
+      return String(localized: "No available servers. Traffic is blocked.")
+    case "all_members_failed":
+      if let groupName, !groupName.isEmpty { return String(localized: "All servers in \(groupName) failed health checks. Traffic is blocked.") }
+      return String(localized: "All servers failed health checks. Traffic is blocked.")
+    case "member_unavailable", "selectedMemberLost", "missingSelection":
+      return String(localized: "Selected server is no longer available. Traffic is blocked.")
+    case "unselected":
+      if let groupName, !groupName.isEmpty { return String(localized: "No server is selected in \(groupName). Traffic is blocked.") }
+      return String(localized: "No server is selected. Traffic is blocked.")
+    case "higher_priority_unavailable":
+      return degradedReason(reason)
+    case "missing": return String(localized: "Server is missing. Traffic is blocked.")
+    case "identityChanged": return String(localized: "Server identity changed and awaits confirmation. Traffic is blocked.")
+    case "unsupportedChain": return String(localized: "Chained server is unsupported as a routing target. Traffic is blocked.")
+    case "excluded": return String(localized: "Server was excluded during restore. Traffic is blocked.")
+    case "unresolved": return String(localized: "Server address could not be resolved. Traffic is blocked.")
+    case "unprepared": return String(localized: "Server is not prepared for this session. Traffic is blocked.")
+    default:
+      if let groupName, !groupName.isEmpty { return String(localized: "\(groupName) is unavailable. Traffic is blocked.") }
+      return String(localized: "Traffic is blocked.")
+    }
+  }
+
+  /// Group-level non-blocked degraded explanation (traffic still flows via a fallback server).
+  static func degradedReason(_ reason: String?) -> String {
+    switch reason {
+    case "higher_priority_unavailable":
+      return String(localized: "Higher-priority server is unavailable; using fallback server.")
+    default:
+      return String(localized: "Using a fallback server.")
+    }
+  }
+
+  /// Individual member failure reason; never implies whole-group traffic is blocked.
+  static func memberReason(_ reason: String) -> String {
+    switch reason {
+    case "unprepared": return String(localized: "Not prepared for this session")
+    case "unavailable": return String(localized: "Unavailable")
+    case "probe": return String(localized: "Health check failed")
+    case "stalled": return String(localized: "Transfer check stalled")
+    case "dial": return String(localized: "Connection failed")
+    case "silent": return String(localized: "No response from server")
+    case "timeout": return String(localized: "Health check timed out")
+    case "cooldown": return String(localized: "Waiting before retrying")
+    case "unresolved": return String(localized: "Address could not be resolved")
+    case "missing": return String(localized: "Server is missing")
+    case "identityChanged": return String(localized: "Server identity changed")
+    case "unsupportedChain": return String(localized: "Chained server is unsupported")
+    case "excluded": return String(localized: "Excluded during restore")
+    default: return String(localized: "Unavailable")
+    }
+  }
+
+  static func sampleAgeText(_ sampleAgeMs: Int64) -> String {
+    let seconds = max(0, sampleAgeMs / 1000)
+    return seconds < 60 ? String(localized: "\(seconds)s ago") : String(localized: "\(seconds / 60)m ago")
+  }
+
+  static func overlapDescription(_ overlap: PolicyOverlapView) -> String {
+    switch overlap.kind {
+    case "identicalTextDifferentTarget": String(localized: "An earlier rule with the same matcher goes to another destination.")
+    case "duplicateSameTarget": String(localized: "Duplicate of an earlier rule with the same destination.")
+    default: overlap.never ? String(localized: "Never applies: an earlier rule takes all of it.") : String(localized: "Earlier rules take some of it.")
+    }
+  }
+
+  static func uncertaintyNotes(_ reasons: [String]) -> [String] {
+    reasons.compactMap { reason in
+      switch reason {
+      case "unreadGeofile": String(localized: "An earlier routing list file is not downloaded yet.")
+      case "externalFile": String(localized: "An earlier external list file cannot be inspected here.")
+      case "missingManagedList": String(localized: "An earlier downloaded domain list is not downloaded yet.")
+      default: nil
+      }
+    }
+  }
+
+  static func policyResolverCaption(_ resolvers: [PolicyResolverView], _ index: Int) -> String? {
+    let resolver = resolvers[index]
+    switch resolver.answers {
+    case "none": return String(localized: "Used for no site: its site list is empty")
+    case "sites":
+      let names = resolver.sites.map { name($0.legacyView) } + resolver.lists.map(managedList)
+      return names.isEmpty ? nil : String(format: String(localized: "routing.dns.for %@", defaultValue: "For %@"), join(names))
+    default:
+      switch resolvers.prefix(index).filter({ $0.answers == "all" }).count {
+      case 0: return nil
+      case 1: return String(localized: "Used when the first fails or takes over 2 s")
+      default: return String(localized: "Used when the ones before fail or take over 2 s")
+      }
+    }
+  }
+
+  /// Surfaces protected DNS egress, pinning, suppression, Strict mode, preliminary lookup, and F6 warnings.
+  static func policyCheckDNS(_ dns: PolicyDnsCheckView, _ view: PolicyDnsOverview?, systemDNSUnavailable: Bool) -> [String] {
+    var lines: [String] = []
+    if let fixed = dns.fixed {
+      lines.append(String(localized: "DNS: \(fixed.address) from the fixed address \(fixed.name); nothing is asked."))
+      return lines
+    }
+    let servers = view?.resolvers ?? []
+    let names = dns.resolvers.map { idx in
+      servers.indices.contains(idx) ? (servers[idx].host.isEmpty ? servers[idx].address : servers[idx].host) : String(localized: "Resolver \(idx + 1)")
+    }.joined(separator: " → ")
+
+    switch dns.path {
+    case "blocked":
+      lines.append(String(localized: "Protected DNS: blocked because the destination has no available server."))
+    case "pinnedToTarget":
+      let exitName = dns.pinnedTarget.map(targetLabel) ?? String(localized: "the selected target")
+      let resolverSuffix = names.isEmpty ? "" : " (\(names))"
+      lines.append(String(localized: "Protected DNS: pinned via \(exitName)\(resolverSuffix)."))
+    case "fakeDns":
+      if let pinned = dns.pinnedTarget {
+        let exitName = targetLabel(pinned)
+        let resolverSuffix = names.isEmpty ? "" : " (\(names))"
+        lines.append(String(localized: "Protected DNS: pinned via \(exitName)\(resolverSuffix)."))
+      } else if !names.isEmpty {
+        lines.append(String(localized: "DNS: \(names)."))
+      }
+    case "preliminaryPrimaryRemote":
+      let resolverSuffix = names.isEmpty ? "" : " (\(names))"
+      lines.append(String(localized: "Protected DNS: preliminary lookup via primary remote resolver\(resolverSuffix) before IP rules."))
+    case "systemThenResolvers":
+      let sys = systemDNSUnavailable ? nil : dns.system
+      if let sys { lines.append(String(localized: "DNS: your network first (\(sys)), then \(names).")) }
+      else if !names.isEmpty { lines.append(String(localized: "DNS: \(names).")) }
+    default:
+      if !names.isEmpty { lines.append(String(localized: "DNS: \(names).")) }
+    }
+    if dns.systemSuppressed { lines.append(String(localized: "System DNS suppressed for this protected domain.")) }
+    else if dns.systemDisabledByStrict { lines.append(String(localized: "System DNS is disabled under Strict kill switch.")) }
+    if dns.fake { lines.append(String(localized: "Apps get a Fake DNS address first.")) }
+    if dns.uncertain { lines.append(String(localized: "A list not read yet may change this.")) }
+    if dns.warnings.contains(where: { $0.code == "policy_dns_conflict" }) {
+      lines.append(String(localized: "DNS conflict: TCP-only target requires a TCP or DoH resolver."))
+    }
+    return lines
   }
 }

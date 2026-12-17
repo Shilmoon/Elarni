@@ -26,6 +26,7 @@ import (
 	"github.com/xtls/xray-core/common/utils"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/policy"
+	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -38,13 +39,18 @@ type Client struct {
 	policyManager policy.Manager
 	header        []*Header
 
-	// Elarni: H2 proxy connections belong to this outbound Client, not a process-wide map, so
-	// credentials and TLS configs are never shared across outbounds or cores.
+	// Elarni: H2 proxy connections belong to this outbound Client, not a process-wide map, and are
+	// partitioned by logical flow owner so owner-scoped reaping never closes another owner's streams.
 	cachedH2Mutex sync.Mutex
-	cachedH2Conns map[net.Destination]h2Conn
+	cachedH2Conns map[h2CacheKey]h2Conn
 	retiredH2     map[*http2.ClientConn]net.Conn
 	stopPathWatch func()
 	closed        bool
+}
+
+type h2CacheKey struct {
+	dest  net.Destination
+	owner routing.FlowOwnerKey
 }
 
 type h2Conn struct {
@@ -114,14 +120,14 @@ func (c *Client) shutdownRetiredH2(cached h2Conn) {
 	}()
 }
 
-func (c *Client) evictH2Conn(dest net.Destination, cc *http2.ClientConn) {
+func (c *Client) evictH2Conn(key h2CacheKey, cc *http2.ClientConn) {
 	c.cachedH2Mutex.Lock()
-	cached, ok := c.cachedH2Conns[dest]
+	cached, ok := c.cachedH2Conns[key]
 	if !ok || cached.h2Conn != cc {
 		c.cachedH2Mutex.Unlock()
 		return
 	}
-	delete(c.cachedH2Conns, dest)
+	delete(c.cachedH2Conns, key)
 	closed := c.closed
 	if !closed {
 		if c.retiredH2 == nil {
@@ -139,7 +145,7 @@ func (c *Client) evictH2Conn(dest net.Destination, cc *http2.ClientConn) {
 	c.shutdownRetiredH2(cached)
 }
 
-func (c *Client) cacheH2Conn(dest net.Destination, rawConn net.Conn, cc *http2.ClientConn) {
+func (c *Client) cacheH2Conn(key h2CacheKey, rawConn net.Conn, cc *http2.ClientConn) {
 	c.cachedH2Mutex.Lock()
 	if c.closed {
 		c.cachedH2Mutex.Unlock()
@@ -154,10 +160,10 @@ func (c *Client) cacheH2Conn(dest net.Destination, rawConn net.Conn, cc *http2.C
 		c.stopPathWatch = internet.OnSocketPathChange(c.retireCachedH2)
 	}
 	if c.cachedH2Conns == nil {
-		c.cachedH2Conns = make(map[net.Destination]h2Conn)
+		c.cachedH2Conns = make(map[h2CacheKey]h2Conn)
 	}
-	prev, hadPrev := c.cachedH2Conns[dest]
-	c.cachedH2Conns[dest] = h2Conn{
+	prev, hadPrev := c.cachedH2Conns[key]
+	c.cachedH2Conns[key] = h2Conn{
 		rawConn: rawConn,
 		h2Conn:  cc,
 	}
@@ -243,7 +249,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 		return errors.New("failed to fill out header").Base(err)
 	}
 
-	if err := retry.ExponentialBackoff(5, 100).On(func() error {
+	if err := retry.ExponentialBackoff(5, 100).OnContext(ctx, func() error {
 		netConn, err := c.setUpHTTPTunnel(ctx, dest, targetAddr, user, dialer, header, firstPayload)
 		if netConn != nil {
 			if _, ok := netConn.(*http2Conn); !ok {
@@ -442,9 +448,11 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 	}
 
 	probe := session.IsProbe(ctx)
+	owner, _ := routing.FlowOwnerFromContext(ctx)
+	cacheKey := h2CacheKey{dest: dest, owner: owner}
 	if !probe {
 		c.cachedH2Mutex.Lock()
-		cachedConn, cachedConnFound := c.cachedH2Conns[dest]
+		cachedConn, cachedConnFound := c.cachedH2Conns[cacheKey]
 		c.cachedH2Mutex.Unlock()
 
 		if cachedConnFound {
@@ -453,14 +461,14 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 				proxyConn, transportErr, err := connectHTTP2(rc, cc, false)
 				if err != nil {
 					if (transportErr && ctx.Err() == nil) || !cc.CanTakeNewRequest() {
-						c.evictH2Conn(dest, cc)
+						c.evictH2Conn(cacheKey, cc)
 					}
 					return nil, err
 				}
 
 				return proxyConn, nil
 			}
-			c.evictH2Conn(dest, cc)
+			c.evictH2Conn(cacheKey, cc)
 		}
 	}
 
@@ -508,7 +516,7 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 		// Probes use dedicated, unshared physical connections so probe cancellation never closes
 		// a shared HTTP/2 connection carrying application streams.
 		if !probe {
-			c.cacheH2Conn(dest, rawConn, h2clientConn)
+			c.cacheH2Conn(cacheKey, rawConn, h2clientConn)
 		}
 
 		return proxyConn, err

@@ -143,19 +143,29 @@ func systemDialerFeatures(ctx context.Context) (dns.Client, outbound.Manager) {
 	return dns.FlowClient(ctx, dnsClient), obm
 }
 
+func lookupIPForContext(ctx context.Context, dnsClient dns.Client, domain string, option dns.IPOption) ([]net.IP, uint32, error) {
+	if cc, ok := dnsClient.(dns.ContextClient); ok {
+		return cc.LookupIPContext(ctx, domain, option)
+	}
+	return dnsClient.LookupIP(domain, option)
+}
+
 func LookupForIPContext(ctx context.Context, domain string, strategy DomainStrategy, localAddr net.Address) ([]net.IP, error) {
 	dnsClient, _ := systemDialerFeatures(ctx)
 	if dnsClient == nil {
 		return nil, errors.New("DNS client not initialized")
 	}
 
-	ips, _, err := dnsClient.LookupIP(domain, dns.IPOption{
+	ips, _, err := lookupIPForContext(ctx, dnsClient, domain, dns.IPOption{
 		IPv4Enable: (localAddr == nil && strategy.PreferIP4()) || (localAddr != nil && localAddr.Family().IsIPv4() && (strategy.PreferIP4() || strategy.FallbackIP4())),
 		IPv6Enable: (localAddr == nil && strategy.PreferIP6()) || (localAddr != nil && localAddr.Family().IsIPv6() && (strategy.PreferIP6() || strategy.FallbackIP6())),
 	})
+	if dns.IsTerminalContextError(err) {
+		return nil, err
+	}
 	{ // Resolve fallback
 		if (len(ips) == 0 || err != nil) && strategy.HasFallback() && localAddr == nil {
-			ips, _, err = dnsClient.LookupIP(domain, dns.IPOption{
+			ips, _, err = lookupIPForContext(ctx, dnsClient, domain, dns.IPOption{
 				IPv4Enable: strategy.FallbackIP4(),
 				IPv6Enable: strategy.FallbackIP6(),
 			})
@@ -424,6 +434,10 @@ func dialSource(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 	return src, strategy
 }
 
+func isScheduledProbe(ctx context.Context) bool {
+	return session.IsProbe(ctx) || session.ProbeDialObserverFromContext(ctx) != nil
+}
+
 // DialSystem calls system dialer to create a network connection.
 func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig) (net.Conn, error) {
 	src, finalStrategy := dialSource(ctx, dest, sockopt)
@@ -442,9 +456,19 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 		ips, err := LookupForIPContext(ctx, dest.Address.Domain(), finalStrategy, src)
 		if err != nil {
 			errors.LogErrorInner(ctx, err, "failed to resolve ip")
-			if sockopt.DomainStrategy.ForceIP() {
+			if sockopt.DomainStrategy.ForceIP() || dns.IsTerminalContextError(err) {
 				return nil, err
 			}
+		} else if isScheduledProbe(ctx) {
+			chosen := ips[dice.Roll(len(ips))]
+			if sockopt.HappyEyeballs != nil {
+				ordered := sortIPs(ips, sockopt.HappyEyeballs.PrioritizeIpv6, sockopt.HappyEyeballs.Interleave)
+				if len(ordered) > 0 {
+					chosen = ordered[0]
+				}
+			}
+			dest.Address = net.IPAddress(chosen)
+			errors.LogInfo(ctx, "replace destination with "+dest.String())
 		} else if sockopt.HappyEyeballs == nil || sockopt.HappyEyeballs.TryDelayMs == 0 || sockopt.HappyEyeballs.MaxConcurrentTry == 0 || len(ips) < 2 || len(sockopt.DialerProxy) > 0 || dest.Network != net.Network_TCP {
 			dest.Address = net.IPAddress(ips[dice.Roll(len(ips))])
 			errors.LogInfo(ctx, "replace destination with "+dest.String())

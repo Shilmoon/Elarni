@@ -48,6 +48,16 @@ const (
 	LibXrayMethodSocketPathChanged           LibXrayMethod = "socketPathChanged"
 	LibXrayMethodReadFailover                LibXrayMethod = "readFailover"
 	LibXrayMethodRestoreFailover             LibXrayMethod = "restoreFailover"
+	LibXrayMethodPolicyCapabilities          LibXrayMethod = "policyCapabilities"
+	LibXrayMethodReadPolicyGroups            LibXrayMethod = "readPolicyGroups"
+	LibXrayMethodSelectPolicyMember          LibXrayMethod = "selectPolicyMember"
+	LibXrayMethodReloadRoutingWithPolicy     LibXrayMethod = "reloadRoutingWithPolicy"
+	LibXrayMethodReserveProbeStart           LibXrayMethod = "reserveProbeStart"
+	LibXrayMethodReleaseProbeStart           LibXrayMethod = "releaseProbeStart"
+	LibXrayMethodSanitizeCatalogBackupV2     LibXrayMethod = "sanitizeCatalogBackupV2"
+	LibXrayMethodSealCatalogBackupV2         LibXrayMethod = "sealCatalogBackupV2"
+	LibXrayMethodOpenCatalogBackupV2         LibXrayMethod = "openCatalogBackupV2"
+	LibXrayMethodValidateCatalogBackupV2     LibXrayMethod = "validateCatalogBackupV2"
 )
 
 type LibXrayInvokeRequest struct {
@@ -113,6 +123,13 @@ type ClientImportRequest struct {
 	// Headers are the feed's headers as fetchSubscription returned them; the reply then reads what
 	// the provider said (provider) and takes the move hints from them when migrationHeaders is absent.
 	Headers map[string]string `json:"headers,omitempty"`
+	// PolicyGroupImportVersion is the trusted host capability for importing supported automatic
+	// Clash policy groups (0 = select-only default, 1 = parse fallback/url-test into provider-local
+	// DTOs). Must never be populated from untrusted YAML, JSON, headers, or provider directives.
+	PolicyGroupImportVersion int `json:"policyGroupImportVersion,omitempty"`
+	// AllowBuiltinProbeSubstitution records explicit caller consent to substitute Elarni's approved
+	// built-in checks when a Clash fallback/url-test group specifies a custom probe URL.
+	AllowBuiltinProbeSubstitution bool `json:"allowBuiltinProbeSubstitution,omitempty"`
 }
 
 type ConvertXrayJsonToShareLinksRequest struct {
@@ -170,6 +187,24 @@ type RunXrayFromJSONRequest struct {
 	ConfigJSON string `json:"configJSON,omitempty"`
 	// The servers the core changes between by itself (xray/failover.go); none without it.
 	Failover *xray.FailoverSpec `json:"failover,omitempty"`
+	// PolicyManifest is the trusted compiled policy manifest to validate and install
+	// strictly before opening listeners (xray/policy.go). Omit when no policy is active.
+	PolicyManifest json.RawMessage `json:"policyManifest,omitempty"`
+	// PolicyFallback configures probe targets and optional 96,000-byte transfer URLs for
+	// installed PolicyStrategyFallback groups (xray/policy_fallback.go).
+	PolicyFallback *xray.PolicyFallbackSpec `json:"policyFallback,omitempty"`
+	// PolicyLatency configures probe targets and optional 96,000-byte transfer URLs for
+	// installed PolicyStrategyURLTest groups (xray/policy_latency.go).
+	PolicyLatency *xray.PolicyLatencySpec `json:"policyLatency,omitempty"`
+}
+
+// ReloadRoutingWithPolicyRequest carries a compiled config, its paired PolicyManifest, and the
+// expected active policy session and revision for an atomic live routing reload.
+type ReloadRoutingWithPolicyRequest struct {
+	ConfigJSON       string          `json:"configJSON"`
+	PolicyManifest   json.RawMessage `json:"policyManifest"`
+	Session          string          `json:"session"`
+	ExpectedRevision uint64          `json:"expectedRevision"`
 }
 
 // RestoreFailoverRequest is the outbounds of missing servers (xray.RestoreFailover), under the

@@ -28,8 +28,9 @@ const (
 	mitmAlpn11Key             ctx.SessionKey = 11 // used by TLS dialer
 	mitmServerNameKey         ctx.SessionKey = 12 // used by TLS dialer
 
-	streamSettingsKey ctx.SessionKey = 13
-	probeKey          ctx.SessionKey = 14 // Elarni: failover probe marker
+	streamSettingsKey    ctx.SessionKey = 13
+	probeKey             ctx.SessionKey = 14 // Elarni: failover probe marker
+	probeDialObserverKey ctx.SessionKey = 15 // Elarni: probe physical dial observer
 )
 
 func ContextWithInbound(ctx context.Context, inbound *Inbound) context.Context {
@@ -225,4 +226,24 @@ func ContextWithProbe(ctx context.Context) context.Context {
 func IsProbe(ctx context.Context) bool {
 	val, _ := ctx.Value(probeKey).(bool)
 	return val
+}
+
+// ProbeDialObserver is invoked immediately before a physical socket connect or bind for a
+// scheduled probe, receiving the dial context, network, and resolved remote address.
+// Returning a non-nil error aborts the physical dial before any packet is sent.
+type ProbeDialObserver func(ctx context.Context, network, address string) error
+
+// ContextWithProbeDialObserver attaches obs to ctx so physical probe dials report their
+// actual start time and resolved address to the shared probe scheduler.
+func ContextWithProbeDialObserver(ctx context.Context, obs ProbeDialObserver) context.Context {
+	if obs == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, probeDialObserverKey, obs)
+}
+
+// ProbeDialObserverFromContext returns the physical dial observer attached to ctx, if any.
+func ProbeDialObserverFromContext(ctx context.Context) ProbeDialObserver {
+	obs, _ := ctx.Value(probeDialObserverKey).(ProbeDialObserver)
+	return obs
 }

@@ -1092,12 +1092,248 @@ extension _HomeEditors on _ElarniHomeState {
   }
 
   /// Shows a routing profile's JSON to copy, the text Android and iOS share,
-  /// and its QR code when the JSON fits one.
+  RoutingPolicyControl? get _policyControl =>
+      widget.tunnelControl is RoutingPolicyControl
+      ? widget.tunnelControl as RoutingPolicyControl
+      : null;
+
+  List<PolicyGroup> get _effectivePolicyGroups =>
+      _policyGroupsOverride ?? _routing.policyGroups;
+
+  int get _effectivePolicyRevision =>
+      max(_policyRevisionOverride ?? 0, max(_routing.revision, _subscriptions.revision));
+
+  Map<String, String> get _routingProfileNames => {
+    for (final profile in _routing.profiles) profile.id: profile.name,
+  };
+
+  Map<String, int> get _linkedGroupCounts {
+    final counts = <String, int>{};
+    for (final profile in _routing.profiles) {
+      final policy = profile.policy;
+      if (policy == null) continue;
+      for (final groupId in policy.referencedGroups) {
+        counts[groupId] = (counts[groupId] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }
+
+  int get _pendingRepairCount {
+    final items = _policyRepair['items'];
+    final pendingList = _policyRepair['pending'];
+    final pendingCount = pendingList is List
+        ? pendingList.length
+        : (_policyRepair['pendingConfirmations'] as int? ?? 0);
+    return (items is List ? items.length : 0) + pendingCount;
+  }
+
+  bool _isPolicyUnsupported(Object error) =>
+      error is MissingPluginException ||
+      (error is PlatformException && error.code == 'unsupported_operation');
+
+  void _markPolicyUnsupported() {
+    if (mounted && !_policyUnsupported) {
+      _set(() => _policyUnsupported = true);
+    }
+  }
+
+  Future<void> _refreshPolicyState() async {
+    final control = _policyControl;
+    if (control == null || _policyUnsupported) return;
+    try {
+      final groupsReply = await control.policyGroups();
+      Map<String, Object?> repair = const {};
+      try {
+        repair = await control.policyRepairState();
+      } on Object catch (e) {
+        if (!_isPolicyUnsupported(e)) rethrow;
+      }
+      if (!mounted) return;
+      _set(() {
+        _policyGroupsOverride = groupsReply.groups;
+        _policyRevisionOverride = groupsReply.revision;
+        _policyRepair = repair;
+      });
+    } on Object catch (e) {
+      if (_isPolicyUnsupported(e)) {
+        _markPolicyUnsupported();
+        return;
+      }
+      // Non-fatal: fallback to routing snapshot's groups.
+    }
+  }
+
+  /// Prepares safe portable Happ JSON for Copy, File export, and QR sharing
+  /// via `exportRoutingProfile`, previewing loss, requiring explicit consent,
+  /// failing closed on non-representable profiles, and never mutating the
+  /// source catalog.
+  Future<String?> _prepareSafeRoutingExport(RoutingProfile profile) async {
+    final control = _policyControl;
+    if (control == null || _policyUnsupported) {
+      if (profile.policy != null) {
+        if (mounted) {
+          _set(
+            () => _message = _policyUnsupported
+                ? l10n.policyErrorRuntimeUnsupported
+                : l10n.policyErrorExportNotRepresentable,
+          );
+        }
+        return null;
+      }
+      return profile.json;
+    }
+    final Map<String, Object?> preview;
+    try {
+      preview = await control.exportRoutingProfile(
+        profile.id,
+        mode: 'preview',
+        format: 'json',
+      );
+    } on Object catch (error) {
+      if (_isPolicyUnsupported(error)) {
+        _markPolicyUnsupported();
+        if (profile.policy == null) return profile.json;
+        if (mounted) {
+          _set(() => _message = l10n.policyErrorRuntimeUnsupported);
+        }
+        return null;
+      }
+      if (mounted) _set(() => _message = policyErrorMessage(error));
+      return null;
+    }
+    final status = preview['status'] as String?;
+    final representable = preview['representable'] == true;
+    final loss = preview['loss'] is Map
+        ? Map<String, Object?>.from(preview['loss']! as Map)
+        : preview;
+    if (status == 'notRepresentable' ||
+        preview['refusalCode'] == 'routing_export_not_representable' ||
+        (!representable &&
+            status != 'consentRequired' &&
+            status != 'lossy')) {
+      if (mounted) {
+        _set(() => _message = l10n.policyErrorExportNotRepresentable);
+      }
+      return null;
+    }
+    int count(String key) => loss[key] is int ? loss[key]! as int : 0;
+    final needsConsent =
+        status == 'consentRequired' ||
+        status == 'lossy' ||
+        loss['hasLoss'] == true ||
+        loss['requiresLossConsent'] == true ||
+        loss['requiresManagedSnapshotConsent'] == true ||
+        count('downgradedServerRules') > 0 ||
+        count('downgradedGroupRules') > 0 ||
+        count('downgradedUnavailableRules') > 0 ||
+        count('downgradedManagedRules') > 0 ||
+        count('snapshottedManagedSources') > 0;
+    var acceptLoss = false;
+    var allowManagedSnapshot = false;
+    if (needsConsent) {
+      if (!mounted) return null;
+      final consent = await showRoutingExportConsentDialog(
+        context,
+        profileName: profile.name,
+        loss: {
+          ...loss,
+          if (status == 'lossy') 'hasLoss': true,
+        },
+      );
+      if (consent == null || !mounted) return null;
+      acceptLoss = consent.acceptLoss;
+      allowManagedSnapshot = consent.allowManagedSnapshot;
+    }
+    final Map<String, Object?> exported;
+    try {
+      exported = await control.exportRoutingProfile(
+        profile.id,
+        mode: 'export',
+        format: 'json',
+        acceptLoss: acceptLoss,
+        allowManagedSnapshot: allowManagedSnapshot,
+      );
+    } on Object catch (error) {
+      if (_isPolicyUnsupported(error)) {
+        _markPolicyUnsupported();
+        if (profile.policy == null) return profile.json;
+        if (mounted) {
+          _set(() => _message = l10n.policyErrorRuntimeUnsupported);
+        }
+        return null;
+      }
+      if (mounted) _set(() => _message = policyErrorMessage(error));
+      return null;
+    }
+    final payload = exported['exported'] is Map
+        ? Map<String, Object?>.from(exported['exported']! as Map)
+        : exported;
+    final content = payload['content'];
+    if (exported['status'] == 'notRepresentable' ||
+        exported['representable'] == false ||
+        content is! String ||
+        content.isEmpty) {
+      if (mounted) {
+        _set(() => _message = l10n.policyErrorExportNotRepresentable);
+      }
+      return null;
+    }
+    return content;
+  }
+
+  /// Exports [profile] as a safe portable JSON file.
+  Future<void> _exportRoutingFile(RoutingProfile profile) async {
+    final content = await _prepareSafeRoutingExport(profile);
+    if (content == null || !mounted) return;
+    await _saveFile('json', utf8.encode(content));
+  }
+
+  /// Resets [profile], showing local policy loss preview when applicable.
+  Future<void> _resetRoutingWithPreview(RoutingProfile profile) async {
+    var message = l10n.replaceEditsQuestion(profile.name);
+    final control = _policyControl;
+    if (profile.policy != null && control != null && !_policyUnsupported) {
+      try {
+        final preview = await control.resetRoutingProfilePreview(profile.id);
+        final custom = preview['removedCustomRuleCount'] as int? ?? 0;
+        final managed = preview['removedManagedBindingCount'] as int? ?? 0;
+        if (custom > 0 || managed > 0) {
+          message =
+              '$message\n\n${l10n.policyResetPreviewDetails(profile.name, custom, managed)}';
+        }
+      } on Object catch (error) {
+        if (_isPolicyUnsupported(error)) {
+          _markPolicyUnsupported();
+        } else {
+          if (mounted) _set(() => _message = policyErrorMessage(error));
+          return;
+        }
+      }
+    }
+    if (!mounted) return;
+    if (await _confirmRouting(
+      l10n.resetRoutingProfileQuestion,
+      message,
+      l10n.reset,
+    )) {
+      await _runRouting(
+        () => widget.tunnelControl.resetRoutingProfile(profile.id),
+        clearExplain: true,
+      );
+      await _refreshPolicyState();
+    }
+  }
+
+  /// Shares [profile] via safe portable export across Copy, Save to file,
+  /// and its QR code when the exported JSON fits one.
   Future<void> _shareRouting(RoutingProfile profile) async {
+    final content = await _prepareSafeRoutingExport(profile);
+    if (content == null || !mounted) return;
     Uint8List? png;
     var tooLarge = false;
     try {
-      final shared = await widget.tunnelControl.qrCode(profile.json);
+      final shared = await widget.tunnelControl.qrCode(content);
       if (shared['png'] case final String data) {
         png = base64Decode(data);
       } else {
@@ -1107,7 +1343,7 @@ extension _HomeEditors on _ElarniHomeState {
       // The JSON is still there to copy or save.
     }
     if (!mounted) return;
-    await _showShared(l10n.shareRoutingProfile, profile.json, [
+    await _showShared(l10n.shareRoutingProfile, content, [
       if (png != null) ...[
         Image.memory(
           png,
@@ -1129,7 +1365,7 @@ extension _HomeEditors on _ElarniHomeState {
       ),
       const SizedBox(height: 8),
       SelectableText(
-        profile.json,
+        content,
         key: const Key('shared-routing-json'),
         style: elarniMonoStyle.copyWith(fontSize: 12),
       ),
@@ -1984,6 +2220,11 @@ extension _HomeEditors on _ElarniHomeState {
           ? (hide ? l10n.hideSelectedRefused : l10n.deleteSelectedRefused)
           : (hide ? l10n.hideServersChanged : l10n.deleteServersChanged);
     }
+    if (code.startsWith('policy_') ||
+        code == 'revision_conflict' ||
+        code == 'routing_export_not_representable') {
+      return policyErrorMessage(error);
+    }
     return switch (code) {
       'busy' => hide ? l10n.hideBusy : l10n.deleteBusy,
       // A Disconnect or a sleep stopped it, and its change was undone.
@@ -1995,46 +2236,146 @@ extension _HomeEditors on _ElarniHomeState {
     };
   }
 
+  Future<
+    ({
+      bool proceed,
+      Map<String, Object?>? policyResolution,
+      int? expectedRevision,
+    })?
+  >
+  _confirmPolicyDeleteImpact({
+    required String title,
+    required String question,
+    required String confirmLabel,
+    required List<Map<String, Object?>> mutations,
+    required List<String> perAppNodeIds,
+    Set<ServerRef> excludedServers = const {},
+    String? excludedGroupId,
+  }) async {
+    final control = _policyControl;
+    if (control == null || _policyUnsupported || mutations.isEmpty) return null;
+    final Map<String, Object?> impact;
+    try {
+      impact = mutations.length == 1
+          ? await control.routingPolicyImpact(mutations.single)
+          : await control.routingPolicyBatchImpact(mutations);
+    } on Object catch (error) {
+      if (_isPolicyUnsupported(error)) {
+        _markPolicyUnsupported();
+        return null;
+      }
+      if (mounted) _set(() => _message = policyErrorMessage(error));
+      return (proceed: false, policyResolution: null, expectedRevision: null);
+    }
+    final impactRevision = impact['revision'] as int?;
+    final requiresResolution =
+        impact['requiresResolution'] == true ||
+        impact['blockingError'] == 'policy_group_in_use';
+    final affectedProfiles = impact['affectedProfiles'] is List
+        ? impact['affectedProfiles']! as List
+        : const <Object?>[];
+    final affectedGroups = impact['affectedGroups'] is List
+        ? impact['affectedGroups']! as List
+        : const <Object?>[];
+    if (!requiresResolution &&
+        affectedProfiles.isEmpty &&
+        affectedGroups.isEmpty) {
+      return null;
+    }
+    if (!mounted) {
+      return (proceed: false, policyResolution: null, expectedRevision: null);
+    }
+    final resolution = await showPolicyImpactConfirmDialog(
+      context,
+      title: title,
+      question: question,
+      confirmLabel: confirmLabel,
+      impact: impact,
+      servers: policyServerOptionsFromSnapshot(_subscriptions),
+      groups: _effectivePolicyGroups,
+      profileNames: _routingProfileNames,
+      perAppRules: _perAppRulesThrough(perAppNodeIds),
+      excludedServers: excludedServers,
+      excludedGroupId: excludedGroupId,
+    );
+    if (resolution == null) {
+      return (proceed: false, policyResolution: null, expectedRevision: null);
+    }
+    return (
+      proceed: true,
+      policyResolution: resolution.isEmpty ? null : resolution,
+      expectedRevision: impactRevision ?? _effectivePolicyRevision,
+    );
+  }
+
   Future<void> _deleteNode(
     SubscriptionNode node,
     SubscriptionGroup group,
   ) async {
     final ids = [node.id];
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(
-          group.isLocal ? l10n.deleteServerQuestion : l10n.hideServerQuestion,
-        ),
-        scrollable: true,
-        content: _deleteQuestion(
-          group.isLocal
-              ? l10n.deleteNamedQuestion(node.name)
-              : l10n.serverStaysHidden(node.name),
-          _perAppRulesThrough(ids),
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: Text(l10n.cancel),
-          ),
-          ElarniDangerButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(group.isLocal ? l10n.delete : l10n.hide),
-          ),
-        ],
-      ),
+    final title = group.isLocal
+        ? l10n.deleteServerQuestion
+        : l10n.hideServerQuestion;
+    final question = group.isLocal
+        ? l10n.deleteNamedQuestion(node.name)
+        : l10n.serverStaysHidden(node.name);
+    final actionLabel = group.isLocal ? l10n.delete : l10n.hide;
+    final impactResult = await _confirmPolicyDeleteImpact(
+      title: title,
+      question: question,
+      confirmLabel: actionLabel,
+      mutations: [
+        {
+          'kind': group.isLocal ? 'deleteServer' : 'hideServer',
+          'server': {'subscriptionId': group.id, 'nodeId': node.id},
+        },
+      ],
+      perAppNodeIds: ids,
+      excludedServers: {ServerRef(subscriptionId: group.id, nodeId: node.id)},
     );
-    if (!mounted || confirmed != true || _busy) return;
-    await _deleteMovingApps(
+    if (!mounted) return;
+    if (impactResult != null && !impactResult.proceed) return;
+    if (impactResult == null) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: Text(title),
+          scrollable: true,
+          content: _deleteQuestion(question, _perAppRulesThrough(ids)),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: Text(l10n.cancel),
+            ),
+            ElarniDangerButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: Text(actionLabel),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || confirmed != true) return;
+    }
+    if (_busy) return;
+    final deleted = await _deleteMovingApps(
       ids,
       () => _saveSubscription(
-        () => widget.tunnelControl.deleteNode(node.id),
+        () => impactResult != null && _policyControl != null
+            ? _policyControl!.deleteNodeWithPolicy(
+                node.id,
+                expectedRevision: impactResult.expectedRevision,
+                policyResolution: impactResult.policyResolution,
+              )
+            : widget.tunnelControl.deleteNode(node.id),
         group.isLocal ? l10n.deleteFailed : l10n.hideFailed,
         why: (error) => _deleteFailedWhy(error, group: group, ids: ids),
         held: true,
       ),
     );
+    if (deleted && impactResult != null && mounted) {
+      await _refreshRouting();
+      await _refreshPolicyState();
+    }
   }
 
   Future<void> _deleteSelected(SubscriptionGroup group) async {
@@ -2044,38 +2385,63 @@ extension _HomeEditors on _ElarniHomeState {
     ];
     if (ids.isEmpty) return;
     final count = l10n.serverCount(ids.length);
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(
-          group.isLocal
-              ? l10n.deleteCountQuestion(count)
-              : l10n.hideCountQuestion(count),
-        ),
-        scrollable: true,
-        content: _deleteQuestion(
-          group.isLocal
-              ? l10n.serversRemovedFrom(group.name)
-              : l10n.serversStayHidden,
-          _perAppRulesThrough(ids),
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: Text(l10n.cancel),
-          ),
-          ElarniDangerButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(group.isLocal ? l10n.delete : l10n.hide),
-          ),
-        ],
-      ),
+    final title = group.isLocal
+        ? l10n.deleteCountQuestion(count)
+        : l10n.hideCountQuestion(count);
+    final question = group.isLocal
+        ? l10n.serversRemovedFrom(group.name)
+        : l10n.serversStayHidden;
+    final actionLabel = group.isLocal ? l10n.delete : l10n.hide;
+    final impactResult = await _confirmPolicyDeleteImpact(
+      title: title,
+      question: question,
+      confirmLabel: actionLabel,
+      mutations: [
+        for (final id in ids)
+          {
+            'kind': group.isLocal ? 'deleteServer' : 'hideServer',
+            'server': {'subscriptionId': group.id, 'nodeId': id},
+          },
+      ],
+      perAppNodeIds: ids,
+      excludedServers: {
+        for (final id in ids) ServerRef(subscriptionId: group.id, nodeId: id),
+      },
     );
-    if (!mounted || confirmed != true || _busy) return;
+    if (!mounted) return;
+    if (impactResult != null && !impactResult.proceed) return;
+    if (impactResult == null) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: Text(title),
+          scrollable: true,
+          content: _deleteQuestion(question, _perAppRulesThrough(ids)),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: Text(l10n.cancel),
+            ),
+            ElarniDangerButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: Text(actionLabel),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || confirmed != true) return;
+    }
+    if (_busy) return;
     if (await _deleteMovingApps(
           ids,
           () => _saveSubscription(
-            () => widget.tunnelControl.deleteNodes(ids),
+            () => impactResult != null && _policyControl != null
+                ? _policyControl!.deleteNodesWithPolicy(
+                    ids,
+                    expectedRevision: impactResult.expectedRevision,
+                    policyResolution: impactResult.policyResolution,
+                  )
+                : widget.tunnelControl.deleteNodes(ids),
             group.isLocal ? l10n.deleteFailed : l10n.hideFailed,
             why: (error) => _deleteFailedWhy(error, group: group, ids: ids),
             held: true,
@@ -2086,6 +2452,10 @@ extension _HomeEditors on _ElarniHomeState {
         _selectingSubscription = null;
         _selectedServers.clear();
       });
+      if (impactResult != null) {
+        await _refreshRouting();
+        await _refreshPolicyState();
+      }
     }
   }
 
@@ -2232,35 +2602,60 @@ extension _HomeEditors on _ElarniHomeState {
 
   Future<void> _deleteSubscription(SubscriptionGroup group) async {
     final ids = [for (final node in group.nodes) node.id];
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(l10n.deleteSubscriptionQuestion),
-        scrollable: true,
-        content: _deleteQuestion(
-          l10n.deleteSubscriptionNamedQuestion(group.name),
-          _perAppRulesThrough(ids),
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: Text(l10n.cancel),
-          ),
-          ElarniDangerButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(l10n.delete),
-          ),
-        ],
-      ),
+    final impactResult = await _confirmPolicyDeleteImpact(
+      title: l10n.deleteSubscriptionQuestion,
+      question: l10n.deleteSubscriptionNamedQuestion(group.name),
+      confirmLabel: l10n.delete,
+      mutations: [
+        {'kind': 'removeSubscription', 'subscriptionId': group.id},
+      ],
+      perAppNodeIds: ids,
+      excludedServers: {
+        for (final node in group.nodes)
+          ServerRef(subscriptionId: group.id, nodeId: node.id),
+      },
     );
+    if (!mounted) return;
+    if (impactResult != null && !impactResult.proceed) return;
+    if (impactResult == null) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: Text(l10n.deleteSubscriptionQuestion),
+          scrollable: true,
+          content: _deleteQuestion(
+            l10n.deleteSubscriptionNamedQuestion(group.name),
+            _perAppRulesThrough(ids),
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: Text(l10n.cancel),
+            ),
+            ElarniDangerButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: Text(l10n.delete),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || confirmed != true) return;
+    }
     // A tray Connect may have started while the dialog was open.
-    if (!mounted || confirmed != true || _busy) return;
+    if (_busy) return;
     await _deleteMovingApps(ids, () async {
       try {
-        final value = await widget.tunnelControl.deleteSubscription(group.id);
+        final value = impactResult != null && _policyControl != null
+            ? await _policyControl!.deleteSubscriptionWithPolicy(
+                group.id,
+                expectedRevision: impactResult.expectedRevision,
+                policyResolution: impactResult.policyResolution,
+              )
+            : await widget.tunnelControl.deleteSubscription(group.id);
         if (mounted) _set(() => _applySnapshot(value));
         // Its routing profile and assignment go with it.
         await _refreshRouting();
+        await _refreshPolicyState();
         await _refreshState();
         return true;
       } on Object catch (error) {
@@ -2274,14 +2669,23 @@ extension _HomeEditors on _ElarniHomeState {
 
   Future<void> _editRouting(RoutingProfile profile) async {
     _routingOpenEpoch++;
-    final controller = TextEditingController(text: profile.json);
+    final snapshot = _routing;
+    final current = snapshot.profiles
+        .where((p) => p.id == profile.id)
+        .firstOrNull;
+    if (current == null) return;
+    final controller = TextEditingController(text: current.json);
+    var titleName = current.name;
+    var openedRevision = snapshot.revision;
+    var hasPolicy = current.policy != null;
     String? error;
+    var revisionConflict = false;
     await _showEditorDialog<void>(
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, update) => AlertDialog(
           constraints: const BoxConstraints(minWidth: 280, maxWidth: 768),
-          title: Text(l10n.editNamed(profile.name)),
+          title: Text(l10n.editNamed(titleName)),
           // The label above the field leaves it no height limit of its own.
           scrollable: true,
           content: SizedBox(
@@ -2290,6 +2694,10 @@ extension _HomeEditors on _ElarniHomeState {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                if (hasPolicy) ...[
+                  _warningNote(context, Text(l10n.policyRawEditNotice)),
+                  const SizedBox(height: 12),
+                ],
                 ElarniField(
                   label: l10n.happRoutingJson,
                   child: TextField(
@@ -2300,6 +2708,39 @@ extension _HomeEditors on _ElarniHomeState {
                   ),
                 ),
                 if (error != null) _dialogError(context, error!),
+                if (revisionConflict) ...[
+                  const SizedBox(height: 8),
+                  OutlinedButton(
+                    key: const Key('routing-raw-reload'),
+                    onPressed: () async {
+                      final RoutingSnapshot snapshot;
+                      try {
+                        snapshot = await widget.tunnelControl.routingProfiles();
+                      } on Object catch (e) {
+                        if (context.mounted) {
+                          update(() => error = policyErrorMessage(e));
+                        }
+                        return;
+                      }
+                      if (!mounted) return;
+                      _set(() => _setRouting(snapshot));
+                      final fresh = snapshot.profiles
+                          .where((p) => p.id == current.id)
+                          .firstOrNull;
+                      if (!context.mounted || fresh == null) return;
+                      unawaited(_refreshPolicyState());
+                      update(() {
+                        controller.text = fresh.json;
+                        titleName = fresh.name;
+                        openedRevision = snapshot.revision;
+                        hasPolicy = fresh.policy != null;
+                        error = null;
+                        revisionConflict = false;
+                      });
+                    },
+                    child: Text(l10n.policyReload),
+                  ),
+                ],
               ],
             ),
           ),
@@ -2308,20 +2749,115 @@ extension _HomeEditors on _ElarniHomeState {
             FilledButton(
               onPressed: () async {
                 if (_busy) return;
-                if (error != null) update(() => error = null);
+                if (error != null || revisionConflict) {
+                  update(() {
+                    error = null;
+                    revisionConflict = false;
+                  });
+                }
                 final content = controller.text;
-                final saved = await _commitEditor(
-                  context,
-                  () => _runRouting(
+                String? directError;
+                var conflict = false;
+                final saved = await _commitEditor(context, () async {
+                  final policyControl = _policyControl;
+                  final usePolicyCheck =
+                      policyControl != null &&
+                      !_policyUnsupported &&
+                      (hasPolicy ||
+                          _routing.catalogVersion >= 2 ||
+                          openedRevision > 0);
+                  if (usePolicyCheck) {
+                    try {
+                      final value = await policyControl
+                          .updateRoutingProfileWithPolicy(
+                            profile.id,
+                            content,
+                            expectedRevision: openedRevision,
+                          );
+                      if (mounted) _set(() => _setRouting(value));
+                      await _refreshPolicyState();
+                      await _refreshState();
+                      return true;
+                    } on Object catch (e) {
+                      if (_isPolicyUnsupported(e)) {
+                        _markPolicyUnsupported();
+                        if (!hasPolicy) {
+                          return _runRouting(
+                            () => widget.tunnelControl.updateRoutingProfile(
+                              profile.id,
+                              content,
+                            ),
+                          );
+                        }
+                        directError = l10n.policyErrorRuntimeUnsupported;
+                        return false;
+                      }
+                      if (e is PlatformException &&
+                          (e.code == 'policy_revision_conflict' ||
+                              e.code == 'revision_conflict')) {
+                        conflict = true;
+                        directError = policyErrorMessage(e);
+                        return false;
+                      }
+                      if (e is PlatformException &&
+                          const {
+                            'policy_invalid',
+                            'policy_reference_missing',
+                            'policy_conflict',
+                            'policy_managed_source_missing',
+                          }.contains(e.code)) {
+                        if (!context.mounted) return false;
+                        final discard = await _confirmRouting(
+                          l10n.policyRawEditDiscardTitle,
+                          l10n.policyRawEditDiscardBody(profile.name),
+                          l10n.policyRawEditDiscardAction,
+                        );
+                        if (!discard || !mounted) return false;
+                        try {
+                          final value = await policyControl
+                              .updateRoutingProfileWithPolicy(
+                                profile.id,
+                                content,
+                                expectedRevision: openedRevision,
+                                discardPolicy: true,
+                              );
+                          if (mounted) _set(() => _setRouting(value));
+                          await _refreshPolicyState();
+                          await _refreshState();
+                          return true;
+                        } on Object catch (e2) {
+                          if (e2 is PlatformException &&
+                              (e2.code == 'policy_revision_conflict' ||
+                                  e2.code == 'revision_conflict')) {
+                            conflict = true;
+                          }
+                          directError = policyErrorMessage(e2);
+                          return false;
+                        }
+                      }
+                      directError = policyErrorMessage(e);
+                      return false;
+                    }
+                  }
+                  if (hasPolicy) {
+                    directError = l10n.policyErrorRuntimeUnsupported;
+                    return false;
+                  }
+                  return _runRouting(
                     () => widget.tunnelControl.updateRoutingProfile(
                       profile.id,
                       content,
                     ),
-                  ),
-                );
+                  );
+                });
                 if (saved == false && context.mounted) {
-                  final failure = _takeDialogError();
-                  if (failure != null) update(() => error = failure);
+                  final failure = directError ?? _takeDialogError();
+                  if (failure != null) {
+                    update(() {
+                      error = failure;
+                      revisionConflict = conflict;
+                    });
+                  }
                 }
               },
               child: Text(l10n.validateAndSave),
@@ -2348,6 +2884,525 @@ extension _HomeEditors on _ElarniHomeState {
     }
   }
 
+  Future<PolicyGroup?> _createPolicyGroup({
+    int? expectedRevision,
+    void Function(int revision)? onRevisionAdvanced,
+  }) async {
+    final control = _policyControl;
+    if (control == null || _policyUnsupported) {
+      if (mounted) _set(() => _message = l10n.policyErrorRuntimeUnsupported);
+      return null;
+    }
+    final result = await showPolicyGroupEditor(
+      context,
+      servers: policyServerOptionsFromSnapshot(_subscriptions),
+      expectedRevision: expectedRevision ?? _effectivePolicyRevision,
+      onSave: ({
+        required name,
+        required strategy,
+        required members,
+        selectedMemberId,
+        clearSelectedMember = false,
+        required expectedRevision,
+      }) async {
+        final reply = await control.createPolicyGroup(
+          name: name,
+          strategy: strategy,
+          members: members,
+          selectedMemberId: selectedMemberId,
+          expectedRevision: expectedRevision,
+        );
+        if (mounted) {
+          _set(() {
+            _policyGroupsOverride = reply.groups;
+            _policyRevisionOverride = reply.revision;
+          });
+        }
+        onRevisionAdvanced?.call(reply.revision);
+        return (revision: reply.revision, group: reply.group);
+      },
+      onReload: () async {
+        final reply = await control.policyGroups();
+        if (mounted) {
+          _set(() {
+            _policyGroupsOverride = reply.groups;
+            _policyRevisionOverride = reply.revision;
+          });
+        }
+        return (revision: reply.revision, group: null);
+      },
+    );
+    if (result != null) {
+      await _refreshRouting();
+      await _refreshPolicyState();
+    }
+    return result?.group;
+  }
+
+  Future<void> _editPolicyGroup(
+    PolicyGroup group, {
+    int? expectedRevision,
+    void Function(int revision)? onRevisionAdvanced,
+    bool rethrowErrors = false,
+  }) async {
+    final control = _policyControl;
+    if (control == null || _policyUnsupported) {
+      if (mounted) _set(() => _message = l10n.policyErrorRuntimeUnsupported);
+      return;
+    }
+    final ({int revision, List<PolicyGroup> groups}) snapshot;
+    try {
+      snapshot = await control.policyGroups();
+    } on Object catch (error) {
+      if (_isPolicyUnsupported(error)) {
+        _markPolicyUnsupported();
+        if (mounted) _set(() => _message = l10n.policyErrorRuntimeUnsupported);
+        return;
+      }
+      if (rethrowErrors) rethrow;
+      if (mounted) _set(() => _message = policyErrorMessage(error));
+      return;
+    }
+    if (!mounted) return;
+    _set(() {
+      _policyGroupsOverride = snapshot.groups;
+      _policyRevisionOverride = snapshot.revision;
+    });
+    if (expectedRevision != null && snapshot.revision != expectedRevision) {
+      if (rethrowErrors) {
+        throw PlatformException(code: 'policy_revision_conflict');
+      }
+      if (mounted) {
+        _set(() => _message = l10n.policyErrorRevisionConflict);
+      }
+      return;
+    }
+    final currentGroup = snapshot.groups
+        .where((g) => g.id == group.id)
+        .firstOrNull;
+    if (currentGroup == null) return;
+    final groupRevision = snapshot.revision;
+    final result = await showPolicyGroupEditor(
+      context,
+      initial: currentGroup,
+      servers: policyServerOptionsFromSnapshot(_subscriptions),
+      expectedRevision: groupRevision,
+      linkedProfileCount: _linkedGroupCounts[currentGroup.id] ?? 0,
+      onSave: ({
+        required name,
+        required strategy,
+        required members,
+        selectedMemberId,
+        clearSelectedMember = false,
+        required expectedRevision,
+      }) async {
+        final reply = await control.updatePolicyGroup(
+          currentGroup.id,
+          name: name,
+          strategy: strategy,
+          members: members,
+          selectedMemberId: selectedMemberId,
+          clearSelectedMember: clearSelectedMember,
+          expectedRevision: expectedRevision,
+        );
+        if (mounted) {
+          _set(() {
+            _policyGroupsOverride = reply.groups;
+            _policyRevisionOverride = reply.revision;
+          });
+        }
+        onRevisionAdvanced?.call(reply.revision);
+        return (revision: reply.revision, group: reply.group);
+      },
+      onReload: () async {
+        final reply = await control.policyGroups();
+        if (mounted) {
+          _set(() {
+            _policyGroupsOverride = reply.groups;
+            _policyRevisionOverride = reply.revision;
+          });
+        }
+        final updated = reply.groups
+            .where((g) => g.id == currentGroup.id)
+            .firstOrNull;
+        return (revision: reply.revision, group: updated);
+      },
+      onDelete: () => _deletePolicyGroup(
+        currentGroup,
+        expectedRevision: groupRevision,
+        onRevisionAdvanced: onRevisionAdvanced,
+      ),
+    );
+    if (result != null) {
+      await _refreshRouting();
+      await _refreshPolicyState();
+    }
+  }
+
+  Future<bool> _deletePolicyGroup(
+    PolicyGroup group, {
+    int? expectedRevision,
+    void Function(int revision)? onRevisionAdvanced,
+  }) async {
+    final control = _policyControl;
+    if (control == null || _policyUnsupported) {
+      if (mounted) _set(() => _message = l10n.policyErrorRuntimeUnsupported);
+      return false;
+    }
+    final impactResult = await _confirmPolicyDeleteImpact(
+      title: l10n.delete,
+      question: l10n.deleteNamedQuestion(group.name),
+      confirmLabel: l10n.delete,
+      mutations: [
+        {'kind': 'deleteGroup', 'groupId': group.id},
+      ],
+      perAppNodeIds: const [],
+      excludedGroupId: group.id,
+    );
+    if (!mounted) return false;
+    if (impactResult != null && !impactResult.proceed) return false;
+    if (impactResult == null) {
+      final ok = await _confirmRouting(
+        l10n.delete,
+        l10n.deleteNamedQuestion(group.name),
+        l10n.delete,
+      );
+      if (!ok || !mounted) return false;
+    }
+    try {
+      final reply = await control.deletePolicyGroup(
+        group.id,
+        expectedRevision:
+            expectedRevision ??
+            impactResult?.expectedRevision ??
+            _effectivePolicyRevision,
+        policyResolution: impactResult?.policyResolution,
+      );
+      if (mounted) {
+        _set(() {
+          _policyGroupsOverride = reply.groups;
+          _policyRevisionOverride = reply.revision;
+        });
+      }
+      onRevisionAdvanced?.call(reply.revision);
+      await _refreshRouting();
+      await _refreshPolicyState();
+      return true;
+    } on Object catch (error) {
+      if (_isPolicyUnsupported(error)) _markPolicyUnsupported();
+      if (mounted) _set(() => _message = policyErrorMessage(error));
+      return false;
+    }
+  }
+
+  Future<({Map<String, Object?> repair, List<PolicyGroup> groups, int revision})>
+  _readConsistentRepairSnapshot(RoutingPolicyControl control) async {
+    for (var attempt = 0; attempt < 3; attempt++) {
+      final groupsReply = await control.policyGroups();
+      final repair = await control.policyRepairState();
+      final repairRev = repair['revision'];
+      if (repairRev is! int || groupsReply.revision == repairRev) {
+        return (
+          repair: repair,
+          groups: groupsReply.groups,
+          revision: repairRev is int ? repairRev : groupsReply.revision,
+        );
+      }
+    }
+    throw PlatformException(code: 'policy_revision_conflict');
+  }
+
+  Future<void> _openPolicyRepair() async {
+    final control = _policyControl;
+    if (control == null || _policyUnsupported) {
+      if (mounted) _set(() => _message = l10n.policyErrorRuntimeUnsupported);
+      return;
+    }
+    Future<Map<String, Object?>> repairStateWithGroups() async {
+      final consistent = await _readConsistentRepairSnapshot(control);
+      if (mounted) {
+        _set(() {
+          _policyGroupsOverride = consistent.groups;
+          _policyRevisionOverride = consistent.revision;
+          _policyRepair = consistent.repair;
+        });
+      }
+      unawaited(_refreshRouting());
+      return {
+        ...consistent.repair,
+        'groups': consistent.groups,
+      };
+    }
+
+    final ({
+      Map<String, Object?> repair,
+      List<PolicyGroup> groups,
+      int revision,
+    }) initial;
+    try {
+      initial = await _readConsistentRepairSnapshot(control);
+    } on Object catch (error) {
+      if (_isPolicyUnsupported(error)) {
+        _markPolicyUnsupported();
+        if (mounted) _set(() => _message = l10n.policyErrorRuntimeUnsupported);
+        return;
+      }
+      if (mounted) _set(() => _message = policyErrorMessage(error));
+      return;
+    }
+    if (!mounted || _policyUnsupported) return;
+    _set(() {
+      _policyGroupsOverride = initial.groups;
+      _policyRevisionOverride = initial.revision;
+      _policyRepair = initial.repair;
+    });
+    await showPolicyRepairDialog(
+      context,
+      repairState: initial.repair,
+      servers: policyServerOptionsFromSnapshot(_subscriptions),
+      groups: initial.groups,
+      profileNames: _routingProfileNames,
+      onConfirmTarget: (confirmation, expectedRevision) async {
+        await control.confirmRoutingTarget(
+          [confirmation],
+          expectedRevision: expectedRevision,
+        );
+        return repairStateWithGroups();
+      },
+      onRepairRule: (item, replacement, expectedRevision) async {
+        final profileId = item['profileId'] as String?;
+        if (profileId == null || profileId.isEmpty) {
+          throw PlatformException(code: 'policy_invalid');
+        }
+        final loaded = await control.routingPolicy(profileId);
+        if (loaded.revision != expectedRevision) {
+          throw PlatformException(code: 'policy_revision_conflict');
+        }
+        final current = loaded.policy;
+        if (current == null) {
+          throw PlatformException(code: 'policy_revision_conflict');
+        }
+        final ruleId = item['ruleId'] as String?;
+        final sourceId = item['sourceId'] as String?;
+        var matchedUnavailable = false;
+        final nextRules = [
+          for (final rule in current.rules)
+            if ((ruleId != null && rule.kind == 'custom' && rule.id == ruleId) ||
+                (sourceId != null &&
+                    rule.kind == 'managed' &&
+                    rule.sourceId == sourceId)) ...[
+              (() {
+                if (rule.target?.kind == 'unavailable') {
+                  matchedUnavailable = true;
+                }
+                return PolicyRule(
+                  kind: rule.kind,
+                  id: rule.id,
+                  action: rule.action,
+                  sourceId: rule.sourceId,
+                  domains: rule.domains,
+                  ips: rule.ips,
+                  target: replacement,
+                );
+              })(),
+            ] else
+              rule,
+        ];
+        if (!matchedUnavailable) {
+          throw PlatformException(code: 'policy_revision_conflict');
+        }
+        await control.updateRoutingPolicy(
+          profileId,
+          RoutingPolicy(version: current.version, rules: nextRules),
+          expectedRevision: expectedRevision,
+        );
+        return repairStateWithGroups();
+      },
+      onRepairGroup: (group, expectedRevision) async {
+        await _editPolicyGroup(
+          group,
+          expectedRevision: expectedRevision,
+          rethrowErrors: true,
+        );
+        return repairStateWithGroups();
+      },
+      onReload: repairStateWithGroups,
+    );
+  }
+
+  Future<({String json, RoutingPolicy? policy})?> _reloadRoutingForEditor(
+    RoutingEditorDraft draft,
+    String profileId,
+  ) async {
+    final snapshot = await widget.tunnelControl.routingProfiles();
+    if (!mounted) return null;
+    _set(() => _setRouting(snapshot));
+    final profile = snapshot.profiles
+        .where((p) => p.id == profileId)
+        .firstOrNull;
+    if (profile == null) return null;
+    // Capture json, policy, and revision from the same single RoutingSnapshot
+    // so concurrent background updates can never mix an older profile with a
+    // newer revision. Refresh auxiliary group/repair badges without touching
+    // draft.openedRevision.
+    draft.openedRevision = snapshot.revision;
+    unawaited(_refreshPolicyState());
+    return (json: profile.json, policy: profile.policy);
+  }
+
+  Future<bool> _saveRoutingEditorWithPolicy(
+    _RoutingEditing editing,
+    String content,
+    RoutingPolicy? policy, {
+    required bool policyOnly,
+  }) async {
+    if (editing.customDns) return _saveCustomDns(content);
+    final control = _policyControl;
+    final id = editing.id;
+    final openedRevision = editing.draft.openedRevision;
+
+    if (id == null) {
+      if (policy != null) {
+        if (control == null || _policyUnsupported) {
+          throw PlatformException(code: 'unsupported_operation');
+        }
+        if (_busy) return false;
+        _set(() {
+          _busy = true;
+          _message = null;
+        });
+        try {
+          final created = await control.createRoutingProfileWithPolicy(
+            content,
+            policy: policy,
+            expectedRevision: openedRevision,
+          );
+          if (mounted) {
+            _set(() {
+              _setRouting(created);
+              if (created.createdId != null) {
+                _viewedRoutingProfile = created.createdId;
+              }
+              _policyRevisionOverride = created.revision;
+            });
+          }
+          editing.draft.openedRevision = created.revision;
+          await _refreshPolicyState();
+          await _refreshState();
+          return true;
+        } on MissingPluginException {
+          _markPolicyUnsupported();
+          throw PlatformException(code: 'unsupported_operation');
+        } finally {
+          if (mounted) _set(() => _busy = false);
+        }
+      }
+      String? createdId;
+      final ok = await _runRouting(() async {
+        final value = await widget.tunnelControl.createRoutingProfile(content);
+        createdId = value.createdId;
+        return value;
+      });
+      if (!ok || createdId == null) return false;
+      if (mounted) _set(() => _viewedRoutingProfile = createdId);
+      return true;
+    }
+
+    // Legacy v1 edit (policy == null): preserve zero v2 migration while still
+    // honoring revision conflict detection when running against catalog v2.
+    if (policy == null) {
+      if (control != null &&
+          !_policyUnsupported &&
+          (_routing.catalogVersion >= 2 || openedRevision > 0)) {
+        if (_busy) return false;
+        _set(() {
+          _busy = true;
+          _message = null;
+        });
+        try {
+          final updated = await control.updateRoutingProfileWithPolicy(
+            id,
+            content,
+            expectedRevision: openedRevision,
+          );
+          if (mounted) {
+            _set(() {
+              _setRouting(updated);
+              _policyRevisionOverride = updated.revision;
+            });
+          }
+          editing.draft.openedRevision = updated.revision;
+          await _refreshState();
+          return true;
+        } on Object catch (error) {
+          if (_isPolicyUnsupported(error)) {
+            _markPolicyUnsupported();
+            if (mounted) _set(() => _busy = false);
+            return _runRouting(
+              () => widget.tunnelControl.updateRoutingProfile(id, content),
+            );
+          }
+          rethrow;
+        } finally {
+          if (mounted) _set(() => _busy = false);
+        }
+      }
+      return _runRouting(
+        () => widget.tunnelControl.updateRoutingProfile(id, content),
+      );
+    }
+
+    if (control == null || _policyUnsupported) {
+      throw PlatformException(code: 'unsupported_operation');
+    }
+    if (_busy) return false;
+    _set(() {
+      _busy = true;
+      _message = null;
+    });
+    try {
+      if (policyOnly) {
+        final reply = await control.updateRoutingPolicy(
+          id,
+          policy,
+          expectedRevision: openedRevision,
+        );
+        if (reply['revision'] case final int rev) {
+          editing.draft.openedRevision = rev;
+          if (mounted) _set(() => _policyRevisionOverride = rev);
+        }
+        await _refreshRouting();
+      } else {
+        // Atomic single-transaction combined portable-profile + policy update.
+        final updated = await control.updateRoutingProfileWithPolicy(
+          id,
+          content,
+          policy: policy,
+          expectedRevision: openedRevision,
+        );
+        editing.draft.openedRevision = updated.revision;
+        if (mounted) {
+          _set(() {
+            _setRouting(updated);
+            _policyRevisionOverride = updated.revision;
+          });
+        }
+      }
+      await _refreshPolicyState();
+      await _refreshState();
+      return true;
+    } on MissingPluginException {
+      _markPolicyUnsupported();
+      throw PlatformException(code: 'unsupported_operation');
+    } on PlatformException {
+      // Rethrow structured policy/catalog errors so RoutingEditor displays
+      // the exact localized reason and Reload action on revision_conflict.
+      rethrow;
+    } finally {
+      if (mounted) _set(() => _busy = false);
+    }
+  }
+
   /// Opens [profile]'s editor as a view of the Routing page; Cancel and Save
   /// go back to the view it was opened from. Without a profile it is the new
   /// one Settings > DNS offers: a draft with the defaults Android and iOS
@@ -2361,26 +3416,35 @@ extension _HomeEditors on _ElarniHomeState {
     if (!await _leaveRoutingView() || !mounted || _routingOpenEpoch != open) {
       return;
     }
+    final snapshot = _routing;
+    final current = profile == null
+        ? null
+        : snapshot.profiles.where((p) => p.id == profile.id).firstOrNull;
+    if (profile != null && current == null) return;
     final String initialJson;
-    if (profile != null) {
-      initialJson = profile.json;
+    if (current != null) {
+      initialJson = current.json;
     } else {
       final presets = await _loadRoutingPresets(open: open);
       if (presets == null || !mounted || _routingOpenEpoch != open) return;
       initialJson = jsonEncode(presets.profileDefaults);
     }
+    final openedRevision =
+        current != null ? snapshot.revision : _effectivePolicyRevision;
+    unawaited(_refreshPolicyState());
     _set(() {
       _routingOpenEpoch++;
       final reopened = _page == DesktopPage.routing && _routingTab == 3;
       _routingEditing = (
-        id: profile?.id,
-        name: profile?.name ?? l10n.newRoutingProfile,
+        id: current?.id,
+        name: current?.name ?? l10n.newRoutingProfile,
         json: initialJson,
+        policy: current?.policy,
         section: initialSection,
         // Settings' Edit DNS goes back to Settings.
         from: reopened ? _routingEditing?.from ?? _page : _page,
         back: reopened ? _routingEditing?.back : _routingTab,
-        draft: RoutingEditorDraft(),
+        draft: RoutingEditorDraft(openedRevision: openedRevision),
         customDns: false,
       );
       _page = DesktopPage.routing;
@@ -2413,6 +3477,7 @@ extension _HomeEditors on _ElarniHomeState {
         id: null,
         name: l10n.customDns,
         json: jsonEncode(initial),
+        policy: null,
         section: 1,
         from: reopened ? _routingEditing?.from ?? _page : _page,
         back: reopened ? _routingEditing?.back : _routingTab,
@@ -2435,36 +3500,75 @@ extension _HomeEditors on _ElarniHomeState {
     ),
   );
 
-  Widget _routingEditor(_RoutingEditing editing) => RoutingEditor(
-    // Each opening starts from the profile as saved.
-    key: ObjectKey(editing.draft),
-    json: editing.json,
-    explain: _explainClient,
-    initialSection: editing.section,
-    geofiles:
-        _routing.profiles
-            .where((profile) => profile.id == editing.id)
-            .firstOrNull
-            ?.geofiles ??
-        const [],
-    draft: editing.draft,
-    serverCarriesUdp: _selectedNode?.protocol != 'HTTP',
-    customDns: editing.customDns,
-    // macOS's kill switch is Include all networks: no lookup reaches the
-    // network's own resolver.
-    systemDnsUnavailable: !widget.desktopCore && _settings.includeAllNetworks,
-    systemDnsNotice: systemDnsUnavailableText(
-      _automation['systemDnsUnavailable'],
-    ),
-    onSave: (content) => switch (editing.id) {
-      _ when editing.customDns => _saveCustomDns(content),
-      final id? => _runRouting(
-        () => widget.tunnelControl.updateRoutingProfile(id, content),
+  Widget _routingEditor(_RoutingEditing editing) {
+    final currentProfile = editing.id == null
+        ? null
+        : _routing.profiles.where((p) => p.id == editing.id).firstOrNull;
+    final policyActive = _policyControl != null && !_policyUnsupported;
+    void advanceIfContiguous(int rev) {
+      if (rev == editing.draft.openedRevision + 1) {
+        editing.draft.openedRevision = rev;
+      }
+    }
+
+    return RoutingEditor(
+      // Each opening starts from the profile as saved.
+      key: ObjectKey(editing.draft),
+      json: editing.json,
+      explain: _explainClient,
+      initialSection: editing.section,
+      geofiles: currentProfile?.geofiles ?? const [],
+      draft: editing.draft,
+      serverCarriesUdp: _selectedNode?.protocol != 'HTTP',
+      customDns: editing.customDns,
+      // macOS's kill switch is Include all networks: no lookup reaches the
+      // network's own resolver.
+      systemDnsUnavailable: !widget.desktopCore && _settings.includeAllNetworks,
+      systemDnsNotice: systemDnsUnavailableText(
+        _automation['systemDnsUnavailable'],
       ),
-      null => _createRouting(content),
-    },
-    onClose: (_) => _set(() => _closeRoutingEditor(editing)),
-  );
+      policyEnabled: !editing.customDns && policyActive,
+      initialPolicy: editing.policy,
+      servers: policyServerOptionsFromSnapshot(_subscriptions),
+      policyGroups: _effectivePolicyGroups,
+      linkedGroupCounts: _linkedGroupCounts,
+      onCreateGroup: !policyActive
+          ? null
+          : () => _createPolicyGroup(
+              expectedRevision: editing.draft.openedRevision,
+              onRevisionAdvanced: advanceIfContiguous,
+            ),
+      onEditGroup: !policyActive
+          ? null
+          : (group) => _editPolicyGroup(
+              group,
+              onRevisionAdvanced: advanceIfContiguous,
+            ),
+      onDeleteGroup: !policyActive
+          ? null
+          : (group) async {
+              await _deletePolicyGroup(
+                group,
+                expectedRevision: editing.draft.openedRevision,
+                onRevisionAdvanced: advanceIfContiguous,
+              );
+            },
+      runningSnapshotDiverged: _policyRepair['runningSnapshotDiverged'] == true,
+      pendingRepairCount: _pendingRepairCount,
+      onOpenRepair: !policyActive ? null : () => unawaited(_openPolicyRepair()),
+      onReload: editing.id == null || !policyActive
+          ? null
+          : () => _reloadRoutingForEditor(editing.draft, editing.id!),
+      onSaveWithPolicy: (content, policy, {required policyOnly}) =>
+          _saveRoutingEditorWithPolicy(
+            editing,
+            content,
+            policy,
+            policyOnly: policyOnly,
+          ),
+      onClose: (_) => _set(() => _closeRoutingEditor(editing)),
+    );
+  }
 
   /// New profile's Create, or Save of the draft Settings > DNS opens: one more
   /// profile, which the Routing page then shows with Use for the subscription

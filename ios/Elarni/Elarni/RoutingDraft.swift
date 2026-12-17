@@ -665,7 +665,25 @@ enum RoutingDraftDomain {
   }
 }
 
+extension RoutingProfile {
+  /// Decoded local policy v1 attached to this profile, or `nil` for pure legacy profiles.
+  var policy: RoutingPolicyDocument? {
+    guard let rawPolicy = raw["policy"] else { return nil }
+    return try? RoutingDomainDecoder.decodeJSONObject(RoutingPolicyDocument.self, from: rawPolicy)
+  }
+}
+
+/// Snapshot of a routing editor draft's portable profile and optional local policy.
+struct RoutingDraftState {
+  let profile: [String: Any]
+  let policy: RoutingPolicyDocument?
+}
+
 struct RoutingDraft {
+  /// Maximum logical rules in a local routing policy (MAX_POLICY_RULES in native/elarni-domain/src/policy.rs).
+  static let maxPolicyRules = 128
+  private static let maxUndoDepth = 64
+
   /// Russian national zones and the other domains these services use (owned by Rust `elarni-domain`).
   static var russianSitesPreset: [String] { (try? RoutingPresets.load().russianSites) ?? [] }
   /// The most downloaded lists the decoder accepts.
@@ -687,6 +705,13 @@ struct RoutingDraft {
 
   private static let unsupportedDNSMessage = String(localized: "This profile uses a newer DNS lookups format that this version of Elarni cannot edit.")
 
+  private struct UndoEntry {
+    let profile: [String: Any]
+    let dns: DNSLookupsDraft
+    let hosts: [DNSHostDraft]
+    let policy: RoutingPolicyDocument?
+  }
+
   private(set) var profile: [String: Any] = [:]
   /// Original DNS snapshot captured on initial load; never mutated on rejected Save.
   private var originalDNS: [String: Any] = [:]
@@ -701,14 +726,76 @@ struct RoutingDraft {
   private var nextRowID = 0
   /// True when Rust `dnsDraft` failed on load (fail-closed rather than fabricating empty rows).
   private(set) var dnsBridgeFailed = false
+  /// Optional local policy v1 beside the portable profile; stays `nil` for legacy profiles until a policy edit occurs.
+  private(set) var policy: RoutingPolicyDocument?
+  private var undoStack: [UndoEntry] = []
+  private var redoStack: [UndoEntry] = []
 
-  init(_ profile: RoutingProfile?, customDNS: Bool = false) {
+  init(_ profile: RoutingProfile?, customDNS: Bool = false, policy: RoutingPolicyDocument? = nil) {
     self.customDNS = customDNS
-    load(Self.draft(profile))
+    load(Self.draft(profile), policy: policy ?? profile?.policy)
   }
-  init(object: [String: Any], customDNS: Bool = false) {
+  init(object: [String: Any], customDNS: Bool = false, policy: RoutingPolicyDocument? = nil) {
     self.customDNS = customDNS
+    load(object, policy: policy)
+  }
+
+  var canUndo: Bool { !undoStack.isEmpty }
+  var canRedo: Bool { !redoStack.isEmpty }
+  var hasLocalPolicyBindings: Bool { policy != nil }
+
+  /// Captures the current draft state on the undo stack before a mutation.
+  mutating func recordUndoPoint() {
+    undoStack.append(UndoEntry(profile: profile, dns: dns, hosts: hosts, policy: policy))
+    if undoStack.count > Self.maxUndoDepth { undoStack.removeFirst(undoStack.count - Self.maxUndoDepth) }
+    redoStack.removeAll()
+  }
+
+  /// Restores the previous undo snapshot; returns `false` when nothing can be undone.
+  @discardableResult mutating func undo() -> Bool {
+    guard let entry = undoStack.popLast() else { return false }
+    redoStack.append(UndoEntry(profile: profile, dns: dns, hosts: hosts, policy: policy))
+    profile = entry.profile
+    dns = entry.dns
+    hosts = entry.hosts
+    policy = entry.policy
+    return true
+  }
+
+  /// Re-applies the last undone snapshot; returns `false` when nothing can be redone.
+  @discardableResult mutating func redo() -> Bool {
+    guard let entry = redoStack.popLast() else { return false }
+    undoStack.append(UndoEntry(profile: profile, dns: dns, hosts: hosts, policy: policy))
+    profile = entry.profile
+    dns = entry.dns
+    hosts = entry.hosts
+    policy = entry.policy
+    return true
+  }
+
+  /// Clears undo/redo history (for example after an explicit Reload or Save).
+  mutating func clearHistory() {
+    undoStack.removeAll()
+    redoStack.removeAll()
+  }
+
+  /// Shows `object` and `policy` in the editor while preserving undo history unless `resetHistory` is set.
+  /// Applies a single `RoutingChange` revert onto this draft, recording an undo point and preserving
+  /// an intentional `nil` policy restoration (returning to legacy v1) without falling back to `self.policy`.
+  mutating func applyRevert(_ change: RoutingChange) {
+    recordUndoPoint()
+    let nextProfile = change.revert()
+    if let revertPolicy = change.revertPolicy {
+      load(nextProfile, policy: revertPolicy())
+    } else {
+      load(nextProfile, policy: policy)
+    }
+  }
+
+  mutating func load(_ object: [String: Any], policy: RoutingPolicyDocument?, resetHistory: Bool = false) {
+    self.policy = policy
     load(object)
+    if resetHistory { clearHistory() }
   }
 
   /// The profile's keys as the editor shows them, normalized via Rust `routingDraft` `op: "normalize"`.
@@ -845,11 +932,18 @@ struct RoutingDraft {
   mutating func add(_ rule: String, to action: RuleAction, network: Bool) {
     let key = Self.key(action, network: network)
     var items = lines(key)
-    if !items.contains(rule) { items.append(rule); write(key, items) }
+    if !items.contains(rule) {
+      recordUndoPoint()
+      items.append(rule)
+      write(key, items)
+    }
   }
 
   /// Removes `rule` from the group's site and network rules, wherever the group holds it.
   mutating func remove(_ rule: String, from action: RuleAction) {
+    let present = [false, true].contains { lines(Self.key(action, network: $0)).contains(rule) }
+    guard present else { return }
+    recordUndoPoint()
     for network in [false, true] {
       let key = Self.key(action, network: network)
       let items = lines(key)
@@ -860,12 +954,17 @@ struct RoutingDraft {
   /// Moves `rule` to another group, into the same kind of rules it was in.
   mutating func move(_ rule: String, from: RuleAction, to: RuleAction) {
     guard from != to else { return }
+    let present = [false, true].contains { lines(Self.key(from, network: $0)).contains(rule) }
+    guard present else { return }
+    recordUndoPoint()
     for network in [false, true] {
       let source = Self.key(from, network: network)
       let items = lines(source)
       guard items.contains(rule) else { continue }
       write(source, items.filter { $0 != rule })
-      add(rule, to: to, network: network)
+      let targetKey = Self.key(to, network: network)
+      var targetItems = lines(targetKey)
+      if !targetItems.contains(rule) { targetItems.append(rule); write(targetKey, targetItems) }
     }
   }
 
@@ -874,17 +973,28 @@ struct RoutingDraft {
     let key = Self.key(action, network: false)
     var items = lines(key)
     guard let at = items.firstIndex(of: rule) else { return }
+    recordUndoPoint()
     if items.contains(next) { items.remove(at: at) } else { items[at] = next }
     write(key, items)
   }
 
   func text(_ action: RuleAction, network: Bool) -> String { lines(Self.key(action, network: network)).joined(separator: "\n") }
-  mutating func setText(_ action: RuleAction, network: Bool, _ text: String) { write(Self.key(action, network: network), Elarni.lines(text)) }
+  mutating func setText(_ action: RuleAction, network: Bool, _ text: String) {
+    let key = Self.key(action, network: network)
+    let next = Elarni.lines(text)
+    guard next != lines(key) else { return }
+    recordUndoPoint()
+    write(key, next)
+  }
 
   /// Loads the Rust preset and appends it after the group's own rules, each once, throwing if presets cannot be loaded.
   mutating func addRussianSites() throws {
     let sites = try RoutingPresets.load().russianSites
-    write("DirectSites", lines("DirectSites") + sites)
+    let before = lines("DirectSites")
+    let merged = Elarni.lines((before + sites).joined(separator: "\n"))
+    guard merged != before else { return }
+    recordUndoPoint()
+    write("DirectSites", merged)
   }
 
   /// The groups in the order the profile checks them, resolved by Rust `routingDraft` `op: "normalize"`.
@@ -895,10 +1005,250 @@ struct RoutingDraft {
 
   /// Moves a group up (-1) or down (1) in the order.
   mutating func shift(_ action: RuleAction, by step: Int) {
+    if let currentPolicy = policy,
+       let at = currentPolicy.rules.firstIndex(where: { if case .builtin(action.rawValue) = $0 { return true }; return false }) {
+      shiftPolicyRule(at: at, by: step)
+      return
+    }
     var order = order
     guard let at = order.firstIndex(of: action), order.indices.contains(at + step) else { return }
+    recordUndoPoint()
     order.insert(order.remove(at: at), at: at + step)
     profile["RouteOrder"] = order.map(\.rawValue).joined(separator: "-")
+  }
+
+  // MARK: Policy rules & targets
+
+  static func builtInTarget(for destination: String?) -> PolicyTarget {
+    switch destination {
+    case "direct": .direct
+    case "proxy": .proxy
+    default: .block
+    }
+  }
+
+  static func builtInAction(for target: PolicyTarget) -> RuleAction? {
+    switch target {
+    case .block: .block
+    case .direct: .direct
+    case .proxy: .proxy
+    default: nil
+    }
+  }
+
+  /// Unified ordered traffic rule sequence: explicit `policy.rules` when materialized, else the legacy
+  /// three built-in sections in `order` followed by non-DNS managed lists.
+  var effectiveSequence: [PolicyRule] {
+    if let policy { return policy.rules }
+    let builtins = order.map { PolicyRule.builtin(action: $0.rawValue) }
+    let managed = sources.compactMap { source -> PolicyRule? in
+      guard let id = source["id"] as? String, !id.isEmpty,
+            let dest = source["destination"] as? String, dest != "dns" else { return nil }
+      return .managed(sourceId: id, target: Self.builtInTarget(for: dest))
+    }
+    return builtins + managed
+  }
+
+  /// Materializes the local policy sequence from the current legacy order + non-DNS managed lists if absent.
+  @discardableResult
+  private mutating func materializePolicyIfNeeded() -> RoutingPolicyDocument {
+    if let policy { return policy }
+    let materialized = RoutingPolicyDocument(version: 1, rules: effectiveSequence)
+    policy = materialized
+    syncProfileWithPolicy()
+    return materialized
+  }
+
+  /// Synchronizes `RouteOrder` and locally-bound `ManagedSources` base destinations (`block`) with `policy`,
+  /// leaving untouched source fields (`url`, `matchMode`, provider metadata) completely preserved.
+  private mutating func syncProfileWithPolicy() {
+    guard let policy else { return }
+    if let routeOrder = policy.builtinRouteOrder {
+      profile["RouteOrder"] = routeOrder
+    }
+    var managedTargets: [String: PolicyTarget] = [:]
+    for rule in policy.rules {
+      if case .managed(let sid, let target) = rule { managedTargets[sid] = target }
+    }
+    if var items = profile["ManagedSources"] as? [[String: Any]], !managedTargets.isEmpty {
+      var changed = false
+      for index in items.indices {
+        guard let sid = items[index]["id"] as? String, let target = managedTargets[sid] else { continue }
+        let baseDest: String
+        switch target {
+        case .direct: baseDest = "direct"
+        case .proxy: baseDest = "proxy"
+        case .block, .server, .group, .unavailable: baseDest = "block"
+        }
+        if items[index]["destination"] as? String != baseDest {
+          items[index]["destination"] = baseDest
+          changed = true
+        }
+      }
+      if changed { profile["ManagedSources"] = items }
+    }
+  }
+
+  /// Effective destination of a non-DNS managed source (`nil` for DNS lists or unknown IDs).
+  func managedTarget(for sourceID: String) -> PolicyTarget? {
+    guard let source = sources.first(where: { $0["id"] as? String == sourceID }),
+          let dest = source["destination"] as? String, dest != "dns" else { return nil }
+    if let policy, let rule = policy.rules.first(where: { if case .managed(sourceID, _) = $0 { return true }; return false }),
+       case .managed(_, let target) = rule {
+      return target
+    }
+    return Self.builtInTarget(for: dest)
+  }
+
+  /// Moves a chip from a built-in section to any `PolicyTarget`. Moving between built-in sections keeps a legacy
+  /// profile untouched (`policy == nil`); moving to a fixed server or group materializes `policy` cleanly.
+  mutating func moveChip(_ rule: String, from: RuleAction, to target: PolicyTarget) {
+    if let builtIn = Self.builtInAction(for: target) {
+      move(rule, from: from, to: builtIn)
+      return
+    }
+    let inSites = lines(Self.key(from, network: false)).contains(rule)
+    let inIPs = lines(Self.key(from, network: true)).contains(rule)
+    guard inSites || inIPs else { return }
+    guard effectiveSequence.count < Self.maxPolicyRules else { return }
+    recordUndoPoint()
+    if inSites {
+      let key = Self.key(from, network: false)
+      write(key, lines(key).filter { $0 != rule })
+    }
+    if inIPs {
+      let key = Self.key(from, network: true)
+      write(key, lines(key).filter { $0 != rule })
+    }
+    var current = materializePolicyIfNeeded()
+    let insertAt = current.rules.firstIndex(where: {
+      if case .builtin(from.rawValue) = $0 { return true }; return false
+    }) ?? current.rules.count
+    let newRule = PolicyRule.custom(
+      id: UUID().uuidString.lowercased(),
+      domains: inSites ? [rule] : [],
+      ips: inIPs ? [rule] : [],
+      target: target
+    )
+    current.rules.insert(newRule, at: insertAt)
+    policy = current
+    syncProfileWithPolicy()
+  }
+
+  /// Adds a custom ordered rule targeting any `PolicyTarget` (including a standalone server with no group).
+  /// Returns the new rule ID, or `nil` when empty matchers or the 128-rule cap prevent adding.
+  @discardableResult
+  mutating func addCustomRule(domains: [String], ips: [String], target: PolicyTarget, at index: Int? = nil) -> String? {
+    let cleanDomains = Elarni.lines(domains.joined(separator: "\n"))
+    let cleanIPs = Elarni.lines(ips.joined(separator: "\n"))
+    guard !cleanDomains.isEmpty || !cleanIPs.isEmpty else { return nil }
+    guard effectiveSequence.count < Self.maxPolicyRules else { return nil }
+    recordUndoPoint()
+    var current = materializePolicyIfNeeded()
+    let id = UUID().uuidString.lowercased()
+    let rule = PolicyRule.custom(id: id, domains: cleanDomains, ips: cleanIPs, target: target)
+    let insertAt: Int
+    if let index {
+      insertAt = min(max(index, 0), current.rules.count)
+    } else if let blockPos = current.rules.firstIndex(where: { if case .builtin("block") = $0 { return true }; return false }) {
+      insertAt = min(blockPos + 1, current.rules.count)
+    } else {
+      insertAt = 0
+    }
+    current.rules.insert(rule, at: insertAt)
+    policy = current
+    syncProfileWithPolicy()
+    return id
+  }
+
+  /// Updates a custom rule's matchers and target in place, preserving its ID and position.
+  @discardableResult
+  mutating func updateCustomRule(id: String, domains: [String], ips: [String], target: PolicyTarget) -> Bool {
+    let cleanDomains = Elarni.lines(domains.joined(separator: "\n"))
+    let cleanIPs = Elarni.lines(ips.joined(separator: "\n"))
+    guard !cleanDomains.isEmpty || !cleanIPs.isEmpty,
+          var current = policy,
+          let at = current.rules.firstIndex(where: { if case .custom(id, _, _, _) = $0 { return true }; return false }) else {
+      return false
+    }
+    let next = PolicyRule.custom(id: id, domains: cleanDomains, ips: cleanIPs, target: target)
+    guard current.rules[at] != next else { return true }
+    recordUndoPoint()
+    current.rules[at] = next
+    policy = current
+    syncProfileWithPolicy()
+    return true
+  }
+
+  /// Target-only edit on a custom rule: preserves its ID, domains, IPs, and exact position.
+  @discardableResult
+  mutating func setCustomRuleTarget(id: String, target: PolicyTarget) -> Bool {
+    guard var current = policy,
+          let at = current.rules.firstIndex(where: { if case .custom(id, _, _, _) = $0 { return true }; return false }),
+          case .custom(_, let domains, let ips, let oldTarget) = current.rules[at] else { return false }
+    guard oldTarget != target else { return true }
+    recordUndoPoint()
+    current.rules[at] = .custom(id: id, domains: domains, ips: ips, target: target)
+    policy = current
+    syncProfileWithPolicy()
+    return true
+  }
+
+  /// Removes a custom rule by ID.
+  mutating func removeCustomRule(id: String) {
+    guard var current = policy,
+          let at = current.rules.firstIndex(where: { if case .custom(id, _, _, _) = $0 { return true }; return false }) else { return }
+    recordUndoPoint()
+    current.rules.remove(at: at)
+    policy = current
+    syncProfileWithPolicy()
+  }
+
+  /// Target-only edit on a non-DNS managed list: preserves `url`, `matchMode`, `id`, and all other fields.
+  /// Built-in targets on a legacy profile keep `policy == nil`.
+  @discardableResult
+  mutating func setManagedTarget(sourceID: String, target: PolicyTarget) -> Bool {
+    guard let srcIndex = sources.firstIndex(where: { $0["id"] as? String == sourceID }),
+          sources[srcIndex]["destination"] as? String != "dns" else { return false }
+    if policy == nil, let action = Self.builtInAction(for: target) {
+      if sources[srcIndex]["destination"] as? String == action.rawValue { return true }
+      recordUndoPoint()
+      sources[srcIndex]["destination"] = action.rawValue
+      return true
+    }
+    if managedTarget(for: sourceID) == target && policy != nil { return true }
+    recordUndoPoint()
+    var current = materializePolicyIfNeeded()
+    if let at = current.rules.firstIndex(where: { if case .managed(sourceID, _) = $0 { return true }; return false }) {
+      current.rules[at] = .managed(sourceId: sourceID, target: target)
+    } else {
+      current.rules.append(.managed(sourceId: sourceID, target: target))
+    }
+    policy = current
+    syncProfileWithPolicy()
+    return true
+  }
+
+  /// Moves a rule (built-in section, custom rule, or managed list) by `step` (-1 up, +1 down) in the unified sequence.
+  /// Moving only among the three built-in sections on a legacy profile keeps `policy == nil`.
+  mutating func shiftPolicyRule(at index: Int, by step: Int) {
+    let sequence = effectiveSequence
+    let dest = index + step
+    guard step != 0, sequence.indices.contains(index), sequence.indices.contains(dest) else { return }
+    if policy == nil,
+       case .builtin(let rawAction) = sequence[index],
+       let action = RuleAction(rawValue: rawAction),
+       case .builtin = sequence[dest] {
+      shift(action, by: step)
+      return
+    }
+    recordUndoPoint()
+    var current = materializePolicyIfNeeded()
+    guard current.rules.indices.contains(index), current.rules.indices.contains(dest) else { return }
+    let item = current.rules.remove(at: index)
+    current.rules.insert(item, at: dest)
+    policy = current
+    syncProfileWithPolicy()
   }
 
   var proxyFallback: Bool {
@@ -914,16 +1264,81 @@ struct RoutingDraft {
   }
 
   /// Adds a downloaded list whose sites go to `destination`; false when no more fit.
-  @discardableResult mutating func addSource(url: String = "", destination: String) -> Bool {
+  @discardableResult mutating func addSource(url: String = "", destination: String, target: PolicyTarget? = nil) -> Bool {
     guard sources.count < Self.maxSources else { return false }
-    sources.append(["id": UUID().uuidString.lowercased(), "url": url, "destination": destination, "matchMode": "subdomains"])
+    let needsPolicy = target.map { Self.builtInAction(for: $0) == nil } ?? false
+    if policy != nil || needsPolicy, destination != "dns" {
+      guard effectiveSequence.count < Self.maxPolicyRules else { return false }
+    }
+    recordUndoPoint()
+    let id = UUID().uuidString.lowercased()
+    let baseDestination: String
+    if destination == "dns" {
+      baseDestination = "dns"
+    } else if let target {
+      baseDestination = Self.builtInAction(for: target)?.rawValue ?? "block"
+    } else {
+      baseDestination = destination
+    }
+    sources.append(["id": id, "url": url, "destination": baseDestination, "matchMode": "subdomains"])
+    if destination != "dns", policy != nil || needsPolicy {
+      var current = materializePolicyIfNeeded()
+      let resolvedTarget = target ?? Self.builtInTarget(for: baseDestination)
+      if let at = current.rules.firstIndex(where: { if case .managed(id, _) = $0 { return true }; return false }) {
+        current.rules[at] = .managed(sourceId: id, target: resolvedTarget)
+      } else {
+        current.rules.append(.managed(sourceId: id, target: resolvedTarget))
+      }
+      policy = current
+      syncProfileWithPolicy()
+    }
     return true
+  }
+
+  /// Removes a downloaded list and its matching policy rule when materialized.
+  mutating func removeSource(at index: Int) {
+    guard sources.indices.contains(index) else { return }
+    recordUndoPoint()
+    let removedID = sources[index]["id"] as? String
+    sources.remove(at: index)
+    if let removedID, var current = policy {
+      current.rules.removeAll { if case .managed(removedID, _) = $0 { return true }; return false }
+      policy = current
+      syncProfileWithPolicy()
+    }
+  }
+
+  /// Switches a downloaded list between DNS and a traffic destination, synchronizing `policy.rules` when active.
+  mutating func setSourceDestination(at index: Int, destination: String) {
+    guard sources.indices.contains(index) else { return }
+    let sourceID = sources[index]["id"] as? String
+    let previous = sources[index]["destination"] as? String ?? ""
+    guard previous != destination || (destination != "dns" && policy != nil) else { return }
+    if destination != "dns", previous == "dns", policy != nil, effectiveSequence.count >= Self.maxPolicyRules {
+      return
+    }
+    recordUndoPoint()
+    sources[index]["destination"] = destination
+    guard let sourceID, var current = policy else { return }
+    if destination == "dns" {
+      current.rules.removeAll { if case .managed(sourceID, _) = $0 { return true }; return false }
+    } else {
+      let target = Self.builtInTarget(for: destination)
+      if let at = current.rules.firstIndex(where: { if case .managed(sourceID, _) = $0 { return true }; return false }) {
+        current.rules[at] = .managed(sourceId: sourceID, target: target)
+      } else {
+        current.rules.append(.managed(sourceId: sourceID, target: target))
+      }
+    }
+    policy = current
+    syncProfileWithPolicy()
   }
 
   /// Moves a downloaded list from `from` to `to`, keeping the other lists in order.
   mutating func moveSource(from: Int, to: Int) {
     var items = sources
     guard items.indices.contains(from), items.indices.contains(to), from != to else { return }
+    recordUndoPoint()
     items.insert(items.remove(at: from), at: to)
     sources = items
   }
@@ -1163,16 +1578,48 @@ struct RoutingDraft {
 // MARK: - Changes
 
 /// A change Save makes: "+" added, "−" removed, "→" moved, "~" changed; `revert` delegates to Rust `routingDraft`
-/// `op: "undo"` for `changeID`.
+/// `op: "undo"` for `changeID`, and `revertPolicy` gives the accompanying policy when local policy rules are present.
 struct RoutingChange: Identifiable {
   let id: Int
   let changeID: String
   let sign: String
   let text: String
   let revert: () -> [String: Any]
+  var revertPolicy: (() -> RoutingPolicyDocument?)? = nil
+
+  init(
+    id: Int,
+    changeID: String = "",
+    sign: String,
+    text: String,
+    revert: @escaping () -> [String: Any],
+    revertPolicy: (() -> RoutingPolicyDocument?)? = nil
+  ) {
+    self.id = id
+    self.changeID = changeID
+    self.sign = sign
+    self.text = text
+    self.revert = revert
+    self.revertPolicy = revertPolicy
+  }
 }
 
 enum RoutingChanges {
+  static func same(_ a: [String: Any], _ b: [String: Any]) -> Bool {
+    guard let left = try? JSONSerialization.data(withJSONObject: a, options: [.sortedKeys]),
+          let right = try? JSONSerialization.data(withJSONObject: b, options: [.sortedKeys]) else { return false }
+    return left == right
+  }
+
+  private static func copy(_ object: [String: Any]) -> [String: Any] {
+    guard let data = try? JSONSerialization.data(withJSONObject: object),
+          let cloned = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return object }
+    return cloned
+  }
+
+  private static func host(_ text: String) -> String {
+    URL(string: text)?.host ?? ""
+  }
   private static func destinationLabel(_ value: String) -> String {
     RuleAction(rawValue: value).map(RoutingWords.action) ?? String(localized: "Direct DNS")
   }
@@ -1252,5 +1699,260 @@ enum RoutingChanges {
 
   static func describe(_ before: [String: Any], _ after: [String: Any], name: (String) -> String) -> [RoutingChange] {
     describe(before, after, name: { rule, _ in name(rule) })
+  }
+
+  /// Policy-aware change list: includes custom rules, managed list policy targets, and unified sequence order
+  /// while keeping pure legacy profiles on the exact existing `describe(_:_:name:)` behavior.
+  static func describe(
+    _ before: [String: Any],
+    beforePolicy: RoutingPolicyDocument?,
+    _ after: [String: Any],
+    afterPolicy: RoutingPolicyDocument?,
+    name: (String) -> String,
+    targetName: (PolicyTarget) -> String
+  ) -> [RoutingChange] {
+    guard beforePolicy != nil || afterPolicy != nil else { return describe(before, after, name: name) }
+
+    func ruleSummary(_ domains: [String], _ ips: [String]) -> String {
+      let items = (domains + ips).map(name)
+      return items.isEmpty ? String(localized: "Custom rule") : RoutingWords.join(items)
+    }
+    func sourceLabel(_ sourceID: String, in object: [String: Any]) -> String {
+      let url = (object["ManagedSources"] as? [[String: Any]] ?? [])
+        .first { $0["id"] as? String == sourceID }?["url"] as? String ?? ""
+      let hostText = host(url)
+      return hostText.isEmpty ? String(localized: "downloaded list") : hostText
+    }
+    func syncProfile(_ profile: [String: Any], with policy: RoutingPolicyDocument?) -> [String: Any] {
+      var draft = RoutingDraft(object: profile, policy: policy)
+      if let policy, let routeOrder = policy.builtinRouteOrder { draft["RouteOrder"] = routeOrder }
+      return draft.composed()
+    }
+    func effectiveRules(_ profile: [String: Any], _ policy: RoutingPolicyDocument?) -> [PolicyRule] {
+      policy?.rules ?? RoutingDraft(object: profile, policy: nil).effectiveSequence
+    }
+    func ruleKey(_ rule: PolicyRule) -> String {
+      switch rule {
+      case .builtin(let a): "builtin:\(a)"
+      case .custom(let id, _, _, _): "custom:\(id)"
+      case .managed(let sid, _): "managed:\(sid)"
+      }
+    }
+
+    let oldRules = effectiveRules(before, beforePolicy)
+    let newRules = effectiveRules(after, afterPolicy)
+    var oldCustomByID: [String: (domains: [String], ips: [String], target: PolicyTarget, index: Int)] = [:]
+    var oldManagedByID: [String: PolicyTarget] = [:]
+    for (idx, rule) in oldRules.enumerated() {
+      switch rule {
+      case .custom(let id, let domains, let ips, let target): oldCustomByID[id] = (domains, ips, target, idx)
+      case .managed(let sid, let target): oldManagedByID[sid] = target
+      case .builtin: break
+      }
+    }
+    let oldKeys = oldRules.map(ruleKey), newKeys = newRules.map(ruleKey)
+    let commonOld = oldKeys.filter { Set(newKeys).contains($0) }
+    let commonNew = newKeys.filter { Set(oldKeys).contains($0) }
+    let policyOrderChanged = commonOld != commonNew
+
+    // Mask policy-owned managed destination projections and policy-owned RouteOrder so baseChanges
+    // does not double-report them alongside the policy diff lines below.
+    var managedTargetChangedIDs: Set<String> = []
+    for rule in newRules {
+      if case .managed(let sid, let target) = rule, let oldTarget = oldManagedByID[sid], oldTarget != target {
+        managedTargetChangedIDs.insert(sid)
+      }
+    }
+    var afterForBase = copy(after)
+    if policyOrderChanged { afterForBase["RouteOrder"] = before["RouteOrder"] }
+    if !managedTargetChangedIDs.isEmpty,
+       var items = afterForBase["ManagedSources"] as? [[String: Any]],
+       let oldItems = before["ManagedSources"] as? [[String: Any]] {
+      let oldDestByID = Dictionary(oldItems.compactMap { item -> (String, String)? in
+        guard let sid = item["id"] as? String, let dest = item["destination"] as? String else { return nil }
+        return (sid, dest)
+      }, uniquingKeysWith: { first, _ in first })
+      for idx in items.indices {
+        if let sid = items[idx]["id"] as? String, managedTargetChangedIDs.contains(sid),
+           let oldDest = oldDestByID[sid] {
+          items[idx]["destination"] = oldDest
+        }
+      }
+      afterForBase["ManagedSources"] = items
+    }
+
+    var changes: [RoutingChange] = describe(before, afterForBase, name: name).map { change in
+      RoutingChange(id: change.id, sign: change.sign, text: change.text, revert: {
+        let revertedBase = change.revert()
+        let nextPolicy = reconcileRevertedPolicy(
+          revertedBase: revertedBase,
+          beforePolicy: beforePolicy,
+          afterPolicy: afterPolicy,
+          oldRules: oldRules,
+          oldManagedByID: oldManagedByID
+        )
+        return syncProfile(revertedBase, with: nextPolicy)
+      }, revertPolicy: {
+        let revertedBase = change.revert()
+        return reconcileRevertedPolicy(
+          revertedBase: revertedBase,
+          beforePolicy: beforePolicy,
+          afterPolicy: afterPolicy,
+          oldRules: oldRules,
+          oldManagedByID: oldManagedByID
+        )
+      })
+    }
+
+    var newCustomIDs: Set<String> = []
+    for rule in newRules {
+      switch rule {
+      case .custom(let id, let domains, let ips, let target):
+        newCustomIDs.insert(id)
+        if let old = oldCustomByID[id] {
+          if old.target != target {
+            let reverted: RoutingPolicyDocument? = afterPolicy.map { doc in
+              var c = doc
+              if let at = c.rules.firstIndex(where: { if case .custom(id, _, _, _) = $0 { return true }; return false }) {
+                c.rules[at] = .custom(id: id, domains: domains, ips: ips, target: old.target)
+              }
+              return c
+            }
+            changes.append(RoutingChange(
+              id: changes.count, sign: "→",
+              text: String(localized: "\(ruleSummary(domains, ips)): \(targetName(old.target)) to \(targetName(target))"),
+              revert: { syncProfile(after, with: reverted) }, revertPolicy: { reverted }
+            ))
+          }
+          if old.domains != domains || old.ips != ips {
+            let reverted: RoutingPolicyDocument? = afterPolicy.map { doc in
+              var c = doc
+              if let at = c.rules.firstIndex(where: { if case .custom(id, _, _, _) = $0 { return true }; return false }) {
+                c.rules[at] = .custom(id: id, domains: old.domains, ips: old.ips, target: target)
+              }
+              return c
+            }
+            changes.append(RoutingChange(
+              id: changes.count, sign: "~",
+              text: String(localized: "\(ruleSummary(domains, ips)) changed"),
+              revert: { syncProfile(after, with: reverted) }, revertPolicy: { reverted }
+            ))
+          }
+        } else {
+          let reverted: RoutingPolicyDocument? = {
+            guard var c = afterPolicy else { return beforePolicy }
+            c.rules.removeAll { if case .custom(id, _, _, _) = $0 { return true }; return false }
+            return beforePolicy == nil && c.rules == oldRules ? nil : c
+          }()
+          changes.append(RoutingChange(
+            id: changes.count, sign: "+",
+            text: String(localized: "\(ruleSummary(domains, ips)), to \(targetName(target))"),
+            revert: { syncProfile(after, with: reverted) }, revertPolicy: { reverted }
+          ))
+        }
+      case .managed(let sid, let target):
+        if let oldTarget = oldManagedByID[sid], oldTarget != target {
+          let label = sourceLabel(sid, in: after)
+          let reverted: RoutingPolicyDocument? = {
+            guard var c = afterPolicy else { return beforePolicy }
+            if let at = c.rules.firstIndex(where: { if case .managed(sid, _) = $0 { return true }; return false }) {
+              c.rules[at] = .managed(sourceId: sid, target: oldTarget)
+            }
+            return beforePolicy == nil && c.rules == oldRules ? nil : c
+          }()
+          changes.append(RoutingChange(
+            id: changes.count, sign: "→",
+            text: String(localized: "\(label): \(targetName(oldTarget)) to \(targetName(target))"),
+            revert: {
+              var next = syncProfile(after, with: reverted)
+              if var items = next["ManagedSources"] as? [[String: Any]],
+                 let at = items.firstIndex(where: { $0["id"] as? String == sid }) {
+                items[at]["destination"] = RoutingDraft.builtInAction(for: oldTarget)?.rawValue ?? "block"
+                next["ManagedSources"] = items
+              }
+              return next
+            }, revertPolicy: { reverted }
+          ))
+        }
+      case .builtin: break
+      }
+    }
+    for (id, old) in oldCustomByID.sorted(by: { $0.value.index < $1.value.index }) where !newCustomIDs.contains(id) {
+      let reverted: RoutingPolicyDocument? = {
+        var c = afterPolicy ?? RoutingPolicyDocument(version: 1, rules: newRules)
+        c.rules.insert(.custom(id: id, domains: old.domains, ips: old.ips, target: old.target), at: min(old.index, c.rules.count))
+        return c
+      }()
+      changes.append(RoutingChange(
+        id: changes.count, sign: "−",
+        text: String(localized: "\(ruleSummary(old.domains, old.ips)), from \(targetName(old.target))"),
+        revert: { syncProfile(after, with: reverted) }, revertPolicy: { reverted }
+      ))
+    }
+    if policyOrderChanged {
+      let reverted: RoutingPolicyDocument? = {
+        guard var c = afterPolicy else { return beforePolicy }
+        let byKey = Dictionary(c.rules.map { (ruleKey($0), $0) }, uniquingKeysWith: { first, _ in first })
+        var iter = commonOld.compactMap { byKey[$0] }.makeIterator()
+        let commonSet = Set(commonOld)
+        c.rules = c.rules.compactMap { commonSet.contains(ruleKey($0)) ? iter.next() : $0 }
+        return beforePolicy == nil && c.rules == oldRules ? nil : c
+      }()
+      changes.append(RoutingChange(
+        id: changes.count, sign: "~",
+        text: String(localized: "Rule order changed"),
+        revert: {
+          var next = syncProfile(after, with: reverted)
+          if reverted == nil { next["RouteOrder"] = before["RouteOrder"] }
+          return next
+        }, revertPolicy: { reverted }
+      ))
+    }
+    return changes.enumerated().map {
+      RoutingChange(id: $0.offset, sign: $0.element.sign, text: $0.element.text,
+                    revert: $0.element.revert, revertPolicy: $0.element.revertPolicy)
+    }
+  }
+
+  private static func reconcileRevertedPolicy(
+    revertedBase: [String: Any],
+    beforePolicy: RoutingPolicyDocument?,
+    afterPolicy: RoutingPolicyDocument?,
+    oldRules: [PolicyRule],
+    oldManagedByID: [String: PolicyTarget]
+  ) -> RoutingPolicyDocument? {
+    guard var next = afterPolicy else { return beforePolicy }
+    let rawSources = revertedBase["ManagedSources"] as? [[String: Any]] ?? []
+    var nonDNSOrder: [String] = []
+    var nonDNSDest: [String: String] = [:]
+    for entry in rawSources {
+      guard let sid = entry["id"] as? String else { continue }
+      let dest = entry["destination"] as? String ?? "block"
+      if dest != "dns" {
+        nonDNSOrder.append(sid)
+        nonDNSDest[sid] = dest
+      }
+    }
+    let nonDNSSet = Set(nonDNSOrder)
+    // Remove managed policy rules whose source was reverted away (added source undone or reverted back to DNS).
+    next.rules.removeAll { rule in
+      if case .managed(let sid, _) = rule { return !nonDNSSet.contains(sid) }
+      return false
+    }
+    // Restore managed policy rules whose source was restored by the revert (removed source undone or DNS->routing undone).
+    let presentManaged = Set(next.rules.compactMap { rule -> String? in
+      if case .managed(let sid, _) = rule { return sid }
+      return nil
+    })
+    for sid in nonDNSOrder where !presentManaged.contains(sid) {
+      let target = oldManagedByID[sid] ?? RoutingDraft.builtInTarget(for: nonDNSDest[sid] ?? "block")
+      let restoredRule = PolicyRule.managed(sourceId: sid, target: target)
+      if let origIdx = oldRules.firstIndex(where: { if case .managed(sid, _) = $0 { return true }; return false }) {
+        next.rules.insert(restoredRule, at: min(origIdx, next.rules.count))
+      } else {
+        next.rules.append(restoredRule)
+      }
+    }
+    return beforePolicy == nil && next.rules == oldRules ? nil : next
   }
 }

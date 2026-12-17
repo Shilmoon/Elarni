@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -30,16 +31,80 @@ import (
 // dohSetupTimeout bounds setting up a DoH connection, as the system dialer bounds a TCP dial.
 var dohSetupTimeout = 16 * time.Second
 
+// dohClient pairs one isolated HTTP/2 client with active-connection tracking and cancellation so
+// retiring or closing a DoH nameserver never leaves stalled connections or handshakes behind (Elarni F5).
+type dohClient struct {
+	client  *http.Client
+	ctx     context.Context
+	cancel  context.CancelFunc
+	retired atomic.Bool
+
+	mu     sync.Mutex
+	closed bool
+	conns  map[net.Conn]struct{}
+}
+
+type dohTrackedConn struct {
+	net.Conn
+	parent *dohClient
+	closed atomic.Bool
+}
+
+func (c *dohTrackedConn) Close() error {
+	if c.closed.Swap(true) {
+		return nil
+	}
+	c.parent.mu.Lock()
+	delete(c.parent.conns, c)
+	c.parent.mu.Unlock()
+	return c.Conn.Close()
+}
+
+func (c *dohClient) track(conn net.Conn) (net.Conn, error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		_ = conn.Close()
+		return nil, errors.New("doh client closed")
+	}
+	if c.conns == nil {
+		c.conns = make(map[net.Conn]struct{})
+	}
+	tc := &dohTrackedConn{Conn: conn, parent: c}
+	c.conns[tc] = struct{}{}
+	c.mu.Unlock()
+	return tc, nil
+}
+
+func (c *dohClient) closeAll() {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.closed = true
+	conns := c.conns
+	c.conns = nil
+	c.mu.Unlock()
+
+	c.cancel()
+	c.client.CloseIdleConnections()
+	for conn := range conns {
+		_ = conn.Close()
+	}
+}
+
 // DoHNameServer implemented DNS over HTTPS (RFC8484) Wire Format,
 // which is compatible with traditional dns over udp(RFC1035),
 // thus most of the DOH implementation is copied from udpns.go
 type DoHNameServer struct {
 	cacheController *CacheController
-	httpClient      atomic.Pointer[http.Client]
+	httpClient      atomic.Pointer[dohClient]
 	retired         retired
+	closed          atomic.Bool
 	dohURL          string
 	clientIP        net.IP
-	newHTTPClient   func() *http.Client
+	newHTTPClient   func() *dohClient
 }
 
 // NewDoHNameServer creates DOH/DOHL client object for remote/local resolving.
@@ -55,8 +120,10 @@ func NewDoHNameServer(url *url.URL, dispatcher routing.Dispatcher, h2c bool, dis
 		dohURL:          url.String(),
 		clientIP:        clientIP,
 	}
-	s.newHTTPClient = func() *http.Client {
-		return &http.Client{Transport: &http2.Transport{
+	s.newHTTPClient = func() *dohClient {
+		hcCtx, hcCancel := context.WithCancel(context.Background())
+		hc := &dohClient{ctx: hcCtx, cancel: hcCancel}
+		hc.client = &http.Client{Transport: &http2.Transport{
 			IdleConnTimeout: net.ConnIdleTimeout,
 			ReadIdleTimeout: net.ChromeH2KeepAlivePeriod,
 			DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
@@ -64,6 +131,11 @@ func NewDoHNameServer(url *url.URL, dispatcher routing.Dispatcher, h2c bool, dis
 				// wait for that dial, so a setup stalled on a dead path held every query until the link died.
 				ctx, cancel := context.WithTimeout(ctx, dohSetupTimeout)
 				defer cancel()
+				stopCancel := context.AfterFunc(hc.ctx, cancel)
+				defer stopCancel()
+				if err := hc.ctx.Err(); err != nil {
+					return nil, err
+				}
 				dest, err := net.ParseDestination(network + ":" + addr)
 				if err != nil {
 					return nil, err
@@ -75,9 +147,21 @@ func NewDoHNameServer(url *url.URL, dispatcher routing.Dispatcher, h2c bool, dis
 						dnsCtx = session.ContextWithMitmAlpn11(dnsCtx, false) // for insurance
 						dnsCtx = session.ContextWithMitmServerName(dnsCtx, url.Hostname())
 					}
+					// Elarni F6: when resolver egress is pinned directly to a fixed server or
+					// policy group member (bypassing elarni-dns-bootstrap-*), honor static
+					// bootstrap_ips from dns.hosts while preserving TLS ServerName/SNI below.
+					if dest.Address.Family().IsDomain() && session.GetForcedOutboundTagFromContext(dnsCtx) != "" {
+						if ips := internet.LookupHostsContext(ctx, dest.Address.Domain()); len(ips) > 0 {
+							dest.Address = net.IPAddress(ips[0])
+						}
+					}
 					link, err := dispatcher.Dispatch(dnsCtx, dest)
 					select {
 					case <-ctx.Done():
+						if err == nil {
+							common.Close(link.Writer)
+							common.Interrupt(link.Reader)
+						}
 						return nil, ctx.Err()
 					default:
 					}
@@ -108,6 +192,10 @@ func NewDoHNameServer(url *url.URL, dispatcher routing.Dispatcher, h2c bool, dis
 						return nil, err
 					}
 				}
+				conn, err = hc.track(conn)
+				if err != nil {
+					return nil, err
+				}
 				if !h2c {
 					conn = utls.UClient(conn, &utls.Config{ServerName: url.Hostname()}, utls.HelloChrome_Auto)
 					if err := conn.(*utls.UConn).HandshakeContext(ctx); err != nil {
@@ -118,25 +206,37 @@ func NewDoHNameServer(url *url.URL, dispatcher routing.Dispatcher, h2c bool, dis
 				return conn, nil
 			},
 		}}
+		return hc
 	}
 	s.httpClient.Store(s.newHTTPClient())
 	return s
 }
 
 // retire sends new queries to a fresh connection after a socket path change (contract C1). The old
-// connections finish the queries they carry, each bounded by its own deadline, and close once idle.
+// connections finish the queries they carry, each bounded by its own deadline, close as soon as
+// they become idle, and are forcibly closed once grace elapses.
 func (s *DoHNameServer) retire(grace time.Duration) {
-	old := s.httpClient.Swap(s.newHTTPClient())
-	old.CloseIdleConnections()
-	// shortcut: a query still running at grace (only with timeoutMs above it) keeps its connection open until the idle timeout; track the connections if that matters.
-	s.retired.after(grace, old.CloseIdleConnections)
+	if s.closed.Load() {
+		return
+	}
+	fresh := s.newHTTPClient()
+	old := s.httpClient.Swap(fresh)
+	old.retired.Store(true)
+	old.client.CloseIdleConnections()
+	s.retired.after(grace, old.closeAll)
+	if s.closed.Load() {
+		fresh.closeAll()
+	}
 }
 
 // Close implements common.Closable.
 func (s *DoHNameServer) Close() error {
+	s.closed.Store(true)
 	s.retired.closeNow()
-	s.httpClient.Load().CloseIdleConnections()
-	return nil
+	if cur := s.httpClient.Load(); cur != nil {
+		cur.closeAll()
+	}
+	return s.cacheController.Close()
 }
 
 // Name implements Server.
@@ -263,12 +363,21 @@ func (s *DoHNameServer) dohHTTPSContext(ctx context.Context, b []byte) ([]byte, 
 	utils.TryDefaultHeadersWith(req.Header, "fetch")
 	req.Header.Set("X-Padding", utils.H2Base62Pad(crypto.RandBetween(100, 1000)))
 
-	resp, err := s.httpClient.Load().Do(req.WithContext(ctx))
+	hc := s.httpClient.Load()
+	resp, err := hc.client.Do(req.WithContext(ctx))
 	if err != nil {
+		if hc.retired.Load() {
+			hc.client.CloseIdleConnections()
+		}
 		return nil, err
 	}
 
-	defer resp.Body.Close()
+	defer func() {
+		resp.Body.Close()
+		if hc.retired.Load() {
+			hc.client.CloseIdleConnections()
+		}
+	}()
 	if resp.StatusCode != http.StatusOK {
 		io.Copy(io.Discard, resp.Body) // flush resp.Body so that the conn is reusable
 		return nil, fmt.Errorf("DOH server returned code %d", resp.StatusCode)

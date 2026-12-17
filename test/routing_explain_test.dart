@@ -1,11 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:ui' show Locale;
 
+import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/domain_ffi.dart';
 import 'package:elarni/platform_services.dart';
 import 'package:elarni/routing_explain.dart';
+import 'package:elarni/routing_policy.dart';
 import 'package:elarni/routing_rule_text.dart';
 import 'package:elarni/src/generated/elarni_ffi.g.dart';
 import 'package:elarni/strings.dart';
@@ -598,6 +601,474 @@ void main() {
       expect(ruleEntriesSummary(const RoutingEntriesData(kind: ListKind.networks, code: 'nope', inverted: true, missing: true, count: 0, examples: [])), '${l10n.ruleOutsideList} ${l10n.ruleListMissing('nope')}');
       expect(ruleEntriesSummary(const RoutingEntriesData.unread()), isNull);
       expect(ruleEntriesSummary(const RoutingEntriesData.unread(), kind: ListKind.networks, inverted: true), '${l10n.ruleOutsideList} ${l10n.ruleNetworkListNotRead}');
+    });
+  });
+
+  group('policy-aware routing explain (policyVersion: 1)', () {
+    Map<String, Object?> policyOverviewJson({int schemaVersion = 1, Object? policyVersion = 1}) => {
+      'schemaVersion': schemaVersion,
+      if (policyVersion != null) 'policyVersion': policyVersion,
+      'rules': [
+        {
+          'id': 'r1',
+          'origin': {'kind': 'custom', 'index': 0},
+          'target': {
+            'kind': 'group',
+            'slot': 0,
+            'groupId': 'g-media',
+            'name': 'Media',
+            'strategy': 'select',
+            'state': 'ready',
+            'blocked': false,
+            'generation': 4,
+            'activeMember': {'memberId': 'm1', 'slot': 0, 'label': 'DE-1', 'state': 'active', 'latencyMs': 42},
+            'members': [
+              {'memberId': 'm1', 'slot': 0, 'label': 'DE-1', 'state': 'active', 'latencyMs': 42},
+              {'memberId': 'm2', 'slot': 1, 'label': 'NL-1', 'state': 'available'},
+            ],
+          },
+          'matchers': [
+            {
+              'text': 'geosite:youtube',
+              'normalized': 'geosite:youtube',
+              'field': 'sites',
+              'label': {'kind': 'brand', 'value': 'YouTube'},
+              'list': {'kind': 'sites', 'code': 'youtube', 'state': 'read', 'count': 5},
+              'inverted': false,
+              'plain': false,
+            },
+          ],
+          'matcherCount': 1,
+        },
+      ],
+      'fallback': {'kind': 'proxy', 'defaultProxyKind': 'node', 'label': 'Main-1'},
+      'domainStrategy': 'IPIfNonMatch',
+      'networkNote': 'IPIfNonMatch',
+      'dns': {
+        'resolvers': [
+          {
+            'type': 'Tcp',
+            'address': '1.1.1.1',
+            'host': '1.1.1.1',
+            'route': {'kind': 'group', 'groupId': 'g-media', 'name': 'Media', 'state': 'ready', 'blocked': false, 'memberCount': 2},
+            'forced': false,
+            'answers': 'all',
+            'sites': const [],
+            'lists': const [],
+          },
+        ],
+        'system': {'names': ['corp.lan']},
+        'systemSuppressed': [{'code': 'system_suppressed'}],
+        'systemDisabledByStrict': false,
+        'hosts': [{'name': 'db.lan', 'address': '192.0.2.5', 'wildcard': false}],
+        'fakeDns': false,
+        'preliminaryLookupPossible': true,
+      },
+      'overlaps': [
+        {
+          'ruleId': 'r1',
+          'origin': {'kind': 'custom', 'index': 0},
+          'target': {'kind': 'group', 'groupId': 'g-media', 'name': 'Media', 'state': 'ready', 'blocked': false, 'memberCount': 2},
+          'field': 'sites',
+          'matcher': 'geosite:youtube',
+          'normalizedMatcher': 'geosite:youtube',
+          'kind': 'identicalTextDifferentTarget',
+          'identicalMatcher': true,
+          'sites': true,
+          'taken': 5,
+          'whole': 5,
+          'checked': 5,
+          'complete': true,
+          'never': true,
+          'examples': [
+            {
+              'item': 'youtube.com',
+              'ruleId': 'b0',
+              'origin': {'kind': 'builtin', 'action': 'block', 'index': 0},
+              'target': {'kind': 'block'},
+              'matcher': 'geosite:youtube',
+              'normalizedMatcher': 'geosite:youtube',
+            },
+          ],
+        },
+      ],
+      'overlapsComplete': true,
+      'warnings': [{'code': 'preliminary_lookup', 'ruleId': 'r1'}],
+      'runtime': {'revision': 7, 'policySequence': 12, 'usingPreviousConfig': true},
+      'draftRevision': 'd1',
+      'assetRevision': 'a1',
+      'cacheKey': 'k1',
+    };
+
+    Map<String, Object?> policyCheckJson({Object? policyVersion = 1}) => {
+      'schemaVersion': 1,
+      if (policyVersion != null) 'policyVersion': policyVersion,
+      'target': {'name': 'youtube.com'},
+      'outsideVpn': false,
+      'decision': {
+        'target': {
+          'kind': 'group',
+          'slot': 0,
+          'groupId': 'g-media',
+          'name': 'Media',
+          'strategy': 'select',
+          'state': 'ready',
+          'blocked': false,
+          'activeMember': {'memberId': 'm1', 'slot': 0, 'label': 'DE-1', 'state': 'active'},
+          'members': const [],
+        },
+        'blocked': false,
+        'origin': {'kind': 'custom', 'index': 0},
+        'actualChoice': {
+          'kind': 'groupMember',
+          'groupId': 'g-media',
+          'groupName': 'Media',
+          'member': {'memberId': 'm1', 'slot': 0, 'label': 'DE-1', 'state': 'active'},
+        },
+        'possibleChoices': const [],
+      },
+      'hit': {
+        'ruleId': 'r1',
+        'origin': {'kind': 'custom', 'index': 0},
+        'target': {'kind': 'group', 'groupId': 'g-media', 'name': 'Media', 'state': 'ready', 'blocked': false, 'members': const []},
+        'field': 'sites',
+        'matcher': 'geosite:youtube',
+        'normalizedMatcher': 'geosite:youtube',
+      },
+      'alsoMatch': [
+        {
+          'ruleId': 'r2',
+          'origin': {'kind': 'builtin', 'action': 'direct', 'index': 1},
+          'target': {'kind': 'direct'},
+          'field': 'sites',
+          'matcher': 'domain:youtube.com',
+          'normalizedMatcher': 'domain:youtube.com',
+          'kind': 'shadowed',
+          'identicalMatcher': false,
+        },
+      ],
+      'unchecked': [
+        {
+          'ruleId': 'r0',
+          'origin': {'kind': 'managed', 'sourceId': 'list1', 'index': 0},
+          'target': {'kind': 'block'},
+          'matcher': 'managed:list1',
+          'reason': 'missingManagedList',
+        },
+      ],
+      'note': 'addressNext',
+      'uncertain': true,
+      'uncertaintyReasons': ['missingManagedList', 'addressNext'],
+      'dns': {
+        'fixed': null,
+        'system': 'corp.lan',
+        'systemSuppressed': true,
+        'systemSuppressedByRuleId': 'r1',
+        'systemDisabledByStrict': false,
+        'fake': false,
+        'resolvers': [0],
+        'path': 'pinnedToTarget',
+        'preliminaryLookup': false,
+        'pinnedTarget': {'kind': 'group', 'groupId': 'g-media', 'name': 'Media', 'state': 'ready', 'blocked': false, 'members': const []},
+        'uncertain': false,
+        'warnings': const [],
+      },
+      'runtime': {'revision': 7, 'policySequence': 12, 'usingPreviousConfig': false},
+      'cacheKey': 'ck1',
+    };
+
+    test('decodes valid policyVersion 1 overview and check responses strictly', () {
+      final ov = PolicyOverviewData.fromMap(policyOverviewJson());
+      expect(ov.policyVersion, 1);
+      expect(ov.rules.single.target.kind, ExplainTargetKind.group);
+      expect(ov.rules.single.target.activeMember?.label, 'DE-1');
+      expect(ov.dns.resolvers.single.type, PolicyDnsType.tcp);
+      expect(ov.dns.systemSuppressedCount, 1);
+      expect(ov.dns.preliminaryLookupPossible, isTrue);
+      expect(ov.overlaps.single.kind, OverlapKind.identicalTextDifferentTarget);
+      expect(ov.runtime?.usingPreviousConfig, isTrue);
+
+      final chk = PolicyCheckData.fromMap(policyCheckJson());
+      expect(chk.policyVersion, 1);
+      expect(chk.decision?.actualChoice?.kind, ExplainChoiceKind.groupMember);
+      expect(chk.alsoMatch.single.kind, OverlapKind.shadowed);
+      expect(chk.unchecked.single.reason, UncheckedReason.missingManagedList);
+      expect(chk.uncertaintyReasons, [UncertaintyReason.missingManagedList, UncertaintyReason.addressNext]);
+      expect(chk.dns?.path, DnsResolutionPath.pinnedToTarget);
+    });
+
+    test('fails closed on missing or unsupported policyVersion, schemaVersion, or enum variants', () {
+      expect(() => PolicyOverviewData.fromMap(policyOverviewJson(policyVersion: null)), throwsFormatException);
+      expect(() => PolicyOverviewData.fromMap(policyOverviewJson(policyVersion: 2)), throwsFormatException);
+      expect(() => PolicyOverviewData.fromMap(policyOverviewJson(schemaVersion: 2)), throwsFormatException);
+      expect(() => PolicyCheckData.fromMap(policyCheckJson(policyVersion: null)), throwsFormatException);
+      expect(() => PolicyCheckData.fromMap(policyCheckJson(policyVersion: 99)), throwsFormatException);
+      expect(
+        () => ExplainTarget.fromMap({'kind': 'futureTarget'}),
+        throwsFormatException,
+      );
+      expect(
+        () => PolicyCheckData.fromMap({
+          ...policyCheckJson(),
+          'dns': {...(policyCheckJson()['dns']! as Map), 'path': 'futurePath'},
+        }),
+        throwsFormatException,
+      );
+    });
+
+    test('RoutingExplainClient fails closed on non-policy backends and isolates policy cache keys', () async {
+      final legacyClient = RoutingExplainClient(StandaloneFakeRoutingExplain());
+      expect(legacyClient.supportsPolicy, isFalse);
+      await expectLater(
+        legacyClient.policyRoutingOverview(policyRoutingOverviewPayload(profile: '{}')),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'policy_runtime_unsupported')),
+      );
+
+      var calls = 0;
+      final policyControl = NativeTunnelControl(
+        invoke: (method, args) async {
+          calls++;
+          if (method == 'routingOverview') return policyOverviewJson();
+          if (method == 'routingCheck') return policyCheckJson();
+          throw MissingPluginException(method);
+        },
+      );
+      final client = RoutingExplainClient(policyControl);
+      expect(client.supportsPolicy, isTrue);
+      final p1 = policyRoutingOverviewPayload(profile: '{}', draftRevision: 'r1');
+      final p2 = policyRoutingOverviewPayload(profile: '{}', draftRevision: 'r2');
+      await client.policyRoutingOverview(p1);
+      await client.policyRoutingOverview(p1);
+      expect(calls, 1);
+      expect(client.peekPolicyOverview(p1), isNotNull);
+      await client.policyRoutingOverview(p2);
+      expect(calls, 2);
+    });
+
+    test('decodeDirectSources validates policyVersion and provenance helpers', () {
+      final v2 = decodeDirectSources({
+        'schemaVersion': 1,
+        'policyVersion': 1,
+        'sources': [
+          {'id': 'rules', 'certainty': 'certain'},
+          {'id': 'profileOwn', 'certainty': 'possible'},
+        ],
+      });
+      expect(v2, const [
+        DirectSource(DirectSourceId.rules, DirectCertainty.certain),
+        DirectSource(DirectSourceId.profileOwn, DirectCertainty.possible),
+      ]);
+      expect(hasUserDirectSources(v2!), isTrue);
+      expect(hasProfileOwnDirectSource(v2), isTrue);
+      expect(hasPossibleDirectSource(v2), isTrue);
+      expect(
+        decodeDirectSources({'schemaVersion': 1, 'policyVersion': 2, 'sources': const []}),
+        isNull,
+      );
+    });
+
+    test('DesktopCatalog.routingSnapshot + real Rust FFI resolve downloaded managedLists to configured group with uncertain: false', () {
+      String? resolveDomainLibPath() {
+        final env = Platform.environment['ELARNI_TEST_DOMAIN'];
+        if (env != null && env.isNotEmpty && File(env).existsSync()) {
+          return env;
+        }
+        final libName = Platform.isWindows
+            ? 'elarni_domain.dll'
+            : (Platform.isMacOS
+                  ? 'libelarni_domain.dylib'
+                  : 'libelarni_domain.so');
+        final path = '.build/domain-ffi/debug/$libName';
+        if (File(path).existsSync()) return path;
+        final build = Process.runSync('cargo', [
+          'build',
+          '-p',
+          'elarni-domain',
+          '--locked',
+          '--target-dir',
+          '.build/domain-ffi',
+        ]);
+        if (build.exitCode != 0) return null;
+        return File(path).existsSync() ? path : null;
+      }
+
+      final libPath = resolveDomainLibPath();
+      expect(libPath, isNotNull, reason: 'elarni-domain FFI library must be available');
+      final ffi = ElarniDomainFfi.openLibrary(libPath!);
+      addTearDown(ffi.dispose);
+
+      Map<String, Object?> realDomain(String operation, Map<String, Object?> payload) =>
+          ffi.request({
+            'schemaVersion': 1,
+            'operation': operation,
+            'payload': payload,
+          });
+
+      const serverRef = ServerRef(subscriptionId: 'sub-1', nodeId: 'n1');
+      final profileJson = jsonEncode({
+        'Name': 'Managed Policy',
+        'RouteOrder': 'proxy-direct-block',
+        'ManagedSources': [
+          {
+            'id': 'list1',
+            'url': 'https://lists.example.test/list1.txt',
+            'destination': 'proxy',
+            'matchMode': 'subdomains',
+          },
+        ],
+      });
+      final catalog = DesktopCatalog({
+        'version': 2,
+        'revision': 3,
+        'sources': [
+          {
+            'id': 'sub-1',
+            'name': 'My provider',
+            'nodes': [
+              {'id': 'n1', 'name': 'DE-1', 'protocol': 'VLESS'},
+            ],
+          },
+        ],
+        'policyGroups': [
+          {
+            'id': 'g-media',
+            'name': 'Media',
+            'strategy': 'select',
+            'selectedMemberId': 'm1',
+            'members': [
+              {
+                'id': 'm1',
+                'server': {'subscriptionId': 'sub-1', 'nodeId': 'n1'},
+              },
+            ],
+          },
+        ],
+        'profiles': [
+          {
+            'id': 'rp-1',
+            'name': 'Managed Policy',
+            'source': 'manual',
+            'edited': true,
+            'enabled': true,
+            'geofileStatus': 'none',
+            'profile': jsonDecode(profileJson),
+            'lists': {
+              'list1': ['domain:example.org'],
+              // Orphan list not declared in ManagedSources must be filtered out.
+              'orphan-list': ['domain:ignored.example'],
+            },
+            'managedRevisions': {
+              'list1': 'rev-42',
+              'orphan-list': 'rev-orphan',
+            },
+            'policy': {
+              'version': 1,
+              'rules': [
+                {
+                  'kind': 'managed',
+                  'sourceId': 'list1',
+                  'target': {'kind': 'group', 'groupId': 'g-media'},
+                },
+                {'kind': 'builtin', 'action': 'proxy'},
+                {'kind': 'builtin', 'action': 'direct'},
+                {'kind': 'builtin', 'action': 'block'},
+              ],
+            },
+          },
+        ],
+        'assignments': {'sub-1': 'rp-1'},
+      }, (_, _) async => const {}, realDomain);
+
+      final routingSnap = RoutingSnapshot.fromMap(catalog.routingSnapshot());
+      final profile = routingSnap.profiles.single;
+      expect(profile.managedLists, {'list1': ['domain:example.org']});
+      expect(profile.managedRevisions, {'list1': 'rev-42'});
+
+      final servers = [
+        ExplainServerMeta(
+          subscriptionId: serverRef.subscriptionId,
+          nodeId: serverRef.nodeId,
+          label: 'DE-1',
+          sourceLabel: 'My provider',
+          carriesUdp: true,
+        ),
+      ];
+      final groups = [for (final g in routingSnap.policyGroups) g.toMap()];
+      final managedLists = {
+        for (final MapEntry(:key, :value) in profile.managedLists.entries)
+          key: ManagedListInput.ready(
+            domains: value,
+            revision: profile.managedRevisions[key],
+          ),
+      };
+
+      // Regression baseline: omitting managedLists causes Rust FFI to fall back
+      // to Proxy with missingManagedList + uncertain: true.
+      final withoutListsPayload = policyRoutingCheckPayload(
+        profile: profile.json,
+        policy: profile.policy?.toMap(),
+        servers: servers,
+        groups: groups,
+        target: 'example.org',
+      );
+      final withoutListsCheck = PolicyCheckData.fromMap(
+        realDomain('routingCheck', withoutListsPayload),
+      );
+      expect(withoutListsCheck.uncertain, isTrue);
+      expect(
+        withoutListsCheck.unchecked.any((u) => u.reason == UncheckedReason.missingManagedList),
+        isTrue,
+      );
+
+      // Fixed path: passing resolved managedLists from RoutingProfile resolves
+      // Overview and Check a site to the configured group with uncertain: false.
+      final overviewPayload = policyRoutingOverviewPayload(
+        profile: profile.json,
+        policy: profile.policy?.toMap(),
+        servers: servers,
+        groups: groups,
+        managedLists: managedLists,
+      );
+      final overviewRaw = realDomain('routingOverview', overviewPayload);
+      final overview = PolicyOverviewData.fromMap(overviewRaw);
+      final rawManaged = (overviewRaw['assets'] as Map?)?['managedLists'] as List? ?? const [];
+      expect(
+        rawManaged.any(
+          (m) =>
+              m is Map &&
+              m['sourceId'] == 'list1' &&
+              m['status'] == 'ready' &&
+              m['count'] == 1 &&
+              m['revision'] == 'rev-42',
+        ),
+        isTrue,
+      );
+      expect(
+        overview.warnings.any((w) => w.code == 'missing_managed_list'),
+        isFalse,
+      );
+      expect(
+        overview.rules.any(
+          (r) => r.target.kind == ExplainTargetKind.group && r.target.groupId == 'g-media',
+        ),
+        isTrue,
+      );
+
+      final checkPayload = policyRoutingCheckPayload(
+        profile: profile.json,
+        policy: profile.policy?.toMap(),
+        servers: servers,
+        groups: groups,
+        managedLists: managedLists,
+        target: 'example.org',
+      );
+      final check = PolicyCheckData.fromMap(
+        realDomain('routingCheck', checkPayload),
+      );
+      expect(check.uncertain, isFalse);
+      expect(check.unchecked, isEmpty);
+      expect(check.decision?.target.kind, ExplainTargetKind.group);
+      expect(check.decision?.target.groupId, 'g-media');
     });
   });
 }

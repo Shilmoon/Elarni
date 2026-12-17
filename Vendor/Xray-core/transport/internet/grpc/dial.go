@@ -188,21 +188,30 @@ func dialgRPC(ctx context.Context, dest net.Destination, streamSettings *interne
 }
 
 // getGrpcClient returns the pooled connection for dest, counting the caller's flow on it.
+// Scheduled probes use dedicated, unshared clients that propagate ProbeDialObserver and IsProbe
+// and close immediately when the probe stream ends so probes never share or poison user pools.
 func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (*client, error) {
 	watchPathOnce.Do(watchPath)
-	globalDialerAccess.Lock()
-	defer globalDialerAccess.Unlock()
 
-	if globalDialerMap == nil {
-		globalDialerMap = make(map[dialerConf]*client)
-	}
+	isProbe := session.IsProbe(ctx)
+	dialObs := session.ProbeDialObserverFromContext(ctx)
+	unshared := isProbe || dialObs != nil
+
 	tlsConfig := tls.ConfigFromStreamSettings(streamSettings)
 	realityConfig := reality.ConfigFromStreamSettings(streamSettings)
 	grpcSettings := streamSettings.ProtocolSettings.(*Config)
 
-	if client, found := globalDialerMap[dialerConf{dest, streamSettings}]; found && client.GetState() != connectivity.Shutdown {
-		client.streams.Add(1)
-		return client, nil
+	if !unshared {
+		globalDialerAccess.Lock()
+		defer globalDialerAccess.Unlock()
+
+		if globalDialerMap == nil {
+			globalDialerMap = make(map[dialerConf]*client)
+		}
+		if client, found := globalDialerMap[dialerConf{dest, streamSettings}]; found && client.GetState() != connectivity.Shutdown {
+			client.streams.Add(1)
+			return client, nil
+		}
 	}
 
 	// The dialer outlives the client: gRPC's stopped idle timer keeps the closed
@@ -217,6 +226,7 @@ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *in
 		ob := *ob
 		outbounds = append(outbounds, &ob)
 	}
+	var probeDialed atomic.Bool
 	dialOptions := []grpc.DialOption{
 		grpc.WithConnectParams(grpc.ConnectParams{
 			Backoff: backoff.Config{
@@ -232,6 +242,9 @@ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *in
 			case <-gctx.Done():
 				return nil, gctx.Err()
 			default:
+			}
+			if unshared && !probeDialed.CompareAndSwap(false, true) {
+				return nil, errors.New("probe gRPC dial single attempt exhausted")
 			}
 
 			rawHost, rawPort, err := net.SplitHostPort(s)
@@ -252,6 +265,12 @@ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *in
 			gctx = session.ContextWithTimeoutOnly(gctx, true)
 			if features != nil {
 				gctx = internet.ContextWithSystemDialerFeatures(gctx, features)
+			}
+			if isProbe {
+				gctx = session.ContextWithProbe(gctx)
+			}
+			if dialObs != nil {
+				gctx = session.ContextWithProbeDialObserver(gctx, dialObs)
 			}
 
 			var c net.Conn
@@ -331,7 +350,11 @@ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *in
 	conn.Connect()
 	pooled := &client{ClientConn: conn, streamSettings: streamSettings}
 	pooled.streams.Add(1)
-	globalDialerMap[dialerConf{dest, streamSettings}] = pooled
+	if unshared {
+		pooled.retired.Store(true)
+	} else {
+		globalDialerMap[dialerConf{dest, streamSettings}] = pooled
+	}
 	return pooled, nil
 }
 

@@ -99,6 +99,8 @@ var windowsPlatform = desktopPlatform{
 	runVPN:           runVPN,
 	reloadVPN:        reloadVPN,
 	stopVPN:          stopVPN,
+	tunnelUp:         platformTunnelUp,
+	controlVPN:       controlVPN,
 	otherVPNNames:    otherVPNNames,
 	otherVPNs:        otherVPNs,
 	staleVPNGuard:    staleGuard,

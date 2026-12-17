@@ -124,7 +124,7 @@ func TestLinuxWorkerFixture(t *testing.T) {
 			}
 		}
 	}
-	if linuxWriteFrame(os.Stdout, linuxReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: command.Network.Name}}) != nil {
+	if linuxWriteFrame(os.Stdout, linuxReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: command.Network.Name, Session: "fixture-session"}}) != nil {
 		os.Exit(1)
 	}
 	if mode == "events" {
@@ -142,6 +142,18 @@ func TestLinuxWorkerFixture(t *testing.T) {
 				os.Exit(1)
 			}
 			if linuxWriteFrame(os.Stdout, linuxReply{vpnReplyBase: vpnReplyBase{Ready: true}}) != nil {
+				os.Exit(1)
+			}
+			continue
+		}
+		if err == nil && next.Action == "control" {
+			reply := linuxReply{Ready: true}
+			if next.Method == "readPolicyGroups" {
+				reply.Data = json.RawMessage(`{"session":"fixture-session","revision":1,"groups":[]}`)
+			} else if next.Method == "selectPolicyMember" {
+				reply.Error = "policy_revision_conflict"
+			}
+			if linuxWriteFrame(os.Stdout, reply) != nil {
 				os.Exit(1)
 			}
 			continue
@@ -1101,7 +1113,7 @@ func TestLinuxReloadCarriesTheRestoreToken(t *testing.T) {
 	policy := &share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0"}}
 	running := linuxCommand{Network: network, Request: vpnRequest{Config: linuxConfigFixture, RoutePolicy: policy}}
 	next := linuxCommand{Network: network, Request: vpnRequest{Config: linuxConfigFixture, RoutePolicy: policy, RestoreToken: "token"}}
-	if err := reloadLinuxTunnel(&running, next); errors.Is(err, xray.ErrRestartNeeded) {
+	if _, err := reloadLinuxTunnel(&running, next); errors.Is(err, xray.ErrRestartNeeded) {
 		t.Fatalf("the token made another session: %v", err)
 	}
 }
@@ -1112,5 +1124,58 @@ func TestLinuxPolicyStartWaitHoldsTheVerdict(t *testing.T) {
 	if linuxWorkerPolicyStartWait < 30*time.Second+xray.FailoverVerdictBudget()+5*time.Second ||
 		linuxWorkerPolicyStartWait >= linuxStartWait {
 		t.Fatalf("worker wait %s, verdict budget %s", linuxWorkerPolicyStartWait, xray.FailoverVerdictBudget())
+	}
+}
+
+func TestLinuxSupervisorForwardsControlCommandsAndRejectsDisallowedMethods(t *testing.T) {
+	lock := filepath.Join(t.TempDir(), "vpn.lock")
+	host := linuxTunnelHost{
+		lock: func() (*os.File, error) { return acquireLinuxVPNLock(lock) },
+		reserve: func() (linuxNetwork, error) {
+			return linuxNetwork{Name: "rv000000000001", Table: 12001, Priority: 12001, Mark: 0x52560000 | 12001, DNSPort: 5353}, nil
+		},
+		cleanup: func(linuxNetwork) error { return nil },
+		forget:  func(linuxNetwork) {},
+		worker: func(events func(linuxReply)) (*linuxChild, error) {
+			return startLinuxChild(linuxWorkerFixture("run"), events)
+		},
+	}
+	commands, closed, replies := make(chan linuxCommand), make(chan struct{}), make(chan linuxReply, 4)
+	done := make(chan int, 1)
+	go func() {
+		done <- superviseLinuxTunnels(context.Background(), commands, closed, func(reply linuxReply) error { replies <- reply; return nil }, os.Getuid(), host)
+	}()
+	// Without an active worker, control answers policy_session_changed and keeps supervisor alive.
+	commands <- linuxCommand{Action: "control", Method: "readPolicyGroups", Payload: json.RawMessage(`{}`)}
+	if r := <-replies; r.Ready || r.Error != "policy_session_changed" {
+		t.Fatalf("idle control reply = %+v, want policy_session_changed", r)
+	}
+	req := vpnRequest{Config: linuxConfigFixture, RoutePolicy: &share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0"}}}
+	commands <- linuxCommand{Action: "start", Request: req}
+	if r := <-replies; !r.Ready || r.Session != "fixture-session" {
+		t.Fatalf("start reply = %+v, want Ready with Session", r)
+	}
+	// Active control forwards to worker and preserves Ready + Adapter so broker keeps child.up = true.
+	commands <- linuxCommand{Action: "control", Method: "readPolicyGroups", Payload: json.RawMessage(`{}`)}
+	if r := <-replies; !r.Ready || r.Adapter != "rv000000000001" || r.Error != "" || !bytes.Contains(r.Data, []byte(`"fixture-session"`)) {
+		t.Fatalf("readPolicyGroups reply = %+v", r)
+	}
+	// Non-fatal policy error stays Ready + Adapter so tunnel keeps running.
+	commands <- linuxCommand{Action: "control", Method: "selectPolicyMember", Payload: json.RawMessage(`{}`)}
+	if r := <-replies; !r.Ready || r.Adapter != "rv000000000001" || r.Error != "policy_revision_conflict" {
+		t.Fatalf("selectPolicyMember conflict reply = %+v", r)
+	}
+	// Disallowed control method fails closed and exits supervisor with 1.
+	commands <- linuxCommand{Action: "control", Method: "importClientProfiles", Payload: json.RawMessage(`{}`)}
+	if r := <-replies; r.Ready || r.Error != "invalid_vpn_request" {
+		t.Fatalf("disallowed control reply = %+v, want invalid_vpn_request", r)
+	}
+	select {
+	case code := <-done:
+		if code != 1 {
+			t.Fatalf("exit = %d, want 1", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("supervisor did not exit after disallowed control method")
 	}
 }

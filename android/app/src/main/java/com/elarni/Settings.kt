@@ -145,6 +145,25 @@ object PerAppList {
         return listed.mapNotNull { name -> uid(name)?.let(owners::get)?.takeIf { it != name }?.let { name to it } }.toMap()
     }
     /**
+     * Effective `(packageName, nodeId)` server targets from [settings], preserving Android's shared-UID selection rule:
+     * when multiple listed apps share a UID ([uid], null for uninstalled), the first listed app with a target owns the rule.
+     * When [includeWhenOff] is true, stored targets are included for deletion impact preview even while `perAppMode == "off"`.
+     */
+    fun effectiveServerTargets(
+        settings: JSONObject,
+        uid: (String) -> Int? = { null },
+        includeWhenOff: Boolean = true,
+    ): List<Pair<String, String>> {
+        if (!includeWhenOff && settings.string("perAppMode", "off") == "off") return emptyList()
+        val targets = settings.optJSONObject("perAppTargets") ?: return emptyList()
+        val seen = HashSet<String>()
+        return settings.strings("perAppProcesses").mapNotNull { app ->
+            if (!targets.has(app) || !seen.add(uid(app)?.toString() ?: app)) return@mapNotNull null
+            val target = targets.string(app)
+            if (target.startsWith("node:") && target.length > 5) app to target.substring(5) else null
+        }
+    }
+    /**
      * [items] for a line of text, each once and in order: the first three by [name], joined with commas, then [more] of
      * those three and how many are left. [name] is asked for the three shown only, as an app's label is read from the system.
      */
@@ -483,6 +502,7 @@ object Settings {
     }
     fun normalize(raw: JSONObject, credentials: JSONObject?, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject {
         val value = defaults(domain).merge(raw)
+        listOf("policyGroupImportVersion", "allowBuiltinProbeSubstitution", "policyCapabilities").forEach(value::remove)
         val normalized = validatePortable(value, hasCredentials = credentials != null, domain = domain)
         value.merge(normalized)
         if (!normalized.has("customDNS")) value.remove("customDNS")

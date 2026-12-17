@@ -46,6 +46,8 @@ fn resolver(host: &str, path: &str) -> Value {
         "addresses": [host],
         "domainStrategy": "AsIs",
         "role": "xdnsResolver",
+        "outboundTag": "proxy",
+        "ownerKind": "defaultPrimary",
     })
 }
 
@@ -137,9 +139,9 @@ fn an_ordinary_endpoint_has_no_role_key() {
         concat!(
             r#"{"endpoints":[{"addressPath":"/outbounds/0/settings/address","addresses":[],"#,
             r#""domainStrategy":"AsIs","endpointString":false,"host":"a.example.com","#,
-            r#""physical":true,"port":443,"streamPath":"/outbounds/0/streamSettings","#,
-            r#""supportsTcpProbe":true}],"probeLanes":["a.example.com","peer.example.com"],"#,
-            r#""schemaVersion":1}"#
+            r#""outboundTag":"proxy","ownerKind":"defaultPrimary","physical":true,"port":443,"#,
+            r#""streamPath":"/outbounds/0/streamSettings","supportsTcpProbe":true}],"#,
+            r#""probeLanes":["a.example.com","peer.example.com"],"schemaVersion":1}"#
         )
     );
     // And what an app stored before the key existed still reads, as an endpoint with no role.
@@ -380,15 +382,18 @@ fn an_outbound_with_no_resolver_left_fails_as_an_ordinary_one_does() {
         Err(CompileError::InvalidOutbound)
     );
 
-    // Another server's failure is that server's alone, as today.
-    let prepared = go(&carried, &["b.example.com"]).expect("the XDNS outbound is left");
-    assert_eq!(prepared["outbounds"][0], carried["outbounds"][0]);
+    // Another server's failure is that server's alone when it is not the default catch-all.
+    let mut carried_primary = carried.clone();
+    carried_primary["routing"] =
+        json!({"rules": [{"type": "field", "domain": ["full:other.example"], "outboundTag": "other"}]});
+    let prepared = go(&carried_primary, &["b.example.com"]).expect("the XDNS outbound is left");
+    assert_eq!(prepared["outbounds"][0], carried_primary["outbounds"][0]);
     assert_eq!(
         prepared["outbounds"][1],
         json!({"tag": "other", "protocol": "blackhole", "settings": {}})
     );
     // And a resolver's failure does not touch the other server.
-    let prepared = go(&carried, &["192.0.2.53"]).expect("a resolver is left");
+    let prepared = go(&carried_primary, &["192.0.2.53"]).expect("a resolver is left");
     assert_eq!(
         prepared.pointer(RESOLVERS),
         Some(&json!([{"addrs": ["udp://[2001:db8::53]:53"]}]))

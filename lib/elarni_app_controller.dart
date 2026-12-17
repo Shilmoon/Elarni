@@ -38,8 +38,13 @@ extension _HomeController on _ElarniHomeState {
       _refreshSettings(),
       _refreshSystemInfo(),
       _refreshAutomation(),
+      _refreshPolicyState(),
     ]);
     _firstLoaded = true;
+    _captureCurrentPolicyRevisionLabels();
+    if (_state == TunnelState.connected) {
+      unawaited(_refreshLivePolicyGroups());
+    }
     _followDirectSources();
     if (mounted && _connectAfterLoad) {
       _connectAfterLoad = false;
@@ -438,11 +443,12 @@ extension _HomeController on _ElarniHomeState {
     }
   }
 
-  /// macOS under Strict: asks where traffic goes Direct when what the answer
-  /// depends on changed, and says it once while something does.
+  /// macOS under Strict or Standard: asks where traffic goes Direct when what
+  /// the answer depends on changed, surfaces Standard-mode info on Routing
+  /// Overview, and offers the one-time Strict popup only in Strict mode.
   void _followDirectSources() {
     if (!mounted || widget.desktopCore || !_firstLoaded) return;
-    if (_settings.killSwitchLevel != KillSwitchLevel.strict) {
+    if (_settings.killSwitchLevel == KillSwitchLevel.off) {
       if (_directSourcesAsked != null) {
         _directSourcesRun++;
         _set(() {
@@ -492,18 +498,70 @@ extension _HomeController on _ElarniHomeState {
         sources.isEmpty) {
       return null;
     }
-    return DetailNotice(
+    final brightness = Theme.of(context).brightness;
+    final userNames = [
+      for (final s in sources)
+        if (s.id != DirectSourceId.profileOwn) directSourceNames([s]),
+    ];
+    final profileOwn = [
+      for (final s in sources)
+        if (s.id == DirectSourceId.profileOwn) directSourceNames([s]),
+    ];
+    final showBreakdown =
+        profileOwn.isNotEmpty || hasPossibleDirectSource(sources);
+    return Column(
       key: const Key('strict-direct-warning'),
-      icon: CupertinoIcons.exclamationmark_triangle,
-      title: l10n.strictDirectWarningTitle,
-      body: l10n.strictDirectWarningBody(directSourceNames(sources)),
-      warning: true,
-      action: OutlinedButton(
-        onPressed: _busy
-            ? null
-            : () => _saveKillSwitchLevel(KillSwitchLevel.standard),
-        child: Text(l10n.switchToStandard),
-      ),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        DetailNotice(
+          icon: CupertinoIcons.exclamationmark_triangle,
+          title: l10n.strictDirectWarningTitle,
+          body: l10n.strictDirectWarningBody(directSourceNames(sources)),
+          warning: true,
+          action: OutlinedButton(
+            onPressed: _busy
+                ? null
+                : () => _saveKillSwitchLevel(KillSwitchLevel.standard),
+            child: Text(l10n.switchToStandard),
+          ),
+        ),
+        if (showBreakdown)
+          Padding(
+            padding: const EdgeInsets.only(top: 4, left: 12, right: 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (userNames.isNotEmpty)
+                  Text(
+                    '${l10n.directSourcesUserLabel}: ${userNames.join(', ')}',
+                    key: const Key('strict-direct-user-sources'),
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: ElarniPalette.secondary.of(brightness),
+                    ),
+                  ),
+                if (profileOwn.isNotEmpty)
+                  Text(
+                    '${l10n.directSourcesProfileOwnLabel}: ${profileOwn.join(', ')}',
+                    key: const Key('strict-direct-profile-own'),
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: ElarniPalette.secondary.of(brightness),
+                    ),
+                  ),
+                if (hasPossibleDirectSource(sources))
+                  Text(
+                    l10n.directSourcesPossibleLoopbackNote,
+                    key: const Key('strict-direct-possible-note'),
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: ElarniPalette.secondary.of(brightness),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+      ],
     );
   }
 
@@ -513,7 +571,8 @@ extension _HomeController on _ElarniHomeState {
   /// another dialog is over the page, it waits and is offered every second.
   void _offerStrictNotice() {
     final sources = _directSources;
-    if (_strictNoticeOpen ||
+    if (_settings.killSwitchLevel != KillSwitchLevel.strict ||
+        _strictNoticeOpen ||
         _busy ||
         !_windowShown ||
         sources == null ||
@@ -2163,15 +2222,25 @@ extension _HomeController on _ElarniHomeState {
     String group,
     String choice,
   ) async {
-    _set(() => _busy = true);
+    _set(() {
+      _busy = true;
+      if (_state == TunnelState.connected) _resetLivePolicySession();
+    });
     try {
       await _applySubscriptionOperation(
         await widget.tunnelControl.selectProfileGroup(nodeID, group, choice),
       );
       await _refreshState();
+      if (mounted && _state == TunnelState.connected) {
+        unawaited(_refreshLivePolicyGroups());
+      }
     } on Object {
+      await _refreshState();
       await _refreshSubscriptions();
       if (mounted) _set(() => _message = l10n.groupSelectionFailed);
+      if (mounted && _state == TunnelState.connected) {
+        unawaited(_refreshLivePolicyGroups());
+      }
     } finally {
       if (mounted) _set(() => _busy = false);
     }
@@ -2215,7 +2284,10 @@ extension _HomeController on _ElarniHomeState {
     _set(() {
       _connectFailed = false;
       _busy = true;
-      if (_state == TunnelState.connected) _state = TunnelState.reconnecting;
+      if (_state == TunnelState.connected) {
+        _state = TunnelState.reconnecting;
+        _resetLivePolicySession();
+      }
       _message = null;
       _connectNotice = null;
     });
@@ -2234,10 +2306,17 @@ extension _HomeController on _ElarniHomeState {
           _stateAvailable = true;
           _lastKnownState = _state;
           _noteTunnelState(_state);
+          if (_state != TunnelState.connected) {
+            _resetLivePolicySession();
+          }
           // A notice the backend sent while the tunnel restarted on the new
           // server stays, as after Connect.
           _message = _connectNotice;
         });
+        if (_state == TunnelState.connected) {
+          unawaited(_refreshLivePolicyGroups());
+          unawaited(_refreshPolicyState());
+        }
       }
     } on Object catch (error) {
       if (!mounted || revision != _stateRevision) return;
@@ -2248,6 +2327,11 @@ extension _HomeController on _ElarniHomeState {
       await _refreshState();
       if (!mounted || revision != _stateRevision) return;
       await _refreshSubscriptions();
+      if (mounted &&
+          revision == _stateRevision &&
+          _state == TunnelState.connected) {
+        unawaited(_refreshLivePolicyGroups());
+      }
     } finally {
       if (mounted && revision == _stateRevision) {
         _set(() => _busy = false);
@@ -2265,6 +2349,7 @@ extension _HomeController on _ElarniHomeState {
       _busy = true;
       _message = null;
       _connectNotice = null;
+      _resetLivePolicySession();
     });
     final revision = _stateRevision;
     try {
@@ -2311,6 +2396,9 @@ extension _HomeController on _ElarniHomeState {
               _ => _message,
             };
           });
+          if (_state == TunnelState.connected) {
+            unawaited(_refreshLivePolicyGroups());
+          }
         }
       }
     } on Object catch (error) {
@@ -2343,6 +2431,7 @@ extension _HomeController on _ElarniHomeState {
       _connectFailed = false;
       _state = TunnelState.disconnecting;
       _busy = true;
+      _resetLivePolicySession();
     });
     final revision = _stateRevision;
     try {
@@ -2396,7 +2485,8 @@ extension _HomeController on _ElarniHomeState {
       // The poll runs every second; an unchanged unavailable state must not repaint.
       if (_state != state ||
           _stateAvailable != available ||
-          _liveness != liveness)
+          _liveness != liveness) {
+        final previousState = _state;
         _set(() {
           if (liveness == 'noTraffic' && _liveness != 'noTraffic')
             _noTrafficAt = DateTime.now();
@@ -2425,7 +2515,15 @@ extension _HomeController on _ElarniHomeState {
           _state = state;
           _stateAvailable = available;
           if (_stateAvailable) _lastKnownState = state;
+          if (state != TunnelState.connected) {
+            _resetLivePolicySession();
+          }
         });
+        if (state == TunnelState.connected &&
+            previousState != TunnelState.connected) {
+          unawaited(_refreshLivePolicyGroups());
+        }
+      }
     } on Object {
       if (!mounted || revision != _stateRevision || onlyWhenIdle && _busy)
         return;
@@ -2474,6 +2572,236 @@ extension _HomeController on _ElarniHomeState {
       _explainClient.clearCache();
     }
     _routing = value;
+    _captureCurrentPolicyRevisionLabels();
+  }
+
+  void _resetLivePolicySession() {
+    _livePolicyEpoch++;
+    _livePolicyAppliedSeq = 0;
+    _livePolicyLastSession = null;
+    _livePolicyLastSequence = null;
+    _livePolicyGroups = const LivePolicyGroupsSnapshot.inactive();
+  }
+
+  bool _acceptLivePolicySnapshot(
+    LivePolicyGroupsSnapshot next, {
+    required int epoch,
+    required int requestSeq,
+  }) {
+    if (!mounted || epoch != _livePolicyEpoch || _state != TunnelState.connected) {
+      return false;
+    }
+    if (next.isFresh) {
+      if (_livePolicyLastSession != null &&
+          next.session == _livePolicyLastSession) {
+        if (next.policySequence! < _livePolicyLastSequence!) return false;
+        if (next.policySequence == _livePolicyLastSequence &&
+            requestSeq < _livePolicyAppliedSeq) {
+          return false;
+        }
+      } else if (requestSeq < _livePolicyAppliedSeq) {
+        return false;
+      }
+      _livePolicyLastSession = next.session;
+      _livePolicyLastSequence = next.policySequence;
+    } else if (requestSeq < _livePolicyAppliedSeq) {
+      return false;
+    }
+    _livePolicyAppliedSeq = max(_livePolicyAppliedSeq, requestSeq);
+    _livePolicyGroups = next;
+    return true;
+  }
+
+  void _captureCurrentPolicyRevisionLabels({LivePolicyGroupsSnapshot? live}) {
+    final activeLive = live ?? _livePolicyGroups;
+    if (!activeLive.isFresh || activeLive.revision == null) return;
+    if (_policyRepair['runningSnapshotDiverged'] == true) return;
+    final catalogRev = _effectivePolicyRevision;
+    final liveRev = activeLive.revision!;
+    if (catalogRev <= 0 || catalogRev != liveRev) return;
+    final serverNames = <String, String>{
+      for (final group in _subscriptions.subscriptions)
+        for (final node in group.nodes) node.id: node.name,
+    };
+    _policyRevisionLabels.captureFromSnapshot(
+      revision: liveRev,
+      catalogRevision: catalogRev,
+      groups: _effectivePolicyGroups,
+      serverLabelsByNodeId: serverNames,
+      live: activeLive,
+    );
+  }
+
+  Future<void> _refreshLivePolicyGroups() async {
+    final control = _policyControl;
+    if (control == null || _policyUnsupported) return;
+    if (_state != TunnelState.connected) {
+      if (!_livePolicyGroups.isInactive && mounted) {
+        _set(_resetLivePolicySession);
+      }
+      return;
+    }
+    final epoch = _livePolicyEpoch;
+    final requestSeq = ++_livePolicyRequestSeq;
+    try {
+      final snap = await control.policyGroupStatus();
+      if (!mounted || epoch != _livePolicyEpoch || _state != TunnelState.connected) {
+        return;
+      }
+      var accepted = false;
+      _set(() {
+        accepted = _acceptLivePolicySnapshot(
+          snap,
+          epoch: epoch,
+          requestSeq: requestSeq,
+        );
+      });
+      if (!accepted) return;
+      if (snap.isFresh) {
+        try {
+          final repair = await control.policyRepairState();
+          if (mounted &&
+              epoch == _livePolicyEpoch &&
+              _state == TunnelState.connected &&
+              requestSeq >= _livePolicyAppliedSeq) {
+            _set(() => _policyRepair = repair);
+          }
+        } on Object catch (e) {
+          if (!_isPolicyUnsupported(e)) {
+            // Non-fatal repair read failure; keep live snapshot.
+          }
+        }
+        if (mounted &&
+            epoch == _livePolicyEpoch &&
+            _state == TunnelState.connected &&
+            requestSeq >= _livePolicyAppliedSeq) {
+          _captureCurrentPolicyRevisionLabels(live: snap);
+        }
+      }
+    } on Object catch (error) {
+      if (!mounted || epoch != _livePolicyEpoch || _state != TunnelState.connected) {
+        return;
+      }
+      if (_isPolicyUnsupported(error)) {
+        if (!_livePolicyGroups.isInactive && requestSeq >= _livePolicyAppliedSeq) {
+          _set(() {
+            _livePolicyAppliedSeq = max(_livePolicyAppliedSeq, requestSeq);
+            _livePolicyGroups = const LivePolicyGroupsSnapshot.inactive();
+          });
+        }
+        return;
+      }
+      if (requestSeq < _livePolicyAppliedSeq) return;
+      _set(() {
+        _livePolicyAppliedSeq = max(_livePolicyAppliedSeq, requestSeq);
+        _livePolicyGroups = _livePolicyGroups.isFresh
+            ? _livePolicyGroups.markStale()
+            : const LivePolicyGroupsSnapshot.unknown('status_unavailable');
+      });
+    }
+  }
+
+  Future<void> _selectPolicyMemberLive(
+    String groupId,
+    String memberId, {
+    required String session,
+    required int expectedRevision,
+    int? expectedLiveRevision,
+    required int expectedGroupGeneration,
+    required String requestId,
+  }) async {
+    final control = _policyControl;
+    if (control == null || _policyUnsupported) {
+      throw PlatformException(code: 'unsupported_operation');
+    }
+    final epoch = _livePolicyEpoch;
+    final requestSeq = ++_livePolicyRequestSeq;
+    try {
+      final reply = await control.selectPolicyMember(
+        groupId,
+        memberId,
+        expectedRevision: expectedRevision,
+        expectedLiveRevision: expectedLiveRevision,
+        session: session,
+        expectedGroupGeneration: expectedGroupGeneration,
+        requestId: requestId,
+      );
+      if (!mounted) return;
+      _explainClient.clearCache();
+      var acceptedLive = false;
+      _set(() {
+        _policyGroupsOverride = reply.groups;
+        _policyRevisionOverride = reply.revision;
+        if (reply.live != null) {
+          acceptedLive = _acceptLivePolicySnapshot(
+            reply.live!,
+            epoch: epoch,
+            requestSeq: requestSeq,
+          );
+        }
+      });
+      if (reply.live == null) {
+        await _refreshLivePolicyGroups();
+      } else if (acceptedLive) {
+        _captureCurrentPolicyRevisionLabels(live: reply.live);
+      }
+    } on MissingPluginException {
+      _markPolicyUnsupported();
+      throw PlatformException(code: 'unsupported_operation');
+    } on PlatformException catch (error) {
+      if (error.code == 'unsupported_operation') {
+        _markPolicyUnsupported();
+      } else if (error.code == 'policy_revision_conflict' ||
+          error.code == 'policy_session_changed') {
+        unawaited(_refreshLivePolicyGroups());
+        unawaited(_refreshPolicyState());
+      }
+      rethrow;
+    }
+  }
+
+  Future<void> _checkPolicyGroupLive(
+    String groupId, {
+    required String session,
+    required int expectedRevision,
+    required int expectedGroupGeneration,
+  }) async {
+    final control = _policyControl;
+    if (control == null || _policyUnsupported) {
+      throw PlatformException(code: 'unsupported_operation');
+    }
+    final epoch = _livePolicyEpoch;
+    final requestSeq = ++_livePolicyRequestSeq;
+    try {
+      final snap = await control.checkPolicyGroup(
+        groupId,
+        session: session,
+        expectedRevision: expectedRevision,
+        expectedGroupGeneration: expectedGroupGeneration,
+      );
+      if (!mounted) return;
+      _explainClient.clearCache();
+      var accepted = false;
+      _set(() {
+        accepted = _acceptLivePolicySnapshot(
+          snap,
+          epoch: epoch,
+          requestSeq: requestSeq,
+        );
+      });
+      if (accepted) _captureCurrentPolicyRevisionLabels(live: snap);
+    } on MissingPluginException {
+      _markPolicyUnsupported();
+      throw PlatformException(code: 'unsupported_operation');
+    } on PlatformException catch (error) {
+      if (error.code == 'unsupported_operation') {
+        _markPolicyUnsupported();
+      } else if (error.code == 'policy_revision_conflict' ||
+          error.code == 'policy_session_changed') {
+        unawaited(_refreshLivePolicyGroups());
+      }
+      rethrow;
+    }
   }
 
   Future<void> _refreshRouting() async {

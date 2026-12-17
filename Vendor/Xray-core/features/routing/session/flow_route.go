@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/features/routing"
 )
 
 // FlowRoute is where the dispatcher notes the routing of a connection whose inbound asked for it
@@ -16,12 +17,14 @@ import (
 // notes its address here too: the TUN then gives each reply from that address the address the app
 // sent to, by port, and the outbound leaves replies as they are.
 type FlowRoute struct {
-	mu       sync.Mutex
-	settled  chan struct{}
-	done     bool
-	link     *Context
-	outbound string
-	resolved atomic.Pointer[net.Address]
+	mu        sync.Mutex
+	settled   chan struct{}
+	done      bool
+	link      *Context
+	outbound  string
+	ownership routing.FlowOwnership
+	hasOwner  bool
+	resolved  atomic.Pointer[net.Address]
 }
 
 func NewFlowRoute() *FlowRoute {
@@ -49,6 +52,16 @@ func (f *FlowRoute) Settle(outbound string) {
 	}
 }
 
+// SettleWithOwnership notes the terminal outbound and its pinned logical ownership.
+func (f *FlowRoute) SettleWithOwnership(outbound string, ownership routing.FlowOwnership) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.done {
+		f.done, f.outbound, f.ownership, f.hasOwner = true, outbound, ownership, true
+		close(f.settled)
+	}
+}
+
 // End settles a connection that is over; without a route when none was noted.
 func (f *FlowRoute) End() {
 	f.mu.Lock()
@@ -66,6 +79,25 @@ func (f *FlowRoute) Wait() (link *Context, outbound string, ok bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.link, f.outbound, f.link != nil
+}
+
+// WaitOwnership waits until the connection is routed and returns its first decision, terminal
+// outbound tag, and pinned logical ownership (when recorded via SettleWithOwnership).
+func (f *FlowRoute) WaitOwnership() (link *Context, outbound string, ownership routing.FlowOwnership, hasOwner, ok bool) {
+	<-f.settled
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.link, f.outbound, f.ownership, f.hasOwner, f.link != nil
+}
+
+// Ownership returns the settled logical ownership if the flow settled with ownership metadata.
+func (f *FlowRoute) Ownership() (routing.FlowOwnership, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.done || !f.hasOwner {
+		return routing.FlowOwnership{}, false
+	}
+	return f.ownership, true
 }
 
 // Resolve notes the IP address an outbound resolved the connection's first destination to. The

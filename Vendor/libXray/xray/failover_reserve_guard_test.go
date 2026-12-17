@@ -216,7 +216,7 @@ func TestReserveStartDropsAVerdictFromTheOldPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
-	for c.a.accepted.Load() == 0 && time.Now().Before(deadline) {
+	for c.a.answers.Load() > 0 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
 	internet.SocketPathChanged()
@@ -724,7 +724,7 @@ func TestReservePromptPathLossVoidsTheOldPath(t *testing.T) {
 		if err := startFailover(reserveSpec(), reserveTimings()); err != nil {
 			t.Fatal(err)
 		}
-		for deadline := time.Now().Add(5 * time.Second); c.a.accepted.Load() == 0 && time.Now().Before(deadline); {
+		for deadline := time.Now().Add(5 * time.Second); c.a.answers.Load() > 0 && time.Now().Before(deadline); {
 			time.Sleep(time.Millisecond)
 		}
 		FailoverPathLost()
@@ -764,7 +764,7 @@ func TestReserveStartDropsAVerdictOnceThePathGenerationMoved(t *testing.T) {
 	if err := startFailover(reserveSpec(), reserveTimings()); err != nil {
 		t.Fatal(err)
 	}
-	for deadline := time.Now().Add(5 * time.Second); c.a.accepted.Load() == 0 && time.Now().Before(deadline); {
+	for deadline := time.Now().Add(5 * time.Second); c.a.answers.Load() > 0 && time.Now().Before(deadline); {
 		time.Sleep(time.Millisecond)
 	}
 	moved.Store(true)

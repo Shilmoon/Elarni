@@ -5357,4 +5357,716 @@ class AppLocalizationsRu extends AppLocalizations {
     );
     return '$_temp0';
   }
+
+  @override
+  String get policyDefaultProxy => 'Прокси по умолчанию';
+
+  @override
+  String get policyTargetServer => 'Сервер';
+
+  @override
+  String get policyTargetServerGroup => 'Группа серверов';
+
+  @override
+  String get policyServerGroups => 'Группы серверов';
+
+  @override
+  String get policyStrategySelect => 'Ручной выбор';
+
+  @override
+  String get policyStrategyFallback => 'Резерв по порядку';
+
+  @override
+  String get policyStrategyUrlTest => 'Быстрейший доступный';
+
+  @override
+  String get policyActiveServer => 'Активный сервер';
+
+  @override
+  String get policyNoAvailableServers => 'Нет доступных серверов';
+
+  @override
+  String get policyTrafficIsBlocked => 'Трафик заблокирован';
+
+  @override
+  String get policyChooseReplacement => 'Выбрать замену';
+
+  @override
+  String get policyUsingPreviousConfiguration =>
+      'Используется предыдущая конфигурация';
+
+  @override
+  String get policyConfirmServerChange => 'Подтвердить замену сервера';
+
+  @override
+  String get policyManageGroups => 'Управление группами серверов';
+
+  @override
+  String get policyNewGroup => 'Новая группа серверов';
+
+  @override
+  String get policyEditGroup => 'Изменить группу серверов';
+
+  @override
+  String get policyGroupName => 'Название группы';
+
+  @override
+  String get policyGroupNameHint => 'Медиа, Офис, …';
+
+  @override
+  String get policyGroupNameInvalid =>
+      'Укажите название группы длиной до 128 байт UTF-8 без управляющих символов.';
+
+  @override
+  String policyGroupNameBytes(int used, int limit) {
+    return '$used / $limit байт';
+  }
+
+  @override
+  String get policyGroupStrategy => 'Стратегия выбора';
+
+  @override
+  String get policyGroupMembers => 'Серверы';
+
+  @override
+  String get policyGroupAddServer => 'Добавить сервер';
+
+  @override
+  String get policyGroupEmptyError =>
+      'Добавьте в группу хотя бы один подходящий сервер.';
+
+  @override
+  String get policyGroupNeedsSelection =>
+      'Выберите активный сервер для ручного выбора.';
+
+  @override
+  String get policyGroupLastMemberWarning =>
+      'В группе должен оставаться хотя бы один сервер. Удалите группу, если она больше не нужна.';
+
+  @override
+  String policyGroupLinkedProfiles(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Используется в $count профилях маршрутизации',
+      few: 'Используется в $count профилях маршрутизации',
+      one: 'Используется в $count профиле маршрутизации',
+      zero: 'Не используется профилями маршрутизации',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String policyGroupMemberCount(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count серверов',
+      few: '$count сервера',
+      one: '$count сервер',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String policyGroupBlockedBanner(String name) {
+    return 'У «$name» нет доступных серверов. Трафик заблокирован.';
+  }
+
+  @override
+  String get policyGroupNoneYet =>
+      'Групп серверов пока нет. Создайте группу для ручного выбора, резерва по порядку или выбора самого быстрого сервера.';
+
+  @override
+  String get policyPickServer => 'Выбрать сервер';
+
+  @override
+  String get policyEmptyCatalog =>
+      'В каталоге пока нет серверов. Сначала добавьте подписку или сервер.';
+
+  @override
+  String get policyNoMatchingServers => 'Подходящие серверы не найдены.';
+
+  @override
+  String get policyServerDisabledChained =>
+      'Недоступен: сервер в цепочке (dialer proxy, ECH sockopt или split-HTTP download proxy).';
+
+  @override
+  String get policyServerDisabledAmbiguous =>
+      'Недоступен: профиль с несколькими исходящими подключениями или балансировщиком нельзя выбрать напрямую.';
+
+  @override
+  String get policyServerDisabledHidden => 'Недоступен: скрытый сервер.';
+
+  @override
+  String get policyServerDisabledIneligible =>
+      'Недоступен: тип сервера не подходит для маршрутизации по правилам.';
+
+  @override
+  String get policyServerDisabledIdentityChanged =>
+      'Недоступен: параметры сервера изменились и требуют подтверждения.';
+
+  @override
+  String get policyServerAlreadyInGroup => 'Уже в этой группе.';
+
+  @override
+  String get policyAddCustomRule => 'Добавить своё правило';
+
+  @override
+  String get policyEditCustomRule => 'Изменить своё правило';
+
+  @override
+  String get policyCustomRuleTitle => 'Своё правило';
+
+  @override
+  String get policyCustomRuleMatchersHint =>
+      'Домены, geosite:…, IP, CIDR или geoip:…';
+
+  @override
+  String get policyCustomRuleNeedsMatcher =>
+      'Добавьте хотя бы один корректный домен, geosite, IP, CIDR или geoip.';
+
+  @override
+  String get policyDestination => 'Назначение';
+
+  @override
+  String get policyChangeDestination => 'Изменить назначение';
+
+  @override
+  String get policyRedo => 'Повторить';
+
+  @override
+  String policyPendingChanges(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count несохранённых изменений',
+      few: '$count несохранённых изменения',
+      one: '$count несохранённое изменение',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String policyChangeCustomAdded(String target) {
+    return 'Своё правило → $target';
+  }
+
+  @override
+  String policyChangeCustomRemoved(String target) {
+    return 'Своё правило ($target)';
+  }
+
+  @override
+  String policyChangeTargetChanged(String rule, String from, String to) {
+    return '$rule: $from → $to';
+  }
+
+  @override
+  String get policyChangeRuleOrder => 'Порядок правил изменён';
+
+  @override
+  String get policyReasonMissing => 'Сервер отсутствует';
+
+  @override
+  String get policyReasonIdentityChanged => 'Параметры сервера изменились';
+
+  @override
+  String get policyReasonUnsupportedChain =>
+      'Неподдерживаемая цепочка серверов';
+
+  @override
+  String get policyReasonExcluded => 'Исключённый сервер';
+
+  @override
+  String get policyTargetMissingServer => 'Отсутствующий сервер';
+
+  @override
+  String get policyTargetMissingGroup => 'Отсутствующая группа серверов';
+
+  @override
+  String get policyRepairTitle => 'Исправить цели маршрутизации';
+
+  @override
+  String get policyRepairAction => 'Исправить';
+
+  @override
+  String policyRepairSummary(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count целей требуют внимания',
+      few: '$count цели требуют внимания',
+      one: '$count цель требует внимания',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get policyRepairKeepBlocked => 'Блокировать подходящий трафик';
+
+  @override
+  String policyRepairConfirmCandidate(String name) {
+    return 'Подтвердить замену сервера на $name';
+  }
+
+  @override
+  String get policyRepairNoPending => 'Все цели маршрутизации исправны.';
+
+  @override
+  String get policyImpactTitle => 'Затронутые правила маршрутизации';
+
+  @override
+  String get policyImpactSummary =>
+      'Это изменение затрагивает сохранённые правила маршрутизации или группы серверов.';
+
+  @override
+  String policyImpactAffectedProfiles(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Затронуто $count профилей маршрутизации',
+      few: 'Затронуто $count профиля маршрутизации',
+      one: 'Затронут $count профиль маршрутизации',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String policyImpactAffectedGroups(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Затронуто $count групп серверов',
+      few: 'Затронуты $count группы серверов',
+      one: 'Затронута $count группа серверов',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String policyImpactGroupContinues(String name) {
+    return '$name: продолжит работу с оставшимися серверами';
+  }
+
+  @override
+  String policyImpactGroupSelectedLost(String name) {
+    return '$name: активный сервер потерян (трафик будет заблокирован до исправления)';
+  }
+
+  @override
+  String policyImpactGroupEmpty(String name) {
+    return '$name: станет пустой (трафик будет заблокирован до исправления)';
+  }
+
+  @override
+  String policyImpactProfileLine(String name, int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count правил',
+      few: '$count правила',
+      one: '$count правило',
+    );
+    return '$name ($_temp0)';
+  }
+
+  @override
+  String get policyImpactChooseResolution =>
+      'Выберите, что сделать с затронутыми правилами:';
+
+  @override
+  String get policyImpactResolutionBlock => 'Блокировать подходящий трафик';
+
+  @override
+  String get policyImpactResolutionReplace => 'Выбрать замену';
+
+  @override
+  String policyImpactReplacementSelected(String name) {
+    return 'Замена: $name';
+  }
+
+  @override
+  String get policyExportConsentTitle =>
+      'Экспорт переносимого профиля маршрутизации';
+
+  @override
+  String get policyExportConsentIntro =>
+      'Публичный экспорт удаляет локальные серверы, группы серверов, названия и приватные метаданные. Сохранённый профиль не изменяется.';
+
+  @override
+  String policyExportDowngradeServers(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          '$count правил с выбранным сервером будут экспортированы как «Блокировать».',
+      few:
+          '$count правила с выбранным сервером будут экспортированы как «Блокировать».',
+      one:
+          '$count правило с выбранным сервером будет экспортировано как «Блокировать».',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String policyExportDowngradeGroups(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          '$count правил с группой серверов будут экспортированы как «Блокировать».',
+      few:
+          '$count правила с группой серверов будут экспортированы как «Блокировать».',
+      one:
+          '$count правило с группой серверов будет экспортировано как «Блокировать».',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String policyExportDowngradeUnavailable(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          '$count недоступных правил будут экспортированы как «Блокировать».',
+      few: '$count недоступных правила будут экспортированы как «Блокировать».',
+      one: '$count недоступное правило будет экспортировано как «Блокировать».',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String policyExportDowngradeManaged(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count правил загруженных списков',
+      few: '$count правила загруженных списков',
+      one: '$count правило загруженного списка',
+    );
+    return 'В том числе $_temp0.';
+  }
+
+  @override
+  String get policyExportAcceptLoss =>
+      'Я понимаю, что правила с локальными серверами и группами будут экспортированы как «Блокировать».';
+
+  @override
+  String policyExportAcceptSnapshot(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          'Включить статический снимок $count загруженных списков в экспортируемый профиль.',
+      few:
+          'Включить статический снимок $count загруженных списков в экспортируемый профиль.',
+      one:
+          'Включить статический снимок $count загруженного списка в экспортируемый профиль.',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get policyExportContinue => 'Экспортировать';
+
+  @override
+  String policyResetPreviewDetails(String name, int custom, int managed) {
+    String _temp0 = intl.Intl.pluralLogic(
+      custom,
+      locale: localeName,
+      other: '$custom своих правил',
+      few: '$custom своих правила',
+      one: '$custom своё правило',
+      zero: '0 своих правил',
+    );
+    String _temp1 = intl.Intl.pluralLogic(
+      managed,
+      locale: localeName,
+      other: '$managed локальных привязок списков',
+      few: '$managed локальные привязки списков',
+      one: '$managed локальную привязку списка',
+      zero: '0 локальных привязок списков',
+    );
+    return 'Сброс «$name» удалит $_temp0 и $_temp1.';
+  }
+
+  @override
+  String get policyRawEditNotice =>
+      'Редактирование JSON относится только к переносимому профилю Happ. Локальные правила с серверами и группами хранятся отдельно.';
+
+  @override
+  String get policyRawEditDiscardTitle =>
+      'Удалить локальные правила маршрутизации?';
+
+  @override
+  String policyRawEditDiscardBody(String name) {
+    return 'Изменения JSON конфликтуют с локальными правилами серверов или групп в «$name». Сохранить и удалить локальные правила?';
+  }
+
+  @override
+  String get policyRawEditDiscardAction => 'Удалить локальные правила';
+
+  @override
+  String get policyReload => 'Обновить';
+
+  @override
+  String get policyErrorBudgetExceeded =>
+      'Превышен лимит политики маршрутизации. Уменьшите число групп, серверов или правил и повторите попытку.';
+
+  @override
+  String get policyErrorRevisionConflict =>
+      'Конфигурация маршрутизации была изменена в другом месте. Обновите данные перед сохранением.';
+
+  @override
+  String get policyErrorDnsConflict =>
+      'Выбранный транспорт сервера несовместим с DNS-резолвером только по UDP. Сначала настройте резолвер DoH или TCP.';
+
+  @override
+  String get policyErrorGroupInUse =>
+      'Эта группа серверов всё ещё используется в правилах маршрутизации. Выберите замену или заблокируйте эти правила перед удалением.';
+
+  @override
+  String get policyErrorExportNotRepresentable =>
+      'Этот профиль маршрутизации нельзя безопасно экспортировать в переносимый формат Happ без изменения порядка правил или утечки приватных данных.';
+
+  @override
+  String get policyErrorTargetChained =>
+      'Серверы в цепочке нельзя использовать в правилах маршрутизации и группах серверов.';
+
+  @override
+  String get policyErrorTargetAmbiguous =>
+      'Профили с неоднозначными исходящими подключениями нельзя использовать в правилах маршрутизации и группах серверов.';
+
+  @override
+  String get policyErrorReferenceMissing =>
+      'Один или несколько указанных серверов или групп отсутствуют или скрыты.';
+
+  @override
+  String get policyErrorIdentityChanged =>
+      'Параметры выбранного сервера изменились: подтвердите или замените его перед сохранением.';
+
+  @override
+  String get policyErrorMemberUnavailable =>
+      'Выбранный участник группы недоступен.';
+
+  @override
+  String get policyErrorStrategyUnsupported =>
+      'Эта стратегия выбора группы не поддерживается.';
+
+  @override
+  String get policyErrorGroupCycle =>
+      'Группы серверов не могут ссылаться друг на друга циклически.';
+
+  @override
+  String get policyErrorAssetsMissing =>
+      'Отсутствуют необходимые списки маршрутизации или геоданные. Обновите их и повторите попытку.';
+
+  @override
+  String get policyErrorRuntimeUnsupported =>
+      'Эта версия среды выполнения не поддерживает выбранную функцию политики маршрутизации.';
+
+  @override
+  String get policyErrorAutoGroupImportDisabled =>
+      'Импорт автоматических групп Clash/Mihomo (fallback или url-test) отключён в этой сборке.';
+
+  @override
+  String get policyErrorInvalid =>
+      'Параметры политики маршрутизации или группы некорректны. Проверьте данные и повторите попытку.';
+
+  @override
+  String get policyErrorSessionChanged =>
+      'Активная сессия туннеля изменилась. Обновите данные и повторите попытку.';
+
+  @override
+  String connectionPolicyGroupExit(String group, String server) {
+    return '$group → $server';
+  }
+
+  @override
+  String connectionPolicyGroupBlocked(String group) {
+    return '$group · Заблокировано';
+  }
+
+  @override
+  String connectionPolicyServerBlocked(String server) {
+    return '$server · Заблокировано';
+  }
+
+  @override
+  String get policyConnectionHistoricalUnavailable =>
+      'Предыдущий маршрут (недоступен)';
+
+  @override
+  String get policyLiveSnapshotStale =>
+      'Статус групп серверов может быть устаревшим. Обновите данные перед изменением выбора.';
+
+  @override
+  String get policyLiveSnapshotUnknown =>
+      'Статус групп серверов недоступен или нечитаем. Управление в реальном времени отключено.';
+
+  @override
+  String get policyLiveUsingPreviousDetail =>
+      'Новые изменения маршрутизации ещё не применены в работающем туннеле. Переключение групп приостановлено до применения.';
+
+  @override
+  String get policyLivePreviewDisabled =>
+      'Просмотр другого профиля. Управление группами доступно только для назначенного профиля.';
+
+  @override
+  String get policyLiveCheckNow => 'Проверить сейчас';
+
+  @override
+  String get policyLiveChecking => 'Проверка…';
+
+  @override
+  String get policyLiveStateReady => 'Готово';
+
+  @override
+  String get policyLiveStateDegraded => 'Деградация';
+
+  @override
+  String get policyLiveStateChecking => 'Проверка';
+
+  @override
+  String get policyLiveStateBlocked => 'Заблокировано';
+
+  @override
+  String get policyLiveStateInactive => 'Неактивно';
+
+  @override
+  String get policyLiveStateUnknown => 'Неизвестно';
+
+  @override
+  String get policyMemberStateActive => 'Активен';
+
+  @override
+  String get policyMemberStateAvailable => 'Доступен';
+
+  @override
+  String get policyMemberStateUnavailable => 'Недоступен';
+
+  @override
+  String policyLiveLatencyMs(int ms) {
+    return '$ms мс';
+  }
+
+  @override
+  String get policyRuleOriginBuiltin => 'Встроенное';
+
+  @override
+  String get policyRuleOriginCustom => 'Своё';
+
+  @override
+  String get policyRuleOriginManaged => 'Загруженный список';
+
+  @override
+  String policyOverlapConflict(String rule) {
+    return 'Конфликтует с более ранним правилом ($rule) с другим назначением.';
+  }
+
+  @override
+  String policyOverlapShadowed(String rule) {
+    return 'Частично или полностью перекрыто более ранним правилом ($rule).';
+  }
+
+  @override
+  String policyOverlapDuplicate(String rule) {
+    return 'Дублирует более раннее правило ($rule) с тем же назначением.';
+  }
+
+  @override
+  String policyCheckAlsoMatches(String summary) {
+    return 'Также совпадает с последующими правилами: $summary';
+  }
+
+  @override
+  String get policyCheckPerAppOverlapBypass =>
+      'Приложения со своим назначением в «Приложения» останавливаются на шаге 2 до правил для сайтов.';
+
+  @override
+  String get policyCheckPerAppOverlapProxyOnly =>
+      'Приложения из списка со своим назначением останавливаются на шаге 2; остальные выбранные следуют этому правилу.';
+
+  @override
+  String get policyCheckSiteErrorKept =>
+      'Не удалось прочитать правила для сайтов, поэтому проверен только шаг 2 (Приложения).';
+
+  @override
+  String policyDnsPathFixed(String name, String address) {
+    return 'DNS: фиксированный адрес $address для $name.';
+  }
+
+  @override
+  String get policyDnsPathFake => 'DNS: локальный ответ FakeDNS.';
+
+  @override
+  String policyDnsPathPinned(String target) {
+    return 'DNS: закреплён через $target.';
+  }
+
+  @override
+  String get policyDnsPathPreliminary =>
+      'DNS: предварительный удалённый DNS-запрос до маршрутизации.';
+
+  @override
+  String get policyDnsPathBlocked => 'DNS: заблокировано политикой.';
+
+  @override
+  String policyDnsSystemSuppressed(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          '$count доменов системного DNS подавлено ради защищённой маршрутизации',
+      few:
+          '$count домена системного DNS подавлены ради защищённой маршрутизации',
+      one: '$count домен системного DNS подавлен ради защищённой маршрутизации',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get policyDnsPreliminaryNote =>
+      'Некоторые правила могут вызывать предварительный удалённый DNS-запрос.';
+
+  @override
+  String get directSourcesUserLabel =>
+      'Ваши правила маршрутизации и приложений';
+
+  @override
+  String get directSourcesProfileOwnLabel =>
+      'Собственные Direct-маршруты профиля провайдера';
+
+  @override
+  String get directSourcesPossibleLoopbackNote =>
+      'Включает возможные косвенные пути (например, повторный вход через loopback профиля, непрочитанные списки или альтернативный выбор группы).';
+
+  @override
+  String get directSourcesStandardTitle =>
+      'Прямой трафик разрешён в стандартном режиме';
+
+  @override
+  String directSourcesStandardBody(String sources) {
+    return 'Напрямую идёт: $sources. В стандартном режиме эти маршруты работают; строгий режим заблокирует их.';
+  }
+
+  @override
+  String policyGroupBlockedShort(String name) {
+    return '$name · Трафик заблокирован';
+  }
+
+  @override
+  String policyLiveActiveLabel(String server) {
+    return 'Активный сервер: $server';
+  }
+
+  @override
+  String policyLiveSavedChoice(String server) {
+    return 'Сохранённый выбор: $server';
+  }
+
+  @override
+  String get policyLiveRefresh => 'Обновить';
 }
