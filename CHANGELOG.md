@@ -4,6 +4,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ## Unreleased
 
+### Changed
+
+- For contributors: `scripts/check-android` now logs monotonic stage and per-child suite timings with the observed GPU renderer, captures bounded sanitized boot/focus/SystemUI/crash diagnostics per serial and attempt under the check report before restarting an emulator or exiting a failed child, enforces positive Android readiness (responsive services, SystemUI, unlocked foreground window, no active ANR dialog) after boot and immediately before dispatch on disposable Windows-host guests with at most one restart in total and owned-QEMU cleanup on SIGTERM/SIGINT, and enables Windows host Vulkan rendering via `-gpu host -feature VulkanNativeSwapchain -feature GuestAngle` with automatic `-gpu swiftshader_indirect` fallback on retry (`ELARNI_ANDROID_WINDOWS_GPU=software` forces software rendering).
+
 ## 0.7.1 - 2026-12-16
 
 ### Changed

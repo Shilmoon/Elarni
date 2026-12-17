@@ -59,8 +59,17 @@ starts the Windows emulator and adb through `scripts/android-windows-host/`. The
 own address, which the tests get as `hostAddress`: the emulator's `10.0.2.2` is the Windows loopback, and UDP sent
 there does not reach WSL. WSL's interface needs an MTU of 1500 for the QUIC peers: WSL copies the smallest MTU of the
 host's adapters (1280 beside Tailscale), and the script then stops and names the command, which a restart of WSL undoes.
-There it starts each emulator once the one before it has booted, as cold starts side by side hung there, and on a
-restart it also stops the stalled start's qemu, which outlives an emulator stopped from WSL.
+There it starts each emulator once the one before it is ready, as cold starts side by side hung there, and on a
+restart or cancellation it also stops the owned qemu process, which outlives an emulator stopped from WSL. Disposable
+Windows guests must pass positive readiness checks beyond `sys.boot_completed` (responsive Android services, SystemUI,
+an unlocked foreground launcher or app window, and no active ANR dialog) both after boot and immediately before test
+dispatch; an unhealthy guest is restarted at most once in total across all startup stages. Windows launches use host
+Vulkan with Guest ANGLE (`-gpu host -feature VulkanNativeSwapchain -feature GuestAngle`) without editing the AVDs'
+`config.ini` and fall back automatically to `-gpu swiftshader_indirect` on the retry (or directly when
+`ELARNI_ANDROID_WINDOWS_GPU=software` is set). Multi-instance Windows runs keep fresh `-no-snapshot` cold launches
+because restoring multiple read-only clones from one snapshot shares `netsim` Wi-Fi state across guests. Bounded,
+sanitized boot, focus, SystemUI, and crash diagnostics are preserved per serial and attempt under
+`<check-report>/android-diagnostics/` alongside monotonic stage timings and the observed renderer.
 
 CI runs the acceptance on `main` and on a manually started "Development checks" run, not on a
 pull request. The Linux server runs it, and shares it with the PC when the PC's runner is idle: API 36 there on
