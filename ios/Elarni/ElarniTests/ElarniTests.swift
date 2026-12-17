@@ -1767,13 +1767,15 @@ final class ElarniTests: XCTestCase {
   }
 
 #if targetEnvironment(simulator)
-  func testLostBridgeRestartsProviderAtMostTwiceInTenMinutes() async throws {
-    let model = IOSAppModel()
+  /// A connected fixture tunnel on the first server of `links`, with the kill switch off and the bridge-restart
+  /// budget reset; the budget and the preferences are put back after the test.
+  private func lostBridgeFixture(_ model: IOSAppModel, _ links: String) async throws
+    -> (group: ServerSubscription, first: ServerNode, tunnel: FixtureTunnel, previousSettings: IOSTunnelSettings, noKillSwitch: IOSTunnelSettings) {
     await model.start()
     let previousPrefs = model.preferences
     let previousSettings = model.settings
     model.resetBridgeRestarts()
-    defer {
+    addTeardownBlock { @MainActor in
       model.resetBridgeRestarts()
       try? model.savePreferences(previousPrefs)
       model.vpn.allowSimulatorConnect = false
@@ -1782,7 +1784,7 @@ final class ElarniTests: XCTestCase {
     var noKillSwitch = previousSettings
     noKillSwitch.includeAllNetworks = false
     if noKillSwitch != model.settings { try await model.saveSettings(noKillSwitch) }
-    let group = try await importLocal(model, "socks://127.0.0.1:1080#Bridge%20A")
+    let group = try await importLocal(model, links)
     let first = try XCTUnwrap(group.nodes.first)
     try await model.select(first)
     let tunnel = FixtureTunnel(plan: try await model.makePlan(nodeID: first.id))
@@ -1791,6 +1793,12 @@ final class ElarniTests: XCTestCase {
     // Establish connected intent without triggering iOS's interactive notification-permission prompt.
     let established = await model.perform(intent: .connected) { try await model.vpn.refreshProvider() }
     XCTAssertTrue(established)
+    return (group, first, tunnel, previousSettings, noKillSwitch)
+  }
+
+  func testLostBridgeRestartsProviderAtMostTwiceInTenMinutes() async throws {
+    let model = IOSAppModel()
+    let (group, first, tunnel, previousSettings, noKillSwitch) = try await lostBridgeFixture(model, "socks://127.0.0.1:1080#Bridge%20A")
     XCTAssertTrue(model.vpn.providerReady)
 
     func loseBridge() async throws {
@@ -1878,28 +1886,9 @@ final class ElarniTests: XCTestCase {
 
   func testSwitchInterruptedByBridgeLossRecoversWithFullRestartAndReconciles() async throws {
     let model = IOSAppModel()
-    await model.start()
-    let previousPrefs = model.preferences
-    let previousSettings = model.settings
-    model.resetBridgeRestarts()
-    defer {
-      model.resetBridgeRestarts()
-      try? model.savePreferences(previousPrefs)
-      model.vpn.allowSimulatorConnect = false
-      model.vpn.manager = nil
-    }
-    var noKillSwitch = previousSettings
-    noKillSwitch.includeAllNetworks = false
-    if noKillSwitch != model.settings { try await model.saveSettings(noKillSwitch) }
-    let group = try await importLocal(model, "socks://127.0.0.1:1080#Bridge%20First\nsocks://127.0.0.1:1081#Bridge%20Second")
-    let first = try XCTUnwrap(group.nodes.first), second = try XCTUnwrap(group.nodes.last)
-    try await model.select(first)
-    let firstPlan = try await model.makePlan(nodeID: first.id)
-    let tunnel = FixtureTunnel(plan: firstPlan)
-    model.vpn.manager = tunnel
-    model.vpn.allowSimulatorConnect = true
-    let established = await model.perform(intent: .connected) { try await model.vpn.refreshProvider() }
-    XCTAssertTrue(established)
+    let (group, first, tunnel, previousSettings, noKillSwitch) = try await lostBridgeFixture(model,
+      "socks://127.0.0.1:1080#Bridge%20First\nsocks://127.0.0.1:1081#Bridge%20Second")
+    let second = try XCTUnwrap(group.nodes.last)
 
     // 1. Manual select interrupted by bridge loss recovers via full provider restart to the intended plan.
     tunnel.session.switchBridgeLost = true
@@ -2482,15 +2471,14 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(model.settings, changed)
   }
 
-  // #6: Crashed core (reasserting + protectedFailure, !bridgeLost) live-restarts up to 2x/10m when Recovery is off
-  // (including under Kill Switch), skips quarantined/bridgeLost/reconciliation/Recovery-on, and connect() recovers it.
-  func testStoppedCoreLiveRestartsWithinBudgetAndConnectRecoversFailedProvider() async throws {
-    let model = IOSAppModel()
+  /// A Strict fixture tunnel with On Demand on one imported server, Recovery off and a fresh core-restart budget
+  /// timed by `now`; returns a step that crashes its core (reasserting, protectedFailure, bridge intact).
+  private func crashedCoreFixture(_ model: IOSAppModel, _ name: String, now: @escaping () -> Double) async throws
+    -> (group: ServerSubscription, node: ServerNode, tunnel: FixtureTunnel, crashCore: () async throws -> Void) {
     await model.start(); restoreSavedState(of: model)
     let originalSettings = model.settings, originalPrefs = model.preferences
-    var clock = 1_000.0
-    model.coreRestartNow = { clock }; model.coreRestarts = CoreRestartBudget()
-    let group = try await importLocal(model, "socks://127.0.0.1:1080#CoreRestart%20Node")
+    model.coreRestartNow = now; model.coreRestarts = CoreRestartBudget()
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#\(name)%20Node")
     let node = try XCTUnwrap(group.nodes.first)
     try await model.select(node)
     var strict = originalSettings; strict.includeAllNetworks = true; strict.onDemandEnabled = true
@@ -2506,11 +2494,18 @@ final class ElarniTests: XCTestCase {
       if model.settings != originalSettings { try? await model.saveSettings(originalSettings) }
       try? await model.delete(group)
     }
-
-    func crashCore() async throws {
+    return (group, node, tunnel, {
       tunnel.session.fixtureStatus = .reasserting; tunnel.session.providerState = "protectedFailure"; tunnel.session.bridgeLost = false
       try await model.vpn.refreshProvider(); XCTAssertTrue(model.vpn.failed)
-    }
+    })
+  }
+
+  // #6: Crashed core (reasserting + protectedFailure, !bridgeLost) live-restarts up to 2x/10m when Recovery is off
+  // (including under Kill Switch), skips quarantined/bridgeLost/reconciliation/Recovery-on, and connect() recovers it.
+  func testStoppedCoreLiveRestartsWithinBudgetAndConnectRecoversFailedProvider() async throws {
+    let model = IOSAppModel()
+    var clock = 1_000.0
+    let (group, node, tunnel, crashCore) = try await crashedCoreFixture(model, "CoreRestart") { clock }
     let stopsBefore = tunnel.session.stops, switchesBefore = tunnel.session.switches
 
     // 1st and 2nd crashes within 10m live-restart via switchPlan under Kill Switch with 0 stops.
@@ -5330,34 +5325,8 @@ final class ElarniTests: XCTestCase {
     let app = IOSAppModel.shared, model = IOSAppModel()
     IOSAppModel.shared = model
     defer { IOSAppModel.shared = app }
-    await model.start(); restoreSavedState(of: model)
-    let originalSettings = model.settings, originalPrefs = model.preferences
     var clock = 2_000.0
-    model.coreRestartNow = { clock }; model.coreRestarts = CoreRestartBudget()
-    let group = try await importLocal(model, "socks://127.0.0.1:1080#IntentRecover%20Node")
-    let node = try XCTUnwrap(group.nodes.first)
-    try await model.select(node)
-    var strict = originalSettings; strict.includeAllNetworks = true; strict.onDemandEnabled = true
-    if strict != model.settings { try await model.saveSettings(strict) }
-    var recoveryOff = originalPrefs; recoveryOff.automation.enabled = false
-    try model.savePreferences(recoveryOff)
-    let tunnel = try await fixtureTunnel(model, on: node)
-    (tunnel.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks = true
-    model.vpn.allowSimulatorConnect = true
-    addTeardownBlock { @MainActor in
-      model.vpn.allowSimulatorConnect = false; await model.disconnect(); model.vpn.manager = nil
-      try? model.savePreferences(originalPrefs)
-      if model.settings != originalSettings { try? await model.saveSettings(originalSettings) }
-      try? await model.delete(group)
-    }
-
-    func crashCore() async throws {
-      tunnel.session.fixtureStatus = .reasserting
-      tunnel.session.providerState = "protectedFailure"
-      tunnel.session.bridgeLost = false
-      try await model.vpn.refreshProvider()
-      XCTAssertTrue(model.vpn.failed)
-    }
+    let (_, _, tunnel, crashCore) = try await crashedCoreFixture(model, "IntentRecover") { clock }
 
     // Exhaust the 2-per-10m automatic core restart budget, leaving the 3rd crash in reasserting protectedFailure.
     try await crashCore(); await model.restartStoppedCoreIfNeeded(requireForeground: false)
@@ -6638,13 +6607,17 @@ final class ElarniTests: XCTestCase {
     try offEdited.validate()
   }
 
-  func testIOSRecoveryIgnoresStaleReplacementAfterPathChange() async throws {
+  /// Strict recovery over two servers on a fixture tunnel, the first selected: after two endpoint failures the next
+  /// failed check confirms failure and replaces the server. The path changes while the replacement's save waits;
+  /// returns the recovery still running and the recovery epoch of the new path.
+  private func staleReplacement(_ names: String) async throws
+    -> (model: IOSAppModel, first: ServerNode, second: ServerNode, tunnel: FixtureTunnel, recovery: Task<Void, Never>, epoch: UInt64) {
     let model = IOSAppModel(watchesNetworkPath: false)
     await model.start()
     restoreSavedState(of: model)
     let originalSettings = model.settings
     let originalPrefs = model.preferences
-    let group = try await importLocal(model, "socks://127.0.0.1:1080#Stale%20A\nsocks://127.0.0.1:1081#Stale%20B")
+    let group = try await importLocal(model, "socks://127.0.0.1:1080#\(names)%20A\nsocks://127.0.0.1:1081#\(names)%20B")
     let first = try XCTUnwrap(group.nodes.first), second = try XCTUnwrap(group.nodes.last)
     try await model.select(first)
 
@@ -6711,11 +6684,14 @@ final class ElarniTests: XCTestCase {
     tunnel.pauseSave = true
     let recoveryTask = Task { await model.recoverIfNeeded() }
     while tunnel.pendingSave == nil { await Task.yield() }
+    XCTAssertTrue(model.applyPhysicalPath(cellUp, monitorIndex: 1, now: ProcessInfo.processInfo.systemUptime))
+    return (model, first, second, tunnel, recoveryTask, model.recovery.epoch)
+  }
 
+  func testIOSRecoveryIgnoresStaleReplacementAfterPathChange() async throws {
     // A network path change occurs mid-replacement: changingTunnel still finishes publication,
     // but the post-replacement acceptCompletion check must discard stale lifecycle success.
-    XCTAssertTrue(model.applyPhysicalPath(cellUp, monitorIndex: 1, now: ProcessInfo.processInfo.systemUptime))
-    let epochAfterPathChange = model.recovery.epoch
+    let (model, _, second, tunnel, recoveryTask, epochAfterPathChange) = try await staleReplacement("Stale")
     tunnel.resumeSave(error: nil)
     await recoveryTask.value
 
@@ -6726,81 +6702,8 @@ final class ElarniTests: XCTestCase {
   }
 
   func testIOSRecoveryIgnoresStaleReplacementFailureAfterPathChange() async throws {
-    let model = IOSAppModel(watchesNetworkPath: false)
-    await model.start()
-    restoreSavedState(of: model)
-    let originalSettings = model.settings
-    let originalPrefs = model.preferences
-    let group = try await importLocal(model, "socks://127.0.0.1:1080#StaleFail%20A\nsocks://127.0.0.1:1081#StaleFail%20B")
-    let first = try XCTUnwrap(group.nodes.first), second = try XCTUnwrap(group.nodes.last)
-    try await model.select(first)
-
-    var strict = model.settings
-    strict.includeAllNetworks = true
-    strict.onDemandEnabled = true
-    strict.excludedRoutes = []
-    strict.includedRoutes = ["0.0.0.0/0", "::/0"]
-    if strict != model.settings { try await model.saveSettings(strict) }
-
-    let tunnel = try await fixtureTunnel(model, on: first)
-    tunnel.isOnDemandEnabled = true
-    tunnel.onDemandRules = [NEOnDemandRuleConnect()]
-    (tunnel.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks = true
-    tunnel.session.reply = "switched"
-
-    var prefs = model.preferences
-    prefs.automation = AutomationConfiguration(
-      enabled: true, policy: .orderedFallback, subscriptionID: group.id,
-      nodeIDs: [first.id, second.id],
-      targets: [
-        AutomationConfiguration.Target(id: "t1", url: "https://probe-a.invalid/204", expectedStatus: 204, expectedBody: ""),
-        AutomationConfiguration.Target(id: "t2", url: "https://probe-b.invalid/204", expectedStatus: 204, expectedBody: ""),
-      ]
-    )
-    try model.savePreferences(prefs)
-    model.probeSleep = { _ in }
-    addTeardownBlock { @MainActor in
-      model.probeReplyOverride = nil
-      tunnel.pauseSave = false
-      model.foreground = false
-      await model.disconnect()
-      model.vpn.manager = nil
-      model.vpn.loadPreferences = nil
-      try? model.savePreferences(originalPrefs)
-      if model.settings != originalSettings { try? await model.saveSettings(originalSettings) }
-      model.reload()
-      for source in model.subscriptions where source.id == group.id { try? await model.delete(source) }
-    }
-
-    let wifi = IOSAppModel.PhysicalInterface(index: 12, type: .wifi, name: "en0")
-    let cellular = IOSAppModel.PhysicalInterface(index: 14, type: .cellular, name: "pdp_ip0")
-    let wifiOnly = IOSAppModel.PhysicalPathSnapshot(available: true, supportsIPv4: true, supportsIPv6: true, interfaces: [wifi], gateways: ["192.0.2.1"])
-    let down = IOSAppModel.PhysicalPathSnapshot(available: false, supportsIPv4: false, supportsIPv6: false, interfaces: [])
-    let cellUp = IOSAppModel.PhysicalPathSnapshot(available: true, supportsIPv4: true, supportsIPv6: false, interfaces: [cellular], gateways: ["198.51.100.1"])
-    let baseNow = ProcessInfo.processInfo.systemUptime
-    _ = model.applyPhysicalPath(wifiOnly, monitorIndex: 0, now: baseNow)
-    _ = model.applyPhysicalPath(down, monitorIndex: 1, now: baseNow)
-    XCTAssertTrue(model.applyPhysicalPath(down, monitorIndex: 2, now: baseNow))
-    XCTAssertFalse(model.recovery.failedHealth(.endpointFailure))
-    XCTAssertFalse(model.recovery.failedHealth(.endpointFailure))
-
-    var probeCalls = 0
-    model.probeReplyOverride = { _ in
-      probeCalls += 1
-      if probeCalls <= 2 {
-        throw IOSProbeFailure(code: "timeout", stage: "target_request", cleanupPending: false, receivedHTTP: false)
-      }
-      return ["delay": 10, "verdict": "ok"]
-    }
-
-    model.foreground = true
-    tunnel.pauseSave = true
-    let recoveryTask = Task { await model.recoverIfNeeded() }
-    while tunnel.pendingSave == nil { await Task.yield() }
-
     // Path changes mid-replacement; the candidate save then fails and rollback restores the original plan.
-    XCTAssertTrue(model.applyPhysicalPath(cellUp, monitorIndex: 1, now: ProcessInfo.processInfo.systemUptime))
-    let epochAfterPathChange = model.recovery.epoch
+    let (model, first, second, tunnel, recoveryTask, epochAfterPathChange) = try await staleReplacement("StaleFail")
     let healthAtAfterPathChange = try XCTUnwrap(model.recovery.healthAt)
     tunnel.pauseSave = false
     tunnel.resumeSave(error: IOSAppError.providerUnavailable)
