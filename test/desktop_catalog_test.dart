@@ -6800,6 +6800,172 @@ void main() {
           expect(content, isNot(contains('s1')));
         },
       );
+
+      test(
+        'R2 #1: successful mixed save preserves repair bindings for unchanged unavailable rule locators',
+        () {
+          final catalog = DesktopCatalog(
+            makeBaseCatalog(),
+            (_, _) async => {},
+            realDomain,
+          );
+          catalog.updateRoutingPolicy('r1', {
+            'version': 1,
+            'rules': [
+              {
+                'kind': 'custom',
+                'id': 'r-keep-evidence',
+                'domains': ['domain:keep.example'],
+                'target': {
+                  'kind': 'server',
+                  'server': {'subscriptionId': 's1', 'nodeId': 'nA'},
+                },
+              },
+              {'kind': 'builtin', 'action': 'block'},
+              {'kind': 'builtin', 'action': 'direct'},
+              {'kind': 'builtin', 'action': 'proxy'},
+            ],
+          });
+          // Delete nA with action: 'repair' so r-keep-evidence becomes unavailable
+          // while retaining its tracked repair binding evidence.
+          catalog.deleteNode('nA', policyResolution: const {'action': 'repair'});
+          final bindingsBefore = catalog.policyBindings
+              .where(
+                (b) =>
+                    catalogMap(b['locator'])['kind'] == 'customRule' &&
+                    catalogMap(b['locator'])['profileId'] == 'r1' &&
+                    catalogMap(b['locator'])['ruleId'] == 'r-keep-evidence',
+              )
+              .toList();
+          expect(bindingsBefore, hasLength(1));
+          final priorEvidence = canonicalJsonEncode(bindingsBefore.single);
+          final revBefore = catalog.revision;
+
+          // Mixed save: rename the portable profile while keeping the unchanged
+          // unavailable rule in policy.
+          final renamedJson = jsonEncode({
+            'Name': 'Renamed Office Profile',
+            'RemoteDNSType': 'DoU',
+            'RemoteDNSIP': '1.1.1.1',
+            'DomesticDNSType': 'DoU',
+            'DomesticDNSIP': '8.8.8.8',
+            'RouteOrder': 'block-direct-proxy',
+          });
+          final unchangedPolicy = catalogMap(catalog.route('r1')['policy']);
+          catalog.saveRoutingProfileWithPolicy(
+            renamedJson,
+            updateId: 'r1',
+            policy: unchangedPolicy,
+            expectedRevision: revBefore,
+          );
+
+          expect(catalog.revision, greaterThan(revBefore));
+          expect(catalogMap(catalog.route('r1')['profile'])['Name'], 'Renamed Office Profile');
+          final bindingsAfter = catalog.policyBindings
+              .where(
+                (b) =>
+                    catalogMap(b['locator'])['kind'] == 'customRule' &&
+                    catalogMap(b['locator'])['profileId'] == 'r1' &&
+                    catalogMap(b['locator'])['ruleId'] == 'r-keep-evidence',
+              )
+              .toList();
+          expect(bindingsAfter, hasLength(1));
+          expect(canonicalJsonEncode(bindingsAfter.single), priorEvidence);
+        },
+      );
+
+      test(
+        'R2 #4: editing a blocked select group still validates replacement members against catalog nodes while exempting unchanged siblings',
+        () {
+          final catalog = DesktopCatalog(
+            makeBaseCatalog(),
+            (_, _) async => {},
+            realDomain,
+          );
+          final gSelect = catalog.createPolicyGroup(
+            name: 'Blocked Select',
+            strategy: 'select',
+            members: const [
+              {
+                'id': 'mA',
+                'server': {'subscriptionId': 's1', 'nodeId': 'nA'},
+              },
+              {
+                'id': 'mB',
+                'server': {'subscriptionId': 's1', 'nodeId': 'nB'},
+              },
+            ],
+            selectedMemberId: 'mA',
+          );
+          final gSibling = catalog.createPolicyGroup(
+            name: 'Empty Sibling',
+            strategy: 'fallback',
+            members: const [
+              {
+                'id': 'm2',
+                'server': {'subscriptionId': 's2', 'nodeId': 'n2'},
+              },
+            ],
+          );
+          // Delete selected member nA -> gSelect stays non-empty with blockedReason: missing.
+          catalog.deleteNode('nA', policyResolution: const {'action': 'repair'});
+          // Delete n2 -> gSibling becomes empty repair-blocked sibling.
+          catalog.deleteNode('n2', policyResolution: const {'action': 'repair'});
+          final selectBefore = catalog.policyGroups.singleWhere(
+            (g) => g['id'] == gSelect['id'],
+          );
+          expect(selectBefore['blockedReason'], 'missing');
+          expect(selectBefore['selectedMemberId'], isNull);
+          final revBefore = catalog.revision;
+
+          // Editing blocked gSelect with a nonexistent member MUST be rejected.
+          expect(
+            () => catalog.updatePolicyGroup(
+              gSelect['id']! as String,
+              members: const [
+                {
+                  'id': 'mB',
+                  'server': {'subscriptionId': 's1', 'nodeId': 'nB'},
+                },
+                {
+                  'id': 'mGhost',
+                  'server': {'subscriptionId': 's1', 'nodeId': 'does-not-exist'},
+                },
+              ],
+            ),
+            throwsA(
+              isA<PlatformException>().having(
+                (e) => e.code,
+                'code',
+                'policy_reference_missing',
+              ),
+            ),
+          );
+          expect(catalog.revision, revBefore);
+
+          // Valid replacement member succeeds even while untouched sibling gSibling is still empty.
+          final updated = catalog.updatePolicyGroup(
+            gSelect['id']! as String,
+            members: const [
+              {
+                'id': 'mB',
+                'server': {'subscriptionId': 's1', 'nodeId': 'nB'},
+              },
+              {
+                'id': 'mC',
+                'server': {'subscriptionId': 's1', 'nodeId': 'nC'},
+              },
+            ],
+          );
+          expect(catalogList(updated['members']), hasLength(2));
+          expect(catalog.revision, revBefore + 1);
+          final untouchedSibling = catalog.policyGroups.singleWhere(
+            (g) => g['id'] == gSibling['id'],
+          );
+          expect(catalogList(untouchedSibling['members']), isEmpty);
+          expect(untouchedSibling['blockedReason'], 'missing');
+        },
+      );
     },
   );
 }

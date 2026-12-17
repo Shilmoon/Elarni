@@ -1640,6 +1640,97 @@ void main() {
     );
 
     testWidgets(
+      'R2 #2a: raw Reload binds strictly to the single RoutingSnapshot revision despite concurrent 5->6 drift during policyGroups refresh',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1280, 860));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final rawControl = _PolicyAppControl();
+        await tester.pumpWidget(
+          ElarniApp(tunnelControl: rawControl, windows: true),
+        );
+        await tester.pumpAndSettle();
+        await openRoutingOverview(tester);
+        await tester.tap(find.byKey(const ValueKey('routing-actions:route-v2')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Edit JSON'));
+        await tester.pumpAndSettle();
+
+        rawControl.bumpRevisionInBackground(
+          jsonOverride: jsonEncode({
+            'Name': 'Corporate Routing Rev 5',
+            'RemoteDNSType': 'DoU',
+            'RemoteDNSIP': '1.1.1.1',
+            'DomesticDNSType': 'DoU',
+            'DomesticDNSIP': '8.8.8.8',
+            'RouteOrder': 'block-direct-proxy',
+          }),
+        );
+        await tester.tap(find.text('Validate and save'));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('routing-raw-reload')), findsOneWidget);
+
+        // Advance 5 -> 6 concurrently when policyGroups() runs after routingProfiles().
+        rawControl.onPolicyGroupsRead = () {
+          rawControl.onPolicyGroupsRead = null;
+          rawControl.bumpRevisionInBackground();
+        };
+        await tester.tap(find.byKey(const Key('routing-raw-reload')));
+        await tester.pumpAndSettle();
+        expect(rawControl.routingSnapshot.revision, 6);
+
+        // Saving the reloaded rev-5 JSON MUST submit expectedRevision: 5, not 6.
+        await tester.tap(find.text('Validate and save'));
+        await tester.pumpAndSettle();
+        expect(rawControl.lastUpdateProfileExpectedRevision, 5);
+        expect(find.text(l10n.policyErrorRevisionConflict), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'R2 #2b: structured Reload binds strictly to the single RoutingSnapshot revision despite concurrent 5->6 drift during policyGroups refresh',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1280, 860));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final structControl = _PolicyAppControl();
+        await tester.pumpWidget(
+          ElarniApp(tunnelControl: structControl, windows: true),
+        );
+        await tester.pumpAndSettle();
+        await openRoutingOverview(tester);
+        await tester.tap(find.byKey(const Key('routing-edit-rules')));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('routing-custom-remove:r-srv')),
+        );
+        await tester.pumpAndSettle();
+
+        structControl.bumpRevisionInBackground();
+        await tester.tap(find.text('Validate and save'));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('routing-error-reload')), findsOneWidget);
+
+        structControl.onPolicyGroupsRead = () {
+          structControl.onPolicyGroupsRead = null;
+          structControl.bumpRevisionInBackground();
+        };
+        await tester.tap(find.byKey(const Key('routing-error-reload')));
+        await tester.pumpAndSettle();
+        expect(structControl.routingSnapshot.revision, 6);
+
+        await tester.tap(
+          find.byKey(const ValueKey('routing-custom-remove:r-srv')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Validate and save'));
+        await tester.pumpAndSettle();
+        expect(structControl.lastUpdatePolicyExpectedRevision, 5);
+        expect(find.text(l10n.policyErrorRevisionConflict), findsOneWidget);
+      },
+    );
+
+    testWidgets(
       'individual repair rejects stale state when target rule is no longer unavailable',
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(1280, 860));
@@ -2419,11 +2510,16 @@ class _PolicyAppControl extends FakeTunnelControl
     return routingSnapshot;
   }
 
+  void Function()? onPolicyGroupsRead;
+
   @override
-  Future<({int revision, List<PolicyGroup> groups})> policyGroups() async => (
-    revision: routingSnapshot.revision,
-    groups: routingSnapshot.policyGroups,
-  );
+  Future<({int revision, List<PolicyGroup> groups})> policyGroups() async {
+    onPolicyGroupsRead?.call();
+    return (
+      revision: routingSnapshot.revision,
+      groups: routingSnapshot.policyGroups,
+    );
+  }
 
   @override
   Future<({int revision, PolicyGroup group, List<PolicyGroup> groups})>

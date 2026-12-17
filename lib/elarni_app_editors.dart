@@ -2669,7 +2669,7 @@ extension _HomeEditors on _ElarniHomeState {
 
   Future<void> _editRouting(RoutingProfile profile) async {
     final controller = TextEditingController(text: profile.json);
-    var openedRevision = _effectivePolicyRevision;
+    var openedRevision = _routing.revision;
     var hasPolicy = profile.policy != null;
     String? error;
     var revisionConflict = false;
@@ -2706,15 +2706,18 @@ extension _HomeEditors on _ElarniHomeState {
                   OutlinedButton(
                     key: const Key('routing-raw-reload'),
                     onPressed: () async {
-                      await _refreshRouting();
-                      await _refreshPolicyState();
-                      final fresh = _routing.profiles
+                      final snapshot =
+                          await widget.tunnelControl.routingProfiles();
+                      if (!mounted) return;
+                      _set(() => _setRouting(snapshot));
+                      final fresh = snapshot.profiles
                           .where((p) => p.id == profile.id)
                           .firstOrNull;
                       if (!context.mounted || fresh == null) return;
+                      unawaited(_refreshPolicyState());
                       update(() {
                         controller.text = fresh.json;
-                        openedRevision = _effectivePolicyRevision;
+                        openedRevision = snapshot.revision;
                         hasPolicy = fresh.policy != null;
                         error = null;
                         revisionConflict = false;
@@ -3119,30 +3122,20 @@ extension _HomeEditors on _ElarniHomeState {
     RoutingEditorDraft draft,
     String profileId,
   ) async {
-    await _refreshRouting();
-    await _refreshPolicyState();
-    final profile = _routing.profiles
+    final snapshot = await widget.tunnelControl.routingProfiles();
+    if (!mounted) return null;
+    _set(() => _setRouting(snapshot));
+    final profile = snapshot.profiles
         .where((p) => p.id == profileId)
         .firstOrNull;
     if (profile == null) return null;
-    RoutingPolicy? policy = profile.policy;
-    var freshRevision = _effectivePolicyRevision;
-    if (_policyControl case final control? when !_policyUnsupported) {
-      try {
-        final loaded = await control.routingPolicy(profileId);
-        policy = loaded.policy;
-        freshRevision = loaded.revision;
-        if (mounted) _set(() => _policyRevisionOverride = loaded.revision);
-      } on Object catch (e) {
-        if (_isPolicyUnsupported(e)) {
-          _markPolicyUnsupported();
-        } else {
-          rethrow;
-        }
-      }
-    }
-    draft.openedRevision = freshRevision;
-    return (json: profile.json, policy: policy);
+    // Capture json, policy, and revision from the same single RoutingSnapshot
+    // so concurrent background updates can never mix an older profile with a
+    // newer revision. Refresh auxiliary group/repair badges without touching
+    // draft.openedRevision.
+    draft.openedRevision = snapshot.revision;
+    unawaited(_refreshPolicyState());
+    return (json: profile.json, policy: profile.policy);
   }
 
   Future<bool> _saveRoutingEditorWithPolicy(
@@ -3307,7 +3300,8 @@ extension _HomeEditors on _ElarniHomeState {
     int initialSection = 0,
   }) async {
     if (!await _leaveRoutingView() || !mounted) return;
-    final openedRevision = _effectivePolicyRevision;
+    final openedRevision =
+        profile != null ? _routing.revision : _effectivePolicyRevision;
     unawaited(_refreshPolicyState());
     _set(() {
       final reopened = _page == DesktopPage.routing && _routingTab == 3;

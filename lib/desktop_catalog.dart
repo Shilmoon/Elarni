@@ -3075,6 +3075,9 @@ final class DesktopCatalog {
     checkExpectedRevision(expectedRevision);
     final draft = copy();
     final existing = updateId != null ? draft.route(updateId) : null;
+    final priorBindings = policy != null
+        ? [for (final b in draft.policyBindings) copyCatalog(b)]
+        : null;
     final priorPolicy = existing != null && existing['policy'] is Map
         ? RoutingPolicy.fromMap(catalogMap(existing['policy']))
         : null;
@@ -3131,6 +3134,9 @@ final class DesktopCatalog {
           'lists': nextLists,
           if (nextRevs.isNotEmpty) 'managedRevisions': nextRevs,
         });
+      }
+      if (priorBindings != null && priorBindings.isNotEmpty) {
+        draft.data['policyBindings'] = priorBindings;
       }
       draft.updateRoutingPolicy(
         id,

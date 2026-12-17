@@ -1164,5 +1164,66 @@ void main() {
         }
       },
     );
+
+    test(
+      'R2 #3: NativeTunnelControl refuses legacy-named policy writes when host lacks policyGroups (simulated macOS Swift channel)',
+      () async {
+        final legacyWriteCalls = <String>[];
+        final control = NativeTunnelControl(
+          invoke: (method, [arguments]) async {
+            if (method == 'policyGroups') {
+              throw MissingPluginException('No implementation for $method');
+            }
+            // Simulate macOS Swift handlers that accept legacy write names and
+            // silently ignore extra policy/expectedRevision arguments.
+            legacyWriteCalls.add(method);
+            return const <String, Object?>{'profiles': <Object?>[]};
+          },
+        );
+        const policy = RoutingPolicy(
+          version: 1,
+          rules: [
+            PolicyRule(kind: 'builtin', action: 'block'),
+            PolicyRule(kind: 'builtin', action: 'direct'),
+            PolicyRule(kind: 'builtin', action: 'proxy'),
+          ],
+        );
+
+        Future<void> expectUnsupported(Future<Object?> Function() call) async {
+          await expectLater(
+            call,
+            throwsA(
+              isA<PlatformException>().having(
+                (e) => e.code,
+                'code',
+                'unsupported_operation',
+              ),
+            ),
+          );
+        }
+
+        await expectUnsupported(
+          () => control.createRoutingProfileWithPolicy('{}', policy: policy),
+        );
+        await expectUnsupported(
+          () => control.updateRoutingProfileWithPolicy(
+            'r1',
+            '{}',
+            policy: policy,
+            expectedRevision: 4,
+          ),
+        );
+        await expectUnsupported(
+          () => control.deleteNodeWithPolicy('n1', expectedRevision: 4),
+        );
+        await expectUnsupported(
+          () => control.deleteNodesWithPolicy(const ['n1'], expectedRevision: 4),
+        );
+        await expectUnsupported(
+          () => control.deleteSubscriptionWithPolicy('sub-a', expectedRevision: 4),
+        );
+        expect(legacyWriteCalls, isEmpty);
+      },
+    );
   });
 }

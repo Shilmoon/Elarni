@@ -1166,12 +1166,13 @@ List<PolicyGroup> validatePolicyGroups(
     if (totalMemberships > maxPolicyTotalMemberships) {
       throw desktopError('policy_budget_exceeded');
     }
-    final groupMode = trustedRepairGroupIds.contains(group.id)
+    final isTrustedSibling = trustedRepairGroupIds.contains(group.id);
+    final groupMode = isTrustedSibling
         ? PolicyValidationMode.trustedRepair
         : mode;
     group.validate(
       groupMode,
-      nodes: groupMode == PolicyValidationMode.userEdit ? nodes : null,
+      nodes: isTrustedSibling ? null : nodes,
     );
     groups.add(group);
   }
