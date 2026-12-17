@@ -678,11 +678,6 @@ fn verify_replay_fixture(file_name: &str) {
 }
 
 #[test]
-fn dns_flutter_replay_fixture_matches_the_library() {
-    verify_replay_fixture("dns_flutter_replay.json");
-}
-
-#[test]
 fn dns_android_replay_fixture_matches_the_library() {
     verify_replay_fixture("dns_android_replay.json");
 }

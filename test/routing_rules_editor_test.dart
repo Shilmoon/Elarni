@@ -47,7 +47,7 @@ Finder _tab(String label) => find.descendant(
 Map<String, Object?> _fixtureResponse(String name) =>
     jsonDecode(
           jsonEncode(
-            RoutingExplainFixture.shared.cases
+            explainCases
                 .singleWhere((c) => c.name == name)
                 .response,
           ),
@@ -95,7 +95,7 @@ Future<_Editor> _open(
   await tester.binding.setSurfaceSize(size);
   addTearDown(() => tester.binding.setSurfaceSize(null));
   final fake = StandaloneFakeRoutingExplain(
-    handler: explainHandler ?? editorDraftOverview,
+    handler: explainHandler,
     gate: explainGate,
   );
   final client = RoutingExplainClient(fake);
@@ -641,7 +641,7 @@ void main() {
 
   test('routingDraft client replays golden setting changes and independent undo', () async {
     final client = RoutingExplainClient(
-      StandaloneFakeRoutingExplain(handler: editorDraftOverview),
+      StandaloneFakeRoutingExplain(),
     );
     final before = {
       'Name': 'A',
@@ -794,7 +794,7 @@ void main() {
 
   test('routingDraft client handles multi-group rules, IP moves, and group order changes', () async {
     final client = RoutingExplainClient(
-      StandaloneFakeRoutingExplain(handler: editorDraftOverview),
+      StandaloneFakeRoutingExplain(),
     );
     final before = {
       'BlockSites': ['geosite:ads'],
@@ -1039,14 +1039,14 @@ void main() {
         null,
         const Size(1300, 1100),
         (op, payload) {
-          if (op != 'routingOverview') return editorDraftOverview(op, payload);
+          if (op != 'routingOverview') return null;
           final map = jsonDecode(payload['profile']! as String) as Map;
           // Initial profile replays the verbatim Rust golden fixture response.
           if (map['Name'] == 'Fixture' &&
               (map['DirectSites'] as List).contains('domain:ru')) {
             return golden;
           }
-          return editorDraftOverview(op, payload);
+          return null;
         },
         null,
         const Duration(milliseconds: 150),
@@ -1210,7 +1210,7 @@ void main() {
           const Size(1300, 1100),
           (op, payload) {
             if (fail) throw PlatformException(code: errorCode);
-            return editorDraftOverview(op, payload);
+            return null;
           },
         );
         expect(_inLane('proxy', 'YouTube · 5 sites'), findsOneWidget);
@@ -1487,7 +1487,7 @@ void main() {
         tester, null, const Size(1300, 1100),
         (op, payload) => op == 'routingDescribe' && failDescribe
             ? (throw PlatformException(code: 'native_unavailable'))
-            : editorDraftOverview(op, payload),
+            : null,
         (op, payload) async { if (op == 'routingDescribe' && describeGate != null) await describeGate.future; },
         Duration.zero, null, true, true, const Duration(milliseconds: 150),
       );
@@ -1592,7 +1592,7 @@ void main() {
         (op, payload) {
           if (op == 'routingOverview' && failOverview) throw PlatformException(code: 'invalid_routing');
           if ((op == 'routingEntries' || op == 'routingDescribe') && failDetail) throw PlatformException(code: 'native_unavailable');
-          return editorDraftOverview(op, payload);
+          return null;
         },
         (op, payload) async { if (op == 'routingEntries' && entriesGate != null) await entriesGate.future; },
       );
@@ -1656,7 +1656,7 @@ void main() {
         tester, null, const Size(1300, 1100),
         (op, payload) => op == 'routingLists' && failLists
             ? (throw PlatformException(code: 'native_unavailable'))
-            : editorDraftOverview(op, payload),
+            : null,
         (op, payload) async { if (op == 'routingLists' && listsGate != null) await listsGate.future; },
       );
       int listCalls() => editor.fake.explainCalls.where((c) => c.operation == 'routingLists').length;
@@ -1705,7 +1705,7 @@ void main() {
         const Size(1300, 1100),
         (op, payload) => op == 'routingCheck' && failCode != null
             ? (throw PlatformException(code: failCode))
-            : editorDraftOverview(op, payload),
+            : null,
         (op, payload) async {
           if (op == 'routingCheck' && payload['target'] == 'youtube.ru' && firstGate != null) await firstGate.future;
         },

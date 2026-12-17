@@ -2154,10 +2154,19 @@ const EXPLAIN_FIXTURE: &str = concat!(
     "/tests/fixtures/routing_explain.json"
 );
 
+const EXPLAIN_SITES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/explain_geosite.dat"
+);
+const EXPLAIN_NETWORKS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/explain_geoip.dat"
+);
+
 const EXPLAIN_FIXTURE_ABOUT: &str = "Golden cases for routingOverview, routingCheck, routingLists, \
     routingEntries and routingDescribe. Regenerate with ELARNI_UPDATE_FIXTURES=1 cargo test -p \
-    elarni-domain routing_explain_fixture. File placeholders @sites and @networks name the test \
-    geofiles materialized by the Rust pin test.";
+    elarni-domain routing_explain_fixture. File placeholders @sites and @networks name \
+    explain_geosite.dat and explain_geoip.dat.";
 
 fn explain_fixture_sites_file() -> Vec<u8> {
     file(&[
@@ -2672,9 +2681,20 @@ fn format_explain_fixture(about: &str, cases: &[Value]) -> String {
 
 #[test]
 fn routing_explain_fixture_matches_the_library() {
-    let directory = TempDir::new("explain-fixture");
-    let sites = directory.write("geosite.original.dat", &explain_fixture_sites_file());
-    let networks = directory.write("geoip.original.dat", &explain_fixture_networks_file());
+    let (sites, networks) = (EXPLAIN_SITES.to_owned(), EXPLAIN_NETWORKS.to_owned());
+    for (path, bytes) in [
+        (&sites, explain_fixture_sites_file()),
+        (&networks, explain_fixture_networks_file()),
+    ] {
+        if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
+            std::fs::write(path, &bytes).unwrap();
+        }
+        assert_eq!(
+            std::fs::read(path).unwrap_or_default(),
+            bytes,
+            "stale {path}: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_explain_fixture"
+        );
+    }
     let handle = Handle::new();
 
     let mut seen_names = HashSet::new();

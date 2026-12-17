@@ -13,7 +13,6 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'support/fake_tunnel_control.dart';
-import 'support/routing_explain_fixture.dart';
 
 Map<String, Object?> _asMap(Object? value) =>
     Map<String, Object?>.from(value! as Map);
@@ -132,7 +131,6 @@ void main() {
     expect(describeCases, isNotEmpty);
     expect(undoCases, isNotEmpty);
     expect(matchPendingCases, isNotEmpty);
-    expect(RoutingChangesFixture.shared.cases.length, 34);
   });
 
   group('routing_changes.json normalize parity via RoutingExplainClient', () {

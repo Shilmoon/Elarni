@@ -79,10 +79,4 @@ code = subprocess.run([str(flutter), 'test', '--no-pub', '--no-test-assets', '--
                       env=dict(environment, ELARNI_TEST_CORE=str(recording_core))).returncode
 print(f'--- recording build exited {code}', flush=True)
 failed += code != 0
-print('--- DNS editor live Rust FFI tests', flush=True)
-code = subprocess.run([str(flutter), 'test', '--no-pub', '--reporter', os.environ.get('ELARNI_FLUTTER_REPORTER', 'expanded'),
-                       'test/dns_editor_contract_test.dart', 'test/routing_editor_test.dart', 'test/custom_dns_test.dart'],
-                      env=environment).returncode
-print(f'--- DNS editor live Rust FFI tests exited {code}', flush=True)
-failed += code != 0
 raise SystemExit(1 if failed else 0)

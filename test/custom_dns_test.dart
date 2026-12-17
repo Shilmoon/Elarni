@@ -22,7 +22,6 @@ Future<FakeTunnelControl> mount(
   await tester.binding.setSurfaceSize(const Size(1280, 800));
   addTearDown(() => tester.binding.setSurfaceSize(null));
   final control = FakeTunnelControl()
-    ..explainHandler = editorDraftOverview
     ..settings = settings
     ..routingSnapshot = const RoutingSnapshot(profiles: [], assignments: {});
   await tester.pumpWidget(ElarniApp(tunnelControl: control));
@@ -199,7 +198,7 @@ void main() {
     final control = await mount(tester);
     control.explainHandler = (op, payload) {
       if (op == 'routingPresets') throw PlatformException(code: 'native_unavailable');
-      return editorDraftOverview(op, payload);
+      return null;
     };
     await openCustomDns(tester);
     expect(find.byType(RoutingEditor), findsNothing);
@@ -214,7 +213,6 @@ void main() {
       addTearDown(() => tester.binding.setSurfaceSize(null));
       final gate = Completer<void>();
       final control = FakeTunnelControl()
-        ..explainHandler = editorDraftOverview
         ..explainGate = ((op, _) =>
             op == 'routingPresets' ? gate.future : Future<void>.value())
         ..snapshot = fixtureSubscriptions
@@ -278,7 +276,6 @@ void main() {
       addTearDown(() => tester.binding.setSurfaceSize(null));
       final gate = Completer<void>();
       final control = FakeTunnelControl()
-        ..explainHandler = editorDraftOverview
         ..explainGate = ((op, _) =>
             op == 'routingPresets' ? gate.future : Future<void>.value())
         ..routingSnapshot = const RoutingSnapshot(profiles: [], assignments: {});

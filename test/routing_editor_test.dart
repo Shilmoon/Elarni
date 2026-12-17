@@ -33,7 +33,7 @@ Future<void> openEditor(
   final client =
       explain ??
       RoutingExplainClient(
-        backend ?? StandaloneFakeRoutingExplain(handler: editorDraftOverview),
+        backend ?? StandaloneFakeRoutingExplain(),
       );
   await tester.pumpWidget(
     MaterialApp(
@@ -168,7 +168,7 @@ void main() {
           if (op == 'routingPresets' && failPresets) {
             throw PlatformException(code: 'native_unavailable');
           }
-          return editorDraftOverview(op, payload);
+          return null;
         },
         gate: (op, _) => op == 'routingPresets' ? gate.future : Future<void>.value(),
       );
@@ -746,7 +746,7 @@ void main() {
       await tester.binding.setSurfaceSize(const Size(1100, 800));
       addTearDown(() => tester.binding.setSurfaceSize(null));
       final explain = RoutingExplainClient(
-        StandaloneFakeRoutingExplain(handler: editorDraftOverview),
+        StandaloneFakeRoutingExplain(),
       );
       String? saved;
       await tester.pumpWidget(
@@ -1079,7 +1079,7 @@ void main() {
           if (op == 'dnsCompose' && failCompose) {
             throw PlatformException(code: 'native_unavailable');
           }
-          return editorDraftOverview(op, payload);
+          return null;
         },
       );
       final explain = RoutingExplainClient(fake);
@@ -1207,7 +1207,7 @@ void main() {
       var closed = (closed: false, value: null as String?);
       await t.pumpWidget(MaterialApp(home: Scaffold(body: RoutingEditor(
         key: UniqueKey(), json: jsonEncode(value ?? profile()), draft: draft, initialSection: initialSection,
-        overviewSettle: settleDelay, explain: RoutingExplainClient(StandaloneFakeRoutingExplain(handler: handler ?? editorDraftOverview, gate: gate)),
+        overviewSettle: settleDelay, explain: RoutingExplainClient(StandaloneFakeRoutingExplain(handler: handler, gate: gate)),
         onSave: (c) async { saved = c; return true; }, onClose: (v) => closed = (closed: true, value: v),
       ))));
       if (settle) await t.pumpAndSettle();
@@ -1262,7 +1262,7 @@ void main() {
       var failCompose = false;
       final ed = await mountDirect(tester, initialSection: 2, settleDelay: const Duration(milliseconds: 150), handler: (op, p) {
         if (op == 'dnsCompose' && failCompose) throw PlatformException(code: 'native_unavailable');
-        return editorDraftOverview(op, p);
+        return null;
       });
       await type(tester, 'routing-field:Name', 'Renamed');
       expect(undoFor('Profile name'), findsOneWidget);
@@ -1403,7 +1403,6 @@ void main() {
         final undoGate = Completer<void>();
         final undoStarted = Completer<void>();
         final fake = StandaloneFakeRoutingExplain(
-          handler: editorDraftOverview,
           gate: (operation, payload) async {
             if (operation == 'routingDraft' && payload['op'] == 'undo') {
               if (!undoStarted.isCompleted) undoStarted.complete();
@@ -1465,7 +1464,7 @@ void main() {
             if (operation == 'routingDraft' && payload['op'] == 'describe') {
               throw PlatformException(code: 'native_unavailable');
             }
-            return editorDraftOverview(operation, payload);
+            return null;
           },
         );
         await openEditor(tester, profile(), (_) {}, backend: fake);
@@ -1486,7 +1485,6 @@ void main() {
         final normalizeGate = Completer<void>();
         final normalizeStarted = Completer<void>();
         final fake = StandaloneFakeRoutingExplain(
-          handler: editorDraftOverview,
           gate: (operation, payload) async {
             if (operation == 'routingDraft' && payload['op'] == 'normalize') {
               if (!normalizeStarted.isCompleted) normalizeStarted.complete();

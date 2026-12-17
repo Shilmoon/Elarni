@@ -12,6 +12,7 @@ import 'package:elarni/strings.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/live_domain.dart';
 import 'support/fake_tunnel_control.dart';
 import 'support/routing_explain_fixture.dart';
 
@@ -37,15 +38,14 @@ NetworkRoutes? _routesFromPayload(Map<String, Object?> payload) {
 }
 
 void main() {
-  final fixture = RoutingExplainFixture.shared;
 
   test('all 55 golden fixture cases decode cleanly and replay via FakeTunnelControl', () async {
-    expect(fixture.cases.length, 55);
+    expect(explainCases.length, 55);
     final control = FakeTunnelControl();
     final counts = <String, int>{};
     final describeForms = <RuleMeaningForm>{};
 
-    for (final entry in fixture.cases) {
+    for (final entry in explainCases) {
       counts[entry.operation] = (counts[entry.operation] ?? 0) + 1;
       final payload = entry.payload;
       final files = _filesFromPayload(payload);
@@ -104,7 +104,7 @@ void main() {
 
   test('RuleView.plain, RuleMeaning extFile kind, overlaps, lists, and entries decode verbatim', () {
     Map<String, Object?> responseOf(String name) =>
-        fixture.cases.singleWhere((entry) => entry.name == name).response;
+        explainCases.singleWhere((entry) => entry.name == name).response;
 
     final roscom = RoutingOverviewData.fromMap(responseOf('overview: roscom with lists'));
     expect(roscom.proxyFallback, isTrue);
@@ -185,9 +185,8 @@ void main() {
     expect(yt.examples.length, 4);
   });
 
-  test('FakeRoutingExplain rejects unknown requests and honors handler and gate', () async {
+  test('FakeRoutingExplain honors handler and gate', () async {
     final fake = StandaloneFakeRoutingExplain();
-    await expectLater(fake.routingDescribe('unknown-not-in-fixture'), throwsStateError);
 
     final gate = Completer<void>();
     fake.explainGate = (_, _) => gate.future;
@@ -283,19 +282,7 @@ void main() {
         if (operation == 'routingOverview' && payload['profile'] == '{bad') {
           throw PlatformException(code: 'invalid_routing');
         }
-        if (operation == 'routePlan') {
-          return RoutePlanFixture.shared.lookup(payload) ??
-              (throw PlatformException(code: 'native_unavailable'));
-        }
-        if (operation == 'routingPresets' && payload.isEmpty) {
-          return routingPresetsFixture;
-        }
-        if (operation == 'routingDraft') {
-          return RoutingChangesFixture.shared.lookup(operation, payload) ??
-              (throw PlatformException(code: 'native_unavailable'));
-        }
-        return fixture.lookup(operation, payload) ??
-            DnsDomainReplay.shared.call(operation, payload);
+        return liveDomain(operation, payload);
       },
     );
     addTearDown(proxy.dispose);
@@ -306,7 +293,7 @@ void main() {
     expect(plan.ok, isTrue);
     expect(plan.preview!.included, const ['10.0.0.0/8', '198.18.0.0/15', '198.51.100.252/30']);
     expect(await proxy.control.routingPresets(), RoutingPresetsData.fromMap(routingPresetsFixture));
-    final draftNorm = RoutingChangesFixture.shared.cases.firstWhere((c) => c.payload['op'] == 'normalize');
+    final draftNorm = fixtureCases('routing_changes.json').firstWhere((c) => c.payload['op'] == 'normalize');
     final normResult = await proxy.control.routingDraftNormalize(
       Map<String, Object?>.from(draftNorm.payload['profile']! as Map),
     );
@@ -328,7 +315,7 @@ void main() {
 
   test('DTO decoders reject missing required fields and unknown enum values across all 5 operations', () {
     Map<String, Object?> copyOf(String name) =>
-        jsonDecode(jsonEncode(fixture.cases.singleWhere((c) => c.name == name).response)) as Map<String, Object?>;
+        jsonDecode(jsonEncode(explainCases.singleWhere((c) => c.name == name).response)) as Map<String, Object?>;
     Map<String, Object?> mutate(String name, void Function(Map<String, Object?> m) fn) { final m = copyOf(name); fn(m); return m; }
 
     for (final k in const ['schemaVersion', 'groups', 'managed', 'proxyFallback', 'domainStrategy', 'dns']) {
@@ -405,7 +392,7 @@ void main() {
 
     final overviewGate = Completer<void>();
     fake.explainGate = (op, _) => op == 'routingOverview' && !overviewGate.isCompleted ? overviewGate.future : Future<void>.value();
-    final ov = fixture.cases.firstWhere((c) => c.operation == 'routingOverview');
+    final ov = explainCases.firstWhere((c) => c.operation == 'routingOverview');
     final profile = ov.payload['profile']! as String, files = _filesFromPayload(ov.payload), udp = ov.payload['serverCarriesUdp'] as bool? ?? true;
     final staleOverview = client.routingOverview(profile: profile, files: files, serverCarriesUdp: udp);
     await Future<void>.delayed(Duration.zero);

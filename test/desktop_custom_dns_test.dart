@@ -4,7 +4,7 @@ import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-import 'support/routing_explain_fixture.dart';
+import 'support/live_domain.dart';
 
 void main() {
   // Windows and Linux save Custom DNS only as the domain's customDns checks
@@ -29,7 +29,7 @@ void main() {
       },
       platformIO: (_, _) async => {},
       domainSync: (op, p) {
-        if (op == 'routePlan') return RoutePlanFixture.shared.domain(op, p);
+        if (op == 'routePlan') return liveDomain(op, p);
         if (op != 'settingsPlan') return {};
         if (p['op'] == 'defaults') {
           return {'schemaVersion': 1, ...const TunnelSettings().portableMap()};
