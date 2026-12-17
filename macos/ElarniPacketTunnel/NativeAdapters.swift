@@ -2,6 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import CFNetwork
+import dnssd
 
 enum NativeAdapterError: Error {
   case abiMismatch
@@ -1056,12 +1057,17 @@ enum SystemEndpointResolver {
         return .resolutionFailed
       }
     }
-    // Explicit DNSServiceErrorType denials:
-    // kDNSServiceErr_NoSuchName (-65548), kDNSServiceErr_PolicyDenied (-65568), kDNSServiceErr_Refused (-65569).
-    if code == -65548 || code == -65568 || code == -65569 {
+    // Explicit DNSServiceErrorType denials from <dns_sd.h>; transient errors such as
+    // kDNSServiceErr_Timeout and kDNSServiceErr_DefunctConnection stay retryable.
+    switch code {
+    case Int32(kDNSServiceErr_NoSuchName),
+         Int32(kDNSServiceErr_NoSuchRecord),
+         Int32(kDNSServiceErr_Refused),
+         Int32(kDNSServiceErr_PolicyDenied):
       return .dnsDenied
+    default:
+      return .resolutionFailed
     }
-    return .resolutionFailed
   }
 
   /// Filters resolved numeric addresses by IP preference and treats unspecified sinkhole

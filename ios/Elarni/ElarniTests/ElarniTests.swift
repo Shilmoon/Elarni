@@ -3,6 +3,7 @@ import XCTest
 import CryptoKit
 import Security
 import Darwin
+import dnssd
 import Network
 import NetworkExtension
 import SwiftUI
@@ -8196,12 +8197,16 @@ final class ElarniTests: XCTestCase {
     XCTAssertNil(optLoaded.servers["srv.b0"])
     XCTAssertNil(optLoaded.servers["srv.b1"])
 
-    // R2 #9: Production resolver classifiers distinguish explicit DNS denials from transient failures.
+    // R2 #9: Production resolver classifiers distinguish explicit DNS denials (SDK constants) from transient failures.
     for (domain, code) in [
       (CFIndex(kCFStreamErrorDomainNetDB), Int32(HOST_NOT_FOUND)),
       (CFIndex(kCFStreamErrorDomainNetDB), Int32(EAI_NONAME)),
       (CFIndex(kCFStreamErrorDomainNetDB), Int32(NO_DATA)),
-      (0, Int32(-65568)), // kDNSServiceErr_PolicyDenied
+      (CFIndex(kCFStreamErrorDomainNetDB), Int32(EAI_NODATA)),
+      (CFIndex(kCFStreamErrorDomainNetServices), Int32(kDNSServiceErr_NoSuchName)),
+      (CFIndex(kCFStreamErrorDomainNetServices), Int32(kDNSServiceErr_NoSuchRecord)),
+      (CFIndex(kCFStreamErrorDomainNetServices), Int32(kDNSServiceErr_Refused)),
+      (CFIndex(kCFStreamErrorDomainNetServices), Int32(kDNSServiceErr_PolicyDenied)),
     ] {
       if case .dnsDenied = SystemEndpointResolver.classifyResolutionError(domain: domain, code: code) {
         // expected
@@ -8209,10 +8214,17 @@ final class ElarniTests: XCTestCase {
         XCTFail("expected dnsDenied for domain=\(domain) code=\(code)")
       }
     }
-    if case .resolutionFailed = SystemEndpointResolver.classifyResolutionError(domain: CFIndex(kCFStreamErrorDomainNetDB), code: Int32(TRY_AGAIN)) {
-      // expected
-    } else {
-      XCTFail("expected resolutionFailed for TRY_AGAIN")
+    for (domain, code) in [
+      (CFIndex(kCFStreamErrorDomainNetDB), Int32(TRY_AGAIN)),
+      (CFIndex(kCFStreamErrorDomainNetServices), Int32(kDNSServiceErr_Timeout)),
+      (CFIndex(kCFStreamErrorDomainNetServices), Int32(kDNSServiceErr_DefunctConnection)),
+      (CFIndex(kCFStreamErrorDomainNetServices), Int32(kDNSServiceErr_NameConflict)),
+    ] {
+      if case .resolutionFailed = SystemEndpointResolver.classifyResolutionError(domain: domain, code: code) {
+        // expected
+      } else {
+        XCTFail("expected retryable resolutionFailed for domain=\(domain) code=\(code)")
+      }
     }
     switch SystemEndpointResolver.classifyResolvedAddresses([(AF_INET, "0.0.0.0"), (AF_INET6, "::")], preferredIP: "automatic") {
     case .failure(NativeAdapterError.dnsDenied): break
