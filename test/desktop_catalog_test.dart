@@ -10,6 +10,42 @@ import 'package:elarni/tunnel_channel.dart';
 import 'support/live_domain.dart';
 import 'support/subscription_domain.dart';
 
+/// A catalog with the remote source "feed" at [url], whose downloads the core
+/// imports as [imported] answers. [domain] answers first, null for an
+/// operation it leaves to the shared code; an identity is its payload.
+DesktopCatalog feedCatalog(
+  CatalogMap Function(CatalogMap payload) imported, {
+  CatalogMap? Function(String operation, CatalogMap payload)? domain,
+  String url = 'https://feed.example/sub',
+}) =>
+    DesktopCatalog(
+      DesktopCatalog.empty(),
+      (method, payload) async => switch (method) {
+        'fetchSubscription' => {
+          'body': 'feed',
+          'headers': {},
+          'url': payload['url'],
+        },
+        'importClientProfiles' => imported(payload),
+        _ => throw StateError(method),
+      },
+      (operation, payload) =>
+          domain?.call(operation, payload) ??
+          subscriptionDomain(operation, payload) ??
+          switch (operation) {
+            'catalogIdentity' ||
+            'catalogStableIdentity' => {'identity': jsonEncode(payload)},
+            _ => throw StateError(operation),
+          },
+    )..putSource({
+      'id': 'feed',
+      'name': 'Feed',
+      'url': url,
+      'format': 'source',
+      'status': 'ready',
+      'nodes': <CatalogMap>[],
+    });
+
 void main() {
   test('a new catalog requires a generated login for its local listeners', () {
     final first = DesktopCatalog.empty(), second = DesktopCatalog.empty();
@@ -1376,41 +1412,10 @@ void main() {
     late List<CatalogMap> feed;
     late List<String> notices;
     final sourceURLs = <Object?>[];
-    DesktopCatalog catalog(String url) =>
-        DesktopCatalog(
-          DesktopCatalog.empty(),
-          (method, payload) async {
-            if (method == 'importClientProfiles') {
-              sourceURLs.add(payload['sourceURL']);
-            }
-            return switch (method) {
-              'fetchSubscription' => {
-                'body': 'feed',
-                'headers': {},
-                'url': payload['url'],
-              },
-              'importClientProfiles' => {
-                'profiles': feed,
-                if (notices.isNotEmpty) 'notices': notices,
-              },
-              _ => throw StateError(method),
-            };
-          },
-          (operation, payload) =>
-              subscriptionDomain(operation, payload) ??
-              switch (operation) {
-                'catalogIdentity' ||
-                'catalogStableIdentity' => {'identity': jsonEncode(payload)},
-                _ => throw StateError(operation),
-              },
-        )..putSource({
-          'id': 'feed',
-          'name': 'Feed',
-          'url': url,
-          'format': 'source',
-          'status': 'ready',
-          'nodes': <CatalogMap>[],
-        });
+    DesktopCatalog catalog(String url) => feedCatalog((payload) {
+      sourceURLs.add(payload['sourceURL']);
+      return {'profiles': feed, if (notices.isNotEmpty) 'notices': notices};
+    }, url: url);
     SubscriptionGroup shown(DesktopCatalog catalog) =>
         SubscriptionGroup.fromMap(
           catalogList(catalog.snapshot()['subscriptions']).single,
@@ -1485,33 +1490,7 @@ void main() {
       },
     };
     var feed = [server('a'), server('b')];
-    final catalog = DesktopCatalog(
-      DesktopCatalog.empty(),
-      (method, payload) async => switch (method) {
-        'fetchSubscription' => {
-          'body': 'feed',
-          'headers': {},
-          'url': payload['url'],
-        },
-        'importClientProfiles' => {'profiles': feed},
-        _ => throw StateError(method),
-      },
-      (operation, payload) =>
-          subscriptionDomain(operation, payload) ??
-          switch (operation) {
-            'catalogIdentity' => {'identity': jsonEncode(payload)},
-            'catalogStableIdentity' => {'identity': jsonEncode(payload)},
-            _ => throw StateError(operation),
-          },
-    );
-    catalog.putSource({
-      'id': 'feed',
-      'name': 'Feed',
-      'url': 'https://feed.example/sub',
-      'format': 'source',
-      'status': 'ready',
-      'nodes': <CatalogMap>[],
-    });
+    final catalog = feedCatalog((_) => {'profiles': feed});
     await catalog.refresh('feed');
     final nodes = catalogList(catalog.source('feed')['nodes']);
     final removed = nodes.first['id']! as String;
@@ -1590,59 +1569,40 @@ void main() {
   // platform, only the last one Elarni accepts applies (N-4).
   test('the last provider routing link Elarni accepts applies', () async {
     var routing = <String>[];
-    final catalog = DesktopCatalog(
-      DesktopCatalog.empty(),
-      (method, payload) async => switch (method) {
-        'fetchSubscription' => {
-          'body': 'feed',
-          'headers': {},
-          'url': payload['url'],
-        },
-        'importClientProfiles' => {
-          'profiles': [
-            {
-              'format': 'xrayProfile',
-              'name': 'a',
-              'config': {
-                'outbounds': [
-                  {
-                    'protocol': 'vless',
-                    'settings': {'address': 'a.example', 'port': 443},
-                  },
-                ],
+    final catalog = feedCatalog(
+      (_) => {
+        'profiles': [
+          {
+            'format': 'xrayProfile',
+            'name': 'a',
+            'config': {
+              'outbounds': [
+                {
+                  'protocol': 'vless',
+                  'settings': {'address': 'a.example', 'port': 443},
+                },
+              ],
+            },
+          },
+        ],
+        'provider': {'routing': routing},
+      },
+      domain: (operation, payload) => switch (operation) {
+        'decodeRouting'
+            when !(payload['content']! as String).endsWith('/Unreadable') =>
+          {
+            'import': {
+              'action': 'add',
+              'profile': {
+                'Name': (payload['content']! as String).split('/').last,
               },
             },
-          ],
-          'provider': {'routing': routing},
-        },
-        _ => throw StateError(method),
-      },
-      (operation, payload) =>
-          subscriptionDomain(operation, payload) ??
-          switch (operation) {
-            'decodeRouting'
-                when !(payload['content']! as String).endsWith('/Unreadable') =>
-              {
-                'import': {
-                  'action': 'add',
-                  'profile': {
-                    'Name': (payload['content']! as String).split('/').last,
-                  },
-                },
-              },
-            'decodeRouting' => throw desktopError('invalid_routing'),
-            'mergeManagedRouting' => {'routeModel': {}},
-            _ => throw StateError(operation),
           },
+        'decodeRouting' => throw desktopError('invalid_routing'),
+        'mergeManagedRouting' => {'routeModel': {}},
+        _ => null,
+      },
     );
-    catalog.putSource({
-      'id': 'feed',
-      'name': 'Feed',
-      'url': 'https://feed.example/sub',
-      'format': 'source',
-      'status': 'ready',
-      'nodes': <CatalogMap>[],
-    });
     String? provided() =>
         catalog.routes
                 .where((route) => route['providerSubscriptionId'] == 'feed')
@@ -1675,70 +1635,49 @@ void main() {
     var routing = '';
     var name = 'a';
     var directives = <String>[];
-    final catalog = DesktopCatalog(
-      DesktopCatalog.empty(),
-      (method, payload) async => switch (method) {
-        'fetchSubscription' => {
-          'body': 'feed',
-          'headers': {},
-          'url': payload['url'],
+    final catalog = feedCatalog(
+      (_) => {
+        'profiles': [
+          {
+            'format': 'xrayProfile',
+            'name': name,
+            'config': {
+              'outbounds': [
+                {
+                  'protocol': 'vless',
+                  'settings': {'address': '$name.example', 'port': 443},
+                },
+              ],
+            },
+          },
+        ],
+        'directives': directives,
+        'provider': {
+          'routing': [if (routing.isNotEmpty) routing],
         },
-        'importClientProfiles' => {
-          'profiles': [
-            {
-              'format': 'xrayProfile',
-              'name': name,
-              'config': {
-                'outbounds': [
-                  {
-                    'protocol': 'vless',
-                    'settings': {'address': '$name.example', 'port': 443},
-                  },
-                ],
+      },
+      domain: (operation, payload) => switch (operation) {
+        // "Unreadable" does not decode; "Large" decodes but does not merge,
+        // as a profile over the routing limits.
+        'decodeRouting'
+            when !(payload['content']! as String).endsWith('/Unreadable') =>
+          {
+            'import': {
+              'action': 'add',
+              'activate': true,
+              'profile': {
+                'Name': (payload['content']! as String).split('/').last,
               },
             },
-          ],
-          'directives': directives,
-          'provider': {
-            'routing': [if (routing.isNotEmpty) routing],
           },
-        },
-        _ => throw StateError(method),
+        'mergeManagedRouting'
+            when catalogMap(payload['profile'])['Name'] != 'Large' =>
+          {'routeModel': <String, Object?>{}},
+        'decodeRouting' ||
+        'mergeManagedRouting' => throw desktopError('invalid_routing'),
+        _ => null,
       },
-      (operation, payload) =>
-          subscriptionDomain(operation, payload) ??
-          switch (operation) {
-            'catalogIdentity' => {'identity': jsonEncode(payload)},
-            'catalogStableIdentity' => {'identity': jsonEncode(payload)},
-            // "Unreadable" does not decode; "Large" decodes but does not merge,
-            // as a profile over the routing limits.
-            'decodeRouting'
-                when !(payload['content']! as String).endsWith('/Unreadable') =>
-              {
-                'import': {
-                  'action': 'add',
-                  'activate': true,
-                  'profile': {
-                    'Name': (payload['content']! as String).split('/').last,
-                  },
-                },
-              },
-            'mergeManagedRouting'
-                when catalogMap(payload['profile'])['Name'] != 'Large' =>
-              {'routeModel': <String, Object?>{}},
-            'decodeRouting' ||
-            'mergeManagedRouting' => throw desktopError('invalid_routing'),
-            _ => throw StateError(operation),
-          },
     );
-    catalog.putSource({
-      'id': 'feed',
-      'name': 'Feed',
-      'url': 'https://feed.example/sub',
-      'format': 'source',
-      'status': 'ready',
-      'nodes': <CatalogMap>[],
-    });
     CatalogMap metadata() => catalogMap(catalog.source('feed')['metadata']);
     List<Object?> names() => [
       for (final node in catalogList(catalog.source('feed')['nodes']))
@@ -1823,33 +1762,7 @@ void main() {
       },
     };
     var feed = [server('a'), server('b'), server('c')];
-    final catalog = DesktopCatalog(
-      DesktopCatalog.empty(),
-      (method, payload) async => switch (method) {
-        'fetchSubscription' => {
-          'body': 'feed',
-          'headers': {},
-          'url': payload['url'],
-        },
-        'importClientProfiles' => {'profiles': feed},
-        _ => throw StateError(method),
-      },
-      (operation, payload) =>
-          subscriptionDomain(operation, payload) ??
-          switch (operation) {
-            'catalogIdentity' => {'identity': jsonEncode(payload)},
-            'catalogStableIdentity' => {'identity': jsonEncode(payload)},
-            _ => throw StateError(operation),
-          },
-    );
-    catalog.putSource({
-      'id': 'feed',
-      'name': 'Feed',
-      'url': 'https://feed.example/sub',
-      'format': 'source',
-      'status': 'ready',
-      'nodes': <CatalogMap>[],
-    });
+    final catalog = feedCatalog((_) => {'profiles': feed});
     await catalog.refresh('feed');
     final ids = {
       for (final node in catalogList(catalog.source('feed')['nodes']))
@@ -2004,53 +1917,30 @@ void main() {
   });
 
   test('a provider DNS that asks the system resolver is noted', () async {
-    final catalog = DesktopCatalog(
-      DesktopCatalog.empty(),
-      (method, payload) async => switch (method) {
-        'fetchSubscription' => {
-          'body': 'profiles',
-          'headers': {},
-          'url': payload['url'],
-        },
-        'importClientProfiles' => {
-          'profiles': [
-            {
-              'format': 'xrayProfile',
-              'name': 'Server',
-              'config': {
-                'dns': {
-                  'servers': ['localhost'],
-                },
-                'outbounds': [
-                  {
-                    'protocol': 'vless',
-                    'settings': {'id': 'server'},
-                  },
-                ],
+    final catalog = feedCatalog(
+      (_) => {
+        'profiles': [
+          {
+            'format': 'xrayProfile',
+            'name': 'Server',
+            'config': {
+              'dns': {
+                'servers': ['localhost'],
               },
+              'outbounds': [
+                {
+                  'protocol': 'vless',
+                  'settings': {'id': 'server'},
+                },
+              ],
             },
-          ],
-          'provider': {
-            'notices': ['system_resolver_dns'],
           },
+        ],
+        'provider': {
+          'notices': ['system_resolver_dns'],
         },
-        _ => throw StateError(method),
       },
-      (operation, payload) =>
-          subscriptionDomain(operation, payload) ??
-          switch (operation) {
-            'catalogIdentity' => {'identity': jsonEncode(payload)},
-            _ => throw StateError(operation),
-          },
     );
-    catalog.putSource({
-      'id': 'feed',
-      'name': 'Feed',
-      'url': 'https://feed.example/sub',
-      'format': 'source',
-      'status': 'ready',
-      'nodes': <CatalogMap>[],
-    });
     await catalog.refresh('feed');
     expect(
       catalogMap(catalog.source('feed')['metadata'])['dnsNotice'],
@@ -2060,48 +1950,25 @@ void main() {
 
   test('servers the import skipped are counted and named', () async {
     var imported = <String, Object?>{};
-    final catalog = DesktopCatalog(
-      DesktopCatalog.empty(),
-      (method, payload) async => switch (method) {
-        'fetchSubscription' => {
-          'body': 'feed',
-          'headers': {},
-          'url': payload['url'],
-        },
-        'importClientProfiles' => {
-          'profiles': [
-            {
-              'format': 'xrayProfile',
-              'name': 'Server',
-              'config': {
-                'outbounds': [
-                  {
-                    'protocol': 'vless',
-                    'settings': {'id': 'server'},
-                  },
-                ],
-              },
+    final catalog = feedCatalog(
+      (_) => {
+        'profiles': [
+          {
+            'format': 'xrayProfile',
+            'name': 'Server',
+            'config': {
+              'outbounds': [
+                {
+                  'protocol': 'vless',
+                  'settings': {'id': 'server'},
+                },
+              ],
             },
-          ],
-          ...imported,
-        },
-        _ => throw StateError(method),
-      },
-      (operation, payload) =>
-          subscriptionDomain(operation, payload) ??
-          switch (operation) {
-            'catalogIdentity' => {'identity': jsonEncode(payload)},
-            _ => throw StateError(operation),
           },
+        ],
+        ...imported,
+      },
     );
-    catalog.putSource({
-      'id': 'feed',
-      'name': 'Feed',
-      'url': 'https://feed.example/sub',
-      'format': 'source',
-      'status': 'ready',
-      'nodes': <CatalogMap>[],
-    });
     CatalogMap metadata() => catalogMap(catalog.source('feed')['metadata']);
     imported = {
       // The core lists at most 32; the count is of all of them.
@@ -2144,33 +2011,16 @@ void main() {
       'reserve': [2],
     };
     final merges = <CatalogMap>[];
-    final catalog = DesktopCatalog(
-      DesktopCatalog.empty(),
-      (method, payload) async => switch (method) {
-        'fetchSubscription' => {
-          'body': 'feed',
-          'headers': {},
-          'url': payload['url'],
-        },
-        'importClientProfiles' => {
-          'profiles': [server('a'), server('b'), server('c')],
-          'provider': {'reserve': ?policy},
-        },
-        _ => throw StateError(method),
+    final catalog = feedCatalog(
+      (_) => {
+        'profiles': [server('a'), server('b'), server('c')],
+        'provider': {'reserve': ?policy},
       },
-      (operation, payload) {
+      domain: (operation, payload) {
         if (operation == 'subscriptionMerge') merges.add(payload);
         return liveDomain(operation, payload);
       },
     );
-    catalog.putSource({
-      'id': 'feed',
-      'name': 'Feed',
-      'url': 'https://feed.example/sub',
-      'format': 'source',
-      'status': 'ready',
-      'nodes': <Object?>[],
-    });
     catalog.applyFeed('feed', await catalog.fetchFeed('feed'));
     final ids = [
       for (final node in catalogList(catalog.source('feed')['nodes']))
@@ -2388,30 +2238,12 @@ void main() {
   providerCatalog() {
     var feed = <CatalogMap>[];
     var provider = <String, Object?>{};
-    final catalog = DesktopCatalog(
-      DesktopCatalog.empty(),
-      (method, payload) async => switch (method) {
-        'fetchSubscription' => {
-          'body': 'feed',
-          'headers': {},
-          'url': payload['url'],
-        },
-        'importClientProfiles' => {'profiles': feed, 'provider': provider},
-        _ => throw StateError(method),
-      },
-      (operation, payload) => operation == 'catalogBackup'
+    final catalog = feedCatalog(
+      (_) => {'profiles': feed, 'provider': provider},
+      domain: (operation, payload) => operation == 'catalogBackup'
           ? liveDomain('catalogBackup', payload)
-          : subscriptionDomain(operation, payload) ??
-              (throw StateError(operation)),
+          : null,
     );
-    catalog.putSource({
-      'id': 'feed',
-      'name': 'Feed',
-      'url': 'https://feed.example/sub',
-      'format': 'source',
-      'status': 'ready',
-      'nodes': <CatalogMap>[],
-    });
     return (
       catalog: catalog,
       serve: (servers, answer) {
