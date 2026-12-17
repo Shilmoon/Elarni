@@ -2128,100 +2128,53 @@ void main() {
     },
   );
 
-  // The subscription stays saved, so calling the link invalid led to duplicates.
-  testWidgets('a new subscription whose first download fails says so', (
-    tester,
-  ) async {
-    final control = FakeTunnelControl();
-    control.onImport = (_, _) async {
-      control.snapshot = SubscriptionSnapshot(
-        selectedNodeId: control.snapshot.selectedNodeId,
-        subscriptions: [
-          ...control.snapshot.subscriptions,
-          const SubscriptionGroup(
-            id: 'added',
-            name: 'provider.example',
-            status: 'refresh_failed',
-            nodes: [],
-          ),
-        ],
-      );
-      throw PlatformException(code: 'fetch_failed');
-    };
-    await pumpApp(tester, control);
-    await importClipboard(tester, 'https://provider.example/sub');
-    expect(
-      find.text(
-        'Subscription added, but the first download failed. Refresh to retry.',
-      ),
-      findsOneWidget,
-    );
-  });
-
-  // A provider sending what Elarni cannot read is not a network problem.
-  testWidgets('a new subscription whose content is unreadable says why', (
-    tester,
-  ) async {
-    final control = FakeTunnelControl();
-    control.onImport = (_, _) async {
-      control.snapshot = SubscriptionSnapshot(
-        selectedNodeId: control.snapshot.selectedNodeId,
-        subscriptions: [
-          ...control.snapshot.subscriptions,
-          const SubscriptionGroup(
-            id: 'added',
-            name: 'provider.example',
-            status: 'refresh_failed',
-            nodes: [],
-          ),
-        ],
-      );
-      throw PlatformException(code: 'unsupported_profile');
-    };
-    await pumpApp(tester, control);
-    await importClipboard(tester, 'https://provider.example/sub');
-    expect(
-      find.text(
-        'Subscription added, but Elarni cannot read what the provider sent: '
-        'its format or one of its settings is not supported. '
-        'Try the provider’s Xray JSON link, or ask the provider.',
-      ),
-      findsOneWidget,
-    );
-  });
-
-  // "Try the provider's Xray JSON link" is no way out: Xray refuses the same
-  // server in that format.
-  testWidgets('a new subscription of unencrypted servers says so', (
-    tester,
-  ) async {
-    final control = FakeTunnelControl();
-    control.onImport = (_, _) async {
-      control.snapshot = SubscriptionSnapshot(
-        selectedNodeId: control.snapshot.selectedNodeId,
-        subscriptions: [
-          ...control.snapshot.subscriptions,
-          const SubscriptionGroup(
-            id: 'added',
-            name: 'provider.example',
-            status: 'refresh_failed',
-            nodes: [],
-          ),
-        ],
-      );
-      throw PlatformException(code: 'unencrypted_server');
-    };
-    await pumpApp(tester, control);
-    await importClipboard(tester, 'https://provider.example/sub');
-    expect(
-      find.text(
-        'Subscription added, but its servers have no encryption: no TLS, '
-        'REALITY or VLESS encryption. Elarni accepts such a server only on a '
-        'private network. Ask the provider for a server with encryption.',
-      ),
-      findsOneWidget,
-    );
-  });
+  // The subscription stays saved, so calling the link invalid led to
+  // duplicates. A provider sending what Elarni cannot read is not a network
+  // problem. For unencrypted servers "Try the provider's Xray JSON link" is no
+  // way out: Xray refuses the same server in that format.
+  for (final (name, code, text) in [
+    (
+      'a new subscription whose first download fails says so',
+      'fetch_failed',
+      'Subscription added, but the first download failed. Refresh to retry.',
+    ),
+    (
+      'a new subscription whose content is unreadable says why',
+      'unsupported_profile',
+      'Subscription added, but Elarni cannot read what the provider sent: '
+          'its format or one of its settings is not supported. '
+          'Try the provider’s Xray JSON link, or ask the provider.',
+    ),
+    (
+      'a new subscription of unencrypted servers says so',
+      'unencrypted_server',
+      'Subscription added, but its servers have no encryption: no TLS, '
+          'REALITY or VLESS encryption. Elarni accepts such a server only on a '
+          'private network. Ask the provider for a server with encryption.',
+    ),
+  ]) {
+    testWidgets(name, (tester) async {
+      final control = FakeTunnelControl();
+      control.onImport = (_, _) async {
+        control.snapshot = SubscriptionSnapshot(
+          selectedNodeId: control.snapshot.selectedNodeId,
+          subscriptions: [
+            ...control.snapshot.subscriptions,
+            const SubscriptionGroup(
+              id: 'added',
+              name: 'provider.example',
+              status: 'refresh_failed',
+              nodes: [],
+            ),
+          ],
+        );
+        throw PlatformException(code: code);
+      };
+      await pumpApp(tester, control);
+      await importClipboard(tester, 'https://provider.example/sub');
+      expect(find.text(text), findsOneWidget);
+    });
+  }
 
   for (final (code, text) in [
     ('import_too_large', 'The file is larger than Elarni can import.'),
