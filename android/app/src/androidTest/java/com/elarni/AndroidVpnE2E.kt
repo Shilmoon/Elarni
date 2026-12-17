@@ -35,8 +35,10 @@ class AndroidVpnE2E {
         ui.waitUntil(10_000) { !repo.state.value.loading }
         repo.requestStop(); ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
         call("reject")
-        snapshot().sources.forEach { call("deleteSource", obj("id" to it.getString("id"))) }
+        // Remove routes and policy groups before deleting sources so policy references never linger across tests.
         snapshot().routes.forEach { call("deleteRouting", obj("id" to it.getString("id"))) }
+        snapshot().policyGroups.forEach { call("deletePolicyGroup", obj("id" to it.getString("id"))) }
+        snapshot().sources.forEach { call("deleteSource", obj("id" to it.getString("id"))) }
         // Defaults hold no Custom DNS; a draft one test saved would outlive the merge.
         call("settings", obj("settings" to Settings.defaults().put("customDNS", JSONObject.NULL)))
         // Liveness probes the recovery targets when there are any; an earlier test's would be counted as traffic.
@@ -1903,6 +1905,100 @@ class AndroidVpnE2E {
         assertFalse("The VPN went down while the screen was off: $states", "disconnected" in states)
         assertTrue("Waking took $wake ms to carry traffic", wake < 30_000)
     }
+
+    @Test fun livePolicySwitchPreservesHistoricalExitAndRedactsDiagnostics() {
+        fun tunInterfaces(): Set<String> =
+            java.net.NetworkInterface.getNetworkInterfaces().asSequence().map { it.name }.filter { it.startsWith("tun") }.toSet()
+        SocksFixture().use { exitA ->
+            SocksFixture().use { exitB ->
+                try {
+                    call("import", obj("text" to "socks://127.0.0.1:${exitA.port}#SENTINEL_EXIT_A\nsocks://127.0.0.1:${exitB.port}#SENTINEL_EXIT_B"))
+                    val cat0 = snapshot()
+                    val subId = cat0.sources.single().getString("id")
+                    val nodeA = cat0.nodes.first { it.string("name") == "SENTINEL_EXIT_A" }.getString("id")
+                    val nodeB = cat0.nodes.first { it.string("name") == "SENTINEL_EXIT_B" }.getString("id")
+                    call("select", obj("id" to nodeA))
+                    call("upsertPolicyGroup", obj("group" to obj(
+                        "id" to "g-hist", "name" to "SENTINEL_HIST_GROUP", "strategy" to "select", "selectedMemberId" to "m-a",
+                        "members" to JSONArray(listOf(
+                            obj("id" to "m-a", "server" to obj("subscriptionId" to subId, "nodeId" to nodeA)),
+                            obj("id" to "m-b", "server" to obj("subscriptionId" to subId, "nodeId" to nodeB)),
+                        )),
+                    )))
+                    call("saveRouting", obj("text" to obj("Name" to "PolicyHistE2E", "RouteOrder" to "block-proxy-direct", "GlobalProxy" to "true").toString()))
+                    val routeId = snapshot().routes.single().getString("id")
+                    call("assignRouting", obj("id" to subId, "routeId" to routeId, "enable" to true))
+                    call("updateRoutingPolicy", obj("id" to routeId, "policy" to obj("version" to 1, "rules" to JSONArray(listOf(
+                        obj("kind" to "builtin", "action" to "block"),
+                        obj("kind" to "custom", "id" to "r-hist", "domains" to JSONArray(listOf("domain:hist.test")), "ips" to JSONArray(),
+                            "target" to obj("kind" to "group", "groupId" to "g-hist")),
+                        obj("kind" to "builtin", "action" to "proxy"),
+                        obj("kind" to "builtin", "action" to "direct"),
+                    )))))
+
+                    shell("appops set ${instrumentation.targetContext.packageName} ACTIVATE_VPN allow")
+                    connect()
+                    val tunBefore = tunInterfaces()
+
+                    val snapBefore = PolicyLiveSnapshot.parse(
+                        repo.state.value.policyGroupsSnapshot,
+                        connected = true,
+                        expectPolicySession = repo.state.value.isPolicySession,
+                        catalogRevision = snapshot().revision,
+                        runningCatalogRevision = repo.state.value.runningCatalogRevision,
+                        installedPolicyRevision = repo.state.value.installedPolicyRevision,
+                        usingPreviousConfig = repo.state.value.usingPreviousConfig,
+                    )!!
+                    assertFalse(snapBefore.unknown); assertFalse(snapBefore.stale)
+                    assertEquals("m-a", snapBefore.group("g-hist")?.activeMemberId)
+
+                    // Unguarded live switch (missing session/expectedRevision/expectedGroupGeneration) MUST be rejected!
+                    val unguardedErr = runCatching {
+                        call("selectPolicyMember", obj("groupId" to "g-hist", "memberId" to "m-b"))
+                    }.exceptionOrNull()
+                    assertEquals(PolicyRouting.ERR_REVISION_CONFLICT, (unguardedErr as? AppFailure)?.code)
+
+                    // Guarded live switch A -> B without recreating VPN TUN.
+                    val selectArgs = snapBefore.selectArgs("g-hist", "m-b", requestId = "e2e-hist-switch-1")!!
+                    call("selectPolicyMember", selectArgs)
+                    assertEquals(tunBefore, tunInterfaces())
+                    val snapAfter = PolicyLiveSnapshot.parse(
+                        repo.state.value.policyGroupsSnapshot,
+                        connected = true,
+                        expectPolicySession = repo.state.value.isPolicySession,
+                        catalogRevision = snapshot().revision,
+                        runningCatalogRevision = repo.state.value.runningCatalogRevision,
+                        installedPolicyRevision = repo.state.value.installedPolicyRevision,
+                        usingPreviousConfig = repo.state.value.usingPreviousConfig,
+                    )!!
+                    assertFalse(snapAfter.unknown); assertFalse(snapAfter.stale)
+                    assertEquals("m-b", snapAfter.group("g-hist")?.activeMemberId)
+
+                    // Verify historical connection exit recorded on the initial revision stays pinned to Exit A even after switch to Exit B.
+                    val revLabels = repo.revisionLabelsSnapshot()
+                    val syntheticBefore = obj("epoch" to 1L, "seq" to 1L, "connections" to JSONArray(listOf(
+                        obj("key" to 10L, "host" to "a.hist.test", "port" to 443, "network" to "tcp", "kind" to "proxy", "time" to 1000L,
+                            "policyRevision" to snapBefore.revision, "policyGroupSlot" to 0, "policyMemberSlot" to 0,
+                            "policyGroupId" to "g-hist", "policyMemberId" to "m-a",
+                            "policyServer" to obj("subscriptionId" to subId, "nodeId" to nodeA)),
+                    )))
+                    val (_, _, exits) = ConnectionHistoryResolver.mergePage(0L, emptyMap(), emptyMap(), syntheticBefore, revLabels, snapshot())
+                    assertEquals("SENTINEL_HIST_GROUP", exits[10L]?.groupName)
+                    assertEquals("SENTINEL_EXIT_A", exits[10L]?.serverLabel)
+
+                    // Exported diagnostics MUST leak ZERO private server/group labels, IDs, or historical labels.
+                    val diagText = call("diagnostics").getString("text")
+                    assertTrue(PolicyRedactionGuard.leakedSentinels(diagText, snapshot(), listOf("SENTINEL_HIST_GROUP", "SENTINEL_EXIT_A", "SENTINEL_EXIT_B")).isEmpty())
+                } finally {
+                    repo.requestStop()
+                    ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
+                    snapshot().routes.forEach { call("deleteRouting", obj("id" to it.getString("id"))) }
+                    snapshot().policyGroups.forEach { call("deletePolicyGroup", obj("id" to it.getString("id"))) }
+                    snapshot().sources.forEach { call("deleteSource", obj("id" to it.getString("id"))) }
+                }
+            }
+        }
+    }
 }
 
 /** Where the host's fixtures answer: the emulator's name for its host, or the address scripts/check-android passes when the
@@ -2103,8 +2199,9 @@ class AndroidPolicyEngineE2E {
         SocksFixture().use { exitA ->
             SocksFixture().use { exitB ->
                 runBlocking { repo.awaitReady() }
-                Catalog(call("read")).sources.forEach { call("deleteSource", obj("id" to it.getString("id"))) }
                 Catalog(call("read")).routes.forEach { call("deleteRouting", obj("id" to it.getString("id"))) }
+                Catalog(call("read")).policyGroups.forEach { call("deletePolicyGroup", obj("id" to it.getString("id"))) }
+                Catalog(call("read")).sources.forEach { call("deleteSource", obj("id" to it.getString("id"))) }
                 try {
                     val caps = call("policyCapabilities")
                     assertEquals(1, caps.getInt("manifest"))
@@ -2161,97 +2258,9 @@ class AndroidPolicyEngineE2E {
                     app.protectSocketHook = null
                     repo.requestStop()
                     waitFor(10_000) { repo.state.value.connection == "disconnected" }
-                    Catalog(call("read")).routes.forEach { runCatching { call("deleteRouting", obj("id" to it.getString("id"))) } }
-                    Catalog(call("read")).sources.forEach { runCatching { call("deleteSource", obj("id" to it.getString("id"))) } }
-                }
-            }
-        }
-    }
-
-    @Test fun livePolicySwitchPreservesHistoricalExitAndRedactsDiagnostics() {
-        SocksFixture().use { exitA ->
-            SocksFixture().use { exitB ->
-                runBlocking { repo.awaitReady() }
-                Catalog(call("read")).sources.forEach { call("deleteSource", obj("id" to it.getString("id"))) }
-                Catalog(call("read")).routes.forEach { call("deleteRouting", obj("id" to it.getString("id"))) }
-                try {
-                    call("import", obj("text" to "socks://127.0.0.1:${exitA.port}#SENTINEL_EXIT_A\nsocks://127.0.0.1:${exitB.port}#SENTINEL_EXIT_B"))
-                    val cat0 = Catalog(call("read"))
-                    val subId = cat0.sources.single().getString("id")
-                    val nodeA = cat0.nodes.first { it.string("name") == "SENTINEL_EXIT_A" }.getString("id")
-                    val nodeB = cat0.nodes.first { it.string("name") == "SENTINEL_EXIT_B" }.getString("id")
-                    call("select", obj("id" to nodeA))
-                    call("upsertPolicyGroup", obj("group" to obj(
-                        "id" to "g-hist", "name" to "SENTINEL_HIST_GROUP", "strategy" to "select", "selectedMemberId" to "m-a",
-                        "members" to JSONArray(listOf(
-                            obj("id" to "m-a", "server" to obj("subscriptionId" to subId, "nodeId" to nodeA)),
-                            obj("id" to "m-b", "server" to obj("subscriptionId" to subId, "nodeId" to nodeB)),
-                        )),
-                    )))
-                    call("saveRouting", obj("text" to obj("Name" to "PolicyHistE2E", "RouteOrder" to "block-proxy-direct", "GlobalProxy" to "true").toString()))
-                    val routeId = Catalog(call("read")).routes.single().getString("id")
-                    call("assignRouting", obj("id" to subId, "routeId" to routeId, "enable" to true))
-                    call("updateRoutingPolicy", obj("id" to routeId, "policy" to obj("version" to 1, "rules" to JSONArray(listOf(
-                        obj("kind" to "builtin", "action" to "block"),
-                        obj("kind" to "custom", "id" to "r-hist", "domains" to JSONArray(listOf("domain:hist.test")), "ips" to JSONArray(),
-                            "target" to obj("kind" to "group", "groupId" to "g-hist")),
-                        obj("kind" to "builtin", "action" to "proxy"),
-                        obj("kind" to "builtin", "action" to "direct"),
-                    )))))
-
-                    shell("appops set ${instrumentation.targetContext.packageName} ACTIVATE_VPN allow")
-                    runBlocking { repo.requestConnect() }
-                    assertTrue("Policy VPN failed to connect: ${repo.state.value.error}", waitFor(15_000) { repo.state.value.connection == "connected" })
-                    val tunBefore = tunInterfaces()
-
-                    val snapBefore = PolicyLiveSnapshot.parse(
-                        repo.state.value.policyGroupsSnapshot,
-                        connected = true,
-                        expectPolicySession = repo.state.value.isPolicySession,
-                        catalogRevision = Catalog(call("read")).revision,
-                        runningCatalogRevision = repo.state.value.runningCatalogRevision,
-                        installedPolicyRevision = repo.state.value.installedPolicyRevision,
-                        usingPreviousConfig = repo.state.value.usingPreviousConfig,
-                    )!!
-                    assertFalse(snapBefore.unknown); assertFalse(snapBefore.stale)
-                    assertEquals("m-a", snapBefore.group("g-hist")?.activeMemberId)
-
-                    // Switch live active member A -> B without recreating VPN TUN.
-                    val selectArgs = snapBefore.selectArgs("g-hist", "m-b", requestId = "e2e-hist-switch-1")!!
-                    call("selectPolicyMember", selectArgs)
-                    assertEquals(tunBefore, tunInterfaces())
-                    val snapAfter = PolicyLiveSnapshot.parse(
-                        repo.state.value.policyGroupsSnapshot,
-                        connected = true,
-                        expectPolicySession = repo.state.value.isPolicySession,
-                        catalogRevision = Catalog(call("read")).revision,
-                        runningCatalogRevision = repo.state.value.runningCatalogRevision,
-                        installedPolicyRevision = repo.state.value.installedPolicyRevision,
-                        usingPreviousConfig = repo.state.value.usingPreviousConfig,
-                    )!!
-                    assertFalse(snapAfter.unknown); assertFalse(snapAfter.stale)
-                    assertEquals("m-b", snapAfter.group("g-hist")?.activeMemberId)
-
-                    // Verify historical connection exit recorded on the initial revision stays pinned to Exit A even after switch to Exit B.
-                    val revLabels = repo.revisionLabelsSnapshot()
-                    val syntheticBefore = obj("epoch" to 1L, "seq" to 1L, "connections" to JSONArray(listOf(
-                        obj("key" to 10L, "host" to "a.hist.test", "port" to 443, "network" to "tcp", "kind" to "proxy", "time" to 1000L,
-                            "policyRevision" to snapBefore.revision, "policyGroupSlot" to 0, "policyMemberSlot" to 0,
-                            "policyGroupId" to "g-hist", "policyMemberId" to "m-a",
-                            "policyServer" to obj("subscriptionId" to subId, "nodeId" to nodeA)),
-                    )))
-                    val (_, _, exits) = ConnectionHistoryResolver.mergePage(0L, emptyMap(), emptyMap(), syntheticBefore, revLabels, Catalog(call("read")))
-                    assertEquals("SENTINEL_HIST_GROUP", exits[10L]?.groupName)
-                    assertEquals("SENTINEL_EXIT_A", exits[10L]?.serverLabel)
-
-                    // Exported diagnostics MUST leak ZERO private server/group labels, IDs, or historical labels.
-                    val diagText = call("diagnostics").getString("text")
-                    assertTrue(PolicyRedactionGuard.leakedSentinels(diagText, Catalog(call("read")), listOf("SENTINEL_HIST_GROUP", "SENTINEL_EXIT_A", "SENTINEL_EXIT_B")).isEmpty())
-                } finally {
-                    repo.requestStop()
-                    waitFor(10_000) { repo.state.value.connection == "disconnected" }
-                    Catalog(call("read")).routes.forEach { runCatching { call("deleteRouting", obj("id" to it.getString("id"))) } }
-                    Catalog(call("read")).sources.forEach { runCatching { call("deleteSource", obj("id" to it.getString("id"))) } }
+                    Catalog(call("read")).routes.forEach { call("deleteRouting", obj("id" to it.getString("id"))) }
+                    Catalog(call("read")).policyGroups.forEach { call("deletePolicyGroup", obj("id" to it.getString("id"))) }
+                    Catalog(call("read")).sources.forEach { call("deleteSource", obj("id" to it.getString("id"))) }
                 }
             }
         }

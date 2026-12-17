@@ -85,11 +85,28 @@ data class PathEntries(val unread: Boolean, val kind: String? = null, val invert
 
 object RoutingExplain {
     private fun JSONObject.text(key: String): String? = if (isNull(key)) null else optString(key)
+
+    /** Parses an exact JSON integer without narrowing or float/string coercion (rejects `4294967297` wraparound). */
+    internal fun strictLong(value: Any?): Long? = when (value) {
+        is Int -> value.toLong()
+        is Long -> value
+        else -> null
+    }
+
+    internal fun strictNonNegativeLong(obj: JSONObject, key: String): Long? {
+        if (!obj.has(key) || obj.isNull(key)) return null
+        return strictLong(obj.opt(key))?.takeIf { it >= 0L }
+    }
+
+    internal fun strictNonNegativeInt(obj: JSONObject, key: String): Int? {
+        val value = strictNonNegativeLong(obj, key) ?: return null
+        return if (value <= Int.MAX_VALUE.toLong()) value.toInt() else null
+    }
+
     private fun requireSupportedSchema(response: JSONObject) {
         if (response.has("schemaVersion")) {
-            val raw = response.opt("schemaVersion")
-            val ver = (raw as? Int) ?: (raw as? Long)?.toInt() ?: -1
-            if (ver != 1) throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
+            val ver = strictLong(response.opt("schemaVersion"))
+            if (ver != 1L) throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
         }
     }
     private fun requireAction(value: Any?, field: String): PathAction =
@@ -106,7 +123,7 @@ object RoutingExplain {
     /** Reads a v1 routingOverview response. Rejects unknown schemaVersion, unexpected policyVersion, or unknown actions. */
     fun overview(response: JSONObject): PathOverview {
         requireSupportedSchema(response)
-        if (response.has("policyVersion") && !response.isNull("policyVersion")) {
+        if (response.has("policyVersion")) {
             throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
         }
         val dns = response.getJSONObject("dns")
@@ -143,7 +160,7 @@ object RoutingExplain {
     /** Reads a v1 routingCheck response. Rejects unknown schemaVersion, unexpected policyVersion, or unknown actions. */
     fun check(response: JSONObject): PathCheck {
         requireSupportedSchema(response)
-        if (response.has("policyVersion") && !response.isNull("policyVersion")) {
+        if (response.has("policyVersion")) {
             throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
         }
         val target = response.optJSONObject("target")
@@ -310,10 +327,12 @@ object RoutingExplain {
 
     private fun requirePolicyVersion(response: JSONObject): Int {
         requireSupportedSchema(response)
-        val raw = response.opt("policyVersion")
-        val ver = (raw as? Int) ?: (raw as? Long)?.toInt() ?: -1
-        if (ver != PolicyRouting.ROUTING_POLICY_VERSION) throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
-        return ver
+        if (!response.has("policyVersion") || response.isNull("policyVersion")) {
+            throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
+        }
+        val ver = strictLong(response.opt("policyVersion"))
+        if (ver != PolicyRouting.ROUTING_POLICY_VERSION.toLong()) throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
+        return PolicyRouting.ROUTING_POLICY_VERSION
     }
 
     private fun parseServerRef(obj: JSONObject?): Pair<String, String>? {
@@ -322,11 +341,17 @@ object RoutingExplain {
         return if (sid.isNotEmpty() && nid.isNotEmpty()) sid to nid else null
     }
 
-    private fun parseIntOpt(obj: JSONObject, key: String): Int? =
-        if (!obj.has(key) || obj.isNull(key)) null else obj.getInt(key)
+    private fun parseIntOpt(obj: JSONObject, key: String): Int? {
+        if (!obj.has(key) || obj.isNull(key)) return null
+        val value = strictLong(obj.opt(key)) ?: throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
+        if (value !in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
+        return value.toInt()
+    }
 
-    private fun parseLongOpt(obj: JSONObject, key: String): Long? =
-        if (!obj.has(key) || obj.isNull(key)) null else obj.getLong(key)
+    private fun parseLongOpt(obj: JSONObject, key: String): Long? {
+        if (!obj.has(key) || obj.isNull(key)) return null
+        return strictLong(obj.opt(key)) ?: throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
+    }
 
     private fun parseRuleOrigin(value: JSONObject, allowFallback: Boolean = false): PolicyRuleOrigin =
         when (value.string("kind")) {
@@ -634,10 +659,10 @@ object RoutingExplain {
         )
     }
 
-    /** Strictly decodes a v1 or v2 `directSources` response. Rejects unknown versions, source IDs, or certainties. */
-    fun directSources(response: JSONObject): List<DirectSourceView> {
+    /** Strictly decodes a v1 or v2 `directSources` response. When [expectPolicyVersion] is true, requires explicit `policyVersion: 1`. */
+    fun directSources(response: JSONObject, expectPolicyVersion: Boolean = false): List<DirectSourceView> {
         requireSupportedSchema(response)
-        if (response.has("policyVersion") && !response.isNull("policyVersion")) {
+        if (expectPolicyVersion || response.has("policyVersion")) {
             requirePolicyVersion(response)
         }
         val items = response.optJSONArray("sources") ?: throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
@@ -761,29 +786,52 @@ object RoutingExplain {
             }
         }
 
-    /** Converts a parsed live [PolicyLiveSnapshot] into a strict Rust `RuntimeExplainSnapshot` v1, filtering to catalog-known IDs. */
-    fun buildRuntimeExplainSnapshot(snapshot: PolicyLiveSnapshot?, catalog: Catalog, usingPreviousConfig: Boolean): JSONObject? {
-        if (snapshot == null || snapshot.unknown) return null
+    /**
+     * Converts a parsed live [PolicyLiveSnapshot] into a strict Rust `RuntimeExplainSnapshot` v1, filtering to catalog-known IDs.
+     * Refuses to attach live runtime state against a diverged pending [catalog] when server bindings changed or lack installed-revision proof,
+     * preventing a newer pending catalog server from masquerading as the running live exit.
+     */
+    fun buildRuntimeExplainSnapshot(
+        snapshot: PolicyLiveSnapshot?,
+        catalog: Catalog,
+        usingPreviousConfig: Boolean,
+        revisionLabels: Map<Long, PolicyRevisionLabels> = emptyMap(),
+    ): JSONObject? {
+        if (snapshot == null || snapshot.unknown || snapshot.stale || usingPreviousConfig) return null
         val catalogGroups = catalog.policyGroups.associateBy { it.string("id") }
+        val installedLabels = revisionLabels[snapshot.revision]
+        val revisionDiffers = catalog.revision > 0L && snapshot.revision != catalog.revision
         val groups = JSONArray()
-        snapshot.groups.forEach { g ->
-            val gid = g.groupId ?: return@forEach
-            val catGroup = catalogGroups[gid] ?: return@forEach
-            val catMemberIds = catGroup.objects("members").mapTo(HashSet()) { it.string("id") }
+        for (g in snapshot.groups) {
+            val gid = g.groupId ?: continue
+            val catGroup = catalogGroups[gid] ?: return null
+            val catMembersById = LinkedHashMap<String, Pair<String, String>>()
+            catGroup.objects("members").forEach { m ->
+                val mid = m.string("id")
+                val s = m.optJSONObject("server")
+                val ref = s?.let { it.string("subscriptionId") to it.string("nodeId") }
+                if (mid.isNotEmpty() && ref != null && ref.first.isNotEmpty() && ref.second.isNotEmpty()) {
+                    catMembersById[mid] = ref
+                }
+            }
             val rustState = when (g.state) {
                 "probing" -> "checking"
                 in validGroupStates -> g.state
-                else -> return@forEach
+                else -> continue
             }
             val members = JSONArray()
-            g.members.forEach { m ->
-                val mid = m.memberId ?: return@forEach
-                if (mid !in catMemberIds) return@forEach
+            for (m in g.members) {
+                val mid = m.memberId ?: continue
+                val catServer = catMembersById[mid] ?: return null
+                // Verify the running member's server binding matches the catalog before joining runtime IDs to catalog metadata.
+                val runningServer = m.server ?: installedLabels?.memberServers?.get(gid to mid)
+                if (runningServer != null && runningServer != catServer) return null
+                if (revisionDiffers && runningServer == null) return null
                 val rustMemberState = when (m.state) {
                     "active", "available", "unavailable" -> m.state
                     "probing" -> "available"
                     "blocked" -> "unavailable"
-                    else -> return@forEach
+                    else -> continue
                 }
                 val entry = obj("memberId" to mid, "state" to rustMemberState)
                 m.reason?.filterNot(Char::isISOControl)?.trim()?.takeIf { it.isNotEmpty() && it.toByteArray(Charsets.UTF_8).size <= 128 }?.let { entry.put("reason", it) }
@@ -792,7 +840,7 @@ object RoutingExplain {
                 members.put(entry)
             }
             val entry = obj("groupId" to gid, "generation" to g.generation, "state" to rustState)
-            if (rustState in setOf("ready", "degraded") && g.activeMemberId != null && g.activeMemberId in catMemberIds) {
+            if (rustState in setOf("ready", "degraded") && g.activeMemberId != null && g.activeMemberId in catMembersById) {
                 entry.put("activeMemberId", g.activeMemberId)
             }
             g.reason?.filterNot(Char::isISOControl)?.trim()?.takeIf { it.isNotEmpty() && it.toByteArray(Charsets.UTF_8).size <= 128 }?.let { entry.put("reason", it) }
@@ -803,7 +851,7 @@ object RoutingExplain {
             "version" to PolicyRouting.ROUTING_POLICY_VERSION,
             "revision" to snapshot.revision,
             "policySequence" to snapshot.policySequence,
-            "usingPreviousConfig" to (usingPreviousConfig || snapshot.stale),
+            "usingPreviousConfig" to false,
             "groups" to groups,
         )
     }
@@ -820,6 +868,7 @@ object RoutingExplain {
         liveSnapshot: PolicyLiveSnapshot? = null,
         usingPreviousConfig: Boolean = false,
         includeRuntime: Boolean = true,
+        revisionLabels: Map<Long, PolicyRevisionLabels> = emptyMap(),
     ): JSONObject {
         val payload = obj(
             "policyVersion" to PolicyRouting.ROUTING_POLICY_VERSION,
@@ -838,7 +887,7 @@ object RoutingExplain {
         val managed = buildManagedLists(route)
         if (managed.length() > 0) payload.put("managedLists", managed)
         if (includeRuntime) {
-            buildRuntimeExplainSnapshot(liveSnapshot, catalog, usingPreviousConfig)?.let { payload.put("runtimeSnapshot", it) }
+            buildRuntimeExplainSnapshot(liveSnapshot, catalog, usingPreviousConfig, revisionLabels)?.let { payload.put("runtimeSnapshot", it) }
         }
         if (catalog.revision > 0L) payload.put("draftRevision", catalog.revision.toString())
         route.string("assetRevision").ifEmpty { route.string("originalAssetRevision") }.takeIf(String::isNotEmpty)?.let {
@@ -861,6 +910,7 @@ object RoutingExplain {
         liveSnapshot: PolicyLiveSnapshot? = null,
         usingPreviousConfig: Boolean = false,
         includeRuntime: Boolean = true,
+        revisionLabels: Map<Long, PolicyRevisionLabels> = emptyMap(),
     ): JSONObject {
         val payload = obj(
             "policyVersion" to PolicyRouting.ROUTING_POLICY_VERSION,
@@ -886,18 +936,27 @@ object RoutingExplain {
         val explainCatalog = buildExplainCatalog(catalog)
         if (explainCatalog.length() > 0) payload.put("catalog", explainCatalog)
         if (includeRuntime) {
-            buildRuntimeExplainSnapshot(liveSnapshot, catalog, usingPreviousConfig)?.let { payload.put("runtimeSnapshot", it) }
+            buildRuntimeExplainSnapshot(liveSnapshot, catalog, usingPreviousConfig, revisionLabels)?.let { payload.put("runtimeSnapshot", it) }
         }
         if (catalog.revision > 0L) payload.put("draftRevision", catalog.revision.toString())
         return payload
     }
 
-    /** Builds `liveState` for v2 `directSources` from [liveSnapshot] and [slotMap], marking unreadable/unknown groups explicitly as `"unknown"`. */
-    fun directSourcesLiveState(liveSnapshot: PolicyLiveSnapshot?, slotMap: PolicyRouting.PolicySlotMap?): JSONObject? {
+    /**
+     * Builds `liveState` for v2 `directSources` from [liveSnapshot] and [slotMap], marking unreadable/unknown/stale
+     * or server-diverged groups explicitly as `"unknown"`.
+     */
+    fun directSourcesLiveState(
+        liveSnapshot: PolicyLiveSnapshot?,
+        slotMap: PolicyRouting.PolicySlotMap?,
+        revisionLabels: Map<Long, PolicyRevisionLabels> = emptyMap(),
+    ): JSONObject? {
         if (liveSnapshot == null || slotMap == null || slotMap.groupIds.isEmpty()) return null
+        val installedLabels = revisionLabels[liveSnapshot.revision]
+        val revisionDiffers = slotMap.revision > 0L && slotMap.revision != liveSnapshot.revision
         val groups = JSONArray()
         slotMap.groupIds.forEachIndexed { gSlot, gid ->
-            if (liveSnapshot.unknown) {
+            if (liveSnapshot.unknown || liveSnapshot.stale) {
                 groups.put(obj("slot" to gSlot, "state" to "unknown"))
             } else {
                 val live = liveSnapshot.group(gid)
@@ -906,8 +965,18 @@ object RoutingExplain {
                     live.state == "blocked" -> groups.put(obj("slot" to gSlot, "state" to "blocked"))
                     live.state in setOf("ready", "degraded") -> {
                         val mSlot = live.activeMemberId?.let { slotMap.memberSlot(gSlot, it) }?.takeIf { it >= 0 } ?: live.activeSlot
-                        if (mSlot != null && mSlot >= 0) groups.put(obj("slot" to gSlot, "state" to "active", "activeMember" to mSlot))
-                        else groups.put(obj("slot" to gSlot, "state" to "unknown"))
+                        val slotServer = mSlot?.let { slotMap.serverFor(gSlot, it) }
+                        val liveMember = live.members.firstOrNull { (live.activeMemberId != null && it.memberId == live.activeMemberId) || it.slot == live.activeSlot }
+                        val runningServer = liveMember?.server ?: live.activeMemberId?.let { installedLabels?.memberServers?.get(gid to it) }
+                        val bindingMatches = slotServer != null && (
+                            (runningServer != null && runningServer == slotServer) ||
+                                (!revisionDiffers && runningServer == null)
+                            )
+                        if (mSlot != null && mSlot >= 0 && bindingMatches) {
+                            groups.put(obj("slot" to gSlot, "state" to "active", "activeMember" to mSlot))
+                        } else {
+                            groups.put(obj("slot" to gSlot, "state" to "unknown"))
+                        }
                     }
                     else -> groups.put(obj("slot" to gSlot, "state" to "unknown"))
                 }
@@ -915,17 +984,75 @@ object RoutingExplain {
         }
         return obj("groups" to groups)
     }
+
+    /**
+     * Deterministic cache & effect key for `directSources` covering both legacy v1 (`revision == 0`) and v2 policy catalogs,
+     * including effective routing profile/fallback/enabled/lists/policy/groups/node/settings/live state.
+     */
+    fun directSourcesCacheKey(
+        catalog: Catalog,
+        node: JSONObject?,
+        route: JSONObject?,
+        settings: JSONObject,
+        liveSnapshot: PolicyLiveSnapshot?,
+        strictKillSwitch: Boolean,
+    ): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        fun feed(part: String?) {
+            digest.update((part ?: "<null>").toByteArray(Charsets.UTF_8))
+            digest.update(0)
+        }
+        feed(catalog.selected)
+        feed(catalog.revision.toString())
+        feed(node?.string("id"))
+        feed(node?.string("configurationRevision"))
+        feed(node?.optJSONObject("config")?.toString())
+        feed(route?.string("id"))
+        feed(route?.optBoolean("enabled", true)?.toString())
+        feed(route?.string("assetRevision"))
+        feed(route?.string("originalAssetRevision"))
+        feed(route?.optJSONObject("profile")?.toString())
+        feed(route?.optJSONObject("routeModel")?.toString())
+        feed(route?.optJSONObject("policy")?.toString())
+        feed(route?.optJSONObject("lists")?.toString())
+        feed(catalog.data.optJSONArray("policyGroups")?.toString())
+        feed(catalog.data.optJSONObject("automation")?.toString())
+        feed(liveSnapshot?.revision?.toString())
+        feed(liveSnapshot?.policySequence?.toString())
+        feed(liveSnapshot?.unknown?.toString())
+        feed(liveSnapshot?.stale?.toString())
+        feed(strictKillSwitch.toString())
+        feed(settings.toString())
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
 }
 
 /** A lane of the Apps step: the listed [apps] the list sends to [target]; [others] on the lane of the apps outside the list. */
 data class PathAppLane(val target: String, val apps: List<String>, val others: Boolean)
 
-/** The per-app settings as the check reads them. */
-data class PathApps(val tun: Boolean, val mode: String, val processes: List<String>, val targets: Map<String, String>) {
+/** The per-app settings as the check reads them, resolving shared-UID ownership identically to `Catalog.perAppTargets`. */
+data class PathApps(
+    val tun: Boolean,
+    val mode: String,
+    val processes: List<String>,
+    val targets: Map<String, String>,
+    val uids: Map<String, Int> = emptyMap(),
+) {
     /** Whether per-app routing has a list of apps, in use or not. */
     val listed get() = (mode == "bypass" || mode == "proxyOnly") && processes.isNotEmpty()
-    /** Where the list sends [app]'s connections: "direct", "block", "routing", "node:<id>" or "proxy:<url>". */
-    fun target(app: String) = targets[app]?.takeIf(String::isNotEmpty) ?: if (mode == "bypass") "direct" else "routing"
+    private fun processId(app: String): String = uids[app]?.toString() ?: app
+    /**
+     * Effective target for [app]'s connections: `"direct"`, `"block"`, `"routing"`, `"node:<id>"` or `"proxy:<url>"`.
+     * Mirrors `Catalog.perAppTargets`: when multiple listed packages share an Android UID, the first listed package
+     * with an explicit entry in `perAppTargets` owns the compiled rule for that UID.
+     */
+    fun target(app: String): String {
+        val ownerId = processId(app)
+        val effective = processes.firstOrNull { processId(it) == ownerId && !targets[it].isNullOrEmpty() }
+            ?.let { targets[it] }
+            ?: targets[app]?.takeIf(String::isNotEmpty)
+        return effective ?: if (mode == "bypass") "direct" else "routing"
+    }
     /** The listed apps by target, as the desktop's appLanes: the list's default target first, then each other target in the
      *  order of its first app, then the target of the apps outside the list, a lane that is always there. Empty lanes are left out. */
     fun lanes(): List<PathAppLane> {
@@ -942,8 +1069,13 @@ data class PathApps(val tun: Boolean, val mode: String, val processes: List<Stri
     fun named(text: String, label: (String) -> String): List<String> =
         if (!listed) emptyList() else processes.filter { PerAppList.matches(label(it), it, text) }
     companion object {
-        fun of(settings: JSONObject) = PathApps(settings.optBoolean("xrayTunEnabled", true), settings.string("perAppMode", "off"),
-            settings.strings("perAppProcesses"), settings.optJSONObject("perAppTargets")?.let { map -> map.keys().asSequence().associateWith { map.optString(it) } } ?: emptyMap())
+        fun of(settings: JSONObject, uids: Map<String, Int> = emptyMap()) = PathApps(
+            settings.optBoolean("xrayTunEnabled", true),
+            settings.string("perAppMode", "off"),
+            settings.strings("perAppProcesses"),
+            settings.optJSONObject("perAppTargets")?.let { map -> map.keys().asSequence().associateWith { map.optString(it) } } ?: emptyMap(),
+            uids = uids,
+        )
     }
 }
 
@@ -1025,9 +1157,17 @@ object RoutingPathCheck {
     }
 
     /**
-     * Policy-aware path lookup (Plan §§2.5, 3.5): explicit Per-App targets win at step 2 before site rules;
-     * apps following routing rules and all site/IP/CIDR queries delegate 100% to Rust `routingCheck` ([check]).
-     * Explicit decoding/version errors ([checkError]) are preserved and never coerced to Direct/Proxy.
+     * Effective site-check error when the active profile's Overview failed or is unreadable:
+     * never allows Check-a-site to fall back to a profile-less Proxy/Direct answer.
+     */
+    fun effectiveCheckError(overviewError: String?, checkError: String?, profileUnreadable: Boolean = false): String? =
+        overviewError ?: (if (profileUnreadable) "invalid_input" else null) ?: checkError
+
+    /**
+     * Policy-aware path lookup (Plan §§2.5, 3.5): explicit Per-App targets (resolved with shared-UID precedence)
+     * win at step 2 before site rules; apps following routing rules and all site/IP/CIDR queries delegate 100%
+     * to Rust `routingCheck` ([check]). Explicit overview or check decoding/version errors are preserved and
+     * never coerced to a false Proxy/Direct outcome.
      */
     fun findPolicy(
         input: String,
@@ -1036,6 +1176,7 @@ object RoutingPathCheck {
         named: (String) -> PolicyNamedRule?,
         check: PolicyPathCheck?,
         checkError: String? = null,
+        overviewError: String? = null,
     ): PolicyPathFound? {
         val text = input.trim()
         if (text.isEmpty()) return null
@@ -1045,7 +1186,7 @@ object RoutingPathCheck {
         val rule = if (word && !listed) named(text) else null
         val own = listed || apps.tun && app == null && rule == null && word && apps.listed && apps.mode == "proxyOnly"
         val needsSite = !word && !own
-        val error = if (needsSite) checkError else null
+        val error = if (needsSite) effectiveCheckError(overviewError, checkError) else null
         val site = if (needsSite && error == null) check?.takeIf { it.valid } else null
         val siteStep = site?.let { if (it.outsideVpn) 1 else if (it.hit == null) 4 else 3 }
         return PolicyPathFound(
@@ -1750,59 +1891,135 @@ data class PolicyLiveSnapshot(
             val revisionDiverged = usingPreviousConfig || (runningCatalogRevision > 0L && catalogRevision > 0L && runningCatalogRevision != catalogRevision)
             if (snapshotError != null) return unknown(stale = revisionDiverged, errorCode = snapshotError)
             if (raw == null) return if (expectPolicySession) unknown(stale = revisionDiverged) else null
-            if (raw.has("version") && !raw.isNull("version")) {
-                val rawVer = raw.opt("version")
-                val ver = (rawVer as? Int) ?: (rawVer as? Long)?.toInt() ?: -1
-                if (ver != PolicyRouting.ROUTING_POLICY_VERSION) {
+            if (raw.has("version")) {
+                val ver = RoutingExplain.strictLong(raw.opt("version"))
+                if (ver != PolicyRouting.ROUTING_POLICY_VERSION.toLong()) {
                     return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
                 }
             }
-            val session = raw.string("session")
+            val session = (raw.opt("session") as? String)?.takeIf { it.isNotEmpty() && it.none(Char::isISOControl) }
+                ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
             val groupsArray = raw.optJSONArray("groups")
-            if (session.isEmpty() || groupsArray == null) {
-                return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-            }
-            val rev = raw.optLong("revision", -1L)
-            if (rev < 0L) return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-            val seq = raw.optLong("policySequence", 0L)
+                ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
+            val rev = RoutingExplain.strictNonNegativeLong(raw, "revision")
+                ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
+            val seq = RoutingExplain.strictNonNegativeLong(raw, "policySequence")
+                ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
             val parsedGroups = ArrayList<PolicyLiveGroupStatus>(groupsArray.length())
+            val seenGroupSlots = HashSet<Int>()
+            val seenGroupIds = HashSet<String>()
             for (i in 0 until groupsArray.length()) {
                 val g = groupsArray.optJSONObject(i) ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-                val strategy = g.string("strategy")
-                val state = g.string("state")
+                val gSlot = RoutingExplain.strictNonNegativeInt(g, "slot")
+                    ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
+                if (!seenGroupSlots.add(gSlot)) return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
+                val groupId = if (g.has("groupId") && !g.isNull("groupId")) {
+                    (g.opt("groupId") as? String)?.takeIf(String::isNotEmpty)
+                        ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
+                } else null
+                if (groupId != null && !seenGroupIds.add(groupId)) {
+                    return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
+                }
+                val generation = RoutingExplain.strictNonNegativeLong(g, "generation")
+                    ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
+                val strategy = (g.opt("strategy") as? String).orEmpty()
+                val state = (g.opt("state") as? String).orEmpty()
                 if (strategy !in PolicyRouting.VALID_STRATEGIES || state !in validStates) {
                     return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
                 }
                 val mArr = g.optJSONArray("members") ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
                 val parsedMembers = ArrayList<PolicyLiveMemberStatus>(mArr.length())
+                val memberBySlot = HashMap<Int, PolicyLiveMemberStatus>(mArr.length())
+                val seenMemberIds = HashSet<String>()
+                var activeMemberCount = 0
+                var activeStateMember: PolicyLiveMemberStatus? = null
                 for (j in 0 until mArr.length()) {
                     val m = mArr.optJSONObject(j) ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-                    val mState = m.string("state")
+                    val mSlot = RoutingExplain.strictNonNegativeInt(m, "slot")
+                        ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
+                    if (mSlot >= mArr.length() || memberBySlot.containsKey(mSlot)) {
+                        return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
+                    }
+                    val mId = if (m.has("memberId") && !m.isNull("memberId")) {
+                        (m.opt("memberId") as? String)?.takeIf(String::isNotEmpty)
+                            ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
+                    } else null
+                    if (mId != null && !seenMemberIds.add(mId)) {
+                        return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
+                    }
+                    val mState = (m.opt("state") as? String).orEmpty()
                     if (mState !in validMemberStates) {
                         return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
                     }
+                    val latencyMs = if (m.has("latencyMs") && !m.isNull("latencyMs")) {
+                        RoutingExplain.strictNonNegativeLong(m, "latencyMs")
+                            ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
+                    } else null
+                    val sampleAgeMs = if (m.has("sampleAgeMs") && !m.isNull("sampleAgeMs")) {
+                        RoutingExplain.strictNonNegativeLong(m, "sampleAgeMs")
+                            ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
+                    } else null
                     val srv = m.optJSONObject("server")?.let { s ->
                         val sid = s.string("subscriptionId"); val nid = s.string("nodeId")
                         if (sid.isNotEmpty() && nid.isNotEmpty()) sid to nid else null
                     }
-                    parsedMembers += PolicyLiveMemberStatus(
-                        slot = m.optInt("slot", j),
-                        memberId = m.string("memberId").takeIf(String::isNotEmpty),
+                    val parsedMember = PolicyLiveMemberStatus(
+                        slot = mSlot,
+                        memberId = mId,
                         server = srv,
                         state = mState,
                         reason = m.string("reason").takeIf(String::isNotEmpty),
-                        latencyMs = if (m.has("latencyMs") && !m.isNull("latencyMs")) m.optLong("latencyMs") else null,
-                        sampleAgeMs = if (m.has("sampleAgeMs") && !m.isNull("sampleAgeMs")) m.optLong("sampleAgeMs") else null,
+                        latencyMs = latencyMs,
+                        sampleAgeMs = sampleAgeMs,
                     )
+                    memberBySlot[mSlot] = parsedMember
+                    parsedMembers += parsedMember
+                    if (mState == "active") {
+                        activeMemberCount++
+                        activeStateMember = parsedMember
+                    }
+                }
+                if (activeMemberCount > 1) return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
+                val activeSlot = if (g.has("active") && !g.isNull("active")) {
+                    val slot = RoutingExplain.strictNonNegativeInt(g, "active")
+                        ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
+                    if (!memberBySlot.containsKey(slot)) {
+                        return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
+                    }
+                    slot
+                } else null
+                val activeMemberId = if (g.has("activeMemberId") && !g.isNull("activeMemberId")) {
+                    (g.opt("activeMemberId") as? String)?.takeIf(String::isNotEmpty)
+                        ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
+                } else null
+                if (state in setOf("ready", "degraded")) {
+                    val chosen = when {
+                        activeSlot != null -> memberBySlot[activeSlot]
+                        activeMemberId != null -> parsedMembers.firstOrNull { it.memberId == activeMemberId }
+                        else -> null
+                    } ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
+                    if (chosen.state in setOf("unavailable", "blocked")) {
+                        return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
+                    }
+                    if (activeMemberId != null && chosen.memberId != null && chosen.memberId != activeMemberId) {
+                        return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
+                    }
+                    if (activeStateMember != null && activeStateMember.slot != chosen.slot) {
+                        return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
+                    }
+                } else {
+                    if (activeSlot != null || activeMemberId != null || activeMemberCount > 0) {
+                        return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
+                    }
                 }
                 parsedGroups += PolicyLiveGroupStatus(
-                    slot = g.optInt("slot", i),
-                    groupId = g.string("groupId").takeIf(String::isNotEmpty),
-                    generation = g.optLong("generation", 0L),
+                    slot = gSlot,
+                    groupId = groupId,
+                    generation = generation,
                     strategy = strategy,
                     state = state,
-                    activeSlot = if (g.has("active") && !g.isNull("active")) g.optInt("active", -1).takeIf { it >= 0 } else null,
-                    activeMemberId = g.string("activeMemberId").takeIf(String::isNotEmpty),
+                    activeSlot = activeSlot,
+                    activeMemberId = activeMemberId ?: activeSlot?.let { memberBySlot[it]?.memberId },
                     reason = g.string("reason").takeIf(String::isNotEmpty),
                     members = parsedMembers,
                 )
@@ -1820,18 +2037,20 @@ data class PolicyLiveSnapshot(
     }
 }
 
-/** Private, in-memory label snapshot captured at one policy revision so past connections keep their original exit label. */
+/** Private, in-memory label snapshot captured at one policy revision so live and historical exits never misidentify pending edits. */
 data class PolicyRevisionLabels(
     val revision: Long,
     val groups: Map<String, String>,
     val servers: Map<Pair<String, String>, String>,
     val members: Map<Pair<String, String>, String>,
+    val memberServers: Map<Pair<String, String>, Pair<String, String>> = emptyMap(),
 ) {
     companion object {
         fun capture(catalog: Catalog, revision: Long = catalog.revision): PolicyRevisionLabels {
             val servers = PolicyPickerHelper.serverCandidates(catalog, includeHidden = true).associate { it.ref to it.displayLabel }
             val groups = LinkedHashMap<String, String>()
             val members = LinkedHashMap<Pair<String, String>, String>()
+            val memberServers = LinkedHashMap<Pair<String, String>, Pair<String, String>>()
             catalog.policyGroups.forEach { g ->
                 val gid = g.string("id"); val gname = g.string("name")
                 if (gid.isNotEmpty() && gname.isNotEmpty()) groups[gid] = gname
@@ -1839,12 +2058,161 @@ data class PolicyRevisionLabels(
                     val mid = m.string("id")
                     val s = m.optJSONObject("server") ?: return@forEach
                     val ref = s.string("subscriptionId") to s.string("nodeId")
-                    val label = servers[ref] ?: return@forEach
-                    if (gid.isNotEmpty() && mid.isNotEmpty()) members[gid to mid] = label
+                    if (gid.isNotEmpty() && mid.isNotEmpty() && ref.first.isNotEmpty() && ref.second.isNotEmpty()) {
+                        memberServers[gid to mid] = ref
+                        servers[ref]?.let { members[gid to mid] = it }
+                    }
                 }
             }
-            return PolicyRevisionLabels(revision, groups, servers, members)
+            return PolicyRevisionLabels(revision, groups, servers, members, memberServers)
         }
+    }
+}
+
+/** Resolved display view for a live group's running active exit, strictly honoring installed revision labels. */
+data class PolicyLiveExitDisplay(
+    val state: String,
+    val serverLabel: String?,
+    val unknown: Boolean,
+)
+
+/**
+ * Resolves live policy group display labels against the captured installed-revision label snapshot first,
+ * refusing to substitute a replacement server from a newer pending catalog when the installed revision differs.
+ */
+object PolicyLiveDisplayResolver {
+    fun resolveActiveExit(
+        catalog: Catalog,
+        group: JSONObject,
+        liveSnapshot: PolicyLiveSnapshot?,
+        connected: Boolean,
+        usingPreviousConfig: Boolean,
+        revisionLabels: Map<Long, PolicyRevisionLabels>,
+        catalogServerLabels: Map<Pair<String, String>, String>,
+    ): PolicyLiveExitDisplay {
+        val gid = group.string("id")
+        val strategy = group.string("strategy", "select")
+        val members = group.objects("members")
+        if (!connected) {
+            val selMid = group.string("selectedMemberId").takeIf { strategy == "select" && it.isNotEmpty() }
+            val label = selMid?.let { mid ->
+                members.firstOrNull { it.string("id") == mid }?.optJSONObject("server")?.let { s ->
+                    catalogServerLabels[s.string("subscriptionId") to s.string("nodeId")]
+                }
+            }
+            return PolicyLiveExitDisplay("inactive", label, unknown = false)
+        }
+        if (liveSnapshot == null || liveSnapshot.unknown) {
+            return PolicyLiveExitDisplay("unknown", null, unknown = true)
+        }
+        val live = liveSnapshot.group(gid) ?: return PolicyLiveExitDisplay("unknown", null, unknown = true)
+        if (live.state == "blocked") return PolicyLiveExitDisplay("blocked", null, unknown = false)
+        if (live.state !in setOf("ready", "degraded")) return PolicyLiveExitDisplay(live.state, null, unknown = false)
+
+        val activeMid = live.activeMemberId
+        val activeLiveMember = live.members.firstOrNull { (activeMid != null && it.memberId == activeMid) || it.slot == live.activeSlot }
+        val installedLabels = revisionLabels[liveSnapshot.revision]
+        // 1. Always prefer labels captured for the exact installed policy revision.
+        val fromInstalled = activeLiveMember?.server?.let { installedLabels?.servers?.get(it) }
+            ?: activeMid?.let { installedLabels?.members?.get(gid to it) }
+        if (fromInstalled != null) {
+            return PolicyLiveExitDisplay(live.state, fromInstalled, unknown = false)
+        }
+        // 2. Only fall back to current catalog when not diverged AND (same revision or exact server ref matches).
+        val revisionDiverged = liveSnapshot.stale || usingPreviousConfig || (catalog.revision > 0L && liveSnapshot.revision != catalog.revision)
+        val catMemberRef = activeMid?.let { mid ->
+            members.firstOrNull { it.string("id") == mid }?.optJSONObject("server")?.let { s ->
+                val sid = s.string("subscriptionId"); val nid = s.string("nodeId")
+                if (sid.isNotEmpty() && nid.isNotEmpty()) sid to nid else null
+            }
+        }
+        val liveServer = activeLiveMember?.server
+        if (!revisionDiverged && (liveServer == null || liveServer == catMemberRef)) {
+            val label = (liveServer ?: catMemberRef)?.let(catalogServerLabels::get)
+            if (label != null) return PolicyLiveExitDisplay(live.state, label, unknown = false)
+        }
+        // Installed revision diverged from pending catalog and installed labels are unavailable: fail closed to unknown.
+        return PolicyLiveExitDisplay("unknown", null, unknown = true)
+    }
+
+    fun resolveMemberLabel(
+        groupId: String,
+        memberId: String,
+        catalogServerRef: Pair<String, String>?,
+        liveMember: PolicyLiveMemberStatus?,
+        liveSnapshot: PolicyLiveSnapshot?,
+        connected: Boolean,
+        usingPreviousConfig: Boolean,
+        catalogRevision: Long,
+        revisionLabels: Map<Long, PolicyRevisionLabels>,
+        catalogServerLabels: Map<Pair<String, String>, String>,
+    ): String? {
+        if (connected && liveSnapshot != null && !liveSnapshot.unknown) {
+            val installedLabels = revisionLabels[liveSnapshot.revision]
+            installedLabels?.let { labels ->
+                liveMember?.server?.let { labels.servers[it] }?.let { return it }
+                labels.members[groupId to memberId]?.let { return it }
+            }
+            val revisionDiverged = liveSnapshot.stale || usingPreviousConfig || (catalogRevision > 0L && liveSnapshot.revision != catalogRevision)
+            val liveServer = liveMember?.server
+            if (revisionDiverged || (liveServer != null && liveServer != catalogServerRef)) {
+                return null
+            }
+        }
+        return catalogServerRef?.let(catalogServerLabels::get)
+    }
+}
+
+/**
+ * Concurrency guard for live policy group selection and manual probe checks.
+ * Ensures previewing a non-active profile or viewing a stale/unknown snapshot can NEVER issue
+ * an unguarded live switch against the running VPN session.
+ */
+object PolicyLiveSelectionGuard {
+    fun canSelect(
+        vpnConnected: Boolean,
+        viewingPreview: Boolean,
+        liveSnapshot: PolicyLiveSnapshot?,
+        groupId: String,
+        usingPreviousConfig: Boolean = false,
+    ): Boolean {
+        if (!vpnConnected) return true
+        if (viewingPreview || usingPreviousConfig) return false
+        if (liveSnapshot == null || liveSnapshot.unknown || liveSnapshot.stale) return false
+        return liveSnapshot.group(groupId) != null
+    }
+
+    fun buildSelectCommandArgs(
+        vpnConnected: Boolean,
+        viewingPreview: Boolean,
+        liveSnapshot: PolicyLiveSnapshot?,
+        groupId: String,
+        memberId: String,
+        usingPreviousConfig: Boolean = false,
+        requestId: String = newId(),
+    ): JSONObject? {
+        if (!vpnConnected) return obj("groupId" to groupId, "memberId" to memberId)
+        if (!canSelect(true, viewingPreview, liveSnapshot, groupId, usingPreviousConfig)) return null
+        return liveSnapshot?.selectArgs(groupId, memberId, requestId)
+    }
+
+    fun canCheck(
+        vpnConnected: Boolean,
+        viewingPreview: Boolean,
+        liveSnapshot: PolicyLiveSnapshot?,
+        groupId: String,
+        usingPreviousConfig: Boolean = false,
+    ): Boolean = vpnConnected && canSelect(true, viewingPreview, liveSnapshot, groupId, usingPreviousConfig)
+
+    fun buildCheckCommandArgs(
+        vpnConnected: Boolean,
+        viewingPreview: Boolean,
+        liveSnapshot: PolicyLiveSnapshot?,
+        groupId: String,
+        usingPreviousConfig: Boolean = false,
+    ): JSONObject? {
+        if (!canCheck(vpnConnected, viewingPreview, liveSnapshot, groupId, usingPreviousConfig)) return null
+        return liveSnapshot?.checkArgs(groupId)
     }
 }
 

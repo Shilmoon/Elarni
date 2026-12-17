@@ -349,7 +349,21 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     val context = LocalContext.current
     val state = remember(catalog, viewed) { RoutingShown(catalog, viewed) }
     val settings = catalog.settings
-    val apps = remember(settings) { PathApps.of(settings) }
+    val listedProcesses = remember(settings) { settings.strings("perAppProcesses") }
+    // The listed apps' names and UIDs, so shared-UID targets match Catalog.perAppTargets compilation.
+    val appInfo by produceState(emptyMap<String, Pair<String, Int?>>(), listedProcesses) {
+        value = withContext(Dispatchers.IO) {
+            val manager = context.packageManager
+            listedProcesses.associateWith { name ->
+                val info = runCatching { manager.getApplicationInfo(name, 0) }.getOrNull()
+                val display = info?.let { runCatching { manager.getApplicationLabel(it).toString() }.getOrNull() }?.takeIf(String::isNotBlank) ?: name
+                display to info?.uid
+            }
+        }
+    }
+    val appUids = remember(appInfo) { appInfo.mapNotNull { (pkg, pair) -> pair.second?.let { pkg to it } }.toMap() }
+    val apps = remember(settings, appUids) { PathApps.of(settings, appUids) }
+    fun label(app: String) = appInfo[app]?.first ?: app
     val node = catalog.nodeOrNull(catalog.selected)
     val udp = node?.let(::serverCarriesUdp) ?: true
     // A full Xray configuration with its own rules or multi-outbound/direct graph decides any
@@ -382,6 +396,9 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
         )
     }
     val revisionDiverged = connected && appState.runningCatalogRevision > 0L && appState.pendingCatalogRevision > appState.runningCatalogRevision
+    val revLabels = remember(liveSnapshot?.revision, liveSnapshot?.policySequence, catalog.revision, connected) {
+        activity.repository.revisionLabelsSnapshot()
+    }
 
     // The shown profile's overview, read off the main thread from its full geofiles (v2 when policy-aware, v1 when pure legacy).
     val overviewKey = active?.let {
@@ -391,6 +408,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
             if (!state.viewing) liveSnapshot?.policySequence else null,
             if (!state.viewing) liveSnapshot?.stale else null,
             if (!state.viewing) liveSnapshot?.unknown else null,
+            appState.usingPreviousConfig,
             catalog.policyGroups.toString(),
         )
     }
@@ -412,6 +430,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
                     liveSnapshot = if (!state.viewing) liveSnapshot else null,
                     usingPreviousConfig = appState.usingPreviousConfig,
                     includeRuntime = !state.viewing,
+                    revisionLabels = revLabels,
                 )
                 RoutingExplain.policyOverviewResult(req) { Native.domain("routingOverview", it) }
             }
@@ -438,10 +457,10 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     val overviewError = policyOverviewError ?: legacyError
 
     // Direct provenance via Rust directSources (for the active assigned profile of the selected server).
-    val directSourcesKey = if (!state.viewing && node != null) listOf(
-        catalog.selected, catalog.revision, active?.string("id"), active?.string("assetRevision"),
-        liveSnapshot?.policySequence, liveSnapshot?.unknown, settings.toString(),
-    ) else null
+    // Uses the shared content-bearing key so legacy v1 (revision == 0) profile/fallback edits recompute immediately.
+    val directSourcesKey = if (!state.viewing && node != null) {
+        RoutingExplain.directSourcesCacheKey(catalog, node, state.assigned, settings, liveSnapshot, strictKillSwitch = false)
+    } else null
     val directSourcesResult by produceState<RoutingExplainResult<List<DirectSourceView>>?>(null, directSourcesKey) {
         value = if (directSourcesKey == null) null else activity.repository.directSources(strictKillSwitch = false)
     }
@@ -462,14 +481,6 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
             }.toMap()
         }
     }
-    // The listed apps' names, as the per-app editor shows them.
-    val labels by produceState(emptyMap<String, String>(), apps.processes) {
-        value = withContext(Dispatchers.IO) {
-            val manager = context.packageManager
-            apps.processes.associateWith { name -> runCatching { manager.getApplicationLabel(manager.getApplicationInfo(name, 0)).toString() }.getOrNull()?.takeIf(String::isNotBlank) ?: name }
-        }
-    }
-    fun label(app: String) = labels[app] ?: app
 
     var query by rememberSaveable { mutableStateOf("") }
     var picking by rememberSaveable { mutableStateOf(false) }
@@ -485,9 +496,9 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     val namedLegacy = { word: String -> RoutingPathCheck.namedRule(overview, word, ::ruleName, ::listName) }
     val namedPolicy = { word: String -> RoutingPathCheck.namedPolicyRule(policyOverview, word, { ruleName(it.asPathRule()) }, ::listName) }
     val firstLegacy = if (!usePolicyExplain) RoutingPathCheck.find(query, apps, ::label, namedLegacy, null) else null
-    val firstPolicy = if (usePolicyExplain) RoutingPathCheck.findPolicy(query, apps, ::label, namedPolicy, null) else null
-    val needsCheck = if (usePolicyExplain) firstPolicy?.pending == true else firstLegacy?.pending == true
-    val checkKey = if (needsCheck) listOf(query.trim(), overviewKey, unreadable, overviewError, routes?.toString(), usePolicyExplain) else null
+    val firstPolicy = if (usePolicyExplain) RoutingPathCheck.findPolicy(query, apps, ::label, namedPolicy, null, overviewError = overviewError) else null
+    val needsCheck = if (overviewError != null || unreadable) false else if (usePolicyExplain) firstPolicy?.pending == true else firstLegacy?.pending == true
+    val checkKey = if (needsCheck) listOf(query.trim(), overviewKey, routes?.toString(), usePolicyExplain) else null
 
     var checkedLegacy by remember { mutableStateOf<Pair<Any?, Pair<PathCheck?, String?>>?>(null) }
     var checkedPolicy by remember { mutableStateOf<Pair<Any?, RoutingExplainResult<PolicyPathCheck>>?>(null) }
@@ -497,10 +508,10 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
         delay(150)
         if (usePolicyExplain) {
             val result = withContext(Dispatchers.IO) {
-                val files = active?.let { runCatching { RoutingAssets(context).originals(it) }.getOrDefault(JSONObject()) } ?: JSONObject()
+                val files = runCatching { RoutingAssets(context).originals(active) }.getOrDefault(JSONObject())
                 val req = RoutingExplain.policyCheckRequest(
                     catalog = catalog,
-                    route = active?.takeIf { overviewError == null },
+                    route = active,
                     files = files,
                     target = query.trim(),
                     routes = routes,
@@ -511,6 +522,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
                     liveSnapshot = if (!state.viewing) liveSnapshot else null,
                     usingPreviousConfig = appState.usingPreviousConfig,
                     includeRuntime = !state.viewing,
+                    revisionLabels = revLabels,
                 )
                 RoutingExplain.policyCheckResult(req) { Native.domain("routingCheck", it) }
             }
@@ -519,7 +531,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
             val result = withContext(Dispatchers.IO) {
                 val files = active?.let { runCatching { RoutingAssets(context).originals(it) }.getOrDefault(JSONObject()) } ?: JSONObject()
                 try {
-                    (RoutingExplain.check(RoutingExplain.checkRequest(profileText?.takeIf { !unreadable && overviewError == null }, files, query.trim(), routes)) { Native.domain("routingCheck", it) }
+                    (RoutingExplain.check(RoutingExplain.checkRequest(profileText, files, query.trim(), routes)) { Native.domain("routingCheck", it) }
                         ?: PathCheck(null, null, false, null, null, emptyList(), null)) to null
                 } catch (err: AppFailure) {
                     null to err.code
@@ -531,11 +543,13 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
 
     val legacyCheckPair = checkedLegacy?.takeIf { it.first == checkKey }?.second
     val policyCheckOutcome = checkedPolicy?.takeIf { it.first == checkKey }?.second
-    val foundLegacy = if (!usePolicyExplain) RoutingPathCheck.find(query, apps, ::label, namedLegacy, legacyCheckPair?.first) else null
+    val effectiveLegacyCheckError = RoutingPathCheck.effectiveCheckError(overviewError, legacyCheckPair?.second, profileUnreadable = unreadable)
+    val foundLegacy = if (!usePolicyExplain) RoutingPathCheck.find(query, apps, ::label, namedLegacy, if (effectiveLegacyCheckError == null) legacyCheckPair?.first else null) else null
     val foundPolicy = if (usePolicyExplain) RoutingPathCheck.findPolicy(
         query, apps, ::label, namedPolicy,
         check = (policyCheckOutcome as? RoutingExplainResult.Ok)?.value,
         checkError = (policyCheckOutcome as? RoutingExplainResult.Error)?.code,
+        overviewError = overviewError,
     ) else null
 
     val step = if (usePolicyExplain) foundPolicy?.step else foundLegacy?.step
@@ -583,7 +597,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
                     )
                 } else {
                     CheckField(query, { query = it }, foundLegacy, overview, apps, ::label, { TargetTag(it) }, serverRouting, fallback,
-                        settings.optBoolean("useDNSFromJSON", true), checkError = legacyCheckPair?.second)
+                        settings.optBoolean("useDNSFromJSON", true), checkError = effectiveLegacyCheckError)
                 }
             }
         }
@@ -629,12 +643,15 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
                     catalog = catalog,
                     groups = activeGroupsForCard,
                     liveSnapshot = if (!state.viewing) liveSnapshot else null,
-                    connected = connected && !state.viewing,
+                    vpnConnected = connected,
+                    viewingPreview = state.viewing,
+                    usingPreviousConfig = appState.usingPreviousConfig,
+                    revisionLabels = revLabels,
                     busy = busy,
                     onOpenSwitch = { liveGroupSheetId = it },
                     onCheckGroup = { gid ->
-                        val args = liveSnapshot?.checkArgs(gid) ?: obj("groupId" to gid)
-                        activity.run("checkPolicyGroup", args)
+                        PolicyLiveSelectionGuard.buildCheckCommandArgs(connected, state.viewing, liveSnapshot, gid, appState.usingPreviousConfig)
+                            ?.let { activity.run("checkPolicyGroup", it) }
                     },
                     onEditGroup = { navigate("policyGroup", it) },
                     onOpenConnections = if (connected) onShowConnections else null,
@@ -731,7 +748,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
                     Subtle(tr(R.string.routing_dns_custom))
                     settings.optJSONObject("customDNS")?.let { Text(DnsChoice.customSummary(it), Modifier.testTag("routing-dns-custom-summary"), style = MaterialTheme.typography.bodyMedium) }
                 } else if (usePolicyExplain) {
-                    PolicyDns(fromProfile, policyOverview, active != null && policyReady == null)
+                    PolicyDns(fromProfile, policyOverview, policyReady == null)
                 } else {
                     Dns(fromProfile, overview, active != null && legacyReady == null)
                 }
@@ -769,19 +786,31 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
                 catalog = catalog,
                 group = groupObj,
                 liveSnapshot = if (!state.viewing) liveSnapshot else null,
-                connected = connected && !state.viewing,
+                vpnConnected = connected,
+                viewingPreview = state.viewing,
+                usingPreviousConfig = appState.usingPreviousConfig,
+                revisionLabels = revLabels,
                 busy = busy,
                 onDismiss = { liveGroupSheetId = null },
                 onSelectMember = { memberId ->
-                    val args = if (connected && !state.viewing && liveSnapshot != null && !liveSnapshot.unknown) {
-                        liveSnapshot.selectArgs(gid, memberId) ?: obj("groupId" to gid, "memberId" to memberId, "requestId" to newId())
-                    } else {
-                        obj("groupId" to gid, "memberId" to memberId)
-                    }
+                    val args = PolicyLiveSelectionGuard.buildSelectCommandArgs(
+                        vpnConnected = connected,
+                        viewingPreview = state.viewing,
+                        liveSnapshot = liveSnapshot,
+                        groupId = gid,
+                        memberId = memberId,
+                        usingPreviousConfig = appState.usingPreviousConfig,
+                    ) ?: return@LiveGroupControlSheet
                     activity.run("selectPolicyMember", args) { liveGroupSheetId = null }
                 },
                 onCheckGroup = {
-                    val args = liveSnapshot?.checkArgs(gid) ?: obj("groupId" to gid)
+                    val args = PolicyLiveSelectionGuard.buildCheckCommandArgs(
+                        vpnConnected = connected,
+                        viewingPreview = state.viewing,
+                        liveSnapshot = liveSnapshot,
+                        groupId = gid,
+                        usingPreviousConfig = appState.usingPreviousConfig,
+                    ) ?: return@LiveGroupControlSheet
                     activity.run("checkPolicyGroup", args)
                 },
                 onEditGroup = { liveGroupSheetId = null; navigate("policyGroup", gid) },
@@ -1306,7 +1335,10 @@ internal fun explainTargetLabel(target: PolicyExplainTarget): String = when (tar
     catalog: Catalog,
     groups: List<JSONObject>,
     liveSnapshot: PolicyLiveSnapshot?,
-    connected: Boolean,
+    vpnConnected: Boolean,
+    viewingPreview: Boolean,
+    usingPreviousConfig: Boolean,
+    revisionLabels: Map<Long, PolicyRevisionLabels>,
     busy: Boolean,
     onOpenSwitch: (String) -> Unit,
     onCheckGroup: (String) -> Unit,
@@ -1315,6 +1347,7 @@ internal fun explainTargetLabel(target: PolicyExplainTarget): String = when (tar
 ) {
     val scheme = MaterialTheme.colorScheme
     val serverLabels = remember(catalog) { PolicyPickerHelper.serverCandidates(catalog, includeHidden = true).associate { it.ref to it.displayLabel } }
+    val activeConnected = vpnConnected && !viewingPreview
     Column(
         Modifier.padding(horizontal = 16.dp).padding(bottom = 12.dp).fillMaxWidth().testTag("routing-live-groups")
             .clip(RoundedCornerShape(16.dp)).background(scheme.surfaceContainer).padding(14.dp),
@@ -1336,19 +1369,19 @@ internal fun explainTargetLabel(target: PolicyExplainTarget): String = when (tar
             val strategy = group.string("strategy", "select")
             val members = group.objects("members")
             val live = liveSnapshot?.takeUnless { it.unknown }?.group(gid)
-            val stateStr = when {
-                liveSnapshot?.unknown == true -> "unknown"
-                live != null -> live.state
-                !connected -> "inactive"
-                members.isEmpty() || group.string("blockedReason").isNotEmpty() || (strategy == "select" && group.string("selectedMemberId").isEmpty()) -> "blocked"
-                else -> "unknown"
-            }
-            val activeMid = live?.activeMemberId ?: group.string("selectedMemberId").takeIf { !connected && strategy == "select" && it.isNotEmpty() }
-            val activeMemberObj = activeMid?.let { mid -> members.firstOrNull { it.string("id") == mid } }
-            val activeServerLabel = activeMemberObj?.optJSONObject("server")?.let { s ->
-                serverLabels[s.string("subscriptionId") to s.string("nodeId")]
-            }
-            val activeLiveMember = live?.members?.firstOrNull { it.memberId == activeMid || it.slot == live.activeSlot }
+            val exitDisplay = PolicyLiveDisplayResolver.resolveActiveExit(
+                catalog = catalog,
+                group = group,
+                liveSnapshot = liveSnapshot,
+                connected = activeConnected,
+                usingPreviousConfig = usingPreviousConfig,
+                revisionLabels = revisionLabels,
+                catalogServerLabels = serverLabels,
+            )
+            val stateStr = exitDisplay.state
+            val activeServerLabel = exitDisplay.serverLabel
+            val activeMid = live?.activeMemberId
+            val activeLiveMember = live?.members?.firstOrNull { (activeMid != null && it.memberId == activeMid) || it.slot == live.activeSlot }
             val blocked = stateStr == "blocked"
             val metaLine = listOfNotNull(
                 policyStrategyName(strategy),
@@ -1362,6 +1395,8 @@ internal fun explainTargetLabel(target: PolicyExplainTarget): String = when (tar
                 if (blocked) tr(R.string.policy_group_no_available_blocked, name) else activeServerLabel?.let { "${tr(R.string.policy_active_server)}: $it" },
                 metaLine.takeIf(String::isNotEmpty),
             ).joinToString(". ")
+            val canSwitch = PolicyLiveSelectionGuard.canSelect(vpnConnected, viewingPreview, liveSnapshot, gid, usingPreviousConfig)
+            val canCheck = PolicyLiveSelectionGuard.canCheck(vpnConnected, viewingPreview, liveSnapshot, gid, usingPreviousConfig)
             Column(
                 Modifier.fillMaxWidth().testTag("routing-live-group:$gid").semantics { contentDescription = talkBack },
                 verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -1382,10 +1417,10 @@ internal fun explainTargetLabel(target: PolicyExplainTarget): String = when (tar
                 }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (strategy == "select" && members.isNotEmpty()) {
-                        FilledTonalButton({ onOpenSwitch(gid) }, enabled = !busy, modifier = Modifier.testTag("routing-group-switch:$gid")) {
+                        FilledTonalButton({ onOpenSwitch(gid) }, enabled = !busy && canSwitch, modifier = Modifier.testTag("routing-group-switch:$gid")) {
                             Text(tr(R.string.policy_switch_server))
                         }
-                    } else if (strategy != "select" && connected && liveSnapshot != null && !liveSnapshot.unknown && live != null) {
+                    } else if (strategy != "select" && canCheck) {
                         FilledTonalButton({ onCheckGroup(gid) }, enabled = !busy, modifier = Modifier.testTag("routing-group-check:$gid")) {
                             Text(tr(R.string.policy_check_now))
                         }
@@ -1402,7 +1437,10 @@ internal fun explainTargetLabel(target: PolicyExplainTarget): String = when (tar
     catalog: Catalog,
     group: JSONObject,
     liveSnapshot: PolicyLiveSnapshot?,
-    connected: Boolean,
+    vpnConnected: Boolean,
+    viewingPreview: Boolean,
+    usingPreviousConfig: Boolean,
+    revisionLabels: Map<Long, PolicyRevisionLabels>,
     busy: Boolean,
     onDismiss: () -> Unit,
     onSelectMember: (String) -> Unit,
@@ -1414,9 +1452,12 @@ internal fun explainTargetLabel(target: PolicyExplainTarget): String = when (tar
     val name = group.string("name")
     val strategy = group.string("strategy", "select")
     val members = group.objects("members")
+    val activeConnected = vpnConnected && !viewingPreview
     val live = liveSnapshot?.takeUnless { it.unknown }?.group(gid)
     val serverLabels = remember(catalog) { PolicyPickerHelper.serverCandidates(catalog, includeHidden = true).associate { it.ref to it.displayLabel } }
-    val selectedId = live?.activeMemberId ?: group.string("selectedMemberId").takeIf(String::isNotEmpty)
+    val selectedId = if (activeConnected) live?.activeMemberId else group.string("selectedMemberId").takeIf(String::isNotEmpty)
+    val canSelectGroup = PolicyLiveSelectionGuard.canSelect(vpnConnected, viewingPreview, liveSnapshot, gid, usingPreviousConfig)
+    val canCheckGroup = PolicyLiveSelectionGuard.canCheck(vpnConnected, viewingPreview, liveSnapshot, gid, usingPreviousConfig)
     ModalBottomSheet(onDismissRequest = onDismiss, modifier = Modifier.testTag("routing-live-group-sheet")) {
         Column(
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 24.dp),
@@ -1428,28 +1469,44 @@ internal fun explainTargetLabel(target: PolicyExplainTarget): String = when (tar
                 IconButton(onDismiss, colors = actionIconColors()) { RouteIcon("close", tr(R.string.close), iconSize = 20.dp) }
             }
             Subtle(policyStrategyName(strategy))
-            if (liveSnapshot?.stale == true) {
+            if (vpnConnected && viewingPreview) {
+                Text(tr(R.string.policy_stale_status_detail), style = MaterialTheme.typography.bodySmall, color = Palette.warning.current)
+            } else if (liveSnapshot?.stale == true) {
                 Text(tr(R.string.policy_stale_status_detail), style = MaterialTheme.typography.bodySmall, color = Palette.warning.current)
             }
-            if (liveSnapshot?.unknown == true) {
+            if (activeConnected && (liveSnapshot == null || liveSnapshot.unknown)) {
                 Text(tr(R.string.policy_live_unknown_detail), style = MaterialTheme.typography.bodySmall, color = Palette.warning.current)
             }
             members.forEachIndexed { index, m ->
                 val mid = m.string("id")
                 val srv = m.optJSONObject("server")
-                val ref = srv?.let { it.string("subscriptionId") to it.string("nodeId") }
-                val label = ref?.let(serverLabels::get) ?: tr(R.string.missing_server)
-                val liveMember = live?.members?.firstOrNull { it.memberId == mid || it.slot == index }
+                val ref = srv?.let { s ->
+                    val sid = s.string("subscriptionId"); val nid = s.string("nodeId")
+                    if (sid.isNotEmpty() && nid.isNotEmpty()) sid to nid else null
+                }
+                val liveMember = live?.members?.firstOrNull { (it.memberId != null && it.memberId == mid) || (it.memberId == null && it.slot == index) }
+                val label = PolicyLiveDisplayResolver.resolveMemberLabel(
+                    groupId = gid,
+                    memberId = mid,
+                    catalogServerRef = ref,
+                    liveMember = liveMember,
+                    liveSnapshot = liveSnapshot,
+                    connected = activeConnected,
+                    usingPreviousConfig = usingPreviousConfig,
+                    catalogRevision = catalog.revision,
+                    revisionLabels = revisionLabels,
+                    catalogServerLabels = serverLabels,
+                ) ?: tr(R.string.policy_state_unknown)
                 val isActive = mid == selectedId || liveMember?.state == "active"
-                val memberState = liveMember?.state ?: if (isActive) "active" else "available"
-                val unavailable = memberState in setOf("unavailable", "blocked")
+                val memberState = liveMember?.state ?: if (activeConnected && (liveSnapshot == null || liveSnapshot.unknown || live == null)) "unknown" else if (isActive) "active" else "available"
+                val unavailable = memberState in setOf("unavailable", "blocked", "unknown")
                 val detail = listOfNotNull(
                     policyMemberStateLabel(memberState),
                     liveMember?.latencyMs?.let { tr(R.string.policy_latency_ms, it.toInt()) },
                     liveMember?.sampleAgeMs?.let(::formatSampleAge),
                     policyReasonLabel(liveMember?.reason),
                 ).joinToString(" · ")
-                val canSelect = strategy == "select" && !busy && !unavailable && !isActive && (liveSnapshot?.unknown != true || !connected)
+                val canSelect = strategy == "select" && !busy && !unavailable && !isActive && canSelectGroup
                 Row(
                     Modifier.fillMaxWidth().heightIn(min = 56.dp).clip(RoundedCornerShape(12.dp))
                         .background(if (isActive) scheme.primaryContainer else scheme.surfaceContainerHigh)
@@ -1472,7 +1529,7 @@ internal fun explainTargetLabel(target: PolicyExplainTarget): String = when (tar
                 }
             }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (strategy != "select" && connected && live != null && liveSnapshot?.unknown != true) {
+                if (strategy != "select" && canCheckGroup) {
                     FilledTonalButton(onCheckGroup, enabled = !busy, modifier = Modifier.testTag("routing-live-sheet-check")) {
                         Text(tr(R.string.policy_check_now))
                     }

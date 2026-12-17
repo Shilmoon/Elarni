@@ -549,8 +549,8 @@ class RoutingPathTest {
         val previewReq = RoutingExplain.policyOverviewRequest(cat, route, JSONObject(), node, false, true, liveSnapshot = live, includeRuntime = false)
         assertFalse(previewReq.has("runtimeSnapshot"))
 
-        // Blocked group in runtimeSnapshot omits activeMemberId (Rust strict contract).
-        val blockedSnap = PolicyLiveSnapshot.parse(obj(
+        // Corrupt blocked group carrying activeMemberId is rejected into explicit unknown; valid blocked group omits activeMemberId for Rust.
+        val corruptBlockedSnap = PolicyLiveSnapshot.parse(obj(
             "session" to "sess-7", "revision" to 42L, "policySequence" to 10L,
             "groups" to JSONArray(listOf(obj(
                 "slot" to 0, "groupId" to "grp-media-88", "generation" to 4L, "strategy" to "select",
@@ -558,6 +558,18 @@ class RoutingPathTest {
                 "members" to JSONArray(listOf(obj("slot" to 0, "memberId" to "mem-us-1", "state" to "unavailable", "reason" to "unresolved"))),
             ))),
         ), connected = true, expectPolicySession = true, catalogRevision = 42L, runningCatalogRevision = 42L, installedPolicyRevision = 42L)!!
+        assertTrue(corruptBlockedSnap.unknown)
+        assertNull(RoutingExplain.buildRuntimeExplainSnapshot(corruptBlockedSnap, cat, usingPreviousConfig = false))
+
+        val blockedSnap = PolicyLiveSnapshot.parse(obj(
+            "session" to "sess-7", "revision" to 42L, "policySequence" to 10L,
+            "groups" to JSONArray(listOf(obj(
+                "slot" to 0, "groupId" to "grp-media-88", "generation" to 4L, "strategy" to "select",
+                "state" to "blocked",
+                "members" to JSONArray(listOf(obj("slot" to 0, "memberId" to "mem-us-1", "state" to "unavailable", "reason" to "unresolved"))),
+            ))),
+        ), connected = true, expectPolicySession = true, catalogRevision = 42L, runningCatalogRevision = 42L, installedPolicyRevision = 42L)!!
+        assertFalse(blockedSnap.unknown)
         val rt = RoutingExplain.buildRuntimeExplainSnapshot(blockedSnap, cat, usingPreviousConfig = false)!!
         assertFalse("Blocked group must omit activeMemberId for Rust", rt.objects("groups").single().has("activeMemberId"))
 
@@ -797,7 +809,10 @@ class RoutingPathTest {
             obj("session" to "s1", "revision" to 42L, "policySequence" to 2L, "groups" to JSONArray(listOf(
                 obj("slot" to 0, "groupId" to "grp-media-88", "generation" to 1L, "strategy" to "select", "state" to "ready",
                     "active" to 1, "activeMemberId" to "mem-nl-2",
-                    "members" to JSONArray(listOf(obj("slot" to 1, "memberId" to "mem-nl-2", "state" to "active")))),
+                    "members" to JSONArray(listOf(
+                        obj("slot" to 0, "memberId" to "mem-us-1", "state" to "available"),
+                        obj("slot" to 1, "memberId" to "mem-nl-2", "state" to "active"),
+                    ))),
             ))), connected = true, expectPolicySession = true, installedPolicyRevision = 42L,
         )!!
         val dsReady = RoutingExplain.directSourcesLiveState(readySnap, slotMap)!!
@@ -841,7 +856,10 @@ class RoutingPathTest {
                     snapshot = obj("session" to "s1", "revision" to 42L, "policySequence" to 3L, "groups" to JSONArray(listOf(
                         obj("slot" to 0, "groupId" to "grp-media-88", "generation" to 2L, "strategy" to "select", "state" to "ready",
                             "active" to 1, "activeMemberId" to "mem-nl-2",
-                            "members" to JSONArray(listOf(obj("slot" to 1, "memberId" to "mem-nl-2", "state" to "active")))),
+                            "members" to JSONArray(listOf(
+                                obj("slot" to 0, "memberId" to "mem-us-1", "state" to "available"),
+                                obj("slot" to 1, "memberId" to "mem-nl-2", "state" to "active"),
+                            ))),
                     ))),
                     replayed = false,
                 )
@@ -929,5 +947,361 @@ class RoutingPathTest {
         )
         assertTrue("Missing EN strings: ${required - en}", (required - en).isEmpty())
         assertTrue("Missing RU strings: ${required - ru}", (required - ru).isEmpty())
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 1 Review Pinning Regression Tests (Findings #1–#8)
+    // -----------------------------------------------------------------------
+
+    @Test fun finding1_overviewErrorPreservesErrorAndNeverYieldsFalseProxy() {
+        val proxyFallbackCheck = PolicyPathCheck(
+            policyVersion = 1,
+            name = "example.com",
+            address = null,
+            outsideVpn = false,
+            decision = PolicyCheckDecision(
+                target = PolicyExplainTarget.Proxy("node", "Default", null),
+                blocked = false,
+                blockedReason = null,
+                origin = PolicyRuleOrigin.Fallback,
+                actualChoice = PolicyExplainChoice.Proxy("node", "Default", null),
+                intendedChoice = null,
+                possibleChoices = emptyList(),
+            ),
+            hit = null,
+            alsoMatch = emptyList(),
+            unchecked = emptyList(),
+            note = null,
+            uncertain = false,
+            uncertaintyReasons = emptyList(),
+            dns = null,
+            runtime = null,
+            cacheKey = "fallback-proxy",
+        )
+        // Even if a fallback Proxy check object were supplied, an active Overview error MUST suppress it and surface the error.
+        val found = RoutingPathCheck.findPolicy(
+            input = "example.com",
+            apps = apps,
+            label = { labels[it] ?: it },
+            named = { null },
+            check = proxyFallbackCheck,
+            checkError = null,
+            overviewError = PolicyRouting.ERR_POLICY_INVALID,
+        )!!
+        assertNull("Overview error must never yield a false Proxy decision", found.check)
+        assertNull("Overview error must never resolve to step 4 Proxy", found.step)
+        assertFalse(found.pending)
+        assertEquals(PolicyRouting.ERR_POLICY_INVALID, found.checkError)
+
+        // Explicit step-2 Per-App target does not depend on the profile rules and still stops at step 2.
+        val appFound = RoutingPathCheck.findPolicy(
+            input = discord,
+            apps = apps,
+            label = { labels[it] ?: it },
+            named = { null },
+            check = null,
+            overviewError = PolicyRouting.ERR_POLICY_INVALID,
+        )!!
+        assertEquals(2, appFound.step)
+        assertNull(appFound.checkError)
+
+        // Legacy unreadable profile also surfaces an explicit check error rather than running a profile-less fallback.
+        assertEquals("invalid_input", RoutingPathCheck.effectiveCheckError(null, null, profileUnreadable = true))
+        assertEquals(PolicyRouting.ERR_RUNTIME_UNSUPPORTED, RoutingPathCheck.effectiveCheckError(PolicyRouting.ERR_RUNTIME_UNSUPPORTED, null, profileUnreadable = false))
+    }
+
+    @Test fun finding2_corruptLiveSnapshotsRejectedIntoExplicitUnknown() {
+        val twoMembers = JSONArray(listOf(
+            obj("slot" to 0, "memberId" to "m0", "state" to "active"),
+            obj("slot" to 1, "memberId" to "m1", "state" to "available"),
+        ))
+        // Missing policySequence
+        val missingSeq = obj("session" to "s1", "revision" to 10L, "groups" to JSONArray(listOf(
+            obj("slot" to 0, "groupId" to "g1", "generation" to 2L, "strategy" to "select", "state" to "ready", "active" to 0, "members" to twoMembers),
+        )))
+        val parsedMissingSeq = PolicyLiveSnapshot.parse(missingSeq, connected = true, expectPolicySession = true, installedPolicyRevision = 10L)!!
+        assertTrue("Missing policySequence must decode as unknown", parsedMissingSeq.unknown)
+        assertNull(parsedMissingSeq.selectArgs("g1", "m1"))
+
+        // Missing per-group generation
+        val missingGen = obj("session" to "s1", "revision" to 10L, "policySequence" to 4L, "groups" to JSONArray(listOf(
+            obj("slot" to 0, "groupId" to "g1", "strategy" to "select", "state" to "ready", "active" to 0, "members" to twoMembers),
+        )))
+        val parsedMissingGen = PolicyLiveSnapshot.parse(missingGen, connected = true, expectPolicySession = true, installedPolicyRevision = 10L)!!
+        assertTrue("Missing generation must decode as unknown", parsedMissingGen.unknown)
+        assertNull(parsedMissingGen.selectArgs("g1", "m1"))
+
+        // Out-of-bounds active slot (active = 19 with 2 members)
+        val oobActive = obj("session" to "s1", "revision" to 10L, "policySequence" to 4L, "groups" to JSONArray(listOf(
+            obj("slot" to 0, "groupId" to "g1", "generation" to 2L, "strategy" to "select", "state" to "ready", "active" to 19, "members" to twoMembers),
+        )))
+        val parsedOob = PolicyLiveSnapshot.parse(oobActive, connected = true, expectPolicySession = true, installedPolicyRevision = 10L)!!
+        assertTrue("Out-of-bounds active slot must decode as unknown", parsedOob.unknown)
+        assertNull(parsedOob.selectArgs("g1", "m1"))
+
+        // Inconsistent states: ready without active, blocked with active, active pointing to unavailable member, multiple active members
+        val readyNoActive = obj("session" to "s1", "revision" to 10L, "policySequence" to 4L, "groups" to JSONArray(listOf(
+            obj("slot" to 0, "groupId" to "g1", "generation" to 2L, "strategy" to "select", "state" to "ready",
+                "members" to JSONArray(listOf(obj("slot" to 0, "memberId" to "m0", "state" to "available")))),
+        )))
+        assertTrue(PolicyLiveSnapshot.parse(readyNoActive, true, true, installedPolicyRevision = 10L)!!.unknown)
+
+        val blockedWithActive = obj("session" to "s1", "revision" to 10L, "policySequence" to 4L, "groups" to JSONArray(listOf(
+            obj("slot" to 0, "groupId" to "g1", "generation" to 2L, "strategy" to "select", "state" to "blocked", "active" to 0, "members" to twoMembers),
+        )))
+        assertTrue(PolicyLiveSnapshot.parse(blockedWithActive, true, true, installedPolicyRevision = 10L)!!.unknown)
+
+        val activeUnavailable = obj("session" to "s1", "revision" to 10L, "policySequence" to 4L, "groups" to JSONArray(listOf(
+            obj("slot" to 0, "groupId" to "g1", "generation" to 2L, "strategy" to "select", "state" to "ready", "active" to 0,
+                "members" to JSONArray(listOf(obj("slot" to 0, "memberId" to "m0", "state" to "unavailable")))),
+        )))
+        assertTrue(PolicyLiveSnapshot.parse(activeUnavailable, true, true, installedPolicyRevision = 10L)!!.unknown)
+
+        val doubleActive = obj("session" to "s1", "revision" to 10L, "policySequence" to 4L, "groups" to JSONArray(listOf(
+            obj("slot" to 0, "groupId" to "g1", "generation" to 2L, "strategy" to "select", "state" to "ready", "active" to 0,
+                "members" to JSONArray(listOf(
+                    obj("slot" to 0, "memberId" to "m0", "state" to "active"),
+                    obj("slot" to 1, "memberId" to "m1", "state" to "active"),
+                ))),
+        )))
+        assertTrue(PolicyLiveSnapshot.parse(doubleActive, true, true, installedPolicyRevision = 10L)!!.unknown)
+    }
+
+    @Test fun finding3_pendingCatalogNeverMisidentifiesRunningExitOrOverwritesRevisionLabels() {
+        val catRev42 = policyCatalogFixture() // revision 42: mem-us-1 -> node-media-11 ("SENTINEL_MEDIA_US")
+        val catRev43 = catRev42.copy()
+        catRev43.data.put("revision", 43L)
+        // Pending rev 43 replaces the server behind the same member ID mem-us-1 with node-office-99 ("SENTINEL_OFFICE_DE")!
+        catRev43.policyGroup("grp-media-88").getJSONArray("members").getJSONObject(0)
+            .put("server", obj("subscriptionId" to "sub-corp-99", "nodeId" to "node-office-99"))
+
+        // 1. Reconciliation must NEVER overwrite captured rev 42 labels with pending rev 43 catalog.
+        val revLabels = LinkedHashMap<Long, PolicyRevisionLabels>()
+        Repository.recordRevisionLabels(revLabels, catRev42, manifestRevision = 42L, exactInstall = true)
+        assertEquals("SENTINEL_MEDIA_US", revLabels[42L]?.members?.get("grp-media-88" to "mem-us-1"))
+        Repository.recordRevisionLabels(revLabels, catRev43, manifestRevision = 42L, exactInstall = false)
+        assertEquals("Reconciliation must preserve rev 42's real server label", "SENTINEL_MEDIA_US", revLabels[42L]?.members?.get("grp-media-88" to "mem-us-1"))
+
+        // Even when revLabels is initially empty (e.g. after process recreation), reconciliation must NEVER bind rev 43 under rev 42!
+        val emptyRevLabels = LinkedHashMap<Long, PolicyRevisionLabels>()
+        Repository.recordRevisionLabels(emptyRevLabels, catRev43, manifestRevision = 42L, exactInstall = false)
+        assertNull("Pending rev 43 catalog must never be stored under installed rev 42", emptyRevLabels[42L])
+
+        // 2. Runtime snapshot from installed rev 42 (with mem-us-1 pointing to node-media-11) joined against pending catRev43
+        val liveRaw42 = obj(
+            "session" to "s42", "revision" to 42L, "policySequence" to 3L,
+            "groups" to JSONArray(listOf(obj(
+                "slot" to 0, "groupId" to "grp-media-88", "generation" to 1L, "strategy" to "select",
+                "state" to "ready", "active" to 0, "activeMemberId" to "mem-us-1",
+                "members" to JSONArray(listOf(
+                    obj("slot" to 0, "memberId" to "mem-us-1", "state" to "active", "server" to obj("subscriptionId" to "sub-corp-99", "nodeId" to "node-media-11")),
+                    obj("slot" to 1, "memberId" to "mem-nl-2", "state" to "available", "server" to obj("subscriptionId" to "sub-corp-99", "nodeId" to "node-media-22")),
+                )),
+            ))),
+        )
+        val snap42Diverged = PolicyLiveSnapshot.parse(
+            liveRaw42, connected = true, expectPolicySession = true,
+            catalogRevision = 43L, runningCatalogRevision = 42L, installedPolicyRevision = 42L, usingPreviousConfig = true,
+        )!!
+        assertTrue(snap42Diverged.stale)
+
+        // buildRuntimeExplainSnapshot MUST refuse to join rev 42 runtime IDs onto pending rev 43 catalog!
+        assertNull(RoutingExplain.buildRuntimeExplainSnapshot(snap42Diverged, catRev43, usingPreviousConfig = true, revisionLabels = revLabels))
+        // Even if stale/usingPreviousConfig were false, mismatched server binding behind mem-us-1 still refuses join!
+        val snap42NoStale = snap42Diverged.copy(stale = false)
+        assertNull(RoutingExplain.buildRuntimeExplainSnapshot(snap42NoStale, catRev43, usingPreviousConfig = false, revisionLabels = revLabels))
+
+        // directSourcesLiveState must report "unknown" rather than claiming replacement server is active!
+        val slotMap43 = PolicyRouting.PolicySlotMap(
+            revision = 43L,
+            serverSlots = listOf("sub-corp-99" to "node-office-99", "sub-corp-99" to "node-media-22"),
+            groupIds = listOf("grp-media-88"),
+            groupMemberIds = listOf(listOf("mem-us-1", "mem-nl-2")),
+            groupMemberServers = listOf(listOf("sub-corp-99" to "node-office-99", "sub-corp-99" to "node-media-22")),
+        )
+        val dsLive = RoutingExplain.directSourcesLiveState(snap42NoStale, slotMap43, revLabels)!!
+        assertEquals("unknown", dsLive.getJSONArray("groups").getJSONObject(0).getString("state"))
+
+        // 3. UI display resolver: resolves installed rev 42's SENTINEL_MEDIA_US when captured, and fails closed to unknown when missing!
+        val pendingServerLabels = PolicyPickerHelper.serverCandidates(catRev43, includeHidden = true).associate { it.ref to it.displayLabel }
+        val resolvedWithLabels = PolicyLiveDisplayResolver.resolveActiveExit(
+            catRev43, catRev43.policyGroup("grp-media-88"), snap42Diverged,
+            connected = true, usingPreviousConfig = true, revisionLabels = revLabels, catalogServerLabels = pendingServerLabels,
+        )
+        assertFalse(resolvedWithLabels.unknown)
+        assertEquals("SENTINEL_MEDIA_US", resolvedWithLabels.serverLabel)
+
+        val resolvedWithoutLabels = PolicyLiveDisplayResolver.resolveActiveExit(
+            catRev43, catRev43.policyGroup("grp-media-88"), snap42Diverged,
+            connected = true, usingPreviousConfig = true, revisionLabels = emptyMap(), catalogServerLabels = pendingServerLabels,
+        )
+        assertTrue("Missing installed-revision labels must fail closed to unknown, never show pending replacement server", resolvedWithoutLabels.unknown)
+        assertEquals("unknown", resolvedWithoutLabels.state)
+        assertNull(resolvedWithoutLabels.serverLabel)
+    }
+
+    @Test fun finding4_previewControlsAndRepositoryRequireFullLiveConcurrencyGuards() {
+        val validSnap = PolicyLiveSnapshot.parse(
+            obj("session" to "sess-live", "revision" to 42L, "policySequence" to 5L, "groups" to JSONArray(listOf(
+                obj("slot" to 0, "groupId" to "grp-media-88", "generation" to 3L, "strategy" to "select", "state" to "ready",
+                    "active" to 0, "activeMemberId" to "mem-us-1",
+                    "members" to JSONArray(listOf(
+                        obj("slot" to 0, "memberId" to "mem-us-1", "state" to "active"),
+                        obj("slot" to 1, "memberId" to "mem-nl-2", "state" to "available"),
+                    ))),
+            ))), connected = true, expectPolicySession = true, catalogRevision = 42L, runningCatalogRevision = 42L, installedPolicyRevision = 42L,
+        )!!
+        // Previewing a non-active profile while VPN is connected MUST disable live switching and refuse to build command args.
+        assertFalse(PolicyLiveSelectionGuard.canSelect(vpnConnected = true, viewingPreview = true, liveSnapshot = validSnap, groupId = "grp-media-88"))
+        assertNull(PolicyLiveSelectionGuard.buildSelectCommandArgs(vpnConnected = true, viewingPreview = true, liveSnapshot = validSnap, groupId = "grp-media-88", memberId = "mem-nl-2"))
+        assertFalse(PolicyLiveSelectionGuard.canCheck(vpnConnected = true, viewingPreview = true, liveSnapshot = validSnap, groupId = "grp-media-88"))
+        assertNull(PolicyLiveSelectionGuard.buildCheckCommandArgs(vpnConnected = true, viewingPreview = true, liveSnapshot = validSnap, groupId = "grp-media-88"))
+
+        // Stale, unknown, or usingPreviousConfig while connected MUST also refuse live selection.
+        assertNull(PolicyLiveSelectionGuard.buildSelectCommandArgs(true, false, validSnap.copy(stale = true), "grp-media-88", "mem-nl-2"))
+        assertNull(PolicyLiveSelectionGuard.buildSelectCommandArgs(true, false, PolicyLiveSnapshot.unknown(), "grp-media-88", "mem-nl-2"))
+        assertNull(PolicyLiveSelectionGuard.buildSelectCommandArgs(true, false, validSnap, "grp-media-88", "mem-nl-2", usingPreviousConfig = true))
+        assertNull(PolicyLiveSelectionGuard.buildSelectCommandArgs(true, false, validSnap, "grp-other", "mem-nl-2"))
+
+        // Active profile with fresh live snapshot produces complete concurrency-guarded args.
+        val guarded = PolicyLiveSelectionGuard.buildSelectCommandArgs(true, false, validSnap, "grp-media-88", "mem-nl-2", requestId = "req-ok")!!
+        assertEquals("sess-live", guarded.getString("session"))
+        assertEquals(42L, guarded.getLong("expectedRevision"))
+        assertEquals(3L, guarded.getLong("expectedGroupGeneration"))
+
+        // Repository guard enforces ALL three identifiers on live VPN selectPolicyMember and BOTH on checkPolicyGroup.
+        val parsedGuards = Repository.requireLivePolicySelectionGuards(guarded)
+        assertEquals(Repository.LivePolicySelectionGuards("sess-live", 42L, 3L), parsedGuards)
+        listOf(
+            obj("groupId" to "grp-media-88", "memberId" to "mem-nl-2"),
+            obj("session" to "sess-live", "expectedRevision" to 42L),
+            obj("session" to "sess-live", "expectedGroupGeneration" to 3L),
+            obj("expectedRevision" to 42L, "expectedGroupGeneration" to 3L),
+            obj("session" to "", "expectedRevision" to 42L, "expectedGroupGeneration" to 3L),
+        ).forEach { badArgs ->
+            val err = assertThrows(AppFailure::class.java) { Repository.requireLivePolicySelectionGuards(badArgs) }
+            assertEquals(PolicyRouting.ERR_REVISION_CONFLICT, err.code)
+        }
+        assertEquals(PolicyRouting.ERR_REVISION_CONFLICT,
+            assertThrows(AppFailure::class.java) { Repository.requireLivePolicyCheckGuards(obj("groupId" to "grp-media-88")) }.code)
+        assertEquals(Repository.LivePolicyCheckGuards("sess-live", 42L),
+            Repository.requireLivePolicyCheckGuards(obj("session" to "sess-live", "expectedRevision" to 42L)))
+    }
+
+    @Test fun finding5_prepareBackupCatalogStripsNullsFromImportedXrayConfigsForV2Backup() {
+        val cat = policyCatalogFixture()
+        val nodeCfg = cat.sources.single().getJSONArray("nodes").getJSONObject(0).getJSONObject("config")
+        nodeCfg.getJSONArray("outbounds").getJSONObject(0)
+            .put("sendThrough", JSONObject.NULL)
+            .put("proxySettings", JSONObject.NULL)
+            .put("mux", JSONObject.NULL)
+        cat.routes.single().getJSONObject("profile").put("LastUpdated", JSONObject.NULL)
+
+        val prepared = Repository.prepareBackupCatalog(cat)
+        val cleanOutbound = prepared.sources.single().getJSONArray("nodes").getJSONObject(0)
+            .getJSONObject("config").getJSONArray("outbounds").getJSONObject(0)
+        assertFalse(cleanOutbound.has("sendThrough"))
+        assertFalse(cleanOutbound.has("proxySettings"))
+        assertFalse(cleanOutbound.has("mux"))
+        assertEquals("vless", cleanOutbound.getString("protocol"))
+        assertFalse(prepared.routes.single().getJSONObject("profile").has("LastUpdated"))
+        // Original catalog remains unmutated
+        assertTrue(nodeCfg.getJSONArray("outbounds").getJSONObject(0).has("sendThrough"))
+    }
+
+    @Test fun finding6_sharedUidAppPrecedenceAgreesWithCompilation() {
+        val pkgA = "com.shared.alpha"
+        val pkgB = "com.shared.beta"
+        val uids = mapOf(pkgA to 10001, pkgB to 10001)
+        val sharedSettings = obj(
+            "xrayTunEnabled" to true,
+            "perAppMode" to "bypass",
+            "perAppProcesses" to JSONArray(listOf(pkgA, pkgB)),
+            "perAppTargets" to obj(pkgA to "block", pkgB to "direct"),
+        )
+        val sharedApps = PathApps.of(sharedSettings, uids)
+        // Compilation (Catalog.perAppTargets) emits Block for UID 10001 because pkgA comes first; pkgB MUST agree!
+        assertEquals("block", sharedApps.target(pkgA))
+        assertEquals("block", sharedApps.target(pkgB))
+        val blockLane = sharedApps.lanes().first { it.target == "block" }
+        assertEquals(listOf(pkgA, pkgB), blockLane.apps)
+        val foundB = RoutingPathCheck.findPolicy(pkgB, sharedApps, { it }, { null }, null)!!
+        assertEquals(2, foundB.step)
+        assertEquals(pkgB, foundB.app)
+        assertEquals("block", sharedApps.target(foundB.app!!))
+
+        // When first package on shared UID targets "routing" and second targets "block", compilation emits "routing".
+        val routingFirst = PathApps.of(obj(
+            "xrayTunEnabled" to true,
+            "perAppMode" to "bypass",
+            "perAppProcesses" to JSONArray(listOf(pkgA, pkgB)),
+            "perAppTargets" to obj(pkgA to "routing", pkgB to "block"),
+        ), uids)
+        assertEquals("routing", routingFirst.target(pkgB))
+        val foundFollow = RoutingPathCheck.findPolicy(pkgB, routingFirst, { it }, { null }, null)!!
+        assertNull("Shared UID owned by 'routing' must not stop at step 2", foundFollow.step)
+    }
+
+    @Test fun finding7_directSourcesCacheKeyInvalidatesOnLegacyProfileFallbackEdits() {
+        val node = obj("id" to "n1", "name" to "Node 1", "format" to "xrayProfile",
+            "config" to obj("outbounds" to JSONArray(listOf(obj("tag" to "proxy", "protocol" to "vless")))))
+        fun legacyCatalog(globalProxy: String, directSites: List<String> = emptyList(), enabled: Boolean = true): Catalog {
+            val prof = obj("Name" to "Legacy", "GlobalProxy" to globalProxy, "RouteOrder" to "block-proxy-direct",
+                "DirectSites" to JSONArray(directSites))
+            val route = obj("id" to "r1", "name" to "Legacy", "enabled" to enabled, "profile" to prof, "routeModel" to obj("rules" to JSONArray()))
+            return Catalog(obj("version" to 1, "subscriptions" to JSONArray(listOf(obj("id" to "s1", "name" to "S1", "nodes" to JSONArray(listOf(node))))),
+                "profiles" to JSONArray(listOf(route)), "assignments" to obj("s1" to "r1"), "selectedNodeId" to "n1", "settings" to JSONObject()))
+        }
+        val catProxy = legacyCatalog(globalProxy = "true")
+        val catDirect = legacyCatalog(globalProxy = "false")
+        val catSites = legacyCatalog(globalProxy = "true", directSites = listOf("domain:local.test"))
+        val catOff = legacyCatalog(globalProxy = "false", enabled = false)
+        assertEquals(0L, catProxy.revision)
+        assertEquals(0L, catDirect.revision)
+
+        val settings = JSONObject()
+        val keyProxy = RoutingExplain.directSourcesCacheKey(catProxy, node, catProxy.routes.single(), settings, null, false)
+        val keyDirect = RoutingExplain.directSourcesCacheKey(catDirect, node, catDirect.routes.single(), settings, null, false)
+        val keySites = RoutingExplain.directSourcesCacheKey(catSites, node, catSites.routes.single(), settings, null, false)
+        val keyOff = RoutingExplain.directSourcesCacheKey(catOff, node, catOff.routes.single(), settings, null, false)
+        assertNotEquals("Toggling legacy GlobalProxy (Proxy <-> Direct) must invalidate directSources key", keyProxy, keyDirect)
+        assertNotEquals("Editing legacy DirectSites must invalidate directSources key", keyProxy, keySites)
+        assertNotEquals("Toggling legacy profile enabled must invalidate directSources key", keyDirect, keyOff)
+    }
+
+    @Test fun finding8_strictVersionValidationRejectsLongWraparoundAndMissingDirectSourcesPolicyVersion() {
+        val wrappedOne = 4294967297L // (1L shl 32) + 1: wraps to Int 1 if narrowed!
+        assertEquals(1, wrappedOne.toInt())
+
+        // v1 overview & check reject schemaVersion = 4294967297L, float 1.0, string "1", and null
+        for (badVer in listOf<Any>(wrappedOne, 1.0, "1", JSONObject.NULL)) {
+            assertEquals(PolicyRouting.ERR_RUNTIME_UNSUPPORTED,
+                assertThrows(AppFailure::class.java) { RoutingExplain.overview(obj("schemaVersion" to badVer, "groups" to JSONArray(), "dns" to obj())) }.code)
+            assertEquals(PolicyRouting.ERR_RUNTIME_UNSUPPORTED,
+                assertThrows(AppFailure::class.java) { RoutingExplain.check(obj("schemaVersion" to badVer)) }.code)
+            assertEquals(PolicyRouting.ERR_RUNTIME_UNSUPPORTED,
+                assertThrows(AppFailure::class.java) { RoutingExplain.policyOverview(obj("schemaVersion" to badVer, "policyVersion" to 1, "rules" to JSONArray(), "fallback" to obj("kind" to "proxy"), "dns" to obj())) }.code)
+            assertEquals(PolicyRouting.ERR_RUNTIME_UNSUPPORTED,
+                assertThrows(AppFailure::class.java) { RoutingExplain.policyOverview(obj("schemaVersion" to 1, "policyVersion" to badVer, "rules" to JSONArray(), "fallback" to obj("kind" to "proxy"), "dns" to obj())) }.code)
+            assertEquals(PolicyRouting.ERR_RUNTIME_UNSUPPORTED,
+                assertThrows(AppFailure::class.java) { RoutingExplain.policyCheck(obj("schemaVersion" to 1, "policyVersion" to badVer)) }.code)
+            assertEquals(PolicyRouting.ERR_RUNTIME_UNSUPPORTED,
+                assertThrows(AppFailure::class.java) { RoutingExplain.directSources(obj("schemaVersion" to badVer, "sources" to JSONArray())) }.code)
+            assertEquals(PolicyRouting.ERR_RUNTIME_UNSUPPORTED,
+                assertThrows(AppFailure::class.java) { RoutingExplain.directSources(obj("schemaVersion" to 1, "policyVersion" to badVer, "sources" to JSONArray()), expectPolicyVersion = true) }.code)
+            val snapBadVer = PolicyLiveSnapshot.parse(
+                obj("version" to badVer, "session" to "s1", "revision" to 1L, "policySequence" to 1L, "groups" to JSONArray()),
+                connected = true, expectPolicySession = true,
+            )!!
+            assertTrue("Snapshot version $badVer must be rejected into unknown", snapBadVer.unknown)
+            assertEquals(PolicyRouting.ERR_RUNTIME_UNSUPPORTED, snapBadVer.errorCode)
+        }
+
+        // v2 directSources MUST reject missing policyVersion marker!
+        val missingPolicyVer = obj("schemaVersion" to 1, "sources" to JSONArray(listOf(obj("id" to "rules", "certainty" to "certain"))))
+        assertEquals(PolicyRouting.ERR_RUNTIME_UNSUPPORTED,
+            assertThrows(AppFailure::class.java) { RoutingExplain.directSources(missingPolicyVer, expectPolicyVersion = true) }.code)
+        // v1 directSources without policyVersion still succeeds when expectPolicyVersion = false
+        assertEquals(listOf(DirectSourceView("rules", "certain")), RoutingExplain.directSources(missingPolicyVer, expectPolicyVersion = false))
     }
 }
