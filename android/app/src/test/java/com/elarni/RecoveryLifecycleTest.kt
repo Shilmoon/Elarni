@@ -84,13 +84,17 @@ class RecoveryLifecycleTest {
         while (true) {
             automation.schedule(t)
             if (automation.exhausted) break
+            assertEquals("retrying", automation.status)
             val due = automation.retryAt!!
+            assertFalse("A retry waits for its time", automation.begin(due - 0.5))
             delays.add(due - t)
             t = due
             assertTrue(automation.begin(t))
         }
         assertEquals(listOf(1.0, 2.0, 4.0, 8.0, 16.0, 30.0), delays)
         assertTrue(automation.exhausted)
+        assertEquals(6, automation.attempts)
+        assertEquals("exhausted", automation.status)
         assertNull(automation.retryAt)
         assertNull(automation.healthAt)
 

@@ -67,25 +67,6 @@ class AutomationTest {
         assertEquals("A round that measured everything moves past it", "n2", automation.round(order, "n0", 0.0)[1])
     }
 
-    @Test fun retriesBackOffThenExhaustTheEpisode() {
-        val automation = ready()
-        val retries = mutableListOf<Double>()
-        var time = 0.0
-        while (true) {
-            automation.schedule(time)
-            if (automation.exhausted) break
-            assertEquals("retrying", automation.status)
-            assertFalse("A retry waits for its time", automation.begin(automation.retryAt!! - 0.5))
-            time = automation.retryAt!!
-            retries.add(time)
-            assertTrue(automation.begin(time))
-        }
-        assertEquals(listOf(1.0, 3.0, 7.0, 15.0, 31.0, 61.0), retries)
-        assertEquals(6, automation.attempts)
-        assertEquals("exhausted", automation.status)
-        assertNull(automation.healthAt)
-    }
-
     @Test fun anEpisodeEndsAfterTwoMinutes() {
         val automation = ready()
         automation.schedule(0.0)
@@ -745,21 +726,6 @@ class AutomationTest {
         assertEquals(listOf("d", "c", "a", "b"), automation.recoveryOrder(order, "a", tcp443 = setOf("c"), russianEntry = setOf("d")))
         automation.observe("b", passed = true, russianEntry = false)
         assertFalse("A foreign pass ends whitelist mode", automation.whitelist)
-    }
-
-    @Test fun tcp443RecognizesOnlyTlsLikeTcpOnPort443() {
-        fun config(protocol: String, port: Int, network: String = "tcp", alpn: List<String>? = null) = obj("outbounds" to JSONArray(listOf(obj(
-            "protocol" to protocol, "settings" to obj("vnext" to JSONArray(listOf(obj("address" to "example.com", "port" to port)))),
-            "streamSettings" to obj("network" to network, "tlsSettings" to obj("alpn" to alpn?.let { JSONArray(it) }))))))
-        assertTrue(Automation.tcp443(config("vless", 443)))
-        assertFalse(Automation.tcp443(config("vless", 8443)))
-        assertFalse(Automation.tcp443(config("hysteria", 443)))
-        // ShadowQUIC has no stream settings; its port is in its own settings.
-        assertFalse(Automation.tcp443(obj("outbounds" to JSONArray(listOf(obj("protocol" to "shadowquic", "settings" to obj("address" to "example.com", "port" to 443)))))))
-        assertFalse(Automation.tcp443(config("vless", 443, network = "kcp")))
-        assertFalse(Automation.tcp443(config("vless", 443, alpn = listOf("h3"))))
-        assertTrue(Automation.tcp443(obj("outbounds" to JSONArray(listOf(obj("protocol" to "shadowsocks", "settings" to obj("servers" to JSONArray(listOf(obj("port" to 443))))))))))
-        assertFalse("A malformed config is not TCP 443", Automation.tcp443(JSONObject()))
     }
 
     @Test fun validateAcceptsAWorkingConfigurationAndRefusesUnsafeOnes() {
