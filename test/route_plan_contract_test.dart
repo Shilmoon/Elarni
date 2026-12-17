@@ -152,7 +152,6 @@ void main() {
         },
         platformIO: (_, _) async => {},
         domainSync: (op, payload) {
-          if (op == 'settingsPlan') return liveDomain(op, payload);
           if (op == 'routePlan') seenPayloads.add(Map<String, Object?>.of(payload));
           return liveDomain(op, payload);
         },

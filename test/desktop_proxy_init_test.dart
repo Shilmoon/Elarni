@@ -2646,13 +2646,11 @@ void main() {
         profile('NL', 1081),
         profile('Mobile', 1082),
       ];
-      // The feed's reserve policy by position, and the merge's choice for a
-      // selected automatic entry.
+      // The feed's reserve policy by position.
       CatalogMap policy = {
         'primary': [0, 1],
         'reserve': [2],
       };
-      CatalogMap? selection;
       var committed = <String, Object?>{
         ...DesktopCatalog.empty(),
         'selectedNodeId': 'node-a',
@@ -2688,33 +2686,6 @@ void main() {
       var revision = 1;
       // The server each outbound of the last compile is.
       var tagServers = <String, String>{};
-      CatalogMap? domain(String operation, CatalogMap payload) {
-        final reply = subscriptionDomain(operation, payload);
-        if (operation != 'subscriptionMerge' || reply == null) return reply;
-        // A server whose config changed keeps its ID by its unique name.
-        final imported = catalogList(payload['imported']);
-        String? named(Object? position) =>
-            catalogList(payload['previous'])
-                    .where(
-                      (old) =>
-                          old['name'] == imported[position! as int]['name'],
-                    )
-                    .firstOrNull?['id']
-                as String?;
-        return {
-          ...reply,
-          'nodes': [
-            for (final node in catalogList(reply['nodes']))
-              {
-                ...node,
-                'previousId': ?node['previousId'] ?? named(node['position']),
-              },
-          ],
-          'reserve': ?payload['reserve'],
-          'selection': ?selection,
-        };
-      }
-
       final proxy = DesktopProxy(
         corePath: 'unused-core',
         domainPath: 'unused-domain',
@@ -2739,11 +2710,9 @@ void main() {
         },
         platformIO: (_, _) async => {},
         domainSync: (operation, payload) =>
-            domain(operation, payload) ??
-            subscriptionDomain(operation, payload) ??
-            const {},
+            subscriptionDomain(operation, payload) ?? const {},
         domainIO: (operation, payload) async {
-          final known = domain(operation, payload);
+          final known = subscriptionDomain(operation, payload);
           if (known != null) return known;
           if (operation == 'compileTunnel') {
             final backups = (payload['backups'] as List).cast<String>();
@@ -2871,12 +2840,6 @@ void main() {
       policy = {
         'primary': [1, 0],
         'reserve': [2],
-      };
-      selection = {
-        'action': 'anchor',
-        'candidates': [
-          {'position': 1},
-        ],
       };
       await proxy.request('refreshSubscription', {'id': 'sub'});
       expect(committed['selectedNodeId'], 'node-b');

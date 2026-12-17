@@ -2143,7 +2143,6 @@ void main() {
       'primary': [0, 1],
       'reserve': [2],
     };
-    CatalogMap? selection;
     final merges = <CatalogMap>[];
     final catalog = DesktopCatalog(
       DesktopCatalog.empty(),
@@ -2161,13 +2160,7 @@ void main() {
       },
       (operation, payload) {
         if (operation == 'subscriptionMerge') merges.add(payload);
-        final reply = subscriptionDomain(operation, payload)!;
-        // The stand-in keeps every server, so positions stay as they came.
-        return {
-          ...reply,
-          'reserve': ?payload['reserve'],
-          'selection': ?selection,
-        };
+        return liveDomain(operation, payload);
       },
     );
     catalog.putSource({
@@ -2191,17 +2184,15 @@ void main() {
     });
     // The provider names another entry, which the selected one follows.
     catalog.data['selectedNodeId'] = ids[0];
-    selection = {
-      'action': 'anchor',
-      'candidates': [
-        {'position': 1},
-      ],
+    policy = {
+      'primary': [1, 0],
+      'reserve': [2],
     };
     catalog.applyFeed('feed', await catalog.fetchFeed('feed'));
     expect(merges.last['previousAnchor'], ids[0]);
     expect(catalog.selected, ids[1]);
     // A refresh without a policy leaves the subscription without one.
-    policy = selection = null;
+    policy = null;
     catalog.applyFeed('feed', await catalog.fetchFeed('feed'));
     expect(catalog.source('feed').containsKey('reserve'), false);
     expect(catalog.selected, ids[1]);
@@ -2807,9 +2798,7 @@ void main() {
         return {};
       },
       platformIO: (_, _) async => {},
-      domainSync: (op, payload) => op == 'routePlan'
-          ? liveDomain(op, payload)
-          : liveDomain(op, payload),
+      domainSync: liveDomain,
     );
     addTearDown(proxy.dispose);
     final base = await proxy.control.tunnelSettings();
@@ -2847,9 +2836,7 @@ void main() {
           return {};
         },
         platformIO: (_, _) async => {},
-        domainSync: (op, payload) => op == 'routePlan'
-            ? liveDomain(op, payload)
-            : liveDomain(op, payload),
+        domainSync: liveDomain,
       );
       addTearDown(proxy.dispose);
       final base = (await proxy.control.tunnelSettings()).copyWith(xrayTunEnabled: true);

@@ -14,7 +14,6 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'elarni_app_test.dart' show reveal, selectCategory;
-import 'support/live_domain.dart';
 import 'support/fake_tunnel_control.dart';
 import 'support/subscription_domain.dart';
 
@@ -261,7 +260,7 @@ void main() {
       final cat = DesktopCatalog(DesktopCatalog.empty(), (_, _) async => {}, (_, _) => {}, clock: () => now)
         ..putSource({
           'id': 'source', 'name': 'Provider', 'url': 'https://provider.example/sub', 'format': 'source',
-          'status': 'ready', 'lastSuccessfulFetch': 99000, 'refreshInterval': 14400, 'nextRefreshAt': scheduleDue ? 99999 : 200000,
+          'status': 'ready', 'lastSuccessfulFetch': 99000, 'refreshInterval': 14400, 'nextRefreshAt': scheduleDue ? 99999 : 113400,
           'nodes': [{'id': 'node-a', 'name': 'Node A', 'format': 'xrayProfile', 'configurationRevision': 'rev-a', 'config': {'outbounds': [{'protocol': 'vless', 'tag': 'a', 'settings': {'address': 'a.example', 'port': 443}}]}}],
         });
       cat.data..['selectedNodeId'] = 'node-a'..['settings'] = settings.toMap();
@@ -296,9 +295,7 @@ void main() {
           _ => {'revision': '$revision'},
         },
         platformIO: (_, _) async => {},
-        domainSync: (op, p) => op == 'routePlan'
-            ? liveDomain(op, p)
-            : (subscriptionDomain(op, p) ?? {}),
+        domainSync: (op, p) => subscriptionDomain(op, p) ?? {},
         domainIO: (op, p) async => subscriptionDomain(op, p) ?? switch (op) {
           'compileTunnel' || 'compileProfile' => {'configUtf8': compiled},
           'profileEndpoints' => {'endpoints': <Object?>[]},

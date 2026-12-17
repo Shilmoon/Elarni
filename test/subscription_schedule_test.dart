@@ -458,5 +458,7 @@ void main() {
         expect(hitPayloads, contains(equals(p)), reason: 'Missed fixture case: ${entry.name}');
       }
     }
+    final recorded = anyOf([for (final entry in cases) equals(entry.payload)]);
+    expect(hitPayloads, everyElement(recorded));
   });
 }
