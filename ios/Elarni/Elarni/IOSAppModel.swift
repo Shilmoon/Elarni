@@ -60,6 +60,13 @@ final class IOSAppModel {
   var runningSnapshotDiverged: Bool { policyRepairStatus.runningSnapshotDiverged }
   private(set) var livePolicySnapshot: PolicyLiveSnapshot?
   private(set) var livePolicyError: String?
+  /// Atomic catalog policy snapshot state kept in lockstep by `reload()`.
+  private(set) var policyGroupsList: [PolicyGroup] = []
+  private(set) var policyCatalogRevision: UInt64 = 0
+  private(set) var policyRepairSummary = RoutingStore.PolicyRepairSummary(
+    pendingIdentityChanges: 0, pendingIdentityChangeDetails: [], unavailableRules: 0, blockedGroups: 0, emptyGroups: 0
+  )
+  var isPolicyGroupsEnabled: Bool { store?.trustedPolicyGroupsEnabled ?? policyGroupsEnabled }
   private(set) var deviceIDVersions: [String: Int] = [:]
   @ObservationIgnored var accountPageLoader: ((SubscriptionStore, String) async throws -> SubscriptionAccountPage?)?
   @ObservationIgnored private(set) var store: SubscriptionStore?
@@ -772,6 +779,9 @@ final class IOSAppModel {
     let routes = store.routing.snapshot()
     routingProfiles = (routes["profiles"] as? [[String: Any]] ?? []).map(RoutingProfile.init(raw:))
     assignments = routes["assignments"] as? [String: String] ?? [:]
+    policyGroupsList = store.routing.policyGroupsSnapshot()
+    policyCatalogRevision = store.coordinatedRevision
+    policyRepairSummary = store.routing.policyRepairSummary()
   }
 
   // Allowed servers may come from any subscription.
@@ -2649,6 +2659,1043 @@ final class IOSAppModel {
                                        acceptLoss: acceptLoss, allowManagedSnapshot: allowManagedSnapshot)
   }
 
+  // MARK: - Policy Editing Coordinator (PR 35A)
+
+  /// Classifies a server outbound/profile for per-rule policy eligibility, matching Rust `compiler.rs` & `profile.rs`.
+  nonisolated static func classifyServerOutbound(
+    _ outbound: [String: Any],
+    format: String,
+    groupImportVersion: Int
+  ) -> PolicyServerEligibility {
+    if format == "telegram" { return .unsupported(reason: "telegram") }
+    if let rawGroups = outbound["elarniGroups"] as? [[String: Any]], !rawGroups.isEmpty {
+      var groupNames: Set<String> = []
+      var optionsByGroup: [String: [String]] = [:]
+      var hasAutomaticDisabled = false
+      var hasAmbiguousGroup = false
+      for group in rawGroups {
+        guard let name = group["name"] as? String, !name.isEmpty,
+              let options = group["options"] as? [String], !options.isEmpty else {
+          return .ambiguous
+        }
+        let kind = (group["type"] as? String) ?? "select"
+        groupNames.insert(name)
+        optionsByGroup[name] = options
+        if kind != "select" {
+          if groupImportVersion == 0 { hasAutomaticDisabled = true }
+          else { hasAmbiguousGroup = true }
+        } else {
+          let selected = (group["selected"] as? String) ?? ""
+          if selected.isEmpty || !options.contains(selected) { hasAmbiguousGroup = true }
+        }
+      }
+      // 3-color DFS cycle detection across elarniGroups before reporting ambiguity.
+      var state: [String: Int] = [:] // 0 unvisited, 1 visiting, 2 visited
+      func hasCycle(_ node: String) -> Bool {
+        state[node] = 1
+        for option in optionsByGroup[node] ?? [] where groupNames.contains(option) {
+          if state[option] == 1 { return true }
+          if state[option, default: 0] == 0 && hasCycle(option) { return true }
+        }
+        state[node] = 2
+        return false
+      }
+      for name in groupNames where state[name, default: 0] == 0 {
+        if hasCycle(name) { return .cycle }
+      }
+      if hasAutomaticDisabled { return .unsupported(reason: "automaticGroupDisabled") }
+      if hasAmbiguousGroup { return .ambiguous }
+    }
+
+    let first: [String: Any]
+    let allOutbounds: [[String: Any]]?
+    if outbound["outbounds"] != nil {
+      guard let outbounds = outbound["outbounds"] as? [[String: Any]], let head = outbounds.first else {
+        return .ambiguous
+      }
+      first = head
+      allOutbounds = outbounds
+    } else {
+      first = outbound
+      allOutbounds = nil
+    }
+
+    let proto = (first["protocol"] as? String ?? "").lowercased()
+    let nonClient: Set<String> = ["freedom", "blackhole", "dns", "loopback"]
+    let supportedClients: Set<String> = [
+      "vless", "vmess", "trojan", "shadowsocks", "socks", "http",
+      "wireguard", "amneziawg", "hysteria", "shadowquic",
+    ]
+    if nonClient.contains(proto) { return .ambiguous }
+    guard supportedClients.contains(proto) else { return .unsupported(reason: "protocol") }
+    if proto == "hysteria" {
+      let version = ((first["settings"] as? [String: Any])?["version"] as? NSNumber)?.intValue
+      if version != 2 { return .unsupported(reason: "protocol") }
+    }
+
+    // Check chained dependencies before multi-server ambiguity (compiler.rs:3362).
+    if SubscriptionStore.outboundDialsThrough(outbound) { return .chained }
+    if let proxyTag = (first["proxySettings"] as? [String: Any])?["tag"] as? String, !proxyTag.isEmpty {
+      return .chained
+    }
+
+    // Multi-server ambiguity (`chooses_among_servers` in profile.rs:501).
+    if let outbounds = allOutbounds, outbounds.count > 1 {
+      let otherClientTags: Set<String> = Set(outbounds.dropFirst().compactMap { entry in
+        guard let p = (entry["protocol"] as? String)?.lowercased(), supportedClients.contains(p),
+              let tag = entry["tag"] as? String, !tag.isEmpty else { return nil }
+        return tag
+      })
+      let rules = (outbound["routing"] as? [String: Any])?["rules"] as? [[String: Any]] ?? []
+      let chooses = rules.contains { rule in
+        if let balancer = rule["balancerTag"] as? String, !balancer.isEmpty { return true }
+        if let tag = rule["outboundTag"] as? String, otherClientTags.contains(tag) { return true }
+        return false
+      }
+      if chooses { return .ambiguous }
+    }
+    return .eligible
+  }
+
+  /// Classifies a catalog server reference from live store state (including hidden, missing, chained, ambiguous, cycle, unsupported).
+  func classifyServerEligibility(_ ref: PolicyServerRef) -> PolicyServerEligibility {
+    guard let store else { return .missing }
+    let snap = store.snapshot()
+    let rawSubs = snap["subscriptions"] as? [[String: Any]] ?? []
+    guard let subRaw = rawSubs.first(where: { $0["id"] as? String == ref.subscriptionId }) else { return .missing }
+    let sub = ServerSubscription(raw: subRaw)
+    if sub.hiddenNodes.contains(where: { $0.id == ref.nodeId }) { return .hidden }
+    guard let node = sub.nodes.first(where: { $0.id == ref.nodeId }) else { return .missing }
+    if node.format == "telegram" { return .unsupported(reason: "telegram") }
+    guard let outbound = try? store.outbound(nodeID: node.id) else {
+      return .unsupported(reason: "unreadable")
+    }
+    return Self.classifyServerOutbound(
+      outbound,
+      format: node.format,
+      groupImportVersion: store.trustedPolicyGroupImportVersion
+    )
+  }
+
+  /// Captures ONE atomic catalog snapshot at a single `coordinatedRevision` for opening or reloading any policy editor,
+  /// raw JSON editor, shared group editor, or repair sheet.
+  func policyEditingSnapshot() -> PolicyEditingSnapshot {
+    guard let store else {
+      return PolicyEditingSnapshot(
+        revision: 0, subscriptions: [], profiles: [], assignments: [:], policyGroups: [],
+        profilePolicies: [:], pendingIdentityItems: [], unavailableRules: [],
+        repairSummary: RoutingStore.PolicyRepairSummary(
+          pendingIdentityChanges: 0, pendingIdentityChangeDetails: [], unavailableRules: 0, blockedGroups: 0, emptyGroups: 0
+        ),
+        serverChoices: [], policyGroupsEnabled: policyGroupsEnabled
+      )
+    }
+    let rev = store.coordinatedRevision
+    let subSnap = store.snapshot()
+    let subs = (subSnap["subscriptions"] as? [[String: Any]] ?? []).map(ServerSubscription.init(raw:))
+    let routeSnap = store.routing.snapshot()
+    let profiles = (routeSnap["profiles"] as? [[String: Any]] ?? []).map(RoutingProfile.init(raw:))
+    let assign = routeSnap["assignments"] as? [String: String] ?? [:]
+    let groups = store.routing.policyGroupsSnapshot()
+    var policiesByID: [String: RoutingPolicyDocument] = [:]
+    for profile in profiles {
+      if let pol = store.routing.profilePolicy(id: profile.id) { policiesByID[profile.id] = pol }
+    }
+    let summary = store.routing.policyRepairSummary()
+    let groupCap = store.trustedPolicyGroupImportVersion
+
+    // Build server choices with duplicate-name detection across all subscriptions.
+    var nameCounts: [String: Int] = [:]
+    for sub in subs {
+      for node in sub.nodes {
+        nameCounts[ServerLocation.displayName(for: node), default: 0] += 1
+      }
+    }
+    var choices: [PolicyServerChoice] = []
+    for sub in subs {
+      for node in sub.nodes {
+        let ref = PolicyServerRef(subscriptionId: sub.id, nodeId: node.id)
+        let eligibility: PolicyServerEligibility
+        if node.format == "telegram" {
+          eligibility = .unsupported(reason: "telegram")
+        } else if let outbound = try? store.outbound(nodeID: node.id) {
+          eligibility = Self.classifyServerOutbound(outbound, format: node.format, groupImportVersion: groupCap)
+        } else {
+          eligibility = .unsupported(reason: "unreadable")
+        }
+        let display = ServerLocation.displayName(for: node)
+        choices.append(PolicyServerChoice(
+          ref: ref,
+          name: display,
+          subscriptionName: sub.name,
+          protocolName: node.protocolName,
+          transport: node.transport,
+          security: node.security,
+          location: ServerLocation.of(node),
+          eligibility: eligibility,
+          isDuplicateName: (nameCounts[display] ?? 0) > 1
+        ))
+      }
+    }
+
+    // Parse pending identity changes from the same revision.
+    var pendingItems: [PolicyPendingIdentityItem] = []
+    for (idx, raw) in summary.pendingIdentityChangeDetails.enumerated() {
+      guard let rawLoc = raw["locator"],
+            let locator = try? RoutingDomainDecoder.decodeJSONObject(PolicyBindingLocator.self, from: rawLoc),
+            let rawCand = raw["candidateServer"],
+            let candidate = try? RoutingDomainDecoder.decodeJSONObject(PolicyServerRef.self, from: rawCand),
+            let digest = raw["candidateIdentityDigest"] as? String else { continue }
+      let evidenceLabel = (raw["evidence"] as? [String: Any])?["label"] as? String ?? String(localized: "Previous server")
+      let candidateLabel = (raw["candidateLabel"] as? String)
+        ?? choices.first(where: { $0.ref == candidate })?.disambiguatedName
+        ?? String(localized: "Server")
+      let detected = (raw["detectedRevision"] as? NSNumber)?.uint64Value ?? rev
+      let reason = raw["reason"] as? String ?? "identityChanged"
+      pendingItems.append(PolicyPendingIdentityItem(
+        id: "\(idx)-\(digest.prefix(12))",
+        expectedRevision: rev,
+        locator: locator,
+        previousLabel: evidenceLabel,
+        candidateServer: candidate,
+        candidateIdentityDigest: digest,
+        candidateLabel: candidateLabel,
+        reason: reason,
+        detectedRevision: detected
+      ))
+    }
+
+    // Collect unavailable custom/managed rules across profiles.
+    var unavailableItems: [PolicyUnavailableRuleItem] = []
+    let pendingLocators = Set(pendingItems.map(\.locator))
+    for profile in profiles {
+      guard let pol = policiesByID[profile.id] else { continue }
+      let sources = profile.managedSources
+      for rule in pol.rules {
+        switch rule {
+        case .custom(let rid, let domains, let ips, .unavailable(let reason)):
+          if pendingLocators.contains(.customRule(profileId: profile.id, ruleId: rid)) { continue }
+          let summaryText = RoutingWords.join(domains + ips)
+          unavailableItems.append(PolicyUnavailableRuleItem(
+            id: "custom:\(profile.id):\(rid)",
+            profileID: profile.id,
+            profileName: profile.name,
+            ruleKind: "custom",
+            ruleID: rid,
+            summary: summaryText.isEmpty ? String(localized: "Custom rule") : summaryText,
+            reason: reason
+          ))
+        case .managed(let sid, .unavailable(let reason)):
+          if pendingLocators.contains(.managedRule(profileId: profile.id, sourceId: sid)) { continue }
+          let url = sources.first { $0["id"] as? String == sid }?["url"] as? String ?? sid
+          unavailableItems.append(PolicyUnavailableRuleItem(
+            id: "managed:\(profile.id):\(sid)",
+            profileID: profile.id,
+            profileName: profile.name,
+            ruleKind: "managed",
+            ruleID: sid,
+            summary: RoutingWords.managedList(url),
+            reason: reason
+          ))
+        default:
+          break
+        }
+      }
+    }
+
+    return PolicyEditingSnapshot(
+      revision: rev,
+      subscriptions: subs,
+      profiles: profiles,
+      assignments: assign,
+      policyGroups: groups,
+      profilePolicies: policiesByID,
+      pendingIdentityItems: pendingItems,
+      unavailableRules: unavailableItems,
+      repairSummary: summary,
+      serverChoices: choices,
+      policyGroupsEnabled: store.trustedPolicyGroupsEnabled
+    )
+  }
+
+  /// Evaluates a routing draft's policy against iOS admission budgets (unique servers, reachable groups,
+  /// members per group, rule count, and effective route model bytes) before saving.
+  func evaluateDraftPolicyBudget(
+    profileID: String?,
+    profileObject: [String: Any],
+    policy: RoutingPolicyDocument,
+    groups: [PolicyGroup]? = nil
+  ) -> PolicyBudgetSummary {
+    let allGroups = groups ?? policyGroups()
+    let groupsByID = Dictionary(uniqueKeysWithValues: allGroups.map { ($0.id, $0) })
+    let managedLists = profileID.flatMap { try? store?.routing.managedListStates(profileID: $0) } ?? [:]
+
+    var directServers: [PolicyServerRef] = []
+    var seenGroupIDs: Set<String> = []
+    var reachableGroups: [PolicyGroup] = []
+    for rule in policy.rules {
+      let target: PolicyTarget?
+      switch rule {
+      case .builtin: target = nil
+      case .custom(_, _, _, let t): target = t
+      case .managed(let sid, let t):
+        if let state = managedLists[sid],
+           state["state"] as? String == "ready",
+           (state["domains"] as? [Any])?.isEmpty == true {
+          continue
+        }
+        target = t
+      }
+      guard let target else { continue }
+      switch target {
+      case .server(let ref): directServers.append(ref)
+      case .group(let gid):
+        if seenGroupIDs.insert(gid).inserted, let g = groupsByID[gid] { reachableGroups.append(g) }
+      default: break
+      }
+    }
+    var uniqueRefs = Set(directServers)
+    var maxMembers = 0
+    for g in reachableGroups {
+      maxMembers = max(maxMembers, g.members.count)
+      for m in g.members { uniqueRefs.insert(m.server) }
+    }
+    let ruleCount = policy.rules.count
+    let profileBytes = (try? JSONSerialization.data(withJSONObject: profileObject, options: [.sortedKeys]).count) ?? 0
+    let policyBytes = (try? JSONEncoder().encode(policy).count) ?? 0
+    let estimatedBytes = profileBytes + policyBytes
+
+    var exceeded: (String, UInt64, UInt64)?
+    if ruleCount > PolicyBudgetSummary.maxRules {
+      exceeded = ("policyRules", UInt64(ruleCount), UInt64(PolicyBudgetSummary.maxRules))
+    } else if reachableGroups.count > PolicyBudgetSummary.maxReachableGroups {
+      exceeded = ("reachablePolicyGroups", UInt64(reachableGroups.count), UInt64(PolicyBudgetSummary.maxReachableGroups))
+    } else if maxMembers > PolicyBudgetSummary.maxMembersPerGroup {
+      exceeded = ("membersPerReachableGroup", UInt64(maxMembers), UInt64(PolicyBudgetSummary.maxMembersPerGroup))
+    } else if uniqueRefs.count > PolicyBudgetSummary.maxUniqueServers {
+      exceeded = ("additionalUniquePolicyServers", UInt64(uniqueRefs.count), UInt64(PolicyBudgetSummary.maxUniqueServers))
+    } else if estimatedBytes > PolicyBudgetSummary.maxRouteModelBytes {
+      exceeded = ("effectiveRouteModelBytes", UInt64(estimatedBytes), UInt64(PolicyBudgetSummary.maxRouteModelBytes))
+    } else if let store {
+      let sortedDirect = Array(Set(directServers)).sorted { ($0.subscriptionId, $0.nodeId) < ($1.subscriptionId, $1.nodeId) }
+      let sortedAll = Array(uniqueRefs).sorted { ($0.subscriptionId, $0.nodeId) < ($1.subscriptionId, $1.nodeId) }
+      let payload: [String: Any] = [
+        "policyVersion": 1,
+        "deviceClass": TunnelPolicyBudget.ios.budgetClass,
+        "policyActive": true,
+        "directPolicyServers": sortedDirect.map { ["subscriptionId": $0.subscriptionId, "nodeId": $0.nodeId] },
+        "reachableGroups": reachableGroups.map { group in
+          [
+            "groupId": group.id,
+            "members": group.members.map { ["subscriptionId": $0.server.subscriptionId, "nodeId": $0.server.nodeId] },
+          ] as [String: Any]
+        },
+        "policyServers": sortedAll.map { ["server": ["subscriptionId": $0.subscriptionId, "nodeId": $0.nodeId]] },
+        "effectiveRouteModel": ["payload": ["kind": "measuredBytes", "bytes": UInt64(estimatedBytes)]],
+      ]
+      if let reply = try? store.evaluatePolicyBudget(payload),
+         reply["admitted"] as? Bool == false {
+        let rejected = reply["rejected"] as? [String: Any]
+        exceeded = (
+          rejected?["dimension"] as? String ?? "policyBudget",
+          (rejected?["actual"] as? NSNumber)?.uint64Value ?? 0,
+          (rejected?["allowed"] as? NSNumber)?.uint64Value ?? 0
+        )
+      }
+    }
+
+    return PolicyBudgetSummary(
+      uniqueServers: uniqueRefs.count,
+      reachableGroups: reachableGroups.count,
+      maxMembersInReachableGroup: maxMembers,
+      ruleCount: ruleCount,
+      estimatedRouteModelBytes: estimatedBytes,
+      exceededDimension: exceeded?.0,
+      actualValue: exceeded?.1,
+      allowedValue: exceeded?.2
+    )
+  }
+
+  private func validatePolicyTargetEligible(
+    _ target: PolicyTarget,
+    groupsByID: [String: PolicyGroup],
+    allowExistingUnavailable: Bool = false
+  ) throws {
+    switch target {
+    case .server(let ref):
+      let eligibility = classifyServerEligibility(ref)
+      guard eligibility.isEligible else { throw RoutingStoreError.policy(eligibility.domainError) }
+    case .group(let gid):
+      guard let group = groupsByID[gid] else {
+        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_reference_missing"))
+      }
+      if !allowExistingUnavailable {
+        guard !group.members.isEmpty else {
+          throw RoutingStoreError.policy(PolicyDomainError(code: "policy_group_empty"))
+        }
+      }
+    case .unavailable:
+      if !allowExistingUnavailable {
+        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid", reason: "unavailableTargetNotAllowed"))
+      }
+    case .block, .direct, .proxy:
+      break
+    }
+  }
+
+  private func validatePolicyTargetsEligible(
+    _ policy: RoutingPolicyDocument,
+    groups: [PolicyGroup],
+    existingPolicy: RoutingPolicyDocument? = nil
+  ) throws {
+    guard policy.rules.count <= RoutingDraft.maxPolicyRules else {
+      throw RoutingStoreError.policy(PolicyDomainError(
+        code: "policy_budget_exceeded", reason: "policyBudgetExceeded",
+        dimension: "policyRules", actual: UInt64(policy.rules.count), allowed: UInt64(RoutingDraft.maxPolicyRules)
+      ))
+    }
+    let groupsByID = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
+    var existingTargets: [String: PolicyTarget] = [:]
+    if let existingPolicy {
+      for rule in existingPolicy.rules {
+        switch rule {
+        case .custom(let id, _, _, let t): existingTargets["c:\(id)"] = t
+        case .managed(let id, let t): existingTargets["m:\(id)"] = t
+        case .builtin: break
+        }
+      }
+    }
+    for rule in policy.rules {
+      let key: String?
+      let target: PolicyTarget?
+      switch rule {
+      case .builtin: key = nil; target = nil
+      case .custom(let id, _, _, let t): key = "c:\(id)"; target = t
+      case .managed(let id, let t): key = "m:\(id)"; target = t
+      }
+      guard let target else { continue }
+      let preservedExisting = key.flatMap { existingTargets[$0] } == target
+      try validatePolicyTargetEligible(target, groupsByID: groupsByID, allowExistingUnavailable: preservedExisting)
+    }
+  }
+
+  /// Saves a new or existing routing profile and optional local policy with strict `expectedRevision` checks,
+  /// eligibility verification, budget preflight, and untouched legacy v1 preservation when `policy == nil`.
+  @discardableResult
+  func saveRoutingProfile(
+    profileID: String?,
+    content: String,
+    policy: RoutingPolicyDocument?,
+    expectedRevision: UInt64,
+    discardRemovedPolicyRules: Bool = false
+  ) async throws -> String {
+    let store = try catalog()
+    guard store.coordinatedRevision == expectedRevision else {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
+    }
+    let groups = store.routing.policyGroupsSnapshot()
+    let parsedObj = (try? JSONSerialization.jsonObject(with: Data(content.utf8)) as? [String: Any]) ?? [:]
+    let existingPolicyForProfile = profileID.flatMap { store.routing.profilePolicy(id: $0) }
+    if let policy {
+      try validatePolicyTargetsEligible(policy, groups: groups, existingPolicy: existingPolicyForProfile)
+      let budget = evaluateDraftPolicyBudget(profileID: profileID, profileObject: parsedObj, policy: policy, groups: groups)
+      if !budget.isWithinBudget {
+        throw RoutingStoreError.policy(PolicyDomainError(
+          code: "policy_budget_exceeded",
+          reason: "policyBudgetExceeded",
+          dimension: budget.exceededDimension,
+          actual: budget.actualValue,
+          allowed: budget.allowedValue
+        ))
+      }
+    }
+
+    if let profileID {
+      let existingJSON = try store.routing.profileWorkingJSON(id: profileID)
+      let existingObj = (try? JSONSerialization.jsonObject(with: Data(existingJSON.utf8)) as? [String: Any]) ?? [:]
+      let existingPolicy = existingPolicyForProfile
+      let existingNormalized = RoutingDraft(object: existingObj).composed()
+      let candidateNormalized = RoutingDraft(object: parsedObj).composed()
+      let jsonChanged = !RoutingChanges.same(existingObj, parsedObj) && !RoutingChanges.same(existingNormalized, candidateNormalized)
+      let policyChanged = policy != existingPolicy
+      if !jsonChanged && !policyChanged { return profileID }
+
+      // Pure legacy update stays strictly on v1 storage.
+      if policy == nil && existingPolicy == nil {
+        try await editRouting { routing in
+          guard store.coordinatedRevision == expectedRevision else {
+            throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
+          }
+          _ = try routing.update(id: profileID, content: content, discardRemovedPolicyRules: discardRemovedPolicyRules)
+        }
+        reload()
+        return profileID
+      }
+
+      // Target-only / policy-only update leaves working JSON untouched except synchronized fields.
+      if !jsonChanged && policyChanged {
+        _ = try store.updateRoutingPolicy(profileID: profileID, policy: policy, expectedRevision: expectedRevision)
+        reload()
+        return profileID
+      }
+
+      // Combined portable JSON + policy update: validate BOTH in staging before touching disk.
+      let allowDiscard = discardRemovedPolicyRules || policyChanged
+      let stageBefore = try store.routing.beginStaging()
+      do {
+        _ = try store.routing.update(id: profileID, content: content, discardRemovedPolicyRules: allowDiscard)
+        if let policy {
+          let validated = try store.validatePolicyDraft(profileID: profileID, policy: policy, groups: groups, validationMode: "userEdit")
+          let managed = try store.routing.managedListStates(profileID: profileID)
+          let measuredBytes = try store.routing.effectiveRouteModelBytes(profileID: profileID, policy: policy, managedLists: managed, overview: validated)
+          if measuredBytes > UInt64(PolicyBudgetSummary.maxRouteModelBytes) {
+            throw RoutingStoreError.policy(PolicyDomainError(
+              code: "policy_budget_exceeded", reason: "policyBudgetExceeded",
+              dimension: "effectiveRouteModelBytes", actual: measuredBytes, allowed: UInt64(PolicyBudgetSummary.maxRouteModelBytes)
+            ))
+          }
+        }
+        try store.validateNodes()
+        try store.routing.endStaging(stageBefore)
+      } catch {
+        try? store.routing.endStaging(stageBefore)
+        throw error
+      }
+
+      let checkpointBefore = try store.routing.checkpoint()
+      try await editRouting { routing in
+        guard store.coordinatedRevision == expectedRevision else {
+          throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
+        }
+        _ = try routing.update(id: profileID, content: content, discardRemovedPolicyRules: allowDiscard)
+      }
+      if policy != store.routing.profilePolicy(id: profileID) {
+        do {
+          _ = try store.updateRoutingPolicy(profileID: profileID, policy: policy, expectedRevision: store.coordinatedRevision)
+        } catch {
+          try? store.routing.restore(checkpointBefore)
+          reload()
+          throw error
+        }
+      }
+      reload()
+      return profileID
+    } else {
+      // Creating a brand-new profile: pre-validate with policy in staging before committing.
+      if let policy {
+        let stageBefore = try store.routing.beginStaging()
+        do {
+          let stagedID = try store.routing.create(content)
+          let validated = try store.validatePolicyDraft(profileID: stagedID, policy: policy, groups: groups, validationMode: "userEdit")
+          let managed = try store.routing.managedListStates(profileID: stagedID)
+          let measuredBytes = try store.routing.effectiveRouteModelBytes(profileID: stagedID, policy: policy, managedLists: managed, overview: validated)
+          if measuredBytes > UInt64(PolicyBudgetSummary.maxRouteModelBytes) {
+            throw RoutingStoreError.policy(PolicyDomainError(
+              code: "policy_budget_exceeded", reason: "policyBudgetExceeded",
+              dimension: "effectiveRouteModelBytes", actual: measuredBytes, allowed: UInt64(PolicyBudgetSummary.maxRouteModelBytes)
+            ))
+          }
+          try store.validateNodes()
+          try store.routing.endStaging(stageBefore)
+        } catch {
+          try? store.routing.endStaging(stageBefore)
+          throw error
+        }
+      }
+      var createdID = ""
+      try await editRouting { routing in
+        guard store.coordinatedRevision == expectedRevision else {
+          throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
+        }
+        createdID = try routing.create(content)
+      }
+      if let policy {
+        do {
+          _ = try store.updateRoutingPolicy(profileID: createdID, policy: policy, expectedRevision: store.coordinatedRevision)
+        } catch {
+          try? await editRouting { _ = try $0.delete(id: createdID) }
+          reload()
+          throw error
+        }
+      }
+      reload()
+      return createdID
+    }
+  }
+
+  /// Saves raw portable JSON from `RoutingJSONEditor` at `expectedRevision`, reconciling local policy bindings
+  /// via `RoutingStore.update` (throwing `policy_reference_missing` / `managedSourceRemoved` unless approved).
+  func saveRoutingProfileJSON(
+    profileID: String,
+    content: String,
+    expectedRevision: UInt64,
+    discardRemovedPolicyRules: Bool = false
+  ) async throws {
+    let store = try catalog()
+    guard store.coordinatedRevision == expectedRevision else {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
+    }
+    try await editRouting { routing in
+      guard store.coordinatedRevision == expectedRevision else {
+        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
+      }
+      _ = try routing.update(id: profileID, content: content, discardRemovedPolicyRules: discardRemovedPolicyRules)
+    }
+    reload()
+  }
+
+  /// Validates a `PolicyGroupDraft` (cap 16, member cap 4, non-empty, eligibility) and saves it at `expectedRevision`.
+  func saveEditedPolicyGroup(_ draft: PolicyGroupDraft, expectedRevision: UInt64) throws {
+    let store = try catalog()
+    guard store.coordinatedRevision == expectedRevision else {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
+    }
+    let validated = try draft.validate(
+      existingGroupCount: store.routing.policyGroupsSnapshot().count,
+      eligibility: classifyServerEligibility
+    )
+    try savePolicyGroup(validated, expectedRevision: expectedRevision)
+  }
+
+  /// Aggregates `routingPolicyImpact` across one or more catalog mutations at ONE single snapshot revision.
+  func previewPolicyImpact(mutations: [PolicyCatalogMutation]) throws -> PolicyImpactPreview {
+    let store = try catalog()
+    let rev = store.coordinatedRevision
+    let routeSnap = store.routing.snapshot()
+    let profiles = (routeSnap["profiles"] as? [[String: Any]] ?? []).map(RoutingProfile.init(raw:))
+    let profileByID = Dictionary(uniqueKeysWithValues: profiles.map { ($0.id, $0) })
+    let groupByID = Dictionary(uniqueKeysWithValues: store.routing.policyGroupsSnapshot().map { ($0.id, $0) })
+
+    var hasImpact = false
+    var requiresResolution = false
+    var blockingError: String?
+    var rules: [PolicyImpactPreview.AffectedRuleItem] = []
+    var seenRuleKeys: Set<String> = []
+    var groupsByID: [String: PolicyImpactPreview.AffectedGroupItem] = [:]
+    var assignmentKeys: Set<String> = []
+
+    for mutation in mutations {
+      let report = try store.policyImpact(mutation: mutation)
+      if report["hasImpact"] as? Bool == true { hasImpact = true }
+      if report["requiresResolution"] as? Bool == true { requiresResolution = true }
+      if blockingError == nil, let code = report["blockingError"] as? String, !code.isEmpty { blockingError = code }
+
+      for entry in report["affectedProfiles"] as? [[String: Any]] ?? [] {
+        guard let pid = entry["profileId"] as? String else { continue }
+        let name = profileByID[pid]?.name ?? pid
+        let enabled = entry["enabled"] as? Bool ?? true
+        for rule in entry["affectedRules"] as? [[String: Any]] ?? [] {
+          let kind = rule["ruleKind"] as? String ?? "custom"
+          let rid = rule["ruleId"] as? String
+          let sid = rule["sourceId"] as? String
+          let key = "\(pid):\(kind):\(rid ?? sid ?? "\(rule["position"] ?? 0)")"
+          guard seenRuleKeys.insert(key).inserted else { continue }
+          rules.append(PolicyImpactPreview.AffectedRuleItem(
+            id: key,
+            profileID: pid,
+            profileName: name,
+            profileEnabled: enabled,
+            ruleKind: kind,
+            ruleID: rid,
+            sourceID: sid,
+            referenceKind: rule["referenceKind"] as? String ?? "",
+            consequence: rule["consequence"] as? String ?? "",
+            requiresDecision: rule["requiresDecision"] as? Bool ?? false
+          ))
+        }
+      }
+
+      for entry in report["affectedGroups"] as? [[String: Any]] ?? [] {
+        guard let gid = entry["groupId"] as? String else { continue }
+        let groupName = groupByID[gid]?.name ?? gid
+        let strategy = (entry["strategy"] as? String).flatMap(PolicyGroupStrategy.init(rawValue:))
+          ?? groupByID[gid]?.strategy ?? .select
+        let affectedCount = (entry["affectedMemberIds"] as? [Any])?.count ?? 0
+        let remaining = entry["remainingMemberCount"] as? Int ?? 0
+        let selectedAffected = entry["selectedMemberAffected"] as? Bool ?? false
+        let wouldEmpty = entry["wouldEmptyGroup"] as? Bool ?? false
+        let wouldBlock = entry["wouldBlockGroup"] as? Bool ?? false
+        let consequence = entry["consequence"] as? String ?? ""
+        if let prev = groupsByID[gid] {
+          let totalAffected = min(groupByID[gid]?.members.count ?? (prev.affectedMemberCount + affectedCount),
+                                  prev.affectedMemberCount + affectedCount)
+          let totalRem = max(0, (groupByID[gid]?.members.count ?? 0) - totalAffected)
+          groupsByID[gid] = PolicyImpactPreview.AffectedGroupItem(
+            id: gid,
+            groupName: groupName,
+            strategy: strategy,
+            affectedMemberCount: totalAffected,
+            remainingMemberCount: totalRem,
+            selectedMemberAffected: prev.selectedMemberAffected || selectedAffected,
+            wouldEmptyGroup: totalRem == 0,
+            wouldBlockGroup: prev.wouldBlockGroup || wouldBlock || totalRem == 0,
+            consequence: totalRem == 0 ? "becomesEmptyBlocked" : (prev.selectedMemberAffected || selectedAffected ? "selectedMemberLostBlocked" : consequence)
+          )
+        } else {
+          groupsByID[gid] = PolicyImpactPreview.AffectedGroupItem(
+            id: gid,
+            groupName: groupName,
+            strategy: strategy,
+            affectedMemberCount: affectedCount,
+            remainingMemberCount: remaining,
+            selectedMemberAffected: selectedAffected,
+            wouldEmptyGroup: wouldEmpty,
+            wouldBlockGroup: wouldBlock,
+            consequence: consequence
+          )
+        }
+      }
+
+      for assign in report["affectedAssignments"] as? [[String: Any]] ?? [] {
+        let sid = assign["subscriptionId"] as? String ?? ""
+        let pid = assign["profileId"] as? String ?? ""
+        assignmentKeys.insert("\(sid):\(pid)")
+      }
+    }
+
+    return PolicyImpactPreview(
+      revision: rev,
+      hasImpact: hasImpact || !rules.isEmpty || !groupsByID.isEmpty,
+      requiresResolution: requiresResolution,
+      blockingError: blockingError,
+      affectedRules: rules,
+      affectedGroups: Array(groupsByID.values).sorted { $0.groupName.localizedStandardCompare($1.groupName) == .orderedAscending },
+      affectedAssignmentCount: assignmentKeys.count
+    )
+  }
+
+  /// Deletes a shared policy group at `expectedRevision`, first applying `resolution` across all referencing profiles
+  /// atomically (validated beforehand) when the group is in use.
+  func deletePolicyGroupWithResolution(
+    id: String,
+    expectedRevision: UInt64,
+    resolution: PolicyDeleteResolution?
+  ) throws {
+    let store = try catalog()
+    guard store.coordinatedRevision == expectedRevision else {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
+    }
+    let routeSnap = store.routing.snapshot()
+    let profiles = (routeSnap["profiles"] as? [[String: Any]] ?? []).map(RoutingProfile.init(raw:))
+    let referencing = profiles.compactMap { profile -> (String, RoutingPolicyDocument)? in
+      guard let pol = store.routing.profilePolicy(id: profile.id), pol.referencedGroupIDs.contains(id) else { return nil }
+      return (profile.id, pol)
+    }
+    guard !referencing.isEmpty else {
+      try deletePolicyGroup(id: id, expectedRevision: expectedRevision)
+      return
+    }
+    guard let resolution else {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_group_in_use", reason: "groupReferencedByProfile"))
+    }
+    let replacement: PolicyTarget
+    switch resolution {
+    case .block: replacement = .block
+    case .replaceWithServer(let ref): replacement = .server(ref)
+    case .replaceWithTarget(let target): replacement = target
+    }
+    if case .group(let targetGID) = replacement, targetGID == id {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid", reason: "cannotReplaceWithDeletedGroup"))
+    }
+    let remainingGroups = store.routing.policyGroupsSnapshot().filter { $0.id != id }
+    var rewritten: [(String, RoutingPolicyDocument)] = []
+    for (pid, pol) in referencing {
+      var updated = pol
+      updated.rules = pol.rules.map { rule in
+        switch rule {
+        case .custom(let rid, let d, let ips, .group(let gid)) where gid == id:
+          return .custom(id: rid, domains: d, ips: ips, target: replacement)
+        case .managed(let sid, .group(let gid)) where gid == id:
+          return .managed(sourceId: sid, target: replacement)
+        default:
+          return rule
+        }
+      }
+      try validatePolicyTargetsEligible(updated, groups: remainingGroups, existingPolicy: pol)
+      let workingObj = (try? JSONSerialization.jsonObject(with: Data((try store.routing.profileWorkingJSON(id: pid)).utf8)) as? [String: Any]) ?? [:]
+      let budget = evaluateDraftPolicyBudget(profileID: pid, profileObject: workingObj, policy: updated, groups: remainingGroups)
+      if !budget.isWithinBudget {
+        throw RoutingStoreError.policy(PolicyDomainError(
+          code: "policy_budget_exceeded", reason: "policyBudgetExceeded",
+          dimension: budget.exceededDimension, actual: budget.actualValue, allowed: budget.allowedValue
+        ))
+      }
+      let validationGroups = remainingGroups.filter { !$0.members.isEmpty || updated.referencedGroupIDs.contains($0.id) }
+      _ = try store.validatePolicyDraft(profileID: pid, policy: updated, groups: validationGroups, validationMode: "trustedRepair")
+      rewritten.append((pid, updated))
+    }
+    for (pid, updated) in rewritten {
+      _ = try store.updateRoutingPolicy(profileID: pid, policy: updated, expectedRevision: store.coordinatedRevision, validationMode: "trustedRepair")
+    }
+    _ = try store.deletePolicyGroup(id: id, expectedRevision: store.coordinatedRevision)
+    reload()
+  }
+
+  private func applyServerDeletionResolution(
+    removedServerRefs: Set<PolicyServerRef>,
+    removedSubscriptionID: String?,
+    resolution: PolicyDeleteResolution,
+    store: SubscriptionStore
+  ) throws {
+    let groups = store.routing.policyGroupsSnapshot()
+    let routeSnap = store.routing.snapshot()
+    let profiles = (routeSnap["profiles"] as? [[String: Any]] ?? []).map(RoutingProfile.init(raw:))
+    let matchesRemoved: (PolicyServerRef) -> Bool = { ref in
+      removedServerRefs.contains(ref) || (removedSubscriptionID != nil && ref.subscriptionId == removedSubscriptionID)
+    }
+
+    switch resolution {
+    case .block:
+      // Rewrite directly-affected profile rules to explicit Block; group membership removal is handled
+      // atomically by `store.delete` / `store.deleteNodes` reconciliation (including empty/blocked repair states).
+      var rewrittenProfiles: [(String, RoutingPolicyDocument)] = []
+      for profile in profiles where removedSubscriptionID == nil || profile.owner != removedSubscriptionID {
+        guard let pol = store.routing.profilePolicy(id: profile.id) else { continue }
+        var changed = false
+        var updated = pol
+        updated.rules = pol.rules.map { rule in
+          switch rule {
+          case .custom(let rid, let d, let ips, .server(let ref)) where matchesRemoved(ref):
+            changed = true
+            return .custom(id: rid, domains: d, ips: ips, target: .block)
+          case .managed(let sid, .server(let ref)) where matchesRemoved(ref):
+            changed = true
+            return .managed(sourceId: sid, target: .block)
+          default:
+            return rule
+          }
+        }
+        if changed {
+          let validationGroups = groups.filter { !$0.members.isEmpty || updated.referencedGroupIDs.contains($0.id) }
+          _ = try store.validatePolicyDraft(profileID: profile.id, policy: updated, groups: validationGroups, validationMode: "trustedRepair")
+          rewrittenProfiles.append((profile.id, updated))
+        }
+      }
+      for (pid, updated) in rewrittenProfiles {
+        _ = try store.updateRoutingPolicy(profileID: pid, policy: updated, expectedRevision: store.coordinatedRevision, validationMode: "trustedRepair")
+      }
+
+    case .replaceWithServer(let replacement), .replaceWithTarget(.server(let replacement)):
+      guard !matchesRemoved(replacement) else {
+        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid", reason: "replacementBeingDeleted"))
+      }
+      let eligibility = classifyServerEligibility(replacement)
+      guard eligibility.isEligible else { throw RoutingStoreError.policy(eligibility.domainError) }
+
+      // Rewrite affected shared groups first (deduplicating if replacement is already a member).
+      var rewrittenGroups: [PolicyGroup] = []
+      var candidateGroups = groups
+      for idx in candidateGroups.indices {
+        let group = candidateGroups[idx]
+        guard group.members.contains(where: { matchesRemoved($0.server) }) else { continue }
+        var nextMembers: [PolicyGroupMember] = []
+        var existingReplacementMemberID: String? = group.members.first(where: { $0.server == replacement })?.id
+        var nextSelected = group.selectedMemberId
+        for member in group.members {
+          if matchesRemoved(member.server) {
+            if let existingID = existingReplacementMemberID {
+              if nextSelected == member.id { nextSelected = existingID }
+            } else {
+              let replaced = PolicyGroupMember(id: member.id, server: replacement)
+              nextMembers.append(replaced)
+              existingReplacementMemberID = replaced.id
+            }
+          } else {
+            nextMembers.append(member)
+          }
+        }
+        var updated = group
+        updated.members = nextMembers
+        if updated.strategy == .select {
+          if let sel = nextSelected, nextMembers.contains(where: { $0.id == sel }) {
+            updated.selectedMemberId = sel
+            updated.blockedReason = nil
+          } else {
+            updated.selectedMemberId = nextMembers.first?.id
+            updated.blockedReason = updated.selectedMemberId == nil ? .missing : nil
+          }
+        } else {
+          updated.selectedMemberId = nil
+          updated.blockedReason = nextMembers.isEmpty ? .missing : nil
+        }
+        candidateGroups[idx] = updated
+        rewrittenGroups.append(updated)
+      }
+
+      // Rewrite directly-affected surviving profiles.
+      var rewrittenProfiles: [(String, RoutingPolicyDocument)] = []
+      for profile in profiles where removedSubscriptionID == nil || profile.owner != removedSubscriptionID {
+        guard let pol = store.routing.profilePolicy(id: profile.id) else { continue }
+        var changed = false
+        var updated = pol
+        updated.rules = pol.rules.map { rule in
+          switch rule {
+          case .custom(let rid, let d, let ips, .server(let ref)) where matchesRemoved(ref):
+            changed = true
+            return .custom(id: rid, domains: d, ips: ips, target: .server(replacement))
+          case .managed(let sid, .server(let ref)) where matchesRemoved(ref):
+            changed = true
+            return .managed(sourceId: sid, target: .server(replacement))
+          default:
+            return rule
+          }
+        }
+        if changed {
+          let validationGroups = candidateGroups.filter { !$0.members.isEmpty || updated.referencedGroupIDs.contains($0.id) }
+          _ = try store.validatePolicyDraft(profileID: profile.id, policy: updated, groups: validationGroups, validationMode: "trustedRepair")
+          rewrittenProfiles.append((profile.id, updated))
+        }
+      }
+
+      for group in rewrittenGroups {
+        _ = try store.savePolicyGroup(group, expectedRevision: store.coordinatedRevision)
+      }
+      for (pid, updated) in rewrittenProfiles {
+        _ = try store.updateRoutingPolicy(profileID: pid, policy: updated, expectedRevision: store.coordinatedRevision, validationMode: "trustedRepair")
+      }
+
+    case .replaceWithTarget:
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid", reason: "unsupportedResolution"))
+    }
+  }
+
+  func deleteServerWithResolution(
+    _ node: ServerNode,
+    expectedRevision: UInt64,
+    resolution: PolicyDeleteResolution?
+  ) throws {
+    try deleteNodesWithResolution([node], expectedRevision: expectedRevision, resolution: resolution)
+  }
+
+  func deleteNodesWithResolution(
+    _ values: [ServerNode],
+    expectedRevision: UInt64,
+    resolution: PolicyDeleteResolution?
+  ) throws {
+    let store = try catalog()
+    guard store.coordinatedRevision == expectedRevision else {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
+    }
+    let refs = Set(values.map { PolicyServerRef(subscriptionId: $0.subscriptionID, nodeId: $0.id) })
+    if let resolution {
+      try applyServerDeletionResolution(removedServerRefs: refs, removedSubscriptionID: nil, resolution: resolution, store: store)
+    }
+    try deleteNodes(values, expectedRevision: store.coordinatedRevision, approvedImpact: resolution != nil)
+    reload()
+  }
+
+  func deleteSubscriptionWithResolution(
+    _ source: ServerSubscription,
+    expectedRevision: UInt64,
+    resolution: PolicyDeleteResolution?
+  ) async throws {
+    let store = try catalog()
+    guard store.coordinatedRevision == expectedRevision else {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
+    }
+    if let resolution {
+      try applyServerDeletionResolution(removedServerRefs: [], removedSubscriptionID: source.id, resolution: resolution, store: store)
+    }
+    try await delete(source, expectedRevision: store.coordinatedRevision, approvedImpact: resolution != nil)
+    reload()
+  }
+
+  /// Repairs an unavailable custom or managed rule target in place at `expectedRevision`.
+  func repairUnavailableRule(
+    profileID: String,
+    ruleKind: String,
+    ruleID: String,
+    replacement: PolicyTarget,
+    expectedRevision: UInt64
+  ) throws {
+    let store = try catalog()
+    guard store.coordinatedRevision == expectedRevision else {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
+    }
+    guard var policy = store.routing.profilePolicy(id: profileID) else {
+      throw RoutingStoreError.notFound
+    }
+    let groups = store.routing.policyGroupsSnapshot()
+    let groupsByID = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
+    try validatePolicyTargetEligible(replacement, groupsByID: groupsByID, allowExistingUnavailable: false)
+    let originalPolicy = policy
+    var replaced = false
+    policy.rules = policy.rules.map { rule in
+      switch rule {
+      case .custom(let rid, let d, let ips, _) where ruleKind == "custom" && rid == ruleID:
+        replaced = true
+        return .custom(id: rid, domains: d, ips: ips, target: replacement)
+      case .managed(let sid, _) where ruleKind == "managed" && sid == ruleID:
+        replaced = true
+        return .managed(sourceId: sid, target: replacement)
+      default:
+        return rule
+      }
+    }
+    guard replaced else { throw RoutingStoreError.notFound }
+    try validatePolicyTargetsEligible(policy, groups: groups, existingPolicy: originalPolicy)
+    _ = try store.updateRoutingPolicy(
+      profileID: profileID,
+      policy: policy,
+      expectedRevision: expectedRevision,
+      validationMode: "trustedRepair"
+    )
+    reload()
+  }
+
+  func resetPreview(profileID: String) -> (hasPolicy: Bool, removedCustomRules: Int, removedManagedBindings: Int)? {
+    guard let preview = try? store?.routing.resetPreview(id: profileID) else { return nil }
+    return (
+      preview["hasPolicy"] as? Bool == true,
+      preview["removedCustomRules"] as? Int ?? 0,
+      preview["removedManagedBindings"] as? Int ?? 0
+    )
+  }
+
+  private static func parseExportPreview(_ raw: [String: Any]) -> RoutingExportPreview {
+    let loss = raw["loss"] as? [String: Any] ?? [:]
+    let exported = raw["exported"] as? [String: Any]
+    return RoutingExportPreview(
+      status: raw["status"] as? String ?? "notRepresentable",
+      representable: raw["representable"] as? Bool ?? false,
+      hasLoss: loss["hasLoss"] as? Bool ?? false,
+      downgradedServerRules: loss["downgradedServerRules"] as? Int ?? 0,
+      downgradedGroupRules: loss["downgradedGroupRules"] as? Int ?? 0,
+      downgradedUnavailableRules: loss["downgradedUnavailableRules"] as? Int ?? 0,
+      downgradedManagedRules: loss["downgradedManagedRules"] as? Int ?? 0,
+      snapshottedManagedSources: loss["snapshottedManagedSources"] as? Int ?? 0,
+      strippedUnknownFields: loss["strippedUnknownFields"] as? Int ?? 0,
+      strippedSystemDNSDomains: loss["strippedSystemDnsDomains"] as? Int ?? 0,
+      requiresLossConsent: loss["requiresLossConsent"] as? Bool ?? false,
+      requiresManagedSnapshotConsent: loss["requiresManagedSnapshotConsent"] as? Bool ?? false,
+      refusalCode: raw["refusalCode"] as? String,
+      refusalReason: raw["refusalReason"] as? String,
+      exportedContent: exported?["content"] as? String,
+      exportedFormat: exported?["format"] as? String
+    )
+  }
+
+  func previewRoutingExport(profileID: String, format: String = "json") throws -> RoutingExportPreview {
+    let raw = try exportRoutingProfile(profileID: profileID, mode: "preview", format: format, acceptLoss: false, allowManagedSnapshot: false)
+    return Self.parseExportPreview(raw)
+  }
+
+  func performRoutingExport(
+    profileID: String,
+    format: String = "json",
+    acceptLoss: Bool,
+    allowManagedSnapshot: Bool
+  ) throws -> RoutingExportPreview {
+    let raw = try exportRoutingProfile(
+      profileID: profileID,
+      mode: "export",
+      format: format,
+      acceptLoss: acceptLoss,
+      allowManagedSnapshot: allowManagedSnapshot
+    )
+    return Self.parseExportPreview(raw)
+  }
+
   func clearLivePolicySessionState() {
     policyReplay.clear()
     livePolicySnapshot = nil
@@ -4134,10 +5181,72 @@ final class IOSAppModel {
     case .routeModelTooLarge?:
       return String(localized: "This routing profile is too large for iPhone: its rules and lists exceed 2 MB. Remove some rules or managed lists.")
     case .policy(let err)?:
-      return err.reason ?? err.code
+      return Self.describePolicyError(err)
     default: break
     }
     return (error as? LocalizedError)?.errorDescription ?? String(localized: "The operation could not be completed. Check the configuration and try again.")
+  }
+
+  static func describePolicyError(_ err: PolicyDomainError) -> String {
+    switch err.code {
+    case "policy_revision_conflict":
+      return err.reason == "impactApprovalRequired"
+        ? String(localized: "Review affected routing rules and server groups before continuing.")
+        : String(localized: "Routing changed since you opened this screen. Reload to see the latest version.")
+    case "policy_budget_exceeded":
+      let actual = Int64(clamping: err.actual ?? 0)
+      let allowed = Int64(clamping: err.allowed ?? 0)
+      switch err.dimension {
+      case "policyGroups":
+        return String(localized: "You can save at most \(allowed) shared server groups.")
+      case "membersPerReachableGroup":
+        return String(localized: "A server group exceeds iPhone’s limit (\(actual) of \(allowed) servers per group).")
+      case "reachablePolicyGroups":
+        return String(localized: "Too many server groups in this profile (\(actual) of \(allowed)).")
+      case "additionalUniquePolicyServers":
+        return String(localized: "Too many policy servers for iPhone (\(actual) of \(allowed)). Remove a server or share a server group.")
+      case "effectiveRouteModelBytes":
+        return String(localized: "This routing profile exceeds iPhone’s 2 MB policy route limit.")
+      default:
+        return allowed > 0
+          ? String(localized: "This routing configuration exceeds iPhone’s policy budget (\(actual) of \(allowed)).")
+          : String(localized: "This routing configuration exceeds iPhone’s policy budget.")
+      }
+    case "policy_target_chained":
+      return String(localized: "This server chains through another server and cannot be used as a routing target.")
+    case "policy_target_ambiguous":
+      return String(localized: "This server configuration chooses among multiple servers and cannot be used as a single routing target.")
+    case "policy_group_cycle":
+      return String(localized: "This server configuration contains a group cycle and cannot be used as a routing target.")
+    case "policy_group_empty":
+      return String(localized: "A server group must include at least one server.")
+    case "policy_group_in_use":
+      return String(localized: "This server group is used by a routing profile. Replace or block its references before deleting it.")
+    case "policy_member_unavailable":
+      return String(localized: "One or more selected servers are unavailable or cannot be used as a routing target.")
+    case "policy_strategy_unsupported":
+      return String(localized: "This group strategy is not supported.")
+    case "policy_reference_missing":
+      return err.reason == "managedSourceRemoved"
+        ? String(localized: "Removing this downloaded list will also remove its server or group routing binding.")
+        : String(localized: "A referenced server, group, or downloaded list is missing.")
+    case "policy_identity_changed":
+      return String(localized: "A server changed its identity. Review and confirm the change in Repair.")
+    case "policy_dns_conflict":
+      return String(localized: "The selected server’s transport is incompatible with the profile’s UDP-only DNS resolver. Use a TCP or DoH resolver.")
+    case "policy_assets_missing":
+      return String(localized: "Required routing list files are missing. Refresh routing data and try again.")
+    case "policy_runtime_unsupported":
+      return err.reason == "policyGroupsDisabled"
+        ? String(localized: "Server groups are not enabled in this build.")
+        : String(localized: "This routing policy feature is not supported by this version of Elarni.")
+    case "policy_session_changed":
+      return String(localized: "The active tunnel session changed. Refresh and try again.")
+    case "routing_export_not_representable":
+      return PolicyCopy.exportRefusal(err.reason)
+    default:
+      return String(localized: "The routing policy configuration is invalid. Check its rules and targets.")
+    }
   }
 
   private func read<T: Decodable>(_ type: T.Type, name: String) throws -> T? {

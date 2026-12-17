@@ -16,7 +16,8 @@ struct RoutingView: View {
   @State private var routes = false
   @State private var deleting = false
   @State private var resetting = false
-  @State private var share: SharedText?
+  @State private var exportTarget: ExportTarget?
+  @State private var repairSnapshot: PolicyEditingSnapshot?
   @State private var showHosts = false
   /// Set by New profile and Duplicate: the profile they add is the one to look at.
   @State private var expectingNew = false
@@ -66,6 +67,7 @@ struct RoutingView: View {
     ScrollView {
       VStack(alignment: .leading, spacing: 12) {
         if model.routingProfiles.isEmpty { emptyState } else { profileSection }
+        if model.policyRepairSummary.hasRepairs { repairNote(model.policyRepairSummary) }
         if model.settings.killSwitch == .strict, let strictWarning { strictNote(strictWarning) }
         answer
         networkStep
@@ -87,14 +89,23 @@ struct RoutingView: View {
     .navigationDestination(item: $details) { RoutingDetailView(profileID: $0) }
     .navigationDestination(isPresented: $routes) { ConnectionEditor(kind: .routes, initial: model.settings, inline: true) }
     .navigationDestination(item: $editing) { target in
-      RoutingEditor(profile: target.profileID.flatMap { id in model.routingProfiles.first { $0.id == id } }, initialSection: target.section)
+      RoutingEditor(
+        profile: target.profileID.flatMap { id in target.snapshot?.profile(id: id) ?? model.routingProfiles.first { $0.id == id } },
+        initialSection: target.section,
+        initialSnapshot: target.snapshot
+      )
     }
     .sheet(item: $sheet) { sheet in
       switch sheet.kind {
-      case .json(let profile): RoutingJSONEditor(profile: profile)
+      case .json(let profile, let snap): RoutingJSONEditor(profile: profile, initialSnapshot: snap)
       }
     }
-    .sheet(item: $share) { ShareView(item: $0) }
+    .sheet(item: $exportTarget) { target in
+      RoutingExportSheet(profileID: target.profileID, profileName: target.name)
+    }
+    .sheet(isPresented: Binding(get: { repairSnapshot != nil }, set: { if !$0 { repairSnapshot = nil } })) {
+      if let snap = repairSnapshot { PolicyRepairSheet(snapshot: snap) }
+    }
     .sheet(isPresented: $editingCustomDNS) {
       NavigationStack { RoutingEditor(customDNS: RoutingDomainDecoder.customDNSFields(model.settings.customDNS)) }
     }
@@ -103,6 +114,13 @@ struct RoutingView: View {
     }
     .confirmationDialog("Replace your edits with the provider’s version?", isPresented: $resetting, titleVisibility: .visible, presenting: shown) { profile in
       Button("Reset edits", role: .destructive) { model.launch { try await model.editRouting { _ = try $0.reset(id: profile.id) } } }
+    } message: { profile in
+      if let preview = model.resetPreview(profileID: profile.id), preview.hasPolicy,
+         preview.removedCustomRules > 0 || preview.removedManagedBindings > 0 {
+        Text("Resets to the provider’s version and removes \(preview.removedCustomRules) custom rules and \(preview.removedManagedBindings) downloaded list bindings.")
+      } else {
+        Text("Your edits to this profile will be replaced with the provider’s version.")
+      }
     }
     .task(id: overviewKey) { if let overviewKey { await cache.load(overviewKey) } }
     // Asked again when the saved settings, the selected server or the routing changes.
@@ -238,7 +256,10 @@ struct RoutingView: View {
   @ViewBuilder private var emptyState: some View {
     VStack(spacing: 4) {
       AppEmptyState(title: "Your routing, your choice", systemImage: "arrow.triangle.branch", message: "Create rules for direct, proxy, and blocked traffic, or import a provider’s routing profile.")
-      Button("New profile", systemImage: "square.and.pencil") { expectingNew = true; editing = RoutingEditorTarget(profileID: nil, section: "rules") }
+      Button("New profile", systemImage: "square.and.pencil") {
+        expectingNew = true
+        editing = RoutingEditorTarget(profileID: nil, section: "rules", snapshot: model.policyEditingSnapshot())
+      }
         .buttonStyle(.bordered).disabled(model.busy).padding(.bottom, 16)
     }
     .frame(maxWidth: .infinity)
@@ -288,7 +309,10 @@ struct RoutingView: View {
         }
       }
       Divider()
-      Button("New profile", systemImage: "plus") { expectingNew = true; editing = RoutingEditorTarget(profileID: nil, section: "rules") }.disabled(model.busy)
+      Button("New profile", systemImage: "plus") {
+        expectingNew = true
+        editing = RoutingEditorTarget(profileID: nil, section: "rules", snapshot: model.policyEditingSnapshot())
+      }.disabled(model.busy)
     } label: {
       HStack(spacing: 8) {
         if let shown {
@@ -409,6 +433,29 @@ struct RoutingView: View {
     .background(RoutingColors.failure.background, in: RoundedRectangle(cornerRadius: 12))
   }
 
+  /// Static catalog repair banner for pending server identity changes, unavailable rules, or blocked/empty groups.
+  private func repairNote(_ summary: RoutingStore.PolicyRepairSummary) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Label(
+        String(localized: "Routing needs attention · \(summary.affectedCount) items"),
+        systemImage: "exclamationmark.triangle.fill"
+      )
+      .font(.subheadline.weight(.semibold))
+      Text("Traffic is blocked for affected targets until you confirm server changes or choose replacements.")
+        .font(.footnote).fixedSize(horizontal: false, vertical: true)
+      Button {
+        repairSnapshot = model.policyEditingSnapshot()
+      } label: { Text("Repair routing").underline() }
+      .font(.subheadline).buttonStyle(.borderless).foregroundStyle(RoutingColors.caution.foreground)
+      .disabled(model.busy).accessibilityIdentifier("routing.repair")
+    }
+    .foregroundStyle(RoutingColors.caution.foreground)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(.horizontal, 12).padding(.vertical, 9)
+    .background(RoutingColors.caution.background, in: RoundedRectangle(cornerRadius: 12))
+    .accessibilityElement(children: .contain).accessibilityIdentifier("routing.repairBanner")
+  }
+
   /// Strict drops what goes Direct; Standard keeps Direct working.
   private func strictNote(_ text: String) -> some View {
     VStack(alignment: .leading, spacing: 6) {
@@ -501,7 +548,7 @@ struct RoutingView: View {
   private var rulesOpen: (() -> Void)? {
     // A profile that is off opens too: turning it on is not the only way to change it.
     guard let shown, !model.busy else { return nil }
-    return { editing = RoutingEditorTarget(profileID: shown.id, section: "rules") }
+    return { editing = RoutingEditorTarget(profileID: shown.id, section: "rules", snapshot: model.policyEditingSnapshot()) }
   }
 
   @ViewBuilder private var rulesContent: some View {
@@ -587,7 +634,7 @@ struct RoutingView: View {
   private var dnsFromProfile: Bool { !["default", "custom"].contains(model.settings.profileDNSMode) }
 
   private var dnsCard: some View {
-    let open: (() -> Void)? = if let active, dnsFromProfile, !model.busy { { editing = RoutingEditorTarget(profileID: active.id, section: "dns") } } else { nil }
+    let open: (() -> Void)? = if let active, dnsFromProfile, !model.busy { { editing = RoutingEditorTarget(profileID: active.id, section: "dns", snapshot: model.policyEditingSnapshot()) } } else { nil }
     return VStack(alignment: .leading, spacing: 8) {
       Group {
         if let open {
@@ -604,7 +651,7 @@ struct RoutingView: View {
       // which is the app's, apart from any profile.
       HStack(spacing: 8) {
         if let shown, dnsFromProfile {
-          Button("Edit profile DNS") { editing = RoutingEditorTarget(profileID: shown.id, section: "dns") }
+          Button("Edit profile DNS") { editing = RoutingEditorTarget(profileID: shown.id, section: "dns", snapshot: model.policyEditingSnapshot()) }
             .accessibilityIdentifier("routing.dns.editProfile")
         }
         Button("Custom DNS") { editingCustomDNS = true }.accessibilityIdentifier("routing.dns.custom")
@@ -701,17 +748,28 @@ struct RoutingView: View {
     ToolbarItem(placement: .topBarTrailing) {
       Menu {
         if let shown {
-          Button("Edit routing and DNS", systemImage: "slider.horizontal.3") { editing = RoutingEditorTarget(profileID: shown.id, section: "rules") }
-          Button("Edit JSON", systemImage: "curlybraces") { sheet = RoutingSheet(kind: .json(shown)) }
+          Button("Edit routing and DNS", systemImage: "slider.horizontal.3") {
+            editing = RoutingEditorTarget(profileID: shown.id, section: "rules", snapshot: model.policyEditingSnapshot())
+          }
+          Button("Edit JSON", systemImage: "curlybraces") {
+            let snap = model.policyEditingSnapshot()
+            let resolved = snap.profile(id: shown.id) ?? shown
+            sheet = RoutingSheet(kind: .json(resolved, snap))
+          }
           Button("Profile details", systemImage: "info.circle") { details = shown.id }
           Divider()
-          Button("Share routing profile", systemImage: "square.and.arrow.up") { share = SharedText(title: shown.name, text: shown.json) }
+          Button("Share routing profile", systemImage: "square.and.arrow.up") {
+            exportTarget = ExportTarget(profileID: shown.id, name: shown.name)
+          }
           Button("Duplicate", systemImage: "doc.on.doc") {
             expectingNew = true
             model.launch { try await model.editRouting { _ = try $0.duplicate(id: shown.id) } }
           }
         }
-        Button("New profile", systemImage: "plus") { expectingNew = true; editing = RoutingEditorTarget(profileID: nil, section: "rules") }
+        Button("New profile", systemImage: "plus") {
+          expectingNew = true
+          editing = RoutingEditorTarget(profileID: nil, section: "rules", snapshot: model.policyEditingSnapshot())
+        }
         if let shown {
           if let subscription, shown.id == assignedID {
             Divider()
@@ -733,16 +791,31 @@ struct RoutingView: View {
   }
 }
 
-/// The rules editor the Routing tab pushes: a profile, or a new one, opened on a tab.
+/// The rules editor the Routing tab pushes: a profile, or a new one, opened on a tab from one snapshot.
 struct RoutingEditorTarget: Identifiable, Hashable {
   let profileID: String?
   let section: String
+  let snapshot: PolicyEditingSnapshot?
   let id = UUID()
+  init(profileID: String?, section: String, snapshot: PolicyEditingSnapshot? = nil) {
+    self.profileID = profileID
+    self.section = section
+    self.snapshot = snapshot
+  }
+  static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
+  func hash(into hasher: inout Hasher) { hasher.combine(id) }
+}
+
+/// Safe portable export sheet target.
+struct ExportTarget: Identifiable {
+  let id = UUID()
+  let profileID: String
+  let name: String
 }
 
 /// A sheet the Routing tab opens.
 struct RoutingSheet: Identifiable {
-  enum Kind { case json(RoutingProfile) }
+  enum Kind { case json(RoutingProfile, PolicyEditingSnapshot) }
   let id = UUID()
   let kind: Kind
 }

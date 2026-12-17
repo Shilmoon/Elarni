@@ -4276,7 +4276,12 @@ final class SubscriptionStore {
       .displayName
   }
 
-  func updateRoutingPolicy(profileID: String, policy: RoutingPolicyDocument?, expectedRevision: UInt64) throws -> [String: Any] {
+  func updateRoutingPolicy(
+    profileID: String,
+    policy: RoutingPolicyDocument?,
+    expectedRevision: UInt64,
+    validationMode: String = "userEdit"
+  ) throws -> [String: Any] {
     guard transaction == nil, !publicationRecoveryRequired, !runtimeReconciliationRequired else {
       throw SubscriptionError.invalidState
     }
@@ -4284,11 +4289,21 @@ final class SubscriptionStore {
       throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
     }
     if let policy {
-      let validated = try validatePolicyDraft(profileID: profileID, policy: policy, validationMode: "userEdit")
+      let catalogGroups = routing.policyGroupsSnapshot()
+      let referencedIDs = policy.referencedGroupIDs
+      let validationGroups = validationMode == "userEdit"
+        ? catalogGroups.filter { !$0.members.isEmpty || referencedIDs.contains($0.id) }
+        : catalogGroups
+      let validated = try validatePolicyDraft(
+        profileID: profileID,
+        policy: policy,
+        groups: validationGroups,
+        validationMode: validationMode
+      )
       try enforceMeasuredPolicyBudget(
         profileID: profileID,
         policy: policy,
-        groups: routing.policyGroupsSnapshot(),
+        groups: catalogGroups,
         validated: validated
       )
     }

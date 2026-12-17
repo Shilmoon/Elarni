@@ -9947,6 +9947,520 @@ final class ElarniTests: XCTestCase {
       }
     }
   }
+
+  // MARK: - PR 35A: iOS SwiftUI Policy Editing, Groups, Impact, Repair & Safe Export
+
+  @MainActor
+  func testPR35ASingleSnapshotAtomicReloadConflictsAndDisambiguation() async throws {
+    // Release capability gates MUST remain disabled in PR 35A (PR 36 controls rollout).
+    XCTAssertEqual(ApplePolicyCapabilities.releasePolicyGroupImportVersion, 0)
+    XCTAssertFalse(ApplePolicyCapabilities.releasePolicyGroupsEnabled)
+
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-35a-snap-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let defaults = UserDefaults(suiteName: "elarni.ios.35a.snap.\(UUID().uuidString)")!
+    let model = IOSAppModel(storageDirectory: dir, userDefaults: defaults, watchesNetworkPath: false, policyGroupsEnabled: true)
+    await model.start()
+    XCTAssertTrue(model.loaded)
+
+    let longName = "Very Long International Streaming Edge Node Name For Dynamic Type And VoiceOver Verification 01"
+    let feed1 = try IOSAssetFixtureServer { _ in
+      .data(Data("""
+      #profile-title: Alpha Provider
+      vless://11111111-1111-4000-8000-000000000001@198.51.100.11:443?encryption=none&security=tls&sni=edge1.example.invalid&type=tcp#Edge%20Node
+      vless://11111111-1111-4000-8000-000000000002@198.51.100.12:443?encryption=none&security=tls&sni=long1.example.invalid&type=tcp#\(longName.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed)!)
+      """.utf8))
+    }
+    let feed2 = try IOSAssetFixtureServer { _ in
+      .data(Data("""
+      #profile-title: Beta Provider
+      vless://22222222-2222-4000-8000-000000000001@198.51.100.21:443?encryption=none&security=tls&sni=edge2.example.invalid&type=tcp#Edge%20Node
+      vless://22222222-2222-4000-8000-000000000002@198.51.100.22:443?encryption=none&security=tls&sni=unique.example.invalid&type=tcp#Unique%20Node
+      """.utf8))
+    }
+    defer { feed1.stop(); feed2.stop() }
+
+    let sub1ID = try model.addSubscription("http://127.0.0.1:\(feed1.port)/sub-alpha")
+    try await model.refresh(sub1ID, explicitImport: true)
+    while let c = model.approval?.challenge { try await model.refresh(sub1ID, challenge: c, explicitImport: true) }
+
+    let sub2ID = try model.addSubscription("http://127.0.0.1:\(feed2.port)/sub-beta")
+    try await model.refresh(sub2ID, explicitImport: true)
+    while let c = model.approval?.challenge { try await model.refresh(sub2ID, challenge: c, explicitImport: true) }
+
+    let routeJSON = #"{"Name":"SnapshotProfile","GlobalProxy":"true","RouteOrder":"block-proxy-direct","BlockSites":[],"DirectSites":[],"ProxySites":[],"BlockIp":[],"DirectIp":[],"ProxyIp":[]}"#
+    try await model.importInput(routeJSON)
+    model.reload()
+
+    // Single-snapshot open captures revision, profiles, groups, and disambiguated server choices atomically.
+    let snap1 = model.policyEditingSnapshot()
+    XCTAssertEqual(snap1.revision, model.coordinatedRevision)
+    XCTAssertTrue(snap1.policyGroupsEnabled)
+    let profile = try XCTUnwrap(snap1.profiles.first { $0.name == "SnapshotProfile" })
+
+    // Duplicate server names across two subscriptions are disambiguated; unique and long names work cleanly.
+    let edgeChoices = snap1.serverChoices.filter { $0.name == "Edge Node" }
+    XCTAssertEqual(edgeChoices.count, 2)
+    XCTAssertTrue(edgeChoices.allSatisfy(\.isDuplicateName))
+    XCTAssertEqual(Set(edgeChoices.map(\.disambiguatedName)).count, 2, "disambiguated names must distinguish subscriptions")
+    let uniqueChoice = try XCTUnwrap(snap1.serverChoices.first { $0.name == "Unique Node" })
+    XCTAssertFalse(uniqueChoice.isDuplicateName)
+    XCTAssertEqual(uniqueChoice.disambiguatedName, "Unique Node")
+    let longChoice = try XCTUnwrap(snap1.serverChoices.first { $0.name == longName })
+    XCTAssertTrue(longChoice.eligibility.isEligible)
+    XCTAssertTrue(longChoice.matches("VoiceOver"))
+
+    // Create a group at snap1.revision -> advances catalog to rev N+1 while snap1 stays frozen at rev N.
+    var gDraft = PolicyGroupDraft(newID: "g-stream")
+    gDraft.name = "Streaming"
+    try gDraft.addMember(edgeChoices[0].ref, eligibility: .eligible)
+    try model.saveEditedPolicyGroup(gDraft, expectedRevision: snap1.revision)
+    XCTAssertEqual(snap1.policyGroups.count, 0, "snap1 must never mix stale rev-N content with rev-(N+1)")
+    XCTAssertGreaterThan(model.coordinatedRevision, snap1.revision)
+
+    // Every policy mutation using stale snap1.revision MUST refuse with policy_revision_conflict without silent overwrite.
+    var stalePolicy = RoutingPolicyDocument(rules: [
+      .builtin(action: "block"),
+      .custom(id: "r-1", domains: ["domain:conflict.example.invalid"], ips: [], target: .server(uniqueChoice.ref)),
+      .builtin(action: "proxy"),
+      .builtin(action: "direct"),
+    ])
+    do {
+      _ = try await model.saveRoutingProfile(profileID: profile.id, content: profile.json, policy: stalePolicy, expectedRevision: snap1.revision)
+      XCTFail("stale saveRoutingProfile succeeded")
+    } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_revision_conflict") }
+
+    do {
+      try await model.saveRoutingProfileJSON(profileID: profile.id, content: profile.json, expectedRevision: snap1.revision)
+      XCTFail("stale saveRoutingProfileJSON succeeded")
+    } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_revision_conflict") }
+
+    do {
+      try model.saveEditedPolicyGroup(gDraft, expectedRevision: snap1.revision)
+      XCTFail("stale saveEditedPolicyGroup succeeded")
+    } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_revision_conflict") }
+
+    do {
+      try model.deletePolicyGroupWithResolution(id: "g-stream", expectedRevision: snap1.revision, resolution: .block)
+      XCTFail("stale deletePolicyGroupWithResolution succeeded")
+    } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_revision_conflict") }
+
+    let sub1Node = try XCTUnwrap(model.subscriptions.first { $0.id == sub1ID }?.nodes.first)
+    do {
+      try model.deleteServerWithResolution(sub1Node, expectedRevision: snap1.revision, resolution: .block)
+      XCTFail("stale deleteServerWithResolution succeeded")
+    } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_revision_conflict") }
+
+    let sub2 = try XCTUnwrap(model.subscriptions.first { $0.id == sub2ID })
+    do {
+      try await model.deleteSubscriptionWithResolution(sub2, expectedRevision: snap1.revision, resolution: .block)
+      XCTFail("stale deleteSubscriptionWithResolution succeeded")
+    } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_revision_conflict") }
+
+    // Atomic reload resolves both fresh revision and groups list together, allowing the save to succeed.
+    let snap2 = model.policyEditingSnapshot()
+    XCTAssertEqual(snap2.revision, model.coordinatedRevision)
+    XCTAssertEqual(snap2.policyGroups.map(\.id), ["g-stream"])
+    stalePolicy.rules.insert(.custom(id: "r-g", domains: ["domain:group.example.invalid"], ips: [], target: .group("g-stream")), at: 1)
+    _ = try await model.saveRoutingProfile(profileID: profile.id, content: profile.json, policy: stalePolicy, expectedRevision: snap2.revision)
+    XCTAssertEqual(model.policyEditingSnapshot().linkedProfileCount(for: "g-stream"), 1)
+  }
+
+  @MainActor
+  func testPR35ALegacyPreservationSingleServerBudgetAndJSONReconciliation() async throws {
+    // Default release-gated model (policyGroupsEnabled == false): single fixed-server rules still work without groups!
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-35a-legacy-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let defaults = UserDefaults(suiteName: "elarni.ios.35a.legacy.\(UUID().uuidString)")!
+    let defaultModel = IOSAppModel(storageDirectory: dir, userDefaults: defaults, watchesNetworkPath: false)
+    await defaultModel.start()
+    XCTAssertFalse(defaultModel.isPolicyGroupsEnabled)
+
+    let serverLinks = (1...9).map { i in
+      "vless://11111111-1111-4000-8000-00000000000\(i)@198.51.100.\(10 + i):443?encryption=none&security=tls&sni=srv\(i).example.invalid&type=tcp#Srv\(i)"
+    }.joined(separator: "\n")
+    try await defaultModel.importInput(serverLinks)
+
+    let legacyJSON = #"{"Name":"LegacyKeep","GlobalProxy":"true","RouteOrder":"block-direct-proxy","DomainStrategy":"IPIfNonMatch","BlockSites":["geosite:category-ads-all"],"DirectSites":["domain:local.example"],"ProxySites":[],"BlockIp":[],"DirectIp":[],"ProxyIp":[],"ManagedSources":[{"id":"m-list","url":"https://lists.example/keep.txt","destination":"direct","matchMode":"exact"}]}"#
+    try await defaultModel.importInput(legacyJSON)
+    defaultModel.reload()
+
+    let routingURL = dir.appendingPathComponent("Routing/routing-v1.json")
+    let snap0 = defaultModel.policyEditingSnapshot()
+    let prof0 = try XCTUnwrap(snap0.profiles.first { $0.name == "LegacyKeep" })
+    let rawBeforeOpen = try Data(contentsOf: routingURL)
+
+    // 1. Opening and dismissing (or saving with zero edits) a legacy profile leaves disk JSON byte-for-byte untouched.
+    let untouchedDraft = RoutingDraft(prof0, policy: snap0.policy(profileID: prof0.id))
+    XCTAssertNil(untouchedDraft.policy)
+    _ = try await defaultModel.saveRoutingProfile(
+      profileID: prof0.id,
+      content: String(decoding: try JSONSerialization.data(withJSONObject: untouchedDraft.validated(), options: [.sortedKeys]), as: UTF8.self),
+      policy: untouchedDraft.policy,
+      expectedRevision: snap0.revision
+    )
+    XCTAssertEqual(try Data(contentsOf: routingURL), rawBeforeOpen, "opening/saving untouched legacy draft must not rewrite JSON")
+
+    // 2. Pure legacy edit keeps schemaVersion == 1 and preserves provider keys.
+    var legacyDraft = RoutingDraft(prof0, policy: nil)
+    legacyDraft.add("domain:more.example", to: .direct, network: false)
+    let legacyUpdatedContent = String(decoding: try JSONSerialization.data(withJSONObject: try legacyDraft.validated(), options: [.sortedKeys]), as: UTF8.self)
+    _ = try await defaultModel.saveRoutingProfile(profileID: prof0.id, content: legacyUpdatedContent, policy: nil, expectedRevision: snap0.revision)
+    let onDiskAfterLegacy = try XCTUnwrap(JSONSerialization.jsonObject(with: try Data(contentsOf: routingURL)) as? [String: Any])
+    XCTAssertEqual(onDiskAfterLegacy["schemaVersion"] as? Int, 1)
+    let profAfterLegacy = try XCTUnwrap(defaultModel.routingProfiles.first { $0.id == prof0.id })
+    let profAfterLegacyObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(profAfterLegacy.json.utf8)) as? [String: Any])
+    XCTAssertEqual(profAfterLegacyObj["DomainStrategy"] as? String, "IPIfNonMatch")
+
+    // 3. Single fixed-server rule works WITHOUT any PolicyGroup even with policyGroupsEnabled == false,
+    //    and preserves untouched managed list provider keys.
+    let snap1 = defaultModel.policyEditingSnapshot()
+    XCTAssertEqual(snap1.serverChoices.count, 9)
+    var policyDraft = RoutingDraft(profAfterLegacy, policy: snap1.policy(profileID: prof0.id))
+    policyDraft.setManagedTarget(sourceID: "m-list", target: .server(snap1.serverChoices[0].ref))
+    _ = policyDraft.addCustomRule(domains: ["domain:single-server.example.invalid"], ips: [], target: .server(snap1.serverChoices[1].ref))
+    let policyDraftContent = String(decoding: try JSONSerialization.data(withJSONObject: try policyDraft.validated(), options: [.sortedKeys]), as: UTF8.self)
+    _ = try await defaultModel.saveRoutingProfile(
+      profileID: prof0.id,
+      content: policyDraftContent,
+      policy: policyDraft.policy,
+      expectedRevision: snap1.revision
+    )
+    let profAfterPolicy = try XCTUnwrap(defaultModel.routingProfiles.first { $0.id == prof0.id })
+    let profAfterPolicyObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(profAfterPolicy.json.utf8)) as? [String: Any])
+    XCTAssertEqual(profAfterPolicyObj["DomainStrategy"] as? String, "IPIfNonMatch")
+    let managedEntry = try XCTUnwrap((profAfterPolicyObj["ManagedSources"] as? [[String: Any]])?.first)
+    XCTAssertEqual(managedEntry["url"] as? String, "https://lists.example/keep.txt")
+    XCTAssertEqual(managedEntry["matchMode"] as? String, "exact")
+
+    // 4. Over-budget (> 8 unique policy servers on iOS) is refused BEFORE saving with zero store mutation.
+    let snap2 = defaultModel.policyEditingSnapshot()
+    var overBudgetRules: [PolicyRule] = [.builtin(action: "block")]
+    for (i, choice) in snap2.serverChoices.enumerated() {
+      overBudgetRules.append(.custom(id: "r-over-\(i)", domains: ["domain:over\(i).example.invalid"], ips: [], target: .server(choice.ref)))
+    }
+    overBudgetRules.append(.builtin(action: "proxy"))
+    overBudgetRules.append(.builtin(action: "direct"))
+    let overBudgetPolicy = RoutingPolicyDocument(rules: overBudgetRules)
+    let budgetPreview = defaultModel.evaluateDraftPolicyBudget(
+      profileID: prof0.id,
+      profileObject: profAfterPolicyObj,
+      policy: overBudgetPolicy,
+      groups: snap2.policyGroups
+    )
+    XCTAssertFalse(budgetPreview.isWithinBudget)
+    XCTAssertEqual(budgetPreview.exceededDimension, "additionalUniquePolicyServers")
+    let revBeforeOverBudget = defaultModel.coordinatedRevision
+    do {
+      _ = try await defaultModel.saveRoutingProfile(
+        profileID: prof0.id,
+        content: profAfterPolicy.json,
+        policy: overBudgetPolicy,
+        expectedRevision: snap2.revision
+      )
+      XCTFail("over-budget 9-server policy saved on iOS")
+    } catch RoutingStoreError.policy(let err) {
+      XCTAssertEqual(err.code, "policy_budget_exceeded")
+      XCTAssertEqual(err.dimension, "additionalUniquePolicyServers")
+    }
+    XCTAssertEqual(defaultModel.coordinatedRevision, revBeforeOverBudget)
+
+    // 5. Raw JSON editor (`saveRoutingProfileJSON`): removing a bound managed list prompts (throws
+    //    policy_reference_missing / managedSourceRemoved) with zero mutation, then succeeds when explicitly confirmed.
+    var strippedObj = profAfterPolicyObj
+    strippedObj["ManagedSources"] = []
+    let strippedJSON = String(decoding: try JSONSerialization.data(withJSONObject: strippedObj, options: [.sortedKeys]), as: UTF8.self)
+    do {
+      try await defaultModel.saveRoutingProfileJSON(
+        profileID: prof0.id,
+        content: strippedJSON,
+        expectedRevision: defaultModel.coordinatedRevision,
+        discardRemovedPolicyRules: false
+      )
+      XCTFail("removing bound managed list via raw JSON succeeded without approval")
+    } catch RoutingStoreError.policy(let err) {
+      XCTAssertEqual(err.code, "policy_reference_missing")
+      XCTAssertEqual(err.reason, "managedSourceRemoved")
+    }
+    try await defaultModel.saveRoutingProfileJSON(
+      profileID: prof0.id,
+      content: strippedJSON,
+      expectedRevision: defaultModel.coordinatedRevision,
+      discardRemovedPolicyRules: true
+    )
+    let reconciledPolicy = try XCTUnwrap(defaultModel.routingPolicy(profileID: prof0.id))
+    XCTAssertFalse(reconciledPolicy.rules.contains(where: {
+      if case .managed("m-list", _) = $0 { return true }
+      return false
+    }))
+    XCTAssertTrue(reconciledPolicy.rules.contains(where: {
+      if case .custom(_, let d, _, _) = $0 { return d == ["domain:single-server.example.invalid"] }
+      return false
+    }))
+
+    // 6. Removing a bound managed list inside RoutingEditor (`saveRoutingProfile`) reconciles cleanly in one call.
+    let snap3 = defaultModel.policyEditingSnapshot()
+    let prof3 = try XCTUnwrap(snap3.profile(id: prof0.id))
+    var editorDraft = RoutingDraft(prof3, policy: snap3.policy(profileID: prof0.id))
+    editorDraft.addSource(url: "https://lists.example/temp.txt", destination: "proxy", target: .server(snap3.serverChoices[0].ref))
+    let addedContent = String(decoding: try JSONSerialization.data(withJSONObject: try editorDraft.validated(), options: [.sortedKeys]), as: UTF8.self)
+    _ = try await defaultModel.saveRoutingProfile(profileID: prof0.id, content: addedContent, policy: editorDraft.policy, expectedRevision: snap3.revision)
+
+    let snap4 = defaultModel.policyEditingSnapshot()
+    let prof4 = try XCTUnwrap(snap4.profile(id: prof0.id))
+    var removeDraft = RoutingDraft(prof4, policy: snap4.policy(profileID: prof0.id))
+    XCTAssertEqual(removeDraft.sources.count, 1)
+    removeDraft.removeSource(at: 0)
+    let removedContent = String(decoding: try JSONSerialization.data(withJSONObject: try removeDraft.validated(), options: [.sortedKeys]), as: UTF8.self)
+    _ = try await defaultModel.saveRoutingProfile(profileID: prof0.id, content: removedContent, policy: removeDraft.policy, expectedRevision: snap4.revision)
+    let finalPolicy = defaultModel.policyEditingSnapshot().policy(profileID: prof0.id)
+    XCTAssertFalse(finalPolicy?.rules.contains(where: { if case .managed = $0 { return true }; return false }) == true)
+  }
+
+  @MainActor
+  func testPR35ADeleteImpactConfirmationRepairAndSafePortableExport() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-35a-impact-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let defaults = UserDefaults(suiteName: "elarni.ios.35a.impact.\(UUID().uuidString)")!
+    let model = IOSAppModel(storageDirectory: dir, userDefaults: defaults, watchesNetworkPath: false, policyGroupsEnabled: true)
+    await model.start()
+
+    let localServers = """
+    vless://11111111-1111-4000-8000-000000000001@198.51.100.41:443?encryption=none&security=tls&sni=a.example.invalid&type=tcp#LocalA
+    vless://22222222-2222-4000-8000-000000000002@198.51.100.42:443?encryption=none&security=tls&sni=b.example.invalid&type=tcp#LocalB
+    vless://33333333-3333-4000-8000-000000000003@198.51.100.43:443?encryption=none&security=tls&sni=c.example.invalid&type=tcp#LocalC
+    vless://44444444-4444-4000-8000-000000000004@198.51.100.44:443?encryption=none&security=tls&sni=d.example.invalid&type=tcp#LocalD
+    """
+    try await model.importInput(localServers)
+
+    let remoteFeed = try IOSAssetFixtureServer { _ in
+      .data(Data("""
+      #hide-url: yes
+      vless://55555555-5555-4000-8000-000000000005@198.51.100.45:443?encryption=none&security=tls&sni=r1.example.invalid&type=tcp#Remote1
+      """.utf8))
+    }
+    defer { remoteFeed.stop() }
+    let remoteSubID = try model.addSubscription("http://127.0.0.1:\(remoteFeed.port)/restricted")
+    try await model.refresh(remoteSubID, explicitImport: true)
+    while let c = model.approval?.challenge { try await model.refresh(remoteSubID, challenge: c, explicitImport: true) }
+
+    let baseProfileJSON = #"{"Name":"PolicyExport","GlobalProxy":"true","RouteOrder":"block-proxy-direct","BlockSites":["geosite:category-ads-all"],"DirectSites":["domain:direct.example"],"ProxySites":[],"BlockIp":[],"DirectIp":[],"ProxyIp":[]}"#
+    let legacyProfileJSON = #"{"Name":"PlainLegacy","GlobalProxy":"true","RouteOrder":"block-proxy-direct","BlockSites":[],"DirectSites":["domain:ok.example"],"ProxySites":[],"BlockIp":[],"DirectIp":[],"ProxyIp":[]}"#
+    try await model.importInput(baseProfileJSON)
+    try await model.importInput(legacyProfileJSON)
+    model.reload()
+
+    let snap0 = model.policyEditingSnapshot()
+    let localSub = try XCTUnwrap(snap0.subscriptions.first { $0.id != remoteSubID })
+    let nodeA = try XCTUnwrap(localSub.nodes.first { $0.name == "LocalA" })
+    let nodeB = try XCTUnwrap(localSub.nodes.first { $0.name == "LocalB" })
+    let nodeC = try XCTUnwrap(localSub.nodes.first { $0.name == "LocalC" })
+    let nodeD = try XCTUnwrap(localSub.nodes.first { $0.name == "LocalD" })
+    let remoteSub = try XCTUnwrap(snap0.subscriptions.first { $0.id == remoteSubID })
+    let remoteNode = try XCTUnwrap(remoteSub.nodes.first)
+    let refA = PolicyServerRef(subscriptionId: localSub.id, nodeId: nodeA.id)
+    let refB = PolicyServerRef(subscriptionId: localSub.id, nodeId: nodeB.id)
+    let refC = PolicyServerRef(subscriptionId: localSub.id, nodeId: nodeC.id)
+    let refD = PolicyServerRef(subscriptionId: localSub.id, nodeId: nodeD.id)
+    let refR = PolicyServerRef(subscriptionId: remoteSub.id, nodeId: remoteNode.id)
+    let policyProf = try XCTUnwrap(snap0.profiles.first { $0.name == "PolicyExport" })
+    let legacyProf = try XCTUnwrap(snap0.profiles.first { $0.name == "PlainLegacy" })
+
+    // Select nodeD so nodeA/nodeB/nodeC can be deleted cleanly (Catalog forbids deleting the active selected node).
+    try await model.select(nodeD)
+    model.reload()
+
+    // Create two shared groups and attach them + fixed servers to PolicyExport.
+    var g1 = PolicyGroupDraft(newID: "g-alpha")
+    g1.name = "SecretAlphaGroup"
+    try g1.addMember(refA, eligibility: .eligible)
+    try g1.addMember(refB, eligibility: .eligible)
+    try model.saveEditedPolicyGroup(g1, expectedRevision: model.coordinatedRevision)
+
+    var g2 = PolicyGroupDraft(newID: "g-beta")
+    g2.name = "SecretBetaGroup"
+    g2.setStrategy(.fallback)
+    try g2.addMember(refC, eligibility: .eligible)
+    try model.saveEditedPolicyGroup(g2, expectedRevision: model.coordinatedRevision)
+
+    let policyDoc = RoutingPolicyDocument(rules: [
+      .builtin(action: "block"),
+      .custom(id: "r-srv", domains: ["domain:fixed-a.example.invalid"], ips: [], target: .server(refA)),
+      .custom(id: "r-grp1", domains: ["domain:grp-alpha.example.invalid"], ips: [], target: .group("g-alpha")),
+      .custom(id: "r-grp2", domains: ["domain:grp-beta.example.invalid"], ips: [], target: .group("g-beta")),
+      .custom(id: "r-rem", domains: ["domain:remote-r.example.invalid"], ips: [], target: .server(refR)),
+      .builtin(action: "proxy"),
+      .builtin(action: "direct"),
+    ])
+    _ = try await model.saveRoutingProfile(
+      profileID: policyProf.id,
+      content: policyProf.json,
+      policy: policyDoc,
+      expectedRevision: model.coordinatedRevision
+    )
+
+    // 1. Safe portable export: lossless legacy vs lossy policy (consent required, zero leaks, catalog untouched).
+    let legacyPreview = try model.previewRoutingExport(profileID: legacyProf.id)
+    XCTAssertTrue(legacyPreview.representable)
+    XCTAssertFalse(legacyPreview.requiresLossConsent)
+    let legacyExport = try model.performRoutingExport(profileID: legacyProf.id, acceptLoss: false, allowManagedSnapshot: false)
+    XCTAssertNotNil(legacyExport.exportedContent)
+
+    let policyBeforeExport = model.routingPolicy(profileID: policyProf.id)
+    let lossPreview = try model.previewRoutingExport(profileID: policyProf.id)
+    XCTAssertTrue(lossPreview.representable)
+    XCTAssertTrue(lossPreview.hasLoss)
+    XCTAssertTrue(lossPreview.requiresLossConsent)
+    XCTAssertEqual(lossPreview.downgradedServerRules, 2)
+    XCTAssertEqual(lossPreview.downgradedGroupRules, 2)
+    let unconsented = try model.performRoutingExport(profileID: policyProf.id, acceptLoss: false, allowManagedSnapshot: false)
+    XCTAssertEqual(unconsented.status, "consentRequired")
+    XCTAssertEqual(unconsented.refusalReason, "lossConsentRequired")
+    XCTAssertNil(unconsented.exportedContent, "lossy export MUST NOT return content without explicit acceptLoss consent")
+    let exported = try model.performRoutingExport(profileID: policyProf.id, acceptLoss: true, allowManagedSnapshot: false)
+    let exportedContent = try XCTUnwrap(exported.exportedContent)
+    XCTAssertFalse(exportedContent.contains("SecretAlphaGroup"), "private group name leaked into portable export")
+    XCTAssertFalse(exportedContent.contains("SecretBetaGroup"), "private group name leaked into portable export")
+    XCTAssertFalse(exportedContent.contains(nodeA.id), "local server ID leaked into portable export")
+    XCTAssertFalse(exportedContent.contains("g-alpha"), "local group ID leaked into portable export")
+    XCTAssertTrue(exportedContent.contains("domain:fixed-a.example.invalid"), "rule matcher projected to Block")
+    XCTAssertEqual(model.routingPolicy(profileID: policyProf.id), policyBeforeExport, "export MUST NOT mutate catalog")
+
+    // Unrepresentable rule ordering (overlapping Block-projected rule before Direct before broader Block -> cycle!) fails closed.
+    let unsafeOrderProfile = #"{"Name":"UnsafeOrder","GlobalProxy":"true","RouteOrder":"direct-block-proxy","BlockSites":["domain:com"],"DirectSites":["domain:example.com"],"ProxySites":[],"BlockIp":[],"DirectIp":[],"ProxyIp":[]}"#
+    try await model.importInput(unsafeOrderProfile)
+    model.reload()
+    let unsafeProf = try XCTUnwrap(model.routingProfiles.first { $0.name == "UnsafeOrder" })
+    _ = try await model.saveRoutingProfile(
+      profileID: unsafeProf.id,
+      content: unsafeProf.json,
+      policy: RoutingPolicyDocument(rules: [
+        .custom(id: "r-top", domains: ["full:first.example.com"], ips: [], target: .server(refA)),
+        .builtin(action: "direct"),
+        .builtin(action: "block"),
+        .builtin(action: "proxy"),
+      ]),
+      expectedRevision: model.coordinatedRevision
+    )
+    let unsafePreview = try model.previewRoutingExport(profileID: unsafeProf.id)
+    XCTAssertFalse(unsafePreview.representable)
+    XCTAssertEqual(unsafePreview.status, "notRepresentable")
+    XCTAssertEqual(unsafePreview.refusalReason, "unsafeRuleOrdering")
+    do {
+      _ = try model.performRoutingExport(profileID: unsafeProf.id, acceptLoss: true, allowManagedSnapshot: false)
+      XCTFail("unrepresentable profile exported")
+    } catch RoutingStoreError.policy(let err) {
+      XCTAssertEqual(err.code, "routing_export_not_representable")
+    }
+
+    // 2. Delete impact preview + revision-bound resolution for in-use PolicyGroup (replaceWithServer & block).
+    let groupImpact = try model.previewPolicyImpact(mutations: [.deleteGroup("g-beta")])
+    XCTAssertTrue(groupImpact.hasImpact)
+    XCTAssertEqual(groupImpact.affectedRules.count, 1)
+    do {
+      try model.deletePolicyGroupWithResolution(id: "g-beta", expectedRevision: groupImpact.revision, resolution: nil)
+      XCTFail("in-use group deleted without resolution")
+    } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_group_in_use") }
+    try model.deletePolicyGroupWithResolution(id: "g-beta", expectedRevision: groupImpact.revision, resolution: .replaceWithServer(refD))
+    XCTAssertNil(model.policyGroupsList.first { $0.id == "g-beta" })
+    if case .custom("r-grp2", _, _, .server(refD)) = model.routingPolicy(profileID: policyProf.id)?.rules.first(where: {
+      if case .custom("r-grp2", _, _, _) = $0 { return true }; return false
+    }) {} else {
+      XCTFail("r-grp2 was not updated to replacement server refD")
+    }
+
+    // 3. Delete impact preview + replacement resolution for single server referenced by both rule and group.
+    let srvImpact = try model.previewPolicyImpact(mutations: [.deleteServer(refA)])
+    XCTAssertTrue(srvImpact.hasImpact)
+    XCTAssertGreaterThanOrEqual(srvImpact.affectedRules.count, 1)
+    XCTAssertEqual(srvImpact.affectedGroups.map(\.id), ["g-alpha"])
+    try model.deleteServerWithResolution(nodeA, expectedRevision: srvImpact.revision, resolution: .replaceWithServer(refC))
+    let updatedAlpha = try XCTUnwrap(model.policyGroupsList.first { $0.id == "g-alpha" })
+    XCTAssertEqual(updatedAlpha.members.map(\.server), [refC, refB])
+    XCTAssertNil(updatedAlpha.blockedReason)
+    if case .custom("r-srv", _, _, .server(refC)) = model.routingPolicy(profileID: policyProf.id)?.rules.first(where: {
+      if case .custom("r-srv", _, _, _) = $0 { return true }; return false
+    }) {} else {
+      XCTFail("r-srv was not rewritten to replacement refC")
+    }
+
+    // 4. Pending identity confirmation & unavailable rule repair via PolicyEditingSnapshot + Repair APIs.
+    let editedCJSON = #"{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"203.0.113.99","port":443,"users":[{"id":"99999999-1111-4000-8000-000000000099","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"changed-c.example.invalid"}}}]}"#
+    try await model.replaceNodeConfig(nodeC, text: editedCJSON)
+    model.reload()
+    let repairSnap = model.policyEditingSnapshot()
+    XCTAssertGreaterThan(repairSnap.repairSummary.affectedCount, 0)
+    XCTAssertFalse(repairSnap.pendingIdentityItems.isEmpty, "editing referenced server must produce pending identity items")
+
+    for pending in repairSnap.pendingIdentityItems {
+      let fresh = model.policyEditingSnapshot()
+      if case .customRule(let pid, let rid) = pending.locator, pid == policyProf.id, rid == "r-srv" {
+        _ = try model.confirmRoutingTarget(PolicyIdentityConfirmation(
+          locator: pending.locator,
+          expectedRevision: fresh.revision,
+          candidateServer: pending.candidateServer,
+          candidateIdentityDigest: pending.candidateIdentityDigest,
+          decision: .acceptCandidate
+        ))
+      } else {
+        _ = try model.confirmRoutingTarget(PolicyIdentityConfirmation(
+          locator: pending.locator,
+          expectedRevision: fresh.revision,
+          candidateServer: pending.candidateServer,
+          candidateIdentityDigest: pending.candidateIdentityDigest,
+          decision: .acceptCandidate
+        ))
+      }
+    }
+    XCTAssertTrue(model.policyEditingSnapshot().pendingIdentityItems.isEmpty)
+
+    // Delete subscription with approvedImpact=true (without rewriting rule first) -> leaves unavailable rule, then repair it!
+    let subImpact = try model.previewPolicyImpact(mutations: [.removeSubscription(remoteSubID)])
+    XCTAssertTrue(subImpact.hasImpact)
+    try await model.delete(remoteSub, expectedRevision: subImpact.revision, approvedImpact: true)
+    model.reload()
+    let unavailSnap = model.policyEditingSnapshot()
+    let brokenRule = try XCTUnwrap(unavailSnap.unavailableRules.first { $0.profileID == policyProf.id && $0.ruleID == "r-rem" })
+    XCTAssertEqual(brokenRule.reason, .missing)
+    try model.repairUnavailableRule(
+      profileID: brokenRule.profileID,
+      ruleKind: brokenRule.ruleKind,
+      ruleID: brokenRule.ruleID,
+      replacement: .server(refD),
+      expectedRevision: unavailSnap.revision
+    )
+    XCTAssertTrue(model.policyEditingSnapshot().unavailableRules.filter { $0.profileID == policyProf.id && $0.ruleID == "r-rem" }.isEmpty)
+    if case .custom("r-rem", _, _, .server(refD)) = model.routingPolicy(profileID: policyProf.id)?.rules.first(where: {
+      if case .custom("r-rem", _, _, _) = $0 { return true }; return false
+    }) {} else {
+      XCTFail("repairUnavailableRule did not update r-rem to refD")
+    }
+
+    // 5. Batch server deletion impact preview + .block resolution across rule & shared group.
+    let batchImpact = try model.previewPolicyImpact(mutations: [.deleteServer(refB), .deleteServer(refC)])
+    XCTAssertTrue(batchImpact.hasImpact)
+    XCTAssertEqual(batchImpact.affectedGroups.first(where: { $0.id == "g-alpha" })?.wouldEmptyGroup, true)
+    try model.deleteNodesWithResolution([nodeB, nodeC], expectedRevision: batchImpact.revision, resolution: .block)
+    if case .custom("r-srv", _, _, .block) = model.routingPolicy(profileID: policyProf.id)?.rules.first(where: {
+      if case .custom("r-srv", _, _, _) = $0 { return true }; return false
+    }) {} else {
+      XCTFail("batch deleteNodesWithResolution(.block) did not rewrite r-srv to .block")
+    }
+    let emptiedAlpha = try XCTUnwrap(model.policyGroupsList.first { $0.id == "g-alpha" })
+    XCTAssertTrue(emptiedAlpha.members.isEmpty)
+    XCTAssertNotNil(emptiedAlpha.blockedReason)
+
+    // Deleting emptied in-use group with .block rewrites referencing rule to .block and deletes group cleanly.
+    let alphaDelImpact = try model.previewPolicyImpact(mutations: [.deleteGroup("g-alpha")])
+    XCTAssertTrue(alphaDelImpact.hasImpact)
+    try model.deletePolicyGroupWithResolution(id: "g-alpha", expectedRevision: alphaDelImpact.revision, resolution: .block)
+    XCTAssertNil(model.policyGroupsList.first { $0.id == "g-alpha" })
+    if case .custom("r-grp1", _, _, .block) = model.routingPolicy(profileID: policyProf.id)?.rules.first(where: {
+      if case .custom("r-grp1", _, _, _) = $0 { return true }; return false
+    }) {} else {
+      XCTFail("deletePolicyGroupWithResolution(.block) did not rewrite r-grp1 to .block")
+    }
+  }
 }
 
 // A geosite.dat holding one category of domain rules.

@@ -14,6 +14,7 @@ struct RoutingChipSheet: View {
   /// How a rule reads, with a list's size.
   let name: (String) -> String
   let move: (RuleAction) -> Void
+  var pickDestination: (() -> Void)? = nil
   let remove: () -> Void
   let replace: (String) -> Void
   @State private var examples: String?
@@ -46,6 +47,16 @@ struct RoutingChipSheet: View {
             ForEach(RuleAction.allCases, id: \.self) { Text(RoutingWords.action($0)).tag($0) }
           }
           .pickerStyle(.segmented).accessibilityIdentifier("routing.chipSheet.group")
+          if let pickDestination {
+            Button {
+              dismiss()
+              pickDestination()
+            } label: {
+              Label("Send to server or group…", systemImage: "server.rack")
+            }
+            .buttonStyle(.bordered)
+            .accessibilityIdentifier("routing.chipSheet.destination")
+          }
           Button(role: .destructive) { remove(); dismiss() } label: { Text(String(localized: "routing.remove", defaultValue: "Remove")) }
             .foregroundStyle(AppPalette.danger)
             .accessibilityIdentifier("routing.chipSheet.remove")
@@ -296,5 +307,130 @@ struct RoutingChangesSheet: View {
     .presentationDetents([.medium, .large])
     .presentationBackground(AppPalette.inset)
     .appErrors()
+  }
+}
+
+/// Creates or edits an ordered custom policy rule targeting any destination (including a single server or group).
+struct RoutingCustomRuleSheet: View {
+  @Environment(\.dismiss) private var dismiss
+  let isNew: Bool
+  let initialDomains: [String]
+  let initialIPs: [String]
+  let initialTarget: PolicyTarget
+  let snapshot: PolicyEditingSnapshot
+  let onManageGroups: () -> Void
+  let onSave: ([String], [String], PolicyTarget) -> Void
+
+  @State private var domainsText: String
+  @State private var ipsText: String
+  @State private var target: PolicyTarget
+  @State private var pickingTarget = false
+  @State private var discarding = false
+  @State private var error: String?
+
+  init(
+    isNew: Bool,
+    domains: [String] = [],
+    ips: [String] = [],
+    target: PolicyTarget = .proxy,
+    snapshot: PolicyEditingSnapshot,
+    onManageGroups: @escaping () -> Void,
+    onSave: @escaping ([String], [String], PolicyTarget) -> Void
+  ) {
+    self.isNew = isNew
+    self.initialDomains = domains
+    self.initialIPs = ips
+    self.initialTarget = target
+    self.snapshot = snapshot
+    self.onManageGroups = onManageGroups
+    self.onSave = onSave
+    _domainsText = State(initialValue: domains.joined(separator: "\n"))
+    _ipsText = State(initialValue: ips.joined(separator: "\n"))
+    _target = State(initialValue: target)
+  }
+
+  private var parsedDomains: [String] { Elarni.lines(domainsText) }
+  private var parsedIPs: [String] { Elarni.lines(ipsText) }
+  private var dirty: Bool { parsedDomains != initialDomains || parsedIPs != initialIPs || target != initialTarget }
+
+  var body: some View {
+    NavigationStack {
+      AppForm {
+        if let error {
+          Section { Text(error).font(.footnote).foregroundStyle(AppPalette.danger) }
+        }
+        Section {
+          Button { pickingTarget = true } label: {
+            HStack(spacing: 8) {
+              Text("Destination").foregroundStyle(AppPalette.text)
+              Spacer()
+              PolicyTargetBadge(target: target, label: snapshot.targetLabel(target))
+            }
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .accessibilityIdentifier("routing.customRule.destination")
+          if let subtitle = snapshot.targetSubtitle(target) {
+            Text(subtitle).font(.caption).foregroundStyle(AppPalette.secondary)
+          }
+        } header: { Text("Destination").textCase(nil) } footer: {
+          Text("Choose a standard action, a single server (no group needed), or a shared server group.")
+        }
+        Section {
+          TextEditor(text: $domainsText).font(.body.monospaced()).frame(minHeight: 100)
+            .textInputAutocapitalization(.never).autocorrectionDisabled()
+            .accessibilityLabel("Domains").accessibilityIdentifier("routing.customRule.domains")
+        } header: { Text("Domains").textCase(nil) } footer: {
+          Text("One domain, full:, domain:, regexp:, or geosite: matcher per line.")
+        }
+        Section {
+          TextEditor(text: $ipsText).font(.body.monospaced()).frame(minHeight: 90)
+            .textInputAutocapitalization(.never).autocorrectionDisabled()
+            .accessibilityLabel("IP addresses and networks").accessibilityIdentifier("routing.customRule.ips")
+        } header: { Text("IP addresses and networks").textCase(nil) } footer: {
+          Text("One IPv4/IPv6 address, CIDR, or geoip: matcher per line.")
+        }
+      }
+      .navigationTitle(isNew ? String(localized: "New custom rule") : String(localized: "Edit custom rule"))
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button("Cancel") { if dirty { discarding = true } else { dismiss() } }
+        }
+        ToolbarItem(placement: .confirmationAction) {
+          Button(isNew ? String(localized: "Add") : String(localized: "Done")) {
+            let d = parsedDomains, ips = parsedIPs
+            guard !d.isEmpty || !ips.isEmpty else {
+              error = String(localized: "Add at least one domain or IP matcher.")
+              return
+            }
+            if case .unavailable = target {
+              error = String(localized: "Choose a valid destination before saving.")
+              return
+            }
+            onSave(d, ips, target)
+            dismiss()
+          }
+          .appConfirmButton()
+          .accessibilityIdentifier("routing.customRule.save")
+        }
+      }
+      .sheet(isPresented: $pickingTarget) {
+        PolicyDestinationPickerSheet(
+          title: String(localized: "Destination"),
+          snapshot: snapshot,
+          current: target,
+          excludedGroupIDs: [],
+          onSelect: { target = $0; error = nil },
+          onManageGroups: onManageGroups
+        )
+      }
+      .confirmationDialog(String(localized: "Discard changes?"), isPresented: $discarding, titleVisibility: .visible) {
+        Button("Discard", role: .destructive) { dismiss() }
+        Button("Cancel", role: .cancel) {}
+      }
+      .interactiveDismissDisabled(dirty)
+    }
+    .accessibilityIdentifier("routing.customRuleSheet")
   }
 }
