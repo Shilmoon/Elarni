@@ -823,6 +823,26 @@ class Repository(private val app: ElarniApplication) {
         }
 
         /**
+         * Executes the `checkPolicyGroup` repository command against [policy]: rejects caller URLs,
+         * enforces complete live concurrency guards, unconditionally reads a fresh native snapshot
+         * via [Engine.PolicySessionController.readPolicyGroups] (never relying on the cached
+         * [Engine.PolicySessionController.latestSnapshot]), verifies `expectedGroupGeneration`, and
+         * only then dispatches [Engine.PolicySessionController.checkPolicyGroup].
+         */
+        internal fun executeCheckPolicyGroup(
+            args: JSONObject,
+            fallbackId: String,
+            policy: Engine.PolicySessionController,
+        ): JSONObject {
+            if (args.has("url") || args.has("target")) throw AppFailure("invalid_input")
+            val groupId = args.string("groupId").ifEmpty { fallbackId }
+            if (groupId.isEmpty()) throw AppFailure("invalid_input")
+            val guards = requireLivePolicyCheckGuards(args)
+            verifyFreshLivePolicyCheckGeneration(groupId, guards) { policy.readPolicyGroups() }
+            return policy.checkPolicyGroup(groupId, guards.session, guards.expectedRevision)
+        }
+
+        /**
          * Reads the authoritative live snapshot from [readFresh] (never relying on an asynchronously
          * cached snapshot) and verifies Android-side `expectedGroupGeneration` plus session and revision.
          */
@@ -1935,12 +1955,7 @@ class Repository(private val app: ElarniApplication) {
                 return snap
             }
             "checkPolicyGroup" -> {
-                if (args.has("url") || args.has("target")) throw AppFailure("invalid_input")
-                val groupId = args.string("groupId").ifEmpty { id }
-                if (groupId.isEmpty()) throw AppFailure("invalid_input")
-                val guards = requireLivePolicyCheckGuards(args)
-                verifyFreshLivePolicyCheckGeneration(groupId, guards) { engine.readPolicyGroups() }
-                val snap = engine.checkPolicyGroup(groupId, guards.session, guards.expectedRevision)
+                val snap = executeCheckPolicyGroup(args, id, engine.policy)
                 val rev = snap.optLong("revision", 0L)
                 mutable.update { it.copy(
                     isPolicySession = engine.isPolicySession,

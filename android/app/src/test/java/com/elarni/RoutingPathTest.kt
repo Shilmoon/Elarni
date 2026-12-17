@@ -1263,19 +1263,117 @@ class RoutingPathTest {
                 Repository.verifyLivePolicyCheckGeneration(null, "grp-media-88", parsedCheckGuards)
             }.code)
 
-        // Fresh native read overrides a stale cached snapshot (cache still gen 3, native advanced to gen 4).
-        val freshGen4 = JSONObject(liveRaw.toString()).apply {
-            getJSONArray("groups").getJSONObject(0).put("generation", 4L)
+        // Repository command path unconditionally reads fresh native state even when engine.policy.latestSnapshot
+        // is populated with matching generation 3 while native has already advanced to generation 4.
+        var nativeGeneration = 3L
+        var nativeReadCalls = 0
+        var nativeCheckCalls = 0
+        val fakeBridge = object : Engine.PolicyRuntimeBridge {
+            private fun snapshot(): JSONObject = obj(
+                "session" to "sess-live",
+                "revision" to 42L,
+                "policySequence" to 5L,
+                "groups" to JSONArray(listOf(
+                    obj(
+                        "slot" to 0,
+                        "strategy" to "fallback",
+                        "generation" to nativeGeneration,
+                        "state" to "ready",
+                        "active" to 0,
+                        "members" to JSONArray(listOf(
+                            obj("slot" to 0, "state" to "active"),
+                            obj("slot" to 1, "state" to "available"),
+                        )),
+                    ),
+                )),
+            )
+            override fun policyCapabilities(): JSONObject = obj(
+                "manifest" to 1,
+                "selection" to 1,
+                "reload" to 1,
+                "dns" to 1,
+                "clashGroupImport" to 0,
+            )
+            override fun runXrayFromJson(payload: JSONObject) = Unit
+            override fun stopXray() = Unit
+            override fun xrayRunning(): Boolean = true
+            override fun reloadRouting(configUtf8: String) = Unit
+            override fun reloadRoutingWithPolicy(configUtf8: String, manifest: JSONObject, session: String, expectedRevision: Long): JSONObject = snapshot()
+            override fun readPolicyGroups(): JSONObject {
+                nativeReadCalls++
+                return snapshot()
+            }
+            override fun selectPolicyMember(request: JSONObject): JSONObject = snapshot()
+            override fun checkPolicyGroup(session: String, expectedRevision: Long, groupSlot: Int): JSONObject {
+                nativeCheckCalls++
+                return snapshot()
+            }
+            override fun readConnections(epoch: Long, after: Long): JSONObject = obj("connections" to JSONArray())
+            override fun readFailover(): JSONObject = obj("running" to true)
+            override fun activeCoreSessionId(): String = "sess-live"
+            override fun socketPathGeneration(): Long = 1L
+            override fun reserveProbeStart(request: JSONObject): JSONObject = obj("permitId" to "p-1")
+            override fun releaseProbeStart(request: JSONObject): JSONObject = obj("released" to true)
         }
-        var freshReadCalls = 0
+        val controller = Engine.PolicySessionController(bridge = fakeBridge, runtimeLock = Any())
+        val manifest = obj(
+            "version" to 1,
+            "revision" to 42L,
+            "groups" to JSONArray(listOf(
+                obj("slot" to 0, "strategy" to "fallback", "members" to JSONArray(listOf(obj("slot" to 0), obj("slot" to 1)))),
+            )),
+        )
+        val slotMap = PolicyRouting.PolicySlotMap(
+            revision = 42L,
+            serverSlots = listOf("sub-1" to "n1", "sub-1" to "n2"),
+            groupIds = listOf("grp-media-88"),
+            groupMemberIds = listOf(listOf("mem-us-1", "mem-nl-2")),
+            groupMemberServers = listOf(listOf("sub-1" to "n1", "sub-1" to "n2")),
+        )
+        controller.startCore(
+            configUtf8 = """{"outbounds":[]}""",
+            policyManifest = manifest,
+            slotMap = slotMap,
+            failoverSpec = null,
+            probeTargets = emptyList(),
+            transferTargets = emptyList(),
+            failedTargets = emptyList(),
+            networkGeneration = 1L,
+            now = 0.0,
+            online = true,
+            doze = false,
+        )
+        assertEquals(
+            "Engine cache must be populated with generation 3 before exercising command path",
+            3L,
+            controller.latestSnapshot!!.getJSONArray("groups").getJSONObject(0).getLong("generation"),
+        )
+        // Reset startup counters and advance native generation to 4 while cached latestSnapshot stays at 3.
+        nativeReadCalls = 0
+        nativeCheckCalls = 0
+        nativeGeneration = 4L
+
         assertEquals(PolicyRouting.ERR_REVISION_CONFLICT,
             assertThrows(AppFailure::class.java) {
-                Repository.verifyFreshLivePolicyCheckGeneration("grp-media-88", parsedCheckGuards) {
-                    freshReadCalls++
-                    freshGen4
-                }
+                Repository.executeCheckPolicyGroup(checkGuarded, "", controller)
             }.code)
-        assertEquals("Must unconditionally read fresh native snapshot before verification", 1, freshReadCalls)
+        assertEquals("Command path must read fresh native snapshot once despite populated gen-3 cache", 1, nativeReadCalls)
+        assertEquals("Stale expectedGroupGeneration must reject before dispatching checkPolicyGroup", 0, nativeCheckCalls)
+
+        // Matching the fresh native generation 4 dispatches checkPolicyGroup once.
+        val checkGuardedGen4 = JSONObject(checkGuarded.toString()).put("expectedGroupGeneration", 4L)
+        val checked = Repository.executeCheckPolicyGroup(checkGuardedGen4, "", controller)
+        assertEquals(4L, checked.getJSONArray("groups").getJSONObject(0).getLong("generation"))
+        assertEquals(2, nativeReadCalls)
+        assertEquals(1, nativeCheckCalls)
+
+        // Caller URL/target is still rejected before touching native state.
+        assertEquals("invalid_input",
+            assertThrows(AppFailure::class.java) {
+                Repository.executeCheckPolicyGroup(JSONObject(checkGuardedGen4.toString()).put("url", "https://evil.example"), "", controller)
+            }.code)
+        assertEquals(2, nativeReadCalls)
+        assertEquals(1, nativeCheckCalls)
     }
 
     @Test fun finding5_prepareBackupCatalogStripsNullsFromImportedXrayConfigsForV2Backup() {
