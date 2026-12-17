@@ -224,7 +224,19 @@ func newLinuxSupervisorFixture(t *testing.T, modes ...string) *linuxSupervisorFi
 }
 
 func (f *linuxSupervisorFixture) start(ctx context.Context) {
+	ctx, cancel := context.WithCancel(ctx)
+	ended := make(chan struct{})
+	// A failed test leaves no supervisor, worker or tunnel lock behind.
+	f.t.Cleanup(func() {
+		cancel()
+		select {
+		case <-ended:
+		case <-time.After(10 * time.Second):
+			f.t.Error("the supervisor did not stop")
+		}
+	})
 	go func() {
+		defer close(ended)
 		f.done <- superviseLinuxTunnels(ctx, f.commands, f.closed, func(reply linuxReply) error { f.replies <- reply; return nil }, os.Getuid(), f.host)
 	}()
 }
@@ -525,9 +537,11 @@ func TestLinuxSupervisorPausesTheFirewallKeeperBeforeItsCleanup(t *testing.T) {
 // violation, not a start that carries a request.
 func TestLinuxSupervisorTakesNoPauseFromTheBroker(t *testing.T) {
 	f := newLinuxSupervisorFixture(t, "run")
+	f.commands = make(chan linuxCommand, 1)
+	f.commands <- linuxCommand{Action: "pause", Request: vpnRequest{Config: linuxConfigFixture}}
 	f.start(context.Background())
-	reply := f.ask("pause", linuxCommand{Action: "pause", Request: vpnRequest{Config: linuxConfigFixture}})
-	if code := f.exit(); code != 1 || reply.Error != "invalid_vpn_request" || len(f.workers) != 0 {
+	code := f.exit()
+	if reply := f.reply("pause"); code != 1 || reply.Error != "invalid_vpn_request" || len(f.workers) != 0 {
 		t.Fatalf("a pause from the broker: exit %d, %+v, %d workers started", code, reply, len(f.workers))
 	}
 }
