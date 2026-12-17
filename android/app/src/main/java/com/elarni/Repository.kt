@@ -608,6 +608,9 @@ class Repository(private val app: ElarniApplication) {
         private fun managedSourceIdentityKey(profile: JSONObject): List<Triple<String, String, String>> =
             profile.objects("ManagedSources").map { Triple(it.string("id"), it.string("url"), it.string("matchMode")) }
 
+        internal fun applySaveResult(revision: Long, preserveLive: Boolean): JSONObject =
+            obj("saved" to true, "revision" to revision).apply { if (preserveLive) put("usingPreviousConfig", true) }
+
         /** Atomically saves portable Happ routing [text] and optional local [policy] v1 onto [candidate].
          *  Pure policy/target-only edits reuse verified managed list contents, revisions, and schedule untouched. */
         internal fun saveRoutingWithPolicy(
@@ -1546,7 +1549,7 @@ class Repository(private val app: ElarniApplication) {
         publish()
         retireAssets()
         app.scheduleRefresh(backgroundWork())
-        return obj("saved" to true).apply { if (preserveLive) put("usingPreviousConfig", true) }
+        return applySaveResult(candidate.revision, preserveLive)
     }
     /** The result of a refresh that applied, which says when it replaced the selected server [before], one now gone, and
      *  names the apps whose server it took ("perAppTargetsLeft") or chained ("perAppTargetsChained"); one whose server was

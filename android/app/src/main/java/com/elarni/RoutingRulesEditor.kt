@@ -312,7 +312,7 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
                 // A refused switch goes back to what is stored.
                 encoded = RoutingDraft.decode(encoded).carry(keys, original).encode()
             }) { reply ->
-                if (reply.has("revision")) draftRevisionText = reply.optLong("revision", draftRevisionText.toLong()).toString()
+                draftRevisionText = PolicyEditingSupport.advanceDraftRevision(draftRevisionText.toLong(), reply).toString()
                 baselineText = JSONObject(baselineText).apply { keys.forEach { key -> if (stored.has(key)) put(key, stored.get(key)) else remove(key) } }.toString()
             }
         }

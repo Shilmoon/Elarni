@@ -387,6 +387,10 @@ object PolicyEditingSupport {
             }
         }
 
+    /** Advances a routing editor draft's pinned revision from a successful `saveRouting` reply. */
+    fun advanceDraftRevision(currentRevision: Long, saveReply: JSONObject): Long =
+        if (saveReply.has("revision")) saveReply.optLong("revision", currentRevision) else currentRevision
+
     /** Builds revision-bound `upsertPolicyGroup` arguments pinned to the draft's original catalog revision. */
     fun upsertGroupArgs(draft: PolicyGroupDraft): JSONObject =
         obj("group" to draft.toJson(), "expectedRevision" to draft.baseRevision)

@@ -837,17 +837,11 @@ object RoutingChanges {
                 return
             }
             val keyIndex = kept.withIndex().associate { it.value.let(::ruleKey) to it.index }
-            val nextPos = beforeRules.drop(oldIndex + 1).firstNotNullOfOrNull { keyIndex[ruleKey(it)] }
-            if (nextPos != null) {
-                kept.add(nextPos, rule)
-                return
-            }
             val prevPos = beforeRules.take(oldIndex).asReversed().firstNotNullOfOrNull { keyIndex[ruleKey(it)] }
-            if (prevPos != null) {
-                kept.add(prevPos + 1, rule)
-                return
-            }
-            kept.add(oldIndex.coerceIn(0, kept.size), rule)
+            val nextPos = beforeRules.drop(oldIndex + 1).firstNotNullOfOrNull { keyIndex[ruleKey(it)] }
+            val minPos = (prevPos?.plus(1) ?: 0).coerceIn(0, kept.size)
+            val maxPos = (nextPos ?: kept.size).coerceIn(minPos, kept.size)
+            kept.add(oldIndex.coerceIn(minPos, maxPos), rule)
         }
 
         val base = describe(before, after).mapNotNull { change ->

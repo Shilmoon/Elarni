@@ -812,4 +812,67 @@ class PolicyEditingTest {
         assertFalse(PolicyEditingSupport.isGroupSelectableForBinding(blockedSelectWithMembers))
         assertFalse(PolicyEditingSupport.isGroupSelectableForBinding(unselectedSelect))
     }
+
+    @Test fun switchAutoSaveReturnsCommittedRevisionSoConsecutiveSaveSucceedsAndExternalRefreshConflicts() {
+        val srv1 = obj("id" to "n1", "name" to "Node 1", "format" to "xrayProfile", "config" to obj("outbounds" to JSONArray(listOf(
+            obj("tag" to "proxy", "protocol" to "vless", "settings" to obj("vnext" to JSONArray(listOf(obj("address" to "198.51.100.1", "port" to 443))))),
+        ))))
+        val policy = obj("version" to 1, "rules" to JSONArray(listOf(
+            obj("kind" to "builtin", "action" to "block"),
+            obj("kind" to "custom", "id" to "r1", "domains" to JSONArray(listOf("domain:office.example")), "target" to obj("kind" to "server", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n1"))),
+            obj("kind" to "builtin", "action" to "proxy"),
+            obj("kind" to "builtin", "action" to "direct"),
+        )))
+        val route = obj("id" to "rp-1", "name" to "Work", "source" to "local", "edited" to true, "enabled" to true,
+            "profile" to obj("Name" to "Work", "GlobalProxy" to "true", "RouteOrder" to "block-proxy-direct"),
+            "original" to obj("Name" to "Work", "GlobalProxy" to "true", "RouteOrder" to "block-proxy-direct"),
+            "routeModel" to obj("rules" to JSONArray(), "fallbackAction" to "proxy", "domainStrategy" to "IPIfNonMatch"),
+            "lists" to obj(), "policy" to policy)
+        var stored = Catalog(obj(
+            "version" to 2, "revision" to 5L, "selectedNodeId" to "n1",
+            "subscriptions" to JSONArray(listOf(obj("id" to "sub-1", "name" to "Sub 1", "nodes" to JSONArray(listOf(srv1))))),
+            "profiles" to JSONArray(listOf(route)), "assignments" to obj("sub-1" to "rp-1"), "policyGroups" to JSONArray(),
+        ))
+        fun applySave(args: JSONObject): JSONObject {
+            val expected = if (args.has("expectedRevision") && !args.isNull("expectedRevision")) args.getLong("expectedRevision") else null
+            if (expected != null && stored.revision != expected) throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
+            val cand = stored.copy()
+            Repository.saveRoutingWithPolicy(cand, args.getString("id"), args.getString("text"), args.optJSONObject("policy"), domain = ::mockDomain)
+            if (cand.isV2) cand.data.put("revision", maxOf(stored.revision + 1L, cand.revision))
+            stored = cand
+            return Repository.applySaveResult(stored.revision, preserveLive = false)
+        }
+
+        // Step 1: Open v2 routing profile at revision 5.
+        var draftRevision = stored.revision
+        assertEquals(5L, draftRevision)
+
+        // Step 2: Toggle GlobalProxy -> auto-save sends expectedRevision=5, commits revision 6, returns revision 6.
+        val flippedText = obj("Name" to "Work", "GlobalProxy" to "false", "RouteOrder" to "block-proxy-direct").toString()
+        val flipReply = applySave(obj("id" to "rp-1", "text" to flippedText, "expectedRevision" to draftRevision))
+        assertTrue(flipReply.optBoolean("saved"))
+        assertEquals(6L, flipReply.getLong("revision"))
+        draftRevision = PolicyEditingSupport.advanceDraftRevision(draftRevision, flipReply)
+        assertEquals(6L, draftRevision)
+
+        // Step 3: Edit a rule and click Save -> sends expectedRevision=6 and succeeds (advancing to revision 7)!
+        val editedPolicy = obj("version" to 1, "rules" to JSONArray(listOf(
+            obj("kind" to "builtin", "action" to "block"),
+            obj("kind" to "custom", "id" to "r1", "domains" to JSONArray(listOf("domain:office2.example")), "target" to obj("kind" to "server", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n1"))),
+            obj("kind" to "builtin", "action" to "proxy"),
+            obj("kind" to "builtin", "action" to "direct"),
+        )))
+        val saveArgs = PolicyEditingSupport.saveRoutingArgs("rp-1", flippedText, editedPolicy, draftRevision, openedV2 = true)
+        assertEquals(6L, saveArgs.getLong("expectedRevision"))
+        val saveReply = applySave(saveArgs)
+        assertTrue(saveReply.optBoolean("saved"))
+        assertEquals(7L, saveReply.getLong("revision"))
+        draftRevision = PolicyEditingSupport.advanceDraftRevision(draftRevision, saveReply)
+        assertEquals(7L, draftRevision)
+
+        // Step 4: An intervening external refresh bumps stored catalog 7 -> 8 -> stale draft save (expectedRevision=7) conflicts!
+        stored = stored.copy().apply { data.put("revision", 8L) }
+        val staleArgs = PolicyEditingSupport.saveRoutingArgs("rp-1", flippedText, editedPolicy, draftRevision, openedV2 = true)
+        assertEquals(PolicyRouting.ERR_REVISION_CONFLICT, assertThrows(AppFailure::class.java) { applySave(staleArgs) }.code)
+    }
 }

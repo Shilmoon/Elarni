@@ -635,5 +635,40 @@ class RoutingDraftTest {
         val changesBoth = RoutingChanges.describe(opened.compose(), deleteBoth.compose(), opened.composePolicy(), deleteBoth.composePolicy())
         val undoneC1Only = changesBoth.single { it.kind == ChangeKind.Removed && it.subject == "domain:mid.example" }.revertDraft(deleteBoth)
         assertEquals(listOf("b:block", "c:c1", "m:m2", "b:direct", "b:proxy"), keysOf(undoneC1Only))
+
+        // 5. Delete custom rule A at index 0, insert new custom rule B at index 0 ([B, M, built-ins]),
+        //    then undo deletion of A via changes sheet -> A MUST restore ahead of B ([A, B, M, built-ins])!
+        val policyAFirst = obj("version" to 1, "rules" to JSONArray(listOf(
+            obj("kind" to "custom", "id" to "ruleA", "domains" to JSONArray(listOf("domain:overlap.example")), "target" to obj("kind" to "block")),
+            obj("kind" to "managed", "sourceId" to "m1", "target" to srv.toJson()),
+            obj("kind" to "builtin", "action" to "block"),
+            obj("kind" to "builtin", "action" to "direct"),
+            obj("kind" to "builtin", "action" to "proxy"),
+        )))
+        val profileOneM = JSONObject(profile).put("ManagedSources", JSONArray(listOf(m1)))
+        val openedA = RoutingDraft.open(profileOneM, policyAFirst)
+        assertEquals(listOf("c:ruleA", "m:m1", "b:block", "b:direct", "b:proxy"), keysOf(openedA))
+        val deletedA = openedA.removeCustomRule("ruleA")
+        val bAtZero = deletedA.addCustomRule(listOf("domain:overlap.example"), emptyList(), PolicyDestination.Direct, id = "ruleB", insertAt = 0)
+        assertEquals(listOf("c:ruleB", "m:m1", "b:block", "b:direct", "b:proxy"), keysOf(bAtZero))
+        val changesAB = RoutingChanges.describe(openedA.compose(), bAtZero.compose(), openedA.composePolicy(), bAtZero.composePolicy())
+        val undoneA = changesAB.single { it.kind == ChangeKind.Removed && it.subject == "domain:overlap.example" }.revertDraft(bAtZero)
+        assertEquals(
+            "Undoing deleted rule A at original index 0 must place A ahead of newly added rule B",
+            listOf("c:ruleA", "c:ruleB", "m:m1", "b:block", "b:direct", "b:proxy"),
+            keysOf(undoneA),
+        )
+
+        // 6. Sibling managed case: delete managed rule m1 at index 0, add new custom rule B at index 0,
+        //    then undo deletion of m1 via changes sheet -> m1 restores ahead of B ([m:m1, c:ruleB, built-ins])!
+        val deletedM1AtZero = opened.sources(listOf(m2))
+        val bForM1AtZero = deletedM1AtZero.addCustomRule(listOf("domain:overlap.example"), emptyList(), PolicyDestination.Direct, id = "ruleB", insertAt = 0)
+        val changesM1B = RoutingChanges.describe(opened.compose(), bForM1AtZero.compose(), opened.composePolicy(), bForM1AtZero.composePolicy())
+        val undoneM1AheadOfB = changesM1B.single { it.kind == ChangeKind.Removed && it.subject == "first.example" }.revertDraft(bForM1AtZero)
+        assertEquals(
+            "Undoing deleted managed rule m1 at original index 0 must place m1 ahead of newly added rule B",
+            listOf("m:m1", "c:ruleB", "b:block", "c:c1", "m:m2", "b:direct", "b:proxy"),
+            keysOf(undoneM1AheadOfB),
+        )
     }
 }
