@@ -622,7 +622,7 @@ fn geodata_requirements_fixture_matches_the_library() {
         d("refresh invalidation: baseline") == d("refresh invalidation: unrelated edit preserves digest"),
     ];
     assert!(checks.into_iter().all(|ok| ok));
-    let about = [("about", committed["about"].clone())];
+    let about = [("about", json!(committed["about"].as_str().unwrap()))];
     let expected = fixture_text(&about, &[("cases", &updated)], 1);
     assert_golden(path, &expected, "geodata_requirements_fixture", |case| {
         ffi("geodataRequirements", case["payload"].clone())

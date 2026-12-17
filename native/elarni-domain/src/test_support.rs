@@ -3,8 +3,8 @@
 use serde_json::{Value, json};
 
 use crate::ffi::{
-    ELARNI_STATUS_OK, ElarniBuffer, ElarniStatus, elarni_buffer_free, elarni_handle_free,
-    elarni_handle_new, elarni_request,
+    ELARNI_STATUS_OK, ELARNI_STATUS_RESPONSE_TOO_LARGE, ElarniBuffer, ElarniStatus,
+    elarni_buffer_free, elarni_handle_free, elarni_handle_new, elarni_request,
 };
 
 /// [request] through `elarni_request` on a handle of its own: the status and the response text,
@@ -26,13 +26,25 @@ pub(crate) fn ffi_raw(request: &[u8]) -> (ElarniStatus, Option<String>) {
     (status, text)
 }
 
-/// [operation] with [payload] at schema version 1: the status and the response, null without
-/// a buffer.
+/// [request] as [ffi_raw] sends it: the status and the response read as JSON, none without a
+/// buffer.
+pub(crate) fn ffi_json(request: &[u8]) -> (ElarniStatus, Option<Value>) {
+    let (status, text) = ffi_raw(request);
+    (
+        status,
+        text.map(|text| serde_json::from_str(&text).unwrap()),
+    )
+}
+
+/// [operation] with [payload] at schema version 1: the status and the response, null only when it
+/// is too large to answer.
 pub(crate) fn ffi(operation: &str, payload: Value) -> (ElarniStatus, Value) {
     let request = json!({"schemaVersion": 1, "operation": operation, "payload": payload});
-    let (status, text) = ffi_raw(request.to_string().as_bytes());
-    let response = text.map_or(Value::Null, |text| serde_json::from_str(&text).unwrap());
-    (status, response)
+    let (status, response) = ffi_json(request.to_string().as_bytes());
+    if status == ELARNI_STATUS_RESPONSE_TOO_LARGE {
+        return (status, response.unwrap_or_default());
+    }
+    (status, response.expect("a response"))
 }
 
 /// A golden fixture as the tests write it: the [header] fields, then each of [arrays] with one
@@ -70,7 +82,8 @@ pub(crate) fn assert_golden(
     }
     let committed_text =
         std::fs::read_to_string(path).unwrap_or_else(|_| panic!("missing fixture {path}: {hint}"));
-    let committed: Value = serde_json::from_str(&committed_text).unwrap();
+    let committed: Value = serde_json::from_str(&committed_text)
+        .unwrap_or_else(|error| panic!("unreadable fixture {path}: {error}: {hint}"));
     let expected: Value = serde_json::from_str(expected_text).unwrap();
     for (key, want) in expected.as_object().unwrap() {
         let got = &committed[key];
@@ -84,7 +97,8 @@ pub(crate) fn assert_golden(
             assert_eq!(got, want, "stale fixture {key} item {name}: {hint}");
         }
     }
-    for case in committed["cases"].as_array().into_iter().flatten() {
+    let cases = expected.get("cases").and(committed["cases"].as_array());
+    for case in cases.into_iter().flatten() {
         let (status, actual) = replay(case);
         assert_eq!(status, ELARNI_STATUS_OK, "{}: {actual}", case["name"]);
         assert_eq!(actual, case["response"], "{}", case["name"]);

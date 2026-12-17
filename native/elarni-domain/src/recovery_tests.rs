@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use serde_json::{Value, json};
 
 use crate::ffi::{ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK};
-use crate::test_support::{assert_golden, ffi as call, ffi_raw, fixture_text};
+use crate::test_support::{assert_golden, ffi as call, ffi_json, fixture_text};
 
 const RECOVERY_FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -1074,7 +1074,7 @@ fn strict_ffi_rejects_malformed_shapes_missing_required_fields_unknown_fields_an
         r#"{"schemaVersion":1,"operation":"recoveryDecision","payload":{"op":"choose","policy":"lowestLatency","order":["a"],"scores":{"a":10},"healthy":true,"now":0,"lastSwitch":1e309}}"#,
         r#"{"schemaVersion":1,"operation":"recoveryDecision","payload":{"op":"choose","policy":"lowestLatency","order":["a"],"scores":{"a":NaN},"healthy":true,"now":0}}"#,
     ] {
-        let (status, _) = ffi_raw(raw.as_bytes());
+        let (status, _) = ffi_json(raw.as_bytes());
         assert_eq!(
             status, ELARNI_STATUS_INVALID_ARGUMENT,
             "expected INVALID_ARGUMENT for raw {raw}"
@@ -2157,7 +2157,7 @@ fn strict_ffi_rejects_malformed_recovery_lifecycle_payloads() {
         format!(r#"{{"schemaVersion":1,"operation":"recoveryLifecycle","payload":{{"op":"transition","state":{sj},"event":"manualStop","now":1e309,"switchCountInEvent":0}}}}"#),
         r#"{"schemaVersion":1,"operation":"recoveryLifecycle","payload":{"op":"transition","state":{"epoch":1,"intent":true,"online":true,"sleeping":false,"attempts":0,"failures":0,"exhausted":false,"exhaustions":0,"interrupted":false,"episodeStarted":1e309,"retryAt":null,"healthAt":null,"status":"healthy"},"event":"manualStop","now":0,"switchCountInEvent":0}}"#.to_owned(),
     ] {
-        let (status, _) = ffi_raw(raw.as_bytes());
+        let (status, _) = ffi_json(raw.as_bytes());
         assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "expected INVALID_ARGUMENT for raw {raw}");
     }
 }

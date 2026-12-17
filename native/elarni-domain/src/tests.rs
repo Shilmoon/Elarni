@@ -338,7 +338,7 @@ use crate::routing::{
     HappRoutingProfile, ManagedMatchMode, RUSSIAN_SITES_PRESET, RoutingImport, decode_routing,
     default_custom_dns, default_routing_profile, merge_managed_routing, parse_managed_domains,
 };
-use crate::test_support::{assert_golden, ffi_raw, fixture_text};
+use crate::test_support::{assert_golden, ffi_json, fixture_text};
 use base64::{Engine as _, engine::general_purpose};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -1416,15 +1416,6 @@ fn runtime_listener_authentication_and_idle_limits_are_enforced() {
             CompileError::InvalidConnectionIdle
         );
     }
-}
-
-/// [bytes] through the C ABI: the status and the response read as JSON, none without a buffer.
-fn ffi_json(bytes: &[u8]) -> (ElarniStatus, Option<Value>) {
-    let (status, text) = ffi_raw(bytes);
-    (
-        status,
-        text.map(|text| serde_json::from_str(&text).unwrap()),
-    )
 }
 
 #[test]
