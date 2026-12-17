@@ -4533,6 +4533,10 @@ final class IOSAppModel {
     case .stale:
       throw PolicyLiveControlError.code("policy_revision_conflict")
     case .needsFreshRead:
+      guard requestEpoch == livePolicySessionEpoch, vpn.connected,
+            (livePolicySnapshot == nil || (livePolicySnapshot?.session == policySession && livePolicySnapshot?.revision == expectedLiveRev)) else {
+        throw PolicyLiveControlError.code("policy_session_changed")
+      }
       let freshRaw: [String: Any]
       do {
         freshRaw = try await vpn.readPolicyGroups()
@@ -4576,6 +4580,13 @@ final class IOSAppModel {
         throw PolicyLiveControlError.code("policy_revision_conflict")
       }
       verifiedSnapshot = fresh
+    }
+
+    // Fence successful select / `.needsFreshRead` confirmations against concurrent session or revision replacement
+    // BEFORE persisting the selection to the catalog or writing to the replay cache.
+    guard requestEpoch == livePolicySessionEpoch, vpn.connected,
+          (livePolicySnapshot == nil || (livePolicySnapshot?.session == policySession && livePolicySnapshot?.revision == expectedLiveRev)) else {
+      throw PolicyLiveControlError.code("policy_session_changed")
     }
 
     let routingRevBeforePersist = store.routing.persistedRoutingRevision
@@ -4671,7 +4682,8 @@ final class IOSAppModel {
       "liveStatus": verifiedSnapshot.translatedMap(using: mapping),
       "replayed": false,
     ]
-    if let data = try? JSONSerialization.data(withJSONObject: response, options: [.sortedKeys]) {
+    if policyReplay.session == nil || policyReplay.session == verifiedSnapshot.session,
+       let data = try? JSONSerialization.data(withJSONObject: response, options: [.sortedKeys]) {
       policyReplay.record(requestID: reqID, key: logicalKey, responseJSON: data)
       if let catalogRevArg { policyReplayCatalogRevisions.record(requestID: reqID, revision: catalogRevArg) }
     }

@@ -412,7 +412,7 @@ final class SubscriptionStore {
         try JSONEncoder().encode(catalog).write(to: catalogURL, options: [.atomic])
       }
       if (routing.onDiskRevision() ?? 0) < coordinatedRevision {
-        try routing.persistCoordinatedRevision(coordinatedRevision)
+        try routing.persistCoordinatedRevision(coordinatedRevision, recordRoutingMutation: false)
       }
     }
     backfillServerRouting()

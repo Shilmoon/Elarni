@@ -12024,13 +12024,9 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(connRows[0].exitLabel, "Group A · SubA-1")
     XCTAssertEqual(connRows[1].exitLabel, "Group B · SubB-1")
 
-    // Finding 4: Acknowledged live manual selection on Sub B advances catalog rev WITHOUT false divergence!
-    try await model.selectPolicyMemberFromUI(groupID: "grp-sub-b", memberID: "mb-2")
-    XCTAssertFalse(model.usingPreviousConfig)
-    XCTAssertFalse(model.runningSnapshotDiverged)
-
     // R2 Finding 4: Unrelated catalog metadata mutations (Favorite, node display rename) advance
-    // `coordinatedRevision` WITHOUT modifying `routing.persistedRoutingRevision` or triggering false divergence.
+    // `coordinatedRevision` WITHOUT modifying `routing.persistedRoutingRevision` or triggering false divergence,
+    // including across app relaunches while the tunnel remains connected on `revB`!
     let coordRevBeforeMetadata = store.coordinatedRevision
     let routingRevBeforeMetadata = store.routing.persistedRoutingRevision
     try model.setFavorite(targetB1)
@@ -12045,7 +12041,34 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(store.routing.persistedRoutingRevision, routingRevBeforeMetadata)
     XCTAssertFalse(model.usingPreviousConfig, "renaming a node must not trigger false routing divergence")
     XCTAssertFalse(model.runningSnapshotDiverged)
-    // Subsequent live manual selection after metadata changes stays synchronized too.
+
+    for attempt in 1...2 {
+      let relaunched = IOSAppModel(storageDirectory: hostDir, userDefaults: defaults, watchesNetworkPath: false, policyGroupsEnabled: true)
+      await relaunched.start()
+      let relaunchedStore = try XCTUnwrap(relaunched.store)
+      XCTAssertEqual(relaunchedStore.coordinatedRevision, store.coordinatedRevision, "relaunch \(attempt) preserves coordinatedRevision")
+      XCTAssertEqual(relaunchedStore.routing.onDiskRevision(), store.coordinatedRevision, "relaunch \(attempt) aligns on-disk revision")
+      XCTAssertEqual(relaunchedStore.routing.persistedRoutingRevision, routingRevBeforeMetadata, "relaunch \(attempt) keeps persistedRoutingRevision at actual routing mutation")
+      let relaunchTunnel = FixtureTunnel(plan: try XCTUnwrap(model.vpn.savedPlan))
+      relaunched.vpn.manager = relaunchTunnel
+      relaunched.runningPolicyPlanData = model.vpn.savedPlan
+      relaunchTunnel.session.running = Data(SHA256.hash(data: try XCTUnwrap(model.vpn.savedPlan))).base64EncodedString()
+      if let mappingB = model.policyRevisionHistory.mapping(for: revB) {
+        relaunched.policyRevisionHistory.record(mappingB)
+      }
+      relaunchTunnel.session.livePolicyHandler = tunnel.session.livePolicyHandler
+      try await relaunched.vpn.refreshProvider()
+      _ = await relaunched.refreshLivePolicyGroups()
+      XCTAssertFalse(relaunched.usingPreviousConfig, "relaunch \(attempt) after Favorite must not report false divergence")
+      XCTAssertFalse(relaunched.runningSnapshotDiverged, "relaunch \(attempt) after Favorite must not report false divergence")
+      XCTAssertNil(relaunched.policyRepairStatus.divergenceReason)
+      relaunched.vpn.manager = nil
+    }
+
+    // Finding 4: Acknowledged live manual selection on Sub B after metadata changes advances catalog rev WITHOUT false divergence!
+    try await model.selectPolicyMemberFromUI(groupID: "grp-sub-b", memberID: "mb-2")
+    XCTAssertFalse(model.usingPreviousConfig)
+    XCTAssertFalse(model.runningSnapshotDiverged)
     try await model.selectPolicyMemberFromUI(groupID: "grp-sub-b", memberID: "mb-1")
     XCTAssertFalse(model.usingPreviousConfig)
     XCTAssertFalse(model.runningSnapshotDiverged)
@@ -12074,6 +12097,25 @@ final class ElarniTests: XCTestCase {
     XCTAssertTrue(model.usingPreviousConfig)
     XCTAssertTrue(model.runningSnapshotDiverged)
     XCTAssertEqual(model.policyRepairStatus.divergenceReason, "pending_catalog_revision")
+    // Verify genuine unsynchronized policy edit STILL reports divergence after app relaunch!
+    do {
+      let relaunchedEdited = IOSAppModel(storageDirectory: hostDir, userDefaults: defaults, watchesNetworkPath: false, policyGroupsEnabled: true)
+      await relaunchedEdited.start()
+      let relaunchTunnel = FixtureTunnel(plan: try XCTUnwrap(model.vpn.savedPlan))
+      relaunchedEdited.vpn.manager = relaunchTunnel
+      relaunchedEdited.runningPolicyPlanData = model.vpn.savedPlan
+      relaunchTunnel.session.running = Data(SHA256.hash(data: try XCTUnwrap(model.vpn.savedPlan))).base64EncodedString()
+      if let mappingB = model.policyRevisionHistory.mapping(for: revB) {
+        relaunchedEdited.policyRevisionHistory.record(mappingB)
+      }
+      relaunchTunnel.session.livePolicyHandler = tunnel.session.livePolicyHandler
+      try await relaunchedEdited.vpn.refreshProvider()
+      _ = await relaunchedEdited.refreshLivePolicyGroups()
+      XCTAssertTrue(relaunchedEdited.usingPreviousConfig, "relaunch after unsynchronized policy edit must still flag divergence")
+      XCTAssertTrue(relaunchedEdited.runningSnapshotDiverged)
+      XCTAssertEqual(relaunchedEdited.policyRepairStatus.divergenceReason, "pending_catalog_revision")
+      relaunchedEdited.vpn.manager = nil
+    }
 
     // R2 Finding 1b: Post-activation rollback (`failNextSave`) restores `coordinatedRevision` and `routing.currentRevision`
     // while retaining the immutable activated candidate mapping and forcing the next switch onto a strictly higher revision!
@@ -12516,6 +12558,78 @@ final class ElarniTests: XCTestCase {
     }
     XCTAssertTrue(model.isLivePolicyUnknown, "needsFreshRead transport error must fail closed")
     XCTAssertTrue(model.activeLivePolicyGroups().isEmpty)
+
+    // R2 Finding 3i: Delayed successful `.needsFreshRead` confirmation from session A arriving AFTER
+    // `refreshLivePolicyGroups()` switched to session B MUST fail with `policy_session_changed` BEFORE
+    // persisting session A's selection to the catalog AND WITHOUT resetting session B's replay cache!
+    await restoreValidLiveState(seq: 30)
+    let revBeforeRace = store.coordinatedRevision
+    var heldFreshReadReply: (([String: Any]?) -> Void)?
+    var readMode = "holdA"
+    var sessionBSelectCalls = 0
+    tunnel.session.livePolicyHandler = nil
+    tunnel.session.asyncLivePolicyHandler = { req, complete in
+      switch req["operation"] as? String {
+      case "selectPolicyMember":
+        if req["session"] as? String == "sess-f23" {
+          // Same seq=30 triggers `.needsFreshRead` for session A!
+          complete(["schemaVersion": 1, "code": "ok", "snapshot": validSnap(session: "sess-f23", revision: installedRev, seq: 30, manActive: 1, manGen: 2)])
+        } else {
+          sessionBSelectCalls += 1
+          complete(["schemaVersion": 1, "code": "ok", "snapshot": validSnap(session: "sess-b-replay", revision: installedRev, seq: 2, manActive: 0, manGen: 2)])
+        }
+      case "readPolicyGroups":
+        if readMode == "holdA" {
+          readMode = "sessionB"
+          heldFreshReadReply = complete
+        } else {
+          complete(["schemaVersion": 1, "code": "ok", "snapshot": validSnap(session: "sess-b-replay", revision: installedRev, seq: 1, manActive: 0, manGen: 1)])
+        }
+      default:
+        complete(nil)
+      }
+    }
+    let raceSelectA = Task {
+      try await model.selectPolicyMember(
+        groupID: "grp-one-man", memberID: "mm-2", session: "sess-f23",
+        expectedRevision: revBeforeRace, expectedLiveRevision: installedRev,
+        expectedGroupGeneration: 1, requestID: "req-delayed-freshread-a"
+      )
+    }
+    while heldFreshReadReply == nil { await Task.yield() }
+    // Concurrent poll installs session B (`sess-b-replay`), and session B completes a real select (`mm-1`) recorded in replay cache!
+    _ = await model.refreshLivePolicyGroups()
+    XCTAssertEqual(model.livePolicySnapshot?.session, "sess-b-replay")
+    let revBSelect = model.coordinatedRevision
+    let resB = try await model.selectPolicyMember(
+      groupID: "grp-one-man", memberID: "mm-1", session: "sess-b-replay",
+      expectedRevision: revBSelect, expectedLiveRevision: installedRev,
+      expectedGroupGeneration: 1, requestID: "req-session-b-keep"
+    )
+    XCTAssertEqual(resB["replayed"] as? Bool, false)
+    XCTAssertEqual(sessionBSelectCalls, 1)
+    let revAfterBSelect = store.coordinatedRevision
+
+    // Now deliver session A's delayed successful `.needsFreshRead` confirmation (`mm-2`)!
+    heldFreshReadReply?(["schemaVersion": 1, "code": "ok", "snapshot": validSnap(session: "sess-f23", revision: installedRev, seq: 31, manActive: 1, manGen: 2)])
+    do {
+      _ = try await raceSelectA.value
+      XCTFail("delayed .needsFreshRead confirmation for replaced session A must fail closed")
+    } catch let err as PolicyLiveControlError {
+      XCTAssertEqual(err.errorCode, "policy_session_changed")
+    }
+    // Session A must NOT have mutated catalog selection/revision, overwritten session B snapshot, or cleared session B replay cache!
+    XCTAssertEqual(store.coordinatedRevision, revAfterBSelect, "delayed session A confirmation must not persist into catalog")
+    XCTAssertEqual(store.routing.policyGroupsSnapshot().first(where: { $0.id == "grp-one-man" })?.selectedMemberId, "mm-1",
+                   "delayed session A confirmation must not overwrite persisted member selection")
+    XCTAssertEqual(model.livePolicySnapshot?.session, "sess-b-replay")
+    let replayedB = try await model.selectPolicyMember(
+      groupID: "grp-one-man", memberID: "mm-1", session: "sess-b-replay",
+      expectedRevision: revBSelect, expectedLiveRevision: installedRev,
+      expectedGroupGeneration: 1, requestID: "req-session-b-keep"
+    )
+    XCTAssertEqual(replayedB["replayed"] as? Bool, true, "session B replay cache must remain intact")
+    XCTAssertEqual(sessionBSelectCalls, 1, "replayed session B request must hit cache without re-dispatching")
   }
 
   /// Round 1 Findings 7 & 8:
