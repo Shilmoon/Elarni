@@ -247,8 +247,11 @@ extension TunnelMethodChannel {
   nonisolated private static func outboundEndpoint(_ outbound: [String: Any], requireTCP: Bool = false) throws -> (host: String, port: UInt16) {
     let config = outbound["outbounds"] == nil ? ["outbounds": [outbound]] : outbound
     let manifest = try RoutingDomainDecoder.request("profileEndpoints", payload: ["config": config])
+    let excludedOwners: Set<String> = ["policyFixed", "policyGroup", "perApp", "recovery", "helper"]
     guard let endpoints = manifest["endpoints"] as? [[String: Any]],
-          let endpoint = endpoints.first(where: { $0["physical"] as? Bool == true }),
+          let endpoint = endpoints.first(where: {
+            $0["physical"] as? Bool == true && !excludedOwners.contains($0["ownerKind"] as? String ?? "")
+          }) ?? endpoints.first(where: { $0["physical"] as? Bool == true }),
           let host = endpoint["host"] as? String,
           let port = (endpoint["port"] as? NSNumber)?.intValue,
           !host.isEmpty, (1...65_535).contains(port) else {

@@ -738,6 +738,168 @@ struct CoreChecks {
       try plan(settings: perApp.merging(["perAppTargets": ["/Applications/A.app/": "server:subscription.s.node.n"]]) { $1 }).validate()
     }
 
+    try check("TunnelPlan v2 enforces 64 KiB envelope, closed schema, digests, and iOS resource bounds") {
+      let digestHex = String(repeating: "a", count: 64)
+      let policyDict: [String: Any] = [
+        "version": 1,
+        "revision": 7,
+        "catalogDigest": digestHex,
+        "servers": [
+          ["slot": 0, "secretRef": "subscription.s1.node.n1", "preferredIP": "ipv6", "configDigest": digestHex],
+        ],
+        "groups": [
+          ["slot": 0, "strategy": "select", "members": [0], "selected": 0],
+        ],
+      ]
+      let v2Base: [String: Any] = [
+        "schemaVersion": 2,
+        "outboundFormat": "xrayProfile",
+        "routingRevision": "route-model-\(digestHex).json",
+        "routingDigest": digestHex,
+        "policy": policyDict,
+      ]
+      let v2Plan = try plan(v2Base)
+      let v2Bytes = try JSONEncoder().encode(v2Plan)
+      // 64 KiB ceiling: exact 65_536 passes; 65_537 rejects.
+      let pad65536 = Data(repeating: 0x20, count: TunnelPlanEnvelope.maxPayloadBytes - v2Bytes.count)
+      let exact64KiB = v2Bytes + pad65536
+      try expect(exact64KiB.count == 65_536, "expected 65_536-byte payload")
+      let decodedExact = try TunnelPlanEnvelope(payload: exact64KiB, digest: Data(SHA256.hash(data: exact64KiB)))
+        .validatedPlan(budget: .ios)
+      try expect(decodedExact.schemaVersion == 2 && decodedExact.policy?.servers.count == 1, "65_536 v2 plan failed")
+      let over64KiB = exact64KiB + Data([0x20])
+      try expect(over64KiB.count == 65_537, "expected 65_537-byte payload")
+      try rejects {
+        _ = try TunnelPlanEnvelope(payload: over64KiB, digest: Data(SHA256.hash(data: over64KiB))).validatedPlan(budget: .ios)
+      }
+      // Tampered digest, unknown schema, unknown top-level / nested fields, and inline secrets all reject.
+      try rejects { _ = try TunnelPlanEnvelope(payload: v2Bytes, digest: Data(repeating: 0, count: 32)).validatedPlan(budget: .ios) }
+      for badSchema: Any in [0, 3, "2", true] {
+        var mutated = try JSONSerialization.jsonObject(with: v2Bytes) as! [String: Any]
+        mutated["schemaVersion"] = badSchema
+        let data = try JSONSerialization.data(withJSONObject: mutated)
+        try rejects { _ = try TunnelPlanEnvelope(payload: data, digest: Data(SHA256.hash(data: data))).validatedPlan(budget: .ios) }
+      }
+      for unknownKey in ["unexpectedField", "routesV2", "credentials", "config"] {
+        var mutated = try JSONSerialization.jsonObject(with: v2Bytes) as! [String: Any]
+        mutated[unknownKey] = "forged"
+        let data = try JSONSerialization.data(withJSONObject: mutated)
+        try rejects { _ = try TunnelPlanEnvelope(payload: data, digest: Data(SHA256.hash(data: data))).validatedPlan(budget: .ios) }
+      }
+      do {
+        var mutated = try JSONSerialization.jsonObject(with: v2Bytes) as! [String: Any]
+        var pol = mutated["policy"] as! [String: Any]
+        var srvs = pol["servers"] as! [[String: Any]]
+        srvs[0]["password"] = "inline-secret"
+        pol["servers"] = srvs
+        mutated["policy"] = pol
+        let data = try JSONSerialization.data(withJSONObject: mutated)
+        try rejects { _ = try TunnelPlanEnvelope(payload: data, digest: Data(SHA256.hash(data: data))).validatedPlan(budget: .ios) }
+      }
+      // Stale/invalid catalogDigest or configDigest rejects; v2 never adopts v1/v2 Recovery directly.
+      try rejects {
+        var pol = policyDict; pol["catalogDigest"] = "not-a-digest"
+        try plan(v2Base.merging(["policy": pol]) { $1 }).validate(budget: .ios)
+      }
+      try expect(!v2Plan.adopts(v2Plan), "v2 plan must not adopt via v1 Recovery adoption")
+
+      // Exact iOS active-policy resource bounds: 768 KiB ± 1 (786_432 pass / 786_433 reject),
+      // shared-storage dedup vs unshared copies, 1 MiB final config, 32 outbounds, 2 MiB route model, 8/4/4/24.
+      let ios = TunnelPolicyBudget.ios
+      try expect(ios.validateCombinedInputBytes(
+        primarySecretKey: "p", primarySecretBytes: 100_000,
+        primaryRouteModelKey: "m1", primaryRouteModelBytes: 400_000,
+        extraPolicyServers: [("s1", 286_432), ("s1", 286_432)], // shared secretRef counted once
+        backupModels: [("m1", 400_000, sharesStorageWithPrimary: true)]
+      ) == 786_432, "exact 786_432 iOS combined input budget failed")
+      try rejects {
+        _ = try ios.validateCombinedInputBytes(
+          primarySecretKey: "p", primarySecretBytes: 100_000,
+          primaryRouteModelKey: "m1", primaryRouteModelBytes: 400_000,
+          extraPolicyServers: [("s1", 286_433)]
+        )
+      }
+      // Same model NOT sharing storage is charged separately and exceeds 768 KiB.
+      try rejects {
+        _ = try ios.validateCombinedInputBytes(
+          primarySecretKey: "p", primarySecretBytes: 100_000,
+          primaryRouteModelKey: "m1", primaryRouteModelBytes: 400_000,
+          extraPolicyServers: [],
+          backupModels: [("m1", 400_000, sharesStorageWithPrimary: false)]
+        )
+      }
+      try ios.validateFinalConfig(configBytes: 1_048_576, outboundsCount: 32, additionalPhysicalEndpoints: 24)
+      try rejects { try ios.validateFinalConfig(configBytes: 1_048_577, outboundsCount: 32, additionalPhysicalEndpoints: 24) }
+      try rejects { try ios.validateFinalConfig(configBytes: 1_048_576, outboundsCount: 33, additionalPhysicalEndpoints: 24) }
+      try rejects { try ios.validateFinalConfig(configBytes: 1_048_576, outboundsCount: 32, additionalPhysicalEndpoints: 25) }
+      // 8 unique additional servers, 4 groups, 4 members/group pass; 9th server / 5th group / 5th member reject.
+      let eightServers = (0..<8).map { TunnelPolicyRouting.Server(slot: UInt32($0), secretRef: "s.\($0)") }
+      let fourGroups = (0..<4).map { TunnelPolicyRouting.Group(slot: UInt32($0), strategy: "fallback", members: [0, 1, 2, 3]) }
+      try TunnelPolicyRouting(version: 1, revision: 1, catalogDigest: digestHex, servers: eightServers, groups: fourGroups)
+        .validate(primarySecretRef: "primary", budget: .ios)
+      let nineServers = (0..<9).map { TunnelPolicyRouting.Server(slot: UInt32($0), secretRef: "s.\($0)") }
+      try rejects {
+        try TunnelPolicyRouting(version: 1, revision: 1, catalogDigest: digestHex, servers: nineServers, groups: [])
+          .validate(primarySecretRef: "primary", budget: .ios)
+      }
+      let fiveGroups = (0..<5).map { TunnelPolicyRouting.Group(slot: UInt32($0), strategy: "fallback", members: [0]) }
+      try rejects {
+        try TunnelPolicyRouting(version: 1, revision: 1, catalogDigest: digestHex, servers: eightServers, groups: fiveGroups)
+          .validate(primarySecretRef: "primary", budget: .ios)
+      }
+      let fiveMembers = [TunnelPolicyRouting.Group(slot: 0, strategy: "fallback", members: [0, 1, 2, 3, 4])]
+      try rejects {
+        try TunnelPolicyRouting(version: 1, revision: 1, catalogDigest: digestHex, servers: eightServers, groups: fiveMembers)
+          .validate(primarySecretRef: "primary", budget: .ios)
+      }
+    }
+
+    try check("host exclusions refuse subnet expansion and per-member preparation detects shared-IP changes") {
+      let validPlan = try plan()
+      // Never expand /32 or /128 endpoint exclusions into subnets; reject CIDRs in excludedEndpointAddresses.
+      try rejects { _ = try TunnelSettingsFactory.make(plan: validPlan, excludedEndpointAddresses: ["203.0.113.0/24"]) }
+      try rejects { _ = try TunnelSettingsFactory.make(plan: validPlan, excludedEndpointAddresses: ["2001:db8::/64"]) }
+      let settings = try TunnelSettingsFactory.make(
+        plan: validPlan,
+        excludedEndpointAddresses: ["203.0.113.10", "203.0.113.10", "2001:db8:0:0::1", "2001:db8::1"]
+      )
+      let v4HostExclusions = (settings.ipv4Settings?.excludedRoutes ?? []).filter { $0.destinationAddress == "203.0.113.10" }
+      let v6HostExclusions = (settings.ipv6Settings?.excludedRoutes ?? []).filter { $0.destinationAddress == "2001:db8::1" }
+      try expect(v4HostExclusions.count == 1 && v4HostExclusions[0].destinationSubnetMask == "255.255.255.255", "IPv4 /32 dedup failed")
+      try expect(v6HostExclusions.count == 1 && v6HostExclusions[0].destinationNetworkPrefixLength == 128, "IPv6 /128 dedup failed")
+
+      // Identical exclusion union ["203.0.113.10"], but member B transitions from failed -> prepared on the same IP.
+      let sharedA = EndpointPreparationOutcome(
+        addressPath: "/outbounds/0/settings/vnext/0/address", outboundTag: "proxy", host: "a.test", port: 443,
+        physical: true, ownerKind: "defaultPrimary", groupSlots: [], memberSlots: [],
+        status: "prepared", reason: nil, resolvedAddress: "203.0.113.10", pinned: false, domainStrategy: "AsIs", staticAddresses: nil
+      )
+      let memberBFailed = EndpointPreparationOutcome(
+        addressPath: "/outbounds/4/settings/vnext/0/address", outboundTag: "elarni-policy-g0-m1", host: "b.test", port: 443,
+        physical: true, ownerKind: "policyGroup", groupSlots: [0], memberSlots: [.init(group: 0, member: 1)],
+        status: "failed", reason: "dns", resolvedAddress: nil, pinned: false, domainStrategy: "AsIs", staticAddresses: nil
+      )
+      let memberBReadySameIP = EndpointPreparationOutcome(
+        addressPath: "/outbounds/4/settings/vnext/0/address", outboundTag: "elarni-policy-g0-m1", host: "b.test", port: 443,
+        physical: true, ownerKind: "policyGroup", groupSlots: [0], memberSlots: [.init(group: 0, member: 1)],
+        status: "prepared", reason: nil, resolvedAddress: "203.0.113.10", pinned: false, domainStrategy: "AsIs", staticAddresses: nil
+      )
+      let before = PreparedXray(
+        config: "{}", addresses: ["203.0.113.10"], memoryLimitBytes: 0, source: Data([1]),
+        preparationDigest: "aaa", pathOutcomes: [sharedA, memberBFailed], retryableOptionalPaths: [memberBFailed.addressPath]
+      )
+      let after = PreparedXray(
+        config: "{}", addresses: ["203.0.113.10"], memoryLimitBytes: 0, source: Data([2]),
+        preparationDigest: "bbb", pathOutcomes: [sharedA, memberBReadySameIP], retryableOptionalPaths: []
+      )
+      try expect(before.addresses == after.addresses, "exclusion union must be identical")
+      try expect(!before.preparationMatches(after), "shared-IP member availability change must not be treated as unchanged")
+      try expect(after.preparationMatches(after), "identical preparation must match")
+    }
+
+    try await checkEndpointRetryCoordinator()
+    passed += 1
+
     try check("a plan's failover servers are bounded and belong to a profile tunnel on tun2proxy") {
       let failover: [String: Any] = ["servers": ["fixture.backup"], "targets": ["https://probe.invalid/"]]
       let base: [String: Any] = ["outboundFormat": "xrayProfile", "failover": failover]
@@ -2281,6 +2443,67 @@ struct CoreChecks {
     await finish.fire()
     for task in [slow, next] { try await task.value }
     try expect(order == ["read", "round"], "automatic work did not follow the read before it: \(order)")
+  }
+
+  static func checkEndpointRetryCoordinator() async throws {
+    // 1. Default bounded backoff schedule: 30, 60, 120, 240, 300 (capped).
+    let defaultCoordinator = EndpointRetryCoordinator()
+    let schedule = (0..<7).map { defaultCoordinator.nextDelay(forAttempt: $0) }
+    try expect(schedule == [30, 60, 120, 240, 300, 300, 300], "unexpected F3 backoff schedule: \(schedule)")
+
+    // 2. Stable-network recovery without moving networks + defer release on thrown error (never wedges).
+    struct SyntheticRetryError: Error {}
+    let sleeps = Locked<[Double]>([])
+    let attempts = Locked<Int>(0)
+    let recovered = Signal()
+    let coordinator = EndpointRetryCoordinator(backoffSeconds: [0.005, 0.01, 0.02]) { delay in
+      sleeps.withValue { $0.append(delay) }
+      try await Task.sleep(for: .milliseconds(2))
+    }
+    let ctx = EndpointRetryCoordinator.Context(generation: 1, session: 0, planDigest: "dig1", pathToken: 10)
+    coordinator.arm(context: ctx, unresolvedPaths: ["/outbounds/4/settings/vnext/0/address"]) { received in
+      let count = attempts.withValue { $0 += 1; return $0 }
+      if count == 1 { return .stillUnresolved(received, ["/outbounds/4/settings/vnext/0/address"]) }
+      if count == 2 { throw SyntheticRetryError() } // Must release inFlight in defer and keep retrying!
+      await recovered.fire()
+      return .resolved
+    }
+    await recovered.wait()
+    for _ in 0..<20 where coordinator.isArmed || coordinator.isInFlight {
+      try await Task.sleep(for: .milliseconds(2))
+    }
+    try expect(attempts.snapshot == 3 && !coordinator.isArmed && !coordinator.isInFlight,
+               "F3 retry did not recover cleanly after thrown error (attempts=\(attempts.snapshot))")
+    try expect(sleeps.snapshot == [0.005, 0.01, 0.02], "F3 backoff steps mismatch: \(sleeps.snapshot)")
+
+    // 3. Stale completion across generation/path change is discarded and never disarms newer context.
+    let inFlightEntered = Signal(), releaseOld = Signal(), newResolved = Signal()
+    let seenGenerations = Locked<[UInt64]>([])
+    let staleCoordinator = EndpointRetryCoordinator(backoffSeconds: [0.002]) { _ in
+      try await Task.sleep(for: .milliseconds(1))
+    }
+    let oldCtx = EndpointRetryCoordinator.Context(generation: 1, session: 0, planDigest: "old", pathToken: 1)
+    let newCtx = EndpointRetryCoordinator.Context(generation: 2, session: 1, planDigest: "new", pathToken: 2)
+    staleCoordinator.arm(context: oldCtx, unresolvedPaths: ["/outbounds/5/settings/vnext/0/address"]) { received in
+      seenGenerations.withValue { $0.append(received.generation) }
+      await inFlightEntered.fire()
+      await releaseOld.wait()
+      return .resolved // Late completion from generation 1
+    }
+    await inFlightEntered.wait()
+    staleCoordinator.arm(context: newCtx, unresolvedPaths: ["/outbounds/6/settings/vnext/0/address"]) { received in
+      seenGenerations.withValue { $0.append(received.generation) }
+      await newResolved.fire()
+      return .resolved
+    }
+    await releaseOld.fire()
+    await newResolved.wait()
+    for _ in 0..<20 where staleCoordinator.isArmed || staleCoordinator.isInFlight {
+      try await Task.sleep(for: .milliseconds(2))
+    }
+    try expect(seenGenerations.snapshot.contains(2) && !staleCoordinator.isInFlight,
+               "stale generation completion interfered with newer F3 retry")
+    print("PASS F3 endpoint retry recovers on stable network, releases defer on error, and discards stale completions")
   }
 
   static func cleanupChecks() async throws {

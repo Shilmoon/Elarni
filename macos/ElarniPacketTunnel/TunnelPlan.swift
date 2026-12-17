@@ -3,6 +3,7 @@ import Foundation
 
 struct TunnelPlan: Codable, Sendable {
   static let schemaVersion = 1
+  static let policySchemaVersion = 2
 
   let schemaVersion: Int
   let secretRef: String
@@ -20,18 +21,33 @@ struct TunnelPlan: Codable, Sendable {
   let settings: TunnelRuntimeSettings?
   /// The servers the core changes to by itself when this plan's own fails; none without it.
   var failover: TunnelFailover? = nil
+  /// Policy routing metadata for v2 plans (`schemaVersion == 2`); references Keychain secrets only.
+  var policy: TunnelPolicyRouting? = nil
 
   var effectiveBackend: TunnelBackend { backend ?? .nativeTun2Proxy }
   var runtimeSettings: TunnelRuntimeSettings { settings ?? .defaults }
   var effectivePreferredIP: String {
     outboundFormat == .xrayProfile ? runtimeSettings.profilePreferredIP ?? "automatic" : runtimeSettings.preferredIP
   }
+  var isPolicyV2: Bool { schemaVersion == Self.policySchemaVersion }
 
-  func validate() throws {
+  /// All Keychain secret references referenced by this plan (primary, failover, policy, per-app, inbound).
+  var allSecretRefs: Set<String> {
+    var refs: Set<String> = [secretRef]
+    if let failover { refs.formUnion(failover.servers) }
+    if let policy { refs.formUnion(policy.servers.map(\.secretRef)) }
+    refs.formUnion(runtimeSettings.perAppServerRefs)
+    if let inbound = runtimeSettings.inboundCredentialRef, !inbound.isEmpty { refs.insert(inbound) }
+    return refs
+  }
+
+  func validate(budget: TunnelPolicyBudget = .current) throws {
 #if os(iOS)
     guard effectiveBackend == .nativeTun2Proxy else { throw TunnelPlanError.invalidBounds }
 #endif
-    guard schemaVersion == Self.schemaVersion else { throw TunnelPlanError.unsupportedSchema }
+    guard schemaVersion == Self.schemaVersion || schemaVersion == Self.policySchemaVersion else {
+      throw TunnelPlanError.unsupportedSchema
+    }
     guard Self.validRef(secretRef) else { throw TunnelPlanError.invalidSecretRef }
     guard socksPort != 0, (1280...9000).contains(mtu) else { throw TunnelPlanError.invalidBounds }
     guard (1...4).contains(dnsServers.count), controlledRoutes.count <= 128,
@@ -44,6 +60,25 @@ struct TunnelPlan: Codable, Sendable {
     }) else { throw TunnelPlanError.invalidBounds }
     try Self.validateRouting(revision: routingRevision, digest: routingDigest, assets: assetRevision)
     try runtimeSettings.validate()
+    if schemaVersion == Self.schemaVersion {
+      guard policy == nil else { throw TunnelPlanError.invalidBounds }
+      if let members = failover?.members {
+        guard members.allSatisfy({ $0.routingVersion == nil || $0.routingVersion == 1 }) else {
+          throw TunnelPlanError.invalidBounds
+        }
+      }
+    } else {
+      guard let policy else { throw TunnelPlanError.invalidBounds }
+      // Policy v2 plans always reference immutable digest-verified RouteModelV2 files, never inline rules.
+      guard routingRevision != nil, routingDigest != nil else { throw TunnelPlanError.invalidRoutingRevision }
+      guard controlledRoutes.isEmpty else { throw TunnelPlanError.invalidBounds }
+      try policy.validate(primarySecretRef: secretRef, budget: budget)
+      if let members = failover?.members {
+        guard members.allSatisfy({ $0.routingVersion == nil || $0.routingVersion == 1 || $0.routingVersion == 2 }) else {
+          throw TunnelPlanError.invalidBounds
+        }
+      }
+    }
     let routesIPv6 = TunnelSettingsFactory.routesIPv6(
       includedRoutes: runtimeSettings.includedRoutes,
       excludedRoutes: runtimeSettings.excludedRoutes + (runtimeSettings.hideVPNIcon ? TunnelSettingsFactory.hideVPNIconRoutes : [])
@@ -121,6 +156,7 @@ struct TunnelPlan: Codable, Sendable {
   /// whichever of them is the plan's own. A profile whose files were made again is another tunnel: what its rules
   /// find in them may have changed.
   func adopts(_ running: TunnelPlan) -> Bool {
+    guard schemaVersion == Self.schemaVersion, running.schemaVersion == Self.schemaVersion else { return false }
     guard let failover, let was = running.failover, failover.targets == was.targets,
           Set(failover.servers + [secretRef]) == Set(was.servers + [running.secretRef]),
           (failover.members == nil) == (was.members == nil) else { return false }
@@ -229,14 +265,14 @@ struct TunnelPlan: Codable, Sendable {
       .appendingPathComponent(revision, isDirectory: false)
   }
 
-  static func routeModel(revision: String, digest: String, container: URL) throws -> [String: Any] {
+  static func routeModel(revision: String, digest: String, container: URL, maxBytes: Int? = nil) throws -> [String: Any] {
     let data = try Data(contentsOf: routeModelURL(revision: revision, container: container), options: [.mappedIfSafe])
 #if os(iOS)
-    let maxBytes = 2 * 1024 * 1024
+    let limit = maxBytes ?? TunnelPolicyBudget.ios.maxEffectiveRouteModelBytes
 #else
-    let maxBytes = 8 * 1024 * 1024
+    let limit = maxBytes ?? TunnelPolicyBudget.desktop.maxEffectiveRouteModelBytes
 #endif
-    guard data.count <= maxBytes,
+    guard data.count <= limit,
           SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == digest,
           let model = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
       throw TunnelPlanError.invalidRoutingRevision
@@ -311,6 +347,8 @@ struct TunnelFailover: Codable, Sendable, Equatable {
     var assetRevision: String? = nil
     var preferredIP: String? = nil
     let sameGeofiles: Bool
+    /// Route model schema version for this backup (`nil` or `1` = v1 `routes`, `2` = v2 `routesV2`).
+    var routingVersion: Int? = nil
   }
 
   func validate(own: String) throws {
@@ -536,26 +574,355 @@ struct ControlledRoute: Codable, Sendable {
   let ipRanges: [String]
 }
 
+/// Policy routing metadata embedded in TunnelPlan v2 (`schemaVersion == 2`).
+/// Never carries inline server credentials or route payloads; references Keychain `secretRef`s
+/// bound to the active catalog snapshot and verified by optional `configDigest`s.
+struct TunnelPolicyRouting: Codable, Sendable, Equatable {
+  static let supportedVersion = 1
+
+  let version: Int
+  let revision: UInt64
+  let catalogDigest: String
+  let servers: [Server]
+  let groups: [Group]
+
+  struct Server: Codable, Sendable, Equatable {
+    let slot: UInt32
+    let secretRef: String
+    var preferredIP: String? = nil
+    var configDigest: String? = nil
+    var dnsHosts: [String: [String]]? = nil
+  }
+
+  struct Group: Codable, Sendable, Equatable {
+    let slot: UInt32
+    let strategy: String
+    let members: [UInt32]
+    var selected: UInt32? = nil
+  }
+
+  static func isValidSHA256Hex(_ value: String) -> Bool {
+    let bytes = Array(value.utf8)
+    return bytes.count == 64 && bytes.allSatisfy {
+      ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66)
+    }
+  }
+
+  func additionalUniqueServerCount(primarySecretRef: String) -> Int {
+    var unique = Set<String>()
+    for server in servers where server.secretRef != primarySecretRef {
+      unique.insert(server.secretRef)
+    }
+    return unique.count
+  }
+
+  func server(forSlot slot: UInt32) -> Server? {
+    let index = Int(slot)
+    guard servers.indices.contains(index), servers[index].slot == slot else {
+      return servers.first(where: { $0.slot == slot })
+    }
+    return servers[index]
+  }
+
+  func group(forSlot slot: UInt32) -> Group? {
+    let index = Int(slot)
+    guard groups.indices.contains(index), groups[index].slot == slot else {
+      return groups.first(where: { $0.slot == slot })
+    }
+    return groups[index]
+  }
+
+  func validate(primarySecretRef: String, budget: TunnelPolicyBudget = .current) throws {
+    guard version == Self.supportedVersion else { throw TunnelPlanError.unsupportedSchema }
+    guard Self.isValidSHA256Hex(catalogDigest) else { throw TunnelPlanError.staleDigest }
+    for (index, server) in servers.enumerated() {
+      guard server.slot == UInt32(index) else { throw TunnelPlanError.invalidBounds }
+      guard TunnelPlan.validRef(server.secretRef) else { throw TunnelPlanError.invalidSecretRef }
+      if let preferredIP = server.preferredIP {
+        guard ["ipv4", "ipv6", "automatic"].contains(preferredIP) else { throw TunnelPlanError.invalidBounds }
+      }
+      if let digest = server.configDigest {
+        guard Self.isValidSHA256Hex(digest) else { throw TunnelPlanError.staleDigest }
+      }
+      if let dnsHosts = server.dnsHosts {
+        guard dnsHosts.count <= 32,
+              dnsHosts.allSatisfy({ key, addresses in
+                !key.isEmpty && key.count <= 253 && key.allSatisfy(\.isASCII) &&
+                  (1...4).contains(addresses.count) && addresses.allSatisfy { !$0.isEmpty && $0.count <= 64 }
+              }) else {
+          throw TunnelPlanError.invalidBounds
+        }
+      }
+    }
+    for (index, group) in groups.enumerated() {
+      guard group.slot == UInt32(index) else { throw TunnelPlanError.invalidBounds }
+      guard ["select", "fallback", "url-test"].contains(group.strategy) else { throw TunnelPlanError.invalidBounds }
+      guard !group.members.isEmpty, Set(group.members).count == group.members.count else {
+        throw TunnelPlanError.invalidBounds
+      }
+      for memberSlot in group.members {
+        guard Int(memberSlot) < servers.count else { throw TunnelPlanError.invalidBounds }
+      }
+      if group.strategy == "select" {
+        if let selected = group.selected {
+          guard Int(selected) < group.members.count else { throw TunnelPlanError.invalidBounds }
+        }
+      } else {
+        guard group.selected == nil else { throw TunnelPlanError.invalidBounds }
+      }
+    }
+    try budget.validatePolicyTopology(primarySecretRef: primarySecretRef, policy: self)
+  }
+}
+
+/// Active-policy resource bounds per device class (Plan §2.2; matches `native/elarni-domain/src/policy_budget.rs`).
+/// Legacy v1 plans retain their existing budgets untouched.
+struct TunnelPolicyBudget: Equatable, Sendable {
+  let budgetClass: String
+  let maxInputBytes: Int
+  let maxFinalConfigBytes: Int
+  let maxFinalOutbounds: Int
+  let maxEffectiveRouteModelBytes: Int
+  let maxAdditionalPolicyServers: Int
+  let maxReachableGroups: Int
+  let maxMembersPerGroup: Int
+  let maxAdditionalPhysicalEndpoints: Int
+
+  static let ios = TunnelPolicyBudget(
+    budgetClass: "ios",
+    maxInputBytes: 768 * 1024,             // 786_432 bytes
+    maxFinalConfigBytes: 1 * 1024 * 1024,  // 1_048_576 bytes
+    maxFinalOutbounds: 32,
+    maxEffectiveRouteModelBytes: 2 * 1024 * 1024, // 2_097_152 bytes
+    maxAdditionalPolicyServers: 8,
+    maxReachableGroups: 4,
+    maxMembersPerGroup: 4,
+    maxAdditionalPhysicalEndpoints: 24
+  )
+
+  static let desktop = TunnelPolicyBudget(
+    budgetClass: "desktop",
+    maxInputBytes: 8 * 1024 * 1024,
+    maxFinalConfigBytes: 8 * 1024 * 1024,
+    maxFinalOutbounds: 1_024,
+    maxEffectiveRouteModelBytes: 8 * 1024 * 1024,
+    maxAdditionalPolicyServers: 32,
+    maxReachableGroups: 16,
+    maxMembersPerGroup: 16,
+    maxAdditionalPhysicalEndpoints: 96
+  )
+
+  static var current: TunnelPolicyBudget {
+#if os(iOS)
+    .ios
+#else
+    .desktop
+#endif
+  }
+
+  func validatePolicyTopology(
+    primarySecretRef: String,
+    policy: TunnelPolicyRouting,
+    additionalPhysicalEndpoints: Int? = nil
+  ) throws {
+    if policy.additionalUniqueServerCount(primarySecretRef: primarySecretRef) > maxAdditionalPolicyServers {
+      throw TunnelPlanError.budgetExceeded("policyServers")
+    }
+    if policy.groups.count > maxReachableGroups {
+      throw TunnelPlanError.budgetExceeded("policyGroups")
+    }
+    if policy.groups.contains(where: { $0.members.count > maxMembersPerGroup }) {
+      throw TunnelPlanError.budgetExceeded("membersPerGroup")
+    }
+    if let additionalPhysicalEndpoints, additionalPhysicalEndpoints > maxAdditionalPhysicalEndpoints {
+      throw TunnelPlanError.budgetExceeded("additionalPhysicalEndpoints")
+    }
+  }
+
+  /// Validates the combined pre-allocation input byte budget for primary, extra policy servers,
+  /// primary route model, and materialized backup models/servers.
+  /// Shared inputs are counted once ONLY when they actually share storage (identical key and shared storage).
+  @discardableResult
+  func validateCombinedInputBytes(
+    primarySecretKey: String,
+    primarySecretBytes: Int,
+    primaryRouteModelKey: String?,
+    primaryRouteModelBytes: Int,
+    extraPolicyServers: [(key: String, bytes: Int)],
+    backupServers: [(key: String, bytes: Int)] = [],
+    backupModels: [(key: String?, bytes: Int, sharesStorageWithPrimary: Bool)] = []
+  ) throws -> Int {
+    guard primarySecretBytes >= 0, primaryRouteModelBytes >= 0 else {
+      throw TunnelPlanError.invalidBounds
+    }
+    if primaryRouteModelBytes > maxEffectiveRouteModelBytes {
+      throw TunnelPlanError.budgetExceeded("effectiveRouteModelBytes")
+    }
+    var total = primarySecretBytes + primaryRouteModelBytes
+    var chargedSecrets: Set<String> = [primarySecretKey]
+    for server in extraPolicyServers {
+      guard server.bytes >= 0 else { throw TunnelPlanError.invalidBounds }
+      if chargedSecrets.insert(server.key).inserted {
+        total += server.bytes
+      }
+    }
+    for server in backupServers {
+      guard server.bytes >= 0 else { throw TunnelPlanError.invalidBounds }
+      if chargedSecrets.insert(server.key).inserted {
+        total += server.bytes
+      }
+    }
+    for model in backupModels {
+      guard model.bytes >= 0 else { throw TunnelPlanError.invalidBounds }
+      if model.bytes > maxEffectiveRouteModelBytes {
+        throw TunnelPlanError.budgetExceeded("effectiveRouteModelBytes")
+      }
+      if model.sharesStorageWithPrimary, let key = model.key, key == primaryRouteModelKey {
+        continue
+      }
+      total += model.bytes
+    }
+    guard total <= maxInputBytes else {
+      throw TunnelPlanError.budgetExceeded("inputBytes")
+    }
+    return total
+  }
+
+  /// Rechecks final Xray JSON size, outbound count, and optional physical endpoint count AFTER inserting helpers.
+  func validateFinalConfig(
+    configBytes: Int,
+    outboundsCount: Int,
+    additionalPhysicalEndpoints: Int? = nil
+  ) throws {
+    guard configBytes >= 0, outboundsCount >= 0 else { throw TunnelPlanError.invalidBounds }
+    guard configBytes <= maxFinalConfigBytes else {
+      throw TunnelPlanError.budgetExceeded("finalConfigBytes")
+    }
+    guard outboundsCount <= maxFinalOutbounds else {
+      throw TunnelPlanError.budgetExceeded("finalOutbounds")
+    }
+    if let additionalPhysicalEndpoints, additionalPhysicalEndpoints > maxAdditionalPhysicalEndpoints {
+      throw TunnelPlanError.budgetExceeded("additionalPhysicalEndpoints")
+    }
+  }
+}
+
 struct TunnelPlanEnvelope: Codable, Sendable {
   static let maxPayloadBytes = 64 * 1024
   let payload: Data
   let digest: Data
 
-  func validatedPlan() throws -> TunnelPlan {
-    guard payload.count <= Self.maxPayloadBytes, digest.count == SHA256.byteCount else {
+  private static let allowedTopLevelKeys: Set<String> = [
+    "schemaVersion", "secretRef", "socksPort", "mtu", "dnsServers", "controlledRoutes",
+    "staticHosts", "outboundFormat", "fallbackAction", "routingRevision", "routingDigest",
+    "assetRevision", "backend", "settings", "failover", "policy",
+  ]
+  private static let allowedPolicyKeys: Set<String> = [
+    "version", "revision", "catalogDigest", "servers", "groups",
+  ]
+  private static let allowedPolicyServerKeys: Set<String> = [
+    "slot", "secretRef", "preferredIP", "configDigest", "dnsHosts",
+  ]
+  private static let allowedPolicyGroupKeys: Set<String> = [
+    "slot", "strategy", "members", "selected",
+  ]
+  private static let allowedFailoverKeys: Set<String> = [
+    "servers", "targets", "members",
+  ]
+  private static let allowedFailoverMemberKeys: Set<String> = [
+    "routingRevision", "routingDigest", "assetRevision", "preferredIP", "sameGeofiles", "routingVersion",
+  ]
+  private static let allowedSettingsKeys: Set<String> = [
+    "schemaVersion", "perAppMode", "perAppProcesses", "perAppTargets",
+    "fragmentationEnabled", "fragmentPackets", "fragmentLength", "fragmentInterval",
+    "muxEnabled", "preferredIP", "profilePreferredIP", "profileDNSMode", "customDNS",
+    "tlsFingerprint", "httpInboundEnabled", "httpPort", "allowLAN", "inboundAuthEnabled",
+    "inboundCredentialRef", "useDNSFromJSON", "resolveServer", "recordDiagnostics",
+    "xrayTunEnabled", "memoryLimitMB", "idleTimeoutSeconds", "tcpMaxConnections",
+    "udpMaxConnections", "sniffingEnabled", "monitoringEnabled", "hideVPNIcon",
+    "includedRoutes", "excludedRoutes",
+  ]
+
+  private static func strictInt(_ value: Any?) -> Int? {
+    guard let number = value as? NSNumber,
+          CFGetTypeID(number) != CFBooleanGetTypeID(),
+          !CFNumberIsFloatType(number),
+          number.doubleValue.isFinite,
+          number.doubleValue == Double(number.intValue) else { return nil }
+    return number.intValue
+  }
+
+  private static func validateClosedObject(_ object: [String: Any], allowed: Set<String>) throws {
+    for key in object.keys where !allowed.contains(key) {
+      throw TunnelPlanError.unknownField(key)
+    }
+  }
+
+  private static func validateV2ClosedSchema(_ root: [String: Any]) throws {
+    try validateClosedObject(root, allowed: allowedTopLevelKeys)
+    guard let policy = root["policy"] as? [String: Any] else {
+      throw TunnelPlanError.invalidBounds
+    }
+    try validateClosedObject(policy, allowed: allowedPolicyKeys)
+    guard strictInt(policy["version"]) == TunnelPolicyRouting.supportedVersion else {
+      throw TunnelPlanError.unsupportedSchema
+    }
+    guard let servers = policy["servers"] as? [[String: Any]],
+          let groups = policy["groups"] as? [[String: Any]] else {
+      throw TunnelPlanError.invalidBounds
+    }
+    for server in servers {
+      try validateClosedObject(server, allowed: allowedPolicyServerKeys)
+    }
+    for group in groups {
+      try validateClosedObject(group, allowed: allowedPolicyGroupKeys)
+    }
+    if let failoverRaw = root["failover"], !(failoverRaw is NSNull) {
+      guard let failover = failoverRaw as? [String: Any] else { throw TunnelPlanError.invalidBounds }
+      try validateClosedObject(failover, allowed: allowedFailoverKeys)
+      if let membersRaw = failover["members"], !(membersRaw is NSNull) {
+        guard let members = membersRaw as? [[String: Any]] else { throw TunnelPlanError.invalidBounds }
+        for member in members {
+          try validateClosedObject(member, allowed: allowedFailoverMemberKeys)
+        }
+      }
+    }
+    if let settingsRaw = root["settings"], !(settingsRaw is NSNull) {
+      guard let settings = settingsRaw as? [String: Any] else { throw TunnelPlanError.invalidBounds }
+      try validateClosedObject(settings, allowed: allowedSettingsKeys)
+    }
+  }
+
+  func validatedPlan(budget: TunnelPolicyBudget = .current) throws -> TunnelPlan {
+    guard !payload.isEmpty, payload.count <= Self.maxPayloadBytes, digest.count == SHA256.byteCount else {
       throw TunnelPlanError.invalidBounds
     }
     guard Data(SHA256.hash(data: payload)) == digest else { throw TunnelPlanError.digestMismatch }
+    guard let rawObject = try JSONSerialization.jsonObject(with: payload) as? [String: Any] else {
+      throw TunnelPlanError.invalidBounds
+    }
+    guard let version = Self.strictInt(rawObject["schemaVersion"]) else {
+      throw TunnelPlanError.unsupportedSchema
+    }
+    guard version == TunnelPlan.schemaVersion || version == TunnelPlan.policySchemaVersion else {
+      throw TunnelPlanError.unsupportedSchema
+    }
+    if version == TunnelPlan.policySchemaVersion {
+      try Self.validateV2ClosedSchema(rawObject)
+    }
     let plan = try JSONDecoder().decode(TunnelPlan.self, from: payload)
-    try plan.validate()
+    try plan.validate(budget: budget)
     return plan
   }
 }
 
-enum TunnelPlanError: Error {
+enum TunnelPlanError: Error, Equatable {
   case unsupportedSchema
   case invalidSecretRef
   case invalidBounds
   case digestMismatch
   case invalidRoutingRevision
+  case unknownField(String)
+  case budgetExceeded(String)
+  case staleDigest
 }

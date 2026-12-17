@@ -148,6 +148,14 @@ final class IOSVPNController {
 
   func persist(_ data: Data, settings: IOSTunnelSettings, allowOnDemand: Bool) async throws {
     try Task.checkCancellation()
+    guard data.count <= TunnelPlanEnvelope.maxPayloadBytes else {
+      throw TunnelPlanError.invalidBounds
+    }
+    let digest = Data(SHA256.hash(data: data))
+    if let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+       obj["schemaVersion"] != nil || obj["policy"] != nil || obj["secretRef"] != nil {
+      _ = try TunnelPlanEnvelope(payload: data, digest: digest).validatedPlan()
+    }
     if duplicateManagers {
       let matches = try await ownedManagers()
       guard matches.count <= 1 else { throw IOSAppError.providerUnavailable }
@@ -160,7 +168,7 @@ final class IOSVPNController {
     let tunnel = NETunnelProviderProtocol()
     tunnel.providerBundleIdentifier = extensionID
     tunnel.serverAddress = "Elarni"
-    tunnel.providerConfiguration = ["planPayload": data, "planDigest": Data(SHA256.hash(data: data))]
+    tunnel.providerConfiguration = ["planPayload": data, "planDigest": digest]
     tunnel.includeAllNetworks = settings.includeAllNetworks
     tunnel.enforceRoutes = settings.enforceRoutes
     tunnel.disconnectOnSleep = settings.disconnectOnSleep
@@ -348,8 +356,9 @@ final class IOSVPNController {
   }
 
   static func canSwitchLive(from old: Data?, to next: Data) -> Bool {
-    guard let old, let previous = try? JSONDecoder().decode(TunnelPlan.self, from: old),
-          let candidate = try? JSONDecoder().decode(TunnelPlan.self, from: next) else { return false }
+    guard let old,
+          let previous = try? TunnelPlanEnvelope(payload: old, digest: Data(SHA256.hash(data: old))).validatedPlan(),
+          let candidate = try? TunnelPlanEnvelope(payload: next, digest: Data(SHA256.hash(data: next))).validatedPlan() else { return false }
     return previous.effectiveBackend == .nativeTun2Proxy && candidate.effectiveBackend == .nativeTun2Proxy &&
       previous.runtimeSettings.matchesForLiveSwitch(candidate.runtimeSettings) && previous.socksPort == candidate.socksPort && previous.mtu == candidate.mtu
   }
@@ -404,8 +413,9 @@ final class IOSVPNController {
   }
 
   func switchPlan(_ data: Data) async throws {
-    let id = UUID().uuidString
     let digest = Data(SHA256.hash(data: data))
+    _ = try TunnelPlanEnvelope(payload: data, digest: digest).validatedPlan()
+    let id = UUID().uuidString
     let request = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "operation": "switch", "operationID": id,
       "envelope": ["payload": data.base64EncodedString(), "digest": digest.base64EncodedString()]])
     let response: [String: Any]

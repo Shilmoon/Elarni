@@ -290,6 +290,115 @@ final class ProviderMonitorWake: @unchecked Sendable {
   }
 }
 
+/// Per-path preparation outcome emitted by `prepareConfig` (Plan §2.2 F2/F3).
+struct EndpointPreparationOutcome: Codable, Equatable, Sendable {
+  struct MemberSlot: Codable, Equatable, Sendable {
+    let group: UInt32
+    let member: UInt32
+  }
+
+  let addressPath: String
+  let outboundTag: String
+  let host: String
+  let port: UInt16
+  let physical: Bool
+  let ownerKind: String
+  let groupSlots: [UInt32]
+  let memberSlots: [MemberSlot]
+  let status: String
+  let reason: String?
+  let resolvedAddress: String?
+  let pinned: Bool
+  let domainStrategy: String
+  let staticAddresses: [String]?
+
+  init(
+    addressPath: String, outboundTag: String, host: String, port: UInt16, physical: Bool,
+    ownerKind: String, groupSlots: [UInt32], memberSlots: [MemberSlot], status: String,
+    reason: String?, resolvedAddress: String?, pinned: Bool, domainStrategy: String,
+    staticAddresses: [String]?
+  ) {
+    self.addressPath = addressPath
+    self.outboundTag = outboundTag
+    self.host = host
+    self.port = port
+    self.physical = physical
+    self.ownerKind = ownerKind
+    self.groupSlots = groupSlots
+    self.memberSlots = memberSlots
+    self.status = status
+    self.reason = reason
+    self.resolvedAddress = resolvedAddress
+    self.pinned = pinned
+    self.domainStrategy = domainStrategy
+    self.staticAddresses = staticAddresses
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    addressPath = try c.decode(String.self, forKey: .addressPath)
+    outboundTag = try c.decodeIfPresent(String.self, forKey: .outboundTag) ?? ""
+    host = try c.decode(String.self, forKey: .host)
+    port = try c.decode(UInt16.self, forKey: .port)
+    physical = try c.decode(Bool.self, forKey: .physical)
+    ownerKind = try c.decode(String.self, forKey: .ownerKind)
+    groupSlots = try c.decodeIfPresent([UInt32].self, forKey: .groupSlots) ?? []
+    memberSlots = try c.decodeIfPresent([MemberSlot].self, forKey: .memberSlots) ?? []
+    status = try c.decode(String.self, forKey: .status)
+    reason = try c.decodeIfPresent(String.self, forKey: .reason)
+    resolvedAddress = try c.decodeIfPresent(String.self, forKey: .resolvedAddress)
+    pinned = try c.decode(Bool.self, forKey: .pinned)
+    domainStrategy = try c.decode(String.self, forKey: .domainStrategy)
+    staticAddresses = try c.decodeIfPresent([String].self, forKey: .staticAddresses)
+  }
+
+  var isOptionalPolicyOrBackup: Bool {
+    ["policyFixed", "policyGroup", "recovery", "perApp"].contains(ownerKind)
+  }
+}
+
+/// F2 responsibility-based readiness summary emitted by `prepareConfig`.
+struct PreparationReadiness: Codable, Equatable, Sendable {
+  let requiresDefaultProxy: Bool
+  let defaultReady: Bool
+  let primaryUsable: Bool
+  let recoveryRequired: Bool
+  let usableRecoveryTags: [String]
+  let selectedRecoveryTag: String?
+  let explicitDirectFallback: Bool
+  let preparedPolicyGroups: Int
+  let totalPolicyGroups: Int
+
+  init(
+    requiresDefaultProxy: Bool, defaultReady: Bool, primaryUsable: Bool, recoveryRequired: Bool,
+    usableRecoveryTags: [String], selectedRecoveryTag: String?, explicitDirectFallback: Bool,
+    preparedPolicyGroups: Int, totalPolicyGroups: Int
+  ) {
+    self.requiresDefaultProxy = requiresDefaultProxy
+    self.defaultReady = defaultReady
+    self.primaryUsable = primaryUsable
+    self.recoveryRequired = recoveryRequired
+    self.usableRecoveryTags = usableRecoveryTags
+    self.selectedRecoveryTag = selectedRecoveryTag
+    self.explicitDirectFallback = explicitDirectFallback
+    self.preparedPolicyGroups = preparedPolicyGroups
+    self.totalPolicyGroups = totalPolicyGroups
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    requiresDefaultProxy = try c.decode(Bool.self, forKey: .requiresDefaultProxy)
+    defaultReady = try c.decode(Bool.self, forKey: .defaultReady)
+    primaryUsable = try c.decode(Bool.self, forKey: .primaryUsable)
+    recoveryRequired = try c.decode(Bool.self, forKey: .recoveryRequired)
+    usableRecoveryTags = try c.decodeIfPresent([String].self, forKey: .usableRecoveryTags) ?? []
+    selectedRecoveryTag = try c.decodeIfPresent(String.self, forKey: .selectedRecoveryTag)
+    explicitDirectFallback = try c.decode(Bool.self, forKey: .explicitDirectFallback)
+    preparedPolicyGroups = try c.decode(Int.self, forKey: .preparedPolicyGroups)
+    totalPolicyGroups = try c.decode(Int.self, forKey: .totalPolicyGroups)
+  }
+}
+
 struct PreparedXray: Sendable {
   let config: String
   let addresses: [String]
@@ -300,6 +409,43 @@ struct PreparedXray: Sendable {
   var failover: PreparedFailover? = nil
   /// Whether a per-app target server's hostname failed resolution and was closed to a blackhole outbound.
   var perAppTargetUnresolved: Bool = false
+  /// Closed v1 `PolicyManifest` JSON paired with `config` for v2 policy sessions.
+  var policyManifest: Data? = nil
+  /// Secret-free per-member preparation digest from `prepareConfig` (F2/F3).
+  var preparationDigest: String? = nil
+  /// F2 responsibility-based readiness report from `prepareConfig`.
+  var readiness: PreparationReadiness? = nil
+  /// Per-endpoint preparation outcomes (resolved address, prepared/failed state, owner role).
+  var pathOutcomes: [EndpointPreparationOutcome] = []
+  /// Failed optional endpoint `addressPath`s eligible for F3 stable-network retry.
+  var retryableOptionalPaths: [String] = []
+
+  var hasRetryableOptionalEndpoints: Bool { !retryableOptionalPaths.isEmpty }
+
+  /// Compares full per-member preparation state rather than only the deduplicated exclusion address union.
+  /// When two endpoints share an IP or when member availability changes under an identical exclusion union,
+  /// this returns `false` so the provider refreshes the core instead of returning `"unchanged"`.
+  func preparationMatches(_ other: PreparedXray) -> Bool {
+    guard addresses.sorted() == other.addresses.sorted(),
+          perAppTargetUnresolved == other.perAppTargetUnresolved,
+          policyManifest == other.policyManifest,
+          readiness == other.readiness,
+          retryableOptionalPaths.sorted() == other.retryableOptionalPaths.sorted() else {
+      return false
+    }
+    if let lhsDigest = preparationDigest, let rhsDigest = other.preparationDigest {
+      guard lhsDigest == rhsDigest else { return false }
+    } else if preparationDigest != other.preparationDigest {
+      return false
+    }
+    if !pathOutcomes.isEmpty || !other.pathOutcomes.isEmpty {
+      guard pathOutcomes == other.pathOutcomes else { return false }
+    }
+    if let lhsSource = source, let rhsSource = other.source {
+      return lhsSource == rhsSource
+    }
+    return source == other.source && config == other.config
+  }
 
   private static let perAppOutboundTag = try! NSRegularExpression(pattern: "\\Aelarni[0-9]*-app-[0-9a-f]+(-[0-9]+)?\\z")
 
@@ -360,7 +506,7 @@ struct PreparedFailover: Sendable, Equatable {
   /// configuration once its addresses are resolved, where a server that has none is a closed
   /// outbound. Nil when there is nothing to move to, or no page to tell a server that answers by.
   init?(compiled: Any?, config: [String: Any], selected: String, backups: [String], candidates: [String] = [], order: [String] = [],
-        targets: [String], transfers: [String]) {
+        targets: [String], transfers: [String], selectedRecoveryTag: String? = nil) {
     guard let compiled = compiled as? [String: Any], let balancer = compiled["balancer"] as? String,
           let named = compiled["members"] as? [[String: Any]],
           let outbounds = config["outbounds"] as? [[String: Any]],
@@ -368,12 +514,19 @@ struct PreparedFailover: Sendable, Equatable {
           balancers.contains(where: { $0["tag"] as? String == balancer }) else { return nil }
     let open = Set(outbounds.filter { $0["protocol"] as? String != "blackhole" }.compactMap { $0["tag"] as? String })
     var members: [String] = [], servers: [String: String] = [:]
+    var primaryOpen = false
     for (index, member) in named.enumerated() {
       guard let tag = member["tag"] as? String else { return nil }
       if index == 0 {
-        // The plan's own server; the tunnel does not start without it.
-        guard open.contains(tag) else { return nil }
-        servers[tag] = selected
+        // The plan's own server; unless F2 promoted a surviving Recovery backup, do not start without it.
+        if open.contains(tag) {
+          primaryOpen = true
+          servers[tag] = selected
+        } else if let selectedRecoveryTag, open.contains(selectedRecoveryTag) {
+          continue
+        } else {
+          return nil
+        }
       } else if let server = Self.server(member, backups: backups, candidates: candidates), open.contains(tag), servers[tag] == nil {
         servers[tag] = server
       } else { continue }
@@ -382,11 +535,16 @@ struct PreparedFailover: Sendable, Equatable {
     // The compiler names the backups under the tunnel's rules before the others; the core tries them in the plan's order.
     if !order.isEmpty {
       let place = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
-      let rest = members.dropFirst().enumerated().sorted { one, other in
+      let headCount = primaryOpen ? 1 : 0
+      let rest = members.dropFirst(headCount).enumerated().sorted { one, other in
         let a = servers[one.element].flatMap { place[$0] } ?? Int.max, b = servers[other.element].flatMap { place[$0] } ?? Int.max
         return a == b ? one.offset < other.offset : a < b
       }
-      members = Array(members.prefix(1)) + rest.map(\.element)
+      members = Array(members.prefix(headCount)) + rest.map(\.element)
+    }
+    if !primaryOpen, let selectedRecoveryTag, let promoted = members.firstIndex(of: selectedRecoveryTag), promoted != 0 {
+      members.remove(at: promoted)
+      members.insert(selectedRecoveryTag, at: 0)
     }
     guard members.count >= 2, !targets.isEmpty else { return nil }
     self.balancer = balancer
@@ -911,6 +1069,231 @@ struct ProviderTransferCheck {
   /// One check over its targets' verdicts: one ok wins, and it stalled only when each target that answered stalled.
   static func combine(_ verdicts: [String]) -> String {
     verdicts.contains(ok) ? ok : verdicts.contains(stalled) ? stalled : inconclusive
+  }
+}
+
+/// F3 stable-network bounded exponential backoff coordinator for failed optional policy/backup endpoints.
+/// Runs independently of network path changes so failed optional lookups recover without moving networks,
+/// discards stale completions across generation/session/plan/path changes, and always releases in-flight
+/// state in `defer` even on error so retries never wedge.
+final class EndpointRetryCoordinator: @unchecked Sendable {
+  static let defaultBackoffSeconds: [Double] = [30, 60, 120, 240, 300]
+
+  struct Context: Equatable, Sendable {
+    let generation: UInt64
+    let session: UInt64
+    let planDigest: String
+    let pathToken: UInt64
+  }
+
+  enum Outcome: Equatable, Sendable {
+    case resolved
+    case stillUnresolved(Context, [String])
+    case stale
+  }
+
+  private let lock = NSLock()
+  private let backoffSeconds: [Double]
+  private let sleep: @Sendable (Double) async throws -> Void
+  private var epoch: UInt64 = 0
+  private var armedContext: Context?
+  private var unresolvedPaths: [String] = []
+  private var attempt: Int = 0
+  private var inFlightEpoch: UInt64?
+  private var immediateWake: Bool = false
+  private var sleepTask: Task<Void, Never>?
+  private var loopTask: Task<Void, Never>?
+
+  init(
+    backoffSeconds: [Double] = EndpointRetryCoordinator.defaultBackoffSeconds,
+    sleep: @escaping @Sendable (Double) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
+  ) {
+    self.backoffSeconds = backoffSeconds.isEmpty ? Self.defaultBackoffSeconds : backoffSeconds
+    self.sleep = sleep
+  }
+
+  var isArmed: Bool { lock.withLock { armedContext != nil } }
+  var isInFlight: Bool { lock.withLock { inFlightEpoch != nil } }
+  var attemptCount: Int { lock.withLock { attempt } }
+  var pendingPaths: [String] { lock.withLock { unresolvedPaths } }
+  var currentContext: Context? { lock.withLock { armedContext } }
+
+  func nextDelay(forAttempt index: Int) -> Double {
+    backoffSeconds[min(max(0, index), backoffSeconds.count - 1)]
+  }
+
+  /// Arms or updates the retry loop for `context` and `unresolvedPaths`.
+  /// Passing empty `unresolvedPaths` cancels any active retry loop cleanly.
+  func arm(
+    context: Context,
+    unresolvedPaths paths: [String],
+    onRetry: @escaping @Sendable (Context) async throws -> Outcome
+  ) {
+    let normalized = Array(Set(paths)).sorted()
+    guard !normalized.isEmpty else {
+      cancel()
+      return
+    }
+    let toCancel: (Task<Void, Never>?, Task<Void, Never>?)? = lock.withLock {
+      if armedContext == context, unresolvedPaths == normalized, loopTask != nil {
+        return nil
+      }
+      let prev = (sleepTask, loopTask)
+      sleepTask = nil
+      loopTask = nil
+      epoch &+= 1
+      let myEpoch = epoch
+      armedContext = context
+      unresolvedPaths = normalized
+      attempt = 0
+      immediateWake = false
+      loopTask = Task { [weak self] in
+        await self?.runLoop(epoch: myEpoch, onRetry: onRetry)
+      }
+      return prev
+    }
+    toCancel?.0?.cancel()
+    toCancel?.1?.cancel()
+  }
+
+  /// Wakes an armed retry immediately (for example on a usable path change or device wake),
+  /// resetting backoff to attempt 0 and optionally updating the bound `pathToken`.
+  func triggerNow(newPathToken: UInt64? = nil) {
+    let sleeper: Task<Void, Never>? = lock.withLock {
+      guard let current = armedContext else { return nil }
+      if let newPathToken {
+        armedContext = Context(
+          generation: current.generation,
+          session: current.session,
+          planDigest: current.planDigest,
+          pathToken: newPathToken
+        )
+      }
+      attempt = 0
+      immediateWake = true
+      let task = sleepTask
+      sleepTask = nil
+      return task
+    }
+    sleeper?.cancel()
+  }
+
+  /// Cancels any active retry loop and invalidates in-flight attempts.
+  func cancel() {
+    let tasks: (Task<Void, Never>?, Task<Void, Never>?) = lock.withLock {
+      epoch &+= 1
+      armedContext = nil
+      unresolvedPaths = []
+      attempt = 0
+      immediateWake = false
+      let prev = (sleepTask, loopTask)
+      sleepTask = nil
+      loopTask = nil
+      return prev
+    }
+    tasks.0?.cancel()
+    tasks.1?.cancel()
+  }
+
+  private func runLoop(
+    epoch myEpoch: UInt64,
+    onRetry: @escaping @Sendable (Context) async throws -> Outcome
+  ) async {
+    while !Task.isCancelled {
+      let step: (delay: Double, skipSleep: Bool)? = lock.withLock {
+        guard self.epoch == myEpoch, armedContext != nil, !unresolvedPaths.isEmpty else { return nil }
+        let skip = immediateWake
+        immediateWake = false
+        return (nextDelay(forAttempt: attempt), skip)
+      }
+      guard let step else { return }
+      if !step.skipSleep {
+        let sleeper = Task<Void, Never> { [sleep] in
+          _ = try? await sleep(step.delay)
+        }
+        let installed: Bool = lock.withLock {
+          guard self.epoch == myEpoch, !immediateWake else { return false }
+          sleepTask = sleeper
+          return true
+        }
+        if !installed {
+          sleeper.cancel()
+        } else {
+          await sleeper.value
+          lock.withLock {
+            if self.epoch == myEpoch { sleepTask = nil }
+          }
+        }
+      }
+      if Task.isCancelled { return }
+      let context: Context? = lock.withLock {
+        guard self.epoch == myEpoch, let current = armedContext, !unresolvedPaths.isEmpty, inFlightEpoch != myEpoch else {
+          return nil
+        }
+        inFlightEpoch = myEpoch
+        return current
+      }
+      guard let context else {
+        let stillActive = lock.withLock { self.epoch == myEpoch && armedContext != nil }
+        if !stillActive { return }
+        continue
+      }
+      let result: Result<Outcome, Error>
+      do {
+        defer {
+          lock.withLock {
+            if self.inFlightEpoch == myEpoch { self.inFlightEpoch = nil }
+          }
+        }
+        result = .success(try await onRetry(context))
+      } catch is CancellationError {
+        return
+      } catch {
+        result = .failure(error)
+      }
+      let shouldContinue: Bool = lock.withLock {
+        guard self.epoch == myEpoch else { return false }
+        switch result {
+        case .success(.resolved):
+          armedContext = nil
+          unresolvedPaths = []
+          attempt = 0
+          loopTask = nil
+          return false
+        case .success(.stale):
+          // Keep armed only if a newer path token woke us while in flight; otherwise disarm stale loop.
+          if armedContext != context, armedContext != nil {
+            attempt = 0
+            return true
+          }
+          armedContext = nil
+          unresolvedPaths = []
+          attempt = 0
+          loopTask = nil
+          return false
+        case .success(.stillUnresolved(let nextContext, let remaining)):
+          let normalized = Array(Set(remaining)).sorted()
+          if normalized.isEmpty {
+            armedContext = nil
+            unresolvedPaths = []
+            attempt = 0
+            loopTask = nil
+            return false
+          }
+          // Only advance if nothing invalidated this context (or if retry itself published a partial update).
+          if armedContext == context || nextContext.generation == context.generation {
+            armedContext = nextContext
+            unresolvedPaths = normalized
+          }
+          attempt += 1
+          return true
+        case .failure:
+          attempt += 1
+          return armedContext != nil
+        }
+      }
+      if !shouldContinue { return }
+    }
   }
 }
 

@@ -7315,6 +7315,543 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(store.coordinatedRevision, baseRev + 1)
     XCTAssertEqual(store.routing.currentRevision, baseRev + 1)
   }
+
+  // MARK: - PR 30: Apple TunnelPlan v2, Per-Endpoint IP Preference, F2 Readiness & F3 Retry
+
+  private func makePR30VlessProfile(host: String, port: Int = 443, uuid: String = "11111111-1111-4000-8000-000000000001") -> [String: Any] {
+    [
+      "outbounds": [
+        [
+          "tag": "proxy",
+          "protocol": "vless",
+          "settings": [
+            "vnext": [
+              [
+                "address": host,
+                "port": port,
+                "users": [["id": uuid, "encryption": "none"]],
+              ],
+            ],
+          ],
+          "streamSettings": [
+            "network": "tcp",
+            "security": "tls",
+            "tlsSettings": ["serverName": host],
+          ],
+        ],
+        ["tag": "direct", "protocol": "freedom"],
+        ["tag": "block", "protocol": "blackhole"],
+      ],
+    ]
+  }
+
+  private func writePR30RouteModelV2(_ model: [String: Any], container: URL) throws -> (name: String, digest: String, data: Data) {
+    let dir = container.appendingPathComponent("Routing/Revisions", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let data = try JSONSerialization.data(withJSONObject: model, options: [.sortedKeys, .withoutEscapingSlashes])
+    let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    let name = "route-model-\(digest).json"
+    try data.write(to: dir.appendingPathComponent(name), options: [.atomic])
+    return (name, digest, data)
+  }
+
+  @MainActor
+  func testPR30TunnelPlanV2EnvelopeBudgetsAndRejections() async throws {
+    // Release capability gates must stay disabled in PR 30.
+    XCTAssertEqual(ApplePolicyCapabilities.releasePolicyGroupImportVersion, 0)
+    XCTAssertFalse(ApplePolicyCapabilities.releasePolicyGroupsEnabled)
+
+    let digestHex = String(repeating: "b", count: 64)
+    let policy = TunnelPolicyRouting(
+      version: 1, revision: 3, catalogDigest: digestHex,
+      servers: [.init(slot: 0, secretRef: "subscription.s1.node.p1", preferredIP: "ipv6", configDigest: digestHex)],
+      groups: [.init(slot: 0, strategy: "select", members: [0], selected: 0)]
+    )
+    let v2Plan = TunnelPlan(
+      schemaVersion: 2, secretRef: "subscription.s1.node.main", socksPort: 10890, mtu: 1500,
+      dnsServers: ["198.18.0.1", "2001:2::1"], controlledRoutes: [], staticHosts: [:],
+      outboundFormat: .xrayProfile, fallbackAction: .proxy,
+      routingRevision: "route-model-\(digestHex).json", routingDigest: digestHex, assetRevision: nil,
+      backend: .nativeTun2Proxy, settings: .defaults, failover: nil, policy: policy
+    )
+    let encoded = try JSONEncoder().encode(v2Plan)
+    // 1. Strict 64 KiB envelope boundary: 65_536 passes, 65_537 rejects.
+    let exact64 = encoded + Data(repeating: 0x20, count: TunnelPlanEnvelope.maxPayloadBytes - encoded.count)
+    XCTAssertEqual(exact64.count, 65_536)
+    let validated = try TunnelPlanEnvelope(payload: exact64, digest: Data(SHA256.hash(data: exact64))).validatedPlan(budget: .ios)
+    XCTAssertEqual(validated.schemaVersion, 2)
+    XCTAssertEqual(validated.allSecretRefs, Set(["subscription.s1.node.main", "subscription.s1.node.p1"]))
+    let over64 = exact64 + Data([0x20])
+    XCTAssertEqual(over64.count, 65_537)
+    XCTAssertThrowsError(try TunnelPlanEnvelope(payload: over64, digest: Data(SHA256.hash(data: over64))).validatedPlan(budget: .ios))
+
+    // 2. Tampered digest, unknown schema, unknown top-level / nested fields, and iOS process rules reject.
+    XCTAssertThrowsError(try TunnelPlanEnvelope(payload: encoded, digest: Data(repeating: 1, count: 32)).validatedPlan(budget: .ios))
+    for badField in ["unknownField", "routesV2", "config", "credentials"] {
+      var obj = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+      obj[badField] = "bad"
+      let data = try JSONSerialization.data(withJSONObject: obj)
+      XCTAssertThrowsError(try TunnelPlanEnvelope(payload: data, digest: Data(SHA256.hash(data: data))).validatedPlan(budget: .ios))
+    }
+    var procRuntime = TunnelRuntimeSettings.defaults
+    procRuntime.perAppMode = "bypass"; procRuntime.perAppProcesses = ["com.example.app"]; procRuntime.perAppTargets = ["com.example.app": "direct"]
+    XCTAssertThrowsError(try procRuntime.validate())
+
+    // 3. Exact iOS active-policy budgets: 768 KiB ± 1 (786_432 pass / 786_433 reject), 1 MiB final, 32 outbounds, 8/4/4/24.
+    let ios = TunnelPolicyBudget.ios
+    XCTAssertEqual(try ios.validateCombinedInputBytes(
+      primarySecretKey: "main", primarySecretBytes: 86_432,
+      primaryRouteModelKey: "rm1", primaryRouteModelBytes: 500_000,
+      extraPolicyServers: [("p1", 200_000), ("p1", 200_000)],
+      backupModels: [("rm1", 500_000, sharesStorageWithPrimary: true)]
+    ), 786_432)
+    XCTAssertThrowsError(try ios.validateCombinedInputBytes(
+      primarySecretKey: "main", primarySecretBytes: 86_433,
+      primaryRouteModelKey: "rm1", primaryRouteModelBytes: 500_000,
+      extraPolicyServers: [("p1", 200_000)]
+    ))
+    XCTAssertThrowsError(try ios.validateCombinedInputBytes(
+      primarySecretKey: "main", primarySecretBytes: 86_432,
+      primaryRouteModelKey: "rm1", primaryRouteModelBytes: 500_000,
+      extraPolicyServers: [],
+      backupModels: [("rm1", 500_000, sharesStorageWithPrimary: false)]
+    ))
+    try ios.validateFinalConfig(configBytes: 1_048_576, outboundsCount: 32, additionalPhysicalEndpoints: 24)
+    XCTAssertThrowsError(try ios.validateFinalConfig(configBytes: 1_048_577, outboundsCount: 32, additionalPhysicalEndpoints: 24))
+    XCTAssertThrowsError(try ios.validateFinalConfig(configBytes: 1_048_576, outboundsCount: 33, additionalPhysicalEndpoints: 24))
+    XCTAssertThrowsError(try ios.validateFinalConfig(configBytes: 1_048_576, outboundsCount: 32, additionalPhysicalEndpoints: 25))
+
+    // 4. Stale Keychain secret digest rejection inside NativeXrayCore.prepare.
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("pr30-stale-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let primaryJSON = try JSONSerialization.data(withJSONObject: makePR30VlessProfile(host: "198.51.100.1"), options: [.sortedKeys])
+    let policyJSON = try JSONSerialization.data(withJSONObject: makePR30VlessProfile(host: "198.51.100.2"), options: [.sortedKeys])
+    let rmV2 = try writePR30RouteModelV2([
+      "version": 2,
+      "rules": [
+        ["id": "r1", "target": ["kind": "server", "slot": 0], "domains": ["domain:stale.example.invalid"], "ips": [String](),
+         "origin": ["kind": "custom", "index": 0]],
+      ],
+      "dnsServers": ["1.1.1.1"],
+      "fallbackAction": "proxy",
+      "domainStrategy": "IPIfNonMatch",
+    ], container: tmpDir)
+    let stalePlan = TunnelPlan(
+      schemaVersion: 2, secretRef: "main", socksPort: 10890, mtu: 1500,
+      dnsServers: ["198.18.0.1"], controlledRoutes: [], staticHosts: [:],
+      outboundFormat: .xrayProfile, fallbackAction: .proxy,
+      routingRevision: rmV2.name, routingDigest: rmV2.digest, assetRevision: nil,
+      backend: .nativeTun2Proxy, settings: .defaults, failover: nil,
+      policy: TunnelPolicyRouting(
+        version: 1, revision: 1, catalogDigest: digestHex,
+        servers: [.init(slot: 0, secretRef: "srv.p0", preferredIP: "ipv6", configDigest: String(repeating: "f", count: 64))],
+        groups: []
+      )
+    )
+    let core = NativeXrayCore()
+    core.routingContainer = { tmpDir }
+    var primarySecret = SecretValue(bytes: primaryJSON)
+    do {
+      _ = try await core.prepare(
+        plan: stalePlan, endpoint: &primarySecret,
+        servers: ["srv.p0": SecretValue(bytes: policyJSON)],
+        inboundCredentials: nil, attempt: ProviderBoundaryEvidence.reset()
+      )
+      XCTFail("stale policy server configDigest must be rejected")
+    } catch TunnelPlanError.staleDigest {}
+
+    // 5. Host IOSAppModel.makePlan publishes v2, rejects hidden/chained/missing nodes, and keeps legacy v1 untouched.
+    let hostDir = FileManager.default.temporaryDirectory.appendingPathComponent("pr30-host-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: hostDir) }
+    let suiteName = "pr30-host-\(UUID().uuidString)"
+    let suiteDefaults = UserDefaults(suiteName: suiteName)!
+    defer { suiteDefaults.removePersistentDomain(forName: suiteName) }
+    let model = IOSAppModel(storageDirectory: hostDir, userDefaults: suiteDefaults, watchesNetworkPath: false, policyGroupsEnabled: true)
+    await model.start()
+    XCTAssertTrue(model.loaded)
+    let vlessA = "vless://11111111-1111-4000-8000-000000000001@198.51.100.11:443?encryption=none&security=tls&sni=a.example.invalid&type=tcp#A"
+    let vlessB = "vless://11111111-1111-4000-8000-000000000002@198.51.100.12:443?encryption=none&security=tls&sni=b.example.invalid&type=tcp#B"
+    let chainedProfile = """
+    {"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.99","port":443,"users":[{"id":"11111111-1111-4000-8000-000000000009","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"tls","sockopt":{"dialerProxy":"hop"}}},{"tag":"hop","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.98","port":443,"users":[{"id":"11111111-1111-4000-8000-000000000008","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"tls"}}]}
+    """
+    let store = try XCTUnwrap(model.store)
+    store.publishRefresh = { [weak store] candidate in
+      guard let store else { throw SubscriptionError.invalidState }
+      _ = try store.beginPublication(candidate)
+      try store.finishPublication(candidate)
+    }
+    let subID = try await store.registerProfiles(vlessA + "\n" + vlessB)
+    _ = try await store.refresh(id: subID)
+    let initialSubs = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
+    let initialLocal = initialSubs.first { ($0["id"] as? String) == subID }
+    let nodeIDs = (initialLocal?["nodes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+    XCTAssertEqual(nodeIDs.count, 2)
+    let chainedSubID = try await store.registerProfiles(chainedProfile)
+    _ = try await store.refresh(id: chainedSubID)
+    let afterChainedSubs = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
+    let afterChainedNodes = (afterChainedSubs.first { ($0["id"] as? String) == chainedSubID }?["nodes"] as? [[String: Any]] ?? [])
+      .compactMap { $0["id"] as? String }
+    let chainedNodeID = try XCTUnwrap(afterChainedNodes.first { !nodeIDs.contains($0) })
+    try store.commitSelection(nodeID: nodeIDs[0])
+    // Legacy v1 (no policy) produces schemaVersion == 1.
+    let v1Data = try await model.makePlan(nodeID: nodeIDs[0])
+    let v1Decoded = try TunnelPlanEnvelope(payload: v1Data, digest: Data(SHA256.hash(data: v1Data))).validatedPlan(budget: .ios)
+    XCTAssertEqual(v1Decoded.schemaVersion, 1)
+    XCTAssertNil(v1Decoded.policy)
+    // Active policy produces schemaVersion == 2 with Keychain secretRef and own IP preference.
+    _ = try await store.setNodeIPPreference(nodeID: nodeIDs[0], preference: "ipv4")
+    _ = try await store.setNodeIPPreference(nodeID: nodeIDs[1], preference: "ipv6")
+    let profID = try store.routing.create(#"{"Name":"IosV2","GlobalProxy":"true","RouteOrder":"block-proxy-direct"}"#)
+    _ = try store.routing.assign(subscriptionID: subID, profileID: profID)
+    _ = try store.updateRoutingPolicy(
+      profileID: profID,
+      policy: RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-fixed", domains: ["domain:ios-v2.example.invalid"], ips: [],
+                target: .server(PolicyServerRef(subscriptionId: subID, nodeId: nodeIDs[1]))),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ]),
+      expectedRevision: store.coordinatedRevision
+    )
+    let v2Data = try await model.makePlan(nodeID: nodeIDs[0])
+    let v2Decoded = try TunnelPlanEnvelope(payload: v2Data, digest: Data(SHA256.hash(data: v2Data))).validatedPlan(budget: .ios)
+    XCTAssertEqual(v2Decoded.schemaVersion, 2)
+    XCTAssertEqual(v2Decoded.policy?.servers.count, 1)
+    XCTAssertEqual(v2Decoded.policy?.servers[0].preferredIP, "ipv6")
+    // Chained policy node rejection (apply directly to routing store to verify host makePlan gate).
+    try store.routing.applyPolicyState(
+      groups: [],
+      profilePolicies: [profID: RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-chained", domains: ["domain:chained.example.invalid"], ips: [],
+                target: .server(PolicyServerRef(subscriptionId: chainedSubID, nodeId: chainedNodeID))),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ])],
+      bindings: [],
+      revision: store.coordinatedRevision + 1
+    )
+    do {
+      _ = try await model.makePlan(nodeID: nodeIDs[0])
+      XCTFail("makePlan accepted chained policy node")
+    } catch {}
+    // Hidden / missing policy node rejection: reference a remote subscription node after hiding it.
+    let feedServer = try IOSAssetFixtureServer { _ in .data(Data((vlessA + "\n" + vlessB).utf8)) }
+    defer { feedServer.stop() }
+    let remoteSub = try store.register(urlText: "http://127.0.0.1:\(feedServer.port)/pr30-hidden")
+    var op = try await store.refresh(id: remoteSub)
+    for _ in 0..<6 { guard let c = op.warning?.challenge else { break }; op = try await store.refresh(id: remoteSub, challenge: c) }
+    let remoteSubs = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
+    let remoteSubDict = remoteSubs.first { ($0["id"] as? String) == remoteSub }
+    let remoteNodeList = remoteSubDict?["nodes"] as? [[String: Any]] ?? []
+    let remoteNodes = remoteNodeList.compactMap { $0["id"] as? String }
+    let hiddenCandidate = try XCTUnwrap(remoteNodes.last)
+    _ = try store.deleteNodes(ids: [hiddenCandidate], approvedImpact: true) // Provider node becomes hidden!
+    try store.routing.applyPolicyState(
+      groups: [],
+      profilePolicies: [profID: RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-hidden", domains: ["domain:hidden.example.invalid"], ips: [],
+                target: .server(PolicyServerRef(subscriptionId: remoteSub, nodeId: hiddenCandidate))),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ])],
+      bindings: [],
+      revision: store.coordinatedRevision + 2
+    )
+    do {
+      _ = try await model.makePlan(nodeID: nodeIDs[0])
+      XCTFail("makePlan accepted hidden policy node")
+    } catch {}
+    // IOSVPNController refuses tampered / oversized (> 64 KiB) plan BEFORE touching saved preferences.
+    let vpnCtrl = IOSVPNController()
+    do {
+      try await vpnCtrl.persist(over64, settings: IOSTunnelSettings(), allowOnDemand: false)
+      XCTFail("IOSVPNController.persist accepted > 64 KiB plan")
+    } catch {}
+  }
+
+  @MainActor
+  func testPR30PerEndpointIPPreferencePrimaryBackupAndGroups() async throws {
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("pr30-ippref-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let primaryData = try JSONSerialization.data(withJSONObject: makePR30VlessProfile(host: "primary.example.invalid"), options: [.sortedKeys])
+    let backupData = try JSONSerialization.data(withJSONObject: makePR30VlessProfile(host: "backup.example.invalid", uuid: "11111111-1111-4000-8000-000000000002"), options: [.sortedKeys])
+    let fixedPrimaryData = try JSONSerialization.data(withJSONObject: makePR30VlessProfile(host: "fixed-primary.example.invalid", uuid: "11111111-1111-4000-8000-000000000003"), options: [.sortedKeys])
+    let fixedBackupData = try JSONSerialization.data(withJSONObject: makePR30VlessProfile(host: "fixed-backup.example.invalid", uuid: "11111111-1111-4000-8000-000000000004"), options: [.sortedKeys])
+    let groupV6Data = try JSONSerialization.data(withJSONObject: makePR30VlessProfile(host: "group-v6.example.invalid", uuid: "11111111-1111-4000-8000-000000000005"), options: [.sortedKeys])
+    let groupAutoData = try JSONSerialization.data(withJSONObject: makePR30VlessProfile(host: "group-auto.example.invalid", uuid: "11111111-1111-4000-8000-000000000006"), options: [.sortedKeys])
+
+    // Primary RouteModelV2: fixed-primary (slot 0, ipv6) + group 0 (members slot 2 [ipv6] and slot 3 [nil/auto]).
+    let primaryRM = try writePR30RouteModelV2([
+      "version": 2,
+      "rules": [
+        ["id": "r-fixed-primary", "target": ["kind": "server", "slot": 0],
+         "domains": ["domain:fp.example.invalid"], "ips": [String](),
+         "origin": ["kind": "custom", "index": 0]],
+        ["id": "r-group", "target": ["kind": "group", "slot": 0],
+         "domains": ["domain:grp.example.invalid"], "ips": [String](),
+         "origin": ["kind": "custom", "index": 1]],
+      ],
+      "dnsServers": ["1.1.1.1"],
+      "fallbackAction": "proxy",
+      "domainStrategy": "IPIfNonMatch",
+    ], container: tmpDir)
+    // Backup RouteModelV2 (compiled into elarniRuleSets.sets[0]): fixed-backup (slot 1, ipv6) + same group 0.
+    let backupRM = try writePR30RouteModelV2([
+      "version": 2,
+      "rules": [
+        ["id": "r-fixed-backup", "target": ["kind": "server", "slot": 1],
+         "domains": ["domain:fb.example.invalid"], "ips": [String](),
+         "origin": ["kind": "custom", "index": 0]],
+        ["id": "r-group", "target": ["kind": "group", "slot": 0],
+         "domains": ["domain:grp.example.invalid"], "ips": [String](),
+         "origin": ["kind": "custom", "index": 1]],
+      ],
+      "dnsServers": ["1.1.1.1"],
+      "fallbackAction": "proxy",
+      "domainStrategy": "IPIfNonMatch",
+    ], container: tmpDir)
+
+    var settings = TunnelRuntimeSettings.defaults
+    settings.profilePreferredIP = "ipv4" // Primary is strictly IPv4!
+    let digestHex = String(repeating: "c", count: 64)
+    let plan = TunnelPlan(
+      schemaVersion: 2, secretRef: "srv.primary", socksPort: 10890, mtu: 1500,
+      dnsServers: ["198.18.0.1", "2001:2::1"], controlledRoutes: [], staticHosts: [:],
+      outboundFormat: .xrayProfile, fallbackAction: .proxy,
+      routingRevision: primaryRM.name, routingDigest: primaryRM.digest, assetRevision: nil,
+      backend: .nativeTun2Proxy, settings: settings,
+      failover: TunnelFailover(
+        servers: ["srv.backup"],
+        targets: ["https://cp.cloudflare.com/generate_204"],
+        members: [TunnelFailover.Member(
+          routingRevision: backupRM.name, routingDigest: backupRM.digest,
+          assetRevision: nil, preferredIP: "ipv6", sameGeofiles: true, routingVersion: 2
+        )]
+      ),
+      policy: TunnelPolicyRouting(
+        version: 1, revision: 11, catalogDigest: digestHex,
+        servers: [
+          .init(slot: 0, secretRef: "srv.fixedPrimary", preferredIP: "ipv6"),
+          .init(slot: 1, secretRef: "srv.fixedBackup", preferredIP: "ipv6"),
+          .init(slot: 2, secretRef: "srv.groupV6", preferredIP: "ipv6"),
+          .init(slot: 3, secretRef: "srv.groupAuto", preferredIP: nil),
+        ],
+        groups: [.init(slot: 0, strategy: "select", members: [2, 3], selected: 0)]
+      )
+    )
+
+    final class LookupRecorder: @unchecked Sendable {
+      let lock = NSLock()
+      var askedByHost: [String: [String]] = [:]
+      func record(_ host: String, _ pref: String) {
+        lock.withLock { askedByHost[host, default: []].append(pref) }
+      }
+      func snapshot() -> [String: [String]] { lock.withLock { askedByHost } }
+    }
+    let recorder = LookupRecorder()
+    let core = NativeXrayCore()
+    core.routingContainer = { tmpDir }
+    core.lookup = { host, pref in
+      recorder.record(host, pref)
+      switch host {
+      case "primary.example.invalid": return ["198.51.100.10", "2001:db8::10"]
+      case "backup.example.invalid": return ["198.51.100.11", "2001:db8::11"]
+      case "fixed-primary.example.invalid": return ["198.51.100.20", "2001:db8::20"]
+      case "fixed-backup.example.invalid": return ["198.51.100.21", "2001:db8::21"]
+      case "group-v6.example.invalid": return ["198.51.100.30", "2001:db8::30"]
+      case "group-auto.example.invalid": return ["2001:db8::31"]
+      default: throw NativeAdapterError.resolutionFailed
+      }
+    }
+
+    var primarySecret = SecretValue(bytes: primaryData)
+    let prepared = try await core.prepare(
+      plan: plan, endpoint: &primarySecret,
+      servers: [
+        "srv.backup": SecretValue(bytes: backupData),
+        "srv.fixedPrimary": SecretValue(bytes: fixedPrimaryData),
+        "srv.fixedBackup": SecretValue(bytes: fixedBackupData),
+        "srv.groupV6": SecretValue(bytes: groupV6Data),
+        "srv.groupAuto": SecretValue(bytes: groupAutoData),
+      ],
+      inboundCredentials: nil, attempt: ProviderBoundaryEvidence.reset()
+    )
+    let askedByHost = recorder.snapshot()
+    // Primary resolved IPv4; primary policyFixed, backup elarniRuleSets policyFixed, backup candidate,
+    // and IPv6 group member ALL resolved IPv6; automatic group member did NOT inherit primary's IPv4!
+    let debugInfo = "asked=\(askedByHost) outcomes=\(prepared.pathOutcomes.map { "\($0.host):\($0.ownerKind):\($0.status):\($0.resolvedAddress ?? "nil"):ds=\($0.domainStrategy)" })"
+    XCTAssertEqual(askedByHost["primary.example.invalid"], ["ipv4"], debugInfo)
+    XCTAssertEqual(askedByHost["fixed-primary.example.invalid"], ["ipv6"], debugInfo)
+    XCTAssertEqual(askedByHost["fixed-backup.example.invalid"], ["ipv6"], debugInfo)
+    XCTAssertEqual(askedByHost["backup.example.invalid"], ["ipv6"], debugInfo)
+    XCTAssertEqual(askedByHost["group-v6.example.invalid"], ["ipv6"], debugInfo)
+    XCTAssertEqual(askedByHost["group-auto.example.invalid"], ["automatic"], debugInfo)
+
+    let outcomeByHost = Dictionary(uniqueKeysWithValues: prepared.pathOutcomes.map { ($0.host, $0) })
+    XCTAssertEqual(outcomeByHost["primary.example.invalid"]?.resolvedAddress, "198.51.100.10", debugInfo)
+    XCTAssertEqual(outcomeByHost["fixed-primary.example.invalid"]?.resolvedAddress, "2001:db8::20", debugInfo)
+    XCTAssertEqual(outcomeByHost["fixed-backup.example.invalid"]?.resolvedAddress, "2001:db8::21", debugInfo)
+    XCTAssertEqual(outcomeByHost["group-v6.example.invalid"]?.resolvedAddress, "2001:db8::30", debugInfo)
+    XCTAssertEqual(outcomeByHost["group-auto.example.invalid"]?.resolvedAddress, "2001:db8::31", debugInfo)
+  }
+
+  @MainActor
+  func testPR30F2ReadinessSharedIPComparisonF3RetryAndRollback() async throws {
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("pr30-f2f3-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let primaryData = try JSONSerialization.data(withJSONObject: makePR30VlessProfile(host: "primary.example.invalid"), options: [.sortedKeys])
+    let backupData = try JSONSerialization.data(withJSONObject: makePR30VlessProfile(host: "backup.example.invalid", uuid: "11111111-1111-4000-8000-000000000002"), options: [.sortedKeys])
+    let member0Data = try JSONSerialization.data(withJSONObject: makePR30VlessProfile(host: "m0.example.invalid", uuid: "11111111-1111-4000-8000-000000000003"), options: [.sortedKeys])
+    let member1Data = try JSONSerialization.data(withJSONObject: makePR30VlessProfile(host: "m1.example.invalid", uuid: "11111111-1111-4000-8000-000000000004"), options: [.sortedKeys])
+
+    let rm = try writePR30RouteModelV2([
+      "version": 2,
+      "rules": [
+        ["id": "r-grp", "target": ["kind": "group", "slot": 0],
+         "domains": ["domain:policy.example.invalid"], "ips": [String](),
+         "origin": ["kind": "custom", "index": 0]],
+      ],
+      "dnsServers": ["1.1.1.1"],
+      "fallbackAction": "proxy",
+      "domainStrategy": "IPIfNonMatch",
+    ], container: tmpDir)
+    let digestHex = String(repeating: "d", count: 64)
+    let policy = TunnelPolicyRouting(
+      version: 1, revision: 12, catalogDigest: digestHex,
+      servers: [
+        .init(slot: 0, secretRef: "srv.m0", preferredIP: "ipv4"),
+        .init(slot: 1, secretRef: "srv.m1", preferredIP: "ipv4"),
+      ],
+      groups: [.init(slot: 0, strategy: "select", members: [0, 1], selected: 0)]
+    )
+    let planNoRecovery = TunnelPlan(
+      schemaVersion: 2, secretRef: "srv.primary", socksPort: 10890, mtu: 1500,
+      dnsServers: ["198.18.0.1"], controlledRoutes: [], staticHosts: [:],
+      outboundFormat: .xrayProfile, fallbackAction: .proxy,
+      routingRevision: rm.name, routingDigest: rm.digest, assetRevision: nil,
+      backend: .nativeTun2Proxy, settings: .defaults, failover: nil, policy: policy
+    )
+
+    // 1. F2 Readiness: dead default primary MUST fail closed even when both policy group members are healthy!
+    let f2Core = NativeXrayCore()
+    f2Core.routingContainer = { tmpDir }
+    f2Core.lookup = { host, _ in
+      if host == "primary.example.invalid" { throw NativeAdapterError.resolutionFailed }
+      return ["203.0.113.10"]
+    }
+    var pSecret1 = SecretValue(bytes: primaryData)
+    do {
+      _ = try await f2Core.prepare(
+        plan: planNoRecovery, endpoint: &pSecret1,
+        servers: ["srv.m0": SecretValue(bytes: member0Data), "srv.m1": SecretValue(bytes: member1Data)],
+        inboundCredentials: nil, attempt: ProviderBoundaryEvidence.reset()
+      )
+      XCTFail("F2 readiness allowed healthy policy servers to mask a dead default proxy")
+    } catch NativeAdapterError.resolutionFailed {}
+
+    // 1b. F2 Readiness with a compatible surviving Recovery backup promotes selectedRecoveryTag.
+    var planWithRecovery = planNoRecovery
+    planWithRecovery.failover = TunnelFailover(
+      servers: ["srv.backup"], targets: ["https://cp.cloudflare.com/generate_204"],
+      members: [TunnelFailover.Member(
+        routingRevision: rm.name, routingDigest: rm.digest, assetRevision: nil,
+        preferredIP: nil, sameGeofiles: true, routingVersion: 2
+      )]
+    )
+    var pSecret2 = SecretValue(bytes: primaryData)
+    let recoveredDefault = try await f2Core.prepare(
+      plan: planWithRecovery, endpoint: &pSecret2,
+      servers: [
+        "srv.backup": SecretValue(bytes: backupData),
+        "srv.m0": SecretValue(bytes: member0Data),
+        "srv.m1": SecretValue(bytes: member1Data),
+      ],
+      inboundCredentials: nil, attempt: ProviderBoundaryEvidence.reset()
+    )
+    XCTAssertEqual(recoveredDefault.readiness?.defaultReady, true)
+    XCTAssertEqual(recoveredDefault.readiness?.primaryUsable, false)
+    XCTAssertNotNil(recoveredDefault.readiness?.selectedRecoveryTag)
+
+    // 2. Shared IP + changed per-member availability under IDENTICAL exclusion union + F3 stable-network retry!
+    final class RetryFixtureState: @unchecked Sendable {
+      let lock = NSLock()
+      var m1Resolved = false
+      var attempts = 0
+      var recovered: PreparedXray?
+    }
+    let state = RetryFixtureState()
+    let sharedCore = NativeXrayCore()
+    sharedCore.routingContainer = { tmpDir }
+    sharedCore.lookup = { host, _ in
+      let allowM1 = state.lock.withLock { state.m1Resolved }
+      if host == "m1.example.invalid", !allowM1 { throw NativeAdapterError.resolutionFailed }
+      return ["203.0.113.10"] // ALL endpoints share the exact same IP!
+    }
+    var pSecret3 = SecretValue(bytes: primaryData)
+    let run1 = try await sharedCore.prepare(
+      plan: planNoRecovery, endpoint: &pSecret3,
+      servers: ["srv.m0": SecretValue(bytes: member0Data), "srv.m1": SecretValue(bytes: member1Data)],
+      inboundCredentials: nil, attempt: ProviderBoundaryEvidence.reset()
+    )
+    XCTAssertEqual(run1.addresses, ["203.0.113.10"])
+    XCTAssertTrue(run1.hasRetryableOptionalEndpoints)
+    let manifest1 = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(run1.policyManifest)) as? [String: Any])
+    let groups1 = manifest1["groups"] as? [[String: Any]] ?? []
+    let members1 = groups1.first?["members"] as? [[String: Any]] ?? []
+    XCTAssertEqual(members1.count, 2)
+    XCTAssertEqual(members1[1]["prepared"] as? Bool, false)
+
+    // Drive F3 EndpointRetryCoordinator on a STABLE network (no network move!):
+    // attempt 1 throws an error (defer releases inFlight -> no wedge), attempt 2 resolves m1 to SAME shared IP!
+    struct SyntheticBoom: Error {}
+    let retryCoord = EndpointRetryCoordinator(backoffSeconds: [0.005, 0.005]) { _ in
+      try await Task.sleep(for: .milliseconds(2))
+    }
+    let doneExp = expectation(description: "F3 retry recovered m1 on stable network")
+    let ctx = EndpointRetryCoordinator.Context(generation: 1, session: 0, planDigest: "stable", pathToken: 42)
+    retryCoord.arm(context: ctx, unresolvedPaths: run1.retryableOptionalPaths) { _ in
+      let n = state.lock.withLock { state.attempts += 1; return state.attempts }
+      if n == 1 { throw SyntheticBoom() }
+      state.lock.withLock { state.m1Resolved = true }
+      var s = SecretValue(bytes: primaryData)
+      let next = try await sharedCore.prepare(
+        plan: planNoRecovery, endpoint: &s,
+        servers: ["srv.m0": SecretValue(bytes: member0Data), "srv.m1": SecretValue(bytes: member1Data)],
+        inboundCredentials: nil, attempt: ProviderBoundaryEvidence.reset()
+      )
+      state.lock.withLock { state.recovered = next }
+      doneExp.fulfill()
+      return next.hasRetryableOptionalEndpoints ? .stillUnresolved(ctx, next.retryableOptionalPaths) : .resolved
+    }
+    await fulfillment(of: [doneExp], timeout: 5)
+    for _ in 0..<20 where retryCoord.isArmed || retryCoord.isInFlight {
+      try await Task.sleep(for: .milliseconds(2))
+    }
+    XCTAssertFalse(retryCoord.isArmed)
+    XCTAssertFalse(retryCoord.isInFlight)
+    let run2 = try XCTUnwrap(state.lock.withLock { state.recovered })
+    // Exclusion union is IDENTICAL (["203.0.113.10"]), yet preparationMatches MUST be false!
+    XCTAssertEqual(run1.addresses, run2.addresses)
+    XCTAssertFalse(run1.preparationMatches(run2))
+    XCTAssertNotEqual(run1.preparationDigest, run2.preparationDigest)
+    XCTAssertFalse(run2.hasRetryableOptionalEndpoints)
+    let manifest2 = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(run2.policyManifest)) as? [String: Any])
+    let groups2 = manifest2["groups"] as? [[String: Any]] ?? []
+    let members2 = groups2.first?["members"] as? [[String: Any]] ?? []
+    XCTAssertEqual(members2.count, 2)
+    XCTAssertEqual(members2[1]["prepared"] as? Bool, true)
+
+    // 3. Host exclusion rollback/rejection guard: never expand /32 or /128 exclusions into subnets.
+    XCTAssertThrowsError(try TunnelSettingsFactory.make(plan: planNoRecovery, excludedEndpointAddresses: ["203.0.113.0/24"]))
+    XCTAssertThrowsError(try TunnelSettingsFactory.make(plan: planNoRecovery, excludedEndpointAddresses: ["2001:db8::/64"]))
+    let cleanSettings = try TunnelSettingsFactory.make(plan: planNoRecovery, excludedEndpointAddresses: run2.addresses)
+    let v4Excluded = (cleanSettings.ipv4Settings?.excludedRoutes ?? []).filter { $0.destinationAddress == "203.0.113.10" }
+    XCTAssertEqual(v4Excluded.count, 1)
+    XCTAssertEqual(v4Excluded[0].destinationSubnetMask, "255.255.255.255")
+  }
 }
 
 // A geosite.dat holding one category of domain rules.

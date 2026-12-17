@@ -933,8 +933,28 @@ extension TunnelMethodChannel {
   ) throws -> Data {
     let store = try subscriptionStore()
     let nodeID = try store.nodeID(secretRef: secretRef)
+    let source = try store.subscriptionID(nodeID: nodeID)
     let baseSettings = overrideSettings ?? settingsStore.current
     let settings = baseSettings.applyingIPPreference(try store.ipPreference(nodeID: nodeID))
+    let format = try store.outboundFormat(secretRef: secretRef)
+    let failover = format == "xrayProfile" ? coreFailover(nodeID: nodeID, routingRevision: routingRevision, store: store,
+      automation: automation ?? automationConfiguration,
+      edited: automation.map { $0.nodeIDs != automationConfiguration.nodeIDs } ?? false,
+      settings: baseSettings) : nil
+    let primaryPolicy = store.routing.assignedProfilePolicy(subscriptionID: source)
+    let failoverServers = failover?["servers"] as? [String] ?? []
+    let failoverHasPolicy = failoverServers.contains { backupRef in
+      guard let bid = try? store.nodeID(secretRef: backupRef),
+            let bsub = try? store.subscriptionID(nodeID: bid) else { return false }
+      return store.routing.assignedProfilePolicy(subscriptionID: bsub) != nil
+    }
+    if primaryPolicy != nil || failoverHasPolicy {
+      return try makePolicyPlanV2(
+        nodeID: nodeID, sourceSubscriptionID: source, secretRef: secretRef, format: format,
+        routingRevision: routingRevision, failover: failover, baseSettings: baseSettings,
+        settings: settings, store: store
+      )
+    }
     let routesIPv6 = settings.routesIPv6
     var plan: [String: Any] = [
       "schemaVersion": 1,
@@ -946,7 +966,6 @@ extension TunnelMethodChannel {
       "staticHosts": [:],
       "settings": try connectionPlanSettings(settings, store: store),
     ]
-    let format = try store.outboundFormat(secretRef: secretRef)
     plan["outboundFormat"] = format
     if format == "xrayOutbound" { plan["fallbackAction"] = "proxy" }
     if let routingRevision {
@@ -959,12 +978,277 @@ extension TunnelMethodChannel {
     if baseSettings.xrayTunEnabled {
       plan["backend"] = "xrayTun"
     }
-    if format == "xrayProfile", let failover = coreFailover(nodeID: nodeID, routingRevision: routingRevision, store: store,
-         automation: automation ?? automationConfiguration,
-         edited: automation.map { $0.nodeIDs != automationConfiguration.nodeIDs } ?? false,
-         settings: baseSettings) {
+    if let failover {
       plan["failover"] = failover
     }
+    let data = try JSONSerialization.data(withJSONObject: plan, options: [.sortedKeys])
+    guard data.count <= AppTunnelSettings.maxPlanPayloadBytes else {
+      throw RunnerTunnelError.invalidSettings
+    }
+    return data
+  }
+
+  private func routingRevisionsDirectory() throws -> URL {
+    let base: URL
+    if let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.elarni.mac") {
+      base = container
+    } else if let logs = logsDirectory() {
+      base = logs.deletingLastPathComponent()
+    } else {
+      throw RoutingStoreError.sharedContainerUnavailable
+    }
+    let dir = base.appendingPathComponent("Routing", isDirectory: true)
+      .appendingPathComponent("Revisions", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir
+  }
+
+  /// Builds a TunnelPlan v2 (`schemaVersion == 2`) with immutable digest-verified `RouteModelV2`
+  /// files, Keychain-only `secretRef`s, per-server `ipPreference`, and desktop resource bounds.
+  private func makePolicyPlanV2(
+    nodeID: String,
+    sourceSubscriptionID: String,
+    secretRef: String,
+    format: String,
+    routingRevision: RuntimeRoutingRevision?,
+    failover: [String: Any]?,
+    baseSettings: AppTunnelSettings,
+    settings: AppTunnelSettings,
+    store: SubscriptionStore
+  ) throws -> Data {
+    let maxBytes = 8 * 1024 * 1024
+    let revisionsDir = try routingRevisionsDirectory()
+    let primaryOutbound = try store.outbound(nodeID: nodeID)
+    let primaryBytes = try JSONSerialization.data(withJSONObject: primaryOutbound, options: [.sortedKeys]).count
+    let groupsByID = Dictionary(uniqueKeysWithValues: store.routing.policyGroupsSnapshot().map { ($0.id, $0) })
+    let routingSnap = store.routing.snapshot()
+    let assignments = routingSnap["assignments"] as? [String: String] ?? [:]
+    let enabledIDs = Set((routingSnap["profiles"] as? [[String: Any]] ?? [])
+      .filter { $0["enabled"] as? Bool == true }.compactMap { $0["id"] as? String })
+
+    var serverSlotByRef: [PolicyServerRef: UInt32] = [:]
+    var planServers: [[String: Any]] = []
+    var runtimeServers: [[String: Any]] = []
+    var groupSlotByID: [String: UInt32] = [:]
+    var planGroups: [[String: Any]] = []
+    var runtimeGroups: [[String: Any]] = []
+    var chargedSecrets: Set<String> = [secretRef]
+    var inputBytes = primaryBytes
+
+    func registerServer(_ sRef: PolicyServerRef) throws -> UInt32 {
+      if let slot = serverSlotByRef[sRef] { return slot }
+      guard (try? store.subscriptionID(nodeID: sRef.nodeId)) == sRef.subscriptionId else {
+        throw RunnerTunnelError.invalidSettings
+      }
+      let keyRef = try store.outboundRef(nodeID: sRef.nodeId)
+      let outbound = try store.outbound(nodeID: sRef.nodeId)
+      let first = (outbound["outbounds"] as? [[String: Any]])?.first ?? outbound
+      let chainedProxy = ((first["proxySettings"] as? [String: Any])?["tag"] as? String)?.isEmpty == false
+      guard !SubscriptionStore.outboundDialsThrough(outbound), !chainedProxy else {
+        throw RunnerTunnelError.invalidSettings
+      }
+      let canonical = try JSONSerialization.data(withJSONObject: outbound, options: [.sortedKeys])
+      let digest = SHA256.hash(data: canonical).map { String(format: "%02x", $0) }.joined()
+      let ownPref = try store.ipPreference(nodeID: sRef.nodeId)
+      let slot = UInt32(planServers.count)
+      serverSlotByRef[sRef] = slot
+      if chargedSecrets.insert(keyRef).inserted { inputBytes += canonical.count }
+      var planItem: [String: Any] = ["slot": slot, "secretRef": keyRef, "configDigest": digest]
+      let rtItem: [String: Any] = ["slot": slot, "server": outbound, "preferredIp": ownPref ?? "automatic"]
+      if let ownPref {
+        planItem["preferredIP"] = ownPref
+      }
+      planServers.append(planItem)
+      runtimeServers.append(rtItem)
+      return slot
+    }
+
+    func registerGroup(_ gid: String) throws -> UInt32 {
+      if let slot = groupSlotByID[gid] { return slot }
+      guard let group = groupsByID[gid], !group.members.isEmpty else { throw RunnerTunnelError.invalidSettings }
+      var members: [UInt32] = [], seen = Set<UInt32>()
+      for member in group.members {
+        let sSlot = try registerServer(member.server)
+        guard seen.insert(sSlot).inserted else { throw RunnerTunnelError.invalidSettings }
+        members.append(sSlot)
+      }
+      var selected: UInt32?
+      if group.strategy == .select, let sid = group.selectedMemberId {
+        guard let pos = group.members.firstIndex(where: { $0.id == sid }) else { throw RunnerTunnelError.invalidSettings }
+        selected = UInt32(pos)
+      }
+      let slot = UInt32(planGroups.count)
+      groupSlotByID[gid] = slot
+      var item: [String: Any] = ["slot": slot, "strategy": group.strategy.rawValue, "members": members]
+      if let selected { item["selected"] = selected }
+      planGroups.append(item)
+      runtimeGroups.append(item)
+      return slot
+    }
+
+    func encodeTarget(_ target: PolicyTarget) throws -> [String: Any] {
+      switch target {
+      case .block: return ["kind": "block"]
+      case .direct: return ["kind": "direct"]
+      case .proxy: return ["kind": "proxy"]
+      case .server(let sRef): return ["kind": "server", "slot": try registerServer(sRef)]
+      case .group(let gid): return ["kind": "group", "slot": try registerGroup(gid)]
+      case .unavailable(let reason): return ["kind": "unavailable", "reason": reason.rawValue]
+      }
+    }
+
+    func materializeV2(subID: String) throws -> (name: String, digest: String, data: Data, object: [String: Any]) {
+      let legacy = try store.routing.previewRoutes(subscriptionID: subID)
+      var rules: [[String: Any]] = []
+      var fallback = (legacy?["fallbackAction"] as? String) ?? "proxy"
+      var strategy = (legacy?["domainStrategy"] as? String) ?? "IPIfNonMatch"
+      if let policy = store.routing.assignedProfilePolicy(subscriptionID: subID),
+         let pid = assignments[subID], enabledIDs.contains(pid) {
+        let working = (try? JSONSerialization.jsonObject(with: Data(try store.routing.profileWorkingJSON(id: pid).utf8)) as? [String: Any]) ?? [:]
+        let managed = try store.routing.managedListStates(profileID: pid)
+        let builtinReply = try RoutingDomainDecoder.request("mergeManagedRouting", payload: ["profile": working, "lists": [String: [String]]()])
+        let builtinModel = builtinReply["routeModel"] as? [String: Any] ?? legacy
+        var byAction: [String: ([String], [String])] = [:]
+        for row in builtinModel?["rules"] as? [[String: Any]] ?? [] {
+          if let action = row["action"] as? String {
+            byAction[action] = (row["domains"] as? [String] ?? [], row["ips"] as? [String] ?? [])
+          }
+        }
+        fallback = (legacy?["fallbackAction"] as? String) ?? ((working["GlobalProxy"] as? String) == "false" ? "direct" : "proxy")
+        strategy = (legacy?["domainStrategy"] as? String) ?? (working["DomainStrategy"] as? String) ?? "IPIfNonMatch"
+        for (idx, rule) in policy.rules.enumerated() {
+          switch rule {
+          case .builtin(let action):
+            if let (d, i) = byAction[action], !d.isEmpty || !i.isEmpty {
+              rules.append(["id": "builtin:\(action)", "target": ["kind": action], "domains": d, "ips": i,
+                            "origin": ["kind": "builtin", "action": action, "index": idx]])
+            }
+          case .custom(let id, let d, let i, let target) where !d.isEmpty || !i.isEmpty:
+            rules.append(["id": id, "target": try encodeTarget(target), "domains": d, "ips": i,
+                          "origin": ["kind": "custom", "index": idx]])
+          case .managed(let sid, let target):
+            if let st = managed[sid], st["state"] as? String == "ready",
+               let d = st["domains"] as? [String], !d.isEmpty {
+              rules.append(["id": "managed:\(sid)", "target": try encodeTarget(target), "domains": d, "ips": [String](),
+                            "origin": ["kind": "managed", "sourceId": sid, "index": idx]])
+            }
+          default: break
+          }
+        }
+      } else {
+        for (idx, row) in (legacy?["rules"] as? [[String: Any]] ?? []).enumerated() {
+          guard let action = row["action"] as? String else { continue }
+          let d = row["domains"] as? [String] ?? [], i = row["ips"] as? [String] ?? []
+          guard !d.isEmpty || !i.isEmpty else { continue }
+          rules.append(["id": "builtin:\(action)", "target": ["kind": action], "domains": d, "ips": i,
+                        "origin": ["kind": "builtin", "action": action, "index": idx]])
+        }
+      }
+      var model: [String: Any] = ["version": 2, "rules": rules, "fallbackAction": fallback, "domainStrategy": strategy]
+      if let dns = legacy?["dnsServers"] as? [Any], !dns.isEmpty { model["dnsServers"] = dns }
+      else if legacy == nil { model["dnsServers"] = ["1.1.1.1"] }
+      if let hosts = legacy?["staticHosts"] as? [String: Any], !hosts.isEmpty { model["staticHosts"] = hosts }
+      if legacy?["fakeDns"] as? Bool == true { model["fakeDns"] = true }
+      if let dp = legacy?["dnsPolicy"], !(dp is NSNull) { model["dnsPolicy"] = dp }
+      let data = try JSONSerialization.data(withJSONObject: model, options: [.sortedKeys, .withoutEscapingSlashes])
+      guard data.count <= maxBytes else { throw RoutingStoreError.routeModelTooLarge }
+      let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+      let name = "route-model-\(digest).json"
+      let fileURL = revisionsDir.appendingPathComponent(name, isDirectory: false)
+      if !FileManager.default.fileExists(atPath: fileURL.path) { try data.write(to: fileURL, options: [.atomic]) }
+      return (name, digest, data, model)
+    }
+
+    let primaryV2 = try materializeV2(subID: sourceSubscriptionID)
+    inputBytes += primaryV2.data.count
+    var updatedFailover = failover
+    var v2BySub: [String: (name: String, digest: String, data: Data, object: [String: Any])] = [sourceSubscriptionID: primaryV2]
+    if var fo = failover, let servers = fo["servers"] as? [String], var members = fo["members"] as? [[String: Any]] {
+      for (idx, bRef) in servers.enumerated() where idx < members.count {
+        guard let bNode = try? store.nodeID(secretRef: bRef),
+              let bSub = try? store.subscriptionID(nodeID: bNode) else { continue }
+        if bSub == sourceSubscriptionID {
+          members[idx]["routingRevision"] = primaryV2.name
+          members[idx]["routingDigest"] = primaryV2.digest
+          members[idx]["routingVersion"] = 2
+        } else if store.routing.assignedProfilePolicy(subscriptionID: bSub) != nil {
+          let bv2 = try v2BySub[bSub] ?? materializeV2(subID: bSub)
+          v2BySub[bSub] = bv2
+          members[idx]["routingRevision"] = bv2.name
+          members[idx]["routingDigest"] = bv2.digest
+          members[idx]["routingVersion"] = 2
+        }
+      }
+      fo["members"] = members
+      updatedFailover = fo
+    }
+
+    // Desktop topology and pre-allocation input bounds (32 servers / 16 groups / 16 members / 8 MiB).
+    let uniqueExtra = Set(planServers.compactMap { $0["secretRef"] as? String }.filter { $0 != secretRef }).count
+    guard uniqueExtra <= 32, planGroups.count <= 16,
+          planGroups.allSatisfy({ ($0["members"] as? [UInt32] ?? []).count <= 16 }),
+          inputBytes <= maxBytes else {
+      throw RunnerTunnelError.invalidSettings
+    }
+
+    // Validate full v2 compilation via Rust before publishing the plan.
+    var runtime = settings.compilerRuntime
+    if settings.inboundAuthEnabled, let ref = settings.inboundCredentialRef {
+      runtime["inboundAuth"] = try store.inboundCredentials(ref: ref)
+    }
+    if !baseSettings.xrayTunEnabled { runtime["udpSocketFlows"] = true }
+    runtime["policyRouting"] = [
+      "version": 1, "revision": store.coordinatedRevision, "budgetClass": "desktop",
+      "servers": runtimeServers, "groups": runtimeGroups,
+    ]
+    let isProfile = format == "xrayProfile"
+    var compilePayload: [String: Any] = [
+      "policyVersion": 1,
+      isProfile ? "profile" : "outbound": primaryOutbound,
+      "routesV2": primaryV2.object,
+      "socksPort": baseSettings.socksPort,
+      "packetBackend": baseSettings.xrayTunEnabled ? "xrayTun" : "nativeTun2Proxy",
+      "tunMtu": 1500,
+      "runtime": runtime,
+    ]
+    if isProfile, let pref = settings.profilePreferredIP { compilePayload["preferredIp"] = pref }
+    let compiled = try Self.compiledConfig(isProfile ? "compileProfile" : "compileOutbound", compilePayload)
+    guard compiled.utf8.count <= maxBytes else { throw RunnerTunnelError.invalidSettings }
+
+    let depPayload: [String: Any] = [
+      "revision": store.coordinatedRevision,
+      "primarySecretRef": secretRef,
+      "primaryRoutingDigest": primaryV2.digest,
+      "servers": planServers,
+      "groups": planGroups,
+    ]
+    let catalogDigest = SHA256.hash(data: try JSONSerialization.data(withJSONObject: depPayload, options: [.sortedKeys]))
+      .map { String(format: "%02x", $0) }.joined()
+
+    var plan: [String: Any] = [
+      "schemaVersion": 2,
+      "secretRef": secretRef,
+      "socksPort": baseSettings.socksPort,
+      "mtu": 1_500,
+      "dnsServers": settings.routesIPv6 ? ["198.18.0.1", "2001:2::1"] : ["198.18.0.1"],
+      "controlledRoutes": [],
+      "staticHosts": [:],
+      "outboundFormat": format,
+      "routingRevision": primaryV2.name,
+      "routingDigest": primaryV2.digest,
+      "settings": try connectionPlanSettings(settings, store: store),
+      "policy": [
+        "version": 1,
+        "revision": store.coordinatedRevision,
+        "catalogDigest": catalogDigest,
+        "servers": planServers,
+        "groups": planGroups,
+      ],
+    ]
+    if format == "xrayOutbound" { plan["fallbackAction"] = "proxy" }
+    if let assetRevision = routingRevision?.assetRevision { plan["assetRevision"] = assetRevision }
+    if baseSettings.xrayTunEnabled { plan["backend"] = "xrayTun" }
+    if let updatedFailover { plan["failover"] = updatedFailover }
     let data = try JSONSerialization.data(withJSONObject: plan, options: [.sortedKeys])
     guard data.count <= AppTunnelSettings.maxPlanPayloadBytes else {
       throw RunnerTunnelError.invalidSettings
