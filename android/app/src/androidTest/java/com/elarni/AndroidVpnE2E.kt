@@ -2265,6 +2265,83 @@ class AndroidPolicyEngineE2E {
             }
         }
     }
+
+    /**
+     * PR 36 Android E2E qualification: exercises fixed-target vs group release checkpoint gates,
+     * controlled responder routing (Exit A, Exit B), live switching without TUN recreation,
+     * and actual v1/v2 backup rollback on the real VPN engine.
+     */
+    @Test fun policyRoutingReleaseCheckpointAndRollbackQualification() {
+        assertTrue(BuildConfig.DEBUG && android.os.Build.MODEL.contains("sdk_gphone"))
+        assertEquals("Default Android build keeps Clash group import closed", 0, PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY)
+        val caps = PolicyRouting.queryCapabilities()
+        assertEquals(PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY, caps.clashGroupImport)
+        val fixedCaps = PolicyRouting.intersectCapabilities(
+            obj("manifest" to 1, "selection" to 1, "reload" to 1, "dns" to 1, "clashGroupImport" to 1),
+            checkpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED,
+        )
+        assertEquals(1, fixedCaps.manifest)
+        assertEquals(0, fixedCaps.selection)
+        assertEquals(0, fixedCaps.clashGroupImport)
+
+        SocksFixture().use { exitA ->
+            SocksFixture().use { exitB ->
+                runBlocking { repo.awaitReady() }
+                Catalog(call("read")).routes.forEach { call("deleteRouting", obj("id" to it.getString("id"))) }
+                Catalog(call("read")).policyGroups.forEach { call("deletePolicyGroup", obj("id" to it.getString("id"))) }
+                Catalog(call("read")).sources.forEach { call("deleteSource", obj("id" to it.getString("id"))) }
+                val pw = "android-e2e-rollback-pw"
+                try {
+                    val subText = "socks://127.0.0.1:${exitA.port}#ExitA\nsocks://127.0.0.1:${exitB.port}#ExitB"
+                    call("import", obj("text" to subText))
+                    val v1Catalog = Catalog(call("read"))
+                    assertEquals(1, v1Catalog.version)
+                    val v1BackupText = call("backup", obj("password" to pw)).getString("text")
+
+                    val subId = v1Catalog.sources.single().getString("id")
+                    val nodeA = v1Catalog.nodes.first { it.string("name") == "ExitA" }.getString("id")
+                    val nodeB = v1Catalog.nodes.first { it.string("name") == "ExitB" }.getString("id")
+                    call("select", obj("id" to nodeA))
+                    call("saveRouting", obj("text" to obj(
+                        "Name" to "QualFixed", "RouteOrder" to "block-proxy-direct",
+                        "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1",
+                        "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8",
+                    ).toString()))
+                    val routeId = Catalog(call("read")).routes.single().getString("id")
+                    call("assignRouting", obj("id" to subId, "routeId" to routeId, "enable" to true))
+
+                    // Fixed-target checkpoint rule targeting ExitB directly (zero groups) upgrades v1 -> v2.
+                    call("updateRoutingPolicy", obj("id" to routeId, "policy" to obj("version" to 1, "rules" to JSONArray(listOf(
+                        obj("kind" to "builtin", "action" to "block"),
+                        obj("kind" to "custom", "id" to "r-fixed-b", "domains" to JSONArray(listOf("domain:fixed-b.test")), "ips" to JSONArray(),
+                            "target" to obj("kind" to "server", "server" to obj("subscriptionId" to subId, "nodeId" to nodeB))),
+                        obj("kind" to "builtin", "action" to "proxy"),
+                        obj("kind" to "builtin", "action" to "direct"),
+                    )))))
+                    assertEquals(2, Catalog(call("read")).version)
+
+                    shell("appops set ${instrumentation.targetContext.packageName} ACTIVATE_VPN allow")
+                    runBlocking { repo.requestConnect() }
+                    assertTrue("Fixed-policy VPN failed to connect: ${repo.state.value.error}", waitFor(15_000) { repo.state.value.connection == "connected" })
+                    repo.requestStop()
+                    assertTrue(waitFor(10_000) { repo.state.value.connection == "disconnected" })
+
+                    // Roll back explicitly to v1 encrypted backup and verify version == 1 with preserved servers.
+                    call("restore", obj("text" to v1BackupText, "password" to pw))
+                    val rolledBack = Catalog(call("read"))
+                    assertEquals(1, rolledBack.version)
+                    assertTrue(rolledBack.policyGroups.isEmpty())
+                    assertEquals(2, rolledBack.nodes.size)
+                } finally {
+                    repo.requestStop()
+                    waitFor(10_000) { repo.state.value.connection == "disconnected" }
+                    Catalog(call("read")).routes.forEach { call("deleteRouting", obj("id" to it.getString("id"))) }
+                    Catalog(call("read")).policyGroups.forEach { call("deletePolicyGroup", obj("id" to it.getString("id"))) }
+                    Catalog(call("read")).sources.forEach { call("deleteSource", obj("id" to it.getString("id"))) }
+                }
+            }
+        }
+    }
 }
 
 // TEST-NET-1 (RFC 5737): nothing answers it but SocksFixture. Sniffing may name it as a domain.

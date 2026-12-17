@@ -188,6 +188,9 @@ func ReloadRoutingWithPolicy(configJSON, manifestJSON, session string, expectedR
 // CheckPolicyGroup requests a coalesced check of one installed fallback or url-test
 // policy group for the expected session and revision. No caller-supplied URL is accepted.
 func CheckPolicyGroup(session string, expectedRevision int64, groupSlot int) (string, error) {
+	if CurrentReleasePolicyCapabilities().Selection < 1 {
+		return "", fmt.Errorf("%w: policy group check disabled in this release stage", xray.ErrPolicyRuntimeUnsupported)
+	}
 	if session == "" {
 		return "", fmt.Errorf("%w: invalid session", xray.ErrPolicyInvalid)
 	}

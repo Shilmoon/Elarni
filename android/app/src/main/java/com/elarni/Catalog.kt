@@ -1124,8 +1124,11 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
     fun upsertPolicyGroup(
         group: JSONObject,
         policyGroupImportVersion: Int = PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY,
+        releaseCheckpoint: PolicyRouting.PolicyReleaseCheckpoint? = null,
         domain: (String, JSONObject) -> JSONObject = Native::domain,
     ) {
+        val cp = releaseCheckpoint ?: PolicyRouting.RELEASE_CHECKPOINT.takeIf { it != PolicyRouting.PolicyReleaseCheckpoint.LEGACY }
+        if (cp != null) PolicyRouting.enforceCheckpointForMutation(cp, requiresPolicyGroups = true)
         val clean = group.copy()
         val gid = clean.string("id")
         val next = policyGroups.filter { it.string("id") != gid } + clean
@@ -1152,7 +1155,13 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
     }
 
     /** Deletes a catalog-level [PolicyGroup], refusing if referenced by any route policy (enabled or disabled). */
-    fun deletePolicyGroup(groupId: String, domain: (String, JSONObject) -> JSONObject = Native::domain) {
+    fun deletePolicyGroup(
+        groupId: String,
+        releaseCheckpoint: PolicyRouting.PolicyReleaseCheckpoint? = null,
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+    ) {
+        val cp = releaseCheckpoint ?: PolicyRouting.RELEASE_CHECKPOINT.takeIf { it != PolicyRouting.PolicyReleaseCheckpoint.LEGACY }
+        if (cp != null) PolicyRouting.enforceCheckpointForMutation(cp, requiresPolicyGroups = true)
         policyGroup(groupId)
         val impact = PolicyRouting.routingPolicyImpact(this, obj("kind" to "deleteGroup", "groupId" to groupId), domain = domain)
         val referenced = impact.optBoolean("requiresResolution") || impact.objects("affectedProfiles").isNotEmpty() ||
@@ -1169,8 +1178,17 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         routeId: String,
         policy: JSONObject,
         policyGroupImportVersion: Int = PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY,
+        releaseCheckpoint: PolicyRouting.PolicyReleaseCheckpoint? = null,
         domain: (String, JSONObject) -> JSONObject = Native::domain,
     ) {
+        val cp = releaseCheckpoint ?: PolicyRouting.RELEASE_CHECKPOINT.takeIf { it != PolicyRouting.PolicyReleaseCheckpoint.LEGACY }
+        if (cp != null) {
+            PolicyRouting.enforceCheckpointForMutation(
+                checkpoint = cp,
+                requiresFixedTargets = true,
+                requiresPolicyGroups = PolicyRouting.policyDocumentUsesGroups(policy),
+            )
+        }
         route(routeId)
         val staged = copy()
         val stagedRoute = staged.route(routeId)
@@ -1415,7 +1433,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
     }
 
     /** Returns the apps, listed ones in list order first, whose server target the backup does not have or hides: they follow the routing rules now. */
-    fun restoreBackup(backup: JSONObject): List<String> {
+    fun restoreBackup(backup: JSONObject, domain: (String, JSONObject) -> JSONObject = Native::domain): List<String> {
         val sourceIDs = mutableMapOf<String, String>(); val nodeIDs = mutableMapOf<String, String>(); val routeIDs = mutableMapOf<String, String>()
         // A per-app target can name a server of this catalog that the backup holds under another ID; its configuration finds it again below.
         val previous = sources.flatMap { it.objects("nodes") + it.objects("hiddenNodes") }
@@ -1442,10 +1460,10 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             value.put("nodes", JSONArray(values.take(shown))).put("hiddenNodes", JSONArray(values.drop(shown)))
         }
         backup.objects("routes").forEach { raw ->
-            val id = importRouting(raw.getJSONObject("profile").toString(), forceNew = true, own = true) ?: throw AppFailure("invalid_backup")
+            val id = importRouting(raw.getJSONObject("profile").toString(), forceNew = true, own = true, domain = domain) ?: throw AppFailure("invalid_backup")
             routeIDs[raw.getString("id")] = id
             route(id).put("enabled", raw.optBoolean("enabled")).put("edited", raw.optBoolean("edited"))
-            if (raw.has("providerProfile")) route(id).put("original", Native.domain("decodeRouting", obj("content" to raw.getJSONObject("providerProfile").toString())).getJSONObject("import").getJSONObject("profile"))
+            if (raw.has("providerProfile")) route(id).put("original", domain("decodeRouting", obj("content" to raw.getJSONObject("providerProfile").toString())).getJSONObject("import").getJSONObject("profile"))
                 .put("providerSubscriptionId", sourceIDs[raw.string("providerSubscriptionId")]).put("source", "provider")
         }
         backup.mapObject("assignments").let { it.keys().forEach { key -> assignments.put(sourceIDs[key] ?: throw AppFailure("invalid_backup"), routeIDs[it.getString(key)] ?: throw AppFailure("invalid_backup")) } }
@@ -1454,7 +1472,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         // Settings outlive a restore, but its servers have new IDs: each server target follows its server ([restoreTargets]).
         val targets = data.mapObject("settings").optJSONObject("perAppTargets") ?: return emptyList()
         // A server's configuration, or null where the core cannot read it: such a server matches none, and the restore goes on.
-        fun identity(node: JSONObject) = try { node.string("format") + "\n" + Native.domain("catalogIdentity", node.getJSONObject("config")).getString("identity") }
+        fun identity(node: JSONObject) = try { node.string("format") + "\n" + domain("catalogIdentity", node.getJSONObject("config")).getString("identity") }
             catch (_: Exception) { null }
         // The servers a target can name ([targetServers]): a hidden one carries no app.
         val moved = restoreTargets(targets, nodeIDs, previous, sources.flatMap { it.objects("nodes") }.filter { it.string("format") == "xrayProfile" }, ::identity)
@@ -1472,8 +1490,18 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         remap: JSONObject? = null,
         repair: JSONObject? = null,
         preview: Boolean = false,
+        releaseCheckpoint: PolicyRouting.PolicyReleaseCheckpoint? = null,
+        policyGroupImportVersion: Int = PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY,
         domain: (String, JSONObject) -> JSONObject = Native::domain,
     ): JSONObject {
+        val cp = releaseCheckpoint ?: PolicyRouting.RELEASE_CHECKPOINT.takeIf { it != PolicyRouting.PolicyReleaseCheckpoint.LEGACY }
+        if (cp != null) {
+            PolicyRouting.enforceCheckpointForBackupActivation(
+                backupCatalog = remappedCatalog,
+                checkpoint = cp,
+                policyGroupImportVersion = policyGroupImportVersion,
+            )
+        }
         val previous = sources.flatMap { it.objects("nodes") + it.objects("hiddenNodes") }
         val nextRev = maxOf(revision + 1L, 1L)
         data.put("version", PolicyRouting.CATALOG_VERSION_V2).put("revision", nextRev)

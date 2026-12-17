@@ -192,6 +192,7 @@ final class DesktopCatalog {
     this.domain, {
     DateTime Function()? clock,
     int policyGroupImportVersion = policyGroupImportDisabled,
+    this.releaseCheckpoint,
   }) : clock = clock ?? DateTime.now,
        policyGroupImportVersion = _checkedImportCap(policyGroupImportVersion);
 
@@ -211,6 +212,8 @@ final class DesktopCatalog {
   // Host-computed trusted F7 capability (0 while disabled); never read from
   // YAML, JSON, headers, remote directives, or CLI payloads.
   final int policyGroupImportVersion;
+  // Optional test/host release checkpoint override (null preserves direct unit-test compatibility).
+  final PolicyReleaseCheckpoint? releaseCheckpoint;
 
   static CatalogMap empty() => {
     'version': catalogVersionV1,
@@ -237,6 +240,7 @@ final class DesktopCatalog {
     domain,
     clock: clock,
     policyGroupImportVersion: policyGroupImportVersion,
+    releaseCheckpoint: releaseCheckpoint,
   );
 
   /// What a compile of one server reads: that server alone in its
@@ -585,6 +589,21 @@ final class DesktopCatalog {
     return (document: document, excluded: excluded);
   }
 
+  /// Recursively removes explicit `null` properties from JSON objects so
+  /// Go-emitted Xray configs pass Rust's strict closed-schema v2 backup check.
+  static Object? _stripJsonNulls(Object? value) {
+    if (value is Map) {
+      return <String, Object?>{
+        for (final MapEntry(:key, :value) in value.entries)
+          if (key is String && value != null) key: _stripJsonNulls(value),
+      };
+    }
+    if (value is List) {
+      return [for (final item in value) _stripJsonNulls(item)];
+    }
+    return value;
+  }
+
   /// Pre-sanitization backup v2 catalog input carrying local sharing/eligibility
   /// metadata for Rust `sanitizeCatalogBackupV2`. Never includes private
   /// credentials, approvals, bindings, runtime choices, or downloaded assets.
@@ -593,6 +612,15 @@ final class DesktopCatalog {
       for (final source in sources)
         if (source['id'] case final String sid) sid,
     };
+    CatalogMap backupNodeV2(CatalogMap node) {
+      final base = backupNode(node);
+      if (base['config'] case final Map cfg) {
+        base['config'] = _stripJsonNulls(cfg);
+      }
+      if (node['hideURL'] == true) base['hideURL'] = true;
+      return base;
+    }
+
     return {
       'version': catalogBackupVersionV2,
       if (selected != null) 'selectedNodeId': selected,
@@ -621,20 +649,14 @@ final class DesktopCatalog {
               if (fetchOptions.isNotEmpty) 'fetchOptions': fetchOptions,
               'nodes': [
                 for (final node in catalogList(source['nodes']))
-                  {
-                    ...backupNode(node),
-                    if (node['hideURL'] == true) 'hideURL': true,
-                  },
+                  backupNodeV2(node),
               ],
               if (catalogList(source['hiddenNodes'] ?? const []).isNotEmpty)
                 'hiddenNodes': [
                   for (final node in catalogList(
                     source['hiddenNodes'] ?? const [],
                   ))
-                    {
-                      ...backupNode(node),
-                      if (node['hideURL'] == true) 'hideURL': true,
-                    },
+                    backupNodeV2(node),
                 ],
               if (metadata['hideURL'] == true) 'hideURL': true,
               'sharingStatus': reason ?? 'eligible',
@@ -753,6 +775,13 @@ final class DesktopCatalog {
       remapIds: remap == null,
     );
     final normalized = catalogMap(result['catalog']);
+    if (releaseCheckpoint != null) {
+      enforcePolicyCheckpointForBackupActivation(
+        checkpoint: releaseCheckpoint!,
+        backupCatalog: normalized,
+        policyGroupImportVersion: policyGroupImportVersion,
+      );
+    }
     final effectiveRemap = remap ?? catalogMap(result['remap']);
     final effectiveRepair = repair ?? catalogMap(result['repair']);
     final priorRevision = revision;
@@ -2758,6 +2787,12 @@ final class DesktopCatalog {
     String? selectedMemberId,
     int? expectedRevision,
   }) {
+    if (releaseCheckpoint != null) {
+      enforcePolicyCheckpointForMutation(
+        checkpoint: releaseCheckpoint!,
+        requiresPolicyGroups: true,
+      );
+    }
     checkExpectedRevision(expectedRevision);
     final id = desktopID();
     final builtMembers = [
@@ -2812,6 +2847,12 @@ final class DesktopCatalog {
     bool clearSelectedMember = false,
     int? expectedRevision,
   }) {
+    if (releaseCheckpoint != null) {
+      enforcePolicyCheckpointForMutation(
+        checkpoint: releaseCheckpoint!,
+        requiresPolicyGroups: true,
+      );
+    }
     checkExpectedRevision(expectedRevision);
     final groups = policyGroups;
     final index = groups.indexWhere((g) => g['id'] == groupId);
@@ -2903,6 +2944,12 @@ final class DesktopCatalog {
     String memberId, {
     int? expectedRevision,
   }) {
+    if (releaseCheckpoint != null) {
+      enforcePolicyCheckpointForMutation(
+        checkpoint: releaseCheckpoint!,
+        requiresPolicyGroups: true,
+      );
+    }
     checkExpectedRevision(expectedRevision);
     final groups = policyGroups;
     final index = groups.indexWhere((g) => g['id'] == groupId);
@@ -2948,6 +2995,12 @@ final class DesktopCatalog {
     int? expectedRevision,
     CatalogMap? resolution,
   }) {
+    if (releaseCheckpoint != null) {
+      enforcePolicyCheckpointForMutation(
+        checkpoint: releaseCheckpoint!,
+        requiresPolicyGroups: true,
+      );
+    }
     checkExpectedRevision(expectedRevision);
     if (!policyGroups.any((g) => g['id'] == groupId)) {
       throw desktopError('policy_reference_missing');
@@ -3029,6 +3082,13 @@ final class DesktopCatalog {
     int? expectedRevision,
     RoutingPolicy? previousPolicyOverride,
   }) {
+    if (releaseCheckpoint != null) {
+      enforcePolicyCheckpointForMutation(
+        checkpoint: releaseCheckpoint!,
+        requiresFixedTargets: true,
+        requiresPolicyGroups: policyDocumentUsesGroups(rawPolicy),
+      );
+    }
     checkExpectedRevision(expectedRevision);
     final item = route(routeId);
     final priorPolicy =

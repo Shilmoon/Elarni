@@ -514,7 +514,25 @@ def isolated_main(core, selected, protocol='vless'):
                         {'type':'field','network':'tcp,udp','outboundTag':'direct','ruleTag':'elarni-per-app-other'}]}
             # The router a reload hands its rules to exists only when the configuration has a routing section.
             if case == 'per-app-reload': current['routing'] = {'rules': []}
-            if case == 'policy-ipc':
+            if case == 'policy-fixed':
+                cfg = copy.deepcopy(config)
+                fixed_out = copy.deepcopy(cfg['outbounds'][0]); fixed_out['tag'] = 'elarni-policy-fixed-a'
+                cfg['outbounds'].extend([fixed_out, {'tag': 'elarni-policy-block', 'protocol': 'blackhole', 'settings': {'response': {'type': 'none'}}}])
+                cfg['routing'] = {
+                    'rules': [
+                        {'type': 'field', 'ip': [TARGET4 + '/32'], 'outboundTag': 'elarni-policy-fixed-a', 'ruleTag': 'elarni-policy-r0'},
+                    ],
+                }
+                cfg['elarniPolicy'] = {'version': 1, 'revision': 1, 'blockTag': 'elarni-policy-block'}
+                cfg_text = json.dumps(cfg)
+                fixed_manifest = {
+                    'version': 1, 'revision': 1,
+                    'configDigest': hashlib.sha256(cfg_text.encode('utf-8')).hexdigest(),
+                    'blockTag': 'elarni-policy-block', 'requiresDefaultProxy': True,
+                    'groups': [], 'rules': [], 'owners': [],
+                }
+                options = {'configJSON': cfg_text, 'policyManifest': fixed_manifest, 'routePolicy': routes, 'reuseSession': True, 'streamMetrics': True, 'memoryLimitMB': 64}
+            elif case == 'policy-ipc':
                 def build_policy_bundle(rev):
                     cfg = copy.deepcopy(config)
                     m0 = copy.deepcopy(cfg['outbounds'][0]); m0['tag'] = 'elarni-policy-s0'
@@ -696,6 +714,15 @@ def isolated_main(core, selected, protocol='vless'):
                 assert resource_state()['links'] == [ready['adapter']], 'The reload replaced the tunnel'
                 for address in (TARGET4, TARGET6):
                     check_http(address); check_udp(address)
+            if case == 'policy-fixed':
+                pol_session = ready['session']
+                assert pol_session, 'Missing policy session ID in fixed-only Linux runVPN reply'
+                snap = owner.request('readPolicyGroups', {})
+                assert snap['session'] == pol_session and snap['revision'] == 1 and snap['groups'] == [], json.dumps(snap)
+                owner.request('selectPolicyMember', {'session': pol_session, 'revision': 1, 'expectedGroupGeneration': 1,
+                    'requestId': 'linux-fixed-denied', 'group': 0, 'member': 0}, success=False)
+                for address in (TARGET4, TARGET6):
+                    check_http(address); check_udp(address)
             if case == 'policy-ipc':
                 pol_session = ready['session']
                 assert pol_session, 'Missing policy session ID in Linux runVPN ready reply'
@@ -856,7 +883,7 @@ def isolated_main(core, selected, protocol='vless'):
 if __name__ == '__main__':
     from check_report import record_check
     record_check(ROOT)
-    cases=['graceful','reconnect','dns-kept-socket','startup-cancel','include-all','enforcement','exclusions','per-app-path','per-app-name','per-app-folder','per-app-case','per-app-only-selected','per-app-only-other','per-app-only-kept','per-app-reload','policy-ipc','session-limits','physical-probes','worker-death','supervisor-death','launcher-death','block-worker-death','block-launcher-death']
+    cases=['graceful','reconnect','dns-kept-socket','startup-cancel','include-all','enforcement','exclusions','per-app-path','per-app-name','per-app-folder','per-app-case','per-app-only-selected','per-app-only-other','per-app-only-kept','per-app-reload','policy-fixed','policy-ipc','session-limits','physical-probes','worker-death','supervisor-death','launcher-death','block-worker-death','block-launcher-death']
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--core',type=Path,default=ROOT/'build/linux/x64/release/bundle/elarni-core')
     parser.add_argument('--case',choices=cases,action='append')

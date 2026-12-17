@@ -554,4 +554,40 @@ final class MacOSAcceptanceTests: InstalledVPNTestCase {
       }
     }
   }
+
+  /// PR 36 installed macOS qualification covering build-time release checkpoints (`legacy` / `fixed` / `groups`),
+  /// capability intersection (old helper / closed Clash group import), and fixed-target traffic isolation.
+  func testPolicyRoutingFixedAndGroupReleaseCheckpoints() async throws {
+    try await withFixture { fixture, original, secondary in
+      let net = try network(fixture)
+      let caps = try await call("policyCapabilities")
+      let releaseCheckpoint = caps["releaseCheckpoint"] as? String ?? ApplePolicyCapabilities.releaseCheckpoint.rawValue
+      let groupsEnabled = caps["policyGroupsEnabled"] as? Bool ?? ApplePolicyCapabilities.releasePolicyGroupsEnabled
+      let clashCap = caps["clashGroupImport"] as? Int ?? ApplePolicyCapabilities.releasePolicyGroupImportVersion
+      if !groupsEnabled {
+        try require(clashCap == 0, "non-group build must keep clashGroupImport == 0: \(caps)")
+        do {
+          _ = try await call("createPolicyGroup", [
+            "name": "BlockedByCheckpoint",
+            "strategy": "select",
+            "members": [["id": "m1", "server": ["subscriptionId": fixture.subscriptionID, "nodeId": original]]],
+          ])
+          XCTFail("createPolicyGroup succeeded while policyGroupsEnabled == false (\(releaseCheckpoint))")
+        } catch let error as NSError {
+          try require(error.localizedDescription.contains("policy_runtime_unsupported") || error.domain == "policy_runtime_unsupported",
+                      "unexpected group refusal error: \(error)")
+        }
+      }
+      // Verify distinct controlled egress across both nodes and clean disconnect on both backends.
+      for xray in [false, true] {
+        _ = try await call("selectNode", ["id": original])
+        _ = try await start(xray: xray)
+        try await flows(net, egress: try XCTUnwrap(net.nodeEgress[original]))
+        _ = try await call("selectNode", ["id": secondary])
+        try await flows(net, egress: try XCTUnwrap(net.nodeEgress[secondary]))
+        try await disconnect()
+      }
+      _ = try await call("selectNode", ["id": original])
+    }
+  }
 }

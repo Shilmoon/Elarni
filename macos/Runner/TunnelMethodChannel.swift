@@ -1575,13 +1575,18 @@ final class TunnelMethodChannel {
       }
     }
     let store = self.subscriptions
+    let checkpoint = store?.releaseCheckpoint ?? ApplePolicyCapabilities.releaseCheckpoint
+    let fixedEnabled = store?.trustedFixedTargetsEnabled ?? ApplePolicyCapabilities.releaseFixedTargetsEnabled
+    let groupsEnabled = store?.trustedPolicyGroupsEnabled ?? ApplePolicyCapabilities.releasePolicyGroupsEnabled
     return [
-      "manifest": 1,
-      "selection": 1,
-      "reload": 1,
-      "dns": 1,
+      "manifest": fixedEnabled ? 1 : 0,
+      "selection": groupsEnabled ? 1 : 0,
+      "reload": fixedEnabled ? 1 : 0,
+      "dns": fixedEnabled ? 1 : 0,
       "clashGroupImport": store?.trustedPolicyGroupImportVersion ?? ApplePolicyCapabilities.releasePolicyGroupImportVersion,
-      "policyGroupsEnabled": store?.trustedPolicyGroupsEnabled ?? ApplePolicyCapabilities.releasePolicyGroupsEnabled,
+      "releaseCheckpoint": checkpoint.rawValue,
+      "fixedTargetsEnabled": fixedEnabled,
+      "policyGroupsEnabled": groupsEnabled,
     ]
   }
 

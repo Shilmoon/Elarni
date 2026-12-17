@@ -197,9 +197,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         setReasserting: { [weak self] value in
           self?.reasserting = value
         },
-        applySettings: { [weak self] settings in
+        applySettings: { [weak self] box in
           guard let self else { throw ProviderError.startCancelled }
-          try await self.apply(settings)
+          try await self.apply(box.value)
         },
         launchMonitor: { [weak self] generation, attempt in
           guard let self else { return }
@@ -1796,6 +1796,10 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
     let satisfied: Bool
   }
 
+  struct NetworkSettingsBox: @unchecked Sendable {
+    let value: NEPacketTunnelNetworkSettings
+  }
+
   struct Hooks: Sendable {
     let snapshot: @Sendable () -> Snapshot?
     let currentContext: @Sendable (ProviderLifecycleGeneration) -> EndpointRetryCoordinator.Context
@@ -1810,7 +1814,7 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
     let schedulePathCheck: @Sendable (Duration) -> Void
     let includeAllNetworks: @Sendable () -> Bool
     let setReasserting: @Sendable (Bool) -> Void
-    let applySettings: @Sendable (NEPacketTunnelNetworkSettings) async throws -> Void
+    let applySettings: @Sendable (NetworkSettingsBox) async throws -> Void
     let launchMonitor: @Sendable (ProviderLifecycleGeneration, ProviderBoundaryAttempt) -> Void
     let resolveInputs: @Sendable (TunnelPlan, ProviderBoundaryAttempt) async throws -> TunnelPlanInputLoader.LoadedInputs
     let resolveInboundCredentials: @Sendable (TunnelPlan, ProviderBoundaryAttempt) async throws -> InboundCredentials?
@@ -2069,7 +2073,7 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
       try requirePathCurrent()
       if let nextSettings {
         settingsAttempted = true
-        try await hooks.applySettings(nextSettings)
+        try await hooks.applySettings(NetworkSettingsBox(value: nextSettings))
       }
       try requireActive(generation)
       try requirePathCurrent()
@@ -2094,12 +2098,12 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
           stopConfirmed = true
           try requireActive(generation)
           if settingsAttempted {
-            try await hooks.applySettings(TunnelSettingsFactory.make(
+            try await hooks.applySettings(NetworkSettingsBox(value: TunnelSettingsFactory.make(
               plan: oldPlan,
               excludedEndpointAddresses: oldCore.addresses,
               keepDiscovery: hooks.includeAllNetworks(),
               allowEmptyEndpoints: oldCore.readiness?.requiresDefaultProxy == false
-            ))
+            )))
           }
           try requireActive(generation)
           try await xray.start(oldCore, attempt: attempt)

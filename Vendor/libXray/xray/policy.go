@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
@@ -86,7 +87,75 @@ var (
 	ErrPolicyStrategyUnsupported = errors.New("policy_strategy_unsupported")
 	// ErrPolicyMemberUnavailable indicates the requested policy member is unprepared or has no live handler.
 	ErrPolicyMemberUnavailable = errors.New("policy_member_unavailable")
+	// ErrPolicyRuntimeUnsupported indicates the build-time release stage closes the requested policy capability.
+	ErrPolicyRuntimeUnsupported = errors.New("policy_runtime_unsupported")
 )
+
+var (
+	policyReleaseStageMu       sync.RWMutex
+	policyReleaseStageProvider func() string
+)
+
+// SetPolicyReleaseStageProvider binds the build-time release stage reader owned by package libXray.
+func SetPolicyReleaseStageProvider(provider func() string) {
+	policyReleaseStageMu.Lock()
+	policyReleaseStageProvider = provider
+	policyReleaseStageMu.Unlock()
+}
+
+// IntersectPolicyReleaseCapabilities intersects a base capability vector with a build-time
+// release stage ("", "legacy", "fixed", "groups"). Empty stage preserves the default dev/test
+// vector (ClashGroupImport == 0); unknown non-empty values fail closed to "legacy" (all 0).
+func IntersectPolicyReleaseCapabilities(base PolicyCapabilities, stage string) PolicyCapabilities {
+	clamp := func(v, max int) int {
+		if v <= 0 {
+			return 0
+		}
+		if v > max {
+			return max
+		}
+		return v
+	}
+	switch stage {
+	case "":
+		return base
+	case "fixed":
+		return PolicyCapabilities{
+			Manifest:         clamp(base.Manifest, PolicyManifestVersion),
+			Selection:        0,
+			Reload:           clamp(base.Reload, 1),
+			DNS:              clamp(base.DNS, 1),
+			ClashGroupImport: 0,
+		}
+	case "groups":
+		clashCap := 0
+		if base.Manifest >= PolicyManifestVersion && base.Selection >= 1 && base.Reload >= 1 && base.DNS >= 1 {
+			clashCap = 1
+		}
+		return PolicyCapabilities{
+			Manifest:         clamp(base.Manifest, PolicyManifestVersion),
+			Selection:        clamp(base.Selection, 1),
+			Reload:           clamp(base.Reload, 1),
+			DNS:              clamp(base.DNS, 1),
+			ClashGroupImport: clashCap,
+		}
+	default:
+		// "legacy" and any unrecognized stage fail closed.
+		return PolicyCapabilities{}
+	}
+}
+
+// ActivePolicyReleaseCapabilities returns CurrentPolicyCapabilities intersected with the build-time stage.
+func ActivePolicyReleaseCapabilities() PolicyCapabilities {
+	policyReleaseStageMu.RLock()
+	provider := policyReleaseStageProvider
+	policyReleaseStageMu.RUnlock()
+	stage := ""
+	if provider != nil {
+		stage = provider()
+	}
+	return IntersectPolicyReleaseCapabilities(CurrentPolicyCapabilities(), stage)
+}
 
 // PolicyCapabilities declares the policy runtime features supported by this libXray build.
 type PolicyCapabilities struct {
@@ -1819,6 +1888,9 @@ func ReadPolicyGroups() (PolicyGroupsSnapshot, error) {
 // select-strategy policy group without invoking global Select, flushing DNS globally, or
 // recreating listeners.
 func SelectPolicyMember(req PolicySelectRequest) (PolicyGroupsSnapshot, error) {
+	if ActivePolicyReleaseCapabilities().Selection < 1 {
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: policy group selection disabled in this release stage", ErrPolicyRuntimeUnsupported)
+	}
 	if err := validatePolicySelectRequest(req); err != nil {
 		return PolicyGroupsSnapshot{}, err
 	}

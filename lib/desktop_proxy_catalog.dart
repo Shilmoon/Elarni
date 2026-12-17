@@ -1513,7 +1513,12 @@ extension _ProxyCatalog on DesktopProxy {
                 'nodeIds': missing.toList(),
               }),
             )
-          : await DesktopProxy._digestsOff(domainPath, catalog.data, missing);
+          : await DesktopProxy._digestsOff(
+              domainPath,
+              catalog.data,
+              missing,
+              policyGroupImportVersion: catalog.policyGroupImportVersion,
+            );
       for (final MapEntry(key: id, value: digest) in digests.entries) {
         final node = nodes[id]!..compiled = digest;
         final memoShared = node.dependencyKey.isEmpty
@@ -2058,6 +2063,7 @@ extension _ProxyCatalog on DesktopProxy {
         domainPath,
         catalog.data,
         node['id']! as String,
+        policyGroupImportVersion: catalog.policyGroupImportVersion,
       );
     }
     final slots = _extractPolicySlotMap(catalog, node, reply);
@@ -2092,6 +2098,7 @@ extension _ProxyCatalog on DesktopProxy {
             catalog.data,
             node['id']! as String,
             backups,
+            policyGroupImportVersion: catalog.policyGroupImportVersion,
           );
     if (_domainIO != null && _nodeHasActivePolicy(catalog, node)) {
       assertPolicyVersion(reply);

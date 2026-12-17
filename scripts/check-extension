@@ -28,6 +28,7 @@ CASES = {
     "deletion": "MacOSAcceptanceTests/testSelectedSourceDeletionDisarmsOnDemand",
     "settings": "MacOSAcceptanceTests/testOccupiedListenerAndInvalidSettingsRecover",
     "standard-protection": "MacOSAcceptanceTests/testStandardProtectionHeldFailureAndStrictContrast",
+    "policy-routing": "MacOSAcceptanceTests/testPolicyRoutingFixedAndGroupReleaseCheckpoints",
 }
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -124,7 +125,8 @@ def check_summary(summary, expected):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--build-only", action="store_true", help="unsigned compile; no app launch or VPN changes")
+    mode.add_argument("--build-only", "--compile-only", dest="build_only", action="store_true",
+                      help="unsigned compile; no app launch or VPN changes")
     mode.add_argument("--fixture", type=pathlib.Path, help="execute using a provisioned disposable-account JSON")
     mode.add_argument("--validate-fixture", type=pathlib.Path, help="schema validation only; no network or app access")
     mode.add_argument("--list", action="store_true", help="list independently selectable installed cases")

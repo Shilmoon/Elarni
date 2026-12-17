@@ -42,6 +42,24 @@ const (
 
 var invokeRequestDispatch = invokeRequest
 
+// policyReleaseStage is configured strictly at build time via:
+//
+//	-ldflags "-X github.com/xtls/libxray.policyReleaseStage=legacy|fixed|groups"
+//
+// Never overridden by environment variables, CLI flags, preferences, or IPC payloads.
+// Empty string preserves the default dev/test vector (ClashGroupImport == 0).
+// Any unknown non-empty value fails closed to "legacy".
+var policyReleaseStage = ""
+
+func init() {
+	xray.SetPolicyReleaseStageProvider(func() string { return policyReleaseStage })
+}
+
+// CurrentReleasePolicyCapabilities returns the build-time intersected policy capability vector.
+func CurrentReleasePolicyCapabilities() xray.PolicyCapabilities {
+	return xray.IntersectPolicyReleaseCapabilities(xray.CurrentPolicyCapabilities(), policyReleaseStage)
+}
+
 func logRecoveredPanic(boundary string, recovered any) {
 	stack := string(debug.Stack())
 	log.Record(&log.GeneralMessage{
@@ -121,6 +139,9 @@ func invokeRequest(request LibXrayInvokeRequest) string {
 		payload, err := decodeClientImportPayload(request.Payload)
 		if err != nil {
 			return encodeInvokeResponse(nil, err)
+		}
+		if policyReleaseStage != "" && payload.PolicyGroupImportVersion > 0 && CurrentReleasePolicyCapabilities().ClashGroupImport < 1 {
+			return encodeInvokeResponse(nil, fmt.Errorf("%w: policy_runtime_unsupported", share.ErrUnsupportedPolicyGroupImport))
 		}
 		opts := share.ClientImportOptions{
 			PolicyGroupImportVersion:      payload.PolicyGroupImportVersion,
@@ -840,6 +861,13 @@ func invokeRunXrayFromJSON(apiVersion int, payload json.RawMessage) string {
 		}
 	}
 	if hasPolicyManifest {
+		caps := CurrentReleasePolicyCapabilities()
+		if caps.Manifest < xray.PolicyManifestVersion {
+			return encodeInvokeNoDataResponse(fmt.Errorf("%w: policy manifest disabled in this release stage", xray.ErrPolicyRuntimeUnsupported))
+		}
+		if caps.Selection < 1 && (request.PolicyFallback != nil || request.PolicyLatency != nil) {
+			return encodeInvokeNoDataResponse(fmt.Errorf("%w: policy groups disabled in this release stage", xray.ErrPolicyRuntimeUnsupported))
+		}
 		err = xray.RunXrayFromJSONWithPolicy(request.ConfigJSON, request.PolicyManifest)
 	} else {
 		err = xray.RunXrayFromJSON(request.ConfigJSON)
@@ -1758,7 +1786,7 @@ func invokePolicyCapabilities(payload json.RawMessage) string {
 	if err := validateEmptyPolicyPayload(payload, string(LibXrayMethodPolicyCapabilities)); err != nil {
 		return encodeInvokeResponse(nil, err)
 	}
-	caps := xray.CurrentPolicyCapabilities()
+	caps := CurrentReleasePolicyCapabilities()
 	return encodeInvokeResponse(&caps, nil)
 }
 
@@ -1774,6 +1802,9 @@ func invokeReadPolicyGroups(payload json.RawMessage) string {
 }
 
 func invokeSelectPolicyMember(payload json.RawMessage) string {
+	if CurrentReleasePolicyCapabilities().Selection < 1 {
+		return encodeInvokeResponse(nil, fmt.Errorf("%w: policy group selection disabled in this release stage", xray.ErrPolicyRuntimeUnsupported))
+	}
 	req, err := xray.DecodePolicySelectRequest(payload)
 	if err != nil {
 		return encodeInvokeResponse(nil, err)
@@ -1915,6 +1946,9 @@ func invokeCatalogBackupV2(method LibXrayMethod, payload json.RawMessage) string
 		})
 	if err != nil {
 		return encodeInvokeResponse(nil, sanitizeBackupInvokeErr(err))
+	}
+	if policyReleaseStage != "" && opts.PolicyGroupImportVersion > 0 && CurrentReleasePolicyCapabilities().ClashGroupImport < 1 {
+		return encodeInvokeResponse(nil, share.ErrUnsupportedPolicyGroupImport)
 	}
 	replyV2 := func(cat *share.CatalogBackupV2) string {
 		if !remapIDs {

@@ -347,7 +347,10 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         private val bridge: PolicyRuntimeBridge = NativePolicyRuntimeBridge,
         private val runtimeLock: Any = Native.runtimeLock,
         val endpointRecovery: EndpointRecoveryBackoff = EndpointRecoveryBackoff(),
+        private val releaseCheckpoint: PolicyRouting.PolicyReleaseCheckpoint? = null,
     ) {
+        private val effectiveCheckpoint: PolicyRouting.PolicyReleaseCheckpoint?
+            get() = releaseCheckpoint ?: PolicyRouting.RELEASE_CHECKPOINT.takeIf { it != PolicyRouting.PolicyReleaseCheckpoint.LEGACY }
         companion object {
             const val MAX_REPLAY_ENTRIES = 256
             const val MAX_REVISION_HISTORY = 64
@@ -393,12 +396,14 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         }
         private val liveManualSelections = LinkedHashMap<String, String>()
 
-        /** Fail-closed capability intersection check on startup and reload (Plan §3.6). */
-        fun verifyCapabilities(requireReload: Boolean = false): PolicyRouting.PolicyCapabilities {
+        /** Fail-closed capability intersection check on startup and reload (Plan §§3.6, 5.1). */
+        fun verifyCapabilities(requireReload: Boolean = false, requireSelection: Boolean = true): PolicyRouting.PolicyCapabilities {
             val raw = try { bridge.policyCapabilities() }
             catch (_: Exception) { throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) }
-            val caps = PolicyRouting.intersectCapabilities(raw)
-            if (!caps.supportsActivation(requireReload) || caps.clashGroupImport != 0) {
+            val cp = effectiveCheckpoint
+            val caps = PolicyRouting.intersectCapabilities(raw, checkpoint = cp)
+            val maxClashCap = cp?.groupImportCapability ?: PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY
+            if (!caps.supportsActivation(requireReload, requireSelection) || caps.clashGroupImport > maxClashCap) {
                 throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
             }
             return caps
@@ -454,7 +459,8 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         ): JSONObject? = synchronized(runtimeLock) {
             if (policyManifest != null) {
                 PolicyRouting.enforceFinalAndroidBudget(configUtf8)
-                verifyCapabilities(requireReload = false)
+                val requireSel = effectiveCheckpoint == null || policyManifest.objects("groups").isNotEmpty()
+                verifyCapabilities(requireReload = false, requireSelection = requireSel)
             }
             val payload = buildStartPayload(configUtf8, policyManifest, failoverSpec, probeTargets, transferTargets)
             bridge.runXrayFromJson(payload)
@@ -504,7 +510,8 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             }
             if (policyManifest == null) throw AppFailure("restart_needed")
             PolicyRouting.enforceFinalAndroidBudget(configUtf8)
-            verifyCapabilities(requireReload = true)
+            val requireSel = effectiveCheckpoint == null || policyManifest.objects("groups").isNotEmpty()
+            verifyCapabilities(requireReload = true, requireSelection = requireSel)
             val session = activeSessionId.ifEmpty { throw AppFailure(PolicyRouting.ERR_SESSION_CHANGED) }
             val expectedRev = activeRevision
             val rawSnap = bridge.reloadRoutingWithPolicy(configUtf8, policyManifest, session, expectedRev)
@@ -541,6 +548,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             expectedRevision: Long? = null,
             expectedGroupGeneration: Long? = null,
         ): PolicySelectionResult = synchronized(runtimeLock) {
+            effectiveCheckpoint?.let(PolicyRouting::enforceCheckpointForGroupSelection)
             if (!policyManaged || activeSessionId.isEmpty()) throw AppFailure(PolicyRouting.ERR_SESSION_CHANGED)
             if (requestId.isEmpty() || requestId.toByteArray(Charsets.UTF_8).size > 128 || requestId.any(Char::isISOControl)) {
                 throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
@@ -615,6 +623,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             expectedSession: String? = null,
             expectedRevision: Long? = null,
         ): JSONObject = synchronized(runtimeLock) {
+            effectiveCheckpoint?.let(PolicyRouting::enforceCheckpointForGroupSelection)
             if (!policyManaged || activeSessionId.isEmpty()) throw AppFailure(PolicyRouting.ERR_SESSION_CHANGED)
             if (expectedSession != null && expectedSession != activeSessionId) {
                 throw AppFailure(PolicyRouting.ERR_SESSION_CHANGED)

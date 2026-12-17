@@ -117,6 +117,9 @@ extension _ProxyRuntime on DesktopProxy {
       if (groupId is! String || groupId.isEmpty) {
         throw desktopError('policy_invalid');
       }
+      if (!_policyGroupsEnabled) {
+        throw desktopError('policy_runtime_unsupported');
+      }
       if (_state != 'connected' ||
           _coreSessionId == null ||
           _runningPolicyManifest == null) {
@@ -901,8 +904,10 @@ extension _ProxyRuntime on DesktopProxy {
   Future<void> _startCore(DesktopCatalog catalog, _Prepared ready) async {
     if (ready.policyManifest != null) {
       final caps = await _queryPolicyCapabilities();
+      final manifestGroups = ready.policyManifest!['groups'];
+      final hasGroups = manifestGroups is List && manifestGroups.isNotEmpty;
       if (!caps.supportsManifest ||
-          !caps.supportsSelection ||
+          (hasGroups && !caps.supportsSelection) ||
           !caps.supportsReload ||
           !caps.supportsDns) {
         throw desktopError('policy_runtime_unsupported');

@@ -66,7 +66,8 @@ of warning: a source it could not decide is marked "(possibly)".
 ## Downgrading
 
 An older version of Elarni reads Standard as Off and drops it the next time it saves settings.
-Strict survives a downgrade.
+Strict survives a downgrade. For per-rule policy routing catalogs (schema v2) and safe binary
+rollback without using Reset on `storage_corrupt`, see [POLICY_ROUTING.md](POLICY_ROUTING.md).
 
 ## What was measured
 

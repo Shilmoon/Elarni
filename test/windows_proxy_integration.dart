@@ -11,6 +11,7 @@ import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/domain_ffi.dart';
 import 'package:elarni/routing_explain.dart';
+import 'package:elarni/routing_policy.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'package:elarni/headless.dart';
 import 'package:elarni/system_proxy.dart';
@@ -555,12 +556,16 @@ void main() {
     // Most of these tests describe a change of servers by a restart; a test of
     // the core's own failover asks for it.
     bool coreFailover = false,
+    PolicyReleaseCheckpoint? releaseCheckpoint,
+    bool? policyGroupsEnabled,
   }) {
     final created = DesktopProxy(
       corePath: corePath,
       coreFailover: coreFailover,
       domainPath: domainPath,
-      policyGroupsEnabled: true,
+      releaseCheckpoint: releaseCheckpoint,
+      policyGroupsEnabled:
+          releaseCheckpoint == null ? (policyGroupsEnabled ?? true) : policyGroupsEnabled,
       catalogIO: storage,
       replyTimeout: replyTimeout,
       helperExitGrace: helperExitGrace,
@@ -13628,5 +13633,407 @@ child.stdin.close(); child.wait(timeout=10)
     final restoredSnap = await backend.request('readPolicyGroups');
     expect(restoredSnap['active'], isTrue);
     expect(catalogList(restoredSnap['groups']).single['activeMemberId'], 'mB');
+  });
+
+  test('PR 36 release checkpoints reject fixed-only group surfaces, keep old helpers closed, and qualify v1/v2 rollback', () async {
+    final port = Uri.parse(profile).port;
+    var relayBHits = 0;
+    final relayB = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(relayB.close);
+    unawaited(
+      relayB.forEach((client) async {
+        relayBHits++;
+        try {
+          final upstream = await Socket.connect(InternetAddress.loopbackIPv4, port);
+          client.listen(upstream.add, onDone: upstream.close, onError: (Object _) => upstream.destroy());
+          upstream.listen(client.add, onDone: client.close, onError: (Object _) => client.destroy());
+        } on Object {
+          client.destroy();
+        }
+      }).catchError((Object _) {}),
+    );
+    final subA =
+        'vless://$userID@127.0.0.1:$port?encryption=none&security=none&type=tcp#ExitA\n'
+        'vless://$userID@127.0.0.1:${relayB.port}?encryption=none&security=none&type=tcp#ExitB';
+    const clashAutoYaml = '''
+proxies:
+  - name: NodeA
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+  - name: NodeB
+    type: socks5
+    server: 127.0.0.1
+    port: 1081
+proxy-groups:
+  - name: Auto
+    type: url-test
+    proxies: [NodeA, NodeB]
+    interval: 300
+rules:
+  - MATCH,Auto
+''';
+    final rawAutoJson = jsonEncode({
+      'outbounds': [
+        {
+          'tag': 'a',
+          'protocol': 'socks',
+          'settings': {
+            'servers': [
+              {'address': '127.0.0.1', 'port': 1080},
+            ],
+          },
+        },
+        {
+          'tag': 'b',
+          'protocol': 'socks',
+          'settings': {
+            'servers': [
+              {'address': '127.0.0.1', 'port': 1081},
+            ],
+          },
+        },
+        {'tag': 'AutoRaw', 'protocol': 'blackhole', 'settings': <String, Object?>{}},
+      ],
+      'elarniGroups': [
+        {
+          'name': 'AutoRaw',
+          'type': 'fallback',
+          'options': ['a', 'b'],
+          'intervalSeconds': 300,
+        },
+      ],
+    });
+    final routeJson = jsonEncode({
+      'Name': 'QualRoute',
+      'RouteOrder': 'block-direct-proxy',
+      'RemoteDNSType': 'DoU',
+      'RemoteDNSIP': '1.1.1.1',
+      'DomesticDNSType': 'DoU',
+      'DomesticDNSIP': '8.8.8.8',
+    });
+
+    // Seed a group-bearing encrypted v2 backup using a groups-capable proxy.
+    final groupsSeeder = createBackend(releaseCheckpoint: PolicyReleaseCheckpoint.groups);
+    addTearDown(groupsSeeder.dispose);
+    final seedSub = (await groupsSeeder.control.importClientProfiles(content: subA)).snapshot.subscriptions.single;
+    final seedA = seedSub.nodes[0].id;
+    final seedB = seedSub.nodes[1].id;
+    await groupsSeeder.control.selectNode(seedA);
+    final seedGroup = await groupsSeeder.request('createPolicyGroup', {
+      'name': 'QualGroup',
+      'strategy': 'select',
+      'members': [
+        {'id': 'mA', 'server': {'subscriptionId': seedSub.id, 'nodeId': seedA}},
+        {'id': 'mB', 'server': {'subscriptionId': seedSub.id, 'nodeId': seedB}},
+      ],
+      'selectedMemberId': 'mA',
+    });
+    final seedGroupId = catalogMap(seedGroup['group'])['id']! as String;
+    final seedRouteId = (await groupsSeeder.control.importRouting(routeJson)).profiles.single.id;
+    await groupsSeeder.request('updateRoutingPolicy', {
+      'id': seedRouteId,
+      'policy': {
+        'version': 1,
+        'rules': [
+          {'kind': 'builtin', 'action': 'block'},
+          {'kind': 'builtin', 'action': 'direct'},
+          {'kind': 'builtin', 'action': 'proxy'},
+          {
+            'kind': 'custom',
+            'id': 'r-grp',
+            'domains': ['full:group.example'],
+            'target': {'kind': 'group', 'groupId': seedGroupId},
+          },
+        ],
+      },
+    });
+    await groupsSeeder.control.assignRoutingProfile(seedSub.id, seedRouteId);
+    const backupPw = 'qual-backup-password-123';
+    await groupsSeeder.request('exportCatalogBackup', {'password': backupPw});
+    final groupBackupText = savedBackup!;
+
+    // Reset isolated storage and exercise FIXED-ONLY checkpoint.
+    storedCatalog = null;
+    storageRevision = 0;
+    final fixedProxy = createBackend(releaseCheckpoint: PolicyReleaseCheckpoint.fixed);
+    addTearDown(fixedProxy.dispose);
+    final fixedCaps = await fixedProxy.request('policyCapabilities');
+    expect(fixedCaps['releaseCheckpoint'], 'fixed');
+    expect(fixedCaps['fixedTargetsEnabled'], isTrue);
+    expect(fixedCaps['policyGroupsEnabled'], isFalse);
+    expect(fixedCaps['selection'], 0);
+    expect(fixedCaps['clashGroupImport'], 0);
+
+    // Import stays v1 until first fixed-policy save.
+    final fixedSub = (await fixedProxy.control.importClientProfiles(content: subA)).snapshot.subscriptions.single;
+    expect(catalogMap(catalogMap(storedCatalog)['committed'])['version'], 1);
+    final fixedRouteId = (await fixedProxy.control.importRouting(routeJson)).profiles.single.id;
+    await fixedProxy.control.selectNode(fixedSub.nodes[0].id);
+
+    // Fixed-target rule succeeds and lazily upgrades catalog to v2.
+    await fixedProxy.request('updateRoutingPolicy', {
+      'id': fixedRouteId,
+      'policy': {
+        'version': 1,
+        'rules': [
+          {'kind': 'builtin', 'action': 'block'},
+          {'kind': 'builtin', 'action': 'direct'},
+          {'kind': 'builtin', 'action': 'proxy'},
+          {
+            'kind': 'custom',
+            'id': 'r-fixed',
+            'domains': ['full:fixed.example'],
+            'target': {
+              'kind': 'server',
+              'server': {'subscriptionId': fixedSub.id, 'nodeId': fixedSub.nodes[1].id},
+            },
+          },
+        ],
+      },
+    });
+    await fixedProxy.control.assignRoutingProfile(fixedSub.id, fixedRouteId);
+    final revBeforeRefusals = storageRevision;
+    final committedBeforeRefusals = jsonEncode(catalogMap(storedCatalog)['committed']);
+
+    // Fixed-only rejects group creation, live selection, checkPolicyGroup, group rule, automatic YAML, raw group JSON, and group backup without mutating catalog.
+    Matcher unsupported(String code) => throwsA(isA<PlatformException>().having((e) => e.code, 'code', code));
+    await expectLater(
+      fixedProxy.request('createPolicyGroup', {
+        'name': 'Denied',
+        'strategy': 'select',
+        'members': [
+          {'id': 'm1', 'server': {'subscriptionId': fixedSub.id, 'nodeId': fixedSub.nodes[0].id}},
+        ],
+      }),
+      unsupported('policy_runtime_unsupported'),
+    );
+    await expectLater(
+      fixedProxy.request('selectPolicyMember', {'id': 'g1', 'memberId': 'm1'}),
+      unsupported('policy_runtime_unsupported'),
+    );
+    await expectLater(
+      fixedProxy.request('checkPolicyGroup', {'id': 'g1'}),
+      unsupported('policy_runtime_unsupported'),
+    );
+    await expectLater(
+      fixedProxy.request('updateRoutingPolicy', {
+        'id': fixedRouteId,
+        'policy': {
+          'version': 1,
+          'rules': [
+            {'kind': 'builtin', 'action': 'block'},
+            {'kind': 'builtin', 'action': 'direct'},
+            {'kind': 'builtin', 'action': 'proxy'},
+            {
+              'kind': 'custom',
+              'id': 'r-g',
+              'domains': ['full:g.example'],
+              'target': {'kind': 'group', 'groupId': 'g1'},
+            },
+          ],
+        },
+      }),
+      unsupported('policy_runtime_unsupported'),
+    );
+    await expectLater(
+      fixedProxy.control.importClientProfiles(content: clashAutoYaml),
+      unsupported('unsupported_profile'),
+    );
+    await expectLater(
+      fixedProxy.control.importClientProfiles(content: rawAutoJson),
+      unsupported('unsupported_profile'),
+    );
+    await expectLater(
+      fixedProxy.request('restoreCatalogBackup', {
+        'headless': true,
+        'content': groupBackupText,
+        'password': backupPw,
+      }),
+      unsupported('policy_runtime_unsupported'),
+    );
+    expect(storageRevision, revBeforeRefusals);
+    expect(jsonEncode(catalogMap(storedCatalog)['committed']), committedBeforeRefusals);
+
+    // Groups checkpoint with default helper (ClashGroupImport == 0) keeps automatic YAML closed!
+    final groupsWithOldHelper = createBackend(releaseCheckpoint: PolicyReleaseCheckpoint.groups);
+    addTearDown(groupsWithOldHelper.dispose);
+    final oldHelperCaps = await groupsWithOldHelper.request('policyCapabilities');
+    expect(oldHelperCaps['releaseCheckpoint'], 'groups');
+    expect(oldHelperCaps['policyGroupsEnabled'], isTrue);
+    expect(oldHelperCaps['clashGroupImport'], 0, reason: 'Default helper ClashGroupImport == 0 must stay closed even in groups release');
+    await expectLater(
+      groupsWithOldHelper.control.importClientProfiles(content: clashAutoYaml),
+      unsupported('unsupported_profile'),
+    );
+
+    // Groups checkpoint with an F7-capable helper (ClashGroupImport == 1) passes automatic Clash YAML import, live switching, and blocked-path checks.
+    storedCatalog = null;
+    storageRevision = 0;
+    await useStub('''
+import json, subprocess, sys
+req_line = sys.stdin.readline()
+req = json.loads(req_line)
+proc = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr, text=True)
+proc.stdin.write(req_line)
+proc.stdin.flush()
+reply_line = proc.stdout.readline()
+proc.stdin.close()
+proc.wait()
+if req.get('method') == 'policyCapabilities':
+    reply = json.loads(reply_line)
+    if reply.get('success') and isinstance(reply.get('data'), dict):
+        reply['data']['clashGroupImport'] = 1
+    print(json.dumps(reply), flush=True)
+else:
+    sys.stdout.write(reply_line)
+    sys.stdout.flush()
+''');
+    final groupsF7 = createBackend(releaseCheckpoint: PolicyReleaseCheckpoint.groups);
+    addTearDown(() async {
+      stub = null;
+      await groupsF7.dispose();
+    });
+    final f7Caps = await groupsF7.request('policyCapabilities');
+    expect(f7Caps['releaseCheckpoint'], 'groups');
+    expect(f7Caps['clashGroupImport'], 1);
+    final importedAuto = await groupsF7.control.importClientProfiles(content: clashAutoYaml);
+    expect(importedAuto.snapshot.subscriptions.single.nodes, isNotEmpty);
+    final importedRawAuto = await groupsF7.control.importClientProfiles(content: rawAutoJson);
+    expect(importedRawAuto.snapshot.subscriptions.single.nodes.length, greaterThanOrEqualTo(2));
+    // Stop stubbing and reset storage so real elarni-core handles live switching and blocked-path traffic.
+    stub = null;
+    storedCatalog = null;
+    storageRevision = 0;
+
+    final liveGroups = createBackend(releaseCheckpoint: PolicyReleaseCheckpoint.groups);
+    addTearDown(liveGroups.dispose);
+    final liveSocksPort = await freePort();
+    var liveHttpPort = await freePort();
+    while (liveHttpPort == liveSocksPort) {
+      liveHttpPort = await freePort();
+    }
+    final liveBaseSettings = await liveGroups.control.tunnelSettings();
+    await liveGroups.control.updateTunnelSettings(
+      liveBaseSettings.copyWith(
+        socksPort: liveSocksPort,
+        httpPort: liveHttpPort,
+        xrayTunEnabled: false,
+        httpInboundEnabled: true,
+        inboundAuthEnabled: false,
+      ),
+    );
+    final liveSub = (await liveGroups.control.importClientProfiles(content: subA)).snapshot.subscriptions.single;
+    expect(liveSub.nodes, hasLength(2));
+    final liveA = liveSub.nodes[0].id;
+    final liveB = liveSub.nodes[1].id;
+    await liveGroups.control.selectNode(liveA);
+    final liveGrp = await liveGroups.request('createPolicyGroup', {
+      'name': 'LiveQual',
+      'strategy': 'select',
+      'members': [
+        {'id': 'mA', 'server': {'subscriptionId': liveSub.id, 'nodeId': liveA}},
+        {'id': 'mB', 'server': {'subscriptionId': liveSub.id, 'nodeId': liveB}},
+      ],
+      'selectedMemberId': 'mA',
+    });
+    final liveGrpId = catalogMap(liveGrp['group'])['id']! as String;
+    final deadGrp = await liveGroups.request('createPolicyGroup', {
+      'name': 'BlockedQual',
+      'strategy': 'select',
+      'members': [
+        {'id': 'mDead', 'server': {'subscriptionId': liveSub.id, 'nodeId': liveB}},
+      ],
+      'selectedMemberId': 'mDead',
+    });
+    final deadGrpId = catalogMap(deadGrp['group'])['id']! as String;
+    final liveRouteId = (await liveGroups.control.importRouting(routeJson)).profiles.single.id;
+    await liveGroups.request('updateRoutingPolicy', {
+      'id': liveRouteId,
+      'policy': {
+        'version': 1,
+        'rules': [
+          {'kind': 'builtin', 'action': 'block'},
+          {'kind': 'builtin', 'action': 'direct'},
+          {'kind': 'builtin', 'action': 'proxy'},
+          {
+            'kind': 'custom',
+            'id': 'r-live',
+            'ips': ['127.0.0.1/32'],
+            'target': {'kind': 'group', 'groupId': liveGrpId},
+          },
+          {
+            'kind': 'custom',
+            'id': 'r-blocked',
+            'domains': ['full:blocked-qual.example'],
+            'target': {'kind': 'group', 'groupId': deadGrpId},
+          },
+        ],
+      },
+    });
+    await liveGroups.control.assignRoutingProfile(liveSub.id, liveRouteId);
+    // Deleting the referenced group with policyResolution: block marks r-blocked fail-closed!
+    await liveGroups.request('deletePolicyGroup', {
+      'id': deadGrpId,
+      'policyResolution': {'action': 'block'},
+    });
+    coreMethods = <String>[];
+    await liveGroups.control.connect();
+    final runCount = coreMethods!.where((m) => m == 'runXrayFromJson').length;
+    expect(runCount, 1);
+    // Live group switch works without relaunching core, and routes traffic through ExitB's relay.
+    await liveGroups.request('selectPolicyMember', {'id': liveGrpId, 'memberId': 'mB'});
+    expect(coreMethods!.where((m) => m == 'runXrayFromJson').length, runCount);
+    expect(catalogList((await liveGroups.request('readPolicyGroups'))['groups']).single['activeMemberId'], 'mB');
+    relayBHits = 0;
+    await checkSocks(liveSocksPort, target.port);
+    expect(relayBHits, greaterThan(0), reason: 'traffic must traverse switched member B');
+    await expectLater(
+      checkSocks(liveSocksPort, target.port, host: 'blocked-qual.example', targetDomain: 'blocked-qual.example'),
+      throwsA(anything),
+    );
+    await liveGroups.control.disconnect();
+
+    // Actual v1/v2 rollback: restore v1 backup cleanly without Reset; unknown future schema fails closed without modifying stored catalog.
+    storedCatalog = null;
+    storageRevision = 0;
+    final v1Owner = createBackend(releaseCheckpoint: PolicyReleaseCheckpoint.fixed);
+    addTearDown(v1Owner.dispose);
+    await v1Owner.control.importClientProfiles(content: subA);
+    await v1Owner.request('exportCatalogBackup', {'password': backupPw});
+    final v1BackupText = savedBackup!;
+    expect(jsonDecode(v1BackupText)['version'], 1);
+
+    // Upgrade to v2 via group backup on groups proxy, then explicitly roll back to v1 backup.
+    final rollbackProxy = createBackend(releaseCheckpoint: PolicyReleaseCheckpoint.groups);
+    addTearDown(rollbackProxy.dispose);
+    await rollbackProxy.request('restoreCatalogBackup', {
+      'headless': true,
+      'content': groupBackupText,
+      'password': backupPw,
+    });
+    expect(catalogMap(catalogMap(storedCatalog)['committed'])['version'], 2);
+    await rollbackProxy.request('restoreCatalogBackup', {
+      'headless': true,
+      'content': v1BackupText,
+      'password': backupPw,
+    });
+    expect(catalogMap(catalogMap(storedCatalog)['committed'])['version'], 1);
+    expect(catalogMap(catalogMap(storedCatalog)['committed']).containsKey('policyGroups'), isFalse);
+
+    // Unknown future catalog schema refuses to load with storage_corrupt and leaves stored bytes untouched (never silent Reset).
+    final futureEnvelope = {
+      'version': 1,
+      'committed': {
+        ...catalogMap(catalogMap(storedCatalog)['committed']),
+        'version': 99,
+      },
+    };
+    storedCatalog = copyCatalog(futureEnvelope);
+    final futureSnapshot = jsonEncode(storedCatalog);
+    final oldReader = createBackend(releaseCheckpoint: PolicyReleaseCheckpoint.legacy);
+    addTearDown(oldReader.dispose);
+    await expectLater(oldReader.request('state'), unsupported('storage_corrupt'));
+    expect(jsonEncode(storedCatalog), futureSnapshot);
   });
 }

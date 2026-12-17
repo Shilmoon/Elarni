@@ -3147,7 +3147,8 @@ extension _HomePages on _ElarniHomeState {
                 selecting: selecting,
               ),
               for (final choice in node.groups)
-                Padding(
+                if (choice.isManualSelect)
+                  Padding(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 20,
                     vertical: 8,

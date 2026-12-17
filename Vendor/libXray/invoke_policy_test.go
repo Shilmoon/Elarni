@@ -737,3 +737,175 @@ func TestInvokeReserveAndReleaseProbeStart(t *testing.T) {
 		t.Fatalf("reserveProbeStart with old generation after socketPathChanged = %+v, want probe_network_changed", staleResp)
 	}
 }
+
+func makeFixedOnlyInvokePolicyFixture(rev uint64) (string, []byte) {
+	cfgMap := map[string]any{
+		"log": map[string]any{"loglevel": "none"},
+		"outbounds": []any{
+			map[string]any{"tag": "primary-default", "protocol": "socks", "settings": map[string]any{"servers": []any{map[string]any{"address": "127.0.0.1", "port": 18080}}}},
+			map[string]any{"tag": "elarni-policy-fixed-a", "protocol": "socks", "settings": map[string]any{"servers": []any{map[string]any{"address": "127.0.0.1", "port": 18081}}}},
+			map[string]any{"tag": "elarni-policy-block", "protocol": "blackhole", "settings": map[string]any{"response": map[string]any{"type": "none"}}},
+		},
+		"routing": map[string]any{
+			"rules": []any{
+				map[string]any{"type": "field", "domain": []any{"full:fixed.example"}, "outboundTag": "elarni-policy-fixed-a", "ruleTag": "elarni-policy-r0"},
+			},
+		},
+		"elarniPolicy": map[string]any{"version": 1, "revision": rev, "blockTag": "elarni-policy-block"},
+	}
+	cfgBytes, err := json.Marshal(cfgMap)
+	if err != nil {
+		panic(err)
+	}
+	sum := sha256.Sum256(cfgBytes)
+	manifest, err := json.Marshal(map[string]any{
+		"version":              1,
+		"revision":             rev,
+		"configDigest":         hex.EncodeToString(sum[:]),
+		"blockTag":             "elarni-policy-block",
+		"requiresDefaultProxy": true,
+		"groups":               []any{},
+		"rules":                []any{},
+		"owners":               []any{},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return string(cfgBytes), manifest
+}
+
+func TestPolicyReleaseStageCapabilitiesAndGating(t *testing.T) {
+	origStage := policyReleaseStage
+	t.Cleanup(func() {
+		policyReleaseStage = origStage
+		_ = xray.StopXray()
+	})
+
+	cases := []struct {
+		stage string
+		want  xray.PolicyCapabilities
+	}{
+		{"", xray.PolicyCapabilities{Manifest: 1, Selection: 1, Reload: 1, DNS: 1, ClashGroupImport: 0}},
+		{"legacy", xray.PolicyCapabilities{}},
+		{"fixed", xray.PolicyCapabilities{Manifest: 1, Selection: 0, Reload: 1, DNS: 1, ClashGroupImport: 0}},
+		{"groups", xray.PolicyCapabilities{Manifest: 1, Selection: 1, Reload: 1, DNS: 1, ClashGroupImport: 1}},
+		{"unknown-stage", xray.PolicyCapabilities{}},
+		{"GROUPS", xray.PolicyCapabilities{}},
+	}
+	for _, tc := range cases {
+		policyReleaseStage = tc.stage
+		resp, data := invokePolicyCall(t, "policyCapabilities", map[string]any{})
+		var got xray.PolicyCapabilities
+		if !resp.Success || json.Unmarshal(data, &got) != nil || got != tc.want {
+			t.Fatalf("stage %q: policyCapabilities = (%+v, %+v), want %+v", tc.stage, resp, got, tc.want)
+		}
+	}
+
+	groupCfg, groupManifest := makeInvokePolicyFixture(31, nil, nil)
+	fixedCfg, fixedManifest := makeFixedOnlyInvokePolicyFixture(32)
+	selPayload := map[string]any{
+		"session": "sess-1", "revision": 31, "expectedGroupGeneration": 1,
+		"requestId": "req-stage-1", "group": 0, "member": 1,
+	}
+
+	// Legacy & unknown stages fail closed on policy manifest startup, SelectPolicyMember, CheckPolicyGroup, and F7 import.
+	for _, stage := range []string{"legacy", "unknown-build-flag"} {
+		policyReleaseStage = stage
+		if resp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
+			"configJSON": fixedCfg, "policyManifest": json.RawMessage(fixedManifest),
+		}); resp.Success || !strings.Contains(resp.Err, "policy_runtime_unsupported") {
+			t.Fatalf("stage %q fixed manifest start = %+v, want policy_runtime_unsupported", stage, resp)
+		}
+		if resp, _ := invokePolicyCall(t, "selectPolicyMember", selPayload); resp.Success || !strings.Contains(resp.Err, "policy_runtime_unsupported") {
+			t.Fatalf("stage %q selectPolicyMember = %+v, want policy_runtime_unsupported", stage, resp)
+		}
+		if err := xray.CheckPolicyFallbackGroup(0); !errors.Is(err, xray.ErrPolicyRuntimeUnsupported) {
+			t.Fatalf("stage %q CheckPolicyFallbackGroup err = %v, want ErrPolicyRuntimeUnsupported", stage, err)
+		}
+		if err := xray.CheckPolicyLatencyGroup(0); !errors.Is(err, xray.ErrPolicyRuntimeUnsupported) {
+			t.Fatalf("stage %q CheckPolicyLatencyGroup err = %v, want ErrPolicyRuntimeUnsupported", stage, err)
+		}
+		if resp, _ := invokePolicyCall(t, "importClientProfiles", map[string]any{
+			"text": "socks://127.0.0.1:1080", "policyGroupImportVersion": 1,
+		}); resp.Success || !strings.Contains(resp.Err, "unsupported policyGroupImportVersion") {
+			t.Fatalf("stage %q importClientProfiles(ver=1) = %+v, want refusal", stage, resp)
+		}
+	}
+
+	// Fixed stage allows fixed-only manifest startup, while rejecting group manifests, live selection/check, and F7 import.
+	policyReleaseStage = "fixed"
+	if resp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
+		"configJSON": groupCfg, "policyManifest": json.RawMessage(groupManifest),
+	}); resp.Success || !strings.Contains(resp.Err, "policy_runtime_unsupported") {
+		t.Fatalf("fixed stage group manifest start = %+v, want policy_runtime_unsupported", resp)
+	}
+	if resp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
+		"configJSON": fixedCfg, "policyManifest": json.RawMessage(fixedManifest),
+	}); !resp.Success {
+		t.Fatalf("fixed stage fixed-only manifest start failed: %+v", resp)
+	}
+	if resp, _ := invokePolicyCall(t, "selectPolicyMember", selPayload); resp.Success || !strings.Contains(resp.Err, "policy_runtime_unsupported") {
+		t.Fatalf("fixed stage selectPolicyMember = %+v, want policy_runtime_unsupported", resp)
+	}
+	if err := xray.CheckPolicyFallbackGroup(0); !errors.Is(err, xray.ErrPolicyRuntimeUnsupported) {
+		t.Fatalf("fixed stage CheckPolicyFallbackGroup err = %v, want ErrPolicyRuntimeUnsupported", err)
+	}
+	if err := xray.CheckPolicyLatencyGroup(0); !errors.Is(err, xray.ErrPolicyRuntimeUnsupported) {
+		t.Fatalf("fixed stage CheckPolicyLatencyGroup err = %v, want ErrPolicyRuntimeUnsupported", err)
+	}
+	if resp, _ := invokePolicyCall(t, "importClientProfiles", map[string]any{
+		"text": "socks://127.0.0.1:1080", "policyGroupImportVersion": 1,
+	}); resp.Success {
+		t.Fatalf("fixed stage accepted policyGroupImportVersion=1: %+v", resp)
+	}
+	_ = xray.StopXray()
+
+	// Groups stage enables full F7 vector, group manifest startup, and live manual selection.
+	policyReleaseStage = "groups"
+	if resp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
+		"configJSON": groupCfg, "policyManifest": json.RawMessage(groupManifest),
+	}); !resp.Success {
+		t.Fatalf("groups stage group manifest start failed: %+v", resp)
+	}
+	_, readData := invokePolicyCall(t, "readPolicyGroups", map[string]any{})
+	var snap xray.PolicyGroupsSnapshot
+	if err := json.Unmarshal(readData, &snap); err != nil {
+		t.Fatal(err)
+	}
+	if selResp, _ := invokePolicyCall(t, "selectPolicyMember", map[string]any{
+		"session": snap.Session, "revision": snap.Revision,
+		"expectedGroupGeneration": snap.Groups[0].Generation,
+		"requestId":               "req-groups-1", "group": 0, "member": 1,
+	}); !selResp.Success {
+		t.Fatalf("groups stage selectPolicyMember failed: %+v", selResp)
+	}
+	if resp, _ := invokePolicyCall(t, "importClientProfiles", map[string]any{
+		"text": "socks://127.0.0.1:1080", "policyGroupImportVersion": 1,
+	}); !resp.Success {
+		t.Fatalf("groups stage importClientProfiles(ver=1) failed: %+v", resp)
+	}
+}
+
+func TestBuildTimePolicyReleaseStageLDFlags(t *testing.T) {
+	t.Cleanup(func() { _ = xray.StopXray() })
+	want := xray.IntersectPolicyReleaseCapabilities(xray.CurrentPolicyCapabilities(), policyReleaseStage)
+	resp, data := invokePolicyCall(t, "policyCapabilities", map[string]any{})
+	var got xray.PolicyCapabilities
+	if !resp.Success || json.Unmarshal(data, &got) != nil || got != want {
+		t.Fatalf("compiled policyReleaseStage=%q: got %+v, want %+v", policyReleaseStage, got, want)
+	}
+	if want.Selection == 0 {
+		if selResp, _ := invokePolicyCall(t, "selectPolicyMember", map[string]any{
+			"session": "s", "revision": 1, "expectedGroupGeneration": 1,
+			"requestId": "req-ld", "group": 0, "member": 0,
+		}); selResp.Success || !strings.Contains(selResp.Err, "policy_runtime_unsupported") {
+			t.Fatalf("stage=%q allowed selectPolicyMember: %+v", policyReleaseStage, selResp)
+		}
+		if err := xray.CheckPolicyFallbackGroup(0); !errors.Is(err, xray.ErrPolicyRuntimeUnsupported) {
+			t.Fatalf("stage=%q allowed CheckPolicyFallbackGroup: %v", policyReleaseStage, err)
+		}
+		if err := xray.CheckPolicyLatencyGroup(0); !errors.Is(err, xray.ErrPolicyRuntimeUnsupported) {
+			t.Fatalf("stage=%q allowed CheckPolicyLatencyGroup: %v", policyReleaseStage, err)
+		}
+	}
+}

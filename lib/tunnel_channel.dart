@@ -3348,16 +3348,23 @@ final class ProfileGroupChoice {
     required this.name,
     required this.options,
     required this.selected,
+    this.type = 'select',
   });
-  factory ProfileGroupChoice.fromMap(Map<String, Object?> value) =>
-      ProfileGroupChoice(
-        name: value['name']! as String,
-        options: (value['options']! as List).cast<String>(),
-        selected: value['selected']! as String,
-      );
+  factory ProfileGroupChoice.fromMap(Map<String, Object?> value) {
+    final options = (value['options']! as List).cast<String>();
+    final selected = value['selected'] as String?;
+    return ProfileGroupChoice(
+      name: value['name']! as String,
+      options: options,
+      selected: selected ?? (options.isNotEmpty ? options.first : ''),
+      type: value['type'] as String? ?? 'select',
+    );
+  }
   final String name;
   final List<String> options;
   final String selected;
+  final String type;
+  bool get isManualSelect => type == 'select';
 }
 
 final class NodeSelectionResult {

@@ -114,10 +114,17 @@ func startCore(configJSON string, manifestRaw json.RawMessage, hasManifest bool)
 		graph    *compiledPolicyGraph
 	)
 	if hasManifest {
+		caps := ActivePolicyReleaseCapabilities()
+		if caps.Manifest < PolicyManifestVersion {
+			return nil, nil, nil, fmt.Errorf("%w: policy manifest disabled in this release stage", ErrPolicyRuntimeUnsupported)
+		}
 		var err error
 		manifest, err = DecodePolicyManifest(manifestRaw)
 		if err != nil {
 			return nil, nil, nil, err
+		}
+		if caps.Selection < 1 && len(manifest.Groups) > 0 {
+			return nil, nil, nil, fmt.Errorf("%w: policy groups disabled in this release stage", ErrPolicyRuntimeUnsupported)
 		}
 		if err := share.ValidateClientFileAccessWithPolicy([]byte(configJSON)); err != nil {
 			return nil, nil, nil, fmt.Errorf("xray_config_invalid: %w", err)

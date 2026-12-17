@@ -40,7 +40,7 @@ from check_report import record_check
 from shadowquic_fixture import shadowquic_outbound, shadowquic_peer
 from tuic_fixture import android_tuic_peer
 record_check(Path(__file__).resolve().parent.parent)
-modes = ('graceful', 'reconnect', 'startup-cancel', 'helper-death', 'broker-death', 'block-broker-death', 'app-owner-death', 'route-enforcement', 'session-limits', 'adapter-loss', 'per-app-reload', 'policy-ipc', 'per-app')
+modes = ('graceful', 'reconnect', 'startup-cancel', 'helper-death', 'broker-death', 'block-broker-death', 'app-owner-death', 'route-enforcement', 'session-limits', 'adapter-loss', 'per-app-reload', 'policy-fixed', 'policy-ipc', 'per-app')
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--deny-elevation', action='store_true')
 parser.add_argument('--case', choices=modes, action='append')
@@ -439,7 +439,24 @@ try:
             current['stats'] = {}
             current['policy'] = {'levels': {'0': {'connIdle': 1}},
                 'system': {'statsInboundUplink': True, 'statsInboundDownlink': True}}
-        if mode == 'policy-ipc':
+        if mode == 'policy-fixed':
+            options['reuseSession'] = True
+            cfg = json.loads(json.dumps(config))
+            fixed_out = json.loads(json.dumps(cfg['outbounds'][0])); fixed_out['tag'] = 'elarni-policy-fixed-a'
+            cfg['outbounds'].extend([fixed_out, {'tag': 'elarni-policy-block', 'protocol': 'blackhole', 'settings': {'response': {'type': 'none'}}}])
+            cfg['routing'] = {
+                'rules': [{'type': 'field', 'ip': ['198.18.0.1/32'], 'outboundTag': 'elarni-policy-fixed-a', 'ruleTag': 'elarni-policy-r0'}],
+            }
+            cfg['elarniPolicy'] = {'version': 1, 'revision': 1, 'blockTag': 'elarni-policy-block'}
+            cfg_text = json.dumps(cfg)
+            fixed_manifest = {
+                'version': 1, 'revision': 1,
+                'configDigest': hashlib.sha256(cfg_text.encode('utf-8')).hexdigest(),
+                'blockTag': 'elarni-policy-block', 'requiresDefaultProxy': True,
+                'groups': [], 'rules': [], 'owners': [],
+            }
+            ready = request(broker, 'runVPN', {'configJSON': cfg_text, 'policyManifest': fixed_manifest, **options})
+        elif mode == 'policy-ipc':
             options['reuseSession'] = True
             def build_policy_bundle(rev, target_ip):
                 cfg = json.loads(json.dumps(config))
@@ -668,6 +685,19 @@ try:
             http_target('198.18.0.1', http_server.server_port)
             http_target('2001:db8::1', http_server.server_port)
             assert powershell("(Get-NetAdapter -IncludeHidden -Name '" + adapter + "').ifIndex") == index, 'The reload replaced the adapter'
+            broker.stdin.close()
+        elif mode == 'policy-fixed':
+            pol_session = ready['session']
+            assert pol_session, 'Missing policy session ID in fixed-only runVPN ready reply'
+            snap = request(broker, 'readPolicyGroups', {})
+            assert snap['session'] == pol_session and snap['revision'] == 1 and snap['groups'] == [], str(snap)
+            try:
+                request(broker, 'selectPolicyMember', {'session': pol_session, 'revision': 1, 'expectedGroupGeneration': 1,
+                    'requestId': 'win-fixed-denied', 'group': 0, 'member': 0})
+                raise AssertionError('Fixed-only session accepted selectPolicyMember')
+            except RuntimeError as error:
+                assert 'policy_' in str(error), str(error)
+            http_target('198.18.0.1', http_server.server_port)
             broker.stdin.close()
         elif mode == 'policy-ipc':
             index = powershell("(Get-NetAdapter -IncludeHidden -Name '" + adapter + "').ifIndex")

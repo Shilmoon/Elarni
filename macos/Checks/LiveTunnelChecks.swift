@@ -28,6 +28,7 @@ struct LiveTunnelChecks {
     try await backupLimitPreservesUserOrderAcrossRuledAndShared()
     try await backupDnsMatcherUsesSelectedAssetsAndIsolatesFailures()
     try await livePolicySwitchKeepsDirectAndG2Alive()
+    try await policyFixedCheckpointAndBlockedPathQualification()
     try require(elarni_packet_abi_version() == ELARNI_PACKET_ABI_VERSION, "packet bridge ABI")
     let hosts = try invoke("profileHostMappings", ["configJSON": "{\"dns\":{\"hosts\":{\"domain:provider.test\":\"192.0.2.8\"}}}", "hosts": ["edge.provider.test"]]) as! [String: Any]
     let host = hosts["edge.provider.test"] as? [String: Any]
@@ -1380,6 +1381,196 @@ struct LiveTunnelChecks {
       throw error
     }
     print("PASS live G1 selectPolicyMember and atomic reloadRoutingWithPolicy keep Direct and G2 TCP streams alive without bridge or core replacement")
+  }
+
+  /// PR 36 qualification: real loopback controlled responders (Exit A, Exit B, Direct D) verifying
+  /// fixed-only v2 policy routing (zero groups), fail-closed unavailable/blocked path, old-library/forged
+  /// manifest refusal, and clean rollback to a legacy v1 plan.
+  static func policyFixedCheckpointAndBlockedPathQualification() async throws {
+    let attempt = ProviderBoundaryEvidence.reset()
+    defer { ProviderBoundaryEvidence.finish(attempt) }
+
+    func taggedServer(tag: String) throws -> (fd: Int32, port: UInt16) {
+      let listener = try boundSocket(SOCK_STREAM)
+      try require(listen(listener.fd, 16) == 0, "qual echo listen \(tag)")
+      let prefix = Array("\(tag):".utf8)
+      Thread.detachNewThread {
+        while true {
+          let peer = accept(listener.fd, nil, nil)
+          guard peer >= 0 else { return }
+          Thread.detachNewThread {
+            setSocketTimeouts(peer, seconds: 5)
+            defer { Darwin.close(peer) }
+            var buf = [UInt8](repeating: 0, count: 256)
+            let n = Darwin.recv(peer, &buf, buf.count, 0)
+            if n > 0 { _ = try? writeAll(peer, prefix + Array(buf[0..<n])) }
+          }
+        }
+      }
+      return listener
+    }
+
+    func socksRoundTrip(socksPort: UInt16, ip: String, port: UInt16, msg: String) throws -> String {
+      let client = try boundSocket(SOCK_STREAM)
+      defer { Darwin.close(client.fd) }
+      setSocketTimeouts(client.fd, seconds: 5)
+      var inbound = sockaddr_in()
+      inbound.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+      inbound.sin_family = sa_family_t(AF_INET)
+      inbound.sin_port = socksPort.bigEndian
+      inbound.sin_addr.s_addr = inet_addr("127.0.0.1")
+      let connected = withUnsafePointer(to: &inbound) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+          Darwin.connect(client.fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+      }
+      guard connected == 0 else { throw Failure(message: "SOCKS connect failed for \(ip)") }
+      let octets = ip.split(separator: ".").compactMap { UInt8($0) }
+      try writeAll(client.fd, [5, 1, 0])
+      try require(try readExactly(client.fd, 2) == [5, 0], "SOCKS greeting")
+      var req: [UInt8] = [5, 1, 0, 1] + octets
+      appendWord(port, to: &req)
+      try writeAll(client.fd, req)
+      let reply = try readExactly(client.fd, 10)
+      guard reply[1] == 0 else { throw Failure(message: "SOCKS refused \(ip) with code \(reply[1])") }
+      try writeAll(client.fd, Array(msg.utf8))
+      var out = [UInt8](repeating: 0, count: 256)
+      let n = Darwin.recv(client.fd, &out, out.count, 0)
+      guard n > 0 else { throw Failure(message: "empty reply for \(ip)") }
+      return String(decoding: out[0..<n], as: UTF8.self)
+    }
+
+    let respA = try taggedServer(tag: "A")
+    let respB = try taggedServer(tag: "B")
+    let respD = try taggedServer(tag: "D")
+    defer { Darwin.close(respA.fd); Darwin.close(respB.fd); Darwin.close(respD.fd) }
+
+    let exitA = try serverProcess(target: respA.port)
+    defer { if exitA.process.isRunning { stop(exitA.process, exitA.exited) } }
+    let exitB = try serverProcess(target: respB.port)
+    defer { if exitB.process.isRunning { stop(exitB.process, exitB.exited) } }
+
+    func vlessSecret(_ port: UInt16) throws -> SecretValue {
+      let outbound: [String: Any] = [
+        "protocol": "vless",
+        "streamSettings": ["network": "tcp", "security": "none"],
+        "settings": ["vnext": [["address": "127.0.0.1", "port": Int(port),
+                                "users": [["id": "00000000-0000-4000-8000-000000000001", "encryption": "none"]]]]],
+      ]
+      return SecretValue(bytes: try JSONSerialization.data(withJSONObject: ["outbounds": [outbound]], options: [.sortedKeys]))
+    }
+
+    let container = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-pr36-qual-\(UUID().uuidString)")
+    let revisionsDir = container.appendingPathComponent("Routing/Revisions", isDirectory: true)
+    try FileManager.default.createDirectory(at: revisionsDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: container) }
+
+    // Fixed-only v2 route model: Direct -> D, fixed server slot 0 -> B, unavailable -> Block, fallback -> A.
+    let model: [String: Any] = [
+      "version": 2,
+      "rules": [
+        ["id": "r-direct", "target": ["kind": "direct"], "domains": [String](), "ips": ["127.0.0.1/32"],
+         "origin": ["kind": "custom", "index": 0]],
+        ["id": "r-fixed-b", "target": ["kind": "server", "slot": 0], "domains": [String](), "ips": ["198.51.100.10/32"],
+         "origin": ["kind": "custom", "index": 1]],
+        ["id": "r-unavail", "target": ["kind": "unavailable", "reason": "missing"], "domains": [String](), "ips": ["198.51.100.11/32"],
+         "origin": ["kind": "custom", "index": 2]],
+      ],
+      "dnsServers": ["1.1.1.1"],
+      "fallbackAction": "proxy",
+      "domainStrategy": "IPIfNonMatch",
+    ]
+    let modelData = try JSONSerialization.data(withJSONObject: model, options: [.sortedKeys])
+    let modelDigest = SHA256.hash(data: modelData).map { String(format: "%02x", $0) }.joined()
+    let modelName = "route-model-\(modelDigest).json"
+    try modelData.write(to: revisionsDir.appendingPathComponent(modelName))
+
+    let socks = try boundSocket(SOCK_STREAM)
+    Darwin.close(socks.fd)
+
+    let servers: [TunnelPolicyRouting.Server] = [.init(slot: 0, secretRef: "policy.fixed.b")]
+    let dig = try TunnelPolicyRouting.canonicalCatalogDigest(
+      revision: 1, primarySecretRef: "policy.primary.a", primaryRoutingDigest: modelDigest,
+      failover: nil, servers: servers, groups: []
+    )
+    let fixedPlan = TunnelPlan(
+      schemaVersion: 2, secretRef: "policy.primary.a", socksPort: socks.port, mtu: 1500,
+      dnsServers: ["192.0.2.53"], controlledRoutes: [], staticHosts: [:],
+      outboundFormat: .xrayProfile, fallbackAction: .proxy,
+      routingRevision: modelName, routingDigest: modelDigest, assetRevision: nil,
+      backend: .nativeTun2Proxy, settings: .defaults, failover: nil,
+      policy: TunnelPolicyRouting(version: 1, revision: 1, catalogDigest: dig, servers: servers, groups: [])
+    )
+    try fixedPlan.validate(budget: .desktop)
+
+    let core = NativeXrayCore()
+    core.routingContainer = { container }
+    var primary = try vlessSecret(exitA.port)
+    defer { primary.clear() }
+    let preparedFixed = try await core.prepare(
+      plan: fixedPlan, endpoint: &primary, servers: ["policy.fixed.b": try vlessSecret(exitB.port)],
+      inboundCredentials: nil, attempt: attempt
+    )
+    try require(preparedFixed.policyManifest != nil, "fixed-only plan did not produce PolicyManifest")
+
+    try await core.start(preparedFixed, attempt: attempt)
+    do {
+      let defaultReply = try socksRoundTrip(socksPort: socks.port, ip: "198.51.100.12", port: 80, msg: "def")
+      try require(defaultReply == "A:def", "default route expected A:def, got \(defaultReply)")
+      let fixedReply = try socksRoundTrip(socksPort: socks.port, ip: "198.51.100.10", port: 80, msg: "fix")
+      try require(fixedReply == "B:fix", "fixed rule expected B:fix, got \(fixedReply)")
+      let directReply = try socksRoundTrip(socksPort: socks.port, ip: "127.0.0.1", port: respD.port, msg: "dir")
+      try require(directReply == "D:dir", "direct rule expected D:dir, got \(directReply)")
+      // Unavailable target MUST block fail-closed without leaking to Exit A, Exit B, or Direct D.
+      if let leaked = try? socksRoundTrip(socksPort: socks.port, ip: "198.51.100.11", port: 80, msg: "blk") {
+        throw Failure(message: "unavailable rule leaked reply: \(leaked)")
+      }
+      let snap = try await core.readPolicyGroups()
+      try require(snap.groups.isEmpty, "fixed-only manifest unexpectedly exposed groups: \(snap.groups)")
+      try await core.stop()
+    } catch {
+      try? await core.stop()
+      throw error
+    }
+
+    // Old-library / unsupported manifest version refusal & forged elarniPolicy refusal.
+    if (try? invoke("runXrayFromJson", [
+      "configJSON": #"{"log":{"loglevel":"none"},"outbounds":[{"protocol":"freedom"}]}"#,
+      "policyManifest": ["version": 2, "revision": 1, "blockTag": "elarni-policy-block",
+                         "requiresDefaultProxy": true, "groups": [], "rules": [], "owners": []],
+    ])) != nil {
+      throw Failure(message: "unsupported policyManifest version 2 was accepted")
+    }
+    if (try? invoke("importClientProfiles", [
+      "text": #"{"elarniPolicy":{"version":1},"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]}}]}"#,
+      "policyGroupImportVersion": 0,
+    ])) != nil {
+      throw Failure(message: "forged elarniPolicy input was accepted")
+    }
+
+    // Rollback to legacy v1 TunnelPlan works cleanly after stopping v2 fixed plan.
+    let v1Plan = TunnelPlan(
+      schemaVersion: 1, secretRef: "policy.primary.a", socksPort: socks.port, mtu: 1500,
+      dnsServers: ["192.0.2.53"], controlledRoutes: [], staticHosts: [:],
+      outboundFormat: .xrayProfile, fallbackAction: .proxy,
+      routingRevision: nil, routingDigest: nil, assetRevision: nil,
+      backend: .nativeTun2Proxy, settings: .defaults, failover: nil, policy: nil
+    )
+    try v1Plan.validate()
+    var v1Primary = try vlessSecret(exitA.port)
+    defer { v1Primary.clear() }
+    let preparedV1 = try await core.prepare(plan: v1Plan, endpoint: &v1Primary, servers: [:], inboundCredentials: nil, attempt: attempt)
+    try require(preparedV1.policyManifest == nil, "legacy v1 rollback plan unexpectedly emitted PolicyManifest")
+    try await core.start(preparedV1, attempt: attempt)
+    do {
+      let v1Reply = try socksRoundTrip(socksPort: socks.port, ip: "198.51.100.12", port: 80, msg: "v1")
+      try require(v1Reply == "A:v1", "v1 rollback plan expected A:v1, got \(v1Reply)")
+      try await core.stop()
+    } catch {
+      try? await core.stop()
+      throw error
+    }
+    print("PASS PR 36 fixed-target exits (A/B/Direct), blocked-path, unsupported-version refusal, and v1 plan rollback")
   }
 
   // Packet-flow readers must accept complete offloaded packets and IP fragments.

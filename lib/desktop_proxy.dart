@@ -66,6 +66,7 @@ final class DesktopProxy {
     Duration? policyRepairBackoff,
     Future<List<InternetAddress>> Function(String host)? hostLookup,
     bool? policyGroupsEnabled,
+    PolicyReleaseCheckpoint? releaseCheckpoint,
   }) : _startProcess =
            startProcess ??
            ((path) => Process.start(path, const [], runInShell: false)),
@@ -110,10 +111,24 @@ final class DesktopProxy {
        _policyRepairBaseBackoff =
            policyRepairBackoff ?? const Duration(seconds: 30),
        _lookupHostFn = hostLookup ?? InternetAddress.lookup,
+       _explicitReleaseCheckpoint = releaseCheckpoint,
+       _fixedTargetsEnabled = releaseCheckpoint != null
+           ? releaseCheckpoint.fixedTargetsEnabled
+           : (policyGroupsEnabled == true || hostFixedTargetsReleaseEnabled),
        _policyGroupsEnabled =
-           policyGroupsEnabled ?? hostPolicyGroupsReleaseEnabled;
+           policyGroupsEnabled ??
+           (releaseCheckpoint ?? hostPolicyReleaseCheckpoint)
+               .policyGroupsEnabled,
+       _policyGroupImportReleaseCap =
+           (releaseCheckpoint ?? hostPolicyReleaseCheckpoint)
+               .policyGroupImportReleaseCap;
   final String corePath, domainPath;
+  final PolicyReleaseCheckpoint? _explicitReleaseCheckpoint;
+  final bool _fixedTargetsEnabled;
   final bool _policyGroupsEnabled;
+  final int _policyGroupImportReleaseCap;
+  PolicyReleaseCheckpoint get _releaseCheckpoint =>
+      _explicitReleaseCheckpoint ?? hostPolicyReleaseCheckpoint;
   // Links come from web pages and other apps. Imports and stops wait for the
   // user; without a window to ask, they are declined. The prompt is
   // disconnect, importRouting or importClient; the window words it.
@@ -285,7 +300,7 @@ final class DesktopProxy {
   final List<Completer<void>> _externalProbeWaiters = [];
 
   int _trustedPolicyGroupImportVersion() => intersectPolicyGroupImportVersion(
-    releaseGate: hostPolicyGroupImportReleaseCap,
+    releaseGate: _policyGroupImportReleaseCap,
     helperCap: _policyCapabilities?.clashGroupImport ?? 0,
   );
 
@@ -294,12 +309,21 @@ final class DesktopProxy {
         _policyCapabilities ??= await RoutingPolicyBridge.queryPolicyCapabilities(
           _native,
         );
+    if (_explicitReleaseCheckpoint != null ||
+        hostPolicyReleaseCheckpoint != PolicyReleaseCheckpoint.legacy) {
+      return intersectReleasePolicyCapabilities(
+        checkpoint: _releaseCheckpoint,
+        helper: queried,
+      );
+    }
     return PolicyCapabilities(
       manifest: queried.manifest,
       selection: queried.selection,
       reload: queried.reload,
       dns: queried.dns,
-      clashGroupImport: queried.effectivePolicyGroupImportVersion(),
+      clashGroupImport: queried.effectivePolicyGroupImportVersion(
+        releaseGate: _policyGroupImportReleaseCap,
+      ),
     );
   }
   // A digest of what each server compiles to, by what it compiles from: the
@@ -622,6 +646,9 @@ final class DesktopProxy {
         if (document != null) {
           final Object? pending;
           try {
+            if (_policyGroupImportReleaseCap > 0 && _policyCapabilities == null) {
+              await _queryPolicyCapabilities();
+            }
             final envelope = catalogMap(document);
             if (envelope['version'] != 1 || envelope['committed'] is! Map)
               throw const FormatException();
@@ -632,6 +659,7 @@ final class DesktopProxy {
               _domainRequest,
               clock: _refreshClock,
               policyGroupImportVersion: _trustedPolicyGroupImportVersion(),
+              releaseCheckpoint: _explicitReleaseCheckpoint,
             )..validate();
           } on PlatformException {
             rethrow;
@@ -645,12 +673,16 @@ final class DesktopProxy {
           if (migrated || pending != null)
             await _save({'version': 1, 'committed': _catalog!.data});
         } else {
+          if (_policyGroupImportReleaseCap > 0 && _policyCapabilities == null) {
+            await _queryPolicyCapabilities();
+          }
           _catalog = DesktopCatalog(
             DesktopCatalog.empty(),
             _native,
             _domainRequest,
             clock: _refreshClock,
             policyGroupImportVersion: _trustedPolicyGroupImportVersion(),
+            releaseCheckpoint: _explicitReleaseCheckpoint,
           );
           await _save({'version': 1, 'committed': _catalog!.data});
         }
@@ -919,12 +951,19 @@ final class DesktopProxy {
   static Future<Map<String, String>> _digestsOff(
     String path,
     CatalogMap data,
-    Set<String> nodeIds,
-  ) => Isolate.run(
+    Set<String> nodeIds, {
+    int policyGroupImportVersion = policyGroupImportDisabled,
+  }) => Isolate.run(
     () => _withDomain(
       path,
       (request) => {
-        for (final input in _compileInputs(_workerCatalog(data, request)))
+        for (final input in _compileInputs(
+          _workerCatalog(
+            data,
+            request,
+            policyGroupImportVersion: policyGroupImportVersion,
+          ),
+        ))
           if (nodeIds.contains(input.node['id']))
             input.node['id']! as String: sha256
                 .convert(
@@ -946,12 +985,17 @@ final class DesktopProxy {
   static Future<Set<String>> _refusedOff(
     String path,
     CatalogMap data,
-    Set<String> nodeIds,
-  ) => Isolate.run(
+    Set<String> nodeIds, {
+    int policyGroupImportVersion = policyGroupImportDisabled,
+  }) => Isolate.run(
     () => _withDomain(path, (request) {
       final refused = <String>{};
       for (final input in _compileInputs(
-        _workerCatalog(data, request),
+        _workerCatalog(
+          data,
+          request,
+          policyGroupImportVersion: policyGroupImportVersion,
+        ),
         checking: true,
       )) {
         if (input.context == null || !nodeIds.contains(input.node['id']))
@@ -970,10 +1014,15 @@ final class DesktopProxy {
   static Future<CatalogMap> _compileOff(
     String path,
     CatalogMap data,
-    String nodeId,
-  ) => Isolate.run(
+    String nodeId, {
+    int policyGroupImportVersion = policyGroupImportDisabled,
+  }) => Isolate.run(
     () => _withDomain(path, (request) {
-      final catalog = _workerCatalog(data, request);
+      final catalog = _workerCatalog(
+        data,
+        request,
+        policyGroupImportVersion: policyGroupImportVersion,
+      );
       return _compileWith(request, catalog, catalog.node(nodeId));
     }),
   );
@@ -985,10 +1034,15 @@ final class DesktopProxy {
     String path,
     CatalogMap data,
     String nodeId,
-    List<String> backups,
-  ) => Isolate.run(
+    List<String> backups, {
+    int policyGroupImportVersion = policyGroupImportDisabled,
+  }) => Isolate.run(
     () => _withDomain(path, (request) {
-      final catalog = _workerCatalog(data, request);
+      final catalog = _workerCatalog(
+        data,
+        request,
+        policyGroupImportVersion: policyGroupImportVersion,
+      );
       return _compileWith(
         request,
         catalog,
@@ -1000,11 +1054,13 @@ final class DesktopProxy {
 
   static DesktopCatalog _workerCatalog(
     CatalogMap data,
-    DomainRequest request,
-  ) => DesktopCatalog(
+    DomainRequest request, {
+    int policyGroupImportVersion = policyGroupImportDisabled,
+  }) => DesktopCatalog(
     data,
     (_, _) => throw StateError('Compile workers make no platform calls.'),
     request,
+    policyGroupImportVersion: policyGroupImportVersion,
   );
 
   static T _withDomain<T>(String path, T Function(DomainRequest) work) {
@@ -1211,8 +1267,14 @@ final class DesktopProxy {
           'policyVersion': routingPolicyVersion,
           'policyGroupImportVersion': catalog.policyGroupImportVersion,
           'routesV2': resolvedPolicy['routesV2'],
-        } else
-          'routes': routing?['enabled'] == true ? routing!['routeModel'] : null,
+        } else ...{
+          if (catalog.policyGroupImportVersion > policyGroupImportDisabled) ...{
+            'policyVersion': routingPolicyVersion,
+            'policyGroupImportVersion': catalog.policyGroupImportVersion,
+          },
+          if (routing?['enabled'] == true && routing!['routeModel'] != null)
+            'routes': routing['routeModel'],
+        },
         'socksPort': settings.socksPort,
         'packetBackend': settings.xrayTunEnabled
             ? 'xrayTun'

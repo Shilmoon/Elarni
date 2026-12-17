@@ -272,6 +272,9 @@ func StopPolicyFallback() {
 // CheckPolicyFallbackGroup requests an immediate coalesced check of one installed
 // PolicyStrategyFallback group without accepting any caller-supplied probe URL.
 func CheckPolicyFallbackGroup(groupSlot int) error {
+	if ActivePolicyReleaseCapabilities().Selection < 1 {
+		return fmt.Errorf("%w: policy group check disabled in this release stage", ErrPolicyRuntimeUnsupported)
+	}
 	coreServerMu.Lock()
 	if coreServer == nil || !coreServer.IsHealthy() || corePolicy == nil {
 		coreServerMu.Unlock()

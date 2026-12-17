@@ -626,6 +626,10 @@ extension _ProxyCommands on DesktopProxy {
         final restored = await _mutate(
           (candidate) async {
             if (envelopeVersion == catalogBackupVersionV2) {
+              if (_policyGroupImportReleaseCap > 0 &&
+                  _policyCapabilities == null) {
+                await _queryPolicyCapabilities();
+              }
               final opened = await RoutingPolicyBridge.openCatalogBackupV2(
                 _native,
                 text: text,
@@ -633,9 +637,16 @@ extension _ProxyCommands on DesktopProxy {
                 policyGroupImportVersion: _trustedPolicyGroupImportVersion(),
                 remapIds: false,
               );
-              final v2Result = candidate.restoreBackupV2(
-                catalogMap(opened['catalog']),
-              );
+              final openedCatalog = catalogMap(opened['catalog']);
+              if (backupCatalogContainsPolicyGroups(openedCatalog) &&
+                  !_policyGroupsEnabled) {
+                throw desktopError('policy_runtime_unsupported');
+              }
+              if (backupCatalogContainsFixedPolicy(openedCatalog) &&
+                  !_fixedTargetsEnabled) {
+                throw desktopError('policy_runtime_unsupported');
+              }
+              final v2Result = candidate.restoreBackupV2(openedCatalog);
               return {
                 ...candidate.snapshot(),
                 'backupVersion': catalogBackupVersionV2,
@@ -811,7 +822,11 @@ extension _ProxyCommands on DesktopProxy {
         return _platformRequest('openURL', {'url': parsed.single['url']});
       case 'policyCapabilities':
         return {
-          ...(await _queryPolicyCapabilities()).toMap(),
+          ...(await _queryPolicyCapabilities()).toMap(
+            releaseGate: _policyGroupImportReleaseCap,
+          ),
+          'releaseCheckpoint': _releaseCheckpoint.wire,
+          'fixedTargetsEnabled': _fixedTargetsEnabled,
           'policyGroupsEnabled': _policyGroupsEnabled,
         };
       case 'policyGroups':
@@ -1326,6 +1341,8 @@ extension _ProxyCommands on DesktopProxy {
                       domainPath,
                       candidate.data,
                       unchecked,
+                      policyGroupImportVersion:
+                          candidate.policyGroupImportVersion,
                     );
             } on PlatformException catch (error) {
               if (error.code != 'unsupported_profile') rethrow;
@@ -1333,6 +1350,7 @@ extension _ProxyCommands on DesktopProxy {
                 domainPath,
                 candidate.data,
                 {for (final node in nodes) node['id']! as String},
+                policyGroupImportVersion: candidate.policyGroupImportVersion,
               );
               if (refused.isEmpty) rethrow;
             }
@@ -1446,6 +1464,7 @@ extension _ProxyCommands on DesktopProxy {
                   domainPath,
                   candidate.data,
                   unchecked,
+                  policyGroupImportVersion: candidate.policyGroupImportVersion,
                 );
                 if (refused.isNotEmpty &&
                     !candidate.dropRefused(local.id, refused, added: added))
@@ -1460,6 +1479,7 @@ extension _ProxyCommands on DesktopProxy {
                 domainPath,
                 candidate.data,
                 added,
+                policyGroupImportVersion: candidate.policyGroupImportVersion,
               );
               if (!candidate.dropRefused(local.id, refused, added: added))
                 rethrow;
@@ -1850,9 +1870,16 @@ extension _ProxyCommands on DesktopProxy {
               args['policy'] is! Map) {
             throw desktopError('policy_invalid');
           }
+          final policyMap = catalogMap(args['policy']);
+          if (policyDocumentUsesGroups(policyMap) && !_policyGroupsEnabled) {
+            throw desktopError('policy_runtime_unsupported');
+          }
+          if (!_fixedTargetsEnabled) {
+            throw desktopError('policy_runtime_unsupported');
+          }
           policyMutationResult = candidate.updateRoutingPolicy(
             routeId,
-            catalogMap(args['policy']),
+            policyMap,
           );
         case 'confirmRoutingTarget':
           final List<CatalogMap> confirmations;

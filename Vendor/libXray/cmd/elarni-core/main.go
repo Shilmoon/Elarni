@@ -1145,6 +1145,9 @@ func decodeReadConnectionsPayload(payload json.RawMessage) (libxray.ReadConnecti
 }
 
 func handleCheckPolicyGroup(req checkPolicyGroupRequest) (*xray.PolicyGroupsSnapshot, error) {
+	if libxray.CurrentReleasePolicyCapabilities().Selection < 1 {
+		return nil, xray.ErrPolicyRuntimeUnsupported
+	}
 	pol := xray.ActivePolicySession()
 	if pol == nil || pol.SessionID() != req.Session {
 		return nil, xray.ErrPolicySessionChanged

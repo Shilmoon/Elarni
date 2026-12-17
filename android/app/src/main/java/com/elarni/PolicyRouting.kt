@@ -33,8 +33,37 @@ object PolicyRouting {
     const val MAX_FINAL_CONFIG_BYTES = 8 * 1024 * 1024
     const val MAX_TOTAL_OUTBOUNDS = 1024
 
-    /** Release checkpoint gate for automatic Clash group import (F7). Kept disabled (0) until PR 36. */
-    const val RELEASE_GROUP_IMPORT_CAPABILITY = 0
+    /** Build-time release checkpoint for per-rule policy routing (Plan §5.1). Never overridden at runtime. */
+    enum class PolicyReleaseCheckpoint(val wire: String) {
+        LEGACY("legacy"),
+        FIXED("fixed"),
+        GROUPS("groups");
+
+        val fixedTargetsEnabled: Boolean get() = this != LEGACY
+        val policyGroupsEnabled: Boolean get() = this == GROUPS
+        val groupImportCapability: Int get() = if (this == GROUPS) 1 else 0
+
+        companion object {
+            fun fromBuildFlag(raw: String?): PolicyReleaseCheckpoint = when (raw) {
+                "fixed" -> FIXED
+                "groups" -> GROUPS
+                else -> LEGACY
+            }
+        }
+    }
+
+    /** Immutable build-time release checkpoint selected via `-Pelarni.policyRelease=legacy|fixed|groups`. */
+    val RELEASE_CHECKPOINT: PolicyReleaseCheckpoint =
+        PolicyReleaseCheckpoint.fromBuildFlag(BuildConfig.POLICY_RELEASE_CHECKPOINT)
+
+    /** Build-time release gate for local fixed rules and managed targets (Plan §5.1). */
+    val RELEASE_FIXED_TARGETS_ENABLED: Boolean = RELEASE_CHECKPOINT.fixedTargetsEnabled
+
+    /** Build-time release gate for local server groups and live selection (Plan §5.1). */
+    val RELEASE_POLICY_GROUPS_ENABLED: Boolean = RELEASE_CHECKPOINT.policyGroupsEnabled
+
+    /** Build-time release checkpoint gate for automatic Clash group import (F7, Plan §5.1). */
+    val RELEASE_GROUP_IMPORT_CAPABILITY: Int = RELEASE_CHECKPOINT.groupImportCapability
 
     val VALID_STRATEGIES = setOf("select", "fallback", "url-test")
     val VALID_UNAVAILABLE_REASONS = setOf("missing", "identityChanged", "unsupportedChain", "excluded")
@@ -84,12 +113,15 @@ object PolicyRouting {
         val dns: Int = 0,
         val clashGroupImport: Int = 0,
     ) {
-        fun supportsActivation(requireReload: Boolean = false): Boolean =
-            manifest >= ROUTING_POLICY_VERSION && selection >= 1 && dns >= 1 && (!requireReload || reload >= 1)
+        fun supportsActivation(requireReload: Boolean = false, requireSelection: Boolean = true): Boolean =
+            manifest >= ROUTING_POLICY_VERSION && (!requireSelection || selection >= 1) && dns >= 1 && (!requireReload || reload >= 1)
 
         fun toJson() = obj(
             "manifest" to manifest, "selection" to selection, "reload" to reload,
             "dns" to dns, "clashGroupImport" to clashGroupImport,
+            "releaseCheckpoint" to RELEASE_CHECKPOINT.wire,
+            "fixedTargetsEnabled" to RELEASE_FIXED_TARGETS_ENABLED,
+            "policyGroupsEnabled" to RELEASE_POLICY_GROUPS_ENABLED,
         )
     }
 
@@ -124,12 +156,32 @@ object PolicyRouting {
         libXrayCaps: JSONObject?,
         domainPolicyVersion: Int = ROUTING_POLICY_VERSION,
         releaseGroupImportVersion: Int = RELEASE_GROUP_IMPORT_CAPABILITY,
+        checkpoint: PolicyReleaseCheckpoint? = null,
     ): PolicyCapabilities {
         if (libXrayCaps == null || domainPolicyVersion < ROUTING_POLICY_VERSION) return PolicyCapabilities()
         fun cap(key: String, host: Int): Int {
             val raw = libXrayCaps.opt(key)
             val lib = if (raw is Int) raw else if (raw is Long && raw in 0..Int.MAX_VALUE) raw.toInt() else 0
             return minOf(host.coerceAtLeast(0), lib.coerceAtLeast(0))
+        }
+        if (checkpoint != null) {
+            return when (checkpoint) {
+                PolicyReleaseCheckpoint.LEGACY -> PolicyCapabilities()
+                PolicyReleaseCheckpoint.FIXED -> PolicyCapabilities(
+                    manifest = cap("manifest", 1),
+                    selection = 0,
+                    reload = cap("reload", 1),
+                    dns = cap("dns", 1),
+                    clashGroupImport = 0,
+                )
+                PolicyReleaseCheckpoint.GROUPS -> PolicyCapabilities(
+                    manifest = cap("manifest", 1),
+                    selection = cap("selection", 1),
+                    reload = cap("reload", 1),
+                    dns = cap("dns", 1),
+                    clashGroupImport = minOf(checkpoint.groupImportCapability, cap("clashGroupImport", 1)),
+                )
+            }
         }
         val groupGate = minOf(releaseGroupImportVersion.coerceIn(0, 1), HOST_CAPABILITIES.clashGroupImport)
         return PolicyCapabilities(
@@ -139,6 +191,97 @@ object PolicyRouting {
             dns = cap("dns", HOST_CAPABILITIES.dns),
             clashGroupImport = minOf(groupGate, cap("clashGroupImport", 1)),
         )
+    }
+
+    /** Whether a profile policy document references any server group target. */
+    fun policyDocumentUsesGroups(policy: JSONObject?): Boolean {
+        val rules = policy?.optJSONArray("rules") ?: return false
+        for (i in 0 until rules.length()) {
+            val target = rules.optJSONObject(i)?.optJSONObject("target") ?: continue
+            if (target.optString("kind") == "group") return true
+        }
+        return false
+    }
+
+    /** Whether a backup catalog v2 DTO carries local policy groups, group rules, or automatic provider groups. */
+    fun backupCatalogContainsPolicyGroups(catalog: JSONObject): Boolean {
+        val groups = catalog.optJSONArray("policyGroups")
+        if (groups != null && groups.length() > 0) return true
+        val routes = catalog.optJSONArray("routes")
+        if (routes != null) {
+            for (i in 0 until routes.length()) {
+                if (policyDocumentUsesGroups(routes.optJSONObject(i)?.optJSONObject("policy"))) return true
+            }
+        }
+        val subs = catalog.optJSONArray("subscriptions")
+        if (subs != null) {
+            for (i in 0 until subs.length()) {
+                val sub = subs.optJSONObject(i) ?: continue
+                for (key in listOf("nodes", "hiddenNodes")) {
+                    val nodes = sub.optJSONArray(key) ?: continue
+                    for (j in 0 until nodes.length()) {
+                        val elarniGroups = nodes.optJSONObject(j)?.optJSONObject("config")?.optJSONArray("elarniGroups") ?: continue
+                        for (k in 0 until elarniGroups.length()) {
+                            if (elarniGroups.optJSONObject(k)?.optString("type") != "select") return true
+                        }
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    /** Whether a backup catalog v2 DTO carries any local routing policy (fixed or group). */
+    fun backupCatalogContainsFixedPolicy(catalog: JSONObject): Boolean {
+        val routes = catalog.optJSONArray("routes") ?: return false
+        for (i in 0 until routes.length()) {
+            if (routes.optJSONObject(i)?.optJSONObject("policy") != null) return true
+        }
+        return false
+    }
+
+    /** Enforces build-time [checkpoint] before writing fixed-target or policy-group mutations. */
+    fun enforceCheckpointForMutation(
+        checkpoint: PolicyReleaseCheckpoint = RELEASE_CHECKPOINT,
+        requiresFixedTargets: Boolean = false,
+        requiresPolicyGroups: Boolean = false,
+    ) {
+        if (requiresPolicyGroups && !checkpoint.policyGroupsEnabled) {
+            throw AppFailure(ERR_RUNTIME_UNSUPPORTED)
+        }
+        if (requiresFixedTargets && !checkpoint.fixedTargetsEnabled) {
+            throw AppFailure(ERR_RUNTIME_UNSUPPORTED)
+        }
+    }
+
+    /** Enforces build-time [checkpoint] before live group selection or live group checks. */
+    fun enforceCheckpointForGroupSelection(checkpoint: PolicyReleaseCheckpoint = RELEASE_CHECKPOINT) {
+        if (!checkpoint.policyGroupsEnabled) throw AppFailure(ERR_RUNTIME_UNSUPPORTED)
+    }
+
+    /** Enforces build-time [checkpoint] before activating a v2 backup catalog, leaving prior state untouched on refusal. */
+    fun enforceCheckpointForBackupActivation(
+        backupCatalog: JSONObject,
+        checkpoint: PolicyReleaseCheckpoint = RELEASE_CHECKPOINT,
+        policyGroupImportVersion: Int = checkpoint.groupImportCapability,
+    ) {
+        if (backupCatalogContainsPolicyGroups(backupCatalog) && !checkpoint.policyGroupsEnabled) {
+            throw AppFailure(ERR_RUNTIME_UNSUPPORTED)
+        }
+        if (backupCatalogContainsFixedPolicy(backupCatalog) && !checkpoint.fixedTargetsEnabled) {
+            throw AppFailure(ERR_RUNTIME_UNSUPPORTED)
+        }
+        val subs = backupCatalog.optJSONArray("subscriptions") ?: return
+        for (i in 0 until subs.length()) {
+            val sub = subs.optJSONObject(i) ?: continue
+            for (key in listOf("nodes", "hiddenNodes")) {
+                val nodes = sub.optJSONArray(key) ?: continue
+                for (j in 0 until nodes.length()) {
+                    val cfg = nodes.optJSONObject(j)?.optJSONObject("config") ?: continue
+                    validateElarniGroupsGate(cfg, policyGroupImportVersion)
+                }
+            }
+        }
     }
 
     fun queryCapabilities(
@@ -2043,6 +2186,7 @@ object PolicyRouting {
         policyGroupImportVersion: Int = RELEASE_GROUP_IMPORT_CAPABILITY,
         domain: (String, JSONObject) -> JSONObject = Native::domain,
         invoke: (String, JSONObject) -> JSONObject = ::invokeLibXray,
+        releaseCheckpoint: PolicyReleaseCheckpoint? = null,
     ): OpenedBackup {
         val opened = try {
             invoke("openCatalogBackupV2", obj("text" to text, "password" to password, "policyGroupImportVersion" to policyGroupImportVersion))
@@ -2056,6 +2200,10 @@ object PolicyRouting {
         val normalized = opened.optJSONObject("catalog") ?: throw AppFailure("invalid_backup")
         if (version == BACKUP_VERSION_V1) return OpenedBackup(BACKUP_VERSION_V1, normalized)
         if (version != BACKUP_VERSION_V2) throw AppFailure("invalid_backup")
+        val enforcedCheckpoint = releaseCheckpoint ?: RELEASE_CHECKPOINT.takeIf { it != PolicyReleaseCheckpoint.LEGACY }
+        if (enforcedCheckpoint != null) {
+            enforceCheckpointForBackupActivation(normalized, checkpoint = enforcedCheckpoint, policyGroupImportVersion = policyGroupImportVersion)
+        }
         val validated = try { validateCatalogBackupV2(normalized, policyGroupImportVersion, remapIds = true, domain = domain) }
         catch (e: AppFailure) { throw if (e.code == "invalid_input") AppFailure("invalid_backup", e) else e }
         return OpenedBackup(BACKUP_VERSION_V2, validated.getJSONObject("catalog"), validated.optJSONObject("remap"), validated.optJSONObject("repair"))

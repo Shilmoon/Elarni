@@ -921,5 +921,131 @@ void main() {
       );
       expect(v1Reply['configUtf8'], '{"outbounds":[]}');
     });
+
+    test('PR 36 build-time release checkpoints, capability intersection, and fail-closed gating', () {
+      // Default build without -DELARNI_POLICY_RELEASE fails closed to legacy.
+      expect(hostPolicyReleaseCheckpoint, PolicyReleaseCheckpoint.legacy);
+      expect(hostFixedTargetsReleaseEnabled, isFalse);
+      expect(hostPolicyGroupsReleaseEnabled, isFalse);
+      expect(hostPolicyGroupImportReleaseCap, policyGroupImportDisabled);
+
+      // Parse helper is case-sensitive and fails closed to legacy on unknown values.
+      expect(PolicyReleaseCheckpoint.parseBuildFlag('legacy'), PolicyReleaseCheckpoint.legacy);
+      expect(PolicyReleaseCheckpoint.parseBuildFlag('fixed'), PolicyReleaseCheckpoint.fixed);
+      expect(PolicyReleaseCheckpoint.parseBuildFlag('groups'), PolicyReleaseCheckpoint.groups);
+      expect(PolicyReleaseCheckpoint.parseBuildFlag(''), PolicyReleaseCheckpoint.legacy);
+      expect(PolicyReleaseCheckpoint.parseBuildFlag('GROUPS'), PolicyReleaseCheckpoint.legacy);
+      expect(PolicyReleaseCheckpoint.parseBuildFlag('experimental'), PolicyReleaseCheckpoint.legacy);
+
+      // Capability intersection across legacy / fixed / groups and old helper vectors.
+      const fullHelper = PolicyCapabilities(
+        manifest: 1,
+        selection: 1,
+        reload: 1,
+        dns: 1,
+        clashGroupImport: 1,
+      );
+      const oldHelper = PolicyCapabilities(
+        manifest: 1,
+        selection: 1,
+        reload: 1,
+        dns: 1,
+        clashGroupImport: 0,
+      );
+      final legacyCaps = intersectReleasePolicyCapabilities(
+        checkpoint: PolicyReleaseCheckpoint.legacy,
+        helper: fullHelper,
+      );
+      expect(legacyCaps.manifest, 0);
+      expect(legacyCaps.selection, 0);
+      expect(legacyCaps.clashGroupImport, 0);
+
+      final fixedCaps = intersectReleasePolicyCapabilities(
+        checkpoint: PolicyReleaseCheckpoint.fixed,
+        helper: fullHelper,
+      );
+      expect(fixedCaps.manifest, 1);
+      expect(fixedCaps.selection, 0);
+      expect(fixedCaps.reload, 1);
+      expect(fixedCaps.dns, 1);
+      expect(fixedCaps.clashGroupImport, 0);
+
+      // Old helper stays closed even in groups release.
+      final groupsOldCaps = intersectReleasePolicyCapabilities(
+        checkpoint: PolicyReleaseCheckpoint.groups,
+        helper: oldHelper,
+      );
+      expect(groupsOldCaps.selection, 1);
+      expect(groupsOldCaps.clashGroupImport, 0);
+
+      final groupsFullCaps = intersectReleasePolicyCapabilities(
+        checkpoint: PolicyReleaseCheckpoint.groups,
+        helper: fullHelper,
+      );
+      expect(groupsFullCaps.manifest, 1);
+      expect(groupsFullCaps.selection, 1);
+      expect(groupsFullCaps.clashGroupImport, 1);
+
+      // Backup activation enforcement across checkpoints.
+      final fixedOnlyBackup = <String, Object?>{
+        'version': 2,
+        'subscriptions': const <Object?>[],
+        'policyGroups': const <Object?>[],
+        'routes': [
+          {
+            'id': 'r1',
+            'policy': {
+              'version': 1,
+              'rules': [
+                {'kind': 'builtin', 'action': 'block'},
+                {
+                  'kind': 'custom',
+                  'id': 'c1',
+                  'domains': ['domain:fixed.example'],
+                  'target': {
+                    'kind': 'server',
+                    'server': {'subscriptionId': 's1', 'nodeId': 'n1'},
+                  },
+                },
+                {'kind': 'builtin', 'action': 'proxy'},
+                {'kind': 'builtin', 'action': 'direct'},
+              ],
+            },
+          },
+        ],
+      };
+      final groupBackup = <String, Object?>{
+        'version': 2,
+        'subscriptions': const <Object?>[],
+        'policyGroups': [
+          {'id': 'g1', 'name': 'G1', 'strategy': 'select', 'members': const <Object?>[]},
+        ],
+        'routes': const <Object?>[],
+      };
+
+      expect(
+        () => enforcePolicyCheckpointForBackupActivation(
+          checkpoint: PolicyReleaseCheckpoint.legacy,
+          backupCatalog: fixedOnlyBackup,
+        ),
+        throwsPolicyCode('policy_runtime_unsupported'),
+      );
+      expect(
+        () => enforcePolicyCheckpointForBackupActivation(
+          checkpoint: PolicyReleaseCheckpoint.fixed,
+          backupCatalog: groupBackup,
+        ),
+        throwsPolicyCode('policy_runtime_unsupported'),
+      );
+      // Fixed checkpoint admits fixed-only backup; groups checkpoint admits group backup.
+      enforcePolicyCheckpointForBackupActivation(
+        checkpoint: PolicyReleaseCheckpoint.fixed,
+        backupCatalog: fixedOnlyBackup,
+      );
+      enforcePolicyCheckpointForBackupActivation(
+        checkpoint: PolicyReleaseCheckpoint.groups,
+        backupCatalog: groupBackup,
+      );
+    });
   });
 }

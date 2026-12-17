@@ -17,13 +17,56 @@ const int catalogBackupVersionV2 = 2;
 const int policyGroupImportDisabled = 0;
 const int policyGroupImportV1 = 1;
 
-/// Build-time release gate for automatic Clash group admission (Plan §§3.7, 5.1).
-/// Must remain disabled (`0`) until PR 36's group release checkpoint.
-const int hostPolicyGroupImportReleaseCap = policyGroupImportDisabled;
+/// Build-time release checkpoint for per-rule policy routing (Plan §5.1).
+/// Configured strictly at compile time via `--dart-define=ELARNI_POLICY_RELEASE=legacy|fixed|groups`.
+/// Never overridden by provider headers/bodies, user preferences, environment variables, IPC, or CLI args.
+/// Any unknown build value fails closed to [PolicyReleaseCheckpoint.legacy].
+enum PolicyReleaseCheckpoint {
+  legacy('legacy'),
+  fixed('fixed'),
+  groups('groups');
 
-/// Build-time release gate for local policy server group mutations (Plan §5.1).
-/// Must remain disabled (`false`) until PR 36's group release checkpoint.
-const bool hostPolicyGroupsReleaseEnabled = false;
+  const PolicyReleaseCheckpoint(this.wire);
+  final String wire;
+
+  bool get fixedTargetsEnabled => this != PolicyReleaseCheckpoint.legacy;
+  bool get policyGroupsEnabled => this == PolicyReleaseCheckpoint.groups;
+  int get policyGroupImportReleaseCap => this == PolicyReleaseCheckpoint.groups
+      ? policyGroupImportV1
+      : policyGroupImportDisabled;
+
+  static PolicyReleaseCheckpoint parseBuildFlag(String raw) => switch (raw) {
+    'fixed' => PolicyReleaseCheckpoint.fixed,
+    'groups' => PolicyReleaseCheckpoint.groups,
+    _ => PolicyReleaseCheckpoint.legacy,
+  };
+}
+
+const String _rawPolicyReleaseFlag = String.fromEnvironment(
+  'ELARNI_POLICY_RELEASE',
+  defaultValue: 'legacy',
+);
+
+/// Compile-time release checkpoint for this build (defaults to `legacy`; unknown fails closed to `legacy`).
+const PolicyReleaseCheckpoint hostPolicyReleaseCheckpoint =
+    _rawPolicyReleaseFlag == 'groups'
+    ? PolicyReleaseCheckpoint.groups
+    : _rawPolicyReleaseFlag == 'fixed'
+    ? PolicyReleaseCheckpoint.fixed
+    : PolicyReleaseCheckpoint.legacy;
+
+/// Build-time release gate for local fixed rules and managed targets (Plan §5.1).
+const bool hostFixedTargetsReleaseEnabled =
+    hostPolicyReleaseCheckpoint != PolicyReleaseCheckpoint.legacy;
+
+/// Build-time release gate for local policy server groups and live selection (Plan §5.1).
+const bool hostPolicyGroupsReleaseEnabled =
+    hostPolicyReleaseCheckpoint == PolicyReleaseCheckpoint.groups;
+
+/// Build-time release gate for automatic Clash group admission (Plan §§3.7, 5.1).
+const int hostPolicyGroupImportReleaseCap = hostPolicyGroupsReleaseEnabled
+    ? policyGroupImportV1
+    : policyGroupImportDisabled;
 
 const int maxPolicyGroups = 128;
 const int maxPolicyGroupMembers = 64;
@@ -162,6 +205,140 @@ int intersectPolicyGroupImportVersion({
   final effective = min(min(releaseGate, helperCap), domainCap);
   if (effective <= policyGroupImportDisabled) return policyGroupImportDisabled;
   return min(effective, policyGroupImportV1);
+}
+
+/// Intersects a helper/library capability vector with an immutable build-time
+/// [PolicyReleaseCheckpoint]. Old helpers stay closed in every stage.
+PolicyCapabilities intersectReleasePolicyCapabilities({
+  required PolicyReleaseCheckpoint checkpoint,
+  required PolicyCapabilities helper,
+  int domainCap = policyGroupImportV1,
+}) => switch (checkpoint) {
+  PolicyReleaseCheckpoint.legacy => PolicyCapabilities.unsupported,
+  PolicyReleaseCheckpoint.fixed => PolicyCapabilities(
+    manifest: min(routingPolicyVersion, max(0, helper.manifest)),
+    selection: 0,
+    reload: min(1, max(0, helper.reload)),
+    dns: min(1, max(0, helper.dns)),
+    clashGroupImport: policyGroupImportDisabled,
+  ),
+  PolicyReleaseCheckpoint.groups => PolicyCapabilities(
+    manifest: min(routingPolicyVersion, max(0, helper.manifest)),
+    selection: min(1, max(0, helper.selection)),
+    reload: min(1, max(0, helper.reload)),
+    dns: min(1, max(0, helper.dns)),
+    clashGroupImport: intersectPolicyGroupImportVersion(
+      releaseGate: checkpoint.policyGroupImportReleaseCap,
+      helperCap: helper.clashGroupImport,
+      domainCap: domainCap,
+    ),
+  ),
+};
+
+/// Whether a raw or normalized profile policy document references any server group.
+bool policyDocumentUsesGroups(CatalogMap policy) {
+  final rules = policy['rules'];
+  if (rules is! List) return false;
+  for (final raw in rules) {
+    if (raw is! Map) continue;
+    final target = raw['target'];
+    if (target is Map && target['kind'] == 'group') return true;
+  }
+  return false;
+}
+
+/// Whether a backup catalog v2 DTO carries local policy groups, group-targeting rules,
+/// or imported automatic provider groups (`fallback` / `url-test`).
+bool backupCatalogContainsPolicyGroups(CatalogMap catalog) {
+  final groups = catalog['policyGroups'];
+  if (groups is List && groups.isNotEmpty) return true;
+  final routes = catalog['routes'];
+  if (routes is List) {
+    for (final raw in routes) {
+      if (raw is Map && raw['policy'] is Map) {
+        if (policyDocumentUsesGroups(catalogMap(raw['policy']))) return true;
+      }
+    }
+  }
+  final subs = catalog['subscriptions'];
+  if (subs is List) {
+    for (final sub in subs) {
+      if (sub is! Map) continue;
+      for (final key in const ['nodes', 'hiddenNodes']) {
+        final nodes = sub[key];
+        if (nodes is! List) continue;
+        for (final node in nodes) {
+          if (node is! Map) continue;
+          final cfg = node['config'];
+          if (cfg is! Map) continue;
+          final rawGroups = cfg['elarniGroups'];
+          if (rawGroups is! List) continue;
+          for (final g in rawGroups) {
+            if (g is Map && g['type'] != 'select') return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/// Whether a backup catalog v2 DTO carries any local routing policy (fixed or group).
+bool backupCatalogContainsFixedPolicy(CatalogMap catalog) {
+  final routes = catalog['routes'];
+  if (routes is! List) return false;
+  return routes.any((raw) => raw is Map && raw['policy'] is Map);
+}
+
+/// Enforces build-time [checkpoint] before writing fixed-target or group mutations.
+void enforcePolicyCheckpointForMutation({
+  required PolicyReleaseCheckpoint checkpoint,
+  bool requiresFixedTargets = false,
+  bool requiresPolicyGroups = false,
+}) {
+  if (requiresPolicyGroups && !checkpoint.policyGroupsEnabled) {
+    throw desktopError('policy_runtime_unsupported');
+  }
+  if (requiresFixedTargets && !checkpoint.fixedTargetsEnabled) {
+    throw desktopError('policy_runtime_unsupported');
+  }
+}
+
+/// Enforces build-time [checkpoint] before activating a v2 backup catalog so unsupported
+/// features are rejected prior to any catalog write, leaving prior state intact.
+void enforcePolicyCheckpointForBackupActivation({
+  required PolicyReleaseCheckpoint checkpoint,
+  required CatalogMap backupCatalog,
+  int? policyGroupImportVersion,
+}) {
+  if (backupCatalogContainsPolicyGroups(backupCatalog) &&
+      !checkpoint.policyGroupsEnabled) {
+    throw desktopError('policy_runtime_unsupported');
+  }
+  if (backupCatalogContainsFixedPolicy(backupCatalog) &&
+      !checkpoint.fixedTargetsEnabled) {
+    throw desktopError('policy_runtime_unsupported');
+  }
+  final effectiveImportCap =
+      policyGroupImportVersion ?? checkpoint.policyGroupImportReleaseCap;
+  final subs = backupCatalog['subscriptions'];
+  if (subs is List) {
+    for (final sub in subs) {
+      if (sub is! Map) continue;
+      for (final key in const ['nodes', 'hiddenNodes']) {
+        final nodes = sub[key];
+        if (nodes is! List) continue;
+        for (final node in nodes) {
+          if (node is Map && node['config'] != null) {
+            validateImportedPolicyGroups(
+              node['config'],
+              policyGroupImportVersion: effectiveImportCap,
+            );
+          }
+        }
+      }
+    }
+  }
 }
 
 const String policyGroupImportRefusalMarker = 'policy_group_import_disabled';

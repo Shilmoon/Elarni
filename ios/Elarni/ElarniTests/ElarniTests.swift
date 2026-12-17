@@ -8574,7 +8574,7 @@ final class ElarniTests: XCTestCase {
           },
           includeAllNetworks: { false },
           setReasserting: { _ in },
-          applySettings: applySettings,
+          applySettings: { try await applySettings($0.value) },
           launchMonitor: { [weak self] generation, _ in
             self?.startTestMonitor(generation: generation)
           },
@@ -12754,6 +12754,182 @@ final class ElarniTests: XCTestCase {
     }
     XCTAssertNotNil(model.policyReplayCatalogRevision(for: "req-fifo-\(total - 1)"))
   }
+
+  func testPR36ReleaseCheckpointsCapabilityIntersectionAndCatalogRollback() async throws {
+    // 1. Default build fails closed to .legacy with closed release gates.
+    XCTAssertEqual(ApplePolicyCapabilities.releaseCheckpoint, .legacy)
+    XCTAssertFalse(ApplePolicyCapabilities.releaseFixedTargetsEnabled)
+    XCTAssertFalse(ApplePolicyCapabilities.releasePolicyGroupsEnabled)
+    XCTAssertEqual(ApplePolicyCapabilities.releasePolicyGroupImportVersion, 0)
+
+    // 2. Capability intersection keeps old libraries/helpers closed even in .groups.
+    XCTAssertEqual(ApplePolicyCapabilities.intersect(checkpoint: .legacy, host: 1, domain: 1, core: 1, helper: 1), 0)
+    XCTAssertEqual(ApplePolicyCapabilities.intersect(checkpoint: .fixed, host: 1, domain: 1, core: 1, helper: 1), 0)
+    XCTAssertEqual(ApplePolicyCapabilities.intersect(checkpoint: .groups, host: 1, domain: 1, core: 0, helper: 1), 0)
+    XCTAssertEqual(ApplePolicyCapabilities.intersect(checkpoint: .groups, host: 1, domain: 1, core: 1, helper: 0), 0)
+    XCTAssertEqual(ApplePolicyCapabilities.intersect(checkpoint: .groups, host: 1, domain: 1, core: 1, helper: 1), 1)
+
+    let vlessA = "vless://11111111-1111-4000-8000-000000000001@198.51.100.11:443?encryption=none&security=tls&sni=a.example.invalid&type=tcp#ExitA"
+    let vlessB = "vless://22222222-2222-4000-8000-000000000002@198.51.100.12:443?encryption=none&security=tls&sni=b.example.invalid&type=tcp#ExitB"
+    let baseProfile = #"{"Name":"QualRoute","GlobalProxy":"true","RouteOrder":"block-direct-proxy","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#
+    let clashAutoYAML = """
+      proxies:
+        - name: NodeA
+          type: socks5
+          server: 127.0.0.1
+          port: 1080
+        - name: NodeB
+          type: socks5
+          server: 127.0.0.1
+          port: 1081
+      proxy-groups:
+        - name: Auto
+          type: url-test
+          proxies: [NodeA, NodeB]
+          interval: 300
+      rules:
+        - MATCH,Auto
+      """
+    let rawAutoJSON = #"{"outbounds":[{"tag":"a","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]}},{"tag":"b","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1081}]}},{"tag":"AutoRaw","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"AutoRaw","type":"fallback","options":["a","b"],"intervalSeconds":300}]}"#
+
+    // Seed a group-bearing v2 backup using a .groups store.
+    let seedFx = try CatalogFixture(); defer { seedFx.remove() }
+    let seedStore = try seedFx.store(releaseCheckpoint: .groups)
+    let seedSub = try await seedStore.registerProfiles(vlessA + "\n" + vlessB)
+    _ = try await seedStore.refresh(id: seedSub)
+    let seedNodes = ((seedStore.snapshot()["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+    let seedProfileID = try seedStore.routing.create(baseProfile)
+    let seedGroup = PolicyGroup(
+      id: "g-qual", name: "QualGroup", strategy: .select,
+      members: [
+        PolicyGroupMember(id: "mA", server: PolicyServerRef(subscriptionId: seedSub, nodeId: seedNodes[0])),
+        PolicyGroupMember(id: "mB", server: PolicyServerRef(subscriptionId: seedSub, nodeId: seedNodes[1])),
+      ],
+      selectedMemberId: "mA", blockedReason: nil
+    )
+    _ = try seedStore.savePolicyGroup(seedGroup, expectedRevision: seedStore.coordinatedRevision)
+    let groupPolicy = RoutingPolicyDocument(rules: [
+      .builtin(action: "block"), .builtin(action: "direct"), .builtin(action: "proxy"),
+      .custom(id: "r-g", domains: ["full:group.example.invalid"], ips: [], target: .group("g-qual")),
+    ])
+    _ = try seedStore.updateRoutingPolicy(profileID: seedProfileID, policy: groupPolicy, expectedRevision: seedStore.coordinatedRevision)
+    _ = try seedStore.routing.assign(subscriptionID: seedSub, profileID: seedProfileID)
+    let groupBackupDoc = try seedStore.backupCatalogV2().document
+
+    // 3. LEGACY checkpoint rejects fixed rules, group creation, and v2 policy backup without mutating prior catalog.
+    let legacyFx = try CatalogFixture(); defer { legacyFx.remove() }
+    let legacyStore = try legacyFx.store(releaseCheckpoint: .legacy)
+    let legSub = try await legacyStore.registerProfiles(vlessA + "\n" + vlessB)
+    _ = try await legacyStore.refresh(id: legSub)
+    let legNodes = ((legacyStore.snapshot()["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+    let legProfileID = try legacyStore.routing.create(baseProfile)
+    let fixedPolicyForLeg = RoutingPolicyDocument(rules: [
+      .builtin(action: "block"), .builtin(action: "direct"), .builtin(action: "proxy"),
+      .custom(id: "r-fix", domains: ["full:fixed.example.invalid"], ips: [], target: .server(PolicyServerRef(subscriptionId: legSub, nodeId: legNodes[1]))),
+    ])
+    do {
+      _ = try legacyStore.updateRoutingPolicy(profileID: legProfileID, policy: fixedPolicyForLeg, expectedRevision: legacyStore.coordinatedRevision)
+      XCTFail("legacy checkpoint allowed fixed policy write")
+    } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_runtime_unsupported") }
+    XCTAssertEqual(legacyStore.routing.catalogSchemaVersion, 1)
+
+    // 4. FIXED-ONLY checkpoint allows fixed targets while rejecting groups, live select, automatic YAML, raw group JSON, and group backup without mutating catalog.
+    let fixedFx = try CatalogFixture(); defer { fixedFx.remove() }
+    let fixedStore = try fixedFx.store(releaseCheckpoint: .fixed)
+    XCTAssertTrue(fixedStore.trustedFixedTargetsEnabled)
+    XCTAssertFalse(fixedStore.trustedPolicyGroupsEnabled)
+    XCTAssertEqual(fixedStore.trustedPolicyGroupImportVersion, 0)
+    let fixSub = try await fixedStore.registerProfiles(vlessA + "\n" + vlessB)
+    _ = try await fixedStore.refresh(id: fixSub)
+    let fixNodes = ((fixedStore.snapshot()["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+    let fixProfileID = try fixedStore.routing.create(baseProfile)
+    let fixedPolicy = RoutingPolicyDocument(rules: [
+      .builtin(action: "block"), .builtin(action: "direct"), .builtin(action: "proxy"),
+      .custom(id: "r-fix", domains: ["full:fixed.example.invalid"], ips: [], target: .server(PolicyServerRef(subscriptionId: fixSub, nodeId: fixNodes[1]))),
+    ])
+    _ = try fixedStore.updateRoutingPolicy(profileID: fixProfileID, policy: fixedPolicy, expectedRevision: fixedStore.coordinatedRevision)
+    XCTAssertEqual(fixedStore.routing.catalogSchemaVersion, 2)
+    let revBeforeRefusals = fixedStore.coordinatedRevision
+
+    do {
+      _ = try fixedStore.savePolicyGroup(seedGroup, expectedRevision: revBeforeRefusals)
+      XCTFail("fixed checkpoint allowed savePolicyGroup")
+    } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_runtime_unsupported") }
+    do {
+      _ = try fixedStore.selectPolicyMember(groupID: "g-qual", memberID: "mB", expectedRevision: revBeforeRefusals)
+      XCTFail("fixed checkpoint allowed selectPolicyMember")
+    } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_runtime_unsupported") }
+    do {
+      _ = try fixedStore.updateRoutingPolicy(profileID: fixProfileID, policy: groupPolicy, expectedRevision: revBeforeRefusals)
+      XCTFail("fixed checkpoint allowed group target in updateRoutingPolicy")
+    } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_runtime_unsupported") }
+    do {
+      _ = try await fixedStore.registerProfiles(clashAutoYAML)
+      XCTFail("fixed checkpoint allowed automatic Clash YAML")
+    } catch {}
+    do {
+      _ = try await fixedStore.registerProfiles(rawAutoJSON)
+      XCTFail("fixed checkpoint allowed raw automatic elarniGroups JSON")
+    } catch {}
+    do {
+      _ = try await fixedStore.beginBackupRestore(groupBackupDoc, expectedVersion: 2)
+      XCTFail("fixed checkpoint allowed group-bearing v2 backup")
+    } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_runtime_unsupported") }
+    XCTAssertEqual(fixedStore.coordinatedRevision, revBeforeRefusals)
+    XCTAssertEqual(fixedStore.routing.profilePolicy(id: fixProfileID), fixedPolicy)
+
+    // 5. GROUPS checkpoint: old core/helper stays closed; full F7 passes automatic YAML, raw JSON, and live switch!
+    let groupsFx = try CatalogFixture(); defer { groupsFx.remove() }
+    let groupsStore = try groupsFx.store(releaseCheckpoint: .groups)
+    groupsStore.policyCapabilitiesProvider = {
+      ApplePolicyCapabilities(policyGroupImportVersion: 1, policyGroupsEnabled: true, fixedTargetsEnabled: true, corePolicyGroupImportVersion: 0, helperPolicyGroupImportVersion: 1)
+    }
+    XCTAssertEqual(groupsStore.trustedPolicyGroupImportVersion, 0, "old core must keep F7 closed even in groups release")
+    groupsStore.policyCapabilitiesProvider = {
+      ApplePolicyCapabilities(policyGroupImportVersion: 1, policyGroupsEnabled: true, fixedTargetsEnabled: true, corePolicyGroupImportVersion: 1, helperPolicyGroupImportVersion: 1)
+    }
+    XCTAssertEqual(groupsStore.trustedPolicyGroupImportVersion, 1)
+    let autoYAMLSub = try await groupsStore.registerProfiles(clashAutoYAML)
+    XCTAssertFalse(autoYAMLSub.isEmpty)
+    let rawJSONSub = try await groupsStore.registerProfiles(rawAutoJSON)
+    XCTAssertFalse(rawJSONSub.isEmpty)
+    let selResult = try seedStore.selectPolicyMember(groupID: "g-qual", memberID: "mB", expectedRevision: seedStore.coordinatedRevision)
+    XCTAssertEqual(selResult.group.selectedMemberId, "mB")
+
+    // 6. Actual v1 & v2 catalog rollback: untouched v1 stays v1; future schemaVersion fails closed without Reset; v2 -> v1 backup rollback restores v1 cleanly.
+    let v1Fx = try CatalogFixture(); defer { v1Fx.remove() }
+    let v1Store = try v1Fx.store(releaseCheckpoint: .fixed)
+    let v1Sub = try await v1Store.registerProfiles(vlessA)
+    _ = try await v1Store.refresh(id: v1Sub)
+    XCTAssertEqual(v1Store.routing.catalogSchemaVersion, 1)
+    let v1Backup = try v1Store.backupCatalog().document
+    XCTAssertEqual(v1Backup["version"] as? Int, 1)
+
+    _ = try await groupsStore.beginBackupRestore(groupBackupDoc, expectedVersion: 2)
+    try groupsStore.finishBackupRestore()
+    XCTAssertEqual(groupsStore.routing.catalogSchemaVersion, 2)
+    _ = try await groupsStore.beginBackupRestore(v1Backup, expectedVersion: 1)
+    try groupsStore.finishBackupRestore()
+    XCTAssertEqual(groupsStore.routing.catalogSchemaVersion, 1)
+    XCTAssertTrue(groupsStore.routing.policyGroupsSnapshot().isEmpty)
+
+    // Future schemaVersion (99) on disk refuses to open with non-resettable unsupportedVersion and leaves file untouched.
+    let futureDir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-future-v99-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: futureDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: futureDir) }
+    let routingFile = futureDir.appendingPathComponent("routing-v1.json")
+    let futureBytes = Data(#"{"schemaVersion":99,"profiles":[],"assignments":{}}"#.utf8)
+    try futureBytes.write(to: routingFile)
+    do {
+      _ = try RoutingStore(directory: futureDir)
+      XCTFail("future schemaVersion 99 was accepted")
+    } catch {
+      let failure = StorageFailure(error)
+      XCTAssertEqual(failure.code, StorageFailure.unsupportedVersion)
+      XCTAssertFalse(failure.resettable)
+      XCTAssertEqual(try Data(contentsOf: routingFile), futureBytes)
+    }
+  }
 }
 
 // A geosite.dat holding one category of domain rules.
@@ -13025,7 +13201,7 @@ private final class CatalogFixture {
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
   }
   func remove() { try? FileManager.default.removeItem(at: directory) }
-  func store(policyGroupsEnabled: Bool = false) throws -> SubscriptionStore {
+  func store(policyGroupsEnabled: Bool = false, releaseCheckpoint: ApplePolicyReleaseCheckpoint? = nil) throws -> SubscriptionStore {
     func account(_ query: CFDictionary) -> String { (query as NSDictionary)[kSecAttrAccount] as? String ?? "" }
     let access = SubscriptionSecretAccess(
       add: { [self] query, _ in
@@ -13050,7 +13226,7 @@ private final class CatalogFixture {
         return secrets.removeValue(forKey: account(query)) == nil ? errSecItemNotFound : errSecSuccess
       }, accessGroup: { "fixture.ios.shared" })
     let routing = try RoutingStore(directory: directory.appendingPathComponent("Routing"))
-    let store = try SubscriptionStore(directory: directory, routing: routing, secretAccess: access, policyGroupsEnabled: policyGroupsEnabled)
+    let store = try SubscriptionStore(directory: directory, routing: routing, secretAccess: access, policyGroupsEnabled: policyGroupsEnabled, releaseCheckpoint: releaseCheckpoint)
     store.publishRefresh = { [weak store] candidate in
       guard let store else { throw SubscriptionError.invalidState }
       _ = try store.beginPublication(candidate)

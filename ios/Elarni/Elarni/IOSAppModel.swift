@@ -474,11 +474,17 @@ final class IOSAppModel {
       }
       catalog.activeSnapshotSecretRefs = { [weak self] in self?.activePlanSecretRefs() ?? [] }
       catalog.policyCapabilitiesProvider = { [weak self] in
-        let coreCap = (SubscriptionFeedFetcher.corePolicyCapabilities()?["policyGroupImportVersion"] as? Int) ?? 0
+        let coreCaps = SubscriptionFeedFetcher.corePolicyCapabilities()
+        let coreCap = (coreCaps?["clashGroupImport"] as? Int)
+          ?? (coreCaps?["policyGroupImportVersion"] as? Int)
+          ?? 0
         let effective = ApplePolicyCapabilities.intersect(host: 1, domain: 1, core: coreCap)
         return ApplePolicyCapabilities(
           policyGroupImportVersion: effective,
-          policyGroupsEnabled: self?.policyGroupsEnabled ?? false
+          policyGroupsEnabled: self?.policyGroupsEnabled ?? false,
+          fixedTargetsEnabled: true,
+          corePolicyGroupImportVersion: coreCap,
+          helperPolicyGroupImportVersion: 1
         )
       }
       catalog.autoUpdateInterval = { [weak self] in Double(self?.preferences.autoUpdateHours ?? 4) * 3600 }

@@ -505,11 +505,20 @@ func ReloadRouting(configJSON string) error {
 // strategy, balancer set, blockTag, and retained outbound settings cannot change live
 // (ErrRestartNeeded); on any validation or commit failure nothing in the running core changes.
 func ReloadRoutingWithPolicy(configJSON string, manifestRaw json.RawMessage, expectedSession string, expectedRevision uint64) (PolicyGroupsSnapshot, error) {
+	caps := ActivePolicyReleaseCapabilities()
+	if caps.Manifest < PolicyManifestVersion || caps.Reload < 1 {
+		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: policy reload disabled in this release stage", ErrPolicyRuntimeUnsupported)
+	}
 	if len(manifestRaw) > MaxPolicyManifestBytes {
 		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: %w: manifest exceeds %d bytes", ErrPolicyInvalid, ErrPolicyManifestOversized, MaxPolicyManifestBytes)
 	}
 	if expectedSession == "" || len(expectedSession) > maxPolicySessionIDBytes || strings.IndexFunc(expectedSession, unicode.IsControl) >= 0 {
 		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: invalid session", ErrPolicyInvalid)
+	}
+	if caps.Selection < 1 {
+		if manifest, err := DecodePolicyManifest(manifestRaw); err == nil && len(manifest.Groups) > 0 {
+			return PolicyGroupsSnapshot{}, fmt.Errorf("%w: policy groups disabled in this release stage", ErrPolicyRuntimeUnsupported)
+		}
 	}
 
 	coreServerMu.Lock()
