@@ -545,6 +545,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     val policyCheckOutcome = checkedPolicy?.takeIf { it.first == checkKey }?.second
     val effectiveLegacyCheckError = RoutingPathCheck.effectiveCheckError(overviewError, legacyCheckPair?.second, profileUnreadable = unreadable)
     val foundLegacy = if (!usePolicyExplain) RoutingPathCheck.find(query, apps, ::label, namedLegacy, if (effectiveLegacyCheckError == null) legacyCheckPair?.first else null) else null
+    val displayLegacyCheckError = if (foundLegacy != null && foundLegacy.step != 2 && !foundLegacy.word) effectiveLegacyCheckError else null
     val foundPolicy = if (usePolicyExplain) RoutingPathCheck.findPolicy(
         query, apps, ::label, namedPolicy,
         check = (policyCheckOutcome as? RoutingExplainResult.Ok)?.value,
@@ -597,7 +598,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
                     )
                 } else {
                     CheckField(query, { query = it }, foundLegacy, overview, apps, ::label, { TargetTag(it) }, serverRouting, fallback,
-                        settings.optBoolean("useDNSFromJSON", true), checkError = effectiveLegacyCheckError)
+                        settings.optBoolean("useDNSFromJSON", true), checkError = displayLegacyCheckError)
                 }
             }
         }
@@ -858,10 +859,11 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
             if (app != null && !apps.tun) Line(tr(R.string.check_app_off, label(app), tr(R.string.system_vpn)))
             val site = found.check
             // The check gives one answer with one tag: where the path stops.
+            // Explicit Per-App step-2 targets do not depend on profile rules and always precede overview/site errors.
             when {
-                checkError != null -> Text(errorMessage(checkError), Modifier.testTag("routing-check-error"), style = MaterialTheme.typography.bodyMedium, color = Palette.danger.current)
                 found.step == 2 -> if (app == null) Stops(2, { targetTag("direct") }, tr(R.string.check_not_listed_own, text))
                     else Stops(2, { targetTag(apps.target(app)) }, tr(R.string.check_app_listed, label(app)))
+                checkError != null -> Text(errorMessage(checkError), Modifier.testTag("routing-check-error"), style = MaterialTheme.typography.bodyMedium, color = Palette.danger.current)
                 found.named != null -> Stops(3, { OutcomeOrServer(found.named.action) }, name(found.named.rule) + ".", lead = tr(R.string.check_named_rule, 3))
                 site != null && found.siteStep == 1 -> Stops(1, null, tr(R.string.check_outside_vpn))
                 site != null -> {
@@ -1810,9 +1812,9 @@ internal fun policyCheckDnsText(dns: PolicyDnsCheck, view: PolicyPathDns?): Stri
             verticalArrangement = Arrangement.spacedBy(4.dp)) {
             if (app != null && !apps.tun) Line(tr(R.string.check_app_off, label(app), tr(R.string.system_vpn)))
             when {
-                found.checkError != null -> Line(errorMessage(found.checkError), Palette.danger.current, "routing-check-error")
                 found.step == 2 -> if (app == null) Stops(2, { targetTag("direct") }, tr(R.string.check_not_listed_own, text))
                     else Stops(2, { targetTag(apps.target(app)) }, tr(R.string.check_app_listed, label(app)))
+                found.checkError != null -> Line(errorMessage(found.checkError), Palette.danger.current, "routing-check-error")
                 found.named != null -> Stops(3, { ExplainTargetTag(found.named.target) }, found.named.matcher + ".", lead = tr(R.string.check_named_rule, 3))
                 site != null && found.siteStep == 1 -> Stops(1, null, tr(R.string.check_outside_vpn))
                 site != null && site.decision != null -> {

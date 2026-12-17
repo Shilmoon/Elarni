@@ -691,6 +691,7 @@ class RoutingPathTest {
         assertEquals("grp-media-88", checkArgs.getString("groupId"))
         assertEquals("sess-9", checkArgs.getString("session"))
         assertEquals(42L, checkArgs.getLong("expectedRevision"))
+        assertEquals(7L, checkArgs.getLong("expectedGroupGeneration"))
         assertFalse("checkPolicyGroup must never carry caller URL", checkArgs.has("url") || checkArgs.has("target"))
 
         // Stale when snapshot revision != installedPolicyRevision, or usingPreviousConfig, or catalog diverged, or session changed
@@ -785,12 +786,16 @@ class RoutingPathTest {
         val (ep3, entries3, exits3) = ConnectionHistoryResolver.mergePage(ep2, entries2, exits2, page3, revLabels, catRev2)
         assertEquals(200L, ep3); assertTrue(entries3.isEmpty()); assertTrue(exits3.isEmpty())
 
-        // Evicted revision labels with explicit policyServer still resolve that immutable server ref (precedence check),
-        // while evicted slot-only entry reports unavailable = true and never substitutes today's active member.
-        val evictedWithServer = obj("policyRevision" to 99L, "policyGroupId" to "grp-media-88", "policyMemberId" to "mem-nl-2",
+        // Evicted revision labels on a mismatched revision (99 != catRev2's 43) MUST fail closed to unavailable
+        // and NEVER fall back to current/pending catalog labels; only a matching catalog revision (43) resolves.
+        val evictedMismatchedRev = obj("policyRevision" to 99L, "policyGroupId" to "grp-media-88", "policyMemberId" to "mem-nl-2",
             "policyServer" to obj("subscriptionId" to "sub-corp-99", "nodeId" to "node-media-22"))
-        assertEquals(HistoricalExitView("RenamedGroup", "SENTINEL_SHARED_NL", 99L, false),
-            ConnectionHistoryResolver.resolve(evictedWithServer, emptyMap(), catRev2))
+        assertEquals(HistoricalExitView(null, null, 99L, true),
+            ConnectionHistoryResolver.resolve(evictedMismatchedRev, emptyMap(), catRev2))
+        val matchingCurrentRev = obj("policyRevision" to 43L, "policyGroupId" to "grp-media-88", "policyMemberId" to "mem-nl-2",
+            "policyServer" to obj("subscriptionId" to "sub-corp-99", "nodeId" to "node-media-22"))
+        assertEquals(HistoricalExitView("RenamedGroup", "SENTINEL_SHARED_NL", 43L, false),
+            ConnectionHistoryResolver.resolve(matchingCurrentRev, emptyMap(), catRev2))
         val evictedSlotOnly = obj("policyRevision" to 99L, "policyGroupSlot" to 0, "policyMemberSlot" to 0)
         val slotOnlyExit = ConnectionHistoryResolver.resolve(evictedSlotOnly, emptyMap(), catRev2)!!
         assertTrue(slotOnlyExit.unavailable); assertNull(slotOnlyExit.serverLabel); assertNull(slotOnlyExit.groupName)
@@ -1005,9 +1010,15 @@ class RoutingPathTest {
         assertEquals(2, appFound.step)
         assertNull(appFound.checkError)
 
-        // Legacy unreadable profile also surfaces an explicit check error rather than running a profile-less fallback.
+        // Legacy unreadable profile also surfaces an explicit check error for sites,
+        // while explicit Per-App step-2 targets never display the Overview error.
         assertEquals("invalid_input", RoutingPathCheck.effectiveCheckError(null, null, profileUnreadable = true))
         assertEquals(PolicyRouting.ERR_RUNTIME_UNSUPPORTED, RoutingPathCheck.effectiveCheckError(PolicyRouting.ERR_RUNTIME_UNSUPPORTED, null, profileUnreadable = false))
+        assertNull("Explicit step-2 Per-App target must not show Overview error",
+            RoutingPathCheck.effectiveCheckError(PolicyRouting.ERR_POLICY_INVALID, null, profileUnreadable = true, step = 2))
+        val legacyBlockedApp = RoutingPathCheck.find(discord, apps, { labels[it] ?: it }, { null }, null)!!
+        assertEquals(2, legacyBlockedApp.step)
+        assertNull(RoutingPathCheck.effectiveCheckError(PolicyRouting.ERR_POLICY_INVALID, null, profileUnreadable = true, step = legacyBlockedApp.step))
     }
 
     @Test fun finding2_corruptLiveSnapshotsRejectedIntoExplicitUnknown() {
@@ -1065,6 +1076,28 @@ class RoutingPathTest {
                 ))),
         )))
         assertTrue(PolicyLiveSnapshot.parse(doubleActive, true, true, installedPolicyRevision = 10L)!!.unknown)
+
+        // R2 #2a: out-of-bounds group slot (slot 9 in a 1-group snapshot) MUST decode as unknown and disable controls.
+        val oobGroupSlot = obj("session" to "s1", "revision" to 10L, "policySequence" to 4L, "groups" to JSONArray(listOf(
+            obj("slot" to 9, "groupId" to "g1", "generation" to 2L, "strategy" to "select", "state" to "ready", "active" to 0, "members" to twoMembers),
+        )))
+        val parsedOobGroup = PolicyLiveSnapshot.parse(oobGroupSlot, true, true, installedPolicyRevision = 10L)!!
+        assertTrue("Out-of-bounds group slot must decode as unknown", parsedOobGroup.unknown)
+        assertFalse(PolicyLiveSelectionGuard.canSelect(true, false, parsedOobGroup, "g1"))
+        assertNull(parsedOobGroup.selectArgs("g1", "m1"))
+
+        // R2 #2b: ready group whose active member is merely 'available' (not 'active') MUST decode as unknown.
+        val readyActiveOnlyAvailable = obj("session" to "s1", "revision" to 10L, "policySequence" to 4L, "groups" to JSONArray(listOf(
+            obj("slot" to 0, "groupId" to "g1", "generation" to 2L, "strategy" to "select", "state" to "ready", "active" to 0,
+                "members" to JSONArray(listOf(
+                    obj("slot" to 0, "memberId" to "m0", "state" to "available"),
+                    obj("slot" to 1, "memberId" to "m1", "state" to "available"),
+                ))),
+        )))
+        val parsedAvailActive = PolicyLiveSnapshot.parse(readyActiveOnlyAvailable, true, true, installedPolicyRevision = 10L)!!
+        assertTrue("Ready group with active member in 'available' state must decode as unknown", parsedAvailActive.unknown)
+        assertFalse(PolicyLiveSelectionGuard.canSelect(true, false, parsedAvailActive, "g1"))
+        assertNull(parsedAvailActive.selectArgs("g1", "m1"))
     }
 
     @Test fun finding3_pendingCatalogNeverMisidentifiesRunningExitOrOverwritesRevisionLabels() {
@@ -1138,6 +1171,24 @@ class RoutingPathTest {
         assertTrue("Missing installed-revision labels must fail closed to unknown, never show pending replacement server", resolvedWithoutLabels.unknown)
         assertEquals("unknown", resolvedWithoutLabels.state)
         assertNull(resolvedWithoutLabels.serverLabel)
+
+        // R2 #3: Historical rev-42 connection without captured rev-42 labels must NEVER fall back to pending rev-43 catalog labels.
+        catRev43.policyGroup("grp-media-88").put("name", "PENDING GROUP")
+        catRev43.sources.single().getJSONArray("nodes").getJSONObject(0).put("name", "PENDING SERVER")
+        val histEntry42 = obj(
+            "policyRevision" to 42L,
+            "policyGroupId" to "grp-media-88",
+            "policyMemberId" to "mem-us-1",
+            "policyServer" to obj("subscriptionId" to "sub-corp-99", "nodeId" to "node-media-11"),
+        )
+        val resolvedHistMissing = ConnectionHistoryResolver.resolve(
+            entry = histEntry42,
+            revisionLabels = emptyMap(),
+            catalog = catRev43,
+        )!!
+        assertTrue("Historical rev-42 entry without rev-42 labels must be unavailable", resolvedHistMissing.unavailable)
+        assertNull("Must never fall back to rev-43 PENDING GROUP", resolvedHistMissing.groupName)
+        assertNull("Must never fall back to rev-43 PENDING SERVER", resolvedHistMissing.serverLabel)
     }
 
     @Test fun finding4_previewControlsAndRepositoryRequireFullLiveConcurrencyGuards() {
@@ -1169,7 +1220,7 @@ class RoutingPathTest {
         assertEquals(42L, guarded.getLong("expectedRevision"))
         assertEquals(3L, guarded.getLong("expectedGroupGeneration"))
 
-        // Repository guard enforces ALL three identifiers on live VPN selectPolicyMember and BOTH on checkPolicyGroup.
+        // Repository guard enforces ALL three identifiers on live VPN selectPolicyMember and checkPolicyGroup.
         val parsedGuards = Repository.requireLivePolicySelectionGuards(guarded)
         assertEquals(Repository.LivePolicySelectionGuards("sess-live", 42L, 3L), parsedGuards)
         listOf(
@@ -1182,10 +1233,35 @@ class RoutingPathTest {
             val err = assertThrows(AppFailure::class.java) { Repository.requireLivePolicySelectionGuards(badArgs) }
             assertEquals(PolicyRouting.ERR_REVISION_CONFLICT, err.code)
         }
+        val checkGuarded = PolicyLiveSelectionGuard.buildCheckCommandArgs(true, false, validSnap, "grp-media-88")!!
+        assertEquals("sess-live", checkGuarded.getString("session"))
+        assertEquals(42L, checkGuarded.getLong("expectedRevision"))
+        assertEquals(3L, checkGuarded.getLong("expectedGroupGeneration"))
         assertEquals(PolicyRouting.ERR_REVISION_CONFLICT,
             assertThrows(AppFailure::class.java) { Repository.requireLivePolicyCheckGuards(obj("groupId" to "grp-media-88")) }.code)
-        assertEquals(Repository.LivePolicyCheckGuards("sess-live", 42L),
-            Repository.requireLivePolicyCheckGuards(obj("session" to "sess-live", "expectedRevision" to 42L)))
+        assertEquals(PolicyRouting.ERR_REVISION_CONFLICT,
+            assertThrows(AppFailure::class.java) { Repository.requireLivePolicyCheckGuards(obj("session" to "sess-live", "expectedRevision" to 42L)) }.code)
+        val parsedCheckGuards = Repository.requireLivePolicyCheckGuards(checkGuarded)
+        assertEquals(Repository.LivePolicyCheckGuards("sess-live", 42L, 3L), parsedCheckGuards)
+
+        val liveRaw = obj("session" to "sess-live", "revision" to 42L, "policySequence" to 5L, "groups" to JSONArray(listOf(
+            obj("slot" to 0, "groupId" to "grp-media-88", "generation" to 3L, "strategy" to "select", "state" to "ready",
+                "active" to 0, "activeMemberId" to "mem-us-1",
+                "members" to JSONArray(listOf(
+                    obj("slot" to 0, "memberId" to "mem-us-1", "state" to "active"),
+                    obj("slot" to 1, "memberId" to "mem-nl-2", "state" to "available"),
+                ))),
+        )))
+        // Matching generation passes; stale generation or missing snapshot fails closed.
+        Repository.verifyLivePolicyCheckGeneration(liveRaw, "grp-media-88", parsedCheckGuards)
+        assertEquals(PolicyRouting.ERR_REVISION_CONFLICT,
+            assertThrows(AppFailure::class.java) {
+                Repository.verifyLivePolicyCheckGeneration(liveRaw, "grp-media-88", parsedCheckGuards.copy(expectedGroupGeneration = 2L))
+            }.code)
+        assertEquals(PolicyRouting.ERR_REVISION_CONFLICT,
+            assertThrows(AppFailure::class.java) {
+                Repository.verifyLivePolicyCheckGeneration(null, "grp-media-88", parsedCheckGuards)
+            }.code)
     }
 
     @Test fun finding5_prepareBackupCatalogStripsNullsFromImportedXrayConfigsForV2Backup() {

@@ -1160,8 +1160,13 @@ object RoutingPathCheck {
      * Effective site-check error when the active profile's Overview failed or is unreadable:
      * never allows Check-a-site to fall back to a profile-less Proxy/Direct answer.
      */
-    fun effectiveCheckError(overviewError: String?, checkError: String?, profileUnreadable: Boolean = false): String? =
-        overviewError ?: (if (profileUnreadable) "invalid_input" else null) ?: checkError
+    fun effectiveCheckError(
+        overviewError: String?,
+        checkError: String?,
+        profileUnreadable: Boolean = false,
+        step: Int? = null,
+    ): String? =
+        if (step == 2) null else overviewError ?: (if (profileUnreadable) "invalid_input" else null) ?: checkError
 
     /**
      * Policy-aware path lookup (Plan §§2.5, 3.5): explicit Per-App targets (resolved with shared-UID precedence)
@@ -1853,8 +1858,13 @@ data class PolicyLiveSnapshot(
 
     fun checkArgs(groupId: String): JSONObject? {
         if (unknown) return null
-        if (group(groupId) == null) return null
-        return obj("groupId" to groupId, "session" to session, "expectedRevision" to revision)
+        val g = group(groupId) ?: return null
+        return obj(
+            "groupId" to groupId,
+            "session" to session,
+            "expectedRevision" to revision,
+            "expectedGroupGeneration" to g.generation,
+        )
     }
 
     companion object {
@@ -1912,7 +1922,9 @@ data class PolicyLiveSnapshot(
                 val g = groupsArray.optJSONObject(i) ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
                 val gSlot = RoutingExplain.strictNonNegativeInt(g, "slot")
                     ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-                if (!seenGroupSlots.add(gSlot)) return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
+                if (gSlot >= groupsArray.length() || !seenGroupSlots.add(gSlot)) {
+                    return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
+                }
                 val groupId = if (g.has("groupId") && !g.isNull("groupId")) {
                     (g.opt("groupId") as? String)?.takeIf(String::isNotEmpty)
                         ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
@@ -1998,7 +2010,7 @@ data class PolicyLiveSnapshot(
                         activeMemberId != null -> parsedMembers.firstOrNull { it.memberId == activeMemberId }
                         else -> null
                     } ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-                    if (chosen.state in setOf("unavailable", "blocked")) {
+                    if (chosen.state != "active") {
                         return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
                     }
                     if (activeMemberId != null && chosen.memberId != null && chosen.memberId != activeMemberId) {
@@ -2256,12 +2268,16 @@ object ConnectionHistoryResolver {
             if (sid.isNotEmpty() && nid.isNotEmpty()) sid to nid else null
         }
         val revLabels = rev?.let(revisionLabels::get)
+        val catalogMatchesRev = rev == null || (catalog.revision > 0L && catalog.revision == rev)
         val groupName = preGroup
-            ?: groupId?.let { gid -> revLabels?.groups?.get(gid) ?: catalog.policyGroups.firstOrNull { it.string("id") == gid }?.string("name")?.takeIf(String::isNotEmpty) }
+            ?: groupId?.let { gid ->
+                revLabels?.groups?.get(gid)
+                    ?: if (catalogMatchesRev) catalog.policyGroups.firstOrNull { it.string("id") == gid }?.string("name")?.takeIf(String::isNotEmpty) else null
+            }
         val serverLabel = preServer
             ?: serverRef?.let { revLabels?.servers?.get(it) }
             ?: (if (groupId != null && memberId != null) revLabels?.members?.get(groupId to memberId) else null)
-            ?: serverRef?.let { PolicyPickerHelper.serverLabel(catalog, it.first, it.second) }
+            ?: if (catalogMatchesRev) serverRef?.let { PolicyPickerHelper.serverLabel(catalog, it.first, it.second) } else null
         val unavailable = preUnavail || (serverLabel == null)
         return HistoricalExitView(groupName = groupName, serverLabel = serverLabel, policyRevision = rev, unavailable = unavailable)
     }

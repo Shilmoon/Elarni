@@ -162,6 +162,7 @@ class Repository(private val app: ElarniApplication) {
     internal data class LivePolicyCheckGuards(
         val session: String,
         val expectedRevision: Long,
+        val expectedGroupGeneration: Long,
     )
     companion object {
         /** The codes a saved catalog that cannot be read fails with. */
@@ -810,13 +811,41 @@ class Repository(private val app: ElarniApplication) {
             return LivePolicySelectionGuards(session, expectedRev, expectedGen)
         }
 
-        /** Requires concurrency guard identifiers for a live VPN `checkPolicyGroup` command. */
+        /** Requires ALL concurrency guard identifiers for a live VPN `checkPolicyGroup` command. */
         internal fun requireLivePolicyCheckGuards(args: JSONObject): LivePolicyCheckGuards {
             val session = (args.opt("session") as? String)?.takeIf { it.isNotEmpty() && it.none(Char::isISOControl) }
                 ?: throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
             val expectedRev = RoutingExplain.strictNonNegativeLong(args, "expectedRevision")
                 ?: throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
-            return LivePolicyCheckGuards(session, expectedRev)
+            val expectedGen = RoutingExplain.strictNonNegativeLong(args, "expectedGroupGeneration")
+                ?: throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
+            return LivePolicyCheckGuards(session, expectedRev, expectedGen)
+        }
+
+        /**
+         * Verifies Android-side `expectedGroupGeneration` (plus session and revision) against the current
+         * live snapshot before invoking native `checkPolicyGroup`, rejecting stale or missing generations.
+         */
+        internal fun verifyLivePolicyCheckGeneration(
+            liveSnapshotRaw: JSONObject?,
+            groupId: String,
+            guards: LivePolicyCheckGuards,
+        ) {
+            val parsed = PolicyLiveSnapshot.parse(
+                raw = liveSnapshotRaw,
+                connected = true,
+                expectPolicySession = true,
+                installedPolicyRevision = guards.expectedRevision,
+                expectedSession = guards.session,
+            )
+            if (parsed == null || parsed.unknown || parsed.stale) {
+                throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
+            }
+            val group = parsed.group(groupId)
+                ?: throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
+            if (group.generation != guards.expectedGroupGeneration) {
+                throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
+            }
         }
 
         /**
@@ -1901,6 +1930,8 @@ class Repository(private val app: ElarniApplication) {
                 val groupId = args.string("groupId").ifEmpty { id }
                 if (groupId.isEmpty()) throw AppFailure("invalid_input")
                 val guards = requireLivePolicyCheckGuards(args)
+                val currentSnap = engine.policyGroupsSnapshot ?: engine.readPolicyGroups()
+                verifyLivePolicyCheckGeneration(currentSnap, groupId, guards)
                 val snap = engine.checkPolicyGroup(groupId, guards.session, guards.expectedRevision)
                 val rev = snap.optLong("revision", 0L)
                 mutable.update { it.copy(
