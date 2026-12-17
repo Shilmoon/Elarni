@@ -1283,6 +1283,7 @@ void main() {
         corePath: '/fake/core',
         domainPath: '/fake/domain',
         coreFailover: false,
+        policyGroupsEnabled: true,
         policyRepairBackoff: const Duration(milliseconds: 60),
         livenessTargets: const [],
         hostLookup: (host) async {
@@ -1850,6 +1851,7 @@ void main() {
         corePath: '/fake/core',
         domainPath: '/fake/domain',
         coreFailover: false,
+        policyGroupsEnabled: true,
         policyRepairBackoff: const Duration(hours: 1),
         livenessTargets: const [],
         hostLookup: (host) async {
@@ -1929,6 +1931,7 @@ void main() {
         corePath: '/fake/core',
         domainPath: '/fake/domain',
         coreFailover: false,
+        policyGroupsEnabled: true,
         policyRepairBackoff: const Duration(hours: 1),
         livenessTargets: const [],
         hostLookup: (host) async {
@@ -2028,6 +2031,7 @@ void main() {
         corePath: '/fake/core',
         domainPath: '/fake/domain',
         coreFailover: false,
+        policyGroupsEnabled: true,
         replyTimeout: const Duration(milliseconds: 120),
         livenessTargets: const [],
         hostLookup: (_) async => [InternetAddress('127.0.0.1')],
@@ -2698,6 +2702,7 @@ void main() {
         corePath: '/fake/core',
         domainPath: '/fake/domain',
         coreFailover: false,
+        policyGroupsEnabled: true,
         clock: () => now,
         policyRepairBackoff: const Duration(milliseconds: 40),
         hostLookup: (host) async {
@@ -2834,6 +2839,7 @@ void main() {
           corePath: '/fake/core',
           domainPath: '/fake/domain',
           coreFailover: false,
+          policyGroupsEnabled: true,
           replyTimeout: const Duration(milliseconds: 120),
           hostLookup: (host) async {
             if (host == 'blocked-r2-f3.invalid') throw const SocketException('NXDOMAIN');
@@ -3222,6 +3228,7 @@ void main() {
         corePath: '/fake/core',
         domainPath: '/fake/domain',
         coreFailover: false,
+        policyGroupsEnabled: true,
         livenessTargets: const [],
         transferTargets: const [],
         hostLookup: (_) async => [InternetAddress('127.0.0.1')],
@@ -3432,6 +3439,7 @@ void main() {
         corePath: '/fake/core',
         domainPath: '/fake/domain',
         coreFailover: false,
+        policyGroupsEnabled: true,
         livenessTargets: const [],
         transferTargets: const [],
         hostLookup: (_) async => [InternetAddress('127.0.0.1')],
@@ -3581,6 +3589,7 @@ void main() {
         corePath: '/fake/core',
         domainPath: '/fake/domain',
         coreFailover: false,
+        policyGroupsEnabled: true,
         livenessTargets: const [],
         transferTargets: const [],
         hostLookup: (_) async => [InternetAddress('127.0.0.1')],

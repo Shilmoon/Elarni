@@ -2597,7 +2597,7 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
             final preGroupId = createdGroup['id']! as String;
             final preRev = prepV2.revision;
             final savedV2 = <CatalogMap>[];
-            final v2Socket = '${temp.path}/private/control-v2-gate';
+            final v2Socket = '${temp.path}/private/c2';
             final disabledV2Proxy = buildProxy(
               copyCatalog(prepV2.data),
               unattended: true,
@@ -2636,7 +2636,7 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
 
             // R2 #2: Even with policyGroupsEnabled: true, structured `call selectPolicyMember`
             // must NOT accept `revision` as a substitute for omitted or null `expectedRevision`.
-            final enabledSocket = '${temp.path}/private/control-v2-enabled';
+            final enabledSocket = '${temp.path}/private/c3';
             final enabledV2Proxy = buildProxy(
               copyCatalog(prepV2.data),
               unattended: true,
