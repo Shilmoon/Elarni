@@ -391,7 +391,8 @@ struct PrivacyNoticeView: View {
         point("tray.full", "Updating a subscription sends its provider the app version, the device’s system and a device ID made for that provider alone. Providers use it to limit devices.")
         point("speedometer", "Connection checks open test pages at Google (gstatic.com) and Cloudflare through your server.")
         point("iphone", "Servers, subscriptions and settings stay on this device.")
-        Link("Privacy policy", destination: Self.policyURL).font(.body.weight(.medium)).accessibilityIdentifier("privacy.policy")
+        Link("Privacy policy", destination: Self.policyURL).font(.body.weight(.medium))
+          .foregroundStyle(appTint(model.preferences.accent)).accessibilityIdentifier("privacy.policy")
       }
       .padding(24).frame(maxWidth: 560, alignment: .leading).frame(maxWidth: .infinity)
     }
