@@ -212,8 +212,11 @@ final class TunnelMethodChannel {
               throw RoutingDomainDecoder.ExplainError.nativeUnavailable
             }
             let headless = arguments["headless"] as? Bool == true
-            if headless {
-              if Self.containsForbiddenHeadlessPaths(arguments) {
+            let hasCatalogID = ["routingOverview", "routingCheck"].contains(call.method) &&
+              ((arguments["id"] != nil && !(arguments["id"] is NSNull)) ||
+               (arguments["profileId"] != nil && !(arguments["profileId"] is NSNull)))
+            if headless || hasCatalogID {
+              if Self.containsForbiddenHeadlessPaths(arguments, method: call.method) {
                 return result(Self.flutterError("policy_invalid"))
               }
               arguments.removeValue(forKey: "headless")
@@ -254,6 +257,14 @@ final class TunnelMethodChannel {
         if call.method == "storageStatus" {
           return result(["code": self.storageFailure.map { $0.code as Any } ?? NSNull(),
                          "resettable": self.storageFailure?.resettable == true])
+        }
+        if let rawArgs = call.arguments as? [String: Any] {
+          let isHeadlessCall = rawArgs["headless"] as? Bool == true
+          if (isHeadlessCall || Self.pathFreeChannelMethods.contains(call.method)),
+             Self.containsForbiddenHeadlessPaths(rawArgs, method: call.method) {
+            let errCode = Self.policyChannelMethods.contains(call.method) ? "policy_invalid" : "invalid_request"
+            return result(Self.flutterError(errCode))
+          }
         }
         let checksRevision = Self.automationMutationMethods.contains(call.method)
         let revision = checksRevision ? self.automationRevision() : nil
@@ -643,15 +654,19 @@ final class TunnelMethodChannel {
                 throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "policyGroupsDisabled"))
               }
               let arguments = try Self.arguments(call)
-              guard let expected = Self.strictUInt64(arguments["expectedRevision"]) else {
-                throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
-              }
+              let expected = try Self.strictRequiredRevision(arguments["expectedRevision"])
+              let isUpdate = call.method == "updatePolicyGroup"
               let group = try Self.decodePolicyGroupMutation(
                 arguments,
-                isUpdate: call.method == "updatePolicyGroup",
+                isUpdate: isUpdate,
                 existingGroups: store.routing.policyGroupsSnapshot()
               )
-              var snapshot = try store.savePolicyGroup(group, expectedRevision: expected)
+              var snapshot = try store.savePolicyGroup(
+                group,
+                expectedRevision: expected,
+                createOnly: !isUpdate,
+                updateOnly: isUpdate
+              )
               let savedGroups = store.routing.policyGroupsSnapshot()
               let encodedGroups = try RoutingDomainDecoder.encodeJSONArray(savedGroups)
               if let saved = savedGroups.first(where: { $0.id == group.id }) {
@@ -667,13 +682,26 @@ final class TunnelMethodChannel {
               }
               let arguments = try Self.arguments(call)
               let rawID = arguments["id"] ?? arguments["groupId"]
-              guard let id = rawID as? String, !id.isEmpty,
-                    let expected = Self.strictUInt64(arguments["expectedRevision"]) else {
+              guard let id = rawID as? String, !id.isEmpty else {
                 throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
+              }
+              let expected = try Self.strictRequiredRevision(arguments["expectedRevision"])
+              let policyResolution: [String: Any]?
+              if let rawRes = arguments["policyResolution"], !(rawRes is NSNull) {
+                guard let map = rawRes as? [String: Any] else {
+                  throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
+                }
+                policyResolution = map
+              } else {
+                policyResolution = nil
               }
               let impact = (try? store.policyImpact(mutation: .deleteGroup(id), perAppTargets: self.settingsStore.current.perAppTargets)) ?? [:]
               do {
-                var snapshot = try store.deletePolicyGroup(id: id, expectedRevision: expected)
+                var snapshot = try store.deletePolicyGroup(
+                  id: id,
+                  expectedRevision: expected,
+                  policyResolution: policyResolution
+                )
                 let encodedGroups = try RoutingDomainDecoder.encodeJSONArray(store.routing.policyGroupsSnapshot())
                 snapshot["revision"] = store.coordinatedRevision
                 snapshot["impact"] = impact
@@ -714,10 +742,10 @@ final class TunnelMethodChannel {
             case "updateRoutingPolicy":
               let arguments = try Self.arguments(call)
               guard let id = (arguments["id"] as? String) ?? (arguments["profileId"] as? String),
-                    !id.isEmpty,
-                    let expected = Self.strictUInt64(arguments["expectedRevision"]) else {
+                    !id.isEmpty else {
                 throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
               }
+              let expected = try Self.strictRequiredRevision(arguments["expectedRevision"])
               let policy: RoutingPolicyDocument?
               if let rawPolicy = arguments["policy"], !(rawPolicy is NSNull) {
                 policy = try RoutingDomainDecoder.decodeJSONObject(RoutingPolicyDocument.self, from: rawPolicy)
@@ -740,28 +768,14 @@ final class TunnelMethodChannel {
               let arguments = try Self.arguments(call)
               let store = try self.subscriptionStore()
               let confirmations = try Self.decodePolicyConfirmations(arguments)
-              let startRevision = store.coordinatedRevision
-              for item in confirmations {
-                guard item.expectedRevision == startRevision else {
-                  throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
-                }
-              }
-              var lastResult: [String: Any] = [:]
-              var outcomes: [Any] = []
-              for var item in confirmations {
-                item.expectedRevision = store.coordinatedRevision
-                let reply = try store.confirmRoutingTarget(item)
-                if let batch = reply["outcomes"] as? [Any] { outcomes.append(contentsOf: batch) }
-                lastResult = reply
-              }
-              lastResult["outcomes"] = outcomes
+              let reply = try store.confirmRoutingTargets(confirmations)
               let repairs = store.routing.policyRepairSummary()
               self.policyRepairStatus.pendingIdentityChanges = repairs.pendingIdentityChanges
               self.policyRepairStatus.unavailableRules = repairs.unavailableRules
               self.policyRepairStatus.blockedGroups = repairs.blockedGroups
               self.policyRepairStatus.emptyGroups = repairs.emptyGroups
               self.policyRepairStatus.pendingCatalogRevision = store.coordinatedRevision
-              result(lastResult)
+              result(reply)
             case "routingPolicyBudget":
               var arguments = try Self.arguments(call)
               arguments["deviceClass"] = SubscriptionStore.hostDeviceClass
@@ -1678,6 +1692,10 @@ final class TunnelMethodChannel {
       : nil
     let activePolicyPlan = connectedSession != nil && (savedPlanPolicyRevision(from: selected) != nil || lastLivePolicySnapshot != nil)
     var normalizedArgs = arguments
+    let isHeadlessSelect = normalizedArgs.removeValue(forKey: "headless") as? Bool == true
+    if isHeadlessSelect {
+      _ = try Self.strictRequiredRevision(normalizedArgs["expectedRevision"], alias: normalizedArgs["revision"])
+    }
     var separateCatalogRevision: UInt64? = nil
     if let rawLiveRev = normalizedArgs.removeValue(forKey: "expectedLiveRevision"), !(rawLiveRev is NSNull) {
       guard let liveRev = Self.strictUInt64(rawLiveRev) else {
@@ -2560,20 +2578,70 @@ final class TunnelMethodChannel {
     return refs
   }
 
-  private static func containsForbiddenHeadlessPaths(_ value: Any, depth: Int = 0) -> Bool {
+  private static let policyChannelMethods: Set<String> = [
+    "policyCapabilities", "policyGroups", "createPolicyGroup", "updatePolicyGroup",
+    "deletePolicyGroup", "selectPolicyMember", "policyGroupStatus", "readPolicyGroups",
+    "checkPolicyGroup", "policyRepairState", "routingPolicy", "updateRoutingPolicy",
+    "validateRoutingPolicy", "routingPolicyImpact", "confirmRoutingTarget",
+    "routingOverview", "routingCheck", "exportRoutingProfile",
+  ]
+
+  private static let pathFreeChannelMethods: Set<String> = [
+    "policyCapabilities", "policyGroups", "createPolicyGroup", "updatePolicyGroup",
+    "deletePolicyGroup", "selectPolicyMember", "policyGroupStatus", "readPolicyGroups",
+    "checkPolicyGroup", "policyRepairState", "routingPolicy", "updateRoutingPolicy",
+    "validateRoutingPolicy", "routingPolicyImpact", "confirmRoutingTarget",
+    "exportRoutingProfile", "routingProfiles", "readConnections",
+  ]
+
+  private static func strictRequiredRevision(_ value: Any?, alias: Any? = nil) throws -> UInt64 {
+    let hasPrimary = value != nil && !(value is NSNull)
+    let hasAlias = alias != nil && !(alias is NSNull)
+    if !hasPrimary && !hasAlias {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
+    }
+    var primaryRev: UInt64? = nil
+    if hasPrimary {
+      guard let parsed = Self.strictUInt64(value) else {
+        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
+      }
+      primaryRev = parsed
+    }
+    var aliasRev: UInt64? = nil
+    if hasAlias {
+      guard let parsed = Self.strictUInt64(alias) else {
+        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
+      }
+      aliasRev = parsed
+    }
+    if let p = primaryRev, let a = aliasRev, p != a {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
+    }
+    return primaryRev ?? aliasRev!
+  }
+
+  private static func containsForbiddenHeadlessPaths(_ value: Any, method: String, depth: Int = 0) -> Bool {
     guard depth <= 16 else { return true }
-    let forbidden: Set<String> = [
-      "files", "sites", "networks", "path", "file", "filePath", "localPath",
+    let alwaysForbidden: Set<String> = [
+      "files", "sites", "networks", "path", "filePath", "localPath",
       "geoipPath", "geositePath", "assetDirectory", "assetsDir",
-      "configPath", "sourcePath", "outputPath", "destination",
+      "configPath", "sourcePath", "outputPath",
     ]
     if let dict = value as? [String: Any] {
       for (k, v) in dict {
-        if forbidden.contains(k) { return true }
-        if containsForbiddenHeadlessPaths(v, depth: depth + 1) { return true }
+        if alwaysForbidden.contains(k) { return true }
+        if k == "file" {
+          let allowedGeoFile = depth == 0 && method == "refreshRoutingGeofiles" &&
+            ((v is NSNull) || (v as? String).map({ $0 == "geosite" || $0 == "geoip" }) == true)
+          if !allowedGeoFile { return true }
+        }
+        if k == "destination" {
+          if !(depth == 0 && method == "exportRecording") { return true }
+        }
+        if containsForbiddenHeadlessPaths(v, method: method, depth: depth + 1) { return true }
       }
     } else if let arr = value as? [Any] {
-      for item in arr where containsForbiddenHeadlessPaths(item, depth: depth + 1) {
+      for item in arr where containsForbiddenHeadlessPaths(item, method: method, depth: depth + 1) {
         return true
       }
     }
@@ -2706,28 +2774,66 @@ final class TunnelMethodChannel {
     isUpdate: Bool,
     existingGroups: [PolicyGroup]
   ) throws -> PolicyGroup {
+    func freshGroupID() -> String {
+      let taken = Set(existingGroups.map(\.id))
+      var candidate = UUID().uuidString.lowercased()
+      while taken.contains(candidate) {
+        candidate = UUID().uuidString.lowercased()
+      }
+      return candidate
+    }
+
     if let rawGroup = arguments["group"] as? [String: Any] {
       var normalized = rawGroup
-      if let topID = (arguments["id"] as? String) ?? (arguments["groupId"] as? String) {
-        if let innerID = normalized["id"] as? String, innerID != topID {
+      if !isUpdate {
+        // Never allow caller-supplied group IDs to overwrite an existing group on creation.
+        normalized["id"] = freshGroupID()
+        if let rawMembers = normalized["members"] as? [[String: Any]] {
+          let fixedMembers = normalizePolicyMembers(rawMembers)
+          normalized["members"] = fixedMembers
+          if (normalized["strategy"] as? String ?? "select") == "select",
+             normalized["selectedMemberId"] == nil,
+             let firstID = fixedMembers.first?["id"] as? String {
+            normalized["selectedMemberId"] = firstID
+          }
+        }
+        return try RoutingDomainDecoder.decodeJSONObject(PolicyGroup.self, from: normalized)
+      }
+      let topID = (arguments["id"] as? String) ?? (arguments["groupId"] as? String)
+      let innerID = normalized["id"] as? String
+      if let topID, let innerID, topID != innerID {
+        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
+      }
+      guard let targetID = topID ?? innerID, !targetID.isEmpty else {
+        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
+      }
+      guard let current = existingGroups.first(where: { $0.id == targetID }) else {
+        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_reference_missing"))
+      }
+      var merged = try RoutingDomainDecoder.encodeJSONObject(current)
+      merged["id"] = targetID
+      if let name = normalized["name"] { merged["name"] = name }
+      if let strategy = normalized["strategy"] { merged["strategy"] = strategy }
+      if let rawMembers = normalized["members"] {
+        guard let list = rawMembers as? [[String: Any]] else {
           throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
         }
-        normalized["id"] = topID
+        merged["members"] = normalizePolicyMembers(list)
       }
-      if !isUpdate && (normalized["id"] == nil || (normalized["id"] as? String)?.isEmpty == true) {
-        normalized["id"] = UUID().uuidString.lowercased()
-      }
-      if let rawMembers = normalized["members"] as? [[String: Any]] {
-        let fixedMembers = normalizePolicyMembers(rawMembers)
-        normalized["members"] = fixedMembers
-        if !isUpdate,
-           (normalized["strategy"] as? String ?? "select") == "select",
-           normalized["selectedMemberId"] == nil,
-           let firstID = fixedMembers.first?["id"] as? String {
-          normalized["selectedMemberId"] = firstID
+      if arguments["clearSelectedMember"] as? Bool == true || normalized["clearSelectedMember"] as? Bool == true {
+        merged.removeValue(forKey: "selectedMemberId")
+      } else if let selected = normalized["selectedMemberId"] {
+        if selected is NSNull {
+          merged.removeValue(forKey: "selectedMemberId")
+        } else {
+          merged["selectedMemberId"] = selected
         }
       }
-      return try RoutingDomainDecoder.decodeJSONObject(PolicyGroup.self, from: normalized)
+      if let blocked = normalized["blockedReason"] {
+        if blocked is NSNull { merged.removeValue(forKey: "blockedReason") }
+        else { merged["blockedReason"] = blocked }
+      }
+      return try RoutingDomainDecoder.decodeJSONObject(PolicyGroup.self, from: merged)
     }
     if !isUpdate {
       guard let name = arguments["name"] as? String, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -2735,7 +2841,7 @@ final class TunnelMethodChannel {
         throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
       }
       let strategy = arguments["strategy"] as? String ?? "select"
-      let id = (arguments["id"] as? String).flatMap({ $0.isEmpty ? nil : $0 }) ?? UUID().uuidString.lowercased()
+      let id = freshGroupID()
       let members = normalizePolicyMembers(rawMembers)
       var raw: [String: Any] = [
         "id": id,
@@ -2804,9 +2910,13 @@ final class TunnelMethodChannel {
     }
     var result: [PolicyIdentityConfirmation] = []
     for raw in rawItems {
+      guard let map = raw as? [String: Any] else {
+        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
+      }
+      _ = try strictRequiredRevision(map["expectedRevision"])
       let decoded: PolicyIdentityConfirmation
       do {
-        decoded = try RoutingDomainDecoder.decodeJSONObject(PolicyIdentityConfirmation.self, from: raw)
+        decoded = try RoutingDomainDecoder.decodeJSONObject(PolicyIdentityConfirmation.self, from: map)
       } catch {
         throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
       }
@@ -2897,51 +3007,8 @@ final class TunnelMethodChannel {
     perAppTargets: [String: String]
   ) throws -> [String: Any] {
     if let list = arguments["mutations"] as? [Any] {
-      guard !list.isEmpty else {
-        return [
-          "policyVersion": 1,
-          "revision": store.coordinatedRevision,
-          "hasImpact": false,
-          "requiresResolution": false,
-          "affectedProfiles": [Any](),
-          "affectedGroups": [Any](),
-          "affectedPerApp": [Any](),
-          "affectedAssignments": [Any](),
-        ]
-      }
-      if list.count == 1 {
-        let m = try parsePolicyMutation(list[0])
-        return try store.policyImpact(mutation: m, perAppTargets: perAppTargets)
-      }
-      var hasImpact = false
-      var requiresResolution = false
-      var blockingError: String? = nil
-      var profiles: [Any] = []
-      var groups: [Any] = []
-      var perApp: [Any] = []
-      var assignments: [Any] = []
-      for raw in list {
-        let step = try store.policyImpact(mutation: try parsePolicyMutation(raw), perAppTargets: perAppTargets)
-        if step["hasImpact"] as? Bool == true { hasImpact = true }
-        if step["requiresResolution"] as? Bool == true { requiresResolution = true }
-        if blockingError == nil, let err = step["blockingError"] as? String, !err.isEmpty { blockingError = err }
-        profiles.append(contentsOf: step["affectedProfiles"] as? [Any] ?? [])
-        groups.append(contentsOf: step["affectedGroups"] as? [Any] ?? [])
-        perApp.append(contentsOf: step["affectedPerApp"] as? [Any] ?? [])
-        assignments.append(contentsOf: step["affectedAssignments"] as? [Any] ?? [])
-      }
-      var out: [String: Any] = [
-        "policyVersion": 1,
-        "revision": store.coordinatedRevision,
-        "hasImpact": hasImpact,
-        "requiresResolution": requiresResolution,
-        "affectedProfiles": profiles,
-        "affectedGroups": groups,
-        "affectedPerApp": perApp,
-        "affectedAssignments": assignments,
-      ]
-      if let blockingError { out["blockingError"] = blockingError }
-      return out
+      let parsed = try list.map { try parsePolicyMutation($0) }
+      return try store.policyBatchImpact(mutations: parsed, perAppTargets: perAppTargets)
     }
     if let rawMutation = arguments["mutation"] {
       return try store.policyImpact(mutation: try parsePolicyMutation(rawMutation), perAppTargets: perAppTargets)

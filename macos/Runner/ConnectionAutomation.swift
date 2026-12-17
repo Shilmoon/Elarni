@@ -1195,6 +1195,7 @@ struct PolicyRevisionHistory: Sendable {
         if let gSlot = PolicyLiveSnapshot.strictInt(rawGroupSlot),
            let group = mapping.groupsBySlot[gSlot] {
           row["policyGroupId"] = group.groupID
+          row["policyGroupLabel"] = group.name
           row["policyGroupName"] = group.name
           if let rawMemberSlot = entry["policyMemberSlot"], !(rawMemberSlot is NSNull) {
             if let mSlot = PolicyLiveSnapshot.strictInt(rawMemberSlot),

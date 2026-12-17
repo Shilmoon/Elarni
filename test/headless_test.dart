@@ -9,7 +9,11 @@ import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/domain_ffi.dart';
 import 'package:elarni/headless.dart';
 import 'package:elarni/tunnel_channel.dart'
-    show LivePolicyGroupsSnapshot, NativeTunnelControl, recordingBuild;
+    show
+        LivePolicyGroupsSnapshot,
+        NativeTunnelControl,
+        RecentConnection,
+        recordingBuild;
 import 'package:elarni/windows_private_directory.dart';
 
 void main() {
@@ -79,15 +83,25 @@ void main() {
           'name': 'Office',
           'strategy': 'select',
           'members': const <Object?>[],
+          'expectedRevision': 1,
         },
-        'updatePolicyGroup' => {'id': 'g1', 'name': 'Office 2'},
-        'deletePolicyGroup' => {'id': 'g1'},
-        'selectPolicyMember' => {'id': 'g1', 'memberId': 'm1'},
+        'updatePolicyGroup' => {
+          'id': 'g1',
+          'name': 'Office 2',
+          'expectedRevision': 1,
+        },
+        'deletePolicyGroup' => {'id': 'g1', 'expectedRevision': 1},
+        'selectPolicyMember' => {
+          'id': 'g1',
+          'memberId': 'm1',
+          'expectedRevision': 1,
+        },
         'checkPolicyGroup' => {'id': 'g1'},
         'routingPolicy' => {'id': 'p1'},
         'updateRoutingPolicy' => {
           'id': 'p1',
           'policy': {'version': 1, 'rules': const <Object?>[]},
+          'expectedRevision': 1,
         },
         'validateRoutingPolicy' => {'id': 'p1'},
         'routingPolicyImpact' => {'id': 'p1'},
@@ -179,8 +193,28 @@ void main() {
           code: 'invalid_request',
         ),
         (
+          method: 'routingProfiles',
+          args: {'files': {'sites': '/etc/passwd'}},
+          code: 'invalid_request',
+        ),
+        (
+          method: 'routingPolicy',
+          args: {'id': 'p1', 'options': {'destination': '/tmp/escape.zip'}},
+          code: 'policy_invalid',
+        ),
+        (
+          method: 'subscriptions',
+          args: {'nested': {'files': {'sites': '/etc/passwd'}}},
+          code: 'invalid_request',
+        ),
+        (
           method: 'refreshRoutingGeofiles',
           args: {'file': '/etc/passwd'},
+          code: 'invalid_request',
+        ),
+        (
+          method: 'refreshRoutingGeofiles',
+          args: {'nested': {'file': 'geosite'}},
           code: 'invalid_request',
         ),
         (
@@ -199,6 +233,34 @@ void main() {
           code: 'policy_invalid',
         ),
         (
+          method: 'createPolicyGroup',
+          args: {'name': 'NoRev', 'strategy': 'select', 'members': const <Object?>[]},
+          code: 'policy_revision_conflict',
+        ),
+        (
+          method: 'updatePolicyGroup',
+          args: {'id': 'g1', 'name': 'NoRev'},
+          code: 'policy_revision_conflict',
+        ),
+        (
+          method: 'deletePolicyGroup',
+          args: {'id': 'g1'},
+          code: 'policy_revision_conflict',
+        ),
+        (
+          method: 'selectPolicyMember',
+          args: {'id': 'g1', 'memberId': 'm1'},
+          code: 'policy_revision_conflict',
+        ),
+        (
+          method: 'updateRoutingPolicy',
+          args: {
+            'id': 'p1',
+            'policy': {'version': 1, 'rules': const <Object?>[]},
+          },
+          code: 'policy_revision_conflict',
+        ),
+        (
           method: 'confirmRoutingTarget',
           args: {
             'locator': {'kind': 'groupMember', 'groupId': 'g1', 'memberId': 'm1'},
@@ -206,7 +268,7 @@ void main() {
             'candidateIdentityDigest': 'a' * 64,
             'decision': {'kind': 'acceptCandidate'},
           },
-          code: 'policy_invalid',
+          code: 'policy_revision_conflict',
         ),
       ]) {
         await expectLater(
@@ -1487,7 +1549,8 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
           ),
         );
 
-        // connections returns dispatch-time policy labels.
+        // connections returns dispatch-time policy labels and RecentConnection decodes
+        // both canonical policyGroupLabel and macOS policyGroupName consistently.
         final connections = await control.request({
           'command': 'connections',
           'arguments': {'after': 0},
@@ -1500,6 +1563,121 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
           catalogList(connections['connections']).single['policyRevision'],
           12,
         );
+        final fromCanonical = RecentConnection.fromMap({
+          'key': 1,
+          'seq': 1,
+          'time': 1000,
+          'host': 'office.example.invalid',
+          'target': 'proxy',
+          'policyRevision': 12,
+          'policyGroupLabel': 'Auto',
+          'policyMemberLabel': 'Server A',
+        });
+        final fromMacAlias = RecentConnection.fromMap({
+          'key': 2,
+          'seq': 2,
+          'time': 1000,
+          'host': 'office.example.invalid',
+          'target': 'proxy',
+          'policyRevision': 12,
+          'policyGroupName': 'Auto',
+          'policyMemberLabel': 'Server A',
+        });
+        expect(fromCanonical?.policyGroupLabel, 'Auto');
+        expect(fromMacAlias?.policyGroupLabel, 'Auto');
+        expect(fromCanonical?.policyMemberLabel, 'Server A');
+      },
+    );
+
+    test(
+      'attachHeadlessDaemonNotices emits startup and transition repair notices across Linux, Windows, and macOS daemon paths',
+      () async {
+        // 1. Windows/Desktop path (DesktopProxy-style control + request).
+        void Function(String?)? desktopListener;
+        var desktopState = <String, Object?>{
+          'state': 'connected',
+          'usingPreviousConfig': true,
+          'runningSnapshotDiverged': true,
+          'policyRepairCount': 1,
+        };
+        final desktopLines = <String>[];
+        final desktopControl = NativeTunnelControl(
+          importListener: (listener) => desktopListener = listener,
+        );
+        await attachHeadlessDaemonNotices(
+          desktopControl,
+          (method, _) async =>
+              method == 'state' ? desktopState : throw StateError(method),
+          desktopLines.add,
+        );
+        expect(desktopLines, [
+          'notice: using_previous_config',
+          'notice: policy_repair_pending',
+        ]);
+        desktopState = {
+          'state': 'connected',
+          'usingPreviousConfig': true,
+          'policyRepairCount': 2,
+        };
+        desktopListener!('policy_identity_changed');
+        await Future<void>.delayed(Duration.zero);
+        expect(desktopLines, [
+          'notice: using_previous_config',
+          'notice: policy_repair_pending',
+          'notice: policy_identity_changed',
+          'notice: policy_repair_pending',
+        ]);
+
+        // 2. macOS path (MethodChannel('com.elarni/tunnel') via NativeTunnelControl).
+        const channel = MethodChannel('com.elarni/tunnel');
+        var macState = <String, Object?>{
+          'state': 'connected',
+          'usingPreviousConfig': true,
+          'runningSnapshotDiverged': true,
+          'policyRepairCount': 1,
+        };
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          if (call.method == 'state') return macState;
+          return <String, Object?>{};
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        final macLines = <String>[];
+        final macControl = NativeTunnelControl();
+        await attachHeadlessDaemonNotices(
+          macControl,
+          (method, args) async =>
+              await channel.invokeMapMethod<String, Object?>(method, args) ??
+              const {},
+          macLines.add,
+        );
+        expect(macLines, [
+          'notice: using_previous_config',
+          'notice: policy_repair_pending',
+        ]);
+        macState = {
+          'state': 'failed',
+          'usingPreviousConfig': true,
+          'policyRepairCount': 2,
+        };
+        await messenger.handlePlatformMessage(
+          channel.name,
+          const StandardMethodCodec().encodeMethodCall(
+            const MethodCall('subscriptionsChanged', {
+              'error': 'policy_identity_changed',
+            }),
+          ),
+          (_) {},
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(macLines, [
+          'notice: using_previous_config',
+          'notice: policy_repair_pending',
+          'notice: policy_identity_changed',
+          'state: failed',
+          'notice: policy_repair_pending',
+        ]);
       },
     );
 
@@ -1729,19 +1907,23 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
         DesktopProxy buildProxy(
           CatalogMap initialCatalog, {
           bool unattended = true,
+          bool? policyGroupsEnabled,
           List<String>? coreMethods,
+          void Function(CatalogMap)? onSaveCatalog,
         }) {
           CatalogMap stored = {'version': 1, 'committed': initialCatalog};
           return DesktopProxy(
             corePath: 'unused-core',
             domainPath: resolveDomainLibPath(),
             unattended: unattended,
+            policyGroupsEnabled: policyGroupsEnabled,
             catalogIO: (method, payload) async {
               if (method == 'loadCatalog') {
                 return {'catalog': stored, 'revision': 'rev-1'};
               }
               if (method == 'saveCatalog') {
                 stored = catalogMap(payload['catalog']);
+                onSaveCatalog?.call(copyCatalog(stored));
                 return {'revision': 'rev-2'};
               }
               return const {};
@@ -1799,7 +1981,11 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
             final temp = await Directory.systemTemp.createTemp('rv-pr35e-e2e-');
             addTearDown(() => temp.delete(recursive: true));
             final socketPath = '${temp.path}/private/control';
-            final proxy = buildProxy(baseCatalog(), unattended: false);
+            final proxy = buildProxy(
+              baseCatalog(),
+              unattended: false,
+              policyGroupsEnabled: true,
+            );
             addTearDown(proxy.dispose);
             final server = await HeadlessServer.bind(
               socketPath,
@@ -1851,6 +2037,32 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
               'name': 'GUI Renamed',
               'expectedRevision': revAfterCreate,
             });
+            // Direct `call updatePolicyGroup` without expectedRevision MUST fail closed
+            // and never overwrite the concurrent GUI edit.
+            final missingRevCall = await runCli(
+              dart,
+              socketPath,
+              ['call', 'updatePolicyGroup', '-'],
+              stdinJson: jsonEncode({
+                'id': groupId,
+                'name': 'CLI Omitted Rev Overwrite',
+              }),
+            );
+            expect(missingRevCall.code, 1);
+            expect(missingRevCall.body, {
+              'success': false,
+              'error': 'policy_revision_conflict',
+            });
+            final stillGuiName = await runCli(dart, socketPath, [
+              'groups',
+              'show',
+              groupId,
+            ]);
+            expect(
+              catalogMap(catalogMap(stillGuiName.body['data'])['group'])['name'],
+              'GUI Renamed',
+            );
+
             final raced = await runCli(
               dart,
               socketPath,
@@ -1973,7 +2185,7 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
               'r-office',
             );
 
-            // Arbitrary local path rejected over CLI RPC.
+            // Arbitrary local paths rejected over CLI RPC (both policy and non-policy methods).
             final badPath = await runCli(
               dart,
               socketPath,
@@ -1986,6 +2198,27 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
             );
             expect(badPath.code, 1);
             expect(badPath.body['error'], 'policy_invalid');
+
+            final badProfilesPath = await runCli(
+              dart,
+              socketPath,
+              ['call', 'routingProfiles', '-'],
+              stdinJson: jsonEncode({'files': {'sites': '/etc/passwd'}}),
+            );
+            expect(badProfilesPath.code, 1);
+            expect(badProfilesPath.body['error'], 'invalid_request');
+
+            final badNestedDest = await runCli(
+              dart,
+              socketPath,
+              ['call', 'routingPolicy', '-'],
+              stdinJson: jsonEncode({
+                'id': 'r1',
+                'options': {'destination': '/tmp/escape.zip'},
+              }),
+            );
+            expect(badNestedDest.code, 1);
+            expect(badNestedDest.body['error'], 'policy_invalid');
 
             // Profile impact and mutation impact via stdin.
             final profImpact = await runCli(dart, socketPath, [
@@ -2277,6 +2510,73 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
               catalogMap(blockedStatus.body['data'])['state'],
               isNot('connected'),
             );
+          },
+        );
+
+        test(
+          'release-gated default unattended DesktopProxy rejects groups create and leaves v1 catalog untouched',
+          timeout: const Timeout(Duration(minutes: 2)),
+          () async {
+            final v1Catalog = <String, Object?>{
+              'version': 1,
+              'installationID': 'c' * 64,
+              'selectedNodeId': 'n1',
+              'settings': const <String, Object?>{},
+              'sessionLimitsMigrated': true,
+              'subscriptions': [
+                {
+                  'id': 's1',
+                  'name': 'Local',
+                  'isLocal': true,
+                  'nodes': [
+                    vlessNode('n1', 'Primary', host: '198.51.100.10'),
+                    vlessNode('nA', 'Server A', host: '198.51.100.11'),
+                  ],
+                },
+              ],
+              'profiles': const <Object?>[],
+              'assignments': const <String, Object?>{},
+            };
+            final saved = <CatalogMap>[];
+            final temp = await Directory.systemTemp.createTemp('rv-pr35e-gate-');
+            addTearDown(() => temp.delete(recursive: true));
+            final socketPath = '${temp.path}/private/control';
+            // Default policyGroupsEnabled (omitted -> hostPolicyGroupsReleaseEnabled == false).
+            final proxy = buildProxy(
+              copyCatalog(v1Catalog),
+              unattended: true,
+              onSaveCatalog: saved.add,
+            );
+            addTearDown(proxy.dispose);
+            final server = await HeadlessServer.bind(
+              socketPath,
+              HeadlessControl(proxy.request, unattended: true).request,
+            );
+            addTearDown(server.close);
+            final dart = dartExecutable();
+
+            final denied = await runCli(
+              dart,
+              socketPath,
+              ['groups', 'create', '-'],
+              stdinJson: jsonEncode({
+                'name': 'Blocked By Release Gate',
+                'strategy': 'select',
+                'members': [
+                  {'id': 'mA', 'server': {'subscriptionId': 's1', 'nodeId': 'nA'}},
+                ],
+              }),
+            );
+            expect(denied.code, 1);
+            expect(denied.body, {
+              'success': false,
+              'error': 'policy_runtime_unsupported',
+            });
+            // v1 catalog MUST remain completely untouched and never lazily migrated to v2.
+            expect(saved, isEmpty);
+            final listed = await runCli(dart, socketPath, ['groups', 'list']);
+            expect(listed.code, 0);
+            expect(catalogMap(listed.body['data'])['groups'], isEmpty);
           },
         );
       },

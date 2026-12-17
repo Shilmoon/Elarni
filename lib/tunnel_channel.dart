@@ -1806,7 +1806,8 @@ final class RecentConnection {
       policyRuleSlot: nonNegativeInt('policyRuleSlot'),
       policyGroupGeneration: nonNegativeInt('policyGroupGeneration'),
       policyRouteGeneration: nonNegativeInt('policyRouteGeneration'),
-      policyGroupLabel: optText('policyGroupLabel'),
+      policyGroupLabel:
+          optText('policyGroupLabel') ?? optText('policyGroupName'),
       policyMemberLabel: optText('policyMemberLabel'),
       policyServerLabel: optText('policyServerLabel'),
     );

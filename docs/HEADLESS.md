@@ -83,18 +83,31 @@ operations:
 
 - Mutating shortcuts (`groups create`, `groups update`, `groups delete`,
   `groups select`, `routing update-policy`) carry an `expectedRevision`
-  (supplied in the JSON input or resolved from a fresh catalog read). Racing
-  against a concurrent GUI edit fails closed with `policy_revision_conflict`
-  (exit 1).
+  (supplied in the JSON input or resolved from a fresh catalog read). Direct
+  `call` mutations (`createPolicyGroup`, `updatePolicyGroup`,
+  `deletePolicyGroup`, `selectPolicyMember`, `updateRoutingPolicy`,
+  `confirmRoutingTarget`) require an explicit non-negative integer
+  `expectedRevision` and fail closed with `policy_revision_conflict` (exit 1)
+  when omitted or racing against a concurrent GUI edit.
+- Policy group mutations (`createPolicyGroup`, `updatePolicyGroup`,
+  `deletePolicyGroup`) remain gated behind the host release capability
+  (`policyGroupsEnabled` in `policyCapabilities`) and fail closed with
+  `policy_runtime_unsupported` without migrating a v1 catalog when disabled.
+- Arbitrary local path keys (`path`, `filePath`, `localPath`, `geoipPath`,
+  `geositePath`, `assetDirectory`, `assetsDir`, `configPath`, `sourcePath`,
+  `outputPath`, `files`, `sites`, `networks`, nested `file`, and `destination`
+  outside top-level `exportRecording`) are rejected recursively across all
+  headless RPCs.
 - Deleting an in-use group (`groups delete <id>`) or referenced server without
   an explicit `policyResolution` fails closed with `policy_group_in_use` (or
   `policy_reference_missing`) and returns the structured dependency preview in
   `impact`.
-- Confirming a changed server identity (`routing confirm-target <file|->`)
+- Confirming changed server identities (`routing confirm-target <file|->`)
   binds `locator`, `candidateServer`, `candidateIdentityDigest`,
   `expectedRevision`, and `decision` (`acceptCandidate`, `replaceWith`, or
-  `block`). Stale confirmations are never auto-rebased and fail closed with
-  `policy_revision_conflict`.
+  `block`). Multi-item batches validate and commit atomically against one
+  revision; stale confirmations and duplicate locators fail closed without
+  partial persistence.
 - `groups select <groupId> <memberId>` forwards live concurrency guards
   (`session`, `expectedRevision`, `expectedLiveRevision`,
   `expectedGroupGeneration`, `requestId`) when the group is active in a running
@@ -159,7 +172,7 @@ your user. Nothing listens on the network.
 | `routingProfiles` | None, or optional `id` to inspect a single routing profile. |
 | `inboundCredentials` | None; returns the saved SOCKS/HTTP `username` and `password`, or `{}` |
 | `readLogs` | Optional `after`, the last `seq` you read; returns the log `level` and the `entries` after it, each with its `seq`. Linux and Windows keep the last 1000 lines and return the newest `seq` as `last`. |
-| `readConnections` | Optional `epoch`, `after`; returns recent routed connections with dispatch-time `policyRevision` ownership labels. |
+| `readConnections` | Optional `epoch`, `after`; returns recent routed connections with immutable dispatch-time ownership fields (`policyRevision`, `policyGroupLabel`, `policyMemberLabel`, `policyRuleLabel`, `policyServerLabel`, `policyLabelUnavailable`, plus `policyGroupName` on macOS). |
 | `connect`, `disconnect`, `repairTunnel` | None |
 | `systemInfo`, `routeTable` | None |
 | `setLaunchAtLogin` | `enabled` (boolean); controls desktop login registration. Optional `hidden` (boolean) starts the app at login with only its tray icon (its menu bar item on macOS); without it the current choice stays. Returns what `systemInfo` does: `launchAtLoginStatus` and `launchHidden`. Not exposed by the Linux standalone service: manage it with systemd. |
@@ -184,12 +197,12 @@ your user. Nothing listens on the network.
 | `assignRoutingProfile` | `subscriptionId`, `profileId` (null removes the assignment) |
 | `refreshRoutingGeofiles` | `id`, optional `file` (`geosite` or `geoip`) |
 | `refreshManagedLists` | `id`, optional `sourceId` |
-| `policyCapabilities` | None; reports negotiated manifest, selection, reload, DNS, and import capability versions. |
+| `policyCapabilities` | None; reports negotiated manifest, selection, reload, DNS, import capability versions, and `policyGroupsEnabled`. |
 | `policyGroups` | None (list all groups with `revision`), or optional `id` (single group; fails with `policy_reference_missing` if absent). |
-| `createPolicyGroup` | `name`, `strategy` (`select`, `fallback`, `url-test`), `members`, optional `selectedMemberId`, `expectedRevision` (or nested `group`). |
-| `updatePolicyGroup` | `id`, optional `name`, `strategy`, `members`, `selectedMemberId`, `clearSelectedMember`, `expectedRevision` (or nested `group`). |
-| `deletePolicyGroup` | `id`, optional `expectedRevision`, `policyResolution`; fails with `policy_group_in_use` and `impact` when referenced. |
-| `selectPolicyMember` | `id`, `memberId`, optional `expectedRevision`, `expectedLiveRevision`, `session`, `expectedGroupGeneration`, `requestId`. |
+| `createPolicyGroup` | `expectedRevision` (required), `name`, `strategy` (`select`, `fallback`, `url-test`), `members`, optional `selectedMemberId` (or nested `group`); always generates a fresh unique group ID. |
+| `updatePolicyGroup` | `expectedRevision` (required), `id`, optional `name`, `strategy`, `members`, `selectedMemberId`, `clearSelectedMember` (or nested `group`); fails with `policy_reference_missing` if `id` does not exist. |
+| `deletePolicyGroup` | `expectedRevision` (required), `id`, optional `policyResolution` (`block`, `repair`, or `replaceWith`); fails with `policy_group_in_use` and `impact` when referenced without resolution. |
+| `selectPolicyMember` | `expectedRevision` (required), `id`, `memberId`, optional `expectedLiveRevision`, `session`, `expectedGroupGeneration`, `requestId`. |
 | `policyGroupStatus` | None; returns live session group status (`active`, `unknown`, `stale`, `usingPreviousConfig`, `runningSnapshotDiverged`, `groups`). |
 | `checkPolicyGroup` | `id`, `session`, `expectedRevision`, `expectedGroupGeneration`; triggers a coalesced check on an automatic group. Rejects `url`, `target`, and any extra keys. |
 | `policyRepairState` | None; reports pending identity confirmations, unavailable rules, blocked groups, `usingPreviousConfig`, and `runningSnapshotDiverged`. |

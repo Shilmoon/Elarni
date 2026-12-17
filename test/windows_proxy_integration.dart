@@ -560,6 +560,7 @@ void main() {
       corePath: corePath,
       coreFailover: coreFailover,
       domainPath: domainPath,
+      policyGroupsEnabled: true,
       catalogIO: storage,
       replyTimeout: replyTimeout,
       helperExitGrace: helperExitGrace,

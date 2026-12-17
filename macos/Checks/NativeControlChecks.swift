@@ -7035,12 +7035,15 @@ struct NativeControlChecks {
         let conns = try await messenger.call("readConnections", arguments: ["epoch": 0, "after": 0])
         let entries = conns["connections"] as? [[String: Any]] ?? []
         guard entries.count == 3,
+              entries[0]["policyGroupLabel"] as? String == "G1 Manual",
               entries[0]["policyGroupName"] as? String == "G1 Manual",
               entries[0]["policyMemberLabel"] as? String == "ExitB",
               entries[0]["policyRuleId"] as? String == "rule-g1",
+              entries[1]["policyGroupLabel"] as? String == "G2 Auto",
               entries[1]["policyGroupName"] as? String == "G2 Auto",
               entries[1]["policyRuleId"] as? String == "rule-g2",
               entries[2]["policyLabelUnavailable"] as? Bool == true,
+              entries[2]["policyGroupLabel"] == nil,
               entries[2]["policyGroupName"] == nil else {
           throw Failure(message: "readConnections did not preserve immutable dispatch-time manifest group rule slots: \(entries)")
         }
@@ -7596,7 +7599,244 @@ struct NativeControlChecks {
         throw Failure(message: "stale confirmRoutingTarget gave \(messenger.lastError?.code ?? "nil")")
       }
     }
-    print("PASS macOS PR 35E channel parity: groups CRUD/show/impact, validate, catalog explain/path guard, safe export, and live/confirm guards")
+
+    // 7. Finding 2: Omitted/null expectedRevision rejected with policy_revision_conflict on policy mutations.
+    for (method, badArgs) in [
+      ("createPolicyGroup", ["name": "NoRev", "strategy": "select", "members": [["id": "m1", "server": ["subscriptionId": subID, "nodeId": nodeA]]]]),
+      ("updatePolicyGroup", ["id": groupID, "name": "NoRev"]),
+      ("deletePolicyGroup", ["id": groupID]),
+      ("updateRoutingPolicy", ["id": profileID, "policy": ["version": 1, "rules": [["kind": "builtin", "action": "block"], ["kind": "builtin", "action": "proxy"], ["kind": "builtin", "action": "direct"]]]]),
+      ("selectPolicyMember", ["id": groupID, "memberId": "m-a", "headless": true]),
+      ("confirmRoutingTarget", ["locator": ["kind": "groupMember", "groupId": groupID, "memberId": "m-a"], "candidateServer": ["subscriptionId": subID, "nodeId": nodeA], "candidateIdentityDigest": String(repeating: "a", count: 64), "decision": ["kind": "acceptCandidate"]]),
+    ] as [(String, [String: Any])] {
+      do {
+        _ = try await messenger.call(method, arguments: badArgs)
+        throw Failure(message: "\(method) accepted omitted expectedRevision")
+      } catch {
+        guard messenger.lastError?.code == "policy_revision_conflict" else {
+          throw Failure(message: "\(method) without expectedRevision gave \(messenger.lastError?.code ?? "nil")")
+        }
+      }
+    }
+
+    // 8. Finding 3: Flat & nested createPolicyGroup never overwrite an existing ID; flat & nested updatePolicyGroup reject missing IDs.
+    let dupFlat = try await messenger.call("createPolicyGroup", arguments: [
+      "id": groupID,
+      "name": "Duplicate Flat",
+      "strategy": "select",
+      "members": [["id": "m-dup", "server": ["subscriptionId": subID, "nodeId": nodeA]]],
+      "expectedRevision": store.coordinatedRevision,
+    ])
+    guard let dupFlatID = (dupFlat["group"] as? [String: Any])?["id"] as? String,
+          dupFlatID != groupID else {
+      throw Failure(message: "flat createPolicyGroup overwrote existing group ID: \(dupFlat)")
+    }
+    let dupNested = try await messenger.call("createPolicyGroup", arguments: [
+      "expectedRevision": store.coordinatedRevision,
+      "group": [
+        "id": groupID,
+        "name": "Duplicate Nested",
+        "strategy": "fallback",
+        "members": [
+          ["id": "fb-a", "server": ["subscriptionId": subID, "nodeId": nodeA]],
+          ["id": "fb-b", "server": ["subscriptionId": subID, "nodeId": nodeB]],
+        ],
+      ],
+    ])
+    guard let fbGroupID = (dupNested["group"] as? [String: Any])?["id"] as? String,
+          fbGroupID != groupID else {
+      throw Failure(message: "nested createPolicyGroup overwrote existing group ID: \(dupNested)")
+    }
+    let originalStillIntact = try await messenger.call("policyGroups", arguments: ["id": groupID])
+    guard (originalStillIntact["group"] as? [String: Any])?["name"] as? String == "Office HQ" else {
+      throw Failure(message: "existing group was modified by duplicate-ID create: \(originalStillIntact)")
+    }
+    for (label, missingArgs) in [
+      ("flat", ["id": "nonexistent-group", "name": "Ghost", "expectedRevision": store.coordinatedRevision] as [String: Any]),
+      ("nested", ["expectedRevision": store.coordinatedRevision, "group": ["id": "nonexistent-group", "name": "Ghost", "strategy": "select", "members": [["id": "m1", "server": ["subscriptionId": subID, "nodeId": nodeA]]], "selectedMemberId": "m1"]] as [String: Any]),
+    ] {
+      let countBefore = store.routing.policyGroupsSnapshot().count
+      do {
+        _ = try await messenger.call("updatePolicyGroup", arguments: missingArgs)
+        throw Failure(message: "\(label) updatePolicyGroup created a missing group")
+      } catch {
+        guard messenger.lastError?.code == "policy_reference_missing",
+              store.routing.policyGroupsSnapshot().count == countBefore else {
+          throw Failure(message: "\(label) updatePolicyGroup missing ID gave \(messenger.lastError?.code ?? "nil")")
+        }
+      }
+    }
+
+    // 9. Finding 5: Non-explanation RPCs reject nested prohibited path/destination/files keys.
+    for (method, pathArgs, expectedCode) in [
+      ("routingProfiles", ["files": ["sites": "/etc/passwd"]], "invalid_request"),
+      ("routingPolicy", ["id": profileID, "options": ["destination": "/tmp/escape.zip"]], "policy_invalid"),
+      ("policyGroups", ["path": "/etc/passwd"], "policy_invalid"),
+      ("subscriptions", ["headless": true, "files": ["sites": "/etc/passwd"]], "invalid_request"),
+    ] as [(String, [String: Any], String)] {
+      do {
+        _ = try await messenger.call(method, arguments: pathArgs)
+        throw Failure(message: "\(method) accepted prohibited path argument \(pathArgs)")
+      } catch {
+        guard messenger.lastError?.code == expectedCode else {
+          throw Failure(message: "\(method) path rejection gave \(messenger.lastError?.code ?? "nil"), expected \(expectedCode)")
+        }
+      }
+    }
+
+    // 10. Finding 6: Cumulative batch routingPolicyImpact reports becomesEmptyBlocked when deleting both members of a 2-member fallback group.
+    let combinedImpact = try await messenger.call("routingPolicyImpact", arguments: [
+      "mutations": [
+        ["kind": "deleteServer", "server": ["subscriptionId": subID, "nodeId": nodeA]],
+        ["kind": "deleteServer", "server": ["subscriptionId": subID, "nodeId": nodeB]],
+      ],
+    ])
+    let affectedGroups = combinedImpact["affectedGroups"] as? [[String: Any]] ?? []
+    guard let fbImpact = affectedGroups.first(where: { ($0["groupId"] as? String) == fbGroupID }),
+          fbImpact["consequence"] as? String == "becomesEmptyBlocked",
+          fbImpact["wouldEmptyGroup"] as? Bool == true,
+          fbImpact["wouldBlockGroup"] as? Bool == true,
+          (fbImpact["remainingMemberCount"] as? NSNumber)?.intValue == 0,
+          combinedImpact["requiresResolution"] as? Bool == true else {
+      throw Failure(message: "cumulative batch routingPolicyImpact understated combined deletion: \(combinedImpact)")
+    }
+
+    // 11. Finding 7: deletePolicyGroup honors explicit policyResolution (replaceWith -> group, then block).
+    let replacedDelete = try await messenger.call("deletePolicyGroup", arguments: [
+      "id": groupID,
+      "expectedRevision": store.coordinatedRevision,
+      "policyResolution": ["action": "replaceWith", "target": ["kind": "group", "groupId": dupFlatID]],
+    ])
+    guard (replacedDelete["groups"] as? [[String: Any]])?.contains(where: { ($0["id"] as? String) == groupID }) == false else {
+      throw Failure(message: "deletePolicyGroup with replaceWith did not remove group: \(replacedDelete)")
+    }
+    let policyAfterReplace = store.routing.profilePolicy(id: profileID)
+    guard case .custom(_, _, _, .group(let replacedTarget))? = policyAfterReplace?.rules.first(where: {
+      if case .custom(let rid, _, _, _) = $0 { return rid == "r-office" }
+      return false
+    }), replacedTarget == dupFlatID else {
+      throw Failure(message: "deletePolicyGroup replaceWith did not rewrite profile rule target")
+    }
+    _ = try await messenger.call("deletePolicyGroup", arguments: [
+      "id": dupFlatID,
+      "expectedRevision": store.coordinatedRevision,
+      "policyResolution": ["action": "block"],
+    ])
+    let policyAfterBlock = store.routing.profilePolicy(id: profileID)
+    guard case .custom(_, _, _, .block)? = policyAfterBlock?.rules.first(where: {
+      if case .custom(let rid, _, _, _) = $0 { return rid == "r-office" }
+      return false
+    }) else {
+      throw Failure(message: "deletePolicyGroup block resolution did not rewrite profile rule to block")
+    }
+
+    // 12. Finding 4: Atomic confirmRoutingTarget batch leaves zero partial persistence on duplicate locator or mismatched digest.
+    let (batchStore, batchKeychain) = try keychainStore(
+      directory.appendingPathComponent("atomic-batch"),
+      group: "TEST.com.elarni.pr35e-atomic-batch",
+      policyGroupsEnabled: true
+    )
+    let rotSub = try await batchStore.registerProfiles(
+      "vless://11111111-1111-4000-8000-000000000031@198.51.100.81:443?encryption=none&security=tls&sni=r1.example.invalid&type=tcp#RotA\n" +
+      "vless://11111111-1111-4000-8000-000000000032@198.51.100.82:443?encryption=none&security=tls&sni=r2.example.invalid&type=tcp#RotB"
+    )
+    _ = try await batchStore.refresh(id: rotSub)
+    let rotNodes = ((batchStore.snapshot()["subscriptions"] as? [[String: Any]])?
+      .first(where: { $0["id"] as? String == rotSub })?["nodes"] as? [[String: Any]] ?? [])
+      .compactMap { $0["id"] as? String }
+    let batchManager = SwitchManager(plan: Data("{}".utf8))
+    batchManager.fixtureSession.fixtureStatus = .disconnected
+    let batchMessenger = ControlMessenger()
+    let batchController = TunnelMethodChannel(messenger: batchMessenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { batchStore }, loadPreferences: { [batchManager] })
+    defer { withExtendedLifetime(batchController) {} }
+    let batchProf = try await batchMessenger.call("createRoutingProfile", arguments: [
+      "content": #"{"Name":"BatchConfirm","GlobalProxy":"true","RouteOrder":"block-proxy-direct","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#,
+    ])
+    let batchProfID = batchProf["createdId"] as! String
+    _ = try await batchMessenger.call("updateRoutingPolicy", arguments: [
+      "id": batchProfID,
+      "expectedRevision": batchStore.coordinatedRevision,
+      "policy": [
+        "version": 1,
+        "rules": [
+          ["kind": "builtin", "action": "block"],
+          ["kind": "custom", "id": "r1", "domains": ["domain:r1.example.invalid"], "ips": [String](), "target": ["kind": "server", "server": ["subscriptionId": rotSub, "nodeId": rotNodes[0]]]],
+          ["kind": "custom", "id": "r2", "domains": ["domain:r2.example.invalid"], "ips": [String](), "target": ["kind": "server", "server": ["subscriptionId": rotSub, "nodeId": rotNodes[1]]]],
+          ["kind": "builtin", "action": "proxy"],
+          ["kind": "builtin", "action": "direct"],
+        ],
+      ],
+    ])
+    // Rotate both endpoints under the same names/IDs so both rules become pendingConfirmation.
+    batchKeychain.values["subscription.\(rotSub).source"] = Data((
+      "vless://11111111-1111-4000-8000-000000000031@203.0.113.81:443?encryption=none&security=tls&sni=r1.example.invalid&type=tcp#RotA\n" +
+      "vless://11111111-1111-4000-8000-000000000032@203.0.113.82:443?encryption=none&security=tls&sni=r2.example.invalid&type=tcp#RotB"
+    ).utf8)
+    _ = try await batchStore.refresh(id: rotSub)
+    let pendingItems = batchStore.routing.pendingIdentityChangeDetails(forProfileID: batchProfID)
+    guard pendingItems.count == 2 else {
+      throw Failure(message: "expected 2 pending identity confirmations after rotation, got \(pendingItems.count)")
+    }
+    let revBeforeBatch = batchStore.coordinatedRevision
+    let validItem1: [String: Any] = [
+      "locator": pendingItems[0]["locator"]!,
+      "candidateServer": pendingItems[0]["candidateServer"]!,
+      "candidateIdentityDigest": pendingItems[0]["candidateIdentityDigest"]!,
+      "expectedRevision": revBeforeBatch,
+      "decision": ["kind": "acceptCandidate"],
+    ]
+    let validItem2: [String: Any] = [
+      "locator": pendingItems[1]["locator"]!,
+      "candidateServer": pendingItems[1]["candidateServer"]!,
+      "candidateIdentityDigest": pendingItems[1]["candidateIdentityDigest"]!,
+      "expectedRevision": revBeforeBatch,
+      "decision": ["kind": "acceptCandidate"],
+    ]
+    let badDigestItem2: [String: Any] = [
+      "locator": pendingItems[1]["locator"]!,
+      "candidateServer": pendingItems[1]["candidateServer"]!,
+      "candidateIdentityDigest": String(repeating: "f", count: 64),
+      "expectedRevision": revBeforeBatch,
+      "decision": ["kind": "acceptCandidate"],
+    ]
+    // Duplicate locator batch must fail atomically with zero partial commit.
+    do {
+      _ = try await batchMessenger.call("confirmRoutingTarget", arguments: [
+        "expectedRevision": revBeforeBatch,
+        "confirmations": [validItem1, validItem1],
+      ])
+      throw Failure(message: "duplicate-locator confirmRoutingTarget batch succeeded")
+    } catch {
+      guard batchStore.coordinatedRevision == revBeforeBatch,
+            batchStore.routing.pendingIdentityChangeDetails(forProfileID: batchProfID).count == 2 else {
+        throw Failure(message: "duplicate-locator batch partially committed")
+      }
+    }
+    // Mismatched candidate digest on item #2 must fail atomically with zero partial commit of item #1.
+    do {
+      _ = try await batchMessenger.call("confirmRoutingTarget", arguments: [
+        "expectedRevision": revBeforeBatch,
+        "confirmations": [validItem1, badDigestItem2],
+      ])
+      throw Failure(message: "mismatched-digest confirmRoutingTarget batch succeeded")
+    } catch {
+      guard batchStore.coordinatedRevision == revBeforeBatch,
+            batchStore.routing.pendingIdentityChangeDetails(forProfileID: batchProfID).count == 2 else {
+        throw Failure(message: "mismatched-digest batch partially committed item 1")
+      }
+    }
+    // Valid 2-item batch commits atomically in one revision bump.
+    let batchConfirmed = try await batchMessenger.call("confirmRoutingTarget", arguments: [
+      "expectedRevision": revBeforeBatch,
+      "confirmations": [validItem1, validItem2],
+    ])
+    guard (batchConfirmed["pendingIdentityChanges"] as? NSNumber)?.intValue == 0,
+          batchStore.coordinatedRevision == revBeforeBatch + 1,
+          batchStore.routing.pendingIdentityChangeDetails(forProfileID: batchProfID).isEmpty else {
+      throw Failure(message: "valid atomic confirmRoutingTarget batch failed: \(batchConfirmed)")
+    }
+    print("PASS macOS PR 35E channel parity: groups CRUD/show/impact, validate, catalog explain/path guard, safe export, resolution, atomic confirm, and live guards")
   }
 }
 

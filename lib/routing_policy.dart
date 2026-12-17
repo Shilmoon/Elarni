@@ -21,6 +21,10 @@ const int policyGroupImportV1 = 1;
 /// Must remain disabled (`0`) until PR 36's group release checkpoint.
 const int hostPolicyGroupImportReleaseCap = policyGroupImportDisabled;
 
+/// Build-time release gate for local policy server group mutations (Plan §5.1).
+/// Must remain disabled (`false`) until PR 36's group release checkpoint.
+const bool hostPolicyGroupsReleaseEnabled = false;
+
 const int maxPolicyGroups = 128;
 const int maxPolicyGroupMembers = 64;
 const int maxPolicyTotalMemberships = 1024;

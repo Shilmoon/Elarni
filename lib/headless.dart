@@ -192,8 +192,8 @@ final class HeadlessControl {
   static void _rejectForbiddenKeys(
     Object? value, {
     required String errorCode,
-    required bool forbidFiles,
-    required bool forbidFile,
+    required bool allowTopLevelFile,
+    required bool allowTopLevelDestination,
     int depth = 0,
   }) {
     if (depth > 16) throw desktopError(errorCode);
@@ -201,17 +201,22 @@ final class HeadlessControl {
       for (final entry in value.entries) {
         final key = entry.key;
         if (key is! String) continue;
+        final isAllowedTopFile = depth == 0 && allowTopLevelFile && key == 'file';
+        final isAllowedTopDest =
+            depth == 0 && allowTopLevelDestination && key == 'destination';
         if (_forbiddenPathKeys.contains(key) ||
-            (forbidFile && key == 'file') ||
-            (forbidFiles &&
-                (key == 'files' || key == 'sites' || key == 'networks'))) {
+            key == 'files' ||
+            key == 'sites' ||
+            key == 'networks' ||
+            (key == 'file' && !isAllowedTopFile) ||
+            (key == 'destination' && !isAllowedTopDest)) {
           throw desktopError(errorCode);
         }
         _rejectForbiddenKeys(
           entry.value,
           errorCode: errorCode,
-          forbidFiles: forbidFiles,
-          forbidFile: forbidFile,
+          allowTopLevelFile: allowTopLevelFile,
+          allowTopLevelDestination: allowTopLevelDestination,
           depth: depth + 1,
         );
       }
@@ -220,8 +225,8 @@ final class HeadlessControl {
         _rejectForbiddenKeys(
           item,
           errorCode: errorCode,
-          forbidFiles: forbidFiles,
-          forbidFile: forbidFile,
+          allowTopLevelFile: allowTopLevelFile,
+          allowTopLevelDestination: allowTopLevelDestination,
           depth: depth + 1,
         );
       }
@@ -271,13 +276,23 @@ final class HeadlessControl {
     return value;
   }
 
+  static int _requireExpectedRevision(CatalogMap args, {String? alias}) {
+    final revA = _optionalNonNegativeInt(args, 'expectedRevision');
+    final revB = alias == null ? null : _optionalNonNegativeInt(args, alias);
+    if (revA != null && revB != null && revA != revB) {
+      throw desktopError('policy_invalid');
+    }
+    final resolved = revA ?? revB;
+    if (resolved == null) {
+      throw desktopError('policy_revision_conflict');
+    }
+    return resolved;
+  }
+
   static CatalogMap _sanitizeCallArguments(String method, CatalogMap arguments) {
     final args = {...arguments};
     final isPolicy = _policyHeadlessMethods.contains(method);
     final errCode = isPolicy ? 'policy_invalid' : 'invalid_request';
-    if (method != 'exportRecording' && args.containsKey('destination')) {
-      throw desktopError(errCode);
-    }
     if (method == 'refreshRoutingGeofiles') {
       final file = args['file'];
       if (file != null && file != 'geosite' && file != 'geoip') {
@@ -287,8 +302,8 @@ final class HeadlessControl {
     _rejectForbiddenKeys(
       args,
       errorCode: errCode,
-      forbidFiles: isPolicy,
-      forbidFile: method != 'refreshRoutingGeofiles',
+      allowTopLevelFile: method == 'refreshRoutingGeofiles',
+      allowTopLevelDestination: method == 'exportRecording',
     );
     switch (method) {
       case 'policyGroups':
@@ -312,7 +327,7 @@ final class HeadlessControl {
           args['id'] = id;
         }
       case 'createPolicyGroup':
-        _optionalNonNegativeInt(args, 'expectedRevision');
+        args['expectedRevision'] = _requireExpectedRevision(args);
         if (args['group'] != null) {
           if (args['group'] is! Map) throw desktopError('policy_invalid');
         } else {
@@ -322,7 +337,7 @@ final class HeadlessControl {
           if (args['members'] is! List) throw desktopError('policy_invalid');
         }
       case 'updatePolicyGroup':
-        _optionalNonNegativeInt(args, 'expectedRevision');
+        args['expectedRevision'] = _requireExpectedRevision(args);
         if (args['group'] is Map) {
           final group = catalogMap(args['group']);
           final topId = _optionalToken(args, 'id', alias: 'groupId');
@@ -343,7 +358,7 @@ final class HeadlessControl {
         final id = _requireToken(args, 'id', alias: 'groupId');
         args.remove('groupId');
         args['id'] = id;
-        _optionalNonNegativeInt(args, 'expectedRevision');
+        args['expectedRevision'] = _requireExpectedRevision(args);
         if (args['policyResolution'] != null && args['policyResolution'] is! Map) {
           throw desktopError('policy_invalid');
         }
@@ -355,12 +370,7 @@ final class HeadlessControl {
         }
         final id = _requireToken(args, 'id', alias: 'groupId');
         final memberId = _requireToken(args, 'memberId');
-        final revA = _optionalNonNegativeInt(args, 'expectedRevision');
-        final revB = _optionalNonNegativeInt(args, 'revision');
-        if (revA != null && revB != null && revA != revB) {
-          throw desktopError('policy_invalid');
-        }
-        final resolvedRev = revA ?? revB;
+        final resolvedRev = _requireExpectedRevision(args, alias: 'revision');
         final liveRev = _optionalNonNegativeInt(args, 'expectedLiveRevision');
         final groupGen = _optionalNonNegativeInt(args, 'expectedGroupGeneration');
         final session = _optionalToken(args, 'session');
@@ -368,7 +378,7 @@ final class HeadlessControl {
         return {
           'id': id,
           'memberId': memberId,
-          if (resolvedRev != null) 'expectedRevision': resolvedRev,
+          'expectedRevision': resolvedRev,
           if (liveRev != null) 'expectedLiveRevision': liveRev,
           if (session != null) 'session': session,
           if (groupGen != null) 'expectedGroupGeneration': groupGen,
@@ -404,7 +414,7 @@ final class HeadlessControl {
         args.remove('profileId');
         args['id'] = id;
         if (args['policy'] is! Map) throw desktopError('policy_invalid');
-        _optionalNonNegativeInt(args, 'expectedRevision');
+        args['expectedRevision'] = _requireExpectedRevision(args);
       case 'validateRoutingPolicy':
         final id = _requireToken(args, 'id', alias: 'profileId');
         args.remove('profileId');
@@ -498,6 +508,10 @@ final class HeadlessControl {
     }
     int? sharedRevision;
     for (final item in list) {
+      if (!item.containsKey('expectedRevision') ||
+          item['expectedRevision'] == null) {
+        throw desktopError('policy_revision_conflict');
+      }
       final rev = item['expectedRevision'];
       if (rev is! int || rev < 0) throw desktopError('policy_invalid');
       if (topRevision != null && rev != topRevision) {
@@ -1093,6 +1107,29 @@ void logHeadlessNotices(
   });
 }
 
+/// Reads initial daemon state and attaches [logHeadlessNotices] consistently
+/// across Linux, Windows, and macOS daemon startup paths.
+Future<CatalogMap> attachHeadlessDaemonNotices(
+  TunnelControl control,
+  DesktopRequest invoke,
+  void Function(String line) log,
+) async {
+  final started = await invoke('state', const {});
+  logHeadlessNotices(
+    control,
+    invoke,
+    log,
+    state: started['state'],
+    diverged:
+        started['usingPreviousConfig'] == true ||
+        started['runningSnapshotDiverged'] == true,
+    pendingRepairs: started['policyRepairCount'] is int
+        ? started['policyRepairCount']! as int
+        : 0,
+  );
+  return started;
+}
+
 /// Serves [proxy] on [socketPath] until a shutdown request or SIGINT/SIGTERM,
 /// which return normally, or until [failure] completes with the error that
 /// ends the daemon instead. Its lines go to [log], stderr by default.
@@ -1122,19 +1159,7 @@ Future<void> serveHeadless(
       onShutdown: stop,
     );
     // Acquire the same catalog lease as the GUI.
-    final started = await proxy.request('state');
-    logHeadlessNotices(
-      proxy.control,
-      proxy.request,
-      write,
-      state: started['state'],
-      diverged:
-          started['usingPreviousConfig'] == true ||
-          started['runningSnapshotDiverged'] == true,
-      pendingRepairs: started['policyRepairCount'] is int
-          ? started['policyRepairCount']! as int
-          : 0,
-    );
+    await attachHeadlessDaemonNotices(proxy.control, proxy.request, write);
     // The Windows daemon is the hidden app, whose window hears sleep itself.
     if (Platform.isLinux)
       sleep = await watchLinuxSleep((sleeping) {

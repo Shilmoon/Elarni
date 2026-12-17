@@ -82,6 +82,21 @@ def run(executable):
                 'arguments': {'id': 'p1', 'target': 'office.example.invalid', 'files': {'sites': '/etc/passwd'}},
             })
             assert bad_path['success'] is False and bad_path['error'] == 'policy_invalid', bad_path
+            bad_profiles_path = request({
+                'command': 'call', 'method': 'routingProfiles',
+                'arguments': {'files': {'sites': '/etc/passwd'}},
+            })
+            assert bad_profiles_path['success'] is False and bad_profiles_path['error'] == 'invalid_request', bad_profiles_path
+            bad_nested_dest = request({
+                'command': 'call', 'method': 'routingPolicy',
+                'arguments': {'id': 'p1', 'options': {'destination': '/tmp/escape.zip'}},
+            })
+            assert bad_nested_dest['success'] is False and bad_nested_dest['error'] == 'policy_invalid', bad_nested_dest
+            missing_rev = request({
+                'command': 'call', 'method': 'updatePolicyGroup',
+                'arguments': {'id': 'g-office', 'name': 'Unprotected'},
+            })
+            assert missing_rev['success'] is False and missing_rev['error'] == 'policy_revision_conflict', missing_rev
             stale_status = request({'command': 'groups', 'action': 'status'})['data']
             assert stale_status['stale'] is True and stale_status['usingPreviousConfig'] is True, stale_status
             lossy_export = request({'command': 'routing', 'action': 'export', 'id': 'p1'})['data']
@@ -113,7 +128,9 @@ def run(executable):
                 },
             })
             assert fresh_confirm['success'] is True and fresh_confirm['data']['pendingIdentityChanges'] == 0, fresh_confirm
-            assert request({'command': 'connections'})['data']['connections'][0]['policyGroupLabel'] == 'Office'
+            conn = request({'command': 'connections'})['data']['connections'][0]
+            assert conn['policyGroupLabel'] == 'Office' and conn['policyGroupName'] == 'Office', conn
+            assert conn['policyMemberLabel'] == 'Exit A' and conn['policyRuleLabel'] == 'Office rule', conn
             print('PASS signed App Sandbox PR 35E allowlist, revision conflicts, impact preview, export consent, and path rejection')
             duplicate = subprocess.run([str(binary), str(control)], capture_output=True, text=True, timeout=15)
             assert duplicate.returncode != 0, 'duplicate process replaced endpoint owner'

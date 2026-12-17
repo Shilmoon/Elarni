@@ -3614,6 +3614,7 @@ void main() {
       return DesktopProxy(
         corePath: 'fake-core',
         domainPath: 'fake-domain',
+        policyGroupsEnabled: true,
         catalogIO: (method, payload) async {
           if (method == 'loadCatalog') {
             return {'catalog': loadStored(), 'revision': 'rev-1'};

@@ -810,7 +810,10 @@ extension _ProxyCommands on DesktopProxy {
           throw desktopError('invalid_url');
         return _platformRequest('openURL', {'url': parsed.single['url']});
       case 'policyCapabilities':
-        return (await _queryPolicyCapabilities()).toMap();
+        return {
+          ...(await _queryPolicyCapabilities()).toMap(),
+          'policyGroupsEnabled': _policyGroupsEnabled,
+        };
       case 'policyGroups':
         final groups = _catalog!.policyGroupsSnapshot();
         final filterId = args['id'] ?? args['groupId'];
@@ -1756,6 +1759,9 @@ extension _ProxyCommands on DesktopProxy {
           );
           if (failure != null) refreshError = desktopError(failure);
         case 'createPolicyGroup':
+          if (!_policyGroupsEnabled) {
+            throw desktopError('policy_runtime_unsupported');
+          }
           final source = args['group'] is Map ? catalogMap(args['group']) : args;
           final groupName = source['name'];
           final rawMembers = source['members'];
@@ -1774,6 +1780,9 @@ extension _ProxyCommands on DesktopProxy {
             'groups': candidate.policyGroupsSnapshot(),
           };
         case 'updatePolicyGroup':
+          if (!_policyGroupsEnabled) {
+            throw desktopError('policy_runtime_unsupported');
+          }
           final source = args['group'] is Map ? catalogMap(args['group']) : args;
           final groupId = args['id'] ?? source['id'];
           if (groupId is! String || groupId.isEmpty) {
@@ -1800,6 +1809,9 @@ extension _ProxyCommands on DesktopProxy {
             'groups': candidate.policyGroupsSnapshot(),
           };
         case 'deletePolicyGroup':
+          if (!_policyGroupsEnabled) {
+            throw desktopError('policy_runtime_unsupported');
+          }
           final groupId = args['id'] ?? args['groupId'];
           if (groupId is! String || groupId.isEmpty) {
             throw desktopError('policy_invalid');
@@ -1821,6 +1833,10 @@ extension _ProxyCommands on DesktopProxy {
               memberId is! String ||
               memberId.isEmpty) {
             throw desktopError('policy_invalid');
+          }
+          if (!_policyGroupsEnabled &&
+              !candidate.policyGroups.any((g) => g['id'] == groupId)) {
+            throw desktopError('policy_runtime_unsupported');
           }
           final group = candidate.selectPolicyMember(groupId, memberId);
           policyMutationResult = {

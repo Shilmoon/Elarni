@@ -65,6 +65,7 @@ final class DesktopProxy {
     Future<({Future<void> connected, void Function() cancel})> Function(InternetAddress, int)? tcpDial,
     Duration? policyRepairBackoff,
     Future<List<InternetAddress>> Function(String host)? hostLookup,
+    bool? policyGroupsEnabled,
   }) : _startProcess =
            startProcess ??
            ((path) => Process.start(path, const [], runInShell: false)),
@@ -108,8 +109,11 @@ final class DesktopProxy {
        _tcpDial = tcpDial ?? ((a, p) => Socket.startConnect(a, p).then((t) => (connected: t.socket.then((s) => s.destroy()), cancel: t.cancel))),
        _policyRepairBaseBackoff =
            policyRepairBackoff ?? const Duration(seconds: 30),
-       _lookupHostFn = hostLookup ?? InternetAddress.lookup;
+       _lookupHostFn = hostLookup ?? InternetAddress.lookup,
+       _policyGroupsEnabled =
+           policyGroupsEnabled ?? hostPolicyGroupsReleaseEnabled;
   final String corePath, domainPath;
+  final bool _policyGroupsEnabled;
   // Links come from web pages and other apps. Imports and stops wait for the
   // user; without a window to ask, they are declined. The prompt is
   // disconnect, importRouting or importClient; the window words it.

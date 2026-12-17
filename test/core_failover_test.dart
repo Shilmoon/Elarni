@@ -1402,6 +1402,7 @@ void main() {
         corePath: '/fake/core',
         domainPath: '/fake/domain',
         coreFailover: false,
+        policyGroupsEnabled: true,
         policyRepairBackoff: const Duration(milliseconds: 40),
         livenessTargets: const [],
         hostLookup: (host) async {
@@ -1734,6 +1735,7 @@ void main() {
         corePath: '/fake/core',
         domainPath: '/fake/domain',
         coreFailover: false,
+        policyGroupsEnabled: true,
         policyRepairBackoff: const Duration(milliseconds: 40),
         livenessTargets: const [],
         hostLookup: (host) async {
@@ -2133,6 +2135,7 @@ void main() {
         corePath: '/fake/core',
         domainPath: '/fake/domain',
         coreFailover: false,
+        policyGroupsEnabled: true,
         policyRepairBackoff: const Duration(milliseconds: 40),
         livenessTargets: const [
           {'id': 'probe1', 'url': 'https://probe.test/204', 'expectedStatus': 204, 'expectedBody': ''},
@@ -2243,6 +2246,7 @@ void main() {
         corePath: '/fake/core',
         domainPath: '/fake/domain',
         coreFailover: false,
+        policyGroupsEnabled: true,
         policyRepairBackoff: const Duration(milliseconds: 40),
         livenessTargets: const [],
         hostLookup: (host) async {
@@ -2356,6 +2360,7 @@ void main() {
         corePath: '/fake/core',
         domainPath: '/fake/domain',
         coreFailover: false,
+        policyGroupsEnabled: true,
         policyRepairBackoff: const Duration(milliseconds: 40),
         livenessTargets: const [],
         hostLookup: (host) async {

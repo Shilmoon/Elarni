@@ -3957,6 +3957,262 @@ final class SubscriptionStore {
     return try RoutingDomainDecoder.policyImpact(catalog: snapshot, mutation: mutation)
   }
 
+  /// Evaluates a batch of catalog mutations cumulatively on an in-memory staged
+  /// snapshot (matching Dart `DesktopCatalog.policyBatchImpact`) without writing
+  /// to disk, so combined deletions accurately detect empty/blocked groups.
+  func policyBatchImpact(
+    mutations: [PolicyCatalogMutation],
+    perAppTargets: [String: String] = [:]
+  ) throws -> [String: Any] {
+    if mutations.isEmpty {
+      return [
+        "policyVersion": 1,
+        "revision": coordinatedRevision,
+        "hasImpact": false,
+        "requiresResolution": false,
+        "affectedProfiles": [Any](),
+        "affectedGroups": [Any](),
+        "affectedPerApp": [Any](),
+        "affectedAssignments": [Any](),
+      ]
+    }
+    if mutations.count == 1 {
+      return try policyImpact(mutation: mutations[0], perAppTargets: perAppTargets)
+    }
+
+    let groupSeverity: [String: Int] = [
+      "continuesWithRemainingMembers": 1,
+      "selectedMemberLostBlocked": 2,
+      "becomesEmptyBlocked": 3,
+    ]
+    let ruleSeverity: [String: Int] = [
+      "groupMembershipChanged": 1,
+      "groupBecomesBlocked": 2,
+      "requiresReplacementOrBlock": 3,
+    ]
+
+    func canonicalKey(_ value: Any) -> String {
+      guard JSONSerialization.isValidJSONObject(value),
+            let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]),
+            let text = String(data: data, encoding: .utf8) else {
+        return "\(value)"
+      }
+      return text
+    }
+
+    func ruleIdentityKey(_ rule: [String: Any]) -> String {
+      var keyObj: [String: Any] = [:]
+      for field in ["ruleKind", "position", "ruleId", "sourceId", "referenceKind", "groupId", "server"] {
+        if let val = rule[field] { keyObj[field] = val }
+      }
+      return canonicalKey(keyObj)
+    }
+
+    var simGroups = routing.policyGroupsSnapshot()
+    let simProfiles = try routing.impactProfilesSnapshot()
+    var simPerApp: [[String: Any]] = []
+    for app in perAppTargets.keys.sorted() {
+      guard let target = perAppTargets[app], target.hasPrefix("node:") else { continue }
+      let nodeID = String(target.dropFirst(5))
+      guard let subID = try? subscriptionID(nodeID: nodeID) else { continue }
+      simPerApp.append(["appId": app, "server": ["subscriptionId": subID, "nodeId": nodeID]])
+    }
+    var simAssignments = routing.sourceAssignmentsForImpact()
+
+    let baseRevision = coordinatedRevision
+    var hasImpact = false
+    var requiresResolution = false
+    var blockingError: String? = nil
+    var profileOrder: [String] = []
+    var profilesByID: [String: [String: Any]] = [:]
+    var profileRuleOrder: [String: [String]] = [:]
+    var profileRulesByKey: [String: [String: [String: Any]]] = [:]
+    var groupOrder: [String] = []
+    var groupsByID: [String: [String: Any]] = [:]
+    var perAppOrder: [String] = []
+    var perAppByKey: [String: [String: Any]] = [:]
+    var assignmentOrder: [String] = []
+    var assignmentsByKey: [String: [String: Any]] = [:]
+
+    func advanceSimulation(_ mutation: PolicyCatalogMutation) {
+      var removedRefs: Set<PolicyServerRef> = []
+      var removedSubID: String? = nil
+      switch mutation {
+      case .deleteServer(let ref), .hideServer(let ref):
+        removedRefs.insert(ref)
+      case .removeSubscription(let subID):
+        removedSubID = subID
+        simAssignments.removeAll { ($0["subscriptionId"] as? String) == subID }
+      case .deleteGroup(let groupID):
+        simGroups.removeAll { $0.id == groupID }
+      }
+      if !removedRefs.isEmpty || removedSubID != nil {
+        func matches(_ srv: PolicyServerRef) -> Bool {
+          removedRefs.contains(srv) || (removedSubID != nil && srv.subscriptionId == removedSubID)
+        }
+        simPerApp.removeAll { entry in
+          guard let srv = entry["server"] as? [String: Any],
+                let sid = srv["subscriptionId"] as? String,
+                let nid = srv["nodeId"] as? String else { return false }
+          return matches(PolicyServerRef(subscriptionId: sid, nodeId: nid))
+        }
+        simGroups = simGroups.map { group in
+          let nextMembers = group.members.filter { !matches($0.server) }
+          if nextMembers.count == group.members.count { return group }
+          var nextSelected = group.selectedMemberId
+          var nextBlocked = group.blockedReason
+          if nextMembers.isEmpty {
+            nextSelected = nil
+            nextBlocked = .missing
+          } else if group.strategy == .select,
+                    (nextSelected == nil || !nextMembers.contains(where: { $0.id == nextSelected })) {
+            nextSelected = nil
+            nextBlocked = .missing
+          }
+          return PolicyGroup(
+            id: group.id,
+            name: group.name,
+            strategy: group.strategy,
+            members: nextMembers,
+            selectedMemberId: nextSelected,
+            blockedReason: nextBlocked
+          )
+        }
+      }
+    }
+
+    for mutation in mutations {
+      let stagedSnapshot: [String: Any] = [
+        "revision": baseRevision,
+        "policyGroups": try RoutingDomainDecoder.encodeJSONArray(simGroups),
+        "profiles": simProfiles,
+        "perAppTargets": simPerApp,
+        "sourceAssignments": simAssignments,
+      ]
+      let step = try RoutingDomainDecoder.policyImpact(catalog: stagedSnapshot, mutation: mutation)
+      if step["hasImpact"] as? Bool == true { hasImpact = true }
+      if step["requiresResolution"] as? Bool == true { requiresResolution = true }
+      if blockingError == nil, let err = step["blockingError"] as? String, !err.isEmpty {
+        blockingError = err
+      }
+      for rawPerApp in step["affectedPerApp"] as? [[String: Any]] ?? [] {
+        let key = canonicalKey(rawPerApp)
+        if perAppByKey[key] == nil { perAppOrder.append(key) }
+        perAppByKey[key] = rawPerApp
+      }
+      for rawAssign in step["affectedAssignments"] as? [[String: Any]] ?? [] {
+        let key = canonicalKey(rawAssign)
+        if assignmentsByKey[key] == nil { assignmentOrder.append(key) }
+        assignmentsByKey[key] = rawAssign
+      }
+      for rawProfile in step["affectedProfiles"] as? [[String: Any]] ?? [] {
+        guard let pid = rawProfile["profileId"] as? String, !pid.isEmpty else { continue }
+        if profilesByID[pid] == nil { profileOrder.append(pid) }
+        var rulesMap = profileRulesByKey[pid] ?? [:]
+        var rOrder = profileRuleOrder[pid] ?? []
+        for rawRule in rawProfile["affectedRules"] as? [[String: Any]] ?? [] {
+          let key = ruleIdentityKey(rawRule)
+          if let prevRule = rulesMap[key] {
+            let prevCons = prevRule["consequence"] as? String ?? ""
+            let nextCons = rawRule["consequence"] as? String ?? ""
+            let bestCons = (ruleSeverity[nextCons] ?? 0) >= (ruleSeverity[prevCons] ?? 0) ? nextCons : prevCons
+            var merged = prevRule
+            for (k, v) in rawRule { merged[k] = v }
+            merged["requiresDecision"] = (prevRule["requiresDecision"] as? Bool == true) || (rawRule["requiresDecision"] as? Bool == true)
+            merged["consequence"] = bestCons
+            rulesMap[key] = merged
+          } else {
+            rOrder.append(key)
+            rulesMap[key] = rawRule
+          }
+        }
+        profileRuleOrder[pid] = rOrder
+        profileRulesByKey[pid] = rulesMap
+        var mergedProfile = profilesByID[pid] ?? rawProfile
+        mergedProfile["profileId"] = pid
+        mergedProfile["ownedByRemovedSubscription"] =
+          (profilesByID[pid]?["ownedByRemovedSubscription"] as? Bool == true) ||
+          (rawProfile["ownedByRemovedSubscription"] as? Bool == true)
+        mergedProfile["affectedRules"] = rOrder.compactMap { rulesMap[$0] }
+        profilesByID[pid] = mergedProfile
+      }
+      for rawGroup in step["affectedGroups"] as? [[String: Any]] ?? [] {
+        guard let gid = rawGroup["groupId"] as? String, !gid.isEmpty else { continue }
+        if let prev = groupsByID[gid] {
+          let prevCons = prev["consequence"] as? String ?? ""
+          let nextCons = rawGroup["consequence"] as? String ?? ""
+          let bestCons = (groupSeverity[nextCons] ?? 0) >= (groupSeverity[prevCons] ?? 0) ? nextCons : prevCons
+          let prevRem = (prev["remainingMemberCount"] as? NSNumber)?.intValue
+          let nextRem = (rawGroup["remainingMemberCount"] as? NSNumber)?.intValue
+          let minRem: Int?
+          switch (prevRem, nextRem) {
+          case (let a?, let b?): minRem = min(a, b)
+          case (let a?, nil): minRem = a
+          case (nil, let b?): minRem = b
+          case (nil, nil): minRem = nil
+          }
+          var mergedMemberIDs = (prev["affectedMemberIds"] as? [String]) ?? []
+          for mid in (rawGroup["affectedMemberIds"] as? [String]) ?? [] where !mergedMemberIDs.contains(mid) {
+            mergedMemberIDs.append(mid)
+          }
+          let selectedAffected =
+            (prev["selectedMemberAffected"] as? Bool == true) ||
+            (rawGroup["selectedMemberAffected"] as? Bool == true)
+          let wouldEmpty =
+            (prev["wouldEmptyGroup"] as? Bool == true) ||
+            (rawGroup["wouldEmptyGroup"] as? Bool == true) ||
+            minRem == 0
+          let wouldBlock =
+            (prev["wouldBlockGroup"] as? Bool == true) ||
+            (rawGroup["wouldBlockGroup"] as? Bool == true) ||
+            bestCons == "becomesEmptyBlocked" ||
+            bestCons == "selectedMemberLostBlocked"
+          var merged = prev
+          for (k, v) in rawGroup { merged[k] = v }
+          if !mergedMemberIDs.isEmpty { merged["affectedMemberIds"] = mergedMemberIDs }
+          merged["selectedMemberAffected"] = selectedAffected
+          if let minRem { merged["remainingMemberCount"] = minRem }
+          merged["wouldEmptyGroup"] = wouldEmpty
+          merged["wouldBlockGroup"] = wouldBlock
+          merged["consequence"] = bestCons
+          groupsByID[gid] = merged
+        } else {
+          groupOrder.append(gid)
+          groupsByID[gid] = rawGroup
+        }
+      }
+      advanceSimulation(mutation)
+    }
+
+    let mergedGroups = groupOrder.compactMap { groupsByID[$0] }
+    for g in mergedGroups {
+      let cons = g["consequence"] as? String ?? ""
+      if g["wouldBlockGroup"] as? Bool == true ||
+         cons == "becomesEmptyBlocked" ||
+         cons == "selectedMemberLostBlocked" {
+        requiresResolution = true
+      }
+    }
+    let mergedProfiles = profileOrder.compactMap { profilesByID[$0] }
+    let mergedPerApp = perAppOrder.compactMap { perAppByKey[$0] }
+    let mergedAssignments = assignmentOrder.compactMap { assignmentsByKey[$0] }
+    if !mergedGroups.isEmpty || !mergedProfiles.isEmpty || !mergedPerApp.isEmpty || !mergedAssignments.isEmpty {
+      hasImpact = true
+    }
+    var out: [String: Any] = [
+      "policyVersion": 1,
+      "revision": baseRevision,
+      "hasImpact": hasImpact,
+      "requiresResolution": requiresResolution,
+      "affectedProfiles": mergedProfiles,
+      "affectedGroups": mergedGroups,
+      "affectedPerApp": mergedPerApp,
+      "affectedAssignments": mergedAssignments,
+    ]
+    if let blockingError { out["blockingError"] = blockingError }
+    return out
+  }
+
   func evaluatePolicyBudget(_ request: [String: Any]) throws -> [String: Any] {
     var payload = request
     if payload["policyVersion"] == nil { payload["policyVersion"] = 1 }
@@ -4142,7 +4398,12 @@ final class SubscriptionStore {
     try commitCoordinatedStores(nextCatalog: catalog, nextRouting: stagedRouting, targetRevision: targetRevision)
   }
 
-  func savePolicyGroup(_ group: PolicyGroup, expectedRevision: UInt64) throws -> [String: Any] {
+  func savePolicyGroup(
+    _ group: PolicyGroup,
+    expectedRevision: UInt64,
+    createOnly: Bool = false,
+    updateOnly: Bool = false
+  ) throws -> [String: Any] {
     guard trustedPolicyGroupsEnabled else {
       throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "policyGroupsDisabled"))
     }
@@ -4153,7 +4414,14 @@ final class SubscriptionStore {
       throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
     }
     var groups = routing.policyGroupsSnapshot()
-    if let idx = groups.firstIndex(where: { $0.id == group.id }) { groups[idx] = group }
+    let existingIdx = groups.firstIndex(where: { $0.id == group.id })
+    if createOnly && existingIdx != nil {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid", reason: "groupIdAlreadyExists"))
+    }
+    if updateOnly && existingIdx == nil {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_reference_missing", reason: "groupNotFound"))
+    }
+    if let idx = existingIdx { groups[idx] = group }
     else { groups.append(group) }
     // Validate group invariants and server eligibility through Rust.
     let syntheticProfile = "{\"Name\":\"Validation\",\"GlobalProxy\":\"true\",\"RouteOrder\":\"block-proxy-direct\"}"
@@ -4203,7 +4471,11 @@ final class SubscriptionStore {
     return routing.snapshot()
   }
 
-  func deletePolicyGroup(id: String, expectedRevision: UInt64) throws -> [String: Any] {
+  func deletePolicyGroup(
+    id: String,
+    expectedRevision: UInt64,
+    policyResolution: [String: Any]? = nil
+  ) throws -> [String: Any] {
     guard trustedPolicyGroupsEnabled else {
       throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "policyGroupsDisabled"))
     }
@@ -4214,18 +4486,115 @@ final class SubscriptionStore {
       throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
     }
     let existing = routing.policyGroupsSnapshot()
-    guard existing.contains(where: { $0.id == id }) else { throw RoutingStoreError.notFound }
-    let impact = try policyImpact(mutation: .deleteGroup(id))
-    let affectedProfiles = impact["affectedProfiles"] as? [Any] ?? []
-    guard affectedProfiles.isEmpty else {
-      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_group_in_use", reason: "groupReferencedByProfile"))
+    guard existing.contains(where: { $0.id == id }) else {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_reference_missing"))
     }
-    let groups = existing.filter { $0.id != id }
-    let bindings = routing.policyBindingsSnapshot().filter {
+    let impact = try policyImpact(mutation: .deleteGroup(id))
+    let affectedProfiles = impact["affectedProfiles"] as? [[String: Any]] ?? []
+    let remainingGroups = existing.filter { $0.id != id }
+    var bindings = routing.policyBindingsSnapshot().filter {
       if case .groupMember(let gid, _) = $0.locator { return gid != id }
       return true
     }
-    try stageAndCommitPolicyState(groups: groups, bindings: bindings)
+    var updatedPolicies: [String: RoutingPolicyDocument?] = [:]
+    var editedProfileIDs: Set<String> = []
+    if !affectedProfiles.isEmpty {
+      guard let resolution = policyResolution else {
+        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_group_in_use", reason: "groupReferencedByProfile"))
+      }
+      guard let action = resolution["action"] as? String,
+            ["block", "repair", "replaceWith"].contains(action) else {
+        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
+      }
+      let replacementTarget: PolicyTarget
+      switch action {
+      case "block":
+        replacementTarget = .block
+      case "repair":
+        replacementTarget = .unavailable(.missing)
+      default:
+        guard let rawTarget = resolution["target"] as? [String: Any] else {
+          throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
+        }
+        let decodedTarget: PolicyTarget
+        do {
+          decodedTarget = try RoutingDomainDecoder.decodeJSONObject(PolicyTarget.self, from: rawTarget)
+        } catch {
+          throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
+        }
+        switch decodedTarget {
+        case .server(let ref):
+          guard let record = catalog.subscriptions.first(where: { $0.id == ref.subscriptionId }),
+                let node = record.nodes.first(where: { $0.id == ref.nodeId }),
+                let meta = try resolveNodeMetadata(node),
+                nodeEligibility(node, chained: meta.chained) == "eligible" else {
+            throw RoutingStoreError.policy(PolicyDomainError(code: "policy_member_unavailable"))
+          }
+          replacementTarget = .server(ref)
+        case .group(let targetGroupID):
+          guard targetGroupID != id,
+                remainingGroups.contains(where: { $0.id == targetGroupID }) else {
+            throw RoutingStoreError.policy(PolicyDomainError(code: "policy_reference_missing"))
+          }
+          replacementTarget = .group(targetGroupID)
+        default:
+          throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
+        }
+      }
+      let affectedIDs = Set(affectedProfiles.compactMap { $0["profileId"] as? String })
+      for pid in affectedIDs.sorted() {
+        guard let currentPolicy = routing.profilePolicy(id: pid) else { continue }
+        var newRules: [PolicyRule] = []
+        var changedRuleLocators: Set<PolicyBindingLocator> = []
+        var addedBindings: [TrackedPolicyBinding] = []
+        for rule in currentPolicy.rules {
+          switch rule {
+          case .custom(let rid, let domains, let ips, .group(let gid)) where gid == id:
+            newRules.append(.custom(id: rid, domains: domains, ips: ips, target: replacementTarget))
+            let loc = PolicyBindingLocator.customRule(profileId: pid, ruleId: rid)
+            changedRuleLocators.insert(loc)
+            if case .server(let ref) = replacementTarget {
+              addedBindings.append(TrackedPolicyBinding(locator: loc, evidence: try bindingEvidence(for: ref)))
+            }
+          case .managed(let sid, .group(let gid)) where gid == id:
+            newRules.append(.managed(sourceId: sid, target: replacementTarget))
+            let loc = PolicyBindingLocator.managedRule(profileId: pid, sourceId: sid)
+            changedRuleLocators.insert(loc)
+            if case .server(let ref) = replacementTarget {
+              addedBindings.append(TrackedPolicyBinding(locator: loc, evidence: try bindingEvidence(for: ref)))
+            }
+          default:
+            newRules.append(rule)
+          }
+        }
+        let nextPolicy = RoutingPolicyDocument(version: currentPolicy.version, rules: newRules)
+        let validationMode = action == "repair" ? "trustedRepair" : "userEdit"
+        let validated = try validatePolicyDraft(
+          profileID: pid,
+          policy: nextPolicy,
+          groups: remainingGroups,
+          validationMode: validationMode
+        )
+        if action == "replaceWith" {
+          try enforceMeasuredPolicyBudget(
+            profileID: pid,
+            policy: nextPolicy,
+            groups: remainingGroups,
+            validated: validated
+          )
+        }
+        bindings.removeAll { changedRuleLocators.contains($0.locator) }
+        bindings.append(contentsOf: addedBindings)
+        updatedPolicies[pid] = nextPolicy
+        editedProfileIDs.insert(pid)
+      }
+    }
+    try stageAndCommitPolicyState(
+      groups: remainingGroups,
+      profilePolicies: updatedPolicies,
+      bindings: bindings,
+      markEditedProfileIDs: editedProfileIDs
+    )
     return routing.snapshot()
   }
 
@@ -4321,11 +4690,27 @@ final class SubscriptionStore {
   }
 
   func confirmRoutingTarget(_ confirmation: PolicyIdentityConfirmation) throws -> [String: Any] {
+    try confirmRoutingTargets([confirmation])
+  }
+
+  /// Atomically validates and commits a batch of identity confirmations against
+  /// a single catalog revision (zero partial persistence on duplicate locators,
+  /// stale revisions, or mismatched candidate digests).
+  func confirmRoutingTargets(_ confirmations: [PolicyIdentityConfirmation]) throws -> [String: Any] {
     guard transaction == nil, !publicationRecoveryRequired, !runtimeReconciliationRequired else {
       throw SubscriptionError.invalidState
     }
-    guard confirmation.expectedRevision == coordinatedRevision else {
-      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
+    guard !confirmations.isEmpty else {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
+    }
+    var seenLocators: Set<PolicyBindingLocator> = []
+    for item in confirmations {
+      guard item.expectedRevision == coordinatedRevision else {
+        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
+      }
+      guard seenLocators.insert(item.locator).inserted else {
+        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid", reason: "duplicateConfirmationLocator"))
+      }
     }
     let catalogNodes = try reconcileCatalogNodesPayload(for: catalog, mergeEvidence: [:])
     let payload: [String: Any] = [
@@ -4335,7 +4720,7 @@ final class SubscriptionStore {
       "profiles": try routing.policyProfileEntriesForReconcile(),
       "policyGroups": try RoutingDomainDecoder.encodeJSONArray(routing.policyGroupsSnapshot()),
       "bindings": try RoutingDomainDecoder.encodeJSONArray(routing.policyBindingsSnapshot()),
-      "confirmations": [try RoutingDomainDecoder.encodeJSONObject(confirmation)],
+      "confirmations": try confirmations.map { try RoutingDomainDecoder.encodeJSONObject($0) },
     ]
     let reply = try RoutingDomainDecoder.reconcilePolicy(payload)
     let groups: [PolicyGroup] = try (reply["policyGroups"] as? [Any] ?? []).map {
