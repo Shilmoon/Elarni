@@ -647,62 +647,13 @@ class Repository(private val app: ElarniApplication) {
             return savedId
         }
 
-        /** Aggregates one or more `routingPolicyImpact` reports (used for multi-server hide/delete confirmations). */
+        /** Aggregates one or more `routingPolicyImpact` reports together (used for multi-server hide/delete confirmations). */
         internal fun routingPolicyImpactBatch(
             catalog: Catalog,
             mutations: List<JSONObject>,
             uid: (String) -> Int? = { null },
             domain: (String, JSONObject) -> JSONObject = Native::domain,
-        ): JSONObject {
-            if (mutations.size == 1) return PolicyRouting.routingPolicyImpact(catalog, mutations.single(), uid, domain)
-            val reports = mutations.map { PolicyRouting.routingPolicyImpact(catalog, it, uid, domain) }
-            val profiles = LinkedHashMap<String, JSONObject>()
-            val groups = LinkedHashMap<String, JSONObject>()
-            val perApp = LinkedHashMap<String, JSONObject>()
-            val assignments = LinkedHashMap<String, JSONObject>()
-            var hasImpact = false; var requiresResolution = false; var blockingError: String? = null
-            reports.forEach { r ->
-                if (r.optBoolean("hasImpact")) hasImpact = true
-                if (r.optBoolean("requiresResolution")) requiresResolution = true
-                if (blockingError == null && r.string("blockingError").isNotEmpty()) blockingError = r.string("blockingError")
-                r.objects("affectedProfiles").forEach { p ->
-                    val pid = p.string("profileId") + ":" + p.optBoolean("isProviderOriginal")
-                    val existing = profiles[pid]
-                    if (existing == null) profiles[pid] = p.copy()
-                    else {
-                        val mergedRules = (existing.objects("affectedRules") + p.objects("affectedRules"))
-                            .distinctBy { "${it.string("ruleKind")}:${it.string("ruleId")}:${it.string("sourceId")}:${it.optInt("position")}" }
-                        existing.put("affectedRules", JSONArray(mergedRules))
-                    }
-                }
-                r.objects("affectedGroups").forEach { g ->
-                    val gid = g.string("groupId")
-                    val existing = groups[gid]
-                    if (existing == null) groups[gid] = g.copy()
-                    else {
-                        val memberIds = (existing.strings("affectedMemberIds") + g.strings("affectedMemberIds")).distinct()
-                        existing.put("affectedMemberIds", JSONArray(memberIds))
-                        if (g.optBoolean("selectedMemberAffected")) existing.put("selectedMemberAffected", true)
-                        if (g.optBoolean("wouldEmptyGroup")) existing.put("wouldEmptyGroup", true)
-                        if (g.optBoolean("wouldBlockGroup")) existing.put("wouldBlockGroup", true)
-                    }
-                }
-                r.objects("affectedPerApp").forEach { perApp[it.string("appId")] = it.copy() }
-                r.objects("affectedAssignments").forEach { assignments["${it.string("subscriptionId")}:${it.string("profileId")}"] = it.copy() }
-            }
-            return obj(
-                "policyVersion" to PolicyRouting.ROUTING_POLICY_VERSION,
-                "revision" to catalog.revision,
-                "hasImpact" to hasImpact,
-                "requiresResolution" to requiresResolution,
-                "affectedProfiles" to JSONArray(profiles.values),
-                "affectedGroups" to JSONArray(groups.values),
-                "affectedPerApp" to JSONArray(perApp.values),
-                "affectedAssignments" to JSONArray(assignments.values),
-            ).apply {
-                if (blockingError != null) put("blockingError", blockingError)
-            }
-        }
+        ): JSONObject = PolicyRouting.routingPolicyImpactBatch(catalog, mutations, uid, domain)
         internal fun runScheduledRefreshes(sources: List<JSONObject>, isDue: (JSONObject) -> Boolean, refresh: (String) -> JSONObject?, onNotice: (AppFailure) -> Unit) {
             val chained = LinkedHashSet<String>()
             try { for (source in sources) if (isDue(source)) refresh(source.getString("id"))?.let { chained.addAll(it.strings("perAppTargetsChained")) } }

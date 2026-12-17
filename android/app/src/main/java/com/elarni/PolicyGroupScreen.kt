@@ -58,6 +58,7 @@ data class PolicyGroupDraft(
     val members: List<PolicyGroupMemberDraft>,
     val selectedMemberId: String?,
     val blockedReason: String? = null,
+    val baseRevision: Long = 0L,
 ) {
     fun rename(next: String): PolicyGroupDraft = copy(name = next)
 
@@ -151,17 +152,18 @@ data class PolicyGroupDraft(
         "name" to name,
         "strategy" to strategy,
         "members" to JSONArray(members.map(PolicyGroupMemberDraft::toJson)),
+        "baseRevision" to baseRevision,
     ).apply {
         selectedMemberId?.let { put("selectedMemberId", it) }
         blockedReason?.let { put("blockedReason", it) }
     }.toString()
 
     companion object {
-        fun create(id: String = newId()): PolicyGroupDraft = PolicyGroupDraft(
-            id = id, isNew = true, name = "", strategy = "select", members = emptyList(), selectedMemberId = null,
+        fun create(id: String = newId(), baseRevision: Long = 0L): PolicyGroupDraft = PolicyGroupDraft(
+            id = id, isNew = true, name = "", strategy = "select", members = emptyList(), selectedMemberId = null, baseRevision = baseRevision,
         )
 
-        fun open(group: JSONObject): PolicyGroupDraft = PolicyGroupDraft(
+        fun open(group: JSONObject, baseRevision: Long = 0L): PolicyGroupDraft = PolicyGroupDraft(
             id = group.string("id"),
             isNew = false,
             name = group.string("name"),
@@ -172,6 +174,7 @@ data class PolicyGroupDraft(
             },
             selectedMemberId = group.string("selectedMemberId").takeIf(String::isNotEmpty),
             blockedReason = group.string("blockedReason").takeIf(String::isNotEmpty),
+            baseRevision = baseRevision,
         )
 
         fun decode(text: String): PolicyGroupDraft {
@@ -187,6 +190,7 @@ data class PolicyGroupDraft(
                 },
                 selectedMemberId = json.string("selectedMemberId").takeIf(String::isNotEmpty),
                 blockedReason = json.string("blockedReason").takeIf(String::isNotEmpty),
+                baseRevision = json.optLong("baseRevision", 0L),
             )
         }
 
@@ -359,8 +363,33 @@ object PolicyEditingSupport {
         val refusalReason: String?,
         val refusalCode: String?,
     ) {
-        val totalDowngradedRules: Int get() = downgradedServerRules + downgradedGroupRules + downgradedUnavailableRules + downgradedManagedRules
+        /** Total downgraded local bindings without double-counting `downgradedManagedRules`
+         *  (a subset of the three target-kind counters in Rust `routing_export.rs:2107–2123`). */
+        val totalDowngradedRules: Int get() = downgradedServerRules + downgradedGroupRules + downgradedUnavailableRules
     }
+
+    /** Whether [group] is healthy and selectable for a new rule binding (forbids empty/blocked/unselected repair groups). */
+    fun isGroupSelectableForBinding(group: JSONObject): Boolean {
+        if (group.objects("members").isEmpty()) return false
+        if (group.string("blockedReason").isNotEmpty()) return false
+        if (group.string("strategy", "select") == "select" && group.string("selectedMemberId").isEmpty()) return false
+        return true
+    }
+
+    /** Builds revision-bound `saveRouting` arguments pinned to the draft's original catalog revision. */
+    fun saveRoutingArgs(id: String, text: String, policy: JSONObject?, draftRevision: Long, openedV2: Boolean): JSONObject =
+        obj("id" to id, "text" to text).apply {
+            if (policy != null) {
+                put("policy", policy)
+                put("expectedRevision", draftRevision)
+            } else if (openedV2) {
+                put("expectedRevision", draftRevision)
+            }
+        }
+
+    /** Builds revision-bound `upsertPolicyGroup` arguments pinned to the draft's original catalog revision. */
+    fun upsertGroupArgs(draft: PolicyGroupDraft): JSONObject =
+        obj("group" to draft.toJson(), "expectedRevision" to draft.baseRevision)
 
     fun parseExportPreview(reply: JSONObject): SafeExportPreview {
         val loss = reply.mapObject("loss")
@@ -656,17 +685,23 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
                         val gid = group.string("id")
                         val count = group.objects("members").size
                         val chosen = (current as? PolicyDestination.Group)?.groupId == gid
-                        val blocked = count == 0 || group.string("blockedReason").isNotEmpty()
+                        val selectable = PolicyEditingSupport.isGroupSelectableForBinding(group)
+                        val blocked = !selectable
+                        val groupName = group.string("name")
+                        val statusText = listOfNotNull(
+                            policyStrategyName(group.string("strategy", "select")),
+                            trPlural(R.plurals.server_count, count, count),
+                            tr(R.string.policy_no_available_servers).takeIf { blocked },
+                            tr(R.string.policy_traffic_is_blocked).takeIf { blocked },
+                        ).joinToString(" · ")
                         SettingsTile(
-                            title = group.string("name"),
-                            summary = listOfNotNull(
-                                policyStrategyName(group.string("strategy", "select")),
-                                trPlural(R.plurals.server_count, count, count),
-                                tr(R.string.policy_no_available_servers).takeIf { blocked },
-                            ).joinToString(" · "),
+                            title = groupName,
+                            summary = statusText,
                             icon = "routing",
-                            enabled = !busy,
-                            modifier = Modifier.testTag("policy-group-option:$gid"),
+                            enabled = !busy && selectable,
+                            modifier = Modifier.testTag("policy-group-option:$gid").semantics {
+                                if (blocked) contentDescription = "$groupName. ${tr(R.string.policy_no_available_servers)}. ${tr(R.string.policy_traffic_is_blocked)}"
+                            },
                             trailing = if (chosen) {{ RouteIcon("check", tr(R.string.selected), color = scheme.primary, iconSize = 20.dp) }} else null,
                         ) { pickingGroup = false; onPick(PolicyDestination.Group(gid)) }
                     }
@@ -792,13 +827,13 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
 ) {
     val existing = remember(catalog, groupId) { catalog.policyGroups.firstOrNull { it.string("id") == groupId } }
     if (groupId.isNotEmpty() && existing == null) { EmptyDetail(); return }
-    val baselineDraft = remember(groupId, existing?.toString()) {
-        if (existing != null) PolicyGroupDraft.open(existing) else PolicyGroupDraft.create()
+    val baselineEncoded by rememberDraft(activity, "policy-group-$groupId-base") {
+        (if (existing != null) PolicyGroupDraft.open(existing, catalog.revision) else PolicyGroupDraft.create(baseRevision = catalog.revision)).encode()
     }
-    var encoded by rememberDraft(activity, "policy-group-$groupId") { baselineDraft.encode() }
+    var encoded by rememberDraft(activity, "policy-group-$groupId") { baselineEncoded }
     val draft = remember(encoded) { PolicyGroupDraft.decode(encoded) }
     fun update(next: PolicyGroupDraft) { encoded = next.encode() }
-    val dirty = remember(encoded, baselineDraft) { encoded != baselineDraft.encode() }
+    val dirty = remember(encoded, baselineEncoded) { encoded != baselineEncoded }
     val candidates = remember(catalog) { PolicyPickerHelper.serverCandidates(catalog, includeHidden = true).associateBy { it.ref } }
     val linked = remember(catalog, draft.id) { if (draft.isNew) emptyList() else PolicyGroupDraft.linkedProfiles(catalog, draft.id) }
 
@@ -823,10 +858,7 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
             else -> { error = errorMessage(err); return }
         }
         error = null
-        val args = obj("group" to current.toJson()).apply {
-            if (catalog.isV2) put("expectedRevision", catalog.revision)
-        }
-        activity.saveReviewed("upsertPolicyGroup", args, move)
+        activity.saveReviewed("upsertPolicyGroup", PolicyEditingSupport.upsertGroupArgs(current), move)
     }
 
     val latestSave by rememberUpdatedState(::save)
@@ -1090,7 +1122,7 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
                 TextButton(
                     {
                         confirmDelete = false
-                        val args = obj("id" to draft.id).apply { if (catalog.isV2) put("expectedRevision", catalog.revision) }
+                        val args = obj("id" to draft.id, "expectedRevision" to draft.baseRevision)
                         activity.run("deletePolicyGroup", args) { done() }
                     },
                     Modifier.testTag("policy-group-delete-confirm"),
@@ -1126,8 +1158,8 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
     navigate: (String, String) -> Unit,
 ) {
     val items = remember(catalog) { PolicyEditingSupport.collectRepairItems(catalog) }
-    var replacingIdentity by remember { mutableStateOf<PolicyRepairItem.PendingIdentity?>(null) }
-    var replacingRule by remember { mutableStateOf<PolicyRepairItem.UnavailableRule?>(null) }
+    var replacingIdentity by remember { mutableStateOf<Pair<PolicyRepairItem.PendingIdentity, Long>?>(null) }
+    var replacingRule by remember { mutableStateOf<Pair<PolicyRepairItem.UnavailableRule, Long>?>(null) }
 
     SettingsColumn(Modifier.testTag("policy-repair-screen")) {
         if (state.usingPreviousConfig) {
@@ -1162,7 +1194,7 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
                                     val confirmation = PolicyEditingSupport.buildIdentityConfirmation(item, catalog.revision, obj("kind" to "acceptCandidate"))
                                     activity.run("confirmPolicyTarget", obj("confirmation" to confirmation, "expectedRevision" to catalog.revision))
                                 }, Modifier.testTag("policy-repair-accept:$idx"), enabled = !busy) { Text(tr(R.string.policy_confirm_server_change)) }
-                                TextButton({ replacingIdentity = item }, Modifier.testTag("policy-repair-replace-id:$idx"), enabled = !busy) { Text(tr(R.string.policy_choose_replacement)) }
+                                TextButton({ replacingIdentity = item to catalog.revision }, Modifier.testTag("policy-repair-replace-id:$idx"), enabled = !busy) { Text(tr(R.string.policy_choose_replacement)) }
                                 TextButton({
                                     val confirmation = PolicyEditingSupport.buildIdentityConfirmation(item, catalog.revision, obj("kind" to "block"))
                                     activity.run("confirmPolicyTarget", obj("confirmation" to confirmation, "expectedRevision" to catalog.revision))
@@ -1186,7 +1218,7 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
                         modifier = Modifier.testTag("policy-repair-rule:$idx"),
                         below = {
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                TextButton({ replacingRule = item }, Modifier.testTag("policy-repair-rule-replace:$idx"), enabled = !busy) { Text(tr(R.string.policy_choose_replacement)) }
+                                TextButton({ replacingRule = item to catalog.revision }, Modifier.testTag("policy-repair-rule-replace:$idx"), enabled = !busy) { Text(tr(R.string.policy_choose_replacement)) }
                                 TextButton({
                                     val route = catalog.routes.firstOrNull { it.string("id") == item.profileId } ?: return@TextButton
                                     val nextPolicy = PolicyEditingSupport.repairUnavailableRulePolicy(route, item, PolicyDestination.Block)
@@ -1220,7 +1252,7 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
         }
     }
 
-    replacingIdentity?.let { item ->
+    replacingIdentity?.let { (item, expectedRev) ->
         PolicyServerPickerSheet(
             catalog = catalog,
             title = tr(R.string.policy_choose_replacement),
@@ -1229,14 +1261,14 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
             onPick = { sid, nid ->
                 replacingIdentity = null
                 val confirmation = PolicyEditingSupport.buildIdentityConfirmation(
-                    item, catalog.revision, obj("kind" to "replaceWith", "server" to obj("subscriptionId" to sid, "nodeId" to nid)),
+                    item, expectedRev, obj("kind" to "replaceWith", "server" to obj("subscriptionId" to sid, "nodeId" to nid)),
                 )
-                activity.run("confirmPolicyTarget", obj("confirmation" to confirmation, "expectedRevision" to catalog.revision))
+                activity.run("confirmPolicyTarget", obj("confirmation" to confirmation, "expectedRevision" to expectedRev))
             },
         )
     }
 
-    replacingRule?.let { item ->
+    replacingRule?.let { (item, expectedRev) ->
         PolicyDestinationPickerSheet(
             catalog = catalog,
             title = tr(R.string.policy_choose_replacement),
@@ -1247,7 +1279,7 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
                 replacingRule = null
                 val route = catalog.routes.firstOrNull { it.string("id") == item.profileId } ?: return@PolicyDestinationPickerSheet
                 val nextPolicy = PolicyEditingSupport.repairUnavailableRulePolicy(route, item, dest)
-                activity.run("updateRoutingPolicy", obj("id" to item.profileId, "policy" to nextPolicy, "expectedRevision" to catalog.revision))
+                activity.run("updateRoutingPolicy", obj("id" to item.profileId, "policy" to nextPolicy, "expectedRevision" to expectedRev))
             },
             onManageGroups = { navigate("policyGroups", "") },
         )

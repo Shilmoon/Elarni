@@ -296,14 +296,21 @@ class PolicyEditingTest {
         assertEquals("server", repairedTarget.string("kind"))
         assertEquals("n2", repairedTarget.getJSONObject("server").string("nodeId"))
 
-        // Safe export preview + non-representable refusal parsing.
+        // Safe export preview + non-representable refusal parsing (managed count is a subset; never double-counted).
         val lossPreview = PolicyEditingSupport.parseExportPreview(obj(
             "status" to "needsConsent", "representable" to true,
             "loss" to obj("hasLoss" to true, "downgradedServerRules" to 2, "downgradedGroupRules" to 1,
-                "downgradedUnavailableRules" to 1, "downgradedManagedRules" to 1, "requiresLossConsent" to true, "requiresManagedSnapshotConsent" to true),
+                "downgradedUnavailableRules" to 1, "downgradedManagedRules" to 2, "requiresLossConsent" to true, "requiresManagedSnapshotConsent" to true),
         ))
         assertTrue(lossPreview.representable && lossPreview.hasLoss && lossPreview.requiresLossConsent && lossPreview.requiresManagedSnapshotConsent)
-        assertEquals(5, lossPreview.totalDowngradedRules)
+        assertEquals(4, lossPreview.totalDowngradedRules)
+
+        val singleManagedPreview = PolicyEditingSupport.parseExportPreview(obj(
+            "status" to "needsConsent", "representable" to true,
+            "loss" to obj("hasLoss" to true, "downgradedServerRules" to 1, "downgradedGroupRules" to 0,
+                "downgradedUnavailableRules" to 0, "downgradedManagedRules" to 1, "requiresLossConsent" to true, "requiresManagedSnapshotConsent" to false),
+        ))
+        assertEquals(1, singleManagedPreview.totalDowngradedRules)
 
         val refused = PolicyEditingSupport.parseExportPreview(obj(
             "status" to "refused", "representable" to false,
@@ -315,7 +322,7 @@ class PolicyEditingTest {
     }
 
     @Test fun repositorySaveRoutingWithPolicyPreservesVerifiedManagedListsAndSafeExportQr() {
-        val managed = obj("id" to "ms1", "url" to "https://lists.example/domains.txt", "destination" to "block", "matchMode" to "domain")
+        val managed = obj("id" to "ms1", "url" to "https://lists.example/domains.txt", "destination" to "block", "matchMode" to "subdomains")
         val profile = obj("Name" to "Managed", "RouteOrder" to "block-proxy-direct", "ManagedSources" to JSONArray(listOf(managed)))
         val route = obj(
             "id" to "r1", "name" to "Managed", "enabled" to true, "edited" to false,
@@ -444,5 +451,365 @@ class PolicyEditingTest {
             assertEquals("EN glossary mismatch for $key", en, enStrings[key])
             assertEquals("RU glossary mismatch for $key", ru, ruStrings[key])
         }
+    }
+
+    @Test fun staleDraftRevisionRejectsConflictingRefreshAndPreservesIdentityConfirmation() {
+        val groupAtRev5 = obj(
+            "id" to "g1", "name" to "Stream", "strategy" to "select", "selectedMemberId" to "m1",
+            "members" to JSONArray(listOf(obj("id" to "m1", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n1")))),
+        )
+        // Open group & rule drafts at revision 5, survive rotation/recreation via encode/decode.
+        val openedGroup = PolicyGroupDraft.decode(PolicyGroupDraft.open(groupAtRev5, baseRevision = 5L).rename("Renamed").encode())
+        assertEquals(5L, openedGroup.baseRevision)
+
+        val ruleProfile = obj("Name" to "Rules", "RouteOrder" to "block-proxy-direct")
+        val rulePolicyAtRev5 = obj("version" to 1, "rules" to JSONArray(listOf(
+            obj("kind" to "builtin", "action" to "block"),
+            obj("kind" to "custom", "id" to "c1", "domains" to JSONArray(listOf("domain:bank.example")),
+                "target" to obj("kind" to "server", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n1"))),
+            obj("kind" to "builtin", "action" to "proxy"),
+            obj("kind" to "builtin", "action" to "direct"),
+        )))
+        val openedRule = RoutingDraft.decode(RoutingDraft.open(ruleProfile, rulePolicyAtRev5).set("Name", "Renamed").encode())
+        val ruleDraftRev = 5L
+
+        // Background refresh reconciles catalog to revision 6 with unavailable/identityChanged + pending confirmation.
+        val refreshedCatalogRev = 6L
+        val groupArgs = PolicyEditingSupport.upsertGroupArgs(openedGroup)
+        assertEquals(5L, groupArgs.getLong("expectedRevision"))
+        assertNotEquals(refreshedCatalogRev, groupArgs.getLong("expectedRevision"))
+
+        val ruleArgs = PolicyEditingSupport.saveRoutingArgs(
+            id = "r1",
+            text = openedRule.compose(strict = true).toString(),
+            policy = openedRule.composePolicy(strict = true),
+            draftRevision = ruleDraftRev,
+            openedV2 = true,
+        )
+        assertEquals(5L, ruleArgs.getLong("expectedRevision"))
+        assertNotEquals(refreshedCatalogRev, ruleArgs.getLong("expectedRevision"))
+
+        // Even an unrelated non-policy save on a v2 catalog binds expectedRevision to the draft's original revision.
+        val v2NoPolicyArgs = PolicyEditingSupport.saveRoutingArgs("r1", ruleProfile.toString(), null, draftRevision = 5L, openedV2 = true)
+        assertEquals(5L, v2NoPolicyArgs.getLong("expectedRevision"))
+        // Pure v1 open & save leaves expectedRevision absent.
+        val pureV1Args = PolicyEditingSupport.saveRoutingArgs("r1", ruleProfile.toString(), null, draftRevision = 0L, openedV2 = false)
+        assertFalse(pureV1Args.has("expectedRevision"))
+    }
+
+    @Test fun batchRemovalDetectsCombinedGroupEmptyingInBothImpactPreviewAndApply() {
+        val fallback2 = obj(
+            "id" to "g-fb", "name" to "Fallback 2", "strategy" to "fallback",
+            "members" to JSONArray(listOf(
+                obj("id" to "m1", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n1")),
+                obj("id" to "m2", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n2")),
+            )),
+        )
+        val urlTest2 = obj(
+            "id" to "g-ut", "name" to "Fastest 2", "strategy" to "url-test",
+            "members" to JSONArray(listOf(
+                obj("id" to "u1", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n1")),
+                obj("id" to "u2", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n2")),
+            )),
+        )
+        val fallback3 = obj(
+            "id" to "g-keep", "name" to "Fallback 3", "strategy" to "fallback",
+            "members" to JSONArray(listOf(
+                obj("id" to "k1", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n1")),
+                obj("id" to "k2", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n2")),
+                obj("id" to "k3", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n3")),
+            )),
+        )
+        val profile = obj("Name" to "Groups", "RouteOrder" to "block-proxy-direct")
+        val route = obj(
+            "id" to "r1", "name" to "Groups", "enabled" to true, "edited" to true,
+            "profile" to profile, "original" to profile.copy(), "lists" to JSONObject(), "routeModel" to obj("rules" to JSONArray()),
+            "policy" to obj("version" to 1, "rules" to JSONArray(listOf(
+                obj("kind" to "builtin", "action" to "block"),
+                obj("kind" to "custom", "id" to "c-fb", "domains" to JSONArray(listOf("domain:a.example")), "target" to obj("kind" to "group", "groupId" to "g-fb")),
+                obj("kind" to "custom", "id" to "c-ut", "domains" to JSONArray(listOf("domain:b.example")), "target" to obj("kind" to "group", "groupId" to "g-ut")),
+                obj("kind" to "builtin", "action" to "proxy"),
+                obj("kind" to "builtin", "action" to "direct"),
+            ))),
+        )
+        val cat = sampleCatalog(
+            sources = listOf(obj("id" to "sub-1", "name" to "Sub 1", "nodes" to JSONArray(listOf(xrayNode("n1"), xrayNode("n2"), xrayNode("n3"))))),
+            routes = listOf(route),
+            groups = listOf(fallback2, urlTest2, fallback3),
+        )
+
+        // Rust-faithful per-mutation mock: each single removal leaves remainingMemberCount=1, wouldBlockGroup=false, requiresResolution=false.
+        fun rustSingleImpactDomain(op: String, req: JSONObject): JSONObject = when (op) {
+            "routingPolicyImpact" -> {
+                val target = req.getJSONObject("mutation").getJSONObject("server")
+                val targetRef = target.string("subscriptionId") to target.string("nodeId")
+                val affGroups = JSONArray()
+                val affGroupIds = HashSet<String>()
+                req.getJSONObject("catalog").objects("policyGroups").forEach { g ->
+                    val hitIds = g.objects("members").filter {
+                        val s = it.getJSONObject("server")
+                        (s.string("subscriptionId") to s.string("nodeId")) == targetRef
+                    }.map { it.string("id") }
+                    if (hitIds.isNotEmpty()) {
+                        val rem = g.objects("members").size - hitIds.size
+                        affGroupIds += g.string("id")
+                        affGroups.put(obj(
+                            "groupId" to g.string("id"), "strategy" to g.string("strategy"),
+                            "affectedMemberIds" to JSONArray(hitIds), "selectedMemberAffected" to false,
+                            "remainingMemberCount" to rem, "wouldEmptyGroup" to (rem == 0),
+                            "wouldBlockGroup" to (rem == 0), "consequence" to if (rem == 0) "becomesEmptyBlocked" else "continuesWithRemainingMembers",
+                        ))
+                    }
+                }
+                val affProfiles = JSONArray()
+                req.getJSONObject("catalog").objects("profiles").forEach { p ->
+                    val rules = JSONArray()
+                    p.optJSONObject("policy")?.objects("rules")?.forEachIndexed { pos, r ->
+                        val t = r.optJSONObject("target") ?: return@forEachIndexed
+                        if (t.string("kind") == "group" && t.string("groupId") in affGroupIds) {
+                            rules.put(obj(
+                                "ruleKind" to r.string("kind"), "position" to pos, "ruleId" to r.string("id"),
+                                "referenceKind" to "viaGroup", "groupId" to t.string("groupId"),
+                                "requiresDecision" to false, "consequence" to "groupMembershipChanged",
+                            ))
+                        }
+                    }
+                    if (rules.length() > 0) {
+                        affProfiles.put(obj("profileId" to p.string("id"), "enabled" to true, "isProviderOriginal" to false, "affectedRules" to rules))
+                    }
+                }
+                obj(
+                    "policyVersion" to 1, "revision" to req.getJSONObject("catalog").optLong("revision"),
+                    "hasImpact" to (affGroups.length() > 0), "requiresResolution" to false,
+                    "affectedProfiles" to affProfiles, "affectedGroups" to affGroups,
+                    "affectedPerApp" to JSONArray(), "affectedAssignments" to JSONArray(),
+                )
+            }
+            else -> mockDomain(op, req)
+        }
+
+        val mutations = listOf(
+            obj("kind" to "deleteServer", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n1")),
+            obj("kind" to "deleteServer", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n2")),
+        )
+        val batch = Repository.routingPolicyImpactBatch(cat, mutations, domain = ::rustSingleImpactDomain)
+        assertTrue("Batch removal emptying fallback/url-test groups MUST require resolution", batch.optBoolean("requiresResolution"))
+        val byGroup = batch.objects("affectedGroups").associateBy { it.string("groupId") }
+        assertEquals(0, byGroup.getValue("g-fb").getInt("remainingMemberCount"))
+        assertTrue(byGroup.getValue("g-fb").getBoolean("wouldEmptyGroup"))
+        assertTrue(byGroup.getValue("g-fb").getBoolean("wouldBlockGroup"))
+        assertEquals("becomesEmptyBlocked", byGroup.getValue("g-fb").string("consequence"))
+        assertEquals(0, byGroup.getValue("g-ut").getInt("remainingMemberCount"))
+        assertTrue(byGroup.getValue("g-ut").getBoolean("wouldBlockGroup"))
+        assertEquals(1, byGroup.getValue("g-keep").getInt("remainingMemberCount"))
+        assertFalse(byGroup.getValue("g-keep").getBoolean("wouldEmptyGroup"))
+        assertFalse(byGroup.getValue("g-keep").getBoolean("wouldBlockGroup"))
+        val ruleConsequences = batch.objects("affectedProfiles").single().objects("affectedRules").associate { it.string("ruleId") to it }
+        assertTrue(ruleConsequences.getValue("c-fb").getBoolean("requiresDecision"))
+        assertEquals("groupBecomesBlocked", ruleConsequences.getValue("c-fb").string("consequence"))
+        assertTrue(ruleConsequences.getValue("c-ut").getBoolean("requiresDecision"))
+
+        // Applying batch removal without explicit resolution MUST fail instead of silently emptying and blocking.
+        val err = assertThrows(AppFailure::class.java) {
+            cat.copy().applyPolicyRemoval(
+                mutations,
+                removedServers = setOf("sub-1" to "n1", "sub-1" to "n2"),
+                resolution = null,
+                domain = ::rustSingleImpactDomain,
+            )
+        }
+        assertEquals(PolicyRouting.ERR_REFERENCE_MISSING, err.code)
+
+        // Applying with explicit replacement cleanly migrates both emptied groups to n3 without blocking them.
+        val applied = cat.copy()
+        applied.applyPolicyRemoval(
+            mutations,
+            removedServers = setOf("sub-1" to "n1", "sub-1" to "n2"),
+            resolution = "replace",
+            replacement = obj("subscriptionId" to "sub-1", "nodeId" to "n3"),
+            domain = ::rustSingleImpactDomain,
+        )
+        val fbAfter = applied.policyGroup("g-fb")
+        assertEquals(1, fbAfter.objects("members").size)
+        assertEquals("n3", fbAfter.objects("members").single().getJSONObject("server").string("nodeId"))
+        assertFalse(fbAfter.has("blockedReason"))
+    }
+
+    @Test fun individualRepairSucceedsWhenSiblingUnavailableRulesOrEmptyGroupsExist() {
+        val managed = obj("id" to "ms1", "url" to "https://lists.example/a.txt", "destination" to "block", "matchMode" to "subdomains")
+        val profile = obj("Name" to "Broken", "RouteOrder" to "block-proxy-direct", "ManagedSources" to JSONArray(listOf(managed)))
+        val route = obj(
+            "id" to "r1", "name" to "Broken", "enabled" to true, "edited" to true,
+            "profile" to profile, "original" to profile.copy(), "lists" to JSONObject(), "routeModel" to obj("rules" to JSONArray()),
+            "policy" to obj("version" to 1, "rules" to JSONArray(listOf(
+                obj("kind" to "builtin", "action" to "block"),
+                obj("kind" to "custom", "id" to "c1", "domains" to JSONArray(listOf("domain:one.example")), "target" to obj("kind" to "unavailable", "reason" to "missing")),
+                obj("kind" to "custom", "id" to "c2", "domains" to JSONArray(listOf("domain:two.example")), "target" to obj("kind" to "unavailable", "reason" to "identityChanged")),
+                obj("kind" to "managed", "sourceId" to "ms1", "target" to obj("kind" to "unavailable", "reason" to "excluded")),
+                obj("kind" to "custom", "id" to "c-g1", "domains" to JSONArray(listOf("domain:g1.example")), "target" to obj("kind" to "group", "groupId" to "g1")),
+                obj("kind" to "custom", "id" to "c-g2", "domains" to JSONArray(listOf("domain:g2.example")), "target" to obj("kind" to "group", "groupId" to "g2")),
+                obj("kind" to "builtin", "action" to "proxy"),
+                obj("kind" to "builtin", "action" to "direct"),
+            ))),
+        )
+        val emptyG1 = obj("id" to "g1", "name" to "Empty 1", "strategy" to "select", "members" to JSONArray(), "blockedReason" to "missing")
+        val emptyG2 = obj("id" to "g2", "name" to "Empty 2", "strategy" to "fallback", "members" to JSONArray(), "blockedReason" to "missing")
+        val pendingC2 = obj(
+            "locator" to obj("kind" to "customRule", "profileId" to "r1", "ruleId" to "c2"),
+            "evidence" to obj("server" to obj("subscriptionId" to "sub-1", "nodeId" to "n1"), "identityDigest" to "a".repeat(64), "stableIdentityDigest" to "b".repeat(64)),
+            "pending" to obj("candidateServer" to obj("subscriptionId" to "sub-1", "nodeId" to "n2"), "candidateIdentityDigest" to "c".repeat(64), "reason" to "identityMismatch"),
+        )
+        val cat = sampleCatalog(
+            sources = listOf(obj("id" to "sub-1", "name" to "Sub 1", "nodes" to JSONArray(listOf(xrayNode("n1"), xrayNode("n2"))))),
+            routes = listOf(route),
+            groups = listOf(emptyG1, emptyG2),
+            bindings = listOf(pendingC2),
+        )
+
+        // 1. Repair rule c1 -> Block while sibling c2 & ms1 remain unavailable.
+        val items = PolicyEditingSupport.collectRepairItems(cat)
+        val c1Item = items.filterIsInstance<PolicyRepairItem.UnavailableRule>().single { it.ruleId == "c1" }
+        val repairedC1Policy = PolicyEditingSupport.repairUnavailableRulePolicy(cat.route("r1"), c1Item, PolicyDestination.Block)
+        cat.updateRoutingPolicy("r1", repairedC1Policy, domain = ::mockDomain)
+        val rulesAfterC1 = cat.route("r1").getJSONObject("policy").objects("rules")
+        assertEquals("block", rulesAfterC1.single { it.string("id") == "c1" }.getJSONObject("target").string("kind"))
+        assertEquals("identityChanged", rulesAfterC1.single { it.string("id") == "c2" }.getJSONObject("target").string("reason"))
+        assertEquals("excluded", rulesAfterC1.single { it.string("sourceId") == "ms1" }.getJSONObject("target").string("reason"))
+        assertEquals(1, cat.policyBindings.count { it.getJSONObject("locator").string("ruleId") == "c2" && it.has("pending") })
+
+        // 2. Constructing a NEW unavailable target or mutating a sibling's reason MUST still fail under USER_EDIT!
+        val forgedNewUnavail = repairedC1Policy.copy().apply {
+            getJSONArray("rules").put(obj("kind" to "custom", "id" to "c-new", "domains" to JSONArray(listOf("domain:new.example")),
+                "target" to obj("kind" to "unavailable", "reason" to "missing")))
+        }
+        assertEquals(PolicyRouting.ERR_POLICY_INVALID, assertThrows(AppFailure::class.java) {
+            cat.updateRoutingPolicy("r1", forgedNewUnavail, domain = ::mockDomain)
+        }.code)
+        val mutatedReason = repairedC1Policy.copy().apply {
+            val rules = objects("rules").map { r ->
+                if (r.string("id") == "c2") r.copy().put("target", obj("kind" to "unavailable", "reason" to "missing")) else r.copy()
+            }
+            put("rules", JSONArray(rules))
+        }
+        assertEquals(PolicyRouting.ERR_POLICY_INVALID, assertThrows(AppFailure::class.java) {
+            cat.updateRoutingPolicy("r1", mutatedReason, domain = ::mockDomain)
+        }.code)
+
+        // 3. Repair empty group g1 individually while sibling g2 stays an untouched referenced empty repair group.
+        val healthyG1 = obj(
+            "id" to "g1", "name" to "Empty 1", "strategy" to "select", "selectedMemberId" to "m1",
+            "members" to JSONArray(listOf(obj("id" to "m1", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n1")))),
+        )
+        cat.upsertPolicyGroup(healthyG1, domain = ::mockDomain)
+        assertEquals(1, cat.policyGroup("g1").objects("members").size)
+        assertEquals(0, cat.policyGroup("g2").objects("members").size)
+        assertEquals("missing", cat.policyGroup("g2").string("blockedReason"))
+
+        // Attempting to save the edited group g1 still empty MUST fail strictly with ERR_GROUP_EMPTY.
+        assertEquals(PolicyRouting.ERR_GROUP_EMPTY, assertThrows(AppFailure::class.java) {
+            cat.upsertPolicyGroup(obj("id" to "g1", "name" to "Empty 1", "strategy" to "fallback", "members" to JSONArray()), domain = ::mockDomain)
+        }.code)
+
+        // Repair remaining group g2 and remaining unavailable rules one by one -> all succeed cleanly.
+        val healthyG2 = obj(
+            "id" to "g2", "name" to "Empty 2", "strategy" to "fallback",
+            "members" to JSONArray(listOf(obj("id" to "m2", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n2")))),
+        )
+        cat.upsertPolicyGroup(healthyG2, domain = ::mockDomain)
+        assertEquals(1, cat.policyGroup("g2").objects("members").size)
+    }
+
+    @Test fun serverPickerRejectsChainedStaticSelectSelectionsAndAllowsCleanSelectTargets() {
+        fun selectProfileNode(
+            id: String,
+            selectedOutbound: JSONObject,
+            extraOutbounds: List<JSONObject> = emptyList(),
+            nested: Boolean = false,
+        ): JSONObject {
+            val outbounds = mutableListOf(
+                obj("tag" to "Proxy", "protocol" to "blackhole", "settings" to JSONObject()),
+                selectedOutbound,
+            )
+            if (nested) outbounds.add(1, obj("tag" to "SubGroup", "protocol" to "blackhole", "settings" to JSONObject()))
+            outbounds.addAll(extraOutbounds)
+            val selTag = selectedOutbound.string("tag")
+            val groups = if (nested) JSONArray(listOf(
+                obj("name" to "Proxy", "type" to "select", "options" to JSONArray(listOf("SubGroup")), "selected" to "SubGroup"),
+                obj("name" to "SubGroup", "type" to "select", "options" to JSONArray(listOf(selTag)), "selected" to selTag),
+            )) else JSONArray(listOf(
+                obj("name" to "Proxy", "type" to "select", "options" to JSONArray(listOf(selTag)), "selected" to selTag),
+            ))
+            return obj("id" to id, "name" to "Select $id", "format" to "xrayProfile",
+                "config" to obj("outbounds" to JSONArray(outbounds), "elarniGroups" to groups), "configurationRevision" to "rev-$id")
+        }
+
+        val dialerChained = selectProfileNode("sel-dp", obj(
+            "tag" to "hop-node", "protocol" to "vless", "settings" to obj("address" to "198.51.100.1", "port" to 443),
+            "streamSettings" to obj("sockopt" to obj("dialerProxy" to "relay")),
+        ))
+        val echChained = selectProfileNode("sel-ech", obj(
+            "tag" to "ech-node", "protocol" to "vless", "settings" to obj("address" to "198.51.100.2", "port" to 443),
+            "streamSettings" to obj("tlsSettings" to obj("echSockopt" to obj("dialerProxy" to "relay"))),
+        ))
+        val splitHttpPenetrateChained = selectProfileNode("sel-split", obj(
+            "tag" to "split-node", "protocol" to "vless", "settings" to obj("address" to "198.51.100.3", "port" to 443),
+            "streamSettings" to obj(
+                "sockopt" to obj("penetrate" to true),
+                "splithttpSettings" to obj("extra" to obj("downloadSettings" to obj("sockopt" to obj("dialerProxy" to "relay")))),
+            ),
+        ))
+        val xhttpDownloadEchChained = selectProfileNode("sel-xhttp", obj(
+            "tag" to "xhttp-node", "protocol" to "vless", "settings" to obj("address" to "198.51.100.4", "port" to 443),
+            "streamSettings" to obj("xhttpSettings" to obj("downloadSettings" to obj("tlsSettings" to obj("echSockopt" to obj("dialerProxy" to "relay"))))),
+        ))
+        val proxySettingsChained = selectProfileNode("sel-proxy", obj(
+            "tag" to "legacy-hop", "protocol" to "vless", "settings" to obj("address" to "198.51.100.5", "port" to 443),
+            "proxySettings" to obj("tag" to "relay"),
+        ), nested = true)
+        val freedomSelected = selectProfileNode("sel-direct", obj("tag" to "direct-out", "protocol" to "freedom", "settings" to JSONObject()))
+        val cleanSelected = selectProfileNode(
+            "sel-clean",
+            obj("tag" to "clean-node", "protocol" to "vless", "settings" to obj("address" to "198.51.100.6", "port" to 443)),
+            extraOutbounds = listOf(obj("tag" to "unused-hop", "protocol" to "vless", "streamSettings" to obj("sockopt" to obj("dialerProxy" to "relay")))),
+        )
+
+        val cat = sampleCatalog(sources = listOf(obj(
+            "id" to "sub-1", "name" to "Select Sub",
+            "nodes" to JSONArray(listOf(dialerChained, echChained, splitHttpPenetrateChained, xhttpDownloadEchChained, proxySettingsChained, freedomSelected, cleanSelected)),
+        )))
+        val byId = PolicyPickerHelper.serverCandidates(cat).associateBy { it.nodeId }
+        for (chainedId in listOf("sel-dp", "sel-ech", "sel-split", "sel-xhttp", "sel-proxy")) {
+            assertFalse("$chainedId must be ineligible", byId.getValue(chainedId).eligible)
+            assertEquals("chained", byId.getValue(chainedId).ineligibleReason)
+            // Catalog group validation must also reject the chained static selection with ERR_TARGET_CHAINED!
+            assertEquals(PolicyRouting.ERR_TARGET_CHAINED, assertThrows(AppFailure::class.java) {
+                cat.copy().upsertPolicyGroup(obj(
+                    "id" to "g-bad", "name" to "Bad", "strategy" to "fallback",
+                    "members" to JSONArray(listOf(obj("id" to "m1", "server" to obj("subscriptionId" to "sub-1", "nodeId" to chainedId)))),
+                ), domain = ::mockDomain)
+            }.code)
+        }
+        assertFalse(byId.getValue("sel-direct").eligible)
+        assertEquals("ambiguous", byId.getValue("sel-direct").ineligibleReason)
+        assertTrue("Clean static select target must be eligible", byId.getValue("sel-clean").eligible)
+        assertNull(byId.getValue("sel-clean").ineligibleReason)
+    }
+
+    @Test fun emptyOrBlockedRepairGroupsAreNotSelectableForNewBindings() {
+        val healthySelect = obj("id" to "g1", "name" to "OK Select", "strategy" to "select", "selectedMemberId" to "m1",
+            "members" to JSONArray(listOf(obj("id" to "m1", "server" to obj("subscriptionId" to "s1", "nodeId" to "n1")))))
+        val healthyFallback = obj("id" to "g2", "name" to "OK Fallback", "strategy" to "fallback",
+            "members" to JSONArray(listOf(obj("id" to "m1", "server" to obj("subscriptionId" to "s1", "nodeId" to "n1")))))
+        val emptyGroup = obj("id" to "g3", "name" to "Empty", "strategy" to "fallback", "members" to JSONArray(), "blockedReason" to "missing")
+        val blockedSelectWithMembers = obj("id" to "g4", "name" to "Blocked Select", "strategy" to "select", "blockedReason" to "missing",
+            "members" to JSONArray(listOf(obj("id" to "m2", "server" to obj("subscriptionId" to "s1", "nodeId" to "n2")))))
+        val unselectedSelect = obj("id" to "g5", "name" to "Unselected", "strategy" to "select",
+            "members" to JSONArray(listOf(obj("id" to "m2", "server" to obj("subscriptionId" to "s1", "nodeId" to "n2")))))
+
+        assertTrue(PolicyEditingSupport.isGroupSelectableForBinding(healthySelect))
+        assertTrue(PolicyEditingSupport.isGroupSelectableForBinding(healthyFallback))
+        assertFalse(PolicyEditingSupport.isGroupSelectableForBinding(emptyGroup))
+        assertFalse(PolicyEditingSupport.isGroupSelectableForBinding(blockedSelectWithMembers))
+        assertFalse(PolicyEditingSupport.isGroupSelectableForBinding(unselectedSelect))
     }
 }

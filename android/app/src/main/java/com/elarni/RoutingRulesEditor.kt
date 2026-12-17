@@ -243,6 +243,9 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
     // What Save compares with: the profile as it opened, moved along by each switch that saved itself.
     var baselineText by rememberDraft(activity, "routing-base-$id") { RoutingDraft.open(original, originalPolicy).compose().toString() }
     var baselinePolicyText by rememberDraft(activity, "routing-base-policy-$id") { RoutingDraft.open(original, originalPolicy).composePolicy()?.toString().orEmpty() }
+    // Pin expectedRevision to the catalog revision captured when this draft opened (preserved across rotation/recreation).
+    var draftRevisionText by rememberDraft(activity, "routing-rev-$id") { catalog.revision.toString() }
+    val draftOpenedV2Text by rememberDraft(activity, "routing-v2-$id") { if (catalog.isV2) "1" else "0" }
     var section by rememberDraft(activity, "routing-section-$id") { if (initialSection == "dns") "dns" else "rules" }
     val composed = remember(encoded) { draft.compose() }
     val composedText = remember(composed) { composed.toString() }
@@ -301,10 +304,18 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
         val stored = original.copy()
         keys.forEach { key -> if (composed.has(key)) stored.put(key, composed.get(key)) else stored.remove(key) }
         if (keys.isEmpty() || canonical(stored.toString()) == canonical(original.toString())) { if (activity.interaction.saveStatus == "saving") activity.interaction.saveStatus = "" }
-        else activity.runShown("saveRouting", obj("id" to id, "text" to stored.toString()), failed = {
-            // A refused switch goes back to what is stored.
-            encoded = RoutingDraft.decode(encoded).carry(keys, original).encode()
-        }) { baselineText = JSONObject(baselineText).apply { keys.forEach { key -> if (stored.has(key)) put(key, stored.get(key)) else remove(key) } }.toString() }
+        else {
+            val flipArgs = obj("id" to id, "text" to stored.toString()).apply {
+                if (draftOpenedV2Text == "1" || originalPolicy != null) put("expectedRevision", draftRevisionText.toLong())
+            }
+            activity.runShown("saveRouting", flipArgs, failed = {
+                // A refused switch goes back to what is stored.
+                encoded = RoutingDraft.decode(encoded).carry(keys, original).encode()
+            }) { reply ->
+                if (reply.has("revision")) draftRevisionText = reply.optLong("revision", draftRevisionText.toLong()).toString()
+                baselineText = JSONObject(baselineText).apply { keys.forEach { key -> if (stored.has(key)) put(key, stored.get(key)) else remove(key) } }.toString()
+            }
+        }
     }
     fun flip(keys: List<String>, next: RoutingDraft) {
         update(next)
@@ -323,21 +334,25 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
             }
             section = "dns"; return
         }
-        if (current.hasUnavailableTargets) {
+        val preservedUnavailable = PolicyRouting.unavailableRuleReasons(baselinePolicy)
+        val unpreservedUnavailable = PolicyRouting.unavailableRuleReasons(current.composePolicy(strict = false))
+            .any { (k, reason) -> preservedUnavailable[k] != reason }
+        if (unpreservedUnavailable) {
             error = tr(R.string.policy_repair_unavailable_before_save)
             section = "rules"; return
         }
         val text = try { current.compose(strict = true).toString() }
             catch (_: AppFailure) { error = tr(R.string.enter_a_unique_hostname_and_an); return }
-        val policy = try { current.composePolicy(strict = true) }
+        val policy = try { current.composePolicy(strict = true, allowPreservedUnavailable = preservedUnavailable) }
             catch (failure: AppFailure) { error = errorMessage(failure.code); section = "rules"; return }
         error = null
-        val args = obj("id" to id, "text" to text).apply {
-            if (policy != null) {
-                put("policy", policy)
-                if (catalog.isV2) put("expectedRevision", catalog.revision)
-            }
-        }
+        val args = PolicyEditingSupport.saveRoutingArgs(
+            id = id,
+            text = text,
+            policy = policy,
+            draftRevision = draftRevisionText.toLong(),
+            openedV2 = draftOpenedV2Text == "1",
+        )
         activity.saveReviewed("saveRouting", args)
     }
     val latestSave by rememberUpdatedState(::save)

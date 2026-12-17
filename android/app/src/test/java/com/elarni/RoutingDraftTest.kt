@@ -582,4 +582,58 @@ class RoutingDraftTest {
         assertFalse("Reverting the only policy edit restores legacy v1 (null policy)", reverted.hasPolicy)
         assertTrue(RoutingChanges.same(start.compose(), reverted.compose()))
     }
+
+    @Test fun undoingManagedAndCustomRuleDeletionRestoresOriginalPriorityPosition() {
+        val m1 = obj("id" to "m1", "url" to "https://first.example/list.txt", "destination" to "block", "matchMode" to "subdomains")
+        val m2 = obj("id" to "m2", "url" to "https://second.example/list.txt", "destination" to "block", "matchMode" to "subdomains")
+        val baseProfile = JSONObject(profile).put("ManagedSources", JSONArray(listOf(m1, m2)))
+        val srv = PolicyDestination.Server("sub-1", "n1")
+        val basePolicy = obj("version" to 1, "rules" to JSONArray(listOf(
+            obj("kind" to "managed", "sourceId" to "m1", "target" to srv.toJson()),
+            obj("kind" to "builtin", "action" to "block"),
+            obj("kind" to "custom", "id" to "c1", "domains" to JSONArray(listOf("domain:mid.example")), "target" to srv.toJson()),
+            obj("kind" to "managed", "sourceId" to "m2", "target" to obj("kind" to "direct")),
+            obj("kind" to "builtin", "action" to "direct"),
+            obj("kind" to "builtin", "action" to "proxy"),
+        )))
+        fun keysOf(d: RoutingDraft) = d.policyRules().map { r ->
+            when (r.string("kind")) {
+                "builtin" -> "b:${r.string("action")}"
+                "custom" -> "c:${r.string("id")}"
+                "managed" -> "m:${r.string("sourceId")}"
+                else -> r.string("kind")
+            }
+        }
+        val opened = RoutingDraft.open(baseProfile, basePolicy)
+        val expectedOrder = listOf("m:m1", "b:block", "c:c1", "m:m2", "b:direct", "b:proxy")
+        assertEquals(expectedOrder, keysOf(opened))
+
+        // 1. Delete managed list m1 (at index 0): step undo restores m1 at index 0.
+        var history = RoutingDraftHistory().push(opened.encode())
+        val afterDeleteM1 = opened.sources(listOf(m2))
+        assertEquals(listOf("b:block", "c:c1", "m:m2", "b:direct", "b:proxy"), keysOf(afterDeleteM1))
+        val (stepUndoneEnc, _) = history.undo(afterDeleteM1.encode())!!
+        assertEquals(expectedOrder, keysOf(RoutingDraft.decode(stepUndoneEnc)))
+
+        // 2. Changes-sheet undo of deleting m1 ALSO restores m1 at index 0 with its original Server target!
+        val changesM1 = RoutingChanges.describe(opened.compose(), afterDeleteM1.compose(), opened.composePolicy(), afterDeleteM1.composePolicy())
+        val removeM1Change = changesM1.single { it.kind == ChangeKind.Removed && it.subject == "first.example" }
+        val sheetUndoneM1 = removeM1Change.revertDraft(afterDeleteM1)
+        assertEquals("Changes-sheet undo must restore m1 at index 0, not append to end", expectedOrder, keysOf(sheetUndoneM1))
+        assertEquals(srv, sheetUndoneM1.managedTarget("m1"))
+
+        // 3. Delete m1 AND add a new custom rule c2, then undo m1 via changes sheet:
+        //    m1 still restores before b:block (index 0), preserving overlapping-rule precedence!
+        val deleteM1AndAddC2 = afterDeleteM1.addCustomRule(listOf("domain:new.example"), emptyList(), srv, id = "c2")
+        val changesCombo = RoutingChanges.describe(opened.compose(), deleteM1AndAddC2.compose(), opened.composePolicy(), deleteM1AndAddC2.composePolicy())
+        val undoneM1KeepC2 = changesCombo.single { it.kind == ChangeKind.Removed && it.subject == "first.example" }.revertDraft(deleteM1AndAddC2)
+        assertEquals(listOf("m:m1", "b:block", "c:c1", "c:c2", "m:m2", "b:direct", "b:proxy"), keysOf(undoneM1KeepC2))
+
+        // 4. Delete custom rule c1 (middle) AND delete m1 (index 0), then undo c1 via changes sheet:
+        //    c1 restores between b:block and m:m2 (neighbor-anchored)!
+        val deleteBoth = afterDeleteM1.removeCustomRule("c1")
+        val changesBoth = RoutingChanges.describe(opened.compose(), deleteBoth.compose(), opened.composePolicy(), deleteBoth.composePolicy())
+        val undoneC1Only = changesBoth.single { it.kind == ChangeKind.Removed && it.subject == "domain:mid.example" }.revertDraft(deleteBoth)
+        assertEquals(listOf("b:block", "c:c1", "m:m2", "b:direct", "b:proxy"), keysOf(undoneC1Only))
+    }
 }

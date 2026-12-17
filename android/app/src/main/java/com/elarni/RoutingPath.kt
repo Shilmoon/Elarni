@@ -460,6 +460,113 @@ object PolicyPickerHelper {
         return byName.keys.any(::dfs)
     }
 
+    /** Mirrors Rust `compiler.rs:3152–3222` & `profile.rs:4014–4076`: validates and resolves static `select`
+     *  `elarniGroups` into effective `outbounds` before chain/ambiguity checks. */
+    internal fun resolveStaticGroupSelections(config: JSONObject): Pair<JSONObject?, String?> {
+        val rawGroups = config.opt("elarniGroups")
+        if (rawGroups == null || rawGroups === JSONObject.NULL) return config to null
+        val groups = rawGroups as? JSONArray ?: return null to "unsupported"
+        if (groups.length() == 0) return config to null
+        if (hasGroupCycle(config)) return null to "cycle"
+        val outbounds = config.objects("outbounds")
+        if (outbounds.isEmpty()) return null to "ambiguous"
+        val originals = LinkedHashMap<String, JSONObject>()
+        for (o in outbounds) {
+            val tag = o.string("tag")
+            if (tag.isEmpty() || originals.put(tag, o) != null) return null to "unsupported"
+        }
+        val groupNames = HashSet<String>()
+        val choices = LinkedHashMap<String, String>()
+        var ambiguous = false
+        for (i in 0 until groups.length()) {
+            val g = groups.optJSONObject(i) ?: return null to "unsupported"
+            val name = g.string("name")
+            if (name.isEmpty() || name !in originals || !groupNames.add(name)) return null to "unsupported"
+            val optsArr = g.optJSONArray("options") ?: return null to "unsupported"
+            if (optsArr.length() == 0) return null to "unsupported"
+            val opts = mutableListOf<String>()
+            for (j in 0 until optsArr.length()) {
+                val opt = optsArr.opt(j) as? String ?: return null to "unsupported"
+                opts += opt
+            }
+            val kind = g.string("type")
+            if (kind != "select") {
+                ambiguous = true
+            } else {
+                val selected = g.string("selected")
+                if (selected.isEmpty() || selected !in opts) ambiguous = true else choices[name] = selected
+            }
+        }
+        if (ambiguous) return null to "ambiguous"
+        val resolvedOutbounds = JSONArray()
+        for (o in outbounds) {
+            val tag = o.string("tag")
+            if (tag in choices) {
+                var target = tag
+                while (target in choices) target = choices.getValue(target)
+                val resolved = originals[target]?.copy() ?: return null to "unsupported"
+                resolved.put("tag", tag)
+                resolvedOutbounds.put(resolved)
+            } else {
+                resolvedOutbounds.put(o.copy())
+            }
+        }
+        return config.copy().apply {
+            remove("elarniGroups")
+            put("outbounds", resolvedOutbounds)
+        } to null
+    }
+
+    /** Mirrors Rust `compiler.rs:3474–3522` (`check_fixed_outbound_unchained`) on a resolved first outbound.
+     *  Returns `"chained"`, `"unsupported"` (malformed sockopt/dialer/proxySettings), or `null` if clean. */
+    internal fun outboundChainError(outbound: JSONObject): String? {
+        fun checkSockopt(sock: Any?): String? {
+            if (sock == null || sock === JSONObject.NULL) return null
+            val obj = sock as? JSONObject ?: return "unsupported"
+            val dp = obj.opt("dialerProxy")
+            if (dp != null && dp !== JSONObject.NULL) {
+                val tag = dp as? String ?: return "unsupported"
+                if (tag.isNotEmpty()) return "chained"
+            }
+            return null
+        }
+        val rawStream = outbound.opt("streamSettings")
+        if (rawStream != null && rawStream !== JSONObject.NULL) {
+            val stream = rawStream as? JSONObject ?: return "unsupported"
+            checkSockopt(stream.opt("sockopt"))?.let { return it }
+            stream.optJSONObject("tlsSettings")?.let { tls ->
+                checkSockopt(tls.opt("echSockopt"))?.let { return it }
+            }
+            // Check all splithttp / xhttp downloadSettings unconditionally, even when penetrate == true.
+            for (transportKey in listOf("xhttpSettings", "splithttpSettings")) {
+                val transport = stream.optJSONObject(transportKey) ?: continue
+                val candidates = listOf(
+                    transport.opt("downloadSettings"),
+                    transport.optJSONObject("extra")?.opt("downloadSettings"),
+                )
+                for (rawDl in candidates) {
+                    if (rawDl == null || rawDl === JSONObject.NULL) continue
+                    val dl = rawDl as? JSONObject ?: return "unsupported"
+                    checkSockopt(dl.opt("sockopt"))?.let { return it }
+                    dl.optJSONObject("tlsSettings")?.let { tls ->
+                        checkSockopt(tls.opt("echSockopt"))?.let { return it }
+                    }
+                }
+            }
+        }
+        val rawProxy = outbound.opt("proxySettings")
+        if (rawProxy != null && rawProxy !== JSONObject.NULL) {
+            val proxy = rawProxy as? JSONObject ?: return "unsupported"
+            val tagVal = proxy.opt("tag")
+            if (tagVal != null && tagVal !== JSONObject.NULL) {
+                val tag = tagVal as? String ?: return "unsupported"
+                if (tag.isNotEmpty()) return "chained"
+            }
+        }
+        if (Catalog.dialsThrough(outbound)) return "chained"
+        return null
+    }
+
     /** Mirrors Rust `compiler.rs` / `profile.rs` ambiguity check for standalone policy targets. */
     internal fun isAmbiguousTarget(config: JSONObject): Boolean {
         val outbounds = config.objects("outbounds")
@@ -485,8 +592,14 @@ object PolicyPickerHelper {
         val cfg = node.optJSONObject("config") ?: return "unsupported"
         if (runCatching { PolicyRouting.validateElarniGroupsGate(cfg, policyGroupImportVersion) }.isFailure) return "unsupported"
         if (hasGroupCycle(cfg)) return "cycle"
-        if (Catalog.dialsThrough(cfg) || cfg.objects("outbounds").firstOrNull()?.optJSONObject("proxySettings")?.string("tag")?.isNotEmpty() == true) return "chained"
-        if (isAmbiguousTarget(cfg)) return "ambiguous"
+        val (resolved, groupErr) = resolveStaticGroupSelections(cfg)
+        if (groupErr != null || resolved == null) return groupErr ?: "unsupported"
+        val outbounds = resolved.objects("outbounds")
+        if (outbounds.isEmpty()) return "ambiguous"
+        val first = outbounds.first()
+        if (first.string("protocol") in nonClientProtocols) return "ambiguous"
+        outboundChainError(first)?.let { return it }
+        if (isAmbiguousTarget(resolved)) return "ambiguous"
         return null
     }
 

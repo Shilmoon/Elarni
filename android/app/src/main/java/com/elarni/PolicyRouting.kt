@@ -880,7 +880,16 @@ object PolicyRouting {
         val cfg = node.optJSONObject("config") ?: return "ineligible"
         if (runCatching { validateElarniGroupsGate(cfg, policyGroupImportVersion) }.isFailure) return "ineligible"
         if (hasElarniGroupCycle(cfg)) return "cycle"
-        if (Catalog.dialsThrough(cfg)) return "chained"
+        val (resolved, groupErr) = PolicyPickerHelper.resolveStaticGroupSelections(cfg)
+        if (groupErr != null || resolved == null) return if (groupErr == "cycle") "cycle" else "ineligible"
+        val first = resolved.objects("outbounds").firstOrNull()
+        if (first != null) {
+            when (PolicyPickerHelper.outboundChainError(first)) {
+                "chained" -> return "chained"
+                "unsupported" -> return "ineligible"
+            }
+        }
+        if (Catalog.dialsThrough(resolved)) return "chained"
         return "eligible"
     }
 
@@ -957,12 +966,15 @@ object PolicyRouting {
         mode: ValidationMode,
         catalog: Catalog? = null,
         policyGroupImportVersion: Int = RELEASE_GROUP_IMPORT_CAPABILITY,
+        userEditedGroupIds: Set<String>? = null,
     ): Set<String> {
         if (groups.size > MAX_POLICY_GROUPS) throw AppFailure(ERR_BUDGET_EXCEEDED)
         val nodes = catalog?.let(::catalogNodeIndex)
         val ids = LinkedHashSet<String>(); var total = 0
         for (group in groups) {
-            validatePolicyGroup(group, mode, nodes, policyGroupImportVersion)
+            val gid = group.string("id")
+            val effectiveMode = if (userEditedGroupIds != null && gid !in userEditedGroupIds) ValidationMode.TRUSTED_REPAIR else mode
+            validatePolicyGroup(group, effectiveMode, nodes, policyGroupImportVersion)
             if (!ids.add(group.getString("id"))) throw AppFailure(ERR_POLICY_INVALID)
             total += group.getJSONArray("members").length()
             if (total > MAX_POLICY_TOTAL_MEMBERSHIPS) throw AppFailure(ERR_BUDGET_EXCEEDED)
@@ -976,6 +988,7 @@ object PolicyRouting {
         groupIds: Set<String>?,
         catalogNodes: Map<Pair<String, String>, Pair<JSONObject, Boolean>>?,
         policyGroupImportVersion: Int,
+        preservedUnavailableReason: String? = null,
     ) {
         when (requireString(target, "kind")) {
             "block", "direct", "proxy" -> requireKeys(target, setOf("kind"), setOf("kind"))
@@ -993,10 +1006,31 @@ object PolicyRouting {
             "unavailable" -> {
                 requireKeys(target, setOf("kind", "reason"), setOf("kind", "reason"))
                 val reason = requireString(target, "reason")
-                if (reason !in VALID_UNAVAILABLE_REASONS || mode == ValidationMode.USER_EDIT) throw AppFailure(ERR_POLICY_INVALID)
+                val preserved = preservedUnavailableReason != null && preservedUnavailableReason == reason
+                if (reason !in VALID_UNAVAILABLE_REASONS || (mode == ValidationMode.USER_EDIT && !preserved)) {
+                    throw AppFailure(ERR_POLICY_INVALID)
+                }
             }
             else -> throw AppFailure(ERR_POLICY_INVALID)
         }
+    }
+
+    /** Unavailable rule targets keyed by `"c:<ruleId>"` / `"m:<sourceId>"` -> `reason`, used to preserve untouched
+     *  sibling repair states while validating an individual user repair edit strictly. */
+    internal fun unavailableRuleReasons(policy: JSONObject?): Map<String, String> {
+        if (policy == null) return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        policy.objects("rules").forEach { rule ->
+            val target = rule.optJSONObject("target") ?: return@forEach
+            if (target.string("kind") != "unavailable") return@forEach
+            val reason = target.string("reason")
+            if (reason !in VALID_UNAVAILABLE_REASONS) return@forEach
+            when (rule.string("kind")) {
+                "custom" -> rule.string("id").takeIf(String::isNotEmpty)?.let { out["c:$it"] = reason }
+                "managed" -> rule.string("sourceId").takeIf(String::isNotEmpty)?.let { out["m:$it"] = reason }
+            }
+        }
+        return out
     }
 
     fun deriveRouteOrder(policy: JSONObject): String? {
@@ -1038,6 +1072,7 @@ object PolicyRouting {
         mode: ValidationMode = ValidationMode.USER_EDIT,
         groupIds: Set<String>? = null,
         policyGroupImportVersion: Int = RELEASE_GROUP_IMPORT_CAPABILITY,
+        previousPolicy: JSONObject? = null,
     ): String {
         requireKeys(policy, setOf("version", "rules"), setOf("version", "rules"))
         if (requireWholeNonNegLong(policy, "version") != ROUTING_POLICY_VERSION.toLong()) throw AppFailure(ERR_POLICY_INVALID)
@@ -1055,6 +1090,7 @@ object PolicyRouting {
         }
         val nodes = catalogNodeIndex(catalog)
         val validGroups = groupIds ?: catalog.policyGroups.mapTo(LinkedHashSet()) { it.string("id") }
+        val preservedUnavailable = unavailableRuleReasons(previousPolicy)
         val seenBuiltins = LinkedHashSet<String>(); val seenCustom = HashSet<String>(); val seenManaged = HashSet<String>()
         var totalMatchers = 0
         fun stringList(rule: JSONObject, key: String): List<String> = when (val raw = rule.opt(key)) {
@@ -1079,14 +1115,22 @@ object PolicyRouting {
                     if (domains.any { !validMatcher(it, false) } || ips.any { !validMatcher(it, true) }) throw AppFailure(ERR_POLICY_INVALID)
                     totalMatchers += domains.size + ips.size
                     if (totalMatchers > MAX_ROUTING_TARGETS) throw AppFailure(ERR_BUDGET_EXCEEDED)
-                    validateTarget(rule.optJSONObject("target") ?: throw AppFailure(ERR_POLICY_INVALID), mode, validGroups, nodes, policyGroupImportVersion)
+                    validateTarget(
+                        rule.optJSONObject("target") ?: throw AppFailure(ERR_POLICY_INVALID),
+                        mode, validGroups, nodes, policyGroupImportVersion,
+                        preservedUnavailableReason = preservedUnavailable["c:$rid"],
+                    )
                 }
                 "managed" -> {
                     requireKeys(rule, setOf("kind", "sourceId", "target"), setOf("kind", "sourceId", "target"))
                     val sid = requireString(rule, "sourceId")
                     if (!validPolicyId(sid) || !seenManaged.add(sid) || sid in dnsManaged) throw AppFailure(ERR_POLICY_INVALID)
                     if (sid !in routingManaged) throw AppFailure(ERR_REFERENCE_MISSING)
-                    validateTarget(rule.optJSONObject("target") ?: throw AppFailure(ERR_POLICY_INVALID), mode, validGroups, nodes, policyGroupImportVersion)
+                    validateTarget(
+                        rule.optJSONObject("target") ?: throw AppFailure(ERR_POLICY_INVALID),
+                        mode, validGroups, nodes, policyGroupImportVersion,
+                        preservedUnavailableReason = preservedUnavailable["m:$sid"],
+                    )
                 }
                 else -> throw AppFailure(ERR_POLICY_INVALID)
             }
@@ -1426,6 +1470,153 @@ object PolicyRouting {
         domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject =
         requirePolicyVersionMarker(domain("routingPolicyImpact", obj("policyVersion" to ROUTING_POLICY_VERSION,
             "catalog" to buildImpactSnapshot(catalog, uid), "mutation" to mutation)))
+
+    /** Evaluates one or more policy mutations together, recomputing combined group member loss and
+     *  blocking/resolution status across the full batch so deleting all members of a fallback/url-test
+     *  group at once accurately reports `wouldEmptyGroup=true`, `wouldBlockGroup=true`, and `requiresResolution=true`. */
+    fun routingPolicyImpactBatch(
+        catalog: Catalog,
+        mutations: List<JSONObject>,
+        uid: (String) -> Int? = { null },
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+    ): JSONObject {
+        if (mutations.isEmpty()) {
+            return obj(
+                "policyVersion" to ROUTING_POLICY_VERSION, "revision" to catalog.revision,
+                "hasImpact" to false, "requiresResolution" to false,
+                "affectedProfiles" to JSONArray(), "affectedGroups" to JSONArray(),
+                "affectedPerApp" to JSONArray(), "affectedAssignments" to JSONArray(),
+            )
+        }
+        if (mutations.size == 1) return routingPolicyImpact(catalog, mutations.single(), uid, domain)
+        val reports = mutations.map { routingPolicyImpact(catalog, it, uid, domain) }
+        val profiles = LinkedHashMap<String, JSONObject>()
+        val groups = LinkedHashMap<String, JSONObject>()
+        val perApp = LinkedHashMap<String, JSONObject>()
+        val assignments = LinkedHashMap<String, JSONObject>()
+        var hasImpact = false; var requiresResolution = false; var blockingError: String? = null
+        reports.forEach { r ->
+            if (r.optBoolean("hasImpact")) hasImpact = true
+            if (r.optBoolean("requiresResolution")) requiresResolution = true
+            if (blockingError == null && r.string("blockingError").isNotEmpty()) blockingError = r.string("blockingError")
+            r.objects("affectedProfiles").forEach { p ->
+                val pid = p.string("profileId") + ":" + p.optBoolean("isProviderOriginal")
+                val existing = profiles[pid]
+                if (existing == null) profiles[pid] = p.copy()
+                else {
+                    val mergedRules = (existing.objects("affectedRules") + p.objects("affectedRules"))
+                        .distinctBy { "${it.string("ruleKind")}:${it.string("ruleId")}:${it.string("sourceId")}:${it.optInt("position")}" }
+                    existing.put("affectedRules", JSONArray(mergedRules))
+                }
+            }
+            r.objects("affectedGroups").forEach { g ->
+                val gid = g.string("groupId")
+                val existing = groups[gid]
+                if (existing == null) groups[gid] = g.copy()
+                else {
+                    val memberIds = (existing.strings("affectedMemberIds") + g.strings("affectedMemberIds")).distinct()
+                    existing.put("affectedMemberIds", JSONArray(memberIds))
+                    if (g.optBoolean("selectedMemberAffected")) existing.put("selectedMemberAffected", true)
+                    if (g.optBoolean("wouldEmptyGroup")) existing.put("wouldEmptyGroup", true)
+                    if (g.optBoolean("wouldBlockGroup")) existing.put("wouldBlockGroup", true)
+                }
+            }
+            r.objects("affectedPerApp").forEach { perApp[it.string("appId")] = it.copy() }
+            r.objects("affectedAssignments").forEach { assignments["${it.string("subscriptionId")}:${it.string("profileId")}"] = it.copy() }
+        }
+        // Recompute combined remaining members & blocking state for each affected group across the full batch.
+        val groupsById = catalog.policyGroups.associateBy { it.string("id") }
+        val blockedGroupIds = HashSet<String>()
+        groups.forEach { (gid, entry) ->
+            val orig = groupsById[gid]
+            val removedIds = entry.strings("affectedMemberIds").toSet()
+            if (orig != null) {
+                val total = orig.objects("members").size
+                val strategy = orig.string("strategy", entry.string("strategy", "select"))
+                val selectedId = orig.string("selectedMemberId")
+                val selectedAffected = entry.optBoolean("selectedMemberAffected") || (selectedId.isNotEmpty() && selectedId in removedIds)
+                val remaining = (total - removedIds.size).coerceAtLeast(0)
+                val wouldEmpty = remaining == 0
+                val wouldBlock = wouldEmpty || (strategy == "select" && selectedAffected)
+                val consequence = when {
+                    wouldEmpty -> "becomesEmptyBlocked"
+                    strategy == "select" && selectedAffected -> "selectedMemberLostBlocked"
+                    else -> "continuesWithRemainingMembers"
+                }
+                entry.put("remainingMemberCount", remaining)
+                entry.put("wouldEmptyGroup", wouldEmpty)
+                entry.put("wouldBlockGroup", wouldBlock)
+                entry.put("selectedMemberAffected", selectedAffected)
+                entry.put("consequence", consequence)
+            }
+            if (entry.optBoolean("wouldBlockGroup")) {
+                blockedGroupIds.add(gid)
+                requiresResolution = true
+                hasImpact = true
+            }
+        }
+        if (blockedGroupIds.isNotEmpty()) {
+            // Upgrade viaGroup rule consequences on already-collected profiles.
+            profiles.values.forEach { p ->
+                val updated = JSONArray()
+                p.objects("affectedRules").forEach { rule ->
+                    val next = rule.copy()
+                    if (next.string("referenceKind") == "viaGroup" && next.string("groupId") in blockedGroupIds) {
+                        next.put("requiresDecision", true).put("consequence", "groupBecomesBlocked")
+                    }
+                    updated.put(next)
+                }
+                p.put("affectedRules", updated)
+            }
+            // Also ensure every catalog profile referencing a newly blocked group is reported.
+            catalog.routes.forEach { route ->
+                val pid = route.string("id")
+                val policy = route.optJSONObject("policy") ?: return@forEach
+                val extraRules = mutableListOf<JSONObject>()
+                policy.objects("rules").forEachIndexed { pos, rule ->
+                    val target = rule.optJSONObject("target") ?: return@forEach
+                    if (target.string("kind") != "group") return@forEach
+                    val gid = target.string("groupId")
+                    if (gid !in blockedGroupIds) return@forEach
+                    val kind = rule.string("kind")
+                    extraRules += obj(
+                        "ruleKind" to kind, "position" to pos, "referenceKind" to "viaGroup",
+                        "groupId" to gid, "requiresDecision" to true, "consequence" to "groupBecomesBlocked",
+                    ).apply {
+                        if (kind == "custom") put("ruleId", rule.string("id"))
+                        if (kind == "managed") put("sourceId", rule.string("sourceId"))
+                    }
+                }
+                if (extraRules.isNotEmpty()) {
+                    val key = "$pid:false"
+                    val existing = profiles[key]
+                    if (existing == null) {
+                        profiles[key] = obj(
+                            "profileId" to pid, "enabled" to route.optBoolean("enabled", true),
+                            "isProviderOriginal" to false, "ownedByRemovedSubscription" to false,
+                            "affectedRules" to JSONArray(extraRules),
+                        )
+                    } else {
+                        val merged = (existing.objects("affectedRules") + extraRules)
+                            .distinctBy { "${it.string("ruleKind")}:${it.string("ruleId")}:${it.string("sourceId")}:${it.optInt("position")}" }
+                        existing.put("affectedRules", JSONArray(merged))
+                    }
+                }
+            }
+        }
+        return obj(
+            "policyVersion" to ROUTING_POLICY_VERSION,
+            "revision" to catalog.revision,
+            "hasImpact" to hasImpact,
+            "requiresResolution" to requiresResolution,
+            "affectedProfiles" to JSONArray(profiles.values),
+            "affectedGroups" to JSONArray(groups.values),
+            "affectedPerApp" to JSONArray(perApp.values),
+            "affectedAssignments" to JSONArray(assignments.values),
+        ).apply {
+            if (blockingError != null) put("blockingError", blockingError)
+        }
+    }
 
     fun reconcileRoutingPolicy(request: JSONObject, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject =
         requirePolicyVersionMarker(domain("reconcileRoutingPolicy", request))

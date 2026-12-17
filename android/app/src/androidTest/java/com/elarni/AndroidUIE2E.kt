@@ -3262,7 +3262,7 @@ class AndroidUIE2E {
         ui.waitUntil(5000) { !has("policy-server-picker") }
         node("policy-group-member-up:1").performScrollTo().performClick()
         dismissKeyboard()
-        click("Save")
+        node("routing-editor-save").performClick()
         ui.waitUntil(5000) { snapshot().policyGroups.size == 1 }
         val savedGroup = snapshot().policyGroups.single()
         assertEquals("Streaming", savedGroup.string("name"))

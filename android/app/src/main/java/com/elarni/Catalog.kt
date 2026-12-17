@@ -1129,7 +1129,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         val clean = group.copy()
         val gid = clean.string("id")
         val next = policyGroups.filter { it.string("id") != gid } + clean
-        PolicyRouting.validatePolicyGroups(next, PolicyRouting.ValidationMode.USER_EDIT, this, policyGroupImportVersion)
+        PolicyRouting.validatePolicyGroups(next, PolicyRouting.ValidationMode.USER_EDIT, this, policyGroupImportVersion, userEditedGroupIds = setOf(gid))
         val referencingRoutes = routes.filter { r ->
             r.optJSONObject("policy")?.objects("rules")?.any {
                 it.optJSONObject("target")?.let { t -> t.string("kind") == "group" && t.string("groupId") == gid } == true
@@ -1177,7 +1177,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         val profile = stagedRoute.getJSONObject("profile").copy()
         val clean = policy.copy()
         PolicyRouting.syncProfileWithPolicy(profile, clean)
-        PolicyRouting.validateRoutingPolicy(staged, profile, clean, PolicyRouting.ValidationMode.USER_EDIT, policyGroupImportVersion = policyGroupImportVersion)
+        PolicyRouting.validateRoutingPolicy(staged, profile, clean, PolicyRouting.ValidationMode.USER_EDIT, policyGroupImportVersion = policyGroupImportVersion, previousPolicy = stagedRoute.optJSONObject("policy"))
         staged.ensureV2()
         stagedRoute.put("profile", profile).put("policy", clean).put("edited", true)
         staged.rebuildRouteModel(stagedRoute, domain)
@@ -1220,10 +1220,10 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         domain: (String, JSONObject) -> JSONObject = Native::domain,
     ): Boolean {
         if (!hasPolicyState || removedServers.isEmpty()) return false
-        val impacts = mutations.map { PolicyRouting.routingPolicyImpact(this, it, uid = uid, domain = domain) }
-        val requires = impacts.any { it.optBoolean("requiresResolution") }
-        val touchedGroups = impacts.any { it.objects("affectedGroups").isNotEmpty() }
-        val touchedProfiles = impacts.any { it.objects("affectedProfiles").isNotEmpty() }
+        val impact = PolicyRouting.routingPolicyImpactBatch(this, mutations, uid = uid, domain = domain)
+        val requires = impact.optBoolean("requiresResolution")
+        val touchedGroups = impact.objects("affectedGroups").isNotEmpty()
+        val touchedProfiles = impact.objects("affectedProfiles").isNotEmpty()
         if (!requires && !touchedGroups && !touchedProfiles) return false
         if (requires && resolution.isNullOrEmpty()) throw AppFailure(PolicyRouting.ERR_REFERENCE_MISSING)
         val mode = resolution ?: "prune"
@@ -1235,8 +1235,14 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             val nodesIdx = PolicyRouting.catalogNodeIndex(this)
             val (node, hidden) = nodesIdx[ref] ?: throw AppFailure(PolicyRouting.ERR_REFERENCE_MISSING)
             if (hidden || node.string("format") != "xrayProfile") throw AppFailure(PolicyRouting.ERR_REFERENCE_MISSING)
-            if (dialsThrough(node.getJSONObject("config"))) throw AppFailure(PolicyRouting.ERR_TARGET_CHAINED)
             PolicyRouting.validateElarniGroupsGate(node.getJSONObject("config"), policyGroupImportVersion)
+            when (PolicyPickerHelper.nodeIneligibilityReason(node, false, policyGroupImportVersion)) {
+                null -> Unit
+                "chained" -> throw AppFailure(PolicyRouting.ERR_TARGET_CHAINED)
+                "cycle" -> throw AppFailure(PolicyRouting.ERR_GROUP_CYCLE)
+                "ambiguous" -> throw AppFailure(PolicyRouting.ERR_TARGET_AMBIGUOUS)
+                else -> throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
+            }
             ref
         } else null
         fun matchesRemoved(srv: JSONObject?): Boolean =

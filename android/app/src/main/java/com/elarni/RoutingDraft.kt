@@ -461,8 +461,9 @@ class RoutingDraft private constructor(
     }
 
     /** Normalized local policy v1 for saving, or null for pure legacy v1 profiles. When [strict] is true,
-     *  rejects unavailable repair targets, invalid custom matchers, missing built-ins, or exceeded rule limits. */
-    fun composePolicy(strict: Boolean = false): JSONObject? {
+     *  rejects unavailable repair targets (unless explicitly preserved in [allowPreservedUnavailable] as
+     *  untouched sibling repair states), invalid custom matchers, missing built-ins, or exceeded rule limits. */
+    fun composePolicy(strict: Boolean = false, allowPreservedUnavailable: Map<String, String> = emptyMap()): JSONObject? {
         val current = policyJson ?: return null
         val rules = current.objects("rules")
         if (strict && rules.size > PolicyRouting.MAX_POLICY_RULES) throw AppFailure(PolicyRouting.ERR_BUDGET_EXCEEDED)
@@ -471,6 +472,12 @@ class RoutingDraft private constructor(
         val seenCustom = HashSet<String>()
         val seenManaged = HashSet<String>()
         val nonDnsSources = sources.filter { it.string("destination") != "dns" }.mapTo(HashSet()) { it.string("id") }
+        fun targetAllowed(ruleKey: String, target: PolicyDestination?): Boolean = when {
+            target == null -> false
+            target.isUserSelectable -> true
+            target is PolicyDestination.Unavailable -> allowPreservedUnavailable[ruleKey] == target.reason
+            else -> false
+        }
         for (rule in rules) {
             when (rule.string("kind")) {
                 "builtin" -> {
@@ -488,7 +495,7 @@ class RoutingDraft private constructor(
                     if (strict) {
                         if (rid.isEmpty() || !seenCustom.add(rid)) throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
                         validateMatchers(domains, ips)
-                        if (target == null || !target.isUserSelectable) throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
+                        if (!targetAllowed("c:$rid", target)) throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
                     }
                     out.put(obj(
                         "kind" to "custom",
@@ -503,7 +510,7 @@ class RoutingDraft private constructor(
                     val target = PolicyDestination.fromJson(rule.optJSONObject("target"))
                     if (strict) {
                         if (sid !in nonDnsSources || !seenManaged.add(sid)) throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
-                        if (target == null || !target.isUserSelectable) throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
+                        if (!targetAllowed("m:$sid", target)) throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
                     }
                     out.put(obj(
                         "kind" to "managed",
@@ -824,6 +831,25 @@ object RoutingChanges {
         val policyOrderChanged = commonOld != commonNew
         val routeOrderChanged = routeOrder(before) != routeOrder(after)
 
+        fun insertAtOriginalPosition(kept: MutableList<JSONObject>, oldIndex: Int, rule: JSONObject) {
+            if (oldIndex < 0) {
+                kept += rule
+                return
+            }
+            val keyIndex = kept.withIndex().associate { it.value.let(::ruleKey) to it.index }
+            val nextPos = beforeRules.drop(oldIndex + 1).firstNotNullOfOrNull { keyIndex[ruleKey(it)] }
+            if (nextPos != null) {
+                kept.add(nextPos, rule)
+                return
+            }
+            val prevPos = beforeRules.take(oldIndex).asReversed().firstNotNullOfOrNull { keyIndex[ruleKey(it)] }
+            if (prevPos != null) {
+                kept.add(prevPos + 1, rule)
+                return
+            }
+            kept.add(oldIndex.coerceIn(0, kept.size), rule)
+        }
+
         val base = describe(before, after).mapNotNull { change ->
             // Managed destination changes are represented once with the full policy target below.
             if (change.kind == ChangeKind.Moved && !change.rule && change.subject in changedManagedHosts) return@mapNotNull null
@@ -836,19 +862,23 @@ object RoutingChanges {
                 revertPolicy = {
                     val revertedProfile = change.revert()
                     val pol = effAfter.copy()
-                    // Reconcile managed rules in case a managed source was added/removed by this base undo.
+                    // Reconcile managed rules in case a managed source was added/removed by this base undo,
+                    // restoring any deleted managed rule to its original precedence position in beforeRules.
                     val nonDns = sources(revertedProfile).filter { it.string("destination") != "dns" }.associateBy { it.string("id") }
                     val kept = mutableListOf<JSONObject>(); val seen = HashSet<String>()
                     pol.objects("rules").forEach { r ->
                         if (r.string("kind") != "managed") kept += r.copy()
                         else if (r.string("sourceId") in nonDns) { kept += r.copy(); seen += r.string("sourceId") }
                     }
-                    nonDns.forEach { (sid, src) ->
-                        if (sid !in seen) {
-                            val prior = oldManaged[sid]?.copy()
-                                ?: obj("kind" to "managed", "sourceId" to sid, "target" to obj("kind" to destination(src.opt("destination")).takeIf { it in PolicyRouting.VALID_BUILTIN_ACTIONS }.orEmpty().ifEmpty { "block" }))
-                            kept += prior
-                        }
+                    val missing = nonDns.entries.filter { it.key !in seen }.sortedBy { (sid, _) ->
+                        beforeRules.indexOfFirst { it.string("kind") == "managed" && it.string("sourceId") == sid }
+                            .let { if (it < 0) Int.MAX_VALUE else it }
+                    }
+                    missing.forEach { (sid, src) ->
+                        val oldIdx = beforeRules.indexOfFirst { it.string("kind") == "managed" && it.string("sourceId") == sid }
+                        val prior = oldManaged[sid]?.copy()
+                            ?: obj("kind" to "managed", "sourceId" to sid, "target" to obj("kind" to destination(src.opt("destination")).takeIf { it in PolicyRouting.VALID_BUILTIN_ACTIONS }.orEmpty().ifEmpty { "block" }))
+                        insertAtOriginalPosition(kept, oldIdx, prior)
                     }
                     pol.put("rules", JSONArray(kept))
                     PolicyRouting.syncProfileWithPolicy(revertedProfile, pol)
@@ -891,7 +921,7 @@ object RoutingChanges {
                 base += RoutingChange('−', ChangeKind.Removed, customSubject(old), from = targetLabel(old), revert = { after.copy() },
                     revertPolicy = undoPolicy { _, pol ->
                         val list = pol.objects("rules").toMutableList()
-                        list.add(at.coerceIn(0, list.size), old.copy())
+                        insertAtOriginalPosition(list, at, old.copy())
                         pol.put("rules", JSONArray(list))
                     })
             }
