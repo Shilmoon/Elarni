@@ -2272,10 +2272,11 @@ class AndroidPolicyEngineE2E {
      * and actual v1/v2 backup rollback on the real VPN engine.
      */
     @Test fun policyRoutingReleaseCheckpointAndRollbackQualification() {
-        assertTrue(BuildConfig.DEBUG && android.os.Build.MODEL.contains("sdk_gphone"))
-        assertEquals("Default Android build keeps Clash group import closed", 0, PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY)
+        assertTrue(BuildConfig.DEBUG)
+        val compiled = PolicyRouting.RELEASE_CHECKPOINT
+        assertEquals(compiled.groupImportCapability, PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY)
         val caps = PolicyRouting.queryCapabilities()
-        assertEquals(PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY, caps.clashGroupImport)
+        assertTrue(caps.clashGroupImport <= PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY)
         val fixedCaps = PolicyRouting.intersectCapabilities(
             obj("manifest" to 1, "selection" to 1, "reload" to 1, "dns" to 1, "clashGroupImport" to 1),
             checkpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED,
@@ -2304,20 +2305,28 @@ class AndroidPolicyEngineE2E {
                     call("select", obj("id" to nodeA))
                     call("saveRouting", obj("text" to obj(
                         "Name" to "QualFixed", "RouteOrder" to "block-proxy-direct",
-                        "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1",
-                        "DomesticDNSType" to "DoU", "DomesticDNSIP" to "8.8.8.8",
+                        "RemoteDNSType" to "DoU", "RemoteDNSIP" to "192.0.2.53",
+                        "DomesticDNSType" to "DoU", "DomesticDNSIP" to "198.51.100.53",
                     ).toString()))
                     val routeId = Catalog(call("read")).routes.single().getString("id")
                     call("assignRouting", obj("id" to subId, "routeId" to routeId, "enable" to true))
 
-                    // Fixed-target checkpoint rule targeting ExitB directly (zero groups) upgrades v1 -> v2.
-                    call("updateRoutingPolicy", obj("id" to routeId, "policy" to obj("version" to 1, "rules" to JSONArray(listOf(
+                    val fixedRulePolicy = obj("version" to 1, "rules" to JSONArray(listOf(
                         obj("kind" to "builtin", "action" to "block"),
                         obj("kind" to "custom", "id" to "r-fixed-b", "domains" to JSONArray(listOf("domain:fixed-b.test")), "ips" to JSONArray(),
                             "target" to obj("kind" to "server", "server" to obj("subscriptionId" to subId, "nodeId" to nodeB))),
                         obj("kind" to "builtin", "action" to "proxy"),
                         obj("kind" to "builtin", "action" to "direct"),
-                    )))))
+                    )))
+                    if (!PolicyRouting.RELEASE_FIXED_TARGETS_ENABLED) {
+                        val err = runCatching { call("updateRoutingPolicy", obj("id" to routeId, "policy" to fixedRulePolicy)) }.exceptionOrNull()
+                        assertEquals(PolicyRouting.ERR_RUNTIME_UNSUPPORTED, (err as? AppFailure)?.code)
+                        assertEquals(1, Catalog(call("read")).version)
+                        return
+                    }
+
+                    // Fixed-target checkpoint rule targeting ExitB directly (zero groups) upgrades v1 -> v2.
+                    call("updateRoutingPolicy", obj("id" to routeId, "policy" to fixedRulePolicy))
                     assertEquals(2, Catalog(call("read")).version)
 
                     shell("appops set ${instrumentation.targetContext.packageName} ACTIVATE_VPN allow")

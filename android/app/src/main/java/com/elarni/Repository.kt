@@ -545,7 +545,7 @@ class Repository(private val app: ElarniApplication) {
             publishExisting: (String) -> JSONObject,
             refreshNew: (String) -> JSONObject?,
             subscriptionOnly: Boolean = false,
-            policyGroupImportVersion: Int = PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY,
+            policyGroupImportVersion: Int = PolicyRouting.negotiatedGroupImportCapability(),
             importProfiles: (String, String?, JSONObject?) -> JSONObject = { t, u, h ->
                 PolicyRouting.importClientProfiles(t, u, h, policyGroupImportVersion)
             },
@@ -639,6 +639,11 @@ class Repository(private val app: ElarniApplication) {
             if (policy == null) {
                 return candidate.importRouting(text, update = id.takeIf(String::isNotEmpty), forceNew = id.isEmpty(), own = true, domain = domain)
             }
+            PolicyRouting.enforceCheckpointForMutation(
+                checkpoint = candidate.effectiveReleaseCheckpoint,
+                requiresFixedTargets = true,
+                requiresPolicyGroups = PolicyRouting.policyDocumentUsesGroups(policy),
+            )
             if (id.isNotEmpty()) {
                 val existing = candidate.route(id)
                 val existingProfile = existing.getJSONObject("profile")
@@ -2018,8 +2023,7 @@ class Repository(private val app: ElarniApplication) {
                     return outcome.response
                 }
                 val candidate = catalog.copy()
-                candidate.ensureV2()
-                candidate.policyGroup(groupId).put("selectedMemberId", memberId).remove("blockedReason")
+                candidate.selectPolicyMemberOffline(groupId, memberId)
                 return apply(candidate, generation)
             }
             "routingPolicyImpact" -> {
@@ -2036,7 +2040,7 @@ class Repository(private val app: ElarniApplication) {
             }
             "exportPerApp" -> return obj("text" to Settings.perAppExport(catalog.settings.getString("perAppMode"), catalog.settings.strings("perAppProcesses"), catalog.settings.mapObject("perAppTargets")))
             // Subscriptions a backup may not hold are left out; v2 consumes Rust/Go's normalized validated DTO.
-            "backup" -> return try { PolicyRouting.sealBackup(prepareBackupCatalog(catalog), args.getString("password"), PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY) }
+            "backup" -> return try { PolicyRouting.sealBackup(prepareBackupCatalog(catalog), args.getString("password"), PolicyRouting.negotiatedGroupImportCapability()) }
                 // Sealing validates the catalog as a restore would; a refusal names the limits, not a bad password.
                 catch (error: AppFailure) { throw if (error.code == "invalid_backup") AppFailure("backup_unsupported") else error }
             "diagnostics" -> return obj("text" to diagnostics().toString(2))
@@ -2121,13 +2125,15 @@ class Repository(private val app: ElarniApplication) {
         when (command) {
             // "addSubscription" is a link entered as a subscription's, which comes in only as one.
             "import", "addSubscription" -> {
+                val negotiatedGroupImport = PolicyRouting.negotiatedGroupImportCapability()
                 val (published, importWarning) = importSubscription(
                     candidate, args.getString(if (command == "import") "text" else "url"), subscriptionOnly = command == "addSubscription",
-                    publishExisting = { subId -> publishRefresh(subId, candidate, generation, manual = true, explicitImport = true) { candidate.refresh(subId, explicitImport = true) } },
+                    policyGroupImportVersion = negotiatedGroupImport,
+                    publishExisting = { subId -> publishRefresh(subId, candidate, generation, manual = true, explicitImport = true) { candidate.refresh(subId, explicitImport = true, policyGroupImportVersion = negotiatedGroupImport) } },
                     // A new subscription whose first download fails stays, with its link alone ([recordingFailure]).
                     refreshNew = { subId ->
                         val added = candidate.source(subId).copy()
-                        recordingFailure(subId, generation, manual = true, added) { candidate.refresh(subId, explicitImport = true) }
+                        recordingFailure(subId, generation, manual = true, added) { candidate.refresh(subId, explicitImport = true, policyGroupImportVersion = negotiatedGroupImport) }
                     },
                 )
                 published?.let { return it }
@@ -2136,7 +2142,10 @@ class Repository(private val app: ElarniApplication) {
                 // finishes the user's import (D-6).
                 if (warning != null) { awaitApproval(warning.getString("subscriptionId"), warning, generation); check(generation); return challenge(candidate, warning, explicitImport = true) }
             }
-            "refresh" -> return publishRefresh(id, candidate, generation, manual) { candidate.refresh(id, format = args.string("format").takeIf(String::isNotEmpty)) }
+            "refresh" -> {
+                val negotiatedGroupImport = PolicyRouting.negotiatedGroupImportCapability()
+                return publishRefresh(id, candidate, generation, manual) { candidate.refresh(id, format = args.string("format").takeIf(String::isNotEmpty), policyGroupImportVersion = negotiatedGroupImport) }
+            }
             "approveSource" -> {
                 // A subscription's review runs its refresh again on the catalog as it is now, so the refreshes of other
                 // subscriptions meanwhile do not expire it (D-2).
@@ -2152,9 +2161,10 @@ class Repository(private val app: ElarniApplication) {
                 }
                 // The approved answer continues what asked for it: the user's import selects a server when none is (D-6); a
                 // failure is recorded as the refresh's own, a manual one. One an import is adding stays with that failure.
+                val negotiatedGroupImport = PolicyRouting.negotiatedGroupImportCapability()
                 return publishRefresh(sourceId, approved, generation, manual = true, explicitImport = value.explicitImport,
                     added = if (value.added) value.candidate.source(sourceId).copy() else null) {
-                    approved.refresh(sourceId, value.warning.getJSONArray("chain"), value.warning.string("format"), explicitImport = value.explicitImport)
+                    approved.refresh(sourceId, value.warning.getJSONArray("chain"), value.warning.string("format"), explicitImport = value.explicitImport, policyGroupImportVersion = negotiatedGroupImport)
                 }
             }
             "select" -> {
@@ -2246,7 +2256,7 @@ class Repository(private val app: ElarniApplication) {
                 if (fallback.size > 8 || fallback.any { Catalog.safeURL("https://$it/") == null || java.net.URI("https://$it/").host != it }) throw AppFailure("invalid_target")
                 source.put("fallbackHosts", JSONArray(fallback))
             }
-            "updateNodeConfig" -> candidate.replaceNodeConfig(id, args.getString("text"))
+            "updateNodeConfig" -> candidate.replaceNodeConfig(id, args.getString("text"), policyGroupImportVersion = PolicyRouting.negotiatedGroupImportCapability())
             "group" -> candidate.selectGroup(id, args.getString("group"), args.getString("choice"))
             "nodeIP" -> {
                 if (args.getString("value") !in listOf("inherit", "automatic", "ipv4", "ipv6")) throw AppFailure("invalid_settings")
@@ -2296,9 +2306,9 @@ class Repository(private val app: ElarniApplication) {
                 if (args.optBoolean("preview")) return catalog.resetRouting(id, preview = true)
                 candidate.resetRouting(id, preview = false)
             }
-            "upsertPolicyGroup" -> candidate.upsertPolicyGroup(args.getJSONObject("group"))
+            "upsertPolicyGroup" -> candidate.upsertPolicyGroup(args.getJSONObject("group"), policyGroupImportVersion = PolicyRouting.negotiatedGroupImportCapability())
             "deletePolicyGroup" -> candidate.deletePolicyGroup(id.ifEmpty { args.string("groupId") })
-            "updateRoutingPolicy" -> candidate.updateRoutingPolicy(id, args.getJSONObject("policy"))
+            "updateRoutingPolicy" -> candidate.updateRoutingPolicy(id, args.getJSONObject("policy"), policyGroupImportVersion = PolicyRouting.negotiatedGroupImportCapability())
             "confirmPolicyTarget" -> candidate.confirmPolicyTarget(args.getJSONObject("confirmation"))
             "deleteRouting" -> {
                 candidate.route(id); candidate.data.put("profiles", JSONArray(candidate.routes.filter { it.string("id") != id }))
@@ -2320,7 +2330,8 @@ class Repository(private val app: ElarniApplication) {
                 // A restore clears the connection intent, which a running VPN would then outlive; as on desktop, disconnect first.
                 if (!preview && mutable.value.connection in listOf("connected", "connecting", "paused", "disconnecting")) throw AppFailure("disconnect_first")
                 // Always consume the normalized validated DTO returned by Go/Rust (never raw backup JSON).
-                val opened = PolicyRouting.openBackupForRestore(args.getString("text"), args.getString("password"), PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY)
+                val negotiatedGroupImport = PolicyRouting.negotiatedGroupImportCapability()
+                val opened = PolicyRouting.openBackupForRestore(args.getString("text"), args.getString("password"), negotiatedGroupImport)
                 if (opened.version == PolicyRouting.BACKUP_VERSION_V1) {
                     val routed = candidate.restoreBackup(opened.normalizedCatalog)
                     check(generation)
@@ -2333,7 +2344,7 @@ class Repository(private val app: ElarniApplication) {
                         if (routed.isNotEmpty()) it.put("perAppTargetsRouted", JSONArray(routed))
                     }
                 }
-                val summary = candidate.restoreBackupV2(opened.normalizedCatalog, opened.remap, opened.repair, preview = preview)
+                val summary = candidate.restoreBackupV2(opened.normalizedCatalog, opened.remap, opened.repair, preview = preview, policyGroupImportVersion = negotiatedGroupImport)
                 check(generation)
                 if (preview) return summary.copy().put("preview", true).put("version", PolicyRouting.BACKUP_VERSION_V2)
                 return apply(candidate, generation, kind = PolicyRouting.TransactionKind.RESTORE).also { res ->

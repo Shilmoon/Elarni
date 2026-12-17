@@ -1590,6 +1590,7 @@ void main() {
       final proxy = DesktopProxy(
         corePath: '/fake/core',
         domainPath: '/fake/domain',
+        policyGroupsEnabled: true,
         coreFailover: false,
         livenessTargets: const [],
         hostLookup: (_) async => [InternetAddress('127.0.0.1')],
@@ -2468,6 +2469,7 @@ void main() {
       final proxy = DesktopProxy(
         corePath: '/fake/core',
         domainPath: '/fake/domain',
+        policyGroupsEnabled: true,
         coreFailover: false,
         livenessTargets: const [],
         hostLookup: (_) async => [InternetAddress('127.0.0.1')],
@@ -2565,6 +2567,7 @@ void main() {
       final proxy = DesktopProxy(
         corePath: '/fake/core',
         domainPath: '/fake/domain',
+        policyGroupsEnabled: true,
         coreFailover: false,
         clock: () => now,
         automationProbeSeconds: 1,
@@ -2956,6 +2959,7 @@ void main() {
       final proxy = DesktopProxy(
         corePath: '/fake/core',
         domainPath: '/fake/domain',
+        policyGroupsEnabled: true,
         coreFailover: false,
         clock: () => now,
         automationProbeSeconds: 1,
@@ -3081,6 +3085,7 @@ void main() {
       final proxy = DesktopProxy(
         corePath: '/fake/core',
         domainPath: '/fake/domain',
+        policyGroupsEnabled: true,
         coreFailover: false,
         clock: () => now,
         automationProbeSeconds: 1,

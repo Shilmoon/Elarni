@@ -824,6 +824,7 @@ func freePort(t *testing.T) int {
 }
 
 func TestInvokeRunXrayFromJSONWithPolicyManifestAndOptionalFailover(t *testing.T) {
+	withPolicyReleaseStage(t, "groups")
 	t.Cleanup(func() { _ = xray.StopXray() })
 
 	callRaw := func(raw string) invokeResponse {
@@ -1008,6 +1009,7 @@ func TestInvokeRunXrayFromJSONWithPolicyManifestAndOptionalFailover(t *testing.T
 }
 
 func TestInvokeRunXrayFromJSONPolicyManifestSizeBoundary(t *testing.T) {
+	withPolicyReleaseStage(t, "groups")
 	t.Cleanup(func() { _ = xray.StopXray() })
 
 	policyConfig := `{` +
@@ -1234,6 +1236,7 @@ func waitInvokePolicyGroupReady(t *testing.T, groupSlot, wantActive int) {
 }
 
 func TestInvokeRunXrayFromJSONActivatesPolicyFallback(t *testing.T) {
+	withPolicyReleaseStage(t, "groups")
 	t.Cleanup(func() { _ = xray.StopXray() })
 
 	portA := startInvokeCONNECTResponder(t)
@@ -1392,6 +1395,7 @@ func makeInvokeURLTestFixture(t *testing.T, portA, portB, portPrimary, portBacku
 }
 
 func TestInvokeRunXrayFromJSONActivatesPolicyLatency(t *testing.T) {
+	withPolicyReleaseStage(t, "groups")
 	t.Cleanup(func() { _ = xray.StopXray() })
 
 	// Slot 0 is deliberately slower (80 ms) than slot 1 (0 ms) so url-test MUST pick slot 1!
@@ -1491,14 +1495,14 @@ func TestInvokeRunXrayFromJSONActivatesPolicyLatency(t *testing.T) {
 }
 
 func TestInvokeImportClientProfilesCapabilityGatingAndConsent(t *testing.T) {
-	// Public admission stays disabled in PR 24.
+	// Base core capability vector keeps ClashGroupImport=0 and unset production stage fails closed to all zeros.
 	if caps := xray.CurrentPolicyCapabilities(); caps.ClashGroupImport != 0 {
 		t.Fatalf("CurrentPolicyCapabilities().ClashGroupImport = %d, want 0", caps.ClashGroupImport)
 	}
 	capResp, capData := invokePolicyCall(t, "policyCapabilities", map[string]any{})
 	var caps xray.PolicyCapabilities
-	if !capResp.Success || json.Unmarshal(capData, &caps) != nil || caps.ClashGroupImport != 0 {
-		t.Fatalf("policyCapabilities = %+v (%s), want clashGroupImport=0", capResp, capData)
+	if !capResp.Success || json.Unmarshal(capData, &caps) != nil || caps != (xray.PolicyCapabilities{}) {
+		t.Fatalf("unset default policyCapabilities = %+v (%s), want all-zero legacy vector", capResp, capData)
 	}
 
 	callImport := func(payload map[string]any) (invokeResponse, json.RawMessage) {
@@ -1589,7 +1593,13 @@ rules:
 		}
 	}
 
-	// 3. Enabled (1) accepts supported automatic Clash YAML and raw JSON DTOs.
+	// Default unset/legacy stage rejects explicit policyGroupImportVersion=1 fail-closed.
+	if resp, _ := callImport(map[string]any{"text": clashAuto, "policyGroupImportVersion": 1}); resp.Success {
+		t.Fatalf("unset default stage unexpectedly accepted policyGroupImportVersion=1: %+v", resp)
+	}
+
+	// 3. Groups build stage with enabled (1) accepts supported automatic Clash YAML and raw JSON DTOs.
+	withPolicyReleaseStage(t, "groups")
 	resp, data := callImport(map[string]any{"text": clashAuto, "policyGroupImportVersion": 1})
 	if !resp.Success {
 		t.Fatalf("enabled Clash auto import failed: %+v", resp)
@@ -1810,6 +1820,10 @@ func TestInvokeCatalogBackupV2ContractAndHardening(t *testing.T) {
 	if resp, _ := callBackup(LibXrayMethodValidateCatalogBackupV2, map[string]any{"catalog": autoCat}); resp.Success || !strings.Contains(resp.Err, "elarniGroups") {
 		t.Fatalf("auto elarniGroups v=0 via Invoke: %+v", resp)
 	}
+	if resp, _ := callBackup(LibXrayMethodValidateCatalogBackupV2, map[string]any{"catalog": autoCat, "policyGroupImportVersion": 1}); resp.Success {
+		t.Fatalf("unset default stage unexpectedly accepted auto elarniGroups v=1: %+v", resp)
+	}
+	withPolicyReleaseStage(t, "groups")
 	if resp, _ := callBackup(LibXrayMethodValidateCatalogBackupV2, map[string]any{"catalog": autoCat, "policyGroupImportVersion": 1}); !resp.Success {
 		t.Fatalf("auto elarniGroups v=1 via Invoke failed: %+v", resp)
 	}

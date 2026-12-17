@@ -37,6 +37,7 @@ func TestEmptyRecordingExportReturnsItsCode(t *testing.T) {
 }
 
 func TestPolicyRecordingAndLogsRedactSensitiveSentinels(t *testing.T) {
+	withPolicyReleaseStage(t, "groups")
 	t.Cleanup(func() {
 		_, _ = invokePolicyCall(t, "diagnostics", map[string]any{"action": "stop"})
 		_ = xray.StopXray()

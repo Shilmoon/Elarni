@@ -113,6 +113,9 @@ final class TunnelMethodChannel {
   /// Non-zero while a publication or selection rollback is restoring the previous plan; passive
   /// polls must not cancel the active restoration with an interrupted-publication Stop.
   var activeRollbackDepth = 0
+  /// Negotiated automatic Clash group import version reported by the active PacketTunnel extension
+  /// (`0` until verified >= 1 from a live extension `policyCapabilities` reply; never hardcoded to 1).
+  private var negotiatedExtensionGroupImportVersion: Int = 0
   /// Explicit user actions that may cancel an in-progress rollback or tear down a kill-switch-blocking
   /// tunnel when runtime reconciliation is pending.
   private static let explicitTeardownMethods: Set<String> = [
@@ -1563,6 +1566,11 @@ final class TunnelMethodChannel {
 
   @MainActor
   func readPolicyCapabilities() async throws -> [String: Any] {
+    let store = self.subscriptions
+    let checkpoint = store?.releaseCheckpoint ?? ApplePolicyCapabilities.releaseCheckpoint
+    let fixedEnabled = store?.trustedFixedTargetsEnabled ?? ApplePolicyCapabilities.releaseFixedTargetsEnabled
+    let groupsEnabled = store?.trustedPolicyGroupsEnabled ?? ApplePolicyCapabilities.releasePolicyGroupsEnabled
+    var extCaps: [String: Any]?
     if let selected = try? await loadManager(),
        [.connected, .reasserting].contains(selected.connection.status),
        let session = selected.connection as? NETunnelProviderSession {
@@ -1571,19 +1579,40 @@ final class TunnelMethodChannel {
          let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
          object["code"] as? String == "ok",
          let caps = object["capabilities"] as? [String: Any] {
-        return caps
+        extCaps = caps
       }
     }
-    let store = self.subscriptions
-    let checkpoint = store?.releaseCheckpoint ?? ApplePolicyCapabilities.releaseCheckpoint
-    let fixedEnabled = store?.trustedFixedTargetsEnabled ?? ApplePolicyCapabilities.releaseFixedTargetsEnabled
-    let groupsEnabled = store?.trustedPolicyGroupsEnabled ?? ApplePolicyCapabilities.releasePolicyGroupsEnabled
+    let extClashCap: Int
+    if let extCaps, (extCaps["manifest"] as? Int) == 1 {
+      extClashCap = max(0, min(1, (extCaps["clashGroupImport"] as? Int) ?? 0))
+    } else {
+      extClashCap = 0
+    }
+    negotiatedExtensionGroupImportVersion = extClashCap
+    let coreCaps = SubscriptionFeedFetcher.corePolicyCapabilities()
+    let coreClashCap: Int
+    if let coreCaps, (coreCaps["manifest"] as? Int) == 1 {
+      coreClashCap = max(0, min(1, (coreCaps["clashGroupImport"] as? Int) ?? 0))
+    } else {
+      coreClashCap = 0
+    }
+    let intersectedClashCap = ApplePolicyCapabilities.intersect(
+      checkpoint: checkpoint,
+      host: checkpoint.policyGroupImportVersion,
+      domain: 1,
+      core: coreClashCap,
+      helper: extClashCap
+    )
+    let rawManifest = (extCaps?["manifest"] as? Int) ?? (coreCaps?["manifest"] as? Int) ?? (fixedEnabled ? 1 : 0)
+    let rawSelection = (extCaps?["selection"] as? Int) ?? (coreCaps?["selection"] as? Int) ?? (groupsEnabled ? 1 : 0)
+    let rawReload = (extCaps?["reload"] as? Int) ?? (coreCaps?["reload"] as? Int) ?? (fixedEnabled ? 1 : 0)
+    let rawDNS = (extCaps?["dns"] as? Int) ?? (coreCaps?["dns"] as? Int) ?? (fixedEnabled ? 1 : 0)
     return [
-      "manifest": fixedEnabled ? 1 : 0,
-      "selection": groupsEnabled ? 1 : 0,
-      "reload": fixedEnabled ? 1 : 0,
-      "dns": fixedEnabled ? 1 : 0,
-      "clashGroupImport": store?.trustedPolicyGroupImportVersion ?? ApplePolicyCapabilities.releasePolicyGroupImportVersion,
+      "manifest": fixedEnabled ? rawManifest : 0,
+      "selection": groupsEnabled ? min(1, max(0, rawSelection)) : 0,
+      "reload": fixedEnabled ? min(1, max(0, rawReload)) : 0,
+      "dns": fixedEnabled ? min(1, max(0, rawDNS)) : 0,
+      "clashGroupImport": intersectedClashCap,
       "releaseCheckpoint": checkpoint.rawValue,
       "fixedTargetsEnabled": fixedEnabled,
       "policyGroupsEnabled": groupsEnabled,
@@ -2358,6 +2387,36 @@ final class TunnelMethodChannel {
       throw failure
     }
     storageFailure = nil
+    if store.explicitReleaseCheckpoint == nil {
+      store.policyCapabilitiesProvider = { [weak self, weak store] in
+        let checkpoint = store?.releaseCheckpoint ?? ApplePolicyCapabilities.releaseCheckpoint
+        let coreCap: Int
+        if checkpoint.policyGroupImportVersion > 0,
+           let coreCaps = SubscriptionFeedFetcher.corePolicyCapabilities(),
+           (coreCaps["manifest"] as? Int) == 1 {
+          coreCap = max(0, min(1, (coreCaps["clashGroupImport"] as? Int)
+            ?? (coreCaps["policyGroupImportVersion"] as? Int)
+            ?? 0))
+        } else {
+          coreCap = 0
+        }
+        let helperCap = self?.negotiatedExtensionGroupImportVersion ?? 0
+        let effective = ApplePolicyCapabilities.intersect(
+          checkpoint: checkpoint,
+          host: checkpoint.policyGroupImportVersion,
+          domain: 1,
+          core: coreCap,
+          helper: helperCap
+        )
+        return ApplePolicyCapabilities(
+          policyGroupImportVersion: effective,
+          policyGroupsEnabled: checkpoint.policyGroupsEnabled,
+          fixedTargetsEnabled: checkpoint.fixedTargetsEnabled,
+          corePolicyGroupImportVersion: coreCap,
+          helperPolicyGroupImportVersion: helperCap
+        )
+      }
+    }
     store.activeSnapshotSecretRefs = { [weak self] in self?.activePlanSecretRefs() ?? [] }
     store.restorePerAppTargets = { [weak self] in try self?.settingsStore.restorePerAppTargets($0) }
     store.recovery = { [weak self] in

@@ -1315,7 +1315,7 @@ class RoutingPathTest {
             override fun reserveProbeStart(request: JSONObject): JSONObject = obj("permitId" to "p-1")
             override fun releaseProbeStart(request: JSONObject): JSONObject = obj("released" to true)
         }
-        val controller = Engine.PolicySessionController(bridge = fakeBridge, runtimeLock = Any())
+        val controller = Engine.PolicySessionController(bridge = fakeBridge, runtimeLock = Any(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
         val manifest = obj(
             "version" to 1,
             "revision" to 42L,

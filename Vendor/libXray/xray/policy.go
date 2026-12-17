@@ -104,8 +104,8 @@ func SetPolicyReleaseStageProvider(provider func() string) {
 }
 
 // IntersectPolicyReleaseCapabilities intersects a base capability vector with a build-time
-// release stage ("", "legacy", "fixed", "groups"). Empty stage preserves the default dev/test
-// vector (ClashGroupImport == 0); unknown non-empty values fail closed to "legacy" (all 0).
+// release stage ("legacy", "fixed", "groups"). Empty/unset, "legacy", and any unrecognized
+// stage fail closed to PolicyCapabilities{} (all zeros).
 func IntersectPolicyReleaseCapabilities(base PolicyCapabilities, stage string) PolicyCapabilities {
 	clamp := func(v, max int) int {
 		if v <= 0 {
@@ -117,8 +117,6 @@ func IntersectPolicyReleaseCapabilities(base PolicyCapabilities, stage string) P
 		return v
 	}
 	switch stage {
-	case "":
-		return base
 	case "fixed":
 		return PolicyCapabilities{
 			Manifest:         clamp(base.Manifest, PolicyManifestVersion),
@@ -140,7 +138,7 @@ func IntersectPolicyReleaseCapabilities(base PolicyCapabilities, stage string) P
 			ClashGroupImport: clashCap,
 		}
 	default:
-		// "legacy" and any unrecognized stage fail closed.
+		// Unset (""), "legacy", and any unrecognized stage fail closed.
 		return PolicyCapabilities{}
 	}
 }

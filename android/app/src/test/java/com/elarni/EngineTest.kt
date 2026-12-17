@@ -476,7 +476,7 @@ class EngineTest {
 
     @Test fun manifestInstallationCapabilityRefusalAndStartupAbortOnFailure() {
         val bridge = FakePolicyBridge()
-        val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any())
+        val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
         val (cfgUtf8, manifest) = sampleCompiledManifest(1L)
 
         // Missing capability (manifest == 0) refuses startup fail-closed BEFORE runXrayFromJson.
@@ -515,7 +515,7 @@ class EngineTest {
 
     @Test fun selectPolicyMemberNoTunRecreationRequestIdDedupAndStaleRejection() {
         val bridge = FakePolicyBridge()
-        val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any())
+        val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
         val (cfgUtf8, manifest) = sampleCompiledManifest(1L)
         val tunEstablishCalls = AtomicInteger(1)
         val initial = controller.startCore(cfgUtf8, manifest, sampleSlotMap(), null, emptyList(), emptyList(), emptyList(), 1L, 0.0, online = true, doze = false)!!
@@ -558,7 +558,7 @@ class EngineTest {
 
     @Test fun atomicReloadRoutingPreservesLiveChoicesRollsBackOnFailureAndKeepsLegacyValid() {
         val bridge = FakePolicyBridge()
-        val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any())
+        val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
         val (cfg1, m1) = sampleCompiledManifest(1L)
         controller.startCore(cfg1, m1, sampleSlotMap(1L), null, emptyList(), emptyList(), emptyList(), 1L, 0.0, online = true, doze = false)
         controller.selectPolicyMember("g-select", "m-b", "req-live", "sess-1", 1L, 1L)
@@ -602,7 +602,7 @@ class EngineTest {
 
     @Test fun f3StartupFailureRecoversOnStableNetworkAndRejectsObsoleteCompletions() {
         val bridge = FakePolicyBridge()
-        val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any())
+        val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
         val (cfg1, m1) = sampleCompiledManifest(1L)
         val failedMember = EndpointRecoveryBackoff.Target("/outbounds/2/address", "member-b.example", "elarni-policy-m1", "g:g-select:m-b", retryable = true)
 
@@ -709,7 +709,7 @@ class EngineTest {
 
     @Test fun probePermitCoordinatorReleasesInFinallyAndNonFailureErrorsAreClassified() = runBlocking {
         val bridge = FakePolicyBridge()
-        val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any())
+        val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
         val (cfg, manifest) = sampleCompiledManifest(1L)
         controller.startCore(cfg, manifest, sampleSlotMap(), null, emptyList(), emptyList(), emptyList(), 1L, 0.0, online = true, doze = false)
 
@@ -745,7 +745,7 @@ class EngineTest {
 
     @Test fun readConnectionsOwnerSlotHistoryAndReadFailoverIndependence() {
         val bridge = FakePolicyBridge()
-        val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any())
+        val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
         val (cfg1, m1) = sampleCompiledManifest(1L)
         controller.startCore(cfg1, m1, sampleSlotMap(1L), null, emptyList(), emptyList(), emptyList(), 1L, 0.0, online = true, doze = false)
         // Reload to revision 2 with a renamed member slot to prove rev-1 connections resolve against rev-1 slots.
@@ -1021,7 +1021,7 @@ class EngineTest {
 
     @Test fun finding3_selectPolicyMemberReplayPreservesNewerChoiceAndBlocksCompensatedReplay() {
         val bridge = FakePolicyBridge()
-        val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any())
+        val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
         val (cfg, manifest) = sampleCompiledManifest(1L)
         controller.startCore(cfg, manifest, sampleSlotMap(), null, emptyList(), emptyList(), emptyList(), 1L, 0.0, online = true, doze = false)
 
@@ -1116,7 +1116,7 @@ class EngineTest {
 
     @Test fun finding4_f3RecoveryExceptionNeverStallsInFlightAndRetriesAfterBackoff() {
         val bridge = FakePolicyBridge()
-        val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any())
+        val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
         val (cfg1, m1) = sampleCompiledManifest(1L)
         val failed = listOf(EndpointRecoveryBackoff.Target("/outbounds/2/settings/vnext/0/address", "member-b.example", "elarni-pg-0-1", "g:g-select:m-b"))
         controller.startCore(cfg1, m1, sampleSlotMap(1L), null, emptyList(), emptyList(), failed, 1L, now = 0.0, online = true, doze = false)
@@ -1194,7 +1194,7 @@ class EngineTest {
 
     @Test fun finding5_f3ObsoleteNetworkGenerationAbortsBeforePublishOrRestart() {
         val bridge = FakePolicyBridge()
-        val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any())
+        val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
         val (cfg1, m1) = sampleCompiledManifest(1L)
         val failed = listOf(EndpointRecoveryBackoff.Target("/outbounds/2/settings/vnext/0/address", "member-b.example", "elarni-pg-0-1", "g:g-select:m-b"))
         controller.startCore(cfg1, m1, sampleSlotMap(1L), null, emptyList(), emptyList(), failed, networkGeneration = 1L, now = 0.0, online = true, doze = false)
@@ -1267,7 +1267,7 @@ class EngineTest {
 
     @Test fun finding6_f3FailedRestartReplacementRollsBackOrPublishesTruthfulFailedState() {
         val bridge = FakePolicyBridge()
-        val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any())
+        val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
         val (cfg1, m1) = sampleCompiledManifest(1L)
         val failed = listOf(EndpointRecoveryBackoff.Target("/outbounds/2/settings/vnext/0/address", "member-b.example", "elarni-pg-0-1", "g:g-select:m-b"))
         controller.startCore(cfg1, m1, sampleSlotMap(1L), null, emptyList(), emptyList(), failed, 1L, now = 0.0, online = true, doze = false)
@@ -1464,7 +1464,7 @@ class EngineTest {
         }
 
         val bridge = FakePolicyBridge()
-        val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any())
+        val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
         val (_, manifest1) = sampleCompiledManifest(1L)
         manifest1.put("configDigest", PolicyRouting.sha256Hex(overLimitUtf8.toByteArray(Charsets.UTF_8)))
 
@@ -1596,7 +1596,7 @@ class EngineTest {
     @Test
     fun r2Finding3_replayIdentityUsesLogicalRequestFieldsAcrossOmittedGenerationAndMemberReorder() {
         val bridge = FakePolicyBridge()
-        val controller = Engine.PolicySessionController(bridge, Any())
+        val controller = Engine.PolicySessionController(bridge, Any(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
         val (cfg1, manifestV1) = sampleCompiledManifest(1L)
         controller.startCore(
             configUtf8 = cfg1,

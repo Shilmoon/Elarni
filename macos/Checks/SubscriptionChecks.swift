@@ -3451,7 +3451,7 @@ struct SubscriptionChecks {
       // Disconnected v2 restore allocates fresh IDs and preserves repair state
       let restoreDir = directory.appendingPathComponent("restore-v2")
       let restoreSecrets = MemorySecrets()
-      let restored = try openStore(at: restoreDir, secrets: restoreSecrets)
+      let restored = try openStore(at: restoreDir, secrets: restoreSecrets, policyGroupsEnabled: true)
       _ = try await restored.beginBackupRestore(opened.catalog)
       try restored.finishBackupRestore()
       try expect(restored.routing.catalogSchemaVersion == 2, "restored v2 routing catalog not v2")
@@ -4001,7 +4001,7 @@ struct SubscriptionChecks {
       // Restoring a 5-member active group onto an iOS-class device (cap 4) fails closed with policy_budget_exceeded!
       let iosTargetDir = dir.appendingPathComponent("budget-ios-target")
       let iosTargetSecrets = MemorySecrets()
-      let iosTarget = try openStore(at: iosTargetDir, secrets: iosTargetSecrets)
+      let iosTarget = try openStore(at: iosTargetDir, secrets: iosTargetSecrets, policyGroupsEnabled: true)
       iosTarget.budgetDeviceClass = "ios"
       do {
         _ = try await iosTarget.beginBackupRestore(fiveBackup.document, expectedVersion: 2)
@@ -4013,7 +4013,7 @@ struct SubscriptionChecks {
       try expect(iosTargetSecrets.values.isEmpty && !iosTarget.publicationInProgress,
         "rejected over-budget restore leaked secrets or left journal behind")
       // Desktop class (cap 16) admits the 5-member backup cleanly!
-      let desktopTarget = try openStore(at: dir.appendingPathComponent("budget-desktop-target"), secrets: MemorySecrets())
+      let desktopTarget = try openStore(at: dir.appendingPathComponent("budget-desktop-target"), secrets: MemorySecrets(), policyGroupsEnabled: true)
       _ = try await desktopTarget.beginBackupRestore(fiveBackup.document, expectedVersion: 2)
       try desktopTarget.finishBackupRestore()
       try expect(desktopTarget.routing.policyGroupsSnapshot().first?.members.count == 5, "desktop restore did not keep 5-member group")

@@ -47,8 +47,7 @@ var invokeRequestDispatch = invokeRequest
 //	-ldflags "-X github.com/xtls/libxray.policyReleaseStage=legacy|fixed|groups"
 //
 // Never overridden by environment variables, CLI flags, preferences, or IPC payloads.
-// Empty string preserves the default dev/test vector (ClashGroupImport == 0).
-// Any unknown non-empty value fails closed to "legacy".
+// Unset/empty, "legacy", and any unrecognized value fail closed to "legacy" (all zeros).
 var policyReleaseStage = ""
 
 func init() {
@@ -57,7 +56,7 @@ func init() {
 
 // CurrentReleasePolicyCapabilities returns the build-time intersected policy capability vector.
 func CurrentReleasePolicyCapabilities() xray.PolicyCapabilities {
-	return xray.IntersectPolicyReleaseCapabilities(xray.CurrentPolicyCapabilities(), policyReleaseStage)
+	return xray.ActivePolicyReleaseCapabilities()
 }
 
 func logRecoveredPanic(boundary string, recovered any) {
@@ -140,7 +139,7 @@ func invokeRequest(request LibXrayInvokeRequest) string {
 		if err != nil {
 			return encodeInvokeResponse(nil, err)
 		}
-		if policyReleaseStage != "" && payload.PolicyGroupImportVersion > 0 && CurrentReleasePolicyCapabilities().ClashGroupImport < 1 {
+		if payload.PolicyGroupImportVersion > 0 && CurrentReleasePolicyCapabilities().ClashGroupImport < 1 {
 			return encodeInvokeResponse(nil, fmt.Errorf("%w: policy_runtime_unsupported", share.ErrUnsupportedPolicyGroupImport))
 		}
 		opts := share.ClientImportOptions{
@@ -1947,7 +1946,7 @@ func invokeCatalogBackupV2(method LibXrayMethod, payload json.RawMessage) string
 	if err != nil {
 		return encodeInvokeResponse(nil, sanitizeBackupInvokeErr(err))
 	}
-	if policyReleaseStage != "" && opts.PolicyGroupImportVersion > 0 && CurrentReleasePolicyCapabilities().ClashGroupImport < 1 {
+	if opts.PolicyGroupImportVersion > 0 && CurrentReleasePolicyCapabilities().ClashGroupImport < 1 {
 		return encodeInvokeResponse(nil, share.ErrUnsupportedPolicyGroupImport)
 	}
 	replyV2 := func(cat *share.CatalogBackupV2) string {

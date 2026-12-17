@@ -6875,7 +6875,7 @@ final class ElarniTests: XCTestCase {
 
     // Disconnected v2 restore allocates fresh IDs and keeps repair summary.
     let restoreFixture = try CatalogFixture(); defer { restoreFixture.remove() }
-    let restored = try restoreFixture.store()
+    let restored = try restoreFixture.store(releaseCheckpoint: .groups)
     _ = try await restored.beginBackupRestore(goPayload, expectedVersion: 2)
     try restored.finishBackupRestore()
     XCTAssertEqual(restored.routing.catalogSchemaVersion, 2)
@@ -7181,7 +7181,7 @@ final class ElarniTests: XCTestCase {
     )
     let overBudgetV2 = try deskStore.backupCatalogV2().document
     let iosRestoreFix = try CatalogFixture(); defer { iosRestoreFix.remove() }
-    let iosRestoreStore = try iosRestoreFix.store()
+    let iosRestoreStore = try iosRestoreFix.store(releaseCheckpoint: .groups)
     XCTAssertEqual(iosRestoreStore.budgetDeviceClass, "ios")
     do {
       _ = try await iosRestoreStore.beginBackupRestore(overBudgetV2, expectedVersion: 2)
@@ -12756,22 +12756,26 @@ final class ElarniTests: XCTestCase {
   }
 
   func testPR36ReleaseCheckpointsCapabilityIntersectionAndCatalogRollback() async throws {
-    // 1. Default build fails closed to .legacy with closed release gates.
-    XCTAssertEqual(ApplePolicyCapabilities.releaseCheckpoint, .legacy)
-    XCTAssertFalse(ApplePolicyCapabilities.releaseFixedTargetsEnabled)
-    XCTAssertFalse(ApplePolicyCapabilities.releasePolicyGroupsEnabled)
-    XCTAssertEqual(ApplePolicyCapabilities.releasePolicyGroupImportVersion, 0)
+    // 1. Compiled build-time checkpoint derives consistent immutable gates (works on legacy, fixed, or groups builds).
+    let compiled = ApplePolicyCapabilities.releaseCheckpoint
+    XCTAssertEqual(ApplePolicyCapabilities.releaseFixedTargetsEnabled, compiled != .legacy)
+    XCTAssertEqual(ApplePolicyCapabilities.releasePolicyGroupsEnabled, compiled == .groups)
+    XCTAssertEqual(ApplePolicyCapabilities.releasePolicyGroupImportVersion, compiled == .groups ? 1 : 0)
+    // Unnegotiated default capabilities MUST leave core and helper closed (0).
+    XCTAssertEqual(ApplePolicyCapabilities.releaseDefault.corePolicyGroupImportVersion, 0)
+    XCTAssertEqual(ApplePolicyCapabilities.releaseDefault.helperPolicyGroupImportVersion, 0)
 
-    // 2. Capability intersection keeps old libraries/helpers closed even in .groups.
+    // 2. Capability intersection keeps old/unnegotiated libraries and helpers closed even in .groups.
     XCTAssertEqual(ApplePolicyCapabilities.intersect(checkpoint: .legacy, host: 1, domain: 1, core: 1, helper: 1), 0)
     XCTAssertEqual(ApplePolicyCapabilities.intersect(checkpoint: .fixed, host: 1, domain: 1, core: 1, helper: 1), 0)
     XCTAssertEqual(ApplePolicyCapabilities.intersect(checkpoint: .groups, host: 1, domain: 1, core: 0, helper: 1), 0)
     XCTAssertEqual(ApplePolicyCapabilities.intersect(checkpoint: .groups, host: 1, domain: 1, core: 1, helper: 0), 0)
+    XCTAssertEqual(ApplePolicyCapabilities.intersect(checkpoint: .groups, host: 1, domain: 1, core: 1), 0, "default omitted helper must fail closed to 0")
     XCTAssertEqual(ApplePolicyCapabilities.intersect(checkpoint: .groups, host: 1, domain: 1, core: 1, helper: 1), 1)
 
     let vlessA = "vless://11111111-1111-4000-8000-000000000001@198.51.100.11:443?encryption=none&security=tls&sni=a.example.invalid&type=tcp#ExitA"
     let vlessB = "vless://22222222-2222-4000-8000-000000000002@198.51.100.12:443?encryption=none&security=tls&sni=b.example.invalid&type=tcp#ExitB"
-    let baseProfile = #"{"Name":"QualRoute","GlobalProxy":"true","RouteOrder":"block-direct-proxy","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#
+    let baseProfile = #"{"Name":"QualRoute","GlobalProxy":"true","RouteOrder":"block-direct-proxy","RemoteDNSType":"DoU","RemoteDNSIP":"192.0.2.53","DomesticDNSType":"DoU","DomesticDNSIP":"198.51.100.53"}"#
     let clashAutoYAML = """
       proxies:
         - name: NodeA
@@ -12816,7 +12820,35 @@ final class ElarniTests: XCTestCase {
     _ = try seedStore.routing.assign(subscriptionID: seedSub, profileID: seedProfileID)
     let groupBackupDoc = try seedStore.backupCatalogV2().document
 
-    // 3. LEGACY checkpoint rejects fixed rules, group creation, and v2 policy backup without mutating prior catalog.
+    // 3. Production default constructor (releaseCheckpoint: nil) ALWAYS enforces the compiled checkpoint without bypass.
+    let prodFx = try CatalogFixture(); defer { prodFx.remove() }
+    let prodStore = try prodFx.store()
+    XCTAssertEqual(prodStore.releaseCheckpoint, compiled)
+    XCTAssertEqual(prodStore.trustedFixedTargetsEnabled, compiled.fixedTargetsEnabled)
+    XCTAssertEqual(prodStore.trustedPolicyGroupsEnabled, compiled.policyGroupsEnabled)
+    // Unnegotiated helperPolicyGroupImportVersion == 0 keeps automatic Clash import closed even on .groups builds!
+    XCTAssertEqual(prodStore.trustedPolicyGroupImportVersion, 0)
+    let prodSub = try await prodStore.registerProfiles(vlessA + "\n" + vlessB)
+    _ = try await prodStore.refresh(id: prodSub)
+    let prodNodes = ((prodStore.snapshot()["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+    let prodProfileID = try prodStore.routing.create(baseProfile)
+    let prodFixedPolicy = RoutingPolicyDocument(rules: [
+      .builtin(action: "block"), .builtin(action: "direct"), .builtin(action: "proxy"),
+      .custom(id: "r-prod-fix", domains: ["full:prod-fixed.example.invalid"], ips: [], target: .server(PolicyServerRef(subscriptionId: prodSub, nodeId: prodNodes[1]))),
+    ])
+    if compiled == .legacy {
+      do {
+        _ = try prodStore.updateRoutingPolicy(profileID: prodProfileID, policy: prodFixedPolicy, expectedRevision: prodStore.coordinatedRevision)
+        XCTFail("production default .legacy SubscriptionStore() allowed fixed policy write")
+      } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_runtime_unsupported") }
+      do {
+        _ = try await prodStore.beginBackupRestore(groupBackupDoc, expectedVersion: 2)
+        XCTFail("production default .legacy SubscriptionStore() allowed v2 backup restore")
+      } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_runtime_unsupported") }
+      XCTAssertEqual(prodStore.routing.catalogSchemaVersion, 1)
+    }
+
+    // 3b. Explicit LEGACY checkpoint rejects fixed rules, group creation, and v2 policy backup without mutating prior catalog.
     let legacyFx = try CatalogFixture(); defer { legacyFx.remove() }
     let legacyStore = try legacyFx.store(releaseCheckpoint: .legacy)
     let legSub = try await legacyStore.registerProfiles(vlessA + "\n" + vlessB)
@@ -12830,6 +12862,10 @@ final class ElarniTests: XCTestCase {
     do {
       _ = try legacyStore.updateRoutingPolicy(profileID: legProfileID, policy: fixedPolicyForLeg, expectedRevision: legacyStore.coordinatedRevision)
       XCTFail("legacy checkpoint allowed fixed policy write")
+    } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_runtime_unsupported") }
+    do {
+      _ = try await legacyStore.beginBackupRestore(groupBackupDoc, expectedVersion: 2)
+      XCTFail("legacy checkpoint allowed v2 backup restore")
     } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_runtime_unsupported") }
     XCTAssertEqual(legacyStore.routing.catalogSchemaVersion, 1)
 
@@ -12878,21 +12914,36 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(fixedStore.coordinatedRevision, revBeforeRefusals)
     XCTAssertEqual(fixedStore.routing.profilePolicy(id: fixProfileID), fixedPolicy)
 
-    // 5. GROUPS checkpoint: old core/helper stays closed; full F7 passes automatic YAML, raw JSON, and live switch!
+    // 5. GROUPS checkpoint: unnegotiated helper & old core stay closed; full F7 follows linked libXray stage and supports live switch!
     let groupsFx = try CatalogFixture(); defer { groupsFx.remove() }
     let groupsStore = try groupsFx.store(releaseCheckpoint: .groups)
+    XCTAssertEqual(groupsStore.trustedPolicyGroupImportVersion, 0, "unnegotiated helper must keep F7 closed even in .groups")
     groupsStore.policyCapabilitiesProvider = {
       ApplePolicyCapabilities(policyGroupImportVersion: 1, policyGroupsEnabled: true, fixedTargetsEnabled: true, corePolicyGroupImportVersion: 0, helperPolicyGroupImportVersion: 1)
     }
     XCTAssertEqual(groupsStore.trustedPolicyGroupImportVersion, 0, "old core must keep F7 closed even in groups release")
     groupsStore.policyCapabilitiesProvider = {
+      ApplePolicyCapabilities(policyGroupImportVersion: 1, policyGroupsEnabled: true, fixedTargetsEnabled: true, corePolicyGroupImportVersion: 1, helperPolicyGroupImportVersion: 0)
+    }
+    XCTAssertEqual(groupsStore.trustedPolicyGroupImportVersion, 0, "stale/missing helper must keep F7 closed even in groups release")
+    let linkedCoreCaps = SubscriptionFeedFetcher.corePolicyCapabilities()
+    let linkedCoreClashCap = (linkedCoreCaps?["clashGroupImport"] as? Int) ?? 0
+    groupsStore.policyCapabilitiesProvider = {
       ApplePolicyCapabilities(policyGroupImportVersion: 1, policyGroupsEnabled: true, fixedTargetsEnabled: true, corePolicyGroupImportVersion: 1, helperPolicyGroupImportVersion: 1)
     }
     XCTAssertEqual(groupsStore.trustedPolicyGroupImportVersion, 1)
-    let autoYAMLSub = try await groupsStore.registerProfiles(clashAutoYAML)
-    XCTAssertFalse(autoYAMLSub.isEmpty)
-    let rawJSONSub = try await groupsStore.registerProfiles(rawAutoJSON)
-    XCTAssertFalse(rawJSONSub.isEmpty)
+    if linkedCoreClashCap >= 1 {
+      let autoYAMLSub = try await groupsStore.registerProfiles(clashAutoYAML)
+      XCTAssertFalse(autoYAMLSub.isEmpty)
+      let rawJSONSub = try await groupsStore.registerProfiles(rawAutoJSON)
+      XCTAssertFalse(rawJSONSub.isEmpty)
+    } else {
+      // Defense-in-depth: a legacy/fixed linked libXray.a still refuses policyGroupImportVersion=1 at the Go boundary!
+      do {
+        _ = try await groupsStore.registerProfiles(clashAutoYAML)
+        XCTFail("legacy/fixed libXray.a unexpectedly accepted automatic Clash YAML")
+      } catch {}
+    }
     let selResult = try seedStore.selectPolicyMember(groupID: "g-qual", memberID: "mB", expectedRevision: seedStore.coordinatedRevision)
     XCTAssertEqual(selResult.group.selectedMemberId, "mB")
 

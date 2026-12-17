@@ -1343,6 +1343,7 @@ extension _ProxyCommands on DesktopProxy {
                       unchecked,
                       policyGroupImportVersion:
                           candidate.policyGroupImportVersion,
+                      releaseCheckpoint: candidate.releaseCheckpoint,
                     );
             } on PlatformException catch (error) {
               if (error.code != 'unsupported_profile') rethrow;
@@ -1351,6 +1352,7 @@ extension _ProxyCommands on DesktopProxy {
                 candidate.data,
                 {for (final node in nodes) node['id']! as String},
                 policyGroupImportVersion: candidate.policyGroupImportVersion,
+                releaseCheckpoint: candidate.releaseCheckpoint,
               );
               if (refused.isEmpty) rethrow;
             }
@@ -1465,6 +1467,7 @@ extension _ProxyCommands on DesktopProxy {
                   candidate.data,
                   unchecked,
                   policyGroupImportVersion: candidate.policyGroupImportVersion,
+                  releaseCheckpoint: candidate.releaseCheckpoint,
                 );
                 if (refused.isNotEmpty &&
                     !candidate.dropRefused(local.id, refused, added: added))
@@ -1480,6 +1483,7 @@ extension _ProxyCommands on DesktopProxy {
                 candidate.data,
                 added,
                 policyGroupImportVersion: candidate.policyGroupImportVersion,
+                releaseCheckpoint: candidate.releaseCheckpoint,
               );
               if (!candidate.dropRefused(local.id, refused, added: added))
                 rethrow;
@@ -1700,10 +1704,17 @@ extension _ProxyCommands on DesktopProxy {
         case 'updateRoutingProfile':
           final rawContent = await _importContent('text', args['content']);
           if (args['policy'] is Map) {
+            final policyMap = catalogMap(args['policy']);
+            if (policyDocumentUsesGroups(policyMap) && !_policyGroupsEnabled) {
+              throw desktopError('policy_runtime_unsupported');
+            }
+            if (!_fixedTargetsEnabled) {
+              throw desktopError('policy_runtime_unsupported');
+            }
             candidate.saveRoutingProfileWithPolicy(
               rawContent,
               updateId: args['id']! as String,
-              policy: catalogMap(args['policy']),
+              policy: policyMap,
               overwritePolicy: args['overwritePolicy'] == true,
               discardPolicy: args['discardPolicy'] == true,
             );
@@ -1719,10 +1730,17 @@ extension _ProxyCommands on DesktopProxy {
         case 'createRoutingProfile':
           final rawContent = await _importContent('text', args['content']);
           if (args['policy'] is Map) {
+            final policyMap = catalogMap(args['policy']);
+            if (policyDocumentUsesGroups(policyMap) && !_policyGroupsEnabled) {
+              throw desktopError('policy_runtime_unsupported');
+            }
+            if (!_fixedTargetsEnabled) {
+              throw desktopError('policy_runtime_unsupported');
+            }
             createdId = candidate.saveRoutingProfileWithPolicy(
               rawContent,
               asNew: true,
-              policy: catalogMap(args['policy']),
+              policy: policyMap,
             )['createdId'] as String?;
           } else {
             createdId = candidate.importRouting(

@@ -58,7 +58,7 @@ class PolicyEditingTest {
         "settings" to JSONObject(),
         "policyGroups" to JSONArray(groups),
         "policyBindings" to JSONArray(bindings),
-    ))
+    )).apply { testReleaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS }
 
     private fun mockDomain(op: String, req: JSONObject): JSONObject = when (op) {
         "decodeRouting" -> obj("import" to obj("profile" to JSONObject(req.getString("content"))))
@@ -832,7 +832,7 @@ class PolicyEditingTest {
             "version" to 2, "revision" to 5L, "selectedNodeId" to "n1",
             "subscriptions" to JSONArray(listOf(obj("id" to "sub-1", "name" to "Sub 1", "nodes" to JSONArray(listOf(srv1))))),
             "profiles" to JSONArray(listOf(route)), "assignments" to obj("sub-1" to "rp-1"), "policyGroups" to JSONArray(),
-        ))
+        )).apply { testReleaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS }
         fun applySave(args: JSONObject): JSONObject {
             val expected = if (args.has("expectedRevision") && !args.isNull("expectedRevision")) args.getLong("expectedRevision") else null
             if (expected != null && stored.revision != expected) throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)

@@ -267,12 +267,23 @@ enum SubscriptionFeedFetcher {
 
   /// Queries the linked core's declared policy capabilities (Plan §3.6, §3.7).
   /// Missing or unrecognized replies fail closed to nil (caller intersects to 0).
+  private static let policyCapabilitiesLock = NSLock()
+  private static var cachedCorePolicyCapabilities: [String: Any]?
+
   static func corePolicyCapabilities() -> [String: Any]? {
-#if os(iOS)
-    return try? invoke("policyCapabilities", [:])
-#else
-    return try? invoke("policyCapabilities", [:])
-#endif
+    policyCapabilitiesLock.lock()
+    if let cached = cachedCorePolicyCapabilities {
+      policyCapabilitiesLock.unlock()
+      return cached
+    }
+    policyCapabilitiesLock.unlock()
+    guard let queried = try? invoke("policyCapabilities", [:]) else {
+      return nil
+    }
+    policyCapabilitiesLock.lock()
+    cachedCorePolicyCapabilities = queried
+    policyCapabilitiesLock.unlock()
+    return queried
   }
 
   /// Runs one fetch method under its own operation, which a cancelled task cancels in the core.

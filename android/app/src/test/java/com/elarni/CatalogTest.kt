@@ -611,7 +611,7 @@ class CatalogTest {
             obj("kind" to "builtin", "action" to "proxy"),
             obj("kind" to "builtin", "action" to "direct"),
         )))
-        cat.updateRoutingPolicy(rid, policy, domain = mockDomain)
+        cat.updateRoutingPolicy(rid, policy, releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS, domain = mockDomain)
         val importedId = cat.importRouting(obj("Name" to "Work", "RouteOrder" to "block-proxy-direct").toString(), domain = mockDomain)!!
         assertNotEquals("Same-name import must not overwrite route with local policy", rid, importedId)
         assertEquals("Work 2", cat.route(importedId).getString("name"))

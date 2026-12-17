@@ -106,10 +106,17 @@ NEUTRAL = {'GOBIN', 'GOCACHE', 'GOMODCACHE', 'GOPATH', 'GOTELEMETRY', 'GOTOOLCHA
            'RUST_BACKTRACE', 'RUST_LOG'}
 
 
+def policy_release_stage(environ):
+    """Normalize compile-time ELARNI_POLICY_RELEASE (unknown/unset fails closed to legacy)."""
+    raw = environ.get('ELARNI_POLICY_RELEASE', 'legacy')
+    return raw if raw in {'legacy', 'fixed', 'groups'} else 'legacy'
+
+
 def environment_identity(environ):
     """The environment's part of the build identity, and whether it allows reusing the last outputs."""
     identity = {name: environ[name] for name in sorted(FLAGS) if name in environ}
     identity['recording'] = environ.get('ELARNI_RECORDING') == '1'
+    identity['policy_release'] = policy_release_stage(environ)
     # Unknown compiler overrides invalidate reuse without reading or retaining their values.
     overrides = any(name.startswith(('CARGO_', 'RUST', 'CGO_', 'GO', 'CC_', 'CXX_'))
                     for name in environ

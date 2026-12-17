@@ -112,11 +112,14 @@ class PolicyQualificationTest {
         override fun releaseProbeStart(request: JSONObject): JSONObject = obj("released" to true)
     }
 
-    @Test fun defaultBuildFailsClosedToLegacyAndParsesFlagsStrictly() {
-        assertEquals(PolicyRouting.PolicyReleaseCheckpoint.LEGACY, PolicyRouting.RELEASE_CHECKPOINT)
-        assertFalse(PolicyRouting.RELEASE_FIXED_TARGETS_ENABLED)
-        assertFalse(PolicyRouting.RELEASE_POLICY_GROUPS_ENABLED)
-        assertEquals(0, PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY)
+    @Test fun compiledReleaseCheckpointMatchesDerivedFlagsAndParsesFlagsStrictly() {
+        val compiled = PolicyRouting.RELEASE_CHECKPOINT
+        assertEquals(compiled.fixedTargetsEnabled, PolicyRouting.RELEASE_FIXED_TARGETS_ENABLED)
+        assertEquals(compiled.policyGroupsEnabled, PolicyRouting.RELEASE_POLICY_GROUPS_ENABLED)
+        assertEquals(compiled.groupImportCapability, PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY)
+        assertEquals(if (compiled.fixedTargetsEnabled) PolicyRouting.ROUTING_POLICY_VERSION else 0, PolicyRouting.HOST_CAPABILITIES.manifest)
+        assertEquals(if (compiled.policyGroupsEnabled) 1 else 0, PolicyRouting.HOST_CAPABILITIES.selection)
+        assertEquals(compiled.groupImportCapability, PolicyRouting.HOST_CAPABILITIES.clashGroupImport)
 
         assertEquals(PolicyRouting.PolicyReleaseCheckpoint.LEGACY, PolicyRouting.PolicyReleaseCheckpoint.fromBuildFlag("legacy"))
         assertEquals(PolicyRouting.PolicyReleaseCheckpoint.FIXED, PolicyRouting.PolicyReleaseCheckpoint.fromBuildFlag("fixed"))
@@ -125,12 +128,53 @@ class PolicyQualificationTest {
         assertEquals(PolicyRouting.PolicyReleaseCheckpoint.LEGACY, PolicyRouting.PolicyReleaseCheckpoint.fromBuildFlag(""))
         assertEquals(PolicyRouting.PolicyReleaseCheckpoint.LEGACY, PolicyRouting.PolicyReleaseCheckpoint.fromBuildFlag("GROUPS"))
         assertEquals(PolicyRouting.PolicyReleaseCheckpoint.LEGACY, PolicyRouting.PolicyReleaseCheckpoint.fromBuildFlag("experimental"))
+
+        // Production constructors (no test override) enforce the compiled release checkpoint unconditionally.
+        val prodCat = baseV1Catalog()
+        assertNull(prodCat.testReleaseCheckpoint)
+        val beforeProd = Catalog.canonical(prodCat.data)
+        if (!compiled.fixedTargetsEnabled) {
+            expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
+                prodCat.updateRoutingPolicy("r1", fixedPolicy(), domain = ::stubDomain)
+            }
+            expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
+                Repository.saveRoutingWithPolicy(prodCat, "r1", """{"Name":"Route 1","RouteOrder":"block-proxy-direct"}""", fixedPolicy(), domain = ::stubDomain)
+            }
+            val fixedBackup = obj(
+                "version" to 2, "subscriptions" to JSONArray(),
+                "routes" to JSONArray(listOf(obj("id" to "r1", "profile" to obj("Name" to "R1", "RouteOrder" to "block-proxy-direct"), "policy" to fixedPolicy()))),
+                "assignments" to JSONObject(), "policyGroups" to JSONArray(),
+            )
+            expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
+                prodCat.restoreBackupV2(fixedBackup, domain = ::stubDomain)
+            }
+            expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
+                PolicyRouting.openBackupForRestore(
+                    "blob", "pw",
+                    invoke = { _, _ -> obj("version" to 2, "catalog" to fixedBackup) },
+                    domain = ::stubDomain,
+                )
+            }
+            assertEquals(beforeProd, Catalog.canonical(prodCat.data))
+            val prodBridge = FakeRuntimeBridge(obj("manifest" to 1, "selection" to 1, "reload" to 1, "dns" to 1, "clashGroupImport" to 1))
+            val prodController = Engine.PolicySessionController(bridge = prodBridge, runtimeLock = Any())
+            expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
+                prodController.verifyCapabilities(requireReload = false, requireSelection = false)
+            }
+        }
+        if (!compiled.policyGroupsEnabled) {
+            expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
+                prodCat.upsertPolicyGroup(selectGroup(), domain = ::stubDomain)
+            }
+            assertEquals(beforeProd, Catalog.canonical(prodCat.data))
+        }
     }
 
-    @Test fun capabilityIntersectionKeepsOldLibrariesClosedAcrossCheckpoints() {
+    @Test fun capabilityIntersectionKeepsOldLibrariesAndUnknownVersionsClosedAcrossCheckpoints() {
         val fullLib = obj("manifest" to 1, "selection" to 1, "reload" to 1, "dns" to 1, "clashGroupImport" to 1)
         val oldLib = obj("manifest" to 1, "selection" to 1, "reload" to 1, "dns" to 1, "clashGroupImport" to 0)
         val ancientLib = obj("manifest" to 0, "selection" to 0, "reload" to 0, "dns" to 0, "clashGroupImport" to 0)
+        val futureLib = obj("manifest" to 2, "selection" to 1, "reload" to 1, "dns" to 1, "clashGroupImport" to 1)
 
         val leg = PolicyRouting.intersectCapabilities(fullLib, checkpoint = PolicyRouting.PolicyReleaseCheckpoint.LEGACY)
         assertEquals(0, leg.manifest); assertEquals(0, leg.selection); assertEquals(0, leg.clashGroupImport)
@@ -146,8 +190,20 @@ class PolicyQualificationTest {
         val grpAncient = PolicyRouting.intersectCapabilities(ancientLib, checkpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
         assertFalse(grpAncient.supportsActivation(requireReload = false, requireSelection = false))
 
+        val grpFuture = PolicyRouting.intersectCapabilities(futureLib, checkpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
+        assertEquals(0, grpFuture.manifest)
+        assertFalse(grpFuture.supportsActivation(requireReload = false, requireSelection = false))
+
         val grpFull = PolicyRouting.intersectCapabilities(fullLib, checkpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
         assertEquals(1, grpFull.manifest); assertEquals(1, grpFull.selection); assertEquals(1, grpFull.clashGroupImport)
+
+        // Negotiated F7 import capability stays closed when core reports 0 or fails, even under GROUPS.
+        assertEquals(0, PolicyRouting.negotiatedGroupImportCapability(PolicyRouting.PolicyReleaseCheckpoint.LEGACY) { _, _ -> fullLib })
+        assertEquals(0, PolicyRouting.negotiatedGroupImportCapability(PolicyRouting.PolicyReleaseCheckpoint.FIXED) { _, _ -> fullLib })
+        assertEquals(0, PolicyRouting.negotiatedGroupImportCapability(PolicyRouting.PolicyReleaseCheckpoint.GROUPS) { _, _ -> oldLib })
+        assertEquals(0, PolicyRouting.negotiatedGroupImportCapability(PolicyRouting.PolicyReleaseCheckpoint.GROUPS) { _, _ -> throw AppFailure("unavailable") })
+        assertEquals(0, PolicyRouting.negotiatedGroupImportCapability(PolicyRouting.PolicyReleaseCheckpoint.GROUPS) { _, _ -> futureLib })
+        assertEquals(1, PolicyRouting.negotiatedGroupImportCapability(PolicyRouting.PolicyReleaseCheckpoint.GROUPS) { _, _ -> fullLib })
     }
 
     @Test fun fixedCheckpointRejectsGroupsYamlRawJsonAndGroupBackupsWithoutMutatingCatalogOrSession() {
@@ -192,7 +248,20 @@ class PolicyQualificationTest {
         }
         assertEquals(beforeSnapshot, Catalog.canonical(cat.data))
 
-        // FIXED runtime controller accepts fixed-only manifest (zero groups), rejects group-bearing manifest and live select/check without touching session.
+        // FIXED also rejects offline selectPolicyMember on an existing group-bearing catalog without mutating selectedMemberId.
+        val groupBearing = baseV1Catalog().apply {
+            upsertPolicyGroup(selectGroup(), domain = ::stubDomain, releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
+            testReleaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED
+        }
+        val beforeOfflineSelect = Catalog.canonical(groupBearing.data)
+        expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
+            groupBearing.selectPolicyMemberOffline("g1", "mB")
+        }
+        assertEquals(beforeOfflineSelect, Catalog.canonical(groupBearing.data))
+        assertEquals("mA", groupBearing.policyGroup("g1").string("selectedMemberId"))
+
+        // FIXED runtime controller accepts fixed-only manifest (zero groups) across startup preflight, startCore, and endpoint recovery,
+        // while rejecting group-bearing manifests and live select/check without touching session.
         val bridge = FakeRuntimeBridge(obj("manifest" to 1, "selection" to 0, "reload" to 1, "dns" to 1, "clashGroupImport" to 0))
         val fixedController = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED)
         val fixedManifest = obj("version" to 1, "revision" to 1L, "blockTag" to "elarni-policy-block", "requiresDefaultProxy" to true,
@@ -202,12 +271,42 @@ class PolicyQualificationTest {
                 "members" to JSONArray(listOf(obj("slot" to 0, "tag" to "elarni-policy-s0", "prepared" to true)))))),
             "rules" to JSONArray(), "owners" to JSONArray())
 
+        // Outer Engine.start preflight check passes for fixed-only manifest (groups empty) and fails for group-bearing manifest.
+        fixedController.verifyCapabilities(requireReload = false, requireSelection = fixedManifest.objects("groups").isNotEmpty())
+        expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
+            fixedController.verifyCapabilities(requireReload = false, requireSelection = groupManifest.objects("groups").isNotEmpty())
+        }
         expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
             fixedController.startCore("{}", groupManifest, null, null, emptyList(), emptyList(), emptyList(), 1L, 0.0, true, false)
         }
         assertFalse(bridge.running)
-        fixedController.startCore("{}", fixedManifest, null, null, emptyList(), emptyList(), emptyList(), 1L, 0.0, true, false)
+        val failedTarget = EndpointRecoveryBackoff.Target(
+            path = "outbounds[1]", host = "fixed-b.example.invalid", ownerTag = "elarni-policy-s0",
+            memberKey = "s:sub-a:nB",
+        )
+        fixedController.startCore("{}", fixedManifest, null, null, emptyList(), emptyList(), listOf(failedTarget), 1L, 0.0, true, false)
         assertTrue(bridge.running)
+        // Endpoint recovery under FIXED succeeds on a fixed-only manifest even when selection == 0.
+        val recoveryAttempt = fixedController.endpointRecovery.begin(30.0, online = true)!!
+        val recoveryOutcome = fixedController.applyEndpointRecovery(
+            attempt = recoveryAttempt,
+            newlyResolvedByHost = mapOf("fixed-b.example.invalid" to Result.success(listOf(java.net.InetAddress.getByName("198.51.100.10")))),
+            reprepare = { nextRev, _ ->
+                Engine.RepreparedRecovery(
+                    config = JSONObject(),
+                    configUtf8 = "{}",
+                    policyManifest = fixedManifest.copy().put("revision", nextRev),
+                    slotMap = null,
+                    core = null,
+                    endpoints = EndpointTable(emptyList()),
+                    failedTargets = emptyList(),
+                )
+            },
+            onRestartNeeded = { _, _ -> fail("Fixed-only recovery must reload cleanly without restart") },
+            now = 30.0,
+            online = true,
+        )
+        assertEquals(Engine.RecoveryOutcome.RECOVERED, recoveryOutcome)
         expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
             fixedController.selectPolicyMember("g1", "mB", "req-denied", "sess-qual", 1L, 1L)
         }

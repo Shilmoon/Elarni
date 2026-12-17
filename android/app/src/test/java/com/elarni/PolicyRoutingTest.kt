@@ -52,7 +52,7 @@ class PolicyRoutingTest {
         if (revision != null) put("revision", revision)
         if (selected != null) put("selectedNodeId", selected)
         if (policyGroups.isNotEmpty()) put("policyGroups", JSONArray(policyGroups))
-    })
+    }).apply { testReleaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS }
 
     private fun serverPolicy(subId: String, nodeId: String, ruleId: String = "custom-1") = obj(
         "version" to 1,
@@ -314,6 +314,8 @@ class PolicyRoutingTest {
         )
         val opened = PolicyRouting.openBackupForRestore(
             "ELARNI-V2-BLOB", "secret",
+            policyGroupImportVersion = 0,
+            releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS,
             invoke = { method, payload ->
                 assertEquals("openCatalogBackupV2", method)
                 assertFalse("Must NOT ask Go openCatalogBackupV2 to remapIds (fails on v1)", payload.has("remapIds"))
@@ -557,9 +559,9 @@ class PolicyRoutingTest {
     // -----------------------------------------------------------------------
 
     @Test fun f7GatingDefaultsDisabledAndProducesZeroCatalogWritesOnPasteFeedAndEdit() {
-        assertEquals(0, PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY)
-        assertEquals(0, PolicyRouting.trustedPolicyGroupImportVersion(obj("clashGroupImport" to 1)))
-        assertEquals(0, PolicyRouting.intersectCapabilities(obj("manifest" to 1, "clashGroupImport" to 1)).clashGroupImport)
+        assertEquals(PolicyRouting.RELEASE_CHECKPOINT.groupImportCapability, PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY)
+        assertEquals(0, PolicyRouting.trustedPolicyGroupImportVersion(obj("clashGroupImport" to 1), releaseGroupImportVersion = 0, checkpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED))
+        assertEquals(0, PolicyRouting.intersectCapabilities(obj("manifest" to 1, "clashGroupImport" to 1), checkpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED).clashGroupImport)
 
         val autoGroupConfig = obj("outbounds" to JSONArray(listOf(obj("protocol" to "vless"))),
             "elarniGroups" to JSONArray(listOf(obj("name" to "Auto", "type" to "url-test", "options" to JSONArray(listOf("n1"))))))
@@ -581,7 +583,8 @@ class PolicyRoutingTest {
                 "proxies: []\nproxy-groups:\n  - name: Auto\n    type: url-test\n    policyGroupImportVersion: 1",
                 normalize = { obj("kind" to "text", "text" to it) },
                 decodeRouting = { null },
-                importProfiles = { t, u, h -> PolicyRouting.importClientProfiles(t, u, h, invoke = rejectingInvoke) },
+                policyGroupImportVersion = 0,
+                importProfiles = { t, u, h -> PolicyRouting.importClientProfiles(t, u, h, policyGroupImportVersion = 0, invoke = rejectingInvoke) },
             )
         }
         assertTrue(PolicyRouting.isCapabilityRefusal(pasteErr))

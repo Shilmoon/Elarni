@@ -221,6 +221,7 @@ func dialSOCKSHTTP(socksPort int, host string, timeout time.Duration) (string, e
 }
 
 func TestReadConnectionsImmutablePolicyHistoryReloadProbesAndRingWrap(t *testing.T) {
+	withPolicyReleaseStage(t, "groups")
 	t.Cleanup(func() { _ = xray.StopXray() })
 
 	exitA := startTestHTTPConnectExit(t, "exit-a")
@@ -609,6 +610,7 @@ func TestReadConnectionsLegacyMultiRuleSetPreservesWireShape(t *testing.T) {
 // collisions from Outbound as well as Rules, while preserving ordinary public outbound names
 // and legacy non-policy field omission.
 func TestReadConnectionsSanitizesInternalRuleTagsInOutbound(t *testing.T) {
+	withPolicyReleaseStage(t, "groups")
 	t.Cleanup(func() { _ = xray.StopXray() })
 
 	directLn, err := net.Listen("tcp", "127.0.0.1:0")

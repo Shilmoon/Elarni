@@ -16,6 +16,10 @@ data class Backup(val document: JSONObject, val excluded: List<JSONObject>)
  *  A [snapshot] is a published copy that nothing edits, such as the one the screens read many times in a frame:
  *  it reads its lists and settings once. */
 class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
+    /** Test-only release checkpoint override; production callers always leave null and enforce compiled [PolicyRouting.RELEASE_CHECKPOINT]. */
+    internal var testReleaseCheckpoint: PolicyRouting.PolicyReleaseCheckpoint? = null
+    internal val effectiveReleaseCheckpoint: PolicyRouting.PolicyReleaseCheckpoint
+        get() = testReleaseCheckpoint ?: PolicyRouting.RELEASE_CHECKPOINT
     private val read = if (snapshot) java.util.concurrent.ConcurrentHashMap<String, Any>() else null
     @Suppress("UNCHECKED_CAST")
     private fun <T : Any> once(name: String, value: () -> T): T = if (read == null) value() else read.getOrPut(name, value) as T
@@ -57,7 +61,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         val moved = Catalog.routeInstead(value, ids)
         if (moved !== value) data.put("settings", moved)
     }
-    fun copy() = Catalog(data.copy())
+    fun copy() = Catalog(data.copy()).also { it.testReleaseCheckpoint = testReleaseCheckpoint }
     fun source(id: String) = sources.firstOrNull { it.string("id") == id } ?: throw AppFailure("not_found")
     fun nodeOrNull(id: String): JSONObject? = if (read != null) once("nodeIndex") { nodes.associateBy { it.string("id") } }[id] else nodes.firstOrNull { it.string("id") == id }
     fun node(id: String) = nodeOrNull(id) ?: throw AppFailure("not_found")
@@ -811,7 +815,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             slotMap = builtSlots
             runtime.put("policyRouting", policyRouting)
             request.put("policyVersion", PolicyRouting.ROUTING_POLICY_VERSION)
-            request.put("policyGroupImportVersion", PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY)
+            request.put("policyGroupImportVersion", PolicyRouting.negotiatedGroupImportCapability(effectiveReleaseCheckpoint))
         } else {
             route?.let { request.put("routes", it.getJSONObject("routeModel")) }
             if (backups.isNotEmpty()) {
@@ -1127,12 +1131,13 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         releaseCheckpoint: PolicyRouting.PolicyReleaseCheckpoint? = null,
         domain: (String, JSONObject) -> JSONObject = Native::domain,
     ) {
-        val cp = releaseCheckpoint ?: PolicyRouting.RELEASE_CHECKPOINT.takeIf { it != PolicyRouting.PolicyReleaseCheckpoint.LEGACY }
-        if (cp != null) PolicyRouting.enforceCheckpointForMutation(cp, requiresPolicyGroups = true)
+        val cp = releaseCheckpoint ?: effectiveReleaseCheckpoint
+        PolicyRouting.enforceCheckpointForMutation(cp, requiresPolicyGroups = true)
+        val effectiveGroupImport = minOf(policyGroupImportVersion.coerceIn(0, 1), cp.groupImportCapability)
         val clean = group.copy()
         val gid = clean.string("id")
         val next = policyGroups.filter { it.string("id") != gid } + clean
-        PolicyRouting.validatePolicyGroups(next, PolicyRouting.ValidationMode.USER_EDIT, this, policyGroupImportVersion, userEditedGroupIds = setOf(gid))
+        PolicyRouting.validatePolicyGroups(next, PolicyRouting.ValidationMode.USER_EDIT, this, effectiveGroupImport, userEditedGroupIds = setOf(gid))
         val referencingRoutes = routes.filter { r ->
             r.optJSONObject("policy")?.objects("rules")?.any {
                 it.optJSONObject("target")?.let { t -> t.string("kind") == "group" && t.string("groupId") == gid } == true
@@ -1160,8 +1165,8 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         releaseCheckpoint: PolicyRouting.PolicyReleaseCheckpoint? = null,
         domain: (String, JSONObject) -> JSONObject = Native::domain,
     ) {
-        val cp = releaseCheckpoint ?: PolicyRouting.RELEASE_CHECKPOINT.takeIf { it != PolicyRouting.PolicyReleaseCheckpoint.LEGACY }
-        if (cp != null) PolicyRouting.enforceCheckpointForMutation(cp, requiresPolicyGroups = true)
+        val cp = releaseCheckpoint ?: effectiveReleaseCheckpoint
+        PolicyRouting.enforceCheckpointForMutation(cp, requiresPolicyGroups = true)
         policyGroup(groupId)
         val impact = PolicyRouting.routingPolicyImpact(this, obj("kind" to "deleteGroup", "groupId" to groupId), domain = domain)
         val referenced = impact.optBoolean("requiresResolution") || impact.objects("affectedProfiles").isNotEmpty() ||
@@ -1173,6 +1178,21 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         data.put("policyBindings", JSONArray(PolicyRouting.collectTrackedBindings(this, pruneAbsentGroupIds = setOf(groupId))))
     }
 
+    /** Persists a manual group selection while disconnected, enforcing the active release checkpoint before writing. */
+    fun selectPolicyMemberOffline(
+        groupId: String,
+        memberId: String,
+        releaseCheckpoint: PolicyRouting.PolicyReleaseCheckpoint? = null,
+    ) {
+        val cp = releaseCheckpoint ?: effectiveReleaseCheckpoint
+        PolicyRouting.enforceCheckpointForGroupSelection(cp)
+        val group = policyGroup(groupId)
+        if (group.string("strategy") != "select") throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
+        if (group.objects("members").none { it.string("id") == memberId }) throw AppFailure("not_found")
+        ensureV2()
+        group.put("selectedMemberId", memberId).remove("blockedReason")
+    }
+
     /** Updates a route's local policy (v1), syncing `RouteOrder`/managed destinations, rebuilding `routeModel`, enforcing Android budget, and lazily upgrading to v2. */
     fun updateRoutingPolicy(
         routeId: String,
@@ -1181,21 +1201,20 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         releaseCheckpoint: PolicyRouting.PolicyReleaseCheckpoint? = null,
         domain: (String, JSONObject) -> JSONObject = Native::domain,
     ) {
-        val cp = releaseCheckpoint ?: PolicyRouting.RELEASE_CHECKPOINT.takeIf { it != PolicyRouting.PolicyReleaseCheckpoint.LEGACY }
-        if (cp != null) {
-            PolicyRouting.enforceCheckpointForMutation(
-                checkpoint = cp,
-                requiresFixedTargets = true,
-                requiresPolicyGroups = PolicyRouting.policyDocumentUsesGroups(policy),
-            )
-        }
+        val cp = releaseCheckpoint ?: effectiveReleaseCheckpoint
+        PolicyRouting.enforceCheckpointForMutation(
+            checkpoint = cp,
+            requiresFixedTargets = true,
+            requiresPolicyGroups = PolicyRouting.policyDocumentUsesGroups(policy),
+        )
+        val effectiveGroupImport = minOf(policyGroupImportVersion.coerceIn(0, 1), cp.groupImportCapability)
         route(routeId)
         val staged = copy()
         val stagedRoute = staged.route(routeId)
         val profile = stagedRoute.getJSONObject("profile").copy()
         val clean = policy.copy()
         PolicyRouting.syncProfileWithPolicy(profile, clean)
-        PolicyRouting.validateRoutingPolicy(staged, profile, clean, PolicyRouting.ValidationMode.USER_EDIT, policyGroupImportVersion = policyGroupImportVersion, previousPolicy = stagedRoute.optJSONObject("policy"))
+        PolicyRouting.validateRoutingPolicy(staged, profile, clean, PolicyRouting.ValidationMode.USER_EDIT, policyGroupImportVersion = effectiveGroupImport, previousPolicy = stagedRoute.optJSONObject("policy"))
         staged.ensureV2()
         stagedRoute.put("profile", profile).put("policy", clean).put("edited", true)
         staged.rebuildRouteModel(stagedRoute, domain)
@@ -1494,14 +1513,13 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         policyGroupImportVersion: Int = PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY,
         domain: (String, JSONObject) -> JSONObject = Native::domain,
     ): JSONObject {
-        val cp = releaseCheckpoint ?: PolicyRouting.RELEASE_CHECKPOINT.takeIf { it != PolicyRouting.PolicyReleaseCheckpoint.LEGACY }
-        if (cp != null) {
-            PolicyRouting.enforceCheckpointForBackupActivation(
-                backupCatalog = remappedCatalog,
-                checkpoint = cp,
-                policyGroupImportVersion = policyGroupImportVersion,
-            )
-        }
+        val cp = releaseCheckpoint ?: effectiveReleaseCheckpoint
+        val effectiveGroupImport = minOf(policyGroupImportVersion.coerceIn(0, 1), cp.groupImportCapability)
+        PolicyRouting.enforceCheckpointForBackupActivation(
+            backupCatalog = remappedCatalog,
+            checkpoint = cp,
+            policyGroupImportVersion = effectiveGroupImport,
+        )
         val previous = sources.flatMap { it.objects("nodes") + it.objects("hiddenNodes") }
         val nextRev = maxOf(revision + 1L, 1L)
         data.put("version", PolicyRouting.CATALOG_VERSION_V2).put("revision", nextRev)

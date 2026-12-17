@@ -12,7 +12,8 @@ if grep -nE '\.waitUntilExit\(' macos/Checks/LiveTunnelChecks.swift; then
   exit 1
 fi
 python3 scripts/native-build rust --release
-python3 scripts/native-build go
+# Explicit build-time groups stage for live policy-group & fixed-target loopback qualification (Plan §5.1).
+ELARNI_POLICY_RELEASE=groups python3 scripts/native-build go
 mkdir -p .build/checks
 swiftc -swift-version 5 -parse-as-library \
   macos/Runner/ProbeProcess.swift macos/Checks/ProbeChecks.swift \

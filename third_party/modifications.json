@@ -497,6 +497,7 @@
       "upstreamRevision": "80263da83e96b2972455b0a94b13ee1a10e51391",
       "files": [
         "Vendor/libXray/android_data.go",
+        "Vendor/libXray/android_policy_test.go",
         "Vendor/libXray/android_socket_test.go",
         "Vendor/libXray/android_wrapper.go",
         "Vendor/libXray/cgo_bridge/main.go",

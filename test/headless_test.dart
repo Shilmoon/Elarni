@@ -8,6 +8,7 @@ import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/domain_ffi.dart';
 import 'package:elarni/headless.dart';
+import 'package:elarni/routing_policy.dart';
 import 'package:elarni/tunnel_channel.dart'
     show
         LivePolicyGroupsSnapshot,
@@ -2326,6 +2327,7 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
               baseCatalog(),
               (_, _) async => {},
               realDomain,
+              releaseCheckpoint: PolicyReleaseCheckpoint.groups,
             );
             prep.updateRoutingPolicy('r1', {
               'version': 1,
@@ -2584,6 +2586,7 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
               copyCatalog(baseCatalog()),
               (_, _) async => {},
               realDomain,
+              releaseCheckpoint: PolicyReleaseCheckpoint.groups,
             );
             final createdGroup = prepV2.createPolicyGroup(
               name: 'Preexisting Group',

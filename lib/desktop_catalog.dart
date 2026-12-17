@@ -192,7 +192,7 @@ final class DesktopCatalog {
     this.domain, {
     DateTime Function()? clock,
     int policyGroupImportVersion = policyGroupImportDisabled,
-    this.releaseCheckpoint,
+    this.releaseCheckpoint = hostPolicyReleaseCheckpoint,
   }) : clock = clock ?? DateTime.now,
        policyGroupImportVersion = _checkedImportCap(policyGroupImportVersion);
 
@@ -212,8 +212,9 @@ final class DesktopCatalog {
   // Host-computed trusted F7 capability (0 while disabled); never read from
   // YAML, JSON, headers, remote directives, or CLI payloads.
   final int policyGroupImportVersion;
-  // Optional test/host release checkpoint override (null preserves direct unit-test compatibility).
-  final PolicyReleaseCheckpoint? releaseCheckpoint;
+  // Build-time release checkpoint enforced unconditionally on mutations and
+  // backup activation (constructor injection is strictly for deterministic tests).
+  final PolicyReleaseCheckpoint releaseCheckpoint;
 
   static CatalogMap empty() => {
     'version': catalogVersionV1,
@@ -297,6 +298,7 @@ final class DesktopCatalog {
             domain,
             clock: clock,
             policyGroupImportVersion: policyGroupImportVersion,
+            releaseCheckpoint: releaseCheckpoint,
           );
         }
         final keptSubscriptions = <CatalogMap>[];
@@ -375,6 +377,7 @@ final class DesktopCatalog {
           domain,
           clock: clock,
           policyGroupImportVersion: policyGroupImportVersion,
+          releaseCheckpoint: releaseCheckpoint,
         );
       }
     }
@@ -775,13 +778,11 @@ final class DesktopCatalog {
       remapIds: remap == null,
     );
     final normalized = catalogMap(result['catalog']);
-    if (releaseCheckpoint != null) {
-      enforcePolicyCheckpointForBackupActivation(
-        checkpoint: releaseCheckpoint!,
-        backupCatalog: normalized,
-        policyGroupImportVersion: policyGroupImportVersion,
-      );
-    }
+    enforcePolicyCheckpointForBackupActivation(
+      checkpoint: releaseCheckpoint,
+      backupCatalog: normalized,
+      policyGroupImportVersion: policyGroupImportVersion,
+    );
     final effectiveRemap = remap ?? catalogMap(result['remap']);
     final effectiveRepair = repair ?? catalogMap(result['repair']);
     final priorRevision = revision;
@@ -2787,12 +2788,10 @@ final class DesktopCatalog {
     String? selectedMemberId,
     int? expectedRevision,
   }) {
-    if (releaseCheckpoint != null) {
-      enforcePolicyCheckpointForMutation(
-        checkpoint: releaseCheckpoint!,
-        requiresPolicyGroups: true,
-      );
-    }
+    enforcePolicyCheckpointForMutation(
+      checkpoint: releaseCheckpoint,
+      requiresPolicyGroups: true,
+    );
     checkExpectedRevision(expectedRevision);
     final id = desktopID();
     final builtMembers = [
@@ -2847,12 +2846,10 @@ final class DesktopCatalog {
     bool clearSelectedMember = false,
     int? expectedRevision,
   }) {
-    if (releaseCheckpoint != null) {
-      enforcePolicyCheckpointForMutation(
-        checkpoint: releaseCheckpoint!,
-        requiresPolicyGroups: true,
-      );
-    }
+    enforcePolicyCheckpointForMutation(
+      checkpoint: releaseCheckpoint,
+      requiresPolicyGroups: true,
+    );
     checkExpectedRevision(expectedRevision);
     final groups = policyGroups;
     final index = groups.indexWhere((g) => g['id'] == groupId);
@@ -2944,12 +2941,10 @@ final class DesktopCatalog {
     String memberId, {
     int? expectedRevision,
   }) {
-    if (releaseCheckpoint != null) {
-      enforcePolicyCheckpointForMutation(
-        checkpoint: releaseCheckpoint!,
-        requiresPolicyGroups: true,
-      );
-    }
+    enforcePolicyCheckpointForMutation(
+      checkpoint: releaseCheckpoint,
+      requiresPolicyGroups: true,
+    );
     checkExpectedRevision(expectedRevision);
     final groups = policyGroups;
     final index = groups.indexWhere((g) => g['id'] == groupId);
@@ -2995,12 +2990,10 @@ final class DesktopCatalog {
     int? expectedRevision,
     CatalogMap? resolution,
   }) {
-    if (releaseCheckpoint != null) {
-      enforcePolicyCheckpointForMutation(
-        checkpoint: releaseCheckpoint!,
-        requiresPolicyGroups: true,
-      );
-    }
+    enforcePolicyCheckpointForMutation(
+      checkpoint: releaseCheckpoint,
+      requiresPolicyGroups: true,
+    );
     checkExpectedRevision(expectedRevision);
     if (!policyGroups.any((g) => g['id'] == groupId)) {
       throw desktopError('policy_reference_missing');
@@ -3082,13 +3075,11 @@ final class DesktopCatalog {
     int? expectedRevision,
     RoutingPolicy? previousPolicyOverride,
   }) {
-    if (releaseCheckpoint != null) {
-      enforcePolicyCheckpointForMutation(
-        checkpoint: releaseCheckpoint!,
-        requiresFixedTargets: true,
-        requiresPolicyGroups: policyDocumentUsesGroups(rawPolicy),
-      );
-    }
+    enforcePolicyCheckpointForMutation(
+      checkpoint: releaseCheckpoint,
+      requiresFixedTargets: true,
+      requiresPolicyGroups: policyDocumentUsesGroups(rawPolicy),
+    );
     checkExpectedRevision(expectedRevision);
     final item = route(routeId);
     final priorPolicy =
@@ -3171,6 +3162,13 @@ final class DesktopCatalog {
     bool discardPolicy = false,
     int? expectedRevision,
   }) {
+    if (policy != null) {
+      enforcePolicyCheckpointForMutation(
+        checkpoint: releaseCheckpoint,
+        requiresFixedTargets: true,
+        requiresPolicyGroups: policyDocumentUsesGroups(policy),
+      );
+    }
     checkExpectedRevision(expectedRevision);
     final draft = copy();
     final existing = updateId != null ? draft.route(updateId) : null;

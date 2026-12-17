@@ -114,7 +114,7 @@ object PolicyRouting {
         val clashGroupImport: Int = 0,
     ) {
         fun supportsActivation(requireReload: Boolean = false, requireSelection: Boolean = true): Boolean =
-            manifest >= ROUTING_POLICY_VERSION && (!requireSelection || selection >= 1) && dns >= 1 && (!requireReload || reload >= 1)
+            manifest == ROUTING_POLICY_VERSION && (!requireSelection || selection >= 1) && dns >= 1 && (!requireReload || reload >= 1)
 
         fun toJson() = obj(
             "manifest" to manifest, "selection" to selection, "reload" to reload,
@@ -142,7 +142,11 @@ object PolicyRouting {
     }
 
     val HOST_CAPABILITIES = PolicyCapabilities(
-        manifest = 1, selection = 1, reload = 1, dns = 1, clashGroupImport = RELEASE_GROUP_IMPORT_CAPABILITY,
+        manifest = if (RELEASE_FIXED_TARGETS_ENABLED) ROUTING_POLICY_VERSION else 0,
+        selection = if (RELEASE_POLICY_GROUPS_ENABLED) 1 else 0,
+        reload = if (RELEASE_FIXED_TARGETS_ENABLED) 1 else 0,
+        dns = if (RELEASE_FIXED_TARGETS_ENABLED) 1 else 0,
+        clashGroupImport = RELEASE_GROUP_IMPORT_CAPABILITY,
     )
 
     /** Marks an F7 disabled-capability group refusal so callers commit zero catalog writes. */
@@ -158,39 +162,38 @@ object PolicyRouting {
         releaseGroupImportVersion: Int = RELEASE_GROUP_IMPORT_CAPABILITY,
         checkpoint: PolicyReleaseCheckpoint? = null,
     ): PolicyCapabilities {
-        if (libXrayCaps == null || domainPolicyVersion < ROUTING_POLICY_VERSION) return PolicyCapabilities()
-        fun cap(key: String, host: Int): Int {
+        if (libXrayCaps == null || domainPolicyVersion != ROUTING_POLICY_VERSION) return PolicyCapabilities()
+        fun rawCap(key: String): Int {
             val raw = libXrayCaps.opt(key)
-            val lib = if (raw is Int) raw else if (raw is Long && raw in 0..Int.MAX_VALUE) raw.toInt() else 0
-            return minOf(host.coerceAtLeast(0), lib.coerceAtLeast(0))
+            return if (raw is Int) raw else if (raw is Long && raw in 0..Int.MAX_VALUE) raw.toInt() else 0
         }
-        if (checkpoint != null) {
-            return when (checkpoint) {
-                PolicyReleaseCheckpoint.LEGACY -> PolicyCapabilities()
-                PolicyReleaseCheckpoint.FIXED -> PolicyCapabilities(
-                    manifest = cap("manifest", 1),
-                    selection = 0,
-                    reload = cap("reload", 1),
-                    dns = cap("dns", 1),
-                    clashGroupImport = 0,
-                )
-                PolicyReleaseCheckpoint.GROUPS -> PolicyCapabilities(
-                    manifest = cap("manifest", 1),
-                    selection = cap("selection", 1),
-                    reload = cap("reload", 1),
-                    dns = cap("dns", 1),
-                    clashGroupImport = minOf(checkpoint.groupImportCapability, cap("clashGroupImport", 1)),
-                )
-            }
+        fun cap(key: String, host: Int): Int = minOf(host.coerceAtLeast(0), rawCap(key).coerceAtLeast(0))
+        fun manifestCap(host: Int): Int {
+            val lib = rawCap("manifest")
+            return if (host == ROUTING_POLICY_VERSION && lib == ROUTING_POLICY_VERSION) ROUTING_POLICY_VERSION else 0
         }
-        val groupGate = minOf(releaseGroupImportVersion.coerceIn(0, 1), HOST_CAPABILITIES.clashGroupImport)
-        return PolicyCapabilities(
-            manifest = cap("manifest", HOST_CAPABILITIES.manifest),
-            selection = cap("selection", HOST_CAPABILITIES.selection),
-            reload = cap("reload", HOST_CAPABILITIES.reload),
-            dns = cap("dns", HOST_CAPABILITIES.dns),
-            clashGroupImport = minOf(groupGate, cap("clashGroupImport", 1)),
-        )
+        val cp = checkpoint ?: RELEASE_CHECKPOINT
+        val effectiveGroupGate = if (checkpoint != null) cp.groupImportCapability
+        else minOf(releaseGroupImportVersion.coerceIn(0, 1), cp.groupImportCapability)
+        val manifest = manifestCap(1)
+        if (manifest != ROUTING_POLICY_VERSION) return PolicyCapabilities()
+        return when (cp) {
+            PolicyReleaseCheckpoint.LEGACY -> PolicyCapabilities()
+            PolicyReleaseCheckpoint.FIXED -> PolicyCapabilities(
+                manifest = manifest,
+                selection = 0,
+                reload = cap("reload", 1),
+                dns = cap("dns", 1),
+                clashGroupImport = 0,
+            )
+            PolicyReleaseCheckpoint.GROUPS -> PolicyCapabilities(
+                manifest = manifest,
+                selection = cap("selection", 1),
+                reload = cap("reload", 1),
+                dns = cap("dns", 1),
+                clashGroupImport = minOf(effectiveGroupGate, cap("clashGroupImport", 1)),
+            )
+        }
     }
 
     /** Whether a profile policy document references any server group target. */
@@ -287,17 +290,31 @@ object PolicyRouting {
     fun queryCapabilities(
         invoke: (String, JSONObject) -> JSONObject = ::invokeLibXray,
         releaseGroupImportVersion: Int = RELEASE_GROUP_IMPORT_CAPABILITY,
+        checkpoint: PolicyReleaseCheckpoint = RELEASE_CHECKPOINT,
     ): PolicyCapabilities {
         val raw = runCatching { invoke("policyCapabilities", JSONObject()) }.getOrNull()
-        return intersectCapabilities(raw, ROUTING_POLICY_VERSION, releaseGroupImportVersion)
+        return intersectCapabilities(raw, ROUTING_POLICY_VERSION, releaseGroupImportVersion, checkpoint = checkpoint)
+    }
+
+    /** Negotiates the trusted F7 group-import capability by intersecting build checkpoint, host, domain, and linked libXray capabilities. */
+    fun negotiatedGroupImportCapability(
+        checkpoint: PolicyReleaseCheckpoint = RELEASE_CHECKPOINT,
+        invoke: (String, JSONObject) -> JSONObject = ::invokeLibXray,
+    ): Int {
+        if (checkpoint.groupImportCapability <= 0) return 0
+        return queryCapabilities(invoke = invoke, releaseGroupImportVersion = checkpoint.groupImportCapability, checkpoint = checkpoint).clashGroupImport
     }
 
     /** Host-computed trusted F7 capability version. Never read from untrusted input. */
     fun trustedPolicyGroupImportVersion(
         libXrayCaps: JSONObject? = null,
         releaseGroupImportVersion: Int = RELEASE_GROUP_IMPORT_CAPABILITY,
-    ): Int = if (releaseGroupImportVersion <= 0 || HOST_CAPABILITIES.clashGroupImport <= 0) 0
-    else intersectCapabilities(libXrayCaps, ROUTING_POLICY_VERSION, releaseGroupImportVersion).clashGroupImport
+        checkpoint: PolicyReleaseCheckpoint = RELEASE_CHECKPOINT,
+    ): Int = if (releaseGroupImportVersion <= 0 || checkpoint.groupImportCapability <= 0) 0
+    else minOf(
+        releaseGroupImportVersion.coerceIn(0, 1),
+        intersectCapabilities(libXrayCaps, ROUTING_POLICY_VERSION, releaseGroupImportVersion, checkpoint = checkpoint).clashGroupImport,
+    )
 
     private val policyInvokePassThrough = setOf(
         "invalid_backup", "invalid_backup_password", "backup_failed",
@@ -2200,11 +2217,10 @@ object PolicyRouting {
         val normalized = opened.optJSONObject("catalog") ?: throw AppFailure("invalid_backup")
         if (version == BACKUP_VERSION_V1) return OpenedBackup(BACKUP_VERSION_V1, normalized)
         if (version != BACKUP_VERSION_V2) throw AppFailure("invalid_backup")
-        val enforcedCheckpoint = releaseCheckpoint ?: RELEASE_CHECKPOINT.takeIf { it != PolicyReleaseCheckpoint.LEGACY }
-        if (enforcedCheckpoint != null) {
-            enforceCheckpointForBackupActivation(normalized, checkpoint = enforcedCheckpoint, policyGroupImportVersion = policyGroupImportVersion)
-        }
-        val validated = try { validateCatalogBackupV2(normalized, policyGroupImportVersion, remapIds = true, domain = domain) }
+        val enforcedCheckpoint = releaseCheckpoint ?: RELEASE_CHECKPOINT
+        val effectiveGroupImport = minOf(policyGroupImportVersion.coerceIn(0, 1), enforcedCheckpoint.groupImportCapability)
+        enforceCheckpointForBackupActivation(normalized, checkpoint = enforcedCheckpoint, policyGroupImportVersion = effectiveGroupImport)
+        val validated = try { validateCatalogBackupV2(normalized, effectiveGroupImport, remapIds = true, domain = domain) }
         catch (e: AppFailure) { throw if (e.code == "invalid_input") AppFailure("invalid_backup", e) else e }
         return OpenedBackup(BACKUP_VERSION_V2, validated.getJSONObject("catalog"), validated.optJSONObject("remap"), validated.optJSONObject("repair"))
     }

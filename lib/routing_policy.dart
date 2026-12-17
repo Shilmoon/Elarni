@@ -208,32 +208,43 @@ int intersectPolicyGroupImportVersion({
 }
 
 /// Intersects a helper/library capability vector with an immutable build-time
-/// [PolicyReleaseCheckpoint]. Old helpers stay closed in every stage.
+/// [PolicyReleaseCheckpoint]. Old helpers and unknown manifest contract versions
+/// stay closed in every stage.
 PolicyCapabilities intersectReleasePolicyCapabilities({
   required PolicyReleaseCheckpoint checkpoint,
   required PolicyCapabilities helper,
   int domainCap = policyGroupImportV1,
-}) => switch (checkpoint) {
-  PolicyReleaseCheckpoint.legacy => PolicyCapabilities.unsupported,
-  PolicyReleaseCheckpoint.fixed => PolicyCapabilities(
-    manifest: min(routingPolicyVersion, max(0, helper.manifest)),
-    selection: 0,
-    reload: min(1, max(0, helper.reload)),
-    dns: min(1, max(0, helper.dns)),
-    clashGroupImport: policyGroupImportDisabled,
-  ),
-  PolicyReleaseCheckpoint.groups => PolicyCapabilities(
-    manifest: min(routingPolicyVersion, max(0, helper.manifest)),
-    selection: min(1, max(0, helper.selection)),
-    reload: min(1, max(0, helper.reload)),
-    dns: min(1, max(0, helper.dns)),
-    clashGroupImport: intersectPolicyGroupImportVersion(
-      releaseGate: checkpoint.policyGroupImportReleaseCap,
-      helperCap: helper.clashGroupImport,
-      domainCap: domainCap,
+}) {
+  if (checkpoint == PolicyReleaseCheckpoint.legacy) {
+    return PolicyCapabilities.unsupported;
+  }
+  // Never clamp an unknown future manifest contract version (e.g. 2 or 99)
+  // down to routingPolicyVersion; unknown versions fail closed.
+  if (helper.manifest != routingPolicyVersion) {
+    return PolicyCapabilities.unsupported;
+  }
+  return switch (checkpoint) {
+    PolicyReleaseCheckpoint.legacy => PolicyCapabilities.unsupported,
+    PolicyReleaseCheckpoint.fixed => PolicyCapabilities(
+      manifest: routingPolicyVersion,
+      selection: 0,
+      reload: min(1, max(0, helper.reload)),
+      dns: min(1, max(0, helper.dns)),
+      clashGroupImport: policyGroupImportDisabled,
     ),
-  ),
-};
+    PolicyReleaseCheckpoint.groups => PolicyCapabilities(
+      manifest: routingPolicyVersion,
+      selection: min(1, max(0, helper.selection)),
+      reload: min(1, max(0, helper.reload)),
+      dns: min(1, max(0, helper.dns)),
+      clashGroupImport: intersectPolicyGroupImportVersion(
+        releaseGate: checkpoint.policyGroupImportReleaseCap,
+        helperCap: helper.clashGroupImport,
+        domainCap: domainCap,
+      ),
+    ),
+  };
+}
 
 /// Whether a raw or normalized profile policy document references any server group.
 bool policyDocumentUsesGroups(CatalogMap policy) {
@@ -660,7 +671,10 @@ final class PolicyCapabilities {
   );
 
   PolicyCapabilities intersect(PolicyCapabilities other) => PolicyCapabilities(
-    manifest: min(manifest, other.manifest),
+    manifest:
+        manifest == routingPolicyVersion && other.manifest == routingPolicyVersion
+            ? routingPolicyVersion
+            : 0,
     selection: min(selection, other.selection),
     reload: min(reload, other.reload),
     dns: min(dns, other.dns),

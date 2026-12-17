@@ -46,8 +46,8 @@ struct ApplePolicyCapabilities: Equatable {
   var policyGroupImportVersion: Int = 0
   var policyGroupsEnabled: Bool = false
   var fixedTargetsEnabled: Bool = releaseFixedTargetsEnabled
-  var corePolicyGroupImportVersion: Int = 1
-  var helperPolicyGroupImportVersion: Int = 1
+  var corePolicyGroupImportVersion: Int = 0
+  var helperPolicyGroupImportVersion: Int = 0
   var policyManifestVersion: Int = 0
   var hostCapabilitiesVersion: Int = 0
   static let releaseDefault = ApplePolicyCapabilities()
@@ -57,7 +57,7 @@ struct ApplePolicyCapabilities: Equatable {
     host: Int,
     domain: Int,
     core: Int,
-    helper: Int = 1
+    helper: Int = 0
   ) -> Int {
     max(0, min(releaseGate, host, domain, core, helper))
   }
@@ -67,7 +67,7 @@ struct ApplePolicyCapabilities: Equatable {
     host: Int,
     domain: Int,
     core: Int,
-    helper: Int = 1
+    helper: Int = 0
   ) -> Int {
     intersect(
       releaseGate: checkpoint.policyGroupImportVersion,
@@ -325,21 +325,19 @@ final class SubscriptionStore {
   var activeSnapshotSecretRefs: () -> Set<String> = { [] }
   private var pinnedSnapshotSecretRefs: [String: Set<String>] = [:]
   /// Host-computed trusted capabilities; never sourced from untrusted inputs (Plan §3.7 F7, §5.1).
-  private let explicitReleaseCheckpoint: ApplePolicyReleaseCheckpoint?
+  let explicitReleaseCheckpoint: ApplePolicyReleaseCheckpoint?
   private let policyGroupsGate: Bool
   private let fixedTargetsGate: Bool
   private let policyGroupImportReleaseGate: Int
   var releaseCheckpoint: ApplePolicyReleaseCheckpoint {
     explicitReleaseCheckpoint ?? ApplePolicyCapabilities.releaseCheckpoint
   }
-  private var enforcesStrictCheckpoint: Bool {
-    explicitReleaseCheckpoint != nil || ApplePolicyCapabilities.releaseCheckpoint != .legacy
-  }
   var policyCapabilitiesProvider: () -> ApplePolicyCapabilities = { .releaseDefault }
   var trustedFixedTargetsEnabled: Bool {
     fixedTargetsGate && policyCapabilitiesProvider().fixedTargetsEnabled
   }
   var trustedPolicyGroupImportVersion: Int {
+    guard policyGroupImportReleaseGate > 0 else { return 0 }
     let caps = policyCapabilitiesProvider()
     return ApplePolicyCapabilities.intersect(
       releaseGate: policyGroupImportReleaseGate,
@@ -392,33 +390,44 @@ final class SubscriptionStore {
        releaseCheckpoint: ApplePolicyReleaseCheckpoint? = nil) throws {
     self.secretAccess = secretAccess
     self.restorePerAppTargets = restorePerAppTargets
-    self.explicitReleaseCheckpoint = releaseCheckpoint
+    let effectiveCheckpoint: ApplePolicyReleaseCheckpoint
     if let releaseCheckpoint {
-      self.fixedTargetsGate = releaseCheckpoint.fixedTargetsEnabled
-      self.policyGroupsGate = releaseCheckpoint.policyGroupsEnabled
-      self.policyGroupImportReleaseGate = releaseCheckpoint.policyGroupImportVersion
-      self.policyCapabilitiesProvider = {
-        ApplePolicyCapabilities(
-          policyGroupImportVersion: releaseCheckpoint.policyGroupImportVersion,
-          policyGroupsEnabled: releaseCheckpoint.policyGroupsEnabled,
-          fixedTargetsEnabled: releaseCheckpoint.fixedTargetsEnabled,
-          corePolicyGroupImportVersion: 1,
-          helperPolicyGroupImportVersion: 1,
-          policyManifestVersion: releaseCheckpoint == .legacy ? 0 : 1,
-          hostCapabilitiesVersion: 1
-        )
-      }
+      effectiveCheckpoint = releaseCheckpoint
+      self.explicitReleaseCheckpoint = releaseCheckpoint
+    } else if policyGroupsEnabled && ApplePolicyCapabilities.releaseCheckpoint == .legacy {
+      // Test-only opt-in when an explicit policyGroupsEnabled: true is passed to the test initializer.
+      effectiveCheckpoint = .groups
+      self.explicitReleaseCheckpoint = .groups
     } else {
-      self.policyGroupsGate = policyGroupsEnabled
-      self.fixedTargetsGate = true
-      self.policyGroupImportReleaseGate = ApplePolicyCapabilities.releasePolicyGroupImportVersion
-      self.policyCapabilitiesProvider = {
-        ApplePolicyCapabilities(
-          policyGroupImportVersion: ApplePolicyCapabilities.releasePolicyGroupImportVersion,
-          policyGroupsEnabled: policyGroupsEnabled,
-          fixedTargetsEnabled: true
-        )
+      effectiveCheckpoint = ApplePolicyCapabilities.releaseCheckpoint
+      self.explicitReleaseCheckpoint = nil
+    }
+    self.fixedTargetsGate = effectiveCheckpoint.fixedTargetsEnabled
+    self.policyGroupsGate = effectiveCheckpoint.policyGroupsEnabled
+    self.policyGroupImportReleaseGate = effectiveCheckpoint.policyGroupImportVersion
+    // Production and unnegotiated instances default core/helper import capabilities to 0 (closed)
+    // until real core + helper/extension negotiation reports supported versions (Plan §3.7 F7, §5.1).
+    self.policyCapabilitiesProvider = {
+      let coreCap: Int
+      if effectiveCheckpoint.policyGroupImportVersion > 0,
+         let coreCaps = SubscriptionFeedFetcher.corePolicyCapabilities(),
+         (coreCaps["manifest"] as? Int) == 1 {
+        let raw = (coreCaps["clashGroupImport"] as? Int)
+          ?? (coreCaps["policyGroupImportVersion"] as? Int)
+          ?? 0
+        coreCap = max(0, min(1, raw))
+      } else {
+        coreCap = 0
       }
+      return ApplePolicyCapabilities(
+        policyGroupImportVersion: effectiveCheckpoint.policyGroupImportVersion,
+        policyGroupsEnabled: effectiveCheckpoint.policyGroupsEnabled,
+        fixedTargetsEnabled: effectiveCheckpoint.fixedTargetsEnabled,
+        corePolicyGroupImportVersion: coreCap,
+        helperPolicyGroupImportVersion: 0,
+        policyManifestVersion: effectiveCheckpoint == .legacy ? 0 : 1,
+        hostCapabilitiesVersion: 1
+      )
     }
     routing = try suppliedRouting ?? RoutingStore(
       directory: suppliedDirectory?.appendingPathComponent("routing", isDirectory: true)
@@ -2745,13 +2754,11 @@ final class SubscriptionStore {
   }
 
   private func beginBackupRestoreV2(_ payload: [String: Any], perAppServerIDs: Set<String>) async throws -> [String: Any] {
-    if enforcesStrictCheckpoint {
-      if Self.backupContainsPolicyGroups(payload) && !trustedPolicyGroupsEnabled {
-        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "policyGroupsDisabled"))
-      }
-      if Self.backupContainsFixedPolicy(payload) && !trustedFixedTargetsEnabled {
-        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "fixedTargetsDisabled"))
-      }
+    if Self.backupContainsPolicyGroups(payload) && !trustedPolicyGroupsEnabled {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "policyGroupsDisabled"))
+    }
+    if Self.backupContainsFixedPolicy(payload) && !trustedFixedTargetsEnabled {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "fixedTargetsDisabled"))
     }
     let revision = catalogRevision
     let validated = try RoutingDomainDecoder.validateCatalogBackupV2(
@@ -4772,7 +4779,7 @@ final class SubscriptionStore {
       if !policy.referencedGroupIDs.isEmpty && !trustedPolicyGroupsEnabled {
         throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "policyGroupsDisabled"))
       }
-      if enforcesStrictCheckpoint && !trustedFixedTargetsEnabled {
+      if !trustedFixedTargetsEnabled {
         throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "fixedTargetsDisabled"))
       }
     }
@@ -5248,7 +5255,7 @@ final class SubscriptionStore {
       if !policy.referencedGroupIDs.isEmpty && !trustedPolicyGroupsEnabled {
         throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "policyGroupsDisabled"))
       }
-      if enforcesStrictCheckpoint && !trustedFixedTargetsEnabled {
+      if !trustedFixedTargetsEnabled {
         throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "fixedTargetsDisabled"))
       }
       let catalogGroups = routing.policyGroupsSnapshot()

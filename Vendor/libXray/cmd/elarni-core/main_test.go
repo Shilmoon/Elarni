@@ -929,8 +929,15 @@ func TestPolicyCapabilitiesAndBackupV2Dispatch(t *testing.T) {
 	if err := json.Unmarshal([]byte(capsRes.text), &capsReply); err != nil || !capsReply.Success {
 		t.Fatalf("policyCapabilities dispatch failed: %s", capsRes.text)
 	}
-	if capsReply.Data.Manifest != 1 || capsReply.Data.ClashGroupImport != 0 {
-		t.Fatalf("unexpected policyCapabilities vector: %+v", capsReply.Data)
+	if capsReply.Data.Manifest != 0 || capsReply.Data.Selection != 0 || capsReply.Data.Reload != 0 || capsReply.Data.DNS != 0 || capsReply.Data.ClashGroupImport != 0 {
+		t.Fatalf("unset default policyCapabilities must fail closed to all zeros: %+v", capsReply.Data)
+	}
+	xray.SetPolicyReleaseStageProvider(func() string { return "fixed" })
+	t.Cleanup(func() { xray.SetPolicyReleaseStageProvider(func() string { return "" }) })
+	fixedRes := dispatch(capsReq)
+	if err := json.Unmarshal([]byte(fixedRes.text), &capsReply); err != nil || !capsReply.Success ||
+		capsReply.Data.Manifest != 1 || capsReply.Data.Selection != 0 || capsReply.Data.ClashGroupImport != 0 {
+		t.Fatalf("fixed policyCapabilities vector unexpected: %s", fixedRes.text)
 	}
 	badCaps := dispatch(`{"apiVersion":1,"method":"policyCapabilities","payload":{"extra":true}}`)
 	if badCaps.text != `{"success":false,"error":"policy_runtime_unsupported"}` {
@@ -1257,6 +1264,8 @@ func makeTestPolicyBundle(t *testing.T, rev uint64, sni string) (string, json.Ra
 }
 
 func TestLongLivedProxyPolicyIPCAndReload(t *testing.T) {
+	xray.SetPolicyReleaseStageProvider(func() string { return "groups" })
+	t.Cleanup(func() { xray.SetPolicyReleaseStageProvider(func() string { return "" }) })
 	defer xray.StopXray()
 	cfg1, manifest1 := makeTestPolicyBundle(t, 1, "shared-sni.example")
 

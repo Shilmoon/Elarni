@@ -110,6 +110,7 @@ func makeAndroidPolicyTestFixture(revision uint64, extraDomain string) (string, 
 }
 
 func TestAndroidPolicyLifecycleReloadCheckAndListenerIndependence(t *testing.T) {
+	withPolicyReleaseStage(t, "groups")
 	t.Cleanup(func() {
 		xray.SetPolicyListener(nil)
 		xray.SetCoreListener(nil)

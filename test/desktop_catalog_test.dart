@@ -3759,6 +3759,7 @@ void main() {
         ),
         (_, _) async => {},
         policyDomainHarness(),
+        releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       final group = catalog.createPolicyGroup(
         name: 'Shared',
@@ -3876,6 +3877,7 @@ void main() {
         baseCatalogV1(remoteSub2: true, routeFromSub2: false),
         (_, _) async => {},
         policyDomainHarness(),
+        releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       final group = catalog.createPolicyGroup(
         name: 'Edge',
@@ -3965,6 +3967,7 @@ void main() {
         baseCatalogV1(remoteSub2: true),
         (_, _) async => {},
         policyDomainHarness(),
+        releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       catalog.updateRoutingPolicy('r1', {
         'version': 1,
@@ -4738,6 +4741,7 @@ void main() {
         raw,
         (_, _) async => {},
         policyDomainHarness(),
+        releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       final dup1 = catalog.duplicateRoute('r1');
       expect(dup1['providerSubscriptionId'], isNull);
@@ -4805,6 +4809,7 @@ void main() {
         rawUnrefreshed,
         (_, _) async => {},
         policyDomainHarness(),
+        releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       final unrefDup = cat2.duplicateRoute('r1');
       expect(unrefDup['derivedFromSubscriptionIds'], ['s2']);
@@ -4947,6 +4952,7 @@ void main() {
         copyCatalog(after),
         (_, _) async => {},
         policyDomainHarness(),
+        releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       directCat.data['selectedNodeId'] = 'n2';
       directCat.importRouting('elarni://routing/off');
@@ -4958,6 +4964,7 @@ void main() {
         baseCatalogV1(remoteSub2: true),
         (_, _) async => {},
         policyDomainHarness(),
+        releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       final group = catalog.createPolicyGroup(
         name: 'Pool',
@@ -5053,6 +5060,7 @@ void main() {
         raw,
         (_, _) async => {},
         policyDomainHarness(),
+        releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       final preview = catalog.exportRoutingProfile('r1', mode: 'preview');
       expect(preview['status'], 'exact');
@@ -5083,6 +5091,7 @@ void main() {
         raw,
         (_, _) async => {},
         policyDomainHarness(),
+        releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       catalog.updateRoutingPolicy('r1', {
         'version': 1,
@@ -5145,6 +5154,7 @@ void main() {
         raw,
         (_, _) async => {},
         policyDomainHarness(),
+        releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
 
       // Bind m1 (previously direct) to fixed server (s2, n2).
@@ -5230,6 +5240,7 @@ void main() {
             return const {};
           },
         ),
+        releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       final grp = catalog.createPolicyGroup(
         name: 'Team',
@@ -5309,6 +5320,7 @@ void main() {
         raw,
         (_, _) async => {},
         policyDomainHarness(),
+        releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       final dup = catalog.duplicateRoute('r-prov');
       final v1 = catalog.backup();
@@ -5346,6 +5358,7 @@ void main() {
         raw,
         (_, _) async => {},
         policyDomainHarness(),
+        releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       seed.updateRoutingPolicy('r1', {
         'version': 1,
@@ -5438,6 +5451,7 @@ void main() {
         baseCatalogV1(),
         (_, _) async => {},
         policyDomainHarness(),
+        releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       final grp = catalog.createPolicyGroup(
         name: 'Team',
@@ -5600,6 +5614,7 @@ void main() {
         raw,
         (_, _) async => {},
         policyDomainHarness(),
+        releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       final dup = catalog.duplicateRoute('r1');
       expect(
@@ -5674,6 +5689,7 @@ void main() {
         raw,
         (_, _) async => {},
         policyDomainHarness(),
+        releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       final grp = catalog.createPolicyGroup(
         name: 'BehindEmpty',
@@ -5768,6 +5784,7 @@ void main() {
         baseCatalogV1(),
         (_, _) async => {},
         policyDomainHarness(),
+        releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       final grp = catalog.createPolicyGroup(
         name: 'Manual',
@@ -5817,6 +5834,7 @@ void main() {
         raw,
         (_, _) async => {},
         policyDomainHarness(),
+        releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       catalog.createPolicyGroup(
         name: 'G',
@@ -6119,6 +6137,7 @@ void main() {
       }) => DesktopProxy(
         corePath: 'fake-core',
         domainPath: 'fake-domain',
+        policyGroupsEnabled: true,
         catalogIO: (method, payload) async {
           if (method == 'loadCatalog') {
             return {'catalog': loadStored(), 'revision': 'rev-1'};
@@ -6175,6 +6194,7 @@ void main() {
             ),
             (_, _) async => {},
             realDomain,
+            releaseCheckpoint: PolicyReleaseCheckpoint.groups,
           );
 
           final initialPolicy = <String, Object?>{
@@ -6391,6 +6411,7 @@ void main() {
             makeBaseCatalog(),
             (_, _) async => {},
             realDomain,
+            releaseCheckpoint: PolicyReleaseCheckpoint.groups,
           );
           final fbGroup = catalog.createPolicyGroup(
             name: 'Fallback Pair',
@@ -6534,6 +6555,7 @@ void main() {
             makeBaseCatalog(),
             (_, _) async => {},
             realDomain,
+            releaseCheckpoint: PolicyReleaseCheckpoint.groups,
           );
 
           // 1. Sibling unavailable rules: create r-a and r-b referencing nA & nB,
@@ -6749,6 +6771,7 @@ void main() {
             ),
             (_, _) async => {},
             realDomain,
+            releaseCheckpoint: PolicyReleaseCheckpoint.groups,
           );
           catalog.updateRoutingPolicy('r1', {
             'version': 1,
@@ -6809,6 +6832,7 @@ void main() {
             makeBaseCatalog(),
             (_, _) async => {},
             realDomain,
+            releaseCheckpoint: PolicyReleaseCheckpoint.groups,
           );
           catalog.updateRoutingPolicy('r1', {
             'version': 1,
@@ -6882,6 +6906,7 @@ void main() {
             makeBaseCatalog(),
             (_, _) async => {},
             realDomain,
+            releaseCheckpoint: PolicyReleaseCheckpoint.groups,
           );
           final gSelect = catalog.createPolicyGroup(
             name: 'Blocked Select',

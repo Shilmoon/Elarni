@@ -923,11 +923,11 @@ void main() {
     });
 
     test('PR 36 build-time release checkpoints, capability intersection, and fail-closed gating', () {
-      // Default build without -DELARNI_POLICY_RELEASE fails closed to legacy.
-      expect(hostPolicyReleaseCheckpoint, PolicyReleaseCheckpoint.legacy);
-      expect(hostFixedTargetsReleaseEnabled, isFalse);
-      expect(hostPolicyGroupsReleaseEnabled, isFalse);
-      expect(hostPolicyGroupImportReleaseCap, policyGroupImportDisabled);
+      // Compiled checkpoint flags stay internally consistent regardless of stage.
+      const compiled = hostPolicyReleaseCheckpoint;
+      expect(hostFixedTargetsReleaseEnabled, compiled.fixedTargetsEnabled);
+      expect(hostPolicyGroupsReleaseEnabled, compiled.policyGroupsEnabled);
+      expect(hostPolicyGroupImportReleaseCap, compiled.policyGroupImportReleaseCap);
 
       // Parse helper is case-sensitive and fails closed to legacy on unknown values.
       expect(PolicyReleaseCheckpoint.parseBuildFlag('legacy'), PolicyReleaseCheckpoint.legacy);
@@ -937,7 +937,7 @@ void main() {
       expect(PolicyReleaseCheckpoint.parseBuildFlag('GROUPS'), PolicyReleaseCheckpoint.legacy);
       expect(PolicyReleaseCheckpoint.parseBuildFlag('experimental'), PolicyReleaseCheckpoint.legacy);
 
-      // Capability intersection across legacy / fixed / groups and old helper vectors.
+      // Capability intersection across legacy / fixed / groups, old helpers, and unknown future manifest versions.
       const fullHelper = PolicyCapabilities(
         manifest: 1,
         selection: 1,
@@ -952,11 +952,26 @@ void main() {
         dns: 1,
         clashGroupImport: 0,
       );
+      const futureManifestHelper = PolicyCapabilities(
+        manifest: 2,
+        selection: 1,
+        reload: 1,
+        dns: 1,
+        clashGroupImport: 1,
+      );
+      const farFutureManifestHelper = PolicyCapabilities(
+        manifest: 99,
+        selection: 1,
+        reload: 1,
+        dns: 1,
+        clashGroupImport: 1,
+      );
       final legacyCaps = intersectReleasePolicyCapabilities(
         checkpoint: PolicyReleaseCheckpoint.legacy,
         helper: fullHelper,
       );
       expect(legacyCaps.manifest, 0);
+      expect(legacyCaps.supportsManifest, isFalse);
       expect(legacyCaps.selection, 0);
       expect(legacyCaps.clashGroupImport, 0);
 
@@ -965,10 +980,26 @@ void main() {
         helper: fullHelper,
       );
       expect(fixedCaps.manifest, 1);
+      expect(fixedCaps.supportsManifest, isTrue);
       expect(fixedCaps.selection, 0);
       expect(fixedCaps.reload, 1);
       expect(fixedCaps.dns, 1);
       expect(fixedCaps.clashGroupImport, 0);
+
+      // Unknown future manifest versions MUST NOT be clamped down to 1; they fail closed.
+      for (final helper in [futureManifestHelper, farFutureManifestHelper]) {
+        for (final stage in [PolicyReleaseCheckpoint.fixed, PolicyReleaseCheckpoint.groups]) {
+          final intersected = intersectReleasePolicyCapabilities(
+            checkpoint: stage,
+            helper: helper,
+          );
+          expect(intersected.manifest, 0);
+          expect(intersected.supportsManifest, isFalse);
+          expect(intersected.selection, 0);
+          expect(intersected.clashGroupImport, 0);
+        }
+      }
+      expect(fullHelper.intersect(futureManifestHelper).supportsManifest, isFalse);
 
       // Old helper stays closed even in groups release.
       final groupsOldCaps = intersectReleasePolicyCapabilities(
@@ -983,8 +1014,117 @@ void main() {
         helper: fullHelper,
       );
       expect(groupsFullCaps.manifest, 1);
+      expect(groupsFullCaps.supportsManifest, isTrue);
       expect(groupsFullCaps.selection, 1);
       expect(groupsFullCaps.clashGroupImport, 1);
+
+      // Production DesktopCatalog (default constructor) enforces hostPolicyReleaseCheckpoint on saveRoutingProfileWithPolicy.
+      final baseData = <String, Object?>{
+        ...DesktopCatalog.empty(),
+        'subscriptions': [
+          {
+            'id': 's1',
+            'name': 'Sub 1',
+            'nodes': [
+              {
+                'id': 'n1',
+                'name': 'Node 1',
+                'format': 'xrayProfile',
+                'config': {
+                  'outbounds': [
+                    {'protocol': 'vless', 'settings': {'address': '198.51.100.1', 'port': 443}},
+                  ],
+                },
+              },
+            ],
+          },
+        ],
+        'profiles': [
+          {
+            'id': 'r1',
+            'name': 'R1',
+            'enabled': true,
+            'profile': {'Name': 'R1', 'RouteOrder': 'block-proxy-direct'},
+            'original': {'Name': 'R1', 'RouteOrder': 'block-proxy-direct'},
+            'routeModel': {'rules': const <Object?>[]},
+          },
+        ],
+      };
+      final fixedPolicyDoc = <String, Object?>{
+        'version': 1,
+        'rules': [
+          {'kind': 'builtin', 'action': 'block'},
+          {
+            'kind': 'custom',
+            'id': 'c1',
+            'domains': ['domain:fixed.example'],
+            'target': {
+              'kind': 'server',
+              'server': {'subscriptionId': 's1', 'nodeId': 'n1'},
+            },
+          },
+          {'kind': 'builtin', 'action': 'proxy'},
+          {'kind': 'builtin', 'action': 'direct'},
+        ],
+      };
+      final groupPolicyDoc = <String, Object?>{
+        'version': 1,
+        'rules': [
+          {'kind': 'builtin', 'action': 'block'},
+          {
+            'kind': 'custom',
+            'id': 'cg1',
+            'domains': ['domain:group.example'],
+            'target': {'kind': 'group', 'groupId': 'g1'},
+          },
+          {'kind': 'builtin', 'action': 'proxy'},
+          {'kind': 'builtin', 'action': 'direct'},
+        ],
+      };
+      CatalogMap stubDomain(String op, CatalogMap payload) => switch (op) {
+        'decodeRouting' => {'import': {'profile': jsonDecode(payload['content']! as String)}},
+        _ => {'policyVersion': 1},
+      };
+      final prodCatalog = DesktopCatalog(
+        copyCatalog(baseData),
+        (_, _) async => {},
+        stubDomain,
+      );
+      expect(prodCatalog.releaseCheckpoint, compiled);
+      if (!compiled.fixedTargetsEnabled) {
+        expect(
+          () => prodCatalog.saveRoutingProfileWithPolicy(
+            '{"Name":"R1","RouteOrder":"block-proxy-direct"}',
+            updateId: 'r1',
+            policy: fixedPolicyDoc,
+          ),
+          throwsPolicyCode('policy_runtime_unsupported'),
+        );
+        expect(
+          () => prodCatalog.saveRoutingProfileWithPolicy(
+            '{"Name":"R2","RouteOrder":"block-proxy-direct"}',
+            asNew: true,
+            policy: fixedPolicyDoc,
+          ),
+          throwsPolicyCode('policy_runtime_unsupported'),
+        );
+        expect(prodCatalog.data['version'], catalogVersionV1);
+      }
+      final fixedCatalog = DesktopCatalog(
+        copyCatalog(baseData),
+        (_, _) async => {},
+        stubDomain,
+        releaseCheckpoint: PolicyReleaseCheckpoint.fixed,
+      );
+      expect(
+        () => fixedCatalog.saveRoutingProfileWithPolicy(
+          '{"Name":"R1","RouteOrder":"block-proxy-direct"}',
+          updateId: 'r1',
+          policy: groupPolicyDoc,
+        ),
+        throwsPolicyCode('policy_runtime_unsupported'),
+      );
+      expect(fixedCatalog.data['version'], catalogVersionV1);
 
       // Backup activation enforcement across checkpoints.
       final fixedOnlyBackup = <String, Object?>{

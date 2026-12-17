@@ -90,7 +90,7 @@ by deterministic CI or simulator runs alone:
   and `scripts/check-headless` on a disposable Linux test host.
 - **Android emulator / physical device VPN E2E:** `scripts/check-android` running
   `AndroidVpnE2E#policyRoutingReleaseCheckpointAndRollbackQualification` and
-  `policyRoutingLiveSwitchAndSocketProtection` (including Doze, network handoff, lockdown, and UID overlap).
+  `policySelectSwitchesLiveWithoutVpnInterfaceRecreationAndDeniedProtectFailsProbe` (including Doze, network handoff, lockdown, and UID overlap).
 - **Split-VPN coexistence under policy routing:** running beside another VPN (Tailscale, WireGuard,
   OpenVPN) on macOS, iOS, and Android; see [OTHER_VPNS.md](OTHER_VPNS.md).
 

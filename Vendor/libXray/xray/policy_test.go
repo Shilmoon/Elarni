@@ -18,6 +18,12 @@ import (
 	"github.com/xtls/xray-core/features/routing"
 )
 
+func init() {
+	// Package xray unit tests exercise the runtime engine directly; production builds
+	// bind the build-time -ldflags release stage in package libxray (defaulting fail-closed to legacy).
+	SetPolicyReleaseStageProvider(func() string { return "groups" })
+}
+
 func startPolicyFixture(t *testing.T, cfg, manifest map[string]any) (string, PolicyGroupsSnapshot) {
 	t.Helper()
 	cfgBytes, err := json.Marshal(cfg)
@@ -884,5 +890,26 @@ func TestImportedMatchAutoLatencyToleranceIntervalAndFailClosed(t *testing.T) {
 	// Local group 0 still works untouched!
 	if body, err := policyDialThroughSOCKS(socksPort, "local-auto.test", 2*time.Second); err != nil || body != "local-C" {
 		t.Fatalf("local-auto.test impacted by provider AUTO outage: (%q, %v)", body, err)
+	}
+}
+
+func TestActivePolicyReleaseCapabilitiesFailsClosedWhenUnsetOrLegacy(t *testing.T) {
+	t.Cleanup(func() { SetPolicyReleaseStageProvider(func() string { return "groups" }) })
+	for name, provider := range map[string]func() string{
+		"nil provider": nil,
+		"empty stage":  func() string { return "" },
+		"legacy stage": func() string { return "legacy" },
+		"unknown":      func() string { return "experimental" },
+	} {
+		SetPolicyReleaseStageProvider(provider)
+		if got := ActivePolicyReleaseCapabilities(); got != (PolicyCapabilities{}) {
+			t.Fatalf("%s: ActivePolicyReleaseCapabilities() = %+v, want all zeros", name, got)
+		}
+		if err := CheckPolicyFallbackGroup(0); !errors.Is(err, ErrPolicyRuntimeUnsupported) {
+			t.Fatalf("%s: CheckPolicyFallbackGroup err = %v, want ErrPolicyRuntimeUnsupported", name, err)
+		}
+		if err := CheckPolicyLatencyGroup(0); !errors.Is(err, ErrPolicyRuntimeUnsupported) {
+			t.Fatalf("%s: CheckPolicyLatencyGroup err = %v, want ErrPolicyRuntimeUnsupported", name, err)
+		}
 	}
 }

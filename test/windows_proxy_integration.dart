@@ -13708,9 +13708,9 @@ rules:
       'Name': 'QualRoute',
       'RouteOrder': 'block-direct-proxy',
       'RemoteDNSType': 'DoU',
-      'RemoteDNSIP': '1.1.1.1',
+      'RemoteDNSIP': '192.0.2.53',
       'DomesticDNSType': 'DoU',
-      'DomesticDNSIP': '8.8.8.8',
+      'DomesticDNSIP': '198.51.100.53',
     });
 
     // Seed a group-bearing encrypted v2 backup using a groups-capable proxy.
@@ -13796,8 +13796,24 @@ rules:
     final revBeforeRefusals = storageRevision;
     final committedBeforeRefusals = jsonEncode(catalogMap(storedCatalog)['committed']);
 
-    // Fixed-only rejects group creation, live selection, checkPolicyGroup, group rule, automatic YAML, raw group JSON, and group backup without mutating catalog.
+    // Fixed-only rejects group creation, live selection, checkPolicyGroup, group rule,
+    // combined createRoutingProfile/updateRoutingProfile with group policy, automatic YAML,
+    // raw group JSON, and group backup without mutating catalog.
     Matcher unsupported(String code) => throwsA(isA<PlatformException>().having((e) => e.code, 'code', code));
+    final deniedGroupPolicy = {
+      'version': 1,
+      'rules': [
+        {'kind': 'builtin', 'action': 'block'},
+        {'kind': 'builtin', 'action': 'direct'},
+        {'kind': 'builtin', 'action': 'proxy'},
+        {
+          'kind': 'custom',
+          'id': 'r-g',
+          'domains': ['full:g.example'],
+          'target': {'kind': 'group', 'groupId': 'g1'},
+        },
+      ],
+    };
     await expectLater(
       fixedProxy.request('createPolicyGroup', {
         'name': 'Denied',
@@ -13819,20 +13835,22 @@ rules:
     await expectLater(
       fixedProxy.request('updateRoutingPolicy', {
         'id': fixedRouteId,
-        'policy': {
-          'version': 1,
-          'rules': [
-            {'kind': 'builtin', 'action': 'block'},
-            {'kind': 'builtin', 'action': 'direct'},
-            {'kind': 'builtin', 'action': 'proxy'},
-            {
-              'kind': 'custom',
-              'id': 'r-g',
-              'domains': ['full:g.example'],
-              'target': {'kind': 'group', 'groupId': 'g1'},
-            },
-          ],
-        },
+        'policy': deniedGroupPolicy,
+      }),
+      unsupported('policy_runtime_unsupported'),
+    );
+    await expectLater(
+      fixedProxy.request('createRoutingProfile', {
+        'content': routeJson,
+        'policy': deniedGroupPolicy,
+      }),
+      unsupported('policy_runtime_unsupported'),
+    );
+    await expectLater(
+      fixedProxy.request('updateRoutingProfile', {
+        'id': fixedRouteId,
+        'content': routeJson,
+        'policy': deniedGroupPolicy,
       }),
       unsupported('policy_runtime_unsupported'),
     );
@@ -13855,21 +13873,52 @@ rules:
     expect(storageRevision, revBeforeRefusals);
     expect(jsonEncode(catalogMap(storedCatalog)['committed']), committedBeforeRefusals);
 
-    // Groups checkpoint with default helper (ClashGroupImport == 0) keeps automatic YAML closed!
-    final groupsWithOldHelper = createBackend(releaseCheckpoint: PolicyReleaseCheckpoint.groups);
-    addTearDown(groupsWithOldHelper.dispose);
-    final oldHelperCaps = await groupsWithOldHelper.request('policyCapabilities');
-    expect(oldHelperCaps['releaseCheckpoint'], 'groups');
-    expect(oldHelperCaps['policyGroupsEnabled'], isTrue);
-    expect(oldHelperCaps['clashGroupImport'], 0, reason: 'Default helper ClashGroupImport == 0 must stay closed even in groups release');
-    await expectLater(
-      groupsWithOldHelper.control.importClientProfiles(content: clashAutoYaml),
-      unsupported('unsupported_profile'),
-    );
+    // Production default DesktopProxy (no checkpoint override) enforces compiled legacy on combined profile saves.
+    if (!hostFixedTargetsReleaseEnabled) {
+      final prodProxy = DesktopProxy(
+        corePath: corePath,
+        domainPath: domainPath,
+        catalogIO: (method, args) async => switch (method) {
+          'loadCatalog' => {'catalog': storedCatalog, 'revision': '$storageRevision'},
+          'saveCatalog' => () {
+              storedCatalog = copyCatalog(catalogMap(args['catalog']));
+              return {'revision': '${++storageRevision}'};
+            }(),
+          _ => {},
+        },
+        platformIO: (_, _) async => {},
+      );
+      addTearDown(prodProxy.dispose);
+      final fixedRulePolicy = {
+        'version': 1,
+        'rules': [
+          {'kind': 'builtin', 'action': 'block'},
+          {'kind': 'builtin', 'action': 'direct'},
+          {'kind': 'builtin', 'action': 'proxy'},
+          {
+            'kind': 'custom',
+            'id': 'r-prod-fixed',
+            'domains': ['full:prod-fixed.example'],
+            'target': {
+              'kind': 'server',
+              'server': {'subscriptionId': fixedSub.id, 'nodeId': fixedSub.nodes[1].id},
+            },
+          },
+        ],
+      };
+      await expectLater(
+        prodProxy.request('createRoutingProfile', {'content': routeJson, 'policy': fixedRulePolicy}),
+        unsupported('policy_runtime_unsupported'),
+      );
+      await expectLater(
+        prodProxy.request('updateRoutingProfile', {'id': fixedRouteId, 'content': routeJson, 'policy': fixedRulePolicy}),
+        unsupported('policy_runtime_unsupported'),
+      );
+      expect(storageRevision, revBeforeRefusals);
+      expect(jsonEncode(catalogMap(storedCatalog)['committed']), committedBeforeRefusals);
+    }
 
-    // Groups checkpoint with an F7-capable helper (ClashGroupImport == 1) passes automatic Clash YAML import, live switching, and blocked-path checks.
-    storedCatalog = null;
-    storageRevision = 0;
+    // Groups checkpoint with an old helper (ClashGroupImport == 0) keeps automatic YAML closed!
     await useStub('''
 import json, subprocess, sys
 req_line = sys.stdin.readline()
@@ -13883,17 +13932,32 @@ proc.wait()
 if req.get('method') == 'policyCapabilities':
     reply = json.loads(reply_line)
     if reply.get('success') and isinstance(reply.get('data'), dict):
-        reply['data']['clashGroupImport'] = 1
+        reply['data']['clashGroupImport'] = 0
     print(json.dumps(reply), flush=True)
 else:
     sys.stdout.write(reply_line)
     sys.stdout.flush()
 ''');
-    final groupsF7 = createBackend(releaseCheckpoint: PolicyReleaseCheckpoint.groups);
+    final groupsWithOldHelper = createBackend(releaseCheckpoint: PolicyReleaseCheckpoint.groups);
     addTearDown(() async {
       stub = null;
-      await groupsF7.dispose();
+      await groupsWithOldHelper.dispose();
     });
+    final oldHelperCaps = await groupsWithOldHelper.request('policyCapabilities');
+    expect(oldHelperCaps['releaseCheckpoint'], 'groups');
+    expect(oldHelperCaps['policyGroupsEnabled'], isTrue);
+    expect(oldHelperCaps['clashGroupImport'], 0, reason: 'Old helper ClashGroupImport == 0 must stay closed even in groups release');
+    await expectLater(
+      groupsWithOldHelper.control.importClientProfiles(content: clashAutoYaml),
+      unsupported('unsupported_profile'),
+    );
+    stub = null;
+
+    // Groups checkpoint with the real F7-capable groups helper (ClashGroupImport == 1) passes automatic Clash YAML & raw group JSON import.
+    storedCatalog = null;
+    storageRevision = 0;
+    final groupsF7 = createBackend(releaseCheckpoint: PolicyReleaseCheckpoint.groups);
+    addTearDown(groupsF7.dispose);
     final f7Caps = await groupsF7.request('policyCapabilities');
     expect(f7Caps['releaseCheckpoint'], 'groups');
     expect(f7Caps['clashGroupImport'], 1);
@@ -13901,8 +13965,7 @@ else:
     expect(importedAuto.snapshot.subscriptions.single.nodes, isNotEmpty);
     final importedRawAuto = await groupsF7.control.importClientProfiles(content: rawAutoJson);
     expect(importedRawAuto.snapshot.subscriptions.single.nodes.length, greaterThanOrEqualTo(2));
-    // Stop stubbing and reset storage so real elarni-core handles live switching and blocked-path traffic.
-    stub = null;
+    // Reset storage so real elarni-core handles live switching and blocked-path traffic.
     storedCatalog = null;
     storageRevision = 0;
 

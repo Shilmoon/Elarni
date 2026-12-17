@@ -111,7 +111,11 @@ final class DesktopProxy {
        _policyRepairBaseBackoff =
            policyRepairBackoff ?? const Duration(seconds: 30),
        _lookupHostFn = hostLookup ?? InternetAddress.lookup,
-       _explicitReleaseCheckpoint = releaseCheckpoint,
+       _releaseCheckpoint =
+           releaseCheckpoint ??
+           (policyGroupsEnabled == true
+               ? PolicyReleaseCheckpoint.groups
+               : hostPolicyReleaseCheckpoint),
        _fixedTargetsEnabled = releaseCheckpoint != null
            ? releaseCheckpoint.fixedTargetsEnabled
            : (policyGroupsEnabled == true || hostFixedTargetsReleaseEnabled),
@@ -123,12 +127,10 @@ final class DesktopProxy {
            (releaseCheckpoint ?? hostPolicyReleaseCheckpoint)
                .policyGroupImportReleaseCap;
   final String corePath, domainPath;
-  final PolicyReleaseCheckpoint? _explicitReleaseCheckpoint;
+  final PolicyReleaseCheckpoint _releaseCheckpoint;
   final bool _fixedTargetsEnabled;
   final bool _policyGroupsEnabled;
   final int _policyGroupImportReleaseCap;
-  PolicyReleaseCheckpoint get _releaseCheckpoint =>
-      _explicitReleaseCheckpoint ?? hostPolicyReleaseCheckpoint;
   // Links come from web pages and other apps. Imports and stops wait for the
   // user; without a window to ask, they are declined. The prompt is
   // disconnect, importRouting or importClient; the window words it.
@@ -309,19 +311,16 @@ final class DesktopProxy {
         _policyCapabilities ??= await RoutingPolicyBridge.queryPolicyCapabilities(
           _native,
         );
-    if (_explicitReleaseCheckpoint != null ||
-        hostPolicyReleaseCheckpoint != PolicyReleaseCheckpoint.legacy) {
-      return intersectReleasePolicyCapabilities(
-        checkpoint: _releaseCheckpoint,
-        helper: queried,
-      );
-    }
+    final intersected = intersectReleasePolicyCapabilities(
+      checkpoint: _releaseCheckpoint,
+      helper: queried,
+    );
     return PolicyCapabilities(
-      manifest: queried.manifest,
-      selection: queried.selection,
-      reload: queried.reload,
-      dns: queried.dns,
-      clashGroupImport: queried.effectivePolicyGroupImportVersion(
+      manifest: intersected.manifest,
+      selection: _policyGroupsEnabled ? intersected.selection : 0,
+      reload: intersected.reload,
+      dns: intersected.dns,
+      clashGroupImport: intersected.effectivePolicyGroupImportVersion(
         releaseGate: _policyGroupImportReleaseCap,
       ),
     );
@@ -659,7 +658,7 @@ final class DesktopProxy {
               _domainRequest,
               clock: _refreshClock,
               policyGroupImportVersion: _trustedPolicyGroupImportVersion(),
-              releaseCheckpoint: _explicitReleaseCheckpoint,
+              releaseCheckpoint: _releaseCheckpoint,
             )..validate();
           } on PlatformException {
             rethrow;
@@ -682,7 +681,7 @@ final class DesktopProxy {
             _domainRequest,
             clock: _refreshClock,
             policyGroupImportVersion: _trustedPolicyGroupImportVersion(),
-            releaseCheckpoint: _explicitReleaseCheckpoint,
+            releaseCheckpoint: _releaseCheckpoint,
           );
           await _save({'version': 1, 'committed': _catalog!.data});
         }
@@ -953,6 +952,7 @@ final class DesktopProxy {
     CatalogMap data,
     Set<String> nodeIds, {
     int policyGroupImportVersion = policyGroupImportDisabled,
+    PolicyReleaseCheckpoint releaseCheckpoint = hostPolicyReleaseCheckpoint,
   }) => Isolate.run(
     () => _withDomain(
       path,
@@ -962,6 +962,7 @@ final class DesktopProxy {
             data,
             request,
             policyGroupImportVersion: policyGroupImportVersion,
+            releaseCheckpoint: releaseCheckpoint,
           ),
         ))
           if (nodeIds.contains(input.node['id']))
@@ -987,6 +988,7 @@ final class DesktopProxy {
     CatalogMap data,
     Set<String> nodeIds, {
     int policyGroupImportVersion = policyGroupImportDisabled,
+    PolicyReleaseCheckpoint releaseCheckpoint = hostPolicyReleaseCheckpoint,
   }) => Isolate.run(
     () => _withDomain(path, (request) {
       final refused = <String>{};
@@ -995,6 +997,7 @@ final class DesktopProxy {
           data,
           request,
           policyGroupImportVersion: policyGroupImportVersion,
+          releaseCheckpoint: releaseCheckpoint,
         ),
         checking: true,
       )) {
@@ -1016,12 +1019,14 @@ final class DesktopProxy {
     CatalogMap data,
     String nodeId, {
     int policyGroupImportVersion = policyGroupImportDisabled,
+    PolicyReleaseCheckpoint releaseCheckpoint = hostPolicyReleaseCheckpoint,
   }) => Isolate.run(
     () => _withDomain(path, (request) {
       final catalog = _workerCatalog(
         data,
         request,
         policyGroupImportVersion: policyGroupImportVersion,
+        releaseCheckpoint: releaseCheckpoint,
       );
       return _compileWith(request, catalog, catalog.node(nodeId));
     }),
@@ -1036,12 +1041,14 @@ final class DesktopProxy {
     String nodeId,
     List<String> backups, {
     int policyGroupImportVersion = policyGroupImportDisabled,
+    PolicyReleaseCheckpoint releaseCheckpoint = hostPolicyReleaseCheckpoint,
   }) => Isolate.run(
     () => _withDomain(path, (request) {
       final catalog = _workerCatalog(
         data,
         request,
         policyGroupImportVersion: policyGroupImportVersion,
+        releaseCheckpoint: releaseCheckpoint,
       );
       return _compileWith(
         request,
@@ -1056,11 +1063,13 @@ final class DesktopProxy {
     CatalogMap data,
     DomainRequest request, {
     int policyGroupImportVersion = policyGroupImportDisabled,
+    PolicyReleaseCheckpoint releaseCheckpoint = hostPolicyReleaseCheckpoint,
   }) => DesktopCatalog(
     data,
     (_, _) => throw StateError('Compile workers make no platform calls.'),
     request,
     policyGroupImportVersion: policyGroupImportVersion,
+    releaseCheckpoint: releaseCheckpoint,
   );
 
   static T _withDomain<T>(String path, T Function(DomainRequest) work) {

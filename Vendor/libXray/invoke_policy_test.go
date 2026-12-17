@@ -105,7 +105,15 @@ func makeInvokePolicyFixture(rev uint64, extraOutbounds []any, extraRules []any)
 	return string(cfgBytes), manifestBytes
 }
 
+func withPolicyReleaseStage(t *testing.T, stage string) {
+	t.Helper()
+	orig := policyReleaseStage
+	policyReleaseStage = stage
+	t.Cleanup(func() { policyReleaseStage = orig })
+}
+
 func TestInvokePolicyCapabilitiesReadSelectAndReload(t *testing.T) {
+	withPolicyReleaseStage(t, "groups")
 	t.Cleanup(func() { _ = xray.StopXray() })
 
 	// 1. policyCapabilities accepts omitted, null, or empty object and returns exact closed keys.
@@ -122,7 +130,7 @@ func TestInvokePolicyCapabilitiesReadSelectAndReload(t *testing.T) {
 		if err := json.Unmarshal(data, &obj); err != nil {
 			t.Fatalf("policyCapabilities (%s) bad data %s: %v", name, data, err)
 		}
-		want := map[string]int{"manifest": 1, "selection": 1, "reload": 1, "dns": 1, "clashGroupImport": 0}
+		want := map[string]int{"manifest": 1, "selection": 1, "reload": 1, "dns": 1, "clashGroupImport": 1}
 		if len(obj) != len(want) {
 			t.Fatalf("policyCapabilities (%s) keys = %v, want %v", name, obj, want)
 		}
@@ -309,6 +317,7 @@ func TestInvokePolicyCapabilitiesReadSelectAndReload(t *testing.T) {
 }
 
 func TestInvokeReloadRoutingWithPolicyManifestSizeBoundary(t *testing.T) {
+	withPolicyReleaseStage(t, "groups")
 	t.Cleanup(func() { _ = xray.StopXray() })
 
 	cfg10, manifest10 := makeInvokePolicyFixture(10, nil, nil)
@@ -406,6 +415,7 @@ func TestInvokeReloadRoutingWithPolicyManifestSizeBoundary(t *testing.T) {
 // Finding 5 regression: public Invoke(...) enforces strict closed outer envelopes, explicit
 // apiVersion == 1, and zero-copy MaxPolicyManifestBytes rejection before materializing Payload.
 func TestInvokePublicBoundaryZeroCopyOversizedManifestAndStrictOuterEnvelope(t *testing.T) {
+	withPolicyReleaseStage(t, "groups")
 	t.Cleanup(func() { _ = xray.StopXray() })
 
 	cfg10, manifest10 := makeInvokePolicyFixture(10, nil, nil)
@@ -553,6 +563,7 @@ func TestInvokePublicBoundaryZeroCopyOversizedManifestAndStrictOuterEnvelope(t *
 }
 
 func TestInvokeReserveAndReleaseProbeStart(t *testing.T) {
+	withPolicyReleaseStage(t, "groups")
 	t.Cleanup(func() { _ = xray.StopXray() })
 
 	// 1. Stopped core rejects reserveProbeStart and releaseProbeStart with policy_session_changed.
@@ -785,7 +796,7 @@ func TestPolicyReleaseStageCapabilitiesAndGating(t *testing.T) {
 		stage string
 		want  xray.PolicyCapabilities
 	}{
-		{"", xray.PolicyCapabilities{Manifest: 1, Selection: 1, Reload: 1, DNS: 1, ClashGroupImport: 0}},
+		{"", xray.PolicyCapabilities{}},
 		{"legacy", xray.PolicyCapabilities{}},
 		{"fixed", xray.PolicyCapabilities{Manifest: 1, Selection: 0, Reload: 1, DNS: 1, ClashGroupImport: 0}},
 		{"groups", xray.PolicyCapabilities{Manifest: 1, Selection: 1, Reload: 1, DNS: 1, ClashGroupImport: 1}},
@@ -808,13 +819,18 @@ func TestPolicyReleaseStageCapabilitiesAndGating(t *testing.T) {
 		"requestId": "req-stage-1", "group": 0, "member": 1,
 	}
 
-	// Legacy & unknown stages fail closed on policy manifest startup, SelectPolicyMember, CheckPolicyGroup, and F7 import.
-	for _, stage := range []string{"legacy", "unknown-build-flag"} {
+	// Unset (""), legacy, and unknown stages all fail closed on policy manifest startup, SelectPolicyMember, CheckPolicyGroup, and F7 import/backup.
+	for _, stage := range []string{"", "legacy", "unknown-build-flag"} {
 		policyReleaseStage = stage
 		if resp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
 			"configJSON": fixedCfg, "policyManifest": json.RawMessage(fixedManifest),
 		}); resp.Success || !strings.Contains(resp.Err, "policy_runtime_unsupported") {
 			t.Fatalf("stage %q fixed manifest start = %+v, want policy_runtime_unsupported", stage, resp)
+		}
+		if resp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
+			"configJSON": groupCfg, "policyManifest": json.RawMessage(groupManifest),
+		}); resp.Success || !strings.Contains(resp.Err, "policy_runtime_unsupported") {
+			t.Fatalf("stage %q group manifest start = %+v, want policy_runtime_unsupported", stage, resp)
 		}
 		if resp, _ := invokePolicyCall(t, "selectPolicyMember", selPayload); resp.Success || !strings.Contains(resp.Err, "policy_runtime_unsupported") {
 			t.Fatalf("stage %q selectPolicyMember = %+v, want policy_runtime_unsupported", stage, resp)
@@ -829,6 +845,12 @@ func TestPolicyReleaseStageCapabilitiesAndGating(t *testing.T) {
 			"text": "socks://127.0.0.1:1080", "policyGroupImportVersion": 1,
 		}); resp.Success || !strings.Contains(resp.Err, "unsupported policyGroupImportVersion") {
 			t.Fatalf("stage %q importClientProfiles(ver=1) = %+v, want refusal", stage, resp)
+		}
+		if resp, _ := invokePolicyCall(t, "validateCatalogBackupV2", map[string]any{
+			"catalog":                  json.RawMessage(`{"version":2,"subscriptions":[],"routes":[],"assignments":{},"policyGroups":[]}`),
+			"policyGroupImportVersion": 1,
+		}); resp.Success || !strings.Contains(resp.Err, "unsupported policyGroupImportVersion") {
+			t.Fatalf("stage %q validateCatalogBackupV2(ver=1) = %+v, want refusal", stage, resp)
 		}
 	}
 
@@ -888,13 +910,37 @@ func TestPolicyReleaseStageCapabilitiesAndGating(t *testing.T) {
 
 func TestBuildTimePolicyReleaseStageLDFlags(t *testing.T) {
 	t.Cleanup(func() { _ = xray.StopXray() })
-	want := xray.IntersectPolicyReleaseCapabilities(xray.CurrentPolicyCapabilities(), policyReleaseStage)
+	// Independent hardcoded expected capability vectors (never derived from IntersectPolicyReleaseCapabilities).
+	var want xray.PolicyCapabilities
+	switch policyReleaseStage {
+	case "fixed":
+		want = xray.PolicyCapabilities{Manifest: 1, Selection: 0, Reload: 1, DNS: 1, ClashGroupImport: 0}
+	case "groups":
+		want = xray.PolicyCapabilities{Manifest: 1, Selection: 1, Reload: 1, DNS: 1, ClashGroupImport: 1}
+	default:
+		// Unset (""), "legacy", and any unknown value MUST fail closed to all zeros.
+		want = xray.PolicyCapabilities{Manifest: 0, Selection: 0, Reload: 0, DNS: 0, ClashGroupImport: 0}
+	}
 	resp, data := invokePolicyCall(t, "policyCapabilities", map[string]any{})
 	var got xray.PolicyCapabilities
 	if !resp.Success || json.Unmarshal(data, &got) != nil || got != want {
 		t.Fatalf("compiled policyReleaseStage=%q: got %+v, want %+v", policyReleaseStage, got, want)
 	}
+	fixedCfg, fixedManifest := makeFixedOnlyInvokePolicyFixture(41)
+	groupCfg, groupManifest := makeInvokePolicyFixture(42, nil, nil)
+	if want.Manifest == 0 {
+		if runResp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
+			"configJSON": fixedCfg, "policyManifest": json.RawMessage(fixedManifest),
+		}); runResp.Success || !strings.Contains(runResp.Err, "policy_runtime_unsupported") {
+			t.Fatalf("stage=%q allowed fixed manifest start: %+v", policyReleaseStage, runResp)
+		}
+	}
 	if want.Selection == 0 {
+		if runResp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
+			"configJSON": groupCfg, "policyManifest": json.RawMessage(groupManifest),
+		}); runResp.Success || !strings.Contains(runResp.Err, "policy_runtime_unsupported") {
+			t.Fatalf("stage=%q allowed group manifest start: %+v", policyReleaseStage, runResp)
+		}
 		if selResp, _ := invokePolicyCall(t, "selectPolicyMember", map[string]any{
 			"session": "s", "revision": 1, "expectedGroupGeneration": 1,
 			"requestId": "req-ld", "group": 0, "member": 0,
@@ -906,6 +952,13 @@ func TestBuildTimePolicyReleaseStageLDFlags(t *testing.T) {
 		}
 		if err := xray.CheckPolicyLatencyGroup(0); !errors.Is(err, xray.ErrPolicyRuntimeUnsupported) {
 			t.Fatalf("stage=%q allowed CheckPolicyLatencyGroup: %v", policyReleaseStage, err)
+		}
+	}
+	if want.ClashGroupImport == 0 {
+		if impResp, _ := invokePolicyCall(t, "importClientProfiles", map[string]any{
+			"text": "socks://127.0.0.1:1080", "policyGroupImportVersion": 1,
+		}); impResp.Success || !strings.Contains(impResp.Err, "unsupported policyGroupImportVersion") {
+			t.Fatalf("stage=%q allowed importClientProfiles(ver=1): %+v", policyReleaseStage, impResp)
 		}
 	}
 }

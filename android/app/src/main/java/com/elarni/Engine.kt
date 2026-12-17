@@ -349,8 +349,8 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         val endpointRecovery: EndpointRecoveryBackoff = EndpointRecoveryBackoff(),
         private val releaseCheckpoint: PolicyRouting.PolicyReleaseCheckpoint? = null,
     ) {
-        private val effectiveCheckpoint: PolicyRouting.PolicyReleaseCheckpoint?
-            get() = releaseCheckpoint ?: PolicyRouting.RELEASE_CHECKPOINT.takeIf { it != PolicyRouting.PolicyReleaseCheckpoint.LEGACY }
+        private val effectiveCheckpoint: PolicyRouting.PolicyReleaseCheckpoint
+            get() = releaseCheckpoint ?: PolicyRouting.RELEASE_CHECKPOINT
         companion object {
             const val MAX_REPLAY_ENTRIES = 256
             const val MAX_REVISION_HISTORY = 64
@@ -402,7 +402,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             catch (_: Exception) { throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) }
             val cp = effectiveCheckpoint
             val caps = PolicyRouting.intersectCapabilities(raw, checkpoint = cp)
-            val maxClashCap = cp?.groupImportCapability ?: PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY
+            val maxClashCap = cp.groupImportCapability
             if (!caps.supportsActivation(requireReload, requireSelection) || caps.clashGroupImport > maxClashCap) {
                 throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
             }
@@ -459,8 +459,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         ): JSONObject? = synchronized(runtimeLock) {
             if (policyManifest != null) {
                 PolicyRouting.enforceFinalAndroidBudget(configUtf8)
-                val requireSel = effectiveCheckpoint == null || policyManifest.objects("groups").isNotEmpty()
-                verifyCapabilities(requireReload = false, requireSelection = requireSel)
+                verifyCapabilities(requireReload = false, requireSelection = policyManifest.objects("groups").isNotEmpty())
             }
             val payload = buildStartPayload(configUtf8, policyManifest, failoverSpec, probeTargets, transferTargets)
             bridge.runXrayFromJson(payload)
@@ -510,8 +509,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             }
             if (policyManifest == null) throw AppFailure("restart_needed")
             PolicyRouting.enforceFinalAndroidBudget(configUtf8)
-            val requireSel = effectiveCheckpoint == null || policyManifest.objects("groups").isNotEmpty()
-            verifyCapabilities(requireReload = true, requireSelection = requireSel)
+            verifyCapabilities(requireReload = true, requireSelection = policyManifest.objects("groups").isNotEmpty())
             val session = activeSessionId.ifEmpty { throw AppFailure(PolicyRouting.ERR_SESSION_CHANGED) }
             val expectedRev = activeRevision
             val rawSnap = bridge.reloadRoutingWithPolicy(configUtf8, policyManifest, session, expectedRev)
@@ -548,7 +546,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             expectedRevision: Long? = null,
             expectedGroupGeneration: Long? = null,
         ): PolicySelectionResult = synchronized(runtimeLock) {
-            effectiveCheckpoint?.let(PolicyRouting::enforceCheckpointForGroupSelection)
+            PolicyRouting.enforceCheckpointForGroupSelection(effectiveCheckpoint)
             if (!policyManaged || activeSessionId.isEmpty()) throw AppFailure(PolicyRouting.ERR_SESSION_CHANGED)
             if (requestId.isEmpty() || requestId.toByteArray(Charsets.UTF_8).size > 128 || requestId.any(Char::isISOControl)) {
                 throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
@@ -623,7 +621,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             expectedSession: String? = null,
             expectedRevision: Long? = null,
         ): JSONObject = synchronized(runtimeLock) {
-            effectiveCheckpoint?.let(PolicyRouting::enforceCheckpointForGroupSelection)
+            PolicyRouting.enforceCheckpointForGroupSelection(effectiveCheckpoint)
             if (!policyManaged || activeSessionId.isEmpty()) throw AppFailure(PolicyRouting.ERR_SESSION_CHANGED)
             if (expectedSession != null && expectedSession != activeSessionId) {
                 throw AppFailure(PolicyRouting.ERR_SESSION_CHANGED)
@@ -722,7 +720,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
                 try {
                     if (policyManaged && reprepared.policyManifest != null) {
                         PolicyRouting.enforceFinalAndroidBudget(reprepared.configUtf8, reprepared.config)
-                        verifyCapabilities(requireReload = true)
+                        verifyCapabilities(requireReload = true, requireSelection = reprepared.policyManifest.objects("groups").isNotEmpty())
                         if (!endpointRecovery.isCurrent(attempt) || !networkCurrent()) {
                             endpointRecovery.abort(attempt)
                             settled = true
@@ -1243,7 +1241,9 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         val backups = catalog.coreBackups()
         val prepared = prepareTunnel(catalog, catalog.selected, auth, answers, backups)
         // Fail-closed capability check BEFORE tearing down any running tunnel or establishing a new TUN interface.
-        if (prepared.policyManifest != null) policy.verifyCapabilities(requireReload = false)
+        if (prepared.policyManifest != null) {
+            policy.verifyCapabilities(requireReload = false, requireSelection = prepared.policyManifest.objects("groups").isNotEmpty())
+        }
         val directory = assets.directory(catalog.routeFor(catalog.selected)?.string("assetRevision") ?: "")
         valid()
         decided()

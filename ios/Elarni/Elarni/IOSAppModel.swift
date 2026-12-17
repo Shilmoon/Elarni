@@ -326,6 +326,9 @@ final class IOSAppModel {
   var selectedSubscription: ServerSubscription? { subscriptions.first { $0.id == selected?.subscriptionID } }
 
   @ObservationIgnored private let policyGroupsEnabled: Bool
+  /// Negotiated automatic Clash group import version reported by the active iOS PacketTunnel extension
+  /// (`0` until verified >= 1 from a live extension `policyCapabilities` reply; never hardcoded to 1).
+  @ObservationIgnored private var negotiatedExtensionGroupImportVersion: Int = 0
 
   /// `watchesNetworkPath: false` leaves the system path monitors off, so a test feeds `applyPhysicalPath` alone.
   init(storageDirectory: URL? = nil, userDefaults: UserDefaults? = nil, watchesNetworkPath: Bool = true,
@@ -473,18 +476,32 @@ final class IOSAppModel {
         }
       }
       catalog.activeSnapshotSecretRefs = { [weak self] in self?.activePlanSecretRefs() ?? [] }
-      catalog.policyCapabilitiesProvider = { [weak self] in
-        let coreCaps = SubscriptionFeedFetcher.corePolicyCapabilities()
-        let coreCap = (coreCaps?["clashGroupImport"] as? Int)
-          ?? (coreCaps?["policyGroupImportVersion"] as? Int)
-          ?? 0
-        let effective = ApplePolicyCapabilities.intersect(host: 1, domain: 1, core: coreCap)
+      catalog.policyCapabilitiesProvider = { [weak self, weak catalog] in
+        let checkpoint = catalog?.releaseCheckpoint ?? ApplePolicyCapabilities.releaseCheckpoint
+        let coreCap: Int
+        if checkpoint.policyGroupImportVersion > 0,
+           let coreCaps = SubscriptionFeedFetcher.corePolicyCapabilities(),
+           (coreCaps["manifest"] as? Int) == 1 {
+          coreCap = max(0, min(1, (coreCaps["clashGroupImport"] as? Int)
+            ?? (coreCaps["policyGroupImportVersion"] as? Int)
+            ?? 0))
+        } else {
+          coreCap = 0
+        }
+        let helperCap = self?.negotiatedExtensionGroupImportVersion ?? 0
+        let effective = ApplePolicyCapabilities.intersect(
+          checkpoint: checkpoint,
+          host: checkpoint.policyGroupImportVersion,
+          domain: 1,
+          core: coreCap,
+          helper: helperCap
+        )
         return ApplePolicyCapabilities(
           policyGroupImportVersion: effective,
-          policyGroupsEnabled: self?.policyGroupsEnabled ?? false,
-          fixedTargetsEnabled: true,
+          policyGroupsEnabled: checkpoint.policyGroupsEnabled,
+          fixedTargetsEnabled: checkpoint.fixedTargetsEnabled,
           corePolicyGroupImportVersion: coreCap,
-          helperPolicyGroupImportVersion: 1
+          helperPolicyGroupImportVersion: helperCap
         )
       }
       catalog.autoUpdateInterval = { [weak self] in Double(self?.preferences.autoUpdateHours ?? 4) * 3600 }
@@ -4218,10 +4235,31 @@ final class IOSAppModel {
     policyRepairStatus.installedPolicyRevision = installedRev
 
     guard vpn.connected, hasActiveLivePolicyContext else {
+      negotiatedExtensionGroupImportVersion = 0
       policyRepairStatus.usingPreviousConfig = false
       policyRepairStatus.runningSnapshotDiverged = false
       policyRepairStatus.divergenceReason = nil
       return
+    }
+    if let caps = vpn.provider["policyCapabilities"] as? [String: Any],
+       (caps["manifest"] as? Int) == 1,
+       let extCap = caps["clashGroupImport"] as? Int {
+      negotiatedExtensionGroupImportVersion = max(0, min(1, extCap))
+    } else if vpn.provider["policyCapabilities"] != nil {
+      negotiatedExtensionGroupImportVersion = 0
+    } else {
+      Task { @MainActor [weak self] in
+        guard let self, self.vpn.connected else { return }
+        if let reply = try? await self.vpn.policyCapabilities(),
+           reply["code"] as? String == "ok",
+           let caps = reply["capabilities"] as? [String: Any],
+           (caps["manifest"] as? Int) == 1,
+           let extCap = caps["clashGroupImport"] as? Int {
+          self.negotiatedExtensionGroupImportVersion = max(0, min(1, extCap))
+        } else {
+          self.negotiatedExtensionGroupImportVersion = 0
+        }
+      }
     }
     let savedRev = savedPlanPolicyRevision()
     let acknowledgedRoutingRev = acknowledgedLiveRoutingRevision ?? installedRev ?? savedRev

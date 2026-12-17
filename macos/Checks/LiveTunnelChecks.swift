@@ -710,7 +710,7 @@ struct LiveTunnelChecks {
     try FileManager.default.createDirectory(at: revisions, withIntermediateDirectories: true)
     func model(blocking address: String) throws -> (name: String, digest: String) {
       let data = try JSONSerialization.data(withJSONObject: ["rules": [["action": "block", "domains": [], "ips": [address + "/32"]]],
-        "dnsServers": ["1.1.1.1"], "staticHosts": [:], "fallbackAction": "proxy"], options: [.sortedKeys])
+        "dnsServers": ["192.0.2.53"], "staticHosts": [:], "fallbackAction": "proxy"], options: [.sortedKeys])
       let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
       try data.write(to: revisions.appendingPathComponent("route-model-\(digest).json"))
       return ("route-model-\(digest).json", digest)
@@ -1129,7 +1129,7 @@ struct LiveTunnelChecks {
       let model: [String: Any] = [
         "version": 2,
         "rules": rules,
-        "dnsServers": ["1.1.1.1"],
+        "dnsServers": ["192.0.2.53"],
         "fallbackAction": "proxy",
         "domainStrategy": "IPIfNonMatch",
       ]
@@ -1476,7 +1476,7 @@ struct LiveTunnelChecks {
         ["id": "r-unavail", "target": ["kind": "unavailable", "reason": "missing"], "domains": [String](), "ips": ["198.51.100.11/32"],
          "origin": ["kind": "custom", "index": 2]],
       ],
-      "dnsServers": ["1.1.1.1"],
+      "dnsServers": ["192.0.2.53"],
       "fallbackAction": "proxy",
       "domainStrategy": "IPIfNonMatch",
     ]
