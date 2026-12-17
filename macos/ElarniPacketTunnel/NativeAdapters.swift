@@ -1045,6 +1045,49 @@ enum SystemEndpointResolver {
     return result
   }
 
+  /// Classifies CFHost / DNSService errors into non-retryable explicit DNS denials
+  /// (`NativeAdapterError.dnsDenied`) vs transient lookup failures (`NativeAdapterError.resolutionFailed`).
+  static func classifyResolutionError(domain: CFIndex, code: Int32) -> NativeAdapterError {
+    if domain == CFIndex(kCFStreamErrorDomainNetDB) {
+      switch code {
+      case Int32(HOST_NOT_FOUND), Int32(NO_DATA), Int32(EAI_NONAME), Int32(EAI_NODATA):
+        return .dnsDenied
+      default:
+        return .resolutionFailed
+      }
+    }
+    // Explicit DNSServiceErrorType denials:
+    // kDNSServiceErr_NoSuchName (-65548), kDNSServiceErr_PolicyDenied (-65568), kDNSServiceErr_Refused (-65569).
+    if code == -65548 || code == -65568 || code == -65569 {
+      return .dnsDenied
+    }
+    return .resolutionFailed
+  }
+
+  /// Filters resolved numeric addresses by IP preference and treats unspecified sinkhole
+  /// replies (`0.0.0.0`, `::`) as explicit non-retryable DNS denials when no valid address remains.
+  static func classifyResolvedAddresses(
+    _ rawAddresses: [(family: Int32, address: String)],
+    preferredIP: String
+  ) -> Result<[String], Error> {
+    var addresses = Set<String>()
+    var sawDeniedAddress = false
+    for entry in rawAddresses {
+      guard entry.family == AF_INET || entry.family == AF_INET6 else { continue }
+      if entry.address == "0.0.0.0" || entry.address == "::" {
+        sawDeniedAddress = true
+        continue
+      }
+      guard preferredIP != "ipv4" || entry.family == AF_INET,
+            preferredIP != "ipv6" || entry.family == AF_INET6 else { continue }
+      addresses.insert(entry.address)
+    }
+    if !addresses.isEmpty {
+      return .success(addresses.sorted())
+    }
+    return .failure(sawDeniedAddress ? NativeAdapterError.dnsDenied : NativeAdapterError.resolutionFailed)
+  }
+
   // Endpoint route exclusions require addresses before the core can connect.
   // CFHost provides cancellable system resolution, including scoped/local DNS;
   // a timed-out getaddrinfo worker would still outlive provider cleanup.
@@ -1076,7 +1119,7 @@ enum SystemEndpointResolver {
         guard let info else { return }
         let lookup = Unmanaged<Lookup>.fromOpaque(info).takeUnretainedValue()
         if let error, error.pointee.error != 0 {
-          lookup.finish(.failure(NativeAdapterError.resolutionFailed))
+          lookup.finish(.failure(SystemEndpointResolver.classifyResolutionError(domain: error.pointee.domain, code: error.pointee.error)))
         } else {
           lookup.completed()
         }
@@ -1087,7 +1130,7 @@ enum SystemEndpointResolver {
       scheduled = true
       var error = CFStreamError()
       guard CFHostStartInfoResolution(host, .addresses, &error) else {
-        finish(.failure(NativeAdapterError.resolutionFailed)); return
+        finish(.failure(SystemEndpointResolver.classifyResolutionError(domain: error.domain, code: error.error))); return
       }
       DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
         self?.finish(.failure(NativeAdapterError.resolutionFailed))
@@ -1098,22 +1141,20 @@ enum SystemEndpointResolver {
       var resolved = DarwinBoolean(false)
       guard let values = CFHostGetAddressing(host, &resolved)?.takeUnretainedValue() as? [Data],
             resolved.boolValue else { finish(.failure(NativeAdapterError.resolutionFailed)); return }
-      var addresses = Set<String>()
+      var rawAddresses: [(family: Int32, address: String)] = []
       for value in values {
         value.withUnsafeBytes { bytes in
           guard let address = bytes.baseAddress?.assumingMemoryBound(to: sockaddr.self),
                 bytes.count >= MemoryLayout<sockaddr>.size else { return }
           let family = Int32(address.pointee.sa_family)
-          guard (family == AF_INET || family == AF_INET6),
-                preferredIP != "ipv4" || family == AF_INET,
-                preferredIP != "ipv6" || family == AF_INET6 else { return }
+          guard family == AF_INET || family == AF_INET6 else { return }
           var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
           if getnameinfo(address, socklen_t(bytes.count), &buffer, socklen_t(buffer.count), nil, 0, NI_NUMERICHOST) == 0 {
-            addresses.insert(String(cString: buffer))
+            rawAddresses.append((family: family, address: String(cString: buffer)))
           }
         }
       }
-      finish(addresses.isEmpty ? .failure(NativeAdapterError.resolutionFailed) : .success(addresses.sorted()))
+      finish(SystemEndpointResolver.classifyResolvedAddresses(rawAddresses, preferredIP: preferredIP))
     }
 
     func finish(_ result: Result<[String], Error>) {

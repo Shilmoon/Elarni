@@ -1447,8 +1447,9 @@ enum TunnelPlanInputLoader {
             }
             continue
           }
-          // Skip reading optional backup secret if remaining budget cannot hold even 1 byte + its model.
-          guard runningBytes + modelCharge < budget.maxInputBytes else { continue }
+          // Stop reading further uncharged optional backup secrets once remaining budget is
+          // exhausted or an optional backup secret overflows the combined input ceiling.
+          guard runningBytes + modelCharge < budget.maxInputBytes else { break }
           if var optionalSecret = try await ProviderLifecycleRuntime.runBlocking({ secretStore.find(secretRef: ref) }) {
             let secretBytes = optionalSecret.bytes.count
             if runningBytes + secretBytes + modelCharge <= budget.maxInputBytes {
@@ -1457,6 +1458,7 @@ enum TunnelPlanInputLoader {
               servers[ref] = optionalSecret
             } else {
               optionalSecret.clear()
+              break
             }
           }
         }

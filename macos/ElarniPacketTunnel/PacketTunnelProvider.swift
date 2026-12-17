@@ -155,11 +155,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
           }
         },
         commitCandidate: { [weak self] generation, plan, candidate, expectedPath in
-          guard let self else { return }
-          self.noteCorePath(expectedPath)
-          self.backendLock.withLock {
+          guard let self else { return false }
+          return self.backendLock.withLock {
+            guard !self.lifecycle.bridgeLost(generation),
+                  self.pathTracker.token() == expectedPath,
+                  self.pathTracker.satisfied else {
+              return false
+            }
+            self.pathTracker.noteCore(expectedPath)
+            self.sleepClock.reset()
+            self.coreStalled = false
             self.activeConfiguration = (plan, candidate)
             if self.switchCommitted == generation { self.switchCommitted = nil }
+            return true
           }
         },
         noteCorePath: { [weak self] token in
@@ -1603,7 +1611,7 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
     let pathMoved: @Sendable () -> Bool
     let beginCoreStop: @Sendable (ProviderLifecycleGeneration) -> Void
     let clearSwitchCommitted: @Sendable (ProviderLifecycleGeneration) -> Void
-    let commitCandidate: @Sendable (ProviderLifecycleGeneration, TunnelPlan, PreparedXray, ProviderPathTracker.Token) -> Void
+    let commitCandidate: @Sendable (ProviderLifecycleGeneration, TunnelPlan, PreparedXray, ProviderPathTracker.Token) -> Bool
     let noteCorePath: @Sendable (ProviderPathTracker.Token) -> Void
     let schedulePathCheck: @Sendable (Duration) -> Void
     let includeAllNetworks: @Sendable () -> Bool
@@ -1819,10 +1827,11 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
       try requirePathCurrent()
       try await xray.start(candidate, attempt: attempt)
       try requireActive(generation)
-      // If the path moved while candidate startup was in flight, never publish stale `expectedPath`
-      // preparation as current on the new network; abort to rollback and preserve the pending move.
-      try requirePathCurrent()
-      hooks.commitCandidate(generation, plan, candidate, expectedPath)
+      // Atomically verify path currency and publish candidate under one lock acquisition so a
+      // concurrent path move A -> B can never slip between the check and activeConfiguration commit.
+      guard hooks.commitCandidate(generation, plan, candidate, expectedPath) else {
+        throw RetryAbort.pathMoved
+      }
       guard lifecycle.finishSwitch(generation, restored: true, started: true) else { return "cancelled" }
       hooks.setReasserting(false)
       hooks.launchMonitor(generation, attempt)

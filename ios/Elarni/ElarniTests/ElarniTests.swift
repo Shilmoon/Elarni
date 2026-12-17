@@ -8167,6 +8167,62 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(counting.lock.withLock { counting.resolved }, ["srv.primary", "srv.p0", "srv.p1"])
     XCTAssertEqual(counting.lock.withLock { counting.found }, [])
 
+    // R2 #8: Optional backup overflow clears the overflowing backup and stops reading subsequent backups.
+    let optFailover = TunnelFailover(servers: ["srv.b0", "srv.b1"], targets: ["https://cp.cloudflare.com/generate_204"])
+    let optCatDig = try TunnelPolicyRouting.canonicalCatalogDigest(
+      revision: 2, primarySecretRef: "srv.primary", primaryRoutingDigest: rmSmall.digest,
+      failover: optFailover, servers: [], groups: []
+    )
+    let optPlan = TunnelPlan(
+      schemaVersion: 2, secretRef: "srv.primary", socksPort: 10890, mtu: 1500,
+      dnsServers: ["198.18.0.1"], controlledRoutes: [], staticHosts: [:],
+      outboundFormat: .xrayProfile, fallbackAction: .proxy,
+      routingRevision: rmSmall.name, routingDigest: rmSmall.digest, assetRevision: nil,
+      backend: .nativeTun2Proxy, settings: .defaults, failover: optFailover,
+      policy: TunnelPolicyRouting(version: 1, revision: 2, catalogDigest: optCatDig, servers: [], groups: [])
+    )
+    let optCounting = CountingKeychain(items: [
+      "srv.primary": Data(repeating: 0x41, count: 500 * 1024),
+      "srv.b0": Data(repeating: 0x45, count: 300 * 1024), // 500 + 300 = 800 KiB > 768 KiB
+      "srv.b1": Data(repeating: 0x46, count: 10 * 1024),  // MUST NOT be read after b0 overflows
+    ])
+    var optLoaded = try await TunnelPlanInputLoader.load(
+      plan: optPlan, secretStore: optCounting, attempt: ProviderBoundaryEvidence.reset(),
+      budget: .ios, routingContainer: { tmpDir }
+    )
+    defer { optLoaded.clear() }
+    XCTAssertEqual(optCounting.lock.withLock { optCounting.found }, ["srv.b0"],
+                   "loader continued reading subsequent optional backups after budget overflow")
+    XCTAssertNil(optLoaded.servers["srv.b0"])
+    XCTAssertNil(optLoaded.servers["srv.b1"])
+
+    // R2 #9: Production resolver classifiers distinguish explicit DNS denials from transient failures.
+    for (domain, code) in [
+      (CFIndex(kCFStreamErrorDomainNetDB), Int32(HOST_NOT_FOUND)),
+      (CFIndex(kCFStreamErrorDomainNetDB), Int32(EAI_NONAME)),
+      (CFIndex(kCFStreamErrorDomainNetDB), Int32(NO_DATA)),
+      (0, Int32(-65568)), // kDNSServiceErr_PolicyDenied
+    ] {
+      if case .dnsDenied = SystemEndpointResolver.classifyResolutionError(domain: domain, code: code) {
+        // expected
+      } else {
+        XCTFail("expected dnsDenied for domain=\(domain) code=\(code)")
+      }
+    }
+    if case .resolutionFailed = SystemEndpointResolver.classifyResolutionError(domain: CFIndex(kCFStreamErrorDomainNetDB), code: Int32(TRY_AGAIN)) {
+      // expected
+    } else {
+      XCTFail("expected resolutionFailed for TRY_AGAIN")
+    }
+    switch SystemEndpointResolver.classifyResolvedAddresses([(AF_INET, "0.0.0.0"), (AF_INET6, "::")], preferredIP: "automatic") {
+    case .failure(NativeAdapterError.dnsDenied): break
+    default: XCTFail("sinkhole unspecified addresses must classify as dnsDenied")
+    }
+    switch SystemEndpointResolver.classifyResolvedAddresses([(AF_INET, "203.0.113.10")], preferredIP: "ipv4") {
+    case .success(let ips): XCTAssertEqual(ips, ["203.0.113.10"])
+    default: XCTFail("valid IPv4 answer failed classification")
+    }
+
     // Finding #9: Explicit DNS denials (static blocked host "#3" AND NativeAdapterError.dnsDenied) stay closed
     // and NEVER enter transient F3 retry, while transient resolutionFailed DOES enter F3 retry.
     var primaryWithBlockedHost = makePR30VlessProfile(host: "primary.example.invalid")
@@ -8458,11 +8514,17 @@ final class ElarniTests: XCTestCase {
             }
           },
           commitCandidate: { [weak self] generation, plan, candidate, expectedPath in
-            guard let self else { return }
-            self.lock.withLock {
+            guard let self else { return false }
+            return self.lock.withLock {
+              guard !self.lifecycle.bridgeLost(generation),
+                    self.pathTracker.token() == expectedPath,
+                    self.pathTracker.satisfied else {
+                return false
+              }
               self.pathTracker.noteCore(expectedPath)
               self.activeConfiguration = (plan, candidate)
               if self.switchCommitted == generation { self.switchCommitted = nil }
+              return true
             }
           },
           noteCorePath: { [weak self] token in
