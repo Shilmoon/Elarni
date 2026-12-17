@@ -2793,11 +2793,12 @@ struct CoreChecks {
       }
     }
 
-    // 2. ProviderLivePolicyController: zero restart/bridge/settings, rejects url/target on checkPolicyGroup.
+    // 2. ProviderLivePolicyController: zero restart/bridge/settings, rejects url/target on checkPolicyGroup,
+    //    and rejects stale Go requestId replays after compensation before mutating the provider's running plan.
     final class MockPolicyCore: XrayCore, @unchecked Sendable {
-      let state: Locked<(starts: Int, stops: Int, checks: Int, selects: Int, snap: ProviderPolicySnapshot)>
+      let state: Locked<(starts: Int, stops: Int, checks: Int, selects: Int, snap: ProviderPolicySnapshot, replayCache: [String: ProviderPolicySnapshot])>
       init(initial: ProviderPolicySnapshot) {
-        self.state = Locked((0, 0, 0, 0, initial))
+        self.state = Locked((0, 0, 0, 0, initial, [:]))
       }
       func prepare(plan: TunnelPlan, endpoint: inout SecretValue, servers: [String: SecretValue],
                    inboundCredentials: InboundCredentials?, attempt: ProviderBoundaryAttempt) async throws -> PreparedXray {
@@ -2822,6 +2823,10 @@ struct CoreChecks {
       func selectPolicyMember(session: String, revision: UInt64, expectedGroupGeneration: UInt64,
                               requestID: String, groupSlot: Int, memberSlot: Int) async throws -> ProviderPolicySnapshot {
         state.withValue { s in
+          // Mirror Go policy.go:1845: return cached replay BEFORE checking expectedGroupGeneration.
+          if let cached = s.replayCache[requestID] {
+            return cached
+          }
           s.selects += 1
           let updatedGroup = ProviderPolicyGroupSnapshot(
             slot: 0, generation: expectedGroupGeneration + 1, strategy: "select", state: "ready",
@@ -2833,6 +2838,7 @@ struct CoreChecks {
           )
           s.snap = ProviderPolicySnapshot(session: session, revision: revision, policySequence: s.snap.policySequence + 1,
                                           groups: [updatedGroup, s.snap.groups[1]])
+          s.replayCache[requestID] = s.snap
           return s.snap
         }
       }
@@ -2844,12 +2850,12 @@ struct CoreChecks {
       }
     }
     let mockCore = MockPolicyCore(initial: parsedProvider)
-    let selectedCallback = Locked<(Int, Int)?>(nil)
+    let selectedCallback = Locked<(group: Int, member: Int, calls: Int)>((-1, -1, 0))
     let runningFlag = Locked(true)
     let controller = ProviderLivePolicyController(
       xray: mockCore,
       isRunning: { runningFlag.snapshot },
-      onSelected: { g, m, _ in selectedCallback.withValue { $0 = (g, m) } }
+      onSelected: { g, m, _ in selectedCallback.withValue { $0 = (g, m, $0.calls + 1) } }
     )
     func call(_ payload: [String: Any]) async throws -> [String: Any] {
       let data = try JSONSerialization.data(withJSONObject: payload)
@@ -2866,9 +2872,41 @@ struct CoreChecks {
       "schemaVersion": 1, "operation": "selectPolicyMember", "session": "sess-1", "revision": 42,
       "expectedGroupGeneration": 3, "requestId": "req-1", "group": 0, "member": 0,
     ])
-    try expect(selectReply["code"] as? String == "ok" && selectedCallback.snapshot?.0 == 0 && selectedCallback.snapshot?.1 == 0, "live select failed")
+    try expect(selectReply["code"] as? String == "ok" && selectedCallback.snapshot.group == 0 && selectedCallback.snapshot.member == 0 && selectedCallback.snapshot.calls == 1,
+               "live select failed")
     try expect(mockCore.state.snapshot.starts == 0 && mockCore.state.snapshot.stops == 0 && mockCore.state.snapshot.selects == 1,
                "live select restarted core")
+    // R2 Finding 2: A -> B ("req-comp", gen 4 -> 5), then compensation B -> A ("req-undo", gen 5 -> 6),
+    // then replaying "req-comp" (simulating host replay-cache clearing) hits Go's stale cached B snapshot.
+    // ProviderLivePolicyController MUST verify fresh native state, reject with policy_revision_conflict,
+    // and NEVER invoke onSelected to overwrite the running plan with B.
+    let compApply = try await call([
+      "schemaVersion": 1, "operation": "selectPolicyMember", "session": "sess-1", "revision": 42,
+      "expectedGroupGeneration": 4, "requestId": "req-comp", "group": 0, "member": 1,
+    ])
+    try expect(compApply["code"] as? String == "ok" && selectedCallback.snapshot.member == 1 && selectedCallback.snapshot.calls == 2,
+               "A -> B before compensation failed")
+    let compUndo = try await call([
+      "schemaVersion": 1, "operation": "selectPolicyMember", "session": "sess-1", "revision": 42,
+      "expectedGroupGeneration": 5, "requestId": "req-undo", "group": 0, "member": 0,
+    ])
+    try expect(compUndo["code"] as? String == "ok" && selectedCallback.snapshot.member == 0 && selectedCallback.snapshot.calls == 3,
+               "compensation B -> A failed")
+    let staleReplay = try await call([
+      "schemaVersion": 1, "operation": "selectPolicyMember", "session": "sess-1", "revision": 42,
+      "expectedGroupGeneration": 4, "requestId": "req-comp", "group": 0, "member": 1,
+    ])
+    try expect(staleReplay["code"] as? String == "error" && staleReplay["error"] as? String == "policy_revision_conflict",
+               "stale compensated Go replay was not rejected by ProviderLivePolicyController: \(staleReplay)")
+    try expect(selectedCallback.snapshot.member == 0 && selectedCallback.snapshot.calls == 3,
+               "stale compensated Go replay mutated provider running plan via onSelected")
+    // Current idempotent replay ("req-undo" still matching live A at gen 6) continues to succeed.
+    let validReplay = try await call([
+      "schemaVersion": 1, "operation": "selectPolicyMember", "session": "sess-1", "revision": 42,
+      "expectedGroupGeneration": 5, "requestId": "req-undo", "group": 0, "member": 0,
+    ])
+    try expect(validReplay["code"] as? String == "ok" && selectedCallback.snapshot.member == 0,
+               "valid current idempotent replay failed: \(validReplay)")
     for forbidden in ["url", "target"] {
       let badCheck = try await call([
         "schemaVersion": 1, "operation": "checkPolicyGroup", "session": "sess-1", "revision": 42,

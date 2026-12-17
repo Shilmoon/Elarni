@@ -8353,14 +8353,20 @@ final class ElarniTests: XCTestCase {
     let onPrepare: @Sendable () async throws -> PreparedXray
     let onStart: @Sendable (PreparedXray) async throws -> Void
     let onStop: @Sendable () async throws -> Void
+    let onReadPolicyGroups: (@Sendable () async throws -> ProviderPolicySnapshot)?
+    let onReloadWithPolicy: (@Sendable (String, Data, String, UInt64) async throws -> ProviderPolicySnapshot)?
     init(
       onPrepare: @escaping @Sendable () async throws -> PreparedXray,
       onStart: @escaping @Sendable (PreparedXray) async throws -> Void = { _ in },
-      onStop: @escaping @Sendable () async throws -> Void = {}
+      onStop: @escaping @Sendable () async throws -> Void = {},
+      onReadPolicyGroups: (@Sendable () async throws -> ProviderPolicySnapshot)? = nil,
+      onReloadWithPolicy: (@Sendable (String, Data, String, UInt64) async throws -> ProviderPolicySnapshot)? = nil
     ) {
       self.onPrepare = onPrepare
       self.onStart = onStart
       self.onStop = onStop
+      self.onReadPolicyGroups = onReadPolicyGroups
+      self.onReloadWithPolicy = onReloadWithPolicy
     }
     func prepare(plan: TunnelPlan, endpoint: inout SecretValue, servers: [String: SecretValue],
                  inboundCredentials: InboundCredentials?, attempt: ProviderBoundaryAttempt) async throws -> PreparedXray {
@@ -8370,6 +8376,21 @@ final class ElarniTests: XCTestCase {
       try await onStart(prepared)
     }
     func stop() async throws { try await onStop() }
+    func readPolicyGroups() async throws -> ProviderPolicySnapshot {
+      if let onReadPolicyGroups { return try await onReadPolicyGroups() }
+      throw ProviderPolicyError.code("policy_runtime_unsupported")
+    }
+    func reloadRoutingWithPolicy(
+      configJSON: String,
+      policyManifest: Data,
+      session: String,
+      expectedRevision: UInt64
+    ) async throws -> ProviderPolicySnapshot {
+      if let onReloadWithPolicy {
+        return try await onReloadWithPolicy(configJSON, policyManifest, session, expectedRevision)
+      }
+      throw ProviderPolicyError.code("restart_needed")
+    }
     func runningState() async -> CoreRunningState { .running }
     func metrics() async -> [String: UInt64] { [:] }
     func passesTraffic(url: String, timeout: Int) async -> Bool { true }
@@ -8517,6 +8538,12 @@ final class ElarniTests: XCTestCase {
             self.lock.withLock {
               self.switchCommitted = generation
               self.coreStops &+= 1
+            }
+          },
+          markSwitchCommitted: { [weak self] generation in
+            guard let self else { return }
+            self.lock.withLock {
+              self.switchCommitted = generation
             }
           },
           clearSwitchCommitted: { [weak self] generation in
@@ -9789,6 +9816,135 @@ final class ElarniTests: XCTestCase {
       lifecycle.finishSwitch(gen, restored: !stillMutated)
       if stillMutated { lifecycle.protectFailure(gen) }
       XCTAssertEqual(lifecycle.state, .protectedFailure(gen))
+    }
+  }
+
+  /// PR 31 R2 Finding 3: Production `ProviderEndpointRetryEngine` MUST arm `switchCommitted`
+  /// BEFORE invoking native `reloadRoutingWithPolicy`, keep it armed across fallback restart
+  /// rollback (e.g. when Go rejects lower-revision atomic rollback per reload.go:537), clear it
+  /// ONLY after old-core restoration is confirmed, and leave it armed if restoration fails.
+  @MainActor
+  func testPR31Round2Finding3_ProductionEndpointRetryArmsSwitchCommittedAcrossAtomicReload() async throws {
+    enum SyntheticFault: Error { case restoreStartFailed }
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("pr31-r2-f3-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let (plan, planDigest) = try makePR30ProviderPlan(tmpDir: tmpDir)
+    let secrets = PR30MockSecretStore(items: [
+      "srv.primary": Data("{\"outbounds\":[]}".utf8),
+      "srv.opt": Data("{\"outbounds\":[]}".utf8),
+    ])
+    let oldManifest = Data(#"{"version":1,"revision":1,"groups":[]}"#.utf8)
+    let newManifest = Data(#"{"version":1,"revision":2,"groups":[]}"#.utf8)
+    let initialPrepared = PreparedXray(
+      config: "old-policy-config", addresses: ["198.51.100.1"], memoryLimitBytes: 0, source: Data([1]),
+      policyManifest: oldManifest, preparationDigest: "old-dig",
+      retryableOptionalPaths: ["/outbounds/4/settings/vnext/0/address"]
+    )
+    let recoveredPrepared = PreparedXray(
+      config: "new-policy-config", addresses: ["198.51.100.1"], memoryLimitBytes: 0, source: Data([2]),
+      policyManifest: newManifest, preparationDigest: "new-dig",
+      retryableOptionalPaths: []
+    )
+    let snapV1 = ProviderPolicySnapshot(session: "sess-retry", revision: 1, policySequence: 1, groups: [])
+    let snapV2 = ProviderPolicySnapshot(session: "sess-retry", revision: 2, policySequence: 2, groups: [])
+
+    for failFallbackRestore in [false, true] {
+      final class ProbeState: @unchecked Sendable {
+        let lock = NSLock()
+        var prepareCalls = 0
+        var reloadCalls = 0
+        var sawMutatedInReload = false
+        var sawMutatedInStop = false
+        var sawMutatedInRestoreStart = false
+        var harness: PR30ProviderHarness?
+        var gen: ProviderLifecycleGeneration?
+      }
+      let probe = ProbeState()
+      let retryCoord = EndpointRetryCoordinator(backoffSeconds: [60.0]) { _ in
+        try await Task.sleep(for: .seconds(60))
+      }
+      let mockCore = PR30MockXrayCore(
+        onPrepare: {
+          let n = probe.lock.withLock { probe.prepareCalls += 1; return probe.prepareCalls }
+          return n == 1 ? initialPrepared : recoveredPrepared
+        },
+        onStart: { prepared in
+          if prepared.config == "old-policy-config" && probe.lock.withLock({ probe.reloadCalls > 0 }) {
+            let (h, g) = probe.lock.withLock { (probe.harness, probe.gen) }
+            let armed = h?.lock.withLock { h?.switchCommitted == g } ?? false
+            probe.lock.withLock { probe.sawMutatedInRestoreStart = armed }
+            if failFallbackRestore {
+              throw SyntheticFault.restoreStartFailed
+            }
+          }
+        },
+        onStop: {
+          let (h, g) = probe.lock.withLock { (probe.harness, probe.gen) }
+          let armed = h?.lock.withLock { h?.switchCommitted == g } ?? false
+          probe.lock.withLock { probe.sawMutatedInStop = armed }
+        },
+        onReadPolicyGroups: { snapV1 },
+        onReloadWithPolicy: { config, _, _, _ in
+          let call = probe.lock.withLock { probe.reloadCalls += 1; return probe.reloadCalls }
+          let (h, g) = probe.lock.withLock { (probe.harness, probe.gen) }
+          if call == 1 {
+            let armed = h?.lock.withLock { h?.switchCommitted == g } ?? false
+            probe.lock.withLock { probe.sawMutatedInReload = armed }
+            // Simulate a network path move during the blocking native reload so commitCandidate returns false.
+            h?.lock.withLock { h?.pathTracker.pathChanged(signature: "cellular", satisfied: true, running: true) }
+            return snapV2
+          }
+          // Second call is atomic rollback to lower-revision oldManifest: simulate Go reload.go:537 rejection.
+          throw ProviderPolicyError.code("policy_revision_conflict")
+        }
+      )
+      let harness = PR30ProviderHarness(
+        secretStore: secrets, xray: mockCore, endpointRetry: retryCoord,
+        routingContainer: { tmpDir }, applySettings: { _ in }
+      )
+      harness.simulatePathChange(signature: "wifi-A", satisfied: true)
+      try await harness.start(plan: plan, digest: planDigest)
+      defer { _ = harness.engine.captureAndCancelRetries() }
+      guard case .running(let gen) = harness.lifecycle.state else {
+        XCTFail("expected harness in .running state after start, got \(harness.lifecycle.state)")
+        return
+      }
+      probe.lock.withLock { probe.harness = harness; probe.gen = gen }
+      let ctx = EndpointRetryCoordinator.Context(
+        generation: gen.rawValue,
+        session: harness.stopsCount,
+        planDigest: planDigest.base64EncodedString(),
+        pathToken: harness.lock.withLock { harness.pathTracker.token().version }
+      )
+      let outcome = try await harness.engine.runEndpointRetry(expectedContext: ctx)
+
+      let (sawReload, sawStop, sawRestore, reloadCount) = probe.lock.withLock {
+        (probe.sawMutatedInReload, probe.sawMutatedInStop, probe.sawMutatedInRestoreStart, probe.reloadCalls)
+      }
+      XCTAssertEqual(reloadCount, 2, "expected candidate reload + attempted atomic rollback")
+      XCTAssertTrue(sawReload, "switchCommitted MUST be armed BEFORE blocking reloadRoutingWithPolicy in production retry engine")
+      XCTAssertTrue(sawStop, "switchCommitted MUST remain armed during fallback xray.stop()")
+      XCTAssertTrue(sawRestore, "switchCommitted MUST remain armed until oldCore restart completes")
+
+      let finalCommitted = harness.lock.withLock { harness.switchCommitted }
+      if failFallbackRestore {
+        if case .stale = outcome {} else {
+          XCTFail("expected .stale outcome when fallback restore fails, got \(outcome)")
+        }
+        XCTAssertEqual(finalCommitted, gen, "failed fallback restore MUST keep switchCommitted armed")
+        if case .running(gen) = harness.lifecycle.state {
+          XCTFail("failed fallback restore must not leave lifecycle in running state")
+        }
+      } else {
+        if case .stillUnresolved = outcome {} else {
+          XCTFail("expected .stillUnresolved outcome after path-moved rollback, got \(outcome)")
+        }
+        XCTAssertNil(finalCommitted, "confirmed oldCore restoration should clear switchCommitted")
+        if case .running(gen) = harness.lifecycle.state {} else {
+          XCTFail("confirmed oldCore restoration should remain in running state, got \(harness.lifecycle.state)")
+        }
+        XCTAssertTrue(harness.isPathMoved)
+      }
     }
   }
 }

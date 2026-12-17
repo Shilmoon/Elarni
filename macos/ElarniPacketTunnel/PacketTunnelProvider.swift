@@ -153,6 +153,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             self.coreStops &+= 1
           }
         },
+        markSwitchCommitted: { [weak self] generation in
+          guard let self else { return }
+          self.backendLock.withLock {
+            self.switchCommitted = generation
+          }
+        },
         clearSwitchCommitted: { [weak self] generation in
           guard let self else { return }
           self.backendLock.withLock {
@@ -1797,6 +1803,7 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
     let isPathCurrent: @Sendable (ProviderLifecycleGeneration, ProviderPathTracker.Token) -> Bool
     let pathMoved: @Sendable () -> Bool
     let beginCoreStop: @Sendable (ProviderLifecycleGeneration) -> Void
+    let markSwitchCommitted: @Sendable (ProviderLifecycleGeneration) -> Void
     let clearSwitchCommitted: @Sendable (ProviderLifecycleGeneration) -> Void
     let commitCandidate: @Sendable (ProviderLifecycleGeneration, TunnelPlan, PreparedXray, ProviderPathTracker.Token) -> Bool
     let noteCorePath: @Sendable (ProviderPathTracker.Token) -> Void
@@ -2001,7 +2008,9 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
             isPathCurrent: { [hooks] gen, token in
               hooks.isPathCurrent(gen, token)
             },
-            markMutated: { _ in },
+            markMutated: { [hooks] gen in
+              hooks.markSwitchCommitted(gen)
+            },
             clearMutated: { [hooks] gen in
               hooks.clearSwitchCommitted(gen)
             },
@@ -2076,7 +2085,6 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
       hooks.launchMonitor(generation, attempt)
       return "switched"
     } catch {
-      hooks.clearSwitchCommitted(generation)
       guard lifecycle.isActive(generation), !Task.isCancelled else { return "cancelled" }
       let pathMoved = error is RetryAbort
       if coreStopped {
@@ -2105,6 +2113,7 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
           return stopConfirmed ? "restore_failed" : "quarantined"
         }
       }
+      hooks.clearSwitchCommitted(generation)
       guard lifecycle.finishSwitch(generation, restored: true, started: coreStopped) else { return "cancelled" }
       hooks.setReasserting(lifecycle.state != .running(generation))
       if coreStopped || monitorPaused {

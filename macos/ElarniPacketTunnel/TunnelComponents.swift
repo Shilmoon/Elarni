@@ -1905,8 +1905,24 @@ final class ProviderLivePolicyController: @unchecked Sendable {
           groupSlot: groupSlot,
           memberSlot: memberSlot
         )
-        onSelected(groupSlot, memberSlot, snapshot)
-        return Self.jsonData(["schemaVersion": 1, "code": "ok", "snapshot": snapshot.map])
+        // Verify against fresh native state BEFORE mutating the provider's running plan:
+        // Go's requestId replay cache runs before expectedGroupGeneration checks, so a
+        // previously compensated requestId replayed after host cache clearing can return
+        // a stale cached snapshot even though Go is currently routing another member at
+        // a higher generation.
+        let currentNative = try await xray.readPolicyGroups()
+        guard currentNative.session == session,
+              currentNative.revision == revision,
+              let returnedGroup = snapshot.groups.first(where: { $0.slot == groupSlot }),
+              let liveGroup = currentNative.groups.first(where: { $0.slot == groupSlot }),
+              liveGroup.active == memberSlot,
+              liveGroup.generation == returnedGroup.generation,
+              currentNative.policySequence >= snapshot.policySequence,
+              liveGroup.generation >= expectedGen else {
+          throw ProviderPolicyError.code("policy_revision_conflict")
+        }
+        onSelected(groupSlot, memberSlot, currentNative)
+        return Self.jsonData(["schemaVersion": 1, "code": "ok", "snapshot": currentNative.map])
 
       case "checkPolicyGroup":
         // Reject caller-supplied `url`, `target`, or any extra key strictly.
