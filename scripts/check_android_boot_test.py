@@ -38,8 +38,19 @@ if behavior == 'exit':
 if os.environ.get('FAKE_QEMU'):
     qemu = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], start_new_session=True)
     note('qemu', qemu.pid)
+    if os.environ.get('FAKE_LARGE_LOG'):
+        spam = 'INFO         | unrelated noise line ' + ('x' * 120) + '\n'
+        sys.stdout.write(spam * 8000)
     print(f'INFO         | Storing crashdata in: C:\\Temp, detection is enabled for process: {qemu.pid}', flush=True)
     print(f'INFO         | GPU mode: {os.environ.get("FAKE_GPU_LOG", "swiftshader_indirect")}', flush=True)
+    if os.environ.get('FAKE_LARGE_LOG'):
+        spam = 'INFO         | trailing noise line ' + ('y' * 120) + '\n'
+        sys.stdout.write(spam * 8000)
+        sys.stdout.flush()
+    if os.environ.get('FAKE_UNRELATED_EMU_LOG'):
+        print('INFO         | IPv4 server found: 192.0.2.99', flush=True)
+        print('WARNING      | unrelated host warning: emu-secret-canary-1', flush=True)
+        print('tail unrelated emulator message: emu-tail-secret-2', flush=True)
     if os.environ.get('FAKE_REPLACE_LOG') and not attempt:
         log = Path('.build/android-development') / f'emulator-{port}.log'
         log.unlink()
@@ -118,6 +129,10 @@ elif '===BOOT===' in command:
         ready_now = False
         anr = True
         focus = 'mCurrentFocus=Window{5468758 u0 Application Not Responding: com.android.systemui}'
+    elif mode == 'ready_then_pre_policy_missing' and probe_count >= 2:
+        mode = 'policy_empty'
+    elif mode == 'ready_then_pre_truncated' and probe_count >= 2:
+        mode = 'truncated'
     elif mode == 'locked':
         ready_now = False
         locked = True
@@ -149,25 +164,44 @@ elif '===BOOT===' in command:
         print('')
         print('(nothing)')
     print('===WIN===')
+    print('rc=1' if mode == 'win_failed' else 'rc=0')
     print(focus)
+    if mode == 'truncated':
+        sys.exit(0)
     print('===POLICY===')
-    if mode == 'keyguard_showing':
+    if mode == 'policy_failed':
+        print('rc=1')
+    elif mode == 'policy_empty':
+        print('rc=0')
+    elif mode == 'keyguard_showing':
+        print('rc=0')
         print('      showing=true')
         print('      occluded=false')
         print('        mInputRestricted=false')
     else:
+        print('rc=0')
         print(f'mShowingLockscreen={"true" if locked else "false"}')
         print(f'isStatusBarKeyguard={"true" if locked else "false"}')
         print('      showing=false')
         print('      occluded=false')
     print('===ANR===')
-    if anr:
-        print('Window{5468758 u0 Application Not Responding: com.android.systemui}')
+    if mode == 'anr_failed':
+        print('rc=1')
+    elif mode == 'anr_empty':
+        print('rc=0')
+    else:
+        print('rc=0')
+        print('WINDOW MANAGER WINDOWS (dumpsys window windows)')
+        if anr:
+            print('Window{5468758 u0 Application Not Responding: com.android.systemui}')
     print('===GLES===')
     print(os.environ.get('FAKE_GLES', 'GLES: Google (Google SwiftShader), OpenGL ES 3.2'))
+    print('===END===')
 elif '===DIAG===' in command:
     print('===DIAG_BOOT===')
     print('sys.boot_completed=1')
+    if os.environ.get('FAKE_UNRELATED_DIAG'):
+        print('unrelated boot line: boot-secret-3')
     print('===DIAG_WIN===')
     attempt_path = state / f'attempt-{port}'
     attempt = int(attempt_path.read_text()) if attempt_path.exists() else 0
@@ -179,8 +213,16 @@ elif '===DIAG===' in command:
         print('mCurrentFocus=null')
     else:
         print('mCurrentFocus=Window{1234 u0 com.google.android.apps.nexuslauncher/com.google.android.apps.nexuslauncher.NexusLauncherActivity}')
+    if os.environ.get('FAKE_UNRELATED_DIAG'):
+        print('unrelated win line: win-secret-4')
     print('===DIAG_LOGCAT===')
     print('12-16 19:24:19.000  999  999 I ChatApp: user typed secret password')
+    if os.environ.get('FAKE_UNRELATED_DIAG'):
+        print('12-16 19:24:19.100  999  999 I ChatApp: Application Not Responding logcat-secret-5')
+        print('12-16 19:24:19.101  999  999 I ChatApp: ActivityManager: ANR in logcat-secret-6')
+        print('12-16 19:24:19.102  999  999 I ChatApp: Process crashed logcat-secret-7')
+        print('12-16 19:24:19.103  999  999 I ChatApp: ClipboardService Denying logcat-secret-8')
+        print('12-16 19:24:19.104  999  999 I ChatApp: SystemUIBootTiming StartServices logcat-secret-9')
     if 'anr' in mode:
         print('12-16 19:24:19.909  845 2106 E ActivityManager: ANR in com.android.systemui')
         print('12-16 19:24:19.909  845 2106 E ActivityManager: Reason: executing service com.android.systemui/.SystemUIService')
@@ -427,7 +469,7 @@ class EmulatorStartup(unittest.TestCase):
         self.assertNotIn('top-secret-token-123', output)
         self.assertNotIn('user typed secret password', output)
         diag_dir = self.report_dir / 'android-diagnostics'
-        self.assertTrue((diag_dir / 'emulator-5554-attempt-1.log').is_file(), list(diag_dir.glob('*')) if diag_dir.exists() else 'missing')
+        self.assertFalse((diag_dir / 'emulator-5554-attempt-1.log').exists())
         self.assertTrue((diag_dir / 'emulator-5554-attempt-1-diagnostics.txt').is_file())
         first_qemu = self.events('qemu')[0][3]
         self.assertFalse(alive(first_qemu), output)
@@ -558,6 +600,56 @@ class EmulatorStartup(unittest.TestCase):
         self.assertEqual(code, 0, output)
         self.assertFalse((self.root / 'test/android-diagnostics').exists(), output)
         self.assertIn('.build/android-development/android-diagnostics/', output)
+
+    def test_windows_readiness_rejects_missing_or_failed_policy_and_anr_scans_and_truncated_output(self):
+        for bad_mode in ('policy_empty', 'policy_failed', 'anr_failed', 'anr_empty', 'win_failed', 'truncated'):
+            with self.subTest(startup_mode=bad_mode):
+                (self.directory / 'state/events').unlink(missing_ok=True)
+                code, output, _ = self.check('5554=boot', avds=('Elarni_API_36_16K',), windows=True,
+                                             waits='1.2,0.05,0.05', FAKE_READINESS=f'5554={bad_mode},ready')
+                self.assertEqual(code, 0, output)
+                self.assertEqual(len(self.events('launch')), 2, output)
+                self.assertIn('failed_stage=readiness', output)
+        for pre_mode in ('ready_then_pre_policy_missing', 'ready_then_pre_truncated'):
+            with self.subTest(pre_dispatch_mode=pre_mode):
+                (self.directory / 'state/events').unlink(missing_ok=True)
+                code, output, _ = self.check('5554=boot;5556=boot', avds=('Elarni_API_36_16K',) * 2, windows=True,
+                                             waits='5,0.05,0.05', FAKE_READINESS=f'5554={pre_mode},ready;5556=ready')
+                self.assertEqual(code, 0, output)
+                self.assertEqual(len([e for e in self.events('launch') if e[1] == 5554]), 2, output)
+                self.assertIn('failed_stage=pre-dispatch', output)
+
+    def test_diagnostics_filter_unrelated_emulator_and_logcat_lines_and_never_copy_raw_log(self):
+        code, output, _ = self.check('5554=boot', avds=('Elarni_API_36_16K',), windows=True,
+                                     waits='1.5,0.05,0.05', FAKE_QEMU='1',
+                                     FAKE_READINESS='5554=stalled_sysui,ready',
+                                     FAKE_UNRELATED_EMU_LOG='1', FAKE_UNRELATED_DIAG='1')
+        self.assertEqual(code, 0, output)
+        diag_dir = self.report_dir / 'android-diagnostics'
+        self.assertFalse((diag_dir / 'emulator-5554-attempt-1.log').exists())
+        diag_file = diag_dir / 'emulator-5554-attempt-1-diagnostics.txt'
+        self.assertTrue(diag_file.is_file(), output)
+        combined = output + '\n' + diag_file.read_text()
+        self.assertIn('GPU mode: swiftshader_indirect', diag_file.read_text())
+        self.assertIn('SystemUIBootTiming: StartServices', diag_file.read_text())
+        for leaked in ('192.0.2.99', 'emu-secret-canary-1', 'emu-tail-secret-2', 'boot-secret-3', 'win-secret-4',
+                       'logcat-secret-5', 'logcat-secret-6', 'logcat-secret-7', 'logcat-secret-8', 'logcat-secret-9'):
+            self.assertNotIn(leaked, combined)
+
+    def test_windows_large_emulator_log_bounds_diagnostics_and_still_stops_owned_qemu(self):
+        code, output, _ = self.check('5554=hang,boot', avds=('Elarni_API_36_16K',), windows=True,
+                                     waits='1.5,0.05,0.05', FAKE_QEMU='1', FAKE_LARGE_LOG='1')
+        self.assertEqual(code, 0, output)
+        first_qemu = self.events('qemu')[0][3]
+        self.assertFalse(alive(first_qemu), output)
+        self.assertIn(f'PID eq {first_qemu} ', (self.directory / 'state/taskkill').read_text())
+        diag_dir = self.report_dir / 'android-diagnostics'
+        self.assertFalse((diag_dir / 'emulator-5554-attempt-1.log').exists())
+        diag_file = diag_dir / 'emulator-5554-attempt-1-diagnostics.txt'
+        self.assertTrue(diag_file.is_file(), output)
+        self.assertLess(diag_file.stat().st_size, 16384)
+        self.assertNotIn('unrelated noise line', diag_file.read_text())
+        self.assertNotIn('trailing noise line', diag_file.read_text())
 
 
 if __name__ == '__main__':

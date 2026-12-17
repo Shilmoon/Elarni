@@ -26,14 +26,24 @@ text = ' '.join(command)
 if command[:3] == ['emu', 'avd', 'name']:
     print('Elarni_API_30' if api30 else 'Elarni_API_36_16K')
 elif '===DIAG===' in text:
+    if os.environ.get('FAKE_DIAG_FAIL'):
+        sys.exit(2)
     print('===DIAG_BOOT===')
     print('sys.boot_completed=1')
     print('===DIAG_WIN===')
     print('mCurrentFocus=Window{5468758 u0 Application Not Responding: com.android.systemui}')
     print('===DIAG_LOGCAT===')
     print('12-16 19:31:11.000  999  999 I ChatApp: private user text')
+    print('12-16 19:31:11.100  999  999 I ChatApp: Application Not Responding chat-secret-1')
+    print('12-16 19:31:11.101  999  999 I ChatApp: AndroidRuntime FATAL EXCEPTION chat-secret-2')
     print('12-16 19:31:11.268  845 1181 E ClipboardService: Denying clipboard access to com.elarni.debug, application is not in focus')
     print('12-16 19:31:12.672 6631 6646 E AndroidRuntime: FATAL EXCEPTION: Instr: androidx.test.runner.AndroidJUnitRunner')
+elif command[:1] == ['install'] and os.environ.get('FAKE_INSTALL_FAIL'):
+    print('Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]')
+    sys.exit(1)
+elif 'settings put system font_scale' in text and os.environ.get('FAKE_SETUP_FAIL'):
+    print('Error: settings service unavailable')
+    sys.exit(1)
 elif 'sys.boot_completed' in text:
     print('1')
 elif 'ro.build.version.sdk' in text:
@@ -44,6 +54,9 @@ elif 'dumpsys SurfaceFlinger' in text:
     print('GLES: Google (Google SwiftShader), OpenGL ES 3.2')
 elif 'am force-stop com.elarni.debug' in text:
     (Path(os.environ['FAKE_ADB_STATE']) / f'stopped-{serial}').touch()
+    if os.environ.get('FAKE_FORCE_STOP_FAIL'):
+        print('Error: force-stop failed')
+        sys.exit(1)
 elif 'am instrument' in text:
     if os.environ.get('FAKE_HOLD_VPN') and 'AndroidVpnE2E' in text:
         import time
@@ -228,9 +241,62 @@ class AcceptanceVerdict(unittest.TestCase):
         self.assertIn('Denying clipboard access to com.elarni.debug', output)
         self.assertIn('FATAL EXCEPTION', output)
         self.assertNotIn('private user text', output)
+        self.assertNotIn('chat-secret-1', output)
+        self.assertNotIn('chat-secret-2', output)
         self.assertNotIn('secret-env-value-xyz', output)
         diag_file = report_dir / 'android-diagnostics/emulator-5554-child-failure-diagnostics.txt'
         self.assertTrue(diag_file.is_file(), output)
+        self.assertNotIn('chat-secret-1', diag_file.read_text())
+        self.assertNotIn('chat-secret-2', diag_file.read_text())
+
+    def test_exceptional_child_exits_capture_diagnostics_once_without_masking_error_or_vpn_cleanup(self):
+        for name, extra, expected_msg in (
+            ('apk_install', {'FAKE_INSTALL_FAIL': '1'}, 'INSTALL_FAILED_INSUFFICIENT_STORAGE'),
+            ('display_setup', {'FAKE_SETUP_FAIL': '1'}, 'settings service unavailable'),
+        ):
+            with self.subTest(scenario=name):
+                report_dir = Path(tempfile.mkdtemp(prefix=f'elarni-report-{name}-'))
+                self.addCleanup(shutil.rmtree, report_dir, ignore_errors=True)
+                env = self.fake_environment(ELARNI_CHECK_REPORT=str(report_dir), **extra)
+                command = [sys.executable, str(SCRIPT), '--skip-build', '--case', 'ui',
+                           '--test-method', 'slowButton', '--serial', 'emulator-5554']
+                result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
+                output = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn(expected_msg, output)
+                self.assertEqual(output.count('Diagnostics (emulator-5554, child-failure'), 1, output)
+                diag_file = report_dir / 'android-diagnostics/emulator-5554-child-failure-diagnostics.txt'
+                self.assertTrue(diag_file.is_file(), output)
+                self.assertIn('FATAL EXCEPTION', diag_file.read_text())
+        # VPN exception: original peer error stays unmasked even when force-stop also fails, cleanup runs, diagnostics captured once.
+        report_dir = Path(tempfile.mkdtemp(prefix='elarni-report-vpn-exc-'))
+        self.addCleanup(shutil.rmtree, report_dir, ignore_errors=True)
+        command, env = self._sharded_command('vpn', ('emulator-5554',))
+        bad_sq = self.sdk / 'bin/bad-shadowquic'
+        bad_sq.write_text('#!/bin/sh\nexit 1\n')
+        bad_sq.chmod(0o755)
+        env.update(ELARNI_CHECK_REPORT=str(report_dir), ELARNI_SHADOWQUIC_SERVER=str(bad_sq), FAKE_FORCE_STOP_FAIL='1')
+        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn('Disposable ShadowQUIC peer did not start.', output)
+        self.assertNotIn('During handling of the above exception', output)
+        self.assertTrue((self.sdk / 'state/stopped-emulator-5554').exists(), output)
+        self.assertEqual(output.count('Diagnostics (emulator-5554, child-failure'), 1, output)
+        self.assertTrue((report_dir / 'android-diagnostics/emulator-5554-child-failure-diagnostics.txt').is_file(), output)
+        # If diagnostics capture itself cannot write, the original install error still propagates unmasked.
+        blocked_report = self.sdk / 'blocked-report'
+        blocked_report.mkdir()
+        (blocked_report / 'android-diagnostics').write_text('file-blocking-dir')
+        env = self.fake_environment(ELARNI_CHECK_REPORT=str(blocked_report), FAKE_INSTALL_FAIL='1')
+        command = [sys.executable, str(SCRIPT), '--skip-build', '--case', 'ui',
+                   '--test-method', 'slowButton', '--serial', 'emulator-5554']
+        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn('INSTALL_FAILED_INSUFFICIENT_STORAGE', output)
+        self.assertIn('Diagnostics capture failed', output)
+        self.assertNotIn('During handling of the above exception', output)
 
     def test_three_same_avd_workers_run_each_catalog_and_ui_method_once_and_preserve_extras(self):
         for case, expected_methods, expected_extras in (
