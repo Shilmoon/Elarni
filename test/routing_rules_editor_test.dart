@@ -44,16 +44,6 @@ Finder _tab(String label) => find.descendant(
   matching: find.text(label),
 );
 
-Map<String, Object?> _fixtureResponse(String name) =>
-    jsonDecode(
-          jsonEncode(
-            explainCases
-                .singleWhere((c) => c.name == name)
-                .response,
-          ),
-        )
-        as Map<String, Object?>;
-
 Map<String, Object?> _profile() => {
   'Name': 'Fixture',
   'RemoteDNSType': 'DoU',
@@ -1033,21 +1023,11 @@ void main() {
   testWidgets(
     'settled overview debounces edits and updates chips, overlaps, and DNS from DTOs',
     (tester) async {
-      final golden = _fixtureResponse('overview: editor profile');
       final editor = await _open(
         tester,
         null,
         const Size(1300, 1100),
-        (op, payload) {
-          if (op != 'routingOverview') return null;
-          final map = jsonDecode(payload['profile']! as String) as Map;
-          // Initial profile replays the verbatim Rust golden fixture response.
-          if (map['Name'] == 'Fixture' &&
-              (map['DirectSites'] as List).contains('domain:ru')) {
-            return golden;
-          }
-          return null;
-        },
+        null,
         null,
         const Duration(milliseconds: 150),
         null,
@@ -1060,7 +1040,7 @@ void main() {
       expect(_inLane('proxy', 'geosite:youtube'), findsOneWidget);
       expect(find.byType(OverlapBadge), findsNothing);
 
-      // Advance past settle: golden fixture DTO populates chips, overlap, DNS.
+      // Advance past settle: the overview populates chips, overlap, DNS.
       await tester.pump(const Duration(milliseconds: 150));
       await tester.pump();
       expect(overviewCalls(), hasLength(1));

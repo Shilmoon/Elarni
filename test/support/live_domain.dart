@@ -23,7 +23,7 @@ void openLiveDomain() {
   final file = File(_path).absolute;
   if (!file.existsSync()) {
     throw StateError(
-      'No shared library at ${file.path}. Run: cargo build --locked -p elarni-domain',
+      'No shared library at ${file.path}. Run: cargo build --locked -p elarni-domain --target-dir target',
     );
   }
   _library = ElarniDomainFfi.openLibrary(file.path);

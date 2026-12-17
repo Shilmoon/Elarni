@@ -269,13 +269,13 @@ void main() {
   });
 
   test('DesktopProxy runs routing explain before catalog init and preserves error codes', () async {
-    final calls = <String>[];
+    final calls = <(String, Map<String, Object?>)>[];
     final proxy = DesktopProxy(
       corePath: 'unused',
       domainPath: 'unused',
       catalogIO: (method, _) => throw StateError('catalogIO must not run: $method'),
       domainIO: (operation, payload) async {
-        calls.add(operation);
+        calls.add((operation, payload));
         if (operation == 'routingEntries' && payload['rule'] == 'domain:ru') {
           throw PlatformException(code: 'not_a_list_rule');
         }
@@ -302,7 +302,16 @@ void main() {
       proxy.control.routingOverview(profile: '{bad'),
       throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'invalid_routing')),
     );
-    expect(calls, ['routingDescribe', 'routingEntries', 'routePlan', 'routingPresets', 'routingDraft', 'routingOverview']);
+    expect([for (final (operation, _) in calls) operation],
+        ['routingDescribe', 'routingEntries', 'routePlan', 'routingPresets', 'routingDraft', 'routingOverview']);
+    expect(calls[0].$2, {'rule': 'domain:ru', 'files': {}});
+    expect(calls[2].$2, {
+      'platform': 'windows', 'includedRoutes': ['10.0.0.0/8'], 'excludedRoutes': [],
+      'includeAllNetworks': false, 'blockWithoutVpn': false, 'hideVpnIcon': false,
+      'keepDiscovery': false, 'enforceRoutes': false,
+    });
+    expect(calls[3].$2, isEmpty);
+    expect(calls[4].$2, draftNorm.payload);
   });
 
   test('DTO decoders reject unsupported schemaVersion or malformed shapes', () {

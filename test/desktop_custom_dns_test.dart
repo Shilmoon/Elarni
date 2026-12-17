@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/tunnel_channel.dart';
@@ -12,7 +14,7 @@ void main() {
   test('the desktop proxy saves Custom DNS only as the domain accepts it', () async {
     var committed = DesktopCatalog.empty();
     var revision = 1;
-    final checked = <Object?>[];
+    final checked = <Object?>[], plans = <CatalogMap>[];
     final proxy = DesktopProxy(
       corePath: 'unused-core',
       domainPath: 'unused-domain',
@@ -29,48 +31,9 @@ void main() {
       },
       platformIO: (_, _) async => {},
       domainSync: (op, p) {
-        if (op == 'routePlan') return liveDomain(op, p);
-        if (op != 'settingsPlan') return {};
-        if (p['op'] == 'defaults') {
-          return {'schemaVersion': 1, ...const TunnelSettings().portableMap()};
-        }
-        final settings = catalogMap(p['settings']);
-        if (p['op'] == 'runtime') {
-          final projected = copyCatalog(settings);
-          if (settings['profileDNSMode'] != 'custom') {
-            projected.remove('customDNS');
-          }
-          return {
-            'schemaVersion': 1,
-            'effectivePreferredIp': settings['preferredIP'] ?? 'ipv4',
-            'runtimeSettings': projected,
-            'compilerRuntime': <String, Object?>{},
-          };
-        }
-        if (settings['customDNS'] case final custom?) {
-          checked.add(custom);
-          if (catalogMap(custom)['RemoteDNSIP'] == 'dns.example') {
-            return {
-              'schemaVersion': 1,
-              'ok': false,
-              'error': 'invalid_settings',
-            };
-          }
-        }
-        if (!const {'inherit', 'default', 'routing', 'custom'}
-            .contains(settings['profileDNSMode'])) {
-          return {
-            'schemaVersion': 1,
-            'ok': false,
-            'error': 'invalid_settings',
-          };
-        }
-        return {
-          'schemaVersion': 1,
-          'ok': true,
-          'migratedMemoryLimit': false,
-          'normalized': settings,
-        };
+        if (op == 'routePlan') plans.add(p);
+        if (p['settings'] case {'customDNS': final Object custom}) checked.add(custom);
+        return liveDomain(op, p);
       },
       domainIO: (_, _) async => {},
     );
@@ -111,6 +74,14 @@ void main() {
     final unchanged = TunnelSettings.fromMap(await proxy.request('tunnelSettings'));
     expect(unchanged.customDNS, custom);
     expect(unchanged.profileDNSMode, other.profileDNSMode);
+    expect(plans, isNotEmpty);
+    // Saving Custom DNS leaves the routes as they are.
+    expect(plans, everyElement({
+      'platform': Platform.isLinux ? 'linux' : 'windows',
+      'includedRoutes': ['0.0.0.0/0', '::/0'], 'excludedRoutes': [],
+      'includeAllNetworks': false, 'blockWithoutVpn': false, 'hideVpnIcon': false,
+      'keepDiscovery': true, 'enforceRoutes': false,
+    }));
   });
 
   test('settings without Custom DNS read as before and round-trip it', () {
