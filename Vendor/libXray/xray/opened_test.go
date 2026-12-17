@@ -123,6 +123,23 @@ func acceptingListener(t *testing.T) (net.Listener, <-chan net.Conn) {
 	return listener, accepted
 }
 
+// testBinary is this test binary: its path, its contents and the suffix a runnable copy of it needs.
+func testBinary(t *testing.T) (self string, binary []byte, suffix string) {
+	t.Helper()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary, err = os.ReadFile(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		suffix = ".exe"
+	}
+	return self, binary, suffix
+}
+
 func resolvedTempDir(t *testing.T) string {
 	dir := t.TempDir()
 	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
@@ -136,19 +153,8 @@ func resolvedTempDir(t *testing.T) string {
 // tunnel, and the connections view lists them either way. A listed app whose target is Direct
 // keeps its connections.
 func TestMoveOpenedConnectionsResetsTheListedAppsConnections(t *testing.T) {
-	self, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	binary, err := os.ReadFile(self)
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, binary, suffix := testBinary(t)
 	dir := resolvedTempDir(t)
-	suffix := ""
-	if runtime.GOOS == "windows" {
-		suffix = ".exe"
-	}
 	listener, accepted := acceptingListener(t)
 	listed := holdConnection(t, binary, filepath.Join(dir, "listed"+suffix), listener, accepted)
 	direct := holdConnection(t, binary, filepath.Join(dir, "direct"+suffix), listener, accepted)
@@ -217,19 +223,8 @@ func TestMoveOpenedConnectionsResetsTheListedAppsConnections(t *testing.T) {
 // app has outside the tunnel is one it opened that way since the start, and a change of the
 // rules for one app must not cut it.
 func TestAReloadMovesOnlyTheConnectionsOfTheAppsItPutIntoTheTunnel(t *testing.T) {
-	self, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	binary, err := os.ReadFile(self)
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, binary, suffix := testBinary(t)
 	dir := resolvedTempDir(t)
-	suffix := ""
-	if runtime.GOOS == "windows" {
-		suffix = ".exe"
-	}
 	listener, accepted := acceptingListener(t)
 	listed := holdConnection(t, binary, filepath.Join(dir, "listed"+suffix), listener, accepted)
 	added := holdConnection(t, binary, filepath.Join(dir, "added"+suffix), listener, accepted)
@@ -291,21 +286,10 @@ func TestAReloadMovesOnlyTheConnectionsOfTheAppsItPutIntoTheTunnel(t *testing.T)
 // pass counts and lists it as reset (cut), never as kept. Before the firewall goes in,
 // OpenedOutside gives the same list and touches nothing. A later pass lists again what it kept.
 func TestTheMoverListsOutsideOnlyWhatItLeavesThere(t *testing.T) {
-	self, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	binary, err := os.ReadFile(self)
-	if err != nil {
-		t.Fatal(err)
-	}
+	self, binary, suffix := testBinary(t)
 	dir := resolvedTempDir(t)
 	if err := os.Mkdir(filepath.Join(dir, "own"), 0o700); err != nil {
 		t.Fatal(err)
-	}
-	suffix := ""
-	if runtime.GOOS == "windows" {
-		suffix = ".exe"
 	}
 	listener, accepted := acceptingListener(t)
 	listed := holdConnection(t, binary, filepath.Join(dir, "listed"+suffix), listener, accepted)
@@ -487,24 +471,13 @@ func TestHasPerAppGateFindsAGateThatDecidesByProgram(t *testing.T) {
 // its destination into the tunnel, the core resets it for every program the tunnel takes, not
 // only for listed ones, and lists none of those.
 func TestMoveOpenedConnectionsResetsWhatTheTunnelNowTakes(t *testing.T) {
-	self, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	binary, err := os.ReadFile(self)
-	if err != nil {
-		t.Fatal(err)
-	}
+	self, binary, suffix := testBinary(t)
 	listener, accepted := acceptingListener(t)
 	target := netip.MustParseAddrPort(listener.Addr().String())
 	previous := outsideTunnel
 	outsideTunnel = func(connection xnet.TCPConnection, _ []netip.Prefix, _ bool) bool { return connection.Remote == target }
 	t.Cleanup(func() { outsideTunnel = previous })
 	routed := func(address netip.Addr) bool { return address == target.Addr() }
-	suffix := ""
-	if runtime.GOOS == "windows" {
-		suffix = ".exe"
-	}
 	// moved tells whether the pass reset the program's connection; one the system does not let
 	// the core reset still works.
 	moved := func(t *testing.T, held *heldConnection, reset, kept int) {
