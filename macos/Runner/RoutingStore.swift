@@ -374,6 +374,7 @@ final class RoutingStore {
 #endif
   private var catalog: RoutingCatalog
   private(set) var currentRevision: UInt64 = 0
+  private(set) var persistedRoutingRevision: UInt64 = 0
   private let catalogURL: URL
   private let revisionsURL: URL
   var revisionsDirectory: URL { revisionsURL }
@@ -457,6 +458,7 @@ final class RoutingStore {
       try Self.validateCatalogSchema(decoded)
       catalog = decoded
       currentRevision = decoded.revision ?? 0
+      persistedRoutingRevision = decoded.revision ?? 0
       // Assets/ is excluded from backup; after an iOS device restore, reconcile any missing asset
       // directories back to pending so plans are never published with dangling asset revisions.
       try reconcileAllMissingAssets()
@@ -487,6 +489,14 @@ final class RoutingStore {
 
   func setCoordinatedRevision(_ revision: UInt64) {
     currentRevision = max(currentRevision, revision)
+    if hasV2PolicyState || catalog.schemaVersion == 2 {
+      catalog.schemaVersion = 2
+      catalog.revision = currentRevision
+    }
+  }
+
+  func restoreCoordinatedRevision(_ revision: UInt64) {
+    currentRevision = revision
     if hasV2PolicyState || catalog.schemaVersion == 2 {
       catalog.schemaVersion = 2
       catalog.revision = currentRevision
@@ -2838,12 +2848,14 @@ final class RoutingStore {
     let priorBytes = try? Data(contentsOf: catalogURL)
     let priorSchema = catalog.schemaVersion
     let priorRev = catalog.revision
+    let priorPersisted = persistedRoutingRevision
     let snapshot = preparedForPersistence()
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
     try encoder.encode(snapshot).write(to: catalogURL, options: [.atomic])
     catalog.schemaVersion = snapshot.schemaVersion
     catalog.revision = snapshot.revision
+    persistedRoutingRevision = snapshot.revision ?? 0
     if notifyRevision {
       do {
         try onRevisionCommitted?(currentRevision)
@@ -2855,6 +2867,7 @@ final class RoutingStore {
         }
         catalog.schemaVersion = priorSchema
         catalog.revision = priorRev
+        persistedRoutingRevision = priorPersisted
         throw error
       }
     }

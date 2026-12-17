@@ -1191,8 +1191,14 @@ final class SubscriptionStore {
       }
       try JSONEncoder().encode(restored).write(to: catalogURL, options: [.atomic])
       catalog = restored
-      coordinatedRevision = max(restored.catalogRevision ?? 0, routing.currentRevision)
-      routing.setCoordinatedRevision(coordinatedRevision)
+      if marker.selection == true {
+        let baseRevision = marker.baseRevision ?? max(restored.catalogRevision ?? 0, routing.persistedRoutingRevision)
+        coordinatedRevision = max(baseRevision, routing.persistedRoutingRevision)
+        routing.restoreCoordinatedRevision(coordinatedRevision)
+      } else {
+        coordinatedRevision = max(restored.catalogRevision ?? 0, routing.currentRevision)
+        routing.setCoordinatedRevision(coordinatedRevision)
+      }
       try FileManager.default.removeItem(at: transactionURL)
       transaction = nil
       publicationRecoveryRequired = false

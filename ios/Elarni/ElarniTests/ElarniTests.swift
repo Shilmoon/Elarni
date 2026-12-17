@@ -12029,7 +12029,45 @@ final class ElarniTests: XCTestCase {
     XCTAssertFalse(model.usingPreviousConfig)
     XCTAssertFalse(model.runningSnapshotDiverged)
 
-    // Finding 4: Unsynchronized policy group edit advances catalog rev past acknowledged -> MUST flag divergence!
+    // R2 Finding 4: Unrelated catalog metadata mutations (Favorite, node display rename) advance
+    // `coordinatedRevision` WITHOUT modifying `routing.persistedRoutingRevision` or triggering false divergence.
+    let coordRevBeforeMetadata = store.coordinatedRevision
+    let routingRevBeforeMetadata = store.routing.persistedRoutingRevision
+    try model.setFavorite(targetB1)
+    model.reload()
+    XCTAssertGreaterThan(store.coordinatedRevision, coordRevBeforeMetadata)
+    XCTAssertEqual(store.routing.persistedRoutingRevision, routingRevBeforeMetadata)
+    XCTAssertFalse(model.usingPreviousConfig, "toggling Favorite must not trigger false routing divergence")
+    XCTAssertFalse(model.runningSnapshotDiverged)
+    XCTAssertNil(model.policyRepairStatus.divergenceReason)
+    try model.renameNode(targetB1, name: "SubB-1 Starred")
+    model.reload()
+    XCTAssertEqual(store.routing.persistedRoutingRevision, routingRevBeforeMetadata)
+    XCTAssertFalse(model.usingPreviousConfig, "renaming a node must not trigger false routing divergence")
+    XCTAssertFalse(model.runningSnapshotDiverged)
+    // Subsequent live manual selection after metadata changes stays synchronized too.
+    try await model.selectPolicyMemberFromUI(groupID: "grp-sub-b", memberID: "mb-1")
+    XCTAssertFalse(model.usingPreviousConfig)
+    XCTAssertFalse(model.runningSnapshotDiverged)
+
+    // R2 Finding 1a: Refused pre-activation selection rollback MUST restore BOTH `coordinatedRevision`
+    // and `routing.currentRevision` (not leak candidate revision) and leave divergence clear!
+    let targetA1 = try XCTUnwrap(model.nodes.first(where: { $0.id == nodeA1 }))
+    let revBeforeRefused = store.coordinatedRevision
+    let routingRevBeforeRefused = store.routing.currentRevision
+    let refusedRev = revBeforeRefused + 1
+    tunnel.session.reply = "rejected"
+    do { try await model.select(targetA1); XCTFail("rejected switch must throw") } catch {}
+    tunnel.session.reply = "switched"
+    XCTAssertNil(model.policyRevisionHistory.mapping(for: refusedRev), "refused pre-activation revision must be cleaned up")
+    XCTAssertEqual(store.coordinatedRevision, revBeforeRefused, "refused selection rollback must restore coordinatedRevision")
+    XCTAssertEqual(store.routing.currentRevision, routingRevBeforeRefused, "refused selection rollback must restore routing.currentRevision")
+    model.reload()
+    XCTAssertEqual(model.coordinatedRevision, revBeforeRefused)
+    XCTAssertFalse(model.usingPreviousConfig, "refused selection rollback must not trigger false divergence")
+    XCTAssertFalse(model.runningSnapshotDiverged)
+
+    // Finding 4: Unsynchronized policy group edit advances `routing.persistedRoutingRevision` past acknowledged -> MUST flag divergence!
     var editedB = grpB; editedB.name = "Group B Edited"
     _ = try store.savePolicyGroup(editedB, expectedRevision: store.coordinatedRevision)
     model.reload()
@@ -12037,21 +12075,19 @@ final class ElarniTests: XCTestCase {
     XCTAssertTrue(model.runningSnapshotDiverged)
     XCTAssertEqual(model.policyRepairStatus.divergenceReason, "pending_catalog_revision")
 
-    // Finding 1 rollback: (a) refused pre-activation switch cleans up candidate history;
-    // (b) post-activation rollback (`failNextSave`) preserves activated candidate revision and
-    // forces the next switch to allocate a strictly higher revision without reusing it!
-    let targetA1 = try XCTUnwrap(model.nodes.first(where: { $0.id == nodeA1 }))
-    let refusedRev = store.coordinatedRevision + 1
-    tunnel.session.reply = "rejected"
-    do { try await model.select(targetA1); XCTFail("rejected switch must throw") } catch {}
-    tunnel.session.reply = "switched"
-    XCTAssertNil(model.policyRevisionHistory.mapping(for: refusedRev), "refused pre-activation revision must be cleaned up")
-
-    let postActRollbackRev = store.coordinatedRevision + 1
+    // R2 Finding 1b: Post-activation rollback (`failNextSave`) restores `coordinatedRevision` and `routing.currentRevision`
+    // while retaining the immutable activated candidate mapping and forcing the next switch onto a strictly higher revision!
+    let revBeforePostAct = store.coordinatedRevision
+    let postActRollbackRev = revBeforePostAct + 1
     tunnel.failNextSave = true
     do { try await model.select(targetA1); XCTFail("failNextSave switch must roll back") } catch {}
+    XCTAssertEqual(store.coordinatedRevision, revBeforePostAct, "post-activation rollback must restore coordinatedRevision")
+    XCTAssertEqual(store.routing.currentRevision, revBeforePostAct, "post-activation rollback must restore routing.currentRevision")
     XCTAssertEqual(model.policyRevisionHistory.mapping(for: postActRollbackRev)?.groupsBySlot[0]?.groupID, "grp-sub-a",
                    "activated candidate revision must remain immutable after post-activation rollback")
+    // Unsynchronized group edit divergence from `revBeforePostAct` must remain surfaced even after rollback re-persisted `previous`.
+    XCTAssertTrue(model.usingPreviousConfig)
+    XCTAssertTrue(model.runningSnapshotDiverged)
 
     // Next switch to A1 MUST allocate > postActRollbackRev (never reusing postActRollbackRev)!
     liveRev = postActRollbackRev + 1
@@ -12060,6 +12096,8 @@ final class ElarniTests: XCTestCase {
     let revAfterRollback = try XCTUnwrap(IOSAppModel.policyRevision(in: model.vpn.savedPlan))
     XCTAssertGreaterThan(revAfterRollback, postActRollbackRev)
     XCTAssertEqual(model.policyRevisionHistory.mapping(for: revAfterRollback)?.groupsBySlot[0]?.groupID, "grp-sub-a")
+    XCTAssertFalse(model.usingPreviousConfig)
+    XCTAssertFalse(model.runningSnapshotDiverged)
   }
 
   /// Round 1 Findings 2 & 3:
@@ -12126,9 +12164,16 @@ final class ElarniTests: XCTestCase {
     try await model.vpn.refreshProvider()
     defer { model.vpn.manager = nil }
 
-    func validSnap(seq: UInt64, manActive: Int = 0, manGen: UInt64 = 1, autoGen: UInt64 = 1) -> [String: Any] {
+    func validSnap(
+      session: String = "sess-f23",
+      revision: UInt64? = nil,
+      seq: UInt64,
+      manActive: Int = 0,
+      manGen: UInt64 = 1,
+      autoGen: UInt64 = 1
+    ) -> [String: Any] {
       [
-        "session": "sess-f23", "revision": installedRev, "policySequence": seq,
+        "session": session, "revision": revision ?? installedRev, "policySequence": seq,
         "groups": [
           [
             "slot": 0, "generation": manGen, "strategy": "select", "state": "ready", "active": manActive,
@@ -12311,6 +12356,165 @@ final class ElarniTests: XCTestCase {
       XCTFail("injected persistence failure must throw")
     } catch {}
     XCTAssertTrue(model.isLivePolicyUnknown, "unsupported compensation reply must fail closed to unknown")
+    XCTAssertTrue(model.activeLivePolicyGroups().isEmpty)
+    model.liveSelectPersistenceFailure = nil
+
+    // R2 Finding 3f: Concurrent `refreshLivePolicyGroups()` replacing session (`sess-f23` -> `sess-replacement`)
+    // WITHOUT an external epoch bump MUST bump the epoch and fence a delayed `checkPolicyGroup` reply for `sess-f23`!
+    tunnel.session.asyncLivePolicyHandler = nil
+    tunnel.session.livePolicyHandler = { _ in ["schemaVersion": 1, "code": "ok", "snapshot": validSnap(session: "sess-f23", seq: 10)] }
+    _ = await model.refreshLivePolicyGroups()
+    XCTAssertEqual(model.livePolicySnapshot?.session, "sess-f23")
+    heldCheckReply = nil
+    var currentReadSession = "sess-f23"
+    var currentReadRev = installedRev
+    var currentReadSeq: UInt64 = 10
+    tunnel.session.livePolicyHandler = nil
+    tunnel.session.asyncLivePolicyHandler = { req, complete in
+      switch req["operation"] as? String {
+      case "readPolicyGroups":
+        complete(["schemaVersion": 1, "code": "ok", "snapshot": validSnap(session: currentReadSession, revision: currentReadRev, seq: currentReadSeq)])
+      case "checkPolicyGroup":
+        heldCheckReply = complete
+      default:
+        complete(nil)
+      }
+    }
+    let crossSessionCheck = Task {
+      try await model.checkPolicyGroup([
+        "groupId": "grp-one-auto", "session": "sess-f23", "expectedRevision": installedRev, "expectedGroupGeneration": 1,
+      ])
+    }
+    while heldCheckReply == nil { await Task.yield() }
+    currentReadSession = "sess-replacement"
+    currentReadSeq = 1
+    _ = await model.refreshLivePolicyGroups()
+    XCTAssertEqual(model.livePolicySnapshot?.session, "sess-replacement")
+    heldCheckReply?(["schemaVersion": 1, "code": "ok", "snapshot": validSnap(session: "sess-f23", seq: 99, autoGen: 5)])
+    do {
+      _ = try await crossSessionCheck.value
+      XCTFail("delayed check reply from previous session must fail closed")
+    } catch let err as PolicyLiveControlError {
+      XCTAssertEqual(err.errorCode, "policy_session_changed")
+    }
+    XCTAssertEqual(model.livePolicySnapshot?.session, "sess-replacement", "delayed check reply must never overwrite replacement session")
+
+    // R2 Finding 3g: Concurrent `refreshLivePolicyGroups()` replacing revision (`installedRev` -> `revReplacement`)
+    // within the same session MUST also fence a delayed `checkPolicyGroup` reply for `installedRev`!
+    let revReplacement = installedRev + 1
+    let baseMapping = try XCTUnwrap(model.policyRevisionHistory.mapping(for: installedRev))
+    model.policyRevisionHistory.record(PolicyRevisionMapping(
+      policyRevision: revReplacement,
+      groupsBySlot: baseMapping.groupsBySlot,
+      serversBySlot: baseMapping.serversBySlot,
+      rulesBySlot: baseMapping.rulesBySlot
+    ))
+    heldCheckReply = nil
+    let crossRevCheck = Task {
+      try await model.checkPolicyGroup([
+        "groupId": "grp-one-auto", "session": "sess-replacement", "expectedRevision": installedRev, "expectedGroupGeneration": 1,
+      ])
+    }
+    while heldCheckReply == nil { await Task.yield() }
+    currentReadRev = revReplacement
+    currentReadSeq = 1
+    _ = await model.refreshLivePolicyGroups()
+    XCTAssertEqual(model.livePolicySnapshot?.revision, revReplacement)
+    heldCheckReply?(["schemaVersion": 1, "code": "ok", "snapshot": validSnap(session: "sess-replacement", revision: installedRev, seq: 99, autoGen: 5)])
+    do {
+      _ = try await crossRevCheck.value
+      XCTFail("delayed check reply from previous revision must fail closed")
+    } catch let err as PolicyLiveControlError {
+      XCTAssertEqual(err.errorCode, "policy_session_changed")
+    }
+    XCTAssertEqual(model.livePolicySnapshot?.revision, revReplacement, "delayed check reply must never overwrite replacement revision")
+
+    // R2 Finding 3h: Transport failures during `checkPolicyGroup` preflight, `checkPolicyGroup` IPC,
+    // `selectPolicyMember` lost-reply recovery, and `selectPolicyMember` `.needsFreshRead` MUST all fail closed!
+    tunnel.session.asyncLivePolicyHandler = nil
+    func restoreValidLiveState(seq: UInt64) async {
+      tunnel.session.livePolicyHandler = { _ in
+        ["schemaVersion": 1, "code": "ok", "snapshot": validSnap(session: "sess-f23", revision: installedRev, seq: seq)]
+      }
+      _ = await model.refreshLivePolicyGroups()
+      XCTAssertFalse(model.isLivePolicyUnknown)
+      XCTAssertFalse(model.activeLivePolicyGroups().isEmpty)
+    }
+
+    // (h1) Preflight read transport error in `checkPolicyGroup`.
+    await restoreValidLiveState(seq: 20)
+    tunnel.session.livePolicyHandler = { _ in throw IOSAppError.providerUnavailable }
+    do {
+      _ = try await model.checkPolicyGroup([
+        "groupId": "grp-one-auto", "session": "sess-f23", "expectedRevision": installedRev, "expectedGroupGeneration": 1,
+      ])
+      XCTFail("preflight transport error must throw")
+    } catch let err as PolicyLiveControlError {
+      XCTAssertEqual(err.errorCode, "policy_session_changed")
+    }
+    XCTAssertTrue(model.isLivePolicyUnknown, "preflight transport error must fail closed")
+    XCTAssertTrue(model.activeLivePolicyGroups().isEmpty)
+
+    // (h2) Check IPC transport error in `checkPolicyGroup`.
+    await restoreValidLiveState(seq: 21)
+    tunnel.session.livePolicyHandler = { req in
+      switch req["operation"] as? String {
+      case "readPolicyGroups": return ["schemaVersion": 1, "code": "ok", "snapshot": validSnap(session: "sess-f23", revision: installedRev, seq: 21)]
+      case "checkPolicyGroup": throw IOSAppError.providerUnavailable
+      default: return nil
+      }
+    }
+    do {
+      _ = try await model.checkPolicyGroup([
+        "groupId": "grp-one-auto", "session": "sess-f23", "expectedRevision": installedRev, "expectedGroupGeneration": 1,
+      ])
+      XCTFail("check transport error must throw")
+    } catch let err as PolicyLiveControlError {
+      XCTAssertEqual(err.errorCode, "policy_session_changed")
+    }
+    XCTAssertTrue(model.isLivePolicyUnknown, "check transport error must fail closed")
+    XCTAssertTrue(model.activeLivePolicyGroups().isEmpty)
+
+    // (h3) Lost-reply recovery read transport error in `selectPolicyMember`.
+    await restoreValidLiveState(seq: 22)
+    tunnel.session.livePolicyHandler = { _ in throw IOSAppError.providerUnavailable }
+    do {
+      _ = try await model.selectPolicyMember(
+        groupID: "grp-one-man", memberID: "mm-2", session: "sess-f23",
+        expectedRevision: model.coordinatedRevision, expectedLiveRevision: installedRev,
+        expectedGroupGeneration: 1, requestID: "req-lost-transport-fail"
+      )
+      XCTFail("lost-reply transport error must throw")
+    } catch let err as PolicyLiveControlError {
+      XCTAssertEqual(err.errorCode, "policy_session_changed")
+    }
+    XCTAssertTrue(model.isLivePolicyUnknown, "lost-reply recovery transport error must fail closed")
+    XCTAssertTrue(model.activeLivePolicyGroups().isEmpty)
+
+    // (h4) `.needsFreshRead` transport error in `selectPolicyMember`.
+    await restoreValidLiveState(seq: 23)
+    tunnel.session.livePolicyHandler = { req in
+      switch req["operation"] as? String {
+      case "selectPolicyMember":
+        // Same policySequence (23) triggers `.needsFreshRead` confirmation!
+        return ["schemaVersion": 1, "code": "ok", "snapshot": validSnap(session: "sess-f23", revision: installedRev, seq: 23, manActive: 1, manGen: 2)]
+      case "readPolicyGroups":
+        throw IOSAppError.providerUnavailable
+      default:
+        return nil
+      }
+    }
+    do {
+      _ = try await model.selectPolicyMember(
+        groupID: "grp-one-man", memberID: "mm-2", session: "sess-f23",
+        expectedRevision: model.coordinatedRevision, expectedLiveRevision: installedRev,
+        expectedGroupGeneration: 1, requestID: "req-freshread-transport-fail"
+      )
+      XCTFail("needsFreshRead transport error must throw")
+    } catch let err as PolicyLiveControlError {
+      XCTAssertEqual(err.errorCode, "policy_revision_conflict")
+    }
+    XCTAssertTrue(model.isLivePolicyUnknown, "needsFreshRead transport error must fail closed")
     XCTAssertTrue(model.activeLivePolicyGroups().isEmpty)
   }
 
