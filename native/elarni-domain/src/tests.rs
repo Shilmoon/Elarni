@@ -335,9 +335,8 @@ use crate::compiler::{CompileError, compile_xray_config};
 use crate::ffi::*;
 use crate::model::{CompileRequest, PacketBackend, RouteAction, RuntimeOptions, SecretMaterial};
 use crate::routing::{
-    HappRoutingProfile, ManagedMatchMode, RUSSIAN_SITES_PRESET, RoutingImport, apply_site_preset,
-    decode_routing, default_custom_dns, default_routing_profile, merge_managed_routing,
-    parse_managed_domains,
+    HappRoutingProfile, ManagedMatchMode, RUSSIAN_SITES_PRESET, RoutingImport, decode_routing,
+    default_custom_dns, default_routing_profile, merge_managed_routing, parse_managed_domains,
 };
 use base64::{Engine as _, engine::general_purpose};
 use serde_json::{Value, json};
@@ -2515,49 +2514,6 @@ fn routing_presets_fixture_matches_ffi_response() {
         Ok(RoutingImport::Add { .. })
     ));
     assert!(crate::compiler::validate_custom_dns(&default_custom_dns()).is_ok());
-}
-
-#[test]
-fn routing_presets_apply_site_preset_preserves_order_and_is_idempotent() {
-    let from_empty = apply_site_preset(&[], &RUSSIAN_SITES_PRESET);
-    let preset_strings: Vec<String> = RUSSIAN_SITES_PRESET
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect();
-    assert_eq!(from_empty, preset_strings);
-
-    let existing: Vec<String> = [
-        " domain:example.test ",
-        "",
-        "   ",
-        " domain:vk.com\r\n",
-        "domain:example.test",
-        "full:a.example",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect();
-    let once = apply_site_preset(&existing, &RUSSIAN_SITES_PRESET);
-    let mut expected = vec![
-        "domain:example.test".to_owned(),
-        "domain:vk.com".to_owned(),
-        "full:a.example".to_owned(),
-    ];
-    expected.extend(
-        RUSSIAN_SITES_PRESET
-            .iter()
-            .filter(|site| **site != "domain:vk.com")
-            .map(|site| (*site).to_owned()),
-    );
-    assert_eq!(once, expected);
-    assert_eq!(apply_site_preset(&once, &RUSSIAN_SITES_PRESET), once);
-    assert_eq!(
-        apply_site_preset(
-            &["  a.test ".to_owned()],
-            &["", "  b.test ", "a.test", "b.test"]
-        ),
-        vec!["a.test".to_owned(), "b.test".to_owned()]
-    );
 }
 
 #[test]

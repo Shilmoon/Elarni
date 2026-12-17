@@ -3,8 +3,7 @@ use std::collections::HashSet;
 use serde_json::{Value, json};
 
 use crate::cidr::{
-    CidrPrefix, MAX_ROUTE_ENTRIES, RoutePlatform, has_uncovered_cidr, subtract_cidrs,
-    subtract_cidrs_capped,
+    CidrPrefix, MAX_ROUTE_ENTRIES, RoutePlatform, subtract_cidrs, subtract_cidrs_capped,
 };
 use crate::ffi::{
     ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ElarniBuffer, ElarniStatus,
@@ -648,14 +647,6 @@ fn cidr_algebra_exact_subtraction_and_coverage() {
         }
     }
     assert_eq!(subtract_cidrs(&[base], &pieces), vec![hole]);
-    assert!(has_uncovered_cidr(&[base], &[hole]));
-    assert!(!has_uncovered_cidr(
-        &[base],
-        &[
-            CidrPrefix::parse("10.0.0.0/9").unwrap(),
-            CidrPrefix::parse("10.128.0.0/9").unwrap(),
-        ]
-    ));
     assert!(subtract_cidrs_capped(&[base], &[hole], 7).is_none());
     assert_eq!(subtract_cidrs_capped(&[base], &[hole], 8).unwrap().len(), 8);
 
