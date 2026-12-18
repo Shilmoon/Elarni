@@ -169,6 +169,9 @@ final class DesktopProxy {
   // answered, and a newer one that waits for it.
   _Prepared? _coreReady;
   CatalogMap? _coreSession;
+  // The running core was switched to (_switchTunnel): its tunnel is live
+  // while a change that failed after it tries the next server.
+  bool _coreSwitched = false;
   bool _coreGroup = false;
   Object? _coreResolve;
   CatalogMap? _restoreAsked;
@@ -304,6 +307,8 @@ final class DesktopProxy {
   // The addresses each server name last resolved to, for starts under a kept
   // kill switch.
   final _hostAddresses = <String, List<InternetAddress>>{};
+  // When each of those answers came, by _refreshClock.
+  final _hostAnswered = <String, DateTime>{};
   // Where the OS proxy was last sent, and the listener port the current start
   // could not use, with why: every Connect, start and Disconnect clears it, so
   // a later failure for another reason is not taken for this one.
@@ -321,6 +326,9 @@ final class DesktopProxy {
   Future<void> _storageQueue = Future<void>.value();
   Future<Process>? _vpnSession;
   Completer<CatalogMap>? _vpnReply;
+  // Runs as the reply of a switch that took place is read, before the new
+  // core's first status that may follow it in the same read.
+  void Function()? _vpnSwitched;
   Process? _vpnReplyProcess;
   final Set<Process> _workers = {};
   final Set<void Function()> _manualProbeCancels = {};
