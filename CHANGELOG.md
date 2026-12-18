@@ -12,6 +12,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   The runner checks guest readiness, records stage timings and failure diagnostics, rejects duplicate devices and
   reports a failure if it cannot stop an emulator it started.
 
+### Fixed
+
+- Windows and Linux VPN with the Kill switch off: changing to another server (your pick, failover, the next server after a failed check, and the way back) keeps the tunnel up and starts the new server inside it, so no app traffic leaves outside the VPN during the change. With the Kill switch on, or when the tunnel cannot take the change, Elarni restarts the tunnel as before.
+
 ## 0.7.1 - 2026-12-16
 
 ### Changed

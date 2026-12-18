@@ -39,7 +39,7 @@ from check_report import record_check
 from shadowquic_fixture import shadowquic_outbound, shadowquic_peer
 from tuic_fixture import android_tuic_peer
 record_check(Path(__file__).resolve().parent.parent)
-modes = ('graceful', 'reconnect', 'startup-cancel', 'helper-death', 'broker-death', 'block-broker-death', 'app-owner-death', 'route-enforcement', 'session-limits', 'adapter-loss', 'per-app-reload', 'per-app')
+modes = ('graceful', 'reconnect', 'startup-cancel', 'helper-death', 'broker-death', 'block-broker-death', 'app-owner-death', 'route-enforcement', 'session-limits', 'adapter-loss', 'per-app-reload', 'switch', 'per-app')
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--deny-elevation', action='store_true')
 parser.add_argument('--case', choices=modes, action='append')
@@ -419,6 +419,8 @@ try:
             # As the app sends it: only such a session reports a lost tunnel and takes the next connect.
             options['reuseSession'] = True
         current = json.loads(json.dumps(config))
+        if mode == 'switch':
+            options['reuseSession'] = True
         if mode == 'per-app-reload':
             options['reuseSession'] = True
             # The router a reload hands its rules to exists only when the configuration has a routing section.
@@ -634,6 +636,29 @@ try:
             http_target('198.18.0.1', http_server.server_port)
             http_target('2001:db8::1', http_server.server_port)
             assert powershell("(Get-NetAdapter -IncludeHidden -Name '" + adapter + "').ifIndex") == index, 'The reload replaced the adapter'
+            broker.stdin.close()
+        elif mode == 'switch':
+            # Another server's core over the running tunnel (switchVPN): the adapter and the elevated owner
+            # stay, and the new core carries the traffic; here a server that drops it.
+            index = powershell("(Get-NetAdapter -IncludeHidden -Name '" + adapter + "').ifIndex")
+            other = json.loads(json.dumps(current))
+            other['outbounds'][0] = {'tag': 'proxy', 'protocol': 'blackhole'}
+            switched = request(broker, 'switchVPN', {'configJSON': json.dumps(other), **options})
+            assert switched.get('adapter') == ready['adapter'], 'The switch replaced the tunnel: ' + json.dumps(switched)
+            http_target('198.18.0.1', http_server.server_port, False)
+            # The Kill switch needs a start: refused, and the new core runs on.
+            try:
+                request(broker, 'switchVPN', {'configJSON': json.dumps(current), **options, 'routePolicy': {
+                    'includedRoutes': ['0.0.0.0/0', '::/0'], 'excludedRoutes': [], 'includeAllNetworks': False,
+                    'enforceRoutes': False, 'hideVPNIcon': False, 'blockWithoutVPN': True}})
+                raise AssertionError('A switch with the Kill switch was taken')
+            except RuntimeError as error:
+                assert 'vpn_reload_restart' in str(error), str(error)
+            http_target('198.18.0.1', http_server.server_port, False)
+            request(broker, 'switchVPN', {'configJSON': json.dumps(current), **options})
+            http_target('198.18.0.1', http_server.server_port)
+            http_target('2001:db8::1', http_server.server_port)
+            assert powershell("(Get-NetAdapter -IncludeHidden -Name '" + adapter + "').ifIndex") == index, 'The switch replaced the adapter'
             broker.stdin.close()
         elif mode == 'route-enforcement':
             broker.stdin.close()
