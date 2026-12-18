@@ -296,3 +296,45 @@ func TestAStoppedCoreWritesNothingToTheHeldDevice(t *testing.T) {
 	}
 	_ = next.Close()
 }
+
+// A reply the core was writing when it stops is written whole before the stop returns: one larger than the MTU is
+// several packets, and the rest of them would reach the app through the device the next core then reads.
+func TestAStoppingCoreEndsTheReplyItWasWriting(t *testing.T) {
+	dev := newHeldDevice()
+	var written atomic.Int32
+	begun, goOn := make(chan struct{}), make(chan struct{})
+	dev.out = func([]byte) {
+		if written.Add(1) == 1 {
+			close(begun)
+			<-goOn
+		}
+	}
+	old, _ := newHeldHandler(t, heldConfig())
+	runOver(t, old, dev)
+	server, app := xnet.UDPDestination(xnet.ParseAddress("192.0.2.1"), 53), xnet.UDPDestination(xnet.ParseAddress("10.0.0.1"), 5000)
+	// three fragments at the MTU of 1500
+	replied := make(chan error, 1)
+	go func() { replied <- old.stack.(*stack).writeUDP(make([]byte, 3000), server, app) }()
+	<-begun
+	hold := HoldDevice()
+	t.Cleanup(func() { _ = hold.End() })
+	stopped := make(chan struct{})
+	go func() {
+		_ = old.Close()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+		t.Fatal("the core stopped with a reply written in part: ", written.Load(), " packets")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(goOn)
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the core did not stop after its reply was written")
+	}
+	if err := <-replied; err != nil || written.Load() != 3 {
+		t.Fatal("the reply the core was writing: ", err, ", packets written: ", written.Load())
+	}
+}

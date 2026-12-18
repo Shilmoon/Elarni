@@ -93,6 +93,12 @@ type stack struct {
 	closed  bool
 	// closing is closed with closed set: it ends the wait of read after an error of the tun (Elarni)
 	closing chan struct{}
+	// quiet is set under writing when the stack closes, and write holds writing shared for all the tun writes of
+	// one packet: what it began is written whole before Close returns, and nothing of this stack after that.
+	// Closing the tun ended its writes by itself, but a hold keeps the tun open for the next core (hold.go), and a
+	// reply the stopped core still had on its way reached the app through it (Elarni)
+	writing sync.RWMutex
+	quiet   bool
 	// readRetry is how long read waits between reads of a tun that keeps failing, each read loop from its
 	// start, and readWarnings how often it warns of that; read alone uses them (Elarni)
 	readRetry    retry.Backoff
@@ -171,6 +177,9 @@ func (s *stack) Start() error {
 
 // Close is called by Handler to shut down the stack
 func (s *stack) Close() error {
+	s.writing.Lock()
+	s.quiet = true
+	s.writing.Unlock()
 	s.mu.Lock()
 	if !s.closed && s.closing != nil {
 		close(s.closing)
@@ -581,12 +590,11 @@ func (s *stack) sendUDP(payload []byte, src, dst netip.AddrPort) error {
 // write completes the IP header of a packet that is in two parts and writes it to the tun, in fragments if it is
 // larger than the MTU. A segment of a connection never is, and is not written by this
 func (s *stack) write(header, payload []byte) error {
-	// Elarni: a closed stack writes no more. Closing the tun ended that by itself, but a hold keeps the tun open
-	// for the next core (hold.go), and a reply the stopped core still had on its way reached the app through it
-	select {
-	case <-s.closing:
+	// Elarni: a closed stack writes no more, and the fragments of one packet are not parted by its close
+	s.writing.RLock()
+	defer s.writing.RUnlock()
+	if s.quiet {
 		return os.ErrClosed
-	default:
 	}
 	size, last := ipv6HeaderSize, 39
 	if header[0]>>4 == 4 {
