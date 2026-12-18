@@ -347,6 +347,37 @@ func reloadVPN(payload json.RawMessage) (any, error) {
 	return nil, errors.New("vpn_failed")
 }
 
+// switchVPN hands the running tunnel the configuration of another server (switch.go).
+func switchVPN(payload json.RawMessage) (any, error) {
+	request, err := readVPNRequest(payload)
+	vpnBroker.Lock()
+	pipe, replies, up, assets := vpnBroker.pipe, vpnBroker.replies, vpnBroker.up, vpnBroker.assets
+	vpnBroker.Unlock()
+	if err != nil || pipe == nil || !up || request.AssetRevision != assets {
+		return nil, errors.New(reloadCode(xray.ErrRestartNeeded))
+	}
+	if writeFrame(pipe, request.handshake("switch")) != nil {
+		return nil, errors.New("vpn_failed")
+	}
+	select {
+	case reply, ok := <-replies:
+		switch {
+		case ok && reply.Switched:
+			return map[string]any{"adapter": reply.Adapter}, nil
+		case ok && reply.Ready && strings.HasPrefix(reply.Error, "vpn_reload_"):
+			// Refused: the tunnel runs on.
+			return nil, errors.New(reply.Error)
+		case ok && !reply.Ready && strings.HasPrefix(reply.Error, "vpn_") && len(reply.Error) < 96:
+			// Ended as a failed start: the child waits for the next connect.
+			return nil, errors.New(reply.Error)
+		}
+	case <-awakeAfter(vpnStartWait):
+	}
+	// No answer, or one out of turn: the next reply could not be told from this one.
+	platformStop()
+	return nil, errors.New("vpn_failed")
+}
+
 func stopVPN(payload json.RawMessage) (any, error) {
 	var request struct {
 		Hold    bool `json:"hold"`
@@ -510,6 +541,11 @@ func readVPNReplies(pipe *os.File, replies chan<- vpnReply) {
 			relayedConnections.add(reply.Connections)
 			if reply.Failover != nil || reply.Lost {
 				relayFailover(reply.Failover)
+			}
+			if reply.Switched {
+				// Before the next frame, which may be the new core's first event (switch.go).
+				vpnBroker.metrics = nil
+				forgetReplacedCore()
 			}
 			if reply.Lost {
 				vpnBroker.up = false
@@ -741,7 +777,7 @@ func vpnChild(name string, brokerPID uint32) int {
 				}
 				continue
 			}
-			if command.Action == "reload" {
+			if command.Action == "reload" || command.Action == "switch" {
 				// No tunnel runs here: the app starts one.
 				if writeFrame(pipe, vpnReply{vpnReplyBase: vpnReplyBase{Error: reloadCode(xray.ErrRestartNeeded)}}) != nil {
 					return 1
@@ -884,7 +920,7 @@ func (held *heldAssets) load(command vpnCommand) error {
 
 func readVPNCommand(pipe io.Reader) (vpnCommand, error) {
 	request := vpnCommand{assets: map[string][]byte{}}
-	if readFrame(pipe, &request.vpnHandshake) != nil || request.Version != 1 || (request.Action != "" && request.Action != "stop" && request.Action != "reload") ||
+	if readFrame(pipe, &request.vpnHandshake) != nil || request.Version != 1 || (request.Action != "" && request.Action != "stop" && request.Action != "reload" && request.Action != "switch") ||
 		len(request.Assets) > 2 || request.AssetRevision != "" && !assetRevision.MatchString(request.AssetRevision) ||
 		request.ReuseAssets && (request.AssetRevision == "" || len(request.Assets) > 0) ||
 		!validVPNConnectionLimits(request.MemoryLimitMB, request.TCPMaxConnections, request.UDPMaxConnections) {
@@ -943,6 +979,27 @@ func reloadVPNTunnel(running *vpnCommand, next vpnCommand, adapter string) error
 	running.Config = next.Config
 	recordRuntimeConfig(next.Config, next.MemoryLimitMB, next.TCPMaxConnections, next.UDPMaxConnections, true)
 	return nil
+}
+
+// switchVPNTunnel runs another server's core over the running tunnel's adapter (switch.go). stopMoves ends
+// the mover's pass first, in the switch's goroutine, so that a switch that hangs leaves no mover to wait for.
+func switchVPNTunnel(running *vpnCommand, next vpnCommand, adapter string, closed <-chan struct{}, stopMoves func()) switchOutcome {
+	strip := func(handshake *vpnHandshake) {
+		handshake.Action, handshake.Config, handshake.Assets, handshake.ReuseAssets, handshake.RestoreToken, handshake.Failover = "", "", nil, false, "", nil
+	}
+	config, err := share.WindowsTunnelConfig([]byte(next.Config), adapter, next.RoutePolicy)
+	if err != nil || !switchable(running.vpnHandshake, next.vpnHandshake, strip, next.RoutePolicy, next.Failover) {
+		return switchRefused
+	}
+	outcome := runSwitch(context.Background(), closed, func() error {
+		stopMoves()
+		return switchCore(string(config), func() { startFailoverUntil(context.Background(), closed, next.Failover) })
+	})
+	if outcome == switched {
+		running.Config, running.Failover = next.Config, next.Failover
+		recordRuntimeConfig(next.Config, next.MemoryLimitMB, next.TCPMaxConnections, next.UDPMaxConnections, true)
+	}
+	return outcome
 }
 
 // vpnFailureCode is a failed start's reply error, vpn_<stage>_failed, with the Windows
@@ -1140,7 +1197,14 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 		tun.SetBeforeStart(nil)
 		started <- err
 	}()
+	// A switch that did not end holds the core (switch.go): neither StopXray nor its wait, and this
+	// process is not used again.
+	var hung bool
 	defer func() {
+		if hung {
+			fatal = true
+			return
+		}
 		done := make(chan error, 1)
 		go func() { done <- xray.StopXray() }()
 		select {
@@ -1260,6 +1324,33 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 				if writeFrame(pipe, reply) != nil {
 					return 1, true, true
 				}
+				continue
+			}
+			if command.Action == "switch" {
+				// Its routes, guard and path stay. It ends as a start's core start does.
+				reply := vpnReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: iface.Alias(), Error: reloadCode(xray.ErrRestartNeeded)}}
+				stopped := false
+				switch switchVPNTunnel(&request, command, adapter, closed, func() { stopped = true; cancelTunnel(); moveWG.Wait() }) {
+				case switchCut:
+					hung = true
+					return 1, true, true
+				case switchFailed:
+					return fail("core", nil)
+				case switched:
+					gate, connections, failover = metricsGate{}, connectionsCursor{}, failoverCursor{}
+					reply.Error, reply.Switched = "", true
+				}
+				if stopped {
+					// As at the start; a refused switch had its pass cut short. The deferred stop cancels it.
+					moveCtx, cancelMove := context.WithCancel(context.Background())
+					tunnelCtx, cancelTunnel = moveCtx, cancelMove
+					startMove(nil)
+				}
+				if writeFrame(pipe, reply) != nil {
+					return 1, true, true
+				}
+				// The new core's first status follows the reply.
+				ticker.Reset(time.Second)
 				continue
 			}
 			if command.Action != "stop" {
