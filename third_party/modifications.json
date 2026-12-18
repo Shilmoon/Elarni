@@ -799,8 +799,10 @@
         "Vendor/libXray/xray/rule_sets_test.go",
         "Vendor/libXray/xray/sniffed_name_test.go",
         "Vendor/libXray/xray/switch.go",
-        "Vendor/libXray/xray/switch_linux_test.go",
         "Vendor/libXray/xray/switch_test.go",
+        "Vendor/libXray/xray/switch_tun_linux_test.go",
+        "Vendor/libXray/xray/switch_tun_test.go",
+        "Vendor/libXray/xray/switch_tun_windows_test.go",
         "Vendor/libXray/xray/xdns_limits_test.go",
         "Vendor/libXray/xray/xray.go",
         "Vendor/libXray/xray/xray_test.go"

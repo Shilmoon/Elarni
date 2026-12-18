@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,10 +26,17 @@ func TestHoldInterruptsTheReadsOfALinuxTun(t *testing.T) {
 			}
 			defer unix.Close(fds[1])
 			device := &LinuxTun{fdTun: newFdTun(fds[0], vnet), options: &Config{}}
+			// The tun is full before the stack reads it: each packet that goes in after that is one the stack read.
+			packet := make([]byte, vnet+40)
+			for {
+				if _, err := unix.Write(fds[1], packet); err != nil && err != unix.EINTR {
+					break
+				}
+			}
+			var taken atomic.Int32
 			stop := make(chan struct{})
 			defer close(stop)
 			go func() {
-				packet := make([]byte, vnet+40)
 				for {
 					select {
 					case <-stop:
@@ -37,6 +45,8 @@ func TestHoldInterruptsTheReadsOfALinuxTun(t *testing.T) {
 					}
 					if _, err := unix.Write(fds[1], packet); err != nil {
 						runtime.Gosched()
+					} else {
+						taken.Add(1)
 					}
 				}
 			}()
@@ -47,6 +57,11 @@ func TestHoldInterruptsTheReadsOfALinuxTun(t *testing.T) {
 			s := made.(*stack)
 			if err := s.Start(); err != nil {
 				t.Fatal(err)
+			}
+			for deadline := time.Now().Add(5 * time.Second); taken.Load() < 1000; time.Sleep(time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("the stack read ", taken.Load(), " packets")
+				}
 			}
 			s.Close()
 			if err := device.interruptReads(); err != nil {

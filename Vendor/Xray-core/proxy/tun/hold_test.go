@@ -264,3 +264,35 @@ func TestHoldBreaksOnAReaderThatDoesNotEnd(t *testing.T) {
 	}
 	ends(t, old.stack.(*stack).readEnded, 5*time.Second, "after End closed the device")
 }
+
+// A core that stopped writes nothing into the device the next core reads: a reply it still had on its way, as the
+// answer to a DNS question of an app, would reach the app with what the server before this one said.
+func TestAStoppedCoreWritesNothingToTheHeldDevice(t *testing.T) {
+	dev := newHeldDevice()
+	var written atomic.Int32
+	dev.out = func([]byte) { written.Add(1) }
+	old, _ := newHeldHandler(t, heldConfig())
+	runOver(t, old, dev)
+	server, app := xnet.UDPDestination(xnet.ParseAddress("192.0.2.1"), 53), xnet.UDPDestination(xnet.ParseAddress("10.0.0.1"), 5000)
+	reply := func(h *Handler) error { return h.stack.(*stack).writeUDP([]byte("answer"), server, app) }
+	if err := reply(old); err != nil || written.Load() != 1 {
+		t.Fatal("the running core's reply: ", err, ", packets written: ", written.Load())
+	}
+	hold := HoldDevice()
+	t.Cleanup(func() { _ = hold.End() })
+	_ = old.Close()
+	next, _ := newHeldHandler(t, heldConfig())
+	if err := next.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := hold.Resume(); err != nil {
+		t.Fatal(err)
+	}
+	if err := reply(old); err == nil || written.Load() != 1 {
+		t.Fatal("the stopped core's late reply: ", err, ", packets written: ", written.Load())
+	}
+	if err := reply(next); err != nil || written.Load() != 2 {
+		t.Fatal("the next core's reply: ", err, ", packets written: ", written.Load())
+	}
+	_ = next.Close()
+}

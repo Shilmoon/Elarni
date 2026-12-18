@@ -87,3 +87,45 @@ func TestQUICNamesOutliveASwitchOfTheCore(t *testing.T) {
 		}
 	}
 }
+
+// The new core's listeners serve before it takes over the names, so it may know some already. Every name of the
+// old core is kept all the same, with a new lifetime, also when its table is full: what the new core learnt of
+// the same sockets is newer and stays, its other names only while there is room.
+func TestAFullTableOfQUICNamesIsHandedOverWhole(t *testing.T) {
+	target := net.UDPDestination(net.ParseAddress("203.0.113.10"), 443)
+	source := func(i int) net.Destination {
+		return net.UDPDestination(net.ParseAddress("172.19.0.1"), net.Port(10000+i))
+	}
+	var before, after, roomy, empty DefaultDispatcher
+	for i := range quicNameLimit {
+		before.quic.remember(source(i), target, "video.test")
+	}
+	before.quic.names[quicNameKey{source(0), target}] = quicName{"video.test", time.Now().Add(-time.Second)}
+	after.quic.remember(source(quicNameLimit), target, "other.test")
+	after.quic.remember(source(1), target, "newer.test")
+	after.TakeQUICNames(&before)
+	if n := len(after.quic.names); n != quicNameLimit {
+		t.Fatal("the new core knows ", n, " names")
+	}
+	for i := range quicNameLimit {
+		want := "video.test"
+		if i == 1 {
+			want = "newer.test"
+		}
+		if name := after.quic.names[quicNameKey{source(i), target}]; name.domain != want || time.Until(name.expires) < quicNameLifetime-time.Minute {
+			t.Fatalf("connection %d is known as %q for %v", i, name.domain, time.Until(name.expires))
+		}
+	}
+
+	roomy.quic.remember(source(quicNameLimit), target, "other.test")
+	roomy.TakeQUICNames(&after)
+	roomy.TakeQUICNames(&empty)
+	if n := len(roomy.quic.names); n != quicNameLimit || roomy.quic.recall(source(1), target) != "newer.test" {
+		t.Fatal("a full table took over left ", n, " names")
+	}
+	empty.quic.remember(source(quicNameLimit), target, "other.test")
+	empty.TakeQUICNames(&DefaultDispatcher{})
+	if empty.quic.recall(source(quicNameLimit), target) != "other.test" {
+		t.Fatal("a name of the new core was lost where there is room")
+	}
+}

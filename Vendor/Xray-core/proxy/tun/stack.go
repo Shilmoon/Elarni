@@ -581,6 +581,13 @@ func (s *stack) sendUDP(payload []byte, src, dst netip.AddrPort) error {
 // write completes the IP header of a packet that is in two parts and writes it to the tun, in fragments if it is
 // larger than the MTU. A segment of a connection never is, and is not written by this
 func (s *stack) write(header, payload []byte) error {
+	// Elarni: a closed stack writes no more. Closing the tun ended that by itself, but a hold keeps the tun open
+	// for the next core (hold.go), and a reply the stopped core still had on its way reached the app through it
+	select {
+	case <-s.closing:
+		return os.ErrClosed
+	default:
+	}
 	size, last := ipv6HeaderSize, 39
 	if header[0]>>4 == 4 {
 		size, last = ipv4HeaderSize, 19

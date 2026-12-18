@@ -92,15 +92,21 @@ func (d *DefaultDispatcher) TakeQUICNames(previous *DefaultDispatcher) {
 	previous.quic.Lock()
 	names := maps.Clone(previous.quic.names)
 	previous.quic.Unlock()
+	if names == nil {
+		names = make(map[quicNameKey]quicName)
+	}
 	expires := time.Now().Add(quicNameLifetime)
+	for key, name := range names {
+		names[key] = quicName{name.domain, expires}
+	}
 	d.quic.Lock()
 	defer d.quic.Unlock()
-	if d.quic.names == nil {
-		d.quic.names = make(map[quicNameKey]quicName, len(names))
-	}
-	for key, name := range names {
-		if _, known := d.quic.names[key]; !known && len(d.quic.names) < quicNameLimit {
-			d.quic.names[key] = quicName{name.domain, expires}
+	// What d learnt since it started is newer for the same sockets; its other names stay while there is room, as
+	// its listeners serve before this runs and the names of previous are the ones that must not be lost.
+	for key, name := range d.quic.names {
+		if _, known := names[key]; known || len(names) < quicNameLimit {
+			names[key] = name
 		}
 	}
+	d.quic.names = names
 }

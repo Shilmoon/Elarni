@@ -1,4 +1,4 @@
-//go:build linux && !android
+//go:build (linux && !android) || windows
 
 package xray
 
@@ -6,8 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,13 +16,14 @@ import (
 	"github.com/xtls/xray-core/features/routing"
 )
 
-// The running core's tun outlives a switch: it keeps its addresses and routes, and the new core reads what the
-// system sends into it; a refused switch leaves the old core reading it. A switch whose new core does not start
-// closes it, whether that core failed before its tun inbound took the device or after; the next start makes it
-// again. It needs root, to make a tun; run it in a network namespace of its own, as a container is.
+// The running core's tun outlives a switch: it keeps its addresses and routes at every moment of it, and the new
+// core reads what the system sends into it; a refused switch leaves the old core reading it. A switch whose new
+// core does not start closes it, whether that core failed before its tun inbound took the device or after; the
+// next start makes it again. It makes a real tun, a Wintun session on Windows: on Linux it needs root and a
+// network namespace of its own, as a container is, on Windows an elevated process with wintun.dll beside it.
 func TestSwitchKeepsTheTun(t *testing.T) {
-	if os.Geteuid() != 0 {
-		t.Skip("making a tun needs root")
+	if !mayMakeTun() {
+		t.Skip("making a tun needs root, or an elevated process on Windows")
 	}
 	taken, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -41,6 +42,19 @@ func TestSwitchKeepsTheTun(t *testing.T) {
 			return iface.Index
 		}
 		return 0
+	}
+	addressed := func() bool {
+		iface, err := net.InterfaceByName(device)
+		if err != nil {
+			return false
+		}
+		addresses, _ := iface.Addrs()
+		for _, address := range addresses {
+			if strings.HasPrefix(address.String(), "10.255.0.1/") {
+				return true
+			}
+		}
+		return false
 	}
 	// reads tells whether the running core routes what the system sends to address through the tun
 	reads := func(address string) {
@@ -73,11 +87,31 @@ func TestSwitchKeepsTheTun(t *testing.T) {
 		t.Fatal("a configuration that does not load: ", err)
 	}
 	reads("198.51.100.2")
-	if err := SwitchXrayFromJSON(running, nil); err != nil {
+	// a tun that is closed and made again is without its address meanwhile, and then nothing is routed into it
+	var bare atomic.Bool
+	switched := make(chan struct{})
+	watched := make(chan struct{})
+	go func() {
+		defer close(watched)
+		for {
+			if !addressed() {
+				bare.Store(true)
+			}
+			select {
+			case <-switched:
+				return
+			default:
+			}
+		}
+	}()
+	err = SwitchXrayFromJSON(running, nil)
+	close(switched)
+	<-watched
+	if err != nil {
 		t.Fatal(err)
 	}
-	if index() != made {
-		t.Fatal("the switch made the tun anew")
+	if index() != made || bare.Load() {
+		t.Fatal("the switch made the tun anew, or it was without its address meanwhile: ", bare.Load())
 	}
 	reads("198.51.100.3")
 
@@ -92,7 +126,8 @@ func TestSwitchKeepsTheTun(t *testing.T) {
 		if runningCore() != (*core.Instance)(nil) {
 			t.Fatal(name, ": a core runs")
 		}
-		for deadline := time.Now().Add(5 * time.Second); index() != 0; time.Sleep(10 * time.Millisecond) {
+		// Linux removes the device; Windows keeps the adapter for the next start, without session or address
+		for deadline := time.Now().Add(5 * time.Second); addressed() || tunIsRemoved && index() != 0; time.Sleep(10 * time.Millisecond) {
 			if time.Now().After(deadline) {
 				t.Fatal(name, ": the tun is still there")
 			}
