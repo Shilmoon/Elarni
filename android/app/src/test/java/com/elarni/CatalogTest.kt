@@ -747,4 +747,66 @@ class CatalogTest {
         assertTrue(ev.getBoolean("ambiguous"))
         assertEquals("1".repeat(64), ev.getString("identityDigest"))
     }
+
+    @Test fun v1BackupExcludesUnconfirmedSubscriptionsInOrderAndFailsWhenNothingRemains() {
+        val bridge = CatalogBackupContractTest.fakeBackupBridge()
+        fun unconfirmedSource(id: String, name: String, status: String) =
+            backupSource(id, name, listOf(backupNode("$id-1", "$id.example")), "https://$id.example/sub", hideURL = false)
+                .put("status", status)
+
+        val local = backupSource("local", "My servers", listOf(backupNode("local-1", "local.example")), hideURL = false)
+        val needsApproval = unconfirmedSource("review", "Needs review", "needsApproval")
+        val forbidden = backupSource("forbidden", "No backups", listOf(backupNode("forbidden-1", "forbidden.example")), "https://forbidden.example/sub", hideURL = true)
+        val pending = unconfirmedSource("pending", "Pending import", "pending")
+
+        val mixed = backupCatalog(
+            selected = "review-1",
+            sources = listOf(local, needsApproval, forbidden, pending),
+            routes = listOf(
+                backupRoute("route-local"),
+                backupRoute("route-review", "review"),
+                backupRoute("route-pending", "pending"),
+            ),
+            assignments = obj("local" to "route-local", "review" to "route-review", "pending" to "route-pending"),
+        )
+        val (document, excluded) = mixed.backup(bridge)
+        assertEquals(listOf("local"), document.objects("subscriptions").map { it.getString("id") })
+        assertEquals(listOf("route-local"), document.objects("routes").map { it.getString("id") })
+        assertTrue("Selection on unconfirmed source must be cleared", document.string("selectedNodeId").isEmpty())
+        assertEquals(
+            listOf("Needs review" to "unconfirmed", "No backups" to "sharing_disabled", "Pending import" to "unconfirmed"),
+            excluded.map { it.getString("name") to it.getString("reason") },
+        )
+        val text = document.toString()
+        for (secret in listOf("review.example", "pending.example", "forbidden.example", "route-review", "route-pending")) {
+            assertFalse("Must not leak $secret", text.contains(secret))
+        }
+
+        // Only unconfirmed source present (even with hideURL == false) -> throws AppFailure("unconfirmed").
+        assertEquals("unconfirmed", assertThrows(AppFailure::class.java) {
+            backupCatalog("review-1", listOf(needsApproval), listOf(backupRoute("route-review", "review"))).backup(bridge)
+        }.code)
+        assertEquals("unconfirmed", assertThrows(AppFailure::class.java) {
+            backupCatalog("pending-1", listOf(pending)).backup(bridge)
+        }.code)
+
+        // Ordering of first refusal when nothing remains: unconfirmed before forbidden -> "unconfirmed"; forbidden before unconfirmed -> "sharing_disabled".
+        assertEquals("unconfirmed", assertThrows(AppFailure::class.java) {
+            backupCatalog(null, listOf(needsApproval, forbidden)).backup(bridge)
+        }.code)
+        assertEquals("sharing_disabled", assertThrows(AppFailure::class.java) {
+            backupCatalog(null, listOf(forbidden, needsApproval)).backup(bridge)
+        }.code)
+
+        // Unconfirmed source alongside an eligible local route still backs up the local route and reports "unconfirmed".
+        val (localOnlyDoc, localOnlyExcluded) = backupCatalog(
+            null,
+            listOf(needsApproval),
+            listOf(backupRoute("route-local")),
+            obj("review" to "route-local"),
+        ).backup(bridge)
+        assertEquals(0, localOnlyDoc.objects("subscriptions").size)
+        assertEquals(listOf("route-local"), localOnlyDoc.objects("routes").map { it.getString("id") })
+        assertEquals(listOf("Needs review" to "unconfirmed"), localOnlyExcluded.map { it.getString("name") to it.getString("reason") })
+    }
 }

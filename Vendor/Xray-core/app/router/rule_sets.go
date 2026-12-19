@@ -117,7 +117,8 @@ type selection struct {
 	balancer    string
 	member      string
 	// Of a check alone (PinTo): the DNS of its rule set as it answers for a server that stands by.
-	standby dns.Client
+	standby     dns.Client
+	explicitPin bool
 
 	// Immutable rule slice and non-policy balancer overrides captured when this snapshot was built.
 	// hasRules distinguishes an explicitly captured empty rule set from an unset slice.
@@ -712,6 +713,21 @@ func (r *Router) recordGroupGenerationsLocked(policies map[string]policyChoice) 
 	}
 }
 
+func (r *Router) resolvePolicyMemberStateLocked(prev *selection, btag, member, blockTag string) (avail bool, inc, gen uint64) {
+	avail, inc = r.policyMemberState(member)
+	gen = r.lastGroupGen[btag] + 1
+	if prev != nil {
+		if old, existed := prev.policies[btag]; existed {
+			if old.member == member && old.available == avail && old.incarnation == inc && old.blockTag == blockTag {
+				gen = old.generation
+			} else {
+				gen = max(old.generation, r.lastGroupGen[btag]) + 1
+			}
+		}
+	}
+	return avail, inc, gen
+}
+
 func (r *Router) buildPolicyStateLocked(st *routerState, config PolicyConfig, balancers []map[string]*Balancer) (map[string]policyChoice, map[string]string, error) {
 	if r.script != nil {
 		return nil, nil, errors.New("a routing script routes by itself: it has no policy groups")
@@ -762,17 +778,7 @@ func (r *Router) buildPolicyStateLocked(st *routerState, config PolicyConfig, ba
 				return nil, nil, errors.New("initial member ", group.Member, " is not declared in policy group ", group.Balancer)
 			}
 		}
-		avail, inc := r.policyMemberState(group.Member)
-		gen := r.lastGroupGen[group.Balancer] + 1
-		if prev != nil {
-			if old, existed := prev.policies[group.Balancer]; existed {
-				if old.member == group.Member && old.available == avail && old.incarnation == inc && old.blockTag == blockTag {
-					gen = old.generation
-				} else {
-					gen = max(old.generation, r.lastGroupGen[group.Balancer]) + 1
-				}
-			}
-		}
+		avail, inc, gen := r.resolvePolicyMemberStateLocked(prev, group.Balancer, group.Member, blockTag)
 		policies[group.Balancer] = policyChoice{
 			balancer: group.Balancer, member: group.Member, blockTag: blockTag,
 			generation: gen, available: avail, incarnation: inc, members: members,
@@ -1073,6 +1079,15 @@ func (r *Router) ReloadRuleSets(base *Config, sets map[string]*Config) error {
 // ReloadRuleSetsWithPolicy atomically reloads base, every installed rule set in sets, and
 // (when policy is non-nil) the installed policy configuration. On any error, nothing is changed.
 func (r *Router) ReloadRuleSetsWithPolicy(base *Config, sets map[string]*Config, policy *PolicyConfig) error {
+	return r.ReloadPublishingWithPolicy(base, sets, policy, nil)
+}
+
+// ReloadPublishingWithPolicy atomically reloads base, every installed rule set in sets, and
+// (when policy is non-nil) the installed policy configuration, running publish once all rules
+// and policy invariants are validated and none is in use yet. It toggles r.publication around
+// publish and state commit and re-guards ownProxies against the post-publish outbounds, matching
+// ReloadPublishing. On any error, publish does not run and nothing is changed.
+func (r *Router) ReloadPublishingWithPolicy(base *Config, sets map[string]*Config, policy *PolicyConfig, publish func()) error {
 	if base == nil {
 		return errors.New("reload requires a base router configuration")
 	}
@@ -1082,9 +1097,21 @@ func (r *Router) ReloadRuleSetsWithPolicy(base *Config, sets map[string]*Config,
 		notifyPolicyDNSRetire(retirers, notices)
 	}()
 	r.mu.Lock()
+	defer r.mu.Unlock()
+	if publish != nil {
+		apply := publish
+		publish = func() {
+			r.publication.Add(1)
+			apply()
+		}
+		defer func() {
+			if r.publication.Load()&1 != 0 {
+				r.publication.Add(1)
+			}
+		}()
+	}
 	var err error
-	notices, retirers, err = r.reloadRuleSets(base, sets, policy, nil)
-	r.mu.Unlock()
+	notices, retirers, err = r.reloadRuleSets(base, sets, policy, publish)
 	return err
 }
 
@@ -1172,6 +1199,12 @@ func (r *Router) reloadRuleSets(base *Config, sets map[string]*Config, policy *P
 		lists = append(lists, built.rules)
 	}
 	r.published(publish, lists...)
+	if policy != nil && publish != nil {
+		for btag, choice := range newPolicies {
+			choice.available, choice.incarnation, choice.generation = r.resolvePolicyMemberStateLocked(prev.current, btag, choice.member, choice.blockTag)
+			newPolicies[btag] = choice
+		}
+	}
 	var newOwnRules []*Rule
 	var newSetRules map[string][]*Rule
 	if len(r.sets) > 0 {
@@ -1233,6 +1266,7 @@ func (r *Router) PinTo(ctx context.Context, balancer, member, set string) (conte
 	}
 	global := &selection{set: target, balancer: balancer, member: member}
 	chosen := makeSelection(target, st.rulesOf(target), balancers, global, st.current, st.routeGen)
+	chosen.explicitPin = true
 	r.mu.Unlock()
 	_, _, client := r.content(st, chosen, false)
 	if standby, ok := client.(dns.StandbyClient); ok {

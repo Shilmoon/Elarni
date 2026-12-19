@@ -465,6 +465,20 @@ func ActivePolicySession() *PolicySession {
 	return corePolicy
 }
 
+func configDigestHex(configJSON string) string {
+	sum := sha256.Sum256([]byte(configJSON))
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *PolicySession) withConfigDigest(digest string) *PolicySession {
+	if s == nil {
+		return nil
+	}
+	next := *s
+	next.manifest.ConfigDigest = digest
+	return &next
+}
+
 func (s *PolicySession) SessionID() string {
 	if s == nil {
 		return ""
@@ -1433,8 +1447,7 @@ func ValidatePolicyManifestConfig(configJSON string, manifest *PolicyManifest) e
 }
 
 func validatePolicyGraph(configJSON string, graph *compiledPolicyGraph, manifest *PolicyManifest) error {
-	sum := sha256.Sum256([]byte(configJSON))
-	actual := hex.EncodeToString(sum[:])
+	actual := configDigestHex(configJSON)
 	if subtle.ConstantTimeCompare([]byte(manifest.ConfigDigest), []byte(actual)) != 1 {
 		return fmt.Errorf("%w: configDigest does not match configJSON", ErrPolicyInvalid)
 	}
@@ -2124,9 +2137,20 @@ func policyManifestsEqual(a, b *PolicyManifest) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
+	if subtle.ConstantTimeCompare([]byte(a.ConfigDigest), []byte(b.ConfigDigest)) != 1 {
+		return false
+	}
+	return policyManifestsEqualIgnoringConfigDigest(a, b)
+}
+
+// policyManifestsEqualIgnoringConfigDigest reports whether a and b describe the exact same
+// PolicyManifest aside from ConfigDigest (used for equal-revision failover outbound restores).
+func policyManifestsEqualIgnoringConfigDigest(a, b *PolicyManifest) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
 	if a.Version != b.Version ||
 		a.Revision != b.Revision ||
-		subtle.ConstantTimeCompare([]byte(a.ConfigDigest), []byte(b.ConfigDigest)) != 1 ||
 		a.BlockTag != b.BlockTag ||
 		a.RequiresDefaultProxy != b.RequiresDefaultProxy ||
 		!slices.Equal(a.RequiredRuleSets, b.RequiredRuleSets) ||

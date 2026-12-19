@@ -5468,3 +5468,153 @@ fn pr21_tcp_dns_validation_and_http_v2_ffi_conflict() {
     assert_eq!(st, ELARNI_STATUS_COMPILE_ERROR);
     assert_eq!(rep.unwrap()["code"], "policy_dns_conflict");
 }
+
+#[test]
+fn reserve_failover_endpoints_and_mismatched_balancer_readiness() {
+    let handle = FfiHandle::new();
+    let vless = |tag: &str, host: &str, id: &str| {
+        json!({
+            "tag": tag,
+            "protocol": "vless",
+            "settings": {
+                "vnext": [{
+                    "address": host,
+                    "port": 443,
+                    "users": [{"id": id, "encryption": "none"}]
+                }]
+            }
+        })
+    };
+
+    // (a) same_routes reserve failover config (no elarniRuleSets): FailoverInput::Reserve must
+    // classify the reserve member as `recovery` in both `profileEndpoints` and `prepareConfig`.
+    let same_routes_cfg = json!({
+        "outbounds": [
+            vless("primary-srv", "primary.res.test", "00000000-0000-4000-8000-000000000101"),
+            vless("reserve-srv", "reserve.res.test", "00000000-0000-4000-8000-000000000102"),
+            {"tag": "direct", "protocol": "freedom", "settings": {}}
+        ],
+        "routing": {
+            "domainStrategy": "AsIs",
+            "balancers": [
+                {"tag": "elarni-failover", "selector": ["elarni-exact:primary-srv"]}
+            ],
+            "rules": [
+                {"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"}
+            ]
+        }
+    });
+    let reserve_input = json!({
+        "balancer": "elarni-failover",
+        "members": ["primary-srv", "reserve-srv"]
+    });
+
+    let (ep_st, ep_rep) = handle.request(
+        json!({
+            "schemaVersion": 1,
+            "operation": "profileEndpoints",
+            "payload": {
+                "config": same_routes_cfg,
+                "failover": reserve_input
+            }
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(ep_st, ELARNI_STATUS_OK, "{ep_rep:?}");
+    let endpoints = ep_rep.unwrap()["endpoints"].as_array().unwrap().clone();
+    let kind_for = |tag: &str| {
+        endpoints
+            .iter()
+            .find(|ep| ep["outboundTag"] == tag)
+            .and_then(|ep| ep["ownerKind"].as_str())
+            .unwrap_or("")
+            .to_owned()
+    };
+    assert_eq!(kind_for("primary-srv"), "defaultPrimary");
+    assert_eq!(kind_for("reserve-srv"), "recovery");
+
+    let (prep_st, prep_rep) = handle.request(
+        json!({
+            "schemaVersion": 1,
+            "operation": "prepareConfig",
+            "payload": {
+                "config": same_routes_cfg,
+                "failover": reserve_input,
+                "resolved": {"reserve.res.test": "198.51.100.22"},
+                "unavailable": ["primary.res.test"],
+                "pin": true
+            }
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(prep_st, ELARNI_STATUS_OK, "{prep_rep:?}");
+    let prep_body = prep_rep.unwrap();
+    assert_eq!(prep_body["readiness"]["defaultReady"], true);
+    let reserve_outcome = prep_body["pathOutcomes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["outboundTag"] == "reserve-srv")
+        .expect("reserve-srv pathOutcome");
+    assert_eq!(reserve_outcome["ownerKind"], "recovery");
+
+    // (b) Mismatched reserve balancer tag MUST NOT report defaultReady: true even when another
+    // failover balancer in `elarniRuleSets` has a surviving backup.
+    let rule_set_cfg = json!({
+        "outbounds": [
+            vless("primary-srv", "primary.res.test", "00000000-0000-4000-8000-000000000101"),
+            vless("reserve-srv", "reserve.res.test", "00000000-0000-4000-8000-000000000102"),
+            {"tag": "direct", "protocol": "freedom", "settings": {}}
+        ],
+        "routing": {
+            "domainStrategy": "AsIs",
+            "balancers": [
+                {"tag": "elarni-failover", "selector": ["elarni-exact:primary-srv"]}
+            ],
+            "rules": [
+                {"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"}
+            ]
+        },
+        "elarniRuleSets": {
+            "sets": [{
+                "name": "set-reserve",
+                "members": ["reserve-srv"],
+                "routing": {
+                    "domainStrategy": "AsIs",
+                    "balancers": [
+                        {"tag": "elarni-failover", "selector": ["elarni-exact:reserve-srv"]}
+                    ],
+                    "rules": [
+                        {"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"}
+                    ]
+                }
+            }]
+        }
+    });
+    let mismatched_reserve = json!({
+        "balancer": "wrong-failover-balancer",
+        "members": ["primary-srv", "reserve-srv"]
+    });
+    let (bad_st, bad_rep) = handle.request(
+        json!({
+            "schemaVersion": 1,
+            "operation": "prepareConfig",
+            "payload": {
+                "config": rule_set_cfg,
+                "failover": mismatched_reserve,
+                "resolved": {"reserve.res.test": "198.51.100.22"},
+                "unavailable": ["primary.res.test"],
+                "pin": true
+            }
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(
+        bad_st, ELARNI_STATUS_COMPILE_ERROR,
+        "mismatched reserve balancer must not mark default_ready=true: {bad_rep:?}"
+    );
+    assert_eq!(bad_rep.unwrap()["readiness"]["defaultReady"], false);
+}

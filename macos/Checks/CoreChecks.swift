@@ -811,6 +811,108 @@ struct CoreChecks {
           _ = try TunnelPlanEnvelope(payload: badMacData, digest: Data(SHA256.hash(data: badMacData))).validatedPlan(budget: .desktop)
         }
       }
+      // v2 TunnelPlan with failover.reserve + failover.members + wave-2026-12-16 settings fields
+      // validates cleanly, while an unknown key inside failover rejects with unknownField.
+      do {
+        let memberDigest = String(repeating: "c", count: 64)
+        let memberAssets = String(repeating: "d", count: 64)
+        let reserveFailover = TunnelFailover(
+          servers: ["subscription.s1.node.standby", "subscription.s1.node.reserve"],
+          targets: ["https://www.gstatic.com/generate_204"],
+          members: [
+            TunnelFailover.Member(
+              routingRevision: "route-model-\(memberDigest).json",
+              routingDigest: memberDigest,
+              assetRevision: memberAssets,
+              preferredIP: "ipv4",
+              sameGeofiles: true,
+              routingVersion: 2
+            ),
+            TunnelFailover.Member(
+              routingRevision: nil,
+              routingDigest: nil,
+              assetRevision: nil,
+              preferredIP: "automatic",
+              sameGeofiles: true,
+              routingVersion: 1
+            ),
+          ],
+          reserve: ["subscription.s1.node.reserve"]
+        )
+        let reserveCatDigest = try TunnelPolicyRouting.canonicalCatalogDigest(
+          revision: 8,
+          primarySecretRef: "fixture.auth",
+          primaryRoutingDigest: digestHex,
+          failover: reserveFailover,
+          servers: [policyServer],
+          groups: [policyGroup]
+        )
+        var settingsWithWave = TunnelRuntimeSettings.defaults
+        settingsWithWave.profileDNSMode = "custom"
+        settingsWithWave.customDNS = #"{"servers":["1.1.1.1"]}"#
+        settingsWithWave.tlsFingerprint = "chrome"
+        settingsWithWave.inboundAuthEnabled = true
+        settingsWithWave.inboundCredentialRef = "inbound.main"
+        let reserveV2Plan = TunnelPlan(
+          schemaVersion: 2,
+          secretRef: "fixture.auth",
+          socksPort: 10890,
+          mtu: 1500,
+          dnsServers: ["198.18.0.1"],
+          controlledRoutes: [],
+          staticHosts: [:],
+          outboundFormat: .xrayProfile,
+          fallbackAction: .proxy,
+          routingRevision: "route-model-\(digestHex).json",
+          routingDigest: digestHex,
+          assetRevision: nil,
+          backend: .nativeTun2Proxy,
+          settings: settingsWithWave,
+          failover: reserveFailover,
+          policy: TunnelPolicyRouting(
+            version: 1,
+            revision: 8,
+            catalogDigest: reserveCatDigest,
+            servers: [policyServer],
+            groups: [policyGroup]
+          )
+        )
+        let reserveBytes = try JSONEncoder().encode(reserveV2Plan)
+        let validatedIOS = try TunnelPlanEnvelope(payload: reserveBytes, digest: Data(SHA256.hash(data: reserveBytes)))
+          .validatedPlan(budget: .ios)
+        try expect(validatedIOS.failover?.reserve == ["subscription.s1.node.reserve"]
+                   && validatedIOS.failover?.members?.count == 2
+                   && validatedIOS.runtimeSettings.profileDNSMode == "custom"
+                   && validatedIOS.runtimeSettings.customDNS == #"{"servers":["1.1.1.1"]}"#
+                   && validatedIOS.runtimeSettings.tlsFingerprint == "chrome"
+                   && validatedIOS.runtimeSettings.inboundCredentialRef == "inbound.main",
+                   "v2 plan with failover.reserve and wave-2026-12-16 fields failed iOS validation")
+        var desktopObj = try JSONSerialization.jsonObject(with: reserveBytes) as! [String: Any]
+        var desktopSettings = desktopObj["settings"] as! [String: Any]
+        desktopSettings["disconnectOnSleep"] = true
+        desktopSettings["enforceRoutes"] = true
+        desktopSettings["includeAllNetworks"] = false
+        desktopSettings["onDemandEnabled"] = true
+        desktopSettings["socksPort"] = 10890
+        desktopObj["settings"] = desktopSettings
+        let desktopData = try JSONSerialization.data(withJSONObject: desktopObj, options: [.sortedKeys])
+        let validatedDesktop = try TunnelPlanEnvelope(payload: desktopData, digest: Data(SHA256.hash(data: desktopData)))
+          .validatedPlan(budget: .desktop)
+        try expect(validatedDesktop.failover?.reserve == ["subscription.s1.node.reserve"],
+                   "v2 plan with failover.reserve and desktop manager settings failed desktop validation")
+        var badFailoverObj = try JSONSerialization.jsonObject(with: reserveBytes) as! [String: Any]
+        var badFailover = badFailoverObj["failover"] as! [String: Any]
+        badFailover["unexpected"] = "nope"
+        badFailoverObj["failover"] = badFailover
+        let badFailoverData = try JSONSerialization.data(withJSONObject: badFailoverObj, options: [.sortedKeys])
+        do {
+          _ = try TunnelPlanEnvelope(payload: badFailoverData, digest: Data(SHA256.hash(data: badFailoverData)))
+            .validatedPlan(budget: .ios)
+          throw Failure(message: "unknown key inside failover was unexpectedly accepted")
+        } catch TunnelPlanError.unknownField(let key) {
+          try expect(key == "unexpected", "expected unknownField(\"unexpected\"), got \(key)")
+        }
+      }
       // Tampered digest, unknown schema, unknown top-level / nested fields, and inline secrets all reject.
       try rejects { _ = try TunnelPlanEnvelope(payload: v2Bytes, digest: Data(repeating: 0, count: 32)).validatedPlan(budget: .ios) }
       for badSchema: Any in [0, 3, "2", true] {
@@ -2467,6 +2569,74 @@ struct CoreChecks {
         "a partial restore hid a change to an existing endpoint")
       try expect(whole.failover?.missing == [] && whole.routeExclusions(includeAllNetworks: false) == [entry] &&
         whole.addresses == [entry, primary, reserve].sorted(), "the plan's own server came back: \(whole.routeExclusions(includeAllNetworks: false))")
+      // PreparedXray.restoring rebinds policyManifest.configDigest to SHA256(config), drops restored paths
+      // from retryableOptionalPaths, updates pathOutcomes/preparationDigest, and samePolicyManifestIgnoringConfigDigest
+      // ignores only configDigest.
+      let manifestBefore = try JSONSerialization.data(withJSONObject: [
+        "version": 1, "revision": 12, "blockTag": "elarni-policy-block",
+        "configDigest": String(repeating: "1", count: 64),
+        "owners": [["tag": "elarni-policy-g0-m0", "group": 0, "member": 0]],
+      ], options: [.sortedKeys])
+      let manifestCandidate = try JSONSerialization.data(withJSONObject: [
+        "version": 1, "revision": 12, "blockTag": "elarni-policy-block",
+        "configDigest": String(repeating: "2", count: 64),
+        "owners": [["tag": "elarni-policy-g0-m0", "group": 0, "member": 0]],
+      ], options: [.sortedKeys])
+      let manifestDifferentRev = try JSONSerialization.data(withJSONObject: [
+        "version": 1, "revision": 13, "blockTag": "elarni-policy-block",
+        "configDigest": String(repeating: "2", count: 64),
+        "owners": [["tag": "elarni-policy-g0-m0", "group": 0, "member": 0]],
+      ], options: [.sortedKeys])
+      try expect(PreparedXray.samePolicyManifestIgnoringConfigDigest(manifestBefore, manifestCandidate),
+        "samePolicyManifestIgnoringConfigDigest must ignore configDigest")
+      try expect(!PreparedXray.samePolicyManifestIgnoringConfigDigest(manifestBefore, manifestDifferentRev),
+        "samePolicyManifestIgnoringConfigDigest must reject revision change")
+      try expect(!PreparedXray.samePolicyManifestIgnoringConfigDigest(manifestBefore, nil),
+        "samePolicyManifestIgnoringConfigDigest must reject nil vs non-nil")
+      let missingPath = "/outbounds/1/settings/vnext/0/address"
+      let optionalPolicyPath = "/outbounds/3/settings/vnext/0/address"
+      let outcomeMissingFailed = EndpointPreparationOutcome(
+        addressPath: missingPath, outboundTag: "elarni-failover-1", host: "standby.example.invalid", port: 443,
+        physical: true, ownerKind: "recovery", groupSlots: [], memberSlots: [], status: "failed",
+        reason: "resolutionFailed", resolvedAddress: nil, pinned: false, domainStrategy: "UseIPv4", staticAddresses: nil
+      )
+      let outcomeMissingReady = EndpointPreparationOutcome(
+        addressPath: missingPath, outboundTag: "elarni-failover-1", host: "standby.example.invalid", port: 443,
+        physical: true, ownerKind: "recovery", groupSlots: [], memberSlots: [], status: "prepared",
+        reason: nil, resolvedAddress: primary, pinned: false, domainStrategy: "UseIPv4", staticAddresses: nil
+      )
+      let outcomePolicyFailed = EndpointPreparationOutcome(
+        addressPath: optionalPolicyPath, outboundTag: "elarni-policy-fixed-a", host: "opt.example.invalid", port: 443,
+        physical: true, ownerKind: "policyFixed", groupSlots: [], memberSlots: [], status: "failed",
+        reason: "resolutionFailed", resolvedAddress: nil, pinned: false, domainStrategy: "UseIPv4", staticAddresses: nil
+      )
+      let restoredConfigJSON = "{\"outbounds\":[{\"tag\":\"proxy\"},{\"tag\":\"elarni-failover-1\"},{\"tag\":\"elarni-failover-2\"},{\"tag\":\"elarni-policy-fixed-a\"}]}"
+      let expectedRestoredDigest = SHA256.hash(data: Data(restoredConfigJSON.utf8)).map { String(format: "%02x", $0) }.joined()
+      let v2Running = PreparedXray(
+        config: "{}", addresses: [reserve], memoryLimitBytes: 0, failover: missing,
+        addressesByTag: ["elarni-failover-2": [reserve]], standbyTags: standby,
+        policyManifest: manifestBefore, preparationDigest: "dig-before",
+        pathOutcomes: [outcomeMissingFailed, outcomePolicyFailed],
+        retryableOptionalPaths: [missingPath, optionalPolicyPath]
+      )
+      let v2Next = PreparedXray(
+        config: restoredConfigJSON, addresses: [primary, reserve].sorted(), memoryLimitBytes: 0,
+        failover: missing?.restored(["elarni-failover-1"]),
+        addressesByTag: ["elarni-failover-1": [primary], "elarni-failover-2": [reserve]], standbyTags: standby,
+        policyManifest: manifestCandidate, preparationDigest: "dig-after",
+        pathOutcomes: [outcomeMissingReady, outcomePolicyFailed],
+        retryableOptionalPaths: [optionalPolicyPath]
+      )
+      let v2Restored = v2Running.restoring(["elarni-failover-1"], config: restoredConfigJSON, from: v2Next)
+      let restoredManifestObj = try JSONSerialization.jsonObject(with: v2Restored.policyManifest!) as! [String: Any]
+      try expect(restoredManifestObj["configDigest"] as? String == expectedRestoredDigest,
+        "PreparedXray.restoring did not rebind policyManifest.configDigest to SHA256(config)")
+      try expect(v2Restored.retryableOptionalPaths == [optionalPolicyPath],
+        "PreparedXray.restoring did not drop restored tag path from retryableOptionalPaths: \(v2Restored.retryableOptionalPaths)")
+      try expect(v2Restored.pathOutcomes == [outcomeMissingReady, outcomePolicyFailed],
+        "PreparedXray.restoring did not update pathOutcomes for restored tag")
+      try expect(v2Restored.preparationDigest == "dig-after",
+        "PreparedXray.restoring did not update preparationDigest when caught up: \(String(describing: v2Restored.preparationDigest))")
     }
     try await checkAsync("a switch takes its routes and rollback core after a monitor restore commits") {
       let lifecycle = ProviderLifecycleCoordinator(), runtime = ProviderLifecycleRuntime()

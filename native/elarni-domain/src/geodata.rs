@@ -1333,7 +1333,14 @@ fn walk(value: &Value, scope: u8, visit: &mut impl FnMut(&str, bool)) {
         Value::Array(items) => items.iter().for_each(|v| walk(v, scope, visit)),
         Value::Object(map) => map.iter().for_each(|(k, v)| {
             visit(k, scope == 4);
-            let skip = |r: &Value| matches!(r["action"].as_str(), Some("direct" | "block"));
+            let skip = |r: &Value| {
+                matches!(
+                    r["action"]
+                        .as_str()
+                        .or_else(|| r["target"]["kind"].as_str()),
+                    Some("direct" | "block")
+                )
+            };
             match (scope, k.as_str(), v) {
                 (0, "rules", Value::Array(rs)) => rs
                     .iter()

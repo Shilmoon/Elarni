@@ -279,6 +279,7 @@ extension _ProxyCatalog on DesktopProxy {
         : <String, List<InternetAddress>>{};
     final unresolvedPolicyPaths = <String>{};
     final staticUnavailable = <String>{};
+    final nonPolicyUnavailable = <String>{};
     final endpointMeta = <String, CatalogMap>{};
     final endpointNodeIds = <String, String?>{};
     // A start begins anew: only what this tunnel resolved may be given to its
@@ -312,14 +313,22 @@ extension _ProxyCatalog on DesktopProxy {
       endpointNodeIds[path] = ownerNodeId;
       if (failedMappings.contains(path)) {
         unavailable.add(path);
-        if (!policyEp) structural.add(server);
-        if (policyEp) unresolvedPolicyPaths.add(path);
+        if (!policyEp) {
+          structural.add(server);
+          nonPolicyUnavailable.add(path);
+        } else {
+          unresolvedPolicyPaths.add(path);
+        }
         return;
       }
       if (mappings[path]?['blocked'] == true) {
         unavailable.add(path);
-        if (!policyEp) structural.add(server);
-        if (policyEp) staticUnavailable.add(path);
+        if (!policyEp) {
+          structural.add(server);
+          nonPolicyUnavailable.add(path);
+        } else {
+          staticUnavailable.add(path);
+        }
         return;
       }
       // The endpoint as a whole, not only its host: its own address hints
@@ -355,18 +364,21 @@ extension _ProxyCatalog on DesktopProxy {
           rethrow;
         unavailable.add(path);
         final mapping = mappings[path];
-        if (!policyEp &&
-            (mapping?['blocked'] == true ||
-                (mapping?['addresses'] as List? ??
-                        endpoint['addresses'] as List? ??
-                        const [])
-                    .isNotEmpty ||
-                InternetAddress.tryParse(
-                      mapping?['alias'] as String? ?? endpoint['host']! as String,
-                    ) !=
-                    null))
-          structural.add(server);
-        if (policyEp) unresolvedPolicyPaths.add(path);
+        if (!policyEp) {
+          nonPolicyUnavailable.add(path);
+          if (mapping?['blocked'] == true ||
+              (mapping?['addresses'] as List? ??
+                      endpoint['addresses'] as List? ??
+                      const [])
+                  .isNotEmpty ||
+              InternetAddress.tryParse(
+                    mapping?['alias'] as String? ?? endpoint['host']! as String,
+                  ) !=
+                  null)
+            structural.add(server);
+        } else {
+          unresolvedPolicyPaths.add(path);
+        }
       }
     }
 
@@ -400,6 +412,7 @@ extension _ProxyCatalog on DesktopProxy {
           'configUtf8': raw,
           'policyManifest': compiledManifest,
           if (compiled.failover != null) 'failover': compiled.failover,
+          'allowRecoveryFallback': false,
           if (kept != null) 'preserveFailoverMembers': true,
         } else ...{
           'config': config,
@@ -533,6 +546,9 @@ extension _ProxyCatalog on DesktopProxy {
             },
             unresolvedPaths: unresolvedPolicyPaths,
             staticUnavailable: staticUnavailable,
+            nonPolicyUnavailable: nonPolicyUnavailable,
+            preserveFailover: kept != null,
+            whole: whole,
             endpointMeta: endpointMeta,
             endpointMappings: mappings,
             endpointNodeIds: endpointNodeIds,

@@ -255,6 +255,16 @@ internal sealed interface PresetsState {
     }
 }
 
+internal fun applyEditAsText(
+    encoded: String,
+    original: JSONObject?,
+    originalPolicy: JSONObject?,
+    action: PathAction,
+    sites: String,
+    networks: String,
+    domain: (String, JSONObject) -> JSONObject = Native::domain,
+): RoutingDraft = DnsEditorBoundary.decode(encoded, original, policy = originalPolicy, domain = domain).text(action, sites, networks)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable fun RoutingRulesEditor(
     catalog: Catalog,
@@ -627,7 +637,7 @@ internal sealed interface PresetsState {
                 OutlinedTextField(networks, { networks = it }, Modifier.fillMaxWidth().testTag("routing-text-networks"), label = { Text(tr(R.string.ip_addresses_and_networks)) },
                     supportingText = { Text(tr(R.string.ip_rules_hint)) }, minLines = 3, maxLines = 10, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false))
             } },
-            confirmButton = { TextButton({ update(DnsEditorBoundary.decode(encoded, original).text(action, sites, networks)); asText = null }, Modifier.testTag("routing-text-done")) { Text(tr(R.string.ok)) } },
+            confirmButton = { TextButton({ update(applyEditAsText(encoded, original, originalPolicy, action, sites, networks)); asText = null }, Modifier.testTag("routing-text-done")) { Text(tr(R.string.ok)) } },
             dismissButton = { TextButton({ asText = null }) { Text(tr(R.string.cancel)) } })
     }
     if (showChanges) ModalBottomSheet({ showChanges = false }, Modifier.testTag("routing-changes-sheet")) {

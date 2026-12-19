@@ -1123,7 +1123,8 @@ class Catalog(
                         val resolved = PolicyRouting.resolveRoutingPolicy(this, backupRoute, interner, backupCandidateIndex = candidateIndex)
                         if (requireManagedLists && resolved.missingManagedSources.isNotEmpty()) throw AppFailure(PolicyRouting.ERR_ASSETS_MISSING)
                         resolved.routeModelV2
-                    })
+                    },
+                    policyGroups = policyGroups)
                 runtime.put("failoverCandidates", JSONArray(candidates))
             }
             val (policyRouting, builtSlots, _) = interner.buildPolicyRouting()
@@ -1134,7 +1135,7 @@ class Catalog(
         } else {
             route?.let { request.put("routes", it.getJSONObject("routeModel")) }
             if (backups.isNotEmpty()) {
-                runtime.put("failoverCandidates", JSONArray(Automation.coreCandidates(sources, routes, assignments, setting, node.getString("id"), backups)))
+                runtime.put("failoverCandidates", JSONArray(Automation.coreCandidates(sources, routes, assignments, setting, node.getString("id"), backups, policyGroups = policyGroups)))
             }
         }
         plan.string("profilePreferredIp").takeIf { it.isNotEmpty() }?.let { request.put("preferredIp", it) }
@@ -1422,9 +1423,13 @@ class Catalog(
      *  nodes, sharing_refresh_required, unconfirmed/needsApproval, and derivedFromSubscriptionIds). */
     fun backup(backupBridge: CatalogBackup = CatalogBackup(this.domain)): Backup {
         val eligibleRoutes = routes.filter { !PolicyRouting.isRouteRestricted(this, it) }
+        val unconfirmedIndices = sources.withIndex()
+            .filter { PolicyRouting.sourceSharingStatus(it.value) == "unconfirmed" }
+            .mapTo(HashSet()) { it.index }
+        val planSources = sources.filterIndexed { index, _ -> index !in unconfirmedIndices }
         val plan = backupBridge.exportPlan(obj(
             "op" to "exportPlan",
-            "subscriptions" to JSONArray(sources.map { s ->
+            "subscriptions" to JSONArray(planSources.map { s ->
                 val shown = s.objects("nodes"); val hidden = s.objects("hiddenNodes")
                 val status = PolicyRouting.sourceSharingStatus(s)
                 val hideUrlVal: Boolean? = when (status) {
@@ -1441,10 +1446,27 @@ class Catalog(
             "assignments" to JSONObject().apply { assignments.let { all -> all.keys().forEach { k -> (all.opt(k) as? String)?.let { put(k, it) } } } },
             "selectedNodeId" to selected.ifEmpty { null },
         ))
-        if (!plan.ok) throw AppFailure(plan.error?.takeIf(String::isNotEmpty) ?: "invalid_backup")
-        val sourcesById = sources.associateBy { it.string("id") }; val routesById = eligibleRoutes.associateBy { it.string("id") }
+        val planExcludedById = plan.excluded.associateBy { it.id }
+        val excluded = sources.mapIndexedNotNull { index, s ->
+            if (index in unconfirmedIndices) {
+                obj("name" to s.string("name"), "reason" to "unconfirmed")
+            } else {
+                planExcludedById[s.string("id")]?.let { obj("name" to it.name, "reason" to it.reason) }
+            }
+        }
+        if (!plan.ok) {
+            val reason = if (plan.includedSourceIds.isEmpty() && plan.keptRouteIds.isEmpty() && excluded.isNotEmpty()) {
+                excluded.first().getString("reason")
+            } else {
+                plan.error?.takeIf(String::isNotEmpty) ?: "invalid_backup"
+            }
+            throw AppFailure(reason)
+        }
+        val sourcesById = planSources.associateBy { it.string("id") }; val routesById = eligibleRoutes.associateBy { it.string("id") }
         val included = plan.includedSourceIds.mapNotNull(sourcesById::get); val kept = plan.keptRouteIds.mapNotNull(routesById::get)
-        val excluded = plan.excluded.map { obj("name" to it.name, "reason" to it.reason) }
+        if (included.isEmpty() && kept.isEmpty() && excluded.isNotEmpty()) {
+            throw AppFailure(excluded.first().getString("reason"))
+        }
         fun pick(source: JSONObject, keys: List<String>) = JSONObject().apply { keys.forEach { if (source.has(it) && !source.isNull(it)) put(it, source.get(it)) } }
         val nodeKeys = listOf("id", "name", "providerName", "format", "config", "groupOverrides", "ipPreference", "favorite")
         val document = obj(

@@ -9974,18 +9974,24 @@ final class ElarniTests: XCTestCase {
     let onStop: @Sendable () async throws -> Void
     let onReadPolicyGroups: (@Sendable () async throws -> ProviderPolicySnapshot)?
     let onReloadWithPolicy: (@Sendable (String, Data, String, UInt64) async throws -> ProviderPolicySnapshot)?
+    let onFailover: (@Sendable () async -> ProviderFailoverStatus?)?
+    let onRestoreFailover: (@Sendable ([Data], String) async throws -> Void)?
     init(
       onPrepare: @escaping @Sendable () async throws -> PreparedXray,
       onStart: @escaping @Sendable (PreparedXray) async throws -> Void = { _ in },
       onStop: @escaping @Sendable () async throws -> Void = {},
       onReadPolicyGroups: (@Sendable () async throws -> ProviderPolicySnapshot)? = nil,
-      onReloadWithPolicy: (@Sendable (String, Data, String, UInt64) async throws -> ProviderPolicySnapshot)? = nil
+      onReloadWithPolicy: (@Sendable (String, Data, String, UInt64) async throws -> ProviderPolicySnapshot)? = nil,
+      onFailover: (@Sendable () async -> ProviderFailoverStatus?)? = nil,
+      onRestoreFailover: (@Sendable ([Data], String) async throws -> Void)? = nil
     ) {
       self.onPrepare = onPrepare
       self.onStart = onStart
       self.onStop = onStop
       self.onReadPolicyGroups = onReadPolicyGroups
       self.onReloadWithPolicy = onReloadWithPolicy
+      self.onFailover = onFailover
+      self.onRestoreFailover = onRestoreFailover
     }
     func prepare(plan: TunnelPlan, endpoint: inout SecretValue, servers: [String: SecretValue],
                  inboundCredentials: InboundCredentials?, attempt: ProviderBoundaryAttempt) async throws -> PreparedXray {
@@ -10014,7 +10020,13 @@ final class ElarniTests: XCTestCase {
     func metrics() async -> [String: UInt64] { [:] }
     func passesTraffic(url: String, timeout: Int) async -> Bool { true }
     func transfer(url: String, timeout: Int, idleMs: Int?) async -> String { "ok" }
-    func failover() async -> ProviderFailoverStatus? { nil }
+    func failover() async -> ProviderFailoverStatus? {
+      if let onFailover { return await onFailover() }
+      return nil
+    }
+    func restoreFailover(_ outbounds: [Data], token: String) async throws {
+      if let onRestoreFailover { try await onRestoreFailover(outbounds, token) }
+    }
     func socketPathChanged() async -> Bool { true }
     func moveOpenedConnections(shouldRun: @escaping @Sendable () -> Bool) async {}
     #if DEBUG
@@ -14745,6 +14757,832 @@ final class ElarniTests: XCTestCase {
     nilSessionLateFailureReply(nil)
     for _ in 0..<20 { await Task.yield() }
     XCTAssertEqual(capModel.negotiatedExtensionGroupImportVersion, 1, "delayed nil-session failure must not clobber established session capability")
+  }
+
+  /// Defect 1: v2 `TunnelPlanEnvelope` accepts `failover.reserve` alongside all merged v2 + wave-2026-12-16 fields,
+  /// and still rejects unknown keys inside `failover` with `TunnelPlanError.unknownField`.
+  func testV2TunnelPlanEnvelopeAcceptsFailoverReserveAndRejectsUnknownFailoverKey() throws {
+    let digestHex = String(repeating: "a", count: 64)
+    let memberDigest = String(repeating: "b", count: 64)
+    let memberAssets = String(repeating: "c", count: 64)
+    let failover = TunnelFailover(
+      servers: ["subscription.s1.node.standby", "subscription.s1.node.reserve"],
+      targets: ["https://www.gstatic.com/generate_204"],
+      members: [
+        TunnelFailover.Member(
+          routingRevision: "route-model-\(memberDigest).json",
+          routingDigest: memberDigest,
+          assetRevision: memberAssets,
+          preferredIP: "ipv4",
+          sameGeofiles: true,
+          routingVersion: 2
+        ),
+        TunnelFailover.Member(
+          routingRevision: nil,
+          routingDigest: nil,
+          assetRevision: nil,
+          preferredIP: "automatic",
+          sameGeofiles: true,
+          routingVersion: 1
+        ),
+      ],
+      reserve: ["subscription.s1.node.reserve"]
+    )
+    let policyServer = TunnelPolicyRouting.Server(
+      slot: 0,
+      secretRef: "subscription.s1.node.policy",
+      preferredIP: "ipv6",
+      configDigest: digestHex
+    )
+    let policyGroup = TunnelPolicyRouting.Group(slot: 0, strategy: "select", members: [0], selected: 0)
+    let catalogDigest = try TunnelPolicyRouting.canonicalCatalogDigest(
+      revision: 9,
+      primarySecretRef: "subscription.s1.node.entry",
+      primaryRoutingDigest: digestHex,
+      failover: failover,
+      servers: [policyServer],
+      groups: [policyGroup]
+    )
+    var settings = TunnelRuntimeSettings.defaults
+    settings.profileDNSMode = "custom"
+    settings.customDNS = #"{"servers":["1.1.1.1"]}"#
+    settings.tlsFingerprint = "chrome"
+    settings.inboundAuthEnabled = true
+    settings.inboundCredentialRef = "inbound.main"
+    let plan = TunnelPlan(
+      schemaVersion: 2,
+      secretRef: "subscription.s1.node.entry",
+      socksPort: 10890,
+      mtu: 1500,
+      dnsServers: ["198.18.0.1"],
+      controlledRoutes: [],
+      staticHosts: [:],
+      outboundFormat: .xrayProfile,
+      fallbackAction: .proxy,
+      routingRevision: "route-model-\(digestHex).json",
+      routingDigest: digestHex,
+      assetRevision: nil,
+      backend: .nativeTun2Proxy,
+      settings: settings,
+      failover: failover,
+      policy: TunnelPolicyRouting(
+        version: 1,
+        revision: 9,
+        catalogDigest: catalogDigest,
+        servers: [policyServer],
+        groups: [policyGroup]
+      )
+    )
+    let payload = try JSONEncoder().encode(plan)
+    let validatedIOS = try TunnelPlanEnvelope(payload: payload, digest: Data(SHA256.hash(data: payload)))
+      .validatedPlan(budget: .ios)
+    XCTAssertEqual(validatedIOS.failover?.reserve, ["subscription.s1.node.reserve"])
+    XCTAssertEqual(validatedIOS.failover?.members?.count, 2)
+    XCTAssertEqual(validatedIOS.runtimeSettings.profileDNSMode, "custom")
+    XCTAssertEqual(validatedIOS.runtimeSettings.customDNS, #"{"servers":["1.1.1.1"]}"#)
+    XCTAssertEqual(validatedIOS.runtimeSettings.tlsFingerprint, "chrome")
+    XCTAssertEqual(validatedIOS.runtimeSettings.inboundCredentialRef, "inbound.main")
+
+    var desktopObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: payload) as? [String: Any])
+    var desktopSettings = try XCTUnwrap(desktopObj["settings"] as? [String: Any])
+    desktopSettings["disconnectOnSleep"] = true
+    desktopSettings["enforceRoutes"] = false
+    desktopSettings["includeAllNetworks"] = true
+    desktopSettings["onDemandEnabled"] = true
+    desktopSettings["socksPort"] = 10890
+    desktopObj["settings"] = desktopSettings
+    let desktopPayload = try JSONSerialization.data(withJSONObject: desktopObj, options: [.sortedKeys])
+    let validatedDesktop = try TunnelPlanEnvelope(payload: desktopPayload, digest: Data(SHA256.hash(data: desktopPayload)))
+      .validatedPlan(budget: .desktop)
+    XCTAssertEqual(validatedDesktop.failover?.reserve, ["subscription.s1.node.reserve"])
+
+    var badObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: payload) as? [String: Any])
+    var badFailover = try XCTUnwrap(badObj["failover"] as? [String: Any])
+    badFailover["unexpected"] = true
+    badObj["failover"] = badFailover
+    let badPayload = try JSONSerialization.data(withJSONObject: badObj, options: [.sortedKeys])
+    XCTAssertThrowsError(
+      try TunnelPlanEnvelope(payload: badPayload, digest: Data(SHA256.hash(data: badPayload))).validatedPlan(budget: .ios)
+    ) { error in
+      XCTAssertEqual(error as? TunnelPlanError, .unknownField("unexpected"))
+    }
+  }
+
+  /// Defect 2:
+  /// - F3 endpoint retry passes `routeExclusions(includeAllNetworks:)` on both forward apply and rollback
+  ///   (never leaking reserve-group standby IPs into excludedRoutes when `includeAllNetworks == false`).
+  /// - F3 endpoint retry detects an entry/standby address swap via `sameEndpointAddresses`.
+  /// - Reserve-group `missing` members are NOT placed in `retryableOptionalPaths`, while genuine optional policy
+  ///   endpoints still are.
+  @MainActor
+  func testF3EndpointRetryUsesRouteExclusionsDetectsSwapAndExcludesReserveMissing() async throws {
+    enum RetryFault: Error { case startFailed }
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("merge-d2-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let (plan, planDigest) = try makePR30ProviderPlan(tmpDir: tmpDir)
+    let secrets = PR30MockSecretStore(items: [
+      "srv.primary": Data("{\"outbounds\":[]}".utf8),
+      "srv.opt": Data("{\"outbounds\":[]}".utf8),
+    ])
+    let entryIP = "198.51.100.1", standbyIP = "198.51.100.2", reserveIP = "198.51.100.3", policyIP = "198.51.100.9"
+    let standbyTags: Set<String> = ["elarni-failover-1", "elarni-failover-2"]
+
+    // 1) Forward apply AND rollback MUST use `routeExclusions(includeAllNetworks: false)` (no standby IP leaks).
+    do {
+      let initialCore = PreparedXray(
+        config: "initial",
+        addresses: [entryIP, standbyIP, reserveIP].sorted(),
+        memoryLimitBytes: 0,
+        source: Data([1]),
+        addressesByTag: ["proxy": [entryIP], "elarni-failover-1": [standbyIP], "elarni-failover-2": [reserveIP]],
+        standbyTags: standbyTags,
+        preparationDigest: "d2-init",
+        retryableOptionalPaths: ["/outbounds/4/settings/vnext/0/address"]
+      )
+      let candidateCore = PreparedXray(
+        config: "candidate",
+        addresses: [entryIP, standbyIP, reserveIP, policyIP].sorted(),
+        memoryLimitBytes: 0,
+        source: Data([2]),
+        addressesByTag: [
+          "proxy": [entryIP],
+          "elarni-failover-1": [standbyIP],
+          "elarni-failover-2": [reserveIP],
+          "elarni-policy-fixed-0": [policyIP],
+        ],
+        standbyTags: standbyTags,
+        preparationDigest: "d2-cand",
+        retryableOptionalPaths: []
+      )
+      final class Capture: @unchecked Sendable {
+        let lock = NSLock()
+        var prepares = 0
+        var candidateStarts = 0
+        var appliedExclusions: [[String]] = []
+      }
+      let capture = Capture()
+      let rollbackDone = PR30AsyncGate()
+      let holdSecondRetry = PR30AsyncGate()
+      let retryCoord = EndpointRetryCoordinator(backoffSeconds: [0.002, 0.002]) { _ in
+        if capture.lock.withLock({ capture.candidateStarts > 0 }) {
+          await holdSecondRetry.wait()
+        }
+        try await Task.sleep(for: .milliseconds(2))
+      }
+      let mockCore = PR30MockXrayCore(
+        onPrepare: {
+          let n = capture.lock.withLock { capture.prepares += 1; return capture.prepares }
+          return n == 1 ? initialCore : candidateCore
+        },
+        onStart: { prepared in
+          if prepared.config == "candidate" {
+            let n = capture.lock.withLock { capture.candidateStarts += 1; return capture.candidateStarts }
+            if n == 1 { throw RetryFault.startFailed }
+          } else if prepared.config == "initial", capture.lock.withLock({ capture.candidateStarts > 0 }) {
+            await rollbackDone.open()
+          }
+        }
+      )
+      let harness = PR30ProviderHarness(
+        secretStore: secrets,
+        xray: mockCore,
+        endpointRetry: retryCoord,
+        routingContainer: { tmpDir },
+        applySettings: { settings in
+          let hosts = (settings.ipv4Settings?.excludedRoutes ?? [])
+            .filter { $0.destinationSubnetMask == "255.255.255.255" }
+            .map(\.destinationAddress)
+          capture.lock.withLock { capture.appliedExclusions.append(hosts) }
+        }
+      )
+      harness.simulatePathChange(signature: "wifi-d2", satisfied: true)
+      try await harness.start(plan: plan, digest: planDigest)
+      await rollbackDone.wait()
+      let recorded = capture.lock.withLock { capture.appliedExclusions }
+      XCTAssertEqual(recorded.count, 2, "expected forward + rollback applySettings calls")
+      XCTAssertTrue(recorded[0].contains(entryIP) && recorded[0].contains(policyIP))
+      XCTAssertFalse(recorded[0].contains(standbyIP), "forward F3 retry leaked standby IP into excludedRoutes")
+      XCTAssertFalse(recorded[0].contains(reserveIP), "forward F3 retry leaked reserve IP into excludedRoutes")
+      XCTAssertTrue(recorded[1].contains(entryIP) && !recorded[1].contains(policyIP))
+      XCTAssertFalse(recorded[1].contains(standbyIP), "rollback F3 retry leaked standby IP into excludedRoutes")
+      XCTAssertFalse(recorded[1].contains(reserveIP), "rollback F3 retry leaked reserve IP into excludedRoutes")
+      await holdSecondRetry.open()
+      await harness.stopAndWait()
+    }
+
+    // 2) Entry/standby address swap under an identical `addresses.sorted()` union MUST trigger `applySettings`
+    //    with the new entry IP excluded and the old entry (now standby-only) removed.
+    do {
+      let beforeSwap = PreparedXray(
+        config: "before-swap",
+        addresses: [entryIP, standbyIP].sorted(),
+        memoryLimitBytes: 0,
+        source: Data([3]),
+        addressesByTag: ["proxy": [entryIP], "elarni-failover-1": [standbyIP]],
+        standbyTags: ["elarni-failover-1"],
+        preparationDigest: "d2-swap-before",
+        retryableOptionalPaths: ["/outbounds/4/settings/vnext/0/address"]
+      )
+      let afterSwap = PreparedXray(
+        config: "after-swap",
+        addresses: [entryIP, standbyIP].sorted(),
+        memoryLimitBytes: 0,
+        source: Data([4]),
+        addressesByTag: ["proxy": [standbyIP], "elarni-failover-1": [entryIP]],
+        standbyTags: ["elarni-failover-1"],
+        preparationDigest: "d2-swap-after",
+        retryableOptionalPaths: []
+      )
+      XCTAssertEqual(beforeSwap.addresses.sorted(), afterSwap.addresses.sorted())
+      XCTAssertFalse(afterSwap.sameEndpointAddresses(as: beforeSwap))
+
+      final class SwapCapture: @unchecked Sendable {
+        let lock = NSLock()
+        var prepares = 0
+        var appliedExclusions: [[String]] = []
+      }
+      let capture = SwapCapture()
+      let switched = PR30AsyncGate()
+      let retryCoord = EndpointRetryCoordinator(backoffSeconds: [0.002]) { _ in
+        try await Task.sleep(for: .milliseconds(2))
+      }
+      let mockCore = PR30MockXrayCore(
+        onPrepare: {
+          let n = capture.lock.withLock { capture.prepares += 1; return capture.prepares }
+          return n == 1 ? beforeSwap : afterSwap
+        },
+        onStart: { prepared in
+          if prepared.config == "after-swap" { await switched.open() }
+        }
+      )
+      let harness = PR30ProviderHarness(
+        secretStore: secrets,
+        xray: mockCore,
+        endpointRetry: retryCoord,
+        routingContainer: { tmpDir },
+        applySettings: { settings in
+          let hosts = (settings.ipv4Settings?.excludedRoutes ?? [])
+            .filter { $0.destinationSubnetMask == "255.255.255.255" }
+            .map(\.destinationAddress)
+          capture.lock.withLock { capture.appliedExclusions.append(hosts) }
+        }
+      )
+      harness.simulatePathChange(signature: "wifi-swap", satisfied: true)
+      try await harness.start(plan: plan, digest: planDigest)
+      await switched.wait()
+      let recorded = capture.lock.withLock { capture.appliedExclusions }
+      XCTAssertEqual(recorded.count, 1, "entry/standby swap must update tunnel network settings")
+      XCTAssertTrue(recorded[0].contains(standbyIP), "new entry IP must be excluded")
+      XCTAssertFalse(recorded[0].contains(entryIP), "old entry IP (now standby) must not stay excluded")
+      await harness.stopAndWait()
+    }
+
+    // 3) Real `NativeXrayCore.prepare` on a v2 reserve group: a missing reserve-group member MUST NOT enter
+    //    `retryableOptionalPaths`, while a failed genuine optional policy endpoint STILL enters `retryableOptionalPaths`.
+    do {
+      let entryData = try JSONSerialization.data(
+        withJSONObject: makePR30VlessProfile(host: "entry.example.invalid", uuid: "11111111-1111-4000-8000-000000000010"),
+        options: [.sortedKeys]
+      )
+      let standbyData = try JSONSerialization.data(
+        withJSONObject: makePR30VlessProfile(host: "standby.example.invalid", uuid: "11111111-1111-4000-8000-000000000011"),
+        options: [.sortedKeys]
+      )
+      let reserveData = try JSONSerialization.data(
+        withJSONObject: makePR30VlessProfile(host: "reserve.example.invalid", uuid: "11111111-1111-4000-8000-000000000012"),
+        options: [.sortedKeys]
+      )
+      let optData = try JSONSerialization.data(
+        withJSONObject: makePR30VlessProfile(host: "opt.example.invalid", uuid: "11111111-1111-4000-8000-000000000013"),
+        options: [.sortedKeys]
+      )
+      let rm = try writePR30RouteModelV2([
+        "version": 2,
+        "rules": [
+          ["id": "r-opt", "target": ["kind": "server", "slot": 0],
+           "domains": ["domain:opt.example.invalid"], "ips": [String](),
+           "origin": ["kind": "custom", "index": 0]],
+        ],
+        "dnsServers": ["1.1.1.1"],
+        "fallbackAction": "proxy",
+        "domainStrategy": "IPIfNonMatch",
+      ], container: tmpDir)
+      let failover = TunnelFailover(
+        servers: ["srv.standby", "srv.reserve"],
+        targets: ["https://www.gstatic.com/generate_204"],
+        reserve: ["srv.reserve"]
+      )
+      let policyServers: [TunnelPolicyRouting.Server] = [
+        .init(slot: 0, secretRef: "srv.opt", preferredIP: "ipv4"),
+      ]
+      let catDig = try TunnelPolicyRouting.canonicalCatalogDigest(
+        revision: 4,
+        primarySecretRef: "srv.entry",
+        primaryRoutingDigest: rm.digest,
+        failover: failover,
+        servers: policyServers,
+        groups: []
+      )
+      let reservePlan = TunnelPlan(
+        schemaVersion: 2,
+        secretRef: "srv.entry",
+        socksPort: 10890,
+        mtu: 1500,
+        dnsServers: ["198.18.0.1"],
+        controlledRoutes: [],
+        staticHosts: [:],
+        outboundFormat: .xrayProfile,
+        fallbackAction: .proxy,
+        routingRevision: rm.name,
+        routingDigest: rm.digest,
+        assetRevision: nil,
+        backend: .nativeTun2Proxy,
+        settings: .defaults,
+        failover: failover,
+        policy: TunnelPolicyRouting(version: 1, revision: 4, catalogDigest: catDig, servers: policyServers, groups: [])
+      )
+      final class LookupState: @unchecked Sendable {
+        let lock = NSLock()
+        var optResolves = false
+      }
+      let lookupState = LookupState()
+      let core = NativeXrayCore()
+      core.routingContainer = { tmpDir }
+      core.lookup = { host, _ in
+        switch host {
+        case "entry.example.invalid": return ["203.0.113.10"]
+        case "reserve.example.invalid": return ["203.0.113.12"]
+        case "standby.example.invalid": throw NativeAdapterError.resolutionFailed
+        case "opt.example.invalid":
+          if lookupState.lock.withLock({ lookupState.optResolves }) { return ["203.0.113.20"] }
+          throw NativeAdapterError.resolutionFailed
+        default: throw NativeAdapterError.resolutionFailed
+        }
+      }
+      var entrySecret1 = SecretValue(bytes: entryData)
+      let prepBothFailed = try await core.prepare(
+        plan: reservePlan,
+        endpoint: &entrySecret1,
+        servers: [
+          "srv.standby": SecretValue(bytes: standbyData),
+          "srv.reserve": SecretValue(bytes: reserveData),
+          "srv.opt": SecretValue(bytes: optData),
+        ],
+        inboundCredentials: nil,
+        attempt: ProviderBoundaryEvidence.reset()
+      )
+      let outcomes1 = Dictionary(uniqueKeysWithValues: prepBothFailed.pathOutcomes.map { ($0.host, $0) })
+      let standbyOutcome = try XCTUnwrap(outcomes1["standby.example.invalid"])
+      let optOutcome = try XCTUnwrap(outcomes1["opt.example.invalid"])
+      XCTAssertEqual(prepBothFailed.failover?.missing, [standbyOutcome.outboundTag],
+                     "standby member must be tracked in failover.missing")
+      XCTAssertEqual(prepBothFailed.retryableOptionalPaths, [optOutcome.addressPath],
+                     "only the genuine optional policy endpoint may enter retryableOptionalPaths")
+      XCTAssertFalse(prepBothFailed.retryableOptionalPaths.contains(standbyOutcome.addressPath),
+                     "reserve-group missing member must NOT arm F3 retry")
+
+      // When only the reserve-group missing member is unresolved, F3 retry must not arm at all.
+      lookupState.lock.withLock { lookupState.optResolves = true }
+      var entrySecret2 = SecretValue(bytes: entryData)
+      let prepOnlyReserveMissing = try await core.prepare(
+        plan: reservePlan,
+        endpoint: &entrySecret2,
+        servers: [
+          "srv.standby": SecretValue(bytes: standbyData),
+          "srv.reserve": SecretValue(bytes: reserveData),
+          "srv.opt": SecretValue(bytes: optData),
+        ],
+        inboundCredentials: nil,
+        attempt: ProviderBoundaryEvidence.reset()
+      )
+      XCTAssertEqual(prepOnlyReserveMissing.failover?.missing, [standbyOutcome.outboundTag])
+      XCTAssertEqual(prepOnlyReserveMissing.retryableOptionalPaths, [])
+      XCTAssertFalse(prepOnlyReserveMissing.hasRetryableOptionalEndpoints)
+    }
+  }
+
+  /// Defect 3:
+  /// - `PreparedXray.restoring` rebinds `policyManifest.configDigest` to `SHA256(config)` and drops restored paths
+  ///   from `retryableOptionalPaths`.
+  /// - `refreshPath` on a v2 reserve group with a newly resolved missing member takes the in-place `restoreMissing`
+  ///   fast path without restarting Xray, and a subsequent rollback/re-validation sees matching `configDigest`.
+  func testPreparedXrayRestoringRebindsManifestDigestAndRefreshPathFastPath() async throws {
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("merge-d3-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let entryData = try JSONSerialization.data(
+      withJSONObject: makePR30VlessProfile(host: "entry.example.invalid", uuid: "11111111-1111-4000-8000-000000000020"),
+      options: [.sortedKeys]
+    )
+    let standbyData = try JSONSerialization.data(
+      withJSONObject: makePR30VlessProfile(host: "standby.example.invalid", uuid: "11111111-1111-4000-8000-000000000021"),
+      options: [.sortedKeys]
+    )
+    let reserveData = try JSONSerialization.data(
+      withJSONObject: makePR30VlessProfile(host: "reserve.example.invalid", uuid: "11111111-1111-4000-8000-000000000022"),
+      options: [.sortedKeys]
+    )
+    let optData = try JSONSerialization.data(
+      withJSONObject: makePR30VlessProfile(host: "opt.example.invalid", uuid: "11111111-1111-4000-8000-000000000023"),
+      options: [.sortedKeys]
+    )
+    let rm = try writePR30RouteModelV2([
+      "version": 2,
+      "rules": [
+        ["id": "r-opt", "target": ["kind": "server", "slot": 0],
+         "domains": ["domain:opt.example.invalid"], "ips": [String](),
+         "origin": ["kind": "custom", "index": 0]],
+      ],
+      "dnsServers": ["1.1.1.1"],
+      "fallbackAction": "proxy",
+      "domainStrategy": "IPIfNonMatch",
+    ], container: tmpDir)
+    let failover = TunnelFailover(
+      servers: ["srv.standby", "srv.reserve"],
+      targets: ["https://www.gstatic.com/generate_204"],
+      reserve: ["srv.reserve"]
+    )
+    let policyServers: [TunnelPolicyRouting.Server] = [
+      .init(slot: 0, secretRef: "srv.opt", preferredIP: "ipv4"),
+    ]
+    let catDig = try TunnelPolicyRouting.canonicalCatalogDigest(
+      revision: 5,
+      primarySecretRef: "srv.entry",
+      primaryRoutingDigest: rm.digest,
+      failover: failover,
+      servers: policyServers,
+      groups: []
+    )
+    let plan = TunnelPlan(
+      schemaVersion: 2,
+      secretRef: "srv.entry",
+      socksPort: 10890,
+      mtu: 1500,
+      dnsServers: ["198.18.0.1"],
+      controlledRoutes: [],
+      staticHosts: [:],
+      outboundFormat: .xrayProfile,
+      fallbackAction: .proxy,
+      routingRevision: rm.name,
+      routingDigest: rm.digest,
+      assetRevision: nil,
+      backend: .nativeTun2Proxy,
+      settings: .defaults,
+      failover: failover,
+      policy: TunnelPolicyRouting(version: 1, revision: 5, catalogDigest: catDig, servers: policyServers, groups: [])
+    )
+    final class DNSState: @unchecked Sendable {
+      let lock = NSLock()
+      var entryResolved = false
+    }
+    let dns = DNSState()
+    let nativeCore = NativeXrayCore()
+    nativeCore.routingContainer = { tmpDir }
+    nativeCore.lookup = { host, _ in
+      switch host {
+      case "entry.example.invalid":
+        if dns.lock.withLock({ dns.entryResolved }) { return ["203.0.113.10"] }
+        throw NativeAdapterError.resolutionFailed
+      case "standby.example.invalid": return ["203.0.113.11"]
+      case "reserve.example.invalid": return ["203.0.113.12"]
+      case "opt.example.invalid": return ["203.0.113.20"]
+      default: throw NativeAdapterError.resolutionFailed
+      }
+    }
+    var entrySecret1 = SecretValue(bytes: entryData)
+    let oldCore = try await nativeCore.prepare(
+      plan: plan,
+      endpoint: &entrySecret1,
+      servers: [
+        "srv.standby": SecretValue(bytes: standbyData),
+        "srv.reserve": SecretValue(bytes: reserveData),
+        "srv.opt": SecretValue(bytes: optData),
+      ],
+      inboundCredentials: nil,
+      attempt: ProviderBoundaryEvidence.reset()
+    )
+    XCTAssertEqual(oldCore.failover?.missing.count, 1)
+    let missingTag = try XCTUnwrap(oldCore.failover?.missing.first)
+
+    dns.lock.withLock { dns.entryResolved = true }
+    var entrySecret2 = SecretValue(bytes: entryData)
+    let candidate = try await nativeCore.prepare(
+      plan: plan,
+      endpoint: &entrySecret2,
+      servers: [
+        "srv.standby": SecretValue(bytes: standbyData),
+        "srv.reserve": SecretValue(bytes: reserveData),
+        "srv.opt": SecretValue(bytes: optData),
+      ],
+      inboundCredentials: nil,
+      attempt: ProviderBoundaryEvidence.reset()
+    )
+    XCTAssertEqual(candidate.failover?.missing, [])
+    XCTAssertNotNil(oldCore.policyManifest)
+    XCTAssertNotNil(candidate.policyManifest)
+    XCTAssertNotEqual(oldCore.policyManifest, candidate.policyManifest,
+                      "raw PolicyManifest bytes differ because configDigest changed when missing member resolved")
+    XCTAssertTrue(PacketTunnelProvider.samePolicyManifestIgnoringConfigDigest(oldCore.policyManifest, candidate.policyManifest))
+
+    final class RestoreTracker: @unchecked Sendable {
+      let lock = NSLock()
+      var restoreCalls = 0
+      var restoredOutboundCount = 0
+      var startCalls = 0
+      var stopCalls = 0
+      var appliedHosts: [[String]] = []
+      var committedCore: PreparedXray?
+      var rollbackManifestDigests: [(String, String)] = []
+    }
+    let tracker = RestoreTracker()
+    let mockCore = PR30MockXrayCore(
+      onPrepare: { candidate },
+      onStart: { _ in tracker.lock.withLock { tracker.startCalls += 1 } },
+      onStop: { tracker.lock.withLock { tracker.stopCalls += 1 } },
+      onReadPolicyGroups: {
+        ProviderPolicySnapshot(session: "sess-d3", revision: 5, policySequence: 1, groups: [])
+      },
+      onReloadWithPolicy: { configJSON, manifestData, session, expectedRevision in
+        let actualDigest = SHA256.hash(data: Data(configJSON.utf8)).map { String(format: "%02x", $0) }.joined()
+        let obj = (try? JSONSerialization.jsonObject(with: manifestData)) as? [String: Any]
+        let manifestDigest = obj?["configDigest"] as? String ?? ""
+        tracker.lock.withLock { tracker.rollbackManifestDigests.append((actualDigest, manifestDigest)) }
+        guard actualDigest == manifestDigest else {
+          throw ProviderPolicyError.code("policy_digest_mismatch")
+        }
+        return ProviderPolicySnapshot(session: session, revision: expectedRevision + 1, policySequence: 2, groups: [])
+      },
+      onFailover: {
+        ProviderFailoverStatus(active: "srv.standby", switches: 0, exhausted: false, members: [], restoreToken: "tok-d3")
+      },
+      onRestoreFailover: { outbounds, token in
+        XCTAssertEqual(token, "tok-d3")
+        tracker.lock.withLock {
+          tracker.restoreCalls += 1
+          tracker.restoredOutboundCount += outbounds.count
+        }
+      }
+    )
+
+    let tookFastPath = try await PacketTunnelProvider.attemptPathRefreshRestoreMissing(
+      oldPlan: plan,
+      plan: plan,
+      oldCore: oldCore,
+      candidate: candidate,
+      token: "tok-d3",
+      xray: mockCore,
+      includeAllNetworks: false,
+      holds: { true },
+      applySettings: { settings in
+        let hosts = (settings.ipv4Settings?.excludedRoutes ?? [])
+          .filter { $0.destinationSubnetMask == "255.255.255.255" }
+          .map(\.destinationAddress)
+        tracker.lock.withLock { tracker.appliedHosts.append(hosts) }
+      },
+      isStillRunning: { true },
+      commitRestored: { tags, config, next in
+        tracker.lock.withLock {
+          tracker.committedCore = oldCore.restoring(tags, config: config, from: next)
+        }
+      }
+    )
+    XCTAssertTrue(tookFastPath, "refreshPath on v2 reserve group must take in-place restoreMissing fast path")
+    XCTAssertEqual(tracker.lock.withLock { tracker.restoreCalls }, 1)
+    XCTAssertEqual(tracker.lock.withLock { tracker.restoredOutboundCount }, 1)
+    XCTAssertEqual(tracker.lock.withLock { tracker.startCalls }, 0, "restoreMissing fast path must not restart Xray")
+    XCTAssertEqual(tracker.lock.withLock { tracker.stopCalls }, 0, "restoreMissing fast path must not stop Xray")
+    let applied = tracker.lock.withLock { tracker.appliedHosts }
+    XCTAssertEqual(applied.count, 1)
+    XCTAssertTrue(applied[0].contains("203.0.113.10") && applied[0].contains("203.0.113.20"))
+    XCTAssertFalse(applied[0].contains("203.0.113.11") || applied[0].contains("203.0.113.12"))
+
+    let restoredCore = try XCTUnwrap(tracker.lock.withLock { tracker.committedCore })
+    XCTAssertEqual(restoredCore.failover?.missing, [])
+    let restoredManifest = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: try XCTUnwrap(restoredCore.policyManifest)) as? [String: Any]
+    )
+    let expectedDigest = SHA256.hash(data: Data(restoredCore.config.utf8)).map { String(format: "%02x", $0) }.joined()
+    XCTAssertEqual(restoredManifest["configDigest"] as? String, expectedDigest,
+                   "PreparedXray.restoring must rebind policyManifest.configDigest to SHA256(config)")
+
+    // Also verify PreparedXray.restoring drops restored tag paths from retryableOptionalPaths while keeping others.
+    let missingOutcome = try XCTUnwrap(oldCore.pathOutcomes.first { $0.outboundTag == missingTag })
+    var oldWithRetryable = oldCore
+    oldWithRetryable.retryableOptionalPaths = [missingOutcome.addressPath, "/outbounds/99/settings/vnext/0/address"]
+    let restoredRetryCheck = oldWithRetryable.restoring([missingTag], config: restoredCore.config, from: candidate)
+    XCTAssertEqual(restoredRetryCheck.retryableOptionalPaths, ["/outbounds/99/settings/vnext/0/address"])
+
+    // A subsequent atomic reload rollback using `restoredCore` MUST pass configDigest validation!
+    let lifecycle = ProviderLifecycleCoordinator()
+    let gen = try XCTUnwrap(lifecycle.beginStart())
+    XCTAssertTrue(lifecycle.markRunning(gen))
+    guard case .admitted(gen) = lifecycle.beginSwitch() else { XCTFail("switch not admitted"); return }
+    var pathTracker = ProviderPathTracker()
+    pathTracker.pathChanged(signature: "wifi-1", satisfied: true, running: true)
+    let tokenA = pathTracker.token()
+    pathTracker.noteCore(tokenA)
+    let nextCandidateConfig = "{\"outbounds\":[{\"tag\":\"proxy\"}]}"
+    let nextCandidateDigest = SHA256.hash(data: Data(nextCandidateConfig.utf8)).map { String(format: "%02x", $0) }.joined()
+    let nextCandidateManifest = try JSONSerialization.data(
+      withJSONObject: ["version": 1, "revision": 6, "configDigest": nextCandidateDigest],
+      options: [.sortedKeys]
+    )
+    let nextCandidate = PreparedXray(
+      config: nextCandidateConfig,
+      addresses: restoredCore.addresses,
+      memoryLimitBytes: 0,
+      policyManifest: nextCandidateManifest
+    )
+    // Simulate path move occurring right after the forward reload so atomic coordinator rolls back to `restoredCore`.
+    let rollbackOutcome = await ProviderAtomicReloadCoordinator.attemptReload(
+      xray: mockCore,
+      generation: gen,
+      oldCore: restoredCore,
+      candidate: nextCandidate,
+      expectedPath: tokenA,
+      hooks: .init(
+        isActive: { _ in true },
+        isPathCurrent: { _, _ in true },
+        markMutated: { _ in },
+        clearMutated: { _ in },
+        commitCandidate: { _, _ in false }
+      )
+    )
+    XCTAssertEqual(rollbackOutcome, .pathMoved(needsRestartRollback: false),
+                   "subsequent atomic reload rollback after restoreMissing must succeed with matching configDigest")
+    let digestsSeen = tracker.lock.withLock { tracker.rollbackManifestDigests }
+    XCTAssertEqual(digestsSeen.count, 2)
+    XCTAssertEqual(digestsSeen[1].0, digestsSeen[1].1, "rollback reload must supply matching configDigest")
+
+    // Non-configDigest PolicyManifest change (e.g. revision bump) MUST NOT take restoreMissing fast path.
+    var bumpedManifestObj = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: try XCTUnwrap(candidate.policyManifest)) as? [String: Any]
+    )
+    bumpedManifestObj["revision"] = 99
+    var bumpedCandidate = candidate
+    bumpedCandidate.policyManifest = try JSONSerialization.data(withJSONObject: bumpedManifestObj, options: [.sortedKeys])
+    let bypassed = try await PacketTunnelProvider.attemptPathRefreshRestoreMissing(
+      oldPlan: plan,
+      plan: plan,
+      oldCore: oldCore,
+      candidate: bumpedCandidate,
+      token: "tok-d3",
+      xray: mockCore,
+      includeAllNetworks: false,
+      holds: { true },
+      applySettings: { _ in },
+      isStillRunning: { true },
+      commitRestored: { _, _, _ in }
+    )
+    XCTAssertFalse(bypassed, "non-configDigest policyManifest change must bypass restoreMissing fast path")
+  }
+
+  /// Defect 4:
+  /// - Disconnected `deleteNodesWithResolution` on a reserve-group member updates the saved VPN plan atomically
+  ///   (and rolls back the catalog hide when updating the saved plan fails).
+  /// - Rollback in BOTH `deleteNodesWithResolution` AND `commitCoordinatedRouting` passes `running: attemptedPlan`
+  ///   to `vpn.replacePlan(...)`.
+  @MainActor
+  func testDeleteNodesWithResolutionReserveGroupDisconnectedAndRollbackRunningPlan() async throws {
+    // 1) Disconnected reserve-group `deleteNodesWithResolution`: atomic saved-plan update + rollback on save failure.
+    do {
+      let model = IOSAppModel()
+      await model.start()
+      restoreSavedState(of: model)
+      let group = try await importLocal(model, "socks://127.0.0.1:1080#Res%20Entry\nsocks://127.0.0.1:1081#Res%20Reserve")
+      let entry = try XCTUnwrap(group.nodes.first), reserve = try XCTUnwrap(group.nodes.last)
+      try await model.select(entry)
+      addTeardownBlock { @MainActor in
+        model.vpn.manager = nil
+        for source in model.subscriptions where source.id == group.id { try await model.delete(source) }
+      }
+      let reserveRef = try JSONDecoder().decode(TunnelPlan.self, from: try await model.makePlan(nodeID: reserve.id)).secretRef
+      var grouped = try JSONDecoder().decode(TunnelPlan.self, from: try await model.makePlan(nodeID: entry.id))
+      grouped.failover = TunnelFailover(servers: [reserveRef], targets: ["https://www.gstatic.com/generate_204"])
+      grouped.failover?.reserve = [reserveRef]
+      let groupedData = try JSONEncoder().encode(grouped)
+      let tunnel = FixtureTunnel(plan: groupedData)
+      tunnel.session.fixtureStatus = .disconnected
+      model.vpn.manager = tunnel
+      model.vpn.updateStatus()
+
+      // Failed saved-plan update rolls back the catalog hide atomically.
+      tunnel.failNextSave = true
+      let failed = await model.perform(reportError: false) {
+        try await model.deleteNodesWithResolution([reserve], expectedRevision: model.coordinatedRevision, resolution: nil)
+      }
+      XCTAssertFalse(failed, "failed disconnected reserve-group plan update must throw and undo hide")
+      XCTAssertTrue(model.nodes.contains { $0.id == reserve.id }, "failed save must roll back catalog hide")
+      XCTAssertEqual(model.vpn.savedPlan, groupedData, "failed save must leave previous saved plan intact")
+
+      // Successful disconnected delete updates the saved VPN plan atomically (before any applyRecoveryPlan tick).
+      tunnel.failNextSave = false
+      try await model.deleteNodesWithResolution([reserve], expectedRevision: model.coordinatedRevision, resolution: nil)
+      XCTAssertFalse(model.nodes.contains { $0.id == reserve.id })
+      let saved = try JSONDecoder().decode(TunnelPlan.self, from: try XCTUnwrap(model.vpn.savedPlan))
+      XCTAssertEqual(saved.secretRef, grouped.secretRef)
+      XCTAssertNil(saved.failover, "disconnected deleteNodesWithResolution must strip hidden reserve server atomically")
+      XCTAssertFalse(tunnel.isOnDemandEnabled)
+      XCTAssertEqual(tunnel.session.starts, 0)
+    }
+
+    // 2) Connected rollback in BOTH `deleteNodesWithResolution` AND `commitCoordinatedRouting` MUST pass
+    //    `running: attemptedPlan` to `vpn.replacePlan(...)`.
+    do {
+      let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-merge-d4-\(UUID().uuidString)")
+      defer { try? FileManager.default.removeItem(at: dir) }
+      let suiteName = "elarni.merge.d4.\(UUID().uuidString)"
+      let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+      defer { defaults.removePersistentDomain(forName: suiteName) }
+
+      let model = IOSAppModel(storageDirectory: dir, userDefaults: defaults, watchesNetworkPath: false, policyGroupsEnabled: true)
+      await model.start()
+      let imported = try await importLocal(
+        model,
+        "vless://11111111-1111-4000-8000-000000000041@198.51.100.41:443?encryption=none&security=tls&sni=a.example.invalid&type=tcp#NodeA\n" +
+        "vless://11111111-1111-4000-8000-000000000042@198.51.100.42:443?encryption=none&security=tls&sni=b.example.invalid&type=tcp#NodeB"
+      )
+      let nodeA = try XCTUnwrap(imported.nodes.first { $0.name == "NodeA" })
+      let nodeB = try XCTUnwrap(imported.nodes.first { $0.name == "NodeB" })
+      try await model.select(nodeA)
+      let refB = PolicyServerRef(subscriptionId: imported.id, nodeId: nodeB.id)
+      let routeJSON = #"{"Name":"D4Profile","GlobalProxy":"true","RouteOrder":"block-proxy-direct","BlockSites":[],"DirectSites":[],"ProxySites":[],"BlockIp":[],"DirectIp":[],"ProxyIp":[]}"#
+      try await model.addRoutingProfile(routeJSON)
+      let prof = try XCTUnwrap(model.routingProfiles.first { $0.name == "D4Profile" })
+      try await model.editRouting { _ = try $0.assign(subscriptionID: imported.id, profileID: prof.id) }
+      model.reload()
+      let initialPolicy = RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-srv", domains: ["domain:d4-srv.example.invalid"], ips: [], target: .server(refB)),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ])
+      _ = try await model.saveRoutingProfile(
+        profileID: prof.id,
+        content: routeJSON,
+        policy: initialPolicy,
+        expectedRevision: model.coordinatedRevision
+      )
+
+      let initialPlan = try await model.makePlan(nodeID: nodeA.id)
+      let tunnel = FixtureTunnel(plan: initialPlan)
+      tunnel.session.fixtureStatus = .connected
+      tunnel.session.providerState = "connected"
+      tunnel.session.reply = "switched"
+      tunnel.session.running = IOSAppModel.planDigest(initialPlan)
+      model.vpn.manager = tunnel
+      defer { model.vpn.manager = nil }
+      try await model.vpn.refreshProvider()
+
+      var replaceCalls: [(data: Data, running: Data?)] = []
+      model.vpn.onReplacePlan = { data, running in
+        replaceCalls.append((data, running))
+      }
+
+      // (a) `deleteNodesWithResolution` rollback passes `running: attemptedPlan`.
+      let revBeforeDelete = model.coordinatedRevision
+      tunnel.failNextSave = true
+      do {
+        try await model.deleteNodesWithResolution([nodeB], expectedRevision: revBeforeDelete, resolution: .block)
+        XCTFail("expected deleteNodesWithResolution to fail when persist fails")
+      } catch {}
+      XCTAssertEqual(replaceCalls.count, 2, "expected forward switch + rollback replacePlan in deleteNodesWithResolution")
+      let deleteAttempted = replaceCalls[0].data
+      XCTAssertNil(replaceCalls[0].running)
+      XCTAssertNotEqual(deleteAttempted, initialPlan)
+      XCTAssertEqual(replaceCalls[1].data, initialPlan, "rollback must restore previous plan")
+      XCTAssertEqual(replaceCalls[1].running, deleteAttempted,
+                     "deleteNodesWithResolution rollback MUST pass running: attemptedPlan")
+      XCTAssertTrue(model.nodes.contains { $0.id == nodeB.id }, "failed deleteNodesWithResolution must roll back node hide")
+      XCTAssertEqual(model.coordinatedRevision, revBeforeDelete)
+
+      // (b) `commitCoordinatedRouting` (`saveRoutingProfile`) rollback passes `running: attemptedPlan`.
+      replaceCalls.removeAll()
+      let updatedPolicy = RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-srv", domains: ["domain:d4-srv-updated.example.invalid"], ips: [], target: .server(refB)),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ])
+      tunnel.failNextSave = true
+      do {
+        _ = try await model.saveRoutingProfile(
+          profileID: prof.id,
+          content: routeJSON,
+          policy: updatedPolicy,
+          expectedRevision: revBeforeDelete
+        )
+        XCTFail("expected saveRoutingProfile (commitCoordinatedRouting) to fail when persist fails")
+      } catch {}
+      XCTAssertEqual(replaceCalls.count, 2, "expected forward switch + rollback replacePlan in commitCoordinatedRouting")
+      let routingAttempted = replaceCalls[0].data
+      XCTAssertNil(replaceCalls[0].running)
+      XCTAssertNotEqual(routingAttempted, initialPlan)
+      XCTAssertEqual(replaceCalls[1].data, initialPlan, "rollback must restore previous plan")
+      XCTAssertEqual(replaceCalls[1].running, routingAttempted,
+                     "commitCoordinatedRouting rollback MUST pass running: attemptedPlan")
+      XCTAssertEqual(model.coordinatedRevision, revBeforeDelete)
+    }
   }
 }
 

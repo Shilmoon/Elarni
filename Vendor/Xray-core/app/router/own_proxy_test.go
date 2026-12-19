@@ -767,3 +767,74 @@ func TestReloadPublishingGuardsAgainstThePublishedOutbounds(t *testing.T) {
 		t.Errorf("another listed program went to %s", tag)
 	}
 }
+
+func TestReloadPublishingWithPolicyGuardsAgainstPublishedAndRemovedOutbounds(t *testing.T) {
+	ownersByPort(t)
+	parentsOf(t)
+	handlers := ownProxyHandlers()
+	handlers["elarni-policy-block"] = testHandler{tag: "elarni-policy-block"}
+	handlers["member-a"] = testHandler{tag: "member-a"}
+	handlers["local-proxy"] = testHandler{tag: "local-proxy", server: localProxy, loopback: true}
+	servers := newTestServers()
+
+	makePolicyPerApp := func(appTarget string) *Config {
+		cfg := perAppRules(toTag(appTarget))
+		cfg.BalancingRule = append(cfg.BalancingRule, &BalancingRule{
+			Tag:              "g1",
+			OutboundSelector: []string{"elarni-exact:elarni-policy-block"},
+		})
+		return cfg
+	}
+
+	r := new(Router)
+	common.Must(r.Init(context.Background(), makePolicyPerApp("local-proxy"), &countingDNS{}, handlers, nil))
+	r.ownProxies.serves = servers.serves
+	r.ownProxies.now = (&testClock{now: time.Unix(1_700_000_000, 0)}).Now
+	t.Cleanup(func() {
+		r.Close()
+		r.ownProxies.refreshes.Wait()
+	})
+	common.Must(r.Start())
+	common.Must2(r.InstallPolicyGroups(PolicyConfig{
+		Revision: 1,
+		BlockTag: "elarni-policy-block",
+		Groups:   []PolicyGroupConfig{{Balancer: "g1", Member: "member-a", Members: []string{"member-a"}}},
+	}))
+
+	// Invalid policy reload must not invoke publish.
+	published := 0
+	badPolicy := &PolicyConfig{
+		Revision: 2,
+		BlockTag: "elarni-policy-block",
+		Groups:   []PolicyGroupConfig{{Balancer: "missing-group", Member: "member-a", Members: []string{"member-a"}}},
+	}
+	if err := r.ReloadPublishingWithPolicy(makePolicyPerApp("local-proxy-2"), nil, badPolicy, func() {
+		published++
+	}); err == nil || published != 0 {
+		t.Fatalf("invalid policy reload: err=%v published=%d", err, published)
+	}
+
+	// Valid ReloadPublishingWithPolicy removes local-proxy and publishes local-proxy-2 as a loopback proxy.
+	goodPolicy := &PolicyConfig{
+		Revision: 2,
+		BlockTag: "elarni-policy-block",
+		Groups:   []PolicyGroupConfig{{Balancer: "g1", Member: "member-a", Members: []string{"member-a"}}},
+	}
+	err := r.ReloadPublishingWithPolicy(makePolicyPerApp("local-proxy-2"), nil, goodPolicy, func() {
+		published++
+		delete(handlers, "local-proxy")
+		handlers["local-proxy-2"] = testHandler{tag: "local-proxy-2", server: localProxy, loopback: true}
+	})
+	if err != nil || published != 1 {
+		t.Fatalf("ReloadPublishingWithPolicy failed: err=%v published=%d", err, published)
+	}
+	if tag := routeTag(t, r, connectionFrom(fromProxy, nil)); tag != "unlisted" {
+		t.Errorf("loopback proxy's own connection went to %s after ReloadPublishingWithPolicy, want unlisted", tag)
+	}
+	if tag := routeTag(t, r, connectionFrom(fromCurl, nil)); tag != "local-proxy-2" {
+		t.Errorf("listed program went to %s after ReloadPublishingWithPolicy, want local-proxy-2", tag)
+	}
+	if sel, ok := r.PolicySelection("g1"); !ok || sel.EffectiveTag != "member-a" {
+		t.Fatalf("policy selection g1 = (%+v, %v), want member-a", sel, ok)
+	}
+}

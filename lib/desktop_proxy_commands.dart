@@ -1412,30 +1412,18 @@ extension _ProxyCommands on DesktopProxy {
                       const {
                         'per_app_target_missing',
                         'per_app_target_chained',
-                      }.contains(semantics[node['id']]?.compiled))
+                      }.contains(semantics[node['id']]?.compiled) ||
+                      policyErrorCodes.contains(semantics[node['id']]?.compiled))
                     node['id']! as String,
               };
               refused = unchecked.isEmpty
                   ? const {}
-                  : await DesktopProxy._refusedOff(
-                      domainPath,
-                      candidate.data,
-                      unchecked,
-                      portableDefaults: candidate.portableDefaults,
-                      policyGroupImportVersion:
-                          candidate.policyGroupImportVersion,
-                      releaseCheckpoint: candidate.releaseCheckpoint,
-                    );
+                  : await _refusedNodes(candidate, unchecked);
             } on PlatformException catch (error) {
               if (error.code != 'unsupported_profile') rethrow;
-              refused = await DesktopProxy._refusedOff(
-                domainPath,
-                candidate.data,
-                {for (final node in nodes) node['id']! as String},
-                portableDefaults: candidate.portableDefaults,
-                policyGroupImportVersion: candidate.policyGroupImportVersion,
-                releaseCheckpoint: candidate.releaseCheckpoint,
-              );
+              refused = await _refusedNodes(candidate, {
+                for (final node in nodes) node['id']! as String,
+              });
               if (refused.isEmpty) rethrow;
             }
             if (refused.isNotEmpty) {
@@ -1552,18 +1540,12 @@ extension _ProxyCommands on DesktopProxy {
                   if (const {
                     'per_app_target_missing',
                     'per_app_target_chained',
-                  }.contains(semantics[id]?.compiled))
+                  }.contains(semantics[id]?.compiled) ||
+                      policyErrorCodes.contains(semantics[id]?.compiled))
                     id,
               };
               if (unchecked.isNotEmpty) {
-                final refused = await DesktopProxy._refusedOff(
-                  domainPath,
-                  candidate.data,
-                  unchecked,
-                  portableDefaults: candidate.portableDefaults,
-                  policyGroupImportVersion: candidate.policyGroupImportVersion,
-                  releaseCheckpoint: candidate.releaseCheckpoint,
-                );
+                final refused = await _refusedNodes(candidate, unchecked);
                 if (refused.isNotEmpty &&
                     !candidate.dropRefused(local.id, refused, added: added))
                   throw desktopError('unsupported_profile');
@@ -1573,14 +1555,7 @@ extension _ProxyCommands on DesktopProxy {
               // only those this import brought may go, and with none of them
               // left the import fails.
               if (error.code != 'unsupported_profile') rethrow;
-              final refused = await DesktopProxy._refusedOff(
-                domainPath,
-                candidate.data,
-                added,
-                portableDefaults: candidate.portableDefaults,
-                policyGroupImportVersion: candidate.policyGroupImportVersion,
-                releaseCheckpoint: candidate.releaseCheckpoint,
-              );
+              final refused = await _refusedNodes(candidate, added);
               if (!candidate.dropRefused(local.id, refused, added: added))
                 rethrow;
               await _semantics(candidate);
@@ -2055,8 +2030,9 @@ extension _ProxyCommands on DesktopProxy {
           ? args['id'] as String?
           : null,
       selectGroupId:
-          method == 'selectPolicyMember' && args['id'] is String
-          ? args['id']! as String
+          method == 'selectPolicyMember' &&
+              (args['id'] ?? args['groupId']) is String
+          ? (args['id'] ?? args['groupId'])! as String
           : null,
       selectSession: method == 'selectPolicyMember' && args['session'] is String
           ? args['session']! as String
@@ -2236,6 +2212,27 @@ extension _ProxyCommands on DesktopProxy {
         rethrow;
       }
     }
+  }
+
+  Future<Set<String>> _refusedNodes(
+    DesktopCatalog candidate,
+    Set<String> nodeIds,
+  ) async {
+    if (_domainIO case final io?) {
+      final reply = await io('refused', {
+        'catalog': candidate.data,
+        'nodeIds': nodeIds.toList(),
+      });
+      return Set<String>.from(reply['nodeIds'] as List? ?? const []);
+    }
+    return DesktopProxy._refusedOff(
+      domainPath,
+      candidate.data,
+      nodeIds,
+      portableDefaults: candidate.portableDefaults,
+      policyGroupImportVersion: candidate.policyGroupImportVersion,
+      releaseCheckpoint: candidate.releaseCheckpoint,
+    );
   }
 
   CatalogMap _runtimeMetrics() => {

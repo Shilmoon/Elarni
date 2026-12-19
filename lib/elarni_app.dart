@@ -385,7 +385,15 @@ PingFailure? pingFailureFor(
   bool cutShort = false,
 }) {
   final code = error is PlatformException ? error.code : null;
-  if (const {'busy', 'cancelled', 'operation_cancelled'}.contains(code))
+  if (const {
+    'busy',
+    'cancelled',
+    'operation_cancelled',
+    'probe_cancelled',
+    'probe_network_changed',
+    'probe_scheduler_closed',
+    'policy_session_changed',
+  }.contains(code))
     return null;
   final notRun =
       error is FormatException ||
@@ -410,7 +418,9 @@ PingFailure? pingFailureFor(
               // Settings and catalog checks, and macOS's checks of the active tunnel.
               code.startsWith('invalid_') ||
               code.startsWith('storage_') ||
-              code.startsWith('automation_'));
+              code.startsWith('automation_') ||
+              code.startsWith('probe_') ||
+              code.startsWith('policy_'));
   return (at: at, unreachable: !notRun && !cutShort);
 }
 

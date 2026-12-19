@@ -424,6 +424,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
     Map<String, dynamic> profile, {
     required bool initial,
     List<DnsDraftRow>? previousPlaced,
+    bool reconcilePolicy = false,
   }) {
     _profile = profile;
     for (final MapEntry(key: key, value: alias) in _geofiles.entries) {
@@ -443,6 +444,9 @@ class _RoutingEditorState extends State<RoutingEditor> {
           ));
         }
       }
+    }
+    if (reconcilePolicy) {
+      _reconcilePolicyAfterUndo();
     }
     // As the native decoder does: geofiles are reduced unless the profile opts out.
     _profile['UseChunkFiles'] ??= 'true';
@@ -653,8 +657,9 @@ class _RoutingEditorState extends State<RoutingEditor> {
     }
     final built = _composeWith(composed);
     final builtJson = jsonEncode(built);
+    final diffDraft = _diffDraftForDescribe(built);
     _syncNormalize(_profile, notify: false);
-    _syncDescribe(built, builtJson, notify: false);
+    _syncDescribe(diffDraft, jsonEncode(diffDraft), notify: false);
     _syncOverview(builtJson, notify: false);
   }
 
@@ -677,6 +682,112 @@ class _RoutingEditorState extends State<RoutingEditor> {
     unawaited(_undoChange(change));
   }
 
+  Map<String, dynamic> _diffDraftForDescribe(Map<String, dynamic> draft) {
+    final policy = _policy;
+    if (policy == null) return draft;
+    final diffDraft = _cloneProfile(draft);
+    if (_baseline.containsKey('RouteOrder')) {
+      diffDraft['RouteOrder'] = _cloneJsonValue(_baseline['RouteOrder']);
+    } else {
+      diffDraft.remove('RouteOrder');
+    }
+    if (_baseline['ManagedSources'] is List &&
+        diffDraft['ManagedSources'] is List) {
+      final baselineDest = <String, Object?>{
+        for (final s in _baseline['ManagedSources'] as List)
+          if (s is Map && s['id'] is String)
+            s['id'] as String: s['destination'],
+      };
+      final policyManagedIds = <String>{
+        for (final r in policy.rules)
+          if (r.kind == 'managed' && r.sourceId != null && r.target != null)
+            r.sourceId!,
+      };
+      diffDraft['ManagedSources'] = [
+        for (final s in diffDraft['ManagedSources'] as List)
+          if (s is Map &&
+              s['id'] is String &&
+              s['destination'] != 'dns' &&
+              policyManagedIds.contains(s['id']) &&
+              baselineDest[s['id']] != null &&
+              baselineDest[s['id']] != 'dns')
+            {...s, 'destination': baselineDest[s['id']]}
+          else
+            s,
+      ];
+    }
+    return diffDraft;
+  }
+
+  void _reconcilePolicyAfterUndo() {
+    final policy = _policy;
+    if (policy == null) return;
+    final nonDnsSources = <String, String?>{
+      for (final row in _sources)
+        if (row.source['id'] case final String sid when sid.isNotEmpty)
+          if (row.source['destination'] != 'dns')
+            sid: row.source['destination'] as String?,
+    };
+    final nextRules = <PolicyRule>[
+      for (final r in policy.rules)
+        if (r.kind != 'managed' ||
+            (r.sourceId != null && nonDnsSources.containsKey(r.sourceId)))
+          r,
+    ];
+    final presentManaged = <String>{
+      for (final r in nextRules)
+        if (r.kind == 'managed' && r.sourceId != null) r.sourceId!,
+    };
+    final baseRules = _baselinePolicy?.rules ?? const <PolicyRule>[];
+    String ruleKeyOf(PolicyRule r) => switch (r.kind) {
+      'builtin' => 'b:${r.action}',
+      'custom' => 'c:${r.id}',
+      'managed' => 'm:${r.sourceId}',
+      _ => r.kind,
+    };
+    for (final entry in nonDnsSources.entries) {
+      if (presentManaged.contains(entry.key)) continue;
+      final baseIdx = baseRules.indexWhere(
+        (r) => r.kind == 'managed' && r.sourceId == entry.key,
+      );
+      final restored = baseIdx >= 0
+          ? baseRules[baseIdx]
+          : PolicyRule(
+              kind: 'managed',
+              sourceId: entry.key,
+              target: _targetForActionName(entry.value),
+            );
+      if (baseIdx >= 0) {
+        final currentPos = <String, int>{
+          for (var i = 0; i < nextRules.length; i++) ruleKeyOf(nextRules[i]): i,
+        };
+        var minPos = 0;
+        for (var j = baseIdx - 1; j >= 0; j--) {
+          if (currentPos[ruleKeyOf(baseRules[j])] case final pos?) {
+            minPos = pos + 1;
+            break;
+          }
+        }
+        var maxPos = nextRules.length;
+        for (var j = baseIdx + 1; j < baseRules.length; j++) {
+          if (currentPos[ruleKeyOf(baseRules[j])] case final pos?) {
+            maxPos = pos;
+            break;
+          }
+        }
+        final insertAt = minPos <= maxPos
+            ? baseIdx.clamp(minPos, maxPos)
+            : minPos.clamp(0, nextRules.length);
+        nextRules.insert(insertAt, restored);
+      } else {
+        nextRules.add(restored);
+      }
+      presentManaged.add(entry.key);
+    }
+    _policy = RoutingPolicy(version: policy.version, rules: nextRules);
+    _syncSourcesWithPolicy(_policy!);
+  }
+
   Future<void> _undoChange(ChangeLine change) async {
     if (!_dnsReady ||
         _loadingDns ||
@@ -690,8 +801,9 @@ class _RoutingEditorState extends State<RoutingEditor> {
     final afterComposed = _dnsCompose.value!;
     final client = widget.explain;
     final before = _cloneProfile(_baseline);
-    final after = _composeWith(afterComposed);
-    final afterJson = jsonEncode(after);
+    final composedAfter = _composeWith(afterComposed);
+    final afterJson = jsonEncode(composedAfter);
+    final after = _diffDraftForDescribe(composedAfter);
     final previousPlaced = _effectivePlaced(dnsComposeCurrent: true);
     setState(() => _undoing = true);
     try {
@@ -710,7 +822,12 @@ class _RoutingEditorState extends State<RoutingEditor> {
       _pushUndo();
       setState(() {
         _error = null;
-        _load(nextProfile, initial: false, previousPlaced: previousPlaced);
+        _load(
+          nextProfile,
+          initial: false,
+          previousPlaced: previousPlaced,
+          reconcilePolicy: true,
+        );
       });
     } on Object {
       if (mounted) setState(() => _error = l10n.routingChangeFailed);
@@ -2987,42 +3104,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
     final dnsComposed = dnsInput == null ? null : _syncDnsCompose(dnsInput);
     final draft = _composeWith(dnsComposed ?? _dnsCompose.lastGood);
     final profileJson = jsonEncode(draft);
-    // Avoid misleading "moved list to Block" portable diff lines when a
-    // managed source's base destination was synced for a server/group target.
-    Map<String, dynamic> diffDraft = draft;
-    if (_policy != null &&
-        _baseline['ManagedSources'] is List &&
-        draft['ManagedSources'] is List) {
-      final baselineDest = <String, Object?>{
-        for (final s in _baseline['ManagedSources'] as List)
-          if (s is Map && s['id'] is String)
-            s['id'] as String: s['destination'],
-      };
-      final managedCustom = <String>{
-        for (final r in _policy!.rules)
-          if (r.kind == 'managed' &&
-              r.sourceId != null &&
-              r.target != null &&
-              r.target!.kind != 'block' &&
-              r.target!.kind != 'direct' &&
-              r.target!.kind != 'proxy')
-            r.sourceId!,
-      };
-      if (managedCustom.isNotEmpty) {
-        diffDraft = Map<String, dynamic>.from(
-          jsonDecode(jsonEncode(draft)) as Map,
-        );
-        diffDraft['ManagedSources'] = [
-          for (final s in diffDraft['ManagedSources'] as List)
-            if (s is Map &&
-                managedCustom.contains(s['id']) &&
-                baselineDest.containsKey(s['id']))
-              {...s, 'destination': baselineDest[s['id']]}
-            else
-              s,
-        ];
-      }
-    }
+    final diffDraft = _diffDraftForDescribe(draft);
     if (dnsComposed != null) {
       _syncOverview(profileJson, notify: false);
       _syncDescribe(diffDraft, jsonEncode(diffDraft), notify: false);
@@ -3051,7 +3133,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
     final dirty =
         _dnsReady &&
         (changes.isNotEmpty ||
-            !_sameJson(draft, _baseline) ||
+            !_sameJson(diffDraft, _baseline) ||
             !routingPolicyEquals(_policy, _baselinePolicy) ||
             _pendingAdds.isNotEmpty ||
             (dnsComposed == null &&

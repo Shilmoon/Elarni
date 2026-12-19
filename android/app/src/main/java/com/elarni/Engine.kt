@@ -289,6 +289,102 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             valid()
             if (!networkCurrent()) throw AppFailure(PathDecision.MOVED)
         }
+
+        /** Excludes provider-reserve `missing` outbounds (handled in-place by `RestoreFailover`) from F3
+         *  `EndpointRecoveryBackoff` targets and active member keys, while preserving every policy-owned target. */
+        internal fun filterProviderManagedRecovery(
+            failedTargets: List<EndpointRecoveryBackoff.Target>,
+            optionalEndpointMembers: List<Pair<String, String>>,
+            missingTags: Set<String>,
+        ): Pair<List<EndpointRecoveryBackoff.Target>, Set<String>> {
+            if (missingTags.isEmpty()) {
+                return failedTargets to optionalEndpointMembers.mapTo(LinkedHashSet()) { it.second }
+            }
+            val retryableFailedTargets = failedTargets.filterNot { it.ownerTag in missingTags }
+            val activeMemberKeys = optionalEndpointMembers
+                .filterNot { it.first in missingTags }
+                .mapTo(LinkedHashSet()) { it.second }
+            return retryableFailedTargets to activeMemberKeys
+        }
+
+        /** Builds the `prepareConfig` domain request; policy-active starts keep `allowRecoveryFallback = false`
+         *  to match v1 fail-closed startup (valid reserve groups continue to use `preserveFailoverMembers = true`). */
+        internal fun buildPrepareConfigRequest(
+            compiled: Catalog.CompiledTunnel,
+            resolved: JSONObject,
+            unavailable: List<String>,
+            pin: Boolean,
+            pinHosts: JSONArray,
+            reserveFailover: JSONObject?,
+        ): JSONObject {
+            val manifest = compiled.policyManifest
+            return if (manifest != null) {
+                obj(
+                    "configUtf8" to compiled.configUtf8,
+                    "policyManifest" to manifest,
+                    "resolved" to resolved,
+                    "unavailable" to JSONArray(unavailable),
+                    "pin" to pin,
+                    "pinHosts" to pinHosts,
+                    "allowRecoveryFallback" to false,
+                ).apply {
+                    compiled.failover?.let { put("failover", it) }
+                    if (reserveFailover != null) put("preserveFailoverMembers", true)
+                }
+            } else {
+                obj(
+                    "config" to compiled.config,
+                    "resolved" to resolved,
+                    "unavailable" to JSONArray(unavailable),
+                    "pin" to pin,
+                    "pinHosts" to pinHosts,
+                ).apply {
+                    // A provider group's balancer stays while its first server's name has no address: the core starts on another member.
+                    reserveFailover?.let { put("failover", it) }
+                }
+            }
+        }
+
+        internal data class LiveReloadState(
+            val endpoints: EndpointTable,
+            val coreNodes: Map<String, String>?,
+            val coreStart: CoreStart?,
+            val perAppTargetUnresolved: Boolean,
+            val activePrimaryOutboundTag: String?,
+        )
+
+        /** Computes post-live-reload engine state: refreshes `coreStart` to the new outbound indices and keeps
+         *  `coreNodes` reference identity whenever its contents are unchanged so `Repository` does not spuriously forget checks. */
+        internal fun applyLiveReloadState(
+            currentNodes: Map<String, String>?,
+            currentStart: CoreStart?,
+            config: JSONObject,
+            core: CorePlan?,
+            endpoints: EndpointTable,
+            perAppTargetUnresolved: Boolean,
+        ): LiveReloadState {
+            val nextNodes = if (core?.nodes != currentNodes) core?.nodes else currentNodes
+            val nextStart = currentStart?.let { CoreStart(config, it.selected, it.backups, it.revisions) }
+            val primaryTag = config.objects("outbounds").firstOrNull()?.string("tag")?.takeIf(String::isNotEmpty)
+            return LiveReloadState(endpoints, nextNodes, nextStart, perAppTargetUnresolved, primaryTag)
+        }
+
+        /** Updates running endpoint entries and `CoreStart` config after `restoreFailover` accepts [outbounds]. */
+        internal fun applyRestoredOutbounds(
+            start: CoreStart,
+            next: JSONObject,
+            nextEndpoints: EndpointTable,
+            runningEndpoints: EndpointTable?,
+            outbounds: List<JSONObject>,
+        ): CoreStart {
+            val byTag = outbounds.associateBy { it.string("tag") }
+            // What the core took now for those endpoints, which a network move judges as a start's.
+            fun tag(config: JSONObject, path: String) = Automation.endpointOutbound(config, obj("addressPath" to path))
+            runningEndpoints?.restored(nextEndpoints.entries.filter { entry -> tag(next, entry.path).let { it in byTag && it == tag(start.config, entry.path) } })
+            val config = JSONObject(start.config.toString())
+            config.put("outbounds", JSONArray(config.objects("outbounds").map { byTag[it.string("tag")] ?: it }))
+            return CoreStart(config, start.selected, start.backups, start.revisions)
+        }
     }
 
     /** Policy runtime bridge allowing deterministic JVM tests alongside production `Native`/`LibXray` calls. */
@@ -885,7 +981,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     @Volatile var activeNode: String? = null
     /** Whether a check of [id] goes through the running core: it is the server that core uses. */
     fun usesRunningCore(catalog: Catalog, id: String) = running && (activeNode ?: catalog.selected) == id
-    private class CoreStart(val config: JSONObject, val selected: String, val backups: List<String>, val revisions: Map<String, String>)
+    internal class CoreStart(val config: JSONObject, val selected: String, val backups: List<String>, val revisions: Map<String, String>)
     /** What the running core's start applied for its server endpoints; a restart replaces it, so it also tells one running
      *  core from the next. Null while none runs. */
     @Volatile var endpoints: EndpointTable? = null
@@ -1151,7 +1247,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         val pin = settings.getBoolean("resolveServer")
         var unanswered: java.net.UnknownHostException? = null
         val failedTargets = mutableListOf<EndpointRecoveryBackoff.Target>()
-        val activeMemberKeys = LinkedHashSet<String>()
+        val optionalEndpointMembers = mutableListOf<Pair<String, String>>()
         val entries = endpoints.map { endpoint ->
             val path = endpoint.getString("addressPath")
             val reachedSetting = reachedAs(endpoint)
@@ -1163,7 +1259,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             val ownerTag = endpoint.string("outboundTag").ifEmpty { Automation.endpointOutbound(config, endpoint).orEmpty() }
             val memberKey = endpointMemberKey(endpoint, compiled, ownerTag)
             val isOptional = if (manifest != null) endpoint.string("ownerKind", "defaultPrimary") != "defaultPrimary" else optionalPaths.any(path::startsWith)
-            if (isOptional) activeMemberKeys.add(memberKey)
+            if (isOptional) optionalEndpointMembers.add(ownerTag to memberKey)
             var selected: InetAddress? = null; var closed: String? = null
             if (path in failedMappings) {
                 unavailable.add(path)
@@ -1191,31 +1287,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         val pinHosts = JSONArray(endpoints.filter { it.getString("addressPath") in mappings }.map { it.getString("host") }.distinct())
         val reserveFailover = Automation.preparedFailover(failover, catalog.coreConfig()?.strings("reserveNodeIDs").orEmpty().toSet())
         val prepareReply = try {
-            val req = if (manifest != null) {
-                obj(
-                    "configUtf8" to compiled.configUtf8,
-                    "policyManifest" to manifest,
-                    "resolved" to resolved,
-                    "unavailable" to JSONArray(unavailable),
-                    "pin" to pin,
-                    "pinHosts" to pinHosts,
-                    "allowRecoveryFallback" to (failover != null),
-                ).apply {
-                    failover?.let { put("failover", it) }
-                    if (reserveFailover != null) put("preserveFailoverMembers", true)
-                }
-            } else {
-                obj(
-                    "config" to config,
-                    "resolved" to resolved,
-                    "unavailable" to JSONArray(unavailable),
-                    "pin" to pin,
-                    "pinHosts" to pinHosts,
-                ).apply {
-                    // A provider group's balancer stays while its first server's name has no address: the core starts on another member.
-                    reserveFailover?.let { put("failover", it) }
-                }
-            }
+            val req = buildPrepareConfigRequest(compiled, resolved, unavailable, pin, pinHosts, reserveFailover)
             Native.domain("prepareConfig", req)
         } catch (error: AppFailure) {
             // The profile compiled above; with servers left out, a failure means none could be reached. The cause tells a
@@ -1260,6 +1332,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         val missing = selector?.spec?.strings("missing").orEmpty().toSet()
         val endpointTable = if (missing.isEmpty()) table else EndpointTable(table.entries.map { entry ->
             if (entry.selected == null && Automation.endpointOutbound(config, obj("addressPath" to entry.path)) in missing) entry.copy(managed = true) else entry })
+        val (retryableFailedTargets, activeMemberKeys) = filterProviderManagedRecovery(failedTargets, optionalEndpointMembers, missing)
         return Prepared(
             config = prepared,
             configUtf8 = preparedUtf8,
@@ -1267,7 +1340,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             slotMap = compiled.slotMap,
             core = selector,
             endpoints = endpointTable,
-            failedTargets = failedTargets,
+            failedTargets = retryableFailedTargets,
             activeMemberKeys = activeMemberKeys,
             perAppTargetUnresolved = perAppOnlyEndpoint(config, unavailable),
         )
@@ -1353,13 +1426,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         synchronized(Native.runtimeLock) {
             if (!running || coreStart !== start) return
             Native.call("restoreFailover", obj("outbounds" to JSONArray(outbounds), "restoreToken" to token))
-            val byTag = outbounds.associateBy { it.string("tag") }
-            // What the core took now for those endpoints, which a network move judges as a start's.
-            fun tag(config: JSONObject, path: String) = Automation.endpointOutbound(config, obj("addressPath" to path))
-            endpoints?.restored(prepared.endpoints.entries.filter { entry -> tag(next, entry.path).let { it in byTag && it == tag(start.config, entry.path) } })
-            val config = JSONObject(start.config.toString())
-            config.put("outbounds", JSONArray(config.objects("outbounds").map { byTag[it.string("tag")] ?: it }))
-            coreStart = CoreStart(config, start.selected, start.backups, start.revisions)
+            coreStart = applyRestoredOutbounds(start, next, prepared.endpoints, endpoints, outbounds)
         }
     }
     /** Atomically reloads routing rules/policy manifest under [Native.runtimeLock] without recreating VPN TUN interface. */
@@ -1378,10 +1445,12 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             now = Automation.clock(),
             online = physical() != null,
         )
-        endpoints = prepared.endpoints
-        coreNodes = prepared.core?.nodes
-        perAppTargetUnresolved = prepared.perAppTargetUnresolved
-        activePrimaryOutboundTag = prepared.config.objects("outbounds").firstOrNull()?.string("tag")?.takeIf(String::isNotEmpty)
+        val updated = applyLiveReloadState(coreNodes, coreStart, prepared.config, prepared.core, prepared.endpoints, prepared.perAppTargetUnresolved)
+        endpoints = updated.endpoints
+        coreNodes = updated.coreNodes
+        coreStart = updated.coreStart
+        perAppTargetUnresolved = updated.perAppTargetUnresolved
+        activePrimaryOutboundTag = updated.activePrimaryOutboundTag
         recoveryContext = RecoveryContext(catalog.copy(), catalog.selected, sessionAuth?.copy(), backups, activeAssets)
         snap
     }
@@ -1492,10 +1561,12 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         ).also { outcome ->
             if (outcome == RecoveryOutcome.RECOVERED && !restarted) {
                 reloaded?.let { rep ->
-                    endpoints = rep.endpoints
-                    coreNodes = rep.core?.nodes
-                    perAppTargetUnresolved = rep.perAppTargetUnresolved
-                    activePrimaryOutboundTag = rep.config.objects("outbounds").firstOrNull()?.string("tag")?.takeIf(String::isNotEmpty)
+                    val updated = applyLiveReloadState(coreNodes, coreStart, rep.config, rep.core, rep.endpoints, rep.perAppTargetUnresolved)
+                    endpoints = updated.endpoints
+                    coreNodes = updated.coreNodes
+                    coreStart = updated.coreStart
+                    perAppTargetUnresolved = updated.perAppTargetUnresolved
+                    activePrimaryOutboundTag = updated.activePrimaryOutboundTag
                 }
                 recoveryContext?.let { cur ->
                     val liveCatalog = cur.catalog.copy()

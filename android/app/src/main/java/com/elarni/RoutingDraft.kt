@@ -1461,7 +1461,7 @@ object RoutingChanges {
         val commonOld = oldOrder.filter { it in newOrder }
         val commonNew = newOrder.filter { it in oldOrder }
         val policyOrderChanged = commonOld != commonNew
-        val routeOrderChanged = routeOrder(before) != routeOrder(after)
+        val routeOrderChanged = routeOrder(before, domain) != routeOrder(after, domain)
 
         fun insertAtOriginalPosition(kept: MutableList<JSONObject>, oldIndex: Int, rule: JSONObject) {
             if (oldIndex < 0) {
@@ -1567,7 +1567,7 @@ object RoutingChanges {
         if (policyOrderChanged) {
             val kind = if (routeOrderChanged && commonOld.all { it.startsWith("b:") }) ChangeKind.Order else ChangeKind.Setting
             val subject = if (kind == ChangeKind.Order) "RouteOrder" else "policyRuleOrder"
-            base += RoutingChange('~', kind, subject, order = if (kind == ChangeKind.Order) routeOrder(after) else emptyList(), revert = { after.copy() },
+            base += RoutingChange('~', kind, subject, order = if (kind == ChangeKind.Order) routeOrder(after, domain) else emptyList(), revert = { after.copy() },
                 revertPolicy = undoPolicy { _, pol ->
                     val current = pol.objects("rules")
                     val byKey = current.associateBy(::ruleKey)

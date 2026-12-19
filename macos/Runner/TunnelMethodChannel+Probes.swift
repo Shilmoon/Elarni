@@ -399,12 +399,17 @@ extension TunnelMethodChannel {
     }
     if !perApp.isEmpty { runtime["perAppTargets"] = perApp }
     if !settings.xrayTunEnabled { runtime["udpSocketFlows"] = true }
+    let core = AutomationConfiguration.core(
+      automationConfiguration,
+      group: store.providerGroup(nodeID: nodeID)
+    )
     let failover = format == "xrayProfile" ? coreFailover(
       nodeID: nodeID,
       routingRevision: try? store.routing.runtimeRevision(subscriptionID: subscription),
       store: store,
-      automation: automationConfiguration,
+      automation: core.configuration,
       edited: false,
+      reserve: core.reserve,
       settings: baseSettings
     ) : nil
     let primaryHasPolicy = store.routing.assignedProfilePolicy(subscriptionID: subscription) != nil

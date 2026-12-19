@@ -955,4 +955,115 @@ class RoutingDraftTest {
             keysOf(undoneM1AheadOfB),
         )
     }
+
+    @Test fun policyDescribeForwardsInjectedDomainToRouteOrderWithoutTouchingNative() {
+        val before = obj("Name" to "Home", "RouteOrder" to "block-direct-proxy", "GlobalProxy" to "true")
+        val after = obj("Name" to "Home", "RouteOrder" to "direct-block-proxy", "GlobalProxy" to "true")
+        val beforePolicy = obj("version" to 1, "rules" to JSONArray(listOf(
+            obj("kind" to "builtin", "action" to "block"),
+            obj("kind" to "builtin", "action" to "direct"),
+            obj("kind" to "builtin", "action" to "proxy"),
+        )))
+        val afterPolicy = obj("version" to 1, "rules" to JSONArray(listOf(
+            obj("kind" to "builtin", "action" to "direct"),
+            obj("kind" to "builtin", "action" to "block"),
+            obj("kind" to "builtin", "action" to "proxy"),
+        )))
+
+        var normalizeCalls = 0
+        val injectedDomain: (String, JSONObject) -> JSONObject = { op, payload ->
+            assertEquals("routingDraft", op)
+            when (payload.getString("op")) {
+                "normalize" -> {
+                    normalizeCalls++
+                    DnsReplayFixture.routingDraftStandIn(payload)
+                }
+                "describe" -> obj("schemaVersion" to 1, "changes" to JSONArray(listOf(
+                    obj("id" to "order", "sign" to "~", "kind" to "order", "order" to JSONArray(listOf("direct", "block", "proxy"))),
+                )))
+                "undo" -> obj("schemaVersion" to 1, "profile" to before.copy())
+                else -> error("Unexpected op: ${payload.getString("op")}")
+            }
+        }
+
+        // Built-in order change exercises BOTH line 1464 routeOrder(before/after, domain) AND line 1570 routeOrder(after, domain).
+        val orderChanges = RoutingChanges.describe(before, after, beforePolicy, afterPolicy, domain = injectedDomain)
+        assertEquals(1, orderChanges.size)
+        val orderChange = orderChanges.single()
+        assertEquals(ChangeKind.Order, orderChange.kind)
+        assertEquals("RouteOrder", orderChange.subject)
+        assertEquals(listOf(PathAction.Direct, PathAction.Block, PathAction.Proxy), orderChange.order)
+        assertEquals("routeOrder must invoke injected domain for before, after, and ChangeKind.Order output", 3, normalizeCalls)
+
+        // Reordering a custom rule alongside built-ins produces policyRuleOrder while still using injected domain.
+        normalizeCalls = 0
+        val customRule = obj("kind" to "custom", "id" to "c1", "domains" to JSONArray(listOf("domain:example.com")), "ips" to JSONArray(), "target" to obj("kind" to "proxy"))
+        val beforeWithCustom = obj("version" to 1, "rules" to JSONArray(listOf(
+            customRule,
+            obj("kind" to "builtin", "action" to "block"),
+            obj("kind" to "builtin", "action" to "direct"),
+            obj("kind" to "builtin", "action" to "proxy"),
+        )))
+        val afterWithCustom = obj("version" to 1, "rules" to JSONArray(listOf(
+            obj("kind" to "builtin", "action" to "block"),
+            customRule,
+            obj("kind" to "builtin", "action" to "direct"),
+            obj("kind" to "builtin", "action" to "proxy"),
+        )))
+        val customOrderChanges = RoutingChanges.describe(before, before, beforeWithCustom, afterWithCustom, domain = injectedDomain)
+        val settingChange = customOrderChanges.single { it.kind == ChangeKind.Setting && it.subject == "policyRuleOrder" }
+        assertTrue(settingChange.order.isEmpty())
+        assertEquals(2, normalizeCalls)
+    }
+
+    @Test fun editAsTextPreservesOriginalPolicyOnDecodeAndTransportFallback() {
+        val original = JSONObject(profile)
+        val originalPolicy = obj("version" to 1, "rules" to JSONArray(listOf(
+            obj("kind" to "builtin", "action" to "block"),
+            obj(
+                "kind" to "custom",
+                "id" to "c-keep",
+                "domains" to JSONArray(listOf("domain:pinned.example")),
+                "ips" to JSONArray(),
+                "target" to obj("kind" to "server", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n1")),
+            ),
+            obj("kind" to "builtin", "action" to "direct"),
+            obj("kind" to "builtin", "action" to "proxy"),
+        )))
+
+        // 1. Normal encoded policy draft: Edit as text preserves policy and updates sites/networks.
+        val opened = RoutingDraft.open(original, policy = originalPolicy, domain = replay)
+        val edited = applyEditAsText(
+            encoded = opened.encode(),
+            original = original,
+            originalPolicy = originalPolicy,
+            action = PathAction.Direct,
+            sites = "domain:one.example\ndomain:two.example",
+            networks = "198.51.100.0/24",
+            domain = replay,
+        )
+        assertTrue(edited.hasPolicy)
+        assertTrue(RoutingChanges.same(originalPolicy, edited.policy))
+        assertEquals(listOf("domain:one.example", "domain:two.example"), edited.list("DirectSites"))
+        assertEquals(listOf("198.51.100.0/24"), edited.list("DirectIp"))
+
+        // 2. Transport failure during decode (encoded draft without cached `dns` triggers `dnsDraft`, which throws AppFailure):
+        //    DnsEditorBoundary.decode falls back to transportFailedDraft and MUST retain originalPolicy!
+        val legacyEncodedWithoutDns = obj("profile" to original).toString()
+        val failingDomain: (String, JSONObject) -> JSONObject = { _, _ -> throw AppFailure("response_too_large") }
+        val fallbackEdited = applyEditAsText(
+            encoded = legacyEncodedWithoutDns,
+            original = original,
+            originalPolicy = originalPolicy,
+            action = PathAction.Direct,
+            sites = "domain:fallback.example",
+            networks = "203.0.113.0/24",
+            domain = failingDomain,
+        )
+        assertTrue(fallbackEdited.transportFailed)
+        assertTrue("Edit as text must pass policy = originalPolicy so fallback preserves policy", fallbackEdited.hasPolicy)
+        assertTrue(RoutingChanges.same(originalPolicy, fallbackEdited.policy))
+        assertEquals(listOf("domain:fallback.example"), fallbackEdited.list("DirectSites"))
+        assertEquals(listOf("203.0.113.0/24"), fallbackEdited.list("DirectIp"))
+    }
 }

@@ -846,7 +846,7 @@ func vpnChild(name string, brokerPID uint32) int {
 				if !slices.Contains(vpnControlMethods, command.Method) {
 					return 1
 				}
-				if writeFrame(pipe, vpnReply{Error: "policy_session_changed"}) != nil {
+				if writeFrame(pipe, vpnReply{vpnReplyBase: vpnReplyBase{Error: "policy_session_changed"}}) != nil {
 					return 1
 				}
 				continue
@@ -1058,7 +1058,7 @@ func reloadVPNTunnel(running *vpnCommand, next vpnCommand, adapter string) (*xra
 		if err != nil {
 			return nil, err
 		}
-		snap, err := xray.ReloadRoutingWithPolicy(string(config), reboundManifest, next.PolicySession, next.ExpectedRevision)
+		snap, err := xray.ReloadRoutingWithPolicyRestoring(string(config), reboundManifest, next.PolicySession, next.ExpectedRevision, next.RestoreToken)
 		if err != nil {
 			return nil, err
 		}
@@ -1425,7 +1425,7 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 				if !slices.Contains(vpnControlMethods, command.Method) {
 					return 1, true, true
 				}
-				reply := vpnReply{Ready: true, Adapter: iface.Alias()}
+				reply := vpnReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: iface.Alias()}}
 				data, err, _ := handleLocalSessionControl(command.Method, command.Payload)
 				if err != nil {
 					reply.Error = controlErrorCode(command.Method, err)

@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -2075,5 +2076,117 @@ func TestInvokeCatalogBackupV2ContractAndHardening(t *testing.T) {
 	hugeReq := `{"apiVersion":1,"method":"validateCatalogBackupV2","payload":{"catalog":{"version":2,"subscriptions":[{"id":"s1","name":"` + strings.Repeat("a", 8*1024*1024+16) + `","nodes":[]}],"routes":[],"assignments":{},"policyGroups":[]}}}`
 	if resp, _ := invokePolicyCallRaw(t, hugeReq); resp.Success {
 		t.Fatalf("oversized >8 MiB catalog accepted: %+v", resp)
+	}
+}
+
+func TestInvokeRunXrayFromJSONQualifiesFailoverBeforePolicyControllers(t *testing.T) {
+	withPolicyReleaseStage(t, "groups")
+	t.Cleanup(func() { _ = xray.StopXray() })
+
+	var policyProbes atomic.Int32
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			policyProbes.Add(1)
+			_ = conn.Close()
+		}
+	}()
+	probePort := ln.Addr().(*net.TCPAddr).Port
+
+	// Both reserve failover members are closed blackholes (Missing), so StartFailover fails
+	// immediately with ErrFailoverNoServer before PolicyFallback / PolicyLatency may start.
+	cfg := map[string]any{
+		"log":          map[string]any{"loglevel": "none"},
+		"elarniPolicy": map[string]any{"version": 1, "revision": 1, "blockTag": "elarni-policy-block"},
+		"outbounds": []any{
+			map[string]any{"tag": "primary-fo", "protocol": "blackhole", "settings": map[string]any{}},
+			map[string]any{"tag": "backup-fo", "protocol": "blackhole", "settings": map[string]any{}},
+			map[string]any{"tag": "elarni-policy-block", "protocol": "blackhole", "settings": map[string]any{}},
+			map[string]any{"tag": "elarni-policy-fb-a", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": probePort}},
+			map[string]any{"tag": "elarni-policy-ut-a", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": probePort}},
+		},
+		"routing": map[string]any{
+			"domainStrategy": "AsIs",
+			"balancers": []any{
+				map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:primary-fo", "elarni-exact:backup-fo"}},
+				map[string]any{"tag": "elarni-policy-fb", "selector": []string{"elarni-exact:elarni-policy-block"}},
+				map[string]any{"tag": "elarni-policy-ut", "selector": []string{"elarni-exact:elarni-policy-block"}},
+			},
+			"rules": []any{
+				map[string]any{"type": "field", "ruleTag": "elarni-rule-fb", "domain": []string{"full:fb.test"}, "balancerTag": "elarni-policy-fb"},
+				map[string]any{"type": "field", "ruleTag": "elarni-rule-ut", "domain": []string{"full:ut.test"}, "balancerTag": "elarni-policy-ut"},
+				map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"},
+			},
+		},
+	}
+	cfgBytes, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(cfgBytes)
+	manifest := map[string]any{
+		"version":              1,
+		"revision":             1,
+		"configDigest":         hex.EncodeToString(sum[:]),
+		"blockTag":             "elarni-policy-block",
+		"requiresDefaultProxy": true,
+		"groups": []any{
+			map[string]any{
+				"slot": 0, "balancer": "elarni-policy-fb", "strategy": "fallback",
+				"members": []any{map[string]any{"slot": 0, "tag": "elarni-policy-fb-a", "prepared": true}},
+			},
+			map[string]any{
+				"slot": 1, "balancer": "elarni-policy-ut", "strategy": "url-test",
+				"members": []any{map[string]any{"slot": 0, "tag": "elarni-policy-ut-a", "prepared": true}},
+			},
+		},
+		"rules": []any{
+			map[string]any{"slot": 0, "tags": []string{"elarni-rule-fb"}, "group": 0},
+			map[string]any{"slot": 1, "tags": []string{"elarni-rule-ut"}, "group": 1},
+		},
+		"owners": []any{
+			map[string]any{"tag": "elarni-policy-fb-a", "group": 0, "member": 0},
+			map[string]any{"tag": "elarni-policy-ut-a", "group": 1, "member": 0},
+		},
+	}
+	manifestBytes, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
+		"configJSON":     string(cfgBytes),
+		"policyManifest": json.RawMessage(manifestBytes),
+		"failover": map[string]any{
+			"balancer":  "elarni-failover",
+			"members":   []string{"primary-fo", "backup-fo"},
+			"reserve":   []string{"backup-fo"},
+			"missing":   []string{"primary-fo", "backup-fo"},
+			"targets":   []any{map[string]any{"url": "https://probe.test/204", "expectedStatus": 204}},
+			"transfers": []any{map[string]any{"url": "https://probe.test/big"}},
+		},
+		"policyFallback": map[string]any{
+			"targets": []any{map[string]any{"url": "http://probe.test/204"}},
+		},
+		"policyLatency": map[string]any{
+			"targets": []any{map[string]any{"url": "http://probe.test/204"}},
+		},
+	})
+	if resp.Success || resp.Err != "connection_failed" {
+		t.Fatalf("runXrayFromJson with missing reserve failover = %+v, want connection_failed", resp)
+	}
+	if xray.GetXrayState() {
+		t.Fatal("core remained running after failed reserve failover start")
+	}
+	if got := policyProbes.Load(); got != 0 {
+		t.Fatalf("policy controllers emitted %d probe(s) despite failed reserve failover startup, want 0", got)
 	}
 }

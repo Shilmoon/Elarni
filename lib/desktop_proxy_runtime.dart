@@ -365,6 +365,9 @@ extension _ProxyRuntime on DesktopProxy {
       resolvedEndpoints: Map<String, String>.from(seed.resolvedEndpoints),
       unresolvedPaths: Set<String>.from(seed.unresolvedPaths),
       staticUnavailable: Set<String>.from(seed.staticUnavailable),
+      nonPolicyUnavailable: Set<String>.from(seed.nonPolicyUnavailable),
+      preserveFailover: seed.preserveFailover,
+      whole: seed.whole,
       endpointMeta: Map<String, CatalogMap>.from(seed.endpointMeta),
       endpointMappings: Map<String, Map>.from(seed.endpointMappings),
       endpointNodeIds: Map<String, String?>.from(seed.endpointNodeIds),
@@ -1413,6 +1416,16 @@ extension _ProxyRuntime on DesktopProxy {
             running: true,
           ),
         );
+      }
+      // Keep the stored session payload synced with the reloaded tunnel so a
+      // subsequent failover restore submits the live config and manifest.
+      if (_coreSession case final session?) {
+        _coreSession = {
+          ...session,
+          'configJSON': ready.config,
+          if (ready.policyManifest != null)
+            'policyManifest': ready.policyManifest,
+        };
       }
       // The same outbounds, which the candidate may know by other servers
       // and revisions.

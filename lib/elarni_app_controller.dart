@@ -192,8 +192,21 @@ extension _HomeController on _ElarniHomeState {
     }
   }
 
-  bool _obsoleteProbe(Object error) => error is PlatformException &&
-      const {'cancelled', 'automation_staleContext', 'stale_probe'}.contains(error.code);
+  bool _obsoleteProbe(Object error) =>
+      error is PlatformException &&
+      const {
+        'cancelled',
+        'automation_staleContext',
+        'stale_probe',
+        'probe_cancelled',
+        'probe_network_changed',
+        'probe_scheduler_closed',
+        'probe_busy',
+        'probe_rate_limited',
+        'probe_queue_timeout',
+        'probe_budget_exhausted',
+        'policy_session_changed',
+      }.contains(error.code);
 
   Future<void> _refreshAutomation() async {
     final revision = _stateRevision;
@@ -1516,7 +1529,9 @@ extension _HomeController on _ElarniHomeState {
   /// Opens a view of the Routing page, see [_routingTab]; per-app edits not
   /// saved are asked about first.
   Future<void> _openRoutingTab(int? index) async {
-    if (index == _routingTab || !await _leaveRoutingView() || !mounted) {
+    if (_page == DesktopPage.routing && index == _routingTab ||
+        !await _leaveRoutingView() ||
+        !mounted) {
       return;
     }
     _set(() {
@@ -1526,7 +1541,9 @@ extension _HomeController on _ElarniHomeState {
         _perAppDraft?.resetView();
         _perAppSubView = false;
       }
+      _page = DesktopPage.routing;
       _routingTab = index;
+      _detailsPanel = null;
       _routesNotice = null;
     });
     if (_routingScroll.hasClients) _routingScroll.jumpTo(0);

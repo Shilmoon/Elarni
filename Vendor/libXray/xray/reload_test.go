@@ -1360,3 +1360,242 @@ func TestReloadRoutingWithPolicyPreservesManualChoiceAcrossTransientUnavailabili
 		t.Fatalf("selected.test after B returned with C selected = (%q, %v), want exit-C", got, err)
 	}
 }
+
+func makePolicyReserveFixture(
+	socksPort, portA, portB int,
+	freedomAddr string,
+	rev uint64,
+	failoverOutbounds []any,
+	extraOutbounds []any,
+	extraRules []any,
+) (string, []byte) {
+	cfg, manifest := makePolicyFixture(socksPort, portA, portB, freedomAddr)
+	cfg["elarniPolicy"] = map[string]any{"version": 1, "revision": rev, "blockTag": "elarni-policy-block"}
+	manifest["revision"] = rev
+	cfg["outbounds"] = append(cfg["outbounds"].([]any), failoverOutbounds...)
+	cfg["outbounds"] = append(cfg["outbounds"].([]any), extraOutbounds...)
+	rt := cfg["routing"].(map[string]any)
+	rt["balancers"] = append(rt["balancers"].([]any),
+		map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:primary-fo"}},
+	)
+	rt["rules"] = append(extraRules, rt["rules"].([]any)...)
+	cfgBytes, _ := json.Marshal(cfg)
+	manifest["configDigest"] = policySHA256(string(cfgBytes))
+	manifestBytes, _ := json.Marshal(manifest)
+	return string(cfgBytes), manifestBytes
+}
+
+func TestRestoreFailoverSyncsPolicyConfigDigest(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+
+	trusted, pool := reserveCertificate(t)
+	prevRoots := failoverRoots
+	failoverRoots = pool
+	t.Cleanup(func() { failoverRoots = prevRoots })
+
+	primarySrv := newFailoverServer(t, "primary-fo")
+	backupSrv := newFailoverServer(t, "backup-fo")
+	primarySrv.tls = trusted
+	backupSrv.tls = trusted
+	exitA := newPolicyHTTPExit(t, "exit-A")
+	exitB := newPolicyHTTPExit(t, "exit-B")
+	freedomTrap := newFailoverServer(t, "freedom-trap")
+	socksPort := freePort(t)
+
+	initialFO := []any{
+		map[string]any{"tag": "primary-fo", "protocol": "freedom", "settings": map[string]any{"redirect": primarySrv.address}},
+		map[string]any{"tag": "backup-fo", "protocol": "blackhole", "settings": map[string]any{}},
+	}
+	cfg1, manifest1 := makePolicyReserveFixture(socksPort, exitA.port, exitB.port, freedomTrap.address, 1, initialFO, nil, nil)
+	if err := RunXrayFromJSONWithPolicy(cfg1, manifest1); err != nil {
+		t.Fatalf("RunXrayFromJSONWithPolicy failed: %v", err)
+	}
+	spec := FailoverSpec{
+		Balancer:  "elarni-failover",
+		Members:   []string{"primary-fo", "backup-fo"},
+		Reserve:   []string{"backup-fo"},
+		Missing:   []string{"backup-fo"},
+		Targets:   []FailoverTarget{{URL: "https://probe.test/204", ExpectedStatus: 204}},
+		Transfers: []FailoverTarget{{URL: "https://probe.test/big"}},
+	}
+	if err := startFailover(spec, reserveTimings()); err != nil {
+		t.Fatalf("startFailover failed: %v", err)
+	}
+	if !FailoverStartWorks() {
+		t.Fatal("FailoverStartWorks returned false")
+	}
+	status := waitFailover(t, "missing reserve token", func(s FailoverStatus) bool {
+		return s.RestoreToken != "" && memberStates(s)["backup-fo"] == "missing"
+	})
+	initial, err := ReadPolicyGroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	openBackup := map[string]any{"tag": "backup-fo", "protocol": "freedom", "settings": map[string]any{"redirect": backupSrv.address}}
+	openBackupRaw, _ := json.Marshal(openBackup)
+	if err := RestoreFailover(status.RestoreToken, []json.RawMessage{openBackupRaw}); err != nil {
+		t.Fatalf("RestoreFailover failed: %v", err)
+	}
+
+	coreServerMu.Lock()
+	afterRunning := runningConfig
+	coreServerMu.Unlock()
+	wantDigest := policySHA256(afterRunning)
+	if got := ActivePolicySession().Manifest().ConfigDigest; got != wantDigest {
+		t.Fatalf("corePolicy.manifest.ConfigDigest = %q, want %q", got, wantDigest)
+	}
+
+	// Idempotent ReloadRoutingWithPolicy with the post-restore config and rebound manifest succeeds.
+	var rebound map[string]any
+	if err := json.Unmarshal(manifest1, &rebound); err != nil {
+		t.Fatal(err)
+	}
+	rebound["configDigest"] = wantDigest
+	reboundRaw, _ := json.Marshal(rebound)
+	snap, err := ReloadRoutingWithPolicy(afterRunning, reboundRaw, initial.Session, 1)
+	if err != nil {
+		t.Fatalf("idempotent ReloadRoutingWithPolicy after RestoreFailover failed: %v", err)
+	}
+	if snap.Revision != 1 || snap.Session != initial.Session {
+		t.Fatalf("unexpected idempotent snapshot: %+v", snap)
+	}
+
+	// Stale pre-restore config at equal revision must still fail with ErrPolicyRevisionConflict.
+	if _, err := ReloadRoutingWithPolicy(cfg1, manifest1, initial.Session, 1); !errors.Is(err, ErrPolicyRevisionConflict) {
+		t.Fatalf("stale pre-restore equal-revision reload = %v, want ErrPolicyRevisionConflict", err)
+	}
+}
+
+func TestReloadRoutingWithPolicyRestoringEqualAndNewerRevision(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+
+	trusted, pool := reserveCertificate(t)
+	prevRoots := failoverRoots
+	failoverRoots = pool
+	t.Cleanup(func() { failoverRoots = prevRoots })
+
+	primarySrv := newFailoverServer(t, "primary-fo")
+	backup1Srv := newFailoverServer(t, "backup1-fo")
+	backup2Srv := newFailoverServer(t, "backup2-fo")
+	primarySrv.tls = trusted
+	backup1Srv.tls = trusted
+	backup2Srv.tls = trusted
+	exitA := newPolicyHTTPExit(t, "exit-A")
+	exitB := newPolicyHTTPExit(t, "exit-B")
+	appExit := newPolicyHTTPExit(t, "exit-app")
+	freedomTrap := newFailoverServer(t, "freedom-trap")
+	socksPort := freePort(t)
+
+	closed1 := map[string]any{"tag": "backup1-fo", "protocol": "blackhole", "settings": map[string]any{}}
+	closed2 := map[string]any{"tag": "backup2-fo", "protocol": "blackhole", "settings": map[string]any{}}
+	open1 := map[string]any{"tag": "backup1-fo", "protocol": "freedom", "settings": map[string]any{"redirect": backup1Srv.address}}
+	open2 := map[string]any{"tag": "backup2-fo", "protocol": "freedom", "settings": map[string]any{"redirect": backup2Srv.address}}
+	prim := map[string]any{"tag": "primary-fo", "protocol": "freedom", "settings": map[string]any{"redirect": primarySrv.address}}
+
+	cfg42, manifest42 := makePolicyReserveFixture(socksPort, exitA.port, exitB.port, freedomTrap.address, 42, []any{prim, closed1, closed2}, nil, nil)
+	if err := RunXrayFromJSONWithPolicy(cfg42, manifest42); err != nil {
+		t.Fatalf("RunXrayFromJSONWithPolicy failed: %v", err)
+	}
+	spec := FailoverSpec{
+		Balancer:  "elarni-failover",
+		Members:   []string{"primary-fo", "backup1-fo", "backup2-fo"},
+		Reserve:   []string{"backup1-fo", "backup2-fo"},
+		Missing:   []string{"backup1-fo", "backup2-fo"},
+		Targets:   []FailoverTarget{{URL: "https://probe.test/204", ExpectedStatus: 204}},
+		Transfers: []FailoverTarget{{URL: "https://probe.test/big"}},
+	}
+	if err := startFailover(spec, reserveTimings()); err != nil {
+		t.Fatalf("startFailover failed: %v", err)
+	}
+	if !FailoverStartWorks() {
+		t.Fatal("FailoverStartWorks returned false")
+	}
+	status := waitFailover(t, "missing reserve servers", func(s FailoverStatus) bool {
+		states := memberStates(s)
+		return s.RestoreToken != "" && states["backup1-fo"] == "missing" && states["backup2-fo"] == "missing"
+	})
+	initial, err := ReadPolicyGroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SelectPolicyMember(PolicySelectRequest{
+		Session: initial.Session, Revision: 42, ExpectedGroupGeneration: 1,
+		RequestID: "choose-b-reserve", Group: 0, Member: 1,
+	}); err != nil {
+		t.Fatalf("SelectPolicyMember failed: %v", err)
+	}
+
+	// Build equal-revision config that purely reopens backup1-fo.
+	cfg42Reopen, manifest42Reopen := makePolicyReserveFixture(socksPort, exitA.port, exitB.port, freedomTrap.address, 42, []any{prim, open1, closed2}, nil, nil)
+
+	// 1. Empty restoreToken at equal revision is rejected with ErrPolicyRevisionConflict.
+	if _, err := ReloadRoutingWithPolicyRestoring(cfg42Reopen, manifest42Reopen, initial.Session, 42, ""); !errors.Is(err, ErrPolicyRevisionConflict) {
+		t.Fatalf("empty restoreToken at equal revision = %v, want ErrPolicyRevisionConflict", err)
+	}
+	// 2. Stale/invalid restoreToken at equal revision is rejected with ErrRestoreStale.
+	if _, err := ReloadRoutingWithPolicyRestoring(cfg42Reopen, manifest42Reopen, initial.Session, 42, "stale-token"); !errors.Is(err, ErrRestoreStale) {
+		t.Fatalf("stale restoreToken at equal revision = %v, want ErrRestoreStale", err)
+	}
+	// 3. Non-reopen rule/outbound change at equal revision is rejected even with valid restoreToken.
+	cfg42Mutated, manifest42Mutated := makePolicyReserveFixture(
+		socksPort, exitA.port, exitB.port, freedomTrap.address, 42,
+		[]any{prim, open1, closed2},
+		[]any{map[string]any{"tag": "elarni-app-live", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": appExit.port}}},
+		[]any{map[string]any{"type": "field", "ruleTag": "elarni-per-app-listed-0", "domain": []string{"full:app.test"}, "outboundTag": "elarni-app-live"}},
+	)
+	if _, err := ReloadRoutingWithPolicyRestoring(cfg42Mutated, manifest42Mutated, initial.Session, 42, status.RestoreToken); !errors.Is(err, ErrPolicyRevisionConflict) {
+		t.Fatalf("non-reopen change at equal revision = %v, want ErrPolicyRevisionConflict", err)
+	}
+
+	// 4. Pure reopen of backup1-fo at equal revision with valid restoreToken succeeds in place.
+	snap42, err := ReloadRoutingWithPolicyRestoring(cfg42Reopen, manifest42Reopen, initial.Session, 42, status.RestoreToken)
+	if err != nil {
+		t.Fatalf("equal-revision pure reopen failed: %v", err)
+	}
+	if snap42.Revision != 42 || snap42.Groups[0].Active == nil || *snap42.Groups[0].Active != 1 {
+		t.Fatalf("equal-revision reopen disturbed policy state: %+v", snap42)
+	}
+	if got := ActivePolicySession().Manifest().ConfigDigest; got != policySHA256(cfg42Reopen) {
+		t.Fatalf("ConfigDigest after equal-revision reopen = %q, want %q", got, policySHA256(cfg42Reopen))
+	}
+	status2 := waitFailover(t, "backup1-fo restored", func(s FailoverStatus) bool {
+		states := memberStates(s)
+		return states["backup1-fo"] != "missing" && states["backup2-fo"] == "missing" && s.RestoreToken != ""
+	})
+
+	// Idempotent retry at revision 42 now matches the updated digest.
+	if _, err := ReloadRoutingWithPolicy(cfg42Reopen, manifest42Reopen, initial.Session, 42); err != nil {
+		t.Fatalf("idempotent reload after equal-revision reopen failed: %v", err)
+	}
+
+	// 5. Strictly newer revision (42 -> 43) reopening backup2-fo alongside a new per-app rule.
+	cfg43, manifest43 := makePolicyReserveFixture(
+		socksPort, exitA.port, exitB.port, freedomTrap.address, 43,
+		[]any{prim, open1, open2},
+		[]any{map[string]any{"tag": "elarni-app-live", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": appExit.port}}},
+		[]any{map[string]any{"type": "field", "ruleTag": "elarni-per-app-listed-0", "domain": []string{"full:app.test"}, "outboundTag": "elarni-app-live"}},
+	)
+	if _, err := ReloadRoutingWithPolicyRestoring(cfg43, manifest43, initial.Session, 42, ""); !errors.Is(err, ErrRestartNeeded) {
+		t.Fatalf("newer revision reopen without token = %v, want ErrRestartNeeded", err)
+	}
+	if _, err := ReloadRoutingWithPolicyRestoring(cfg43, manifest43, initial.Session, 42, "stale-token"); !errors.Is(err, ErrRestoreStale) {
+		t.Fatalf("newer revision reopen with stale token = %v, want ErrRestoreStale", err)
+	}
+	snap43, err := ReloadRoutingWithPolicyRestoring(cfg43, manifest43, initial.Session, 42, status2.RestoreToken)
+	if err != nil {
+		t.Fatalf("newer revision reopen with valid token failed: %v", err)
+	}
+	if snap43.Revision != 43 || snap43.Groups[0].Active == nil || *snap43.Groups[0].Active != 1 {
+		t.Fatalf("newer revision reopen disturbed policy state: %+v", snap43)
+	}
+	waitFailover(t, "backup2-fo restored", func(s FailoverStatus) bool {
+		return memberStates(s)["backup2-fo"] != "missing" && s.RestoreToken == ""
+	})
+	if got, err := policyDialThroughSOCKS(socksPort, "app.test", 3*time.Second); err != nil || got != "exit-app" {
+		t.Fatalf("app.test after rev 43 reopen reload = (%q, %v), want exit-app", got, err)
+	}
+	if got, err := policyDialThroughSOCKS(socksPort, "selected.test", 3*time.Second); err != nil || got != "exit-B" {
+		t.Fatalf("selected.test after rev 43 reopen reload = (%q, %v), want exit-B", got, err)
+	}
+}

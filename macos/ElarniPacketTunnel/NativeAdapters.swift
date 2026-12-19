@@ -521,12 +521,17 @@ struct CompiledEndpoint: Sendable {
         standbyTags = Set(members.dropFirst().compactMap { $0["tag"] as? String })
       }
       let optionalPaths = optionalAddressPaths
+      // Reserve-group missing members are restored in place by `restoreMissing`; never arm F3 restart retries for them.
+      let reserveMissingTags = Set(selector?.missing ?? [])
       var retryable = Set<String>()
       for outcome in pathOutcomes where outcome.physical && outcome.isOptionalPolicyOrBackup
         && outcome.status == "failed" && !nonRetryableUnavailable.contains(outcome.addressPath) {
+        let tag = outcome.outboundTag.isEmpty ? tags[outcome.addressPath] : outcome.outboundTag
+        if let tag, reserveMissingTags.contains(tag) { continue }
         retryable.insert(outcome.addressPath)
       }
       for path in unavailable where optionalPaths.contains(path) && !nonRetryableUnavailable.contains(path) {
+        if let tag = tags[path], reserveMissingTags.contains(tag) { continue }
         retryable.insert(path)
       }
       return PreparedResult(

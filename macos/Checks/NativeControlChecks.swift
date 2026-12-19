@@ -653,6 +653,7 @@ struct NativeControlChecks {
     await record("coreFailoverOrderCheck") { try await coreFailoverOrderCheck(defaults: defaults) }
     await record("providerReserveRefreshCheck") { try await providerReserveRefreshCheck(defaults: defaults) }
     await record("providerReserveDefaultsCheck") { try await providerReserveRefreshCheck(defaults: defaults, strict: false) }
+    await record("providerReserveDirectSourcesCheck") { try await providerReserveDirectSourcesCheck(defaults: defaults) }
     await record("coreFailoverUnderRulesCheck") { try await coreFailoverUnderRulesCheck(defaults: defaults) }
     await record("perAppTargetCheck") { try await perAppTargetCheck(defaults: defaults) }
     await record("perAppTargetRestoreCheck") { try await perAppTargetRestoreCheck(defaults: defaults) }
@@ -9386,6 +9387,108 @@ struct NativeControlChecks {
       }
     }
     print("PASS independent Recovery adoption (Standard/Strict, On Demand, lost reply) and Rust v2 directSources warnings (nativeTun2Proxy & xrayTun)")
+  }
+
+  /// Provider reserve-group standbys MUST be included in `directSourcesRequest` (via `AutomationConfiguration.core(..., group:)`)
+  /// even while user Recovery is off (`automationConfiguration.enabled == false`).
+  static func providerReserveDirectSourcesCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-reserve-direct-sources-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
+    let savedAuto = defaults.data(forKey: TunnelMethodChannel.automationKey)
+    defer {
+      defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1")
+      defaults.set(savedAuto, forKey: TunnelMethodChannel.automationKey)
+    }
+    defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
+    defaults.set(try JSONSerialization.data(withJSONObject: [
+      "xrayTunEnabled": false,
+      "includeAllNetworks": false,
+    ]), forKey: "ElarniTunnelSettingsV1")
+
+    let (store, _) = try keychainStore(directory, group: "TEST.com.elarni.reserve-direct-sources", policyGroupsEnabled: true)
+    let invoke = store.invokeCore
+    store.invokeCore = { requests in
+      try await invoke(requests.map { request in
+        let prefix = "#elarni-reserve: "
+        guard request.method == "importClientProfiles", let body = request.payload["text"] as? String,
+              let line = body.split(separator: "\n").first(where: { $0.hasPrefix(prefix) }) else { return request }
+        var payload = request.payload
+        var headers = payload["headers"] as? [String: String] ?? [:]
+        headers["elarni-reserve"] = String(line.dropFirst(prefix.count))
+        payload["headers"] = headers
+        payload["sourceURL"] = "https://127.0.0.1/feed"
+        return SubscriptionFeedFetcher.CoreRequest(method: request.method, payload: payload)
+      })
+    }
+    store.publishRefresh = { candidate in
+      _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
+    }
+    let policyHeader = try JSONSerialization.data(
+      withJSONObject: ["v": 1, "primary": ["Auto", "NL"], "reserve": ["Mobile"]],
+      options: [.sortedKeys]
+    ).base64EncodedString()
+      .replacingOccurrences(of: "+", with: "-")
+      .replacingOccurrences(of: "/", with: "_")
+      .replacingOccurrences(of: "=", with: "")
+    let body = """
+      #elarni-reserve: \(policyHeader)
+      vless://11111111-1111-4000-8000-000000000011@198.51.100.31:443?encryption=none&security=tls&sni=auto.example.invalid&type=tcp#Auto
+      vless://11111111-1111-4000-8000-000000000012@198.51.100.32:443?encryption=none&security=tls&sni=nl.example.invalid&type=tcp#NL
+      vless://11111111-1111-4000-8000-000000000013@198.51.100.33:443?encryption=none&security=tls&sni=mobile.example.invalid&type=tcp#Mobile
+      """
+    let server = try LoopbackFeed(body: body)
+    defer { server.close() }
+    let subID = try store.register(urlText: "http://127.0.0.1:\(server.port)/feed")
+    var result = try await store.refresh(id: subID, interactive: true)
+    for _ in 0..<8 {
+      guard let challenge = result.warning?.challenge else { break }
+      result = try await store.refresh(id: subID, interactive: true, challenge: challenge)
+    }
+    guard result.warning == nil else {
+      throw Failure(message: "reserve feed refresh not approved: \(String(describing: result.warning))")
+    }
+    let nodes = (store.snapshot()["subscriptions"] as? [[String: Any]] ?? []).flatMap { $0["nodes"] as? [[String: Any]] ?? [] }
+    guard let autoID = nodes.first(where: { $0["name"] as? String == "Auto" })?["id"] as? String,
+          let mobileID = nodes.first(where: { $0["name"] as? String == "Mobile" })?["id"] as? String else {
+      throw Failure(message: "missing Auto/Mobile nodes from reserve feed")
+    }
+    try store.commitSelection(nodeID: autoID)
+    guard store.providerGroup(nodeID: autoID)?.reserve == [mobileID] else {
+      throw Failure(message: "provider reserve group not loaded: \(String(describing: store.providerGroup(nodeID: autoID)))")
+    }
+    let profID = try store.routing.create(#"{"Name":"ReservePolicy","GlobalProxy":"true","RouteOrder":"block-proxy-direct"}"#)
+    _ = try store.routing.assign(subscriptionID: subID, profileID: profID)
+    _ = try store.updateRoutingPolicy(
+      profileID: profID,
+      policy: RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-dir", domains: ["domain:direct.example.invalid"], ips: [], target: .direct),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ]),
+      expectedRevision: store.coordinatedRevision
+    )
+
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [] })
+    defer { withExtendedLifetime(controller) {} }
+    guard !controller.automationConfiguration.enabled else {
+      throw Failure(message: "expected user recovery to be off")
+    }
+    let req = try controller.directSourcesRequest(store: store)
+    let runtime = req?["runtime"] as? [String: Any]
+    let candidates = runtime?["failoverCandidates"] as? [[String: Any]] ?? []
+    guard candidates.count == 2 else {
+      throw Failure(message: "directSourcesRequest omitted provider reserve-group standbys while user recovery is off: count=\(candidates.count)")
+    }
+    // Verify both NL (198.51.100.32) and Mobile (198.51.100.33) standbys are present in failoverCandidates.
+    let candidateText = String(decoding: try JSONSerialization.data(withJSONObject: candidates, options: [.sortedKeys]), as: UTF8.self)
+    guard candidateText.contains("198.51.100.32") && candidateText.contains("198.51.100.33") else {
+      throw Failure(message: "directSourcesRequest failoverCandidates missing expected reserve-group standby addresses: \(candidateText)")
+    }
+    print("PASS directSourcesRequest includes provider reserve-group standbys when user recovery is off")
   }
 
   /// Protected repair publication: when a connected refresh introduces pending policy repairs (target removed/changed),

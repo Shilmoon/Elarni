@@ -354,6 +354,7 @@ extension _ProxyAutomation on DesktopProxy {
         newlyResolved.keys.toSet(),
       );
       final stillUnavailable = <String>[
+        ...repair.nonPolicyUnavailable,
         ...repair.staticUnavailable,
         ...remainingUnresolved,
       ];
@@ -367,6 +368,8 @@ extension _ProxyAutomation on DesktopProxy {
         'policyManifest': manifestInput,
         if (repair.failoverCompiled != null)
           'failover': repair.failoverCompiled,
+        'allowRecoveryFallback': false,
+        if (repair.preserveFailover) 'preserveFailoverMembers': true,
         'resolved': nextResolved,
         'unavailable': stillUnavailable,
         'pin': catalog.settings.resolveServer,
@@ -431,6 +434,14 @@ extension _ProxyAutomation on DesktopProxy {
       try {
         if (isObsolete()) return;
         final policySpecs = _policyControllerSpecs(catalog, nextManifest);
+        final group = _coreConfig(catalog);
+        final members = [
+          for (final id in group['nodeIDs'] as List? ?? const [])
+            if (id is String) id,
+        ];
+        final reserve = {
+          ...?(group['reserveNodeIDs'] as List?)?.cast<String>(),
+        };
         final readyForRepair = (
           config: nextConfigUtf8,
           server: repair.server,
@@ -442,10 +453,14 @@ extension _ProxyAutomation on DesktopProxy {
                   compiled: repair.failoverCompiled,
                   selected: repair.server,
                   backups: repair.backups,
-                  targets: catalogList(
-                    catalogMap(catalog.data['automation'])['targets'],
-                  ),
+                  targets: catalogList(group['targets']),
                   transfers: _transferTargets,
+                  reserve: reserve,
+                  whole: repair.whole,
+                  group: [
+                    for (final id in members)
+                      if (id != repair.server) id,
+                  ],
                 ),
           policyManifest: nextManifest,
           policyFallback: policySpecs.fallback,
@@ -466,6 +481,14 @@ extension _ProxyAutomation on DesktopProxy {
           );
           if (isObsolete()) return;
           _runningPolicyManifest = nextManifest;
+          _coreReady = readyForRepair;
+          if (_coreSession case final session?) {
+            _coreSession = {
+              ...session,
+              'configJSON': readyForRepair.config,
+              'policyManifest': nextManifest,
+            };
+          }
           if (snap.containsKey('groups')) {
             _policyGroupsSnapshot = snap;
             _runningPolicyRevision =
@@ -527,6 +550,9 @@ extension _ProxyAutomation on DesktopProxy {
                 resolvedEndpoints: nextResolved,
                 unresolvedPaths: remainingUnresolved,
                 staticUnavailable: repair.staticUnavailable,
+                nonPolicyUnavailable: repair.nonPolicyUnavailable,
+                preserveFailover: repair.preserveFailover,
+                whole: repair.whole,
                 endpointMeta: repair.endpointMeta,
                 endpointMappings: repair.endpointMappings,
                 endpointNodeIds: repair.endpointNodeIds,
@@ -697,6 +723,18 @@ extension _ProxyAutomation on DesktopProxy {
     }
   }
 
+  CatalogMap? _rebindPolicyManifestDigest(
+    CatalogMap? manifest,
+    String configJson,
+  ) {
+    if (manifest == null) return null;
+    final rebound = copyCatalog(manifest);
+    rebound['configDigest'] = sha256
+        .convert(utf8.encode(configJson))
+        .toString();
+    return rebound;
+  }
+
   // Looks up the names of the running core's missing servers again, as the
   // start did, and hands the core the outbounds of those that have an address
   // now, pinned as at a start, with the token of the [status] that asked: the
@@ -767,15 +805,50 @@ extension _ProxyAutomation on DesktopProxy {
             if (outbound is Map) opened[outbound['tag']] ?? outbound,
         ],
       });
+      final reboundManifest = _rebindPolicyManifestDigest(
+        ready.policyManifest,
+        config,
+      );
       if (tunnel) {
-        // One session request at a time: no stop or reload meanwhile.
+        // One session request at a time: no stop or reload meanwhile, and
+        // serialized through _controlQueue with live policy/probe control calls.
         final done = _operation = Completer<void>();
         try {
-          await _native('reloadVPN', {
-            ...session!,
-            'configJSON': config,
-            'restoreToken': token,
-          });
+          final expectedRev =
+              (_policyGroupsSnapshot?['revision'] as num?)?.toInt() ??
+              _runningPolicyRevision ??
+              (ready.policyManifest?['revision'] as num?)?.toInt() ??
+              0;
+          final snap = await _sendLiveControl(
+            'reloadVPN',
+            {
+              ...session!,
+              'configJSON': config,
+              'restoreToken': token,
+              if (reboundManifest != null) 'policyManifest': reboundManifest,
+              if (reboundManifest != null && _coreSessionId != null)
+                'policySession': _coreSessionId,
+              if (reboundManifest != null) 'expectedRevision': expectedRev,
+            },
+            timeout: const Duration(seconds: 50),
+          );
+          if (_coreSession == session) {
+            _coreSession = {
+              ...session,
+              'configJSON': config,
+              if (reboundManifest != null) 'policyManifest': reboundManifest,
+            };
+          }
+          if (reboundManifest != null &&
+              _process == launch &&
+              _state == 'connected') {
+            _runningPolicyManifest = reboundManifest;
+            if (snap.containsKey('groups')) {
+              _policyGroupsSnapshot = snap;
+              _runningPolicyRevision =
+                  (snap['revision'] as num?)?.toInt() ?? _runningPolicyRevision;
+            }
+          }
         } finally {
           _operation = null;
           done.complete();
@@ -798,12 +871,15 @@ extension _ProxyAutomation on DesktopProxy {
       // What the core runs now, for the next restore to start from.
       if (!current()) throw desktopError('cancelled');
       publishAddresses();
+      if (!tunnel && reboundManifest != null) {
+        _runningPolicyManifest = reboundManifest;
+      }
       _coreReady = (
         config: config,
         server: ready.server,
         backups: ready.backups,
         failover: ready.failover,
-        policyManifest: ready.policyManifest,
+        policyManifest: reboundManifest,
         policyFallback: ready.policyFallback,
         policyLatency: ready.policyLatency,
         policySlotMap: ready.policySlotMap,

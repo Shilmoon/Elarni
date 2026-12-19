@@ -1558,3 +1558,156 @@ func TestConcurrentRemoveAndAddHandlerPublishesBothF5Transitions(t *testing.T) {
 	}
 	assertRoutes(t, rManual, nil, map[string]string{"g1.test": "node-b"})
 }
+
+func TestPickRouteHandlerRetryCoherenceAcrossReloadPublishingWithPolicy(t *testing.T) {
+	ohm, err := outbound.New(context.Background(), nil)
+	common.Must(err)
+	common.Must(ohm.Start())
+	for _, tag := range []string{"elarni-policy-block", "A", "B", "old-out", "srv-1", "srv-standby"} {
+		common.Must(ohm.AddHandler(context.Background(), &recordingOutboundHandler{tag: tag}))
+	}
+	makeCfg := func(siteTarget, extraTarget string) *Config {
+		siteDom, err := geodata.ParseDomainRules([]string{"site.test"}, geodata.Domain_Full)
+		common.Must(err)
+		extraDom, err := geodata.ParseDomainRules([]string{"extra.test"}, geodata.Domain_Full)
+		common.Must(err)
+		return &Config{
+			DomainStrategy: Config_AsIs,
+			BalancingRule: []*BalancingRule{
+				{Tag: "g1", OutboundSelector: []string{"elarni-exact:elarni-policy-block"}},
+				{Tag: "g2", OutboundSelector: []string{"elarni-exact:elarni-policy-block"}},
+				{Tag: "servers", OutboundSelector: []string{"elarni-exact:srv-1"}},
+			},
+			Rule: []*RoutingRule{
+				{RuleTag: "site", Domain: siteDom, TargetTag: &RoutingRule_BalancingTag{BalancingTag: siteTarget}},
+				{RuleTag: "extra", Domain: extraDom, TargetTag: &RoutingRule_Tag{Tag: extraTarget}},
+				{RuleTag: "rest", Networks: []net.Network{net.Network_TCP}, TargetTag: &RoutingRule_BalancingTag{BalancingTag: "servers"}},
+			},
+		}
+	}
+	r := new(Router)
+	common.Must(r.Init(context.Background(), makeCfg("g1", "old-out"), &setDNS{answer: "10.0.0.1"}, ohm, nil))
+	t.Cleanup(func() { _ = r.Close() })
+
+	common.Must2(r.InstallPolicyGroups(PolicyConfig{
+		Revision: 1, BlockTag: "elarni-policy-block",
+		Groups: []PolicyGroupConfig{
+			{Balancer: "g1", Member: "A", Members: []string{"A"}},
+			{Balancer: "g2", Member: "B", Members: []string{"B"}},
+		},
+	}))
+
+	// Pin a normal flow under rev 1 (site.test -> g1 -> A; g2 -> B).
+	rev1Flow := r.Pin(context.Background())
+
+	// Pause PickRouteHandler on attempt 1, then run ReloadPublishingWithPolicy that atomically
+	// adds handlerD, removes old-out, redirects site.test -> g2, and updates g2 to select handlerD.
+	began := make(chan struct{})
+	release := make(chan struct{})
+	var pausedOnce sync.Once
+	decisionPinned = func() {
+		pausedOnce.Do(func() {
+			close(began)
+			<-release
+		})
+	}
+	t.Cleanup(func() { decisionPinned = nil })
+
+	type pickResult struct {
+		route   routing.Route
+		handler featoutbound.Handler
+		err     error
+	}
+	resCh := make(chan pickResult, 1)
+	go func() {
+		rt, h, err := r.PickRouteHandler(domainContext("site.test", routing.PinnedFromContext(rev1Flow)))
+		resCh <- pickResult{route: rt, handler: h, err: err}
+	}()
+	<-began
+
+	handlerD := &recordingOutboundHandler{tag: "D"}
+	var replaced []featoutbound.Handler
+	common.Must(r.ReloadPublishingWithPolicy(
+		makeCfg("g2", "D"),
+		nil,
+		&PolicyConfig{
+			Revision: 2, BlockTag: "elarni-policy-block",
+			Groups: []PolicyGroupConfig{
+				{Balancer: "g1", Member: "A", Members: []string{"A"}},
+				{Balancer: "g2", Member: "D", Members: []string{"B", "D"}},
+			},
+		},
+		func() {
+			var rErr error
+			replaced, rErr = ohm.ReplaceHandlers([]featoutbound.Handler{handlerD}, "old-out")
+			common.Must(rErr)
+		},
+	))
+	close(release)
+
+	res := <-resCh
+	decisionPinned = nil
+	if res.err != nil {
+		t.Fatalf("PickRouteHandler retry failed: %v", res.err)
+	}
+	pr := res.route.(routing.PolicyRoute)
+	if res.route.GetOutboundTag() != "D" || res.handler != handlerD || pr.PolicyGroup() != "g2" || pr.RouteGeneration() != r.RouteGeneration() {
+		t.Fatalf("PickRouteHandler retry mixed old/new state: tag=%q handler=%#v group=%q routeGen=%d want D/%#v/g2/%d",
+			res.route.GetOutboundTag(), res.handler, pr.PolicyGroup(), pr.RouteGeneration(), handlerD, r.RouteGeneration())
+	}
+	if len(replaced) != 1 || replaced[0].Tag() != "old-out" {
+		t.Fatalf("replaced handlers = %v, want [old-out]", replaced)
+	}
+	if sel, ok := r.PolicySelection("g2"); !ok || sel.EffectiveTag != "D" {
+		t.Fatalf("post-publish g2 selection = (%+v, %v), want EffectiveTag=D", sel, ok)
+	}
+	if incD, ok := ohm.TagIncarnation("D"); !ok || incD == 0 {
+		t.Fatalf("TagIncarnation(D) = (%d, %v), want > 0", incD, ok)
+	}
+	if incOld, ok := ohm.TagIncarnation("old-out"); ok || incOld != 0 {
+		t.Fatalf("TagIncarnation(old-out) = (%d, %v), want (0, false)", incOld, ok)
+	}
+
+	// Verify a PinTo standby check keeps its explicit standby server pin across a concurrent
+	// ReloadPublishingWithPolicy retry.
+	standbyCtx, err := r.PinTo(context.Background(), "servers", "srv-standby", "")
+	common.Must(err)
+	began2 := make(chan struct{})
+	release2 := make(chan struct{})
+	var pausedOnce2 sync.Once
+	decisionPinned = func() {
+		pausedOnce2.Do(func() {
+			close(began2)
+			<-release2
+		})
+	}
+	resCh2 := make(chan pickResult, 1)
+	go func() {
+		rt, h, err := r.PickRouteHandler(domainContext("fallback.test", routing.PinnedFromContext(standbyCtx)))
+		resCh2 <- pickResult{route: rt, handler: h, err: err}
+	}()
+	<-began2
+	handlerE := &recordingOutboundHandler{tag: "E"}
+	common.Must(r.ReloadPublishingWithPolicy(
+		makeCfg("g2", "E"),
+		nil,
+		&PolicyConfig{
+			Revision: 3, BlockTag: "elarni-policy-block",
+			Groups: []PolicyGroupConfig{
+				{Balancer: "g1", Member: "A", Members: []string{"A"}},
+				{Balancer: "g2", Member: "D", Members: []string{"B", "D"}},
+			},
+		},
+		func() {
+			_, rErr := ohm.ReplaceHandlers([]featoutbound.Handler{handlerE})
+			common.Must(rErr)
+		},
+	))
+	close(release2)
+
+	res2 := <-resCh2
+	decisionPinned = nil
+	if res2.err != nil || res2.route.GetOutboundTag() != "srv-standby" || res2.handler == nil || res2.handler.Tag() != "srv-standby" {
+		t.Fatalf("PinTo PickRouteHandler retry = (%v, %#v, %v), want srv-standby", res2.route, res2.handler, res2.err)
+	}
+}

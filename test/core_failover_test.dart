@@ -1358,7 +1358,10 @@ void main() {
         case 'recoveryLifecycle':
           return recoveryTestDomain(op, payload);
         case 'validateRoutingPolicy':
-          return {'policyVersion': 1, 'valid': true};
+        case 'routingOverview':
+          return {'policyVersion': 1, 'schemaVersion': 1, 'valid': true};
+        case 'mergeManagedRouting':
+          return {'routeModel': const {'rules': <Object?>[]}};
         case 'profileEndpoints':
           final cfg = catalogMap(payload['config']);
           final outbounds = catalogList(cfg['outbounds']);
@@ -3834,6 +3837,1364 @@ void main() {
       expect(rows[1]['policyGroupLabel'], 'Used Media Group');
       expect(rows[1]['policyMemberLabel'], 'NL-Install-Time');
     });
+
+    // Helper for provider-reserve + v2 policyManifest tests (Defects #1, #2, #3).
+    ({
+      CatalogMap catalog,
+      DesktopRequest domainIO,
+      List<CatalogMap> preparePayloads,
+    }) makeReservePolicyFixture({
+      required int socksPort,
+      required int httpPort,
+      required bool tun,
+      bool includeReserve = true,
+      bool ordinaryFailover = false,
+      bool secondMissingEntry = false,
+      bool includeDnsHosts = false,
+      String primaryHost = 'edge-a.example',
+      String entry2Host = 'edge-b.example',
+      String reserveHost = '127.0.0.1',
+    }) {
+      final preparePayloads = <CatalogMap>[];
+      final base = buildPolicyCatalog(
+        socksPort: socksPort,
+        httpPort: httpPort,
+        tun: tun,
+        memAHost: '127.0.0.1',
+        memBHost: 'member-b.example',
+      );
+      final sub = catalogList(base['subscriptions']).first;
+      final nodes = catalogList(sub['nodes']);
+      final primaryNode = nodes.firstWhere((n) => n['id'] == 'primary');
+      (((primaryNode['config'] as Map)['outbounds'] as List).first['settings']['vnext']
+              as List)
+          .first['address'] = primaryHost;
+      CatalogMap extraNode(String id, String host) => {
+        'id': id,
+        'name': 'Node $id',
+        'format': 'xrayProfile',
+        'configurationRevision': 'rev-$id',
+        'config': {
+          'outbounds': [
+            {
+              'tag': 'proxy',
+              'protocol': 'vless',
+              'settings': {
+                'vnext': [
+                  {
+                    'address': host,
+                    'port': 443,
+                    'users': [
+                      {
+                        'id': '00000000-0000-4000-8000-000000000001',
+                        'encryption': 'none',
+                      },
+                    ],
+                  },
+                ],
+              },
+              'streamSettings': {
+                'network': 'tcp',
+                'security': 'tls',
+                'tlsSettings': {'serverName': '$id.example'},
+              },
+            },
+          ],
+        },
+      };
+      if (secondMissingEntry) {
+        nodes.add(extraNode('entry2', entry2Host));
+      }
+      nodes.add(extraNode('reserveNode', reserveHost));
+      sub['nodes'] = nodes;
+      if (includeReserve) {
+        sub['reserve'] = {
+          'primary': ['primary', if (secondMissingEntry) 'entry2'],
+          'reserve': ['reserveNode'],
+        };
+      }
+      base['subscriptions'] = [sub];
+      if (ordinaryFailover) {
+        base['automation'] = {
+          'schemaVersion': 1,
+          'enabled': true,
+          'policy': 'orderedFallback',
+          'subscriptionID': 'sub1',
+          'nodeIDs': ['primary', 'reserveNode'],
+          'targets': [
+            {
+              'id': 'check',
+              'url': 'https://check.test/generate_204',
+              'expectedStatus': 204,
+              'expectedBody': '',
+            },
+          ],
+        };
+      }
+      final baseDomain = makeFakeDomain();
+
+      Future<CatalogMap> domainIO(String op, CatalogMap payload) async {
+        switch (op) {
+          case 'compileProfile' || 'compileTunnel':
+            final compiled = copyCatalog(
+              await baseDomain('compileProfile', payload),
+            );
+            final backups = List<String>.from(
+              payload['backups'] as List? ?? const [],
+            );
+            final cfg = copyCatalog(
+              catalogMap(jsonDecode(compiled['configUtf8']! as String)),
+            );
+            final outbounds = catalogList(cfg['outbounds']);
+            (((outbounds.first['settings'] as Map)['vnext'] as List).first as Map)['address'] =
+                primaryHost;
+            final members = <CatalogMap>[
+              {'tag': 'proxy'},
+            ];
+            final extra = <CatalogMap>[];
+            for (var i = 0; i < backups.length; i++) {
+              final id = backups[i];
+              final tag = 'elarni-failover-$id';
+              members.add({'tag': tag, 'candidate': i});
+              final host = id == 'entry2' ? entry2Host : reserveHost;
+              extra.add({
+                'tag': tag,
+                'protocol': 'vless',
+                'settings': {
+                  'vnext': [
+                    {'address': host, 'port': 443},
+                  ],
+                },
+              });
+            }
+            outbounds.insertAll(1, extra);
+            cfg['outbounds'] = outbounds;
+            if (includeDnsHosts) {
+              cfg['dns'] = {
+                'hosts': {primaryHost: '0.0.0.0'},
+              };
+            }
+            if (backups.isNotEmpty) {
+              final routing = copyCatalog(catalogMap(cfg['routing']));
+              final balancers = catalogList(routing['balancers']);
+              balancers.add({
+                'tag': 'elarni-failover',
+                'selector': [for (final m in members) m['tag']],
+              });
+              routing['balancers'] = balancers;
+              cfg['routing'] = routing;
+            }
+            final raw = jsonEncode(cfg);
+            final manifest = copyCatalog(catalogMap(compiled['policyManifest']));
+            manifest['configDigest'] = sha256.convert(utf8.encode(raw)).toString();
+            compiled['configUtf8'] = raw;
+            compiled['policyManifest'] = manifest;
+            if (backups.isNotEmpty) {
+              compiled['failover'] = {
+                'balancer': 'elarni-failover',
+                'members': members,
+              };
+            }
+            return compiled;
+          case 'profileEndpoints':
+            final cfg = payload['configUtf8'] is String
+                ? catalogMap(jsonDecode(payload['configUtf8']! as String))
+                : catalogMap(payload['config']);
+            final outbounds = catalogList(cfg['outbounds']);
+            final eps = <CatalogMap>[];
+            final lanes = <String>[];
+            for (var i = 0; i < outbounds.length; i++) {
+              final ob = outbounds[i];
+              if (ob['protocol'] != 'vless') continue;
+              final vnext = catalogList(catalogMap(ob['settings'])['vnext']).first;
+              final host = vnext['address']! as String;
+              final tag = ob['tag']! as String;
+              final isPolicyGroup = tag.startsWith('elarni-policy-s');
+              final isFailover = tag.startsWith('elarni-failover-');
+              final slot = isPolicyGroup
+                  ? int.parse(tag.substring('elarni-policy-s'.length))
+                  : null;
+              eps.add({
+                'host': host,
+                'port': 443,
+                'addressPath': '/outbounds/$i/settings/vnext/0/address',
+                'physical': true,
+                'supportsTcpProbe': true,
+                'outboundTag': tag,
+                'ownerKind': isPolicyGroup
+                    ? 'policyGroup'
+                    : isFailover
+                    ? 'recovery'
+                    : 'defaultPrimary',
+                if (slot != null)
+                  'memberSlots': [
+                    {'group': 0, 'member': slot},
+                  ],
+              });
+              lanes.add(host);
+            }
+            return {'schemaVersion': 1, 'endpoints': eps, 'probeLanes': lanes};
+          case 'prepareConfig':
+            preparePayloads.add(copyCatalog(payload));
+            final rawText = payload['configUtf8']! as String;
+            final cfg = copyCatalog(catalogMap(jsonDecode(rawText)));
+            final manifest = copyCatalog(catalogMap(payload['policyManifest']));
+            final resolved = catalogMap(payload['resolved'] ?? const {});
+            final unavailable = Set<String>.from(
+              payload['unavailable'] as List? ?? const [],
+            );
+            final preserveFailover = payload['preserveFailoverMembers'] == true;
+            final allowFallback = payload['allowRecoveryFallback'] != false;
+            final outbounds = cfg['outbounds']! as List;
+            final preparedMembers = <int, bool>{};
+            var primaryUsable = true;
+            var usableRecovery = 0;
+            for (var i = 0; i < outbounds.length; i++) {
+              final ob = outbounds[i] as Map;
+              final tag = ob['tag'] as String? ?? '';
+              final path = '/outbounds/$i/settings/vnext/0/address';
+              if (tag == 'proxy') {
+                if (unavailable.contains(path)) {
+                  primaryUsable = false;
+                  ob['protocol'] = 'blackhole';
+                  ob['settings'] = {'response': {'type': 'none'}};
+                } else if (resolved[path] case final String ip) {
+                  (((ob['settings'] as Map)['vnext'] as List).first as Map)['address'] = ip;
+                }
+              } else if (tag.startsWith('elarni-failover-')) {
+                if (unavailable.contains(path)) {
+                  ob['protocol'] = 'blackhole';
+                  ob['settings'] = {'response': {'type': 'none'}};
+                } else {
+                  usableRecovery++;
+                  if (resolved[path] case final String ip) {
+                    (((ob['settings'] as Map)['vnext'] as List).first as Map)['address'] = ip;
+                  }
+                }
+              } else if (tag.startsWith('elarni-policy-s')) {
+                final slot = int.parse(tag.substring('elarni-policy-s'.length));
+                if (unavailable.contains(path)) {
+                  preparedMembers[slot] = false;
+                } else {
+                  preparedMembers[slot] = true;
+                  if (resolved[path] case final String ip) {
+                    (((ob['settings'] as Map)['vnext'] as List).first as Map)['address'] = ip;
+                  }
+                }
+              }
+            }
+            final reserveReady =
+                preserveFailover && !primaryUsable && usableRecovery > 0;
+            final fallbackReady =
+                !preserveFailover && allowFallback && !primaryUsable && usableRecovery > 0;
+            final defaultReady = primaryUsable || reserveReady || fallbackReady;
+            for (final g in manifest['groups']! as List) {
+              for (final m in (g as Map)['members']! as List) {
+                final member = m as Map;
+                final slot = (member['slot']! as num).toInt();
+                member['prepared'] = preparedMembers[slot] ?? false;
+              }
+            }
+            final nextText = jsonEncode(cfg);
+            manifest['configDigest'] =
+                sha256.convert(utf8.encode(nextText)).toString();
+            final prepDigest = sha256
+                .convert(
+                  utf8.encode(
+                    jsonEncode({'r': resolved, 'u': unavailable.toList()..sort()}),
+                  ),
+                )
+                .toString();
+            return {
+              'schemaVersion': 1,
+              'configUtf8': nextText,
+              'policyManifest': manifest,
+              'readiness': {'defaultReady': defaultReady},
+              'preparationDigest': prepDigest,
+            };
+          default:
+            return baseDomain(op, payload);
+        }
+      }
+
+      return (
+        catalog: base,
+        domainIO: domainIO,
+        preparePayloads: preparePayloads,
+      );
+    }
+
+    test('Defect #1a: TUN _restoreOnce with policyManifest rebinds configDigest, sends policySession/expectedRevision/restoreToken, serializes with _controlQueue, and updates _coreSession/_coreReady', () async {
+      final ports = await allocPorts();
+      final fixture = makeReservePolicyFixture(
+        socksPort: ports.socks,
+        httpPort: ports.http,
+        tun: true,
+        secondMissingEntry: true,
+      );
+      CatalogMap stored = {'version': 1, 'committed': copyCatalog(fixture.catalog)};
+      var storedRev = 1;
+      var primaryResolvable = false;
+      var entry2Resolvable = false;
+      final reloads = <CatalogMap>[];
+      final controlOrder = <String>[];
+      Completer<void>? readGate;
+      _RuntimeFakeCore? liveCore;
+      ServerSocket? listener;
+
+      const reserveTargets = <CatalogMap>[
+        {
+          'id': 'check',
+          'url': 'https://check.test/generate_204',
+          'expectedStatus': 204,
+          'expectedBody': '',
+        },
+      ];
+      final proxy = DesktopProxy(
+        corePath: '/fake/core',
+        domainPath: '/fake/domain',
+        coreFailover: true,
+        policyGroupsEnabled: true,
+        livenessTargets: reserveTargets,
+        livenessInterval: const Duration(hours: 1),
+        transferTargets: const [],
+        hostLookup: (host) async {
+          if (host == 'edge-a.example') {
+            if (primaryResolvable) return [InternetAddress('192.0.2.10')];
+            throw const SocketException('no answer');
+          }
+          if (host == 'edge-b.example') {
+            if (entry2Resolvable) return [InternetAddress('192.0.2.20')];
+            throw const SocketException('no answer');
+          }
+          return [InternetAddress('127.0.0.1')];
+        },
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'revision': '$storedRev', 'catalog': copyCatalog(stored)};
+          }
+          if (method == 'saveCatalog') {
+            stored = copyCatalog(catalogMap(payload['catalog']));
+            storedRev++;
+            return {'revision': '$storedRev'};
+          }
+          return {'stale': false};
+        },
+        domainIO: fixture.domainIO,
+        domainSync: fakeDomainSync,
+        startProcess: (_) async {
+          late _RuntimeFakeCore proc;
+          proc = _RuntimeFakeCore((method, payload) async {
+            switch (method) {
+              case 'policyCapabilities':
+                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
+              case 'profileHostMappings':
+                return {};
+              case 'lookupHost':
+                final host = payload['host'] as String?;
+                if (host == 'edge-a.example') {
+                  if (primaryResolvable) return {'addresses': ['192.0.2.10']};
+                  throw PlatformException(code: 'no_answer');
+                }
+                if (host == 'edge-b.example') {
+                  if (entry2Resolvable) return {'addresses': ['192.0.2.20']};
+                  throw PlatformException(code: 'no_answer');
+                }
+                return {'addresses': ['127.0.0.1']};
+              case 'validateConfig':
+                return {'valid': true};
+              case 'runVPN':
+                await listener?.close();
+                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
+                unawaited(proc.exitCode.then((_) => listener?.close()));
+                proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-tun-restore');
+                liveCore = proc;
+                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+              case 'readPolicyGroups':
+                controlOrder.add('readPolicyGroups:start');
+                if (readGate case final gate?) await gate.future;
+                controlOrder.add('readPolicyGroups:end');
+                return proc.snapshot();
+              case 'reloadVPN':
+                controlOrder.add('reloadVPN');
+                reloads.add(copyCatalog(payload));
+                return proc.snapshot();
+              case 'stopVPN':
+                await listener?.close();
+                listener = null;
+                return {};
+              default:
+                return {};
+            }
+          }, keepAliveOn: const {'runVPN', 'reloadVPN', 'readPolicyGroups'});
+          return proc;
+        },
+      );
+      addTearDown(() async {
+        await proxy.dispose();
+        await listener?.close();
+      });
+
+      await proxy.request('connect');
+      expect(liveCore, isNotNull);
+
+      // Hold an in-flight control call on _controlQueue while restore fires.
+      readGate = Completer<void>();
+      final inFlightRead = proxy.request('policyGroupStatus');
+      while (!controlOrder.contains('readPolicyGroups:start')) {
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+
+      // First missing member resolves -> _restoreOnce must serialize behind readPolicyGroups.
+      primaryResolvable = true;
+      liveCore!.emitEvent('failover', {
+        'seq': 1,
+        'active': 'elarni-failover-reserveNode',
+        'switches': 0,
+        'exhausted': false,
+        'resolve': 1,
+        'restoreToken': 'tok-1',
+        'members': [
+          {'tag': 'proxy', 'state': 'missing'},
+          {'tag': 'elarni-failover-entry2', 'state': 'missing'},
+          {'tag': 'elarni-failover-reserveNode', 'state': 'active'},
+        ],
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+      expect(reloads, isEmpty);
+
+      readGate.complete();
+      await inFlightRead;
+      while (reloads.isEmpty) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(controlOrder, [
+        'readPolicyGroups:start',
+        'readPolicyGroups:end',
+        'reloadVPN',
+      ]);
+
+      final reload1 = reloads.single;
+      final cfg1 = reload1['configJSON']! as String;
+      final manifest1 = catalogMap(reload1['policyManifest']);
+      expect(reload1['restoreToken'], 'tok-1');
+      expect(reload1['policySession'], 'sess-tun-restore');
+      expect(reload1['expectedRevision'], liveCore!.revision);
+      expect(manifest1['configDigest'], sha256.convert(utf8.encode(cfg1)).toString());
+      final obs1 = catalogList(catalogMap(jsonDecode(cfg1))['outbounds']);
+      expect(obs1.first['protocol'], 'vless');
+
+      // Second missing member resolves -> verifies _coreReady and _coreSession retained the first restore.
+      entry2Resolvable = true;
+      liveCore!.emitEvent('failover', {
+        'seq': 2,
+        'active': 'proxy',
+        'switches': 1,
+        'exhausted': false,
+        'resolve': 2,
+        'restoreToken': 'tok-2',
+        'members': [
+          {'tag': 'proxy', 'state': 'active'},
+          {'tag': 'elarni-failover-entry2', 'state': 'missing'},
+          {'tag': 'elarni-failover-reserveNode', 'state': 'idle'},
+        ],
+      });
+      while (reloads.length < 2) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      final reload2 = reloads[1];
+      final cfg2 = reload2['configJSON']! as String;
+      final manifest2 = catalogMap(reload2['policyManifest']);
+      expect(reload2['restoreToken'], 'tok-2');
+      expect(manifest2['configDigest'], sha256.convert(utf8.encode(cfg2)).toString());
+      final obs2 = catalogList(catalogMap(jsonDecode(cfg2))['outbounds']);
+      expect(obs2[0]['protocol'], 'vless');
+      expect(obs2[1]['protocol'], 'vless');
+    });
+
+    test('Defect #1b: local proxy _restoreOnce updates _coreReady.policyManifest configDigest', () async {
+      final ports = await allocPorts();
+      final fixture = makeReservePolicyFixture(
+        socksPort: ports.socks,
+        httpPort: ports.http,
+        tun: false,
+      );
+      CatalogMap stored = {'version': 1, 'committed': copyCatalog(fixture.catalog)};
+      var storedRev = 1;
+      var primaryResolvable = false;
+      final restores = <CatalogMap>[];
+      _RuntimeFakeCore? liveCore;
+      ServerSocket? listener;
+
+      const reserveTargets = <CatalogMap>[
+        {
+          'id': 'check',
+          'url': 'https://check.test/generate_204',
+          'expectedStatus': 204,
+          'expectedBody': '',
+        },
+      ];
+      final proxy = DesktopProxy(
+        corePath: '/fake/core',
+        domainPath: '/fake/domain',
+        coreFailover: true,
+        policyGroupsEnabled: true,
+        livenessTargets: reserveTargets,
+        livenessInterval: const Duration(hours: 1),
+        transferTargets: const [],
+        hostLookup: (host) async {
+          if (host == 'edge-a.example') {
+            if (primaryResolvable) return [InternetAddress('192.0.2.10')];
+            throw const SocketException('no answer');
+          }
+          return [InternetAddress('127.0.0.1')];
+        },
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'revision': '$storedRev', 'catalog': copyCatalog(stored)};
+          }
+          if (method == 'saveCatalog') {
+            stored = copyCatalog(catalogMap(payload['catalog']));
+            storedRev++;
+            return {'revision': '$storedRev'};
+          }
+          return {'stale': false};
+        },
+        domainIO: fixture.domainIO,
+        domainSync: fakeDomainSync,
+        startProcess: (_) async {
+          late _RuntimeFakeCore proc;
+          proc = _RuntimeFakeCore((method, payload) async {
+            switch (method) {
+              case 'policyCapabilities':
+                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
+              case 'profileHostMappings':
+                return {};
+              case 'validateConfig':
+                return {'valid': true};
+              case 'runXrayFromJson':
+                await listener?.close();
+                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
+                unawaited(proc.exitCode.then((_) => listener?.close()));
+                proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-proxy-restore');
+                liveCore = proc;
+                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+              case 'restoreFailover':
+                restores.add(copyCatalog(payload));
+                return null;
+              default:
+                return {};
+            }
+          }, keepAliveOn: const {'runXrayFromJson', 'restoreFailover'});
+          return proc;
+        },
+      );
+      addTearDown(() async {
+        await proxy.dispose();
+        await listener?.close();
+      });
+
+      await proxy.request('connect');
+      final beforeRestore = proxy.runningCoreSnapshot!;
+      expect(
+        beforeRestore.manifestDigest,
+        sha256.convert(utf8.encode(beforeRestore.config)).toString(),
+      );
+      primaryResolvable = true;
+      liveCore!.emitEvent('failover', {
+        'seq': 1,
+        'active': 'elarni-failover-reserveNode',
+        'switches': 0,
+        'exhausted': false,
+        'resolve': 1,
+        'restoreToken': 'tok-proxy',
+        'members': [
+          {'tag': 'proxy', 'state': 'missing'},
+          {'tag': 'elarni-failover-reserveNode', 'state': 'active'},
+        ],
+      });
+      while (restores.isEmpty) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+      expect(restores.single['restoreToken'], 'tok-proxy');
+      expect((await proxy.request('state'))['state'], 'connected');
+      final afterRestore = proxy.runningCoreSnapshot!;
+      expect(afterRestore.config, isNot(beforeRestore.config));
+      expect(afterRestore.manifestDigest, isNot(beforeRestore.manifestDigest));
+      expect(
+        afterRestore.manifestDigest,
+        sha256.convert(utf8.encode(afterRestore.config)).toString(),
+      );
+    });
+
+    test('Defect #1c: _reloadTunnel updates _coreSession so subsequent TUN _restoreOnce sends reloaded config and manifest', () async {
+      final ports = await allocPorts();
+      final fixture = makeReservePolicyFixture(
+        socksPort: ports.socks,
+        httpPort: ports.http,
+        tun: true,
+      );
+      CatalogMap stored = {'version': 1, 'committed': copyCatalog(fixture.catalog)};
+      var storedRev = 1;
+      var primaryResolvable = false;
+      final reloads = <CatalogMap>[];
+      _RuntimeFakeCore? liveCore;
+      ServerSocket? listener;
+
+      const reserveTargets = <CatalogMap>[
+        {
+          'id': 'check',
+          'url': 'https://check.test/generate_204',
+          'expectedStatus': 204,
+          'expectedBody': '',
+        },
+      ];
+      final proxy = DesktopProxy(
+        corePath: '/fake/core',
+        domainPath: '/fake/domain',
+        coreFailover: true,
+        policyGroupsEnabled: true,
+        livenessTargets: reserveTargets,
+        livenessInterval: const Duration(hours: 1),
+        transferTargets: const [],
+        hostLookup: (host) async {
+          if (host == 'edge-a.example') {
+            if (primaryResolvable) return [InternetAddress('192.0.2.10')];
+            throw const SocketException('no answer');
+          }
+          return [InternetAddress('127.0.0.1')];
+        },
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'revision': '$storedRev', 'catalog': copyCatalog(stored)};
+          }
+          if (method == 'saveCatalog') {
+            stored = copyCatalog(catalogMap(payload['catalog']));
+            storedRev++;
+            return {'revision': '$storedRev'};
+          }
+          return {'stale': false};
+        },
+        domainIO: fixture.domainIO,
+        domainSync: fakeDomainSync,
+        startProcess: (_) async {
+          late _RuntimeFakeCore proc;
+          proc = _RuntimeFakeCore((method, payload) async {
+            switch (method) {
+              case 'policyCapabilities':
+                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
+              case 'profileHostMappings':
+                return {};
+              case 'lookupHost':
+                if (payload['host'] == 'edge-a.example') {
+                  if (primaryResolvable) return {'addresses': ['192.0.2.10']};
+                  throw PlatformException(code: 'no_answer');
+                }
+                return {'addresses': ['127.0.0.1']};
+              case 'validateConfig':
+                return {'valid': true};
+              case 'runVPN':
+                await listener?.close();
+                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
+                unawaited(proc.exitCode.then((_) => listener?.close()));
+                proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-reload-sync');
+                liveCore = proc;
+                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+              case 'reloadVPN':
+                reloads.add(copyCatalog(payload));
+                if (payload['restoreToken'] == null) {
+                  return proc.reloadPolicy({
+                    ...payload,
+                    'session': payload['policySession'],
+                  });
+                }
+                return proc.snapshot();
+              case 'stopVPN':
+                await listener?.close();
+                listener = null;
+                return {};
+              default:
+                return {};
+            }
+          }, keepAliveOn: const {'runVPN', 'reloadVPN'});
+          return proc;
+        },
+      );
+      addTearDown(() async {
+        await proxy.dispose();
+        await listener?.close();
+      });
+
+      await proxy.request('connect');
+      // Live policy edit triggers _reloadTunnel and advances manifest revision.
+      await proxy.request('updateRoutingPolicy', {
+        'id': 'route1',
+        'policy': {
+          'version': 1,
+          'rules': [
+            {'kind': 'builtin', 'action': 'direct'},
+            {'kind': 'builtin', 'action': 'block'},
+            {'kind': 'builtin', 'action': 'proxy'},
+            {
+              'kind': 'custom',
+              'id': 'r0',
+              'domains': ['full:policy.example'],
+              'target': {'kind': 'group', 'groupId': 'g1'},
+            },
+          ],
+        },
+      });
+      expect(reloads, hasLength(1));
+      final reloadedRev =
+          (catalogMap(reloads.first['policyManifest'])['revision']! as num).toInt();
+      expect(reloadedRev, greaterThan(1));
+
+      // Now trigger _restoreOnce; it must use the reloaded manifest revision and session config.
+      primaryResolvable = true;
+      liveCore!.emitEvent('failover', {
+        'seq': 1,
+        'active': 'elarni-failover-reserveNode',
+        'switches': 0,
+        'exhausted': false,
+        'resolve': 1,
+        'restoreToken': 'tok-after-reload',
+        'members': [
+          {'tag': 'proxy', 'state': 'missing'},
+          {'tag': 'elarni-failover-reserveNode', 'state': 'active'},
+        ],
+      });
+      while (reloads.length < 2) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      final restoreReload = reloads[1];
+      final restoreManifest = catalogMap(restoreReload['policyManifest']);
+      expect(restoreReload['restoreToken'], 'tok-after-reload');
+      expect(restoreReload['expectedRevision'], reloadedRev);
+      expect(restoreManifest['revision'], reloadedRev);
+      expect(
+        restoreManifest['configDigest'],
+        sha256.convert(utf8.encode(restoreReload['configJSON']! as String)).toString(),
+      );
+    });
+
+    test('Defect #2: _prepare passes allowRecoveryFallback: false with policyManifest so broken reserve groups (whole==false) and ordinary failover throw connection_failed', () async {
+      // 2a. Broken provider reserve group (member blocked by DNS hosts -> whole == false)
+      final portsA = await allocPorts();
+      final brokenReserve = makeReservePolicyFixture(
+        socksPort: portsA.socks,
+        httpPort: portsA.http,
+        tun: true,
+        includeDnsHosts: true,
+      );
+      var brokenRev = 1;
+      CatalogMap brokenStored = {
+        'version': 1,
+        'committed': copyCatalog(brokenReserve.catalog),
+      };
+      final proxyA = DesktopProxy(
+        corePath: '/fake/core',
+        domainPath: '/fake/domain',
+        coreFailover: true,
+        policyGroupsEnabled: true,
+        livenessTargets: const [],
+        transferTargets: const [],
+        hostLookup: (_) async => [InternetAddress('127.0.0.1')],
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'revision': '$brokenRev', 'catalog': copyCatalog(brokenStored)};
+          }
+          if (method == 'saveCatalog') {
+            brokenStored = copyCatalog(catalogMap(payload['catalog']));
+            brokenRev++;
+            return {'revision': '$brokenRev'};
+          }
+          return {'stale': false};
+        },
+        domainIO: brokenReserve.domainIO,
+        domainSync: fakeDomainSync,
+        startProcess: (_) async => _RuntimeFakeCore((method, payload) async {
+          switch (method) {
+            case 'policyCapabilities':
+              return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
+            case 'profileHostMappings':
+              return {'edge-a.example': {'blocked': true}};
+            default:
+              return {};
+          }
+        }),
+      );
+      addTearDown(proxyA.dispose);
+      await expectLater(
+        proxyA.request('connect'),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'connection_failed')),
+      );
+      expect(brokenReserve.preparePayloads.single['allowRecoveryFallback'], isFalse);
+      expect(brokenReserve.preparePayloads.single.containsKey('preserveFailoverMembers'), isFalse);
+
+      // 2b. Ordinary failover + policyManifest + failed primary DNS -> throws connection_failed
+      final portsB = await allocPorts();
+      final ordinary = makeReservePolicyFixture(
+        socksPort: portsB.socks,
+        httpPort: portsB.http,
+        tun: true,
+        includeReserve: false,
+        ordinaryFailover: true,
+      );
+      var ordRev = 1;
+      CatalogMap ordStored = {
+        'version': 1,
+        'committed': copyCatalog(ordinary.catalog),
+      };
+      final proxyB = DesktopProxy(
+        corePath: '/fake/core',
+        domainPath: '/fake/domain',
+        coreFailover: true,
+        policyGroupsEnabled: true,
+        livenessTargets: const [],
+        transferTargets: const [],
+        hostLookup: (host) async {
+          if (host == 'edge-a.example') {
+            throw const SocketException('no answer');
+          }
+          return [InternetAddress('127.0.0.1')];
+        },
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'revision': '$ordRev', 'catalog': copyCatalog(ordStored)};
+          }
+          if (method == 'saveCatalog') {
+            ordStored = copyCatalog(catalogMap(payload['catalog']));
+            ordRev++;
+            return {'revision': '$ordRev'};
+          }
+          return {'stale': false};
+        },
+        domainIO: ordinary.domainIO,
+        domainSync: fakeDomainSync,
+        startProcess: (_) async => _RuntimeFakeCore((method, payload) async {
+          switch (method) {
+            case 'policyCapabilities':
+              return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
+            case 'profileHostMappings':
+              return {};
+            case 'lookupHost':
+              if (payload['host'] == 'edge-a.example') {
+                throw PlatformException(code: 'no_answer');
+              }
+              return {'addresses': ['127.0.0.1']};
+            default:
+              return {};
+          }
+        }),
+      );
+      addTearDown(proxyB.dispose);
+      await expectLater(
+        proxyB.request('connect'),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'connection_failed')),
+      );
+      expect(ordinary.preparePayloads.single['allowRecoveryFallback'], isFalse);
+      expect(ordinary.preparePayloads.single.containsKey('preserveFailoverMembers'), isFalse);
+    });
+
+    test('Defect #3: F3 _policyRepairTick preserves nonPolicyUnavailable, preserveFailoverMembers, allowRecoveryFallback: false, and provider-reserve failover across reload and restart', () async {
+      // 3a. Verify missing provider-reserve member alone does NOT arm _policyRepair.
+      final portsAlone = await allocPorts();
+      final reserveOnly = makeReservePolicyFixture(
+        socksPort: portsAlone.socks,
+        httpPort: portsAlone.http,
+        tun: true,
+      );
+      ServerSocket? listenerAlone;
+      var aloneRev = 1;
+      CatalogMap aloneStored = {
+        'version': 1,
+        'committed': copyCatalog(reserveOnly.catalog),
+      };
+      const reserveTargets = <CatalogMap>[
+        {
+          'id': 'check',
+          'url': 'https://check.test/generate_204',
+          'expectedStatus': 204,
+          'expectedBody': '',
+        },
+      ];
+      final proxyAlone = DesktopProxy(
+        corePath: '/fake/core',
+        domainPath: '/fake/domain',
+        coreFailover: true,
+        policyGroupsEnabled: true,
+        policyRepairBackoff: const Duration(milliseconds: 25),
+        livenessTargets: reserveTargets,
+        livenessInterval: const Duration(hours: 1),
+        transferTargets: const [],
+        hostLookup: (host) async {
+          if (host == 'edge-a.example') {
+            throw const SocketException('no answer');
+          }
+          return [InternetAddress('127.0.0.1')];
+        },
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'revision': '$aloneRev', 'catalog': copyCatalog(aloneStored)};
+          }
+          if (method == 'saveCatalog') {
+            aloneStored = copyCatalog(catalogMap(payload['catalog']));
+            aloneRev++;
+            return {'revision': '$aloneRev'};
+          }
+          return {'stale': false};
+        },
+        domainIO: reserveOnly.domainIO,
+        domainSync: fakeDomainSync,
+        startProcess: (_) async {
+          late _RuntimeFakeCore proc;
+          proc = _RuntimeFakeCore((method, payload) async {
+            switch (method) {
+              case 'policyCapabilities':
+                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
+              case 'profileHostMappings':
+                return {};
+              case 'lookupHost':
+                if (payload['host'] == 'edge-a.example') {
+                  throw PlatformException(code: 'no_answer');
+                }
+                return {'addresses': ['127.0.0.1']};
+              case 'runVPN':
+                listenerAlone = await ServerSocket.bind(InternetAddress.loopbackIPv4, portsAlone.socks);
+                unawaited(proc.exitCode.then((_) => listenerAlone?.close()));
+                proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-no-arm');
+                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+              case 'stopVPN':
+                await listenerAlone?.close();
+                listenerAlone = null;
+                return {};
+              default:
+                return {};
+            }
+          }, keepAliveOn: const {'runVPN'});
+          return proc;
+        },
+      );
+      addTearDown(() async {
+        await proxyAlone.dispose();
+        await listenerAlone?.close();
+      });
+      await proxyAlone.request('connect');
+      expect(reserveOnly.preparePayloads, hasLength(1));
+      await Future<void>.delayed(const Duration(milliseconds: 90));
+      expect(reserveOnly.preparePayloads, hasLength(1));
+
+      // 3b. Provider-reserve primary missing + policy member B unresolved -> F3 repair
+      // preserves nonPolicyUnavailable, preserveFailoverMembers, allowRecoveryFallback: false,
+      // and reserve failover across reload and restart fallback.
+      final ports = await allocPorts();
+      final fixture = makeReservePolicyFixture(
+        socksPort: ports.socks,
+        httpPort: ports.http,
+        tun: true,
+      );
+      CatalogMap stored = {'version': 1, 'committed': copyCatalog(fixture.catalog)};
+      var storedRev = 1;
+      var memberBResolvable = false;
+      final runPayloads = <CatalogMap>[];
+      final reloadPayloads = <CatalogMap>[];
+      ServerSocket? listener;
+
+      final proxy = DesktopProxy(
+        corePath: '/fake/core',
+        domainPath: '/fake/domain',
+        coreFailover: true,
+        policyGroupsEnabled: true,
+        policyRepairBackoff: const Duration(milliseconds: 30),
+        livenessTargets: reserveTargets,
+        livenessInterval: const Duration(hours: 1),
+        transferTargets: const [],
+        hostLookup: (host) async {
+          if (host == 'edge-a.example') {
+            throw const SocketException('no answer');
+          }
+          if (host == 'member-b.example') {
+            if (memberBResolvable) return [InternetAddress('192.0.2.30')];
+            throw const SocketException('no answer');
+          }
+          return [InternetAddress('127.0.0.1')];
+        },
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'revision': '$storedRev', 'catalog': copyCatalog(stored)};
+          }
+          if (method == 'saveCatalog') {
+            stored = copyCatalog(catalogMap(payload['catalog']));
+            storedRev++;
+            return {'revision': '$storedRev'};
+          }
+          return {'stale': false};
+        },
+        domainIO: fixture.domainIO,
+        domainSync: fakeDomainSync,
+        startProcess: (_) async {
+          late _RuntimeFakeCore proc;
+          proc = _RuntimeFakeCore((method, payload) async {
+            switch (method) {
+              case 'policyCapabilities':
+                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
+              case 'profileHostMappings':
+                return {};
+              case 'lookupHost':
+                final host = payload['host'] as String?;
+                if (host == 'edge-a.example') {
+                  throw PlatformException(code: 'no_answer');
+                }
+                if (host == 'member-b.example') {
+                  if (memberBResolvable) return {'addresses': ['192.0.2.30']};
+                  throw PlatformException(code: 'no_answer');
+                }
+                return {'addresses': ['127.0.0.1']};
+              case 'validateConfig':
+                return {'valid': true};
+              case 'runVPN':
+                runPayloads.add(copyCatalog(payload));
+                await listener?.close();
+                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
+                unawaited(proc.exitCode.then((_) => listener?.close()));
+                proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f3-${runPayloads.length}');
+                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+              case 'reloadVPN':
+                reloadPayloads.add(copyCatalog(payload));
+                // Force restart fallback to pin BOTH reload payload AND restart runVPN payload.
+                throw PlatformException(code: 'vpn_reload_restart');
+              case 'stopVPN':
+                await listener?.close();
+                listener = null;
+                return {};
+              default:
+                return {};
+            }
+          }, keepAliveOn: const {'runVPN', 'reloadVPN'});
+          return proc;
+        },
+      );
+      addTearDown(() async {
+        await proxy.dispose();
+        await listener?.close();
+      });
+
+      await proxy.request('connect');
+      expect(runPayloads, hasLength(1));
+      final startFailover = catalogMap(runPayloads.first['failover']);
+      expect(startFailover['reserve'], ['elarni-failover-reserveNode']);
+      expect(startFailover['missing'], ['proxy']);
+
+      // Member B now resolves; wait for F3 repair tick to rebuild, try reload, and restart.
+      memberBResolvable = true;
+      while (runPayloads.length < 2) {
+        await Future<void>.delayed(const Duration(milliseconds: 15));
+      }
+
+      // Repair prepareConfig must preserve nonPolicyUnavailable, allowRecoveryFallback: false,
+      // and preserveFailoverMembers: true.
+      final repairPrep = fixture.preparePayloads.last;
+      expect(repairPrep['allowRecoveryFallback'], isFalse);
+      expect(repairPrep['preserveFailoverMembers'], isTrue);
+      expect(
+        repairPrep['unavailable'],
+        contains('/outbounds/0/settings/vnext/0/address'),
+      );
+
+      // Both the attempted live reloadVPN and the fallback runVPN must keep reserve failover.
+      final reloadFailover = catalogMap(reloadPayloads.single['failover']);
+      expect(reloadFailover['reserve'], ['elarni-failover-reserveNode']);
+      expect(reloadFailover['missing'], ['proxy']);
+      expect(reloadFailover['targets'], isNotEmpty);
+
+      final restartFailover = catalogMap(runPayloads[1]['failover']);
+      expect(restartFailover['reserve'], ['elarni-failover-reserveNode']);
+      expect(restartFailover['missing'], ['proxy']);
+      expect(restartFailover['targets'], isNotEmpty);
+    });
+
+    test('Defect #6: refreshSubscription and importClientProfiles still filter refused servers when semantics records a policy error', () async {
+      final ports = await allocPorts();
+      final catalog = buildPolicyCatalog(
+        socksPort: ports.socks,
+        httpPort: ports.http,
+        tun: false,
+      );
+      // Add a subscription with a URL and break the policy rule target so _semantics
+      // records a policyErrorCodes entry instead of compiling the nodes.
+      final subs = catalogList(catalog['subscriptions']);
+      subs.first['url'] = 'https://sub.example/feed';
+      subs.first['format'] = 'source';
+      subs.add({
+        'id': 'local',
+        'name': 'Local',
+        'status': 'ready',
+        'nodes': const <Object?>[],
+        'hiddenNodes': const <Object?>[],
+      });
+      catalog['subscriptions'] = subs;
+      // Assign route1 to both sub1 and local, and mark a policy rule unavailable
+      // so _compileInputs records policy_reference_missing in _semantics.
+      catalog['assignments'] = {'sub1': 'route1', 'local': 'route1'};
+      final profs = catalogList(catalog['profiles']);
+      profs.first['policy'] = {
+        'version': 1,
+        'rules': [
+          {'kind': 'builtin', 'action': 'block'},
+          {'kind': 'builtin', 'action': 'direct'},
+          {'kind': 'builtin', 'action': 'proxy'},
+          {
+            'kind': 'custom',
+            'id': 'r-broken',
+            'domains': ['full:broken.example'],
+            'target': {
+              'kind': 'server',
+              'server': {'subscriptionId': 'sub1', 'nodeId': 'gone-node'},
+            },
+          },
+        ],
+      };
+      catalog['profiles'] = profs;
+      CatalogMap stored = {'version': 1, 'committed': copyCatalog(catalog)};
+      var storedRev = 1;
+      final refusedChecks = <List<String>>[];
+
+      final proxy = DesktopProxy(
+        corePath: '/fake/core',
+        domainPath: '/fake/domain',
+        policyGroupsEnabled: true,
+        livenessTargets: const [],
+        transferTargets: const [],
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'revision': '$storedRev', 'catalog': copyCatalog(stored)};
+          }
+          if (method == 'saveCatalog') {
+            stored = copyCatalog(catalogMap(payload['catalog']));
+            storedRev++;
+            return {'revision': '$storedRev'};
+          }
+          return {'stale': false};
+        },
+        domainIO: (op, payload) async {
+          if (op == 'digests') {
+            return {
+              for (final id in (payload['nodeIds'] as List).cast<String>())
+                id: 'digest-$id',
+            };
+          }
+          if (op == 'refused') {
+            final ids = List<String>.from(payload['nodeIds'] as List);
+            refusedChecks.add(ids);
+            final cat = catalogMap(payload['catalog']);
+            final bad = <String>[];
+            for (final s in catalogList(cat['subscriptions'])) {
+              for (final n in [
+                ...catalogList(s['nodes']),
+                ...catalogList(s['hiddenNodes'] ?? const []),
+              ]) {
+                if (ids.contains(n['id']) &&
+                    '${n['name']}'.contains('Bad')) {
+                  bad.add(n['id']! as String);
+                }
+              }
+            }
+            return {'nodeIds': bad};
+          }
+          return subscriptionDomain(op, payload) ?? {'policyVersion': 1};
+        },
+        domainSync: (op, payload) {
+          if (op == 'decodeRouting') {
+            throw PlatformException(code: 'invalid_routing');
+          }
+          if (op == 'catalogIdentity' || op == 'catalogStableIdentity') {
+            return {'identity': jsonEncode(payload)};
+          }
+          if (op == 'subscriptionMerge') {
+            return {'policyVersion': 1, ...?subscriptionDomain(op, payload)};
+          }
+          if (op == 'reconcileRoutingPolicy') {
+            return {
+              'policyVersion': 1,
+              'revision': payload['revision'],
+              'profiles': payload['profiles'],
+              'policyGroups': payload['policyGroups'],
+              'bindings': payload['bindings'],
+            };
+          }
+          return subscriptionDomain(op, payload) ?? fakeDomainSync(op, payload);
+        },
+        startProcess: (_) async => _RuntimeFakeCore((method, payload) async {
+          switch (method) {
+            case 'policyCapabilities':
+              return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
+            case 'fetchSubscription':
+              return {
+                'url': payload['url'],
+                'body': 'feed-body',
+              };
+            case 'normalizeClientInput':
+              return {'kind': 'nodes', 'text': payload['text']};
+            case 'importClientProfiles':
+              final text = payload['text'] as String? ?? '';
+              final isFeed = text == 'feed-body';
+              return {
+                'profiles': [
+                  {
+                    'name': isFeed ? 'Good Node' : 'Imported Good',
+                    'protocol': 'VLESS',
+                    'transport': 'tcp',
+                    'security': 'tls',
+                    'format': 'xrayProfile',
+                    'config': {
+                      'outbounds': [
+                        {'tag': 'proxy', 'protocol': 'vless', 'settings': {'vnext': [{'address': isFeed ? '192.0.2.1' : '192.0.2.3', 'port': 443}]}},
+                      ],
+                    },
+                  },
+                  {
+                    'name': isFeed ? 'Bad Node' : 'Imported Bad',
+                    'protocol': 'VLESS',
+                    'transport': 'tcp',
+                    'security': 'tls',
+                    'format': 'xrayProfile',
+                    'config': {
+                      'outbounds': [
+                        {'tag': 'proxy', 'protocol': 'vless', 'settings': {'vnext': [{'address': isFeed ? '192.0.2.2' : '192.0.2.4', 'port': 443}]}},
+                      ],
+                    },
+                  },
+                ],
+              };
+            default:
+              return {};
+          }
+        }),
+      );
+      addTearDown(proxy.dispose);
+
+      // 1) refreshSubscription must check unchecked policy-error nodes and drop 'Bad Node'.
+      await proxy.request('refreshSubscription', {'id': 'sub1'});
+      expect(refusedChecks, isNotEmpty);
+      final refreshedSub = catalogList(catalogMap(stored['committed'])['subscriptions'])
+          .firstWhere((s) => s['id'] == 'sub1');
+      final refreshedNames = [
+        for (final n in catalogList(refreshedSub['nodes'])) n['name'],
+      ];
+      expect(refreshedNames, contains('Good Node'));
+      expect(refreshedNames, isNot(contains('Bad Node')));
+
+      // 2) importClientProfiles must also check unchecked policy-error nodes and drop 'Imported Bad'.
+      refusedChecks.clear();
+      await proxy.request('importClientProfiles', {
+        'source': 'text',
+        'content': 'vless://good\nvless://bad',
+      });
+      expect(refusedChecks, isNotEmpty);
+      final allNames = [
+        for (final s in catalogList(catalogMap(stored['committed'])['subscriptions']))
+          for (final n in catalogList(s['nodes'])) n['name'],
+      ];
+      expect(allNames, contains('Imported Good'));
+      expect(allNames, isNot(contains('Imported Bad')));
+    });
+
+    test('Defect #7: idempotent selectPolicyMember with groupId alias and expectedGroupGeneration succeeds cleanly', () async {
+      final ports = await allocPorts();
+      CatalogMap stored = {
+        'version': 1,
+        'committed': buildPolicyCatalog(
+          socksPort: ports.socks,
+          httpPort: ports.http,
+          tun: false,
+          memBHost: '127.0.0.1',
+          selectedMemberId: 'mA',
+        ),
+      };
+      var storedRev = 1;
+      _RuntimeFakeCore? liveCore;
+      ServerSocket? listener;
+
+      final proxy = DesktopProxy(
+        corePath: '/fake/core',
+        domainPath: '/fake/domain',
+        coreFailover: false,
+        policyGroupsEnabled: true,
+        livenessTargets: const [],
+        transferTargets: const [],
+        hostLookup: (_) async => [InternetAddress('127.0.0.1')],
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'revision': '$storedRev', 'catalog': copyCatalog(stored)};
+          }
+          if (method == 'saveCatalog') {
+            stored = copyCatalog(catalogMap(payload['catalog']));
+            storedRev++;
+            return {'revision': '$storedRev'};
+          }
+          return {'stale': false};
+        },
+        domainIO: makeFakeDomain(),
+        domainSync: fakeDomainSync,
+        startProcess: (_) async {
+          late _RuntimeFakeCore proc;
+          proc = _RuntimeFakeCore((method, payload) async {
+            switch (method) {
+              case 'policyCapabilities':
+                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
+              case 'validateConfig':
+                return {'valid': true};
+              case 'runXrayFromJson':
+                await listener?.close();
+                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
+                unawaited(proc.exitCode.then((_) => listener?.close()));
+                proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-alias');
+                liveCore = proc;
+                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+              case 'readPolicyGroups':
+                return proc.snapshot();
+              case 'selectPolicyMember':
+                return proc.selectMember(payload);
+              default:
+                return {};
+            }
+          }, keepAliveOn: const {'runXrayFromJson'});
+          return proc;
+        },
+      );
+      addTearDown(() async {
+        await proxy.dispose();
+        await listener?.close();
+      });
+
+      await proxy.request('connect');
+      // Idempotent selection of already-selected 'mA' using 'groupId' alias + matching expectedGroupGeneration.
+      final res = await proxy.request('selectPolicyMember', {
+        'groupId': 'g1',
+        'memberId': 'mA',
+        'session': 'sess-alias',
+        'expectedGroupGeneration': liveCore!.groupGen,
+      });
+      expect(catalogMap(res['group'])['selectedMemberId'], 'mA');
+
+      // Mismatched expectedGroupGeneration with 'groupId' alias must still fail with policy_revision_conflict.
+      await expectLater(
+        proxy.request('selectPolicyMember', {
+          'groupId': 'g1',
+          'memberId': 'mA',
+          'session': 'sess-alias',
+          'expectedGroupGeneration': liveCore!.groupGen + 99,
+        }),
+        throwsA(
+          isA<PlatformException>().having(
+            (e) => e.code,
+            'code',
+            'policy_revision_conflict',
+          ),
+        ),
+      );
+    });
   });
 }
 
@@ -3843,7 +5204,7 @@ final class _RuntimeFakeCore implements Process {
     this.keepAliveOn = const {},
   });
 
-  final Future<CatalogMap> Function(String method, CatalogMap payload) _handler;
+  final Future<CatalogMap?> Function(String method, CatalogMap payload) _handler;
   final Set<String> keepAliveOn;
   final _output = StreamController<List<int>>();
   final _exit = Completer<int>();
@@ -3987,7 +5348,7 @@ final class _RuntimeFakeCore implements Process {
       try {
         final res = await _handler(method, payload);
         if (keepAliveOn.contains(method)) _keepAlive = true;
-        if (!_output.isClosed) {
+        if (res != null && !_output.isClosed) {
           _output.add(
             utf8.encode(
               '${jsonEncode({if (id != null) 'id': id, 'success': true, 'data': res})}\n',

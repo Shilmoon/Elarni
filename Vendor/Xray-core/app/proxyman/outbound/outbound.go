@@ -250,8 +250,11 @@ func (m *Manager) RemoveHandler(ctx context.Context, tag string) error {
 
 // ReplaceHandlers puts handlers in place in one step (Elarni): each takes the place of the handler
 // of its tag, or is added where there is none, and starts as AddHandler's do. A connection routed
-// meanwhile finds the handlers before or all of these. It returns the handlers removed or replaced, which the
-// caller closes; with a handler without a tag nothing changes.
+// meanwhile finds the handlers before or all of these. It updates tagIncarnations under m.access
+// without calling notifyHandlerChange (callers invoke it from Router publish callbacks while
+// Router.mu is held, preserving mutateMu -> access -> router.mu lock order). It returns the
+// handlers removed or replaced, which the caller closes; with a handler without a tag nothing
+// changes.
 func (m *Manager) ReplaceHandlers(handlers []outbound.Handler, removed ...string) (replaced []outbound.Handler, err error) {
 	for _, handler := range handlers {
 		if handler.Tag() == "" {
@@ -270,15 +273,22 @@ func (m *Manager) ReplaceHandlers(handlers []outbound.Handler, removed ...string
 				m.defaultHandler = nil
 			}
 		}
+		delete(m.tagIncarnations, tag)
 	}
 	for _, handler := range handlers {
-		if old, found := m.taggedHandler[handler.Tag()]; found {
+		tag := handler.Tag()
+		if old, found := m.taggedHandler[tag]; found {
 			replaced = append(replaced, old)
 			if m.defaultHandler == old {
 				m.defaultHandler = handler
 			}
 		}
-		m.taggedHandler[handler.Tag()] = handler
+		m.taggedHandler[tag] = handler
+		if m.tagIncarnations == nil {
+			m.tagIncarnations = make(map[string]uint64)
+		}
+		m.nextIncarnation++
+		m.tagIncarnations[tag] = m.nextIncarnation
 		if m.defaultHandler == nil {
 			m.defaultHandler = handler
 		}

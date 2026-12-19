@@ -138,9 +138,22 @@ func (r *Router) Init(ctx context.Context, config *Config, d dns.Client, ohm out
 	return nil
 }
 
+type matchMode uint8
+
+const (
+	// matchPinned evaluates ctx's pinned snapshot (rules + selections together).
+	matchPinned matchMode = iota
+	// matchCurrentRules evaluates st.rulesOf(chosen.set) while keeping ctx's pinned server and
+	// policy selections (MatchRoute, for already-open connections).
+	matchCurrentRules
+	// matchFreshSnapshot is used when PickRouteHandler retries after r.publication changed:
+	// flows not explicitly pinned via PinTo evaluate the fresh post-reload snapshot coherently.
+	matchFreshSnapshot
+)
+
 // PickRoute implements routing.Router.
 func (r *Router) PickRoute(ctx routing.Context) (routing.Route, error) {
-	route, rule, err := r.matchRoute(ctx, false)
+	route, rule, err := r.matchRoute(ctx, matchPinned)
 	if err != nil {
 		return nil, err
 	}
@@ -154,16 +167,16 @@ func (r *Router) PickRoute(ctx routing.Context) (routing.Route, error) {
 // perform DNS through the dispatcher itself, so never hold the writer lock
 // across it. Retry only when a joint rule and handler update overlapped it.
 func (r *Router) PickRouteHandler(ctx routing.Context) (routing.Route, outbound.Handler, error) {
-	retried := false
+	mode := matchPinned
 	for {
 		version := r.publication.Load()
 		if version&1 != 0 {
 			r.mu.Lock()
 			r.mu.Unlock()
-			retried = true
+			mode = matchFreshSnapshot
 			continue
 		}
-		route, rule, err := r.matchRoute(ctx, retried)
+		route, rule, err := r.matchRoute(ctx, mode)
 		var handler outbound.Handler
 		if err == nil {
 			handler = r.ohm.GetHandler(route.GetOutboundTag())
@@ -171,7 +184,7 @@ func (r *Router) PickRouteHandler(ctx routing.Context) (routing.Route, outbound.
 			handler = r.ohm.GetDefaultHandler()
 		}
 		if r.publication.Load() != version {
-			retried = true
+			mode = matchFreshSnapshot
 			continue
 		}
 		if err == nil && rule != nil && rule.Webhook != nil {
@@ -186,7 +199,7 @@ func (r *Router) PickRouteHandler(ctx routing.Context) (routing.Route, outbound.
 // and that is no new connection. It evaluates the rule set's current rules while keeping the
 // flow's pinned server and policy selections (app/dispatcher/open_connections.go).
 func (r *Router) MatchRoute(ctx routing.Context) (routing.Route, error) {
-	route, _, err := r.matchRoute(ctx, true)
+	route, _, err := r.matchRoute(ctx, matchCurrentRules)
 	return route, err
 }
 
@@ -194,14 +207,16 @@ func (r *Router) MatchRoute(ctx routing.Context) (routing.Route, error) {
 // pinned rules and pinned selections coherently from the same atomic snapshot), without telling
 // the rule's webhook (Elarni: app/dispatcher/flow_route.go).
 func (r *Router) MatchPinnedRoute(ctx routing.Context) (routing.Route, error) {
-	route, _, err := r.matchRoute(ctx, false)
+	route, _, err := r.matchRoute(ctx, matchPinned)
 	return route, err
 }
 
 // matchRoute picks the rule and the outbound of ctx; the rule is nil for a routing script's
-// decision. When currentRules is false (PickRoute), pinned snapshots evaluate their own immutable
-// rules slice so concurrent reloads cannot combine new rules with old selections.
-func (r *Router) matchRoute(ctx routing.Context, currentRules bool) (routing.Route, *Rule, error) {
+// decision. Under matchPinned (PickRoute/MatchPinnedRoute), pinned snapshots evaluate their own
+// immutable rules slice so concurrent reloads cannot combine new rules with old selections. Under
+// matchFreshSnapshot (PickRouteHandler retry after r.publication changed), flows not explicitly
+// pinned via PinTo match against the fresh post-reload snapshot (st.current / st.latestOf(set)).
+func (r *Router) matchRoute(ctx routing.Context, mode matchMode) (routing.Route, *Rule, error) {
 	if r.script != nil {
 		route, err := r.script.pickRoute(ctx)
 		return route, nil, err
@@ -210,6 +225,20 @@ func (r *Router) matchRoute(ctx routing.Context, currentRules bool) (routing.Rou
 	// Elarni: the published state and the flow's pinned snapshot (if any) are read once, here.
 	st := r.loadState()
 	chosen := r.pinnedOf(ctx, st)
+	currentRules := mode == matchCurrentRules
+	if mode == matchFreshSnapshot {
+		if chosen == nil {
+			chosen = st.current
+		} else if chosen.explicitPin {
+			currentRules = true
+		} else if chosen.set != nil {
+			chosen = st.latestOf(chosen.set.name)
+		} else if st.current == nil || st.current.set == nil {
+			chosen = st.current
+		} else {
+			chosen = st.latestOf("")
+		}
+	}
 	if decisionPinned != nil {
 		decisionPinned()
 	}

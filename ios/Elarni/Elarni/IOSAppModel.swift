@@ -1662,7 +1662,7 @@ final class IOSAppModel {
           } else if !IOSVPNController.keptPreviousPlan(error) {
             var keptBlockingKillSwitch = false
             do {
-              try await vpn.replacePlan(previousPlan, settings: settings, automatic: automatic, allowBridgeRestart: {
+              try await vpn.replacePlan(previousPlan, settings: settings, running: attemptedPlan, automatic: automatic, allowBridgeRestart: {
                 !automatic || self.vpn.allowsAutomaticProviderRestart(settings: self.settings)
               })
             } catch IOSAppError.bridgeLost {
@@ -3939,6 +3939,14 @@ final class IOSAppModel {
       let previous = vpn.savedPlan
       let wasConnected = vpn.connected
       let waiting = onDemandWaiting
+      let reserveGroupMatch: Bool = try {
+        guard let plan = previous.flatMap({ try? JSONDecoder().decode(TunnelPlan.self, from: $0) }),
+              let group = plan.failover, group.reserve != nil else { return false }
+        return try values.filter({ $0.format != "telegram" }).contains(where: {
+          let ref = try store.outboundRef(nodeID: $0.id)
+          return plan.secretRef == ref || group.servers.contains(ref)
+        })
+      }()
       var synchronized = false, mutated = false
       var attemptedPlan: Data?
       do {
@@ -3949,20 +3957,26 @@ final class IOSAppModel {
           preDeleteRewrites: rewrites
         ) {
           let active = self.vpn.connected || self.onDemandWaiting
-          guard active, store.selectedNodeID() != nil else { return }
-          synchronized = true
-          try await self.synchronize(onMutated: { mutated = true }, onPlanAttempted: { attemptedPlan = $0 })
+          if active, store.selectedNodeID() != nil {
+            synchronized = true
+            try await self.synchronize(onMutated: { mutated = true }, onPlanAttempted: { attemptedPlan = $0 })
+          } else if !active, reserveGroupMatch {
+            synchronized = true
+            try await self.updateRecoveryPlan(automatic: false)
+          }
         }
       } catch {
         if let attemptedPlan, wasConnected, mutated { noteRolledBackPlan(attemptedPlan, restored: previous) }
         try Task.checkCancellation()
         if synchronized, wasConnected, mutated, let previous {
           if !IOSVPNController.keptPreviousPlan(error) {
-            try await vpn.replacePlan(previous, settings: settings)
+            try await vpn.replacePlan(previous, settings: settings, running: attemptedPlan)
             try await vpn.persist(previous, settings: settings, allowOnDemand: commands.intent == .connected)
           }
         } else if synchronized, waiting, let previous {
           try await vpn.persist(previous, settings: settings, allowOnDemand: commands.intent == .connected)
+        } else if synchronized, !wasConnected, !waiting, reserveGroupMatch, let previous, vpn.savedPlan != previous {
+          try await vpn.persist(previous, settings: settings, allowOnDemand: false)
         }
         reload()
         throw error

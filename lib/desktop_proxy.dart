@@ -447,6 +447,15 @@ final class DesktopProxy {
   Duration? get nextAutomationDelay => _lastAutomationDelay;
   /// Number of automation timer firings since initialization.
   int get automationTicks => _automationTicks;
+  /// Running core config JSON and its bound policy manifest digest, if any.
+  ({String config, String? manifestDigest})? get runningCoreSnapshot =>
+      _coreReady == null
+      ? null
+      : (
+          config: _coreReady!.config,
+          manifestDigest:
+              _coreReady!.policyManifest?['configDigest'] as String?,
+        );
   final CatalogMap _candidateFailures = {};
   int _lastAutomaticProbe = -1000;
   // Automatic probes and failover attempts, by SNI and server address.
@@ -1852,6 +1861,9 @@ typedef _PolicyRepairSeed = ({
   Map<String, String> resolvedEndpoints,
   Set<String> unresolvedPaths,
   Set<String> staticUnavailable,
+  Set<String> nonPolicyUnavailable,
+  bool preserveFailover,
+  bool whole,
   Map<String, CatalogMap> endpointMeta,
   Map<String, Map> endpointMappings,
   Map<String, String?> endpointNodeIds,
@@ -1874,6 +1886,9 @@ final class _PolicyRepairState {
     required this.resolvedEndpoints,
     required this.unresolvedPaths,
     required this.staticUnavailable,
+    required this.nonPolicyUnavailable,
+    required this.preserveFailover,
+    required this.whole,
     required this.endpointMeta,
     required this.endpointMappings,
     required this.endpointNodeIds,
@@ -1895,6 +1910,9 @@ final class _PolicyRepairState {
   final Map<String, String> resolvedEndpoints;
   final Set<String> unresolvedPaths;
   final Set<String> staticUnavailable;
+  final Set<String> nonPolicyUnavailable;
+  final bool preserveFailover;
+  final bool whole;
   final Map<String, CatalogMap> endpointMeta;
   final Map<String, Map> endpointMappings;
   final Map<String, String?> endpointNodeIds;

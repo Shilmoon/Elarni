@@ -4443,3 +4443,71 @@ fn refresh_blocks_indirect_direct_retarget_fake_reject_1024_limits_and_preserves
         );
     }
 }
+
+#[test]
+fn subscription_merge_reserve_group_respects_policy_group_import_version() {
+    let socks = |tag: &str, host: &str, port: u16| json!({"tag": tag, "protocol": "socks", "settings": {"servers": [{"address": host, "port": port}]}});
+    let auto_profile = |host: &str, port: u16| {
+        json!({
+            "outbounds": [
+                {"tag": "PROXY", "protocol": "blackhole", "settings": {}},
+                socks("main", host, port),
+                socks("aux", "aux.reserve.test", port + 100),
+                {"tag": "AUTO", "protocol": "blackhole", "settings": {}}
+            ],
+            "elarniGroups": [
+                {"name": "AUTO", "type": "fallback", "options": ["main", "aux"], "intervalSeconds": 120},
+                {"name": "PROXY", "type": "select", "options": ["main", "AUTO"], "selected": "main"}
+            ],
+            "routing": {
+                "rules": [
+                    {"type": "field", "network": "tcp,udp", "outboundTag": "PROXY"}
+                ]
+            }
+        })
+    };
+    let make_payload = |cap: u32| {
+        json!({
+            "policyGroupImportVersion": cap,
+            "previous": [],
+            "imported": [
+                {"format": "xrayProfile", "config": auto_profile("primary.reserve.test", 1081), "name": "Primary"},
+                {"format": "xrayProfile", "config": auto_profile("backup.reserve.test", 1082), "name": "Backup"}
+            ],
+            "reserve": {"primary": [0], "reserve": [1]},
+            "now": 100.0
+        })
+    };
+
+    // With policyGroupImportVersion == 1, profiles with valid Clash automatic elarniGroups can
+    // stand in and preserve the provider reserve group.
+    assert!(crate::rule_sets::can_stand_in(
+        &auto_profile("primary.reserve.test", 1081),
+        1
+    ));
+    let (st1, rep1) = call("subscriptionMerge", make_payload(1));
+    assert_eq!(st1, ELARNI_STATUS_OK, "{rep1}");
+    assert_eq!(
+        rep1["reserve"],
+        json!({"primary": [0], "reserve": [1]}),
+        "policyGroupImportVersion=1 must preserve provider reserve group: {rep1}"
+    );
+
+    // With policyGroupImportVersion == 0, Clash automatic elarniGroups are disallowed by both
+    // `can_stand_in` and `subscriptionMerge`.
+    assert!(!crate::rule_sets::can_stand_in(
+        &auto_profile("primary.reserve.test", 1081),
+        0
+    ));
+    let (st0, rep0) = call("subscriptionMerge", make_payload(0));
+    assert_eq!(
+        st0, ELARNI_STATUS_INVALID_ARGUMENT,
+        "policyGroupImportVersion=0 must reject automatic elarniGroups: {rep0}"
+    );
+    assert!(
+        rep0["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("elarniGroups")),
+        "unexpected error: {rep0}"
+    );
+}

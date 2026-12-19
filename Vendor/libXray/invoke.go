@@ -877,6 +877,22 @@ func invokeRunXrayFromJSON(apiVersion int, payload json.RawMessage) string {
 	} else {
 		err = xray.RunXrayFromJSON(request.ConfigJSON)
 	}
+	if err == nil && request.Failover != nil {
+		// A selector the core cannot take costs the tunnel nothing but the failover: a line says
+		// why, and the app, which then reads no status, changes servers as it did before.
+		refused := xray.StartFailover(*request.Failover)
+		if refused != nil && !errors.Is(refused, xray.ErrFailoverNoServer) {
+			log.Record(&log.GeneralMessage{Severity: log.Severity_Warning,
+				Content: "The core does not change servers by itself: " + refused.Error()})
+		} else if refused != nil || !xray.FailoverStartWorks() {
+			// A provider's reserve policy has no server whose outbound is open, or found none that
+			// works: the start fails, as one on a server that does not answer does, rather than say
+			// it is connected.
+			xray.StopFailover()
+			_ = xray.StopXray()
+			err = errors.New("connection_failed")
+		}
+	}
 	if err == nil && hasPolicyManifest && xray.ActivePolicyHasStrategy(xray.PolicyStrategyFallback) {
 		if request.PolicyFallback != nil {
 			if fbErr := xray.StartPolicyFallback(*request.PolicyFallback); fbErr != nil {
@@ -918,22 +934,6 @@ func invokeRunXrayFromJSON(apiVersion int, payload json.RawMessage) string {
 				log.Record(&log.GeneralMessage{Severity: log.Severity_Warning,
 					Content: "Latency policy selection could not start: " + refused.Error()})
 			}
-		}
-	}
-	if err == nil && request.Failover != nil {
-		// A selector the core cannot take costs the tunnel nothing but the failover: a line says
-		// why, and the app, which then reads no status, changes servers as it did before.
-		refused := xray.StartFailover(*request.Failover)
-		if refused != nil && !errors.Is(refused, xray.ErrFailoverNoServer) {
-			log.Record(&log.GeneralMessage{Severity: log.Severity_Warning,
-				Content: "The core does not change servers by itself: " + refused.Error()})
-		} else if refused != nil || !xray.FailoverStartWorks() {
-			// A provider's reserve policy has no server whose outbound is open, or found none that
-			// works: the start fails, as one on a server that does not answer does, rather than say
-			// it is connected.
-			xray.StopFailover()
-			_ = xray.StopXray()
-			err = errors.New("connection_failed")
 		}
 	}
 	return encodeInvokeNoDataResponse(err)

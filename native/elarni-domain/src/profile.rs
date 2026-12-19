@@ -89,6 +89,7 @@ pub struct ProfileEndpoint {
 pub struct EndpointContext<'a> {
     pub policy_manifest: Option<&'a crate::policy_manifest::PolicyManifest>,
     pub failover: Option<&'a ProfileFailover>,
+    pub reserve_failover: Option<(&'a str, &'a BTreeSet<String>)>,
     pub raw_config_bytes: Option<&'a [u8]>,
 }
 
@@ -1287,6 +1288,7 @@ fn compile_profile_internal(
         &EndpointContext {
             policy_manifest: policy_manifest.as_ref(),
             failover: failover.as_ref(),
+            reserve_failover: None,
             raw_config_bytes: Some(&config_bytes),
         },
         false,
@@ -4635,14 +4637,6 @@ fn all_routing_sections(config: &Value) -> Vec<&Value> {
 }
 
 impl OutboundOwnershipMap {
-    fn from_config(
-        config: &Value,
-        policy_manifest: Option<&crate::policy_manifest::PolicyManifest>,
-        failover: Option<&ProfileFailover>,
-    ) -> Self {
-        Self::from_config_with_reserve(config, policy_manifest, failover, None)
-    }
-
     fn from_config_with_reserve(
         config: &Value,
         policy_manifest: Option<&crate::policy_manifest::PolicyManifest>,
@@ -4940,8 +4934,12 @@ fn profile_endpoints_internal<'a>(
     if validate_manifest && let Some(manifest) = context.policy_manifest {
         validate_context_manifest(config, manifest, context.raw_config_bytes)?;
     }
-    let ownership =
-        OutboundOwnershipMap::from_config(config, context.policy_manifest, context.failover);
+    let ownership = OutboundOwnershipMap::from_config_with_reserve(
+        config,
+        context.policy_manifest,
+        context.failover,
+        context.reserve_failover,
+    );
     // The migration rewrites outbounds only, so the routing rules are not copied.
     let dns_hosts = &config["dns"]["hosts"];
     let rule_sets = &config[crate::rule_sets::RULE_SETS_KEY]["sets"];
@@ -6459,6 +6457,7 @@ pub(crate) fn evaluate_prepare_config_with_reserve(
         &EndpointContext {
             policy_manifest: options.policy_manifest,
             failover: options.failover,
+            reserve_failover: preserve_failover_members,
             raw_config_bytes: None,
         },
         false,
@@ -6599,10 +6598,11 @@ pub(crate) fn evaluate_prepare_config_with_reserve(
         requires_default_proxy,
     );
     let recovery_required = requires_default_proxy && !primary_usable;
+    let reserve_balancer_matches = preserve_failover_members
+        .is_some_and(|(tag, _)| ownership.failover_balancer_tag.as_deref() == Some(tag));
     let reserve_balancer_ready =
-        preserve_failover_members.is_some() && recovery_required && !usable_recovery_tags.is_empty();
-    let selected_recovery_tag = if recovery_required && preserve_failover_members.is_none()
-    {
+        reserve_balancer_matches && recovery_required && !usable_recovery_tags.is_empty();
+    let selected_recovery_tag = if recovery_required && !reserve_balancer_matches {
         select_recovery_replacement(
             &config,
             &ownership,

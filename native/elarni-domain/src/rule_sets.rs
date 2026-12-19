@@ -39,8 +39,7 @@ use crate::policy_manifest::{
 use crate::profile::{
     DnsHostViewIndex, FAILOVER_HOSTS_KEY, FAILOVER_SERVERS, OwnRules, POLICY_HOSTS_KEY,
     POLICY_STRATEGIES_KEY, ProfileEndpoint, ProfileFailover, ProfileFailoverMember, ServerIdentity,
-    Tunnel, apply_group_selections, apply_group_selections_with_version,
-    chooses_among_servers_with_imported, host_key,
+    Tunnel, apply_group_selections_with_version, chooses_among_servers_with_imported, host_key,
     lead_to_balancer, outbound_dependencies, outbound_dependency_paths, outbound_dns_view,
     own_hosts, own_rules, profile_endpoints, resolve_dns_host_addresses, server_profile,
     standing_outbound, uses_fake_dns,
@@ -204,16 +203,20 @@ where
 /// Whether a server can stand in behind another at all, whatever the tunnel: its profile reads,
 /// its first outbound is a server it dials itself, and its rules do not choose among its servers
 /// (the checks of `Combined::with` that depend on the server alone).
-pub(crate) fn can_stand_in(server: &Value) -> bool {
+pub(crate) fn can_stand_in(server: &Value, policy_group_import_version: u32) -> bool {
     let mut chosen = server_profile(server);
     if crate::compiler::reject_ambiguous_keys(&chosen).is_err()
-        || apply_group_selections(&mut chosen).is_err()
+        || apply_group_selections_with_version(&mut chosen, policy_group_import_version).is_err()
     {
         return false;
     }
     if standing_outbound(&mut chosen).is_none() {
         return false;
     }
+    let runtime = crate::model::RuntimeOptions {
+        policy_group_import_version,
+        ..crate::model::RuntimeOptions::default()
+    };
     // Only the compiler knows the effective tags of unnamed outbounds.
     crate::profile::compile_tunnel(
         server_profile(server),
@@ -221,7 +224,7 @@ pub(crate) fn can_stand_in(server: &Value) -> bool {
         1080,
         crate::model::PacketBackend::NativeTun2Proxy,
         1500,
-        &crate::model::RuntimeOptions::default(),
+        &runtime,
         None,
     )
     .is_ok_and(|tunnel| tunnel.led && profile_endpoints(&tunnel.config).is_ok())

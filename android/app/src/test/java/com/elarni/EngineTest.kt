@@ -7,7 +7,9 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -1847,5 +1849,248 @@ class EngineTest {
             listOf(v6),
             Engine.select(listOf(v6), Engine.preference(reached), backupFixedEp.string("domainStrategy")),
         )
+    }
+
+    @Test
+    fun providerReserveMissingMemberDoesNotArmEndpointRecoveryWhilePolicyEndpointStillDoes() {
+        val bridge = FakePolicyBridge()
+        val controller = Engine.PolicySessionController(
+            bridge = bridge,
+            runtimeLock = Any(),
+            releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS,
+        )
+        val (cfg1, m1) = sampleCompiledManifest(1L)
+
+        val reserveTarget = EndpointRecoveryBackoff.Target(
+            path = "/outbounds/1/settings/vnext/0/address",
+            host = "reserve.example.invalid",
+            ownerTag = "elarni-failover-b0",
+            memberKey = "tag:elarni-failover-b0:/outbounds/1/settings/vnext/0/address",
+        )
+        val policyTarget = EndpointRecoveryBackoff.Target(
+            path = "/outbounds/2/settings/vnext/0/address",
+            host = "member-b.example.invalid",
+            ownerTag = "elarni-pg-0-1",
+            memberKey = "g:g-select:m-b",
+        )
+
+        // 1. Only provider-reserve `missing` outbound failed: F3 endpointRecovery must NOT arm (RestoreFailover owns it).
+        val (onlyReserveFailed, onlyReserveKeys) = Engine.filterProviderManagedRecovery(
+            failedTargets = listOf(reserveTarget),
+            optionalEndpointMembers = listOf(reserveTarget.ownerTag to reserveTarget.memberKey),
+            missingTags = setOf("elarni-failover-b0"),
+        )
+        assertTrue("Provider-reserve missing member must be excluded from F3 failedTargets", onlyReserveFailed.isEmpty())
+        assertTrue("Provider-reserve-only missing member key must be excluded from activeMemberKeys", onlyReserveKeys.isEmpty())
+        controller.startCore(
+            cfg1, m1, sampleSlotMap(1L), null, emptyList(), emptyList(),
+            failedTargets = onlyReserveFailed,
+            networkGeneration = 1L,
+            now = 10.0,
+            online = true,
+            doze = false,
+        )
+        assertFalse("Provider-reserve missing member must not arm endpointRecovery", controller.endpointRecovery.hasPending)
+        assertNull(controller.endpointRecovery.nextRetryAt)
+
+        // 2. Provider-reserve `missing` outbound AND an optional policy group member failed:
+        //    only the optional policy endpoint arms endpointRecovery and remains in activeMemberKeys.
+        val (mixedFailed, mixedKeys) = Engine.filterProviderManagedRecovery(
+            failedTargets = listOf(reserveTarget, policyTarget),
+            optionalEndpointMembers = listOf(
+                reserveTarget.ownerTag to reserveTarget.memberKey,
+                policyTarget.ownerTag to policyTarget.memberKey,
+            ),
+            missingTags = setOf("elarni-failover-b0"),
+        )
+        assertEquals(listOf(policyTarget), mixedFailed)
+        assertEquals(setOf("g:g-select:m-b"), mixedKeys)
+        controller.startCore(
+            cfg1, m1, sampleSlotMap(1L), null, emptyList(), emptyList(),
+            failedTargets = mixedFailed,
+            networkGeneration = 1L,
+            now = 20.0,
+            online = true,
+            doze = false,
+        )
+        assertTrue("Optional policy endpoint must still arm endpointRecovery", controller.endpointRecovery.hasPending)
+        assertEquals(setOf(policyTarget.path), controller.endpointRecovery.pendingPaths)
+        assertNotNull(controller.endpointRecovery.nextRetryAt)
+
+        // Live reload keeps policy membership armed while keeping provider-reserve missing members excluded.
+        val (cfg2, m2) = sampleCompiledManifest(2L)
+        controller.reloadRouting(
+            cfg2, m2, sampleSlotMap(2L),
+            failedTargets = mixedFailed,
+            activeMemberKeys = mixedKeys,
+            now = 25.0,
+            online = true,
+        )
+        assertEquals(setOf(policyTarget.path), controller.endpointRecovery.pendingPaths)
+    }
+
+    @Test
+    fun liveReloadRefreshesCoreStartForShiftedRestorePathsAndPreservesCoreNodesIdentity() {
+        val v4Primary = InetAddress.getByName("198.51.100.1")
+        val v4Policy = InetAddress.getByName("198.51.100.10")
+        val v4Restored = InetAddress.getByName("198.51.100.20")
+        fun vless(tag: String, address: String) = obj(
+            "tag" to tag,
+            "protocol" to "vless",
+            "settings" to obj("vnext" to JSONArray(listOf(obj("address" to address, "port" to 443)))),
+        )
+        fun blackhole(tag: String) = obj("tag" to tag, "protocol" to "blackhole")
+
+        // Initial start: proxy at /outbounds/0, missing reserve backup at /outbounds/1.
+        val initialConfig = obj(
+            "outbounds" to JSONArray(listOf(vless("proxy", "198.51.100.1"), blackhole("elarni-failover-b0"))),
+        )
+        val initialNodes = linkedMapOf("proxy" to "p1", "elarni-failover-b0" to "b1")
+        val initialStart = Engine.CoreStart(
+            config = initialConfig,
+            selected = "p1",
+            backups = listOf("b1"),
+            revisions = mapOf("p1" to "rev-p1", "b1" to "rev-b1"),
+        )
+
+        // Live routing reload inserts policy outbound at /outbounds/1, shifting elarni-failover-b0 to /outbounds/2.
+        val reloadedConfig = obj(
+            "outbounds" to JSONArray(listOf(
+                vless("proxy", "198.51.100.1"),
+                vless("elarni-pg-0-0", "198.51.100.10"),
+                blackhole("elarni-failover-b0"),
+            )),
+        )
+        val reloadedEndpoints = EndpointTable(listOf(
+            EndpointTable.Entry("/outbounds/0/settings/vnext/0/address", "primary.example", v4Primary, "automatic", "", false, false, true, null),
+            EndpointTable.Entry("/outbounds/1/settings/vnext/0/address", "policy.example", v4Policy, "automatic", "", false, false, true, null),
+            EndpointTable.Entry("/outbounds/2/settings/vnext/0/address", "backup.example", null, "automatic", "", false, false, false, "lookup", managed = true),
+        ))
+        val freshlyAllocatedEqualNodes = linkedMapOf("proxy" to "p1", "elarni-failover-b0" to "b1")
+        assertNotSame(initialNodes, freshlyAllocatedEqualNodes)
+
+        val afterReload = Engine.applyLiveReloadState(
+            currentNodes = initialNodes,
+            currentStart = initialStart,
+            config = reloadedConfig,
+            core = CorePlan(obj("balancer" to "elarni-failover"), freshlyAllocatedEqualNodes),
+            endpoints = reloadedEndpoints,
+            perAppTargetUnresolved = false,
+        )
+        assertSame(
+            "Unchanged coreNodes content must preserve reference identity so Repository does not spuriously forgetChecks",
+            initialNodes,
+            afterReload.coreNodes,
+        )
+        assertNotNull(afterReload.coreStart)
+        assertSame(reloadedConfig, afterReload.coreStart!!.config)
+        assertEquals("p1", afterReload.coreStart!!.selected)
+        assertEquals(listOf("b1"), afterReload.coreStart!!.backups)
+        assertEquals(initialStart.revisions, afterReload.coreStart!!.revisions)
+        assertEquals("proxy", afterReload.activePrimaryOutboundTag)
+
+        // Subsequent restore after DNS resolves backup.example: post-reload path /outbounds/2 matches refreshed coreStart!
+        val restoredConfig = obj(
+            "outbounds" to JSONArray(listOf(
+                vless("proxy", "198.51.100.1"),
+                vless("elarni-pg-0-0", "198.51.100.10"),
+                vless("elarni-failover-b0", "198.51.100.20"),
+            )),
+        )
+        val restoredNextEndpoints = EndpointTable(listOf(
+            EndpointTable.Entry("/outbounds/0/settings/vnext/0/address", "primary.example", v4Primary, "automatic", "", false, false, true, null),
+            EndpointTable.Entry("/outbounds/1/settings/vnext/0/address", "policy.example", v4Policy, "automatic", "", false, false, true, null),
+            EndpointTable.Entry("/outbounds/2/settings/vnext/0/address", "backup.example", v4Restored, "automatic", "", false, false, true, null, managed = false),
+        ))
+        val outbounds = Automation.restoredOutbounds(afterReload.coreStart!!.config, restoredConfig, setOf("elarni-failover-b0"))
+        assertEquals(listOf("elarni-failover-b0"), outbounds.map { it.string("tag") })
+
+        val afterRestore = Engine.applyRestoredOutbounds(
+            start = afterReload.coreStart!!,
+            next = restoredConfig,
+            nextEndpoints = restoredNextEndpoints,
+            runningEndpoints = afterReload.endpoints,
+            outbounds = outbounds,
+        )
+        val restoredEntry = afterReload.endpoints.entries.single { it.path == "/outbounds/2/settings/vnext/0/address" }
+        assertEquals("Shifted outbound endpoint must be updated on restore", v4Restored, restoredEntry.selected)
+        assertFalse("Restored outbound must no longer be marked managed-missing", restoredEntry.managed)
+        assertEquals("vless", afterRestore.config.objects("outbounds")[2].string("protocol"))
+
+        // Contrast: when coreNodes content actually changes, reference is updated.
+        val changedNodes = linkedMapOf("proxy" to "p1", "elarni-failover-b0" to "b2")
+        val afterChanged = Engine.applyLiveReloadState(
+            currentNodes = initialNodes,
+            currentStart = afterRestore,
+            config = restoredConfig,
+            core = CorePlan(obj("balancer" to "elarni-failover"), changedNodes),
+            endpoints = restoredNextEndpoints,
+            perAppTargetUnresolved = false,
+        )
+        assertSame(changedNodes, afterChanged.coreNodes)
+    }
+
+    @Test
+    fun prepareConfigAlwaysDisablesAllowRecoveryFallbackOnPolicyActiveTunnels() {
+        val baseConfig = obj("outbounds" to JSONArray(listOf(obj("tag" to "proxy", "protocol" to "vless"))))
+        val failover = obj(
+            "balancer" to "elarni-failover",
+            "members" to JSONArray(listOf(obj("tag" to "proxy"), obj("tag" to "elarni-failover-b0", "candidate" to 0))),
+        )
+        val manifest = obj("version" to 1, "revision" to 1L, "configDigest" to "a".repeat(64))
+        val compiledWithFailover = Catalog.CompiledTunnel(
+            config = baseConfig,
+            configUtf8 = baseConfig.toString(),
+            failover = failover,
+            policyManifest = manifest,
+        )
+
+        // 1. Policy-active tunnel with ordinary failover: allowRecoveryFallback MUST be false, preserveFailoverMembers omitted.
+        val ordinaryReq = Engine.buildPrepareConfigRequest(
+            compiled = compiledWithFailover,
+            resolved = JSONObject(),
+            unavailable = listOf("/outbounds/0/settings/vnext/0/address"),
+            pin = false,
+            pinHosts = JSONArray(),
+            reserveFailover = null,
+        )
+        assertFalse(
+            "Policy-active ordinary failover must send allowRecoveryFallback = false",
+            ordinaryReq.getBoolean("allowRecoveryFallback"),
+        )
+        assertTrue(ordinaryReq.has("failover"))
+        assertFalse(ordinaryReq.has("preserveFailoverMembers"))
+
+        // 2. Policy-active tunnel with valid provider reserve group: allowRecoveryFallback MUST still be false,
+        //    while preserveFailoverMembers = true keeps reserve balancer startup working.
+        val reserveFailover = Automation.preparedFailover(failover, setOf("reserve-1"))
+        assertNotNull(reserveFailover)
+        val reserveReq = Engine.buildPrepareConfigRequest(
+            compiled = compiledWithFailover,
+            resolved = JSONObject(),
+            unavailable = listOf("/outbounds/0/settings/vnext/0/address"),
+            pin = false,
+            pinHosts = JSONArray(),
+            reserveFailover = reserveFailover,
+        )
+        assertFalse(
+            "Policy-active reserve failover must send allowRecoveryFallback = false",
+            reserveReq.getBoolean("allowRecoveryFallback"),
+        )
+        assertTrue(reserveReq.has("failover"))
+        assertTrue("Valid reserve group must keep preserveFailoverMembers = true", reserveReq.getBoolean("preserveFailoverMembers"))
+
+        // 3. Legacy v1 tunnel (policyManifest == null) keeps legacy config shape without allowRecoveryFallback.
+        val legacyReq = Engine.buildPrepareConfigRequest(
+            compiled = compiledWithFailover.copy(policyManifest = null),
+            resolved = JSONObject(),
+            unavailable = emptyList(),
+            pin = false,
+            pinHosts = JSONArray(),
+            reserveFailover = reserveFailover,
+        )
+        assertFalse(legacyReq.has("allowRecoveryFallback"))
+        assertTrue(legacyReq.has("config"))
+        assertTrue(legacyReq.has("failover"))
     }
 }

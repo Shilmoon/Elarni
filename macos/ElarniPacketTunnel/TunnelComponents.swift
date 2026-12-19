@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import NetworkExtension
 
@@ -810,6 +811,24 @@ struct PreparedXray: Sendable {
     return addresses.filter { needed.contains($0) || !standby.contains($0) }
   }
 
+  /// Compares two v1 `PolicyManifest` JSON blobs while ignoring `"configDigest"`, so `refreshPath`
+  /// can take the in-place `restoreMissing` fast path when only missing reserve-group outbounds changed.
+  static func samePolicyManifestIgnoringConfigDigest(_ lhs: Data?, _ rhs: Data?) -> Bool {
+    if lhs == rhs { return true }
+    guard let lhs, let rhs,
+          var left = (try? JSONSerialization.jsonObject(with: lhs)) as? [String: Any],
+          var right = (try? JSONSerialization.jsonObject(with: rhs)) as? [String: Any] else {
+      return false
+    }
+    left.removeValue(forKey: "configDigest")
+    right.removeValue(forKey: "configDigest")
+    guard let leftData = try? JSONSerialization.data(withJSONObject: left, options: [.sortedKeys]),
+          let rightData = try? JSONSerialization.data(withJSONObject: right, options: [.sortedKeys]) else {
+      return false
+    }
+    return leftData == rightData
+  }
+
   /// This core once it took `tags` back (PreparedFailover.restoring) with the addresses `next` found for them, running
   /// `config`. Whose address each is stays known, for the routes of the next change.
   func restoring(_ tags: [String], config: String, from next: PreparedXray) -> PreparedXray {
@@ -821,11 +840,70 @@ struct PreparedXray: Sendable {
       byTag[tag] = next.addressesByTag[tag]
     }
     for owned in byTag.values { updated.formUnion(owned) }
+    let restoredTags = Set(tags)
+    let updatedManifest: Data? = policyManifest.map { manifestData in
+      guard var object = (try? JSONSerialization.jsonObject(with: manifestData)) as? [String: Any] else {
+        return manifestData
+      }
+      object["configDigest"] = SHA256.hash(data: Data(config.utf8)).map { String(format: "%02x", $0) }.joined()
+      return (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? manifestData
+    }
+    var restoredPaths = Set<String>()
+    for outcome in pathOutcomes where restoredTags.contains(outcome.outboundTag) {
+      restoredPaths.insert(outcome.addressPath)
+    }
+    for outcome in next.pathOutcomes where restoredTags.contains(outcome.outboundTag) {
+      restoredPaths.insert(outcome.addressPath)
+    }
+    if !retryableOptionalPaths.isEmpty,
+       let data = config.data(using: .utf8),
+       let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+       let outbounds = object["outbounds"] as? [Any] {
+      for path in retryableOptionalPaths {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        if parts.count > 2, parts[0].isEmpty, parts[1] == "outbounds",
+           let index = Int(parts[2]), outbounds.indices.contains(index),
+           let tag = (outbounds[index] as? [String: Any])?["tag"] as? String,
+           restoredTags.contains(tag) {
+          restoredPaths.insert(path)
+        }
+      }
+    }
+    let updatedRetryable = retryableOptionalPaths.filter { !restoredPaths.contains($0) }
+    var updatedOutcomes = pathOutcomes
+    if !restoredTags.isEmpty, !next.pathOutcomes.isEmpty {
+      let nextByPath = Dictionary(
+        next.pathOutcomes.filter { restoredTags.contains($0.outboundTag) }.map { ($0.addressPath, $0) },
+        uniquingKeysWith: { _, latest in latest }
+      )
+      updatedOutcomes = pathOutcomes.map { outcome in
+        if restoredTags.contains(outcome.outboundTag), let replacement = nextByPath[outcome.addressPath] {
+          return replacement
+        }
+        return outcome
+      }
+    }
+    let nextFailover = failover?.restored(tags)
+    let updatedPreparationDigest: String?
+    let updatedReadiness: PreparationReadiness?
+    if restoredTags.isEmpty {
+      updatedPreparationDigest = preparationDigest
+      updatedReadiness = readiness
+    } else if nextFailover?.missing == next.failover?.missing,
+              byTag == next.addressesByTag,
+              updatedOutcomes == next.pathOutcomes,
+              updatedRetryable.sorted() == next.retryableOptionalPaths.sorted() {
+      updatedPreparationDigest = next.preparationDigest
+      updatedReadiness = next.readiness ?? readiness
+    } else {
+      updatedPreparationDigest = nil
+      updatedReadiness = readiness
+    }
     return PreparedXray(config: config, addresses: updated.sorted(),
-                        memoryLimitBytes: memoryLimitBytes, failover: failover?.restored(tags),
+                        memoryLimitBytes: memoryLimitBytes, failover: nextFailover,
                         perAppTargetUnresolved: perAppTargetUnresolved, addressesByTag: byTag, standbyTags: standbyTags,
-                        policyManifest: policyManifest, preparationDigest: preparationDigest,
-                        readiness: readiness, pathOutcomes: pathOutcomes, retryableOptionalPaths: retryableOptionalPaths)
+                        policyManifest: updatedManifest, preparationDigest: updatedPreparationDigest,
+                        readiness: updatedReadiness, pathOutcomes: updatedOutcomes, retryableOptionalPaths: updatedRetryable)
   }
 
   /// Compares full per-member preparation state rather than only the deduplicated exclusion address union.

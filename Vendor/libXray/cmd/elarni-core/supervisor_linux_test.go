@@ -147,7 +147,7 @@ func TestLinuxWorkerFixture(t *testing.T) {
 			continue
 		}
 		if err == nil && next.Action == "control" {
-			reply := linuxReply{Ready: true}
+			reply := linuxReply{vpnReplyBase: vpnReplyBase{Ready: true}}
 			if next.Method == "readPolicyGroups" {
 				reply.Data = json.RawMessage(`{"session":"fixture-session","revision":1,"groups":[]}`)
 			} else if next.Method == "selectPolicyMember" {

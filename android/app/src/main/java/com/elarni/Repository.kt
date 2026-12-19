@@ -772,6 +772,46 @@ class Repository(private val app: ElarniApplication) {
             "per_app_target_unresolved".takeIf { state.perAppTargetUnresolvedPending && state.perAppTargetUnresolvedEvent != lastShown }
         /** Whether a connection state [connection] keeps a pending tunnel-scoped unresolved-target notice. */
         fun keepsUnresolvedNotice(connection: String): Boolean = connection == "connected" || connection == "connecting"
+        /** Whether [connection] keeps the running core's live policy session alive (connected, or a provider-reserve core retrying in place). */
+        internal fun isSessionLive(connection: String, engineRunning: Boolean, providerSelector: Boolean): Boolean =
+            connection == "connected" || (connection == "failed" && engineRunning && providerSelector)
+        /** Computes the next [AppState] for [Repository.state], keeping policy session state alive while a provider-reserve core retries. */
+        internal fun transitionConnectionState(
+            current: AppState,
+            value: String,
+            engineRunning: Boolean,
+            providerSelector: Boolean,
+            activeNode: String?,
+            isPolicySession: Boolean,
+            policyGroupsSnapshot: JSONObject?,
+        ): AppState {
+            val connected = value == "connected"
+            val retrying = value == "failed" && engineRunning && providerSelector
+            val sessionLive = connected || retrying
+            val kept = connected && current.connection == "connected"
+            val liveSnap = if (sessionLive) policyGroupsSnapshot?.copy() else null
+            val base = if (keepsUnresolvedNotice(value)) current else clearedPerAppTargetUnresolved(current)
+            return base.copy(
+                connection = value,
+                liveness = base.liveness.takeIf { kept },
+                noTrafficSince = base.noTrafficSince.takeIf { kept },
+                rate = base.rate.takeIf { kept },
+                stalled = base.stalled && kept,
+                activeNode = activeNode.takeIf { engineRunning && (value == "connected" || value == "failed") },
+                retryingGroup = retrying,
+                usingPreviousConfig = base.usingPreviousConfig && sessionLive,
+                isPolicySession = sessionLive && isPolicySession,
+                installedPolicyRevision = if (sessionLive && isPolicySession) liveSnap?.optLong("revision", base.installedPolicyRevision) ?: base.installedPolicyRevision else 0L,
+                policyGroupsSnapshot = liveSnap,
+                policySnapshotError = if (sessionLive) base.policySnapshotError else null,
+            )
+        }
+        /** Refuses non-preview backup restores with `disconnect_first` whenever a VPN session or core is active, including provider-group retries. */
+        internal fun requireDisconnectedForRestore(preview: Boolean, state: AppState, engineRunning: Boolean) {
+            if (!preview && (state.controlConnection in listOf("connected", "connecting", "paused", "disconnecting") || engineRunning)) {
+                throw AppFailure("disconnect_first")
+            }
+        }
         /** Seconds between ticks while anything is in progress or the app shows. */
         const val TICK = 2.0
         /** The longest wait for a tick while nothing is in progress; instrumentation shortens it. */
@@ -1316,26 +1356,20 @@ class Repository(private val app: ElarniApplication) {
         }
         // A new start counts from zero again; keep clearing the sampler and changing the connection atomic with [sampleTraffic].
         val connected = value == "connected"
-        if (!connected) synchronized(revisionLabels) { revisionLabels.clear() }
+        val sessionLive = isSessionLive(value, engine.running, engine.providerSelector)
+        if (!sessionLive) synchronized(revisionLabels) { revisionLabels.clear() }
         synchronized(sampling) {
             val kept = connected && mutable.value.connection == "connected"
             if (!kept) trafficSampler.reset()
-            val liveSnap = if (connected) engine.policyGroupsSnapshot?.copy() else null
             mutable.update {
-                val base = if (keepsUnresolvedNotice(value)) it else clearedPerAppTargetUnresolved(it)
-                base.copy(
-                    connection = value,
-                    liveness = base.liveness.takeIf { kept },
-                    noTrafficSince = base.noTrafficSince.takeIf { kept },
-                    rate = base.rate.takeIf { kept },
-                    stalled = base.stalled && kept,
-                    activeNode = engine.activeNode.takeIf { engine.running && (value == "connected" || value == "failed") },
-                    retryingGroup = value == "failed" && engine.running && engine.providerSelector,
-                    usingPreviousConfig = base.usingPreviousConfig && connected,
-                    isPolicySession = connected && engine.isPolicySession,
-                    installedPolicyRevision = if (connected) liveSnap?.optLong("revision", base.installedPolicyRevision) ?: 0L else 0L,
-                    policyGroupsSnapshot = liveSnap,
-                    policySnapshotError = if (connected) base.policySnapshotError else null,
+                transitionConnectionState(
+                    current = it,
+                    value = value,
+                    engineRunning = engine.running,
+                    providerSelector = engine.providerSelector,
+                    activeNode = engine.activeNode,
+                    isPolicySession = engine.isPolicySession,
+                    policyGroupsSnapshot = engine.policyGroupsSnapshot,
                 )
             }
         }
@@ -2416,7 +2450,7 @@ class Repository(private val app: ElarniApplication) {
             "restore" -> {
                 val preview = args.optBoolean("preview")
                 // A restore clears the connection intent, which a running VPN would then outlive; as on desktop, disconnect first.
-                if (!preview && mutable.value.connection in listOf("connected", "connecting", "paused", "disconnecting")) throw AppFailure("disconnect_first")
+                requireDisconnectedForRestore(preview, mutable.value, engine.running)
                 // Always consume the normalized validated DTO returned by Go/Rust (never raw backup JSON).
                 val negotiatedGroupImport = PolicyRouting.negotiatedGroupImportCapability()
                 val opened = PolicyRouting.openBackupForRestore(args.getString("text"), args.getString("password"), negotiatedGroupImport)

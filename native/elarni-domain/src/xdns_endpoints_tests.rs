@@ -384,8 +384,7 @@ fn an_outbound_with_no_resolver_left_fails_as_an_ordinary_one_does() {
 
     // Another server's failure is that server's alone when it is not the default catch-all.
     let mut carried_primary = carried.clone();
-    carried_primary["routing"] =
-        json!({"rules": [{"type": "field", "domain": ["full:other.example"], "outboundTag": "other"}]});
+    carried_primary["routing"] = json!({"rules": [{"type": "field", "domain": ["full:other.example"], "outboundTag": "other"}]});
     let prepared = go(&carried_primary, &["b.example.com"]).expect("the XDNS outbound is left");
     assert_eq!(prepared["outbounds"][0], carried_primary["outbounds"][0]);
     assert_eq!(

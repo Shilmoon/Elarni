@@ -1013,12 +1013,12 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 			}
 			if command.Action == "control" {
 				if !slices.Contains(vpnControlMethods, command.Method) || len(command.Payload) > maxControlPayloadBytes {
-					_ = send(linuxReply{Error: "invalid_vpn_request"})
+					_ = send(linuxReply{vpnReplyBase: vpnReplyBase{Error: "invalid_vpn_request"}})
 					return 1
 				}
-				reply := linuxReply{Error: "policy_session_changed"}
+				reply := linuxReply{vpnReplyBase: vpnReplyBase{Error: "policy_session_changed"}}
 				if worker != nil {
-					reply = linuxReply{Ready: true, Adapter: network.Name, PID: os.Getpid()}
+					reply = linuxReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: network.Name}, PID: os.Getpid()}
 					wait := 6 * time.Second
 					switch command.Method {
 					case "reserveProbeStart":
@@ -1195,7 +1195,7 @@ func reloadLinuxTunnel(running *linuxCommand, next linuxCommand) (*xray.PolicyGr
 		if err != nil {
 			return nil, err
 		}
-		snap, err := xray.ReloadRoutingWithPolicy(string(config), reboundManifest, next.Request.PolicySession, next.Request.ExpectedRevision)
+		snap, err := xray.ReloadRoutingWithPolicyRestoring(string(config), reboundManifest, next.Request.PolicySession, next.Request.ExpectedRevision, next.Request.RestoreToken)
 		if err != nil {
 			return nil, err
 		}
@@ -1292,14 +1292,14 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	}
 	hasManifest := len(bytes.TrimSpace(command.Request.PolicyManifest)) > 0 && !bytes.Equal(bytes.TrimSpace(command.Request.PolicyManifest), []byte("null"))
 	if err := validatePolicySpecs(hasManifest, command.Request.PolicyFallback, command.Request.PolicyLatency); err != nil {
-		_ = linuxWriteFrame(output, linuxReply{Ready: false, Error: tunnelConfigErrorCode(err)})
+		_ = linuxWriteFrame(output, linuxReply{vpnReplyBase: vpnReplyBase{Ready: false, Error: tunnelConfigErrorCode(err)}})
 		return 1
 	}
 	config, reboundManifest, err := prepareTunnelConfigWithPolicy(command.Request.Config, command.Request.PolicyManifest, func(raw []byte) ([]byte, error) {
 		return linuxTunnelConfig(raw, network, command.Request.RoutePolicy)
 	})
 	if err != nil {
-		_ = linuxWriteFrame(output, linuxReply{Ready: false, Error: tunnelConfigErrorCode(err)})
+		_ = linuxWriteFrame(output, linuxReply{vpnReplyBase: vpnReplyBase{Ready: false, Error: tunnelConfigErrorCode(err)}})
 		return 1
 	}
 	tun.SetSessionLimits(command.Request.TCPMaxConnections, command.Request.UDPMaxConnections)
@@ -1325,7 +1325,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	case err := <-started:
 		if err != nil {
 			if code := policyErrorCode(err); code != "" {
-				_ = linuxWriteFrame(output, linuxReply{Ready: false, Error: code})
+				_ = linuxWriteFrame(output, linuxReply{vpnReplyBase: vpnReplyBase{Ready: false, Error: code}})
 			}
 			return 1
 		}
@@ -1454,7 +1454,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 				if !slices.Contains(vpnControlMethods, next.Method) {
 					return 1
 				}
-				reply := linuxReply{Ready: true}
+				reply := linuxReply{vpnReplyBase: vpnReplyBase{Ready: true}}
 				data, err, _ := handleLocalSessionControl(next.Method, next.Payload)
 				if err != nil {
 					reply.Error = controlErrorCode(next.Method, err)

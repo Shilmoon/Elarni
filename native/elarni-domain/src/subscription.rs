@@ -1568,7 +1568,14 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
                 next += 1;
             }
         }
-        reserve_group(group, &kept, &formats, &nodes, &accepted)
+        reserve_group(
+            group,
+            &kept,
+            &formats,
+            &nodes,
+            &accepted,
+            request.policy_group_import_version,
+        )
     });
     let mut selection = select_after_merge(&request, &formats, &nodes);
     if let Some(anchor) = reserve
@@ -1595,6 +1602,7 @@ fn reserve_group(
     formats: &[&str],
     nodes: &[MergedNode],
     accepted: &[&ImportedNode],
+    policy_group_import_version: u32,
 ) -> Option<ReserveGroup> {
     if !(1..=3).contains(&group.primary.len()) || !(1..=2).contains(&group.reserve.len()) {
         return None;
@@ -1612,7 +1620,7 @@ fn reserve_group(
                 (seen.insert(index)
                     && formats[position] == "xrayProfile"
                     && !nodes[position].hidden
-                    && crate::rule_sets::can_stand_in(config))
+                    && crate::rule_sets::can_stand_in(config, policy_group_import_version))
                 .then_some(position)
             })
             .collect()

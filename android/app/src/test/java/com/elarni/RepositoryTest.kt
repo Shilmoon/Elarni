@@ -6,6 +6,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -832,5 +833,107 @@ class RepositoryTest {
         )
         assertFalse(hasPending())
         assertEquals(11L, loadCommitted()!!.getJSONObject("committed").getLong("revision"))
+    }
+
+    @Test fun failedStateWhileProviderReserveCoreRetriesPreservesLivePolicyStateAndClearsOnTrueDisconnect() {
+        val snap = obj("session" to "sess-1", "revision" to 7L, "groups" to JSONArray())
+        val connected = AppState(
+            catalog = JSONObject(),
+            connection = "connected",
+            liveness = "ok",
+            noTrafficSince = 1234L,
+            rate = TrafficRate(100L, 50L),
+            stalled = true,
+            activeNode = "reserve-1",
+            usingPreviousConfig = true,
+            isPolicySession = true,
+            installedPolicyRevision = 7L,
+            policyGroupsSnapshot = snap.copy(),
+            policySnapshotError = "policy_invalid",
+        )
+        val labels = LinkedHashMap<Long, PolicyRevisionLabels>()
+        labels[7L] = PolicyRevisionLabels(
+            revision = 7L,
+            groups = mapOf("g1" to "Media"),
+            servers = emptyMap(),
+            members = emptyMap(),
+        )
+
+        // Exhausted provider-reserve group still running -> connection becomes "failed", retryingGroup = true,
+        // and live policy state + usingPreviousConfig + revisionLabels stay intact.
+        val retryingLive = Repository.isSessionLive("failed", engineRunning = true, providerSelector = true)
+        assertTrue("Provider-reserve core retrying in place keeps session live", retryingLive)
+        if (!retryingLive) labels.clear()
+        val retryingState = Repository.transitionConnectionState(
+            current = connected,
+            value = "failed",
+            engineRunning = true,
+            providerSelector = true,
+            activeNode = "reserve-1",
+            isPolicySession = true,
+            policyGroupsSnapshot = snap,
+        )
+        assertEquals("failed", retryingState.connection)
+        assertTrue(retryingState.retryingGroup)
+        assertEquals("connecting", retryingState.controlConnection)
+        assertTrue("revisionLabels must remain intact while retryingGroup is active", labels.containsKey(7L))
+        assertTrue(retryingState.usingPreviousConfig)
+        assertTrue(retryingState.isPolicySession)
+        assertEquals(7L, retryingState.installedPolicyRevision)
+        assertNotNull(retryingState.policyGroupsSnapshot)
+        assertNotSame(snap, retryingState.policyGroupsSnapshot)
+        assertEquals(7L, retryingState.policyGroupsSnapshot!!.getLong("revision"))
+        assertEquals("policy_invalid", retryingState.policySnapshotError)
+        assertEquals("reserve-1", retryingState.activeNode)
+        // Transient traffic/liveness indicators reset when leaving connected.
+        assertNull(retryingState.liveness)
+        assertNull(retryingState.noTrafficSince)
+        assertNull(retryingState.rate)
+        assertFalse(retryingState.stalled)
+
+        // Failed without providerSelector does NOT keep session live.
+        assertFalse(Repository.isSessionLive("failed", engineRunning = true, providerSelector = false))
+
+        // True disconnect (!engine.running) clears revisionLabels and every live policy field.
+        val deadLive = Repository.isSessionLive("failed", engineRunning = false, providerSelector = true)
+        assertFalse("Stopped engine must end live session", deadLive)
+        if (!deadLive) labels.clear()
+        val disconnectedState = Repository.transitionConnectionState(
+            current = retryingState,
+            value = "failed",
+            engineRunning = false,
+            providerSelector = true,
+            activeNode = "reserve-1",
+            isPolicySession = true,
+            policyGroupsSnapshot = snap,
+        )
+        assertTrue("revisionLabels must clear on true disconnect", labels.isEmpty())
+        assertFalse(disconnectedState.retryingGroup)
+        assertFalse(disconnectedState.usingPreviousConfig)
+        assertFalse(disconnectedState.isPolicySession)
+        assertEquals(0L, disconnectedState.installedPolicyRevision)
+        assertNull(disconnectedState.policyGroupsSnapshot)
+        assertNull(disconnectedState.policySnapshotError)
+        assertNull(disconnectedState.activeNode)
+    }
+
+    @Test fun restoreRequiresDisconnectWhileProviderReserveGroupIsRetrying() {
+        val retrying = AppState(catalog = JSONObject(), connection = "failed", retryingGroup = true)
+        assertEquals("failed", retrying.connection)
+        assertEquals("connecting", retrying.controlConnection)
+
+        // Non-preview restore during retryingGroup fails closed with disconnect_first.
+        assertEquals("disconnect_first", assertThrows(AppFailure::class.java) {
+            Repository.requireDisconnectedForRestore(preview = false, state = retrying, engineRunning = true)
+        }.code)
+        // Non-preview restore also fails closed whenever engine.running is true even if connection says failed.
+        assertEquals("disconnect_first", assertThrows(AppFailure::class.java) {
+            Repository.requireDisconnectedForRestore(preview = false, state = AppState(catalog = JSONObject(), connection = "failed"), engineRunning = true)
+        }.code)
+        // Preview remains allowed during retryingGroup.
+        Repository.requireDisconnectedForRestore(preview = true, state = retrying, engineRunning = true)
+        // Truly failed/disconnected state with stopped engine permits restore.
+        Repository.requireDisconnectedForRestore(preview = false, state = AppState(catalog = JSONObject(), connection = "failed"), engineRunning = false)
+        Repository.requireDisconnectedForRestore(preview = false, state = AppState(catalog = JSONObject(), connection = "disconnected"), engineRunning = false)
     }
 }

@@ -1889,6 +1889,9 @@ func RestoreFailover(token string, outbounds []json.RawMessage) error {
 	for _, item := range all {
 		runningConfig = withOutbound(runningConfig, item.tag, raws[item.tag])
 	}
+	if corePolicy != nil {
+		corePolicy = corePolicy.withConfigDigest(configDigestHex(runningConfig))
+	}
 	coreConfigSeq++
 	if coreProbeScheduler != nil {
 		coreProbeScheduler.UpdateConfigDescriptorsVersioned(runningConfig, coreConfigSeq)

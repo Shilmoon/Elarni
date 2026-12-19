@@ -1077,7 +1077,7 @@ struct TunnelPlanEnvelope: Codable, Sendable {
     "slot", "strategy", "members", "selected",
   ]
   private static let allowedFailoverKeys: Set<String> = [
-    "servers", "targets", "members",
+    "servers", "targets", "members", "reserve",
   ]
   private static let allowedFailoverMemberKeys: Set<String> = [
     "routingRevision", "routingDigest", "assetRevision", "preferredIP", "sameGeofiles", "routingVersion",

@@ -45,6 +45,8 @@ final class IOSVPNController {
   @ObservationIgnored var onProviderRefreshed: (() -> Void)?
   /// Invoked after `persist()` saves a plan so the model can stop treating its digest as rolled back.
   @ObservationIgnored var onPersistedPlan: ((Data) -> Void)?
+  /// Invoked when `replacePlan` begins (used by tests to verify rollback passes `running:`).
+  @ObservationIgnored var onReplacePlan: ((Data, Data?) -> Void)?
   @ObservationIgnored private var publishedWidget: ConnectionWidgetStatus.State?
   /// Injectable preference loader so tests can exercise duplicate-manager load and repair without OS VPN preferences.
   @ObservationIgnored var loadPreferences: (() async throws -> [NETunnelProviderManager])?
@@ -472,6 +474,7 @@ final class IOSVPNController {
                    automatic: Bool = false,
                    allowBridgeRestart: () -> Bool = { true },
                    onMutated: () -> Void = {}) async throws {
+    onReplacePlan?(data, running)
     if connected && !bridgeLost && Self.canSwitchLive(from: running ?? savedPlan, to: data) {
       onMutated()
       do {

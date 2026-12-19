@@ -12253,6 +12253,7 @@ mod endpoint_ownership_readiness_tests {
             &EndpointContext {
                 policy_manifest: Some(manifest),
                 failover: compiled.failover.as_ref(),
+                reserve_failover: None,
                 raw_config_bytes: Some(&compiled.config),
             },
         )
@@ -12340,6 +12341,7 @@ mod endpoint_ownership_readiness_tests {
                 &EndpointContext {
                     policy_manifest: Some(&bad_manifest),
                     failover: None,
+                    reserve_failover: None,
                     raw_config_bytes: Some(&compiled.config),
                 },
             )

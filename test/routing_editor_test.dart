@@ -3203,6 +3203,468 @@ void main() {
         expect(x2Idx, lessThan(directIdx));
       },
     );
+
+    Map<String, Object?>? v2DraftHandler(
+      String op,
+      Map<String, Object?> payload,
+    ) {
+      if (op == 'dnsDraft') {
+        const rows = [
+          {
+            'id': 'r0',
+            'type': 'DoU',
+            'ip': '1.1.1.1',
+            'url': '',
+            'domains': null,
+            'lists': <String>[],
+          },
+          {
+            'id': 'r1',
+            'type': 'DoU',
+            'ip': '8.8.8.8',
+            'url': '',
+            'domains': <String>[],
+            'lists': <String>[],
+          },
+        ];
+        return {
+          'schemaVersion': 1,
+          'rows': rows,
+          'placedRows': rows,
+          'system': null,
+          'hosts': const <Object?>[],
+          'importedHosts': const <String>[],
+          'fakeDns': false,
+          'domesticDomainsAbsent': false,
+          'implicitOwnerId': 'r1',
+          'unsupported': false,
+        };
+      }
+      if (op == 'dnsCompose') {
+        final rawRows = (payload['rows'] as List? ?? const []).cast<Map>();
+        final placed = [
+          for (final r in rawRows)
+            {
+              'id': r['id'] ?? '',
+              'type': r['type'],
+              'url': r['url'] ?? '',
+              'ip': r['ip'] ?? '',
+              'domains': r['domains'],
+              'lists': r['lists'] ?? const <String>[],
+            },
+        ];
+        return {
+          'schemaVersion': 1,
+          'ok': true,
+          'issues': const <Object?>[],
+          'placedRows': placed,
+          'set': const <String, Object?>{
+            'RemoteDNSType': 'DoU',
+            'RemoteDNSIP': '1.1.1.1',
+            'DomesticDNSType': 'DoU',
+            'DomesticDNSIP': '8.8.8.8',
+          },
+          'remove': const <String>[],
+          'previewSet': const <String, Object?>{},
+          'previewRemove': const <String>[],
+          'normalizedSystem': null,
+        };
+      }
+      return editorDraftOverview(op, payload);
+    }
+
+    testWidgets(
+      'Defect #4a: editing URL/matchMode on a managed source with a server/group target undoes cleanly in ChangesPanel without UnknownChangeId',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1280, 900));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        final l10n = lookupAppLocalizations(const Locale('en'));
+
+        const servers = [
+          PolicyServerOption(
+            ref: ServerRef(subscriptionId: 'sub-1', nodeId: 'n1'),
+            name: 'Berlin',
+            subscriptionName: 'Main',
+            protocol: 'VLESS',
+          ),
+        ];
+        final profileJson = jsonEncode({
+          'Name': 'Managed V2',
+          'GlobalProxy': 'true',
+          'RouteOrder': 'block-direct-proxy',
+          'DomainStrategy': 'AsIs',
+          'RemoteDNSType': 'DoU',
+          'RemoteDNSIP': '1.1.1.1',
+          'DomesticDNSType': 'DoU',
+          'DomesticDNSIP': '8.8.8.8',
+          'ManagedSources': [
+            {
+              'id': 'src-1',
+              'url': 'https://lists.example/a.txt',
+              'destination': 'proxy',
+              'matchMode': 'exact',
+            },
+          ],
+        });
+        const baseline = RoutingPolicy(
+          version: 1,
+          rules: [
+            PolicyRule(kind: 'builtin', action: 'block'),
+            PolicyRule(kind: 'builtin', action: 'direct'),
+            PolicyRule(kind: 'builtin', action: 'proxy'),
+            PolicyRule(
+              kind: 'managed',
+              sourceId: 'src-1',
+              target: PolicyTarget(
+                kind: 'server',
+                server: ServerRef(subscriptionId: 'sub-1', nodeId: 'n1'),
+              ),
+            ),
+          ],
+        );
+
+        String? savedJson;
+        RoutingPolicy? savedPolicy;
+        await tester.pumpWidget(
+          MaterialApp(
+            locale: const Locale('en'),
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            localeListResolutionCallback: resolveAppLocale,
+            home: Scaffold(
+              body: RoutingEditor(
+                key: const ValueKey('defect-4a-editor'),
+                json: profileJson,
+                initialSection: 2,
+                explain: RoutingExplainClient(
+                  StandaloneFakeRoutingExplain(handler: v2DraftHandler),
+                ),
+                overviewSettle: Duration.zero,
+                policyEnabled: true,
+                initialPolicy: baseline,
+                servers: servers,
+                onSaveWithPolicy: (content, policy, {required policyOnly}) async {
+                  savedJson = content;
+                  savedPolicy = policy;
+                  return true;
+                },
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Edit URL and matchMode on src-1 (whose policy target is Berlin).
+        await tester.enterText(
+          find.byKey(const ValueKey('routing-source-url:0')),
+          'https://lists.example/edited.txt',
+        );
+        await tester.pumpAndSettle();
+        await tapShown(
+          tester,
+          find.byKey(const ValueKey('routing-source-matchMode:0:subdomains')),
+        );
+        await tester.pumpAndSettle();
+
+        final changesPanel = find.byKey(const Key('routing-changes'));
+        expect(changesPanel, findsOneWidget);
+        final undoBtn = find.descendant(
+          of: changesPanel,
+          matching: find.byTooltip(l10n.undoChange),
+        );
+        expect(undoBtn, findsOneWidget);
+
+        // Undo in ChangesPanel must succeed without UnknownChangeId / routingChangeFailed.
+        await tapShown(tester, undoBtn);
+        await tester.pumpAndSettle();
+        expect(find.text(l10n.routingChangeFailed), findsNothing);
+        expect(
+          tester
+              .widget<TextField>(
+                find.byKey(const ValueKey('routing-source-url:0')),
+              )
+              .controller!
+              .text,
+          'https://lists.example/a.txt',
+        );
+
+        await tester.tap(find.text('Validate and save'));
+        await tester.pumpAndSettle();
+        expect(savedJson, isNotNull);
+        expect(savedPolicy, isNotNull);
+        final savedProfile = jsonDecode(savedJson!) as Map<String, dynamic>;
+        final managedIds = {
+          for (final s in savedProfile['ManagedSources'] as List)
+            if (s is Map && s['destination'] != 'dns') s['id']! as String,
+        };
+        expect(
+          () => savedPolicy!.validate(
+            PolicyValidationMode.userEdit,
+            routingManagedIds: managedIds,
+          ),
+          returnsNormally,
+        );
+        final restoredRule = savedPolicy!.rules.firstWhere(
+          (r) => r.kind == 'managed' && r.sourceId == 'src-1',
+        );
+        expect(restoredRule.target?.kind, 'server');
+        expect(restoredRule.target?.server?.nodeId, 'n1');
+      },
+    );
+
+    testWidgets(
+      'Defect #4b: adding, removing, and moving managed sources between dns and proxy undo cleanly and reconcile v2 policy',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1280, 900));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        final l10n = lookupAppLocalizations(const Locale('en'));
+
+        const servers = [
+          PolicyServerOption(
+            ref: ServerRef(subscriptionId: 'sub-1', nodeId: 'n1'),
+            name: 'Berlin',
+            subscriptionName: 'Main',
+            protocol: 'VLESS',
+          ),
+        ];
+        final profileJson = jsonEncode({
+          'Name': 'Managed Reconcile',
+          'GlobalProxy': 'true',
+          'RouteOrder': 'block-direct-proxy',
+          'DomainStrategy': 'AsIs',
+          'RemoteDNSType': 'DoU',
+          'RemoteDNSIP': '1.1.1.1',
+          'DomesticDNSType': 'DoU',
+          'DomesticDNSIP': '8.8.8.8',
+          'ManagedSources': [
+            {
+              'id': 'src-srv',
+              'url': 'https://lists.example/srv.txt',
+              'destination': 'block',
+              'matchMode': 'exact',
+            },
+            {
+              'id': 'src-dns',
+              'url': 'https://lists.example/dns.txt',
+              'destination': 'dns',
+              'matchMode': 'exact',
+            },
+          ],
+        });
+        const baseline = RoutingPolicy(
+          version: 1,
+          rules: [
+            PolicyRule(kind: 'builtin', action: 'block'),
+            PolicyRule(
+              kind: 'managed',
+              sourceId: 'src-srv',
+              target: PolicyTarget(
+                kind: 'server',
+                server: ServerRef(subscriptionId: 'sub-1', nodeId: 'n1'),
+              ),
+            ),
+            PolicyRule(kind: 'builtin', action: 'direct'),
+            PolicyRule(kind: 'builtin', action: 'proxy'),
+          ],
+        );
+
+        Future<void> verifyUndoAndSave(
+          String caseKey,
+          Future<void> Function() edit,
+        ) async {
+          String? savedJson;
+          RoutingPolicy? savedPolicy;
+          await tester.pumpWidget(
+            MaterialApp(
+              key: ValueKey('app-$caseKey'),
+              locale: const Locale('en'),
+              localizationsDelegates: AppLocalizations.localizationsDelegates,
+              supportedLocales: AppLocalizations.supportedLocales,
+              localeListResolutionCallback: resolveAppLocale,
+              home: Scaffold(
+                body: RoutingEditor(
+                  key: ValueKey('editor-$caseKey'),
+                  json: profileJson,
+                  initialSection: 2,
+                  explain: RoutingExplainClient(
+                    StandaloneFakeRoutingExplain(handler: v2DraftHandler),
+                  ),
+                  overviewSettle: Duration.zero,
+                  policyEnabled: true,
+                  initialPolicy: baseline,
+                  servers: servers,
+                  onSaveWithPolicy: (content, policy, {required policyOnly}) async {
+                    savedJson = content;
+                    savedPolicy = policy;
+                    return true;
+                  },
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          await edit();
+          await tester.pumpAndSettle();
+
+          final changesPanel = find.byKey(const Key('routing-changes'));
+          final undoBtn = find.descendant(
+            of: changesPanel,
+            matching: find.byTooltip(l10n.undoChange),
+          );
+          expect(undoBtn, findsOneWidget, reason: caseKey);
+          await tapShown(tester, undoBtn);
+          await tester.pumpAndSettle();
+          expect(find.text(l10n.routingChangeFailed), findsNothing, reason: caseKey);
+
+          await tester.tap(find.text('Validate and save'));
+          await tester.pumpAndSettle();
+          expect(savedJson, isNotNull, reason: caseKey);
+          expect(savedPolicy, isNotNull, reason: caseKey);
+          final savedProfile = jsonDecode(savedJson!) as Map<String, dynamic>;
+          final routingManaged = <String>{};
+          final dnsManaged = <String>{};
+          for (final s in savedProfile['ManagedSources'] as List) {
+            if (s is Map && s['id'] is String) {
+              if (s['destination'] == 'dns') {
+                dnsManaged.add(s['id']! as String);
+              } else {
+                routingManaged.add(s['id']! as String);
+              }
+            }
+          }
+          expect(
+            () => savedPolicy!.validate(
+              PolicyValidationMode.userEdit,
+              routingManagedIds: routingManaged,
+              dnsManagedIds: dnsManaged,
+            ),
+            returnsNormally,
+            reason: caseKey,
+          );
+          expect(routingPolicyEquals(savedPolicy, baseline), isTrue, reason: caseKey);
+        }
+
+        // 1) Add managed source -> Undo -> policy removes added managed rule.
+        await verifyUndoAndSave('add', () async {
+          await tapShown(tester, find.byKey(const Key('routing-source-add')));
+          await tester.pumpAndSettle();
+          await tester.enterText(
+            find.byKey(const ValueKey('routing-source-url:2')),
+            'https://lists.example/new.txt',
+          );
+        });
+
+        // 2) Remove managed source -> Undo -> policy restores server target & position.
+        await verifyUndoAndSave('remove', () async {
+          await tapShown(
+            tester,
+            find.byKey(const ValueKey('routing-source-remove:0')),
+          );
+        });
+
+        // 3) Move dns source -> proxy -> Undo -> policy removes managed rule for dns source.
+        await verifyUndoAndSave('dns-to-proxy', () async {
+          await tapShown(
+            tester,
+            find.byKey(const ValueKey('routing-source-destination:1:proxy')),
+          );
+        });
+
+        // 4) Move non-dns source -> dns -> Undo -> policy restores managed rule from baseline.
+        await verifyUndoAndSave('non-dns-to-dns', () async {
+          await tapShown(
+            tester,
+            find.byKey(const ValueKey('routing-source-destination:0:dns')),
+          );
+        });
+      },
+    );
+
+    testWidgets(
+      'Defect #4c: reordering v2 policy rules does not emit a duplicate routingDraft order line',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1280, 900));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        final l10n = lookupAppLocalizations(const Locale('en'));
+
+        final profileJson = jsonEncode({
+          'Name': 'Order V2',
+          'GlobalProxy': 'true',
+          'RouteOrder': 'block-direct-proxy',
+          'DomainStrategy': 'AsIs',
+          'RemoteDNSType': 'DoU',
+          'RemoteDNSIP': '1.1.1.1',
+          'DomesticDNSType': 'DoU',
+          'DomesticDNSIP': '8.8.8.8',
+        });
+        const baseline = RoutingPolicy(
+          version: 1,
+          rules: [
+            PolicyRule(kind: 'builtin', action: 'block'),
+            PolicyRule(kind: 'builtin', action: 'direct'),
+            PolicyRule(kind: 'builtin', action: 'proxy'),
+          ],
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            locale: const Locale('en'),
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            localeListResolutionCallback: resolveAppLocale,
+            home: Scaffold(
+              body: RoutingEditor(
+                key: const ValueKey('defect-4c-editor'),
+                json: profileJson,
+                explain: RoutingExplainClient(
+                  StandaloneFakeRoutingExplain(handler: v2DraftHandler),
+                ),
+                overviewSettle: Duration.zero,
+                policyEnabled: true,
+                initialPolicy: baseline,
+                onSaveWithPolicy: (_, _, {required policyOnly}) async => true,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Move 'direct' up ahead of 'block' via keyboard reorder on its drag handle.
+        final directHandle = find.byKey(const ValueKey('routing-drag:direct'));
+        await tester.ensureVisible(directHandle);
+        Focus.of(tester.element(directHandle)).requestFocus();
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+        await tester.pumpAndSettle();
+
+        final changesPanel = find.byKey(const Key('routing-changes'));
+        expect(
+          find.descendant(
+            of: changesPanel,
+            matching: find.textContaining(l10n.policyChangeRuleOrder),
+          ),
+          findsOneWidget,
+        );
+        // Only ONE undoable change line (no duplicate routingDraft 'order' line!).
+        final undoButtons = find.descendant(
+          of: changesPanel,
+          matching: find.byTooltip(l10n.undoChange),
+        );
+        expect(undoButtons, findsOneWidget);
+
+        // Undoing that single policy order line clears ChangesPanel cleanly.
+        await tapShown(tester, undoButtons);
+        await tester.pumpAndSettle();
+        expect(
+          find.descendant(
+            of: changesPanel,
+            matching: find.byTooltip(l10n.undoChange),
+          ),
+          findsNothing,
+        );
+      },
+    );
   });
 }
 

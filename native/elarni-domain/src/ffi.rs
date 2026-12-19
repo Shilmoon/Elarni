@@ -1650,6 +1650,9 @@ fn handle_endpoint_operation(
         let context = crate::profile::EndpointContext {
             policy_manifest: manifest.as_ref(),
             failover: full_failover,
+            reserve_failover: reserve_owned
+                .as_ref()
+                .map(|(bal, members)| (bal.as_str(), members)),
             raw_config_bytes: owned_raw_bytes.as_deref(),
         };
         return match crate::profile::profile_endpoints_with_context(&config, &context) {

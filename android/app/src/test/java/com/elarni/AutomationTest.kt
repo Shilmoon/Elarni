@@ -1379,4 +1379,112 @@ class AutomationTest {
         assertFalse(candidates[1].has("routes"))
         assertEquals("r2", candidates[1].getJSONObject("routesV2").getString("tagMarker"))
     }
+
+    @Test fun coreMembersForwardsPolicyGroupsToGeodataRequirementsAndDetectsDifferingGeofiles() {
+        val primaryNode = obj("id" to "a", "format" to "xrayProfile", "config" to obj("outbounds" to JSONArray(listOf(obj("protocol" to "vless")))))
+        val backupNode = obj("id" to "b", "format" to "xrayProfile", "config" to obj("outbounds" to JSONArray(listOf(obj("protocol" to "vless")))))
+        val groupMemberConfig = obj(
+            "outbounds" to JSONArray(listOf(obj("protocol" to "vless"))),
+            "routing" to obj("rules" to JSONArray(listOf(obj("ip" to JSONArray(listOf("geoip:ru")), "outboundTag" to "proxy")))),
+        )
+        val groupMemberNode = obj("id" to "m1", "format" to "xrayProfile", "config" to groupMemberConfig)
+
+        val r1 = obj(
+            "id" to "r1",
+            "enabled" to true,
+            "profile" to obj("Geoipurl" to "https://fixture.invalid/geoip.dat"),
+            "geofileStatus" to "ready",
+            "skippedGeodata" to JSONArray(listOf("geoip:ru")),
+            "geofiles" to JSONArray(listOf(obj("name" to "geoip", "originalSha256" to "geoip-v1"))),
+            "routeModel" to obj("rules" to JSONArray()),
+        )
+        val r2 = obj(
+            "id" to "r2",
+            "enabled" to true,
+            "profile" to obj("Geoipurl" to "https://fixture.invalid/geoip.dat"),
+            "geofileStatus" to "ready",
+            "skippedGeodata" to JSONArray(),
+            "geofiles" to JSONArray(listOf(obj("name" to "geoip", "originalSha256" to "geoip-v1"))),
+            "routeModel" to obj("rules" to JSONArray()),
+            "policy" to obj(
+                "version" to 1,
+                "rules" to JSONArray(listOf(
+                    obj("kind" to "builtin", "action" to "block"),
+                    obj(
+                        "kind" to "custom",
+                        "id" to "c-group",
+                        "domains" to JSONArray(listOf("domain:media.example")),
+                        "ips" to JSONArray(),
+                        "target" to obj("kind" to "group", "groupId" to "g-media"),
+                    ),
+                    obj("kind" to "builtin", "action" to "proxy"),
+                    obj("kind" to "builtin", "action" to "direct"),
+                )),
+            ),
+        )
+        val policyGroup = obj(
+            "id" to "g-media",
+            "name" to "Media",
+            "strategy" to "select",
+            "members" to JSONArray(listOf(
+                obj("id" to "mem-1", "server" to obj("subscriptionId" to "three", "nodeId" to "m1")),
+            )),
+        )
+        val sources = listOf(
+            obj("id" to "one", "nodes" to JSONArray(listOf(primaryNode))),
+            obj("id" to "two", "nodes" to JSONArray(listOf(backupNode))),
+            obj("id" to "three", "nodes" to JSONArray(listOf(groupMemberNode))),
+        )
+        val routes = listOf(r1, r2)
+        val assignments = obj("one" to "r1", "two" to "r2")
+
+        var seenServersCount = -1
+        val domain: (JSONObject) -> JSONObject = { req ->
+            val servers = req.objects("servers")
+            seenServersCount = servers.size
+            val usesGeoipRu = servers.any { it.toString().contains("geoip:ru") }
+            val lists = if (usesGeoipRu) listOf("geoip:ru") else emptyList()
+            obj(
+                "schemaVersion" to 1,
+                "selectors" to JSONArray(lists),
+                "optional" to JSONArray(),
+                "lists" to JSONArray(lists),
+                "hasExternal" to false,
+                "digest" to if (usesGeoipRu) "with-ru" else "empty",
+            )
+        }
+
+        // With policyGroups forwarded, geodataRequirements sees m1's config (backupNode + groupMemberNode = 2 servers)
+        // and detects that r2's group member depends on geoip:ru (skipped in r1), so sameGeofiles is false.
+        val withGroups = Automation.coreCandidates(
+            sources = sources,
+            routes = routes,
+            assignments = assignments,
+            settings = JSONObject(),
+            selected = "a",
+            backups = listOf("b"),
+            domain = domain,
+            policyGroups = listOf(policyGroup),
+        ).single()
+        assertEquals("Policy group member server config must be forwarded to geodataRequirements", 2, seenServersCount)
+        assertFalse("Backup route referencing policy-group member with geoip:ru must not report sameGeofiles=true", withGroups.getBoolean("sameGeofiles"))
+
+        // coreRules must also forward policyGroups to coreMembers so sameGeofiles is false there too.
+        val rulesWithGroups = Automation.coreRules(sources, routes, assignments, JSONObject(), "a", listOf("a", "b"), listOf(policyGroup), domain)
+        val backupRuleState = JSONObject(rulesWithGroups).objects("servers").single { it.string("id") == "b" }
+        assertFalse("coreRules must record sameGeofiles=false for backup b", backupRuleState.getBoolean("sameGeofiles"))
+
+        // Contrast: without policyGroups, m1 is invisible and sameGeofiles would report true.
+        val withoutGroups = Automation.coreCandidates(
+            sources = sources,
+            routes = routes,
+            assignments = assignments,
+            settings = JSONObject(),
+            selected = "a",
+            backups = listOf("b"),
+            domain = domain,
+        ).single()
+        assertEquals(1, seenServersCount)
+        assertTrue(withoutGroups.getBoolean("sameGeofiles"))
+    }
 }

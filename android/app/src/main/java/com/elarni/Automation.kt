@@ -660,9 +660,10 @@ class Automation(
             domain: (JSONObject) -> JSONObject = { Native.domain("geodataRequirements", it) },
             policyMode: Boolean = false,
             resolvePolicyRoute: ((Int, JSONObject) -> JSONObject)? = null,
+            policyGroups: List<JSONObject> = emptyList(),
         ): List<JSONObject> {
             val ownRouteId = coreRunnable(sources, routes, assignments)[selected]?.second?.string("id")
-            return coreMembers(sources, routes, assignments, settings, selected, backups, domain).mapIndexed { candidateIndex, (node, route, preference, same) ->
+            return coreMembers(sources, routes, assignments, settings, selected, backups, policyGroups = policyGroups, domain = domain).mapIndexed { candidateIndex, (node, route, preference, same) ->
                 obj("server" to node.opt("config"), "sameGeofiles" to same).apply {
                     if (policyMode) {
                         val routeId = route?.string("id")
@@ -703,6 +704,7 @@ class Automation(
         /** Each of [ids] as its own start compiles it, and whether its rules read the lists of the files of the tunnel that the
          *  server [started] starts ([coreCandidates]). */
         private fun coreMembers(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, settings: JSONObject, started: String, ids: Collection<String>,
+            policyGroups: List<JSONObject> = emptyList(),
             domain: (JSONObject) -> JSONObject = { Native.domain("geodataRequirements", it) }): List<CoreMember> {
             val runs = coreRunnable(sources, routes, assignments)
             val own = runs[started]?.second
@@ -726,7 +728,7 @@ class Automation(
                     // profile may have megabytes of.
                     val apart = (empty(own) - empty(route)) + (empty(route) - empty(own))
                     if (apart.isEmpty()) return@getOrPut true
-                    val req = geodataRequirements(sources, routes, assignments, route.string("id"), includeRelated = false, domain = domain)
+                    val req = geodataRequirements(sources, routes, assignments, route.string("id"), includeRelated = false, policyGroups = policyGroups, domain = domain)
                     req.lists.none { it in apart }
                 }
             }
@@ -743,7 +745,7 @@ class Automation(
         fun coreRules(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, settings: JSONObject, started: String, running: Collection<String>,
             policyGroups: List<JSONObject> = emptyList(),
             domain: (JSONObject) -> JSONObject = { Native.domain("geodataRequirements", it) }): String {
-            val members = try { coreMembers(sources, routes, assignments, settings, started, running, domain) } catch (_: AppFailure) { return "" }
+            val members = try { coreMembers(sources, routes, assignments, settings, started, running, policyGroups = policyGroups, domain = domain) } catch (_: AppFailure) { return "" }
             // A route model may be megabytes: each is written once, whichever of the servers run under it.
             val models = JSONObject()
             val policies = JSONObject(); val listRevs = JSONObject(); val policyTargets = JSONObject()
