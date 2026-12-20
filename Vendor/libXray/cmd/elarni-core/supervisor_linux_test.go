@@ -1075,12 +1075,19 @@ func TestLinuxWorkerSwitchTakesTheNewServer(t *testing.T) {
 // request's answer: the app has it, so the supervisor must not end the tunnel after it. A reply read
 // after the request gave up is not forwarded.
 func TestLinuxSwitchReplyAndTheRequestsDeadline(t *testing.T) {
-	const deadline = 50 * time.Millisecond
+	const deadline = 200 * time.Millisecond
 	for name, late := range map[string]bool{"forwarded at the deadline": false, "read after it": true} {
 		t.Run(name, func(t *testing.T) {
 			output, frames := io.Pipe()
 			drain, sink := io.Pipe()
-			go func() { _, _ = io.Copy(io.Discard, drain) }()
+			// The worker answers a switch it was asked for: the reply follows the request's command.
+			asked := make(chan struct{})
+			go func() {
+				if _, err := drain.Read(make([]byte, 1)); err == nil {
+					close(asked)
+				}
+				_, _ = io.Copy(io.Discard, drain)
+			}()
 			release := make(chan struct{})
 			forwarded := make(chan linuxReply, 1)
 			child := &linuxChild{input: sink, replies: make(chan linuxReply, 1), done: make(chan struct{})}
@@ -1095,6 +1102,7 @@ func TestLinuxSwitchReplyAndTheRequestsDeadline(t *testing.T) {
 				answer = reply
 				answered <- err
 			}()
+			<-asked
 			if late {
 				if err := <-answered; err == nil || err.Error() != "vpn_timeout" {
 					t.Fatalf("a switch without a reply ended with %v", err)
@@ -1111,8 +1119,12 @@ func TestLinuxSwitchReplyAndTheRequestsDeadline(t *testing.T) {
 					t.Fatal("a reply read after the request gave up was forwarded")
 				}
 			} else {
-				<-forwarded
-				time.Sleep(4 * deadline)
+				select {
+				case <-forwarded:
+				case err := <-answered:
+					t.Fatalf("the request ended before its reply was forwarded: %v", err)
+				}
+				time.Sleep(2 * deadline)
 				close(release)
 				if err := <-answered; err != nil || !answer.Switched {
 					t.Fatalf("a forwarded switch answered %+v (%v)", answer, err)
