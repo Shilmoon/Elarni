@@ -2518,9 +2518,15 @@ struct SubscriptionChecks {
         return SubscriptionFeedFetcher.CoreRequest(method: request.method, payload: payload)
       })
     }
+    // Every server each publication would hand over to, in order, and what the user does before it.
+    var handovers: [[String]] = []
+    var beforePublication: (() throws -> Void)?
     store.publishRefresh = { [weak store] candidate in
       guard let store else { throw Failure(message: "reserve fixture store released") }
+      try beforePublication?()
+      beforePublication = nil
       _ = try store.beginPublication(candidate)
+      handovers.append(store.refreshCandidates(candidate))
       try store.finishPublication(candidate)
     }
     func mode(_ value: String) async throws {
@@ -2575,9 +2581,38 @@ struct SubscriptionChecks {
     try await refresh(id)
     try expect(store.providerGroup(nodeID: auto) == nil && store.providerGroup(nodeID: server("First")) == nil,
       "a feed without a policy kept a group")
+    // Without recovery, a removed automatic entry hands over to the provider's new one first, even when the feed lists
+    // the metered reserve before it. An XDNS server never takes over unlisted, so it does not lead either: example A of
+    // the XDNS corpus (Vendor/libXray/share/testdata/xdns_cases.json) as NL's stored item once the merge has run.
+    let xdnsProfile = Data(#"""
+      {"remarks":"Example DNS","outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"192.0.2.10",
+      "port":53,"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]},"streamSettings":{
+      "network":"kcp","security":"tls","tlsSettings":{"serverName":"vpn.example.com"},"kcpSettings":{"mtu":1350,"tti":200},
+      "finalmask":{"udp":[{"type":"xdns","settings":{"domains":[{"names":["t.example.com"],"types":[16],"edns0":1232}],
+      "resolvers":[{"addrs":["udp://192.0.2.53:53","udp://[2001:db8::53]:53"]}],"extraPoll":0}}]}}}]}
+      """#.utf8)
+    for xdns in [false, true] {
+      try await mode("reserve_first")
+      try await refresh(id)
+      let entry = server("Auto"), newEntry = server("NL"), metered = server("Mobile")
+      try store.commitSelection(nodeID: entry)
+      try expect(store.providerGroup(nodeID: entry)?.reserve == [metered], "the reserve group did not come back")
+      let nlKey = "true:\(try store.outboundRef(nodeID: newEntry))"
+      let plain = secrets.values[nlKey]
+      if xdns { beforePublication = { secrets.values[nlKey] = xdnsProfile } }
+      try await mode("reserve_removed")
+      try await refresh(id)
+      try expect(server("NL") == newEntry && server("Mobile") == metered && "true:\(try store.outboundRef(nodeID: newEntry))" == nlKey,
+        "the reserve_removed refresh did not keep NL, Mobile and NL's stored item")
+      let expected = xdns ? [metered] : [newEntry, metered]
+      try expect(store.selectedNodeID() == nil && handovers.last == expected,
+        "a removed automatic entry (NL XDNS: \(xdns)) handed over to \(handovers.last ?? []), not \(expected)")
+      secrets.values[nlKey] = plain
+    }
     try await mode("baseline")
     print("PASS a provider's reserve policy is kept by server, its selected entry follows a new one, and hiding ends it")
-    return 1
+    print("PASS without recovery a removed automatic entry hands over to the provider's new one first, never to XDNS unlisted")
+    return 2
   }
 
   static func subscriptionNameChecks(fixture: URL) async throws -> Int {

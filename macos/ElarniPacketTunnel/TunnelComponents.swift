@@ -314,6 +314,10 @@ struct PreparedXray: Sendable {
   /// Standby outbounds in a provider group. Ordinary recovery can adopt a new entry without recompiling.
   var standbyTags: Set<String> = []
 
+  /// Whether this core runs `plan`'s provider group: the plan asks for a reserve and the selector runs. A group the core
+  /// cannot hold whole is one too, though its reserve is left out (`failover.reserve` empty: no metered server).
+  func runsProviderGroup(of plan: TunnelPlan) -> Bool { plan.failover?.reserve?.isEmpty == false && failover != nil }
+
   /// A DNS refresh can move an address between the entry and a standby without changing their union.
   func sameEndpointAddresses(as other: PreparedXray) -> Bool {
     guard addresses.sorted() == other.addresses.sorted() else { return false }

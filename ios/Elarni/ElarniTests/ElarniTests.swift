@@ -3784,6 +3784,59 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(model.vpn.savedPlan, started)
   }
 
+  // A provider group the core holds without its reserve (its Keychain item is gone) is still the group: the status
+  // names it, so the app shows the core's active member, an XDNS one unverified while no check has a verdict on it.
+  func testIncompleteProviderGroupShowsTheActiveXDNSMemberUnverified() async throws {
+    let fixture = try makeStorageFixture()
+    addTeardownBlock { fixture.cleanup() }
+    let first = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await first.start()
+    try await first.importInput("socks://127.0.0.1:1080#Auto\nsocks://127.0.0.1:1081#NL\nsocks://127.0.0.1:1082#Mobile")
+    let imported = try XCTUnwrap(first.subscriptions.first)
+    func id(_ name: String) throws -> String { try XCTUnwrap(imported.nodes.first { $0.name == name }).id }
+    let files = FileManager.default.enumerator(at: fixture.dir, includingPropertiesForKeys: nil)?.compactMap { $0 as? URL } ?? []
+    let catalog = try XCTUnwrap(files.first { $0.lastPathComponent == "subscriptions-v1.json" })
+    var saved = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: catalog)) as? [String: Any])
+    var sources = try XCTUnwrap(saved["subscriptions"] as? [[String: Any]])
+    let place = try XCTUnwrap(sources.firstIndex { $0["id"] as? String == imported.id })
+    sources[place]["reserve"] = ["primary": [try id("Auto"), try id("NL")], "reserve": [try id("Mobile")]]
+    // The app still refuses XDNS profiles at import, so NL's stored fact is written as an import would store it.
+    let nlID = try id("NL")
+    sources[place]["nodes"] = (sources[place]["nodes"] as? [[String: Any]] ?? []).map { node in
+      var node = node
+      if node["id"] as? String == nlID { node["xdns"] = true }
+      return node
+    }
+    saved["subscriptions"] = sources
+    try JSONSerialization.data(withJSONObject: saved).write(to: catalog, options: [.atomic])
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await model.start()
+    addTeardownBlock { @MainActor in
+      await model.disconnect()
+      model.vpn.manager = nil
+    }
+    let store = try XCTUnwrap(model.store)
+    let group = try XCTUnwrap(model.subscriptions.first { $0.id == imported.id })
+    let auto = try XCTUnwrap(group.nodes.first { $0.name == "Auto" }), nl = try XCTUnwrap(group.nodes.first { $0.id == nlID })
+    XCTAssertTrue(nl.xdns)
+    try await model.select(auto)
+    let started = try await model.makePlan(nodeID: auto.id)
+    let tunnel = FixtureTunnel(plan: started)
+    tunnel.session.running = Data(SHA256.hash(data: started)).base64EncodedString()
+    tunnel.session.fixtureStatus = .disconnected
+    model.vpn.manager = tunnel
+    await model.connect()
+    tunnel.session.fixtureStatus = .connected
+    // The core moved to NL; no reserve is left, and no check has a verdict yet.
+    tunnel.session.liveness = nil
+    tunnel.session.failover = ["active": try store.outboundRef(nodeID: nl.id), "switches": 1, "exhausted": false,
+                               "members": [] as [[String: Any]], "reserveGroup": true]
+    try await model.vpn.refreshProvider()
+    XCTAssertEqual(model.selectedID, auto.id, "the core's move changed the selection")
+    XCTAssertEqual(model.runningNode?.id, nl.id)
+    XCTAssertTrue(model.dnsTunnelUnverified)
+  }
+
   // Under a routing profile with rules the app cannot check a server itself: its check would follow the rules.
   // The extension's core can, since its probes go through the server they check. So the plan still names the
   // backups and the selection follows the core, while a round of recovery keeps the connection unchecked

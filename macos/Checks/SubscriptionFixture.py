@@ -127,6 +127,13 @@ class Handler(BaseHTTPRequestHandler):
                     primary, reserve = ["NL"], ["Auto"]
                 policy = json.dumps({"v": 1, "primary": primary, "reserve": reserve}, separators=(",", ":")).encode()
                 body += b"#elarni-reserve: " + base64.urlsafe_b64encode(policy).rstrip(b"=") + b"\n"
+            elif version == "reserve_removed":
+                # Auto is gone and the metered reserve is listed before the new automatic entry.
+                body = "".join(f"vless://00000000-0000-4000-8000-000000000001@192.0.2.{20 + i}:443"
+                               f"?encryption=none&security=tls&sni=example.com&type=tcp#{name}\n"
+                               for i, name in [(2, "Mobile"), (1, "NL")]).encode()
+                policy = json.dumps({"v": 1, "primary": ["NL"], "reserve": ["Mobile"]}, separators=(",", ":")).encode()
+                body += b"#elarni-reserve: " + base64.urlsafe_b64encode(policy).rstrip(b"=") + b"\n"
             elif version == "duplicate_servers":
                 line = ("vless://00000000-0000-4000-8000-000000000001@192.0.2.1:443"
                         "?encryption=none&security=tls&sni=example.com&type=tcp#Test\n")

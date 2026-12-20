@@ -22,6 +22,7 @@ struct LiveTunnelChecks {
     try await resolverCancellation()
     try await preparedReuse()
     try await standbyAddressRefresh()
+    try await incompleteGroupIdentity()
     try await coreFailover()
     try await coreFailoverUnderOwnRules()
     try await backupOwnHosts()
@@ -532,6 +533,39 @@ struct LiveTunnelChecks {
       throw error
     }
     print("PASS a standby's extra DNS answer stays inside the tunnel")
+  }
+
+  // A provider group whose reserve the core cannot hold (its Keychain item is gone) runs without it, and is still the
+  // group to the apps: the status names it, so they follow the core's active member. A plan without a reserve is not.
+  static func incompleteGroupIdentity() async throws {
+    let attempt = ProviderBoundaryEvidence.reset()
+    defer { ProviderBoundaryEvidence.finish(attempt) }
+    func profile(_ host: String) throws -> SecretValue {
+      let outbound: [String: Any] = ["protocol": "socks", "settings": ["servers": [["address": host, "port": 1080]]]]
+      return SecretValue(bytes: try JSONSerialization.data(withJSONObject: ["outbounds": [outbound]], options: [.sortedKeys]))
+    }
+    func prepare(reserve: [String]?, servers names: [String]) async throws -> (TunnelPlan, PreparedXray) {
+      let plan = TunnelPlan(schemaVersion: 1, secretRef: "entry", socksPort: 18085, mtu: 1500,
+        dnsServers: ["192.0.2.53"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile,
+        fallbackAction: nil, routingRevision: nil, routingDigest: nil, assetRevision: nil,
+        backend: .nativeTun2Proxy, settings: nil,
+        failover: TunnelFailover(servers: ["second", "metered"], targets: ["https://127.0.0.1/"], reserve: reserve))
+      let core = NativeXrayCore()
+      core.lookup = { name, _ in [name] }
+      var endpoint = try profile("127.0.0.1")
+      defer { endpoint.clear() }
+      var servers: [String: SecretValue] = [:]
+      for (index, name) in names.enumerated() { servers[name] = try profile("127.0.0.\(index + 2)") }
+      return (plan, try await core.prepare(plan: plan, endpoint: &endpoint, servers: servers, inboundCredentials: nil, attempt: attempt))
+    }
+    let (whole, wholeCore) = try await prepare(reserve: ["metered"], servers: ["second", "metered"])
+    try require(wholeCore.failover?.reserve.count == 1 && wholeCore.runsProviderGroup(of: whole), "a whole group was not a group")
+    let (cut, cutCore) = try await prepare(reserve: ["metered"], servers: ["second"])
+    try require(cutCore.failover?.reserve.isEmpty == true && cutCore.failover?.members.count == 2 && cutCore.runsProviderGroup(of: cut),
+      "a group without its reserve lost its identity: \(String(describing: cutCore.failover?.spec))")
+    let (plain, plainCore) = try await prepare(reserve: nil, servers: ["second", "metered"])
+    try require(plainCore.failover != nil && !plainCore.runsProviderGroup(of: plain), "recovery's backups became a provider group")
+    print("PASS a provider group without its reserve is still the group the apps follow; recovery's backups are not")
   }
 
   /// Runs a fixture process; the semaphore is signalled when it exits. Async checks must not call
@@ -1060,6 +1094,46 @@ struct LiveTunnelChecks {
     try require(beside.prepared.checkRoute == .outbound("plain") && beside.prepared.addresses == ["192.0.2.53"],
       "beside the plan's own server: checked by \(beside.prepared.checkRoute), exclusions \(beside.prepared.addresses)")
     print("PASS XDNS resolvers are alternatives the IP preference may leave out; none left closes the server")
+
+    // In a provider's reserve group, an XDNS primary the IP preference leaves no resolver is blocked by the configuration,
+    // as an ordinary server whose address it rules out: the group does not start on its metered reserve. One that keeps a
+    // resolver stays a member, and the group keeps its reserve.
+    func group(_ addrs: [String]) async throws -> PreparedXray {
+      let members = ["proxy", "elarni-failover-1", "elarni-failover-2"]
+      var outbounds = [server("192.0.2.60"), xdns(addrs, tag: members[1]), server("192.0.2.61")]
+      outbounds[0]["tag"] = members[0]
+      outbounds[2]["tag"] = members[2]
+      let compiled: [String: Any] = [
+        "outbounds": outbounds + [["tag": "direct", "protocol": "freedom"]],
+        "routing": ["balancers": [["tag": "elarni-failover", "selector": members]]]]
+      let reply = String(decoding: try JSONSerialization.data(withJSONObject: compiled, options: [.sortedKeys]), as: UTF8.self)
+      var settings = TunnelRuntimeSettings.defaults
+      settings.profilePreferredIP = "ipv4"
+      let plan = TunnelPlan(schemaVersion: 1, secretRef: "xdns-group", socksPort: 18084, mtu: 1500,
+        dnsServers: ["198.18.0.1"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile,
+        fallbackAction: nil, routingRevision: nil, routingDigest: nil, assetRevision: nil,
+        backend: .nativeTun2Proxy, settings: settings,
+        failover: TunnelFailover(servers: ["xdns-primary", "metered"], targets: ["https://127.0.0.1/"], reserve: ["metered"]))
+      let core = NativeXrayCore()
+      core.compileReply = { _ in ["configUtf8": reply, "failover": ["balancer": "elarni-failover", "members": [
+        ["tag": members[0]], ["tag": members[1], "candidate": 0], ["tag": members[2], "candidate": 1]]]] }
+      core.lookup = { name, _ in [name] }
+      func secret(_ outbound: [String: Any]) throws -> SecretValue {
+        SecretValue(bytes: try JSONSerialization.data(withJSONObject: ["outbounds": [outbound]]))
+      }
+      var endpoint = try secret(outbounds[0])
+      defer { endpoint.clear() }
+      return try await core.prepare(plan: plan, endpoint: &endpoint,
+        servers: ["xdns-primary": try secret(outbounds[1]), "metered": try secret(outbounds[2])], inboundCredentials: nil, attempt: attempt)
+    }
+    let blocked = try await group([both[1]])
+    try require(blocked.failover?.reserve.isEmpty != false && blocked.failover?.missing.contains("elarni-failover-1") != true,
+      "an XDNS primary with no resolver left let the group start on its reserve: \(String(describing: blocked.failover?.spec))")
+    let kept = try await group(both)
+    try require(kept.failover?.reserve == ["elarni-failover-2"] && kept.failover?.members.contains("elarni-failover-1") == true &&
+      kept.failover?.missing.isEmpty == true,
+      "an XDNS primary with a resolver left was taken out of the group: \(String(describing: kept.failover?.spec))")
+    print("PASS an XDNS primary with no resolver left is blocked from a reserve group; one with a resolver stays a member")
 
     // An ordinary server's exclusion would let every app reach a resolver at its address past the tunnel: such a
     // profile does not start, however the address is written or the server named, and though the resolver has others.

@@ -363,7 +363,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             return (self.checkEvidence.shown(generation: lifecycleState.generation, current: current),
                     current,
                     (self.activePlanDigest?.base64EncodedString() ?? "", self.activeConfiguration?.1.perAppTargetUnresolved ?? false,
-                     self.activeConfiguration?.1.failover?.reserve.isEmpty == false))
+                     self.activeConfiguration.map { $0.1.runsProviderGroup(of: $0.0) } ?? false))
           }
         })
       guard lifecycle.state == lifecycleState, backendLock.withLock({ coreStops == stops }),

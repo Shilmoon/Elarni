@@ -175,10 +175,20 @@ private struct CompiledEndpoint: Sendable {
       for (path, candidates) in candidatesByPath {
         if let tag = tags[path] { addressesByTag[tag, default: []].formUnion(candidates) }
       }
+      // An XDNS server with a resolver left is not closed: only its other resolvers leave the runtime copy.
+      let resolvers = endpoints.filter(\.xdnsResolver)
+      let closing = unavailable.filter { path in
+        guard let tag = tags[path], resolvers.contains(where: { $0.addressPath == path }) else { return true }
+        return !resolvers.contains { tags[$0.addressPath] == tag && !unavailable.contains($0.addressPath) }
+      }
+      // One with none left is blocked by the configuration, as an ordinary server whose address the IP preference rules
+      // out: it is no missing member a reserve group may start without.
+      let closedXDNS = Set(closing.compactMap { path in resolvers.contains { $0.addressPath == path } ? tags[path] : nil })
       let selector = plan.failover.flatMap { asked in
         PreparedFailover(compiled: compiled, config: config,
           selected: plan.secretRef, backups: backups, candidates: candidates, order: asked.servers, targets: asked.targets,
-          transfers: ProviderTransferCheck.targets, reserve: asked.reserve ?? [], excluded: Set(excluded.compactMap { tags[$0] }))
+          transfers: ProviderTransferCheck.targets, reserve: asked.reserve ?? [],
+          excluded: Set(excluded.compactMap { tags[$0] }).union(closedXDNS))
       }
       if selector == nil, plan.failover?.reserve?.isEmpty == false,
          let entry = (compiled?["members"] as? [[String: Any]])?.first?["tag"] as? String {
@@ -190,12 +200,6 @@ private struct CompiledEndpoint: Sendable {
       var standbyTags = Set<String>()
       if plan.failover?.reserve?.isEmpty == false, let members = compiled?["members"] as? [[String: Any]] {
         standbyTags = Set(members.dropFirst().compactMap { $0["tag"] as? String })
-      }
-      // An XDNS server with a resolver left is not closed: only its other resolvers leave the runtime copy.
-      let resolvers = endpoints.filter(\.xdnsResolver)
-      let closing = unavailable.filter { path in
-        guard let tag = tags[path], resolvers.contains(where: { $0.addressPath == path }) else { return true }
-        return !resolvers.contains { tags[$0.addressPath] == tag && !unavailable.contains($0.addressPath) }
       }
       let route = CoreCheckRoute.of(config: config, profile: plan.outboundFormat == .xrayProfile,
                                     carriesXDNS: !resolvers.isEmpty, selects: selector != nil)
