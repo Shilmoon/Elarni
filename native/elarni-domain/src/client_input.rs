@@ -334,6 +334,12 @@ struct Url {
     fragment: Vec<u8>,
 }
 
+/// Check the original HTTP authority before URL normalization can discard an empty user
+/// or infer a missing host from the path.
+pub(crate) fn has_http_host_without_user(input: &str) -> bool {
+    parse_url(input.as_bytes()).is_some_and(|url| !url.has_user && !url.host.is_empty())
+}
+
 fn parse_url(input: &[u8]) -> Option<Url> {
     // url.Parse cuts the fragment off before it looks for control characters.
     let (before, raw_fragment) = match input.iter().position(|&b| b == b'#') {

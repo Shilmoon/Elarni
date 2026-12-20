@@ -120,6 +120,34 @@ with a `stub-zone` for `t.example.com.` at `127.0.0.1@25353` on port 25354, and 
 second implementation, such as `dnsmasq --server=/t.example.com/127.0.0.1#25353`,
 on port 25355. Use only resolvers you run or are allowed to load.
 
+### XDNS panel replay (pending)
+
+`Vendor/libXray/share/xdns_panels_test.go` replays provider responses from
+`testdata/xdns_panels.json` through `ImportFeedProfiles` and
+`ReadProviderReply`. It checks conventional nodes including plain mKCP,
+notices, routing and the name of every skipped XDNS member. URI feeds also
+run in Base64. Each template has its own refusal and link round-trip checks.
+Only the synthetic JSON member marked `"paired": true` requires a matching
+link in the synthetic URI feed. Independent captures do not need a companion
+feed. All examples so far are synthetic.
+
+To add a real capture, on a panel you run at a pinned release with a test user:
+
+1. Fetch the subscription with the Elarni User-Agent, then with another one to
+   check that the conventional response leaves XDNS out:
+   `curl -sS -D headers.txt -o body.txt -A 'Elarni/<version> (Xray; Linux)' "$SUB_URL"`.
+2. Sanitize a copy. Replace UUIDs with `00000000-0000-4000-8000-00000000000N`,
+   addresses with 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24 or
+   2001:db8::/32, names with `example.com` or `example.net` names, and routing
+   payloads with placeholders. Keep field names, order, number spellings, unknown
+   fields and the `fm` escaping. Keep the subscription URL and its tokens out.
+3. Add it as a template with `"source": "captured"`, the panel and release in its
+   name, the header names in lowercase, and expectations taken from
+   `docs/PROVIDERS.md`, not from what the code returns.
+4. Run `go test -count=1 -run '^TestXDNSPanelTemplate' ./Vendor/libXray/share`.
+
+A capture shows what one renderer release sends; it qualifies nothing alone.
+
 ## TUIC fixture
 
 TUIC checks need a pinned sing-box server at `.build/tuic/tools/sing-box` (or

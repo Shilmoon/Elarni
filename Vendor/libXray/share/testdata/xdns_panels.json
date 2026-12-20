@@ -1,0 +1,76 @@
+{
+ "about": "Provider responses of the two panel template workflows for XDNS (integration plan 12.1): a JSON template and a URI template with fm. Every template here is SYNTHETIC: written by hand from the documented template shapes, never observed output of any panel version. A real capture is added as its own template with source \"captured\" (docs/TESTING.md, XDNS panel replay). Reserved example names and documentation addresses only. `expect.xdns` lists every XDNS member in body order: `refusal` is \"\" for a profile the grammar accepts (documentation addresses taken as public), its category otherwise, or \"link\" when the link does not convert; `link` says that the member has the bounded link form, and only a paired member requires a verbatim match in the synthetic URI template.",
+ "version": 1,
+ "templates": [
+  {
+   "name": "JSON template: XDNS members beside a conventional node",
+   "source": "synthetic",
+   "workflow": "json",
+   "headers": {"profile-title": "Example", "routing": "happ://routing/onadd/AAAA"},
+   "body": [
+    {"remarks":"Plain","outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"plain.example.net","port":443,"users":[{"id":"00000000-0000-4000-8000-000000000002","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"plain.example.net"}}}]},
+    {"remarks":"DNS","outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.10","port":8443,"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]},"streamSettings":{"network":"kcp","security":"tls","tlsSettings":{"serverName":"dns.example.net"},"kcpSettings":{"mtu":1350,"tti":200},"finalmask":{"udp":[{"type":"xdns","settings":{"domains":[{"names":["t.example.net"],"lenLimit":0,"labelLimit":0,"types":[16],"edns0":1232}],"resolvers":[{"addrs":["udp://198.51.100.53:53"],"worker":0},{"addrs":["udp://[2001:db8::53]:53"],"worker":0}],"extraPoll":0}}]}}}]},
+    {"remarks":"DNS routed","outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.10","port":8443,"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]},"streamSettings":{"network":"kcp","security":"tls","tlsSettings":{"serverName":"dns.example.net"},"kcpSettings":{"mtu":1350,"tti":200,"congestion":false},"finalmask":{"udp":[{"type":"xdns","settings":{"domains":[{"names":["t.example.net"],"types":[16],"edns0":1232}],"resolvers":[{"addrs":["udp://198.51.100.53:53"]}]}}]}}},{"tag":"direct","protocol":"freedom"}],"routing":{"rules":[{"type":"field","domain":["domain:example.org"],"outboundTag":"direct"}]}},
+    {"remarks":"DNS server mask","outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.10","port":8443,"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]},"streamSettings":{"network":"kcp","security":"tls","tlsSettings":{"serverName":"dns.example.net"},"finalmask":{"udp":[{"type":"xdns","settings":{"domains":[{"names":["t.example.net"]}]}}]}}}]},
+    {"remarks":"DNS merged masks","outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.10","port":8443,"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]},"streamSettings":{"network":"kcp","security":"tls","tlsSettings":{"serverName":"dns.example.net"},"finalmask":{"udp":[{"type":"xdns","settings":{"domains":[{"names":["t.example.net"]}],"resolvers":[{"addrs":["udp://198.51.100.53:53"]}]}},{"type":"xdns","settings":{"domains":[{"names":["t.example.net"]}]}}]}}}]}
+   ],
+   "expect": {
+    "profiles": ["Plain"],
+    "notices": [],
+    "routing": ["happ://routing/onadd/AAAA"],
+    "replyNotices": [],
+    "xdns": [
+     {"name": "DNS", "refusal": "", "link": true, "paired": true},
+     {"name": "DNS routed", "refusal": "", "link": false},
+     {"name": "DNS server mask", "refusal": "resolver", "link": false},
+     {"name": "DNS merged masks", "refusal": "domain", "link": false}
+    ]
+   }
+  },
+  {
+   "name": "URI fm template: XDNS links beside a conventional link, a notice and routing",
+   "source": "synthetic",
+   "workflow": "uri",
+   "headers": {"profile-title": "Example", "routing": "happ://routing/onadd/AAAA"},
+   "body": [
+    "happ://routing/add/CCCC",
+    "vless://00000000-0000-4000-8000-000000000002@plain.example.net:443?encryption=none&security=tls&sni=plain.example.net&type=tcp#Plain",
+    "socks://127.0.0.1:1080#Expires%202027-01-01",
+    "vless://00000000-0000-4000-8000-000000000001@198.51.100.10:8443?encryption=none&security=tls&sni=dns.example.net&type=kcp&mtu=1350&tti=200&fm=%7B%22udp%22%3A%5B%7B%22type%22%3A%22xdns%22%2C%22settings%22%3A%7B%22domains%22%3A%5B%7B%22names%22%3A%5B%22t.example.net%22%5D%2C%22lenLimit%22%3A0%2C%22labelLimit%22%3A0%2C%22types%22%3A%5B16%5D%2C%22edns0%22%3A1232%7D%5D%2C%22resolvers%22%3A%5B%7B%22addrs%22%3A%5B%22udp%3A%2F%2F198.51.100.53%3A53%22%5D%2C%22worker%22%3A0%7D%2C%7B%22addrs%22%3A%5B%22udp%3A%2F%2F%5B2001%3Adb8%3A%3A53%5D%3A53%22%5D%2C%22worker%22%3A0%7D%5D%2C%22extraPoll%22%3A0%7D%7D%5D%7D#DNS",
+    "vless://00000000-0000-4000-8000-000000000001@198.51.100.10:8443?encryption=none&security=tls&sni=dns.example.net&type=kcp&fm=%7B%22udp%22%3A%5B%7B%22type%22%3A%22xdns%22%2C%22settings%22%3A%7B%22domains%22%3A%5B%7B%22names%22%3A%5B%22t.example.net%22%5D%2C%22types%22%3A%5B1%2C5%2C16%2C28%5D%7D%5D%2C%22resolvers%22%3A%5B%7B%22addrs%22%3A%5B%22udp%3A%2F%2F198.51.100.53%3A53%22%5D%7D%5D%7D%7D%5D%7D#DNS%20all%20types",
+    "vless://00000000-0000-4000-8000-000000000001@198.51.100.10:8443?encryption=none&security=tls&sni=dns.example.net&type=kcp&fm=%7B%22udp%22%3A%5B%7B%22type%22%3A%22xdns%22%2C%22settings%22%3A%7B%22domains%22%3A%5B%7B%22names%22%3A%5B%22t.example.net%22%5D%7D%5D%2C%22resolvers%22%3A%5B%7B%22addrs%22%3A%5B%22udp%3A%2F%2F198.51.100.53%3A53%22%5D%7D%5D%7D%7D%5D%7D&fm=%7B%22udp%22%3A%5B%7B%22type%22%3A%22xdns%22%2C%22settings%22%3A%7B%22domains%22%3A%5B%7B%22names%22%3A%5B%22t.example.net%22%5D%7D%5D%7D%7D%5D%7D#DNS%20merged",
+    "elarni://routing/onadd/BBBB"
+   ],
+   "expect": {
+    "profiles": ["Plain"],
+    "notices": ["Expires 2027-01-01"],
+    "routing": ["elarni://routing/onadd/BBBB"],
+    "replyNotices": [],
+    "xdns": [
+     {"name": "DNS", "refusal": "", "link": true},
+     {"name": "DNS all types", "refusal": "mask", "link": false},
+     {"name": "DNS merged", "refusal": "link", "link": false}
+    ]
+   }
+  },
+  {
+   "name": "Independent JSON template with ordinary mKCP",
+   "source": "synthetic",
+   "workflow": "json",
+   "headers": {},
+   "body": [
+    {"remarks":"Conventional mKCP","outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"plain.example.net","port":443,"users":[{"id":"00000000-0000-4000-8000-000000000002","encryption":"none"}]}]},"streamSettings":{"network":"kcp","security":"tls","tlsSettings":{"serverName":"plain.example.net"}}}]},
+    {"remarks":"DNS2","outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.10","port":8443,"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]},"streamSettings":{"network":"kcp","security":"tls","tlsSettings":{"serverName":"dns.example.net"},"kcpSettings":{"mtu":1350,"tti":175},"finalmask":{"udp":[{"type":"xdns","settings":{"domains":[{"names":["t.example.net"],"lenLimit":0,"labelLimit":0,"types":[16],"edns0":1232}],"resolvers":[{"addrs":["udp://198.51.100.53:53"],"worker":0},{"addrs":["udp://[2001:db8::53]:53"],"worker":0}],"extraPoll":0}}]}}}]}
+   ],
+   "expect": {
+    "profiles": ["Conventional mKCP"],
+    "notices": [],
+    "routing": [],
+    "replyNotices": [],
+    "xdns": [
+     {"name": "DNS2", "refusal": "", "link": true}
+    ]
+   }
+  }
+ ]
+}
