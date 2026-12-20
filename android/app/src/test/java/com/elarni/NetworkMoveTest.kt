@@ -342,6 +342,173 @@ class NetworkMoveTest {
         assertEquals(listOf("written.example", "closed.example"), table.names())
     }
 
+    /** An XDNS outbound's resolver at [address] as a start records it (Engine.prepareTunnel): used when [selected], else left
+     *  out for its route ("noRoute") or as [closed] says. */
+    private fun resolver(address: String, index: Int, selected: Boolean = true, closed: String? = if (selected) null else "noRoute", preference: String = "automatic") =
+        entry(address.takeIf { selected }, host = address, preference = preference, strategy = "AsIs", fixed = true, written = false, closed = closed,
+            path = "/outbounds/0/streamSettings/finalmask/udp/0/settings/resolvers/0/addrs/$index").copy(resolver = ip(address))
+
+    // An XDNS outbound's resolvers are the provider's literals: a move looks no resolver up. One the family preference left out
+    // at start stays out: nothing on another network changes that, and the one in use is all a restart would take.
+    @Test fun anXdnsOutboundsResolversAreNeverLookedUpOrRestartedForOnAMove() {
+        val table = EndpointTable(listOf(resolver("192.0.2.53", 0), resolver("2001:db8::53", 1, selected = false, closed = "noAddress", preference = "ipv4")))
+        assertEquals(emptyList<String>(), table.names())
+        val answers = answer("198.51.100.53", host = "192.0.2.53") + answer("2001:db8::54", host = "2001:db8::53")
+        for (link in listOf(ipv4Only, dualStack, ipv6Only(nat64 = false), ipv6Only(nat64 = true))) {
+            assertNull(NetworkMove.restartReason(table, answers, link))
+            val lookups = MoveLookups(table)
+            assertTrue(lookups.complete)
+            assertNull(lookups.answered(answers, link))
+            assertTrue(lookups.complete)
+        }
+    }
+
+    // A start leaves out an XDNS resolver its link cannot route (Engine.leftOut). A move restarts the core only when none of the
+    // resolvers it uses routes on the new link and one the start left out does; one the family preference left out never.
+    @Test fun anXdnsOutboundRestartsOnlyWhenNoResolverItUsesRoutesAndOneLeftOutWould() {
+        fun move(table: EndpointTable, link: Link) = NetworkMove.restartReason(table, emptyMap(), link)
+        // Started on IPv4-only Wi-Fi, which left the IPv6 resolver out.
+        val fromIpv4 = EndpointTable(listOf(resolver("192.0.2.53", 0), resolver("2001:db8::53", 1, selected = false)))
+        assertNotNull("IPv6-only mobile data without 464XLAT", move(fromIpv4, ipv6Only(nat64 = false)))
+        assertNotNull("A NAT64 prefix alone", move(fromIpv4, ipv6Only(nat64 = NetworkMove.translates(prefix = true, clat = null))))
+        assertNull("464XLAT carries the IPv4 resolver", move(fromIpv4, ipv6Only(nat64 = true)))
+        assertNull(move(fromIpv4, dualStack))
+        // Started on IPv6-only data without 464XLAT, which left the IPv4 resolver out.
+        val fromIpv6 = EndpointTable(listOf(resolver("192.0.2.53", 0, selected = false), resolver("2001:db8::53", 1)))
+        assertNotNull(move(fromIpv6, ipv4Only))
+        assertNull(move(fromIpv6, dualStack))
+        // Mixed in use: the resolver that routes keeps the outbound working.
+        assertNull(move(EndpointTable(listOf(resolver("192.0.2.53", 0), resolver("2001:db8::53", 1))), ipv6Only(nat64 = false)))
+        // None was usable and the outbound closed: a link that routes one restarts the core, another does not.
+        val closed = EndpointTable(listOf(resolver("192.0.2.53", 0, selected = false), resolver("198.51.100.53", 1, selected = false)))
+        assertNotNull(move(closed, ipv4Only))
+        assertNull(move(closed, ipv6Only(nat64 = false)))
+        // An ordinary endpoint beside them keeps its own decision.
+        assertNull(move(EndpointTable(fromIpv4.entries + entry("203.0.113.7", fixed = true)), dualStack))
+    }
+
+    // Mobile data comes up before its route: with no resolver it uses routing, the move check waits for a link that routes one
+    // the start left out, instead of ending with the outbound stuck; a resolver in use that routes again ends the wait.
+    @Test fun anXdnsMoveWaitsForTheRouteOfAResolverTheStartLeftOut() {
+        val noRoutes = Link(listOf(ip("10.20.30.40")), emptyList(), nat64 = false)
+        val lookups = MoveLookups(EndpointTable(listOf(resolver("2001:db8::53", 0), resolver("192.0.2.53", 1, selected = false))))
+        assertNull(lookups.answered(emptyMap(), noRoutes))
+        assertFalse(lookups.complete)
+        assertNotNull(lookups.relinked(ipv4Only))
+        val back = MoveLookups(EndpointTable(listOf(resolver("2001:db8::53", 0), resolver("192.0.2.53", 1, selected = false))))
+        assertNull(back.answered(emptyMap(), noRoutes))
+        assertNull(back.relinked(dualStack))
+        assertTrue(back.complete)
+        // One the family preference left out gives nothing to wait for.
+        val preferred = MoveLookups(EndpointTable(listOf(resolver("2001:db8::53", 0), resolver("192.0.2.53", 1, selected = false, closed = "noAddress"))))
+        assertNull(preferred.answered(emptyMap(), noRoutes))
+        assertTrue(preferred.complete)
+    }
+
+    /** Started on IPv4-only Wi-Fi, which left the IPv6 resolver out. */
+    private val fromIpv4 = EndpointTable(listOf(resolver("192.0.2.53", 0), resolver("2001:db8::53", 1, selected = false)))
+
+    // Wi-Fi loses IPv4 and keeps IPv6 without leaving the network list, or a new physical default replaces it while the old
+    // network stays listed: no move check runs yet, as ordinary endpoints wait for the old network to leave. The repository
+    // judges XDNS resolvers on the selected link (which new sockets use), without a lookup.
+    @Test fun anXdnsOutboundRestartsWhenItsNetworksLinkChangesInPlace() {
+        var reads = 0
+        fun relink(table: EndpointTable, link: Link?, selected: String? = "wifi", networks: List<String> = listOf("wifi", "data")) =
+            NetworkMove.relinkReason(table, "wifi", selected, networks) { reads++; link }
+        assertNotNull("IPv4-only becomes IPv6-only", relink(fromIpv4, ipv6Only(nat64 = false)))
+        assertNull("The resolver in use still routes", relink(fromIpv4, dualStack))
+        assertNull("464XLAT carries the resolver in use", relink(fromIpv4, ipv6Only(nat64 = true)))
+        assertNull("No link to judge", relink(fromIpv4, null))
+        reads = 0
+        assertNull("The network left: its move check decides", relink(fromIpv4, ipv6Only(nat64 = false), networks = listOf("data")))
+        assertNull("Offline has no selected link", relink(fromIpv4, ipv6Only(nat64 = false), selected = null))
+        assertNull("Ordinary endpoints keep the core", relink(EndpointTable(listOf(entry("203.0.113.7"))), ipv6Only(nat64 = false)))
+        assertEquals("None of these reads the link", 0, reads)
+    }
+
+    @Test fun aNewPhysicalDefaultWithPreviousNetworkStillListedReevaluatesXdnsResolvers() {
+        val fromIpv6 = EndpointTable(listOf(resolver("192.0.2.53", 0, selected = false), resolver("2001:db8::53", 1)))
+        val both = listOf("wifi", "data")
+        // IPv4 -> IPv6 and reverse with previous network still listed (reads selected link, not retained old link).
+        val readFrom = mutableListOf<String>()
+        val v4ToV6 = mapOf("wifi" to ipv4Only, "data" to ipv6Only(nat64 = false))
+        assertNotNull(NetworkMove.relinkReason(fromIpv4, "wifi", "data", both) { readFrom += it; v4ToV6[it] })
+        assertEquals(listOf("data"), readFrom)
+        readFrom.clear()
+        val v6ToV4 = mapOf("data" to ipv6Only(nat64 = false), "wifi" to ipv4Only)
+        assertNotNull(NetworkMove.relinkReason(fromIpv6, "data", "wifi", both) { readFrom += it; v6ToV4[it] })
+        assertEquals(listOf("wifi"), readFrom)
+
+        // Compatible changes require no restart; retained old link becoming incompatible does not override selected link.
+        val relink = ResolverRelink<String>(); var reads = 0
+        val links = mutableMapOf<String, Link?>("wifi" to ipv4Only, "data" to dualStack)
+        assertNull(relink.reason(fromIpv4, "wifi", "data", both, observed = 2L) { reads++; links[it] })
+        assertEquals(1, reads)
+        links["wifi"] = ipv6Only(nat64 = false)
+        assertNull(relink.reason(fromIpv4, "wifi", "data", both, observed = 2L) { reads++; links[it] })
+        assertEquals("Cached for same generation and selected link", 1, reads)
+        assertNull(NetworkMove.relinkReason(fromIpv4, "wifi", "data", both) { ipv6Only(nat64 = true) })
+        assertNull(NetworkMove.relinkReason(fromIpv6, "data", "wifi", both) { dualStack })
+        assertNull(NetworkMove.relinkReason(EndpointTable(listOf(resolver("192.0.2.53", 0),
+            resolver("2001:db8::53", 1, selected = false, closed = "noAddress"))), "wifi", "data", both) { ipv6Only(nat64 = false) })
+        links["data"] = ipv6Only(nat64 = false)
+        assertNotNull(relink.reason(fromIpv4, "wifi", "data", both, observed = 3L) { reads++; links[it] })
+
+        // Late link data: null leaves generation unjudged; first link sets hasLink without bumping path; later routes restart.
+        val late = ResolverRelink<String>(); val watch = NetworkWatch()
+        watch.available(1); watch.link(1, "wlan0 v4"); watch.defaultAvailable(1)
+        watch.available(2); assertFalse(watch.hasLink(2)); assertTrue(watch.defaultAvailable(2))
+        val gen = watch.generation
+        assertNull(late.reason(fromIpv4, "wifi", "data", both, gen, watch.generation) { null })
+        assertFalse(watch.link(2, "rmnet0 v6")); assertTrue(watch.hasLink(2)); assertEquals(gen, watch.generation)
+        assertNotNull(late.reason(fromIpv4, "wifi", "data", both, gen, watch.generation) { ipv6Only(nat64 = false) })
+        val noRoutes = Link(listOf(ip("2001:db8:1::40")), emptyList(), nat64 = false)
+        val lateRoute = ResolverRelink<String>()
+        assertNull(lateRoute.reason(fromIpv4, "wifi", "data", both, 10L) { noRoutes })
+        assertNotNull(lateRoute.reason(fromIpv4, "wifi", "data", both, 11L) { ipv6Only(nat64 = false) })
+
+        // Generation protection and ordinary endpoint policy preservation.
+        val guarded = ResolverRelink<String>(); val decision = PathDecision(watch, gen)
+        assertTrue(decision.current); assertTrue(watch.defaultAvailable(3)); assertFalse(decision.current)
+        var skippedReads = 0
+        assertNull(guarded.reason(fromIpv4, "wifi", "data", both, gen, watch.generation) { skippedReads++; ipv6Only(nat64 = false) })
+        assertNull(relink.reason(EndpointTable(listOf(entry("203.0.113.7"))), "wifi", "data", both, 99L) { skippedReads++; ipv6Only(nat64 = false) })
+        assertEquals(0, skippedReads)
+        assertNotNull(guarded.reason(fromIpv4, "wifi", "data", both, watch.generation, watch.generation) { ipv6Only(nat64 = false) })
+        val mixed = EndpointTable(listOf(entry("203.0.113.7"), resolver("192.0.2.53", 0), resolver("2001:db8::53", 1)))
+        assertNull(NetworkMove.relinkReason(mixed, "wifi", "data", both) { ipv6Only(nat64 = false) })
+    }
+
+    // Mobile data replaced Wi-Fi before Android had its link: with no name to look up, the first round judged nothing and the
+    // check ended, and the link that came later was never judged. The check reads the link again until it has one.
+    @Test fun anXdnsMoveCheckWaitsForTheLinkOfANetworkThatHasNoneYet() {
+        val check = MoveCheck("data", 1, fromIpv4, 1)
+        val lookups = check.lookups
+        assertEquals(emptyList<String>(), lookups.pending)
+        assertNull(lookups.answered(emptyMap(), null))
+        assertFalse("No link judged yet", lookups.complete)
+        assertTrue("The next round reads the link", lookups.again)
+        assertNotNull("That round finds IPv6-only data", lookups.answered(emptyMap(), ipv6Only(nat64 = false)))
+        // A change of the link that comes first is judged on it, as a route that came later is.
+        val relinked = MoveCheck("data", 1, fromIpv4, 1)
+        assertNull(relinked.lookups.answered(emptyMap(), null))
+        assertTrue(relinked.moved("data", 2))
+        assertNotNull(relinked.lookups.relinked(ipv6Only(nat64 = false)))
+        // A link where the resolver in use routes ends the check, and nothing is read again.
+        val routed = MoveLookups(fromIpv4)
+        assertNull(routed.answered(emptyMap(), null))
+        assertNull(routed.answered(emptyMap(), ipv4Only))
+        assertTrue(routed.complete)
+        assertFalse(routed.again)
+        // Nothing left out for its route, or ordinary endpoints with no name to look up: no link can restart, as before.
+        for (table in listOf(EndpointTable(listOf(resolver("192.0.2.53", 0), resolver("2001:db8::53", 1))), EndpointTable(listOf(entry("203.0.113.7", fixed = true))))) {
+            val other = MoveLookups(table)
+            assertNull(other.answered(emptyMap(), null))
+            assertTrue(other.complete)
+            assertFalse(other.again)
+        }
+    }
+
     @Test fun localAddresses() {
         for (address in listOf("10.0.0.1", "172.16.0.1", "172.31.255.255", "192.168.0.1", "169.254.0.1", "100.64.0.1", "fc00::1", "fdff::1", "fe80::1", "febf::1"))
             assertTrue(address, NetworkMove.local(ip(address)))

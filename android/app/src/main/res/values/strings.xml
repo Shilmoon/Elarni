@@ -339,6 +339,9 @@
     <string name="connected_no_traffic">Connected · no traffic</string>
     <string name="connected_transfers_cut_off">Connected · transfers cut off</string>
     <string name="this_server_s_network_cuts_transfers_off">Connected, but this server’s network cuts transfers off. Pages will not load; choose another server.</string>
+    <string name="this_server_cannot_be_checked_so">This server cannot be checked, so Elarni cannot confirm that traffic passes.</string>
+    <string name="cannot_check">Cannot check</string>
+    <string name="dns_tunnel">DNS tunnel</string>
     <string name="connected">Connected</string>
     <string name="connecting">Connecting…</string>
     <string name="paused">Paused</string>

@@ -91,9 +91,15 @@ data class AppState(
     val keepDiscovery: Boolean = false,
     /** Last observed Android "Block connections without VPN" (lockdown) setting. */
     val lockdown: Boolean = false,
+    /** The servers whose own profile their transport summary calls a DNS tunnel ([DnsTunnels]), whether or not a core runs them. */
+    val dnsTunnels: Set<String> = emptySet(),
+    /** No check through the running core says anything of the selected server ([Engine.uncheckable]): none can verify that it works. */
+    val uncheckable: Boolean = false,
 ) {
-    /** What Home, the tile, the widget and the notification show: "noTraffic" first, then "stalled", else [liveness]. */
-    val trafficState get() = if (liveness != "noTraffic" && stalled) "stalled" else liveness
+    /** What Home, the tile, the widget and the notification show: "noTraffic" first, then "stalled", else [liveness]; nothing
+     *  while no check can verify the server the core uses ([uncheckable]): the running core's checks, also one that ends late,
+     *  say nothing of it. The checks' own evidence stays for the monitor and recovery. */
+    val trafficState get() = if (uncheckable) null else if (liveness != "noTraffic" && stalled) "stalled" else liveness
     /** An exhausted selector still holds the session. Toggles must stop it while the displayed verdict stays failed. */
     val controlConnection get() = if (retryingGroup) "connecting" else connection
     val currentServerName get() = Catalog(catalog).let { source ->
@@ -317,6 +323,41 @@ class Repository(private val app: ElarniApplication) {
         /** Milliseconds [awaitTick] waits for [pauseSeconds], capped at [maxWaitMs]. */
         fun tickWaitMs(pauseSeconds: Double, maxWaitMs: Long = Long.MAX_VALUE): Long =
             minOf((pauseSeconds * 1000).toLong(), maxWaitMs).coerceAtLeast(0L)
+        /** When the running core's checks are due for [tickWait]: recovery's [health] check, [liveness] and the [transfer]
+         *  check, none when a check through the core says nothing of the selected server ([attributable]): those never run,
+         *  and overdue they kept the monitor at [TICK] for as long as the core ran. */
+        internal fun coreChecksDue(attributable: Boolean, health: Double?, liveness: Double?, transfer: Double?) =
+            if (attributable) listOf(health, liveness, transfer) else emptyList()
+        internal fun coreTroubled(attributable: Boolean, state: AppState, transfer: TransferCheck, recovery: Automation) =
+            recovery.retryAt != null || recovery.failures > 0 ||
+                (attributable && (state.liveness == "noTraffic" || state.stalled || transfer.busy))
+        internal fun canCheckSelected(uncheckable: Boolean, strict: Boolean, nativeRead: Boolean, id: String, nativeState: CoreState?): Boolean =
+            !uncheckable && (!nativeRead || !strict || Engine.nativeMatches(id, nativeState))
+        internal fun <T> countsLivenessAttempt(liveness: LivenessCheck, begun: Long, attempt: ProbeAttempt<T>): Boolean =
+            liveness.counts(begun) && !attempt.refused
+        internal fun <T> countsHealthAttempt(liveness: LivenessCheck, begun: Long, stalled: Boolean, attempt: ProbeAttempt<T>?): Boolean =
+            liveness.counts(begun) && (stalled || attempt?.refused != true)
+        internal fun attributedTransferVerdict(verdict: String, id: String, strict: Boolean, started: CoreState?, current: CoreState?): String =
+            if (!strict || Engine.nativeStayed(id, started, current)) verdict else TransferCheck.INCONCLUSIVE
+        private fun revision(catalog: Catalog, id: String) = catalog.nodeOrNull(id)?.string("configurationRevision", id)
+        // Re-selecting a group option also changes the revision, even when the compiled tunnel is identical.
+        internal fun retainedSelectionChanged(wasRunning: Boolean, before: Catalog, after: Catalog) =
+            wasRunning && (before.selected != after.selected ||
+                revision(before, before.selected) != revision(after, after.selected))
+        /** The core stayed up, but the catalog no longer describes the server just checked.
+         *  As on a path change, keep the recovery budget and discard any pending verdict. */
+        internal fun resetRetainedChecks(checks: PathChecks, recovery: Automation, time: Double, server: String) {
+            checks.liveness.reset()
+            checks.transfer.started(time, server)
+            recovery.pathMoved(time)
+        }
+        /** The running core's server as the checks that restart it count it ([LivenessCheck], [TransferCheck]): the server it
+         *  uses ([inUse]: the selected one, or a provider group's active member, [Engine.coreServer]) and the revision the core's
+         *  start [carried] for it ([Engine.checkedRevision]), else the [catalog]'s. A refresh that kept the core, which the
+         *  selection then followed to the refreshed server, leaves the core on the old revision: what its checks found counts
+         *  for that one, and a restart, which brings the new one, starts that afresh. */
+        internal fun runningServer(catalog: Catalog, carried: Map<String, String>?, inUse: String = catalog.selected) =
+            inUse + ":" + Engine.checkedRevision(catalog, inUse, "activeProxy", carried, inUse)
 
         /** Consumes [current] for an approval command. Clears it (via [clear]) whether valid or expired/mismatched so an
          *  expired approval dialog never stays stuck; calls [onExpired] before throwing `approval_expired`. */
@@ -363,9 +404,17 @@ class Repository(private val app: ElarniApplication) {
             connection: String,
             trafficState: String?,
             privateDnsHost: String?,
+            uncheckable: Boolean = false,
             activeNode: String? = null,
             retryingGroup: Boolean = false,
-        ): String = listOf(loading, edits, approvalWarning, automationStatus, whitelist, connection, trafficState, privateDnsHost, activeNode, retryingGroup).joinToString("\u0000")
+        ): String = listOf(loading, edits, approvalWarning, automationStatus, whitelist, connection, trafficState, privateDnsHost, uncheckable, activeNode, retryingGroup).joinToString("\u0000")
+        /** A test of [nodeID] that ended with [error], as the server row and the test screen read it: one refused because no
+         *  check names the server's XDNS outbound ([Engine.uncheckable]) is marked "uncheckable", as it is unknown, not failed. */
+        internal fun pingFailure(nodeID: String, error: Exception, timestamp: Double): JSONObject =
+            obj("nodeId" to nodeID, "status" to "failed", "error" to ((error as? AppFailure)?.code ?: "operation_failed"), "timestamp" to timestamp).apply {
+                (error as? AppFailure)?.apps?.takeIf { it.isNotEmpty() }?.let { put("apps", JSONArray(it)) }
+                if (Engine.uncheckable(error)) put("uncheckable", true)
+            }
 
         /** Runs a routing profile's managed domain list refresh (when [hasManaged] and not yet completed) followed by geofile
          *  refresh. Returns a [RoutingRefreshPause] if either step requires approval so resuming continues cleanly. */
@@ -579,15 +628,21 @@ class Repository(private val app: ElarniApplication) {
     private fun publish(loading: Boolean = mutable.value.loading) {
         // The 2 s tick publishes too; an unchanged state must not re-parse the
         // catalog, recompose the UI or repost the tile and notification.
+        val uncheckable = engine.uncheckable(catalog, engine.coreServer(catalog))
         val signature = publishSignature(loading, edits, approval?.warning, automation.status, automation.whitelist,
-            mutable.value.connection, mutable.value.trafficState, engine.privateDnsHost, mutable.value.activeNode, mutable.value.retryingGroup)
+            mutable.value.connection, mutable.value.trafficState, engine.privateDnsHost, uncheckable,
+            activeNode = mutable.value.activeNode, retryingGroup = mutable.value.retryingGroup)
         if (signature == published) return
         published = signature
         // The core reads its log level as it records, so the saved one applies without a reconnect.
         runCatching { Native.call("setLogLevel", obj("level" to catalog.settings.string("logLevel", "warning"))) }
-        val copy = if (copied == edits) mutable.value.catalog else catalog.data.copy().also { copied = edits }
+        // The DNS tunnel labels go with the catalog they describe, read once per change and server revision ([DnsTunnels]).
+        val changed = copied != edits
+        val copy = if (!changed) mutable.value.catalog else catalog.data.copy().also { copied = edits }
+        val dnsTunnels = if (!changed) mutable.value.dnsTunnels else engine.dnsTunnels.of(catalog)
         mutable.update { it.copy(catalog = copy, loading = loading, privateDnsHost = engine.privateDnsHost,
-            approval = approval?.warning?.copy(), automationStatus = automation.status, whitelistMode = automation.whitelist) }
+            approval = approval?.warning?.copy(), automationStatus = automation.status, whitelistMode = automation.whitelist,
+            dnsTunnels = dnsTunnels, uncheckable = uncheckable) }
         // Whatever changed what the state shows may have work for the monitor that its long wait would hold back.
         wake()
         app.refreshTile()
@@ -643,19 +698,20 @@ class Repository(private val app: ElarniApplication) {
     /** The wait after the tick that started at [start] and ends now, under the lock ([tickWait]). The checks named as
      *  due are those the next tick would run, each under the tick's own condition for it: one left out here is at most
      *  [calmTick] late. [coreSelects]: the core runs its own transfer checks. */
-    private fun tickWait(coreSelects: Boolean, start: Double): Double {
+    private fun tickWait(coreSelects: Boolean, start: Double, nativeRead: Boolean = false, nativeState: CoreState? = null): Double {
         val state = mutable.value; val time = Automation.clock()
         val failover = (catalog.data.optJSONObject("automation") ?: Automation.defaults()).optBoolean("enabled")
+        val canCheck = attributable(nativeRead, nativeState)
         val due = when {
             !engine.running -> listOf(automation.rearmAt)
             !automation.online -> emptyList()
-            else -> listOf(
+            else -> coreChecksDue(canCheck,
                 if (failover && wantsRecovery() && !automation.sleeping) automation.healthAt ?: time else null,
                 if (livenessCheck.at == null || !failover) livenessCheck.at?.plus(Automation.livenessInterval) ?: time else null,
                 if (TransferCheck.targets.length() > 0 && !coreSelects) transfer.dueAt else null)
         }
         return tickWait(TickView(inFront, engine.running, state.connection, pending = waiting != null || moveCheck != null || wakeResuming,
-            troubled = state.liveness == "noTraffic" || state.stalled || transfer.busy || automation.failures > 0 || automation.retryAt != null,
+            troubled = coreTroubled(canCheck, state, transfer, automation),
             online = automation.online, sleeping = automation.sleeping, exhausted = automation.exhausted, due = due), time, start)
     }
     /** Guards [trafficSampler] and its ordering with [state] transitions: the tick reads the counters without the lock too ([sampleTraffic]). */
@@ -701,7 +757,10 @@ class Repository(private val app: ElarniApplication) {
     // interval while traffic leaves or the last check failed, and says whether it probed. A server that
     // passed traffic and then failed two checks in a row gets a new core, as on desktop; failover has its own path.
     // A check that ended after the core's sockets moved to another path is dropped, and the next tick checks that path.
-    private suspend fun liveness(catalog: Catalog, generation: Long): Boolean {
+    // A server no check through the core says anything of is not checked ([Engine.uncheckable]): an XDNS one, whose outbound
+    // none names, or one the core did not start with; a refused check is no failed one, which would restart the core over and over.
+    private suspend fun liveness(catalog: Catalog, generation: Long, nativeRead: Boolean = false, nativeState: CoreState? = null): Boolean {
+        if (!attributable(nativeRead, nativeState)) return false
         val last = livenessCheck.at
         if (last != null) {
             if (Automation.clock() - last < Automation.livenessInterval) return false
@@ -710,32 +769,39 @@ class Repository(private val app: ElarniApplication) {
         val targets = livenessTargets(catalog)
         val begun = watch.generation
         // The server the core uses: a provider group's core may use another than the selected one.
-        val server = engine.activeNode ?: catalog.selected
+        val server = engine.coreServer(catalog)
         val keys = catalog.nodeOrNull(server)?.let { Catalog.probeKeys(it) }.orEmpty()
-        val ok = spacedProbeAttempt(targets, keys, probeStarts, { android.os.SystemClock.elapsedRealtime() }, checkActive = { check(generation) }) { target ->
-            engine.probe(catalog, server, target.copy().put("protocol", "activeProxy").put("method", "GET").put("timeout", 5))
-        }.value != null
+        var reused = nativeRead
+        val attempt = spacedProbeAttempt(targets, keys, probeStarts, { android.os.SystemClock.elapsedRealtime() }, checkActive = { check(generation) }) { target ->
+            val useBefore = reused; reused = false
+            engine.probe(catalog, server, target.copy().put("protocol", "activeProxy").put("method", "GET").put("timeout", 5),
+                hasNative = useBefore, nativeBefore = nativeState)
+        }
         check(generation)
         followPath()
-        if (!livenessCheck.counts(begun)) return true
+        if (!countsLivenessAttempt(livenessCheck, begun, attempt)) return true
         // A group's core that moved meanwhile: the check was of the server it left, which the next tick forgets.
         if (engine.providerSelector && coreRead()?.active.let { it != null && it != coreActive?.second }) return true
         // The restart goes with the path it was decided on, and a newer one drops it before the core stops.
-        if (checked(ok) && !engine.providerSelector && automation.online && connectionWanted() && !catalog.data.mapObject("automation").optBoolean("enabled")) restartInTunnel(generation, PathDecision(watch, begun))
+        if (checked(attempt.value != null) && !engine.providerSelector && automation.online && connectionWanted() && !catalog.data.mapObject("automation").optBoolean("enabled")) restartInTunnel(generation, PathDecision(watch, begun))
         return true
     }
+    /** A check that cannot identify the revision of the server the core uses ([Engine.coreServer]: the selected one, or a
+     *  provider group's active member) neither runs nor falls due in [tickWait]. */
+    private fun attributable(nativeRead: Boolean = false, nativeState: CoreState? = null) = engine.coreServer(catalog).let { server ->
+        canCheckSelected(engine.uncheckable(catalog, server), engine.requiresNativeIdentity(catalog), nativeRead, server, nativeState) }
     /** Shows a check of the connected server and says whether its core should restart; the traffic baseline starts after the check's own requests. */
     private fun checked(ok: Boolean): Boolean {
         if (!engine.running || mutable.value.connection != "connected") return false
         livenessUplink = uplink()
-        val dead = livenessCheck.checked(catalog.selected + ":" + catalog.nodeOrNull(catalog.selected)?.string("configurationRevision", catalog.selected), ok, Automation.clock())
+        val dead = livenessCheck.checked(runningServer(), ok, Automation.clock())
         mutable.update { it.copy(liveness = if (ok) "ok" else "noTraffic", noTrafficSince = if (ok) null else it.noTrafficSince ?: System.currentTimeMillis()) }
         if (!ok) transfer.noTraffic()
         publish()
         return dead
     }
     /** The server a provider group's core used at the last tick ([forgetChecks] when it moves). */
-    private var coreActive: Triple<Map<String, String>, String, Long>? = null
+    private var coreActive: Triple<Map<String, String>, String, Int?>? = null
     /** The core's last ask to look up its missing servers' names again, and whether a restore runs ([Engine.restore]). */
     private var coreResolve: Pair<String, Long>? = null
     private val restoring = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -760,7 +826,7 @@ class Repository(private val app: ElarniApplication) {
         publish()
     }
     /** The server the running core uses and its revision: a restart for a stall counts per server. */
-    private fun runningServer() = (engine.activeNode ?: catalog.selected).let { id -> id + ":" + catalog.nodeOrNull(id)?.string("configurationRevision", id) }
+    private fun runningServer() = runningServer(catalog, engine.carriedRevisions, engine.coreServer(catalog))
     /** The running provider group's core as it reports itself now; null without one. */
     private fun coreRead() = engine.coreNodes?.takeIf { engine.providerSelector }?.let { runCatching { Automation.coreState(Native.call("readFailover"), it) }.getOrNull() }
     /** Records the verdict of the running core's transfer check that ended since the last tick and shows a confirmed stall,
@@ -768,8 +834,11 @@ class Repository(private val app: ElarniApplication) {
      *  about 20 s, so it runs on its own coroutine, one at a time, and the tick never waits for it. A check carries the path
      *  generation it began at, and one that ended on an older path than the one published now is dropped before it is
      *  recorded: the new path would take the old one's stall. */
-    private fun transferCheck(time: Double, start: Boolean) {
-        transfer.takeVerdict(watch.generation)?.let { verdict ->
+    private var transferNative: CoreState? = null
+    private fun transferCheck(time: Double, start: Boolean, nativeRead: Boolean = false, nativeState: CoreState? = null) {
+        transfer.takeVerdict(watch.generation)?.let { raw ->
+            val started = transferNative.also { transferNative = null }
+            val verdict = attributedTransferVerdict(raw, engine.coreServer(catalog), engine.requiresNativeIdentity(catalog), started, nativeState)
             if (transfer.record(verdict, Automation.clock(), uplink())) automation.healthAt = automation.healthAt?.let { minOf(it, Automation.clock()) }
             if (mutable.value.stalled != transfer.confirmed) { mutable.update { it.copy(stalled = transfer.confirmed) }; publish() }
         }
@@ -777,8 +846,9 @@ class Repository(private val app: ElarniApplication) {
         // Process any published path change first so the new check's generation matches transfer's path.
         followPath()
         val pending = transfer.begin(pathChecks.seen)
+        transferNative = nativeState
         // The engine is read here, under the actor's lock; the check itself calls only the core.
-        val measure = try { engine.runningTransfer() } catch (_: Exception) { pending.finish(TransferCheck.INCONCLUSIVE); return }
+        val measure = try { engine.runningTransfer(catalog, hasNative = nativeRead, nativeBefore = nativeState) } catch (_: Exception) { pending.finish(TransferCheck.INCONCLUSIVE); return }
         scope.launch {
             // A cancelled or failed check says nothing about a freeze; it ends either way, or no other would start.
             var verdict = TransferCheck.INCONCLUSIVE
@@ -1017,7 +1087,6 @@ class Repository(private val app: ElarniApplication) {
         // The running core keeps the servers it was started with, whatever the selection has followed it to: what a start from
         // either catalog would take says nothing of those. A provider group takes new configurations at refresh,
         // including changes to members that did not have an address at startup.
-        fun revision(catalog: Catalog, id: String) = catalog.nodeOrNull(id)?.string("configurationRevision", id)
         fun coreLeft() = engine.coreNodes?.values?.let { running ->
             candidate.coreServersChanged(running) { (!refresh || engine.providerSelector) && revision(before, it) != revision(candidate, it) } } == true
         // The core holds each of its servers as the tunnel its own start compiled: its routing profile and IP preference too.
@@ -1064,6 +1133,10 @@ class Repository(private val app: ElarniApplication) {
             }
             mutable.update { value -> value.copy(pings = value.pings.filter { (id, result) -> current(id, result) }, exits = value.exits.filter { (id, result) -> current(id, result) }) }
             if (runtimeChanged) state(if (engine.running) "connected" else "disconnected")
+            else if (retainedSelectionChanged(wasRunning, before, candidate)) {
+                resetRetainedChecks(pathChecks, automation, Automation.clock(), runningServer())
+                mutable.update { it.copy(liveness = null, noTrafficSince = null, stalled = false) }
+            }
             // Removing the selected server stopped the engine; end automation intent and its service only after persist succeeds.
             if (runtimeChanged && candidate.selected.isEmpty()) { automation.stop(); wakeResuming = false; engine.service?.finish() }
             if (release) {
@@ -1249,9 +1322,10 @@ class Repository(private val app: ElarniApplication) {
                         completed.submit(java.util.concurrent.Callable {
                             check(generation)
                             val result = try { engine.probe(catalog, nodeID, options, epoch) }
-                                catch (error: Exception) { obj("nodeId" to nodeID, "status" to "failed", "error" to code(error), "timestamp" to now())
-                                    .apply { (error as? AppFailure)?.apps?.takeIf { it.isNotEmpty() }?.let { put("apps", JSONArray(it)) } } }
-                            result.put("protocol", options.string("protocol", "proxy")).put("configurationRevision", catalog.node(nodeID).string("configurationRevision", nodeID))
+                                catch (error: Exception) { pingFailure(nodeID, error, now()) }
+                            // The revision the check measured: through the running core, the one it started with ([Engine.checkedRevision]).
+                            result.put("protocol", options.string("protocol", "proxy"))
+                                .put("configurationRevision", engine.checkedRevision(catalog, nodeID, options.string("protocol", "proxy")) ?: throw AppFailure("not_found"))
                         })
                         return true
                     }
@@ -1581,6 +1655,7 @@ class Repository(private val app: ElarniApplication) {
     /** Reads the network path now, under the lock: for a network callback, and for a catalog that opened later, whose
      *  automation knows no network yet. */
     private fun observeNetwork() {
+        val observed = watch.generation
         // Callbacks can wait behind a connection transaction and arrive out
         // of order. Read the current physical path under the same owner;
         // an old snapshot must not restart a newly connected tunnel.
@@ -1614,12 +1689,23 @@ class Repository(private val app: ElarniApplication) {
         // An open approval does not hold this back; it gates only its own candidate.
         val used = engine.network
         if (engine.running && used != null && used !in networks && physical != null && connectionWanted()) checkMove(physical)
+        else if (used != null) relink(used, physical, networks, observed)
         publish()
         // The new path is checked, and a start that waited for the network tried, now and not at the end of a long wait.
         wake()
     }
     /** Counts the network path's changes ([observeNetwork]); a move check carries the one it began on. */
     private var pathGeneration = 0L
+    /** Tracks the last XDNS resolver link check while the start network stays listed ([ResolverRelink]). */
+    private val resolverRelink = ResolverRelink<android.net.Network>()
+    /** While [used] stays listed, judges XDNS resolvers on [selected]'s link (new sockets follow the default), without
+     *  lookups and preserving generation protection and ordinary endpoint policy. */
+    private fun relink(used: android.net.Network, selected: android.net.Network?, networks: List<android.net.Network>, observed: Long) {
+        if (!engine.running || moveCheck != null || !connectionWanted()) return
+        val table = engine.endpoints ?: return
+        if (resolverRelink.reason(table, used, selected, networks, observed, watch.generation) { runCatching { engine.link(it) }.getOrNull() } != null)
+            restart(epoch.get(), PathDecision(watch, observed))
+    }
     /** The move check in flight ([checkMove]), until it decides, a newer one replaces it or another network is selected. */
     private var moveCheck: MoveCheck<android.net.Network>? = null
     /** Whether [check] is still the running core's: the same core runs, on the network the check followed, and is wanted. */
@@ -1685,8 +1771,9 @@ class Repository(private val app: ElarniApplication) {
                         if (lookups.complete) moveCheck = null
                     }
                     publish()
-                    // Only answers that wait for their route left: the changes of the link bring them ([moved]).
-                    moveCheck === check && lookups.pending.isNotEmpty()
+                    // Only answers that wait for their route left: the changes of the link bring them ([moved]). A link Android
+                    // did not have yet is read again ([MoveLookups.again]): its first reading changes no path.
+                    moveCheck === check && lookups.again
                 }
                 if (!again) return@launch
             }
@@ -1909,6 +1996,9 @@ class Repository(private val app: ElarniApplication) {
             // The core leaves a server that stops answering by itself while it has one to move to. Then it runs its own
             // transfer checks of the server in use, and this app's would only repeat them.
             var coreSelects = false
+            var nativeRead = false
+            var nativeState: CoreState? = null
+            var sampledCore: EndpointTable? = null
             if (engine.running) {
                 if (!Native.call("getXrayState").optBoolean("running")) {
                     // Without recovery, a core that stopped by itself starts again at once inside its interface, so nothing
@@ -1926,7 +2016,10 @@ class Repository(private val app: ElarniApplication) {
                 // and the core is still read until it selects one again.
                 val group = engine.providerSelector
                 if (engine.running && (mutable.value.connection == "connected" || group && mutable.value.connection == "failed")) engine.coreNodes?.let { nodes ->
-                    val core = runCatching { Automation.coreState(Native.call("readFailover"), nodes) }.getOrNull() ?: return@let
+                    nativeRead = true
+                    sampledCore = engine.endpoints
+                    val core = engine.readNativeState(nodes) ?: return@let
+                    nativeState = core
                     coreSelects = core.selects || group
                     // A provider's reserve group keeps its automatic entry selected: the core owns the choice among the group,
                     // and this app shows the server it uses and forgets what it checked through it of the one it left.
@@ -1963,10 +2056,13 @@ class Repository(private val app: ElarniApplication) {
                 }
                 // With failover on, its health check stands in for liveness after the first check: one probe a tick, none offline.
                 if (!probed && engine.running && mutable.value.connection == "connected" && automation.online && (livenessCheck.at == null || !config.optBoolean("enabled")))
-                    probed = liveness(catalog, generation)
+                    probed = liveness(catalog, generation, nativeRead, nativeState)
                 // About 100 KB, so none starts in a tick that probed.
-                if (engine.running && mutable.value.connection == "connected" && TransferCheck.targets.length() > 0)
-                    transferCheck(time, start = !probed && automation.online && !coreSelects)
+                if (engine.running && mutable.value.connection == "connected" && TransferCheck.targets.length() > 0) {
+                    val freshNative = nativeRead && engine.endpoints === sampledCore
+                    transferCheck(time, start = !probed && automation.online && !coreSelects && attributable(freshNative, nativeState),
+                        nativeRead = freshNative, nativeState = nativeState)
+                }
             }
             val recovery = wantsRecovery()
             if (shouldTickRecovery(automation.intent, automation.sleeping, recovery, mutable.value.connection, wakeResuming)) {
@@ -1974,7 +2070,9 @@ class Repository(private val app: ElarniApplication) {
                 val targets = config.objects("targets")
                 var healthy = engine.running
                 var triggerRecovery = false
-                if (config.optBoolean("enabled") && engine.running && automation.online && !probed &&
+                val healthNative = nativeRead && engine.endpoints === sampledCore
+                // A server no check can verify is neither healthy nor failed by a check ([liveness]).
+                if (config.optBoolean("enabled") && engine.running && automation.online && !probed && attributable(healthNative, nativeState) &&
                     automation.healthDue(time, mutable.value.liveness == "ok") { uplinkGrew() }) run health@{
                     val tickEpoch = automation.epoch
                     var switchesInEvent = 0
@@ -1990,14 +2088,18 @@ class Repository(private val app: ElarniApplication) {
                     // As on desktop and macOS, one passing target keeps the server; route through probeStarts so an
                     // immediately following round probe waits out the 500 ms gap on the selected server's lanes.
                     val selectedKeys = catalog.nodeOrNull(catalog.selected)?.let { Catalog.probeKeys(it) }.orEmpty()
-                    healthy = !stalled && spacedProbeAttempt(targets, selectedKeys, probeStarts, { android.os.SystemClock.elapsedRealtime() }, checkActive = { check(generation) }) { target ->
-                        engine.probe(catalog, catalog.selected, target.copy().put("protocol", "activeProxy").put("method", "GET").put("timeout", 5))
-                    }.value != null
+                    var reused = healthNative
+                    val attempt = if (stalled) null else spacedProbeAttempt(targets, selectedKeys, probeStarts, { android.os.SystemClock.elapsedRealtime() }, checkActive = { check(generation) }) { target ->
+                        val useBefore = reused; reused = false
+                        engine.probe(catalog, catalog.selected, target.copy().put("protocol", "activeProxy").put("method", "GET").put("timeout", 5),
+                            hasNative = useBefore, nativeBefore = nativeState)
+                    }
+                    healthy = !stalled && attempt?.value != null
                     check(generation)
                     // The core's sockets moved to another path meanwhile: this check of the old one counts for nothing, and the
                     // next tick checks the new one.
                     followPath()
-                    if (!livenessCheck.counts(begun)) { healthy = engine.running; automation.healthAt = time; return@health }
+                    if (!countsHealthAttempt(livenessCheck, begun, stalled, attempt)) { healthy = engine.running; automation.healthAt = time; return@health }
                     // A switch this check leads to goes with its path through the candidate round, which can take 60 s.
                     val decision = PathDecision(watch, begun)
                     if (!stalled) checked(healthy)
@@ -2029,6 +2131,8 @@ class Repository(private val app: ElarniApplication) {
                             }
                             // One the deadline left unmeasured is no failure: the next round starts with it.
                             if (attempt.cut && attempt.value == null) { unmeasured = unmeasured ?: id; continue }
+                            // Nor is one no check can attribute (an XDNS server): it is no candidate either.
+                            if (attempt.refused) continue
                             val score = attempt.value
                             automation.observe(id, score != null, id in russian)
                             if (score == null) automation.cooldown[id] = time + 60 else scores[id] = score
@@ -2115,7 +2219,7 @@ class Repository(private val app: ElarniApplication) {
                 automation.whitelist != mutable.value.whitelistMode) {
                 catalog.data.put("automationEpisode", episode); edits++; publish()
             }
-            tickPause = tickWait(coreSelects, time)
+            tickPause = tickWait(coreSelects, time, nativeRead && engine.endpoints === sampledCore, nativeState)
         } catch (error: Exception) {
             currentCoroutineContext().ensureActive()
             if (code(error) != "cancelled") report(error)

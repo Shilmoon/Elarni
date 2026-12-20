@@ -1096,6 +1096,13 @@ class AutomationTest {
         val plan = plan(prepared("f-1"))!!
         // The third backup is the second the compiler kept; the first has no address, and nothing is the tenth.
         assertEquals(mapOf("proxy" to "own", "f-2" to "z"), plan.nodes)
+        val servers = listOf("own", "x", "y", "z").map { obj("id" to it, "configurationRevision" to "$it-1") }
+        val catalog = Catalog(obj("selectedNodeId" to "own", "subscriptions" to JSONArray(listOf(
+            obj("id" to "s", "nodes" to JSONArray(servers))))))
+        assertEquals("Neither closed x nor omitted y was started", mapOf("own" to "own-1", "z" to "z-1"),
+            Engine.carriedRevisions(catalog, plan))
+        assertEquals("Without a selector only the selected server was started", mapOf("own" to "own-1"),
+            Engine.carriedRevisions(catalog, plan(prepared("f-1", "f-2"))))
         assertEquals(listOf("proxy", "f-2"), plan.nodes.keys.toList())
         assertEquals("""{"balancer":"elarni-failover","members":["proxy","f-2"],"targets":[{"url":"https://one.example/"}],"transfers":[{"url":"https://big.example/file"}]}""",
             Catalog.canonical(plan.spec))
@@ -1182,12 +1189,19 @@ class AutomationTest {
 
     @Test fun theSelectionFollowsTheServerTheCoreUses() {
         val nodes = mapOf("proxy" to "own", "f-2" to "z")
-        fun reply(active: String, exhausted: Boolean = false, running: Boolean = true) =
-            obj("running" to running, "status" to obj("seq" to 4, "active" to active, "switches" to 1, "exhausted" to exhausted))
+        fun reply(active: String, exhausted: Boolean = false, running: Boolean = true, switches: Any? = 1) =
+            obj("running" to running, "status" to obj("seq" to 4, "active" to active, "exhausted" to exhausted).apply {
+                if (switches != null) put("switches", switches)
+            })
         assertEquals(CoreState("z", selects = true, switches = 1), Automation.coreState(reply("f-2"), nodes))
         assertEquals(CoreState("own", selects = true, switches = 1), Automation.coreState(reply("proxy"), nodes))
+        assertEquals(CoreState("own", selects = true, switches = 0), Automation.coreState(reply("proxy", switches = 0), nodes))
         // With no server left that answers the core stays where it is, and recovery is this app's again.
         assertEquals(CoreState("z", selects = false, switches = 1), Automation.coreState(reply("f-2", exhausted = true), nodes))
+        assertEquals(CoreState("z", selects = false, switches = 3), Automation.coreState(reply("f-2", exhausted = true, switches = 3), nodes))
+        assertEquals(CoreState("own", selects = true, switches = null), Automation.coreState(reply("proxy", switches = null), nodes))
+        assertEquals(CoreState("own", selects = true, switches = null), Automation.coreState(reply("proxy", switches = -1), nodes))
+        assertEquals(CoreState("own", selects = true, switches = null), Automation.coreState(reply("proxy", switches = "1"), nodes))
         assertNull("Another tunnel's outbound", Automation.coreState(reply("f-9"), nodes))
         assertNull(Automation.coreState(reply("f-2", running = false), nodes))
         assertNull(Automation.coreState(obj("running" to true), nodes))
