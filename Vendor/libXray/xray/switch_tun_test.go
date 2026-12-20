@@ -23,7 +23,7 @@ import (
 // network namespace of its own, as a container is, on Windows an elevated process with wintun.dll beside it.
 func TestSwitchKeepsTheTun(t *testing.T) {
 	if !mayMakeTun() {
-		t.Skip("making a tun needs root, or on Windows an elevated process with wintun.dll beside it")
+		t.Skip("making a tun needs root and /dev/net/tun, or on Windows an elevated process with wintun.dll beside it")
 	}
 	taken, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
