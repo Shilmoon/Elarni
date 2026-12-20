@@ -1125,6 +1125,56 @@ fn a_selected_anchor_follows_the_new_anchor() {
     assert_eq!(reply["selection"]["candidates"][0], json!({"position": 2}));
 }
 
+/// The provider's automatic entry carries no selection across XDNS: an XDNS server it had chosen
+/// stays selected while it stays, and removed, or with its config lost, goes to no server the
+/// recovery list does not name, whatever the new entry is.
+#[test]
+fn a_provider_anchor_does_not_carry_a_selection_across_xdns() {
+    let plain = |host: &str| json!({"outbounds": [{"protocol": "trojan", "settings": {"servers": [{"address": host, "port": 443, "password": "p"}]}}]});
+    let selection = |previous: Value, imported: Value, reserve: Value| {
+        let (status, reply) = call(
+            "subscriptionMerge",
+            json!({"previous": previous, "imported": imported, "now": 1.0, "selected": "x",
+                "previousAnchor": "x", "reserve": reserve, "automation": {"enabled": false}}),
+        );
+        assert_eq!(status, ELARNI_STATUS_OK, "{reply}");
+        assert!(reply.get("reserve").is_some(), "{reply}");
+        reply["selection"].clone()
+    };
+    let others = [
+        stored("a", "A", plain("a.example")),
+        stored("r", "R", plain("r.example")),
+    ];
+    let stays = json!([
+        fetched("DNS", xdns()),
+        fetched("A", plain("a.example")),
+        fetched("R", plain("r.example"))
+    ]);
+    let gone = json!([
+        fetched("A", plain("a.example")),
+        fetched("R", plain("r.example"))
+    ]);
+    assert_eq!(
+        selection(
+            json!([stored("x", "DNS", xdns()), others[0], others[1]]),
+            stays,
+            json!({"primary": [1], "reserve": [2]})
+        )["action"],
+        "keep"
+    );
+    let none = json!({"action": "replace", "candidates": []});
+    for x in [stored("x", "DNS", xdns()), lost_xdns("x", "DNS")] {
+        assert_eq!(
+            selection(
+                json!([x, others[0], others[1]]),
+                gone.clone(),
+                json!({"primary": [0], "reserve": [1]})
+            ),
+            none
+        );
+    }
+}
+
 /// A member whose own profile cannot stand in a failover group (its rules choose among its
 /// servers, or it dials through another outbound) refuses the policy before any selection
 /// follows it; the servers stay, and a selected old anchor stays selected.

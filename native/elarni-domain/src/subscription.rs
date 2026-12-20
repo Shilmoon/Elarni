@@ -795,7 +795,7 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
         .as_ref()
         .and_then(|group| group.primary.first().copied())
     {
-        follow_anchor(&request, &nodes, anchor, &mut selection);
+        follow_anchor(&request, &nodes, (&xdns, &old_xdns), anchor, &mut selection);
     }
     Ok(MergeReply {
         nodes,
@@ -846,14 +846,17 @@ fn reserve_group(
 /// the first listed server is metered. A selection on the last policy's automatic entry
 /// follows the entry this feed names, unless the user's own recovery list decides. A removed
 /// entry hands over to the new one first; one that stays a server is no longer selected, so that
-/// it does not become a manual, maybe metered, connection.
+/// it does not become a manual, maybe metered, connection. The entry carries no selection across
+/// XDNS (`xdns` of the kept servers, `old_xdns` of the previous ones): a selected XDNS server, or
+/// an XDNS anchor, leaves the selection as [`select_after_merge`] decided it.
 fn follow_anchor(
     request: &MergeRequest,
     nodes: &[MergedNode],
+    (xdns, old_xdns): (&[bool], &[bool]),
     anchor: usize,
     selection: &mut Selection,
 ) {
-    if request.automation.enabled {
+    if request.automation.enabled || xdns[anchor] {
         return;
     }
     let first = Candidate::Here { position: anchor };
@@ -867,7 +870,14 @@ fn follow_anchor(
     ) else {
         return;
     };
-    if selected != previous || nodes[anchor].previous_id.as_deref() == Some(selected) {
+    if selected != previous
+        || nodes[anchor].previous_id.as_deref() == Some(selected)
+        || request
+            .previous
+            .iter()
+            .position(|node| node.id == selected)
+            .is_some_and(|index| old_xdns[index])
+    {
         return;
     }
     if selection.action == "replace" {
