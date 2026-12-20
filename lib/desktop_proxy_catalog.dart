@@ -334,10 +334,14 @@ extension _ProxyCatalog on DesktopProxy {
     } finally {
       await beside;
     }
-    // A switch takes only a server whose own names have an address.
+    // A switch takes only a server whose own names have an address; one only
+    // per-app routing uses is closed, as at a start.
     if (live &&
         physical.any(
-          (e) => backup(e) == null && unavailable.contains(e['addressPath']),
+          (e) =>
+              backup(e) == null &&
+              unavailable.contains(e['addressPath']) &&
+              !perAppOnlyEndpoint(config, [e['addressPath']! as String]),
         ))
       throw desktopError('connection_failed');
     // A provider group whose member cannot have an address is no group: its
@@ -851,7 +855,7 @@ extension _ProxyCatalog on DesktopProxy {
               candidate,
               generation,
               first: attempt == 0,
-              automationEpoch: runtimeChanged ? null : automationEpoch,
+              automationEpoch: automationEpoch,
               changed: () => runtimeChanged = true,
             )) {
               await verifyRuntime?.call(candidate);
@@ -953,6 +957,14 @@ extension _ProxyCatalog on DesktopProxy {
           if (runtimeChanged && !back) await _stopProcess(hold: true);
           await _save({'version': 1, 'committed': before.data});
         } on Object {
+          // The old server runs again, but not as saved.
+          if (back) {
+            try {
+              await _stopProcess(hold: true);
+            } on Object {
+              // 'failed' below already reports the runtime as unusable.
+            }
+          }
           _storageLost = true;
           _state = 'failed';
           throw desktopError('rollback_failed');

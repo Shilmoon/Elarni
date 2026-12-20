@@ -509,7 +509,7 @@ extension _ProxyProbes on DesktopProxy {
     final raw = address.rawAddress;
     return address.type == InternetAddressType.IPv4
         ? raw[0] == 198 && raw[1] & 0xfe == 18
-        : raw[0] == 0xfc && raw[1] & 0xc0 == 0;
+        : raw[0] == 0xfc && raw[1] == 0 && raw[2] & 0xc0 == 0;
   }
 
   // Of [addresses], those of the families [endpoint]'s server takes, in its

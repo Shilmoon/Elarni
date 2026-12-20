@@ -701,7 +701,7 @@ extension _ProxyRuntime on DesktopProxy {
     CatalogMap bare(CatalogMap payload) =>
         {...payload}..remove('configJSON')..remove('failover');
     bool defaultPools(String config) {
-      final pools = catalogMap(jsonDecode(config))['fakedns'];
+      final pools = catalogMap(jsonDecode(config))['fakeDns'];
       return (pools is Map ? [pools] : pools as List? ?? const []).every(
         (pool) =>
             pool is Map &&
