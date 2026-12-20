@@ -801,6 +801,41 @@ func TestPreStartGuardOrderingAndFailureLifecycle(t *testing.T) {
 	})
 }
 
+// testXDNSConfig is testVPNConfig's tunnel with an XDNS carrier: a profile the provider grammar
+// accepts, which the app does not admit yet.
+const testXDNSConfig = `{"inbounds":[{"protocol":"tun","settings":{}},{"protocol":"socks","listen":"127.0.0.1","port":10890}],` +
+	`"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"192.0.2.10","port":53,"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]},` +
+	`"streamSettings":{"network":"kcp","security":"tls","tlsSettings":{"serverName":"vpn.example.com"},"kcpSettings":{"mtu":1350,"tti":200},` +
+	`"finalmask":{"udp":[{"type":"xdns","settings":{"domains":[{"names":["t.example.com"],"types":[16],"edns0":1232}],` +
+	`"resolvers":[{"addrs":["udp://192.0.2.53:53","udp://[2001:db8::53]:53"]}]}}]}}},{"protocol":"freedom","tag":"direct"}]}`
+
+// The broker refuses an XDNS tunnel before it asks for consent, and a running child refuses a
+// reload into one and keeps the tunnel it runs: a request forged past the broker meets the same
+// check in the elevated child, which a start runs before it claims the guard.
+func TestVPNBrokerAndChildRefuseAnXDNSTunnel(t *testing.T) {
+	// The control: only the mask makes the request invalid.
+	withoutMask := strings.Replace(testXDNSConfig, `,"finalmask":{"udp":[{"type":"xdns","settings":{"domains":[{"names":["t.example.com"],"types":[16],"edns0":1232}],"resolvers":[{"addrs":["udp://192.0.2.53:53","udp://[2001:db8::53]:53"]}]}}]}`, "", 1)
+	if withoutMask == testXDNSConfig {
+		t.Fatal("the test config has no mask to take out")
+	}
+	control, _ := json.Marshal(map[string]any{"configJSON": withoutMask})
+	if _, err := readVPNRequest(control); err != nil {
+		t.Fatalf("the request without the mask: %v", err)
+	}
+	payload, _ := json.Marshal(map[string]any{"configJSON": testXDNSConfig})
+	if _, err := readVPNRequest(payload); err == nil || err.Error() != "invalid_vpn_config" {
+		t.Errorf("the broker read an XDNS request with %v, want invalid_vpn_config", err)
+	}
+	running := vpnCommand{vpnHandshake: vpnHandshake{Version: 1, Config: testVPNConfig}}
+	err := reloadVPNTunnel(&running, vpnCommand{vpnHandshake: vpnHandshake{Version: 1, Action: "reload", Config: testXDNSConfig}}, "elarni-test")
+	if err == nil || err.Error() != "invalid_vpn_config" || errors.Is(err, xray.ErrRestartNeeded) {
+		t.Errorf("a reload into an XDNS tunnel: %v, want invalid_vpn_config", err)
+	}
+	if running.Config != testVPNConfig {
+		t.Error("the refused reload replaced the running tunnel's configuration")
+	}
+}
+
 func TestWindowsFramingErrorMappingAndReloadStream(t *testing.T) {
 	for _, raw := range []string{`{"ready":true,"extra":true}`, `{"ready":true} {"ready":false}`} {
 		var buf bytes.Buffer

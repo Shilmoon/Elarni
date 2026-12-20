@@ -119,3 +119,41 @@ func TestDNSGuardLetsAnotherVPNsResolverThrough(t *testing.T) {
 		}
 	}
 }
+
+// XDNS sends its tunnel as DNS questions from the helper to the provider's resolvers on UDP
+// port 53, off the tunnel. The helper's own port 53 permit carries them in both families,
+// also when a protected route covers the resolver; the guard has no filter for a resolver, so
+// no other program reaches one off the tunnel, and a resolver IP gets no permit of its own.
+func TestDNSGuardCarriesXDNSQueriesOnlyForTheHelper(t *testing.T) {
+	const helper, app = 1, 3
+	resolvers := []string{"198.51.100.53:53", "[2001:db8::53]:53"}
+	protected := []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("2001:db8::/32")}
+	for _, routes := range [][]netip.Prefix{nil, protected} {
+		filters := guardFilters(1, 0, routes)
+		for _, filter := range filters {
+			if filter.permit && filter.remote.IsValid() && filter.remote != loopbackDNS[0] && filter.remote != loopbackDNS[1] {
+				t.Errorf("a permit names remote addresses beyond loopback: %+v", filter)
+			}
+		}
+		for _, resolver := range resolvers {
+			remote := netip.MustParseAddrPort(resolver)
+			for _, test := range []struct {
+				name     string
+				program  int
+				onTunnel bool
+				permit   bool
+				matched  bool
+			}{
+				{"the helper's question off the tunnel", helper, false, true, true},
+				{"an app's question off the tunnel", app, false, false, true},
+				{"an app's question through the tunnel", app, true, false, false},
+			} {
+				permit, matched := guardDecision(filters, test.program, 17, remote, test.onTunnel, 0)
+				if permit != test.permit || matched != test.matched {
+					t.Errorf("%s to %s (protected routes %v): permit %v, matched %v; want %v, %v",
+						test.name, resolver, routes, permit, matched, test.permit, test.matched)
+				}
+			}
+		}
+	}
+}
