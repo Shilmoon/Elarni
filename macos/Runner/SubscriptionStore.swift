@@ -872,8 +872,7 @@ final class SubscriptionStore {
         if removed {
           // A plan that cannot be made hands over to nothing; the published catalog stays.
           merge.selection = (try? replacementSelection(old: oldRecord, candidate: record, selectionAtMerge: merge.selected,
-            currentSelected: previous?.id, removing: previous, mergeDecision: merge.selection))
-            ?? RefreshSelection(action: .replace, candidates: [])
+            currentSelected: previous?.id, removing: previous)) ?? RefreshSelection(action: .replace, candidates: [])
         } else if merge.selection?.action == .replace {
           merge.selection = RefreshSelection(action: .keep, candidates: [])
         }
@@ -1533,12 +1532,12 @@ final class SubscriptionStore {
   /// published node IDs and recovery as it is at publication: Rust `catalogMutation` (`refreshPlan`) orders it, recovery's
   /// list first, then this subscription's servers. Of those, this subscription's own stay only when they do not send
   /// through XDNS, and only when the `removed` selection does not either (the shared merge's XDNS rule). A server whose
-  /// transport cannot be read counts as one that does: the user chose no such handover. Without recovery, the first
-  /// server of the merge's own handover (`mergeDecision`; the provider's new automatic entry) leads when it is still there.
+  /// transport cannot be read counts as one that does: the user chose no such handover. Without recovery at publication,
+  /// a removed automatic entry of a whole reserve group hands over to the published policy's new one first when it is
+  /// among them (Rust `follow_anchor`).
   private func replacementSelection(old: SubscriptionRecord, candidate record: SubscriptionRecord,
                                     selectionAtMerge: String?, currentSelected: String?,
-                                    removing removed: SubscriptionNode?,
-                                    mergeDecision: RefreshSelection?) throws -> RefreshSelection {
+                                    removing removed: SubscriptionNode?) throws -> RefreshSelection {
     let recovery = recovery()
     let elsewhere = Set(catalog.subscriptions.filter { $0.id != record.id }
       .flatMap { $0.nodes.filter { $0.format != "telegram" }.map(\.id) })
@@ -1602,8 +1601,10 @@ final class SubscriptionStore {
     var candidates = planned.filter { id in
       fromRecovery.contains(id) || (ownHandover && here[id].map { sendsThroughXDNS($0) == false } == true)
     }
-    if !recovery.enabled, mergeDecision?.action == .replace, let first = mergeDecision?.candidates.first,
-       let index = candidates.firstIndex(of: first) {
+    let shown = Set(old.nodes.filter { $0.format == "xrayProfile" }.map(\.id))
+    if !recovery.enabled, let policy = old.reserve, let removed, policy.primary.first == removed.id,
+       (policy.primary + policy.reserve).allSatisfy(shown.contains),
+       let anchor = record.reserve?.primary.first, let index = candidates.firstIndex(of: anchor) {
       candidates.insert(candidates.remove(at: index), at: 0)
     }
     return RefreshSelection(action: .replace, candidates: candidates)

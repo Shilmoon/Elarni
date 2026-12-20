@@ -2591,7 +2591,8 @@ struct SubscriptionChecks {
       "finalmask":{"udp":[{"type":"xdns","settings":{"domains":[{"names":["t.example.com"],"types":[16],"edns0":1232}],
       "resolvers":[{"addrs":["udp://192.0.2.53:53","udp://[2001:db8::53]:53"]}],"extraPoll":0}}]}}}]}
       """#.utf8)
-    for xdns in [false, true] {
+    // Recovery on at the merge puts its list first; turned off before publication, the new automatic entry leads again.
+    for (xdns, recoveryAtMerge) in [(false, false), (true, false), (false, true)] {
       try await mode("reserve_first")
       try await refresh(id)
       let entry = server("Auto"), newEntry = server("NL"), metered = server("Mobile")
@@ -2600,18 +2601,23 @@ struct SubscriptionChecks {
       let nlKey = "true:\(try store.outboundRef(nodeID: newEntry))"
       let plain = secrets.values[nlKey]
       if xdns { beforePublication = { secrets.values[nlKey] = xdnsProfile } }
+      if recoveryAtMerge {
+        store.recovery = { (true, [entry, metered]) }
+        beforePublication = { [weak store] in store?.recovery = { (false, []) } }
+      }
       try await mode("reserve_removed")
       try await refresh(id)
       try expect(server("NL") == newEntry && server("Mobile") == metered && "true:\(try store.outboundRef(nodeID: newEntry))" == nlKey,
         "the reserve_removed refresh did not keep NL, Mobile and NL's stored item")
       let expected = xdns ? [metered] : [newEntry, metered]
       try expect(store.selectedNodeID() == nil && handovers.last == expected,
-        "a removed automatic entry (NL XDNS: \(xdns)) handed over to \(handovers.last ?? []), not \(expected)")
+        "a removed automatic entry (NL XDNS: \(xdns), recovery at merge: \(recoveryAtMerge)) handed over to "
+          + "\(handovers.last ?? []), not \(expected)")
       secrets.values[nlKey] = plain
     }
     try await mode("baseline")
     print("PASS a provider's reserve policy is kept by server, its selected entry follows a new one, and hiding ends it")
-    print("PASS without recovery a removed automatic entry hands over to the provider's new one first, never to XDNS unlisted")
+    print("PASS without recovery at publication a removed automatic entry hands over to the provider's new one first, never to XDNS unlisted")
     return 2
   }
 
