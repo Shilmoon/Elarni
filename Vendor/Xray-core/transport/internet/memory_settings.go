@@ -64,7 +64,8 @@ func ToMemoryStreamConfig(s *StreamConfig) (*MemoryStreamConfig, error) {
 		}
 		for i := range s.Udpmasks {
 			mask := common.Must2(s.Udpmasks[i].GetInstance()).(finalmask.UDPMask)
-			// Keep state such as the XDNS query budget local to this outbound (Elarni).
+			// Elarni: keep a mask's state, such as the XDNS query budget and the counts of its clients, local
+			// to this config: an outbound handler's own
 			if owned, ok := mask.(interface{ Owned() finalmask.UDPMask }); ok {
 				mask = owned.Owned()
 			}

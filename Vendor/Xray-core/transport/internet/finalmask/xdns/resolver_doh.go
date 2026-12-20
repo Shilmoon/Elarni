@@ -16,6 +16,7 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/probe"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/finalmask"
 	"github.com/xtls/xray-core/transport/internet/hysteria/congestion"
@@ -206,7 +207,9 @@ func (r *DOHResolver) do(p []byte) error {
 	req.Header.Set("User-Agent", "")
 	resp, err := r.client.Do(req)
 	if err != nil {
-		return err
+		// Elarni: by its kind only (probe.Code). Go's HTTP client names the resolver's URL in its errors
+		// and quotes a header it could not read, a Location or a Content-Length; these reach the logs.
+		return errors.New("request ", probe.Code(err))
 	}
 	defer resp.Body.Close()
 	switch resp.StatusCode {
@@ -221,7 +224,11 @@ func (r *DOHResolver) do(p []byte) error {
 			if off == len(p) || err != nil {
 				if err != io.EOF {
 					pool4K.Put(p[:cap(p)])
-					return err
+					if err == nil {
+						return errors.New("answer too large")
+					}
+					// Elarni: as above; a trailer it could not read is quoted too.
+					return errors.New("answer ", probe.Code(err))
 				}
 				break
 			}
@@ -241,7 +248,8 @@ func (r *DOHResolver) do(p []byte) error {
 			}
 		}
 	}
-	return errors.New("code ", resp.StatusCode, " header ", resp.Header)
+	// Elarni: the status only. The headers named the resolver and what it sent back in the logs.
+	return errors.New("code ", resp.StatusCode)
 }
 
 func (r *DOHResolver) worker() {
@@ -263,7 +271,8 @@ func (r *DOHResolver) worker() {
 			continue
 		}
 		if err := r.do(q.p); err != nil {
-			errors.LogErrorInner(context.Background(), err, "do err")
+			// Elarni: without the error, which names the resolver and may hold its headers
+			errors.LogError(context.Background(), "xdns: a query to a resolver failed")
 		}
 	}
 }

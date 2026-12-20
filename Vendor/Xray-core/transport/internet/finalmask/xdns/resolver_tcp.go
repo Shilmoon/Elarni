@@ -199,7 +199,8 @@ func (r *TCPResolver) worker() {
 			continue
 		}
 		if err := r.do(&conn, &buf, q.p); err != nil && !r.closed() {
-			errors.LogErrorInner(context.Background(), err, "do err")
+			// Elarni: without the error, which names the resolver
+			errors.LogError(context.Background(), "xdns: a query to a resolver failed")
 		}
 	}
 }

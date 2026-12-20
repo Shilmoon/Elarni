@@ -28,6 +28,7 @@ import (
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/finalmask"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"google.golang.org/protobuf/proto"
 )
@@ -56,6 +57,17 @@ func getStatCounter(v *core.Instance, tag string) (stats.Counter, stats.Counter)
 
 	return uplinkCounter, downlinkCounter
 }
+
+// logicalError hides the text of an error on a handler whose server is logical (such as a lazy TLS
+// handshake failure naming the requested and certificate hosts), while Unwrap keeps the cause for
+// errors.Is, errors.As and errors.Cause (Elarni).
+type logicalError struct {
+	msg string
+	err error
+}
+
+func (e logicalError) Error() string { return e.msg }
+func (e logicalError) Unwrap() error { return e.err }
 
 // Handler implements outbound.Handler.
 type Handler struct {
@@ -281,9 +293,12 @@ func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 				probe.Emit(ctx, "outbound_mux_done", err, 0)
 			}
 			if err != nil {
-				err := errors.New("failed to process mux outbound traffic").Base(err)
-				session.SubmitOutboundErrorToOriginator(ctx, err)
-				errors.LogInfo(ctx, err.Error())
+				var outErr error = errors.New("failed to process mux outbound traffic").Base(err)
+				if finalmask.LogicalDestination(h.UDPMasks()) {
+					outErr = logicalError{msg: "failed to process mux outbound traffic", err: err}
+				}
+				session.SubmitOutboundErrorToOriginator(ctx, outErr)
+				errors.LogInfo(ctx, outErr.Error())
 				common.Interrupt(link.Writer)
 				common.Interrupt(link.Reader)
 			}
@@ -323,9 +338,12 @@ out:
 	}
 	if err != nil {
 		// Ensure outbound ray is properly closed.
-		err := errors.New("failed to process outbound traffic").Base(err)
-		session.SubmitOutboundErrorToOriginator(ctx, err)
-		errors.LogInfo(ctx, err.Error())
+		var outErr error = errors.New("failed to process outbound traffic").Base(err)
+		if finalmask.LogicalDestination(h.UDPMasks()) {
+			outErr = logicalError{msg: "failed to process outbound traffic", err: err}
+		}
+		session.SubmitOutboundErrorToOriginator(ctx, outErr)
+		errors.LogInfo(ctx, outErr.Error())
 		common.Interrupt(link.Writer)
 	} else {
 		if errC != nil && goerrors.Is(errC, io.ErrClosedPipe) {
@@ -494,6 +512,15 @@ func (h *Handler) Close() error {
 	common.Close(h.proxy)
 	internet.ReleaseTransport(h.streamSettings)
 	return nil
+}
+
+// UDPMasks returns the UDP masks of the handler's stream, which it owns while it lives (Elarni: the runtime
+// metrics read the counts of its XDNS mask there).
+func (h *Handler) UDPMasks() []finalmask.UDPMask {
+	if h.streamSettings == nil || h.streamSettings.FinalMask == nil {
+		return nil
+	}
+	return h.streamSettings.FinalMask.UDPMasks()
 }
 
 // SenderSettings implements outbound.Handler.
