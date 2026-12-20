@@ -1080,6 +1080,7 @@ func TestLinuxSwitchReplyAndTheRequestsDeadline(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			output, frames := io.Pipe()
 			drain, sink := io.Pipe()
+			defer sink.Close()
 			// The worker answers a switch it was asked for: the reply follows the request's command.
 			asked := make(chan struct{})
 			go func() {

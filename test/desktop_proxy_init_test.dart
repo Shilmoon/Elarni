@@ -3020,6 +3020,7 @@ void main() {
         () => group.committed['selectedNodeId'] == 'node-c',
         tries: 1500,
       );
+      expect(group.committed['selectedNodeId'], 'node-c');
       expect(group.switchedTo, ['node-b']);
       expect(group.started, hasLength(2));
       expect(await state(group), 'connected');
@@ -3106,6 +3107,32 @@ void main() {
       // To the old core, "proxy" was node-a.
       expect(group.committed['selectedNodeId'], 'node-b');
       expect((await group.proxy.request('automationStatus'))['core'], isNull);
+    });
+
+    test('the new core\'s first status, right behind the reply, is read with its own servers', () async {
+      // Both cores run a selector: "proxy" is node-a's in the old one and
+      // node-b's in the new one.
+      final group = await connected(third: true, setup: failover(() => false))
+        ..switchEvent = {
+          'event': 'failover',
+          'data': {
+            'seq': 1,
+            'active': 'proxy',
+            'switches': 0,
+            'exhausted': false,
+            'members': [
+              {'tag': 'proxy', 'state': 'active'},
+            ],
+          },
+        };
+      await pick(group, 'node-b');
+      expect(group.switches, hasLength(1));
+      expect(group.stops, isEmpty);
+      await pumpEventQueue();
+      expect(
+        (await group.proxy.request('automationStatus'))['core'],
+        containsPair('activeNodeID', 'node-b'),
+      );
     });
 
     test('a way back whose save fails too stops the server it restored', () async {
