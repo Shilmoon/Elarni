@@ -101,16 +101,28 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         }
         /** An unavailable endpoint closes a per-app server only if preparation left it no alternative. */
         fun perAppOnlyEndpoint(prepared: JSONObject, unavailable: Iterable<String>): Boolean {
-            val outbounds = prepared.optJSONArray("outbounds") ?: return false
             val tags = perAppOnlyOutboundTags(prepared)
             if (tags.isEmpty()) return false
             return unavailable.any { path ->
-                val parts = path.split('/')
-                val index = if (parts.size > 2 && parts[0].isEmpty() && parts[1] == "outbounds") parts[2].toIntOrNull() else null
-                val outbound = index?.let(outbounds::optJSONObject) ?: return@any false
+                val outbound = preparedOutbound(prepared, path) ?: return@any false
                 outbound.opt("protocol") == "blackhole" && (outbound.opt("tag") as? String) in tags
             }
         }
+        /** The outbound of [prepared] an endpoint at [path] ("/outbounds/<index>/…") belongs to: preparation keeps each in its place. */
+        private fun preparedOutbound(prepared: JSONObject, path: String): JSONObject? {
+            val parts = path.split('/')
+            val index = if (parts.size > 2 && parts[0].isEmpty() && parts[1] == "outbounds") parts[2].toIntOrNull() else null
+            return index?.let { prepared.optJSONArray("outbounds")?.optJSONObject(it) }
+        }
+        /** The outbounds of [config] a start lost for good ([Automation.corePlan]'s excluded): a blocked or fixed endpoint
+         *  without an address, or one in [failedMappings], cannot recover through another DNS lookup. An XDNS resolver is one of
+         *  its outbound's alternatives ([leftOut]): that outbound is lost only where [prepared] closed it, with none left. */
+        fun excludedOutbounds(config: JSONObject, prepared: JSONObject, entries: List<Pair<JSONObject, EndpointTable.Entry>>,
+            failedMappings: Set<String>): Set<String> = entries.mapNotNull { (endpoint, entry) ->
+            val lost = entry.selected == null && (entry.fixed || entry.path in failedMappings) &&
+                (!xdnsResolver(endpoint) || preparedOutbound(prepared, entry.path)?.opt("protocol") == "blackhole")
+            if (lost) Automation.endpointOutbound(config, endpoint) else null
+        }.toSet()
         /** The role profileEndpoints gives an XDNS resolver (`native/elarni-domain/src/profile.rs`): an IP literal the provider
          *  wrote, one of its outbound's alternatives. That outbound's own server address is logical and no endpoint. */
         const val XDNS_RESOLVER = "xdnsResolver"
@@ -477,10 +489,6 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             }
             endpoint to EndpointTable.Entry(path, host, selected, preference(reachedSetting), endpoint.string("domainStrategy"), pin, fixed, false, closed, resolver)
         }
-        // A blocked or fixed endpoint cannot recover through another DNS lookup.
-        val excluded = entries.mapNotNull { (endpoint, entry) ->
-            if (entry.selected == null && (entry.fixed || entry.path in failedMappings)) Automation.endpointOutbound(config, endpoint) else null
-        }.toSet()
         val prepared = try {
             Native.domain("prepareConfig", obj("config" to config, "resolved" to resolved, "unavailable" to JSONArray(unavailable),
                 "pin" to pin,
@@ -503,7 +511,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         val core = catalog.coreConfig()
         val reserve = core?.strings("reserveNodeIDs").orEmpty().toSet()
         val selector = Automation.corePlan(prepared, failover, id, backups, core?.objects("targets").orEmpty(), transferTargets(),
-            reserve, core?.strings("nodeIDs").orEmpty().filter { it != id }, excluded)
+            reserve, core?.strings("nodeIDs").orEmpty().filter { it != id }, excludedOutbounds(config, prepared, entries, failedMappings))
         // Only a whole group can start without its entry. Never start a closed balancer without a selector.
         if (selector == null && reserve.isNotEmpty() && failover != null) {
             val entry = failover.objects("members").firstOrNull()?.string("tag")

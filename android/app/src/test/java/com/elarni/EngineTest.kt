@@ -260,6 +260,48 @@ class EngineTest {
         assertEquals(listOf(ordinary), kept(listOf(ordinary), ipv6Only(false)))
     }
 
+    // On IPv4-only Wi-Fi the start left out the IPv6 resolver of the XDNS reserve and counted its whole outbound as lost:
+    // the group was not whole, so the core ran without the reserve and without strict pages. The outbound is lost only
+    // when preparation closed it, with no resolver left.
+    @Test fun aReserveGroupKeepsAnXdnsMemberWithAResolverLeft() {
+        fun ip(text: String) = InetAddress.getByName(text)
+        val ipv4Only = NetworkMove.Link(listOf(ip("10.20.30.40")), listOf(NetworkMove.Route(ip("0.0.0.0"), 0)), nat64 = false)
+        val noRoute = NetworkMove.Link(listOf(ip("10.20.30.40")), emptyList(), nat64 = false)
+        val tags = listOf("proxy", "f-1", "f-2")
+        val config = obj("outbounds" to JSONArray(tags.map { obj("tag" to it) }))
+        val endpoints = listOf(server("own.example", "/outbounds/0/settings/vnext/0/address"), server("x.example", "/outbounds/1/settings/vnext/0/address"),
+            resolver("192.0.2.53", 0, outbound = 2), resolver("2001:db8::53", 1, outbound = 2))
+        // As the start builds them: an ordinary name resolved, a resolver its link cannot route left out ("noRoute").
+        fun entries(link: NetworkMove.Link) = endpoints.map { endpoint ->
+            val host = endpoint.getString("host"); val xdns = Engine.xdnsResolver(endpoint)
+            val address = if (xdns) ip(host) else ip("203.0.113.7")
+            val out = Engine.leftOut(endpoint, address, link)
+            endpoint to EndpointTable.Entry(endpoint.getString("addressPath"), host, address.takeUnless { out }, "", "AsIs", false,
+                fixed = xdns, written = false, closed = if (out) "noRoute" else null, resolver = if (xdns) address else null)
+        }
+        fun prepared(vararg closed: String) = obj("routing" to obj("balancers" to JSONArray(listOf(obj("tag" to "elarni-failover")))),
+            "outbounds" to JSONArray(tags.map { obj("tag" to it, "protocol" to if (it in closed) "blackhole" else "vless") }))
+        val compiled = obj("balancer" to "elarni-failover", "members" to JSONArray(listOf(obj("tag" to "proxy"),
+            obj("tag" to "f-1", "candidate" to 0), obj("tag" to "f-2", "candidate" to 1))))
+        val targets = listOf(obj("id" to "one", "url" to "https://one.example/", "expectedStatus" to 204))
+        fun plan(prepared: JSONObject, link: NetworkMove.Link) = Automation.corePlan(prepared, compiled, "own", listOf("x", "z"), targets, emptyList(),
+            setOf("z"), listOf("x", "z"), Engine.excludedOutbounds(config, prepared, entries(link), emptySet()))?.spec?.let(Catalog::canonical)
+        val kept = prepared()
+        assertEquals(emptySet<String>(), Engine.excludedOutbounds(config, kept, entries(ipv4Only), emptySet()))
+        assertEquals("""{"balancer":"elarni-failover","members":["proxy","f-1","f-2"],"reserve":["f-2"],"targets":[{"expectedStatus":204,"url":"https://one.example/"}]}""",
+            plan(kept, ipv4Only))
+        // With no resolver left preparation closes the outbound: the group is not whole and goes on without its reserve.
+        val closed = prepared("f-2")
+        assertEquals(setOf("f-2"), Engine.excludedOutbounds(config, closed, entries(noRoute), emptySet()))
+        assertEquals("""{"balancer":"elarni-failover","members":["proxy","f-1"],"targets":[{"url":"https://one.example/"}]}""", plan(closed, noRoute))
+        // An ordinary endpoint keeps its rule: without an address, a fixed one or one whose mapping failed is lost, and a name
+        // another lookup may answer is not.
+        val (own, x) = entries(ipv4Only).take(2).map { (endpoint, entry) -> endpoint to entry.copy(selected = null, closed = "noAddress") }
+        assertEquals(emptySet<String>(), Engine.excludedOutbounds(config, kept, listOf(own, x), emptySet()))
+        assertEquals(setOf("proxy", "f-1"), Engine.excludedOutbounds(config, kept, listOf(own.first to own.second.copy(fixed = true), x),
+            setOf("/outbounds/1/settings/vnext/0/address")))
+    }
+
     // A refresh changed backup b from ordinary to XDNS and kept the core, which carries the old b, and the core then moved to b.
     // A success through the core is the old b's and must not stand for the revision the refresh brought.
     @Test fun aCheckThroughTheCoreCarriesTheRevisionItStartedWith() {
