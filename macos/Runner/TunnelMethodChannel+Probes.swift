@@ -260,19 +260,11 @@ extension TunnelMethodChannel {
     return result
   }
   nonisolated private static func outboundEndpoint(_ outbound: [String: Any], requireTCP: Bool = false) throws -> (host: String, port: UInt16) {
-    let config = outbound["outbounds"] == nil ? ["outbounds": [outbound]] : outbound
-    let manifest = try RoutingDomainDecoder.request("profileEndpoints", payload: ["config": config])
-    guard let endpoints = manifest["endpoints"] as? [[String: Any]],
-          let endpoint = endpoints.first(where: { $0["physical"] as? Bool == true }),
-          let host = endpoint["host"] as? String,
-          let port = (endpoint["port"] as? NSNumber)?.intValue,
-          !host.isEmpty, (1...65_535).contains(port) else {
-      throw RunnerTunnelError.pingFailure
+    switch directProbeTarget(outbound: outbound, tcp: requireTCP) {
+    case let .endpoint(host, port): return (host, port)
+    case .unsupported: throw RunnerTunnelError.unsupportedPingMethod
+    case .invalid: throw RunnerTunnelError.pingFailure
     }
-    if requireTCP && endpoint["supportsTcpProbe"] as? Bool != true {
-      throw RunnerTunnelError.unsupportedPingMethod
-    }
-    return (host, UInt16(port))
   }
   @MainActor
   private func measureICMP(host: String, timeout: Int, preferredIP: String) async throws -> Int {

@@ -425,6 +425,16 @@
         }
       }
     },
+    "This server cannot run while the Strict kill switch is on. The kill switch stays on; choose another server." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Этот сервер не работает при включённом Kill switch «Строгий». Kill switch остаётся включённым; выберите другой сервер."
+          }
+        }
+      }
+    },
     "Toggle" : {
       "localizations" : {
         "ru" : {

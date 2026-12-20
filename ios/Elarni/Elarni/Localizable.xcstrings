@@ -2737,6 +2737,16 @@
         }
       }
     },
+    "DNS tunnel" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DNS-туннель"
+          }
+        }
+      }
+    },
     "DNS: %@ from the fixed address %@; nothing is asked." : {
       "localizations" : {
         "ru" : {
@@ -3548,6 +3558,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Elarni отключился, хотя вы не нажимали «Остановить». Нажмите «Подключить», чтобы подключиться снова."
+          }
+        }
+      }
+    },
+    "Elarni has not confirmed that traffic passes through this server." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Elarni не подтвердил, что трафик проходит через этот сервер."
           }
         }
       }
@@ -9053,6 +9073,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Этот сервер"
+          }
+        }
+      }
+    },
+    "This server cannot run while the Strict kill switch is on. The kill switch stays on; choose another server." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Этот сервер не работает при включённом Kill switch «Строгий». Kill switch остаётся включённым; выберите другой сервер."
           }
         }
       }

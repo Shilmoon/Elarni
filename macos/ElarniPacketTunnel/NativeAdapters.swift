@@ -11,6 +11,12 @@ enum NativeAdapterError: Error {
   case resolutionFailed
   case notRunning
   case stopTimeout
+  /// An XDNS server under Strict (includeAllNetworks), which drops the provider's own sockets to all but its servers:
+  /// its resolvers could only be reached through route exclusions any app could use, so it does not start there.
+  case unsupportedProtection
+  /// An ordinary server's route exclusion is at an XDNS resolver's address: every app could reach that resolver past
+  /// the tunnel, so the profile does not start.
+  case exposedResolver
 }
 
 private struct CompiledEndpoint: Sendable {
@@ -101,7 +107,8 @@ private struct CompiledEndpoint: Sendable {
         optionalTags.formUnion(set["members"] as? [String] ?? [])
       }
       var sections: [String: [NativeProfileEndpoint]] = [:]
-      for endpoint in endpoints where endpoint.physical {
+      // An XDNS resolver is a literal dialled as written: no profile's hosts may stand in for it.
+      for endpoint in endpoints where endpoint.physical && !endpoint.xdnsResolver {
         let tag = tags[endpoint.addressPath]
         let own = sets.last { set in
           guard let tag else { return false }
@@ -147,8 +154,8 @@ private struct CompiledEndpoint: Sendable {
   /// server that has no address is a closed outbound there, and the core is not told of it.
   func prepared(plan: TunnelPlan, resolved: [String: String], unavailable: [String], pin: Bool,
                 pinHosts: [String], excluded: Set<String> = [], candidatesByPath: [String: Set<String>] = [:])
-    throws -> (config: String, failover: PreparedFailover?, perAppTargetUnresolved: Bool, addressesByTag: [String: Set<String>],
-               standbyTags: Set<String>) {
+    throws -> (config: String, failover: PreparedFailover?, perAppTargetUnresolved: Bool, checkRoute: CoreCheckRoute,
+               resolversOnly: Bool, addressesByTag: [String: Set<String>], standbyTags: Set<String>) {
     try autoreleasepool {
       guard let data = config.data(using: .utf8),
             let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -184,8 +191,17 @@ private struct CompiledEndpoint: Sendable {
       if plan.failover?.reserve?.isEmpty == false, let members = compiled?["members"] as? [[String: Any]] {
         standbyTags = Set(members.dropFirst().compactMap { $0["tag"] as? String })
       }
+      // An XDNS server with a resolver left is not closed: only its other resolvers leave the runtime copy.
+      let resolvers = endpoints.filter(\.xdnsResolver)
+      let closing = unavailable.filter { path in
+        guard let tag = tags[path], resolvers.contains(where: { $0.addressPath == path }) else { return true }
+        return !resolvers.contains { tags[$0.addressPath] == tag && !unavailable.contains($0.addressPath) }
+      }
+      let route = CoreCheckRoute.of(config: config, profile: plan.outboundFormat == .xrayProfile,
+                                    carriesXDNS: !resolvers.isEmpty, selects: selector != nil)
       return (String(decoding: rewritten, as: UTF8.self), selector,
-              PreparedXray.perAppOnlyEndpoint(config: object, unavailablePaths: unavailable), addressesByTag, standbyTags)
+              PreparedXray.perAppOnlyEndpoint(config: object, unavailablePaths: closing), route,
+              !resolvers.isEmpty && !endpoints.contains { $0.physical && !$0.xdnsResolver }, addressesByTag, standbyTags)
     }
   }
 }
@@ -197,6 +213,10 @@ private struct NativeProfileEndpoint: Decodable, Sendable {
   let addresses: [String]
   let addressPath: String
   let domainStrategy: String
+  /// "xdnsResolver": a resolver an XDNS outbound reaches its server through. Absent for every other endpoint.
+  var role: String? = nil
+
+  var xdnsResolver: Bool { role == "xdnsResolver" }
 }
 
 private enum ElarniDomainCompiler {
@@ -207,13 +227,14 @@ private enum ElarniDomainCompiler {
     inboundCredentials: InboundCredentials?,
     routing: URL?,
     systemDNSUnavailable: Bool,
+    reply: (@Sendable (TunnelPlan) throws -> [String: Any])?,
     attempt: ProviderBoundaryAttempt
   ) throws -> CompiledEndpoint {
     ProviderBoundaryEvidence.begin(.domainCompile, attempt: attempt)
     do {
       let result = try autoreleasepool {
         try compileUnchecked(plan: plan, endpoint: &endpoint, servers: servers,
-          inboundCredentials: inboundCredentials, routing: routing, systemDNSUnavailable: systemDNSUnavailable)
+          inboundCredentials: inboundCredentials, routing: routing, systemDNSUnavailable: systemDNSUnavailable, reply: reply)
       }
       ProviderBoundaryEvidence.success(.domainCompile, attempt: attempt)
       return result
@@ -247,7 +268,8 @@ private enum ElarniDomainCompiler {
     servers: [String: SecretValue],
     inboundCredentials: InboundCredentials?,
     routing: URL?,
-    systemDNSUnavailable: Bool
+    systemDNSUnavailable: Bool,
+    reply: (@Sendable (TunnelPlan) throws -> [String: Any])?
   ) throws -> CompiledEndpoint {
     guard elarni_abi_version() == ELARNI_ABI_VERSION else {
       throw NativeAdapterError.abiMismatch
@@ -361,7 +383,7 @@ private enum ElarniDomainCompiler {
         "runtime": runtime,
       ]
     }
-    let response = try request(operation, payload: operationPayload)
+    let response = try reply?(plan) ?? request(operation, payload: operationPayload)
     guard
       let compiledConfig = response["configUtf8"] as? String,
       !compiledConfig.isEmpty,
@@ -370,6 +392,10 @@ private enum ElarniDomainCompiler {
     let manifest = try request("profileEndpoints", payload: ["config": configObject])
     let endpoints = try JSONDecoder().decode([NativeProfileEndpoint].self,
       from: JSONSerialization.data(withJSONObject: manifest["endpoints"] ?? []))
+    // A role this build does not know could be an address it must not rewrite or exclude.
+    guard endpoints.allSatisfy({ $0.role == nil || $0.xdnsResolver }) else { throw NativeAdapterError.invalidResponse }
+    // The kill switch (includeAllNetworks) is the same fact as for System DNS: it holds the resolvers' queries too.
+    if systemDNSUnavailable, endpoints.contains(where: \.xdnsResolver) { throw NativeAdapterError.unsupportedProtection }
     var config = compiledConfig
     let assetDirectory = try plan.assetDirectory(containerURL: { routing })
     if assetDirectory != nil || plan.effectiveBackend == .xrayTun {
@@ -555,6 +581,14 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
   // The configuration the core runs. A restart with the same inputs and the same resolved addresses
   // gets it back without compiling while the old core still holds its memory.
   private var started: PreparedXray?
+  /// How checks reach a server of the core that runs: its plan's route as far as the library binds checks to it.
+  private var runningRoute: CoreCheckRoute?
+  /// Counts the cores' confirmed starts and their stops: a check goes out only to the core it was asked of (admitCheck).
+  private var coreEpoch: UInt64 = 0
+  /// Already-admitted native checks currently running outside `lock`. `stop()` and `start()` drain this to zero
+  /// (bounded by `checkDrainTimeout`) so an admitted check from core A cannot dispatch `ping` against core B.
+  private var activeChecks = 0
+  private var checkDrainWaiters: [UUID: (continuation: CheckedContinuation<Bool, Never>, timer: DispatchWorkItem)] = [:]
   /// The addresses of a server's name. A check gives its own answers for names that must have none: the
   /// system's resolver may make one up, or take its whole limit to say so.
   var lookup: @Sendable (_ name: String, _ preferredIP: String) async throws -> [String] = {
@@ -565,6 +599,20 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
   /// Whether System DNS cannot be used: the kill switch (includeAllNetworks) holds every lookup in the tunnel.
   /// The provider sets it.
   var systemDNSUnavailable: @Sendable () -> Bool = { false }
+  /// Checks only, never set by the provider: the domain library's compile reply for a plan, so a check can give a
+  /// configuration the library does not compile yet (XDNS). Nil asks the library.
+  var compileReply: (@Sendable (TunnelPlan) throws -> [String: Any])?
+  /// Checks only, never set by the provider: the library's getXrayState answer at a start as a check gives it, so a
+  /// check can stand in for a library that does or does not bind checks to an outbound. Nil takes the library's.
+  var stateReply: (@Sendable ([String: Any]) -> [String: Any])?
+  /// Checks only, never set by the provider: runs inside the queued native work right before a check dispatches `ping`,
+  /// so a check can cancel or replace the core while the work is queued. Nil does nothing.
+  var beforeCheckDispatch: (@Sendable () -> Void)?
+  /// Checks only, never set by the provider: runs after epoch validation admitted a native check and before
+  /// `invokeObject("ping", ...)`, so a check can stop or replace the core across the post-admission gap. Nil does nothing.
+  var afterCheckAdmission: (@Sendable () -> Void)?
+  /// How long `stop()` and `start()` wait for already-admitted native checks to finish before failing closed.
+  var checkDrainTimeout: Duration = .seconds(2)
 
   func prepare(
     plan: TunnelPlan,
@@ -576,6 +624,7 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
     let endpointValue = endpoint
     let container = routingContainer()
     let systemDNSUnavailable = systemDNSUnavailable()
+    let reply = compileReply
     func compile() async throws -> CompiledEndpoint {
       let compiled = try await ProviderLifecycleRuntime.runBlocking {
         var endpointCopy = endpointValue
@@ -586,6 +635,7 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
           inboundCredentials: inboundCredentials,
           routing: container,
           systemDNSUnavailable: systemDNSUnavailable,
+          reply: reply,
           attempt: attempt
         )
       }
@@ -636,7 +686,7 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
     func asked(_ name: String, _ preferredIP: String) -> String { preferredIP + " " + name }
     var lookups: [(host: String, name: String, preferredIP: String)] = []
     var queued: Set<String> = []
-    for endpoint in endpoints where !manifest.failed.contains(endpoint.addressPath) {
+    for endpoint in endpoints where !manifest.failed.contains(endpoint.addressPath) && !endpoint.xdnsResolver {
       let mapping = manifest.mappings[endpoint.addressPath]
       guard mapping?["blocked"] as? Bool != true, mapping?["addresses"] as? [String] == nil else { continue }
       let name = mapping?["alias"] as? String ?? endpoint.host
@@ -677,6 +727,15 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
         unavailable.append(endpoint.addressPath)
         continue
       }
+      // An XDNS resolver is a literal the provider dials itself: never looked up, pinned or made a route exclusion,
+      // which would let every app reach it directly. One of the family the IP preference rules out leaves the
+      // runtime copy; its server closes only when it has none left (prepareConfig).
+      if endpoint.xdnsResolver {
+        if TunnelSettingsFactory.endpointAddresses([endpoint.host], strategy: "AsIs", preferredIP: preference(endpoint)).isEmpty {
+          unavailable.append(endpoint.addressPath)
+        }
+        continue
+      }
       let mapping = manifest.mappings[endpoint.addressPath]
       // A blocked host and one that did not resolve have no address.
       var known: [String] = []
@@ -700,6 +759,15 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
       resolved[endpoint.addressPath] = first
       addresses.formUnion(candidates)
     }
+    // An ordinary server's exclusion lets every app reach its address past the tunnel, so no resolver the core dials
+    // may share it, however written or reached by a name.
+    let excluded = Set(addresses.compactMap(TunnelSettingsFactory.hostBytes))
+    if endpoints.contains(where: { endpoint in
+      endpoint.xdnsResolver && !unavailable.contains(endpoint.addressPath)
+        && TunnelSettingsFactory.hostBytes(endpoint.host).map(excluded.contains) == true
+    }) {
+      throw NativeAdapterError.exposedResolver
+    }
     try Task.checkCancellation()
     let pin = plan.runtimeSettings.resolveServer == true
     let source = try inputs.map { inputs -> Data in
@@ -717,7 +785,8 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
     if let source, let current = lock.withLock({ started }), current.source == source {
       return PreparedXray(config: current.config, addresses: addresses.sorted(),
                           memoryLimitBytes: plan.runtimeSettings.memoryLimitBytes, source: source, failover: current.failover,
-                          perAppTargetUnresolved: current.perAppTargetUnresolved, addressesByTag: current.addressesByTag,
+                          perAppTargetUnresolved: current.perAppTargetUnresolved, checkRoute: current.checkRoute,
+                          resolversOnly: current.resolversOnly, addressesByTag: current.addressesByTag,
                           standbyTags: current.standbyTags)
     }
     // The same inputs resolved to other addresses: compile again, as a first start does.
@@ -728,7 +797,8 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
     return PreparedXray(
       config: prepared.config, addresses: addresses.sorted(),
       memoryLimitBytes: plan.runtimeSettings.memoryLimitBytes, source: source, failover: prepared.failover,
-      perAppTargetUnresolved: prepared.perAppTargetUnresolved, addressesByTag: prepared.addressesByTag,
+      perAppTargetUnresolved: prepared.perAppTargetUnresolved, checkRoute: prepared.checkRoute,
+      resolversOnly: prepared.resolversOnly, addressesByTag: prepared.addressesByTag,
       standbyTags: prepared.standbyTags
     )
   }
@@ -754,7 +824,12 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
 
   func start(_ prepared: PreparedXray, attempt: ProviderBoundaryAttempt) async throws {
     _ = Self.listening
+    lock.withLock { runningRoute = nil; coreEpoch &+= 1 }
     ProviderBoundaryEvidence.begin(.libXrayRun, attempt: attempt)
+    guard await drainChecks(timeout: checkDrainTimeout) else {
+      ProviderBoundaryEvidence.failure(.libXrayRun, code: .libXrayRunFailed, attempt: attempt)
+      throw NativeAdapterError.stopTimeout
+    }
     let response: Bool
     do {
       response = try await ProviderLifecycleRuntime.runBlocking {
@@ -797,10 +872,12 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
     moveOpened.activate()
 
     ProviderBoundaryEvidence.begin(.libXrayState, attempt: attempt)
-    let stateConfirmed: Bool
+    let state: [String: Any]
     do {
-      stateConfirmed = try await ProviderLifecycleRuntime.runBlocking {
-        try self.invoke(method: "getXrayState", payload: [:])
+      let reply = stateReply
+      state = try await ProviderLifecycleRuntime.runBlocking {
+        let state = try Self.invokeObject(method: "getXrayState", payload: [:])
+        return reply?(state) ?? state
       }
     } catch {
       ProviderBoundaryEvidence.failure(
@@ -811,7 +888,7 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
       try? await stop()
       throw error
     }
-    guard stateConfirmed else {
+    guard state["running"] as? Bool == true else {
       ProviderBoundaryEvidence.failure(
         .libXrayState,
         code: .libXrayNotRunning,
@@ -821,13 +898,18 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
       throw NativeAdapterError.notRunning
     }
     ProviderBoundaryEvidence.success(.libXrayState, attempt: attempt)
-    lock.withLock { started = prepared }
+    let route = prepared.checkRoute.running(state: state)
+    lock.withLock {
+      started = prepared
+      runningRoute = route
+      coreEpoch &+= 1
+    }
   }
 
   func stop() async throws {
     // Fence and drain any queued or in-flight moveOpenedConnections pass (bounded) before stopping the core,
     // and only clear running/started after stopXray succeeds so a failed stop preserves observable running state.
-    let wasRunning = lock.withLock { running }
+    let wasRunning = lock.withLock { runningRoute = nil; coreEpoch &+= 1; return running }
     try await moveOpened.stopQuiescing(wasRunning: wasRunning) {
       _ = try await ProviderLifecycleRuntime.runBlocking {
         try self.invoke(method: "stopXray", payload: [:])
@@ -836,7 +918,9 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
     lock.withLock {
       running = false
       started = nil
+      runningRoute = nil
     }
+    guard await drainChecks(timeout: checkDrainTimeout) else { throw NativeAdapterError.stopTimeout }
   }
 
   func clearPreparedCache() {
@@ -869,20 +953,97 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
     }) ?? [:]
   }
 
-  func passesTraffic(url: String, timeout: Int) async -> Bool {
-    (try? await ProviderLifecycleRuntime.runBlocking {
-      try Self.invokeObject(method: "ping", payload: ["runningCore": true, "url": url, "method": "GET",
-        "timeout": timeout, "expectedStatus": 204, "expectedBody": ""])
-    }) != nil
+  private final class CheckCancellation: @unchecked Sendable {
+    private let lock = NSLock(); private var cancelled = false
+    var isCancelled: Bool { lock.withLock { cancelled } }
+    func cancel() { lock.withLock { cancelled = true } }
   }
+
+  /// Dispatches one running-core check off-actor, rechecking cancellation and the captured core epoch/route inside
+  /// the queued work and fencing admitted checks across stop/start without holding a lock around network I/O.
+  private func dispatchCheck<T: Sendable>(
+    _ payload: @escaping @Sendable () -> [String: Any], _ extract: @escaping @Sendable ([String: Any]) -> T
+  ) async -> T? {
+    guard !Task.isCancelled, let asked = askedCore() else { return nil }
+    let cancelled = CheckCancellation(), before = beforeCheckDispatch, after = afterCheckAdmission
+    return await withTaskCancellationHandler {
+      try? await ProviderLifecycleRuntime.runBlocking {
+        before?()
+        guard !cancelled.isCancelled, let request = self.admitCheck(payload(), asked: asked) else { throw NativeAdapterError.notRunning }
+        defer { self.finishCheck() }
+        after?()
+        return extract(try Self.invokeObject(method: "ping", payload: request))
+      }
+    } onCancel: { cancelled.cancel() }
+  }
+
+  func passesTraffic(url: String, timeout: Int) async -> Bool {
+    await dispatchCheck({ ["runningCore": true, "url": url, "method": "GET",
+                           "timeout": timeout, "expectedStatus": 204, "expectedBody": ""] }, { _ in true }) == true
+  }
+
+  /// The core a check is asked of: nil while none has its route confirmed (none runs, or one starts or stops).
+  private func askedCore() -> UInt64? { lock.withLock { runningRoute == nil ? nil : coreEpoch } }
+
+  /// Admits a check `payload` on the route of `asked` and increments `activeChecks` under `lock`: nil once that core
+  /// stopped or another replaced it, or when its route sends none. Releases `lock` before network I/O.
+  private func admitCheck(_ payload: [String: Any], asked: UInt64) -> [String: Any]? {
+    lock.withLock {
+      guard coreEpoch == asked, let request = runningRoute?.request(payload) else { return nil }
+      activeChecks += 1
+      return request
+    }
+  }
+
+  private func finishCheck() {
+    let waiters: [(continuation: CheckedContinuation<Bool, Never>, timer: DispatchWorkItem)] = lock.withLock {
+      activeChecks -= 1
+      guard activeChecks == 0, !checkDrainWaiters.isEmpty else { return [] }
+      defer { checkDrainWaiters.removeAll() }
+      return Array(checkDrainWaiters.values)
+    }
+    for waiter in waiters { waiter.timer.cancel(); waiter.continuation.resume(returning: true) }
+  }
+
+  /// Waits up to `timeout` for all already-admitted native checks to finish; returns `false` on timeout or cancellation.
+  private func drainChecks(timeout: Duration) async -> Bool {
+    if lock.withLock({ activeChecks == 0 }) { return true }
+    let id = UUID(), (seconds, attoseconds) = timeout.components
+    let delayNanos = Int(max(0, min(Double(seconds) * 1e9 + Double(attoseconds) / 1e9, Double(Int.max / 2))))
+    return await withTaskCancellationHandler {
+      await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+        let immediate: Bool? = self.lock.withLock {
+          if self.activeChecks == 0 { return true }
+          if Task.isCancelled { return false }
+          let timer = DispatchWorkItem { [weak self] in
+            if let self, let waiter = self.lock.withLock({ self.checkDrainWaiters.removeValue(forKey: id) }) {
+              waiter.continuation.resume(returning: false)
+            }
+          }
+          self.checkDrainWaiters[id] = (continuation, timer)
+          DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .nanoseconds(delayNanos), execute: timer)
+          return nil
+        }
+        if let immediate { continuation.resume(returning: immediate) }
+      }
+    } onCancel: {
+      if let waiter = self.lock.withLock({ self.checkDrainWaiters.removeValue(forKey: id) }) {
+        waiter.timer.cancel(); waiter.continuation.resume(returning: false)
+      }
+    }
+  }
+
+  /// How checks reach a server of the core that runs (PreparedXray.checkRoute, CoreCheckRoute.running).
+  /// Without a confirmed running route, no check is attributable.
+  var checkRoute: CoreCheckRoute { lock.withLock { runningRoute } ?? .unattributable }
 
   func transfer(url: String, timeout: Int, idleMs: Int?) async -> String {
     // A check that could not run says nothing about a freeze.
-    guard let verdict = try? await ProviderLifecycleRuntime.runBlocking({ () -> String? in
+    guard let verdict = await dispatchCheck({
       var payload: [String: Any] = ["runningCore": true, "url": url, "method": "GET", "timeout": timeout, "transfer": true]
       if let idleMs { payload["transferIdleMs"] = idleMs }
-      return try Self.invokeObject(method: "ping", payload: payload)["verdict"] as? String
-    }), [ProviderTransferCheck.ok, ProviderTransferCheck.stalled].contains(verdict) else {
+      return payload
+    }, { $0["verdict"] as? String }) ?? nil, [ProviderTransferCheck.ok, ProviderTransferCheck.stalled].contains(verdict) else {
       return ProviderTransferCheck.inconclusive
     }
     return verdict
@@ -926,10 +1087,7 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
   #endif
 
   private func invoke(method: String, payload: [String: Any]) throws -> Bool {
-    let data = try Self.invokeObject(method: method, payload: payload)
-    if method == "getXrayState" {
-      return data["running"] as? Bool == true
-    }
+    _ = try Self.invokeObject(method: method, payload: payload)
     return true
   }
 

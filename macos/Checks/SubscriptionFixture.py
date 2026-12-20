@@ -131,6 +131,18 @@ class Handler(BaseHTTPRequestHandler):
                 line = ("vless://00000000-0000-4000-8000-000000000001@192.0.2.1:443"
                         "?encryption=none&security=tls&sni=example.com&type=tcp#Test\n")
                 body = (line + line).encode()
+            elif version == "shared_xdns_backup":
+                body = ("vless://00000000-0000-4000-8000-000000000001@192.0.2.10:443"
+                        "?encryption=none&security=tls&sni=edge.example&type=tcp#Edge\n"
+                        "trojan://p1@192.0.2.20:443?security=tls&sni=b.example#Edge\n"
+                        "trojan://p1@192.0.2.30:443?security=tls&sni=c.example#Spare\n").encode()
+            elif version in ("backup_vless_ws", "backup_other_trojan", "backup_rotated_trojan"):
+                first = {
+                    "backup_vless_ws": "vless://00000000-0000-4000-8000-000000000002@192.0.2.22:443?encryption=none&security=tls&sni=v.example&type=ws&path=%2Fws#Edge\n",
+                    "backup_other_trojan": "trojan://p1@192.0.2.21:443?security=tls&sni=other.example#Edge\n",
+                    "backup_rotated_trojan": "trojan://p2@192.0.2.20:443?security=tls&sni=b.example#Edge\n",
+                }[version]
+                body = (first + "trojan://p1@192.0.2.30:443?security=tls&sni=c.example#Spare\n").encode()
             elif version.startswith("reality_"):
                 # 3x-ui sends one of the server's shortIds and serverNames per fetch; reality_fp changes the fingerprint.
                 sid, sni, fp = {"reality_c2d3": ("c2d3", "www.example.com", "chrome"),
