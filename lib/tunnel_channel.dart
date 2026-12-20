@@ -2343,6 +2343,7 @@ final class SubscriptionNode {
     this.lastSuccessCurrent = false,
     this.probeKeys = const {},
     this.location,
+    this.dnsTunnel = false,
   });
 
   factory SubscriptionNode.fromMap(Map<String, Object?> value) {
@@ -2378,6 +2379,7 @@ final class SubscriptionNode {
           )
           .toList(),
       location: location,
+      dnsTunnel: value['dnsTunnel'] == true,
     );
   }
 
@@ -2401,6 +2403,9 @@ final class SubscriptionNode {
   // share one are spaced (hashed on Apple platforms).
   final Set<String> probeKeys;
   final ParsedServerLocation? location;
+  // A DNS tunnel (XDNS): the domain names the resolvers of the outbound whose
+  // transport this summary shows (Windows and Linux).
+  final bool dnsTunnel;
   String get revision => configurationRevision ?? id;
   bool get isVPN => format != 'telegram';
 }

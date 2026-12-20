@@ -248,6 +248,8 @@ void main() {
       bool failConnect = false,
       bool scheduleDue = false,
       List<CatalogMap> feed = const [],
+      // What profileEndpoints names; read on each call.
+      List<Object?> endpoints = const [],
     }) async {
       final p1 = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
       final p2 = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
@@ -298,7 +300,7 @@ void main() {
         domainSync: (op, p) => subscriptionDomain(op, p) ?? {},
         domainIO: (op, p) async => subscriptionDomain(op, p) ?? switch (op) {
           'compileTunnel' || 'compileProfile' => {'configUtf8': compiled},
-          'profileEndpoints' => {'endpoints': <Object?>[]},
+          'profileEndpoints' => {'endpoints': [...endpoints]},
           'digests' => {for (final id in (p['nodeIds'] as List).cast<String>()) id: '$id-d'},
           'prepareConfig' => {'config': p['config']},
           _ => {},
@@ -416,11 +418,26 @@ void main() {
     }
 
     test('ICMP ping while connected with Kill Switch off continues to work', () async {
-      final h = await harness(const TunnelSettings(xrayTunEnabled: true, blockWithoutVPN: false));
+      final endpoints = <Object?>[];
+      final h = await harness(const TunnelSettings(xrayTunEnabled: true, blockWithoutVPN: false), endpoints: endpoints);
+      // A server with no physical endpoint has nothing to ping, so the tunnel is not stopped for it.
+      final before = List<String>.from(h.methods);
       await expectLater(
         h.proxy.request('pingNode', {'nodeId': 'node-a', 'protocol': 'icmp', 'timeout': 5}),
-        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'icmp_failed_restored')),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'ping_failed')),
       );
+      expect(h.methods, before);
+      endpoints.add({
+        'host': '127.0.0.1', 'port': 1080, 'physical': true, 'supportsTcpProbe': true, 'addresses': ['127.0.0.1'],
+        'addressPath': '/outbounds/0/settings/servers/0/address', 'domainStrategy': 'AsIs',
+      });
+      // Linux asks the helper, Windows pings; elsewhere ICMP is unsupported, and the tunnel is restored either way.
+      final ping = h.proxy.request('pingNode', {'nodeId': 'node-a', 'protocol': 'icmp', 'timeout': 5});
+      if (Platform.isWindows || Platform.isLinux) {
+        expect(await ping, containsPair('status', 'success'));
+      } else {
+        await expectLater(ping, throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'icmp_failed_restored')));
+      }
       expect(h.methods.where((m) => m == 'stopVPN'), hasLength(1));
       expect(h.methods.where((m) => m == 'runVPN'), hasLength(2));
       expect((await h.proxy.request('state'))['state'], 'connected');

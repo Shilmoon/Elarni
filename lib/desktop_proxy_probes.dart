@@ -9,11 +9,47 @@ extension _ProxyProbes on DesktopProxy {
 
   Future<CatalogMap> _pingICMP(CatalogMap args, int generation) async {
     final catalog = _catalog!;
+    // A server no direct probe measures is refused before the tunnel stops,
+    // or Disconnect is asked, for one. Nor does a probe whose target cannot
+    // be read now stop it: after a refresh the running tunnel kept, which
+    // took a server it routes an app through, no server compiles.
+    Object? unreadable;
+    InternetAddress? icmpAddress;
+    if (_state == 'connected' && catalog.settings.xrayTunEnabled ||
+        _guardKept) {
+      try {
+        final id = args['nodeId']! as String;
+        final (:endpoint, :mapping) = await _probeTarget(catalog, id);
+        _directProbeAllowed(endpoint, 'icmp');
+        // Resolve once on the current path. A blocked host or a family
+        // mismatch must leave the working tunnel alone.
+        if (!catalog.settings.blockWithoutVPN) {
+          final addresses = await _endpointAddresses(
+            endpoint,
+            DesktopProxy._nodeSettings(catalog, catalog.node(id)),
+            mapping: await mapping,
+          );
+          icmpAddress = addresses.first;
+        }
+      } on Object catch (error) {
+        if (error is PlatformException &&
+            error.code == 'unsupported_ping_method')
+          rethrow;
+        unreadable = error;
+      }
+      _checkGeneration(generation);
+    }
     // Never stop the tunnel or lift a kept Kill Switch guard for an ICMP probe.
     if (catalog.settings.blockWithoutVPN &&
         ((_state == 'connected' && catalog.settings.xrayTunEnabled) ||
             _guardKept))
       throw desktopError('disconnect_to_test');
+    if (unreadable != null)
+      throw PlatformException(
+        code: 'ping_failed',
+        message: desktopError('ping_failed').message,
+        details: unreadable is PlatformException ? unreadable.details : null,
+      );
     if (_state != 'connected' || !catalog.settings.xrayTunEnabled)
       return _ping(args, generation);
     _state = 'disconnecting';
@@ -28,7 +64,7 @@ extension _ProxyProbes on DesktopProxy {
       rethrow;
     }
     try {
-      return await _ping(args, generation);
+      return await _ping(args, generation, icmpAddress: icmpAddress);
     } on Object {
       _checkGeneration(generation);
       throw desktopError('icmp_failed_restored');
@@ -59,6 +95,7 @@ extension _ProxyProbes on DesktopProxy {
     double? deadline,
     int? manualProbe,
     Stopwatch? probeClock,
+    InternetAddress? icmpAddress,
   }) async {
     final catalog = usingCatalog ?? _catalog!;
     final protocol = args['protocol']! as String;
@@ -89,9 +126,30 @@ extension _ProxyProbes on DesktopProxy {
             mode: args['mode'] as String? ?? 'default',
           )
         : Duration(seconds: timeout);
+    final selection = _catalog?.selected;
+    final runtime = _connectedAt;
+    final switches = _coreStatus?['switches'] ?? 0;
     final moves = _coreMoves;
     bool obsolete() => moves != _coreMoves &&
         (active || (_lastActiveMove[id] ?? 0) > moves);
+    // Success and failure belong to the same running member. The selector
+    // can move before the operation holding the catalog lets it catch up, and
+    // a check through a tunnel whose core moved meanwhile is of no one member.
+    void checkSession() {
+      _checkGeneration(generation, manualProbe);
+      if (obsolete()) throw desktopError('cancelled');
+      if (active &&
+          (!_coreRevisions.containsKey(id) ||
+              _state != 'connected' ||
+              _connectedAt != runtime ||
+              _catalog?.selected != selection ||
+              (_coreNodes[_coreStatus?['active']] ?? id) != id ||
+              (_coreStatus?['switches'] ?? 0) != switches)) {
+        throw PlatformException(code: automatic ? 'cancelled' : 'stale_probe');
+      }
+    }
+
+    checkSession();
     void fits() {
       if (deadline != null && _now + limit.inMilliseconds / 1000 > deadline)
         throw desktopError('deadline');
@@ -139,22 +197,27 @@ extension _ProxyProbes on DesktopProxy {
       throw desktopError('unavailableProbePath');
     int? reserved;
     try {
+      // A check that names no outbound cannot tell an XDNS server from Direct
+      // or another server: its latency is shown only for a server known to
+      // name no endpoint with a role (_roleFree), and automation keeps nothing
+      // of a pass (_passed).
+      if (!automatic &&
+          protocol != 'tcp' &&
+          protocol != 'icmp' &&
+          !await _roleFree(catalog, id))
+        throw PlatformException(code: 'unsupported_ping_method');
       int latency;
       Object? exit, verdict, transferBytes;
       List<int>? delays;
-      if (protocol == 'tcp' || protocol == 'icmp') {
+      if (protocol == 'icmp' && icmpAddress != null) {
+        latency = await _icmp(icmpAddress, timeout, generation, manualProbe);
+      } else if (protocol == 'tcp' || protocol == 'icmp') {
         final (:endpoint, :mapping) = await _probeTarget(
           catalog,
           id,
           manualProbe: manualProbe,
         );
-        if (protocol == 'tcp' && endpoint['supportsTcpProbe'] != true) {
-          throw PlatformException(
-            code: 'unsupported_ping_method',
-            message:
-                "Direct TCP is not supported by this endpoint's transport. Use Proxy testing.",
-          );
-        }
+        _directProbeAllowed(endpoint, protocol);
         final addresses = await _endpointAddresses(
           endpoint,
           DesktopProxy._nodeSettings(catalog, catalog.node(id)),
@@ -288,15 +351,12 @@ extension _ProxyProbes on DesktopProxy {
         }
         if (transfer && verdict is! String) throw desktopError('ping_failed');
       }
-      _checkGeneration(generation, manualProbe);
-      // Through a tunnel whose core moved meanwhile: of no one member.
-      if (obsolete()) {
-        throw desktopError('cancelled');
-      }
+      checkSession();
       return {
         'nodeId': id,
-        'configurationRevision':
-            retained ?? catalog.node(id)['configurationRevision'] ?? id,
+        'configurationRevision': active
+            ? _coreRevisions[id]
+            : catalog.node(id)['configurationRevision'] ?? id,
         'protocol': protocol,
         'status': 'success',
         'latencyMs': latency,
@@ -307,13 +367,11 @@ extension _ProxyProbes on DesktopProxy {
         if (delays != null && delays.isNotEmpty) 'delays': delays,
       };
     } on Object catch (error) {
+      checkSession();
       if (error is PlatformException &&
           {'unsupported_ping_method', 'deadline', 'cancelled'}.contains(error.code)) {
-        _checkGeneration(generation, manualProbe);
         rethrow;
       }
-      _checkGeneration(generation, manualProbe);
-      if (obsolete()) throw desktopError('cancelled');
       const code = 'ping_failed';
       throw PlatformException(
         code: code,
@@ -390,6 +448,39 @@ extension _ProxyProbes on DesktopProxy {
     }
   }
 
+  // Whether [id] names no endpoint with a role (DesktopCatalog.roleFree): by
+  // the domain's reply for its stored config or, when that one could not be
+  // read, for the config it compiles to, which a direct probe reads too. A
+  // server that does not compile fails the probe that asks.
+  Future<bool> _roleFree(DesktopCatalog catalog, String id) async {
+    final node = catalog.node(id);
+    if (catalog.roleFree(node)) return true;
+    if (catalog.resolverRoles(node)) return false;
+    final compiled = await _compile(catalog, node);
+    try {
+      final reply = await _domainOffCall('profileEndpoints', {
+        'config': jsonDecode(compiled),
+      });
+      return DesktopCatalog.endpointRoles(reply) == false;
+    } on Object {
+      return false;
+    }
+  }
+
+  // Direct TCP and ICMP time the host of the server's first physical endpoint.
+  // An endpoint with a role is not the server's (an XDNS server's resolver
+  // answers for any server), and only TCP transports have a handshake to time.
+  static void _directProbeAllowed(CatalogMap endpoint, String protocol) {
+    if (endpoint['role'] != null)
+      throw PlatformException(code: 'unsupported_ping_method');
+    if (protocol == 'tcp' && endpoint['supportsTcpProbe'] != true)
+      throw PlatformException(
+        code: 'unsupported_ping_method',
+        message:
+            "Direct TCP is not supported by this endpoint's transport. Use Proxy testing.",
+      );
+  }
+
   // What a direct probe dials: the server's first physical endpoint, and the
   // profile's own address for its host. Both follow from the compiled config,
   // which the configuration revision stands for, so a probe compiles the
@@ -414,7 +505,10 @@ extension _ProxyProbes on DesktopProxy {
           'config': jsonDecode(config),
         }))['endpoints'],
       ).where((e) => e['physical'] == true).firstOrNull;
-      if (endpoint == null) throw desktopError('invalid_profile');
+      if (endpoint == null ||
+          endpoint['host'] is! String ||
+          (endpoint['host']! as String).isEmpty)
+        throw desktopError('invalid_profile');
       final mapping = _hostMappings(
         config,
         [endpoint],

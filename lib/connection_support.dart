@@ -98,6 +98,12 @@ final class ConnectionIssue {
         l10n.issueInvalidRecovery,
         l10n.issueInvalidRecoveryRemedy,
       ),
+      // macOS refuses a server the Strict kill switch cannot carry (a DNS
+      // tunnel) before anything starts, as the iPhone does.
+      'invalid_configuration' when code == 'unsupported_protection' => (
+        l10n.issueUnsupportedProtection,
+        l10n.issueUnsupportedProtectionRemedy,
+      ),
       'invalid_configuration' => (
         l10n.issueInvalidConfiguration,
         l10n.issueInvalidConfigurationRemedy,

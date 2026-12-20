@@ -30,7 +30,9 @@ part 'desktop_proxy_automation.dart';
 final class DesktopProxy {
   static const defaultHelperExitGrace = Duration(seconds: 10);
 
-  ({String node, double at, int epoch})? _verifiedHealth;
+  // The server the last passed check spoke for, and the config revision of
+  // it that check went through.
+  ({String node, Object? revision, double at, int epoch})? _verifiedHealth;
   DesktopProxy({
     required this.corePath,
     required this.domainPath,
@@ -214,7 +216,8 @@ final class DesktopProxy {
   double? _livenessAt;
   int? _livenessUplink;
   int _livenessFailures = 0;
-  // The selected server and revision that last passed traffic.
+  // The selected server and revision that last passed traffic; null when that
+  // pass could not tell the server from another (_trafficIdentity).
   String? _trafficServer;
   bool _livenessBusy = false;
   // Some hosting networks' paths freeze each connection after about 16 KB, so a
@@ -255,13 +258,27 @@ final class DesktopProxy {
   Process? _pathCore;
   int? _pathGeneration;
   int _pathEpoch = 0;
+  // A refresh can select a new server yet retain the old tunnel when an
+  // app's target disappeared. No check on that tunnel can test the new one.
+  bool get _selectionOutsideCore =>
+      _state == 'connected' && !_coreRevisions.containsKey(_catalog?.selected);
+
   // What the connection reports: 'noTraffic' first, then a confirmed stall.
-  // A provider group's core that found no member working has none, whatever
-  // the small checks through it say.
-  String? get _reportedLiveness => _coreGroupExhausted
+  // A pass that could not tell the server from another leaves it unchecked. A
+  // provider group's core that found no member working has none, whatever the
+  // small checks through it say.
+  String? get _reportedLiveness => _selectionOutsideCore
+      ? null
+      : _coreGroupExhausted
       ? 'noTraffic'
       : _liveness != 'noTraffic' && _transferStalls >= 2
       ? 'stalled'
+      : _liveness == 'ok' &&
+            (_catalog == null ||
+                _catalog!.selected == null ||
+                _trafficServer == null ||
+                _trafficServer != _trafficIdentity(_catalog!))
+      ? null
       : _liveness;
   double _pathReadAt = -1000;
   final DateTime Function() _refreshClock;
@@ -1295,9 +1312,13 @@ final class DesktopProxy {
     if (_disposed) return;
     _automationTimer = null;
     _automationTicks++;
-    unawaited(_automationTick());
-    unawaited(_livenessTick());
-    unawaited(_transferTick());
+    if (!_selectionOutsideCore) {
+      unawaited(_automationTick());
+      unawaited(_livenessTick());
+      unawaited(_transferTick());
+    } else if (_coreFollowPending) {
+      unawaited(_followCore());
+    }
     unawaited(_syncSystemProxy());
     unawaited(_otherVPNTick());
     _scheduleAutomation();
@@ -1321,7 +1342,8 @@ final class DesktopProxy {
     }
 
     if (_coreFollowPending) consider(now);
-    if (!_automationBusy && _automation.intent && catalog.selected != null) {
+    final checkable = !_selectionOutsideCore;
+    if (checkable && !_automationBusy && _automation.intent && catalog.selected != null) {
       if (_automation.sleeping) {
         // stillSleeping counts 60 ticks as a 1-minute missed-wake fallback.
         consider(now);
@@ -1348,9 +1370,10 @@ final class DesktopProxy {
         }
       }
     }
-    if (_state == 'connected' && !_livenessBusy)
+    if (checkable && _state == 'connected' && !_livenessBusy)
       consider(_livenessAt == null ? now : _livenessAt! + _livenessSeconds);
-    if (_state == 'connected' &&
+    if (checkable &&
+        _state == 'connected' &&
         !_coreSelecting &&
         !_transferBusy &&
         _transferTargets.isNotEmpty &&

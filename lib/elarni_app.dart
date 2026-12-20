@@ -517,7 +517,8 @@ class _ElarniHomeState extends State<ElarniHome> {
   final Set<String> _pingQueued = <String>{};
   // Check exit replies, and the servers being checked.
   final Map<String, PingResult> _exitResults = <String, PingResult>{};
-  final Set<String> _exitPending = <String>{}, _exitFailed = <String>{};
+  final Set<String> _exitPending = <String>{};
+  final _exitProblems = <String, ({String revision, bool refused})>{};
   // The subscription whose servers are being selected, and that selection.
   String? _selectingSubscription;
   final Set<String> _selectedServers = <String>{};

@@ -336,8 +336,25 @@ extension _ProxyCatalog on DesktopProxy {
       throw desktopError('connection_failed');
     }
     // The tunnel closes a server an app is routed through that did not
-    // resolve: that app has no network, the others connect as before.
-    if (perAppOnlyEndpoint(config, unavailable))
+    // resolve: that app has no network, the others connect as before. An XDNS
+    // server's resolvers are alternatives: one left out closes nothing while
+    // another is left, so only what the preparation closed counts.
+    final preparedOutbounds = switch (prepared['config']) {
+      {'outbounds': final List outbounds} => outbounds,
+      _ => const [],
+    };
+    bool closed(String path) {
+      final index = int.tryParse(path.split('/').elementAtOrNull(2) ?? '');
+      return index != null &&
+          index >= 0 &&
+          index < preparedOutbounds.length &&
+          switch (preparedOutbounds[index]) {
+            {'protocol': 'blackhole'} => true,
+            _ => false,
+          };
+    }
+
+    if (perAppOnlyEndpoint(config, unavailable.where(closed)))
       _listener?.call('per_app_target_unresolved');
     final plan = backups.isEmpty
         ? null
