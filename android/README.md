@@ -30,7 +30,9 @@ across releases so updates install.
 
 `android/gradlew -p android :app:testDebugUnitTest` runs the JVM unit tests in
 `app/src/test` (recovery policy, subscription headers, the catalog file format,
-the control key); it needs the native build above, but no device.
+the control key); it needs the native build above, but no device. The tests ask the
+real `elarni-domain` library, which that build also makes for this machine (macOS or
+Linux); `python3 scripts/build-android-native --host` remakes only that.
 
 `scripts/check-android` runs the native, catalog, UI and VPN suites on disposable
 emulators named `Elarni_API_30` and `Elarni_API_36_16K` (16 KB pages). It refuses

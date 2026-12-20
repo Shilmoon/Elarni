@@ -13,7 +13,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
-import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -63,9 +62,7 @@ class RemoteControlTest {
     }
 
     @Test fun exportedViewLinksRequireExplicitClassification() {
-        val fixtureFile = generateSequence(File(System.getProperty("user.dir") ?: ".").absoluteFile) { it.parentFile }
-            .map { File(it, "native/elarni-domain/tests/fixtures/link_actions.json") }.first { it.isFile }
-        val cases = JSONObject(fixtureFile.readText()).getJSONArray("cases")
+        val cases = fixture("link_actions.json").getJSONArray("cases")
         assertTrue("expected golden link action cases", cases.length() >= 40)
         val responses = mutableMapOf<String, JSONObject>()
         for (i in 0 until cases.length()) {

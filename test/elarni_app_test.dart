@@ -37,14 +37,28 @@ Future<void> pumpApp(
   FakeTunnelControl control, {
   bool windows = false,
   bool linux = false,
+  Size size = const Size(1200, 900),
 }) async {
-  await tester.binding.setSurfaceSize(const Size(1200, 900));
+  await tester.binding.setSurfaceSize(size);
   addTearDown(() => tester.binding.setSurfaceSize(null));
   await tester.pumpWidget(
     ElarniApp(tunnelControl: control, windows: windows, linux: linux),
   );
   await tester.pumpAndSettle();
 }
+
+/// [pumpApp] as the desktop app of [platform] (macOS or Windows).
+Future<void> pumpOn(
+  WidgetTester tester,
+  FakeTunnelControl control,
+  TargetPlatform platform, {
+  Size size = const Size(1200, 900),
+}) => pumpApp(
+  tester,
+  control,
+  windows: platform == TargetPlatform.windows,
+  size: size,
+);
 
 Future<void> reveal(WidgetTester tester, Finder finder) async {
   if (finder.evaluate().isNotEmpty) {
@@ -275,18 +289,8 @@ void main() {
             'Updates all subscriptions while Elarni is running. Default: 4 hours.';
         final control = FakeTunnelControl();
         final original = control.settings.toMap();
-        await tester.binding.setSurfaceSize(const Size(1200, 900));
-        addTearDown(() {
-          tester.binding.setSurfaceSize(null);
-          tester.platformDispatcher.clearTextScaleFactorTestValue();
-        });
-        await tester.pumpWidget(
-          ElarniApp(
-            tunnelControl: control,
-            windows: platform == TargetPlatform.windows,
-          ),
-        );
-        await tester.pumpAndSettle();
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        await pumpOn(tester, control, platform);
         await openSettings(tester);
         expect(find.text(updateHelp), findsNothing);
         await tester.tap(find.byTooltip(updateHelp));
@@ -350,15 +354,7 @@ void main() {
       (tester) async {
         final control = FakeTunnelControl();
         final original = control.settings.toMap();
-        await tester.binding.setSurfaceSize(const Size(1200, 900));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        await tester.pumpWidget(
-          ElarniApp(
-            tunnelControl: control,
-            windows: platform == TargetPlatform.windows,
-          ),
-        );
-        await tester.pumpAndSettle();
+        await pumpOn(tester, control, platform);
         await openSettings(tester);
         await selectCategory(tester, SettingsCategory.connection);
         final choice = find.byKey(const ValueKey('node-ip-a'));
@@ -387,15 +383,7 @@ void main() {
       final control = FakeTunnelControl()
         ..phase = 'connected'
         ..onSelect = () => pending.future;
-      await tester.binding.setSurfaceSize(const Size(1200, 900));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      await tester.pumpWidget(
-        ElarniApp(
-          tunnelControl: control,
-          windows: platform == TargetPlatform.windows,
-        ),
-      );
-      await tester.pumpAndSettle();
+      await pumpOn(tester, control, platform);
       await reveal(
         tester,
         find.descendant(
@@ -468,15 +456,7 @@ void main() {
 
     testWidgets('desktop memory choices on ${platform.name}', (tester) async {
       final control = FakeTunnelControl();
-      await tester.binding.setSurfaceSize(const Size(1200, 900));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      await tester.pumpWidget(
-        ElarniApp(
-          tunnelControl: control,
-          windows: platform == TargetPlatform.windows,
-        ),
-      );
-      await tester.pumpAndSettle();
+      await pumpOn(tester, control, platform);
       await openSettings(tester);
       await selectCategory(tester, SettingsCategory.advanced);
       await tester.pumpAndSettle();
@@ -514,15 +494,7 @@ void main() {
       'backup passwords and repair confirmation on ${platform.name}',
       (tester) async {
         final control = FakeTunnelControl();
-        await tester.binding.setSurfaceSize(const Size(1200, 900));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        await tester.pumpWidget(
-          ElarniApp(
-            tunnelControl: control,
-            windows: platform == TargetPlatform.windows,
-          ),
-        );
-        await tester.pumpAndSettle();
+        await pumpOn(tester, control, platform);
         await openSettings(tester);
         await selectCategory(tester, SettingsCategory.backup);
         await tester.pumpAndSettle();
@@ -606,15 +578,7 @@ void main() {
       'a saved backup names the subscriptions it left out on ${platform.name}',
       (tester) async {
         final control = FakeTunnelControl();
-        await tester.binding.setSurfaceSize(const Size(1200, 900));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        await tester.pumpWidget(
-          ElarniApp(
-            tunnelControl: control,
-            windows: platform == TargetPlatform.windows,
-          ),
-        );
-        await tester.pumpAndSettle();
+        await pumpOn(tester, control, platform);
         await openSettings(tester);
         await selectCategory(tester, SettingsCategory.backup);
         await tester.pumpAndSettle();
@@ -680,19 +644,9 @@ void main() {
       (tester) async {
         final control = FakeTunnelControl()
           ..snapshot = const SubscriptionSnapshot(subscriptions: []);
-        await tester.binding.setSurfaceSize(const Size(420, 760));
         tester.platformDispatcher.textScaleFactorTestValue = 1.6;
-        addTearDown(() {
-          tester.binding.setSurfaceSize(null);
-          tester.platformDispatcher.clearTextScaleFactorTestValue();
-        });
-        await tester.pumpWidget(
-          ElarniApp(
-            tunnelControl: control,
-            windows: platform == TargetPlatform.windows,
-          ),
-        );
-        await tester.pumpAndSettle();
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        await pumpOn(tester, control, platform, size: const Size(420, 760));
         expect(
           tester
               .widget<FilledButton>(find.byKey(const Key('connection-toggle')))
@@ -759,15 +713,7 @@ void main() {
       'a cleared expected status still tests for HTTP 204 on ${platform.name}',
       (tester) async {
         final control = FakeTunnelControl();
-        await tester.binding.setSurfaceSize(const Size(1200, 900));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        await tester.pumpWidget(
-          ElarniApp(
-            tunnelControl: control,
-            windows: platform == TargetPlatform.windows,
-          ),
-        );
-        await tester.pumpAndSettle();
+        await pumpOn(tester, control, platform);
         await openSettings(tester);
         await selectCategory(tester, SettingsCategory.ping);
         await tester.tap(find.text('Direct TCP'));
@@ -796,15 +742,7 @@ void main() {
         final second = Completer<PingResult>();
         final selection = Completer<NodeSelectionResult>();
         final control = FakeTunnelControl()..onSelect = () => selection.future;
-        await tester.binding.setSurfaceSize(const Size(1200, 900));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        await tester.pumpWidget(
-          ElarniApp(
-            tunnelControl: control,
-            windows: platform == TargetPlatform.windows,
-          ),
-        );
-        await tester.pumpAndSettle();
+        await pumpOn(tester, control, platform);
         control.onPing = (id) => id == 'a' ? first.future : second.future;
         await reveal(tester, find.byKey(const Key('ping-all')));
         await tester.tap(find.byKey(const Key('ping-all')));
@@ -981,15 +919,7 @@ void main() {
               ),
             ],
           );
-        await tester.binding.setSurfaceSize(const Size(1200, 900));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        await tester.pumpWidget(
-          ElarniApp(
-            tunnelControl: control,
-            windows: platform == TargetPlatform.windows,
-          ),
-        );
-        await tester.pumpAndSettle();
+        await pumpOn(tester, control, platform);
         // The first open group is tested on load and also follows the spacing.
         for (var i = 0; i < 8; i++) {
           await tester.pump(const Duration(milliseconds: 500));
@@ -1057,15 +987,7 @@ void main() {
               ),
             ],
           );
-        await tester.binding.setSurfaceSize(const Size(1200, 900));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        await tester.pumpWidget(
-          ElarniApp(
-            tunnelControl: control,
-            windows: platform == TargetPlatform.windows,
-          ),
-        );
-        await tester.pumpAndSettle();
+        await pumpOn(tester, control, platform);
         for (var i = 0; i < 6; i++) {
           await tester.pump(const Duration(milliseconds: 500));
         }
@@ -1156,15 +1078,7 @@ void main() {
               ),
             ],
           );
-        await tester.binding.setSurfaceSize(const Size(1200, 900));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        await tester.pumpWidget(
-          ElarniApp(
-            tunnelControl: control,
-            windows: platform == TargetPlatform.windows,
-          ),
-        );
-        await tester.pumpAndSettle();
+        await pumpOn(tester, control, platform);
         control.onPing = (id) {
           calls.add(int.parse(id));
           return pending[int.parse(id)].future;
@@ -1217,15 +1131,7 @@ void main() {
         }
 
         final control = FakeTunnelControl();
-        await tester.binding.setSurfaceSize(const Size(1200, 900));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        await tester.pumpWidget(
-          ElarniApp(
-            tunnelControl: control,
-            windows: platform == TargetPlatform.windows,
-          ),
-        );
-        await tester.pumpAndSettle();
+        await pumpOn(tester, control, platform);
         control.onPing = (id) async {
           if (incompatible && id == 'a') {
             throw PlatformException(code: 'unsupported_ping_method');
@@ -1296,15 +1202,7 @@ void main() {
       'tests the VPN cannot run while connected are skipped on ${platform.name}',
       (tester) async {
         final control = FakeTunnelControl()..phase = 'connected';
-        await tester.binding.setSurfaceSize(const Size(1200, 900));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        await tester.pumpWidget(
-          ElarniApp(
-            tunnelControl: control,
-            windows: platform == TargetPlatform.windows,
-          ),
-        );
-        await tester.pumpAndSettle();
+        await pumpOn(tester, control, platform);
         control.onPing = (id) async {
           if (id == 'a') throw PlatformException(code: 'disconnect_to_test');
           return PingResult(
@@ -1350,15 +1248,7 @@ void main() {
       (tester) async {
         var probes = 0;
         final control = FakeTunnelControl()..phase = 'connected';
-        await tester.binding.setSurfaceSize(const Size(1200, 900));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        await tester.pumpWidget(
-          ElarniApp(
-            tunnelControl: control,
-            windows: platform == TargetPlatform.windows,
-          ),
-        );
-        await tester.pumpAndSettle();
+        await pumpOn(tester, control, platform);
         control.onPing = (_) async {
           probes++;
           control.phase = 'failed';
@@ -1408,15 +1298,7 @@ void main() {
       (tester) async {
         final control = FakeTunnelControl()
           ..settings = const TunnelSettings(xrayTunEnabled: true);
-        await tester.binding.setSurfaceSize(const Size(800, 600));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        await tester.pumpWidget(
-          ElarniApp(
-            tunnelControl: control,
-            windows: platform == TargetPlatform.windows,
-          ),
-        );
-        await tester.pumpAndSettle();
+        await pumpOn(tester, control, platform, size: const Size(800, 600));
         expect(find.byKey(const Key('connection-toggle')), findsOneWidget);
         expect(find.text('Local proxy mode'), findsNothing);
         expect(find.text('System-wide VPN').hitTestable(), findsNothing);
@@ -1473,15 +1355,7 @@ void main() {
       'subscription download editor validates and saves on ${platform.name}',
       (tester) async {
         final control = FakeTunnelControl();
-        await tester.binding.setSurfaceSize(const Size(900, 1100));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        await tester.pumpWidget(
-          ElarniApp(
-            tunnelControl: control,
-            windows: platform == TargetPlatform.windows,
-          ),
-        );
-        await tester.pumpAndSettle();
+        await pumpOn(tester, control, platform, size: const Size(900, 1100));
         await openSubscriptions(tester);
         await reveal(tester, find.text('Fixture'));
         await tester.tap(find.text('Fixture'));
@@ -1598,15 +1472,7 @@ void main() {
         }
 
         final control = FakeTunnelControl()..snapshot = feed();
-        await tester.binding.setSurfaceSize(const Size(900, 1100));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        await tester.pumpWidget(
-          ElarniApp(
-            tunnelControl: control,
-            windows: platform == TargetPlatform.windows,
-          ),
-        );
-        await tester.pumpAndSettle();
+        await pumpOn(tester, control, platform, size: const Size(900, 1100));
         await openSubscriptions(tester);
         await reveal(tester, find.text('Fixture'));
         await tap(find.text('Fixture'));
@@ -1701,15 +1567,7 @@ void main() {
               ),
             ],
           );
-        await tester.binding.setSurfaceSize(const Size(800, 900));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        await tester.pumpWidget(
-          ElarniApp(
-            tunnelControl: control,
-            windows: platform == TargetPlatform.windows,
-          ),
-        );
-        await tester.pumpAndSettle();
+        await pumpOn(tester, control, platform, size: const Size(800, 900));
         expect(tester.takeException(), isNull);
         await reveal(tester, find.text('Message from Fixture'));
         await tester.tap(find.text('Message from Fixture'));
@@ -1753,15 +1611,7 @@ void main() {
         final first = Completer<PingResult>();
         final calls = <String>[];
         final control = FakeTunnelControl()..phase = 'connected';
-        await tester.binding.setSurfaceSize(const Size(1200, 900));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        await tester.pumpWidget(
-          ElarniApp(
-            tunnelControl: control,
-            windows: platform == TargetPlatform.windows,
-          ),
-        );
-        await tester.pumpAndSettle();
+        await pumpOn(tester, control, platform);
         control.onPing = (id) {
           calls.add(id);
           return id == 'a'
@@ -2128,100 +1978,53 @@ void main() {
     },
   );
 
-  // The subscription stays saved, so calling the link invalid led to duplicates.
-  testWidgets('a new subscription whose first download fails says so', (
-    tester,
-  ) async {
-    final control = FakeTunnelControl();
-    control.onImport = (_, _) async {
-      control.snapshot = SubscriptionSnapshot(
-        selectedNodeId: control.snapshot.selectedNodeId,
-        subscriptions: [
-          ...control.snapshot.subscriptions,
-          const SubscriptionGroup(
-            id: 'added',
-            name: 'provider.example',
-            status: 'refresh_failed',
-            nodes: [],
-          ),
-        ],
-      );
-      throw PlatformException(code: 'fetch_failed');
-    };
-    await pumpApp(tester, control);
-    await importClipboard(tester, 'https://provider.example/sub');
-    expect(
-      find.text(
-        'Subscription added, but the first download failed. Refresh to retry.',
-      ),
-      findsOneWidget,
-    );
-  });
-
-  // A provider sending what Elarni cannot read is not a network problem.
-  testWidgets('a new subscription whose content is unreadable says why', (
-    tester,
-  ) async {
-    final control = FakeTunnelControl();
-    control.onImport = (_, _) async {
-      control.snapshot = SubscriptionSnapshot(
-        selectedNodeId: control.snapshot.selectedNodeId,
-        subscriptions: [
-          ...control.snapshot.subscriptions,
-          const SubscriptionGroup(
-            id: 'added',
-            name: 'provider.example',
-            status: 'refresh_failed',
-            nodes: [],
-          ),
-        ],
-      );
-      throw PlatformException(code: 'unsupported_profile');
-    };
-    await pumpApp(tester, control);
-    await importClipboard(tester, 'https://provider.example/sub');
-    expect(
-      find.text(
-        'Subscription added, but Elarni cannot read what the provider sent: '
-        'its format or one of its settings is not supported. '
-        'Try the provider’s Xray JSON link, or ask the provider.',
-      ),
-      findsOneWidget,
-    );
-  });
-
-  // "Try the provider's Xray JSON link" is no way out: Xray refuses the same
-  // server in that format.
-  testWidgets('a new subscription of unencrypted servers says so', (
-    tester,
-  ) async {
-    final control = FakeTunnelControl();
-    control.onImport = (_, _) async {
-      control.snapshot = SubscriptionSnapshot(
-        selectedNodeId: control.snapshot.selectedNodeId,
-        subscriptions: [
-          ...control.snapshot.subscriptions,
-          const SubscriptionGroup(
-            id: 'added',
-            name: 'provider.example',
-            status: 'refresh_failed',
-            nodes: [],
-          ),
-        ],
-      );
-      throw PlatformException(code: 'unencrypted_server');
-    };
-    await pumpApp(tester, control);
-    await importClipboard(tester, 'https://provider.example/sub');
-    expect(
-      find.text(
-        'Subscription added, but its servers have no encryption: no TLS, '
-        'REALITY or VLESS encryption. Elarni accepts such a server only on a '
-        'private network. Ask the provider for a server with encryption.',
-      ),
-      findsOneWidget,
-    );
-  });
+  // The subscription stays saved, so calling the link invalid led to
+  // duplicates. A provider sending what Elarni cannot read is not a network
+  // problem. For unencrypted servers "Try the provider's Xray JSON link" is no
+  // way out: Xray refuses the same server in that format.
+  for (final (name, code, text) in [
+    (
+      'a new subscription whose first download fails says so',
+      'fetch_failed',
+      'Subscription added, but the first download failed. Refresh to retry.',
+    ),
+    (
+      'a new subscription whose content is unreadable says why',
+      'unsupported_profile',
+      'Subscription added, but Elarni cannot read what the provider sent: '
+          'its format or one of its settings is not supported. '
+          'Try the provider’s Xray JSON link, or ask the provider.',
+    ),
+    (
+      'a new subscription of unencrypted servers says so',
+      'unencrypted_server',
+      'Subscription added, but its servers have no encryption: no TLS, '
+          'REALITY or VLESS encryption. Elarni accepts such a server only on a '
+          'private network. Ask the provider for a server with encryption.',
+    ),
+  ]) {
+    testWidgets(name, (tester) async {
+      final control = FakeTunnelControl();
+      control.onImport = (_, _) async {
+        control.snapshot = SubscriptionSnapshot(
+          selectedNodeId: control.snapshot.selectedNodeId,
+          subscriptions: [
+            ...control.snapshot.subscriptions,
+            const SubscriptionGroup(
+              id: 'added',
+              name: 'provider.example',
+              status: 'refresh_failed',
+              nodes: [],
+            ),
+          ],
+        );
+        throw PlatformException(code: code);
+      };
+      await pumpApp(tester, control);
+      await importClipboard(tester, 'https://provider.example/sub');
+      expect(find.text(text), findsOneWidget);
+    });
+  }
 
   for (final (code, text) in [
     ('import_too_large', 'The file is larger than Elarni can import.'),

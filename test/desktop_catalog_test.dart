@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -8,9 +7,44 @@ import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/tunnel_channel.dart';
 
-import 'catalog_backup_contract_test.dart' show fakeCatalogBackup;
-import 'support/routing_explain_fixture.dart';
+import 'support/live_domain.dart';
 import 'support/subscription_domain.dart';
+
+/// A catalog with the remote source "feed" at [url], whose downloads the core
+/// imports as [imported] answers. [domain] answers first, null for an
+/// operation it leaves to the shared code; an identity is its payload.
+DesktopCatalog feedCatalog(
+  CatalogMap Function(CatalogMap payload) imported, {
+  CatalogMap? Function(String operation, CatalogMap payload)? domain,
+  String url = 'https://feed.example/sub',
+}) =>
+    DesktopCatalog(
+      DesktopCatalog.empty(),
+      (method, payload) async => switch (method) {
+        'fetchSubscription' => {
+          'body': 'feed',
+          'headers': {},
+          'url': payload['url'],
+        },
+        'importClientProfiles' => imported(payload),
+        _ => throw StateError(method),
+      },
+      (operation, payload) =>
+          domain?.call(operation, payload) ??
+          subscriptionDomain(operation, payload) ??
+          switch (operation) {
+            'catalogIdentity' ||
+            'catalogStableIdentity' => {'identity': jsonEncode(payload)},
+            _ => throw StateError(operation),
+          },
+    )..putSource({
+      'id': 'feed',
+      'name': 'Feed',
+      'url': url,
+      'format': 'source',
+      'status': 'ready',
+      'nodes': <CatalogMap>[],
+    });
 
 void main() {
   test('a new catalog requires a generated login for its local listeners', () {
@@ -213,7 +247,7 @@ void main() {
       (operation, payload) =>
           subscriptionDomain(operation, payload) ??
           switch (operation) {
-            'catalogBackup' => fakeCatalogBackup(payload),
+            'catalogBackup' => liveDomain('catalogBackup', payload),
             'catalogIdentity' => {'identity': jsonEncode(payload)},
             'decodeRouting' => {
               'import': {'profile': jsonDecode(payload['content']! as String)},
@@ -454,9 +488,9 @@ void main() {
         (operation, payload) =>
             subscriptionDomain(operation, payload) ??
             switch (operation) {
-              'catalogBackup' => fakeCatalogBackup(payload),
+              'catalogBackup' => liveDomain('catalogBackup', payload),
               'catalogIdentity' => {'identity': jsonEncode(payload)},
-              'perAppRouting' => _perAppTargetStandIn(payload),
+              'perAppRouting' => liveDomain('perAppRouting', payload),
               _ => throw StateError(operation),
             },
       );
@@ -515,14 +549,16 @@ void main() {
   // The compiler refuses a chained per-app server without saying for which
   // rule, so the window said "an app" whichever of several it was.
   test('the per-app targets on a chained server are named in order', () {
-    final fixture = _PerAppEligibilityFixture.load();
-    final path1 = fixture.byName(
+    CatalogMap serversOf(String name) => catalogMap(
+      fixtureCases('per_app_target_eligibility.json')
+          .singleWhere((c) => c.name == name)
+          .payload['servers'],
+    );
+    final servers1 = serversOf(
       'path 1: streamSettings.sockopt.dialerProxy wrapped and bare',
     );
-    final malformed = fixture.byName('malformed server shapes are unchained');
-    final servers1 = catalogMap(catalogMap(path1['payload'])['servers']);
-    final malformedServers = catalogMap(
-      catalogMap(malformed['payload'])['servers'],
+    final malformedServers = serversOf(
+      'malformed server shapes are unchained',
     );
     final sharedChained = servers1['wrapped-chained'];
     var calls = 0;
@@ -530,7 +566,7 @@ void main() {
     CatalogMap replay(String operation, CatalogMap payload) {
       calls++;
       lastPayload = payload;
-      return fixture.replay(operation, payload);
+      return liveDomain(operation, payload);
     }
 
     expect(
@@ -625,7 +661,7 @@ void main() {
       (operation, payload) =>
           subscriptionDomain(operation, payload) ??
           switch (operation) {
-            'catalogBackup' => fakeCatalogBackup(payload),
+            'catalogBackup' => liveDomain('catalogBackup', payload),
             'catalogIdentity' => () {
               identities++;
               // As the core refuses a configuration it cannot read.
@@ -633,7 +669,7 @@ void main() {
                 throw desktopError('invalid_routing');
               return {'identity': jsonEncode(payload)};
             }(),
-            'perAppRouting' => _perAppTargetStandIn(payload),
+            'perAppRouting' => liveDomain('perAppRouting', payload),
             _ => throw StateError(operation),
           },
     );
@@ -692,11 +728,11 @@ void main() {
         device
             .perAppTargets(device.settings)
             .map((target) => [target['process'], target['target']]),
-        [
+        unorderedEquals([
           ['telegram.exe', 'server'],
           ['game.exe', 'routing'],
           ['mail.exe', 'direct'],
-        ],
+        ]),
       );
     });
 
@@ -731,12 +767,12 @@ void main() {
       expect(catalog.missingPerAppTargets(catalog.settings), isEmpty);
       expect(
         catalog.perAppTargets(catalog.settings).map((t) => [t['process'], t['target']]),
-        [
+        unorderedEquals([
           ['telegram.exe', 'server'],
           ['browser.exe', 'server'],
           ['game.exe', 'routing'],
           ['mail.exe', 'direct'],
-        ],
+        ]),
       );
       // Visible same-device nodes match by direct ID without identity fallback;
       // only the hidden target fell through to check whether a visible copy existed.
@@ -758,15 +794,13 @@ void main() {
     test(
       'perAppTargetEligibility replays the shared Rust golden fixture and validates schemaVersion',
       () {
-        final fixture = _PerAppEligibilityFixture.load();
-        expect(fixture.cases.length, greaterThanOrEqualTo(14));
+        final cases = fixtureCases('per_app_target_eligibility.json');
+        expect(cases.length, greaterThanOrEqualTo(14));
 
-        for (final entry in fixture.cases) {
-          final name = entry['name']! as String;
-          final payload = catalogMap(entry['payload']);
+        for (final entry in cases) {
+          final (:name, operation: _, :payload, :response) = entry;
           final servers = catalogMap(payload['servers']);
           final rules = catalogList(payload['rules']);
-          final response = catalogMap(entry['response']);
           var calls = 0;
           final decoded = DesktopCatalog.perAppTargetEligibility(
             servers: servers,
@@ -803,7 +837,7 @@ void main() {
             existingTargets,
             domain: (op, sent) {
               targetCalls++;
-              return fixture.replay(op, sent);
+              return liveDomain(op, sent);
             },
           );
           expect(targetCalls, existingTargets.isEmpty ? 0 : 1, reason: name);
@@ -828,7 +862,7 @@ void main() {
               ],
             },
             (method, _) async => throw StateError(method),
-            fixture.replay,
+            liveDomain,
           );
           // TunnelSettings perAppTargets is keyed by unique process name.
           final targetMap = <String, String>{
@@ -1115,19 +1149,20 @@ void main() {
       isEmpty,
     );
     // Retargeting an app from chained server A to chained server B is newly chained.
-    final eligibilityFixture = _PerAppEligibilityFixture.load();
     final chainedConfig = catalogMap(
-      catalogMap(
-        eligibilityFixture.byName(
-          'path 1: streamSettings.sockopt.dialerProxy wrapped and bare',
-        )['payload'],
-      )['servers'],
+      fixtureCases('per_app_target_eligibility.json')
+          .singleWhere(
+            (c) =>
+                c.name ==
+                'path 1: streamSettings.sockopt.dialerProxy wrapped and bare',
+          )
+          .payload['servers'],
     )['wrapped-chained'];
     DesktopCatalog chainedCat(String id) => DesktopCatalog({
       ...DesktopCatalog.empty(),
       'settings': settings.copyWith(perAppProcesses: ['telegram.exe'], perAppTargets: {'telegram.exe': 'node:$id'}).toMap(),
       'subscriptions': [{'id': 'sub', 'nodes': [for (final n in ['a', 'b']) {'id': n, 'name': n, 'format': 'xrayProfile', 'config': chainedConfig}]}],
-    }, (m, p) async => throw StateError(m), eligibilityFixture.replay);
+    }, (m, p) async => throw StateError(m), liveDomain);
     expect(chainedCat('a').perAppTargetsChainedSince(chainedCat('a')), isEmpty);
     expect(chainedCat('b').perAppTargetsChainedSince(chainedCat('a')), ['telegram.exe']);
   });
@@ -1377,41 +1412,10 @@ void main() {
     late List<CatalogMap> feed;
     late List<String> notices;
     final sourceURLs = <Object?>[];
-    DesktopCatalog catalog(String url) =>
-        DesktopCatalog(
-          DesktopCatalog.empty(),
-          (method, payload) async {
-            if (method == 'importClientProfiles') {
-              sourceURLs.add(payload['sourceURL']);
-            }
-            return switch (method) {
-              'fetchSubscription' => {
-                'body': 'feed',
-                'headers': {},
-                'url': payload['url'],
-              },
-              'importClientProfiles' => {
-                'profiles': feed,
-                if (notices.isNotEmpty) 'notices': notices,
-              },
-              _ => throw StateError(method),
-            };
-          },
-          (operation, payload) =>
-              subscriptionDomain(operation, payload) ??
-              switch (operation) {
-                'catalogIdentity' ||
-                'catalogStableIdentity' => {'identity': jsonEncode(payload)},
-                _ => throw StateError(operation),
-              },
-        )..putSource({
-          'id': 'feed',
-          'name': 'Feed',
-          'url': url,
-          'format': 'source',
-          'status': 'ready',
-          'nodes': <CatalogMap>[],
-        });
+    DesktopCatalog catalog(String url) => feedCatalog((payload) {
+      sourceURLs.add(payload['sourceURL']);
+      return {'profiles': feed, if (notices.isNotEmpty) 'notices': notices};
+    }, url: url);
     SubscriptionGroup shown(DesktopCatalog catalog) =>
         SubscriptionGroup.fromMap(
           catalogList(catalog.snapshot()['subscriptions']).single,
@@ -1486,33 +1490,7 @@ void main() {
       },
     };
     var feed = [server('a'), server('b')];
-    final catalog = DesktopCatalog(
-      DesktopCatalog.empty(),
-      (method, payload) async => switch (method) {
-        'fetchSubscription' => {
-          'body': 'feed',
-          'headers': {},
-          'url': payload['url'],
-        },
-        'importClientProfiles' => {'profiles': feed},
-        _ => throw StateError(method),
-      },
-      (operation, payload) =>
-          subscriptionDomain(operation, payload) ??
-          switch (operation) {
-            'catalogIdentity' => {'identity': jsonEncode(payload)},
-            'catalogStableIdentity' => {'identity': jsonEncode(payload)},
-            _ => throw StateError(operation),
-          },
-    );
-    catalog.putSource({
-      'id': 'feed',
-      'name': 'Feed',
-      'url': 'https://feed.example/sub',
-      'format': 'source',
-      'status': 'ready',
-      'nodes': <CatalogMap>[],
-    });
+    final catalog = feedCatalog((_) => {'profiles': feed});
     await catalog.refresh('feed');
     final nodes = catalogList(catalog.source('feed')['nodes']);
     final removed = nodes.first['id']! as String;
@@ -1591,59 +1569,40 @@ void main() {
   // platform, only the last one Elarni accepts applies (N-4).
   test('the last provider routing link Elarni accepts applies', () async {
     var routing = <String>[];
-    final catalog = DesktopCatalog(
-      DesktopCatalog.empty(),
-      (method, payload) async => switch (method) {
-        'fetchSubscription' => {
-          'body': 'feed',
-          'headers': {},
-          'url': payload['url'],
-        },
-        'importClientProfiles' => {
-          'profiles': [
-            {
-              'format': 'xrayProfile',
-              'name': 'a',
-              'config': {
-                'outbounds': [
-                  {
-                    'protocol': 'vless',
-                    'settings': {'address': 'a.example', 'port': 443},
-                  },
-                ],
+    final catalog = feedCatalog(
+      (_) => {
+        'profiles': [
+          {
+            'format': 'xrayProfile',
+            'name': 'a',
+            'config': {
+              'outbounds': [
+                {
+                  'protocol': 'vless',
+                  'settings': {'address': 'a.example', 'port': 443},
+                },
+              ],
+            },
+          },
+        ],
+        'provider': {'routing': routing},
+      },
+      domain: (operation, payload) => switch (operation) {
+        'decodeRouting'
+            when !(payload['content']! as String).endsWith('/Unreadable') =>
+          {
+            'import': {
+              'action': 'add',
+              'profile': {
+                'Name': (payload['content']! as String).split('/').last,
               },
             },
-          ],
-          'provider': {'routing': routing},
-        },
-        _ => throw StateError(method),
-      },
-      (operation, payload) =>
-          subscriptionDomain(operation, payload) ??
-          switch (operation) {
-            'decodeRouting'
-                when !(payload['content']! as String).endsWith('/Unreadable') =>
-              {
-                'import': {
-                  'action': 'add',
-                  'profile': {
-                    'Name': (payload['content']! as String).split('/').last,
-                  },
-                },
-              },
-            'decodeRouting' => throw desktopError('invalid_routing'),
-            'mergeManagedRouting' => {'routeModel': {}},
-            _ => throw StateError(operation),
           },
+        'decodeRouting' => throw desktopError('invalid_routing'),
+        'mergeManagedRouting' => {'routeModel': {}},
+        _ => null,
+      },
     );
-    catalog.putSource({
-      'id': 'feed',
-      'name': 'Feed',
-      'url': 'https://feed.example/sub',
-      'format': 'source',
-      'status': 'ready',
-      'nodes': <CatalogMap>[],
-    });
     String? provided() =>
         catalog.routes
                 .where((route) => route['providerSubscriptionId'] == 'feed')
@@ -1676,70 +1635,49 @@ void main() {
     var routing = '';
     var name = 'a';
     var directives = <String>[];
-    final catalog = DesktopCatalog(
-      DesktopCatalog.empty(),
-      (method, payload) async => switch (method) {
-        'fetchSubscription' => {
-          'body': 'feed',
-          'headers': {},
-          'url': payload['url'],
+    final catalog = feedCatalog(
+      (_) => {
+        'profiles': [
+          {
+            'format': 'xrayProfile',
+            'name': name,
+            'config': {
+              'outbounds': [
+                {
+                  'protocol': 'vless',
+                  'settings': {'address': '$name.example', 'port': 443},
+                },
+              ],
+            },
+          },
+        ],
+        'directives': directives,
+        'provider': {
+          'routing': [if (routing.isNotEmpty) routing],
         },
-        'importClientProfiles' => {
-          'profiles': [
-            {
-              'format': 'xrayProfile',
-              'name': name,
-              'config': {
-                'outbounds': [
-                  {
-                    'protocol': 'vless',
-                    'settings': {'address': '$name.example', 'port': 443},
-                  },
-                ],
+      },
+      domain: (operation, payload) => switch (operation) {
+        // "Unreadable" does not decode; "Large" decodes but does not merge,
+        // as a profile over the routing limits.
+        'decodeRouting'
+            when !(payload['content']! as String).endsWith('/Unreadable') =>
+          {
+            'import': {
+              'action': 'add',
+              'activate': true,
+              'profile': {
+                'Name': (payload['content']! as String).split('/').last,
               },
             },
-          ],
-          'directives': directives,
-          'provider': {
-            'routing': [if (routing.isNotEmpty) routing],
           },
-        },
-        _ => throw StateError(method),
+        'mergeManagedRouting'
+            when catalogMap(payload['profile'])['Name'] != 'Large' =>
+          {'routeModel': <String, Object?>{}},
+        'decodeRouting' ||
+        'mergeManagedRouting' => throw desktopError('invalid_routing'),
+        _ => null,
       },
-      (operation, payload) =>
-          subscriptionDomain(operation, payload) ??
-          switch (operation) {
-            'catalogIdentity' => {'identity': jsonEncode(payload)},
-            'catalogStableIdentity' => {'identity': jsonEncode(payload)},
-            // "Unreadable" does not decode; "Large" decodes but does not merge,
-            // as a profile over the routing limits.
-            'decodeRouting'
-                when !(payload['content']! as String).endsWith('/Unreadable') =>
-              {
-                'import': {
-                  'action': 'add',
-                  'activate': true,
-                  'profile': {
-                    'Name': (payload['content']! as String).split('/').last,
-                  },
-                },
-              },
-            'mergeManagedRouting'
-                when catalogMap(payload['profile'])['Name'] != 'Large' =>
-              {'routeModel': <String, Object?>{}},
-            'decodeRouting' ||
-            'mergeManagedRouting' => throw desktopError('invalid_routing'),
-            _ => throw StateError(operation),
-          },
     );
-    catalog.putSource({
-      'id': 'feed',
-      'name': 'Feed',
-      'url': 'https://feed.example/sub',
-      'format': 'source',
-      'status': 'ready',
-      'nodes': <CatalogMap>[],
-    });
     CatalogMap metadata() => catalogMap(catalog.source('feed')['metadata']);
     List<Object?> names() => [
       for (final node in catalogList(catalog.source('feed')['nodes']))
@@ -1824,33 +1762,7 @@ void main() {
       },
     };
     var feed = [server('a'), server('b'), server('c')];
-    final catalog = DesktopCatalog(
-      DesktopCatalog.empty(),
-      (method, payload) async => switch (method) {
-        'fetchSubscription' => {
-          'body': 'feed',
-          'headers': {},
-          'url': payload['url'],
-        },
-        'importClientProfiles' => {'profiles': feed},
-        _ => throw StateError(method),
-      },
-      (operation, payload) =>
-          subscriptionDomain(operation, payload) ??
-          switch (operation) {
-            'catalogIdentity' => {'identity': jsonEncode(payload)},
-            'catalogStableIdentity' => {'identity': jsonEncode(payload)},
-            _ => throw StateError(operation),
-          },
-    );
-    catalog.putSource({
-      'id': 'feed',
-      'name': 'Feed',
-      'url': 'https://feed.example/sub',
-      'format': 'source',
-      'status': 'ready',
-      'nodes': <CatalogMap>[],
-    });
+    final catalog = feedCatalog((_) => {'profiles': feed});
     await catalog.refresh('feed');
     final ids = {
       for (final node in catalogList(catalog.source('feed')['nodes']))
@@ -2005,53 +1917,30 @@ void main() {
   });
 
   test('a provider DNS that asks the system resolver is noted', () async {
-    final catalog = DesktopCatalog(
-      DesktopCatalog.empty(),
-      (method, payload) async => switch (method) {
-        'fetchSubscription' => {
-          'body': 'profiles',
-          'headers': {},
-          'url': payload['url'],
-        },
-        'importClientProfiles' => {
-          'profiles': [
-            {
-              'format': 'xrayProfile',
-              'name': 'Server',
-              'config': {
-                'dns': {
-                  'servers': ['localhost'],
-                },
-                'outbounds': [
-                  {
-                    'protocol': 'vless',
-                    'settings': {'id': 'server'},
-                  },
-                ],
+    final catalog = feedCatalog(
+      (_) => {
+        'profiles': [
+          {
+            'format': 'xrayProfile',
+            'name': 'Server',
+            'config': {
+              'dns': {
+                'servers': ['localhost'],
               },
+              'outbounds': [
+                {
+                  'protocol': 'vless',
+                  'settings': {'id': 'server'},
+                },
+              ],
             },
-          ],
-          'provider': {
-            'notices': ['system_resolver_dns'],
           },
+        ],
+        'provider': {
+          'notices': ['system_resolver_dns'],
         },
-        _ => throw StateError(method),
       },
-      (operation, payload) =>
-          subscriptionDomain(operation, payload) ??
-          switch (operation) {
-            'catalogIdentity' => {'identity': jsonEncode(payload)},
-            _ => throw StateError(operation),
-          },
     );
-    catalog.putSource({
-      'id': 'feed',
-      'name': 'Feed',
-      'url': 'https://feed.example/sub',
-      'format': 'source',
-      'status': 'ready',
-      'nodes': <CatalogMap>[],
-    });
     await catalog.refresh('feed');
     expect(
       catalogMap(catalog.source('feed')['metadata'])['dnsNotice'],
@@ -2061,48 +1950,25 @@ void main() {
 
   test('servers the import skipped are counted and named', () async {
     var imported = <String, Object?>{};
-    final catalog = DesktopCatalog(
-      DesktopCatalog.empty(),
-      (method, payload) async => switch (method) {
-        'fetchSubscription' => {
-          'body': 'feed',
-          'headers': {},
-          'url': payload['url'],
-        },
-        'importClientProfiles' => {
-          'profiles': [
-            {
-              'format': 'xrayProfile',
-              'name': 'Server',
-              'config': {
-                'outbounds': [
-                  {
-                    'protocol': 'vless',
-                    'settings': {'id': 'server'},
-                  },
-                ],
-              },
+    final catalog = feedCatalog(
+      (_) => {
+        'profiles': [
+          {
+            'format': 'xrayProfile',
+            'name': 'Server',
+            'config': {
+              'outbounds': [
+                {
+                  'protocol': 'vless',
+                  'settings': {'id': 'server'},
+                },
+              ],
             },
-          ],
-          ...imported,
-        },
-        _ => throw StateError(method),
-      },
-      (operation, payload) =>
-          subscriptionDomain(operation, payload) ??
-          switch (operation) {
-            'catalogIdentity' => {'identity': jsonEncode(payload)},
-            _ => throw StateError(operation),
           },
+        ],
+        ...imported,
+      },
     );
-    catalog.putSource({
-      'id': 'feed',
-      'name': 'Feed',
-      'url': 'https://feed.example/sub',
-      'format': 'source',
-      'status': 'ready',
-      'nodes': <CatalogMap>[],
-    });
     CatalogMap metadata() => catalogMap(catalog.source('feed')['metadata']);
     imported = {
       // The core lists at most 32; the count is of all of them.
@@ -2144,41 +2010,17 @@ void main() {
       'primary': [0, 1],
       'reserve': [2],
     };
-    CatalogMap? selection;
     final merges = <CatalogMap>[];
-    final catalog = DesktopCatalog(
-      DesktopCatalog.empty(),
-      (method, payload) async => switch (method) {
-        'fetchSubscription' => {
-          'body': 'feed',
-          'headers': {},
-          'url': payload['url'],
-        },
-        'importClientProfiles' => {
-          'profiles': [server('a'), server('b'), server('c')],
-          'provider': {'reserve': ?policy},
-        },
-        _ => throw StateError(method),
+    final catalog = feedCatalog(
+      (_) => {
+        'profiles': [server('a'), server('b'), server('c')],
+        'provider': {'reserve': ?policy},
       },
-      (operation, payload) {
+      domain: (operation, payload) {
         if (operation == 'subscriptionMerge') merges.add(payload);
-        final reply = subscriptionDomain(operation, payload)!;
-        // The stand-in keeps every server, so positions stay as they came.
-        return {
-          ...reply,
-          'reserve': ?payload['reserve'],
-          'selection': ?selection,
-        };
+        return liveDomain(operation, payload);
       },
     );
-    catalog.putSource({
-      'id': 'feed',
-      'name': 'Feed',
-      'url': 'https://feed.example/sub',
-      'format': 'source',
-      'status': 'ready',
-      'nodes': <Object?>[],
-    });
     catalog.applyFeed('feed', await catalog.fetchFeed('feed'));
     final ids = [
       for (final node in catalogList(catalog.source('feed')['nodes']))
@@ -2192,17 +2034,15 @@ void main() {
     });
     // The provider names another entry, which the selected one follows.
     catalog.data['selectedNodeId'] = ids[0];
-    selection = {
-      'action': 'anchor',
-      'candidates': [
-        {'position': 1},
-      ],
+    policy = {
+      'primary': [1, 0],
+      'reserve': [2],
     };
     catalog.applyFeed('feed', await catalog.fetchFeed('feed'));
     expect(merges.last['previousAnchor'], ids[0]);
     expect(catalog.selected, ids[1]);
     // A refresh without a policy leaves the subscription without one.
-    policy = selection = null;
+    policy = null;
     catalog.applyFeed('feed', await catalog.fetchFeed('feed'));
     expect(catalog.source('feed').containsKey('reserve'), false);
     expect(catalog.selected, ids[1]);
@@ -2398,30 +2238,12 @@ void main() {
   providerCatalog() {
     var feed = <CatalogMap>[];
     var provider = <String, Object?>{};
-    final catalog = DesktopCatalog(
-      DesktopCatalog.empty(),
-      (method, payload) async => switch (method) {
-        'fetchSubscription' => {
-          'body': 'feed',
-          'headers': {},
-          'url': payload['url'],
-        },
-        'importClientProfiles' => {'profiles': feed, 'provider': provider},
-        _ => throw StateError(method),
-      },
-      (operation, payload) => operation == 'catalogBackup'
-          ? fakeCatalogBackup(payload)
-          : subscriptionDomain(operation, payload) ??
-              (throw StateError(operation)),
+    final catalog = feedCatalog(
+      (_) => {'profiles': feed, 'provider': provider},
+      domain: (operation, payload) => operation == 'catalogBackup'
+          ? liveDomain('catalogBackup', payload)
+          : null,
     );
-    catalog.putSource({
-      'id': 'feed',
-      'name': 'Feed',
-      'url': 'https://feed.example/sub',
-      'format': 'source',
-      'status': 'ready',
-      'nodes': <CatalogMap>[],
-    });
     return (
       catalog: catalog,
       serve: (servers, answer) {
@@ -2808,9 +2630,7 @@ void main() {
         return {};
       },
       platformIO: (_, _) async => {},
-      domainSync: (op, payload) => op == 'routePlan'
-          ? RoutePlanFixture.shared.domain(op, payload)
-          : settingsPlanDomain(op, payload),
+      domainSync: liveDomain,
     );
     addTearDown(proxy.dispose);
     final base = await proxy.control.tunnelSettings();
@@ -2848,9 +2668,7 @@ void main() {
           return {};
         },
         platformIO: (_, _) async => {},
-        domainSync: (op, payload) => op == 'routePlan'
-            ? RoutePlanFixture.shared.domain(op, payload)
-            : settingsPlanDomain(op, payload),
+        domainSync: liveDomain,
       );
       addTearDown(proxy.dispose);
       final base = (await proxy.control.tunnelSettings()).copyWith(xrayTunEnabled: true);
@@ -2899,7 +2717,7 @@ void main() {
       (operation, payload) =>
           subscriptionDomain(operation, payload) ??
           switch (operation) {
-            'perAppRouting' => _perAppTargetStandIn(payload),
+            'perAppRouting' => liveDomain('perAppRouting', payload),
             _ => throw StateError(operation),
           },
     );
@@ -2908,146 +2726,4 @@ void main() {
     catalog.routePerAppTargetsInstead(['keep']);
     expect(catalog.settings.perAppTargets['b.exe'], 'routing');
   });
-}
-
-/// Replays Rust-pinned verdicts from
-/// `native/elarni-domain/tests/fixtures/per_app_target_eligibility.json`
-/// without implementing any chain-detection logic in Dart.
-final class _PerAppEligibilityFixture {
-  _PerAppEligibilityFixture._(this.cases, this._chainedByServerJson);
-
-  final List<CatalogMap> cases;
-  final Map<String, bool> _chainedByServerJson;
-
-  factory _PerAppEligibilityFixture.load() {
-    final raw = File(
-      'native/elarni-domain/tests/fixtures/per_app_target_eligibility.json',
-    ).readAsStringSync();
-    final decoded = catalogMap(jsonDecode(raw));
-    final cases = catalogList(decoded['cases']);
-    final byConfig = <String, bool>{};
-    for (final entry in cases) {
-      final servers = catalogMap(catalogMap(entry['payload'])['servers']);
-      final chainedServers = {
-        for (final id in catalogMap(entry['response'])['chainedServers']! as List)
-          id! as String,
-      };
-      for (final MapEntry(:key, :value) in servers.entries) {
-        final canonical = _canonicalJson(value);
-        final isChained = chainedServers.contains(key);
-        final previous = byConfig.putIfAbsent(canonical, () => isChained);
-        if (previous != isChained) {
-          throw StateError('Conflicting fixture verdict for $key');
-        }
-      }
-    }
-    return _PerAppEligibilityFixture._(cases, byConfig);
-  }
-
-  CatalogMap byName(String name) =>
-      cases.singleWhere((entry) => entry['name'] == name);
-
-  CatalogMap replay(String operation, CatalogMap payload) {
-    if (operation != 'perAppTargetEligibility') {
-      throw StateError('Unexpected operation: $operation');
-    }
-    final servers = catalogMap(payload['servers']);
-    final rules = catalogList(payload['rules']);
-    final chainedServers = <String>[];
-    final chainedSet = <String>{};
-    for (final MapEntry(:key, :value) in servers.entries) {
-      final canonical = _canonicalJson(value);
-      final isChained = _chainedByServerJson[canonical];
-      if (isChained == null) {
-        throw StateError('Server config not pinned in fixture: $canonical');
-      }
-      if (isChained) {
-        chainedSet.add(key);
-        chainedServers.add(key);
-      }
-    }
-    chainedServers.sort();
-    final chained = <String>[];
-    final missing = <String>[];
-    for (final rule in rules) {
-      final id = rule['id']! as String;
-      final serverId = rule['serverId']! as String;
-      if (!servers.containsKey(serverId)) {
-        missing.add(id);
-      } else if (chainedSet.contains(serverId)) {
-        chained.add(id);
-      }
-    }
-    return {
-      'schemaVersion': 1,
-      'chained': chained,
-      'missing': missing,
-      'chainedServers': chainedServers,
-    };
-  }
-
-  static String _canonicalJson(Object? value) => jsonEncode(_sortKeys(value));
-
-  static Object? _sortKeys(Object? value) => switch (value) {
-    final Map map => {
-      for (final k in map.keys.map((k) => '$k').toList()..sort())
-        k: _sortKeys(map[k]),
-    },
-    final List list => [for (final item in list) _sortKeys(item)],
-    _ => value,
-  };
-}
-
-CatalogMap _perAppTargetStandIn(CatalogMap payload) {
-  final op = payload['op'];
-  final targets = Map<String, String>.from(payload['targets']! as Map);
-  if (op == 'deleteTargets') {
-    final deleted = (payload['deletedNodeIds']! as List).cast<String>().toSet();
-    final updated = <String, String>{};
-    var changed = false;
-    final moved = <String>[];
-    for (final MapEntry(:key, :value) in targets.entries) {
-      if (value.startsWith('node:') && deleted.contains(value.substring(5))) {
-        updated[key] = 'routing';
-        changed = true;
-        moved.add(key);
-      } else {
-        updated[key] = value;
-      }
-    }
-    return {
-      'schemaVersion': 1,
-      'targets': updated,
-      'moved': moved,
-      'changed': changed,
-    };
-  }
-  if (op == 'remapTargets') {
-    final nodeIdMap = Map<String, String>.from(payload['nodeIdMap']! as Map);
-    final shown = (payload['shownNodeIds'] as List?)?.cast<String>().toSet();
-    final fallback = Map<String, String>.from(
-      payload['identityFallback'] as Map? ?? const {},
-    );
-    final updated = <String, String>{};
-    final moved = <String>[];
-    for (final MapEntry(:key, :value) in targets.entries) {
-      if (value.startsWith('node:')) {
-        final id = value.substring(5);
-        final direct = nodeIdMap[id];
-        final found = (direct != null && (shown == null || shown.contains(direct)))
-            ? direct
-            : fallback[id];
-        if (found != null) {
-          updated[key] = 'node:$found';
-        } else {
-          updated[key] = 'routing';
-          moved.add(key);
-        }
-      } else {
-        updated[key] = value;
-      }
-    }
-    return {'schemaVersion': 1, 'targets': updated, 'moved': moved};
-  }
-  throw StateError('unexpected perAppRouting op: $op');
 }

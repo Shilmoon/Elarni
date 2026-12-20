@@ -42,6 +42,7 @@ subprocess.run(['go', 'build', '-o', str(core), './Vendor/libXray/cmd/elarni-cor
 subprocess.run(['go', 'build', '-tags=elarni_recording', '-o', str(recording_core), './Vendor/libXray/cmd/elarni-core'], check=True)
 subprocess.run([sys.executable, str(root / 'scripts' / 'go-test-retry'), './Vendor/libXray/cmd/elarni-core'], check=True)
 subprocess.run([str(flutter), 'pub', 'get', '--offline'], check=True)
+subprocess.run([str(flutter), 'gen-l10n'], check=True)  # pub get skips a localization file added since its last run here
 environment = dict(os.environ, ELARNI_TEST_CORE=str(core), ELARNI_TEST_DOMAIN=str(output / 'rust' / 'debug' / library), ELARNI_TEST_PYTHON=sys.executable)
 # Tests within one file run serially; shards in separate processes overlap the real-time waits.
 # More than one shard per two CPU threads starves the injected short timeouts.
@@ -78,11 +79,5 @@ code = subprocess.run([str(flutter), 'test', '--no-pub', '--no-test-assets', '--
                        '--dart-define=ELARNI_RECORDING=true', '--plain-name', 'connection recording', 'test/windows_proxy_integration.dart'],
                       env=dict(environment, ELARNI_TEST_CORE=str(recording_core))).returncode
 print(f'--- recording build exited {code}', flush=True)
-failed += code != 0
-print('--- DNS editor live Rust FFI tests', flush=True)
-code = subprocess.run([str(flutter), 'test', '--no-pub', '--reporter', os.environ.get('ELARNI_FLUTTER_REPORTER', 'expanded'),
-                       'test/dns_editor_contract_test.dart', 'test/routing_editor_test.dart', 'test/custom_dns_test.dart'],
-                      env=environment).returncode
-print(f'--- DNS editor live Rust FFI tests exited {code}', flush=True)
 failed += code != 0
 raise SystemExit(1 if failed else 0)

@@ -5,15 +5,8 @@ import org.json.JSONException
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
-import java.io.File
 
 class RoutingExplainFixtureTest {
-    private fun fixtureFile(): File =
-        generateSequence(File(System.getProperty("user.dir") ?: ".").absoluteFile) { it.parentFile }
-            .map { File(it, "native/elarni-domain/tests/fixtures/routing_explain.json") }
-            .firstOrNull { it.isFile }
-            ?: error("routing_explain.json not found above ${System.getProperty("user.dir")}")
-
     private fun JSONObject.optText(key: String): String? = if (isNull(key)) null else getString(key)
 
     private fun expectedRule(o: JSONObject): PathRule {
@@ -105,7 +98,7 @@ class RoutingExplainFixtureTest {
     }
 
     @Test fun replaysAllGoldenFixtureCasesAcrossAllFiveOperations() {
-        val cases = JSONObject(fixtureFile().readText()).getJSONArray("cases")
+        val cases = fixture("routing_explain.json").getJSONArray("cases")
         assertTrue("Fixture must contain cases", cases.length() > 0)
         val counts = linkedMapOf<String, Int>()
         val describeForms = mutableSetOf<String>()

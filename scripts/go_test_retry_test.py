@@ -1,20 +1,13 @@
 """Rerun the Go tests that failed, once, through a stand-in for `go test -json`."""
 import contextlib
-import importlib.machinery
-import importlib.util
 import io
 from pathlib import Path
+import sys
 import unittest
 
-SCRIPT = Path(__file__).with_name('go-test-retry').resolve()
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from script_loader import load_script  # noqa: E402
 PKG, OTHER = 'github.com/xtls/libxray/xray', 'github.com/xtls/libxray/dns'
-
-
-def load():
-    loader = importlib.machinery.SourceFileLoader('go_test_retry', str(SCRIPT))
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader('go_test_retry', loader))
-    loader.exec_module(module)
-    return module
 
 
 def test(package, name, action, *lines):
@@ -29,7 +22,7 @@ def package(name, action, *lines):
 
 class GoTestRetry(unittest.TestCase):
     def setUp(self):
-        self.module = load()
+        self.module = load_script('go-test-retry')
         self.calls, self.runs = [], []
         self.module.go_test = self.go_test
 

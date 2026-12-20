@@ -257,28 +257,6 @@ fn subtract_cidrs_capped_preserving_duplicates(
     Some(remaining)
 }
 
-/// Whether at least one address in `included` survives subtracting `excluded`.
-pub fn has_uncovered_cidr(included: &[CidrPrefix], excluded: &[CidrPrefix]) -> bool {
-    fn has_remainder(prefix: CidrPrefix, excluded: &[CidrPrefix], start: usize) -> bool {
-        for (offset, &removed) in excluded[start..].iter().enumerate() {
-            if !prefix.overlaps(removed) {
-                continue;
-            }
-            if removed.covers(prefix) {
-                return false;
-            }
-            return prefix
-                .subtract(removed)
-                .into_iter()
-                .any(|piece| has_remainder(piece, excluded, start + offset + 1));
-        }
-        true
-    }
-    included
-        .iter()
-        .any(|&prefix| has_remainder(prefix, excluded, 0))
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RoutePlatform {

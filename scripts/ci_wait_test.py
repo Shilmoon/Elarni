@@ -1,25 +1,18 @@
 """Wait for a workflow run through a stand-in for the gh command."""
 import contextlib
-import importlib.machinery
-import importlib.util
 import io
 import json
 from pathlib import Path
+import sys
 import unittest
 
-SCRIPT = Path(__file__).with_name('ci-wait').resolve()
-
-
-def load():
-    loader = importlib.machinery.SourceFileLoader('ci_wait', str(SCRIPT))
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader('ci_wait', loader))
-    loader.exec_module(module)
-    return module
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from script_loader import load_script  # noqa: E402
 
 
 class CiWait(unittest.TestCase):
     def setUp(self):
-        self.module = load()
+        self.module = load_script('ci-wait')
         self.calls = []
         self.jobs = [{'databaseId': 1, 'name': 'linux checks and release', 'conclusion': 'success'}]
         self.conclusion = 'success'

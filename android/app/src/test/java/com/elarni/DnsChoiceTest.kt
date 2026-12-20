@@ -8,7 +8,7 @@ import org.junit.Test
 
 class DnsChoiceTest {
     @Before fun installFixture() {
-        RoutingPresets.setLoaderForTest(::loadRoutingPresetsFixture)
+        RoutingPresets.setLoaderForTest { fixture("routing_presets.json") }
     }
 
     @After fun resetPresets() {

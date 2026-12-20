@@ -3,12 +3,6 @@ import XCTest
 
 @MainActor
 final class RoutingExplainFixtureTests: XCTestCase {
-  private func fixtureURL() -> URL {
-    URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-      .deletingLastPathComponent().deletingLastPathComponent()
-      .appendingPathComponent("native/elarni-domain/tests/fixtures/routing_explain.json")
-  }
-
   private func action(_ value: Any?) -> RuleAction? { (value as? String).flatMap(RuleAction.init(rawValue:)) }
   private func listKind(_ value: Any?) -> RuleListKind? { (value as? String).flatMap(RuleListKind.init(rawValue:)) }
 
@@ -110,7 +104,7 @@ final class RoutingExplainFixtureTests: XCTestCase {
   }
 
   func testReplaysAllGoldenFixtureCasesAcrossAllFiveOperations() throws {
-    let root = try XCTUnwrap(try JSONSerialization.jsonObject(with: try Data(contentsOf: fixtureURL())) as? [String: Any])
+    let root = try domainFixture("routing_explain.json")
     let cases = try XCTUnwrap(root["cases"] as? [[String: Any]])
     XCTAssertFalse(cases.isEmpty)
 

@@ -4,14 +4,6 @@ import XCTest
 /// Replays native/elarni-domain/tests/fixtures/dns_editor.json LIVE against Rust-backed DNSDomain and RoutingDraft.
 @MainActor
 final class DNSEditorContractTests: XCTestCase {
-  private func loadFixture() throws -> [String: Any] {
-    let root = URL(fileURLWithPath: #filePath)
-      .deletingLastPathComponent().deletingLastPathComponent()
-      .deletingLastPathComponent().deletingLastPathComponent()
-    let url = root.appendingPathComponent("native/elarni-domain/tests/fixtures/dns_editor.json")
-    return try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
-  }
-
   private func canonicalJSON(_ value: Any) throws -> String {
     let data = try JSONSerialization.data(withJSONObject: [value], options: [.sortedKeys])
     return String(decoding: data, as: UTF8.self)
@@ -110,13 +102,13 @@ final class DNSEditorContractTests: XCTestCase {
   }
 
   func testCustomDNSFieldsMatchSharedFixture() throws {
-    let fixture = try loadFixture()
+    let fixture = try domainFixture("dns_editor.json")
     let expected = Set(try XCTUnwrap(fixture["customDnsFields"] as? [String]))
     XCTAssertEqual(RoutingDraft.customDNSFields, expected)
   }
 
   func testNameChecksMatchSharedFixture() throws {
-    let fixture = try loadFixture()
+    let fixture = try domainFixture("dns_editor.json")
     let checks = try XCTUnwrap(fixture["nameChecks"] as? [[String: Any]])
     XCTAssertFalse(checks.isEmpty)
     let oneResolver = [DNSRow(id: "r0", type: "DoU", ip: "1.1.1.1")]
@@ -144,7 +136,7 @@ final class DNSEditorContractTests: XCTestCase {
   }
 
   func testEditorCasesReplayAgainstDNSDomainAndRoutingDraft() throws {
-    let fixture = try loadFixture()
+    let fixture = try domainFixture("dns_editor.json")
     let cases = try XCTUnwrap(fixture["cases"] as? [[String: Any]])
     XCTAssertFalse(cases.isEmpty)
     let dnsTabIssues: Set<String> = ["noGeneral", "emptySystem", "invalidSystemName", "duplicateSystemName", "unsupportedVersion"]

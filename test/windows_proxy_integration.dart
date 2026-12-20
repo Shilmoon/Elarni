@@ -19,6 +19,30 @@ import 'package:elarni/wifi_network.dart';
 const userID = '00000000-0000-4000-8000-000000000001';
 const body = 'elarni-windows-loopback-fixture';
 
+/// A VLESS outbound to [address]:[port] for the user [id].
+CatalogMap vlessOutbound(
+  String address,
+  int port, {
+  String id = userID,
+  String? tag,
+  CatalogMap? streamSettings,
+}) => {
+  if (tag != null) 'tag': tag,
+  'protocol': 'vless',
+  if (streamSettings != null) 'streamSettings': streamSettings,
+  'settings': {
+    'vnext': [
+      {
+        'address': address,
+        'port': port,
+        'users': [
+          {'id': id, 'encryption': 'none'},
+        ],
+      },
+    ],
+  },
+};
+
 // scripts/check-windows runs at most 8 shards, each a process of its own.
 const _shard = int.fromEnvironment('ELARNI_TEST_SHARD') % 8;
 const _shards = int.fromEnvironment('ELARNI_TEST_SHARDS', defaultValue: 1);
@@ -358,6 +382,13 @@ void main() {
   final domainPath = Platform.environment['ELARNI_TEST_DOMAIN']!;
   final python = Platform.environment['ELARNI_TEST_PYTHON']!;
   late HttpServer target;
+  // The automation check of the fixture's target server.
+  AutomationTarget fixtureTarget() => AutomationTarget(
+    id: 'fixture',
+    url: 'http://127.0.0.1:${target.port}/fixture',
+    expectedStatus: 200,
+    expectedBody: body,
+  );
   late Process upstream;
   late String profile;
   late Directory temporary;
@@ -697,11 +728,63 @@ void main() {
     );
   }
 
+  /// Joins [client] to the fixture's server, keeping both in [peers]. The
+  /// server's bytes go back to [client] unless [back] is false, for a caller
+  /// that passes them on itself.
+  Future<Socket> joinServer(
+    Socket client,
+    Set<Socket> peers, {
+    bool back = true,
+  }) async {
+    final server = await Socket.connect('127.0.0.1', Uri.parse(profile).port);
+    peers.add(server);
+    unawaited(
+      client.cast<List<int>>().pipe(server).catchError((Object _) => server),
+    );
+    if (back) {
+      unawaited(
+        server.cast<List<int>>().pipe(client).catchError((Object _) => client),
+      );
+    }
+    return server;
+  }
+
   Future<void> useStub(String source) async {
     final file = File.fromUri(temporary.uri.resolve('core.py'));
     await file.writeAsString(source);
     stub = file.path;
   }
+
+  // Stub lines, indented for their place: the `else:` of a one-request stub
+  // that passes `line` to the real core and prints its reply ([passOn]); the
+  // same at the end of a stub's request loop ([passOnLast]); and runVPN's
+  // listeners on the SOCKS and HTTP inbounds of `config` ([bindInbounds]).
+  final popenCore =
+      'child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)';
+  final passOn =
+      '''
+    $popenCore
+    child.stdin.write(line)
+    child.stdin.flush()
+    print(child.stdout.readline(), end='', flush=True)
+    child.stdin.close()
+    child.wait(timeout=10)''';
+  final passOnLast =
+      '''
+        $popenCore
+        child.stdin.write(line)
+        child.stdin.flush()
+        print(child.stdout.readline(), end='', flush=True)
+        child.stdin.close()
+        child.wait(timeout=10)
+        break''';
+  const bindInbounds = '''
+        for inbound in config['inbounds']:
+            if inbound['protocol'] in ('socks', 'http'):
+                listener = socket.socket()
+                listener.bind(('127.0.0.1', inbound['port']))
+                listener.listen(32)
+                listeners.append(listener)''';
 
   // A core whose DNS guard clear is declined at the consent prompt. It fails
   // every other command and logs each method to the returned file.
@@ -1568,12 +1651,7 @@ for line in sys.stdin:
             continue
         assert request['payload']['reuseSession']
         config = json.loads(request['payload']['configJSON'])
-        for inbound in config['inbounds']:
-            if inbound['protocol'] in ('socks', 'http'):
-                listener = socket.socket()
-                listener.bind(('127.0.0.1', inbound['port']))
-                listener.listen(32)
-                listeners.append(listener)
+$bindInbounds
         print(json.dumps({'success': True, 'data': {}}), flush=True)
     elif method == 'stopVPN':
         for listener in listeners: listener.close()
@@ -1582,13 +1660,7 @@ for line in sys.stdin:
         print(json.dumps({'event': 'metrics', 'data': {}}), flush=True)
         print(json.dumps({'success': True, 'data': {}}), flush=True)
     else:
-        child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        child.stdin.write(line)
-        child.stdin.flush()
-        print(child.stdout.readline(), end='', flush=True)
-        child.stdin.close()
-        child.wait(timeout=10)
-        break
+$passOnLast
 ''');
       await backend.control.connect();
       final owner = lastProcess!;
@@ -1738,12 +1810,7 @@ for line in sys.stdin:
     method = request['method']
     if method == 'runVPN':
         config = json.loads(request['payload']['configJSON'])
-        for inbound in config['inbounds']:
-            if inbound['protocol'] in ('socks', 'http'):
-                listener = socket.socket()
-                listener.bind(('127.0.0.1', inbound['port']))
-                listener.listen(32)
-                listeners.append(listener)
+$bindInbounds
         print(json.dumps({'success': True, 'data': {}}), flush=True)
     elif method == 'stopVPN':
         for listener in listeners: listener.close()
@@ -1754,13 +1821,7 @@ for line in sys.stdin:
         print(json.dumps({'success': True, 'data': {'addresses': ['127.0.0.1']}}), flush=True)
         break
     else:
-        child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        child.stdin.write(line)
-        child.stdin.flush()
-        print(child.stdout.readline(), end='', flush=True)
-        child.stdin.close()
-        child.wait(timeout=10)
-        break
+$passOnLast
 ''');
       await backend.control.connect();
       final imported = await backend.control.importClientProfiles(
@@ -1807,25 +1868,14 @@ for line in sys.stdin:
     with open(${jsonEncode(events.path)}, 'a') as events: print(method, file=events)
     if method == 'runVPN':
         config = json.loads(request['payload']['configJSON'])
-        for inbound in config['inbounds']:
-            if inbound['protocol'] in ('socks', 'http'):
-                listener = socket.socket()
-                listener.bind(('127.0.0.1', inbound['port']))
-                listener.listen(32)
-                listeners.append(listener)
+$bindInbounds
         print(json.dumps({'success': True, 'data': {}}), flush=True)
     elif method == 'stopVPN':
         for listener in listeners: listener.close()
         listeners.clear()
         print(json.dumps({'success': True, 'data': {}}), flush=True)
     else:
-        child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        child.stdin.write(line)
-        child.stdin.flush()
-        print(child.stdout.readline(), end='', flush=True)
-        child.stdin.close()
-        child.wait(timeout=10)
-        break
+$passOnLast
 ''');
       await backend.control.connect();
       final port = Uri.parse(profile).port;
@@ -1835,22 +1885,7 @@ for line in sys.stdin:
           'dns': {
             'hosts': {'server.elarni.test': '127.0.0.1'},
           },
-          'outbounds': [
-            {
-              'protocol': 'vless',
-              'settings': {
-                'vnext': [
-                  {
-                    'address': 'server.elarni.test',
-                    'port': port,
-                    'users': [
-                      {'id': userID, 'encryption': 'none'},
-                    ],
-                  },
-                ],
-              },
-            },
-          ],
+          'outbounds': [vlessOutbound('server.elarni.test', port)],
         }),
       );
       await backend.control.selectNode(
@@ -1897,12 +1932,7 @@ for line in sys.stdin:
     if method == 'runVPN':
         note(method)
         config = json.loads(request['payload']['configJSON'])
-        for inbound in config['inbounds']:
-            if inbound['protocol'] in ('socks', 'http'):
-                listener = socket.socket()
-                listener.bind(('127.0.0.1', inbound['port']))
-                listener.listen(32)
-                listeners.append(listener)
+$bindInbounds
         print(json.dumps({'success': True, 'data': {}}), flush=True)
     elif method == 'stopVPN':
         note('stopVPN hold' if request['payload'].get('hold') else method)
@@ -1918,13 +1948,7 @@ for line in sys.stdin:
             print(json.dumps({'success': True, 'data': {'addresses': ['127.0.0.1']}}), flush=True)
         break
     else:
-        child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        child.stdin.write(line)
-        child.stdin.flush()
-        print(child.stdout.readline(), end='', flush=True)
-        child.stdin.close()
-        child.wait(timeout=10)
-        break
+$passOnLast
 ''');
     Future<String> named(String host, String name) async =>
         (await backend.control.importClientProfiles(
@@ -2048,12 +2072,7 @@ for line in sys.stdin:
         note(method)
         running = frame(request['payload'])
         config = json.loads(request['payload']['configJSON'])
-        for inbound in config['inbounds']:
-            if inbound['protocol'] in ('socks', 'http'):
-                listener = socket.socket()
-                listener.bind(('127.0.0.1', inbound['port']))
-                listener.listen(32)
-                listeners.append(listener)
+$bindInbounds
         print(json.dumps({'success': True, 'data': {}}), flush=True)
     elif method == 'reloadVPN':
         asked = frame(request['payload'])
@@ -2073,13 +2092,7 @@ for line in sys.stdin:
         print(json.dumps({'success': True, 'data': {'addresses': ['127.0.0.1']}}), flush=True)
         break
     else:
-        child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        child.stdin.write(line)
-        child.stdin.flush()
-        print(child.stdout.readline(), end='', flush=True)
-        child.stdin.close()
-        child.wait(timeout=10)
-        break
+$passOnLast
 ''');
       // A server by name: the reload must keep the address the tunnel started
       // with, and not look the name up again.
@@ -2244,12 +2257,7 @@ for line in sys.stdin:
         with open(${jsonEncode(events.path)}, 'a') as events: print(method, file=events)
     if method == 'runVPN':
         config = json.loads(request['payload']['configJSON'])
-        for inbound in config['inbounds']:
-            if inbound['protocol'] in ('socks', 'http'):
-                listener = socket.socket()
-                listener.bind(('127.0.0.1', inbound['port']))
-                listener.listen(32)
-                listeners.append(listener)
+$bindInbounds
         print(json.dumps({'success': True, 'data': {}}), flush=True)
     elif method in ('reloadVPN', 'stopVPN'):
         if method == 'stopVPN':
@@ -2257,13 +2265,7 @@ for line in sys.stdin:
             listeners.clear()
         print(json.dumps({'success': True, 'data': {}}), flush=True)
     else:
-        child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        child.stdin.write(line)
-        child.stdin.flush()
-        print(child.stdout.readline(), end='', flush=True)
-        child.stdin.close()
-        child.wait(timeout=10)
-        break
+$passOnLast
 ''');
       final notices = <String>[];
       final noticed = Completer<String>();
@@ -2470,25 +2472,14 @@ for line in sys.stdin:
         config = json.loads(request['payload']['configJSON'])
         with open(${jsonEncode(started.path)}, 'w') as started:
             json.dump([[outbound.get('tag'), outbound['protocol']] for outbound in config['outbounds']], started)
-        for inbound in config['inbounds']:
-            if inbound['protocol'] in ('socks', 'http'):
-                listener = socket.socket()
-                listener.bind(('127.0.0.1', inbound['port']))
-                listener.listen(32)
-                listeners.append(listener)
+$bindInbounds
         print(json.dumps({'success': True, 'data': {}}), flush=True)
     elif method == 'stopVPN':
         for listener in listeners: listener.close()
         listeners.clear()
         print(json.dumps({'success': True, 'data': {}}), flush=True)
     else:
-        child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        child.stdin.write(line)
-        child.stdin.flush()
-        print(child.stdout.readline(), end='', flush=True)
-        child.stdin.close()
-        child.wait(timeout=10)
-        break
+$passOnLast
 ''');
       final notices = <String>[];
       backend.control.setImportListener((notice) {
@@ -2524,24 +2515,14 @@ for line in sys.stdin:
       {
         'remarks': 'Chained',
         'outbounds': [
-          {
-            'tag': 'proxy',
-            'protocol': 'vless',
-            'settings': {
-              'vnext': [
-                {
-                  'address': '127.0.0.1',
-                  'port': Uri.parse(profile).port,
-                  'users': [
-                    {'id': userID, 'encryption': 'none'},
-                  ],
-                },
-              ],
-            },
-            'streamSettings': {
+          vlessOutbound(
+            '127.0.0.1',
+            Uri.parse(profile).port,
+            tag: 'proxy',
+            streamSettings: {
               'sockopt': {'dialerProxy': 'hop'},
             },
-          },
+          ),
           {'tag': 'hop', 'protocol': 'freedom'},
         ],
       },
@@ -2578,11 +2559,7 @@ for line in sys.stdin:
     CatalogMap serverJson(String remarks, String id, {bool chained = false}) => {
       'remarks': remarks,
       'outbounds': [
-        {
-          'tag': 'proxy', 'protocol': 'vless',
-          'settings': {'vnext': [{'address': '127.0.0.1', 'port': port, 'users': [{'id': id, 'encryption': 'none'}]}]},
-          if (chained) 'streamSettings': {'sockopt': {'dialerProxy': 'hop'}},
-        },
+        vlessOutbound('127.0.0.1', port, id: id, tag: 'proxy', streamSettings: chained ? {'sockopt': {'dialerProxy': 'hop'}} : null),
         if (chained) {'tag': 'hop', 'protocol': 'freedom'},
       ],
     };
@@ -2847,12 +2824,7 @@ for line in sys.stdin:
     if method == 'runVPN':
         note(method)
         config = json.loads(request['payload']['configJSON'])
-        for inbound in config['inbounds']:
-            if inbound['protocol'] in ('socks', 'http'):
-                listener = socket.socket()
-                listener.bind(('127.0.0.1', inbound['port']))
-                listener.listen(32)
-                listeners.append(listener)
+$bindInbounds
         print(json.dumps({'success': True, 'data': {}}), flush=True)
     elif method == 'stopVPN':
         note(method)
@@ -2864,13 +2836,7 @@ for line in sys.stdin:
         print(json.dumps({'success': True, 'data': {}}), flush=True)
         break
     else:
-        child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        child.stdin.write(line)
-        child.stdin.flush()
-        print(child.stdout.readline(), end='', flush=True)
-        child.stdin.close()
-        child.wait(timeout=10)
-        break
+$passOnLast
 ''');
       staleGuard = true;
       await backend.control.connect();
@@ -2925,25 +2891,14 @@ for line in sys.stdin:
         while method == ${jsonEncode(gated)} and os.path.exists(${jsonEncode(gate.path)}): time.sleep(0.01)
     if method == 'runVPN':
         config = json.loads(request['payload']['configJSON'])
-        for inbound in config['inbounds']:
-            if inbound['protocol'] in ('socks', 'http'):
-                listener = socket.socket()
-                listener.bind(('127.0.0.1', inbound['port']))
-                listener.listen(32)
-                listeners.append(listener)
+$bindInbounds
         print(json.dumps({'success': True, 'data': {}}), flush=True)
     elif method == 'stopVPN':
         for listener in listeners: listener.close()
         listeners.clear()
         print(json.dumps({'success': True, 'data': {}}), flush=True)
     else:
-        child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        child.stdin.write(line)
-        child.stdin.flush()
-        print(child.stdout.readline(), end='', flush=True)
-        child.stdin.close()
-        child.wait(timeout=10)
-        break
+$passOnLast
 ''');
         await backend.control.connect();
         final id = (await backend.control.subscriptions()).selectedNodeId!;
@@ -4124,22 +4079,7 @@ rules:
           'dns': {
             'hosts': {address: '#3'},
           },
-        'outbounds': [
-          {
-            'protocol': 'vless',
-            'settings': {
-              'vnext': [
-                {
-                  'address': address,
-                  'port': Uri.parse(profile).port,
-                  'users': [
-                    {'id': userID, 'encryption': 'none'},
-                  ],
-                },
-              ],
-            },
-          },
-        ],
+        'outbounds': [vlessOutbound(address, Uri.parse(profile).port)],
       };
       final imported = await backend.control.importClientProfiles(
         content: jsonEncode([
@@ -4301,14 +4241,7 @@ rules:
           policy: AutomationSelectionPolicy.orderedFallback,
           subscriptionId: group.id,
           nodeIds: [primary, other],
-          targets: [
-            AutomationTarget(
-              id: 'fixture',
-              url: 'http://127.0.0.1:${target.port}/fixture',
-              expectedStatus: 200,
-              expectedBody: body,
-            ),
-          ],
+          targets: [fixtureTarget()],
         ),
       );
       final settings = await backend.control.tunnelSettings();
@@ -5808,21 +5741,11 @@ if tunnel: note('closed')
       final first = (await backend.control.subscriptions()).selectedNodeId;
       final pinned = jsonEncode({
         'outbounds': [
-          {
-            'tag': 'proxy',
-            'protocol': 'vless',
-            'settings': {
-              'vnext': [
-                {
-                  'address': 'fixture.elarni.invalid',
-                  'port': Uri.parse(profile).port,
-                  'users': [
-                    {'id': userID, 'encryption': 'none'},
-                  ],
-                },
-              ],
-            },
-          },
+          vlessOutbound(
+            'fixture.elarni.invalid',
+            Uri.parse(profile).port,
+            tag: 'proxy',
+          ),
         ],
         'dns': {
           'hosts': {'domain:elarni.invalid': '127.0.0.1'},
@@ -6109,14 +6032,7 @@ if tunnel: note('closed')
         subscriptionId:
             (await backend.control.subscriptions()).subscriptions.single.id,
         nodeIds: [id],
-        targets: [
-          AutomationTarget(
-            id: 'fixture',
-            url: 'http://127.0.0.1:${target.port}/fixture',
-            expectedStatus: 200,
-            expectedBody: body,
-          ),
-        ],
+        targets: [fixtureTarget()],
       );
       await backend.control.configureAutomation(configuration);
       await backend.control.connect();
@@ -6158,14 +6074,7 @@ if tunnel: note('closed')
     backend = createBackend(
       automationProbeSeconds: 2,
       livenessInterval: const Duration(seconds: 2),
-      livenessTargets: [
-        {
-          'id': 'fixture',
-          'url': 'http://127.0.0.1:${target.port}/fixture',
-          'expectedStatus': 200,
-          'expectedBody': body,
-        },
-      ],
+      livenessTargets: [fixtureTarget().toMap()],
     );
     final relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final peers = <Socket>{};
@@ -6173,14 +6082,7 @@ if tunnel: note('closed')
     relay.listen((client) async {
       peers.add(client);
       if (!reachable) return;
-      final server = await Socket.connect('127.0.0.1', Uri.parse(profile).port);
-      peers.add(server);
-      unawaited(
-        client.cast<List<int>>().pipe(server).catchError((Object _) => server),
-      );
-      unawaited(
-        server.cast<List<int>>().pipe(client).catchError((Object _) => client),
-      );
+      await joinServer(client, peers);
     });
     Future<Object?> liveness(Object? expected) async {
       for (var i = 0; i < 60; i++) {
@@ -6248,14 +6150,7 @@ if tunnel: note('closed')
     backend = createBackend(
       automationProbeSeconds: 2,
       livenessInterval: const Duration(seconds: 2),
-      livenessTargets: [
-        {
-          'id': 'fixture',
-          'url': 'http://127.0.0.1:${target.port}/fixture',
-          'expectedStatus': 200,
-          'expectedBody': body,
-        },
-      ],
+      livenessTargets: [fixtureTarget().toMap()],
     );
     final relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final peers = <Socket>{};
@@ -6263,14 +6158,7 @@ if tunnel: note('closed')
     relay.listen((client) async {
       peers.add(client);
       if (!reachable) return;
-      final server = await Socket.connect('127.0.0.1', Uri.parse(profile).port);
-      peers.add(server);
-      unawaited(
-        client.cast<List<int>>().pipe(server).catchError((Object _) => server),
-      );
-      unawaited(
-        server.cast<List<int>>().pipe(client).catchError((Object _) => client),
-      );
+      await joinServer(client, peers);
     });
     Future<CatalogMap> metrics(bool Function(CatalogMap) done) async {
       for (var i = 0; i < 120; i++) {
@@ -6390,36 +6278,13 @@ if tunnel: note('closed')
         // Longer than the restart takes after the second failure, so no
         // probe of the dead tunnel starts meanwhile and the counts are exact.
         livenessInterval: const Duration(seconds: 5),
-        livenessTargets: [
-          {
-            'id': 'fixture',
-            'url': 'http://127.0.0.1:${target.port}/fixture',
-            'expectedStatus': 200,
-            'expectedBody': body,
-          },
-        ],
+        livenessTargets: [fixtureTarget().toMap()],
       );
       relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
       relay.listen((client) async {
         peers.add(client);
         if (!reachable) return;
-        final server = await Socket.connect(
-          '127.0.0.1',
-          Uri.parse(profile).port,
-        );
-        peers.add(server);
-        unawaited(
-          client
-              .cast<List<int>>()
-              .pipe(server)
-              .catchError((Object _) => server),
-        );
-        unawaited(
-          server
-              .cast<List<int>>()
-              .pipe(client)
-              .catchError((Object _) => client),
-        );
+        await joinServer(client, peers);
       });
       final imported = await backend.control.importClientProfiles(
         content: Uri.parse(profile).replace(port: relay.port).toString(),
@@ -6543,14 +6408,7 @@ if tunnel: note('closed')
         backend = createBackend(
           automationProbeSeconds: 5,
           livenessInterval: const Duration(minutes: 5),
-          livenessTargets: [
-            {
-              'id': 'fixture',
-              'url': 'http://127.0.0.1:${target.port}/fixture',
-              'expectedStatus': 200,
-              'expectedBody': body,
-            },
-          ],
+          livenessTargets: [fixtureTarget().toMap()],
         );
         PathProcess? core;
         pathCores = (process, method) {
@@ -6649,14 +6507,7 @@ if tunnel: note('closed')
       backend = createBackend(
         automationProbeSeconds: 5,
         livenessInterval: const Duration(minutes: 5),
-        livenessTargets: [
-          {
-            'id': 'fixture',
-            'url': 'http://127.0.0.1:${target.port}/fixture',
-            'expectedStatus': 200,
-            'expectedBody': body,
-          },
-        ],
+        livenessTargets: [fixtureTarget().toMap()],
       );
       PathProcess? core;
       pathCores = (process, method) {
@@ -6767,17 +6618,11 @@ if tunnel: note('closed')
     'failover that a path change overtook leaves the core running',
     () async {
       await backend.dispose();
-      final check = {
-        'id': 'fixture',
-        'url': 'http://127.0.0.1:${target.port}/fixture',
-        'expectedStatus': 200,
-        'expectedBody': body,
-      };
       backend = createBackend(
         automationProbeSeconds: 2,
         automationRetrySeconds: 1,
         livenessInterval: const Duration(minutes: 5),
-        livenessTargets: [check],
+        livenessTargets: [fixtureTarget().toMap()],
       );
       PathProcess? core;
       var starts = 0;
@@ -6808,14 +6653,7 @@ if tunnel: note('closed')
             policy: AutomationSelectionPolicy.orderedFallback,
             subscriptionId: group.id,
             nodeIds: [id('Primary'), id('Fixture')],
-            targets: [
-              AutomationTarget(
-                id: 'fixture',
-                url: check['url']! as String,
-                expectedStatus: 200,
-                expectedBody: body,
-              ),
-            ],
+            targets: [fixtureTarget()],
           ),
         );
         expect(await backend.control.connect(), 'connected');
@@ -6881,14 +6719,7 @@ if tunnel: note('closed')
           coreFailover: coreFailover,
           automationProbeSeconds: 2,
           livenessInterval: const Duration(minutes: 5),
-          livenessTargets: [
-            {
-              'id': 'fixture',
-              'url': 'http://127.0.0.1:${target.port}/fixture',
-              'expectedStatus': 200,
-              'expectedBody': body,
-            },
-          ],
+          livenessTargets: [fixtureTarget().toMap()],
         );
         final clock = Stopwatch()..start();
         final handshakes = <int>[];
@@ -6901,23 +6732,7 @@ if tunnel: note('closed')
           relay.listen((client) async {
             handshakes.add(clock.elapsedMilliseconds);
             peers.add(client);
-            final server = await Socket.connect(
-              '127.0.0.1',
-              Uri.parse(profile).port,
-            );
-            peers.add(server);
-            unawaited(
-              client
-                  .cast<List<int>>()
-                  .pipe(server)
-                  .catchError((Object _) => server),
-            );
-            unawaited(
-              server
-                  .cast<List<int>>()
-                  .pipe(client)
-                  .catchError((Object _) => client),
-            );
+            await joinServer(client, peers);
           });
         }
         try {
@@ -6938,14 +6753,7 @@ if tunnel: note('closed')
                 policy: AutomationSelectionPolicy.lowestLatency,
                 subscriptionId: group.id,
                 nodeIds: [for (final node in group.nodes) node.id],
-                targets: [
-                  AutomationTarget(
-                    id: 'fixture',
-                    url: 'http://127.0.0.1:${target.port}/fixture',
-                    expectedStatus: 200,
-                    expectedBody: body,
-                  ),
-                ],
+                targets: [fixtureTarget()],
               ),
             );
           expect(await backend.control.connect(), 'connected');
@@ -6991,23 +6799,7 @@ if tunnel: note('closed')
           peers.add(client);
           if (!reachable) return;
           try {
-            final server = await Socket.connect(
-              '127.0.0.1',
-              Uri.parse(profile).port,
-            );
-            peers.add(server);
-            unawaited(
-              client
-                  .cast<List<int>>()
-                  .pipe(server)
-                  .catchError((Object _) => server),
-            );
-            unawaited(
-              server
-                  .cast<List<int>>()
-                  .pipe(client)
-                  .catchError((Object _) => client),
-            );
+            await joinServer(client, peers);
           } on Object {
             client.destroy();
           }
@@ -7156,23 +6948,7 @@ if tunnel: note('closed')
         peers.add(client);
         if (!reachable) return;
         try {
-          final server = await Socket.connect(
-            '127.0.0.1',
-            Uri.parse(profile).port,
-          );
-          peers.add(server);
-          unawaited(
-            client
-                .cast<List<int>>()
-                .pipe(server)
-                .catchError((Object _) => server),
-          );
-          unawaited(
-            server
-                .cast<List<int>>()
-                .pipe(client)
-                .catchError((Object _) => client),
-          );
+          await joinServer(client, peers);
         } on Object {
           client.destroy();
         }
@@ -7194,14 +6970,7 @@ if tunnel: note('closed')
             policy: AutomationSelectionPolicy.orderedFallback,
             subscriptionId: imported.snapshot.subscriptions.single.id,
             nodeIds: [first, fallback],
-            targets: [
-              AutomationTarget(
-                id: 'fixture',
-                url: 'http://127.0.0.1:${target.port}/fixture',
-                expectedStatus: 200,
-                expectedBody: body,
-              ),
-            ],
+            targets: [fixtureTarget()],
           ),
         );
         await backend.control.connect();
@@ -7243,17 +7012,11 @@ if tunnel: note('closed')
     'failover starts each backup once and saves once for the whole round',
     () async {
       await backend.dispose();
-      final check = {
-        'id': 'fixture',
-        'url': 'http://127.0.0.1:${target.port}/fixture',
-        'expectedStatus': 200,
-        'expectedBody': body,
-      };
       backend = createBackend(
         automationProbeSeconds: 2,
         automationRetrySeconds: 1,
         livenessInterval: const Duration(minutes: 5),
-        livenessTargets: [check],
+        livenessTargets: [fixtureTarget().toMap()],
       );
       // The primary accepts connections and passes nothing.
       final relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
@@ -7284,14 +7047,7 @@ if tunnel: note('closed')
               for (final name in ['Primary', 'Dead 1', 'Dead 2', 'Fixture'])
                 id(name),
             ],
-            targets: [
-              AutomationTarget(
-                id: 'fixture',
-                url: check['url']! as String,
-                expectedStatus: 200,
-                expectedBody: body,
-              ),
-            ],
+            targets: [fixtureTarget()],
           ),
         );
         expect(await backend.control.connect(), 'connected');
@@ -7345,18 +7101,12 @@ if tunnel: note('closed')
     'failover in the core passes the dead backups without starting again',
     () async {
       await backend.dispose();
-      final check = {
-        'id': 'fixture',
-        'url': 'http://127.0.0.1:${target.port}/fixture',
-        'expectedStatus': 200,
-        'expectedBody': body,
-      };
       backend = createBackend(
         coreFailover: true,
         automationProbeSeconds: 2,
         automationRetrySeconds: 1,
         livenessInterval: const Duration(minutes: 5),
-        livenessTargets: [check],
+        livenessTargets: [fixtureTarget().toMap()],
       );
       // The primary accepts connections and passes nothing.
       final relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
@@ -7385,14 +7135,7 @@ if tunnel: note('closed')
             policy: AutomationSelectionPolicy.orderedFallback,
             subscriptionId: group.id,
             nodeIds: [for (final name in names) id(name)],
-            targets: [
-              AutomationTarget(
-                id: 'fixture',
-                url: check['url']! as String,
-                expectedStatus: 200,
-                expectedBody: body,
-              ),
-            ],
+            targets: [fixtureTarget()],
           ),
         );
         expect(await backend.control.connect(), 'connected');
@@ -7553,14 +7296,7 @@ if tunnel: note('closed')
               policy: AutomationSelectionPolicy.orderedFallback,
               subscriptionId: group,
               nodeIds: ids,
-              targets: [
-                AutomationTarget(
-                  id: 'fixture',
-                  url: 'http://127.0.0.1:${target.port}/fixture',
-                  expectedStatus: 200,
-                  expectedBody: body,
-                ),
-              ],
+              targets: [fixtureTarget()],
             ),
           );
       await automate([order[0], other, ...order.skip(1)]);
@@ -7610,12 +7346,7 @@ for line in sys.stdin:
         note('runVPN with %d servers, %d of them under rules of their own' % (len(members), sum(len(item['members']) for item in sets)))
         running = frame(request['payload'])
         config = json.loads(request['payload']['configJSON'])
-        for inbound in config['inbounds']:
-            if inbound['protocol'] in ('socks', 'http'):
-                listener = socket.socket()
-                listener.bind(('127.0.0.1', inbound['port']))
-                listener.listen(32)
-                listeners.append(listener)
+$bindInbounds
         say({'success': True, 'data': {}})
     elif method == 'reloadVPN':
         asked = frame(request['payload'])
@@ -7741,18 +7472,12 @@ for line in sys.stdin:
   test('failover in the core moves to a backup under another routing profile, '
       'with its rules', () async {
     await backend.dispose();
-    final check = {
-      'id': 'fixture',
-      'url': 'http://127.0.0.1:${target.port}/fixture',
-      'expectedStatus': 200,
-      'expectedBody': body,
-    };
     backend = createBackend(
       coreFailover: true,
       automationProbeSeconds: 2,
       automationRetrySeconds: 1,
       livenessInterval: const Duration(minutes: 5),
-      livenessTargets: [check],
+      livenessTargets: [fixtureTarget().toMap()],
     );
     // The direct outbound then asks the tunnel's DNS, whose hosts name the
     // sites of this test.
@@ -7768,23 +7493,7 @@ for line in sys.stdin:
       'dns': {
         'hosts': {'domain:backup.test': address},
       },
-      'outbounds': [
-        {
-          'tag': 'proxy',
-          'protocol': 'vless',
-          'settings': {
-            'vnext': [
-              {
-                'address': 'node.backup.test',
-                'port': port,
-                'users': [
-                  {'id': userID, 'encryption': 'none'},
-                ],
-              },
-            ],
-          },
-        },
-      ],
+      'outbounds': [vlessOutbound('node.backup.test', port, tag: 'proxy')],
     });
     final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() => feed.close(force: true));
@@ -7846,14 +7555,7 @@ for line in sys.stdin:
         policy: AutomationSelectionPolicy.orderedFallback,
         subscriptionId: local.id,
         nodeIds: [primary, fixture],
-        targets: [
-          AutomationTarget(
-            id: 'fixture',
-            url: check['url']! as String,
-            expectedStatus: 200,
-            expectedBody: body,
-          ),
-        ],
+        targets: [fixtureTarget()],
       ),
     );
     try {
@@ -7986,12 +7688,7 @@ for line in sys.stdin:
         running = frame(request['payload'])
         note({'method': method, 'servers': len(members), 'sets': running[1], 'assets': request['payload'].get('assetRevision')})
         config = json.loads(request['payload']['configJSON'])
-        for inbound in config['inbounds']:
-            if inbound['protocol'] in ('socks', 'http'):
-                listener = socket.socket()
-                listener.bind(('127.0.0.1', inbound['port']))
-                listener.listen(32)
-                listeners.append(listener)
+$bindInbounds
         say({'success': True, 'data': {}})
     elif method == 'reloadVPN':
         asked = frame(request['payload'])
@@ -8086,14 +7783,7 @@ for line in sys.stdin:
           policy: AutomationSelectionPolicy.orderedFallback,
           subscriptionId: local.id,
           nodeIds: [id('Fixture'), id('S1'), id('S2')],
-          targets: [
-            AutomationTarget(
-              id: 'fixture',
-              url: 'http://127.0.0.1:${target.port}/fixture',
-              expectedStatus: 200,
-              expectedBody: body,
-            ),
-          ],
+          targets: [fixtureTarget()],
         ),
       );
       Future<List<CatalogMap>> told() async => [
@@ -8289,29 +7979,18 @@ else:
       useDNSFromJSON: true,
     );
     await backend.control.updateTunnelSettings(settings);
-    const userID = '00000000-0000-4000-8000-000000000001';
     final primaryProfile = jsonEncode({
       'remarks': 'Primary',
       'dns': {
         'hosts': {'primary.elarni.test': '127.0.0.1'},
       },
       'outbounds': [
-        {
-          'tag': 'proxy',
-          'protocol': 'vless',
-          'streamSettings': {'network': 'tcp', 'security': 'none'},
-          'settings': {
-            'vnext': [
-              {
-                'address': '127.0.0.1',
-                'port': 443,
-                'users': [
-                  {'id': userID, 'encryption': 'none'},
-                ],
-              },
-            ],
-          },
-        },
+        vlessOutbound(
+          '127.0.0.1',
+          443,
+          tag: 'proxy',
+          streamSettings: {'network': 'tcp', 'security': 'none'},
+        ),
       ],
     });
     final badBackupProfile = jsonEncode({
@@ -8321,43 +8000,23 @@ else:
         'servers': ['9.9.9.9'],
       },
       'outbounds': [
-        {
-          'tag': 'proxy',
-          'protocol': 'vless',
-          'streamSettings': {'network': 'tcp', 'security': 'none'},
-          'settings': {
-            'vnext': [
-              {
-                'address': 'bad-backup.elarni.test',
-                'port': 444,
-                'users': [
-                  {'id': userID, 'encryption': 'none'},
-                ],
-              },
-            ],
-          },
-        },
+        vlessOutbound(
+          'bad-backup.elarni.test',
+          444,
+          tag: 'proxy',
+          streamSettings: {'network': 'tcp', 'security': 'none'},
+        ),
       ],
     });
     final goodBackupProfile = jsonEncode({
       'remarks': 'GoodBackup',
       'outbounds': [
-        {
-          'tag': 'proxy',
-          'protocol': 'vless',
-          'streamSettings': {'network': 'tcp', 'security': 'none'},
-          'settings': {
-            'vnext': [
-              {
-                'address': '127.0.0.2',
-                'port': 445,
-                'users': [
-                  {'id': userID, 'encryption': 'none'},
-                ],
-              },
-            ],
-          },
-        },
+        vlessOutbound(
+          '127.0.0.2',
+          445,
+          tag: 'proxy',
+          streamSettings: {'network': 'tcp', 'security': 'none'},
+        ),
       ],
     });
     final sub = (await backend.control.importClientProfiles(
@@ -8399,12 +8058,7 @@ for line in sys.stdin:
         config = json.loads(payload['configJSON'])
         with open(${jsonEncode(started.path)}, 'w') as out:
             json.dump(payload, out)
-        for inbound in config['inbounds']:
-            if inbound['protocol'] in ('socks', 'http'):
-                listener = socket.socket()
-                listener.bind(('127.0.0.1', inbound['port']))
-                listener.listen(32)
-                listeners.append(listener)
+$bindInbounds
         print(json.dumps({'success': True, 'data': {}}), flush=True)
         continue
     elif method == 'getXrayState':
@@ -8485,26 +8139,15 @@ for line in sys.stdin:
     await backend.dispose();
     backend = createBackend(coreFailover: true);
     final lookups = File.fromUri(temporary.uri.resolve('remember-lookups'));
-    const userID = '00000000-0000-4000-8000-000000000001';
     final primaryProfile = jsonEncode({
       'remarks': 'Primary',
       'outbounds': [
-        {
-          'tag': 'proxy',
-          'protocol': 'vless',
-          'streamSettings': {'network': 'tcp', 'security': 'none'},
-          'settings': {
-            'vnext': [
-              {
-                'address': '127.0.0.1',
-                'port': 443,
-                'users': [
-                  {'id': userID, 'encryption': 'none'},
-                ],
-              },
-            ],
-          },
-        },
+        vlessOutbound(
+          '127.0.0.1',
+          443,
+          tag: 'proxy',
+          streamSettings: {'network': 'tcp', 'security': 'none'},
+        ),
       ],
     });
     final badBackupProfile = jsonEncode({
@@ -8514,43 +8157,23 @@ for line in sys.stdin:
         'servers': ['9.9.9.9'],
       },
       'outbounds': [
-        {
-          'tag': 'proxy',
-          'protocol': 'vless',
-          'streamSettings': {'network': 'tcp', 'security': 'none'},
-          'settings': {
-            'vnext': [
-              {
-                'address': 'never-lookup-failed-backup.elarni.test',
-                'port': 444,
-                'users': [
-                  {'id': userID, 'encryption': 'none'},
-                ],
-              },
-            ],
-          },
-        },
+        vlessOutbound(
+          'never-lookup-failed-backup.elarni.test',
+          444,
+          tag: 'proxy',
+          streamSettings: {'network': 'tcp', 'security': 'none'},
+        ),
       ],
     });
     final goodBackupProfile = jsonEncode({
       'remarks': 'GoodBackup',
       'outbounds': [
-        {
-          'tag': 'proxy',
-          'protocol': 'vless',
-          'streamSettings': {'network': 'tcp', 'security': 'none'},
-          'settings': {
-            'vnext': [
-              {
-                'address': 'good-backup.elarni.test',
-                'port': 445,
-                'users': [
-                  {'id': userID, 'encryption': 'none'},
-                ],
-              },
-            ],
-          },
-        },
+        vlessOutbound(
+          'good-backup.elarni.test',
+          445,
+          tag: 'proxy',
+          streamSettings: {'network': 'tcp', 'security': 'none'},
+        ),
       ],
     });
     final sub = (await backend.control.importClientProfiles(
@@ -8588,12 +8211,7 @@ for line in sys.stdin:
         break
     elif method == 'runVPN':
         config = json.loads(payload['configJSON'])
-        for inbound in config['inbounds']:
-            if inbound['protocol'] in ('socks', 'http'):
-                listener = socket.socket()
-                listener.bind(('127.0.0.1', inbound['port']))
-                listener.listen(32)
-                listeners.append(listener)
+$bindInbounds
         print(json.dumps({'success': True, 'data': {}}), flush=True)
         continue
     elif method == 'stopVPN':
@@ -8649,17 +8267,11 @@ for line in sys.stdin:
     'failover that finds no working backup restores the primary once',
     () async {
       await backend.dispose();
-      final check = {
-        'id': 'fixture',
-        'url': 'http://127.0.0.1:${target.port}/fixture',
-        'expectedStatus': 200,
-        'expectedBody': body,
-      };
       backend = createBackend(
         automationProbeSeconds: 2,
         automationRetrySeconds: 1,
         livenessInterval: const Duration(minutes: 5),
-        livenessTargets: [check],
+        livenessTargets: [fixtureTarget().toMap()],
       );
       final relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
       final peers = <Socket>{};
@@ -8686,14 +8298,7 @@ for line in sys.stdin:
             nodeIds: [
               for (final name in ['Primary', 'Dead 1', 'Dead 2']) id(name),
             ],
-            targets: [
-              AutomationTarget(
-                id: 'fixture',
-                url: check['url']! as String,
-                expectedStatus: 200,
-                expectedBody: body,
-              ),
-            ],
+            targets: [fixtureTarget()],
           ),
         );
         expect(await backend.control.connect(), 'connected');
@@ -8750,12 +8355,6 @@ for line in sys.stdin:
     'failover leaves a server whose network cuts transfers off',
     () async {
       await backend.dispose();
-      final check = {
-        'id': 'fixture',
-        'url': 'http://127.0.0.1:${target.port}/fixture',
-        'expectedStatus': 200,
-        'expectedBody': body,
-      };
       // A body well past the 96 KB the check needs, sent only uncompressed.
       final large = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       final payload = List<int>.filled(1 << 20, 0x61);
@@ -8773,7 +8372,7 @@ for line in sys.stdin:
         automationProbeSeconds: 2,
         automationRetrySeconds: 1,
         livenessInterval: const Duration(minutes: 5),
-        livenessTargets: [check],
+        livenessTargets: [fixtureTarget().toMap()],
         transferTargets: [
           {'id': 'large', 'url': 'http://127.0.0.1:${large.port}/large'},
         ],
@@ -8788,17 +8387,7 @@ for line in sys.stdin:
         final relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
         relay.listen((client) async {
           peers.add(client);
-          final server = await Socket.connect(
-            '127.0.0.1',
-            Uri.parse(profile).port,
-          );
-          peers.add(server);
-          unawaited(
-            client
-                .cast<List<int>>()
-                .pipe(server)
-                .catchError((Object _) => server),
-          );
+          final server = await joinServer(client, peers, back: false);
           var passed = 0;
           server.listen(
             (data) {
@@ -8841,14 +8430,7 @@ for line in sys.stdin:
             nodeIds: [
               for (final name in ['Primary', 'Backup', 'Fixture']) id(name),
             ],
-            targets: [
-              AutomationTarget(
-                id: 'fixture',
-                url: check['url']! as String,
-                expectedStatus: 200,
-                expectedBody: body,
-              ),
-            ],
+            targets: [fixtureTarget()],
           ),
         );
         expect(await backend.control.connect(), 'connected');
@@ -8918,12 +8500,6 @@ for line in sys.stdin:
     'a stalled server with no other to move to restarts once per stall',
     () async {
       await backend.dispose();
-      final check = {
-        'id': 'fixture',
-        'url': 'http://127.0.0.1:${target.port}/fixture',
-        'expectedStatus': 200,
-        'expectedBody': body,
-      };
       final large = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       final payload = List<int>.filled(1 << 20, 0x61);
       large.listen((request) async {
@@ -8936,7 +8512,7 @@ for line in sys.stdin:
         automationProbeSeconds: 2,
         automationRetrySeconds: 1,
         livenessInterval: const Duration(minutes: 5),
-        livenessTargets: [check],
+        livenessTargets: [fixtureTarget().toMap()],
         transferTargets: [
           {'id': 'large', 'url': 'http://127.0.0.1:${large.port}/large'},
         ],
@@ -8956,17 +8532,7 @@ for line in sys.stdin:
         // Once it passes everything, the core may close a connection while
         // the server still sends: that write fails, which is no test failure.
         unawaited(client.done.catchError((Object _) => client));
-        final server = await Socket.connect(
-          '127.0.0.1',
-          Uri.parse(profile).port,
-        );
-        peers.add(server);
-        unawaited(
-          client
-              .cast<List<int>>()
-              .pipe(server)
-              .catchError((Object _) => server),
-        );
+        final server = await joinServer(client, peers, back: false);
         var passed = 0;
         server.listen(
           (data) {
@@ -8998,14 +8564,7 @@ for line in sys.stdin:
             policy: AutomationSelectionPolicy.fixed,
             subscriptionId: group.id,
             nodeIds: [id],
-            targets: [
-              AutomationTarget(
-                id: 'fixture',
-                url: check['url']! as String,
-                expectedStatus: 200,
-                expectedBody: body,
-              ),
-            ],
+            targets: [fixtureTarget()],
           ),
         );
         expect(await backend.control.connect(), 'connected');
@@ -9078,23 +8637,7 @@ for line in sys.stdin:
       final peers = <Socket>{};
       relay.listen((client) async {
         peers.add(client);
-        final server = await Socket.connect(
-          '127.0.0.1',
-          Uri.parse(profile).port,
-        );
-        peers.add(server);
-        unawaited(
-          client
-              .cast<List<int>>()
-              .pipe(server)
-              .catchError((Object _) => server),
-        );
-        unawaited(
-          server
-              .cast<List<int>>()
-              .pipe(client)
-              .catchError((Object _) => client),
-        );
+        await joinServer(client, peers);
       });
       var open = true;
       try {
@@ -9116,14 +8659,7 @@ for line in sys.stdin:
             policy: AutomationSelectionPolicy.orderedFallback,
             subscriptionId: group.id,
             nodeIds: [id('Primary'), id('Fixture')],
-            targets: [
-              AutomationTarget(
-                id: 'fixture',
-                url: 'http://127.0.0.1:${target.port}/fixture',
-                expectedStatus: 200,
-                expectedBody: body,
-              ),
-            ],
+            targets: [fixtureTarget()],
           ),
         );
         expect(await backend.control.connect(), 'connected');
@@ -9195,14 +8731,7 @@ for line in sys.stdin:
             policy: AutomationSelectionPolicy.orderedFallback,
             subscriptionId: group.id,
             nodeIds: [id('Primary'), id('Fixture')],
-            targets: [
-              AutomationTarget(
-                id: 'fixture',
-                url: 'http://127.0.0.1:${target.port}/fixture',
-                expectedStatus: 200,
-                expectedBody: body,
-              ),
-            ],
+            targets: [fixtureTarget()],
           ),
         );
         // The core starts whether or not its server answers.
@@ -9229,10 +8758,21 @@ for line in sys.stdin:
   );
 
   // With no other server to move to, a restart would not help a server that
-  // rejects the credentials or whose exit refuses the check targets.
-  test(
-    'a fixed server that never passed its check is not restarted',
-    () async {
+  // rejects the credentials or whose exit refuses the check targets. A policy
+  // that allows moving is not a server to move to: with one server in the
+  // list the refused check counted, the retries ran out and the connection
+  // ended as exhausted.
+  for (final (name, policy) in [
+    (
+      'a fixed server that never passed its check is not restarted',
+      AutomationSelectionPolicy.fixed,
+    ),
+    (
+      'an only allowed server that never passed its check is kept',
+      AutomationSelectionPolicy.orderedFallback,
+    ),
+  ])
+    test(name, () async {
       await backend.dispose();
       backend = createBackend(
         automationProbeSeconds: 2,
@@ -9250,17 +8790,10 @@ for line in sys.stdin:
         await backend.control.configureAutomation(
           AutomationConfiguration(
             enabled: true,
-            policy: AutomationSelectionPolicy.fixed,
+            policy: policy,
             subscriptionId: group.id,
             nodeIds: [group.nodes.single.id],
-            targets: [
-              AutomationTarget(
-                id: 'fixture',
-                url: 'http://127.0.0.1:${target.port}/fixture',
-                expectedStatus: 200,
-                expectedBody: body,
-              ),
-            ],
+            targets: [fixtureTarget()],
           ),
         );
         expect(await backend.control.connect(), 'connected');
@@ -9283,69 +8816,7 @@ for line in sys.stdin:
       } finally {
         await backend.control.disconnect();
       }
-    },
-    timeout: const Timeout(Duration(minutes: 2)),
-  );
-
-  // A policy that allows moving is not a server to move to: with one server
-  // in the list the refused check counted, the retries ran out and the
-  // connection ended as exhausted.
-  test(
-    'an only allowed server that never passed its check is kept',
-    () async {
-      await backend.dispose();
-      backend = createBackend(
-        automationProbeSeconds: 2,
-        automationRetrySeconds: 1,
-        livenessInterval: const Duration(minutes: 5),
-      );
-      try {
-        final imported = await backend.control.importClientProfiles(
-          content: Uri.parse(
-            profile,
-          ).replace(port: await freePort(), fragment: 'Primary').toString(),
-        );
-        final group = imported.snapshot.subscriptions.single;
-        await backend.control.selectNode(group.nodes.single.id);
-        await backend.control.configureAutomation(
-          AutomationConfiguration(
-            enabled: true,
-            policy: AutomationSelectionPolicy.orderedFallback,
-            subscriptionId: group.id,
-            nodeIds: [group.nodes.single.id],
-            targets: [
-              AutomationTarget(
-                id: 'fixture',
-                url: 'http://127.0.0.1:${target.port}/fixture',
-                expectedStatus: 200,
-                expectedBody: body,
-              ),
-            ],
-          ),
-        );
-        expect(await backend.control.connect(), 'connected');
-        final since = (await backend.control
-            .runtimeMetrics())['connectedSince'];
-        for (var i = 0; i < 300; i++) {
-          if ((await backend.control.automationStatus())['status'] ==
-              'indeterminate')
-            break;
-          await Future<void>.delayed(const Duration(milliseconds: 100));
-        }
-        final status = await backend.control.automationStatus();
-        expect(status['status'], 'indeterminate');
-        expect(status['attempts'], 0);
-        expect(await backend.control.state(), 'connected');
-        expect(
-          (await backend.control.runtimeMetrics())['connectedSince'],
-          since,
-        );
-      } finally {
-        await backend.control.disconnect();
-      }
-    },
-    timeout: const Timeout(Duration(minutes: 2)),
-  );
+    }, timeout: const Timeout(Duration(minutes: 2)));
 
   // An unresolvable server name is a failed connection, so failover moves on.
   test(
@@ -9360,22 +8831,7 @@ for line in sys.stdin:
           'dns': {
             'hosts': {address: '#3'},
           },
-        'outbounds': [
-          {
-            'protocol': 'vless',
-            'settings': {
-              'vnext': [
-                {
-                  'address': address,
-                  'port': Uri.parse(profile).port,
-                  'users': [
-                    {'id': userID, 'encryption': 'none'},
-                  ],
-                },
-              ],
-            },
-          },
-        ],
+        'outbounds': [vlessOutbound(address, Uri.parse(profile).port)],
       };
       final imported = await backend.control.importClientProfiles(
         content: jsonEncode([
@@ -9397,14 +8853,7 @@ for line in sys.stdin:
           policy: AutomationSelectionPolicy.orderedFallback,
           subscriptionId: group.id,
           nodeIds: [first, fallback],
-          targets: [
-            AutomationTarget(
-              id: 'fixture',
-              url: 'http://127.0.0.1:${target.port}/fixture',
-              expectedStatus: 200,
-              expectedBody: body,
-            ),
-          ],
+          targets: [fixtureTarget()],
         ),
       );
       try {
@@ -9747,21 +9196,7 @@ for line in sys.stdin:
         {
           'remarks': 'Refused',
           'outbounds': [
-            {
-              'tag': 'proxy',
-              'protocol': 'vless',
-              'settings': {
-                'vnext': [
-                  {
-                    'address': '127.0.0.1',
-                    'port': Uri.parse(profile).port,
-                    'users': [
-                      {'id': userID, 'encryption': 'none'},
-                    ],
-                  },
-                ],
-              },
-            },
+            vlessOutbound('127.0.0.1', Uri.parse(profile).port, tag: 'proxy'),
             {'tag': 'proxy', 'protocol': 'freedom'},
           ],
         },
@@ -9875,21 +9310,12 @@ for line in sys.stdin:
     CatalogMap server(String name, String user, {bool refused = false}) => {
       'remarks': name,
       'outbounds': [
-        {
-          'tag': 'proxy',
-          'protocol': 'vless',
-          'settings': {
-            'vnext': [
-              {
-                'address': '127.0.0.1',
-                'port': Uri.parse(profile).port,
-                'users': [
-                  {'id': user, 'encryption': 'none'},
-                ],
-              },
-            ],
-          },
-        },
+        vlessOutbound(
+          '127.0.0.1',
+          Uri.parse(profile).port,
+          id: user,
+          tag: 'proxy',
+        ),
         // Two outbounds with one tag: the importer reads each, the compiler
         // refuses the pair.
         if (refused) {'tag': 'proxy', 'protocol': 'freedom'},
@@ -10152,22 +9578,7 @@ for line in sys.stdin:
       'format': 'xrayProfile',
       'name': name,
       'config': {
-        'outbounds': [
-          {
-            'protocol': 'vless',
-            'settings': {
-              'vnext': [
-                {
-                  'address': '127.0.0.1',
-                  'port': 1,
-                  'users': [
-                    {'id': user, 'encryption': 'none'},
-                  ],
-                },
-              ],
-            },
-          },
-        ],
+        'outbounds': [vlessOutbound('127.0.0.1', 1, id: user)],
       },
     };
     Matcher fails(String code) =>
@@ -10257,21 +9668,7 @@ for line in sys.stdin:
       {
         'remarks': 'Refused',
         'outbounds': [
-          {
-            'tag': 'proxy',
-            'protocol': 'vless',
-            'settings': {
-              'vnext': [
-                {
-                  'address': '127.0.0.1',
-                  'port': Uri.parse(profile).port,
-                  'users': [
-                    {'id': userID, 'encryption': 'none'},
-                  ],
-                },
-              ],
-            },
-          },
+          vlessOutbound('127.0.0.1', Uri.parse(profile).port, tag: 'proxy'),
           {'tag': 'proxy', 'protocol': 'freedom'},
         ],
       },
@@ -10692,14 +10089,7 @@ for line in sys.stdin:
             policy: AutomationSelectionPolicy.orderedFallback,
             subscriptionId: id,
             nodeIds: [ids[2], ids[0]],
-            targets: [
-              AutomationTarget(
-                id: 'fixture',
-                url: 'http://127.0.0.1:${target.port}/fixture',
-                expectedStatus: 200,
-                expectedBody: body,
-              ),
-            ],
+            targets: [fixtureTarget()],
           ),
         );
         backend.control.setImportListener(events.add);
@@ -11233,14 +10623,7 @@ for line in sys.stdin:
           policy: AutomationSelectionPolicy.lowestLatency,
           subscriptionId: imported.snapshot.subscriptions.single.id,
           nodeIds: [current, deleted],
-          targets: [
-            AutomationTarget(
-              id: 'fixture',
-              url: 'http://127.0.0.1:${target.port}/fixture',
-              expectedStatus: 200,
-              expectedBody: body,
-            ),
-          ],
+          targets: [fixtureTarget()],
         ),
       );
       await backend.control.deleteNode(deleted);
@@ -11606,12 +10989,7 @@ if method == 'prepareRoutingAssets':
 elif method == 'retireRoutingAssets':
     print(json.dumps({'success': True, 'data': {}}), flush=True)
 else:
-    child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    child.stdin.write(line)
-    child.stdin.flush()
-    print(child.stdout.readline(), end='', flush=True)
-    child.stdin.close()
-    child.wait(timeout=10)
+$passOn
 ''');
     await prepare();
     final route = {
@@ -11993,14 +11371,7 @@ sys.exit(child.wait())
           policy: AutomationSelectionPolicy.orderedFallback,
           subscriptionId: primary.source,
           nodeIds: [primary.node, skippedBackup.node, readyBackup],
-          targets: [
-            AutomationTarget(
-              id: 'fixture',
-              url: 'http://127.0.0.1:${target.port}/fixture',
-              expectedStatus: 200,
-              expectedBody: body,
-            ),
-          ],
+          targets: [fixtureTarget()],
         ),
       );
       await backend.dispose();
@@ -12065,13 +11436,7 @@ for line in sys.stdin:
         print(json.dumps({'success': True, 'data': data}), flush=True)
         break
     else:
-        child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        child.stdin.write(line)
-        child.stdin.flush()
-        print(child.stdout.readline(), end='', flush=True)
-        child.stdin.close()
-        child.wait(timeout=10)
-        break
+$passOnLast
 ''');
     await prepare();
     final settings = await backend.control.tunnelSettings();
@@ -12110,12 +11475,7 @@ line = sys.stdin.readline()
 request = json.loads(line)
 payload = request.get('payload') or {}
 if request['method'] != 'prepareRoutingAssets':
-    child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    child.stdin.write(line)
-    child.stdin.flush()
-    print(child.stdout.readline(), end='', flush=True)
-    child.stdin.close()
-    child.wait(timeout=10)
+$passOn
 elif 'geoip:ru' in payload['selectors']:
     with open(${jsonEncode(requests.path)}, 'a') as log: print(json.dumps(payload), file=log)
     print(json.dumps({'success': False, 'error': 'missing_geodata', 'data': {'missing': ['geoip:ru']}}), flush=True)
@@ -12224,12 +11584,7 @@ if request['method'] == 'prepareRoutingAssets':
     with open(${jsonEncode(requests.path)}, 'a') as log: print(json.dumps(request['payload']), file=log)
     print(json.dumps({'success': True, 'data': {'assetRevision': uuid.uuid4().hex + uuid.uuid4().hex, 'geofileStatus': 'ready', 'reductionStatus': 'ready', 'geofiles': []}}), flush=True)
 else:
-    child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    child.stdin.write(line)
-    child.stdin.flush()
-    print(child.stdout.readline(), end='', flush=True)
-    child.stdin.close()
-    child.wait(timeout=10)
+$passOn
 ''');
       final imported = await backend.control.importClientProfiles(
         content: jsonEncode({
@@ -12354,12 +11709,7 @@ if request['method'] == 'prepareRoutingAssets':
     os.makedirs(os.path.join(${jsonEncode(assets)}, revision))
     print(json.dumps({'success': True, 'data': {'assetRevision': revision, 'geofileStatus': 'ready', 'reductionStatus': 'ready', 'geofiles': []}}), flush=True)
 else:
-    child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    child.stdin.write(line)
-    child.stdin.flush()
-    print(child.stdout.readline(), end='', flush=True)
-    child.stdin.close()
-    child.wait(timeout=10)
+$passOn
 ''');
       final assetStub = stub;
       var routingName = 'Stable routing';
@@ -12439,21 +11789,11 @@ else:
                 'hosts': {'dotless:private-secret.invalid': '192.0.2.1'},
               },
               'outbounds': [
-                {
-                  'tag': 'proxy',
-                  'protocol': 'vless',
-                  'settings': {
-                    'vnext': [
-                      {
-                        'address': '127.0.0.1',
-                        'port': Uri.parse(profile).port,
-                        'users': [
-                          {'id': userID, 'encryption': 'none'},
-                        ],
-                      },
-                    ],
-                  },
-                },
+                vlessOutbound(
+                  '127.0.0.1',
+                  Uri.parse(profile).port,
+                  tag: 'proxy',
+                ),
               ],
             });
             await expectLater(
@@ -12727,12 +12067,7 @@ if request['method'] == 'fetchSubscription':
         host = url.split('/')[2]
         print(json.dumps({'success': True, 'data': {'body': host + '\\n'}}), flush=True)
 else:
-    child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    child.stdin.write(line)
-    child.stdin.flush()
-    print(child.stdout.readline(), end='', flush=True)
-    child.stdin.close()
-    child.wait(timeout=10)
+$passOn
 ''');
       final imported = await backend.control.importRouting(
         jsonEncode({

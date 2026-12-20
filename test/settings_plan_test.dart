@@ -7,7 +7,7 @@ import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/platform_services.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'support/subscription_domain.dart';
+import 'support/live_domain.dart';
 
 typedef _FixtureCase = ({
   String name,
@@ -50,7 +50,7 @@ void main() {
       final reply = DesktopProxy.settingsPlanRequest((operation, payload) {
         expect(operation, 'settingsPlan');
         seen = payload;
-        return entry.response;
+        return liveDomain(operation, payload);
       }, entry.payload);
       expect(seen, entry.payload, reason: entry.name);
       expect(reply, entry.response, reason: entry.name);
@@ -151,21 +151,13 @@ void main() {
       },
       platformIO: (_, _) async => {},
       domainSync: (operation, payload) {
-        if (operation == 'routePlan') return routePlanTestDomain(payload);
-        if (operation == 'perAppRouting') {
-          return {
-            'schemaVersion': 1,
-            'ok': true,
-            'ownPortRules': const <String>[],
-            'cleanedMode': payload['mode'],
-            'cleanedProcesses': payload['processes'],
-            'cleanedTargets': payload['targets'],
-          };
+        if (operation == 'routePlan' || operation == 'perAppRouting') {
+          return liveDomain(operation, payload);
         }
         expect(operation, 'settingsPlan');
         requests.add(copyCatalog(payload));
         if (payload['op'] == 'defaults') {
-          return settingsPlanDomain(operation, payload);
+          return liveDomain(operation, payload);
         }
         final settings = catalogMap(payload['settings']);
         expect(settings.containsKey('inboundCredentialRef'), isFalse);
@@ -196,74 +188,7 @@ void main() {
             reason: 'OS-only key $osKey must not cross into settingsPlan',
           );
         }
-        if (payload['op'] == 'validate') {
-          if (settings['socksPort'] == settings['httpPort']) {
-            return {
-              'schemaVersion': 1,
-              'ok': false,
-              'error': 'invalid_settings',
-            };
-          }
-          if (settings['customDNS'] case final Map dns
-              when dns['RemoteDNSIP'] == 'dns.example') {
-            return {
-              'schemaVersion': 1,
-              'ok': false,
-              'error': 'invalid_settings',
-            };
-          }
-          final normalized = copyCatalog(settings);
-          final mode = normalized['profileDNSMode'] as String? ?? 'inherit';
-          normalized['useDNSFromJSON'] = mode != 'default';
-          return {
-            'schemaVersion': 1,
-            'ok': true,
-            'migratedMemoryLimit': false,
-            'normalized': normalized,
-          };
-        }
-        if (payload['op'] == 'runtime') {
-          final projected = copyCatalog(settings)
-            ..remove('subscriptionAutoUpdateHours')
-            ..remove('logLevel')
-            ..remove('trustedWiFiNetworks')
-            ..remove('probeMode');
-          if (settings['profileDNSMode'] != 'custom') {
-            projected.remove('customDNS');
-          }
-          return {
-            'schemaVersion': 1,
-            'effectivePreferredIp':
-                payload['nodeIpPreference'] ??
-                settings['profilePreferredIP'] ??
-                settings['preferredIP'] ??
-                'ipv4',
-            'runtimeSettings': projected,
-            'compilerRuntime': {
-              'fragmentationEnabled': settings['fragmentationEnabled'] ?? false,
-              'fragmentPackets': settings['fragmentPackets'] ?? 'tlshello',
-              'fragmentLength': settings['fragmentLength'] ?? '100-200',
-              'fragmentInterval': settings['fragmentInterval'] ?? '0-1',
-              'muxEnabled': settings['muxEnabled'] ?? false,
-              'tlsFingerprint': settings['tlsFingerprint'] ?? 'server',
-              'preferredIp':
-                  payload['nodeIpPreference'] ??
-                  settings['preferredIP'] ??
-                  'ipv4',
-              'connectionIdleSeconds': settings['idleTimeoutSeconds'] ?? 1800,
-              'sniffingEnabled': settings['sniffingEnabled'] ?? true,
-              'httpInboundEnabled': settings['httpInboundEnabled'] ?? false,
-              'httpPort': settings['httpPort'] ?? 10891,
-              'allowLan': settings['allowLAN'] ?? false,
-              'useDnsFromJson': settings['profileDNSMode'] != 'default',
-              'profileDnsMode': settings['profileDNSMode'] ?? 'inherit',
-              if (settings['profileDNSMode'] == 'custom' &&
-                  settings['customDNS'] != null)
-                'customDns': settings['customDNS'],
-            },
-          };
-        }
-        throw StateError('Unexpected op: ${payload['op']}');
+        return liveDomain(operation, payload);
       },
       domainIO: (_, _) async => {},
     );
@@ -340,17 +265,17 @@ void main() {
     var revision = 0;
     final defaultsCalls = <CatalogMap>[];
     CatalogMap customDefaults(String op, CatalogMap payload) {
-      if (op == 'routePlan') return routePlanTestDomain(payload);
+      if (op == 'routePlan') return liveDomain('routePlan', payload);
       if (op == 'settingsPlan' && payload['op'] == 'defaults') {
         defaultsCalls.add(copyCatalog(payload));
         return {
-          ...settingsPlanDomain(op, payload),
+          ...liveDomain(op, payload),
           'socksPort': 10999,
           'idleTimeoutSeconds': 900,
           'memoryLimitMB': 256,
         };
       }
-      return settingsPlanDomain(op, payload);
+      return liveDomain(op, payload);
     }
 
     // Fresh install takes injected portable defaults (including memoryLimitMB) while keeping local fresh-install auth & TUN choices.
@@ -513,7 +438,7 @@ void main() {
       settingsDomain: (op, payload) {
         expect(op, 'settingsPlan');
         seen.add(copyCatalog(payload));
-        return settingsPlanDomain(op, payload);
+        return liveDomain(op, payload);
       },
     );
     await integration.load();

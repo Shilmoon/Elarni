@@ -26,8 +26,9 @@ COMMANDS = {
     'scripts': [python, 'scripts/check_report.py', '--', python, '-m', 'unittest', 'discover', '-s', 'scripts', '-p', '*_test.py'],
     'lint': ['sh', 'scripts/check-tests', 'lint'],
     'race': ['sh', 'scripts/check-tests', 'race'],
-    'android': [python, 'scripts/check_report.py', '--', 'android/gradlew.bat' if os.name == 'nt' else 'android/gradlew',
-                '-p', 'android', ':app:testDebugUnitTest', '--no-daemon'],
+    # The JVM tests ask the real elarni-domain library, built for this machine first.
+    'android': [python, 'scripts/check_report.py', '--', 'sh', '-c',
+                '"$0" scripts/build-android-native --host && exec android/gradlew -p android :app:testDebugUnitTest --no-daemon', python],
 }
 QUIET = ('.md', '.txt', '.gitignore', '.gitattributes')
 PACKAGED_LINUX_DOCS = ('linux/README.md', 'linux/HEADLESS.md', 'docs/HEADLESS.md')
@@ -108,12 +109,15 @@ def select(paths):
                 hits |= {'go', 'flutter', 'android'}
             if path.startswith('native/elarni-domain/tests/fixtures/') and path != 'native/elarni-domain/tests/fixtures/version_folder_cases.json':
                 hits |= {'flutter', 'android'}
+            # The Flutter and Android JVM tests run on the real elarni-domain library.
+            if path.startswith('native/elarni-domain/src/') or path in ('native/elarni-domain/Cargo.toml', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml'):
+                hits |= {'flutter', 'android'}
             if not path.startswith(('native/elarni-packet-bridge/', 'Vendor/tun2proxy/')):
                 hits.add('windows')
             # scripts/version_folder_test.py compiles native/shared/version_folder.h against version_folder_cases.json.
             if path.startswith('native/shared/') or path == 'native/elarni-domain/tests/fixtures/version_folder_cases.json':
                 hits.add('scripts')
-        if path.startswith(('lib/', 'bin/')) or path in ('pubspec.yaml', 'pubspec.lock', 'analysis_options.yaml'):
+        if path.startswith(('lib/', 'bin/')) or path in ('pubspec.yaml', 'pubspec.lock', 'analysis_options.yaml', 'l10n.yaml'):
             hits |= {'flutter', 'windows'}
         if path == 'test/fixtures/desktop_snapshot_contract.json':
             hits |= {'flutter', 'windows', 'swift'}
@@ -143,9 +147,12 @@ def select(paths):
             'ios/Elarni/Elarni/Shared/DiagnosticsAllowlists.generated.swift',
         ):
             hits |= {'scripts', 'flutter', 'swift', 'ios'}
-        if path in (
-            'android/app/src/test/java/com/elarni/ProtectionAndWifiContractTest.kt',
-            'android/app/src/test/java/com/elarni/UpdateCheckTest.kt',
+        # The JVM tests and what else their library is built from (scripts/build-android-native --host).
+        if path.startswith('android/app/src/test/') or path in (
+            'android/app/src/main/cpp/domain_jni.c',
+            'include/elarni_ffi.h',
+            'scripts/build-android-native',
+            'Vendor/libXray/share/provider_policy_lists.json',
         ):
             hits.add('android')
         if path == 'scripts/check-tests':
@@ -230,9 +237,14 @@ def main():
     if arguments.dry_run:
         print(*selected)
         return 0
+    left_out = os.name == 'nt' and 'android' in selected
+    if left_out:
+        # scripts/build-android-native builds the JVM tests' library on macOS and Linux only.
+        selected.remove('android')
+        print('Not run on Windows, CI covers it: android', file=sys.stderr)
     if not selected:
-        print('UNCHECKED: only CI covers these changes' if unmapped else 'Nothing to check.')
-        return 1 if unmapped else 0
+        print('UNCHECKED: only CI covers these changes' if unmapped or left_out else 'Nothing to check.')
+        return 1 if unmapped or left_out else 0
     # One slot for the whole run: the checks below run side by side inside it. Imported here: CI picks its jobs
     # with --ci-jobs from a checkout that holds only this file.
     import check_slots

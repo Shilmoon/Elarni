@@ -1804,6 +1804,56 @@ enum RoutingDomainDecoder {
     return try? JSONSerialization.data(withJSONObject: profile, options: [.sortedKeys])
   }
 }
+
+/// The Rust `"settingsPlan"` operation shared by the iOS and macOS tunnel settings.
+enum SettingsPlanDomain {
+  /// Injectable test hook for `settingsPlan`; production defaults to live Rust FFI.
+  static var hook: (([String: Any]) throws -> [String: Any])?
+
+  /// Portable settings keys allowed across the Rust `settingsPlan` boundary.
+  static let portableKeys: Set<String> = [
+    "schemaVersion", "socksPort", "httpPort", "httpInboundEnabled", "allowLAN", "inboundAuthEnabled",
+    "subscriptionAutoUpdateHours", "preferredIP", "profilePreferredIP", "profileDNSMode", "useDNSFromJSON",
+    "customDNS", "probeMode", "sniffingEnabled", "fragmentationEnabled", "fragmentPackets", "fragmentLength",
+    "fragmentInterval", "muxEnabled", "tlsFingerprint", "memoryLimitMB", "idleTimeoutSeconds",
+    "tcpMaxConnections", "udpMaxConnections", "logLevel", "includedRoutes", "excludedRoutes", "trustedWiFiNetworks",
+  ]
+
+  /// Calls `"settingsPlan"` and enforces `schemaVersion == 1`, throwing `failure` otherwise.
+  static func request(_ payload: [String: Any], failure: Error) throws -> [String: Any] {
+    let reply: [String: Any]
+    if let hook {
+      reply = try hook(payload)
+    } else if let live = try? RoutingDomainDecoder.request("settingsPlan", payload: payload) {
+      reply = live
+    } else {
+      throw failure
+    }
+    guard let version = reply["schemaVersion"] as? NSNumber, CFGetTypeID(version) != CFBooleanGetTypeID(),
+          version.intValue == 1, Double(version.intValue) == version.doubleValue else { throw failure }
+    return reply
+  }
+
+  static func isBoolTrue(_ value: Any?) -> Bool {
+    guard let flag = value as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else { return false }
+    return flag.boolValue
+  }
+
+  /// Portable settings payload with credentials and OS-only fields stripped locally.
+  static func portable(_ settings: [String: Any], customDNS: String?, allowInvalidCustomDNS: Bool) -> [String: Any] {
+    var map = settings.filter { portableKeys.contains($0.key) }
+    if let customDNS {
+      if let fields = RoutingDomainDecoder.customDNSFields(customDNS) {
+        map["customDNS"] = fields
+      } else if allowInvalidCustomDNS {
+        map["customDNS"] = customDNS
+      } else {
+        map.removeValue(forKey: "customDNS")
+      }
+    }
+    return map
+  }
+}
 private struct RoutingCatalog: Codable {
   let schemaVersion: Int
   var profiles: [RoutingRecord]

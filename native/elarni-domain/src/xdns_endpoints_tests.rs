@@ -6,15 +6,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Value, json};
 
 use crate::compiler::CompileError;
-use crate::ffi::{
-    ELARNI_STATUS_OK, ElarniBuffer, elarni_buffer_free, elarni_handle_free, elarni_handle_new,
-    elarni_request,
-};
+use crate::ffi::ELARNI_STATUS_OK;
 use crate::profile::{
     OutboundDnsView, ProfileEndpoint, outbound_dns_view, own_hosts, pin_config, prepare_config,
     profile_endpoints, profile_endpoints_with_lanes,
 };
 use crate::profile_tests::node;
+use crate::test_support::ffi_raw;
 use crate::xdns_policy_tests::example_a;
 
 const RESOLVERS: &str = "/outbounds/0/streamSettings/finalmask/udp/0/settings/resolvers";
@@ -68,17 +66,9 @@ fn ffi_endpoints(config: &Value) -> String {
     let request =
         json!({"schemaVersion": 1, "operation": "profileEndpoints", "payload": {"config": config}})
             .to_string();
-    let handle = elarni_handle_new();
-    let mut output = ElarniBuffer::default();
-    // The test owns the handle, the request bytes and the returned buffer.
-    unsafe {
-        let status = elarni_request(handle, request.as_ptr(), request.len(), &mut output);
-        let reply = std::slice::from_raw_parts(output.data, output.len).to_vec();
-        elarni_buffer_free(output);
-        elarni_handle_free(handle);
-        assert_eq!(status, ELARNI_STATUS_OK);
-        String::from_utf8(reply).expect("reply")
-    }
+    let (status, reply) = ffi_raw(request.as_bytes());
+    assert_eq!(status, ELARNI_STATUS_OK);
+    reply.expect("reply")
 }
 
 #[test]

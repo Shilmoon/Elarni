@@ -60,14 +60,6 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
-// The row is the switch, as in SettingsSwitch: TalkBack reads the title with its state, not a nameless switch.
-@Composable fun ToggleField(title: String, checked: Boolean, detail: String = "", enabled: Boolean = true, change: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).toggleable(checked, enabled, Role.Switch, onValueChange = change), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-        Column(Modifier.weight(1f)) { Text(title, style = MaterialTheme.typography.bodyLarge); if (detail.isNotEmpty()) Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-        Switch(checked, null, enabled = enabled, colors = accentSwitchColors())
-    }
-}
-
 // A settings row with the value and its menu on the trailing edge, like the iPhone's menu pickers.
 @Composable fun ChoiceField(title: String, selected: String, choices: List<String>, labels: List<String> = choices, enabled: Boolean = true, change: (String) -> Unit) {
     var open by remember { mutableStateOf(false) }

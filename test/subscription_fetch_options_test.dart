@@ -7,7 +7,7 @@ import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'support/subscription_domain.dart';
+import 'support/live_domain.dart';
 
 Object? _sortKeys(Object? value) => switch (value) {
   final Map map => {
@@ -160,14 +160,11 @@ void main() {
       domainSync: (operation, payload) {
         if (customDomain case final handler?) {
           return operation == 'settingsPlan'
-              ? settingsPlanDomain(operation, payload)
+              ? liveDomain(operation, payload)
               : handler(operation, payload);
         }
-        if (operation == 'settingsPlan') {
-          return settingsPlanDomain(operation, payload);
-        }
-        if (operation == 'routePlan') {
-          return routePlanTestDomain(payload);
+        if (operation == 'settingsPlan' || operation == 'routePlan') {
+          return liveDomain(operation, payload);
         }
         if (operation != 'subscriptionFetchOptions') return {};
         final key = _canonical(payload);

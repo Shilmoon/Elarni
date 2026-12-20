@@ -563,34 +563,10 @@ pub fn handle_request(request: &LocationRequest) -> Result<Value, &'static str> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ffi::{
-        ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ElarniBuffer, elarni_buffer_free,
-        elarni_handle_free, elarni_handle_new, elarni_request,
-    };
+    use crate::ffi::{ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK};
 
     fn ffi_call(payload: Value) -> (u32, Value) {
-        let request = serde_json::to_vec(&json!({
-            "schemaVersion": 1,
-            "operation": "serverLocation",
-            "payload": payload,
-        }))
-        .unwrap();
-        let handle = elarni_handle_new();
-        assert!(!handle.is_null());
-        let mut output = ElarniBuffer::default();
-        let status =
-            unsafe { elarni_request(handle, request.as_ptr(), request.len(), &mut output) };
-        let body = if output.data.is_null() {
-            Value::Null
-        } else {
-            let bytes = unsafe { std::slice::from_raw_parts(output.data, output.len) };
-            serde_json::from_slice(bytes).unwrap()
-        };
-        unsafe {
-            elarni_buffer_free(output);
-            elarni_handle_free(handle);
-        }
-        (status, body)
+        crate::test_support::ffi("serverLocation", payload)
     }
 
     #[test]

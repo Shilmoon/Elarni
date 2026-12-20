@@ -1,24 +1,17 @@
 """Free a self-hosted runner's disk in a scratch tree, with the free space dictated by the test."""
 import contextlib
-import importlib.machinery
-import importlib.util
 import io
 import os
 from pathlib import Path
+import sys
 import tempfile
 import time
 import unittest
 
-SCRIPT = Path(__file__).with_name('free-runner-disk').resolve()
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from script_loader import load_script  # noqa: E402
 HOUR = 3600
 DAY = 24 * HOUR
-
-
-def load():
-    loader = importlib.machinery.SourceFileLoader('free_runner_disk', str(SCRIPT))
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader('free_runner_disk', loader))
-    loader.exec_module(module)
-    return module
 
 
 class FreeRunnerDisk(unittest.TestCase):
@@ -39,7 +32,7 @@ class FreeRunnerDisk(unittest.TestCase):
             self.file(target / 'debug/incremental/elarni-1x/s-abc/query-cache.bin')
             self.file(target / 'debug/deps/libelarni.rlib')
         self.source = self.file(self.root / 'native/elarni-domain/src/lib.rs', age=30 * DAY)
-        self.module = load()
+        self.module = load_script('free-runner-disk')
         self.free = []
         self.module.free_gb = lambda path: self.free.pop(0) if len(self.free) > 1 else self.free[0]
 

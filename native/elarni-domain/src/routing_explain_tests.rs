@@ -10,8 +10,7 @@ use std::time::Instant;
 use serde_json::{Value, json};
 
 use crate::ffi::{
-    ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ELARNI_STATUS_PARSE_ERROR, ElarniBuffer,
-    ElarniStatus, elarni_buffer_free, elarni_handle_free, elarni_handle_new, elarni_request,
+    ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ELARNI_STATUS_PARSE_ERROR, ElarniStatus,
 };
 use crate::geodata::{
     Addr, GeoEntries, GeoIndex, GeoListInfo, ListKind, Network, SiteEntry, SiteMatch,
@@ -24,6 +23,7 @@ use crate::routing_explain::{
     check_target, describe_rule, find_overlaps, is_inverted_rule, is_plain_rule, list_items,
     overview, rule_label,
 };
+use crate::test_support::{assert_golden, ffi, fixture_text};
 
 use RuleAction::{Block, Direct, Proxy};
 
@@ -1742,30 +1742,16 @@ fn prefixes_are_read_as_the_core_reads_them() {
 
 // The JSON operations.
 
-pub(crate) struct Handle(*mut crate::ffi::ElarniHandle);
+/// Each call on a handle of its own (dns_editor_tests and dns_lookups_tests call so too).
+pub(crate) struct Handle;
 
 impl Handle {
     pub(crate) fn new() -> Self {
-        Self(elarni_handle_new())
+        Self
     }
 
     pub(crate) fn call(&self, operation: &str, payload: Value) -> (ElarniStatus, Value) {
-        let request =
-            json!({"schemaVersion": 1, "operation": operation, "payload": payload}).to_string();
-        let mut output = ElarniBuffer::default();
-        // The handle, the request bytes and the output buffer live for the call.
-        unsafe {
-            let status = elarni_request(self.0, request.as_ptr(), request.len(), &mut output);
-            let response = std::slice::from_raw_parts(output.data, output.len).to_vec();
-            elarni_buffer_free(output);
-            (status, serde_json::from_slice(&response).unwrap())
-        }
-    }
-}
-
-impl Drop for Handle {
-    fn drop(&mut self) {
-        unsafe { elarni_handle_free(self.0) }
+        ffi(operation, payload)
     }
 }
 
@@ -2154,10 +2140,19 @@ const EXPLAIN_FIXTURE: &str = concat!(
     "/tests/fixtures/routing_explain.json"
 );
 
+const EXPLAIN_SITES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/explain_geosite.dat"
+);
+const EXPLAIN_NETWORKS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/explain_geoip.dat"
+);
+
 const EXPLAIN_FIXTURE_ABOUT: &str = "Golden cases for routingOverview, routingCheck, routingLists, \
     routingEntries and routingDescribe. Regenerate with ELARNI_UPDATE_FIXTURES=1 cargo test -p \
-    elarni-domain routing_explain_fixture. File placeholders @sites and @networks name the test \
-    geofiles materialized by the Rust pin test.";
+    elarni-domain routing_explain_fixture. File placeholders @sites and @networks name \
+    explain_geosite.dat and explain_geoip.dat.";
 
 fn explain_fixture_sites_file() -> Vec<u8> {
     file(&[
@@ -2651,30 +2646,22 @@ fn substitute_paths(value: &Value, sites: &str, networks: &str) -> Value {
     }
 }
 
-fn format_explain_fixture(about: &str, cases: &[Value]) -> String {
-    let mut out = String::from("{\n");
-    out.push_str(&format!(
-        " \"about\": {},\n",
-        serde_json::to_string(about).unwrap()
-    ));
-    out.push_str(" \"cases\": [\n");
-    for (index, case) in cases.iter().enumerate() {
-        out.push_str("  ");
-        out.push_str(&serde_json::to_string(case).unwrap());
-        if index + 1 < cases.len() {
-            out.push(',');
-        }
-        out.push('\n');
-    }
-    out.push_str(" ]\n}\n");
-    out
-}
-
 #[test]
 fn routing_explain_fixture_matches_the_library() {
-    let directory = TempDir::new("explain-fixture");
-    let sites = directory.write("geosite.original.dat", &explain_fixture_sites_file());
-    let networks = directory.write("geoip.original.dat", &explain_fixture_networks_file());
+    let (sites, networks) = (EXPLAIN_SITES.to_owned(), EXPLAIN_NETWORKS.to_owned());
+    for (path, bytes) in [
+        (&sites, explain_fixture_sites_file()),
+        (&networks, explain_fixture_networks_file()),
+    ] {
+        if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
+            std::fs::write(path, &bytes).unwrap();
+        }
+        assert_eq!(
+            std::fs::read(path).unwrap_or_default(),
+            bytes,
+            "stale {path}: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_explain_fixture"
+        );
+    }
     let handle = Handle::new();
 
     let mut seen_names = HashSet::new();
@@ -2703,36 +2690,21 @@ fn routing_explain_fixture_matches_the_library() {
         }));
     }
 
-    let expected_text = format_explain_fixture(EXPLAIN_FIXTURE_ABOUT, &expected_cases);
-    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
-        std::fs::write(EXPLAIN_FIXTURE, &expected_text).unwrap();
-    }
-
-    let committed_text = std::fs::read_to_string(EXPLAIN_FIXTURE).expect(
-        "missing fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_explain_fixture",
+    let expected_text = fixture_text(
+        &[("about", json!(EXPLAIN_FIXTURE_ABOUT))],
+        &[("cases", &expected_cases)],
+        1,
     );
-    let committed: Value = serde_json::from_str(&committed_text).unwrap();
-    let committed_cases = committed["cases"].as_array().unwrap();
-    assert_eq!(
-        committed_cases.len(),
-        expected_cases.len(),
-        "stale fixture case count: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_explain_fixture"
-    );
-    for (committed_case, expected_case) in committed_cases.iter().zip(&expected_cases) {
-        let name = expected_case["name"].as_str().unwrap();
-        assert_eq!(
-            committed_case, expected_case,
-            "stale fixture case '{name}': run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_explain_fixture"
-        );
-        let operation = committed_case["operation"].as_str().unwrap();
-        let resolved = substitute_paths(&committed_case["payload"], &sites, &networks);
-        let (status, actual) = handle.call(operation, resolved);
-        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {actual}");
-        assert_eq!(actual, committed_case["response"], "{name}");
-    }
-    assert_eq!(
-        committed_text.replace("\r\n", "\n"),
-        expected_text,
-        "stale fixture formatting: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_explain_fixture"
+    assert_golden(
+        EXPLAIN_FIXTURE,
+        &expected_text,
+        "routing_explain_fixture",
+        |case| {
+            let operation = case["operation"].as_str().unwrap();
+            handle.call(
+                operation,
+                substitute_paths(&case["payload"], &sites, &networks),
+            )
+        },
     );
 }

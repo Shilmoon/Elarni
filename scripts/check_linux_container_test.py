@@ -1,6 +1,4 @@
 """Exercise check-linux-container's turn-taking through a fake docker in a scratch repository."""
-import importlib.machinery
-import importlib.util
 import os
 from pathlib import Path
 import shutil
@@ -10,6 +8,9 @@ import tempfile
 import unittest
 
 SCRIPTS = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPTS))
+from script_loader import load_script  # noqa: E402
+
 # Stands in for docker: records each call, and a file named "held" in its state folder is a container that holds the name.
 # A file named "ended" is a container that has ended and is not removed yet: it keeps the name, and only "ps -a" shows it.
 FAKE_DOCKER = r'''#!/usr/bin/env python3
@@ -58,13 +59,6 @@ elif args[0] == 'run':
         ended.touch()
         sys.exit(125)
 '''
-
-
-def load_script():
-    loader = importlib.machinery.SourceFileLoader('check_linux_container', str(SCRIPTS / 'check-linux-container'))
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-    loader.exec_module(module)
-    return module
 
 
 @unittest.skipIf(os.name == 'nt', 'the fake docker is a POSIX executable')
@@ -164,7 +158,8 @@ class ContainerTurns(unittest.TestCase):
         seen = (self.root.parent / 'seen').read_text().split('\n')
         self.assertEqual(seen[:2], ['from the working tree', str(self.root.parent / 'native')])
         self.assertFalse((self.state / 'calls').exists(), 'native mode called docker')
-        self.assertIn(str(self.root.parent / 'native') + ' pub get', (self.state / 'flutter').read_text())
+        native = str(self.root.parent / 'native')
+        self.assertEqual((self.state / 'flutter').read_text().splitlines(), [native + ' pub get', native + ' gen-l10n'])
 
     def test_native_mode_keeps_ignored_build_outputs_and_drops_leftovers(self):
         (self.root / '.gitignore').write_text('target/\n')
@@ -206,13 +201,13 @@ class WindowsShards(unittest.TestCase):
     """The desktop flow's shard count under a container memory cap: one per GiB above 2, none given from 8 GiB."""
 
     def test_the_count_follows_the_cap_below_8_gib(self):
-        shards = load_script().windows_shards
+        shards = load_script('check-linux-container').windows_shards
         for memory, expected in (('7g', 5), ('7.5g', 5), ('6G', 4), ('5gb', 3), ('4GiB', 2), ('4096m', 2), ('3g', 1),
                                  ('2g', 1), ('512m', 1), (str(4 << 30), 2), ('8191m', 5)):
             self.assertEqual(shards(memory), expected, memory)
 
     def test_no_count_from_8_gib_or_for_a_value_docker_refuses(self):
-        shards = load_script().windows_shards
+        shards = load_script('check-linux-container').windows_shards
         for memory in ('8g', '8192m', '17g', '1t', 'lots', ''):
             self.assertIsNone(shards(memory), memory)
 
@@ -221,7 +216,7 @@ class SupplyChainPinning(unittest.TestCase):
     """The release build container and Windows VM provisioning must pin digests and avoid curl | sh."""
 
     def test_dockerfile_and_prepare_pin_base_image_and_verify_bootstrap_binaries(self):
-        script = load_script()
+        script = load_script('check-linux-container')
         self.assertRegex(script.DOCKERFILE, r'^FROM ubuntu:22\.04@sha256:[0-9a-f]{64}\b')
         for snippet in (script.DOCKERFILE, script.PREPARE):
             self.assertNotRegex(snippet, r'\|\s*(?:ba)?sh\b')
