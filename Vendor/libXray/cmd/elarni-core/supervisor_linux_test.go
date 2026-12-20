@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1067,5 +1068,58 @@ func TestLinuxWorkerSwitchTakesTheNewServer(t *testing.T) {
 	reload.Request.Failover = testSwitchSpec()
 	if err := reloadLinuxTunnel(&running, reload); !errors.Is(err, xray.ErrRestartNeeded) {
 		t.Fatalf("a reload with the old server's failover: %v", err)
+	}
+}
+
+// A switch's reply that the reader is still forwarding when the request's time runs out is the
+// request's answer: the app has it, so the supervisor must not end the tunnel after it. A reply read
+// after the request gave up is not forwarded.
+func TestLinuxSwitchReplyAndTheRequestsDeadline(t *testing.T) {
+	const deadline = 50 * time.Millisecond
+	for name, late := range map[string]bool{"forwarded at the deadline": false, "read after it": true} {
+		t.Run(name, func(t *testing.T) {
+			output, frames := io.Pipe()
+			drain, sink := io.Pipe()
+			go func() { _, _ = io.Copy(io.Discard, drain) }()
+			release := make(chan struct{})
+			forwarded := make(chan linuxReply, 1)
+			child := &linuxChild{input: sink, replies: make(chan linuxReply, 1), done: make(chan struct{})}
+			go child.read(output, func() { output.Close() }, func() error { return nil }, func(reply linuxReply) {
+				forwarded <- reply
+				<-release
+			})
+			answered := make(chan error, 1)
+			var answer linuxReply
+			go func() {
+				reply, err := child.request(linuxCommand{Action: "switch"}, deadline)
+				answer = reply
+				answered <- err
+			}()
+			if late {
+				if err := <-answered; err == nil || err.Error() != "vpn_timeout" {
+					t.Fatalf("a switch without a reply ended with %v", err)
+				}
+				close(release)
+			}
+			if err := linuxWriteFrame(frames, linuxReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: "rv000000000001", Switched: true}}); err != nil {
+				t.Fatal(err)
+			}
+			if late {
+				// The reader decided on it before it queued it.
+				<-child.replies
+				if len(forwarded) != 0 {
+					t.Fatal("a reply read after the request gave up was forwarded")
+				}
+			} else {
+				<-forwarded
+				time.Sleep(4 * deadline)
+				close(release)
+				if err := <-answered; err != nil || !answer.Switched {
+					t.Fatalf("a forwarded switch answered %+v (%v)", answer, err)
+				}
+			}
+			frames.Close()
+			<-child.done
+		})
 	}
 }

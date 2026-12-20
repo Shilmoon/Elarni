@@ -1102,3 +1102,48 @@ func TestVPNChildSwitchTakesTheNewServer(t *testing.T) {
 }
 
 var errSwitchHangs = errors.New("hangs")
+
+// A switch whose frame was not written, or whose write stalls past the start's wait, ends the
+// tunnel before it answers vpn_failed: the app takes the tunnel for ended, so the child must not
+// keep running it. A configuration under the request's limits can grow past the frame's in JSON.
+func TestVPNSwitchWithAnUnwrittenFrameEndsTheTunnel(t *testing.T) {
+	prevWrite, prevReply := vpnStartWriteWait, vpnStartWait
+	vpnStartWriteWait, vpnStartWait = 30*time.Millisecond, 30*time.Millisecond
+	t.Cleanup(func() { vpnStartWriteWait, vpnStartWait = prevWrite, prevReply })
+	for name, size := range map[string]int{"over the frame limit": maxMessage / 5, "stalled": 1 << 20} {
+		read, write, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		vpnBroker.Lock()
+		vpnBroker.pipe, vpnBroker.replies, vpnBroker.closed, vpnBroker.up, vpnBroker.assets = write, make(chan vpnReply, 1), false, true, ""
+		vpnBroker.Unlock()
+		// Nothing reads the pipe until long after the write's wait, and a close may wait for the write.
+		var stoppedFirst atomic.Bool
+		noted := make(chan struct{})
+		drained := time.AfterFunc(time.Second, func() {
+			vpnBroker.Lock()
+			stoppedFirst.Store(vpnBroker.closed)
+			vpnBroker.Unlock()
+			close(noted)
+			_, _ = io.Copy(io.Discard, read)
+		})
+		config := strings.Replace(testVPNConfig, `"tag":"direct"}`, `"tag":"direct"},{"protocol":"freedom","tag":"`+strings.Repeat("<", size)+`"}`, 1)
+		payload, _ := json.Marshal(map[string]any{"configJSON": config})
+		_, err = switchVPN(payload)
+		if !drained.Stop() {
+			<-noted
+			if !stoppedFirst.Load() {
+				t.Errorf("%s: the write was not bounded", name)
+			}
+		}
+		vpnBroker.Lock()
+		closed, pipe := vpnBroker.closed, vpnBroker.pipe
+		vpnBroker.pipe, vpnBroker.replies, vpnBroker.closed, vpnBroker.up = nil, nil, false, false
+		vpnBroker.Unlock()
+		read.Close()
+		if err == nil || err.Error() != "vpn_failed" || !closed || pipe != nil {
+			t.Fatalf("%s: %v, transport closed %v", name, err, closed && pipe == nil)
+		}
+	}
+}

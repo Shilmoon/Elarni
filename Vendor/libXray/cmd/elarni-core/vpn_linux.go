@@ -109,6 +109,10 @@ type linuxChild struct {
 	done       chan struct{}
 	err        error       // published by closing done
 	up         atomic.Bool // a started tunnel that was neither stopped nor lost, in pipe order
+	// A switch's reply that read is forwarding is its request's answer, however long the forward
+	// takes; a request that gave up has none forwarded after it (giveUp).
+	mu                 sync.Mutex
+	forwarding, gaveUp bool
 }
 
 var linuxBroker struct {
@@ -258,7 +262,13 @@ func (child *linuxChild) read(output io.Reader, shut func(), finish func() error
 		// The new core's first event follows a switch's reply at once, and events are not queued: the reply
 		// goes to events here, in order, before the next frame is read (switch.go).
 		if reply.Switched && events != nil {
-			events(reply)
+			child.mu.Lock()
+			forward := !child.gaveUp
+			child.forwarding = forward
+			child.mu.Unlock()
+			if forward {
+				events(reply)
+			}
 		}
 		select {
 		case child.replies <- reply:
@@ -306,11 +316,24 @@ func (child *linuxChild) stop() error {
 		}
 	}
 }
+
+// giveUp ends a request's wait, unless read is forwarding a switch's reply, which is then its answer.
+func (child *linuxChild) giveUp() bool {
+	child.mu.Lock()
+	defer child.mu.Unlock()
+	child.gaveUp = !child.forwarding
+	return child.gaveUp
+}
 func (child *linuxChild) request(command linuxCommand, timeout time.Duration) (linuxReply, error) {
+	// One request at a time: the last one had its reply, or gave up and closed the input.
+	child.mu.Lock()
+	child.forwarding = false
+	child.mu.Unlock()
 	sent := make(chan error, 1)
 	go func() { sent <- linuxWriteCommand(child.input, command) }()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
+	expired := timer.C
 	select {
 	case err := <-sent:
 		if err != nil {
@@ -318,26 +341,34 @@ func (child *linuxChild) request(command linuxCommand, timeout time.Duration) (l
 		}
 	case <-child.done:
 		return linuxReply{}, errors.New("vpn_failed")
-	case <-timer.C:
-		child.input.Close()
-		return linuxReply{}, errors.New("vpn_timeout")
+	case <-expired:
+		if child.giveUp() {
+			child.input.Close()
+			return linuxReply{}, errors.New("vpn_timeout")
+		}
+		expired = nil
 	}
-	select {
-	case reply, ok := <-child.replies:
-		if !ok {
-			return linuxReply{}, errors.New("vpn_failed")
-		}
-		if !reply.Ready {
-			// Typed stage codes from the root helper never carry config or paths.
-			if strings.HasPrefix(reply.Error, "vpn_") && len(reply.Error) < 96 {
-				return reply, errors.New(reply.Error)
+	for {
+		select {
+		case reply, ok := <-child.replies:
+			if !ok {
+				return linuxReply{}, errors.New("vpn_failed")
 			}
-			return reply, errors.New("vpn_failed")
+			if !reply.Ready {
+				// Typed stage codes from the root helper never carry config or paths.
+				if strings.HasPrefix(reply.Error, "vpn_") && len(reply.Error) < 96 {
+					return reply, errors.New(reply.Error)
+				}
+				return reply, errors.New("vpn_failed")
+			}
+			return reply, nil
+		case <-expired:
+			if child.giveUp() {
+				child.input.Close()
+				return linuxReply{}, errors.New("vpn_timeout")
+			}
+			expired = nil
 		}
-		return reply, nil
-	case <-timer.C:
-		child.input.Close()
-		return linuxReply{}, errors.New("vpn_timeout")
 	}
 }
 func runVPN(payload json.RawMessage) (any, error) {

@@ -356,24 +356,20 @@ func switchVPN(payload json.RawMessage) (any, error) {
 	if err != nil || pipe == nil || !up || request.AssetRevision != assets {
 		return nil, errors.New(reloadCode(xray.ErrRestartNeeded))
 	}
-	if writeFrame(pipe, request.handshake("switch")) != nil {
-		return nil, errors.New("vpn_failed")
+	// Written and answered within a start's waits; no geofiles follow.
+	reply, ok, err := sendVPNStart(pipe, replies, request.handshake("switch"), nil)
+	switch {
+	case err != nil:
+	case ok && reply.Switched:
+		return map[string]any{"adapter": reply.Adapter}, nil
+	case ok && reply.Ready && strings.HasPrefix(reply.Error, "vpn_reload_"):
+		// Refused: the tunnel runs on.
+		return nil, errors.New(reply.Error)
+	case ok && !reply.Ready && strings.HasPrefix(reply.Error, "vpn_") && len(reply.Error) < 96:
+		// Ended as a failed start: the child waits for the next connect.
+		return nil, errors.New(reply.Error)
 	}
-	select {
-	case reply, ok := <-replies:
-		switch {
-		case ok && reply.Switched:
-			return map[string]any{"adapter": reply.Adapter}, nil
-		case ok && reply.Ready && strings.HasPrefix(reply.Error, "vpn_reload_"):
-			// Refused: the tunnel runs on.
-			return nil, errors.New(reply.Error)
-		case ok && !reply.Ready && strings.HasPrefix(reply.Error, "vpn_") && len(reply.Error) < 96:
-			// Ended as a failed start: the child waits for the next connect.
-			return nil, errors.New(reply.Error)
-		}
-	case <-awakeAfter(vpnStartWait):
-	}
-	// No answer, or one out of turn: the next reply could not be told from this one.
+	// Not written, no answer, or one out of turn: the next reply could not be told from this one.
 	platformStop()
 	return nil, errors.New("vpn_failed")
 }
