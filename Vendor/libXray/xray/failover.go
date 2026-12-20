@@ -1699,6 +1699,8 @@ func RestoreFailover(token string, outbounds []json.RawMessage) error {
 	for _, item := range all {
 		runningConfig = withOutbound(runningConfig, item.tag, raws[item.tag])
 	}
+	// The restored servers' outbounds lead to servers now: tagged checks may name them.
+	noteCoreFacts(runningConfig)
 	f.restoredAll(swap.done)
 	return nil
 }

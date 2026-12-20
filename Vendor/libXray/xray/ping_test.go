@@ -263,6 +263,38 @@ func TestXDNSCoreCheckNamesItsOutboundAndNeverGoesDirect(t *testing.T) {
 	}
 }
 
+// A server restored to a running reserve policy is checked as the server it now is: a check that
+// names it goes through it rather than being refused as a closed outbound's.
+func TestRestoredServerIsCheckedAsTheServerItIs(t *testing.T) {
+	const config = `{"outbounds":[{"tag":"a","protocol":"freedom"},{"tag":"b","protocol":"blackhole","settings":{}},` +
+		`{"tag":"r","protocol":"freedom"}],` +
+		`"routing":{"balancers":[{"tag":"elarni-failover","selector":["elarni-exact:a"]}],` +
+		`"rules":[{"type":"field","network":"tcp,udp","balancerTag":"elarni-failover"}]}}`
+	if err := RunXrayFromJSON(config); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = StopXray() })
+	// Nothing the selector would do on its own is due.
+	timings := reserveTimings()
+	timings.stall, timings.returns = time.Hour, []time.Duration{time.Hour}
+	if err := startFailover(FailoverSpec{Balancer: "elarni-failover", Members: []string{"a", "b", "r"},
+		Reserve: []string{"r"}, Missing: []string{"b"}, Targets: []FailoverTarget{{URL: "https://probe.test/204", ExpectedStatus: 204}},
+		Transfers: []FailoverTarget{{URL: "https://probe.test/big"}}}, timings); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := runningCoreClient(0, false, "b"); errorText(err) != "outbound_not_a_server" {
+		t.Fatalf("a check of the missing server before its restore: %s", errorText(err))
+	}
+	status, _ := ReadFailover()
+	restored := marshal(t, object{"tag": "b", "protocol": "socks", "settings": object{"servers": []any{object{"address": "127.0.0.1", "port": 1}}}})
+	if err := RestoreFailover(status.RestoreToken, []json.RawMessage{json.RawMessage(restored)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := runningCoreClient(0, false, "b"); err != nil {
+		t.Errorf("a check of the restored server: %s", errorText(err))
+	}
+}
+
 // A check that names an outbound goes through that outbound, whatever the routing rules say: the
 // same page answers "xdns" through the XDNS outbound, "other" through the ordinary server and
 // "direct" by the rules, and only the answer the check expects passes.
