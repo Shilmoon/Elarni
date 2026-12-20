@@ -638,9 +638,9 @@ void main() {
             activeNode = (jsonDecode(catalogMap(request['payload'])['configJSON']! as String) as Map)['elarniTestNode'] as String?;
             socksServer ??= await ServerSocket.bind(InternetAddress.loopbackIPv4, socksPort);
             if (httpPort != null) httpServer ??= await ServerSocket.bind(InternetAddress.loopbackIPv4, httpPort);
-            unawaited(proc.exitCode.then((_) async {
+            proc.beforeExit = () async {
               if (runtimeProcess == proc) { await socksServer?.close(); await httpServer?.close(); socksServer = httpServer = null; }
-            }));
+            };
             return {'success': true, 'data': {}};
           }
           if (const {'stopVPN', 'staleVPNGuard', 'otherVPNNames', 'otherVPNs'}.contains(method)) {
@@ -1163,7 +1163,7 @@ class _FakeSessionProcess implements Process {
       onDone: () {
         if (!_stdoutController.isClosed) _stdoutController.close();
         if (!_stderrController.isClosed) _stderrController.close();
-        if (!_exit.isCompleted) _exit.complete(0);
+        _finish();
       },
     );
   }
@@ -1175,8 +1175,21 @@ class _FakeSessionProcess implements Process {
     if (!keepOpen(request)) {
       await _stdoutController.close();
       await _stderrController.close();
-      if (!_exit.isCompleted) _exit.complete(0);
+      _finish();
     }
+  }
+
+  // Frees what the process holds before its exit shows, as the OS frees a real
+  // process's ports: a restart binds them as soon as it sees the exit.
+  Future<void> Function()? beforeExit;
+  var _finishing = false;
+
+  void _finish() {
+    if (_finishing) return;
+    _finishing = true;
+    final before = beforeExit;
+    if (before == null) return _exit.complete(0);
+    unawaited(before().whenComplete(() => _exit.complete(0)));
   }
 
   // A line the core writes by itself, such as an event.
@@ -1212,7 +1225,7 @@ class _FakeSessionProcess implements Process {
   bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
     if (!_stdoutController.isClosed) _stdoutController.close();
     if (!_stderrController.isClosed) _stderrController.close();
-    if (!_exit.isCompleted) _exit.complete(0);
+    _finish();
     return true;
   }
 }
