@@ -263,7 +263,7 @@ extension _HomePages on _ElarniHomeState {
           _automation['healthNodeID'] == _runningNode?.id &&
           _automation['healthAgeSeconds'] is num &&
           (_automation['healthAgeSeconds']! as num) < 90) {
-        return _selectedNode?.dnsTunnel == true
+        return _runningNode?.dnsTunnel == true
             ? l10n.dnsTunnelNotVerified
             : l10n.latestAutomaticCheckPassed;
       }
@@ -285,7 +285,7 @@ extension _HomePages on _ElarniHomeState {
     // Windows and Linux liveness names no outbound: it says nothing of a DNS
     // tunnel. macOS checks one through its own outbound or not at all, and the
     // window cannot tell which liveness it has, or why it has none.
-    if (_selectedNode?.dnsTunnel == true &&
+    if (_runningNode?.dnsTunnel == true &&
         (_liveness == 'ok' || _liveness == null && !widget.desktopCore))
       return l10n.dnsTunnelNotVerified;
     return _liveness == 'ok'

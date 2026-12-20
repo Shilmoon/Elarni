@@ -208,6 +208,13 @@ extension _ProxyCatalog on DesktopProxy {
     // unreadable, or its own addresses none the settings take. Only a lookup
     // that failed may answer on the next try.
     final structural = <String>{};
+    // An XDNS server's resolvers are alternatives: those that cannot have an
+    // address, by server. The server is structural only when none is left.
+    final droppedResolvers = <String, Set<String>>{};
+    void dropped(CatalogMap endpoint, String server, String path) =>
+        endpoint['role'] == 'xdnsResolver'
+        ? (droppedResolvers[server] ??= {}).add(path)
+        : structural.add(server);
     // A provider group's members and reserve (docs/PROVIDERS.md).
     final group = _coreConfig(catalog);
     final members = [
@@ -247,7 +254,7 @@ extension _ProxyCatalog on DesktopProxy {
       final server = owner ?? node['id']! as String;
       if (failedMappings.contains(path)) {
         unavailable.add(path);
-        structural.add(server);
+        dropped(endpoint, server, path);
         return;
       }
       // The endpoint as a whole, not only its host: its own address hints
@@ -289,7 +296,7 @@ extension _ProxyCatalog on DesktopProxy {
                   mapping?['alias'] as String? ?? endpoint['host']! as String,
                 ) !=
                 null)
-          structural.add(server);
+          dropped(endpoint, server, path);
       }
     }
 
@@ -306,6 +313,15 @@ extension _ProxyCatalog on DesktopProxy {
       }
     } finally {
       await beside;
+    }
+    for (final MapEntry(key: server, value: paths) in droppedResolvers.entries) {
+      if (physical.every(
+        (endpoint) =>
+            endpoint['role'] != 'xdnsResolver' ||
+            (backup(endpoint) ?? node['id']) != server ||
+            paths.contains(endpoint['addressPath']),
+      ))
+        structural.add(server);
     }
     // A provider group whose member cannot have an address is no group: its
     // entry runs as any server does, and no reserve takes the traffic.

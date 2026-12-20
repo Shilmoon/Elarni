@@ -177,6 +177,45 @@ void main() {
     );
 
     testWidgets(
+      'a provider group qualifies the check of the server the core runs, not the selected entry, on ${platform.name}',
+      (tester) async {
+        for (final (selected, active) in [('x', 'k'), ('k', 'x')]) {
+          final core = {'activeNodeID': active, 'switches': 1};
+          await _pump(
+            tester,
+            platform,
+            selected: selected,
+            automation: {
+              'enabled': true,
+              'status': 'selected',
+              'healthNodeID': active,
+              'healthAgeSeconds': 1,
+              'core': core,
+            },
+          );
+          expect(
+            _health(tester),
+            active == 'x' ? _unverified : 'Latest automatic check passed',
+          );
+          await tester.pumpWidget(const SizedBox());
+          await _pump(
+            tester,
+            platform,
+            selected: selected,
+            liveness: 'ok',
+            automation: {'core': core},
+          );
+          expect(
+            _health(tester),
+            active == 'x' ? _unverified : 'Traffic passes through the server',
+          );
+          await tester.pumpWidget(const SizedBox());
+        }
+      },
+      variant: TargetPlatformVariant.only(platform),
+    );
+
+    testWidgets(
       'Home keeps the VPN status and claims no passed check for a DNS tunnel on ${platform.name}',
       (tester) async {
         for (final selected in ['x', 'k']) {

@@ -869,7 +869,12 @@ extension _ProxyAutomation on DesktopProxy {
     final id = _coreGroup
         ? _coreNodes[_coreStatus?['active']] ?? selected
         : selected;
-    final node = catalog.node(id);
+    final CatalogMap node;
+    try {
+      node = catalog.node(id);
+    } on PlatformException {
+      return false; // A refresh removed the member the core runs on.
+    }
     final revision = node['configurationRevision'] ?? id;
     return (_coreNodes[_coreStatus?['active']] ?? id) == id &&
         _coreRevisions[id] == revision &&
