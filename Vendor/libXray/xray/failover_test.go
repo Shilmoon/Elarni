@@ -1241,16 +1241,24 @@ func TestFailoverAsksABackupAtItsRevisitAfterAnEarlyRequest(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+	// A retry's connections may bear one time: a clock may step by 15 ms, as on Windows.
 	asked := func(server *failoverServer, from, to time.Time) bool {
-		return slices.ContainsFunc(server.arrived(), func(at time.Time) bool { return at.After(from) && at.Before(to) })
+		return slices.ContainsFunc(server.arrived(), func(at time.Time) bool { return !at.Before(from) && at.Before(to) })
 	}
 	began := retries()
+	since := func(arrivals []time.Time) (ms []int64) {
+		for _, at := range arrivals {
+			ms = append(ms, at.Sub(first).Milliseconds())
+		}
+		return ms
+	}
 	for i := range began[:4] {
 		if asked(b, began[i], began[i+1]) && asked(c, began[i], began[i+1]) {
 			return
 		}
 	}
-	t.Fatal("no retry asked both backups once their revisit had passed")
+	t.Fatalf("no retry asked both backups once their revisit had passed; ms after the first round: a %v, b %v, c %v",
+		since(a.arrived()), since(b.arrived()), since(c.arrived()))
 }
 
 // A backup whose transfers stalled passes small probes and is not asked before its revisit while
