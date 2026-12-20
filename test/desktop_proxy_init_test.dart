@@ -310,7 +310,7 @@ final class _ReserveGroup {
       domainSync: (operation, payload) =>
           subscriptionDomain(operation, payload) ??
           (operation == 'recoveryDecision'
-              ? recoveryTestDomain(operation, payload)
+              ? liveDomain(operation, payload)
               : const {}),
       domainIO: (operation, payload) async {
         switch (operation) {
