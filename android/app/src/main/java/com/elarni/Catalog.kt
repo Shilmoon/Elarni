@@ -1302,7 +1302,10 @@ class Catalog(
                 val key = sha256(context + profile.toString())
                 if (synchronized(validated) { validated[key] } != null) return@forEach
                 try { compiled(request.put("profile", profile), policyActive) }
-                catch (error: AppFailure) { if (refused == null || error.code != "unsupported_profile") throw error; refused.add(node); return@forEach }
+                catch (error: AppFailure) {
+                    if (refused == null || error.code != "unsupported_profile" && !error.code.startsWith("policy_")) throw error
+                    refused.add(node); return@forEach
+                }
                 synchronized(validated) { validated[key] = true }
             }
         }

@@ -2069,11 +2069,7 @@ object PolicyRouting {
             if (managedLists.length() > 0) put("managedLists", managedLists)
             if (restrictedUrls.isNotEmpty()) put("restrictedUrls", JSONArray(restrictedUrls))
         }
-        fun callExport(reqMode: String): JSONObject = try {
-            requirePolicyVersionMarker(domain("exportRoutingProfile", payload(reqMode)))
-        } catch (e: AppFailure) {
-            throw if (e.code == "invalid_input") AppFailure(ERR_EXPORT_NOT_REPRESENTABLE, e) else e
-        }
+        fun callExport(reqMode: String) = requirePolicyVersionMarker(domain("exportRoutingProfile", payload(reqMode)))
         if (mode == "preview") return callExport("preview")
         val preview = callExport("preview")
         if (!preview.optBoolean("representable") || preview.string("status") == "notRepresentable") {
@@ -2181,8 +2177,7 @@ object PolicyRouting {
         }
         val prepared = buildBackupV2Export(catalog)
         if (!prepared.hasEligibleData) prepared.excludedUi.firstOrNull()?.let { throw AppFailure(it.getString("reason")) }
-        val sanitized = try { sanitizeCatalogBackupV2(prepared.exportDocument, policyGroupImportVersion, domain) }
-        catch (e: AppFailure) { throw if (e.code == "invalid_input") AppFailure("invalid_backup", e) else e }
+        val sanitized = sanitizeCatalogBackupV2(prepared.exportDocument, policyGroupImportVersion, domain)
         return seal(BACKUP_VERSION_V2, sanitized.getJSONObject("catalog"), prepared.excludedUi)
             .put("excludedCounts", sanitized.optJSONObject("excluded") ?: JSONObject())
     }
@@ -2206,8 +2201,7 @@ object PolicyRouting {
         val enforcedCheckpoint = releaseCheckpoint ?: RELEASE_CHECKPOINT
         val effectiveGroupImport = minOf(policyGroupImportVersion.coerceIn(0, 1), enforcedCheckpoint.groupImportCapability)
         enforceCheckpointForBackupActivation(opened, checkpoint = enforcedCheckpoint, policyGroupImportVersion = effectiveGroupImport)
-        val validated = try { validateCatalogBackupV2(opened, effectiveGroupImport, remapIds = true, domain = domain) }
-        catch (e: AppFailure) { throw if (e.code == "invalid_input") AppFailure("invalid_backup", e) else e }
+        val validated = validateCatalogBackupV2(opened, effectiveGroupImport, remapIds = true, domain = domain)
         return OpenedBackup(BACKUP_VERSION_V2, validated.getJSONObject("catalog"), validated.optJSONObject("remap"), validated.optJSONObject("repair"))
     }
 

@@ -3338,9 +3338,7 @@ final class SubscriptionStore {
         }
         let reply = try MergeDecision.merge(request, selected: catalog.selectedNodeID)
         // Every server refused is a failed refresh, not an empty subscription (M-13).
-        if reply.status == ELARNI_STATUS_UNSUPPORTED_VERSION ||
-           reply.response?["code"] as? String == "policy_strategy_unsupported" ||
-           reply.response?["code"] as? String == "policy_runtime_unsupported" {
+        if ["policy_strategy_unsupported", "policy_runtime_unsupported"].contains(reply.response?["code"] as? String) {
           throw Self.capabilityRefusal()
         }
         if reply.status == ELARNI_STATUS_COMPILE_ERROR {
@@ -3835,9 +3833,7 @@ final class SubscriptionStore {
         "profile": config, "socksPort": 1080, "policyVersion": 1, "policyGroupImportVersion": groupCap,
       ])
       if compiledReply.status != ELARNI_STATUS_OK || compiledReply.response?["policyVersion"] as? Int != 1 {
-        let code = compiledReply.response?["code"] as? String
-        if compiledReply.status == ELARNI_STATUS_UNSUPPORTED_VERSION ||
-           code == "policy_strategy_unsupported" || code == "policy_runtime_unsupported" {
+        if ["policy_strategy_unsupported", "policy_runtime_unsupported"].contains(compiledReply.response?["code"] as? String) {
           // Reject unsupported automatic groups across the entire import/refresh without partial replacement (Plan §3.7 F7).
           throw Self.capabilityRefusal()
         }

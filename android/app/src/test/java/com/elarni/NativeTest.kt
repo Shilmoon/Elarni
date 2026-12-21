@@ -19,6 +19,22 @@ class NativeTest {
         }
     }
 
+    @Test fun aRefusedDomainOperationKeepsTheLibrarysCode() {
+        fun refused(operation: String, payload: JSONObject) =
+            assertThrows(AppFailure::class.java) { Native.domain(operation, payload) }.code
+        assertEquals("policy_runtime_unsupported", refused("routingPolicyBudget", obj("policyVersion" to 99)))
+        assertEquals("policy_invalid", refused("routingPolicyImpact", obj("policyVersion" to 1)))
+        assertEquals("invalid_backup", refused("validateCatalogBackupV2", obj("catalog" to obj("version" to 2, "unknown" to true))))
+        // Without a code of the policy's or the backup's, the status and the operation decide.
+        assertEquals("unsupported_profile", refused("compileProfile", obj("profile" to JSONObject())))
+        assertEquals("invalid_input", refused("importRouting", JSONObject()))
+        assertEquals("per_app_target_chained", Native.refusalCode("compileProfile", 8, "policy_target_chained"))
+        assertEquals("response_too_large", Native.refusalCode("routingDraft", 4, ""))
+        assertEquals("unsupported_profile", Native.refusalCode("subscriptionMerge", 7, ""))
+        assertEquals("invalid_input", Native.refusalCode("subscriptionMerge", 1, ""))
+        assertEquals("invalid_input", Native.refusalCode("prepareConfig", 7, "connection_failed"))
+    }
+
     @Test fun canceledMapsToProbeOrFetchCancellation() {
         val raw = obj("success" to false, "data" to null, "error" to "canceled").toString()
         assertEquals("probe_cancelled", failure("ping", raw))

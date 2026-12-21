@@ -1155,6 +1155,7 @@ fn v1_merge_omits_policy_metadata_and_policy_v1_reports_qualities_and_ambiguity(
         json!({"policyVersion": 2, "imported": [], "now": 1.0}),
     );
     assert_eq!(status, ELARNI_STATUS_UNSUPPORTED_VERSION, "{reply}");
+    assert_eq!(reply["code"], "policy_runtime_unsupported");
     assert_eq!(reply["policyVersionMin"], 1);
     assert_eq!(reply["policyVersionMax"], 1);
 

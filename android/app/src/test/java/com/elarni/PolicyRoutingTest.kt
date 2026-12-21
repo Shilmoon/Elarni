@@ -1010,12 +1010,11 @@ class PolicyRoutingTest {
         }
         assertEquals("exported", exported.getString("status"))
 
-        // When preview throws AppFailure("invalid_input") (from Native.domain), map to routing_export_not_representable!
-        for (mode in listOf("preview", "export")) {
-            assertEquals(PolicyRouting.ERR_EXPORT_NOT_REPRESENTABLE, assertThrows(AppFailure::class.java) {
-                cat.exportRouting("r1", mode = mode) { _, _ -> throw AppFailure("invalid_input") }
-            }.code)
-        }
+        // A profile of a subscription that hides its address cannot leave, and the library says so.
+        val hidden = sampleCatalog(routes = listOf(sampleRoute("r1").put("hideURL", true)))
+        assertEquals("notRepresentable", hidden.exportRouting("r1", mode = "preview").getString("status"))
+        assertEquals(PolicyRouting.ERR_EXPORT_NOT_REPRESENTABLE,
+            assertThrows(AppFailure::class.java) { hidden.exportRouting("r1", mode = "export") }.code)
     }
 
     @Test fun managedTargetChangesRebuildLegacyRouteModelAcrossAllWritePaths() {

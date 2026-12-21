@@ -3028,6 +3028,12 @@ struct SubscriptionChecks {
     try expect(ProbeProcess.launchCount - launchesBefore == 2, "the refused restore did not read its servers in one batch")
     try expect(state() == before && !store.publicationInProgress, "a refused restore partially published")
 
+    // A v2 backup the shared code cannot read is a bad file, as a v1 one is.
+    do {
+      _ = try RoutingDomainDecoder.validateCatalogBackupV2(catalog: ["version": 2, "unknown": true], policyGroupImportVersion: 0, remapIds: true)
+      throw Failure(message: "a malformed v2 backup was accepted")
+    } catch SubscriptionError.invalidFeed {}
+
     // A helper that cannot answer fails a join, a restore and a refresh before anything changes.
     store.invokeCore = { requests in
       if requests.count > 1 { throw SubscriptionError.fetchFailed }

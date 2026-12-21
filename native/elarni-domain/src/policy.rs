@@ -156,9 +156,8 @@ pub enum PolicyError {
 impl PolicyError {
     pub const fn code(self) -> PolicyErrorCode {
         match self {
-            Self::InvalidField(_) | Self::UnsupportedVersion { .. } => {
-                PolicyErrorCode::PolicyInvalid
-            }
+            Self::InvalidField(_) => PolicyErrorCode::PolicyInvalid,
+            Self::UnsupportedVersion { .. } => PolicyErrorCode::PolicyRuntimeUnsupported,
             Self::LimitExceeded { .. } => PolicyErrorCode::PolicyBudgetExceeded,
             Self::ReferenceMissing(_) => PolicyErrorCode::PolicyReferenceMissing,
             Self::MemberUnavailable(_) => PolicyErrorCode::PolicyMemberUnavailable,

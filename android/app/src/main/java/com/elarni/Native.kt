@@ -58,7 +58,8 @@ class AppFailure(val code: String, cause: Throwable? = null, val apps: List<Stri
 
 object NativeBindings {
     init { System.loadLibrary("elarni_jni") }
-    external fun domain(input: ByteArray): ByteArray
+    /** The domain library's reply; [status] takes its ELARNI_STATUS_* value, 0 when the operation succeeded. */
+    external fun domain(input: ByteArray, status: IntArray): ByteArray
     private external fun setDumpable(value: Int): Int
     /**
      * Go loaded as a library reads the CPU features (AES, PMULL) and the vDSO from /proc/self/auxv, which a
@@ -79,15 +80,22 @@ object Native {
     fun domain(operation: String, payload: JSONObject): JSONObject =
         domain(operation, obj("schemaVersion" to 1, "operation" to operation, "payload" to payload).toString().toByteArray(Charsets.UTF_8))
     /** [request] is the whole encoded envelope. */
-    fun domain(operation: String, request: ByteArray): JSONObject = try {
-        JSONObject(String(NativeBindings.domain(request), Charsets.UTF_8))
-    } catch (error: Exception) {
-        // A chained per-app target keeps its own code, which names what to change. A merge whose every server the compiler
-        // refused fails as the refused servers do (the JNI glue names the compile status unsupported_profile).
-        throw AppFailure(if (error is IllegalArgumentException && error.message == "per_app_target_chained") "per_app_target_chained"
-            else if (error is IllegalArgumentException && error.message == "response_too_large") "response_too_large"
-            else if (operation == "compileProfile" || operation == "subscriptionMerge" && error is IllegalArgumentException && error.message == "unsupported_profile") "unsupported_profile"
-            else "invalid_input")
+    fun domain(operation: String, request: ByteArray): JSONObject {
+        val status = IntArray(1)
+        val reply = try { JSONObject(String(NativeBindings.domain(request, status), Charsets.UTF_8)) } catch (_: Exception) { null }
+        if (reply == null || status[0] != 0) throw AppFailure(refusalCode(operation, status[0], reply?.string("code").orEmpty()))
+        return reply
+    }
+
+    /** What a refused [operation] is reported as: the policy or backup [code] the domain library gave, else by its ELARNI_STATUS_* value. */
+    internal fun refusalCode(operation: String, status: Int, code: String): String = when {
+        // A chained per-app target keeps its own code, which names what to change.
+        status == 8 -> "per_app_target_chained"
+        code.startsWith("policy_") || code == PolicyRouting.ERR_EXPORT_NOT_REPRESENTABLE || code == "invalid_backup" -> code
+        status == 4 -> "response_too_large"
+        // A merge whose every server the compiler refused (7) fails as the refused servers do.
+        operation == "compileProfile" || operation == "subscriptionMerge" && status == 7 -> "unsupported_profile"
+        else -> "invalid_input"
     }
 
     // A download, policy, reload, or probe-scheduler failure keeps its bounded class code.

@@ -1085,7 +1085,7 @@ final class DesktopProxy {
         try {
           _compileIn(request, input.context!, input.node);
         } on PlatformException catch (error) {
-          if (error.code != 'unsupported_profile') rethrow;
+          if (!compilerRefused(error)) rethrow;
           refused.add(input.node['id']! as String);
         }
       }
@@ -1793,13 +1793,28 @@ final class DesktopProxy {
   }
 }
 
+/// Whether compiling a server failed for the server or its routing policy, not
+/// for what the app asked.
+bool compilerRefused(PlatformException error) =>
+    error.code == 'unsupported_profile' ||
+    policyErrorCodes.contains(error.code);
+
 /// The code a failed shared-code [operation] surfaces as. A feed whose every
 /// server the compiler refused fails like one refused server; any other failed
 /// merge is a request this app built wrong (duplicate IDs, say), which must not
 /// read as the provider's answer and wait its interval (review #18).
 String domainFailureCode(String operation, Object error) {
-  if (mapPolicyDomainError(operation, error) case final code?) return code;
+  if (error case ElarniDomainFailure(
+    :final code?,
+  ) when policyErrorCodes.contains(code) || code == 'invalid_backup') {
+    return code;
+  }
   return switch (operation) {
+    'routingPolicyImpact' ||
+    'reconcileRoutingPolicy' ||
+    'routingPolicyBudget' ||
+    'exportRoutingProfile' => 'policy_invalid',
+    'sanitizeCatalogBackupV2' || 'validateCatalogBackupV2' => 'invalid_backup',
     'compileProfile' => 'unsupported_profile',
     'subscriptionMerge' =>
       error is ElarniDomainFailure && error.refusedInput

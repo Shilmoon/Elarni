@@ -2093,7 +2093,7 @@ private val pingNotRun = setOf("not_connected", "unsupported_ping_method", "unsu
 fun pingUnreachable(node: JSONObject, result: JSONObject, time: Double): Boolean {
     if (!pingFresh(node, result, time) || result.string("status") == "success" && result.optLong("latencyMs", -1) >= 0) return false
     val code = result.string("error")
-    return code !in pingNotRun && !code.startsWith("invalid_") && !code.startsWith("storage_")
+    return code !in pingNotRun && listOf("invalid_", "storage_", "policy_").none(code::startsWith)
 }
 internal fun connectionStatusRes(connection: String): Int? = when (connection) {
     "connected" -> R.string.connected

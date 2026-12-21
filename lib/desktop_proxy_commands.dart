@@ -1374,11 +1374,15 @@ extension _ProxyCommands on DesktopProxy {
                   ? const {}
                   : await _refusedNodes(candidate, unchecked);
             } on PlatformException catch (error) {
-              if (error.code != 'unsupported_profile') rethrow;
+              if (!compilerRefused(error)) rethrow;
               refused = await _refusedNodes(candidate, {
                 for (final node in nodes) node['id']! as String,
               });
-              if (refused.isEmpty) rethrow;
+              // A policy that fails every server is what is wrong.
+              if (refused.isEmpty ||
+                  error.code != 'unsupported_profile' &&
+                      refused.length == nodes.length)
+                rethrow;
             }
             if (refused.isNotEmpty) {
               candidate.data
@@ -1508,7 +1512,7 @@ extension _ProxyCommands on DesktopProxy {
               // As in a refresh, a server the compiler refuses is left out;
               // only those this import brought may go, and with none of them
               // left the import fails.
-              if (error.code != 'unsupported_profile') rethrow;
+              if (!compilerRefused(error)) rethrow;
               final refused = await _refusedNodes(candidate, added);
               if (!candidate.dropRefused(local.id, refused, added: added))
                 rethrow;

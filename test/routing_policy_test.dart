@@ -270,40 +270,41 @@ void main() {
       );
     });
 
-    test('mapPolicyDomainError preserves all 18 stable Plan 3.8 codes', () {
-      for (final code in policyErrorCodes) {
+    test('a refusal surfaces as the code the shared code gives it', () {
+      for (final code in {...policyErrorCodes, 'invalid_backup'}) {
+        for (final operation in ['routingPolicyImpact', 'compileProfile']) {
+          expect(
+            domainFailureCode(
+              operation,
+              ElarniDomainFailure(
+                ELARNI_STATUS_INVALID_ARGUMENT,
+                'refused',
+                code: code,
+              ),
+            ),
+            code,
+          );
+        }
+      }
+      // Without a code of the policy's, the operation decides.
+      for (final (operation, code, expected) in [
+        ('exportRoutingProfile', null, 'policy_invalid'),
+        ('validateCatalogBackupV2', null, 'invalid_backup'),
+        ('compileProfile', null, 'unsupported_profile'),
+        ('importRouting', 'invalidRouting', 'invalid_routing'),
+      ]) {
         expect(
-          mapPolicyDomainError(
-            'routingPolicyImpact',
-            ElarniDomainFailure(ELARNI_STATUS_INVALID_ARGUMENT, code),
+          domainFailureCode(
+            operation,
+            ElarniDomainFailure(
+              ELARNI_STATUS_INVALID_ARGUMENT,
+              'refused',
+              code: code,
+            ),
           ),
-          code,
+          expected,
         );
       }
-      expect(
-        mapPolicyDomainError(
-          'routingPolicyImpact',
-          ElarniDomainFailure(ELARNI_STATUS_UNSUPPORTED_VERSION, 'v99'),
-        ),
-        'policy_runtime_unsupported',
-      );
-      expect(
-        mapPolicyDomainError(
-          'exportRoutingProfile',
-          ElarniDomainFailure(
-            ELARNI_STATUS_INVALID_ARGUMENT,
-            'routing profile is not representable as portable Happ',
-          ),
-        ),
-        'routing_export_not_representable',
-      );
-      expect(
-        mapPolicyDomainError(
-          'validateCatalogBackupV2',
-          ElarniDomainFailure(ELARNI_STATUS_INVALID_ARGUMENT, 'bad backup'),
-        ),
-        'invalid_backup',
-      );
     });
   });
 

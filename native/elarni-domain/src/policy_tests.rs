@@ -5922,6 +5922,7 @@ mod portable_export_tests {
             "mode": "preview"
         }));
         assert_eq!(st, ELARNI_STATUS_UNSUPPORTED_VERSION, "{reply}");
+        assert_eq!(reply["code"], "policy_runtime_unsupported");
         assert_eq!(reply["policyVersionMin"], 1);
         assert_eq!(reply["policyVersionMax"], 1);
 
@@ -12516,12 +12517,16 @@ mod backup_v2_tests {
         );
 
         let bad_cap = serde_json::to_vec(&json!({"schemaVersion": 1, "operation": "validateCatalogBackupV2", "payload": {"catalog": san_body["catalog"], "policyGroupImportVersion": 2}})).unwrap();
-        assert_eq!(ffi_call_raw(&bad_cap).0, ELARNI_STATUS_UNSUPPORTED_VERSION);
+        let (st, body) = ffi_call_raw(&bad_cap);
+        assert_eq!(st, ELARNI_STATUS_UNSUPPORTED_VERSION);
+        assert_eq!(body["code"], "policy_runtime_unsupported");
 
         let dup_outer = br#"{"schemaVersion":1,"operation":"validateCatalogBackupV2","Operation":"validateCatalogBackupV2","payload":{"catalog":{"version":2}}}"#;
         assert_eq!(ffi_call_raw(dup_outer).0, ELARNI_STATUS_INVALID_ARGUMENT);
         let dup_inner = br#"{"schemaVersion":1,"operation":"validateCatalogBackupV2","payload":{"catalog":{"version":2},"remapId\u017f":true}}"#;
-        assert_eq!(ffi_call_raw(dup_inner).0, ELARNI_STATUS_INVALID_ARGUMENT);
+        let (st, body) = ffi_call_raw(dup_inner);
+        assert_eq!(st, ELARNI_STATUS_INVALID_ARGUMENT);
+        assert_eq!(body["code"], "invalid_backup");
 
         let mut huge_ffi = Vec::with_capacity(8 * 1024 * 1024 + 512);
         huge_ffi.extend_from_slice(
@@ -12529,7 +12534,9 @@ mod backup_v2_tests {
         );
         huge_ffi.extend_from_slice(&huge);
         huge_ffi.extend_from_slice(b"}}");
-        assert_eq!(ffi_call_raw(&huge_ffi).0, ELARNI_STATUS_INVALID_ARGUMENT);
+        let (st, body) = ffi_call_raw(&huge_ffi);
+        assert_eq!(st, ELARNI_STATUS_INVALID_ARGUMENT);
+        assert_eq!(body["code"], "policy_budget_exceeded");
     }
 
     #[test]

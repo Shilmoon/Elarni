@@ -3239,14 +3239,9 @@ enum RoutingDomainDecoder {
   ) throws -> [String: Any] {
     let reply = try requestStatus(operation, payload: payload)
     guard reply.status == ELARNI_STATUS_OK, let response = reply.response else {
-      let code: String
-      if let reported = reply.response?["code"] as? String, !reported.isEmpty {
-        code = reported
-      } else if reply.status == ELARNI_STATUS_UNSUPPORTED_VERSION {
-        code = "policy_runtime_unsupported"
-      } else {
-        code = "policy_invalid"
-      }
+      let code = reply.response?["code"] as? String ?? "policy_invalid"
+      // As the core's own check of a backup (SubscriptionFeedFetcher).
+      if code == "invalid_backup" { throw SubscriptionError.invalidFeed }
       throw RoutingStoreError.policy(PolicyDomainError(
         code: code,
         reason: (reply.response?["reason"] as? String) ?? (reply.response?["error"] as? String),

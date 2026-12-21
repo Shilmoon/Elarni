@@ -2853,6 +2853,7 @@ fn ffi_policy_fixed_server_roundtrip_v1_compat_and_closed_json_validation() {
     let (status, resp) = ffi_json(unsup.to_string().as_bytes());
     assert_eq!(status, ELARNI_STATUS_UNSUPPORTED_VERSION);
     let body = resp.unwrap();
+    assert_eq!(body["code"], "policy_runtime_unsupported");
     assert_eq!(body["policyVersionMin"], 1);
     assert_eq!(body["policyVersionMax"], 1);
 
@@ -3547,7 +3548,10 @@ fn ffi_policy_group_manifest_roundtrip_budget_caps_and_v1_compat() {
             st,
             ELARNI_STATUS_INVALID_ARGUMENT | ELARNI_STATUS_COMPILE_ERROR
         ));
-        assert_eq!(rep.unwrap()["code"], "policy_invalid");
+        // The server's profile is at fault, not the policy.
+        let rep = rep.unwrap();
+        assert_eq!(rep["error"], "selected outbound is invalid");
+        assert!(rep.get("code").is_none(), "{rep}");
     }
 }
 

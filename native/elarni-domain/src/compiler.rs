@@ -82,10 +82,11 @@ pub enum CompileError {
 }
 
 impl CompileError {
-    /// Stable Plan §3.8 machine-readable error code for policy-aware callers.
-    pub const fn policy_error_code(&self) -> crate::policy::PolicyErrorCode {
+    /// Stable Plan §3.8 machine-readable error code for policy-aware callers; none when the
+    /// server or the settings are at fault, not the policy.
+    pub const fn policy_error_code(&self) -> Option<crate::policy::PolicyErrorCode> {
         use crate::policy::PolicyErrorCode;
-        match self {
+        Some(match self {
             Self::PolicyTargetChained | Self::PerAppTargetChained => {
                 PolicyErrorCode::PolicyTargetChained
             }
@@ -101,9 +102,10 @@ impl CompileError {
                 PolicyErrorCode::PolicyBudgetExceeded
             }
             Self::PolicyDnsConflict(_) => PolicyErrorCode::PolicyDnsConflict,
-            Self::PolicyTargetMalformed => PolicyErrorCode::PolicyInvalid,
-            _ => PolicyErrorCode::PolicyInvalid,
-        }
+            Self::UnsupportedPolicyVersion(_) => PolicyErrorCode::PolicyRuntimeUnsupported,
+            Self::PolicyTargetMalformed | Self::InvalidPolicy(_) => PolicyErrorCode::PolicyInvalid,
+            _ => return None,
+        })
     }
 }
 

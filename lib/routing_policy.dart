@@ -4,9 +4,7 @@ import 'dart:math';
 import 'package:crypto/crypto.dart' show sha256;
 
 import 'desktop_catalog.dart';
-import 'domain_ffi.dart';
 import 'platform_services.dart';
-import 'src/generated/elarni_ffi.g.dart';
 
 const int routingPolicyVersion = 1;
 const int routeModelV2Version = 2;
@@ -2046,55 +2044,6 @@ abstract final class RoutingPolicyBridge {
       rethrow;
     }
   }
-}
-
-/// Maps Rust FFI policy & backup v2 errors to stable Plan §3.8 error codes.
-/// Returns `null` for non-policy operations so legacy mappings remain intact.
-String? mapPolicyDomainError(String operation, Object error) {
-  const policyOps = {
-    'routingPolicyImpact',
-    'reconcileRoutingPolicy',
-    'routingPolicyBudget',
-    'exportRoutingProfile',
-    'sanitizeCatalogBackupV2',
-    'validateCatalogBackupV2',
-  };
-  if (error is! ElarniDomainFailure) {
-    return policyOps.contains(operation) ? 'policy_invalid' : null;
-  }
-  final msg = error.message;
-  const policyVersionedOps = {
-    ...policyOps,
-    'compileProfile',
-    'prepareConfig',
-    'subscriptionMerge',
-    'routingOverview',
-    'routingCheck',
-  };
-  if (error.status == ELARNI_STATUS_UNSUPPORTED_VERSION &&
-      policyVersionedOps.contains(operation)) {
-    return 'policy_runtime_unsupported';
-  }
-  if (policyErrorCodes.contains(msg)) return msg;
-  if (msg.startsWith('routing profile is not representable')) {
-    return 'routing_export_not_representable';
-  }
-  if (msg.contains('limit exceeded:') || msg.contains('policy budget')) {
-    return 'policy_budget_exceeded';
-  }
-  if (msg.startsWith('missing policy reference:')) {
-    return 'policy_reference_missing';
-  }
-  if (msg.startsWith('policy member is unavailable:')) {
-    return 'policy_member_unavailable';
-  }
-  if (operation == 'sanitizeCatalogBackupV2' ||
-      operation == 'validateCatalogBackupV2') {
-    return 'invalid_backup';
-  }
-  if (policyOps.contains(operation)) return 'policy_invalid';
-  if (msg.startsWith('invalid policy field:')) return 'policy_invalid';
-  return null;
 }
 
 /// UI descriptor of a server node offered in policy server pickers across all

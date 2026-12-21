@@ -99,6 +99,7 @@ fn policy_invalid(message: impl std::fmt::Display) -> Refused {
 
 /// [error] with the policy versions this library reads.
 fn unsupported_policy(mut error: Value) -> Refused {
+    error["code"] = json!(PolicyErrorCode::PolicyRuntimeUnsupported.as_str());
     error["policyVersionMin"] = json!(ROUTING_POLICY_VERSION);
     error["policyVersionMax"] = json!(ROUTING_POLICY_VERSION);
     (ELARNI_STATUS_UNSUPPORTED_VERSION, error)
@@ -106,7 +107,7 @@ fn unsupported_policy(mut error: Value) -> Refused {
 
 fn unsupported_policy_field(field: &str, version: u32) -> Refused {
     let message = format!("unsupported {field} version: {version}");
-    unsupported_policy(policy_invalid(message).1)
+    unsupported_policy(json!({"error": message}))
 }
 
 fn policy_refused(error: PolicyError) -> Refused {
@@ -138,15 +139,16 @@ fn policy_manifest_refused(error: PolicyManifestError) -> Refused {
     }
 }
 
-/// [compile_refused] for a policy payload: with the policy's code, and what a budget allows.
+/// [compile_refused] for a policy payload: with the policy's code when the policy is at fault, and
+/// what a budget allows.
 fn policy_compile_refused(error: CompileError) -> Refused {
     if let CompileError::UnsupportedPolicyVersion(version) = error {
         return unsupported_policy_field("policyVersion", version);
     }
-    let mut body = json!({
-        "code": error.policy_error_code().as_str(),
-        "error": error.to_string(),
-    });
+    let mut body = json!({"error": error.to_string()});
+    if let Some(code) = error.policy_error_code() {
+        body["code"] = json!(code.as_str());
+    }
     match &error {
         CompileError::PolicyBudgetExceeded {
             dimension,
@@ -585,7 +587,7 @@ fn execute(request: &[u8]) -> Result<ExecuteBody, Refused> {
         && let Some(version) = json_field::<u32>(request, "schemaVersion")
     {
         check_schema_version(version)?;
-        return backup_v2(request, &operation).map(ExecuteBody::Json);
+        return backup_v2_operation(request, &operation).map(ExecuteBody::Json);
     }
     let envelope: RequestEnvelope =
         serde_json::from_slice(request).map_err(|_| invalid_error("invalid request envelope"))?;
@@ -949,7 +951,9 @@ fn reply(operation: &str, payload: Value, raw: &[u8]) -> Result<ExecuteBody, Ref
                     .map_err(policy_refused)?
             )
         }
-        "sanitizeCatalogBackupV2" | "validateCatalogBackupV2" => backup_v2(raw, operation)?,
+        "sanitizeCatalogBackupV2" | "validateCatalogBackupV2" => {
+            backup_v2_operation(raw, operation)?
+        }
         "recoveryDecision" => crate::recovery::handle_request(payload).map_err(invalid_error)?,
         "recoveryLifecycle" => {
             crate::recovery::handle_lifecycle_request(payload).map_err(invalid_error)?
@@ -1183,6 +1187,16 @@ fn raw_catalog_len(raw: &[u8]) -> Option<usize> {
         .into_iter()
         .map(|(start, end)| end - start)
         .max()
+}
+
+/// [backup_v2], where what reads elsewhere as an invalid policy is an invalid backup.
+fn backup_v2_operation(raw: &[u8], operation: &str) -> Result<Value, Refused> {
+    backup_v2(raw, operation).map_err(|(status, mut body)| {
+        if body["code"] == PolicyErrorCode::PolicyInvalid.as_str() {
+            body["code"] = json!("invalid_backup");
+        }
+        (status, body)
+    })
 }
 
 /// `sanitizeCatalogBackupV2` and `validateCatalogBackupV2` (policy_references.rs).
