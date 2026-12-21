@@ -149,6 +149,11 @@ next to it; a core built by hand has no ShadowQUIC in its elevated helper.
 These change routes, DNS or adapters. Run them only on a test machine without
 another VPN, against a release build.
 
+`.github/workflows/vpn-acceptance.yml` runs the Linux checks, but for `check-linux-desktop`, and the
+Windows one on GitHub-hosted runners: on the packages of every release build, on pull requests that change
+the tunnel's helper or these checks, and by hand for a branch
+(`gh workflow run vpn-acceptance.yml --ref <branch>`).
+
 Beside another VPN nothing here runs: [OTHER_VPNS.md](OTHER_VPNS.md) says what was measured by
 hand, with a second VPN (Tailscale, WireGuard, OpenVPN) started before and after Elarni on a
 Windows and a Linux test machine. Repeat those cases when the DNS guard, the routes or the name

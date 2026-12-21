@@ -11,6 +11,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Windows Android acceptance tests use the host GPU with a software fallback and balance work across three emulators.
   The runner checks guest readiness, records stage timings and failure diagnostics, rejects duplicate devices and
   reports a failure if it cannot stop an emulator it started.
+- For contributors: `.github/workflows/vpn-acceptance.yml` connects the real VPN on Linux and Windows for every release build, and for pull requests that change the tunnel's helper. A build that fails it cannot be published.
 
 ## 0.7.1 - 2026-12-16
 
