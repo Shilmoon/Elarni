@@ -22,6 +22,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 // pipeTUN copies packets from one gVisor stack to another until from closes.
@@ -197,9 +198,9 @@ func delayTUN(from, to tun.Device, delay time.Duration) {
 	}
 }
 
-// Half of a 2 MiB buffer per round trip stopped one download at 84 Mbit/s at 100 ms. A fast one now grows further,
-// all of them together by no more than the room, which a closed connection gives back.
-func TestFastTunnelDownloadsShareTheRoomAboveTheReceiveLimit(t *testing.T) {
+// Half of a 2 MiB buffer per round trip stopped one download at 84 Mbit/s at 100 ms. A fast one now grows further, by
+// no more than its part of the room, which it gives back when it closes.
+func TestFastTunnelDownloadGrowsAboveTheReceiveLimit(t *testing.T) {
 	clientTun, clientNet, clientStack, err := CreateNetTUN([]netip.Addr{netip.MustParseAddr("10.29.0.2")}, nil, 1280, true)
 	if err != nil {
 		t.Fatal(err)
@@ -234,56 +235,98 @@ func TestFastTunnelDownloadsShareTheRoomAboveTheReceiveLimit(t *testing.T) {
 		defer room.mu.Unlock()
 		return total - room.free
 	}
-	// Reads until the downloads have taken want together, or for the given time.
-	download := func(conn net.Conn, want int, most time.Duration) {
-		data := make([]byte, 256<<10)
-		conn.SetReadDeadline(time.Now().Add(most))
-		for taken() < want {
-			if _, err := conn.Read(data); err != nil {
-				return
-			}
-		}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := clientNet.DialContextTCPAddrPort(ctx, netip.MustParseAddrPort("192.0.2.1:80"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	var conns []net.Conn
-	open := func() net.Conn {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		conn, err := clientNet.DialContextTCPAddrPort(ctx, netip.MustParseAddrPort("192.0.2.1:80"))
-		if err != nil {
+	defer conn.Close()
+	conn.SetReadDeadline(time.Now().Add(20 * time.Second))
+	for data := make([]byte, 256<<10); taken() == 0; {
+		if _, err := conn.Read(data); err != nil {
 			t.Fatal(err)
 		}
-		conns = append(conns, conn)
-		return conn
 	}
-	defer func() {
-		for _, conn := range conns {
-			conn.Close()
-		}
-	}()
-	first := open()
-	download(first, 1, 20*time.Second)
 	if got := taken(); got <= 0 || got > each {
 		t.Fatalf("one fast download took %d bytes above the limit, want some and at most %d", got, each)
 	}
 	if got := limit(serverStack); got != base {
 		t.Fatalf("a server's connections, which nothing counts, may grow to %d", got)
 	}
-	var group sync.WaitGroup
-	for range 11 {
-		conn := open()
-		group.Go(func() { download(conn, total+1, 3*time.Second) })
-	}
-	group.Wait()
-	t.Logf("12 downloads took %d of %d bytes above the limit", taken(), total)
-	if got := taken(); got <= each || got > total {
-		t.Fatalf("12 downloads took %d bytes above the limit, want more than one may take, %d, and at most %d", got, each, total)
-	}
-	for _, conn := range conns {
-		conn.Close()
-		conn.Close()
+	conn.Close()
+	conn.Close()
+	if got := taken(); got != 0 {
+		t.Fatalf("%d bytes are still taken after the connection closed", got)
 	}
 	if got := limit(clientStack); got != base+each {
-		t.Fatalf("the limit is %d after every connection closed, want %d", got, base+each)
+		t.Fatalf("the limit is %d after the connection closed, want %d", got, base+each)
+	}
+}
+
+// greedyEndpoint grows its buffer as far as the stack lets it, as the fastest download would.
+type greedyEndpoint struct {
+	tcpip.Endpoint
+	stack *stack.Stack
+}
+
+func (e *greedyEndpoint) ModerateRecvBuf(int) {
+	var sizes tcpip.TCPReceiveBufferSizeRangeOption
+	e.stack.TransportProtocolOption(tcp.ProtocolNumber, &sizes)
+	time.Sleep(time.Millisecond) // the others read the limit now
+	if options := e.SocketOptions(); int64(sizes.Max) > options.GetReceiveBufferSize() {
+		options.SetReceiveBufferSize(int64(sizes.Max), false)
+	}
+}
+
+// Connections that grow at the same moment take the room once, not once each: iOS kills the tunnel above about 50 MB.
+func TestTunnelDownloadsTogetherStayWithinTheRoom(t *testing.T) {
+	device, _, gstack, err := CreateNetTUN([]netip.Addr{netip.MustParseAddr("10.29.0.3")}, nil, 1280, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer device.Close()
+	for _, goos := range []string{"linux", "ios"} {
+		base := receiveBufferMax(goos)
+		each, total := receiveBufferGrowth(goos)
+		room := &receiveRoom{stack: gstack, base: base, each: each, free: total}
+		room.take(0)
+		var endpoints []*roomEndpoint
+		for range 12 {
+			ep, tcpipErr := gstack.NewEndpoint(tcp.ProtocolNumber, header.IPv4ProtocolNumber, new(waiter.Queue))
+			if tcpipErr != nil {
+				t.Fatal(tcpipErr)
+			}
+			endpoints = append(endpoints, &roomEndpoint{Endpoint: &greedyEndpoint{ep, gstack}, room: room})
+		}
+		var group sync.WaitGroup
+		for _, ep := range endpoints {
+			group.Go(func() {
+				for range 3 {
+					ep.ModerateRecvBuf(1)
+				}
+			})
+		}
+		group.Wait()
+		grown := 0
+		for _, ep := range endpoints {
+			above := max(0, int(ep.SocketOptions().GetReceiveBufferSize())-base)
+			if above > each {
+				t.Errorf("%s: one connection took %d bytes above the limit, at most %d are its part", goos, above, each)
+			}
+			grown += above
+		}
+		if grown != total || room.free != 0 {
+			t.Errorf("%s: 12 connections took %d bytes above the limit and left %d, want all %d", goos, grown, room.free, total)
+		}
+		for _, ep := range endpoints {
+			ep.Close()
+			ep.Close()
+			ep.ModerateRecvBuf(1)
+		}
+		if room.free != total {
+			t.Errorf("%s: %d of %d bytes are free after every connection closed", goos, room.free, total)
+		}
 	}
 }
 
