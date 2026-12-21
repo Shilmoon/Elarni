@@ -152,10 +152,27 @@ jobs:
           GOBIN="$(cygpath -w "$PWD/.build/tuic/tools")" go install -tags=with_quic "$SING_BOX"
           cargo build --locked -p elarni-shadowquic --lib --bins --examples
           cargo build --locked -p elarni-domain
-      - name: Tunnel, routes, DNS guard, per-app rules and cleanup
-        run: python scripts/check-windows-vpn
+      # Steps of their own, each with a limit: a case that takes the runner's network away shows as the step that never ends.
+      - name: Tunnel, DNS guard, limits and cleanup
+        timeout-minutes: 15
+        run: |
+          python scripts/check-windows-vpn --case graceful --case reconnect --case startup-cancel --case helper-death \
+            --case broker-death --case app-owner-death --case session-limits --case adapter-loss --case per-app-reload
+      - name: Enforced routes
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: python scripts/check-windows-vpn --case route-enforcement
+      - name: Kill switch
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: python scripts/check-windows-vpn --case block-broker-death
+      - name: Per-app rules
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        run: python scripts/check-windows-vpn --case per-app
       - name: The same tunnel over TUIC and ShadowQUIC
         if: ${{ !cancelled() }}
+        timeout-minutes: 15
         run: |
           for protocol in tuic-native tuic-quic shadowquic; do
             python scripts/check-windows-vpn --protocol "$protocol" --case graceful --case reconnect --case route-enforcement

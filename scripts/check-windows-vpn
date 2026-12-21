@@ -764,6 +764,8 @@ finally:
             except (OSError, subprocess.TimeoutExpired):
                 process.kill()
                 process.wait(timeout=5)
+    # A case that failed between a crash and its repair leaves the kill switch's block, and this PC without a network.
+    subprocess.run([str(core), '--clear-guard'], stdin=subprocess.DEVNULL, timeout=30)
     for adapter in adapters:
         wait_clean(adapter)
     dns.close()
