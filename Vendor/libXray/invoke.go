@@ -152,6 +152,7 @@ func invokeRequest(request LibXrayInvokeRequest) string {
 			result, err := share.ProfileHostMappings(payload.ConfigJSON, payload.Hosts)
 			return encodeInvokeResponse(result, err)
 		}
+		defer holdProbeAssets(payload.AndroidAssetDirectory)()
 		var result map[string]any
 		err = xray.WithAssetScope(func() (func(), error) {
 			if payload.AndroidAssetDirectory != nil {
@@ -496,6 +497,8 @@ func invokePing(payload json.RawMessage) string {
 		request.Samples < 0 || request.Samples > 5 {
 		return encodeInvokeResponse(nil, errors.New("invalid_response_contract"))
 	}
+	// Before the wait for the probe's start, so that a batch reads its geofiles once.
+	defer holdProbeAssets(request.AndroidAssetDirectory)()
 	// A transfer check names no response contract.
 	expected := &nodep.ExpectedResponse{Status: request.ExpectedStatus}
 	if request.ExpectedBody != nil {

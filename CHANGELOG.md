@@ -12,6 +12,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   The runner checks guest readiness, records stage timings and failure diagnostics, rejects duplicate devices and
   reports a failure if it cannot stop an emulator it started.
 
+### Fixed
+
+- Android: testing many servers while disconnected no longer shows working servers as failed when the routing uses geofiles. Every test read the geofiles again, one test after another, while the time limit of the waiting tests was running. A batch now reads them once.
+
 ## 0.7.1 - 2026-12-16
 
 ### Changed

@@ -13,21 +13,58 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+func androidRevision(t *testing.T, prefix byte) string {
+	t.Helper()
+	directory := t.TempDir()
+	data, err := proto.Marshal(&geodata.GeoIPList{Entry: []*geodata.GeoIP{{Code: "TEST", Cidr: []*geodata.CIDR{{Ip: []byte{prefix, 0, 2, 0}, Prefix: 24}}}}})
+	if err == nil {
+		err = os.WriteFile(filepath.Join(directory, "geoip.dat"), data, 0o644)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return directory
+}
+
+// The probes of a batch start one after another while all their timeouts run (32 servers on a route
+// with a country's networks took longer than 5 s on a slow phone, and the last ones failed): the
+// batch reads its files once and its probes share what is built from them. Then nothing stays loaded.
+func TestAndroidProbeBatchReadsGeofilesOnce(t *testing.T) {
+	directory := androidRevision(t, 198)
+	start := func() (uint64, error) {
+		restore, err := prepareProbeAssets(&directory)
+		if err != nil {
+			return 0, err
+		}
+		defer restore()
+		return filesystem.AssetGeneration.Load(), nil
+	}
+	first, second := holdProbeAssets(&directory), holdProbeAssets(&directory)
+	idle := filesystem.AssetGeneration.Load()
+	generation, err := start()
+	if err != nil || generation == idle {
+		t.Fatalf("the probe did not get its route's files: %v", err)
+	}
+	if filesystem.AssetGeneration.Load() != idle {
+		t.Fatal("the files in use before the probe did not come back as the same content")
+	}
+	if err := os.WriteFile(filepath.Join(directory, "geoip.dat"), []byte("not geodata"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	first()
+	if next, err := start(); err != nil || next != generation {
+		t.Fatalf("the next probe of the batch read the files again: generation %d, not %d: %v", next, generation, err)
+	}
+	second()
+	if _, err := start(); err == nil {
+		t.Fatal("the files stayed loaded after the batch")
+	}
+}
+
 // A probe of a server on another route serves that route's files, then restores the
 // active ones; matchers built after the restore must not reuse the probe's geodata. The
 // loaded revision directory is served as is, without reading and checking it again.
 func TestAndroidProbeRestoreRefreshesGeodata(t *testing.T) {
-	route := func(prefix byte) string {
-		directory := t.TempDir()
-		data, err := proto.Marshal(&geodata.GeoIPList{Entry: []*geodata.GeoIP{{Code: "TEST", Cidr: []*geodata.CIDR{{Ip: []byte{prefix, 0, 2, 0}, Prefix: 24}}}}})
-		if err == nil {
-			err = os.WriteFile(filepath.Join(directory, "geoip.dat"), data, 0o644)
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		return directory
-	}
 	probe := func(directory string) geodata.IPMatcher {
 		restore, err := prepareProbeAssets(&directory)
 		if err != nil {
@@ -44,7 +81,7 @@ func TestAndroidProbeRestoreRefreshesGeodata(t *testing.T) {
 		}
 		return matcher
 	}
-	active, other := route(192), route(198)
+	active, other := androidRevision(t, 192), androidRevision(t, 198)
 	if err := UseAndroidAssets(active); err != nil {
 		t.Fatal(err)
 	}
