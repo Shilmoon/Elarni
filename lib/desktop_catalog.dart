@@ -4795,10 +4795,7 @@ final class DesktopCatalog {
       nextConfig,
       policyGroupImportVersion: policyGroupImportVersion,
     );
-    updateNode(id, {
-      'config': nextConfig,
-      'configurationRevision': desktopID(),
-    });
+    updateNode(id, {'config': nextConfig});
     if (hasV2Features) {
       final summary = reconcilePolicies();
       bumpRevision();

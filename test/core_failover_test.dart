@@ -1601,6 +1601,8 @@ void main() {
       });
 
       await proxy.request('connect');
+      // The core reports its path generation when it starts.
+      runningCore!.emitEvent('path', {'generation': 0});
       // 1. Wait for first F3 retry lookup to enter flight, then trigger a network path move.
       await pathMoveDnsStarted.future.timeout(const Duration(seconds: 5));
       runningCore!.emitEvent('path', {'generation': 1});
