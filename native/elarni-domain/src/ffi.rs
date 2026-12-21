@@ -1232,7 +1232,7 @@ fn backup_v2(raw: &[u8], operation: &str) -> Result<Value, Refused> {
     if operation == "sanitizeCatalogBackupV2" {
         let ObjectOnly(payload): ObjectOnly<SanitizePayload> = strict(raw, refused())?;
         let import_version = payload.policy_group_import_version.unwrap_or(0);
-        return references::sanitize_backup_catalog_v2(&payload.catalog, import_version)
+        return references::sanitize_backup_catalog_v2(payload.catalog, import_version)
             .map(|reply| json!(reply))
             .map_err(policy_refused);
     }

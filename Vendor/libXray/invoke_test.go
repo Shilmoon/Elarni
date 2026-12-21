@@ -2045,3 +2045,35 @@ func TestInvokeRunXrayFromJSONQualifiesFailoverBeforePolicyControllers(t *testin
 		t.Fatalf("policy controllers emitted %d probe(s) despite failed reserve failover startup, want 0", got)
 	}
 }
+
+// The reply holds the catalog in a JSON string of its own characters: escaped for HTML, a backup of 4 MiB
+// of ampersands would no longer open.
+func TestCatalogBackupOpensAfterItWasSealed(t *testing.T) {
+	invoke := func(method string, payload map[string]any) map[string]json.RawMessage {
+		var request bytes.Buffer
+		encoder := json.NewEncoder(&request)
+		encoder.SetEscapeHTML(false)
+		if err := encoder.Encode(map[string]any{"apiVersion": 1, "method": method, "payload": payload}); err != nil {
+			t.Fatal(err)
+		}
+		var response struct {
+			Success bool
+			Error   string
+			Data    map[string]json.RawMessage
+		}
+		if err := json.Unmarshal([]byte(Invoke(request.String())), &response); err != nil || !response.Success {
+			t.Fatalf("%s: %v %s", method, err, response.Error)
+		}
+		return response.Data
+	}
+	catalog := `{"version":2,"subscriptions":[],"pad":"` + strings.Repeat("&", 4<<20) + `"}`
+	var text string
+	sealed := invoke("sealCatalogBackup", map[string]any{"catalog": json.RawMessage(catalog), "password": "synthetic backup password"})
+	if err := json.Unmarshal(sealed["text"], &text); err != nil {
+		t.Fatal(err)
+	}
+	opened := invoke("openCatalogBackup", map[string]any{"text": text, "password": "synthetic backup password"})
+	if string(opened["catalog"]) != catalog {
+		t.Fatal("the catalog changed on the way")
+	}
+}

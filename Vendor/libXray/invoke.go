@@ -528,14 +528,17 @@ func encodeInvokeResponse(data any, err error) string {
 	} else {
 		response.Success = true
 	}
-	raw, err := json.Marshal(&response)
-	if err != nil {
+	// Without the escapes for HTML: they make a character of a catalog or profile six times as long.
+	var raw bytes.Buffer
+	encoder := json.NewEncoder(&raw)
+	encoder.SetEscapeHTML(false)
+	if encoder.Encode(&response) != nil {
 		return `{"success":false,"data":null,"error":"failed to encode response"}`
 	}
-	if len(raw) > maxInvokeJSONBytes {
+	if raw.Len() > maxInvokeJSONBytes {
 		return encodeInvokeFailure(invokeJSONSizeLimitMessage("response"))
 	}
-	return string(raw)
+	return string(bytes.TrimSuffix(raw.Bytes(), []byte("\n")))
 }
 
 func invokeJSONSizeLimitMessage(kind string) string {
