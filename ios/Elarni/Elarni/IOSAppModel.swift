@@ -5395,46 +5395,14 @@ final class IOSAppModel {
     snapshot["appVersion"] = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
     snapshot["coreVersion"] = NativeAPI.xrayVersion
     snapshot["generatedAt"] = ISO8601DateFormatter().string(from: Date())
-    snapshot["policy"] = safePolicyDiagnosticsSummary()
+    var repair = policyRepairStatus
+    repair.pendingIdentityChanges = policyRepairSummary.pendingIdentityChanges
+    repair.unavailableRules = policyRepairSummary.unavailableRules
+    repair.blockedGroups = policyRepairSummary.blockedGroups
+    repair.emptyGroups = policyRepairSummary.emptyGroups
+    snapshot["policy"] = ConnectionSupportSnapshot.policy(livePolicySnapshot, unknown: isLivePolicyUnknown,
+      errorCode: livePolicyError, repair: repair)
     return try prettyJSON(snapshot)
-  }
-
-  /// Allowlisted policy diagnostics summary: counters, strategies, states, and reason codes only —
-  /// NEVER server/group names, IDs, domains, IPs, URLs, raw tags, credentials, or sentinel tokens.
-  private func safePolicyDiagnosticsSummary() -> [String: Any] {
-    let allowedErrorCodes: Set<String> = [
-      "policy_session_changed", "policy_revision_conflict", "policy_member_unavailable",
-      "policy_strategy_unsupported", "policy_runtime_unsupported", "policy_invalid",
-    ]
-    let allowedStrategies: Set<String> = ["select", "fallback", "url-test"]
-    let allowedStates: Set<String> = ["inactive", "checking", "ready", "degraded", "blocked"]
-    let groupSummaries: [[String: Any]] = (livePolicySnapshot?.groups ?? []).map { group in
-      var row: [String: Any] = [
-        "strategy": allowedStrategies.contains(group.strategy) ? group.strategy : "unknown",
-        "state": allowedStates.contains(group.state) ? group.state : "unknown",
-        "memberCount": group.members.count,
-        "availableMemberCount": group.members.filter { $0.state == "active" || $0.state == "available" }.count,
-      ]
-      if let reason = group.reason, DiagnosticsAllowlists.policyReasonCodes.contains(reason) { row["reason"] = reason }
-      return row
-    }
-    var summary: [String: Any] = [
-      "usingPreviousConfig": usingPreviousConfig,
-      "runningSnapshotDiverged": runningSnapshotDiverged,
-      "liveUnknown": isLivePolicyUnknown,
-      "repairCounts": [
-        "pendingIdentityChanges": policyRepairSummary.pendingIdentityChanges,
-        "unavailableRules": policyRepairSummary.unavailableRules,
-        "blockedGroups": policyRepairSummary.blockedGroups,
-        "emptyGroups": policyRepairSummary.emptyGroups,
-      ],
-      "activeGroupCount": groupSummaries.count,
-      "activeGroups": groupSummaries,
-    ]
-    if let err = livePolicyError {
-      summary["liveErrorCode"] = allowedErrorCodes.contains(err) ? err : "policy_invalid"
-    }
-    return summary
   }
 
   func acceptURL(_ url: URL) {

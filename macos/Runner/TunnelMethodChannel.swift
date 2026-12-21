@@ -1544,8 +1544,11 @@ final class TunnelMethodChannel {
     do { state = stateName(try await loadManager().connection.status) }
     catch RunnerTunnelError.notPrepared { state = "disconnected" }
     catch { state = "unavailable" }
-    let evidence = ConnectionSupportSnapshot.make(state: state,
+    var evidence = ConnectionSupportSnapshot.make(state: state,
       provider: (try? await runtimeMetrics()) ?? [:], automation: automationSnapshot(), issueCodes: issueCodes)
+    let live = try? await readPolicyGroupsStatus()
+    evidence["policy"] = ConnectionSupportSnapshot.policy(live?["active"] as? Bool == true ? lastLivePolicySnapshot : nil,
+      unknown: live?["unknown"] as? Bool ?? true, errorCode: live?["error"] as? String, repair: policyRepairStatus)
     if headless { return evidence }
     let panel = NSSavePanel()
     panel.nameFieldStringValue = "elarni-diagnostics.json"

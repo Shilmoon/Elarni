@@ -129,6 +129,33 @@ struct AutomationContext: Equatable {
 }
 
 enum ConnectionSupportSnapshot {
+  /// The policy groups of the tunnel by their counts and known words only: no name, ID or tag of one.
+  static func policy(_ live: PolicyLiveSnapshot?, unknown: Bool, errorCode: String?,
+                     repair: PolicyRepairStatus) -> [String: Any] {
+    let groups: [[String: Any]] = (live?.groups ?? []).map { group in
+      var row: [String: Any] = [
+        "strategy": ["select", "fallback", "url-test"].contains(group.strategy) ? group.strategy : "unknown",
+        "state": ["inactive", "checking", "ready", "degraded", "blocked"].contains(group.state) ? group.state : "unknown",
+        "memberCount": group.members.count,
+        "availableMemberCount": group.members.filter { $0.state == "active" || $0.state == "available" }.count,
+      ]
+      if let reason = group.reason, DiagnosticsAllowlists.policyReasonCodes.contains(reason) { row["reason"] = reason }
+      return row
+    }
+    var summary: [String: Any] = [
+      "usingPreviousConfig": repair.usingPreviousConfig, "runningSnapshotDiverged": repair.runningSnapshotDiverged,
+      "liveUnknown": unknown,
+      "repairCounts": ["pendingIdentityChanges": repair.pendingIdentityChanges, "unavailableRules": repair.unavailableRules,
+        "blockedGroups": repair.blockedGroups, "emptyGroups": repair.emptyGroups],
+      "activeGroupCount": groups.count, "activeGroups": groups,
+    ]
+    if let errorCode {
+      summary["liveErrorCode"] = errorCode.hasPrefix("policy_") && DiagnosticsAllowlists.commonIssueCodes.contains(errorCode)
+        ? errorCode : "policy_invalid"
+    }
+    return summary
+  }
+
   static func make(state: String, provider: [String: Any], automation: [String: Any], issueCodes: [String] = []) -> [String: Any] {
     var counters: [String: Any] = [:]
     for key in DiagnosticsAllowlists.providerNumericFields {

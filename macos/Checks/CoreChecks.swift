@@ -2448,6 +2448,26 @@ struct CoreChecks {
         try expect((single["recovery"] as? [String: Any])?["lastResult"] as? String == status, "allowlisted status lost: \(status)")
       }
     }
+    try check("support snapshots name why a policy group is blocked, without its names") {
+      let secret = "synthetic-private-secret"
+      func group(_ reason: String) -> PolicyLiveGroupStatus {
+        PolicyLiveGroupStatus(slot: 0, generation: 1, strategy: "fallback", state: "blocked", active: nil, reason: reason, members: [])
+      }
+      var repair = PolicyRepairStatus()
+      repair.usingPreviousConfig = true
+      repair.blockedGroups = 2
+      let summary = ConnectionSupportSnapshot.policy(
+        PolicyLiveSnapshot(session: secret, revision: 1, policySequence: 1, groups: [group("no_available_members"), group(secret)]),
+        unknown: false, errorCode: secret, repair: repair)
+      let text = String(data: try JSONSerialization.data(withJSONObject: summary), encoding: .utf8)!
+      try expect(!text.contains(secret), "policy summary exposed a secret")
+      let groups = summary["activeGroups"] as? [[String: Any]] ?? []
+      try expect(groups.count == 2 && groups[0]["state"] as? String == "blocked", "a policy group was lost: \(groups)")
+      try expect(groups[0]["reason"] as? String == "no_available_members" && groups[1]["reason"] == nil, "wrong group reasons: \(groups)")
+      try expect(summary["liveErrorCode"] as? String == "policy_invalid", "an unknown error code was not replaced")
+      try expect(summary["usingPreviousConfig"] as? Bool == true
+                 && (summary["repairCounts"] as? [String: Any])?["blockedGroups"] as? Int == 2, "repair state lost")
+    }
     try check("debug switch faults bind to one operation, generation and expiry") {
       let instance = UUID().uuidString
       for action in [ProviderDebugFaults.Action.candidateFailure, .restoreFailure] {
