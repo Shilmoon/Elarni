@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- WireGuard: one fast download over a long distance is no longer held at 84 Mbit/s at 100 ms; it reaches 224 Mbit/s there.
 - For contributors: the Flutter tests run on the real `elarni-domain` library instead of Dart copies of its rules. `scripts/check-tests flutter` builds it.
 - For contributors: the generated `lib/l10n/app_localizations*.dart` are no longer tracked. `flutter pub get` and `flutter build` write them from the `.arb` files; run `flutter gen-l10n` after an `.arb` change before a bare `flutter test` or `flutter analyze`, and after adding an `.arb` file before anything else.
 - Windows Android acceptance tests use the host GPU with a software fallback and balance work across three emulators.

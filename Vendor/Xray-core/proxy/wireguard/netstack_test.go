@@ -1,12 +1,14 @@
 package wireguard
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net"
 	"net/netip"
 	"runtime"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,6 +20,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 )
 
@@ -160,6 +163,127 @@ func TestTunnelTCPReceiveBuffersStopAtTwoMiB(t *testing.T) {
 func TestTunnelTCPReceiveBuffersStopAtOneMiBOnIOS(t *testing.T) {
 	if got := receiveBufferMax("ios"); got != 1<<20 {
 		t.Fatalf("iOS receive buffers stop at %d, want 1 MiB", got)
+	}
+}
+
+// delayTUN is pipeTUN over a path that takes delay.
+func delayTUN(from, to tun.Device, delay time.Duration) {
+	type batch struct {
+		at      time.Time
+		packets [][]byte
+	}
+	path := make(chan batch, 1<<14)
+	go func() {
+		for sent := range path {
+			time.Sleep(time.Until(sent.at))
+			to.Write(sent.packets, 0)
+		}
+	}()
+	defer close(path)
+	bufs, sizes := make([][]byte, from.BatchSize()), make([]int, from.BatchSize())
+	for i := range bufs {
+		bufs[i] = make([]byte, 2048)
+	}
+	for {
+		n, err := from.Read(bufs, sizes, 0)
+		if err != nil {
+			return
+		}
+		packets := make([][]byte, n)
+		for i := range packets {
+			packets[i] = bytes.Clone(bufs[i][:sizes[i]])
+		}
+		path <- batch{time.Now().Add(delay), packets}
+	}
+}
+
+// Half of a 2 MiB buffer per round trip stopped one download at 84 Mbit/s at 100 ms. A fast one now grows further,
+// all of them together by no more than the room, which a closed connection gives back.
+func TestFastTunnelDownloadsShareTheRoomAboveTheReceiveLimit(t *testing.T) {
+	clientTun, clientNet, clientStack, err := CreateNetTUN([]netip.Addr{netip.MustParseAddr("10.29.0.2")}, nil, 1280, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientTun.Close()
+	serverTun, _, serverStack, err := CreateNetTUN([]netip.Addr{netip.MustParseAddr("10.29.0.1")}, nil, 1280, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverTun.Close()
+	go delayTUN(clientTun, serverTun, 20*time.Millisecond)
+	go delayTUN(serverTun, clientTun, 20*time.Millisecond)
+	createForwarder(serverStack, func(conn net.Conn, _ xnet.Destination) {
+		for data := make([]byte, 64<<10); ; {
+			if _, err := conn.Write(data); err != nil {
+				return
+			}
+		}
+	})
+	base := receiveBufferMax(runtime.GOOS)
+	each, total := receiveBufferGrowth(runtime.GOOS)
+	limit := func(gstack *stack.Stack) int {
+		var sizes tcpip.TCPReceiveBufferSizeRangeOption
+		if err := gstack.TransportProtocolOption(tcp.ProtocolNumber, &sizes); err != nil {
+			t.Fatal(err)
+		}
+		return sizes.Max
+	}
+	room := clientTun.(*netTun).room
+	taken := func() int {
+		room.mu.Lock()
+		defer room.mu.Unlock()
+		return total - room.free
+	}
+	// Reads until the downloads have taken want together, or for the given time.
+	download := func(conn net.Conn, want int, most time.Duration) {
+		data := make([]byte, 256<<10)
+		conn.SetReadDeadline(time.Now().Add(most))
+		for taken() < want {
+			if _, err := conn.Read(data); err != nil {
+				return
+			}
+		}
+	}
+	var conns []net.Conn
+	open := func() net.Conn {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn, err := clientNet.DialContextTCPAddrPort(ctx, netip.MustParseAddrPort("192.0.2.1:80"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		conns = append(conns, conn)
+		return conn
+	}
+	defer func() {
+		for _, conn := range conns {
+			conn.Close()
+		}
+	}()
+	first := open()
+	download(first, 1, 20*time.Second)
+	if got := taken(); got <= 0 || got > each {
+		t.Fatalf("one fast download took %d bytes above the limit, want some and at most %d", got, each)
+	}
+	if got := limit(serverStack); got != base {
+		t.Fatalf("a server's connections, which nothing counts, may grow to %d", got)
+	}
+	var group sync.WaitGroup
+	for range 11 {
+		conn := open()
+		group.Go(func() { download(conn, total+1, 3*time.Second) })
+	}
+	group.Wait()
+	t.Logf("12 downloads took %d of %d bytes above the limit", taken(), total)
+	if got := taken(); got <= each || got > total {
+		t.Fatalf("12 downloads took %d bytes above the limit, want more than one may take, %d, and at most %d", got, each, total)
+	}
+	for _, conn := range conns {
+		conn.Close()
+		conn.Close()
+	}
+	if got := limit(clientStack); got != base+each {
+		t.Fatalf("the limit is %d after every connection closed, want %d", got, base+each)
 	}
 }
 
