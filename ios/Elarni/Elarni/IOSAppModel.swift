@@ -393,11 +393,15 @@ final class IOSAppModel {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
         return (try? encoder.encode(self.settings).base64EncodedString()) ?? "unavailable"
       }
-      catalog.compilePreview = { [weak self] config, routes, preference in
-        guard let self else { throw IOSAppError.busy }
-        let prepared = try self.compilePayload(config, routes: routes, preference: preference, port: self.settings.socksPort)
-        let request = CompileRequest(operation: prepared.operation, payload: prepared.payload)
-        return { try Self.compiled(request) }
+      catalog.compilePreview = { [weak self, weak catalog] in
+        guard let self, let catalog else { throw IOSAppError.busy }
+        let settings = self.settings, credentials = catalog.rememberedInboundCredentials()
+        return { config, routes, preference in
+          let prepared = try self.compilePayload(config, routes: routes, preference: preference, port: settings.socksPort,
+            settings: settings, credentials: credentials)
+          let request = CompileRequest(operation: prepared.operation, payload: prepared.payload)
+          return { try Self.compiled(request) }
+        }
       }
       catalog.publishRefresh = { [weak self] candidate in
         guard let self else { throw IOSAppError.busy }
@@ -1529,13 +1533,14 @@ final class IOSAppModel {
 
   /// The compile operation and payload `compile` sends; `directSources` takes the same payload.
   func compilePayload(_ config: [String: Any], routes: [String: Any]?, preference: String?, port: Int,
-                      probe: Bool = false, settings: IOSTunnelSettings? = nil) throws -> (operation: String, payload: [String: Any]) {
+                      probe: Bool = false, settings: IOSTunnelSettings? = nil,
+                      credentials: ((String) throws -> [String: String])? = nil) throws -> (operation: String, payload: [String: Any]) {
     let effectiveSettings = settings ?? self.settings
     let profile = config["outbounds"] != nil
     var runtime = effectiveSettings.compilerRuntime
     let effective = preference ?? (!profile || effectiveSettings.profilePreferredIP == "inherit" ? nil : effectiveSettings.profilePreferredIP)
     if let effective { runtime["preferredIp"] = effective }
-    if let ref = effectiveSettings.inboundCredentialRef, effectiveSettings.inboundAuthEnabled { runtime["inboundAuth"] = try catalog().inboundCredentials(ref: ref) }
+    if let ref = effectiveSettings.inboundCredentialRef, effectiveSettings.inboundAuthEnabled { runtime["inboundAuth"] = try (credentials ?? catalog().inboundCredentials)(ref) }
     if probe { runtime["httpInboundEnabled"] = false; runtime["allowLan"] = false; runtime.removeValue(forKey: "inboundAuth") }
     var payload: [String: Any] = [profile ? "profile" : "outbound": config, "socksPort": port, "runtime": runtime, "packetBackend": "nativeTun2Proxy"]
     if let routes { payload["routes"] = routes }

@@ -200,11 +200,12 @@ final class SubscriptionStore {
   }
 #endif
   var publishRefresh: ((RefreshCandidate) async throws -> Void)?
-  /// The compile of one server under its routes and IP preference. It takes what it needs from the app at once; the
-  /// returned work runs off the main actor.
-  var compilePreview: (([String: Any], [String: Any]?, String?) throws -> @Sendable () throws -> [String: Any])?
+  /// The compile of one server under its routes and IP preference, whose work runs off the main actor.
+  typealias ServerCompiler = ([String: Any], [String: Any]?, String?) throws -> @Sendable () throws -> [String: Any]
+  /// A compiler that keeps the app's settings as they are now, however long the servers of a catalog take.
+  var compilePreview: (() throws -> ServerCompiler)?
   var previewContext: () -> String = { "" }
-  /// What compilePreview reads besides its arguments and previewContext; validate compiles a server again when it changes.
+  /// What compilePreview reads besides previewContext; validate compiles a server again when it changes.
   var compileContext: () -> String = { "" }
   private let challengeVault = SubscriptionApprovalChallengeVault()
   private let secretAccess: SubscriptionSecretAccess
@@ -621,7 +622,8 @@ final class SubscriptionStore {
       }
       let routingContent = providerRouting.content
       if let routingContent { _ = try routing.stageProvider(routingContent, subscriptionID: id) }
-      var replacement = try buildReplacement(old: old, parsed: imported.nodes, metadata: metadata, links: links,
+      let reads = SecretReads()
+      var replacement = try buildReplacement(old: old, parsed: imported.nodes, metadata: metadata, links: links, reads: reads,
         title: old.isLocal == true ? "Local profiles" : imported.provider?["title"] as? String,
         // A source that never refreshed has a placeholder, not a provider's title.
         previousTitle: old.lastSuccessfulFetch == nil ? nil : old.providerName,
@@ -655,7 +657,7 @@ final class SubscriptionStore {
         catalog.subscriptions[index] = candidate.record
         if removedSelection { catalog.selectedNodeID = nil }
         if let content = candidate.routingContent { try routing.importProvider(content, subscriptionID: id) }
-        unchecked = try uncheckedServers()
+        unchecked = try uncheckedServers(reads: reads)
         catalog = original
         try routing.endStaging(routingStage)
       } catch {
@@ -1468,10 +1470,12 @@ final class SubscriptionStore {
   }
 
   /// The compile of a stored server, nil for a Telegram proxy, which has none.
-  private func previewCompile(_ node: SubscriptionNode, routes: [String: Any]?) throws -> (@Sendable () throws -> [String: Any])? {
-    guard let config = try JSONSerialization.jsonObject(with: readSecret(ref: node.outboundRef)) as? [String: Any] else { throw SubscriptionError.invalidFeed }
+  private func previewCompile(_ node: SubscriptionNode, routes: [String: Any]?,
+                              in unchecked: UncheckedServers) throws -> (@Sendable () throws -> [String: Any])? {
+    let secret = try unchecked.reads?.secrets[node.outboundRef] ?? readSecret(ref: node.outboundRef)
+    guard let config = try JSONSerialization.jsonObject(with: secret) as? [String: Any] else { throw SubscriptionError.invalidFeed }
     if node.format == "telegram" { return nil }
-    if let compilePreview { return try compilePreview(config, routes, node.ipPreference) }
+    if let compiler = unchecked.compiler { return try compiler(config, routes, node.ipPreference) }
     let profile = config["outbounds"] != nil
     var payload: [String: Any] = [profile ? "profile" : "outbound": config, "socksPort": 1080]
     if let routes { payload["routes"] = routes }
@@ -1485,21 +1489,28 @@ final class SubscriptionStore {
     }
   }
 
-  /// The servers of a catalog that have not compiled with their secret, routes and settings yet.
-  struct UncheckedServers {
-    fileprivate let context: String
-    fileprivate var servers: [(node: SubscriptionNode, routes: [String: Any]?, key: String)] = []
+  /// The server secrets a refresh has read: hundreds of servers are not asked of the Keychain a second time.
+  fileprivate final class SecretReads {
+    var secrets: [String: Data] = [:]
   }
 
-  private func validationContext() -> String { previewContext() + "\n" + compileContext() }
+  /// The servers of a catalog that have not compiled with their secret, routes and settings yet, and those settings.
+  struct UncheckedServers {
+    fileprivate let compiler: ServerCompiler?
+    fileprivate let reads: SecretReads?
+    fileprivate var servers: [(node: SubscriptionNode, routes: [String: Any]?, key: String)] = []
+  }
 
   /// What `validate` has to compile for the catalog and routing as they are now, so for a candidate while it is
   /// staged. A server that compiled with the same secret, routes and settings is not in it, so a refresh or a routing
   /// change costs what it changes.
-  func uncheckedServers() throws -> UncheckedServers {
-    var result = UncheckedServers(context: validationContext())
+  func uncheckedServers() throws -> UncheckedServers { try uncheckedServers(reads: nil) }
+
+  private func uncheckedServers(reads: SecretReads?) throws -> UncheckedServers {
+    let context = previewContext() + "\n" + compileContext()
+    var result = UncheckedServers(compiler: try compilePreview?(), reads: reads)
     for source in catalog.subscriptions {
-      let scope = try revisionScope(subscriptionID: source.id, context: result.context)
+      let scope = try revisionScope(subscriptionID: source.id, context: context)
       let pending = source.nodes.map { node in
         (node: node, key: "\(node.outboundRef)\n\(node.format ?? "")\n\(node.ipPreference ?? "")\n\(scope.key)")
       }.filter { !validated.contains($0.key) }
@@ -1511,20 +1522,19 @@ final class SubscriptionStore {
   }
 
   /// Compiles the servers, which validates a catalog before it is published. Hundreds of servers under a large route
-  /// list take seconds, so the main actor only reads one secret at a time and the compiles run off it.
+  /// list take seconds, so the main actor only reads one secret at a time and the compiles run off it, all under the
+  /// settings `uncheckedServers` found, which the keys name.
   func validate(_ unchecked: UncheckedServers) async throws {
     for (node, routes, key) in unchecked.servers {
       try Task.checkCancellation()
       do {
-        if let compile = try previewCompile(node, routes: routes) {
+        if let compile = try previewCompile(node, routes: routes, in: unchecked) {
           try await Task.detached(priority: .userInitiated) { _ = try autoreleasepool { try compile() } }.value
         }
       }
       // A catalog restored on another device names servers whose secrets stayed behind. Such a server cannot
       // connect until its subscription refreshes, but it must not refuse every other change until then.
       catch SubscriptionError.keychainFailure where secretIsMissing(ref: node.outboundRef) { continue }
-      // A setting saved during the compiles: the server compiled, but not under the settings the key names.
-      if validationContext() != unchecked.context { continue }
       if validated.count >= 16384 { validated.removeAll() }
       validated.insert(key)
     }
@@ -2196,6 +2206,7 @@ final class SubscriptionStore {
     parsed: [ParsedNode],
     metadata: ProviderMetadata?,
     links: ProviderLinks,
+    reads: SecretReads? = nil,
     title: String?,
     previousTitle: String? = nil,
     finalURL: URL,
@@ -2223,6 +2234,7 @@ final class SubscriptionStore {
           // refresh stores a new secret for it; a Keychain that cannot be read fails the refresh.
           var config: [String: Any] = [:]
           if let stored = try storedSecret(ref: node.outboundRef) {
+            reads?.secrets[node.outboundRef] = stored
             guard let decoded = try JSONSerialization.jsonObject(with: stored) as? [String: Any] else { throw SubscriptionError.invalidFeed }
             config = decoded
           }
@@ -2258,8 +2270,10 @@ final class SubscriptionStore {
         // A server whose secret is missing (a restored catalog's, from another device) cannot take over. The recovery
         // list is short, so asking the Keychain for each costs little.
         let eligible = recovery.nodeIDs.filter { id in
-          guard elsewhere.contains(id), let ref = try? outboundRef(nodeID: id) else { return false }
-          return ((try? storedSecret(ref: ref)) ?? nil) != nil
+          guard elsewhere.contains(id), let ref = try? outboundRef(nodeID: id),
+                let stored = (try? storedSecret(ref: ref)) ?? nil else { return false }
+          reads?.secrets[ref] = stored
+          return true
         }
         var request: [String: Any] = ["previous": previous, "imported": imported,
           "importSkipped": ["count": merge.skippedCount, "kinds": merge.skippedKinds],
@@ -3083,6 +3097,17 @@ final class SubscriptionStore {
           let username = value["username"], let password = value["password"],
           !username.isEmpty, !password.isEmpty else { throw SubscriptionError.keychainFailure }
     return ["username": username, "password": password]
+  }
+
+  /// `inboundCredentials` that asks the Keychain once: a validation sends them with every server.
+  func rememberedInboundCredentials() -> (String) throws -> [String: String] {
+    var known: [String: [String: String]] = [:]
+    return { ref in
+      if let credentials = known[ref] { return credentials }
+      let credentials = try self.inboundCredentials(ref: ref)
+      known[ref] = credentials
+      return credentials
+    }
   }
 
   /// Whether the inbound credential Keychain item for `ref` is definitively absent (`errSecItemNotFound`),

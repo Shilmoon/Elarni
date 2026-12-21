@@ -3185,12 +3185,16 @@ struct SubscriptionChecks {
       try store.finishPublication(candidate)
     }
     let compiles = CompileLog()
-    var beforeCompile: (() throws -> Void)?
+    var beforeCompile: (() throws -> Void)?, port = 1080
     store.previewContext = { "settings/1" }
-    store.compilePreview = { config, _, _ in
-      try beforeCompile?()
-      let request = CompileRequest(operation: "", payload: config)
-      return { compiles.add(); return request.payload }
+    store.compileContext = { "port \(port)" }
+    store.compilePreview = {
+      let settings = port
+      return { config, _, _ in
+        try beforeCompile?()
+        let request = CompileRequest(operation: "", payload: config)
+        return { compiles.add(settings); return request.payload }
+      }
     }
     let first = try await store.registerProfiles(profile), second = try await store.registerProfiles("#hide-url: yes\n" + profile)
     _ = try await store.refresh(id: first)
@@ -3236,12 +3240,16 @@ struct SubscriptionChecks {
     try await expectCompiles(0, "an unchanged catalog compiled its servers again")
     try store.routing.importProvider(route.replacingOccurrences(of: "example.com", with: "example.org"), subscriptionID: first)
     try await expectCompiles(routedServers, "a changed route did not compile its subscription's servers, or compiled the others")
-    store.compileContext = { "port 1081" }
+    port = 1081
     try await expectCompiles(servers, "a setting that only the compile reads did not compile every server again")
-    store.compileContext = { "port 1082" }
-    beforeCompile = { beforeCompile = nil; store.compileContext = { "port 1083" } }
+    port = 1082
+    beforeCompile = { beforeCompile = { beforeCompile = nil; port = 1082 }; port = 1083 }
     try await expectCompiles(servers, "a changed setting did not compile every server again")
-    try await expectCompiles(servers, "a server compiled under a setting saved during the compiles counts for the old one")
+    try expect(compiles.settings.suffix(servers).allSatisfy { $0 == 1082 },
+      "a setting saved during the compiles reached some of them: \(compiles.settings.suffix(servers))")
+    try await expectCompiles(0, "a server compiled under the settings it was checked for does not count")
+    port = 1083
+    try await expectCompiles(servers, "a setting saved during the compiles was never checked")
     try expect(!compiles.usedMainThread, "a server compiled on the main thread")
     print("PASS validation compiles a server off the main thread, again only after its secret, its routes or the settings change")
 
@@ -3263,7 +3271,7 @@ struct SubscriptionChecks {
     do {
       _ = try await store.validatedRouting {
         _ = try store.routing.setEnabled(id: routeID, enabled: false)
-        store.compileContext = { "port 1084" }
+        port = 1084
         beforeCompile = { throw SubscriptionError.invalidFeed }
       }
       throw Failure(message: "a server that does not compile passed the validation")
@@ -3271,14 +3279,30 @@ struct SubscriptionChecks {
     try expect(try store.routing.checkpoint() == kept, "a refused edit changed the routing")
     print("PASS a routing edit is validated beside the saved routing and keeps edits saved meanwhile")
 
-    // A refresh pairs the old servers by their secrets: one Keychain query for each.
-    try await store.validate(store.uncheckedServers())
+    // The first refresh after a launch pairs the old servers by their secrets and compiles every server, each with the
+    // inbound credentials: one Keychain query for each secret.
+    let reopened = try memoryStore(directory, secrets)
+    reopened.publishRefresh = { candidate in
+      _ = try reopened.beginPublication(candidate)
+      try reopened.finishPublication(candidate)
+    }
+    let inbound = try reopened.storeInboundCredentials(username: "user", password: "password")
+    let before = compiles.count
+    reopened.compilePreview = { [unowned reopened] in
+      let credentials = reopened.rememberedInboundCredentials()
+      return { config, _, _ in
+        _ = try credentials(inbound)
+        let request = CompileRequest(operation: "", payload: config)
+        return { compiles.add(0); return request.payload }
+      }
+    }
+    let old = try nodes().map { try store.outboundRef(nodeID: $0.id) }
     secrets.queries = [:]
-    let old = try nodes().filter { $0.source == first }.map { try store.outboundRef(nodeID: $0.id) }
-    _ = try await store.refresh(id: first)
-    try expect(!old.isEmpty && old.allSatisfy { secrets.queries[$0] == 1 },
-      "a refresh queried an old server's secret more than once: \(old.map { secrets.queries[$0] ?? 0 })")
-    print("PASS a refresh reads each old server's secret with one Keychain query")
+    _ = try await reopened.refresh(id: first)
+    try expect(compiles.count - before == servers, "the first refresh compiled \(compiles.count - before) servers, not \(servers)")
+    try expect((old + [inbound]).allSatisfy { secrets.queries[$0] == 1 },
+      "a refresh queried a secret more than once: \((old + [inbound]).map { secrets.queries[$0] ?? 0 })")
+    print("PASS a refresh reads each server's secret and the inbound credentials with one Keychain query")
     return 4
   }
 
@@ -3419,10 +3443,11 @@ struct SubscriptionChecks {
   /// Counts compiles, which run on any thread.
   final class CompileLog: @unchecked Sendable {
     private let lock = NSLock()
-    private var total = 0, main = false
-    var count: Int { lock.withLock { total } }
+    private var ports: [Int] = [], main = false
+    var count: Int { settings.count }
+    var settings: [Int] { lock.withLock { ports } }
     var usedMainThread: Bool { lock.withLock { main } }
-    func add() { lock.withLock { total += 1; main = main || Thread.isMainThread } }
+    func add(_ port: Int) { lock.withLock { ports.append(port); main = main || Thread.isMainThread } }
   }
 
   final class MemorySecrets {

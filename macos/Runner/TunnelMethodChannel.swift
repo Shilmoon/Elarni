@@ -1597,14 +1597,18 @@ final class TunnelMethodChannel {
       let settings = self.settingsStore.current
       return "\(settings.socksPort) \(settings.inboundAuthEnabled) \(settings.inboundCredentialRef ?? "")"
     }
-    store.compilePreview = { [weak self, weak store] outbound, routes, preference in
+    store.compilePreview = { [weak self, weak store] in
       guard let self, let store else { throw CancellationError() }
-      let prepared = try self.tunnelCompilePayload(outbound: outbound, routes: routes, preference: preference, store: store)
-      let request = CompileRequest(operation: prepared.operation, payload: prepared.payload)
-      return {
-        let text = try Self.compiledConfig(request.operation, request.payload)
-        guard let config = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else { throw SubscriptionError.invalidFeed }
-        return config
+      let settings = self.settingsStore.current, credentials = store.rememberedInboundCredentials()
+      return { outbound, routes, preference in
+        let prepared = try Self.tunnelCompilePayload(outbound: outbound, routes: routes, preference: preference,
+          settings: settings, credentials: credentials)
+        let request = CompileRequest(operation: prepared.operation, payload: prepared.payload)
+        return {
+          let text = try Self.compiledConfig(request.operation, request.payload)
+          guard let config = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else { throw SubscriptionError.invalidFeed }
+          return config
+        }
       }
     }
     subscriptions = store

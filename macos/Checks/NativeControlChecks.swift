@@ -2338,7 +2338,7 @@ struct NativeControlChecks {
       throw Failure(message: "the fixture does not compile: \(String(describing: compiled.response))")
     }
     let expected = try JSONSerialization.jsonObject(with: Data(text.utf8))
-    guard try sorted(store.compilePreview?(outbound, routes, "ipv6")()) == sorted(expected) else {
+    guard try sorted(store.compilePreview?()(outbound, routes, "ipv6")()) == sorted(expected) else {
       throw Failure(message: "the preview compile changed with the shared payload")
     }
     let request = try controller.directSourcesRequest(store: store)
