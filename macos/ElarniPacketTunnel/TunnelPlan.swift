@@ -1,6 +1,15 @@
 import CryptoKit
 import Foundation
 
+struct SecretValue {
+  private(set) var bytes: Data
+
+  mutating func clear() {
+    bytes.resetBytes(in: 0..<bytes.count)
+    bytes.removeAll(keepingCapacity: false)
+  }
+}
+
 struct TunnelPlan: Codable, Sendable {
   static let schemaVersion = 1
   static let policySchemaVersion = 2

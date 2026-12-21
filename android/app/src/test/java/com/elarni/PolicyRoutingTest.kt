@@ -19,7 +19,7 @@ class PolicyRoutingTest {
 
     private fun sampleRoute(id: String, name: String = "Route $id", enabled: Boolean = true, provider: String? = null,
         policy: JSONObject? = null, managed: List<JSONObject> = emptyList(), lists: JSONObject = JSONObject()): JSONObject {
-        val profile = obj("Name" to name, "RouteOrder" to "block-proxy-direct", "ManagedSources" to JSONArray(managed))
+        val profile = storedProfile("Name" to name, "RouteOrder" to "block-proxy-direct", "ManagedSources" to JSONArray(managed))
         return obj("id" to id, "name" to name, "enabled" to enabled, "edited" to false, "profile" to profile,
             "original" to profile.copy(), "lists" to lists, "routeModel" to obj("rules" to JSONArray())).apply {
             if (provider != null) put("providerSubscriptionId", provider)
@@ -174,12 +174,15 @@ class PolicyRoutingTest {
         // Update route policy referencing group & verify resolution produces deterministic routeModelV2 & policyRouting.
         v1.updateRoutingPolicy("r1", groupPolicy("g-media"), domain = ::strictPolicyDomain)
         PolicyRouting.validateCatalogV2(v1)
-        val resolved = PolicyRouting.resolveRoutingPolicy(v1, v1.route("r1"))
-        assertEquals(2, resolved.routeModelV2.getInt("version"))
-        assertEquals("android", resolved.policyRouting.getString("budgetClass"))
-        assertEquals(listOf("sub-a" to "n1", "sub-b" to "b1"), resolved.serverSlots)
-        assertEquals(listOf("g-media"), resolved.groupSlots)
-        assertTrue(resolved.dependencyDigest.matches(Regex("^[a-f0-9]{64}$")))
+        val plan = PolicyRouting.policyPlan(v1, listOf(v1.route("r1")))
+        assertEquals(2, plan.objects("routes").single().getJSONObject("routesV2").getInt("version"))
+        val (policyRouting, slots) = PolicyRouting.policyRouting(v1, plan, v1.revision, emptyMap())
+        assertEquals("android", policyRouting.getString("budgetClass"))
+        assertEquals(2, policyRouting.objects("servers").size)
+        assertEquals(listOf(0, 1), policyRouting.objects("groups").single().getJSONArray("members").let { m -> List(m.length(), m::getInt) })
+        assertEquals(0, policyRouting.objects("groups").single().getInt("selected"))
+        assertEquals(listOf("g-media"), slots.groupIds)
+        assertEquals(listOf(listOf("sub-a" to "n1", "sub-b" to "b1")), slots.groupMemberServers)
     }
 
     @Test fun closedValidationRejectsHiddenChainedCyclicEmptyAndUnknownFieldTargets() {
@@ -315,7 +318,7 @@ class PolicyRoutingTest {
             "subscriptions" to JSONArray(listOf(obj("id" to "fresh-sub-1", "name" to "OK", "url" to "https://ok.example/sub",
                 "nodes" to JSONArray(listOf(xrayNode("fresh-ok1"))),
                 "hiddenNodes" to JSONArray(listOf(xrayNode("fresh-hid1")))))),
-            "routes" to JSONArray(listOf(obj("id" to "fresh-r1", "profile" to obj("Name" to "Route r1", "RouteOrder" to "block-proxy-direct"),
+            "routes" to JSONArray(listOf(obj("id" to "fresh-r1", "profile" to storedProfile("Name" to "Route r1", "RouteOrder" to "block-proxy-direct"),
                 "enabled" to true, "edited" to true, "policy" to serverPolicy("fresh-sub-1", "fresh-ok1")))),
             "assignments" to obj("fresh-sub-1" to "fresh-r1"),
             "selectedNodeId" to "fresh-ok1",
@@ -975,7 +978,7 @@ class PolicyRoutingTest {
                 .put("Name", JSONObject.NULL)
                 .put("LastUpdated", JSONObject.NULL)
                 .put("ManagedSources", JSONArray(listOf(obj("id" to "m1", "url" to "https://list.example/a.txt",
-                    "destination" to "block", "matchMode" to "full", "optionalNull" to JSONObject.NULL))))
+                    "destination" to "block", "matchMode" to "exact", "optionalNull" to JSONObject.NULL))))
                 .put("DnsLookups", obj("Version" to 1, "Resolvers" to JSONArray(), "ExtraNull" to JSONObject.NULL))
         }
         val cat = sampleCatalog(version = 1, routes = listOf(routeWithNulls))
@@ -1009,7 +1012,7 @@ class PolicyRoutingTest {
     }
 
     @Test fun managedTargetChangesRebuildLegacyRouteModelAcrossAllWritePaths() {
-        val m1 = obj("id" to "m1", "url" to "https://lists.example/a.txt", "destination" to "direct", "matchMode" to "full")
+        val m1 = obj("id" to "m1", "url" to "https://lists.example/a.txt", "destination" to "direct", "matchMode" to "exact")
         val route = sampleRoute("r1", managed = listOf(m1), lists = obj("m1" to JSONArray(listOf("full:a.example")))).apply {
             put("routeModel", obj("rules" to JSONArray(listOf(obj("action" to "direct", "domains" to JSONArray(listOf("full:a.example")))))))
         }
@@ -1026,7 +1029,7 @@ class PolicyRoutingTest {
         assertEquals("block", cat.route("r1").getJSONObject("routeModel").objects("rules").single().getString("action"))
 
         // 2) Raw edit with destination="direct" on a policy-bound managed list MUST sync BEFORE mergeManagedRouting!
-        val rawEdit = obj("Name" to "Route r1", "RouteOrder" to "block-proxy-direct", "ManagedSources" to JSONArray(listOf(m1.copy())))
+        val rawEdit = storedProfile("Name" to "Route r1", "RouteOrder" to "block-proxy-direct", "ManagedSources" to JSONArray(listOf(m1.copy())))
         cat.importRouting(rawEdit.toString(), update = "r1", own = true, domain = ::strictPolicyDomain)
         assertEquals("block", cat.route("r1").getJSONObject("profile").objects("ManagedSources")[0].getString("destination"))
         assertEquals("block", cat.route("r1").getJSONObject("routeModel").objects("rules").single().getString("action"))
@@ -1111,7 +1114,7 @@ class PolicyRoutingTest {
         val overBudgetRemapped = obj(
             "version" to 2,
             "subscriptions" to JSONArray(listOf(obj("id" to "sub-big", "name" to "Big", "nodes" to JSONArray(nodes25)))),
-            "routes" to JSONArray(listOf(obj("id" to "r1", "profile" to obj("Name" to "Big", "RouteOrder" to "block-proxy-direct"),
+            "routes" to JSONArray(listOf(obj("id" to "r1", "profile" to storedProfile("Name" to "Big", "RouteOrder" to "block-proxy-direct"),
                 "enabled" to true, "edited" to true, "policy" to obj("version" to 1, "rules" to over25Rules)))),
             "assignments" to obj("sub-big" to "r1"),
             "selectedNodeId" to "n1",
@@ -1262,10 +1265,10 @@ class PolicyRoutingTest {
     }
 
     @Test fun duplicateRoutingPreservesVerifiedManagedListsAndRebuildsRouteModel() {
-        val m1 = obj("id" to "m1", "url" to "https://lists.example/a.txt", "destination" to "direct", "matchMode" to "full")
+        val m1 = obj("id" to "m1", "url" to "https://lists.example/a.txt", "destination" to "direct", "matchMode" to "exact")
         val lists = obj("m1" to JSONArray(listOf("full:a.example")))
         val rev = obj("m1" to obj("digest" to PolicyRouting.managedListDigest(JSONArray(listOf("full:a.example"))),
-            "count" to 1, "url" to "https://lists.example/a.txt", "matchMode" to "full", "status" to "ready", "updatedAt" to 100.0))
+            "count" to 1, "url" to "https://lists.example/a.txt", "matchMode" to "exact", "status" to "ready", "updatedAt" to 100.0))
         val boundPolicy = obj("version" to 1, "rules" to JSONArray(listOf(
             obj("kind" to "builtin", "action" to "block"),
             obj("kind" to "managed", "sourceId" to "m1", "target" to obj("kind" to "server", "server" to obj("subscriptionId" to "sub-a", "nodeId" to "n1"))),
@@ -1362,9 +1365,9 @@ class PolicyRoutingTest {
 
     @Test fun budgetAdmissionExcludesVerifiedEmptyManagedListAndEmitsValidRouteModelV2() {
         val nodes25 = (1..25).map { xrayNode("n$it") }
-        val emptySrc = obj("id" to "m-empty", "url" to "https://lists.example/empty.txt", "destination" to "block", "matchMode" to "full")
+        val emptySrc = obj("id" to "m-empty", "url" to "https://lists.example/empty.txt", "destination" to "block", "matchMode" to "exact")
         val route = sampleRoute("r1", managed = listOf(emptySrc), lists = obj("m-empty" to JSONArray())).apply {
-            getJSONObject("routeModel").put("staticHosts", obj("example.test" to JSONArray(listOf("192.0.2.1"))))
+            getJSONObject("profile").put("DnsHosts", obj("example.test" to "192.0.2.1"))
         }
         val cat = sampleCatalog(
             version = 2, revision = 1L,
@@ -1388,12 +1391,12 @@ class PolicyRoutingTest {
         }
         val policy = obj("version" to 1, "rules" to rules)
         cat.updateRoutingPolicy("r1", policy, domain = ::strictPolicyDomain)
-        cat.route("r1").getJSONObject("routeModel").put("staticHosts", obj("example.test" to JSONArray(listOf("192.0.2.1"))))
 
-        val resolved = PolicyRouting.resolveRoutingPolicy(cat, cat.route("r1"))
-        assertEquals(24, resolved.serverSlots.size)
-        assertTrue(resolved.routeModelV2.has("staticHosts"))
-        assertFalse(resolved.routeModelV2.has("dnsHosts"))
+        val plan = PolicyRouting.policyPlan(cat, listOf(cat.route("r1")))
+        assertEquals(24, plan.objects("servers").size)
+        val routesV2 = plan.objects("routes").single().getJSONObject("routesV2")
+        assertTrue(routesV2.has("staticHosts"))
+        assertFalse(routesV2.has("dnsHosts"))
         val budgetReq = PolicyRouting.buildPolicyBudgetRequest(cat, cat.route("r1"))
         assertEquals(24, budgetReq.objects("directPolicyServers").size)
         assertEquals(24, budgetReq.objects("policyServers").size)

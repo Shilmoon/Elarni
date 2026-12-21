@@ -347,7 +347,6 @@ class EngineTest {
 
     private fun sampleSlotMap(rev: Long = 1L) = PolicyRouting.PolicySlotMap(
         revision = rev,
-        serverSlots = listOf("sub-1" to "n1", "sub-1" to "n2"),
         groupIds = listOf("g-select", "g-fallback"),
         groupMemberIds = listOf(listOf("m-a", "m-b"), listOf("m-f0", "m-f1")),
         groupMemberServers = listOf(
@@ -408,13 +407,14 @@ class EngineTest {
             obj("kind" to "builtin", "action" to "proxy"),
             obj("kind" to "builtin", "action" to "direct"),
         )))
-        val profile = obj("Name" to "Policy", "RouteOrder" to "block-proxy-direct", "GlobalProxy" to "true", "DomainStrategy" to "IPIfNonMatch",
-            "ManagedSources" to JSONArray(listOf(obj("id" to "list.one", "url" to "https://lists.example/one.txt", "destination" to "direct", "matchMode" to "domain"))))
-        // Legacy routeModel has 1 builtin block rule + 1 trailing merged managed rule: resolveRoutingPolicy MUST strip the trailing managed rule!
+        val profile = storedProfile("Name" to "Policy", "RouteOrder" to "block-proxy-direct", "GlobalProxy" to "true", "DomainStrategy" to "IPIfNonMatch",
+            "BlockSites" to JSONArray(listOf("domain:ads.example")),
+            "ManagedSources" to JSONArray(listOf(obj("id" to "list.one", "url" to "https://lists.example/one.txt", "destination" to "direct", "matchMode" to "subdomains"))))
+        // The legacy routeModel has the managed list as a rule of its own: the policy must not get it twice.
         val legacyRouteModel = obj("rules" to JSONArray(listOf(
             obj("action" to "block", "domains" to JSONArray(listOf("domain:ads.example")), "ips" to JSONArray()),
             obj("action" to "direct", "domains" to JSONArray(listOf("domain:managed.example")), "ips" to JSONArray()),
-        )), "dnsPolicy" to obj("domesticDomains" to JSONArray(), "nullableField" to JSONObject.NULL))
+        )))
         val route = obj("id" to "r1", "name" to "Policy", "enabled" to true, "profile" to profile, "original" to profile.copy(),
             "policy" to policy, "lists" to obj("list.one" to JSONArray(listOf("domain:managed.example"))), "routeModel" to legacyRouteModel)
         val testSettings = obj(
@@ -449,8 +449,7 @@ class EngineTest {
         // Strictly increasing origin.index with zero duplicated managed rules inside builtins.
         val indices = rulesV2.map { it.getJSONObject("origin").getInt("index") }
         assertEquals(indices.sorted().distinct(), indices)
-        assertFalse("Explicit null fields in dnsPolicy must be stripped for Rust some_non_null",
-            req.getJSONObject("routesV2").getJSONObject("dnsPolicy").has("nullableField"))
+        assertEquals("The compiler refuses explicit nulls", PolicyRouting.stripNullFields(req.getJSONObject("routesV2")).toString(), req.getJSONObject("routesV2").toString())
         // Digest must match exact post-tunnelConfig configUtf8 bytes.
         val expectedDigest = PolicyRouting.sha256Hex(compiled.configUtf8.toByteArray(Charsets.UTF_8))
         assertEquals(expectedDigest, compiled.policyManifest!!.getString("configDigest"))
@@ -812,7 +811,7 @@ class EngineTest {
         val legacyRoute = obj(
             "id" to "r-legacy",
             "enabled" to true,
-            "profile" to obj("RouteOrder" to "block-proxy-direct", "GlobalProxy" to "true", "DomainStrategy" to "IPIfNonMatch"),
+            "profile" to storedProfile("DirectSites" to JSONArray(listOf("domain:local.test")), "RouteOrder" to "block-proxy-direct", "GlobalProxy" to "true", "DomainStrategy" to "IPIfNonMatch"),
             "routeModel" to obj(
                 "fallbackAction" to "proxy",
                 "domainStrategy" to "IPIfNonMatch",
@@ -823,7 +822,7 @@ class EngineTest {
         val policyBackupRoute = obj(
             "id" to "r-policy-backup",
             "enabled" to true,
-            "profile" to obj("RouteOrder" to "block-proxy-direct", "GlobalProxy" to "true", "DomainStrategy" to "IPIfNonMatch"),
+            "profile" to storedProfile("RouteOrder" to "block-proxy-direct", "GlobalProxy" to "true", "DomainStrategy" to "IPIfNonMatch"),
             "routeModel" to obj("rules" to JSONArray()),
             "lists" to obj(),
             "policy" to obj(
@@ -896,7 +895,7 @@ class EngineTest {
             assertTrue(req.has("routesV2"))
             assertFalse(req.has("routes"))
             val v2 = req.getJSONObject("routesV2")
-            assertEquals(PolicyRouting.ROUTE_MODEL_V2_VERSION, v2.getInt("version"))
+            assertEquals(2, v2.getInt("version"))
             if (expectLegacyDirectRule) {
                 assertEquals(1, v2.objects("rules").size)
                 assertEquals("builtin:direct", v2.objects("rules").single().getString("id"))
@@ -918,6 +917,21 @@ class EngineTest {
             obj("sub-backup" to "r-policy-backup"),
             expectLegacyDirectRule = false,
         )
+        // Case C: a backup whose policy lacks a managed list is passed over, so it does not refuse the primary's connect.
+        fun backupsWith(policyBackup: JSONObject) = Catalog(obj(
+            "version" to 2, "installationID" to "a".repeat(64), "revision" to 5L, "selectedNodeId" to "n-primary", "settings" to testSettings,
+            "subscriptions" to JSONArray(listOf(
+                obj("id" to "sub-primary", "nodes" to JSONArray(listOf(primaryNode))),
+                obj("id" to "sub-backup", "nodes" to JSONArray(listOf(backupNode))),
+            )),
+            "profiles" to JSONArray(listOf(policyBackup)), "assignments" to obj("sub-backup" to "r-policy-backup"),
+            "automation" to Automation.defaults().put("enabled", true).put("policy", "orderedFallback").put("nodeIDs", JSONArray(listOf("n-primary", "n-backup"))),
+        )).coreBackups()
+        val listed = policyBackupRoute.copy().apply {
+            getJSONObject("policy").getJSONArray("rules").put(obj("kind" to "managed", "sourceId" to "list.one", "target" to obj("kind" to "direct")))
+        }
+        assertEquals(emptyList<String>(), backupsWith(listed))
+        assertEquals(listOf("n-backup"), backupsWith(listed.copy().put("lists", obj("list.one" to JSONArray()))))
     }
 
     @Test fun finding2_liveReloadRollbackRestoresPreviousRuntimeWhenCatalogCommitFails() {
@@ -1543,7 +1557,6 @@ class EngineTest {
         )
         val slotMap = PolicyRouting.PolicySlotMap(
             revision = 1L,
-            serverSlots = listOf("sub-1" to "n-fixed-forcev6", "sub-1" to "n-fixed-prefv6"),
             groupIds = emptyList(),
             groupMemberIds = emptyList(),
             groupMemberServers = emptyList(),
@@ -1581,11 +1594,13 @@ class EngineTest {
         val unmappedReached = Engine.reachedSettingsForEndpoint(unmappedFixedEp, catalog, compiled, emptyMap(), "n-primary", appSettingsV4)
         assertEquals(listOf(v6), Engine.select(listOf(v6), Engine.preference(unmappedReached), unmappedFixedEp.string("domainStrategy")))
 
-        // 5. PolicySlotInterner emits each policy server's own effective preferredIp so Rust never stamps primary's ipv4 onto fixed servers.
-        val interner = PolicyRouting.PolicySlotInterner(catalog, revision = 1L)
-        interner.internServer("sub-1" to "n-fixed-forcev6")
-        interner.internServer("sub-1" to "n-fixed-prefv6")
-        val (policyRouting, _, _) = interner.buildPolicyRouting()
+        // 5. Each policy server has its own effective preferredIp, so Rust never stamps primary's ipv4 onto fixed servers.
+        val plan = obj(
+            "routes" to JSONArray(listOf(obj("routesV2" to obj("rules" to JSONArray())))),
+            "servers" to JSONArray(listOf("n-fixed-forcev6", "n-fixed-prefv6").map { obj("subscriptionId" to "sub-1", "nodeId" to it) }),
+            "groupIds" to JSONArray(), "groups" to JSONArray(),
+        )
+        val (policyRouting, _) = PolicyRouting.policyRouting(catalog, plan, revision = 1L, backupRoutes = emptyMap())
         val runtimeServers = policyRouting.objects("servers")
         assertEquals("automatic", runtimeServers[0].getString("preferredIp"))
         assertEquals("ipv6", runtimeServers[1].getString("preferredIp"))
@@ -1638,7 +1653,6 @@ class EngineTest {
 
         val reorderedSlots = PolicyRouting.PolicySlotMap(
             revision = 2L,
-            serverSlots = listOf("sub-1" to "n2", "sub-1" to "n1"),
             groupIds = listOf("g-select", "g-fallback"),
             groupMemberIds = listOf(listOf("m-b", "m-a"), listOf("m-f0", "m-f1")),
             groupMemberServers = listOf(
@@ -1745,7 +1759,7 @@ class EngineTest {
         val backupRoute = obj(
             "id" to "route-backup",
             "enabled" to true,
-            "profile" to obj("Name" to "BackupPolicy", "GlobalProxy" to "true", "RouteOrder" to "block-proxy-direct"),
+            "profile" to storedProfile("Name" to "BackupPolicy", "GlobalProxy" to "true", "RouteOrder" to "block-proxy-direct"),
             "routeModel" to obj("rules" to JSONArray()),
             "lists" to obj(),
             "policy" to obj(

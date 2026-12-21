@@ -2061,64 +2061,18 @@ extension _ProxyCatalog on DesktopProxy {
     Map<String, _PolicyGroupSlotInfo> slotMap,
     Map<int, String> serverNodes,
   })
-  _extractPolicySlotMap(
-    DesktopCatalog catalog,
-    CatalogMap node,
-    CatalogMap reply,
-  ) {
+  _extractPolicySlotMap(DesktopCatalog catalog, CatalogMap reply) {
     final manifest = reply['policyManifest'];
     if (manifest is! Map) {
       return (slotMap: const {}, serverNodes: const {});
     }
-    var groupSlots = List<String>.from(
+    final groupSlots = List<String>.from(
       reply['policyGroupSlots'] as List? ?? const [],
     );
-    var serverSlots = [
+    final serverSlots = [
       for (final item in catalogList(reply['policyServerSlots']))
         ServerRef.fromMap(item),
     ];
-    if (groupSlots.isEmpty && serverSlots.isEmpty) {
-      final found = catalog.findNodeById(node['id']! as String);
-      final routeId = found == null
-          ? null
-          : catalog.assignments[found.subscriptionId] as String?;
-      final route = routeId == null
-          ? null
-          : catalog.routes.where((r) => r['id'] == routeId).firstOrNull;
-      if (route != null && route['enabled'] == true && route['policy'] is Map) {
-        final policy = RoutingPolicy.fromMap(catalogMap(route['policy']));
-        final groupById = {
-          for (final g in catalog.policyGroups)
-            g['id']! as String: PolicyGroup.fromMap(g),
-        };
-        final seenServer = <ServerRef>{};
-        final seenGroup = <String>{};
-        void internServer(ServerRef ref) {
-          if (seenServer.add(ref)) serverSlots.add(ref);
-        }
-
-        void internGroup(String gid) {
-          if (!seenGroup.add(gid)) return;
-          groupSlots.add(gid);
-          final g = groupById[gid];
-          if (g != null) {
-            for (final m in g.members) {
-              internServer(m.server);
-            }
-          }
-        }
-
-        for (final rule in policy.rules) {
-          final target = rule.target;
-          if (target == null) continue;
-          if (target.kind == 'server' && target.server != null) {
-            internServer(target.server!);
-          } else if (target.kind == 'group' && target.groupId != null) {
-            internGroup(target.groupId!);
-          }
-        }
-      }
-    }
     final groupById = {
       for (final g in catalog.policyGroups)
         g['id']! as String: PolicyGroup.fromMap(g),
@@ -2178,7 +2132,7 @@ extension _ProxyCatalog on DesktopProxy {
         releaseCheckpoint: catalog.releaseCheckpoint,
       );
     }
-    final slots = _extractPolicySlotMap(catalog, node, reply);
+    final slots = _extractPolicySlotMap(catalog, reply);
     return (
       raw: reply['configUtf8']! as String,
       failover: reply['failover'],
@@ -2217,7 +2171,7 @@ extension _ProxyCatalog on DesktopProxy {
     if (_domainIO != null && _nodeHasActivePolicy(catalog, node)) {
       assertPolicyVersion(reply);
     }
-    final slots = _extractPolicySlotMap(catalog, node, reply);
+    final slots = _extractPolicySlotMap(catalog, reply);
     return (
       raw: reply['configUtf8']! as String,
       failover: reply['failover'],

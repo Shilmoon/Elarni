@@ -1632,181 +1632,27 @@ abstract final class RoutingPolicyBridge {
     };
   }
 
-  /// Resolves a profile + local policy + shared groups into a deterministic
-  /// `RouteModelV2`, reachable slot maps, `PolicyRoutingRuntime`, and dependency sets.
-  static CatalogMap resolveRoutingPolicy(
-    DomainRequest domain, {
-    required CatalogMap profile,
-    required CatalogMap baseRouteModel,
-    required RoutingPolicy policy,
-    required int revision,
-    required List<PolicyGroup> groups,
-    required List<CatalogMap> servers,
-    required Map<ServerRef, CatalogMap> serverConfigs,
-    required Map<ServerRef, String?> serverIpPreferences,
-    Map<String, List<Object?>> managedLists = const {},
-    PolicyValidationMode mode = PolicyValidationMode.trustedRepair,
-    String budgetClass = 'desktop',
-  }) {
-    final managedInput = <String, CatalogMap>{
-      for (final src in catalogList(profile['ManagedSources']))
-        if (src['id'] case final String sid)
-          sid: managedLists.containsKey(sid)
-              ? {'state': 'ready', 'domains': managedLists[sid]}
-              : const {'state': 'missing'},
-    };
-    validateRoutingPolicy(
-      domain,
-      profile: profile,
-      policy: policy,
-      servers: servers,
-      groups: groups,
-      managedLists: managedInput,
-      mode: mode,
-    );
-    // Fail closed when any declared managed source lacks validated list data
-    // (distinct from a validated empty list, which is present in managedLists).
-    for (final src in catalogList(profile['ManagedSources'])) {
-      if (src['id'] case final String sid when !managedLists.containsKey(sid)) {
-        throw desktopError('policy_assets_missing');
-      }
-    }
-    final groupById = {for (final g in groups) g.id: g};
-    final serverSlots = <ServerRef>[];
-    final serverSlotByRef = <ServerRef, int>{};
-    int internServer(ServerRef ref) =>
-        serverSlotByRef.putIfAbsent(ref, () {
-          final slot = serverSlots.length;
-          serverSlots.add(ref);
-          return slot;
-        });
-
-    final groupSlots = <String>[];
-    final groupSlotById = <String, int>{};
-    final runtimeGroups = <CatalogMap>[];
-    int internGroup(String gid) =>
-        groupSlotById.putIfAbsent(gid, () {
-          final group = groupById[gid];
-          if (group == null) throw desktopError('policy_reference_missing');
-          final slot = groupSlots.length;
-          groupSlots.add(gid);
-          final memberSlots = <int>[];
-          int? selectedSlot;
-          for (var i = 0; i < group.members.length; i++) {
-            final member = group.members[i];
-            memberSlots.add(internServer(member.server));
-            if (group.selectedMemberId == member.id) selectedSlot = i;
-          }
-          runtimeGroups.add({
-            'slot': slot,
-            'strategy': group.strategy,
-            'members': memberSlots,
-            if (selectedSlot != null) 'selected': selectedSlot,
-          });
-          return slot;
-        });
-
-    CatalogMap resolveTarget(PolicyTarget target) => switch (target.kind) {
-      'block' || 'direct' || 'proxy' => {'kind': target.kind},
-      'server' => {'kind': 'server', 'slot': internServer(target.server!)},
-      'group' => {'kind': 'group', 'slot': internGroup(target.groupId!)},
-      'unavailable' => {'kind': 'unavailable', 'reason': target.reason},
-      _ => throw desktopError('policy_invalid'),
-    };
-
-    final v2Rules = <CatalogMap>[];
-    for (var i = 0; i < policy.rules.length; i++) {
-      final rule = policy.rules[i];
-      switch (rule.kind) {
-        case 'builtin':
-          final action = rule.action!;
-          final sitesKey = switch (action) {
-            'block' => 'BlockSites',
-            'direct' => 'DirectSites',
-            _ => 'ProxySites',
-          };
-          final ipKey = switch (action) {
-            'block' => 'BlockIp',
-            'direct' => 'DirectIp',
-            _ => 'ProxyIp',
-          };
-          final domains = List<String>.from(
-            profile[sitesKey] as List? ?? const [],
-          );
-          final ips = List<String>.from(profile[ipKey] as List? ?? const []);
-          if (domains.isEmpty && ips.isEmpty) continue;
-          v2Rules.add({
-            'id': 'builtin:$action',
-            'target': {'kind': action},
-            'domains': domains,
-            'ips': ips,
-            'origin': {'kind': 'builtin', 'action': action, 'index': i},
-          });
-        case 'custom':
-          v2Rules.add({
-            'id': rule.id,
-            'target': resolveTarget(rule.target!),
-            'domains': rule.domains,
-            'ips': rule.ips,
-            'origin': {'kind': 'custom', 'index': i},
-          });
-        case 'managed':
-          final sid = rule.sourceId!;
-          if (!managedLists.containsKey(sid)) {
-            throw desktopError('policy_assets_missing');
-          }
-          final domains = List<String>.from(managedLists[sid]!);
-          if (domains.isEmpty) continue;
-          v2Rules.add({
-            'id': 'managed:$sid',
-            'target': resolveTarget(rule.target!),
-            'domains': domains,
-            'ips': const <String>[],
-            'origin': {'kind': 'managed', 'sourceId': sid, 'index': i},
-          });
-      }
-    }
-    final runtimeServers = <CatalogMap>[];
-    for (var slot = 0; slot < serverSlots.length; slot++) {
-      final ref = serverSlots[slot];
-      final cfg = serverConfigs[ref];
-      if (cfg == null) throw desktopError('policy_reference_missing');
-      final pref = serverIpPreferences[ref];
-      runtimeServers.add({
-        'slot': slot,
-        'server': cfg,
-        if (pref != null && pref != 'inherit') 'preferredIp': pref,
-      });
-    }
-    final routesV2 = <String, Object?>{
-      'version': routeModelV2Version,
-      'rules': v2Rules,
-      if (baseRouteModel['dnsServers'] != null)
-        'dnsServers': baseRouteModel['dnsServers'],
-      if (baseRouteModel['staticHosts'] != null)
-        'staticHosts': baseRouteModel['staticHosts'],
-      'fallbackAction': baseRouteModel['fallbackAction'] ?? 'proxy',
-      if (baseRouteModel['domainStrategy'] != null)
-        'domainStrategy': baseRouteModel['domainStrategy'],
-      if (baseRouteModel['fakeDns'] != null)
-        'fakeDns': baseRouteModel['fakeDns'],
-      if (baseRouteModel['dnsPolicy'] != null)
-        'dnsPolicy': baseRouteModel['dnsPolicy'],
-    };
-    final policyRouting = <String, Object?>{
-      'version': routingPolicyVersion,
-      'revision': revision,
-      'budgetClass': budgetClass,
-      if (runtimeServers.isNotEmpty) 'servers': runtimeServers,
-      if (runtimeGroups.isNotEmpty) 'groups': runtimeGroups,
-    };
-    return {
+  /// The rules of [routes], routing profiles of a catalog (null for none), as
+  /// one tunnel compiles them, and the servers and groups they name, by slot.
+  static CatalogMap policyPlan(
+    DomainRequest domain,
+    List<CatalogMap?> routes,
+    List<CatalogMap> groups,
+  ) {
+    final plan = domain('policyPlan', {
       'policyVersion': routingPolicyVersion,
-      'routesV2': routesV2,
-      'policyRouting': policyRouting,
-      'serverSlots': [for (final s in serverSlots) s.toMap()],
-      'groupSlots': groupSlots,
-    };
+      'routes': [
+        for (final route in routes)
+          {
+            'profile': route?['profile'],
+            'policy': route?['policy'],
+            'lists': route?['lists'] ?? const <String, Object?>{},
+          },
+      ],
+      'groups': groups,
+    });
+    assertPolicyVersion(plan);
+    return plan;
   }
 
   /// Evaluates cross-source dependency impact via Rust `routingPolicyImpact`.

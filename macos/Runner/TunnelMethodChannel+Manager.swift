@@ -1050,7 +1050,6 @@ extension TunnelMethodChannel {
   ) throws -> Data {
     let store = try subscriptionStore()
     let nodeID = try store.nodeID(secretRef: secretRef)
-    let source = try store.subscriptionID(nodeID: nodeID)
     let baseSettings = overrideSettings ?? settingsStore.current
     let settings = baseSettings.applyingIPPreference(try store.ipPreference(nodeID: nodeID))
     let format = try store.outboundFormat(secretRef: secretRef)
@@ -1061,447 +1060,25 @@ extension TunnelMethodChannel {
       automation: core.configuration,
       edited: automation.map { $0.nodeIDs != automationConfiguration.nodeIDs } ?? false, reserve: core.reserve,
       settings: baseSettings) : nil
-    let primaryPolicy = store.routing.assignedProfilePolicy(subscriptionID: source)
-    let failoverServers = failover?["servers"] as? [String] ?? []
-    let failoverHasPolicy = failoverServers.contains { backupRef in
-      guard let bid = try? store.nodeID(secretRef: backupRef),
-            let bsub = try? store.subscriptionID(nodeID: bid) else { return false }
-      return store.routing.assignedProfilePolicy(subscriptionID: bsub) != nil
-    }
-    if primaryPolicy != nil || failoverHasPolicy {
-      return try makePolicyPlanV2(
-        nodeID: nodeID, sourceSubscriptionID: source, secretRef: secretRef, format: format,
-        routingRevision: routingRevision, failover: failover, baseSettings: baseSettings,
-        settings: settings, store: store
-      )
-    }
-    let routesIPv6 = settings.routesIPv6
-    var plan: [String: Any] = [
-      "schemaVersion": 1,
-      "secretRef": secretRef,
-      "socksPort": baseSettings.socksPort,
-      "mtu": 1_500,
-      "dnsServers": routesIPv6 ? ["198.18.0.1", "2001:2::1"] : ["198.18.0.1"],
-      "controlledRoutes": [],
-      "staticHosts": [:],
-      "settings": try connectionPlanSettings(settings, store: store),
-    ]
-    plan["outboundFormat"] = format
-    if format == "xrayOutbound" { plan["fallbackAction"] = "proxy" }
-    if let routingRevision {
-      plan["routingRevision"] = routingRevision.name
-      plan["routingDigest"] = routingRevision.digest
-      if let assetRevision = routingRevision.assetRevision {
-        plan["assetRevision"] = assetRevision
-      }
-    }
-    if baseSettings.xrayTunEnabled {
-      plan["backend"] = "xrayTun"
-    }
-    if let failover {
-      plan["failover"] = failover
-    }
-    let data = try JSONSerialization.data(withJSONObject: plan, options: [.sortedKeys])
-    guard data.count <= AppTunnelSettings.maxPlanPayloadBytes else {
-      throw RunnerTunnelError.invalidSettings
-    }
-    return data
-  }
-
-  struct PolicyV2CompileInputs {
-    let primaryV2Name: String
-    let primaryV2Digest: String
-    let primaryV2Data: Data
-    let primaryV2Object: [String: Any]
-    let planServers: [[String: Any]]
-    let runtimeServers: [[String: Any]]
-    let planGroups: [[String: Any]]
-    let runtimeGroups: [[String: Any]]
-    let updatedFailover: [String: Any]?
-    let failoverCandidates: [[String: Any]]
-    let inputBytes: Int
-    let revisionMapping: PolicyRevisionMapping
-  }
-
-  /// Builds v2 policy routing inputs (`routesV2`, `policyRouting` servers/groups, failover candidates,
-  /// and immutable `PolicyRevisionMapping`) for both `makePolicyPlanV2` and v2 `directSourcesRequest`.
-  func buildPolicyV2CompileInputs(
-    nodeID: String,
-    sourceSubscriptionID: String,
-    secretRef: String,
-    failover: [String: Any]?,
-    store: SubscriptionStore,
-    writeRevisionFiles: Bool
-  ) throws -> PolicyV2CompileInputs {
-    let maxBytes = 8 * 1024 * 1024
-    let revisionsDir: URL? = writeRevisionFiles ? store.routing.revisionsDirectory : nil
-    let primaryOutbound = try store.outbound(nodeID: nodeID)
-    let primaryBytes = try JSONSerialization.data(withJSONObject: primaryOutbound, options: [.sortedKeys]).count
-    let groupsByID = Dictionary(uniqueKeysWithValues: store.routing.policyGroupsSnapshot().map { ($0.id, $0) })
-    let routingSnap = store.routing.snapshot()
-    let assignments = routingSnap["assignments"] as? [String: String] ?? [:]
-    let enabledIDs = Set((routingSnap["profiles"] as? [[String: Any]] ?? [])
-      .filter { $0["enabled"] as? Bool == true }.compactMap { $0["id"] as? String })
-
-    var serverSlotByRef: [PolicyServerRef: UInt32] = [:]
-    var planServers: [[String: Any]] = []
-    var runtimeServers: [[String: Any]] = []
-    var serverMappings: [Int: PolicyRevisionMapping.ServerMapping] = [:]
-    var groupSlotByID: [String: UInt32] = [:]
-    var planGroups: [[String: Any]] = []
-    var runtimeGroups: [[String: Any]] = []
-    var groupMappings: [Int: PolicyRevisionMapping.GroupMapping] = [:]
-    var chargedSecrets: Set<String> = [secretRef]
-    var inputBytes = primaryBytes
-
-    func registerServer(_ sRef: PolicyServerRef) throws -> UInt32 {
-      if let slot = serverSlotByRef[sRef] { return slot }
-      guard (try? store.subscriptionID(nodeID: sRef.nodeId)) == sRef.subscriptionId else {
-        throw RunnerTunnelError.invalidSettings
-      }
-      let keyRef = try store.outboundRef(nodeID: sRef.nodeId)
-      let outbound = try store.outbound(nodeID: sRef.nodeId)
-      let first = (outbound["outbounds"] as? [[String: Any]])?.first ?? outbound
-      let chainedProxy = ((first["proxySettings"] as? [String: Any])?["tag"] as? String)?.isEmpty == false
-      guard !SubscriptionStore.outboundDialsThrough(outbound), !chainedProxy else {
-        throw RunnerTunnelError.invalidSettings
-      }
-      let canonical = try JSONSerialization.data(withJSONObject: outbound, options: [.sortedKeys])
-      let digest = SHA256.hash(data: canonical).map { String(format: "%02x", $0) }.joined()
-      let ownPref = try store.ipPreference(nodeID: sRef.nodeId)
-      let slot = UInt32(planServers.count)
-      serverSlotByRef[sRef] = slot
-      if chargedSecrets.insert(keyRef).inserted { inputBytes += canonical.count }
-      var planItem: [String: Any] = ["slot": slot, "secretRef": keyRef, "configDigest": digest]
-      let rtItem: [String: Any] = ["slot": slot, "server": outbound, "preferredIp": ownPref ?? "automatic"]
-      if let ownPref {
-        planItem["preferredIP"] = ownPref
-      }
-      planServers.append(planItem)
-      runtimeServers.append(rtItem)
-      let label = store.nodeDisplayName(subscriptionID: sRef.subscriptionId, nodeID: sRef.nodeId) ?? sRef.nodeId
-      serverMappings[Int(slot)] = PolicyRevisionMapping.ServerMapping(
-        slot: Int(slot),
-        subscriptionID: sRef.subscriptionId,
-        nodeID: sRef.nodeId,
-        label: label
-      )
-      return slot
-    }
-
-    func registerGroup(_ gid: String) throws -> UInt32 {
-      if let slot = groupSlotByID[gid] { return slot }
-      guard let group = groupsByID[gid], !group.members.isEmpty else { throw RunnerTunnelError.invalidSettings }
-      var members: [UInt32] = [], seen = Set<UInt32>()
-      var memberMappings: [Int: PolicyRevisionMapping.MemberMapping] = [:]
-      for (mIdx, member) in group.members.enumerated() {
-        let sSlot = try registerServer(member.server)
-        guard seen.insert(sSlot).inserted else { throw RunnerTunnelError.invalidSettings }
-        members.append(sSlot)
-        let label = store.nodeDisplayName(subscriptionID: member.server.subscriptionId, nodeID: member.server.nodeId)
-          ?? member.server.nodeId
-        memberMappings[mIdx] = PolicyRevisionMapping.MemberMapping(
-          slot: mIdx,
-          memberID: member.id,
-          subscriptionID: member.server.subscriptionId,
-          nodeID: member.server.nodeId,
-          serverLabel: label
-        )
-      }
-      var selected: UInt32?
-      if group.strategy == .select, let sid = group.selectedMemberId {
-        guard let pos = group.members.firstIndex(where: { $0.id == sid }) else { throw RunnerTunnelError.invalidSettings }
-        selected = UInt32(pos)
-      }
-      let slot = UInt32(planGroups.count)
-      groupSlotByID[gid] = slot
-      var item: [String: Any] = ["slot": slot, "strategy": group.strategy.rawValue, "members": members]
-      if let selected { item["selected"] = selected }
-      planGroups.append(item)
-      runtimeGroups.append(item)
-      groupMappings[Int(slot)] = PolicyRevisionMapping.GroupMapping(
-        slot: Int(slot),
-        groupID: group.id,
-        name: group.name,
-        strategy: group.strategy.rawValue,
-        membersBySlot: memberMappings
-      )
-      return slot
-    }
-
-    func encodeTarget(_ target: PolicyTarget) throws -> [String: Any] {
-      switch target {
-      case .block: return ["kind": "block"]
-      case .direct: return ["kind": "direct"]
-      case .proxy: return ["kind": "proxy"]
-      case .server(let sRef): return ["kind": "server", "slot": try registerServer(sRef)]
-      case .group(let gid): return ["kind": "group", "slot": try registerGroup(gid)]
-      case .unavailable(let reason): return ["kind": "unavailable", "reason": reason.rawValue]
-      }
-    }
-
-    func materializeV2(subID: String) throws -> (name: String, digest: String, data: Data, object: [String: Any]) {
-      let legacy = try store.routing.previewRoutes(subscriptionID: subID)
-      var rules: [[String: Any]] = []
-      var fallback = (legacy?["fallbackAction"] as? String) ?? "proxy"
-      var strategy = (legacy?["domainStrategy"] as? String) ?? "IPIfNonMatch"
-      if let policy = store.routing.assignedProfilePolicy(subscriptionID: subID),
-         let pid = assignments[subID], enabledIDs.contains(pid) {
-        let working = (try? JSONSerialization.jsonObject(with: Data(try store.routing.profileWorkingJSON(id: pid).utf8)) as? [String: Any]) ?? [:]
-        let managed = try store.routing.managedListStates(profileID: pid)
-        let builtinReply = try RoutingDomainDecoder.request("mergeManagedRouting", payload: ["profile": working, "lists": [String: [String]]()])
-        let builtinModel = builtinReply["routeModel"] as? [String: Any] ?? legacy
-        var byAction: [String: ([String], [String])] = [:]
-        for row in builtinModel?["rules"] as? [[String: Any]] ?? [] {
-          if let action = row["action"] as? String {
-            byAction[action] = (row["domains"] as? [String] ?? [], row["ips"] as? [String] ?? [])
-          }
-        }
-        fallback = (legacy?["fallbackAction"] as? String) ?? ((working["GlobalProxy"] as? String) == "false" ? "direct" : "proxy")
-        strategy = (legacy?["domainStrategy"] as? String) ?? (working["DomainStrategy"] as? String) ?? "IPIfNonMatch"
-        for (idx, rule) in policy.rules.enumerated() {
-          switch rule {
-          case .builtin(let action):
-            if let (d, i) = byAction[action], !d.isEmpty || !i.isEmpty {
-              rules.append(["id": "builtin:\(action)", "target": ["kind": action], "domains": d, "ips": i,
-                            "origin": ["kind": "builtin", "action": action, "index": idx]])
-            }
-          case .custom(let id, let d, let i, let target) where !d.isEmpty || !i.isEmpty:
-            rules.append(["id": id, "target": try encodeTarget(target), "domains": d, "ips": i,
-                          "origin": ["kind": "custom", "index": idx]])
-          case .managed(let sid, let target):
-            if let st = managed[sid], st["state"] as? String == "ready",
-               let d = st["domains"] as? [String], !d.isEmpty {
-              rules.append(["id": "managed:\(sid)", "target": try encodeTarget(target), "domains": d, "ips": [String](),
-                            "origin": ["kind": "managed", "sourceId": sid, "index": idx]])
-            }
-          default: break
-          }
-        }
-      } else {
-        for (idx, row) in (legacy?["rules"] as? [[String: Any]] ?? []).enumerated() {
-          guard let action = row["action"] as? String else { continue }
-          let d = row["domains"] as? [String] ?? [], i = row["ips"] as? [String] ?? []
-          guard !d.isEmpty || !i.isEmpty else { continue }
-          rules.append(["id": "builtin:\(action)", "target": ["kind": action], "domains": d, "ips": i,
-                        "origin": ["kind": "builtin", "action": action, "index": idx]])
-        }
-      }
-      var model: [String: Any] = ["version": 2, "rules": rules, "fallbackAction": fallback, "domainStrategy": strategy]
-      if let dns = legacy?["dnsServers"] as? [Any], !dns.isEmpty { model["dnsServers"] = dns }
-      else if legacy == nil { model["dnsServers"] = ["1.1.1.1"] }
-      if let hosts = legacy?["staticHosts"] as? [String: Any], !hosts.isEmpty { model["staticHosts"] = hosts }
-      if legacy?["fakeDns"] as? Bool == true { model["fakeDns"] = true }
-      if let dp = legacy?["dnsPolicy"], !(dp is NSNull) { model["dnsPolicy"] = dp }
-      let data = try JSONSerialization.data(withJSONObject: model, options: [.sortedKeys, .withoutEscapingSlashes])
-      guard data.count <= maxBytes else { throw RoutingStoreError.routeModelTooLarge }
-      let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-      let name = "route-model-\(digest).json"
-      if let revisionsDir {
-        let fileURL = revisionsDir.appendingPathComponent(name, isDirectory: false)
-        if !FileManager.default.fileExists(atPath: fileURL.path) { try data.write(to: fileURL, options: [.atomic]) }
-      }
-      return (name, digest, data, model)
-    }
-
-    let primaryV2 = try materializeV2(subID: sourceSubscriptionID)
-    let ruleMappings = PolicyRevisionMapping.groupRuleMappings(
-      fromRouteModelV2Rules: primaryV2.object["rules"] as? [[String: Any]] ?? []
-    )
-    inputBytes += primaryV2.data.count
-    var updatedFailover = failover
-    var failoverCandidates: [[String: Any]] = []
-    var v2BySub: [String: (name: String, digest: String, data: Data, object: [String: Any])] = [sourceSubscriptionID: primaryV2]
-    if var fo = failover, let servers = fo["servers"] as? [String], var members = fo["members"] as? [[String: Any]] {
-      for (idx, bRef) in servers.enumerated() where idx < members.count {
-        guard let bNode = try? store.nodeID(secretRef: bRef),
-              let bSub = try? store.subscriptionID(nodeID: bNode),
-              let bOutbound = try? store.outbound(nodeID: bNode) else { continue }
-        var cand: [String: Any] = ["server": bOutbound, "sameGeofiles": members[idx]["sameGeofiles"] as? Bool ?? false]
-        if let pref = members[idx]["preferredIP"] as? String { cand["preferredIp"] = pref }
-        if bSub == sourceSubscriptionID {
-          members[idx]["routingRevision"] = primaryV2.name
-          members[idx]["routingDigest"] = primaryV2.digest
-          members[idx]["routingVersion"] = 2
-          cand["sameRoutes"] = true
-          cand["sameGeofiles"] = true
-        } else if store.routing.assignedProfilePolicy(subscriptionID: bSub) != nil {
-          let bv2 = try v2BySub[bSub] ?? materializeV2(subID: bSub)
-          v2BySub[bSub] = bv2
-          members[idx]["routingRevision"] = bv2.name
-          members[idx]["routingDigest"] = bv2.digest
-          members[idx]["routingVersion"] = 2
-          cand["routesV2"] = bv2.object
-        } else if let legacyBackup = try? store.routing.previewRoutes(subscriptionID: bSub) {
-          cand["routes"] = legacyBackup
-        } else {
-          cand["routes"] = ["rules": [[String: Any]](), "dnsServers": ["1.1.1.1"], "staticHosts": [String: [String]](), "fallbackAction": "proxy"]
-        }
-        failoverCandidates.append(cand)
-      }
-      fo["members"] = members
-      updatedFailover = fo
-    }
-
-    let mapping = PolicyRevisionMapping(
-      policyRevision: store.coordinatedRevision,
-      groupsBySlot: groupMappings,
-      serversBySlot: serverMappings,
-      rulesBySlot: ruleMappings
-    )
-    return PolicyV2CompileInputs(
-      primaryV2Name: primaryV2.name,
-      primaryV2Digest: primaryV2.digest,
-      primaryV2Data: primaryV2.data,
-      primaryV2Object: primaryV2.object,
-      planServers: planServers,
-      runtimeServers: runtimeServers,
-      planGroups: planGroups,
-      runtimeGroups: runtimeGroups,
-      updatedFailover: updatedFailover,
-      failoverCandidates: failoverCandidates,
-      inputBytes: inputBytes,
-      revisionMapping: mapping
-    )
-  }
-
-  /// Builds a TunnelPlan v2 (`schemaVersion == 2`) with immutable digest-verified `RouteModelV2`
-  /// files, Keychain-only `secretRef`s, per-server `ipPreference`, and desktop resource bounds.
-  private func makePolicyPlanV2(
-    nodeID: String,
-    sourceSubscriptionID: String,
-    secretRef: String,
-    format: String,
-    routingRevision: RuntimeRoutingRevision?,
-    failover: [String: Any]?,
-    baseSettings: AppTunnelSettings,
-    settings: AppTunnelSettings,
-    store: SubscriptionStore
-  ) throws -> Data {
-    let maxBytes = 8 * 1024 * 1024
-    let primaryOutbound = try store.outbound(nodeID: nodeID)
-    let built = try buildPolicyV2CompileInputs(
-      nodeID: nodeID,
-      sourceSubscriptionID: sourceSubscriptionID,
-      secretRef: secretRef,
-      failover: failover,
-      store: store,
-      writeRevisionFiles: true
-    )
-    let primaryV2 = (name: built.primaryV2Name, digest: built.primaryV2Digest, data: built.primaryV2Data, object: built.primaryV2Object)
-    let planServers = built.planServers
-    let runtimeServers = built.runtimeServers
-    let planGroups = built.planGroups
-    let runtimeGroups = built.runtimeGroups
-    let updatedFailover = built.updatedFailover
-    let inputBytes = built.inputBytes
-
-    // Desktop topology and pre-allocation bounds matching Rust `policy_budget.rs` & Plan §2.2
-    // (64 servers / 24 groups / 16 members / 256 additional physical endpoints / 1024 outbounds / 8 MiB).
-    let uniqueExtra = Set(planServers.compactMap { $0["secretRef"] as? String }.filter { $0 != secretRef }).count
-    guard uniqueExtra <= 64, planGroups.count <= 24,
-          planGroups.allSatisfy({ ($0["members"] as? [UInt32] ?? []).count <= 16 }),
-          inputBytes <= maxBytes else {
-      throw RunnerTunnelError.invalidSettings
-    }
-
-    // Validate full v2 compilation via Rust before publishing the plan.
-    var runtime = settings.compilerRuntime
-    if settings.inboundAuthEnabled, let ref = settings.inboundCredentialRef {
-      runtime["inboundAuth"] = try store.inboundCredentials(ref: ref)
-    }
-    if !baseSettings.xrayTunEnabled { runtime["udpSocketFlows"] = true }
-    runtime["policyRouting"] = [
-      "version": 1, "revision": store.coordinatedRevision, "budgetClass": "desktop",
-      "servers": runtimeServers, "groups": runtimeGroups,
-    ]
-    let isProfile = format == "xrayProfile"
-    var compilePayload: [String: Any] = [
-      "policyVersion": 1,
-      isProfile ? "profile" : "outbound": primaryOutbound,
-      "routesV2": primaryV2.object,
-      "socksPort": baseSettings.socksPort,
-      "packetBackend": baseSettings.xrayTunEnabled ? "xrayTun" : "nativeTun2Proxy",
-      "tunMtu": 1500,
-      "runtime": runtime,
-    ]
-    if isProfile, let pref = settings.profilePreferredIP { compilePayload["preferredIp"] = pref }
-    let compiledReply = try RoutingDomainDecoder.request(isProfile ? "compileProfile" : "compileOutbound", payload: compilePayload)
-    guard let compiled = compiledReply["configUtf8"] as? String,
-          let compiledObj = try JSONSerialization.jsonObject(with: Data(compiled.utf8)) as? [String: Any],
-          let manifestObj = compiledReply["policyManifest"] as? [String: Any] else {
-      throw RunnerTunnelError.invalidSettings
-    }
-    let outboundsCount = (compiledObj["outbounds"] as? [Any])?.count ?? 0
-    guard compiled.utf8.count <= maxBytes, outboundsCount <= 1_024 else {
-      throw RunnerTunnelError.invalidSettings
-    }
-    let epReply = try RoutingDomainDecoder.request("profileEndpoints", payload: [
-      "configUtf8": compiled,
-      "policyManifest": manifestObj,
-    ])
-    let additionalPhysical = (epReply["endpoints"] as? [[String: Any]] ?? []).filter { ep in
-      ep["physical"] as? Bool == true && (
-        ["policyFixed", "policyGroup"].contains(ep["ownerKind"] as? String ?? "")
-          || (ep["outboundTag"] as? String ?? "").hasPrefix("elarni-policy-")
-      )
-    }.count
-    guard additionalPhysical <= 256 else { throw RunnerTunnelError.invalidSettings }
-
-    // Capture immutable slot-to-label revision mapping for historical readConnections and live control.
-    policyRevisionHistory.record(built.revisionMapping)
-
-    // Canonical catalogDigest matching `TunnelPolicyRouting.canonicalCatalogDigest(...)` in TunnelPlan.swift.
-    let failoverServers = updatedFailover?["servers"] as? [String] ?? []
-    let failoverMembers = updatedFailover?["members"] as? [[String: Any]] ?? []
-    let failoverEntries: [[String: Any]] = failoverServers.enumerated().map { idx, ref in
-      let member = idx < failoverMembers.count ? failoverMembers[idx] : nil
-      return [
-        "secretRef": ref,
-        "routingDigest": member?["routingDigest"] as? String ?? "",
-        "routingVersion": (member?["routingVersion"] as? NSNumber)?.intValue ?? 0,
-        "preferredIP": member?["preferredIP"] as? String ?? "",
-      ]
-    }
-    let serverEntries: [[String: Any]] = planServers.map { srv in
-      [
-        "slot": srv["slot"] as Any,
-        "secretRef": srv["secretRef"] as? String ?? "",
-        "preferredIP": srv["preferredIP"] as? String ?? "",
-        "configDigest": srv["configDigest"] as? String ?? "",
-        "dnsHosts": srv["dnsHosts"] as? [String: [String]] ?? [:],
-      ]
-    }
-    let groupEntries: [[String: Any]] = planGroups.map { grp in
-      [
-        "slot": grp["slot"] as Any,
-        "strategy": grp["strategy"] as? String ?? "",
-        "members": grp["members"] as? [UInt32] ?? [],
-        "selected": grp["selected"] ?? NSNull(),
-      ]
-    }
-    let depPayload: [String: Any] = [
-      "v": 1,
-      "revision": store.coordinatedRevision,
-      "primarySecretRef": secretRef,
-      "primaryRoutingDigest": primaryV2.digest,
-      "failover": failoverEntries,
-      "servers": serverEntries,
-      "groups": groupEntries,
-    ]
-    let catalogDigest = SHA256.hash(data: try JSONSerialization.data(
-      withJSONObject: depPayload,
-      options: [.sortedKeys, .withoutEscapingSlashes]
-    )).map { String(format: "%02x", $0) }.joined()
-
-    // Strip host-only manager settings so macOS v2 plans match `TunnelRuntimeSettings` cleanly.
+    let policy = try policyPlan(nodeID: nodeID, failover: failover, store: store)
     var planSettings = try connectionPlanSettings(settings, store: store)
-    for hostOnly in ["disconnectOnSleep", "enforceRoutes", "includeAllNetworks", "onDemandEnabled", "socksPort"] {
-      planSettings.removeValue(forKey: hostOnly)
+    if let policy {
+      let compile = try tunnelCompilePayload(outbound: policy.server, routes: nil, preference: store.ipPreference(nodeID: nodeID),
+                                             store: store, settings: baseSettings)
+      do {
+        _ = try policy.inputBytes()
+        try policy.check(compile.operation, policy.request(compile.payload))
+      } catch is TunnelPlanError { throw RunnerTunnelError.invalidSettings }
+      try policy.writeRouteModels(to: store.routing.revisionsDirectory)
+      // What the slots of its core stand for, for the connections list and the live groups.
+      policyRevisionHistory.record(policy.mapping)
+      // The app's alone: a plan with policies holds only what TunnelRuntimeSettings reads.
+      for hostOnly in ["disconnectOnSleep", "enforceRoutes", "includeAllNetworks", "onDemandEnabled", "socksPort"] {
+        planSettings[hostOnly] = nil
+      }
     }
-
     var plan: [String: Any] = [
-      "schemaVersion": 2,
+      "schemaVersion": policy == nil ? TunnelPlan.schemaVersion : TunnelPlan.policySchemaVersion,
       "secretRef": secretRef,
       "socksPort": baseSettings.socksPort,
       "mtu": 1_500,
@@ -1509,26 +1086,26 @@ extension TunnelMethodChannel {
       "controlledRoutes": [],
       "staticHosts": [:],
       "outboundFormat": format,
-      "routingRevision": primaryV2.name,
-      "routingDigest": primaryV2.digest,
       "settings": planSettings,
-      "policy": [
-        "version": 1,
-        "revision": store.coordinatedRevision,
-        "catalogDigest": catalogDigest,
-        "servers": planServers,
-        "groups": planGroups,
-      ],
     ]
     if format == "xrayOutbound" { plan["fallbackAction"] = "proxy" }
-    if let assetRevision = routingRevision?.assetRevision { plan["assetRevision"] = assetRevision }
+    plan["routingRevision"] = policy?.routes.name ?? routingRevision?.name
+    plan["routingDigest"] = policy?.routes.digest ?? routingRevision?.digest
+    plan["assetRevision"] = routingRevision?.assetRevision
     if baseSettings.xrayTunEnabled { plan["backend"] = "xrayTun" }
-    if let updatedFailover { plan["failover"] = updatedFailover }
+    plan["failover"] = try policy?.failover.map(RoutingDomainDecoder.encodeJSONObject) ?? failover
+    plan["policy"] = try (policy?.routing).map(RoutingDomainDecoder.encodeJSONObject)
     let data = try JSONSerialization.data(withJSONObject: plan, options: [.sortedKeys])
     guard data.count <= AppTunnelSettings.maxPlanPayloadBytes else {
       throw RunnerTunnelError.invalidSettings
     }
     return data
+  }
+
+  /// The tunnel of `nodeID` under the policies of its routing profiles, with the backups `coreFailover` gave.
+  func policyPlan(nodeID: String, failover: [String: Any]?, store: SubscriptionStore) throws -> PolicyPlan? {
+    try PolicyPlan(store: store, nodeID: nodeID,
+                   failover: failover.map { try RoutingDomainDecoder.decodeJSONObject(TunnelFailover.self, from: $0) })
   }
 }
 

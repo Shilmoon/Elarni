@@ -16,7 +16,6 @@ object PolicyRouting {
     const val CATALOG_VERSION_V1 = 1
     const val CATALOG_VERSION_V2 = 2
     const val ROUTING_POLICY_VERSION = 1
-    const val ROUTE_MODEL_V2_VERSION = 2
     const val BACKUP_VERSION_V1 = 1
     const val BACKUP_VERSION_V2 = 2
     const val DEVICE_CLASS = "android"
@@ -1251,7 +1250,7 @@ object PolicyRouting {
     }
 
     // -----------------------------------------------------------------------
-    // Policy resolution (`resolveRoutingPolicy`, Plan §§3.2, 3.5)
+    // The routes of a tunnel under its policies (`policyPlan`)
     // -----------------------------------------------------------------------
 
     /** Enforces Android's post-compilation / post-preparation byte and outbound ceilings (Plan §2.5). */
@@ -1267,7 +1266,6 @@ object PolicyRouting {
 
     data class PolicySlotMap(
         val revision: Long,
-        val serverSlots: List<Pair<String, String>>,
         val groupIds: List<String>,
         val groupMemberIds: List<List<String>>,
         val groupMemberServers: List<List<Pair<String, String>>>,
@@ -1283,217 +1281,46 @@ object PolicyRouting {
             groupMemberServers.getOrNull(groupSlot)?.getOrNull(memberSlot)
     }
 
-    /** Shared deterministic slot allocator across primary and backup policy routes compiled into one `compileProfile` closure. */
-    class PolicySlotInterner(private val catalog: Catalog, val revision: Long = catalog.revision) {
-        private val groupsById = catalog.policyGroups.associateBy { it.string("id") }
-        private val nodesByRef = catalogNodeIndex(catalog)
-        val serverSlots = mutableListOf<Pair<String, String>>()
-        private val serverIndex = LinkedHashMap<Pair<String, String>, Int>()
-        val groupSlots = mutableListOf<String>()
-        private val groupIndex = LinkedHashMap<String, Int>()
-        private val fixedRuleServersByIndex = LinkedHashMap<Int, Pair<String, String>>()
-        private val backupFixedRuleServers = LinkedHashMap<Int, LinkedHashMap<Int, Pair<String, String>>>()
-
-        fun internServer(ref: Pair<String, String>): Int = serverIndex.getOrPut(ref) { serverSlots.size.also { serverSlots.add(ref) } }
-
-        fun recordFixedRuleServer(ruleIndex: Int, ref: Pair<String, String>) {
-            fixedRuleServersByIndex[ruleIndex] = ref
-        }
-
-        fun recordBackupFixedRuleServer(candidateIndex: Int, ruleIndex: Int, ref: Pair<String, String>) {
-            backupFixedRuleServers.getOrPut(candidateIndex) { LinkedHashMap() }[ruleIndex] = ref
-        }
-
-        fun internGroup(gid: String): Int = groupIndex.getOrPut(gid) {
-            groupSlots.size.also {
-                groupSlots.add(gid)
-                groupsById[gid]?.objects("members")?.forEach { m ->
-                    val s = m.getJSONObject("server")
-                    internServer(s.getString("subscriptionId") to s.getString("nodeId"))
-                }
-            }
-        }
-
-        fun resolveTarget(target: JSONObject): JSONObject = when (val kind = target.getString("kind")) {
-            "block", "direct", "proxy" -> obj("kind" to kind)
-            "server" -> target.getJSONObject("server").let {
-                obj("kind" to "server", "slot" to internServer(it.getString("subscriptionId") to it.getString("nodeId")))
-            }
-            "group" -> obj("kind" to "group", "slot" to internGroup(target.getString("groupId")))
-            "unavailable" -> obj("kind" to "unavailable", "reason" to target.getString("reason"))
-            else -> throw AppFailure(ERR_POLICY_INVALID)
-        }
-
-        fun buildPolicyRouting(): Triple<JSONObject, PolicySlotMap, JSONArray> {
-            val runtimeServers = JSONArray(); val depEntries = JSONArray()
-            val settings = catalog.data.mapObject("settings")
-            val validPrefs = setOf("automatic", "ipv4", "ipv6")
-            serverSlots.forEachIndexed { slot, ref ->
-                val (node, _) = nodesByRef[ref] ?: throw AppFailure(ERR_REFERENCE_MISSING)
-                // Resolve each policy server's own effective IP preference (node -> profilePreferredIP ->
-                // app preferredIP -> automatic) so Rust never inherits the primary server's per-node override.
-                val pref = node.string("ipPreference").takeIf { it in validPrefs }
-                    ?: settings.string("profilePreferredIP", "inherit").takeIf { it in validPrefs }
-                    ?: settings.string("preferredIP", "automatic").takeIf { it in validPrefs }
-                    ?: "automatic"
-                runtimeServers.put(obj("slot" to slot, "server" to node.getJSONObject("config"), "preferredIp" to pref))
-                depEntries.put(obj("sub" to ref.first, "node" to ref.second, "rev" to node.string("configurationRevision", ref.second), "ip" to pref))
-            }
-            val runtimeGroups = JSONArray()
-            val groupMemberIds = ArrayList<List<String>>(groupSlots.size)
-            val groupMemberServers = ArrayList<List<Pair<String, String>>>(groupSlots.size)
-            groupSlots.forEachIndexed { slot, gid ->
-                val group = groupsById[gid] ?: throw AppFailure(ERR_REFERENCE_MISSING)
-                val members = group.objects("members")
-                val mIds = members.map { it.string("id") }
-                val mServers = members.map { m -> m.getJSONObject("server").let { it.getString("subscriptionId") to it.getString("nodeId") } }
-                groupMemberIds.add(mIds)
-                groupMemberServers.add(mServers)
-                val memberSlots = JSONArray(mServers.map { serverIndex.getValue(it) })
-                val entry = obj("slot" to slot, "strategy" to group.getString("strategy"), "members" to memberSlots)
-                group.string("selectedMemberId").takeIf(String::isNotEmpty)?.let { sel ->
-                    mIds.indexOf(sel).takeIf { it >= 0 }?.let { entry.put("selected", it) }
-                }
-                runtimeGroups.put(entry)
-            }
-            val policyRouting = obj(
-                "version" to ROUTING_POLICY_VERSION, "revision" to revision, "budgetClass" to DEVICE_CLASS,
-                "servers" to runtimeServers, "groups" to runtimeGroups,
-            )
-            val slotMap = PolicySlotMap(
-                revision,
-                serverSlots.toList(),
-                groupSlots.toList(),
-                groupMemberIds,
-                groupMemberServers,
-                LinkedHashMap(fixedRuleServersByIndex),
-                backupFixedRuleServers.mapValues { (_, v) -> LinkedHashMap(v) },
-            )
-            return Triple(policyRouting, slotMap, depEntries)
-        }
+    /** Whether a managed list that the policy of [route] has a rule for was never downloaded: a start under it is refused. */
+    fun listsMissing(route: JSONObject?): Boolean = route != null && isPolicyActive(route) && route.mapObject("lists").let { lists ->
+        route.getJSONObject("policy").objects("rules").any { it.string("kind") == "managed" && !lists.has(it.getString("sourceId")) }
     }
 
-    data class ResolvedPolicyRoute(
-        val routeModelV2: JSONObject,
-        val policyRouting: JSONObject,
-        val serverSlots: List<Pair<String, String>>,
-        val groupSlots: List<String>,
-        val missingManagedSources: List<String>,
-        val dependencyDigest: String,
-        val slotMap: PolicySlotMap,
-    )
+    /** The rules of the [routes] of one tunnel, the server's own first and null for one without a profile, and the servers and
+     *  groups that they name, each by its slot (native/elarni-domain/src/policy_plan.rs). */
+    fun policyPlan(catalog: Catalog, routes: List<JSONObject?>): JSONObject =
+        requirePolicyVersionMarker(Native.domain("policyPlan", obj(
+            "policyVersion" to ROUTING_POLICY_VERSION,
+            "routes" to JSONArray(routes.map { route ->
+                if (route == null) JSONObject()
+                else obj("profile" to route.getJSONObject("profile"), "policy" to route.optJSONObject("policy"), "lists" to route.mapObject("lists"))
+            }),
+            "groups" to JSONArray(catalog.policyGroups),
+        )))
 
-    fun resolveRoutingPolicy(
-        catalog: Catalog,
-        route: JSONObject,
-        interner: PolicySlotInterner? = null,
-        revisionOverride: Long? = null,
-        backupCandidateIndex: Int? = null,
-    ): ResolvedPolicyRoute {
-        val profile = route.optJSONObject("profile") ?: JSONObject()
-        val policy = route.optJSONObject("policy") ?: materializeRoutingPolicy(profile)
-        validateRoutingPolicy(catalog, profile, policy, ValidationMode.TRUSTED_REPAIR)
-        val lists = route.mapObject("lists"); val legacyModel = route.mapObject("routeModel")
-        val groupsById = catalog.policyGroups.associateBy { it.string("id") }
-        val slots = interner ?: PolicySlotInterner(catalog, revisionOverride ?: catalog.revision)
-        val effectiveRules = JSONArray(); val missingManaged = mutableListOf<String>()
-        // `mergeManagedRouting` emits 0..3 base profile builtin rules first, then appends one rule per
-        // non-DNS managed source with non-empty `lists[sid]`. Strip those trailing managed rules so builtin
-        // rules are never duplicated or assigned colliding `origin.index` values.
-        val nonEmptyManagedRoutingCount = profile.objects("ManagedSources").count { src ->
-            src.string("destination") != "dns" && (lists.optJSONArray(src.string("id"))?.length() ?: 0) > 0
+    /** The compiler's `policyRouting` for [plan], and what its slots stand for in the catalog. [backupRoutes]: the route in
+     *  [plan] of each backup that has its own. */
+    fun policyRouting(catalog: Catalog, plan: JSONObject, revision: Long, backupRoutes: Map<Int, Int>): Pair<JSONObject, PolicySlotMap> {
+        val nodes = catalogNodeIndex(catalog); val settings = catalog.data.mapObject("settings")
+        val servers = plan.objects("servers").map { it.getString("subscriptionId") to it.getString("nodeId") }
+        // Each server brings its own IP preference: without one the compiler gives it the tunnel's.
+        val runtimeServers = servers.mapIndexed { slot, ref ->
+            val (node, _) = nodes[ref] ?: throw AppFailure(ERR_REFERENCE_MISSING)
+            val preference = listOf(node.string("ipPreference"), settings.string("profilePreferredIP"), settings.string("preferredIP"))
+                .firstOrNull { it in setOf("automatic", "ipv4", "ipv6") } ?: "automatic"
+            obj("slot" to slot, "server" to node.getJSONObject("config"), "preferredIp" to preference)
         }
-        val legacyRules = legacyModel.objects("rules")
-        val baseLegacyRules = if (nonEmptyManagedRoutingCount > 0 && legacyRules.size >= nonEmptyManagedRoutingCount) {
-            legacyRules.dropLast(nonEmptyManagedRoutingCount)
-        } else legacyRules
-        val builtinByAction = baseLegacyRules.groupBy { it.string("action") }
-        policy.objects("rules").forEachIndexed { idx, rule ->
-            when (rule.getString("kind")) {
-                "builtin" -> {
-                    val action = rule.getString("action")
-                    val domains = JSONArray(); val ips = JSONArray()
-                    builtinByAction[action].orEmpty().forEach { legacy ->
-                        legacy.optJSONArray("domains")?.let { arr -> for (i in 0 until arr.length()) domains.put(arr.get(i)) }
-                        legacy.optJSONArray("ips")?.let { arr -> for (i in 0 until arr.length()) ips.put(arr.get(i)) }
-                    }
-                    if (domains.length() > 0 || ips.length() > 0) {
-                        effectiveRules.put(obj(
-                            "id" to "builtin:$action",
-                            "target" to obj("kind" to action),
-                            "domains" to domains,
-                            "ips" to ips,
-                            "origin" to obj("kind" to "builtin", "action" to action, "index" to idx),
-                        ))
-                    }
-                }
-                "custom" -> {
-                    val rawTarget = rule.getJSONObject("target")
-                    if (rawTarget.string("kind") == "server") {
-                        rawTarget.optJSONObject("server")?.let { s ->
-                            val ref = s.getString("subscriptionId") to s.getString("nodeId")
-                            if (backupCandidateIndex == null) slots.recordFixedRuleServer(idx, ref)
-                            else slots.recordBackupFixedRuleServer(backupCandidateIndex, idx, ref)
-                        }
-                    }
-                    effectiveRules.put(obj(
-                        "id" to rule.getString("id"),
-                        "target" to slots.resolveTarget(rawTarget),
-                        "domains" to (rule.optJSONArray("domains") ?: JSONArray()),
-                        "ips" to (rule.optJSONArray("ips") ?: JSONArray()),
-                        "origin" to obj("kind" to "custom", "index" to idx),
-                    ))
-                }
-                "managed" -> {
-                    val sid = rule.getString("sourceId")
-                    if (!lists.has(sid)) {
-                        missingManaged.add(sid)
-                    } else (lists.optJSONArray(sid) ?: JSONArray()).takeIf { it.length() > 0 }?.let { d ->
-                        val rawTarget = rule.getJSONObject("target")
-                        if (rawTarget.string("kind") == "server") {
-                            rawTarget.optJSONObject("server")?.let { s ->
-                                val ref = s.getString("subscriptionId") to s.getString("nodeId")
-                                if (backupCandidateIndex == null) slots.recordFixedRuleServer(idx, ref)
-                                else slots.recordBackupFixedRuleServer(backupCandidateIndex, idx, ref)
-                            }
-                        }
-                        val t = slots.resolveTarget(rawTarget)
-                        effectiveRules.put(obj(
-                            "id" to "managed:$sid",
-                            "target" to t,
-                            "domains" to d,
-                            "ips" to JSONArray(),
-                            "origin" to obj("kind" to "managed", "sourceId" to sid, "index" to idx),
-                        ))
-                    }
-                }
-            }
-        }
-        val routeModelV2 = obj(
-            "version" to ROUTE_MODEL_V2_VERSION,
-            "rules" to effectiveRules,
-            "fallbackAction" to legacyModel.string("fallbackAction").ifEmpty {
-                if (profile.string("GlobalProxy", "true") == "false") "direct" else "proxy"
-            },
-            "domainStrategy" to legacyModel.string("domainStrategy").ifEmpty {
-                profile.string("DomainStrategy", "IPIfNonMatch")
-            },
-        ).apply {
-            listOf("dnsServers", "dnsPolicy", "staticHosts", "fakeDns").forEach { k ->
-                if (legacyModel.has(k) && !legacyModel.isNull(k)) {
-                    stripNullFields(legacyModel.get(k))?.let { put(k, it) }
-                }
-            }
-        }
-        val (policyRouting, slotMap, depEntries) = slots.buildPolicyRouting()
-        val depDigest = sha256Hex(Catalog.canonical(obj(
-            "policy" to policy,
-            "groups" to JSONArray(slots.groupSlots.map { groupsById.getValue(it) }),
-            "servers" to depEntries,
-            "listRevisions" to route.mapObject("listRevisions"),
-            "assetRevision" to route.string("assetRevision"),
-        )).toByteArray(Charsets.UTF_8))
-        return ResolvedPolicyRoute(routeModelV2, policyRouting, slots.serverSlots.toList(), slots.groupSlots.toList(), missingManaged, depDigest, slotMap)
+        val groupIds = plan.strings("groupIds"); val groups = catalog.policyGroups.associateBy { it.string("id") }
+        val members = groupIds.map { groups.getValue(it).objects("members") }
+        fun fixedServers(route: Int) = plan.objects("routes")[route].getJSONObject("routesV2").objects("rules").mapNotNull { rule ->
+            rule.getJSONObject("target").takeIf { it.string("kind") == "server" }
+                ?.let { rule.getJSONObject("origin").getInt("index") to servers[it.getInt("slot")] }
+        }.toMap()
+        val slots = PolicySlotMap(revision, groupIds, members.map { list -> list.map { it.string("id") } },
+            members.map { list -> list.map { m -> m.getJSONObject("server").let { it.getString("subscriptionId") to it.getString("nodeId") } } },
+            fixedServers(0), backupRoutes.mapValues { fixedServers(it.value) })
+        return obj("version" to ROUTING_POLICY_VERSION, "revision" to revision, "budgetClass" to DEVICE_CLASS,
+            "servers" to JSONArray(runtimeServers), "groups" to plan.getJSONArray("groups")) to slots
     }
 
     // -----------------------------------------------------------------------
@@ -1546,7 +1373,7 @@ object PolicyRouting {
 
     /** Builds a Rust `PolicyBudgetRequest` (`deviceClass = "android"`) for one route's active policy closure. */
     fun buildPolicyBudgetRequest(catalog: Catalog, route: JSONObject): JSONObject {
-        val resolved = resolveRoutingPolicy(catalog, route)
+        val routeModel = policyPlan(catalog, listOf(route)).objects("routes").single().getJSONObject("routesV2")
         val policy = route.optJSONObject("policy") ?: materializeRoutingPolicy(route.getJSONObject("profile"))
         val groupsById = catalog.policyGroups.associateBy { it.string("id") }
         val nodesByRef = catalogNodeIndex(catalog)
@@ -1591,7 +1418,7 @@ object PolicyRouting {
             "policyVersion" to ROUTING_POLICY_VERSION,
             "deviceClass" to DEVICE_CLASS,
             "policyActive" to true,
-            "effectiveRouteModel" to obj("payload" to obj("kind" to "json", "value" to resolved.routeModelV2)),
+            "effectiveRouteModel" to obj("payload" to obj("kind" to "json", "value" to routeModel)),
             "directPolicyServers" to JSONArray(directServers.map { obj("subscriptionId" to it.first, "nodeId" to it.second) }),
             "reachableGroups" to reachableGroups,
             "policyServers" to policyServers,

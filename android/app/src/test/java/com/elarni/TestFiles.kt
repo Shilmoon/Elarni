@@ -19,6 +19,10 @@ internal fun fixture(name: String) = JSONObject(repoFile("native/elarni-domain/t
 /** The `cases` of [fixture] [name]. */
 internal fun fixtureCases(name: String): List<JSONObject> = fixture(name).getJSONArray("cases").objects()
 
+/** A routing profile with [fields] as the app stores one: its DNS servers are filled in. */
+internal fun storedProfile(vararg fields: Pair<String, Any?>) = obj("RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1",
+    "DomesticDNSType" to "DoU", "DomesticDNSIP" to "1.1.1.1", *fields)
+
 /** [value] as JSON with sorted keys and every number a double: 60 and 60.0 are one request, 60.5 and 61 are two. */
 internal fun requestKey(value: Any?): String = when (value) {
     null, JSONObject.NULL -> "null"

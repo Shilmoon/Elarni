@@ -306,7 +306,7 @@ class PolicyEditingTest {
 
     @Test fun repositorySaveRoutingWithPolicyPreservesVerifiedManagedListsAndSafeExportQr() {
         val managed = obj("id" to "ms1", "url" to "https://lists.example/domains.txt", "destination" to "block", "matchMode" to "subdomains")
-        val profile = obj("Name" to "Managed", "RouteOrder" to "block-proxy-direct", "ManagedSources" to JSONArray(listOf(managed)))
+        val profile = storedProfile("Name" to "Managed", "RouteOrder" to "block-proxy-direct", "ManagedSources" to JSONArray(listOf(managed)))
         val route = obj(
             "id" to "r1", "name" to "Managed", "enabled" to true, "edited" to false,
             "profile" to profile, "original" to profile.copy(),
@@ -496,7 +496,7 @@ class PolicyEditingTest {
                 obj("id" to "k3", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n3")),
             )),
         )
-        val profile = obj("Name" to "Groups", "RouteOrder" to "block-proxy-direct")
+        val profile = storedProfile("Name" to "Groups", "RouteOrder" to "block-proxy-direct")
         val route = obj(
             "id" to "r1", "name" to "Groups", "enabled" to true, "edited" to true,
             "profile" to profile, "original" to profile.copy(), "lists" to JSONObject(), "routeModel" to obj("rules" to JSONArray()),
@@ -563,7 +563,7 @@ class PolicyEditingTest {
 
     @Test fun individualRepairSucceedsWhenSiblingUnavailableRulesOrEmptyGroupsExist() {
         val managed = obj("id" to "ms1", "url" to "https://lists.example/a.txt", "destination" to "block", "matchMode" to "subdomains")
-        val profile = obj("Name" to "Broken", "RouteOrder" to "block-proxy-direct", "ManagedSources" to JSONArray(listOf(managed)))
+        val profile = storedProfile("Name" to "Broken", "RouteOrder" to "block-proxy-direct", "ManagedSources" to JSONArray(listOf(managed)))
         val route = obj(
             "id" to "r1", "name" to "Broken", "enabled" to true, "edited" to true,
             "profile" to profile, "original" to profile.copy(), "lists" to JSONObject(), "routeModel" to obj("rules" to JSONArray()),
@@ -750,8 +750,8 @@ class PolicyEditingTest {
             obj("kind" to "builtin", "action" to "direct"),
         )))
         val route = obj("id" to "rp-1", "name" to "Work", "source" to "local", "edited" to true, "enabled" to true,
-            "profile" to obj("Name" to "Work", "GlobalProxy" to "true", "RouteOrder" to "block-proxy-direct"),
-            "original" to obj("Name" to "Work", "GlobalProxy" to "true", "RouteOrder" to "block-proxy-direct"),
+            "profile" to storedProfile("Name" to "Work", "GlobalProxy" to "true", "RouteOrder" to "block-proxy-direct"),
+            "original" to storedProfile("Name" to "Work", "GlobalProxy" to "true", "RouteOrder" to "block-proxy-direct"),
             "routeModel" to obj("rules" to JSONArray(), "fallbackAction" to "proxy", "domainStrategy" to "IPIfNonMatch"),
             "lists" to obj(), "policy" to policy)
         var stored = Catalog(obj(

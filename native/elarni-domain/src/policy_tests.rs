@@ -2422,6 +2422,120 @@ mod policy_references_tests {
         }
     }
 
+    #[test]
+    fn a_plan_shares_slots_between_the_routes_of_a_tunnel() {
+        let server = |sub: &str, node: &str| json!({"subscriptionId": sub, "nodeId": node});
+        let builtin = |action: &str| json!({"kind": "builtin", "action": action});
+        let policy = |rules: Vec<Value>| {
+            let builtins = ["block", "proxy", "direct"].map(builtin);
+            let rules = [rules, builtins.to_vec()].concat();
+            json!({"version": 1, "rules": rules})
+        };
+        let to_group = json!({"kind": "group", "groupId": "g"});
+        let to_fixed = |node: &str| json!({"kind": "server", "server": server("s", node)});
+        let list = |id: &str, destination: &str| {
+            json!({"id": id, "url": format!("https://lists.example/{id}"),
+                "destination": destination, "matchMode": "subdomains"})
+        };
+        let profile = |mut fields: Value| {
+            fields["RemoteDNSType"] = json!("DoU");
+            fields["RemoteDNSIP"] = json!("1.1.1.1");
+            fields["DomesticDNSType"] = json!("DoU");
+            fields["DomesticDNSIP"] = json!("8.8.8.8");
+            fields
+        };
+        let request = json!({
+            "policyVersion": 1,
+            "routes": [
+                {
+                    "profile": profile(json!({"DirectSites": ["direct.example"], "DnsHosts": {"h.example": "192.0.2.1"},
+                        "ManagedSources": [list("ready", "block"), list("empty", "block"),
+                            list("absent", "block")]})),
+                    "policy": policy(vec![
+                        json!({"kind": "custom", "id": "fixed", "domains": ["one.example"], "ips": [],
+                            "target": to_fixed("a")}),
+                        json!({"kind": "managed", "sourceId": "empty", "target": to_fixed("unused")}),
+                        json!({"kind": "managed", "sourceId": "absent", "target": to_fixed("later")}),
+                        json!({"kind": "managed", "sourceId": "ready", "target": to_group}),
+                    ]),
+                    "lists": {"ready": ["domain:listed.example"], "empty": []},
+                },
+                {"profile": null, "policy": null},
+                {"profile": profile(json!({"GlobalProxy": "false", "ManagedSources": [list("own", "direct")]})),
+                    "lists": {"own": ["domain:own.example"]}},
+                {"profile": profile(json!({})), "policy": policy(vec![json!({"kind": "custom", "id": "backup",
+                    "domains": ["two.example"], "ips": [], "target": to_fixed("c")})])},
+            ],
+            "groups": [
+                {"id": "other", "name": "Other", "strategy": "url-test",
+                    "members": [{"id": "m", "server": server("s", "not-named")}]},
+                {"id": "g", "name": "Group", "strategy": "select", "selectedMemberId": "m2",
+                    "members": [{"id": "m1", "server": server("s", "a")},
+                        {"id": "m2", "server": server("t", "b")}]},
+            ],
+        });
+        let (status, plan) = ffi_call("policyPlan", request.clone());
+        assert_eq!(status, ELARNI_STATUS_OK, "{plan}");
+        assert_eq!(plan["policyVersion"], 1);
+        assert_eq!(
+            plan["servers"],
+            json!([server("s", "a"), server("t", "b"), server("s", "c")])
+        );
+        assert_eq!(plan["groupIds"], json!(["g"]));
+        assert_eq!(
+            plan["groups"],
+            json!([{"slot": 0, "strategy": "select", "members": [0, 1], "selected": 1}])
+        );
+        let targets = |route: usize| -> Vec<Value> {
+            let rules = plan["routes"][route]["routesV2"]["rules"]
+                .as_array()
+                .unwrap();
+            rules
+                .iter()
+                .map(|rule| json!([rule["id"], rule["target"], rule["origin"]["index"]]))
+                .collect()
+        };
+        assert_eq!(
+            targets(0),
+            [
+                json!(["fixed", {"kind": "server", "slot": 0}, 0]),
+                json!(["managed:ready", {"kind": "group", "slot": 0}, 3]),
+                json!(["builtin:direct", {"kind": "direct"}, 6]),
+            ]
+        );
+        assert_eq!(
+            plan["routes"][0]["routesV2"]["staticHosts"],
+            json!({"h.example": ["192.0.2.1"]})
+        );
+        assert_eq!(
+            plan["routes"][0]["missingManagedSources"],
+            json!(["absent"])
+        );
+        assert_eq!(
+            plan["routes"][1],
+            json!({"routesV2": {"version": 2, "rules": [], "fallbackAction": "proxy",
+                "domainStrategy": "IPIfNonMatch"}, "missingManagedSources": []})
+        );
+        assert_eq!(targets(2), [json!(["managed:own", {"kind": "direct"}, 3])]);
+        assert_eq!(plan["routes"][2]["routesV2"]["fallbackAction"], "direct");
+        assert_eq!(
+            targets(3),
+            [json!(["backup", {"kind": "server", "slot": 2}, 0])]
+        );
+
+        for (change, code) in [
+            (json!({"groups": []}), "policy_reference_missing"),
+            (json!({"policyVersion": 2}), "policy_runtime_unsupported"),
+            (json!({"servers": []}), "policy_invalid"),
+        ] {
+            let mut request = request.clone();
+            for (key, value) in change.as_object().unwrap() {
+                request[key] = value.clone();
+            }
+            assert_eq!(ffi_call("policyPlan", request).1["code"], code, "{change}");
+        }
+    }
+
     fn node(
         sub: &str,
         id: &str,

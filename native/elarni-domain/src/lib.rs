@@ -15,6 +15,7 @@ mod per_app;
 pub mod policy;
 pub mod policy_budget;
 pub mod policy_manifest;
+mod policy_plan;
 pub mod policy_references;
 pub mod profile;
 pub mod recovery;

@@ -605,109 +605,120 @@ void main() {
       );
     });
 
-    test('resolveRoutingPolicy fails closed on missing managed lists but allows validated empty lists', () {
-      final profile = <String, Object?>{
-        'Name': 'ManagedPolicy',
-        'GlobalProxy': 'true',
-        'RouteOrder': 'block-proxy-direct',
-        'ManagedSources': [
-          {
-            'id': 'm1',
-            'url': 'https://lists.example/corp.txt',
-            'destination': 'block',
-            'matchMode': 'domain',
-          },
-        ],
+    group('a tunnel under policies', () {
+      const dns = {
+        'RemoteDNSType': 'DoU', 'RemoteDNSIP': '1.1.1.1',
+        'DomesticDNSType': 'DoU', 'DomesticDNSIP': '1.1.1.1',
       };
-      final policy = RoutingPolicy.fromMap({
-        'version': 1,
-        'rules': [
-          {'kind': 'builtin', 'action': 'block'},
-          {
-            'kind': 'managed',
-            'sourceId': 'm1',
-            'target': {
-              'kind': 'server',
-              'server': {'subscriptionId': 's2', 'nodeId': 'n2'},
-            },
+      CatalogMap to(String node) => {
+        'kind': 'server',
+        'server': {'subscriptionId': 's-$node', 'nodeId': node},
+      };
+      CatalogMap custom(String id, CatalogMap target) => {
+        'kind': 'custom', 'id': id, 'domains': ['full:$id.example'], 'ips': const <String>[], 'target': target,
+      };
+      CatalogMap route(String id, List<CatalogMap>? rules, {CatalogMap profile = const {}, CatalogMap lists = const {}}) => {
+        'id': id, 'name': id, 'enabled': true, 'lists': lists,
+        'profile': {...dns, ...profile},
+        'routeModel': liveDomain('mergeManagedRouting', {'profile': {...dns, ...profile}, 'lists': lists})['routeModel'],
+        if (rules != null)
+          'policy': {
+            'version': 1,
+            'rules': [...rules, for (final action in ['block', 'proxy', 'direct']) {'kind': 'builtin', 'action': action}],
           },
-          {'kind': 'builtin', 'action': 'proxy'},
-          {'kind': 'builtin', 'action': 'direct'},
-        ],
-      });
-      final n2 = _vlessNode('n2');
-      final servers = [
+      };
+      DesktopCatalog catalogOf(List<CatalogMap> routes, Map<String, String> assigned, {List<String> hidden = const []}) => DesktopCatalog(
         {
-          'server': {'subscriptionId': 's2', 'nodeId': 'n2'},
-          'hidden': false,
-          'eligibility': 'eligible',
+          ...DesktopCatalog.empty(),
+          'version': 2, 'revision': 7, 'policyGroups': const <Object?>[], 'policyBindings': const <Object?>[],
+          'selectedNodeId': 'a',
+          'subscriptions': [
+            for (final id in ['a', 'b', 'c', 'd'])
+              {
+                'id': 's-$id', 'name': id,
+                hidden.contains(id) ? 'hiddenNodes' : 'nodes': [_vlessNode(id, host: '$id.example')],
+              },
+          ],
+          'profiles': routes,
+          'assignments': {for (final MapEntry(:key, :value) in assigned.entries) 's-$key': value},
         },
+        (_, _) async => {},
+        liveDomain,
+      );
+      // What the compiler is asked, by the server and [backups]; its own answer must be a config.
+      CatalogMap asked(DesktopCatalog catalog, {List<String> backups = const []}) {
+        late CatalogMap request;
+        final reply = DesktopProxy.compileProfileForTest((op, payload) {
+          if (op == 'compileProfile') request = copyCatalog(payload);
+          return liveDomain(op, payload);
+        }, catalog, catalog.node('a'), backups: backups);
+        expect(reply['configUtf8'], isNotEmpty);
+        return {...request, 'reply': reply};
+      }
+
+      List<Object?> rules(Object? model) => [
+        for (final rule in catalogList(catalogMap(model)['rules'])) [rule['id'], rule['target']],
       ];
-      final serverConfigs = {
-        const ServerRef(subscriptionId: 's2', nodeId: 'n2'): catalogMap(
-          n2['config'],
-        ),
-      };
-      CatalogMap overviewDomain(String op, CatalogMap payload) => switch (op) {
-        'routingOverview' => {
-          'policyVersion': 1,
-          'schemaVersion': 1,
-          'warnings': const <Object?>[],
-          'overlaps': const <Object?>[],
-          'assets': const <String, Object?>{},
-        },
-        _ => const {},
-      };
 
-      // Missing managed list (absent key) MUST fail closed with policy_assets_missing.
-      expect(
-        () => RoutingPolicyBridge.resolveRoutingPolicy(
-          overviewDomain,
-          profile: profile,
-          baseRouteModel: const {'rules': <Object?>[], 'fallbackAction': 'proxy'},
-          policy: policy,
-          revision: 1,
-          groups: const [],
-          servers: servers,
-          serverConfigs: serverConfigs,
-          serverIpPreferences: const {},
-          managedLists: const {},
-        ),
-        throwsPolicyCode('policy_assets_missing'),
-      );
+      test('is not started without a list its rules need, but is with an empty one', () {
+        DesktopCatalog listed(CatalogMap lists) => catalogOf([
+          route('r', [{'kind': 'managed', 'sourceId': 'm1', 'target': to('b')}], lists: lists, profile: {
+            'ManagedSources': [
+              {'id': 'm1', 'url': 'https://lists.example/corp.txt', 'destination': 'block', 'matchMode': 'subdomains'},
+            ],
+          }),
+        ], {'a': 'r'});
+        expect(() => asked(listed(const {})), throwsPolicyCode('policy_assets_missing'));
+        expect(rules(asked(listed(const {'m1': <Object?>[]}))['routesV2']), isEmpty);
+        final request = asked(listed(const {'m1': ['domain:corp.example']}));
+        expect(rules(request['routesV2']), [
+          ['managed:m1', {'kind': 'server', 'slot': 0}],
+        ]);
+        final servers = catalogList(catalogMap(catalogMap(request['runtime'])['policyRouting'])['servers']);
+        expect(servers.single['server'], _vlessNode('b', host: 'b.example')['config']);
+        expect(catalogMap(request['reply'])['policyServerSlots'], [to('b')['server']]);
+        // A hidden server is none.
+        expect(
+          () => asked(catalogOf([route('r', [custom('x', to('b'))])], {'a': 'r'}, hidden: ['b'])),
+          throwsPolicyCode('policy_reference_missing'),
+        );
+      });
 
-      // Validated empty list (present key with []) succeeds and emits no rule.
-      final emptyResolved = RoutingPolicyBridge.resolveRoutingPolicy(
-        overviewDomain,
-        profile: profile,
-        baseRouteModel: const {'rules': <Object?>[], 'fallbackAction': 'proxy'},
-        policy: policy,
-        revision: 1,
-        groups: const [],
-        servers: servers,
-        serverConfigs: serverConfigs,
-        serverIpPreferences: const {},
-        managedLists: const {'m1': <Object?>[]},
-      );
-      expect(catalogList(catalogMap(emptyResolved['routesV2'])['rules']), isEmpty);
+      test('gives its core the rules of its backups\' policies', () {
+        final own = route('own', [custom('mine', to('c'))]), other = route('other', [custom('its', to('d'))]);
+        final plain = route('plain', null, profile: {'DirectSites': ['full:direct.example']});
+        final request = asked(catalogOf([own, other, plain], {'a': 'own', 'b': 'own', 'c': 'other', 'd': 'plain'}), backups: ['b', 'c', 'd']);
+        expect(rules(request['routesV2']), [
+          ['mine', {'kind': 'server', 'slot': 0}],
+        ]);
+        final candidates = catalogList(catalogMap(request['runtime'])['failoverCandidates']);
+        expect(candidates[0]['sameRoutes'], isTrue);
+        expect(rules(candidates[1]['routesV2']), [
+          ['its', {'kind': 'server', 'slot': 1}],
+        ]);
+        expect(candidates[2]['routes'], plain['routeModel']);
 
-      // Validated non-empty list resolves the protected managed rule onto slot 0.
-      final readyResolved = RoutingPolicyBridge.resolveRoutingPolicy(
-        overviewDomain,
-        profile: profile,
-        baseRouteModel: const {'rules': <Object?>[], 'fallbackAction': 'proxy'},
-        policy: policy,
-        revision: 1,
-        groups: const [],
-        servers: servers,
-        serverConfigs: serverConfigs,
-        serverIpPreferences: const {},
-        managedLists: const {'m1': ['domain:corp.example']},
-      );
-      final rules = catalogList(catalogMap(readyResolved['routesV2'])['rules']);
-      expect(rules, hasLength(1));
-      expect(rules.single['id'], 'managed:m1');
-      expect(rules.single['target'], {'kind': 'server', 'slot': 0});
+        // The server's own profile has no policy, or there is none: the backup's still holds.
+        for (final assigned in [{'a': 'plain', 'c': 'other'}, {'c': 'other'}]) {
+          final request = asked(catalogOf([other, plain], assigned), backups: ['c']);
+          expect(rules(request['routesV2']), assigned.length == 1 ? isEmpty : [['builtin:direct', {'kind': 'direct'}]]);
+          expect(rules(catalogList(catalogMap(request['runtime'])['failoverCandidates']).single['routesV2']), [
+            ['its', {'kind': 'server', 'slot': 0}],
+          ]);
+        }
+
+        // One whose own start would be refused for a missing list is no backup of the core.
+        final unready = catalogOf([
+          own,
+          route('other', [{'kind': 'managed', 'sourceId': 'm1', 'target': to('d')}], profile: {
+            'ManagedSources': [
+              {'id': 'm1', 'url': 'https://lists.example/corp.txt', 'destination': 'block', 'matchMode': 'subdomains'},
+            ],
+          }),
+        ], {'a': 'own', 'b': 'own', 'c': 'other'});
+        final config = {'enabled': true, 'policy': 'orderedFallback', 'nodeIDs': ['a', 'b', 'c', 'd']};
+        expect(DesktopAutomation.coreBackups(config, unready), ['b', 'd']);
+      });
     });
 
     test('sanitizeHappProfileMap and exportRoutingProfile strip nulls and managed list revisions', () {
@@ -798,7 +809,10 @@ void main() {
             'id': 'p1',
             'name': 'P1',
             'enabled': true,
-            'profile': {'Name': 'P1', 'GlobalProxy': 'true', 'RouteOrder': 'block-proxy-direct'},
+            'profile': {
+              'Name': 'P1', 'RemoteDNSType': 'DoU', 'RemoteDNSIP': '1.1.1.1',
+              'DomesticDNSType': 'DoU', 'DomesticDNSIP': '1.1.1.1',
+            },
             'routeModel': {'rules': const <Object?>[], 'fallbackAction': 'proxy'},
             if (withPolicy)
               'policy': {
@@ -829,17 +843,8 @@ void main() {
         CatalogMap payload, {
         Object? compilePolicyVersion,
       }) {
-        if (op == 'settingsPlan' || op == 'policyNodeFacts') {
+        if (op == 'settingsPlan' || op == 'policyNodeFacts' || op == 'policyPlan') {
           return liveDomain(op, payload);
-        }
-        if (op == 'routingOverview') {
-          return {
-            'policyVersion': 1,
-            'schemaVersion': 1,
-            'warnings': const <Object?>[],
-            'overlaps': const <Object?>[],
-            'assets': const <String, Object?>{},
-          };
         }
         if (op == 'compileProfile') {
           return {

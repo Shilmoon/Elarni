@@ -1083,30 +1083,20 @@ class Catalog(
         val request = obj("socksPort" to setting.getInt("socksPort"), "packetBackend" to if (vpn) "xrayTun" else "nativeTun2Proxy", "tunMtu" to ElarniVpnService.MTU, "runtime" to runtime)
         var slotMap: PolicyRouting.PolicySlotMap? = null
         if (policyActive) {
-            val interner = PolicyRouting.PolicySlotInterner(this, revisionOverride ?: revision)
-            if (route != null) {
-                val resolved = PolicyRouting.resolveRoutingPolicy(this, route, interner)
-                if (requireManagedLists && PolicyRouting.isPolicyActive(route) && resolved.missingManagedSources.isNotEmpty()) {
-                    throw AppFailure(PolicyRouting.ERR_ASSETS_MISSING)
-                }
-                request.put("routesV2", resolved.routeModelV2)
-            } else {
-                // Rust requires `routesV2` whenever `runtime.policyRouting` is present (e.g. legacy/unassigned primary
-                // paired with a policy-enabled backup candidate).
-                request.put("routesV2", obj("version" to PolicyRouting.ROUTE_MODEL_V2_VERSION, "rules" to JSONArray()))
-            }
+            // The server's own profile, then the backups' others that have a policy, each once.
+            val planned = listOf(route) + backups.mapNotNull { runs[it]?.second }
+                .filter { PolicyRouting.isPolicyActive(it) && it.string("id") != route?.string("id") }.distinctBy { it.string("id") }
+            if (requireManagedLists && planned.any(PolicyRouting::listsMissing)) throw AppFailure(PolicyRouting.ERR_ASSETS_MISSING)
+            val rules = PolicyRouting.policyPlan(this, planned)
+            val routesV2 = planned.map { it?.string("id") }.zip(rules.objects("routes").map { it.getJSONObject("routesV2") }).toMap()
+            request.put("routesV2", routesV2.getValue(route?.string("id")))
             if (backups.isNotEmpty()) {
-                val candidates = Automation.coreCandidates(sources, routes, assignments, setting, node.getString("id"), backups, policyMode = true,
-                    resolvePolicyRoute = { candidateIndex, backupRoute ->
-                        val resolved = PolicyRouting.resolveRoutingPolicy(this, backupRoute, interner, backupCandidateIndex = candidateIndex)
-                        if (requireManagedLists && resolved.missingManagedSources.isNotEmpty()) throw AppFailure(PolicyRouting.ERR_ASSETS_MISSING)
-                        resolved.routeModelV2
-                    },
-                    policyGroups = policyGroups)
-                runtime.put("failoverCandidates", JSONArray(candidates))
+                runtime.put("failoverCandidates", JSONArray(Automation.coreCandidates(sources, routes, assignments, setting, node.getString("id"), backups,
+                    routesV2 = routesV2, policyGroups = policyGroups)))
             }
-            val (policyRouting, builtSlots, _) = interner.buildPolicyRouting()
-            slotMap = builtSlots
+            val backupRoutes = backups.indices.associateWith { index -> planned.indexOfFirst { it?.string("id") == runs[backups[index]]?.second?.string("id") } }
+            val (policyRouting, slots) = PolicyRouting.policyRouting(this, rules, revisionOverride ?: revision, backupRoutes.filterValues { it > 0 })
+            slotMap = slots
             runtime.put("policyRouting", policyRouting)
             request.put("policyVersion", PolicyRouting.ROUTING_POLICY_VERSION)
             request.put("policyGroupImportVersion", PolicyRouting.negotiatedGroupImportCapability(effectiveReleaseCheckpoint))
@@ -1151,7 +1141,8 @@ class Catalog(
         // A profile is written out once, whichever of the servers run under it.
         val sizes = java.util.IdentityHashMap<Any, Long>()
         fun size(value: Any?) = if (value == null) 0L else sizes.getOrPut(value) { value.toString().length.toLong() }
-        return Automation.coreBackups(config, selected, runs::containsKey, { id -> runs.getValue(id).let { (node, route) -> size(node.opt("config")) + size(route?.opt("routeModel")) } })
+        // One whose policy lacks a list is passed over: its own start would be refused.
+        return Automation.coreBackups(config, selected, { id -> id in runs && !PolicyRouting.listsMissing(runs[id]?.second) }, { id -> runs.getValue(id).let { (node, route) -> size(node.opt("config")) + size(route?.opt("routeModel")) } })
     }
     /** Whether a tunnel whose core changes between the servers [running] starts again under this catalog
      *  ([Automation.coreServersChanged]); [revised] says which of them the change gave another config. */

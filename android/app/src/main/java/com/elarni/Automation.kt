@@ -645,7 +645,8 @@ class Automation(
          *  "sameGeofiles" says that the backup's own tunnel reads the same lists there. Those are the lists of its own profile
          *  when both take them from the same links, its own preparation found the ones it needs, and each list its rules name
          *  is in both profiles' files or in neither: the held files keep its lists ([assetSelectors]), with an empty one for a
-         *  list the link's file lacked, where a rule matches nothing and a negated one everything. */
+         *  list the link's file lacked, where a rule matches nothing and a negated one everything. [routesV2]: the rules of the
+         *  tunnel's own profile and of the ones with a policy, by profile, when any has one. */
         fun coreCandidates(
             sources: List<JSONObject>,
             routes: List<JSONObject>,
@@ -654,26 +655,18 @@ class Automation(
             selected: String,
             backups: List<String>,
             domain: (JSONObject) -> JSONObject = { Native.domain("geodataRequirements", it) },
-            policyMode: Boolean = false,
-            resolvePolicyRoute: ((Int, JSONObject) -> JSONObject)? = null,
+            routesV2: Map<String?, JSONObject>? = null,
             policyGroups: List<JSONObject> = emptyList(),
         ): List<JSONObject> {
             val ownRouteId = coreRunnable(sources, routes, assignments)[selected]?.second?.string("id")
-            return coreMembers(sources, routes, assignments, settings, selected, backups, policyGroups = policyGroups, domain = domain).mapIndexed { candidateIndex, (node, route, preference, same) ->
+            return coreMembers(sources, routes, assignments, settings, selected, backups, policyGroups = policyGroups, domain = domain).map { (node, route, preference, same) ->
                 obj("server" to node.opt("config"), "sameGeofiles" to same).apply {
-                    if (policyMode) {
-                        val routeId = route?.string("id")
-                        when {
-                            routeId == ownRouteId -> put("sameRoutes", true)
-                            route != null && PolicyRouting.isPolicyActive(route) -> {
-                                val resolved = resolvePolicyRoute?.invoke(candidateIndex, route)
-                                    ?: throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
-                                put("routesV2", resolved)
-                            }
-                            route != null -> PolicyRouting.stripNullFields(route.opt("routeModel"))?.let { put("routes", it) }
-                        }
-                    } else {
-                        route?.let { put("routes", it.opt("routeModel")) }
+                    val routeId = route?.string("id")
+                    when {
+                        routesV2 == null -> route?.let { put("routes", it.opt("routeModel")) }
+                        routeId == ownRouteId -> put("sameRoutes", true)
+                        routeId in routesV2 -> put("routesV2", routesV2[routeId])
+                        else -> PolicyRouting.stripNullFields(route?.opt("routeModel"))?.let { put("routes", it) }
                     }
                     preference?.let { put("preferredIp", it) }
                 }

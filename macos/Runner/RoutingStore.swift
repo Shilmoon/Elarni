@@ -650,6 +650,16 @@ final class RoutingStore {
     enabledProfile(subscriptionID)?.policy
   }
 
+  /// A subscription's rules as `policyPlan` takes them: its enabled profile, the lists downloaded for it and its policy.
+  func planRoute(subscriptionID: String) throws -> [String: Any] {
+    guard let record = enabledProfile(subscriptionID) else { return [:] }
+    var route: [String: Any] = ["profile": try JSONSerialization.jsonObject(with: record.workingProfile)]
+    route["lists"] = Dictionary((record.managedSources ?? []).filter { $0.lastSuccessfulFetch != nil }
+      .map { ($0.source.id, $0.domains) }) { first, _ in first }
+    if let policy = record.policy { route["policy"] = try RoutingDomainDecoder.encodeJSONObject(policy) }
+    return route
+  }
+
   func profileWorkingJSON(id: String) throws -> String {
     guard let record = catalog.profiles.first(where: { $0.id == id }) else {
       throw RoutingStoreError.notFound
@@ -3230,16 +3240,20 @@ enum RoutingDomainDecoder {
   }
 
   /// Calls a versioned Rust FFI policy operation and enforces the required response version marker
-  /// so an older binary ignoring new fields never counts as success (Plan §3.5).
+  /// so an older binary ignoring new fields never counts as success (Plan §3.5). `unnamed`: thrown for a refusal
+  /// without a code, which is not the policy's fault.
   static func requestPolicy(
     _ operation: String,
     payload: [String: Any],
     expectedVersionKey: String = "policyVersion",
-    expectedVersion: Int = 1
+    expectedVersion: Int = 1,
+    unnamed: Error? = nil
   ) throws -> [String: Any] {
     let reply = try requestStatus(operation, payload: payload)
     guard reply.status == ELARNI_STATUS_OK, let response = reply.response else {
-      let code = reply.response?["code"] as? String ?? "policy_invalid"
+      let named = reply.response?["code"] as? String
+      if named == nil, let unnamed { throw unnamed }
+      let code = named ?? "policy_invalid"
       // As the core's own check of a backup (SubscriptionFeedFetcher).
       if code == "invalid_backup" { throw SubscriptionError.invalidFeed }
       throw RoutingStoreError.policy(PolicyDomainError(

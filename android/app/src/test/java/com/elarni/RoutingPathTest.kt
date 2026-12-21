@@ -804,7 +804,6 @@ class RoutingPathTest {
         val cat = policyCatalogFixture()
         val slotMap = PolicyRouting.PolicySlotMap(
             revision = 42L,
-            serverSlots = listOf("sub-corp-99" to "node-media-11", "sub-corp-99" to "node-media-22"),
             groupIds = listOf("grp-media-88"),
             groupMemberIds = listOf(listOf("mem-us-1", "mem-nl-2")),
             groupMemberServers = listOf(listOf("sub-corp-99" to "node-media-11", "sub-corp-99" to "node-media-22")),
@@ -1148,7 +1147,6 @@ class RoutingPathTest {
         // directSourcesLiveState must report "unknown" rather than claiming replacement server is active!
         val slotMap43 = PolicyRouting.PolicySlotMap(
             revision = 43L,
-            serverSlots = listOf("sub-corp-99" to "node-office-99", "sub-corp-99" to "node-media-22"),
             groupIds = listOf("grp-media-88"),
             groupMemberIds = listOf(listOf("mem-us-1", "mem-nl-2")),
             groupMemberServers = listOf(listOf("sub-corp-99" to "node-office-99", "sub-corp-99" to "node-media-22")),
@@ -1325,7 +1323,6 @@ class RoutingPathTest {
         )
         val slotMap = PolicyRouting.PolicySlotMap(
             revision = 42L,
-            serverSlots = listOf("sub-1" to "n1", "sub-1" to "n2"),
             groupIds = listOf("grp-media-88"),
             groupMemberIds = listOf(listOf("mem-us-1", "mem-nl-2")),
             groupMemberServers = listOf(listOf("sub-1" to "n1", "sub-1" to "n2")),

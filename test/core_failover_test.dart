@@ -1029,7 +1029,10 @@ void main() {
             'id': 'route1',
             'name': 'Policy Route',
             'enabled': true,
-            'profile': {'Name': 'Policy Route', 'RouteOrder': 'block-direct-proxy'},
+            'profile': {
+              'Name': 'Policy Route', 'RouteOrder': 'block-direct-proxy',
+              'RemoteDNSType': 'DoU', 'RemoteDNSIP': '1.1.1.1', 'DomesticDNSType': 'DoU', 'DomesticDNSIP': '1.1.1.1',
+            },
             'original': {'Name': 'Policy Route', 'RouteOrder': 'block-direct-proxy'},
             'source': 'local',
             'edited': false,
@@ -1375,6 +1378,7 @@ void main() {
         case 'recoveryDecision':
         case 'recoveryLifecycle':
         case 'policyNodeFacts':
+        case 'policyPlan':
           return liveDomain(op, payload);
         case 'validateRoutingPolicy':
         case 'routingOverview':

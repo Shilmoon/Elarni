@@ -935,6 +935,13 @@ fn reply(operation: &str, payload: Value, raw: &[u8]) -> Result<ExecuteBody, Ref
                 "nodes": nodes.iter().map(facts).collect::<Vec<_>>(),
             })
         }
+        "policyPlan" => {
+            let refused = "invalid policy plan payload";
+            let mut payload = policy_payload(raw, refused, "plan")?;
+            payload.remove("policyVersion");
+            let request = decode(Value::Object(payload), policy_invalid(refused).1)?;
+            json!(crate::policy_plan::policy_plan(request).map_err(policy_refused)?)
+        }
         "exportRoutingProfile" => {
             use crate::routing_export::ExportRoutingError;
             let request = strict(raw, policy_invalid("invalid routing export payload"))?;

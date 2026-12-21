@@ -430,7 +430,7 @@ impl PolicyGroup {
         self.validate(mode)?;
         self.members
             .iter()
-            .try_for_each(|m| validate_server_in_catalog(&m.server, &catalog.nodes))
+            .try_for_each(|m| validate_server_in_catalog(&m.server, catalog.nodes.as_ref()))
     }
 }
 
@@ -533,7 +533,7 @@ impl PolicyTarget {
     ) -> Result<(), PolicyError> {
         self.validate(mode)?;
         match self {
-            Self::Server { server } => validate_server_in_catalog(server, &catalog.nodes),
+            Self::Server { server } => validate_server_in_catalog(server, catalog.nodes.as_ref()),
             Self::Group { group_id } => catalog
                 .groups
                 .contains_key(group_id)
@@ -557,7 +557,9 @@ pub enum PolicyRule {
     },
     Custom {
         id: String,
+        #[serde(default)]
         domains: Vec<String>,
+        #[serde(default)]
         ips: Vec<String>,
         target: PolicyTarget,
     },
@@ -956,7 +958,8 @@ impl ManagedSourcesContext {
 /// Validated catalog snapshot of visible/eligible nodes and shared policy groups.
 #[derive(Clone, Default)]
 pub struct PolicyCatalogContext {
-    pub nodes: BTreeMap<ServerRef, CatalogNode>,
+    /// None when the app looks the servers up itself.
+    pub nodes: Option<BTreeMap<ServerRef, CatalogNode>>,
     pub groups: BTreeMap<String, PolicyGroup>,
 }
 
@@ -965,7 +968,7 @@ impl fmt::Debug for PolicyCatalogContext {
         write!(
             f,
             "PolicyCatalogContext(nodes={}, groups={})",
-            self.nodes.len(),
+            self.nodes.as_ref().map_or(0, BTreeMap::len),
             self.groups.len()
         )
     }
@@ -984,12 +987,17 @@ impl PolicyCatalogContext {
                 return Err(PolicyError::InvalidField("nodes"));
             }
         }
-        validate_policy_groups(&groups, mode, Some(&node_map))?;
+        Self::new(Some(node_map), groups, mode)
+    }
+
+    pub(crate) fn new(
+        nodes: Option<BTreeMap<ServerRef, CatalogNode>>,
+        groups: Vec<PolicyGroup>,
+        mode: ValidationMode,
+    ) -> Result<Self, PolicyError> {
+        validate_policy_groups(&groups, mode, nodes.as_ref())?;
         let groups = groups.into_iter().map(|g| (g.id.clone(), g)).collect();
-        Ok(Self {
-            nodes: node_map,
-            groups,
-        })
+        Ok(Self { nodes, groups })
     }
 
     pub fn validate_policy(
@@ -1028,10 +1036,8 @@ pub fn validate_policy_groups(
             total_memberships,
             MAX_POLICY_TOTAL_MEMBERSHIPS,
         )?;
-        if let Some(nodes) = nodes {
-            for member in &group.members {
-                validate_server_in_catalog(&member.server, nodes)?;
-            }
+        for member in &group.members {
+            validate_server_in_catalog(&member.server, nodes)?;
         }
     }
     Ok(())
@@ -1527,6 +1533,8 @@ fn intern_slot<K: Ord + Clone>(
 pub enum TargetSlotResolution<'a> {
     #[default]
     Deterministic,
+    /// New targets take the slots after those of another route of the same tunnel.
+    After(&'a PolicySlotMap),
     Fixed(&'a PolicySlotMap),
 }
 
@@ -1705,7 +1713,7 @@ pub fn resolve_effective_route_model_v2(
     }
     let mut slots = match options.slot_resolution {
         TargetSlotResolution::Deterministic => PolicySlotMap::new(),
-        TargetSlotResolution::Fixed(fixed) => fixed.clone(),
+        TargetSlotResolution::After(slots) | TargetSlotResolution::Fixed(slots) => slots.clone(),
     };
     let mut managed_rule_info: BTreeMap<&str, (u32, PolicyTarget)> = BTreeMap::new();
     let mut rules = Vec::with_capacity(active_policy.rules.len());
@@ -1948,15 +1956,18 @@ fn resolve_effective_target(
         }
         PolicyTarget::Server { server } => Ok(EffectiveTarget::Server {
             slot: match mode {
-                TargetSlotResolution::Deterministic => slots.intern_server(server)?,
                 TargetSlotResolution::Fixed(fixed) => fixed
                     .server_slot(server)
                     .ok_or(PolicyError::ReferenceMissing("server"))?,
+                _ => slots.intern_server(server)?,
             },
         }),
         PolicyTarget::Group { group_id } => Ok(EffectiveTarget::Group {
             slot: match mode {
-                TargetSlotResolution::Deterministic => {
+                TargetSlotResolution::Fixed(fixed) => fixed
+                    .group_slot(group_id)
+                    .ok_or(PolicyError::ReferenceMissing("groupId"))?,
+                _ => {
                     if let Some(catalog) = catalog {
                         let group = catalog
                             .groups
@@ -1968,9 +1979,6 @@ fn resolve_effective_target(
                     }
                     slots.intern_group(group_id)?
                 }
-                TargetSlotResolution::Fixed(fixed) => fixed
-                    .group_slot(group_id)
-                    .ok_or(PolicyError::ReferenceMissing("groupId"))?,
             },
         }),
     }
@@ -2055,9 +2063,12 @@ pub(crate) fn validate_catalog_node_eligibility(node: &CatalogNode) -> Result<()
 
 fn validate_server_in_catalog(
     server: &ServerRef,
-    nodes: &BTreeMap<ServerRef, CatalogNode>,
+    nodes: Option<&BTreeMap<ServerRef, CatalogNode>>,
 ) -> Result<(), PolicyError> {
     server.validate()?;
+    let Some(nodes) = nodes else {
+        return Ok(());
+    };
     let node = nodes
         .get(server)
         .ok_or(PolicyError::ReferenceMissing("server"))?;

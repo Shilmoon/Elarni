@@ -24,8 +24,8 @@ use crate::geodata::{
     next_address, width,
 };
 use crate::model::{
-    EffectiveRouteOrigin, EffectiveRuleV2, EffectiveTarget, ROUTE_MODEL_V2_VERSION, RouteAction,
-    RouteDomainStrategy, RouteModel, RouteModelV2,
+    EffectiveRouteOrigin, EffectiveRuleV2, EffectiveTarget, RouteAction, RouteDomainStrategy,
+    RouteModel, RouteModelV2,
 };
 use crate::policy::{
     CatalogNode, MAX_POLICY_GROUP_MEMBERS, MAX_POLICY_GROUPS, ManagedListState,
@@ -4775,17 +4775,12 @@ impl PreparedPolicyExplain {
             (model.clone(), slots, Vec::new(), None)
         } else {
             has_explicit_routes = false;
-            let empty = RouteModelV2 {
-                version: ROUTE_MODEL_V2_VERSION,
-                rules: Vec::new(),
-                dns_servers: Vec::new(),
-                static_hosts: BTreeMap::new(),
-                fallback_action: Some(RouteAction::Proxy),
-                domain_strategy: Some(RouteDomainStrategy::IpIfNonMatch),
-                fake_dns: false,
-                dns_policy: None,
-            };
-            (empty, PolicySlotMap::new(), Vec::new(), None)
+            (
+                RouteModelV2::proxy_only(),
+                PolicySlotMap::new(),
+                Vec::new(),
+                None,
+            )
         };
 
         // Enforce compiler-identical strict DNS resolver & host syntax validation across ALL

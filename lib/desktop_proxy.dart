@@ -1244,16 +1244,14 @@ final class DesktopProxy {
       routeID == null ? null : catalog.route(routeID as String),
       catalog.settings,
       nodeIpPreference: node['ipPreference'] as String?,
-      failoverCandidates: DesktopAutomation.coreCandidates(catalog, backups),
+      backups: backups,
     );
-    final reply = _compileReply(request, built.context, node);
-    if (built.groupSlots.isEmpty && built.serverSlots.isEmpty) {
-      return reply;
-    }
     return {
-      ...reply,
-      'policyGroupSlots': built.groupSlots,
-      'policyServerSlots': [for (final s in built.serverSlots) s.toMap()],
+      ..._compileReply(request, built.context, node),
+      if (built.plan case final plan?) ...{
+        'policyGroupSlots': plan['groupIds'],
+        'policyServerSlots': plan['servers'],
+      },
     };
   }
 
@@ -1359,7 +1357,6 @@ final class DesktopProxy {
     TunnelSettings nodeSettings, {
     String? nodeIpPreference,
     String? platform,
-    List<CatalogMap> failoverCandidates = const [],
     bool checking = false,
   }) => _compileContextWithSlots(
     catalog,
@@ -1367,22 +1364,18 @@ final class DesktopProxy {
     nodeSettings,
     nodeIpPreference: nodeIpPreference,
     platform: platform,
-    failoverCandidates: failoverCandidates,
     checking: checking,
   ).context;
 
-  static ({
-    CatalogMap context,
-    List<String> groupSlots,
-    List<ServerRef> serverSlots,
-  })
-  _compileContextWithSlots(
+  // With the plan of its policies (RoutingPolicyBridge.policyPlan), if it or
+  // one of its [backups] has any.
+  static ({CatalogMap context, CatalogMap? plan}) _compileContextWithSlots(
     DesktopCatalog catalog,
     CatalogMap? routing,
     TunnelSettings nodeSettings, {
     String? nodeIpPreference,
     String? platform,
-    List<CatalogMap> failoverCandidates = const [],
+    List<String> backups = const [],
     bool checking = false,
   }) {
     final settings = nodeSettings.listeners;
@@ -1392,69 +1385,38 @@ final class DesktopProxy {
       'settings': settings.portableMap(),
       if (nodeIpPreference != null) 'nodeIpPreference': nodeIpPreference,
     });
-    CatalogMap? resolvedPolicy;
-    if (!checking &&
-        routing?['enabled'] == true &&
-        routing?['policy'] is Map) {
-      final policy = RoutingPolicy.fromMap(catalogMap(routing!['policy']));
-      final groups = validatePolicyGroups(
-        catalog.policyGroups,
-        PolicyValidationMode.trustedRepair,
-      );
-      final serverConfigs = <ServerRef, CatalogMap>{};
-      final serverIpPreferences = <ServerRef, String?>{};
-      for (final src in catalog.sources) {
-        final subId = src['id']! as String;
-        for (final item in catalogList(src['nodes'])) {
-          final ref = ServerRef(
-            subscriptionId: subId,
-            nodeId: item['id']! as String,
+    final own = routing?['enabled'] == true ? routing : null;
+    final planned = [
+      own,
+      for (final route in DesktopAutomation.backupPolicies(catalog, backups))
+        if (route['id'] != own?['id']) route,
+    ];
+    final policies = checking || planned.length == 1 && own?['policy'] is! Map
+        ? null
+        : RoutingPolicyBridge.policyPlan(
+            catalog.domain,
+            planned,
+            catalog.policyGroups,
           );
-          serverConfigs[ref] = catalogMap(item['config']);
-          serverIpPreferences[ref] = item['ipPreference'] as String?;
-        }
+    final routesV2 = <Object?, Object?>{};
+    for (final (index, route) in catalogList(policies?['routes']).indexed) {
+      if (planned[index]?['policy'] is Map &&
+          (route['missingManagedSources']! as List).isNotEmpty) {
+        throw desktopError('policy_assets_missing');
       }
-      final lists = catalogMap(routing['lists'] ?? const {});
-      resolvedPolicy = RoutingPolicyBridge.resolveRoutingPolicy(
-        catalog.domain,
-        profile: catalogMap(routing['profile']),
-        baseRouteModel: catalogMap(routing['routeModel']),
-        policy: policy,
-        revision: catalog.revision,
-        groups: groups,
-        servers: catalog.explainServerMetadata(),
-        serverConfigs: serverConfigs,
-        serverIpPreferences: serverIpPreferences,
-        managedLists: {
-          for (final MapEntry(:key, :value) in lists.entries)
-            if (value is List) key: value,
-        },
-        mode: PolicyValidationMode.trustedRepair,
-      );
+      routesV2[planned[index]?['id']] = route['routesV2'];
     }
-    final groupSlots = resolvedPolicy == null
-        ? const <String>[]
-        : List<String>.from(resolvedPolicy['groupSlots'] as List? ?? const []);
-    final serverSlots = resolvedPolicy == null
-        ? const <ServerRef>[]
-        : [
-            for (final item in catalogList(resolvedPolicy['serverSlots']))
-              ServerRef.fromMap(item),
-          ];
     return (
       context: {
-        if (resolvedPolicy != null) ...{
+        if (policies != null ||
+            catalog.policyGroupImportVersion > policyGroupImportDisabled) ...{
           'policyVersion': routingPolicyVersion,
           'policyGroupImportVersion': catalog.policyGroupImportVersion,
-          'routesV2': resolvedPolicy['routesV2'],
-        } else ...{
-          if (catalog.policyGroupImportVersion > policyGroupImportDisabled) ...{
-            'policyVersion': routingPolicyVersion,
-            'policyGroupImportVersion': catalog.policyGroupImportVersion,
-          },
-          if (routing?['enabled'] == true && routing!['routeModel'] != null)
-            'routes': routing['routeModel'],
         },
+        if (policies != null)
+          'routesV2': routesV2[own?['id']]
+        else if (own?['routeModel'] case final model?)
+          'routes': model,
         'socksPort': settings.socksPort,
         'packetBackend': settings.xrayTunEnabled
             ? 'xrayTun'
@@ -1469,15 +1431,47 @@ final class DesktopProxy {
           'perAppMode': settings.perAppMode,
           'perAppProcesses': settings.perAppProcesses,
           'perAppTargets': catalog.perAppTargets(settings),
-          if (resolvedPolicy != null)
-            'policyRouting': resolvedPolicy['policyRouting'],
-          if (failoverCandidates.isNotEmpty)
-            'failoverCandidates': failoverCandidates,
+          if (policies != null)
+            'policyRouting': _policyRouting(catalog, policies),
+          if (backups.isNotEmpty)
+            'failoverCandidates': DesktopAutomation.coreCandidates(
+              catalog,
+              backups,
+              routesV2: routesV2,
+            ),
         },
       },
-      groupSlots: groupSlots,
-      serverSlots: serverSlots,
+      plan: policies,
     );
+  }
+
+  // The servers and groups of [plan] as the compiler takes them.
+  static CatalogMap _policyRouting(DesktopCatalog catalog, CatalogMap plan) {
+    final nodes = {
+      for (final source in catalog.sources)
+        for (final node in catalogList(source['nodes']))
+          (source['id'], node['id']): node,
+    };
+    return {
+      'version': routingPolicyVersion,
+      'revision': catalog.revision,
+      'budgetClass': 'desktop',
+      'servers': [
+        for (final (slot, server) in catalogList(plan['servers']).indexed)
+          if (nodes[(server['subscriptionId'], server['nodeId'])]
+              case final node?)
+            {
+              'slot': slot,
+              'server': node['config'],
+              if (node['ipPreference'] case final String preference
+                  when preference != 'inherit')
+                'preferredIp': preference,
+            }
+          else
+            throw desktopError('policy_reference_missing'),
+      ],
+      'groups': plan['groups'],
+    };
   }
 
   static CatalogMap _runtimeAssets(DesktopCatalog catalog, {String? nodeId}) {

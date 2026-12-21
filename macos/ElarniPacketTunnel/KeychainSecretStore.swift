@@ -2,15 +2,6 @@ import Foundation
 import LocalAuthentication
 import Security
 
-struct SecretValue {
-  private(set) var bytes: Data
-
-  mutating func clear() {
-    bytes.resetBytes(in: 0..<bytes.count)
-    bytes.removeAll(keepingCapacity: false)
-  }
-}
-
 protocol KeychainSecretStore: Sendable {
   func resolve(
     secretRef: String,

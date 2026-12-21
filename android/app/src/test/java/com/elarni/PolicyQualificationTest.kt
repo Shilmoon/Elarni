@@ -41,7 +41,7 @@ class PolicyQualificationTest {
         )),
         "profiles" to JSONArray(listOf(
             obj("id" to "r1", "name" to "Route 1", "enabled" to true, "edited" to false,
-                "profile" to obj("Name" to "Route 1", "RouteOrder" to "block-proxy-direct", "ManagedSources" to JSONArray()),
+                "profile" to storedProfile("Name" to "Route 1", "RouteOrder" to "block-proxy-direct", "ManagedSources" to JSONArray()),
                 "original" to obj("Name" to "Route 1", "RouteOrder" to "block-proxy-direct", "ManagedSources" to JSONArray()),
                 "lists" to JSONObject(), "routeModel" to obj("rules" to JSONArray())),
         )),
@@ -325,7 +325,6 @@ class PolicyQualificationTest {
         val grpController = Engine.PolicySessionController(bridge = grpBridge, runtimeLock = Any(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
         val slotMap = PolicyRouting.PolicySlotMap(
             revision = 1L,
-            serverSlots = listOf("s1" to "n1", "s1" to "n2"),
             groupIds = listOf("g1"),
             groupMemberIds = listOf(listOf("mA", "mB")),
             groupMemberServers = listOf(listOf("s1" to "n1", "s1" to "n2")),

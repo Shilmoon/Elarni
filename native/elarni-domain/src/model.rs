@@ -1044,6 +1044,20 @@ impl fmt::Debug for RouteModelV2 {
 }
 
 impl RouteModelV2 {
+    /// The routes of a server without a routing profile.
+    pub(crate) fn proxy_only() -> Self {
+        Self {
+            version: ROUTE_MODEL_V2_VERSION,
+            rules: Vec::new(),
+            dns_servers: Vec::new(),
+            static_hosts: BTreeMap::new(),
+            fallback_action: Some(RouteAction::Proxy),
+            domain_strategy: Some(RouteDomainStrategy::IpIfNonMatch),
+            fake_dns: false,
+            dns_policy: None,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), PolicyError> {
         if self.version != ROUTE_MODEL_V2_VERSION {
             return Err(PolicyError::UnsupportedVersion {

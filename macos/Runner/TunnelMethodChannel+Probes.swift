@@ -362,9 +362,9 @@ extension TunnelMethodChannel {
 
   /// The request the window's previews compile a server with under the saved settings; directSourcesRequest adds
   /// what only the extension passes.
-  func tunnelCompilePayload(outbound: [String: Any], routes: [String: Any]?, preference: String?,
-                            store: SubscriptionStore) throws -> (operation: String, payload: [String: Any], settings: AppTunnelSettings) {
-    let settings = settingsStore.current.applyingIPPreference(preference)
+  func tunnelCompilePayload(outbound: [String: Any], routes: [String: Any]?, preference: String?, store: SubscriptionStore,
+                            settings base: AppTunnelSettings? = nil) throws -> (operation: String, payload: [String: Any], settings: AppTunnelSettings) {
+    let settings = (base ?? settingsStore.current).applyingIPPreference(preference)
     var runtime = settings.compilerRuntime
     if settings.inboundAuthEnabled, let ref = settings.inboundCredentialRef {
       runtime["inboundAuth"] = try store.inboundCredentials(ref: ref)
@@ -412,49 +412,18 @@ extension TunnelMethodChannel {
       reserve: core.reserve,
       settings: baseSettings
     ) : nil
-    let primaryHasPolicy = store.routing.assignedProfilePolicy(subscriptionID: subscription) != nil
-    let failoverServers = failover?["servers"] as? [String] ?? []
-    let failoverHasPolicy = failoverServers.contains { backupRef in
-      guard let bid = try? store.nodeID(secretRef: backupRef),
-            let bsub = try? store.subscriptionID(nodeID: bid) else { return false }
-      return store.routing.assignedProfilePolicy(subscriptionID: bsub) != nil
-    }
+    payload["runtime"] = runtime
     payload["policyVersion"] = 1
     payload["strictKillSwitch"] = baseSettings.includeAllNetworks
     payload["systemDnsUnavailable"] = baseSettings.includeAllNetworks
-    if primaryHasPolicy || failoverHasPolicy {
-      let built = try buildPolicyV2CompileInputs(
-        nodeID: nodeID,
-        sourceSubscriptionID: subscription,
-        secretRef: secretRef,
-        failover: failover,
-        store: store,
-        writeRevisionFiles: false
-      )
-      payload.removeValue(forKey: "routes")
-      payload["routesV2"] = built.primaryV2Object
-      runtime["policyRouting"] = [
-        "version": 1,
-        "revision": store.coordinatedRevision,
-        "budgetClass": "desktop",
-        "servers": built.runtimeServers,
-        "groups": built.runtimeGroups,
-      ]
-      if !built.failoverCandidates.isEmpty {
-        runtime["failoverCandidates"] = built.failoverCandidates
+    if let policy = try policyPlan(nodeID: nodeID, failover: failover, store: store) {
+      payload = policy.request(payload)
+      if !policy.backups.isEmpty, var runtime = payload["runtime"] as? [String: Any] {
+        runtime["failoverCandidates"] = policy.backups.map(\.candidate)
+        payload["runtime"] = runtime
       }
-      if let snap = lastLivePolicySnapshot,
-         !policyRepairStatus.runningSnapshotDiverged,
-         snap.groups.count == built.runtimeGroups.count,
-         snap.groups.enumerated().allSatisfy({ idx, group in
-           let planned = built.runtimeGroups[idx]
-           return (planned["strategy"] as? String) == group.strategy
-             && (planned["members"] as? [UInt32])?.count == group.members.count
-         }) {
-        payload["liveState"] = ["groups": snap.directSourcesLiveStateGroups()]
-      }
+      if !policyRepairStatus.runningSnapshotDiverged { payload["liveState"] = policy.liveState(lastLivePolicySnapshot) }
     }
-    payload["runtime"] = runtime
     payload["files"] = store.routing.geoFiles(subscriptionID: subscription)
     return payload
   }

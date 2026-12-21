@@ -592,7 +592,7 @@ class CatalogTest {
             "subscriptions" to JSONArray(listOf(obj("id" to "sub-1", "name" to "Sub", "nodes" to JSONArray(listOf(backupNode("n1", "n1.example")))))),
             "profiles" to JSONArray(), "assignments" to JSONObject()))
         val m1 = obj("id" to "m1", "url" to "https://lists.example/a.txt", "destination" to "proxy", "matchMode" to "exact")
-        val initialProfile = obj("Name" to "Work", "RouteOrder" to "block-proxy-direct", "ManagedSources" to JSONArray(listOf(m1)))
+        val initialProfile = storedProfile("Name" to "Work", "RouteOrder" to "block-proxy-direct", "ManagedSources" to JSONArray(listOf(m1)))
         val rid = cat.importRouting(initialProfile.toString(), own = true, domain = mockDomain)!!
 
         // refreshManaged records digest, count, url, matchMode, status="ready" vs "empty".
@@ -605,14 +605,14 @@ class CatalogTest {
         assertEquals(RoutingAssets.managedListDigest(JSONArray(listOf("full:a.example"))), rev1.getString("digest"))
 
         // Target-only change (destination proxy -> direct) reuses cached list AND listRevisions!
-        val targetOnly = obj("Name" to "Work", "RouteOrder" to "block-proxy-direct",
+        val targetOnly = storedProfile("Name" to "Work", "RouteOrder" to "block-proxy-direct",
             "ManagedSources" to JSONArray(listOf(m1.copy().put("destination", "direct"))))
         cat.importRouting(targetOnly.toString(), update = rid, own = true, domain = mockDomain)
         assertEquals(listOf("full:a.example"), cat.route(rid).mapObject("lists").strings("m1"))
         assertEquals(rev1.getString("digest"), cat.route(rid).mapObject("listRevisions").getJSONObject("m1").getString("digest"))
 
         // URL change invalidates cached list and listRevisions.
-        val urlChanged = obj("Name" to "Work", "RouteOrder" to "block-proxy-direct",
+        val urlChanged = storedProfile("Name" to "Work", "RouteOrder" to "block-proxy-direct",
             "ManagedSources" to JSONArray(listOf(m1.copy().put("url", "https://lists.example/b.txt"))))
         cat.importRouting(urlChanged.toString(), update = rid, own = true, domain = mockDomain)
         assertFalse(cat.route(rid).mapObject("lists").has("m1"))

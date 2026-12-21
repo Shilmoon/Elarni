@@ -1341,8 +1341,7 @@ class AutomationTest {
             settings = obj("profilePreferredIP" to "inherit"),
             selected = "a",
             backups = listOf("b", "c"),
-            policyMode = true,
-            resolvePolicyRoute = { _, r -> obj("version" to 2, "rules" to JSONArray(), "fallbackAction" to "proxy", "domainStrategy" to "AsIs", "tagMarker" to r.getString("id")) },
+            routesV2 = listOf<String?>("r1", "r2").associateWith { obj("version" to 2, "rules" to JSONArray(), "fallbackAction" to "proxy", "domainStrategy" to "AsIs", "tagMarker" to it) },
         )
         assertEquals(2, candidates.size)
         // Backup b shares primary's route r1 -> sameRoutes: true, neither routes nor routesV2.

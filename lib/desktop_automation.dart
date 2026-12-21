@@ -400,6 +400,8 @@ final class DesktopAutomation {
     for (final id in ids.whereType<String>()) {
       final server = runnable[id];
       if (id == selected || server == null) continue;
+      // Its own start would be refused.
+      if (server.route case final route? when listsMissing(route)) continue;
       final weight =
           size(server.node['config']) +
           size(server.route?['routeModel']) +
@@ -496,6 +498,31 @@ final class DesktopAutomation {
     return result;
   }
 
+  /// Whether a managed list of the policy of [route] was never downloaded.
+  static bool listsMissing(CatalogMap route) {
+    if (route['policy'] is! Map) return false;
+    final lists = catalogMap(route['lists'] ?? const <String, Object?>{});
+    return catalogList(
+      catalogMap(route['profile'])['ManagedSources'],
+    ).any((source) => !lists.containsKey(source['id']));
+  }
+
+  /// The routing profiles with a policy that are on for [backups], each once.
+  static List<CatalogMap> backupPolicies(
+    DesktopCatalog catalog,
+    List<String> backups,
+  ) {
+    if (backups.isEmpty) return const [];
+    final runnable = _coreRunnable(catalog);
+    return [
+      ...{
+        for (final id in backups)
+          if (runnable[id]?.route case final route? when route['policy'] is Map)
+            route['id']: route,
+      }.values,
+    ];
+  }
+
   /// What the compiler is given of each of [backups], its request's
   /// "failoverCandidates": the server, and what its own start would compile
   /// it under, the routing profile that is on for it and its IP preference.
@@ -510,10 +537,14 @@ final class DesktopAutomation {
   /// held files keep its lists (DesktopProxy._assetSelectors), with an empty
   /// one for a list the link's file lacked, where a rule matches nothing and a
   /// negated one everything.
+  ///
+  /// [routesV2] are the rules of the tunnel's own profile and of the ones
+  /// with a policy, by profile, when any has one.
   static List<CatalogMap> coreCandidates(
     DesktopCatalog catalog,
-    List<String> backups,
-  ) {
+    List<String> backups, {
+    Map<Object?, Object?> routesV2 = const {},
+  }) {
     final runnable = _coreRunnable(catalog);
     final inherited = TunnelSettings.fromMap(
       catalogMap(catalog.data['settings'] ?? const <String, Object?>{}),
@@ -561,7 +592,12 @@ final class DesktopAutomation {
         ))
           {
             'server': node['config'],
-            'routes': route?['routeModel'],
+            if (routesV2.isNotEmpty && route?['id'] == own?['id'])
+              'sameRoutes': true
+            else if (routesV2[route?['id']] case final rules?)
+              'routesV2': rules
+            else
+              'routes': route?['routeModel'],
             if (node['ipPreference'] ?? inherited case final String preference
                 when preference != 'inherit')
               'preferredIp': preference,
