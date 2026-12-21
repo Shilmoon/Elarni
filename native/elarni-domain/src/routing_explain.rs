@@ -33,8 +33,8 @@ use crate::policy::{
     PolicyError, PolicyErrorCode, PolicyGroup, PolicyGroupStrategy, PolicySlotMap, PolicyTarget,
     ROUTING_POLICY_VERSION, ResolvedManagedSource, RouteModelV2Options, RoutingPolicy, ServerRef,
     TargetSlotResolution, UnavailableReason, ValidationMode, deserialize_object,
-    deserialize_unique_map, ensure_limit, resolve_effective_route_model_v2, some_non_null,
-    some_string_enum, validate_id,
+    deserialize_unique_map, ensure_limit, resolve_effective_route_model_v2, some_label,
+    some_non_null, some_string_enum, validate_id,
 };
 use crate::routing::{
     DnsType, DomainStrategy, HappRoutingProfile, ManagedDestination, RoutingError, RoutingImport,
@@ -2904,7 +2904,6 @@ pub fn routing_describe(request: &DescribeRequest) -> RuleMeaning {
 // Driven by the exact same effective RouteModelV2 sequence as compilation.
 // ---------------------------------------------------------------------------
 
-const MAX_EXPLAIN_LABEL_BYTES: usize = 256;
 const MAX_EXPLAIN_REASON_BYTES: usize = 128;
 const MAX_EXPLAIN_REVISION_BYTES: usize = 128;
 const MAX_EXPLAIN_SERVERS: usize = 16_384;
@@ -3021,9 +3020,9 @@ impl fmt::Debug for DefaultProxyMeta {
 struct RawDefaultProxyMeta {
     #[serde(default)]
     kind: DefaultProxyKind,
-    #[serde(default, deserialize_with = "some_non_null")]
+    #[serde(default, deserialize_with = "some_label")]
     label: Option<String>,
-    #[serde(default, deserialize_with = "some_non_null")]
+    #[serde(default, deserialize_with = "some_label")]
     source_label: Option<String>,
     #[serde(default = "default_true")]
     carries_udp: bool,
@@ -3068,8 +3067,9 @@ impl fmt::Debug for ExplainServerMeta {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawExplainServerMeta {
     server: ServerRef,
-    label: String,
-    #[serde(default, deserialize_with = "some_non_null")]
+    #[serde(deserialize_with = "some_label")]
+    label: Option<String>,
+    #[serde(default, deserialize_with = "some_label")]
     source_label: Option<String>,
     #[serde(default)]
     hidden: bool,
@@ -3084,7 +3084,7 @@ impl<'de> Deserialize<'de> for ExplainServerMeta {
         let raw: RawExplainServerMeta = deserialize_object(deserializer)?;
         Ok(Self {
             server: raw.server,
-            label: raw.label,
+            label: raw.label.unwrap_or_else(|| "Server".to_owned()),
             source_label: raw.source_label,
             hidden: raw.hidden,
             eligibility: raw.eligibility,
@@ -4626,25 +4626,7 @@ impl PreparedPolicyExplain {
             validate_safe_text(rev, MAX_EXPLAIN_REVISION_BYTES, false, "assetRevision")?;
         }
         let default_proxy = match default_proxy {
-            Some(meta) => {
-                if let Some(label) = &meta.label {
-                    validate_safe_text(
-                        label,
-                        MAX_EXPLAIN_LABEL_BYTES,
-                        false,
-                        "defaultProxy.label",
-                    )?;
-                }
-                if let Some(src) = &meta.source_label {
-                    validate_safe_text(
-                        src,
-                        MAX_EXPLAIN_LABEL_BYTES,
-                        false,
-                        "defaultProxy.sourceLabel",
-                    )?;
-                }
-                meta.clone()
-            }
+            Some(meta) => meta.clone(),
             None => DefaultProxyMeta {
                 kind: DefaultProxyKind::Node,
                 label: None,
@@ -4663,10 +4645,6 @@ impl PreparedPolicyExplain {
             let mut nodes = Vec::with_capacity(cat.servers.len());
             for meta in &cat.servers {
                 meta.server.validate()?;
-                validate_safe_text(&meta.label, MAX_EXPLAIN_LABEL_BYTES, false, "server.label")?;
-                if let Some(src) = &meta.source_label {
-                    validate_safe_text(src, MAX_EXPLAIN_LABEL_BYTES, false, "server.sourceLabel")?;
-                }
                 if servers_by_ref
                     .insert(meta.server.clone(), meta.clone())
                     .is_some()

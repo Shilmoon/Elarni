@@ -4747,19 +4747,6 @@ final class IOSAppModel {
 
   // MARK: - Unified v2 Rust Explain Payloads (`policyVersion: 1`, secret-free)
 
-  private static func sanitizeExplainLabel(_ text: String, fallback: String) -> String {
-    let stripped = String(text.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) })
-      .trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !stripped.isEmpty else { return fallback }
-    var out = ""
-    for ch in stripped {
-      let s = String(ch)
-      if out.utf8.count + s.utf8.count > 256 { break }
-      out += s
-    }
-    return out.isEmpty ? fallback : out
-  }
-
   /// The explain server catalog, built once per `(catalogRevision, coordinatedRevision)`.
   private func cachedExplainServersPayload() -> [[String: Any]] {
     let coordRev = store?.coordinatedRevision ?? policyCatalogRevision
@@ -4769,12 +4756,7 @@ final class IOSAppModel {
       return cached.serversPayload
     }
     explainCatalogBuildCount += 1
-    let serversPayload = ((try? store?.explainServers()) ?? []).map { server in
-      server.merging([
-        "label": Self.sanitizeExplainLabel(server["label"] as? String ?? "", fallback: "Server"),
-        "sourceLabel": Self.sanitizeExplainLabel(server["sourceLabel"] as? String ?? "", fallback: "Subscription"),
-      ]) { $1 }
-    }
+    let serversPayload = (try? store?.explainServers()) ?? []
     cachedExplainCatalog = CachedExplainCatalog(
       catalogRevision: catalogRevision,
       coordinatedRevision: coordRev,
@@ -4844,10 +4826,10 @@ final class IOSAppModel {
       "carriesUdp": selected?.protocolName.uppercased() != "HTTP",
     ]
     if let sel = selected {
-      meta["label"] = Self.sanitizeExplainLabel(sel.name, fallback: "Server")
+      meta["label"] = sel.name
     }
     if let sub = selectedSubscription {
-      meta["sourceLabel"] = Self.sanitizeExplainLabel(sub.name, fallback: "Subscription")
+      meta["sourceLabel"] = sub.name
     }
     return meta
   }

@@ -2239,6 +2239,23 @@ pub(crate) fn some_non_null<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     T::deserialize(deserializer).map(Some)
 }
 
+const MAX_LABEL_BYTES: usize = 256;
+
+/// The name of a server or a subscription as the policy carries it: a name is the provider's or the user's, so its control
+/// characters go and a long one is cut instead of refused. `None` when nothing is left.
+pub(crate) fn some_label<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let mut label = String::deserialize(deserializer)?;
+    label.retain(|c| !c.is_control());
+    let mut end = label.len().min(MAX_LABEL_BYTES);
+    while !label.is_char_boundary(end) {
+        end -= 1;
+    }
+    let label = label[..end].trim();
+    Ok((!label.is_empty()).then(|| label.to_owned()))
+}
+
 /// Forces struct deserialization to accept only a JSON object (rejecting positional arrays).
 pub(crate) fn deserialize_object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,

@@ -683,28 +683,6 @@ object PolicyRouting {
         return subId to nodeId
     }
 
-    /** Truncates a display label strictly to [maxBytes] UTF-8 bytes on a valid code-point boundary, stripping control characters. */
-    fun truncateUtf8Label(text: String, maxBytes: Int = 256): String {
-        val sb = StringBuilder()
-        var used = 0; var i = 0
-        while (i < text.length) {
-            val cp = text.codePointAt(i)
-            val charCount = Character.charCount(cp)
-            i += charCount
-            if (Character.isISOControl(cp)) continue
-            val utf8Len = when {
-                cp <= 0x7F -> 1
-                cp <= 0x7FF -> 2
-                cp <= 0xFFFF -> 3
-                else -> 4
-            }
-            if (used + utf8Len > maxBytes) break
-            sb.appendCodePoint(cp)
-            used += utf8Len
-        }
-        return sb.toString()
-    }
-
     // Go RE2 regexp syntax check matching native/elarni-domain/src/compiler.rs:go_regexp_valid.
     private val posixClasses = setOf(
         "alnum", "alpha", "ascii", "blank", "cntrl", "digit", "graph",
@@ -1683,9 +1661,7 @@ object PolicyRouting {
             val (node, _) = nodesByRef[ref] ?: return null
             val facts = nodeFacts(listOf(node), catalog.domain).single()
             return obj("server" to obj("subscriptionId" to ref.first, "nodeId" to ref.second),
-                "identityDigest" to facts.identityDigest, "stableIdentityDigest" to facts.stableIdentityDigest).apply {
-                truncateUtf8Label(node.string("name")).takeIf(String::isNotEmpty)?.let { put("label", it) }
-            }
+                "identityDigest" to facts.identityDigest, "stableIdentityDigest" to facts.stableIdentityDigest, "label" to node.string("name"))
         }
         catalog.routes.forEach { route ->
             val pid = route.getString("id")
@@ -1741,8 +1717,8 @@ object PolicyRouting {
         val nodes = JSONArray(index.entries.mapIndexed { position, (ref, stored) ->
             val (node, hidden) = stored; val fact = facts[position]
             obj("server" to obj("subscriptionId" to ref.first, "nodeId" to ref.second), "hidden" to hidden,
-                "eligibility" to fact.eligibility, "identityDigest" to fact.identityDigest, "stableIdentityDigest" to fact.stableIdentityDigest).apply {
-                truncateUtf8Label(node.string("name")).takeIf(String::isNotEmpty)?.let { put("label", it) }
+                "eligibility" to fact.eligibility, "identityDigest" to fact.identityDigest, "stableIdentityDigest" to fact.stableIdentityDigest,
+                "label" to node.string("name")).apply {
                 mergeEvidenceByServer[ref]?.takeIf { it.has("matchQuality") }?.let { put("mergeEvidence", it) }
             }
         })

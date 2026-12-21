@@ -2214,6 +2214,39 @@ mod policy_references_tests {
     }
 
     #[test]
+    fn a_long_or_odd_name_is_cut_not_refused() {
+        let digest = "a".repeat(64);
+        for (name, wanted) in [
+            ("ñ".repeat(129), Some("ñ".repeat(128))),
+            ("😀".repeat(65), Some("😀".repeat(64))),
+            (" To\u{0}ky\no ".to_owned(), Some("Tokyo".to_owned())),
+            ("\u{7} \t".to_owned(), None),
+        ] {
+            let server = json!({"subscriptionId": "s1", "nodeId": "n1"});
+            let explained: crate::routing_explain::ExplainServerMeta = serde_json::from_value(
+                json!({"server": server, "label": name, "sourceLabel": name}),
+            )
+            .unwrap();
+            assert_eq!(
+                explained.label,
+                wanted.clone().unwrap_or_else(|| "Server".to_owned())
+            );
+            assert_eq!(explained.source_label, wanted);
+            let selected: crate::routing_explain::DefaultProxyMeta =
+                serde_json::from_value(json!({"label": name, "sourceLabel": name})).unwrap();
+            assert_eq!(
+                (selected.label, selected.source_label),
+                (wanted.clone(), wanted.clone())
+            );
+            let evidence: BindingEvidence =
+                serde_json::from_value(json!({"server": server, "identityDigest": digest,
+                "stableIdentityDigest": digest, "label": name}))
+                .unwrap();
+            assert_eq!(evidence.label, wanted);
+        }
+    }
+
+    #[test]
     fn node_facts_say_what_a_connect_would_answer_and_recognize_the_server() {
         use NodeEligibility::{Ambiguous, Chained, Eligible, GroupCycle, Ineligible};
 

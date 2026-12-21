@@ -17,7 +17,7 @@ use crate::policy::{
     PolicyError, PolicyErrorCode, PolicyGroup, PolicyGroupMember, PolicyGroupStrategy, PolicyRule,
     PolicyTarget, ROUTING_POLICY_VERSION, RoutingPolicy, ServerRef, UnavailableReason,
     UniqueJsonValue, ValidationMode, deserialize_object, deserialize_unique_map, ensure_limit,
-    non_null_json_object, some_non_null, some_non_null_json_object,
+    non_null_json_object, some_label, some_non_null, some_non_null_json_object,
     validate_catalog_node_eligibility, validate_id, validate_managed_source_id,
     validate_policy_groups,
 };
@@ -33,7 +33,6 @@ const MAX_RECONCILE_NODES: usize = 16_384;
 const MAX_TRACKED_BINDINGS: usize = 16_384;
 const MAX_CONFIRMATIONS: usize = 1_024;
 const MAX_APP_ID_BYTES: usize = 512;
-const MAX_LABEL_BYTES: usize = 256;
 const ZERO_DIGEST: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 macro_rules! string_enum {
@@ -107,11 +106,6 @@ fn validate_app_id(app_id: &str) -> Result<(), PolicyError> {
         && app_id.len() <= MAX_APP_ID_BYTES
         && !app_id.chars().any(char::is_control);
     ok.then_some(()).ok_or(PolicyError::InvalidField("appId"))
-}
-
-fn validate_label(label: &str) -> Result<(), PolicyError> {
-    let ok = label.len() <= MAX_LABEL_BYTES && !label.chars().any(char::is_control);
-    ok.then_some(()).ok_or(PolicyError::InvalidField("label"))
 }
 
 // ---------------------------------------------------------------------------
@@ -792,7 +786,7 @@ closed_struct! {
         pub server: ServerRef,
         pub identity_digest: String,
         pub stable_identity_digest: String,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_label")]
         pub label: Option<String>,
     }
 }
@@ -802,9 +796,6 @@ impl BindingEvidence {
         self.server.validate()?;
         validate_digest(&self.identity_digest, "identityDigest")?;
         validate_digest(&self.stable_identity_digest, "stableIdentityDigest")?;
-        if let Some(label) = &self.label {
-            validate_label(label)?;
-        }
         Ok(())
     }
 }
@@ -827,7 +818,7 @@ closed_struct! {
         pub candidate_stable_identity_digest: String,
         pub reason: IdentityChangeReason,
         pub detected_revision: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_label")]
         pub candidate_label: Option<String>,
     }
 }
@@ -845,9 +836,6 @@ impl PendingIdentityChange {
             &self.candidate_stable_identity_digest,
             "candidateStableIdentityDigest",
         )?;
-        if let Some(label) = &self.candidate_label {
-            validate_label(label)?;
-        }
         Ok(())
     }
 }
@@ -925,7 +913,7 @@ closed_struct! {
         pub eligibility: NodeEligibility,
         pub identity_digest: String,
         pub stable_identity_digest: String,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_label")]
         pub label: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
         pub merge_evidence: Option<NodeMergeEvidence>,
@@ -943,9 +931,6 @@ impl ReconcileCatalogNode {
         self.server.validate()?;
         validate_digest(&self.identity_digest, "identityDigest")?;
         validate_digest(&self.stable_identity_digest, "stableIdentityDigest")?;
-        if let Some(label) = &self.label {
-            validate_label(label)?;
-        }
         if let Some(prev) = self
             .merge_evidence
             .as_ref()

@@ -659,15 +659,6 @@ object RoutingExplain {
         RoutingExplainResult.Error(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
     }
 
-    private fun safeExplainLabel(raw: String, fallback: String): String {
-        val cleaned = raw.filterNot(Char::isISOControl).trim().ifEmpty { fallback.filterNot(Char::isISOControl).trim() }.ifEmpty { "server" }
-        val bytes = cleaned.toByteArray(Charsets.UTF_8)
-        if (bytes.size <= 240) return cleaned
-        var end = cleaned.length
-        while (end > 1 && cleaned.substring(0, end).toByteArray(Charsets.UTF_8).size > 240) end--
-        return cleaned.substring(0, end).trim().ifEmpty { "server" }
-    }
-
     /** Secret-free catalog metadata for Rust `routingOverview` / `routingCheck` v2 (Plan §3.5). Never carries server configs, endpoints, URLs, or credentials. */
     fun buildExplainCatalog(catalog: Catalog): JSONObject {
         class Stored(val source: JSONObject, val node: JSONObject, val hidden: Boolean) {
@@ -682,14 +673,12 @@ object RoutingExplain {
                 .firstOrNull { it.string("protocol") !in setOf("freedom", "blackhole", "dns") }?.string("protocol") != "http"
             obj(
                 "server" to obj("subscriptionId" to item.ref.first, "nodeId" to item.ref.second),
-                "label" to safeExplainLabel(item.node.string("name"), item.ref.second),
+                "label" to item.node.string("name"),
+                "sourceLabel" to item.source.string("name"),
                 "hidden" to item.hidden,
                 "eligibility" to facts[index].eligibility,
                 "carriesUdp" to carriesUdp,
-            ).apply {
-                val source = item.source.string("name").filterNot(Char::isISOControl).trim()
-                if (source.isNotEmpty()) put("sourceLabel", safeExplainLabel(source, ""))
-            }
+            )
         })
         val groups = JSONArray()
         catalog.policyGroups.forEach { group ->
@@ -725,11 +714,8 @@ object RoutingExplain {
     fun buildDefaultProxyMeta(catalog: Catalog, node: JSONObject?, serverRouting: Boolean, carriesUdp: Boolean): JSONObject =
         obj("kind" to if (serverRouting) "providerProfile" else "node", "carriesUdp" to carriesUdp).apply {
             node?.let { n ->
-                val label = safeExplainLabel(n.string("name"), n.string("id"))
-                put("label", label)
-                runCatching { catalog.sourceFor(n.string("id")).string("name") }.getOrNull()
-                    ?.filterNot(Char::isISOControl)?.trim()?.takeIf(String::isNotEmpty)
-                    ?.let { put("sourceLabel", safeExplainLabel(it, "")) }
+                put("label", n.string("name"))
+                runCatching { catalog.sourceFor(n.string("id")).string("name") }.getOrNull()?.let { put("sourceLabel", it) }
             }
         }
 

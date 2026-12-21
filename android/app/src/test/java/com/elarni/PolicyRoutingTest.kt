@@ -1163,31 +1163,6 @@ class PolicyRoutingTest {
         for (ip in acceptedIps) assertTrue("IP must be accepted: $ip", PolicyRouting.validMatcher(ip, isIp = true))
     }
 
-    @Test fun labelTruncationEnforces256Utf8Bytes() {
-        // 129 × 'ñ' is 129 UTF-16 chars but 258 UTF-8 bytes -> must truncate to 128 × 'ñ' (256 UTF-8 bytes)!
-        val n129 = "ñ".repeat(129)
-        val truncN = PolicyRouting.truncateUtf8Label(n129)
-        assertEquals(256, truncN.toByteArray(Charsets.UTF_8).size)
-        assertEquals("ñ".repeat(128), truncN)
-        // 65 × 4-byte emoji (260 UTF-8 bytes) -> must truncate cleanly to 64 emojis (256 bytes) without splitting surrogates!
-        val emoji65 = "\uD83D\uDE00".repeat(65)
-        val truncEmoji = PolicyRouting.truncateUtf8Label(emoji65)
-        assertEquals(256, truncEmoji.toByteArray(Charsets.UTF_8).size)
-        assertEquals("\uD83D\uDE00".repeat(64), truncEmoji)
-
-        val longNameNode = xrayNode("n1").put("name", n129)
-        val cat = sampleCatalog(
-            version = 2, revision = 1L,
-            sources = listOf(obj("id" to "sub-a", "name" to "A", "status" to "ready", "metadata" to obj("hideURL" to false),
-                "nodes" to JSONArray(listOf(longNameNode)))),
-            routes = listOf(sampleRoute("r1", policy = serverPolicy("sub-a", "n1"))),
-        )
-        val bindings = PolicyRouting.collectTrackedBindings(cat)
-        assertTrue(bindings.single().getJSONObject("evidence").getString("label").toByteArray(Charsets.UTF_8).size <= 256)
-        val req = PolicyRouting.buildReconcileRequest(cat, 1L, bindings)
-        assertTrue(req.objects("catalogNodes").single().getString("label").toByteArray(Charsets.UTF_8).size <= 256)
-    }
-
     @Test fun unreferencedEmptyGroupDroppedCleanlyOnReconcileAndResetWithoutStorageCorrupt() {
         val unusedGroup = selectGroup("g-unused", listOf(Triple("m1", "sub-a", "n1")), "m1")
         val cat = sampleCatalog(version = 2, revision = 1L, policyGroups = listOf(unusedGroup))
