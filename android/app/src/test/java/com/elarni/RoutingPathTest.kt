@@ -1376,23 +1376,24 @@ class RoutingPathTest {
         assertEquals(1, nativeCheckCalls)
     }
 
-    @Test fun finding5_prepareBackupCatalogStripsNullsFromImportedXrayConfigsForV2Backup() {
+    @Test fun finding5_v2BackupLeavesOutTheNullsOfImportedXrayConfigs() {
         val cat = policyCatalogFixture()
         val nodeCfg = cat.sources.single().getJSONArray("nodes").getJSONObject(0).getJSONObject("config")
         nodeCfg.getJSONArray("outbounds").getJSONObject(0)
             .put("sendThrough", JSONObject.NULL)
             .put("proxySettings", JSONObject.NULL)
             .put("mux", JSONObject.NULL)
-        cat.routes.single().getJSONObject("profile").put("LastUpdated", JSONObject.NULL)
+        // The fixture's policy has no rule for its list, which a backup refuses.
+        cat.routes.single().getJSONObject("profile").put("LastUpdated", JSONObject.NULL).remove("ManagedSources")
+        cat.sources.single().put("metadata", obj("hideURL" to false)) // a hidden address would keep the source out
 
-        val prepared = Repository.prepareBackupCatalog(cat)
-        val cleanOutbound = prepared.sources.single().getJSONArray("nodes").getJSONObject(0)
-            .getJSONObject("config").getJSONArray("outbounds").getJSONObject(0)
-        assertFalse(cleanOutbound.has("sendThrough"))
-        assertFalse(cleanOutbound.has("proxySettings"))
-        assertFalse(cleanOutbound.has("mux"))
+        var sealed: JSONObject? = null
+        PolicyRouting.sealBackup(cat, "secret", invoke = { _, payload -> sealed = payload.getJSONObject("catalog"); obj("text" to "blob") })
+        val cleanOutbound = sealed!!.objects("subscriptions").single().objects("nodes").first()
+            .getJSONObject("config").objects("outbounds").first()
+        for (key in listOf("sendThrough", "proxySettings", "mux")) assertFalse(key, cleanOutbound.has(key))
         assertEquals("vless", cleanOutbound.getString("protocol"))
-        assertFalse(prepared.routes.single().getJSONObject("profile").has("LastUpdated"))
+        assertFalse(sealed.objects("routes").single().getJSONObject("profile").has("LastUpdated"))
         // Original catalog remains unmutated
         assertTrue(nodeCfg.getJSONArray("outbounds").getJSONObject(0).has("sendThrough"))
     }

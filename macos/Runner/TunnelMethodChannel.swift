@@ -932,35 +932,15 @@ final class TunnelMethodChannel {
             case "exportCatalogBackup":
               let arguments = try Self.arguments(call)
               guard let password = arguments["password"] as? String else { throw SubscriptionError.invalidFeed }
-              let store = try self.subscriptionStore()
-              let forceV2 = (arguments["version"] as? Int) == 2
-              let text: String
-              let excluded: [[String: String]]
-              var extraCounts: [String: Any]? = nil
-              if store.routing.hasV2PolicyState || forceV2 {
-                let sealed = try store.sealBackup(password: password, forceV2: true)
-                text = sealed.text
-                excluded = sealed.excluded
-                extraCounts = sealed.counts
-              } else {
-                // Subscriptions a backup may not hold are left out; the result names them.
-                let backup = try store.backupCatalog()
-                let sealed = try await Self.invokeCore(method: "sealCatalogBackup",
-                  payload: ["catalog": backup.document, "password": password], timeout: 60)
-                guard let value = sealed["text"] as? String else { throw SubscriptionError.invalidFeed }
-                text = value
-                excluded = backup.excluded
-              }
-              if arguments["headless"] as? Bool == true {
-                var out: [String: Any] = ["text": text, "excluded": excluded]
-                if let extraCounts { out["excludedCounts"] = extraCounts }
-                result(out)
-              } else {
-                try CatalogBackupFile.save(text)
-                var out: [String: Any] = ["excluded": excluded]
-                if let extraCounts { out["excludedCounts"] = extraCounts }
-                result(out)
-              }
+              // Subscriptions a backup may not hold are left out; the result names them.
+              let backup = try self.subscriptionStore().backupDocument()
+              let sealed = try await Self.invokeCore(method: "sealCatalogBackup",
+                payload: ["catalog": backup.document, "password": password], timeout: 60)
+              guard let text = sealed["text"] as? String else { throw SubscriptionError.invalidFeed }
+              var out: [String: Any] = ["excluded": backup.excluded]
+              if let counts = backup.counts { out["excludedCounts"] = counts }
+              if arguments["headless"] as? Bool == true { out["text"] = text } else { try CatalogBackupFile.save(text) }
+              result(out)
             case "restoreCatalogBackup":
               try await self.stopForCatalogChange()
               let arguments = try Self.arguments(call)
@@ -971,22 +951,9 @@ final class TunnelMethodChannel {
                       content.utf8.count <= 12 * 1024 * 1024 else { throw SubscriptionError.invalidFeed }
                 text = content
               } else { text = try CatalogBackupFile.open() }
-              let envelopeVersion = try CatalogBackupEnvelope.envelopeVersion(text)
-              let payload: [String: Any]
-              if envelopeVersion == 2 {
-                let opened = try SubscriptionStore.openBackup(text: text, password: password)
-                guard opened.version == 2 else { throw SubscriptionError.invalidFeed }
-                payload = opened.catalog
-              } else {
-                let opened = try await Self.invokeCore(method: "openCatalogBackup",
-                  payload: ["text": text, "password": password], timeout: 60)
-                guard let v1 = opened["catalog"] as? [String: Any],
-                      let verNum = v1["version"] as? NSNumber,
-                      CFGetTypeID(verNum) != CFBooleanGetTypeID(),
-                      verNum.doubleValue == Double(verNum.intValue),
-                      verNum.intValue == 1 else { throw SubscriptionError.invalidFeed }
-                payload = v1
-              }
+              let opened = try await Self.invokeCore(method: "openCatalogBackup",
+                payload: ["text": text, "password": password], timeout: 60)
+              guard let payload = opened["catalog"] as? [String: Any] else { throw SubscriptionError.invalidFeed }
               let disabled = AutomationConfiguration()
               let disabledData = try JSONEncoder().encode(disabled)
               let store = try self.subscriptionStore()
@@ -994,7 +961,7 @@ final class TunnelMethodChannel {
                 $0.hasPrefix("node:") ? String($0.dropFirst(5)) : nil
               })
               do {
-                _ = try await store.beginBackupRestore(payload, expectedVersion: envelopeVersion, perAppServerIDs: perAppServerIDs)
+                _ = try await store.beginBackupRestore(payload, perAppServerIDs: perAppServerIDs)
                 try await self.removeSavedPlan()
                 try Task.checkCancellation()
                 try store.finishBackupRestore()

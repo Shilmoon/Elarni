@@ -235,18 +235,22 @@ class PolicyRoutingTest {
     // -----------------------------------------------------------------------
 
     @Test fun backupV1AndV2AlwaysSealAndRestoreNormalizedValidatedDtoNeverRawJson() {
-        // V1: catalog without policy state seals v1 normalized DTO (never raw document).
+        // V1: catalog without policy state seals the v1 document (Go validates it before it encrypts).
         val v1 = sampleCatalog(version = 1)
         var sealedV1Input: JSONObject? = null
         val v1Sealed = PolicyRouting.sealBackup(v1, "secret", invoke = { method, payload ->
-            when (method) {
-                "validateCatalogBackup" -> obj("catalog" to payload.getJSONObject("catalog").copy().put("normalizedMarker", "v1-normalized"))
-                "sealCatalogBackup" -> { sealedV1Input = payload.getJSONObject("catalog"); obj("text" to "ELARNI-V1-BLOB") }
-                else -> error("unexpected $method")
-            }
+            assertEquals("sealCatalogBackup", method)
+            sealedV1Input = payload.getJSONObject("catalog"); obj("text" to "ELARNI-V1-BLOB")
         })
         assertEquals(1, v1Sealed.getInt("version"))
-        assertEquals("v1-normalized", sealedV1Input!!.string("normalizedMarker"))
+        assertEquals(1, sealedV1Input!!.getInt("version"))
+        assertEquals("v1-normalized", PolicyRouting.openBackupForRestore("ELARNI-V1-BLOB", "secret", invoke = { method, payload ->
+            when (method) {
+                "openCatalogBackup" -> obj("catalog" to sealedV1Input)
+                "validateCatalogBackup" -> obj("catalog" to payload.getJSONObject("catalog").copy().put("normalizedMarker", "v1-normalized"))
+                else -> error("unexpected $method")
+            }
+        }).normalizedCatalog.string("normalizedMarker"))
 
         // V2: catalog with policy state excludes Hide-Url/refresh-required/unconfirmed, seals Rust-normalized DTO.
         val v2 = sampleCatalog(
@@ -287,19 +291,19 @@ class PolicyRoutingTest {
                 obj("version" to 2, "catalog" to normalized, "excluded" to obj("totalExcludedSources" to 2))
             },
             invoke = { method, payload ->
-                assertEquals("sealCatalogBackupV2", method)
-                assertEquals(PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY, payload.getInt("policyGroupImportVersion"))
+                assertEquals("sealCatalogBackup", method)
                 sealedV2Input = payload.getJSONObject("catalog")
-                obj("version" to 2, "text" to "ELARNI-V2-BLOB", "excluded" to obj("totalExcludedSources" to 2))
+                obj("text" to "ELARNI-V2-BLOB")
             },
         )
         assertEquals(2, v2Sealed.getInt("version"))
         assertEquals(listOf("Hidden URL" to "sharing_disabled", "Unconfirmed" to "unconfirmed"),
             v2Sealed.objects("excluded").map { it.getString("name") to it.getString("reason") })
-        // Pre-sanitization doc had 3 subs; Go sealCatalogBackupV2 MUST receive ONLY Rust's normalized sanitized DTO (1 sub).
+        // Pre-sanitization doc had 3 subs; Go sealCatalogBackup MUST receive ONLY Rust's normalized sanitized DTO (1 sub).
         assertEquals(3, sanitizeExportInput!!.objects("subscriptions").size)
         assertEquals(1, sealedV2Input!!.objects("subscriptions").size)
         assertEquals("sub-ok", sealedV2Input.objects("subscriptions")[0].getString("id"))
+        assertEquals(2, v2Sealed.getJSONObject("excludedCounts").getInt("totalExcludedSources"))
 
         // Restore v2: ALWAYS consumes normalized remapped DTO from validateCatalogBackupV2(remapIds = true).
         val remappedDto = obj(
@@ -317,11 +321,10 @@ class PolicyRoutingTest {
             "ELARNI-V2-BLOB", "secret",
             policyGroupImportVersion = 0,
             releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS,
-            invoke = { method, payload ->
-                assertEquals("openCatalogBackupV2", method)
-                assertFalse("Must NOT ask Go openCatalogBackupV2 to remapIds (fails on v1)", payload.has("remapIds"))
+            invoke = { method, _ ->
+                assertEquals("openCatalogBackup", method)
                 // Raw Go opened DTO contains original pre-remap IDs + extra raw marker.
-                obj("version" to 2, "catalog" to obj("version" to 2, "rawMarker" to "MUST_NOT_USE", "subscriptions" to JSONArray()))
+                obj("catalog" to obj("version" to 2, "rawMarker" to "MUST_NOT_USE", "subscriptions" to JSONArray()))
             },
             domain = { op, payload ->
                 assertEquals("validateCatalogBackupV2", op)

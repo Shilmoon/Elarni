@@ -999,34 +999,6 @@ class Repository(private val app: ElarniApplication) {
         }
 
         /**
-         * Strips explicit JSON `null` fields from `xrayProfile` node configs and routing profiles before v2 backup sealing,
-         * since `importClientProfiles` emits Go struct nil pointers as JSON `null` while Go's closed v2 backup schema expects
-         * optional fields to be omitted rather than `null`.
-         */
-        internal fun prepareBackupCatalog(catalog: Catalog): Catalog {
-            if (!catalog.needsBackupV2()) return catalog
-            val clean = catalog.copy()
-            clean.sources.forEach { source ->
-                (source.objects("nodes") + source.objects("hiddenNodes")).forEach { node ->
-                    if (node.string("format") == "xrayProfile") {
-                        node.optJSONObject("config")?.let { cfg ->
-                            (PolicyRouting.stripNullFields(cfg) as? JSONObject)?.let { node.put("config", it) }
-                        }
-                    }
-                }
-            }
-            clean.routes.forEach { route ->
-                route.optJSONObject("profile")?.let { prof ->
-                    (PolicyRouting.stripNullFields(prof) as? JSONObject)?.let { route.put("profile", it) }
-                }
-                route.optJSONObject("original")?.let { orig ->
-                    (PolicyRouting.stripNullFields(orig) as? JSONObject)?.let { route.put("original", it) }
-                }
-            }
-            return clean
-        }
-
-        /**
          * Builds the redacted diagnostics export document (Plan §2.5).
          * Carries ONLY allowlisted counters, strategies, states, and bounded reason codes;
          * excludes server/group labels, IDs, endpoints, domains, IPs, URLs, credentials, and historical connection labels.
@@ -2169,7 +2141,7 @@ class Repository(private val app: ElarniApplication) {
             }
             "exportPerApp" -> return obj("text" to Settings.perAppExport(catalog.settings.getString("perAppMode"), catalog.settings.strings("perAppProcesses"), catalog.settings.mapObject("perAppTargets")))
             // Subscriptions a backup may not hold are left out; v2 consumes Rust/Go's normalized validated DTO.
-            "backup" -> return try { PolicyRouting.sealBackup(prepareBackupCatalog(catalog), args.getString("password"), PolicyRouting.negotiatedGroupImportCapability()) }
+            "backup" -> return try { PolicyRouting.sealBackup(catalog, args.getString("password"), PolicyRouting.negotiatedGroupImportCapability()) }
                 // Sealing validates the catalog as a restore would; a refusal names the limits, not a bad password.
                 catch (error: AppFailure) { throw if (error.code == "invalid_backup") AppFailure("backup_unsupported") else error }
             "diagnostics" -> return obj("text" to diagnostics().toString(2))

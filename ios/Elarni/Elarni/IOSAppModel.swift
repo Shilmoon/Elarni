@@ -2924,18 +2924,7 @@ final class IOSAppModel {
 
   /// The sealed backup, and what to say once it is saved: the subscriptions it left out, or nil.
   func exportBackup(password: String) async throws -> (text: String, leftOut: String?) {
-    let store = try catalog()
-    if store.routing.hasV2PolicyState {
-      let backup = try store.backupCatalogV2()
-      let result = try await NativeAPI.perform("sealCatalogBackupV2", [
-        "catalog": backup.document,
-        "password": password,
-        "policyGroupImportVersion": store.trustedPolicyGroupImportVersion,
-      ])
-      guard let text = result["text"] as? String else { throw IOSAppError.nativeFailure }
-      return (text, Self.backupLeftOut(backup.excluded))
-    }
-    let backup = try store.backupCatalog()
+    let backup = try catalog().backupDocument()
     let result = try await NativeAPI.perform("sealCatalogBackup", ["catalog": backup.document, "password": password])
     guard let text = result["text"] as? String else { throw IOSAppError.nativeFailure }
     return (text, Self.backupLeftOut(backup.excluded))
@@ -2962,20 +2951,10 @@ final class IOSAppModel {
   func restoreBackup(text: String, password: String) async throws {
     guard !vpn.active, text.utf8.count <= 12 * 1024 * 1024 else { throw IOSAppError.busy }
     let store = try catalog()
-    let envelopeVersion = try CatalogBackupEnvelope.envelopeVersion(text)
-    // Open v1 or v2 without remapIds (v1 rejects remapIds: true); beginBackupRestore validates & remaps fresh IDs.
-    let result = try await NativeAPI.perform("openCatalogBackupV2", [
-      "text": text,
-      "password": password,
-      "policyGroupImportVersion": store.trustedPolicyGroupImportVersion,
-    ])
-    guard let payload = result["catalog"] as? [String: Any],
-          let reportedVer = result["version"] as? NSNumber,
-          CFGetTypeID(reportedVer) != CFBooleanGetTypeID(),
-          reportedVer.doubleValue == Double(reportedVer.intValue),
-          reportedVer.intValue == envelopeVersion else { throw SubscriptionError.invalidFeed }
+    let result = try await NativeAPI.perform("openCatalogBackup", ["text": text, "password": password])
+    guard let payload = result["catalog"] as? [String: Any] else { throw SubscriptionError.invalidFeed }
     do {
-      _ = try await store.beginBackupRestore(payload, expectedVersion: envelopeVersion)
+      _ = try await store.beginBackupRestore(payload)
       try await vpn.clearSavedPlan()
       var next = preferences; next.automation = AutomationConfiguration(); try savePreferences(next)
       try commands.persist(.disconnected); recovery.stop(); try saveEpisode()

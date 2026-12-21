@@ -54,10 +54,6 @@ const (
 	LibXrayMethodReloadRoutingWithPolicy     LibXrayMethod = "reloadRoutingWithPolicy"
 	LibXrayMethodReserveProbeStart           LibXrayMethod = "reserveProbeStart"
 	LibXrayMethodReleaseProbeStart           LibXrayMethod = "releaseProbeStart"
-	LibXrayMethodSanitizeCatalogBackupV2     LibXrayMethod = "sanitizeCatalogBackupV2"
-	LibXrayMethodSealCatalogBackupV2         LibXrayMethod = "sealCatalogBackupV2"
-	LibXrayMethodOpenCatalogBackupV2         LibXrayMethod = "openCatalogBackupV2"
-	LibXrayMethodValidateCatalogBackupV2     LibXrayMethod = "validateCatalogBackupV2"
 )
 
 type LibXrayInvokeRequest struct {

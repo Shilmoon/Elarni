@@ -1,7 +1,6 @@
 #if canImport(AppKit)
 import AppKit
 #endif
-import CommonCrypto
 import CryptoKit
 import Foundation
 import Security
@@ -82,125 +81,6 @@ struct ApplePolicyCapabilities: Equatable {
 /// Deterministic crash-injection error for journal recovery tests (Plan §6.1).
 struct SimulatedCrashError: Error, Equatable {
   let phase: String
-}
-
-/// Wire-compatible PBKDF2-SHA256 (600,000 rounds) + AES-256-GCM backup envelope matching
-/// `Vendor/libXray/share/catalog_backup.go` for v1 (`elarni.backup.v1`) and v2 (`elarni.backup.v2`).
-enum CatalogBackupEnvelope {
-  private static let maxPlainBytes = 8 * 1024 * 1024
-  private static let maxEnvelopeBytes = 12 * 1024 * 1024
-  private static let iterations: UInt32 = 600_000
-
-  private static func deriveKey(password: String, salt: Data) throws -> SymmetricKey {
-    let pw = Array(password.utf8)
-    guard password.unicodeScalars.count >= 12, pw.count <= 1024, salt.count == 16 else {
-      throw SubscriptionError.invalidFeed
-    }
-    var derived = [UInt8](repeating: 0, count: 32)
-    defer { derived.resetBytes(in: 0..<derived.count) }
-    let status = pw.withUnsafeBytes { pwBytes in
-      salt.withUnsafeBytes { saltBytes in
-        CCKeyDerivationPBKDF(
-          CCPBKDFAlgorithm(kCCPBKDF2),
-          pwBytes.bindMemory(to: Int8.self).baseAddress, pw.count,
-          saltBytes.bindMemory(to: UInt8.self).baseAddress, salt.count,
-          CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256), iterations, &derived, derived.count
-        )
-      }
-    }
-    guard status == kCCSuccess else { throw SubscriptionError.invalidFeed }
-    return SymmetricKey(data: derived)
-  }
-
-  private static func randomBytes(_ count: Int) throws -> Data {
-    var bytes = [UInt8](repeating: 0, count: count)
-    guard SecRandomCopyBytes(kSecRandomDefault, count, &bytes) == errSecSuccess else {
-      throw SubscriptionError.invalidFeed
-    }
-    return Data(bytes)
-  }
-
-  private static func aad(for version: Int) throws -> Data {
-    switch version {
-    case 1: Data("elarni.backup.v1".utf8)
-    case 2: Data("elarni.backup.v2".utf8)
-    default: throw SubscriptionError.invalidFeed
-    }
-  }
-
-  static func seal(document: [String: Any], password: String, version: Int) throws -> String {
-    guard version == 1 || version == 2, JSONSerialization.isValidJSONObject(document) else {
-      throw SubscriptionError.invalidFeed
-    }
-    let plain = try JSONSerialization.data(withJSONObject: document, options: [.sortedKeys])
-    guard !plain.isEmpty, plain.count <= maxPlainBytes else { throw SubscriptionError.invalidFeed }
-    let salt = try randomBytes(16)
-    let nonceData = try randomBytes(12)
-    let key = try deriveKey(password: password, salt: salt)
-    let sealed = try AES.GCM.seal(plain, using: key, nonce: AES.GCM.Nonce(data: nonceData), authenticating: try aad(for: version))
-    var combined = Data()
-    combined.reserveCapacity(sealed.ciphertext.count + sealed.tag.count)
-    combined.append(sealed.ciphertext)
-    combined.append(sealed.tag)
-    let envelope: [String: Any] = [
-      "format": "elarni-backup", "version": version,
-      "salt": salt.base64EncodedString(), "nonce": nonceData.base64EncodedString(),
-      "data": combined.base64EncodedString(),
-    ]
-    let encoded = try JSONSerialization.data(withJSONObject: envelope, options: [.sortedKeys])
-    guard encoded.count <= maxEnvelopeBytes, let text = String(data: encoded, encoding: .utf8) else {
-      throw SubscriptionError.invalidFeed
-    }
-    return text
-  }
-
-  static func envelopeVersion(_ text: String) throws -> Int {
-    let rawBytes = Data(text.utf8)
-    guard !rawBytes.isEmpty, rawBytes.count <= maxEnvelopeBytes,
-          let obj = try? JSONSerialization.jsonObject(with: rawBytes) as? [String: Any],
-          obj.count == 5,
-          obj["format"] as? String == "elarni-backup",
-          let verNum = obj["version"] as? NSNumber,
-          CFGetTypeID(verNum) != CFBooleanGetTypeID(),
-          verNum.doubleValue == Double(verNum.intValue),
-          verNum.intValue == 1 || verNum.intValue == 2 else {
-      throw SubscriptionError.invalidFeed
-    }
-    return verNum.intValue
-  }
-
-  static func open(text: String, password: String) throws -> (version: Int, catalog: [String: Any]) {
-    let rawBytes = Data(text.utf8)
-    guard !rawBytes.isEmpty, rawBytes.count <= maxEnvelopeBytes,
-          let obj = try? JSONSerialization.jsonObject(with: rawBytes) as? [String: Any],
-          obj.count == 5,
-          obj["format"] as? String == "elarni-backup",
-          let verNum = obj["version"] as? NSNumber,
-          CFGetTypeID(verNum) != CFBooleanGetTypeID(),
-          verNum.doubleValue == Double(verNum.intValue),
-          verNum.intValue == 1 || verNum.intValue == 2,
-          let saltStr = obj["salt"] as? String, let nonceStr = obj["nonce"] as? String, let dataStr = obj["data"] as? String,
-          let salt = Data(base64Encoded: saltStr), let nonce = Data(base64Encoded: nonceStr), let data = Data(base64Encoded: dataStr),
-          salt.count == 16, nonce.count == 12, data.count >= 16, data.count <= maxPlainBytes + 16 else {
-      throw SubscriptionError.invalidFeed
-    }
-    let version = verNum.intValue
-    let key = try deriveKey(password: password, salt: salt)
-    let box = try AES.GCM.SealedBox(nonce: AES.GCM.Nonce(data: nonce),
-                                    ciphertext: data.dropLast(16), tag: data.suffix(16))
-    let plain: Data
-    do { plain = try AES.GCM.open(box, using: key, authenticating: try aad(for: version)) }
-    catch { throw SubscriptionError.invalidFeed }
-    guard !plain.isEmpty, plain.count <= maxPlainBytes,
-          let catalog = try? JSONSerialization.jsonObject(with: plain) as? [String: Any],
-          let catVer = catalog["version"] as? NSNumber,
-          CFGetTypeID(catVer) != CFBooleanGetTypeID(),
-          catVer.doubleValue == Double(catVer.intValue),
-          catVer.intValue == version else {
-      throw SubscriptionError.invalidFeed
-    }
-    return (version, catalog)
-  }
 }
 
 /// When a download refreshes next. A subscription's is written and read by the shared schedule
@@ -2801,19 +2681,6 @@ final class SubscriptionStore {
     }
   }
 
-  private static func stripNulls(_ value: Any) -> Any {
-    if let dict = value as? [String: Any] {
-      var out: [String: Any] = [:]
-      out.reserveCapacity(dict.count)
-      for (k, v) in dict where !(v is NSNull) { out[k] = stripNulls(v) }
-      return out
-    }
-    if let array = value as? [Any] {
-      return array.map(stripNulls)
-    }
-    return value
-  }
-
   private func backupNodeV2(_ node: SubscriptionNode, excluded: Bool) throws -> [String: Any] {
     var value: [String: Any] = [
       "id": node.id,
@@ -2829,7 +2696,7 @@ final class SubscriptionStore {
         throw SubscriptionError.invalidFeed
       }
       if node.format != "xrayProfile" && node.format != "telegram" { config = ["outbounds": [config]] }
-      value["config"] = Self.stripNulls(config)
+      value["config"] = config
       if let overrides = node.groupOverrides, !overrides.isEmpty { value["groupOverrides"] = overrides }
       if let pref = node.ipPreference { value["ipPreference"] = pref }
       if node.manualName != nil { value["providerName"] = node.name }
@@ -2907,27 +2774,21 @@ final class SubscriptionStore {
     return (normalized, excludedList, counts)
   }
 
-  /// Seals the normalized backup using v1 when no v2 policy state is present, or v2 otherwise (Plan §3.4).
-  func sealBackup(password: String, forceV2: Bool = false) throws -> (text: String, version: Int, excluded: [[String: String]], counts: [String: Any]?) {
-    if routing.hasV2PolicyState || forceV2 {
+  /// The document a backup seals, v2 while the catalog holds policy state v1 cannot carry, and what it leaves out.
+  func backupDocument() throws -> (document: [String: Any], excluded: [[String: String]], counts: [String: Any]?) {
+    if routing.hasV2PolicyState {
       let backup = try backupCatalogV2()
-      let text = try CatalogBackupEnvelope.seal(document: backup.document, password: password, version: 2)
-      return (text, 2, backup.excluded, backup.counts)
+      return (backup.document, backup.excluded, backup.counts)
     }
     let backup = try backupCatalog()
-    let text = try CatalogBackupEnvelope.seal(document: backup.document, password: password, version: 1)
-    return (text, 1, backup.excluded, nil)
-  }
-
-  static func openBackup(text: String, password: String) throws -> (version: Int, catalog: [String: Any]) {
-    try CatalogBackupEnvelope.open(text: text, password: password)
+    return (backup.document, backup.excluded, nil)
   }
 
   // The existing durable journal covers both catalog files. All restored IDs
   // and secret references are fresh, so trust decisions cannot carry across.
   /// [perAppServerIDs] are the servers per-app targets name; one the backup holds under another ID is
   /// found again by its configuration.
-  func beginBackupRestore(_ payload: [String: Any], expectedVersion: Int? = nil, perAppServerIDs: Set<String> = []) async throws -> [String: Any] {
+  func beginBackupRestore(_ payload: [String: Any], perAppServerIDs: Set<String> = []) async throws -> [String: Any] {
     guard transaction == nil, !publicationRecoveryRequired, !runtimeReconciliationRequired,
           externalActiveSecretRefs.isEmpty else { throw SubscriptionError.invalidState }
     guard let verNum = payload["version"] as? NSNumber,
@@ -2937,9 +2798,6 @@ final class SubscriptionStore {
     }
     let catalogVersion = verNum.intValue
     guard catalogVersion == 1 || catalogVersion == 2 else {
-      throw SubscriptionError.invalidFeed
-    }
-    if let expectedVersion, catalogVersion != expectedVersion {
       throw SubscriptionError.invalidFeed
     }
     if catalogVersion == 2 {

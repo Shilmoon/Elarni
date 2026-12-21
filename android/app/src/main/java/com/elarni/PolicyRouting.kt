@@ -2164,12 +2164,7 @@ object PolicyRouting {
         return reply
     }
 
-    private fun markNormalizedForGoSealV2(normalizedCatalog: JSONObject): JSONObject = normalizedCatalog.copy().apply {
-        val subs = optJSONArray("subscriptions") ?: return@apply
-        for (i in 0 until subs.length()) subs.optJSONObject(i)?.put("sharingStatus", "eligible")?.put("confirmed", true)
-    }
-
-    /** Seals v1 (when no v2 policy state exists) or v2 backup using ONLY the normalized validated DTO (never raw JSON). */
+    /** Seals a v1 backup while the catalog holds nothing v1 cannot carry, else the v2 document the domain library sanitized. */
     fun sealBackup(
         catalog: Catalog,
         password: String,
@@ -2177,22 +2172,19 @@ object PolicyRouting {
         domain: (String, JSONObject) -> JSONObject = Native::domain,
         invoke: (String, JSONObject) -> JSONObject = ::invokeLibXray,
     ): JSONObject {
-        // Unified source & provenance eligibility evaluated identically before choosing v1 vs v2.
+        fun seal(version: Int, document: JSONObject, excluded: List<JSONObject>) = obj("version" to version,
+            "text" to invoke("sealCatalogBackup", obj("catalog" to document, "password" to password)).getString("text"),
+            "excluded" to JSONArray(excluded))
         if (!catalog.needsBackupV2()) {
-            val (rawDoc, excluded) = catalog.backup()
-            val normalizedV1 = invoke("validateCatalogBackup", obj("catalog" to rawDoc)).optJSONObject("catalog") ?: throw AppFailure("invalid_backup")
-            return invoke("sealCatalogBackup", obj("catalog" to normalizedV1, "password" to password))
-                .put("version", BACKUP_VERSION_V1).put("excluded", JSONArray(excluded))
+            val (document, excluded) = catalog.backup()
+            return seal(BACKUP_VERSION_V1, document, excluded)
         }
         val prepared = buildBackupV2Export(catalog)
         if (!prepared.hasEligibleData) prepared.excludedUi.firstOrNull()?.let { throw AppFailure(it.getString("reason")) }
         val sanitized = try { sanitizeCatalogBackupV2(prepared.exportDocument, policyGroupImportVersion, domain) }
         catch (e: AppFailure) { throw if (e.code == "invalid_input") AppFailure("invalid_backup", e) else e }
-        val sealed = invoke("sealCatalogBackupV2", obj("catalog" to markNormalizedForGoSealV2(sanitized.getJSONObject("catalog")),
-            "password" to password, "policyGroupImportVersion" to policyGroupImportVersion))
-        return obj("version" to sealed.optInt("version", BACKUP_VERSION_V2), "text" to sealed.getString("text"),
-            "excluded" to JSONArray(prepared.excludedUi),
-            "excludedCounts" to (sanitized.optJSONObject("excluded") ?: sealed.optJSONObject("excluded") ?: JSONObject()))
+        return seal(BACKUP_VERSION_V2, sanitized.getJSONObject("catalog"), prepared.excludedUi)
+            .put("excludedCounts", sanitized.optJSONObject("excluded") ?: JSONObject())
     }
 
     data class OpenedBackup(val version: Int, val normalizedCatalog: JSONObject, val remap: JSONObject? = null, val repair: JSONObject? = null)
@@ -2206,22 +2198,15 @@ object PolicyRouting {
         invoke: (String, JSONObject) -> JSONObject = ::invokeLibXray,
         releaseCheckpoint: PolicyReleaseCheckpoint? = null,
     ): OpenedBackup {
-        val opened = try {
-            invoke("openCatalogBackupV2", obj("text" to text, "password" to password, "policyGroupImportVersion" to policyGroupImportVersion))
-        } catch (e: AppFailure) {
-            if (e.code != "unknown_method") throw e
-            val rawV1 = invoke("openCatalogBackup", obj("text" to text, "password" to password)).getJSONObject("catalog")
-            val normalizedV1 = invoke("validateCatalogBackup", obj("catalog" to rawV1)).optJSONObject("catalog") ?: throw AppFailure("invalid_backup")
-            return OpenedBackup(BACKUP_VERSION_V1, normalizedV1)
+        val opened = invoke("openCatalogBackup", obj("text" to text, "password" to password)).getJSONObject("catalog")
+        if (opened.optInt("version") != BACKUP_VERSION_V2) {
+            val validated = invoke("validateCatalogBackup", obj("catalog" to opened)).optJSONObject("catalog") ?: throw AppFailure("invalid_backup")
+            return OpenedBackup(BACKUP_VERSION_V1, validated)
         }
-        val version = opened.optInt("version", BACKUP_VERSION_V1)
-        val normalized = opened.optJSONObject("catalog") ?: throw AppFailure("invalid_backup")
-        if (version == BACKUP_VERSION_V1) return OpenedBackup(BACKUP_VERSION_V1, normalized)
-        if (version != BACKUP_VERSION_V2) throw AppFailure("invalid_backup")
         val enforcedCheckpoint = releaseCheckpoint ?: RELEASE_CHECKPOINT
         val effectiveGroupImport = minOf(policyGroupImportVersion.coerceIn(0, 1), enforcedCheckpoint.groupImportCapability)
-        enforceCheckpointForBackupActivation(normalized, checkpoint = enforcedCheckpoint, policyGroupImportVersion = effectiveGroupImport)
-        val validated = try { validateCatalogBackupV2(normalized, effectiveGroupImport, remapIds = true, domain = domain) }
+        enforceCheckpointForBackupActivation(opened, checkpoint = enforcedCheckpoint, policyGroupImportVersion = effectiveGroupImport)
+        val validated = try { validateCatalogBackupV2(opened, effectiveGroupImport, remapIds = true, domain = domain) }
         catch (e: AppFailure) { throw if (e.code == "invalid_input") AppFailure("invalid_backup", e) else e }
         return OpenedBackup(BACKUP_VERSION_V2, validated.getJSONObject("catalog"), validated.optJSONObject("remap"), validated.optJSONObject("repair"))
     }

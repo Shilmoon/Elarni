@@ -122,9 +122,7 @@ func dispatch(raw string) (result response) {
 		code = "invalid_settings"
 	case "subscriptionDeviceID":
 		code = "invalid_target"
-	case "sealCatalogBackup", "openCatalogBackup", "validateCatalogBackup",
-		libxray.LibXrayMethodSanitizeCatalogBackupV2, libxray.LibXrayMethodSealCatalogBackupV2,
-		libxray.LibXrayMethodOpenCatalogBackupV2, libxray.LibXrayMethodValidateCatalogBackupV2:
+	case "sealCatalogBackup", "openCatalogBackup", "validateCatalogBackup":
 		code = "invalid_backup"
 	case libxray.LibXrayMethodPolicyCapabilities:
 		code = "policy_runtime_unsupported"

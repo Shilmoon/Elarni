@@ -571,35 +571,10 @@ extension _ProxyCommands on DesktopProxy {
         final backup = _catalog!.backupAuto();
         final CatalogMap sealed;
         try {
-          if (backup.version == catalogBackupVersionV2) {
-            // Go's sealCatalogBackupV2 re-runs SanitizeCatalogBackupV2 and
-            // treats remote subscriptions without confirmed/sharingStatus as
-            // unconfirmed; mark the already Rust-sanitized surviving remote
-            // subscriptions as eligible+confirmed so Go seals them intact and
-            // strips those transient flags before encrypting.
-            final sealInput = copyCatalog(backup.document);
-            sealInput['subscriptions'] = [
-              for (final sub in catalogList(sealInput['subscriptions']))
-                sub['url'] != null
-                    ? {
-                        ...sub,
-                        'sharingStatus': 'eligible',
-                        'confirmed': true,
-                      }
-                    : sub,
-            ];
-            sealed = await RoutingPolicyBridge.sealCatalogBackupV2(
-              _native,
-              catalog: sealInput,
-              password: args['password']! as String,
-              policyGroupImportVersion: _trustedPolicyGroupImportVersion(),
-            );
-          } else {
-            sealed = await _native('sealCatalogBackup', {
-              'catalog': backup.document,
-              'password': args['password'],
-            });
-          }
+          sealed = await _native('sealCatalogBackup', {
+            'catalog': backup.document,
+            'password': args['password'],
+          });
         } on PlatformException catch (error) {
           // Sealing validates like restore; the UI checks the password first.
           if (error.code == 'invalid_backup')
@@ -638,44 +613,27 @@ extension _ProxyCommands on DesktopProxy {
         _checkGeneration(generation);
         if (!{'disconnected', 'prepared', 'failed'}.contains(_state))
           throw desktopError('busy');
-        int? envelopeVersion;
-        try {
-          final decoded = jsonDecode(text);
-          if (decoded is Map && decoded['version'] is int) {
-            envelopeVersion = decoded['version'] as int;
-          }
-        } on Object {
-          envelopeVersion = null;
-        }
-        if (envelopeVersion != null &&
-            envelopeVersion != catalogVersionV1 &&
-            envelopeVersion != catalogBackupVersionV2) {
-          throw desktopError('invalid_backup');
-        }
         final restored = await _mutate(
           (candidate) async {
-            if (envelopeVersion == catalogBackupVersionV2) {
+            final reply = await _native('openCatalogBackup', {
+              'text': text,
+              'password': args['password'],
+            });
+            final opened = catalogMap(reply['catalog']);
+            if (opened['version'] == catalogBackupVersionV2) {
               if (_policyGroupImportReleaseCap > 0 &&
                   _policyCapabilities == null) {
                 await _queryPolicyCapabilities();
               }
-              final opened = await RoutingPolicyBridge.openCatalogBackupV2(
-                _native,
-                text: text,
-                password: args['password']! as String,
-                policyGroupImportVersion: _trustedPolicyGroupImportVersion(),
-                remapIds: false,
-              );
-              final openedCatalog = catalogMap(opened['catalog']);
-              if (backupCatalogContainsPolicyGroups(openedCatalog) &&
+              if (backupCatalogContainsPolicyGroups(opened) &&
                   !_policyGroupsEnabled) {
                 throw desktopError('policy_runtime_unsupported');
               }
-              if (backupCatalogContainsFixedPolicy(openedCatalog) &&
+              if (backupCatalogContainsFixedPolicy(opened) &&
                   !_fixedTargetsEnabled) {
                 throw desktopError('policy_runtime_unsupported');
               }
-              final v2Result = candidate.restoreBackupV2(openedCatalog);
+              final v2Result = candidate.restoreBackupV2(opened);
               return {
                 ...candidate.snapshot(),
                 'backupVersion': catalogBackupVersionV2,
@@ -684,12 +642,8 @@ extension _ProxyCommands on DesktopProxy {
                 if (v2Result['budget'] != null) 'budget': v2Result['budget'],
               };
             }
-            final opened = await _native('openCatalogBackup', {
-              'text': text,
-              'password': args['password'],
-            });
             final validated = await _native('validateCatalogBackup', {
-              'catalog': opened['catalog'],
+              'catalog': opened,
             });
             candidate.restoreBackup(catalogMap(validated['catalog']));
             return candidate.snapshot();

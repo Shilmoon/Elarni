@@ -153,7 +153,7 @@ class PolicyQualificationTest {
             expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
                 PolicyRouting.openBackupForRestore(
                     "blob", "pw",
-                    invoke = { _, _ -> obj("version" to 2, "catalog" to fixedBackup) },
+                    invoke = { _, _ -> obj("catalog" to fixedBackup) },
                     domain = ::stubDomain,
                 )
             }

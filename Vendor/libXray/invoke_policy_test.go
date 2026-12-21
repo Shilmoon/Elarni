@@ -836,12 +836,6 @@ func TestPolicyReleaseStageCapabilitiesAndGating(t *testing.T) {
 		}); resp.Success || !strings.Contains(resp.Err, "unsupported policyGroupImportVersion") {
 			t.Fatalf("stage %q importClientProfiles(ver=1) = %+v, want refusal", stage, resp)
 		}
-		if resp, _ := invokePolicyCall(t, "validateCatalogBackupV2", map[string]any{
-			"catalog":                  json.RawMessage(`{"version":2,"subscriptions":[],"routes":[],"assignments":{},"policyGroups":[]}`),
-			"policyGroupImportVersion": 1,
-		}); resp.Success || !strings.Contains(resp.Err, "unsupported policyGroupImportVersion") {
-			t.Fatalf("stage %q validateCatalogBackupV2(ver=1) = %+v, want refusal", stage, resp)
-		}
 	}
 
 	// Fixed stage allows fixed-only manifest startup, while rejecting group manifests, live selection/check, and F7 import.

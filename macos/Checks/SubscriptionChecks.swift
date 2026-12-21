@@ -3599,11 +3599,8 @@ struct SubscriptionChecks {
       let pID = try store.routing.create(profileV1JSON)
       _ = try store.routing.assign(subscriptionID: subA, profileID: pID)
       try expect(store.routing.catalogSchemaVersion == 1 && !store.routing.hasV2PolicyState, "ordinary v1 writes must stay v1")
-      // v1 backup sealed when no v2 state exists
-      let v1Sealed = try store.sealBackup(password: "correct-horse-battery-v1")
-      try expect(v1Sealed.version == 1, "v1 catalog should seal as backup v1")
-      let v1Opened = try SubscriptionStore.openBackup(text: v1Sealed.text, password: "correct-horse-battery-v1")
-      try expect(v1Opened.version == 1, "v1 backup should open as version 1")
+      // A backup stays v1 while no v2 state exists
+      try expect(try store.backupDocument().document["version"] as? Int == 1, "v1 catalog should back up as v1")
       // Future schema versions fail closed with unsupportedSchemaVersion
       let futureDir = directory.appendingPathComponent("future-schema")
       try FileManager.default.createDirectory(at: futureDir.appendingPathComponent("routing"), withIntermediateDirectories: true)
@@ -3878,32 +3875,22 @@ struct SubscriptionChecks {
       } catch RoutingStoreError.policy(let err) where err.code == "routing_export_not_representable" {}
 
       // Encrypted v2 backup sanitization + sentinel scan
-      let password = "correct-horse-battery-v2"
-      let sealed = try store.sealBackup(password: password)
-      try expect(sealed.version == 2 && sealed.excluded.count == 1, "expected v2 backup with 1 excluded Hide-Url source")
-      // Wrong password & tampered ciphertext / AAD version mismatch fail closed
-      try rejects { _ = try SubscriptionStore.openBackup(text: sealed.text, password: "wrong-password-123456") }
-      var tamperedEnv = try JSONSerialization.jsonObject(with: Data(sealed.text.utf8)) as! [String: Any]
-      tamperedEnv["version"] = 1
-      let tamperedText = String(decoding: try JSONSerialization.data(withJSONObject: tamperedEnv), as: UTF8.self)
-      try rejects { _ = try SubscriptionStore.openBackup(text: tamperedText, password: password) }
-
-      let opened = try SubscriptionStore.openBackup(text: sealed.text, password: password)
-      try expect(opened.version == 2, "opened backup version mismatch")
-      let plainBytes = String(decoding: try JSONSerialization.data(withJSONObject: opened.catalog, options: [.sortedKeys]), as: UTF8.self)
+      let backup = try store.backupDocument()
+      try expect(backup.document["version"] as? Int == 2 && backup.excluded.count == 1, "expected v2 backup with 1 excluded Hide-Url source")
+      let plainBytes = String(decoding: try JSONSerialization.data(withJSONObject: backup.document, options: [.sortedKeys]), as: UTF8.self)
       for sentinel in [subHidden, hidNodes[0], hiddenProvProfileID, derivedProfileID, "secret-hidden-sentinel.invalid", "99999999-9999-4000-8000-000000000009"] {
         try expect(!plainBytes.contains(sentinel), "v2 backup leaked sentinel: \(sentinel)")
       }
       // Active snapshot blocks backup restore (disconnected only)
       store.pinActiveSnapshot(id: "live-tunnel", secretRefs: [try store.outboundRef(nodeID: pubNodes[0])])
-      try await rejectsAsync { _ = try await store.beginBackupRestore(opened.catalog) }
+      try await rejectsAsync { _ = try await store.beginBackupRestore(backup.document) }
       store.releaseActiveSnapshot(id: "live-tunnel")
 
       // Disconnected v2 restore allocates fresh IDs and preserves repair state
       let restoreDir = directory.appendingPathComponent("restore-v2")
       let restoreSecrets = MemorySecrets()
       let restored = try openStore(at: restoreDir, secrets: restoreSecrets, policyGroupsEnabled: true)
-      _ = try await restored.beginBackupRestore(opened.catalog)
+      _ = try await restored.beginBackupRestore(backup.document)
       try restored.finishBackupRestore()
       try expect(restored.routing.catalogSchemaVersion == 2, "restored v2 routing catalog not v2")
       let restoredSubs = restored.snapshot()["subscriptions"] as? [[String: Any]] ?? []
@@ -4232,11 +4219,10 @@ struct SubscriptionChecks {
       try expect(secrets.data("subscription.stale.asym.1") == nil, "stale journal orphan was not reclaimed")
 
       // Finding 4: finishBackupRestore preserves pinned credentials AND records failed Keychain deletes before clearing journal
-      let sealedV2 = try afterAsymStale.sealBackup(password: "restore-pin-password-123")
-      let openedV2 = try SubscriptionStore.openBackup(text: sealedV2.text, password: "restore-pin-password-123")
+      let documentV2 = try afterAsymStale.backupCatalogV2().document
       let oldPinnedRef = try afterAsymStale.outboundRef(nodeID: nodesA[0])
       let oldUnpinnedRef = try afterAsymStale.outboundRef(nodeID: nodesA[1])
-      _ = try await afterAsymStale.beginBackupRestore(openedV2.catalog, expectedVersion: 2)
+      _ = try await afterAsymStale.beginBackupRestore(documentV2)
       // Simulate pin added & Keychain locked before finishBackupRestore
       afterAsymStale.pinActiveSnapshot(id: "late-pin", secretRefs: [oldPinnedRef])
       secrets.locked = true
@@ -4406,19 +4392,6 @@ struct SubscriptionChecks {
         try expect(confirmedRef == PolicyServerRef(subscriptionId: bgSub, nodeId: bgNodes[0]), "confirmed ref mismatch")
       } else { throw Failure(message: "snapshot-driven confirmation did not restore server target") }
 
-      // Finding 12: Strict authenticated envelope AAD version == inner catalog version matching
-      let v2Backup = try mStore.backupCatalogV2()
-      let v1Backup = try defaultStore.backupCatalog()
-      // Seal v2 catalog under v1 AAD and v1 catalog under v2 AAD -> openBackup & beginBackupRestore must reject!
-      let mismatchedV1Env = try CatalogBackupEnvelope.seal(document: v2Backup.document, password: "mismatch-password-123", version: 1)
-      let mismatchedV2Env = try CatalogBackupEnvelope.seal(document: v1Backup.document, password: "mismatch-password-123", version: 2)
-      try rejects { _ = try SubscriptionStore.openBackup(text: mismatchedV1Env, password: "mismatch-password-123") }
-      try rejects { _ = try SubscriptionStore.openBackup(text: mismatchedV2Env, password: "mismatch-password-123") }
-      try await rejectsAsync { _ = try await defaultStore.beginBackupRestore(v2Backup.document, expectedVersion: 1) }
-      try await rejectsAsync { _ = try await defaultStore.beginBackupRestore(v1Backup.document, expectedVersion: 2) }
-      try rejects { _ = try CatalogBackupEnvelope.envelopeVersion(#"{"format":"elarni-backup","version":true,"salt":"","nonce":"","data":""}"#) }
-      try rejects { _ = try CatalogBackupEnvelope.envelopeVersion(#"{"format":"elarni-backup","version":3,"salt":"","nonce":"","data":""}"#) }
-
       // Finding 11: Restore refuses over-budget active policy via Rust routingPolicyBudget (desktop: 16 members; iOS: 4 members)
       let budgetSrcDir = dir.appendingPathComponent("budget-src")
       let budgetSecrets = MemorySecrets()
@@ -4457,7 +4430,7 @@ struct SubscriptionChecks {
       let iosTarget = try openStore(at: iosTargetDir, secrets: iosTargetSecrets, policyGroupsEnabled: true)
       iosTarget.budgetDeviceClass = "ios"
       do {
-        _ = try await iosTarget.beginBackupRestore(fiveBackup.document, expectedVersion: 2)
+        _ = try await iosTarget.beginBackupRestore(fiveBackup.document)
         throw Failure(message: "over-budget 5-member policy restored on iOS device class")
       } catch RoutingStoreError.policy(let err) {
         try expect(err.code == "policy_budget_exceeded" && err.dimension == "membersPerReachableGroup" && err.allowed == 4,
@@ -4467,7 +4440,7 @@ struct SubscriptionChecks {
         "rejected over-budget restore leaked secrets or left journal behind")
       // Desktop class (cap 16) admits the 5-member backup cleanly!
       let desktopTarget = try openStore(at: dir.appendingPathComponent("budget-desktop-target"), secrets: MemorySecrets(), policyGroupsEnabled: true)
-      _ = try await desktopTarget.beginBackupRestore(fiveBackup.document, expectedVersion: 2)
+      _ = try await desktopTarget.beginBackupRestore(fiveBackup.document)
       try desktopTarget.finishBackupRestore()
       try expect(desktopTarget.routing.policyGroupsSnapshot().first?.members.count == 5, "desktop restore did not keep 5-member group")
     }
@@ -4579,7 +4552,7 @@ struct SubscriptionChecks {
       _ = try await credStore.refresh(id: credSub)
       let credBackup = try credStore.backupCatalog().document
       deletedWhileJournalExisted = false
-      _ = try await credStore.beginBackupRestore(credBackup, expectedVersion: 1)
+      _ = try await credStore.beginBackupRestore(credBackup)
       try credStore.finishBackupRestore()
       try expect(!deletedWhileJournalExisted, "finishBackupRestore deleted a Keychain secret while journal still permitted rollback")
       let restoredSubID = ((credStore.snapshot()["subscriptions"] as? [[String: Any]])?.first?["id"] as? String)!
@@ -4884,7 +4857,7 @@ struct SubscriptionChecks {
       let iosRestoreIDN = try openStore(at: dir.appendingPathComponent("r2-idn-ios-restore-\(UUID().uuidString)"), secrets: MemorySecrets(), policyGroupsEnabled: true)
       iosRestoreIDN.budgetDeviceClass = "ios"
       do {
-        _ = try await iosRestoreIDN.beginBackupRestore(idnBackup, expectedVersion: 2)
+        _ = try await iosRestoreIDN.beginBackupRestore(idnBackup)
         throw Failure(message: "iOS backup restore admitted IDN-expanded >2MiB effectiveRouteModel")
       } catch RoutingStoreError.policy(let err) {
         try expect(err.code == "policy_budget_exceeded" && err.dimension == "effectiveRouteModelBytes" && err.allowed == 2_097_152,

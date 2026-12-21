@@ -12029,8 +12029,8 @@ mod backup_v2_tests {
         PolicyError, PolicyGroupStrategy, PolicyRule, PolicyTarget, UnavailableReason,
     };
     use crate::policy_references::{
-        BackupCatalogV2, BackupExclusionCounts, BackupRepairSummary, parse_and_sanitize_backup_v2,
-        parse_backup_catalog_v2, remap_backup_catalog_v2_fresh,
+        BackupCatalogV2, BackupExclusionCounts, BackupRepairSummary, MAX_BACKUP_BYTES,
+        parse_and_sanitize_backup_v2, parse_backup_catalog_v2, remap_backup_catalog_v2_fresh,
     };
 
     #[derive(Deserialize)]
@@ -12530,5 +12530,87 @@ mod backup_v2_tests {
         huge_ffi.extend_from_slice(&huge);
         huge_ffi.extend_from_slice(b"}}");
         assert_eq!(ffi_call_raw(&huge_ffi).0, ELARNI_STATUS_INVALID_ARGUMENT);
+    }
+
+    #[test]
+    fn options_the_core_left_null_are_left_out() {
+        let catalog = json!({
+            "version": 2,
+            "subscriptions": [{"id": "s1", "name": "S", "nodes": [{"id": "n1", "name": "N", "format": "xrayProfile", "config": {
+                "dns": null,
+                "outbounds": [{
+                    "tag": "proxy", "protocol": "vless", "sendThrough": null, "proxySettings": null, "mux": null,
+                    "settings": {"address": "a.invalid", "port": 443, "id": "11111111-1111-1111-1111-111111111111", "encryption": "none", "reverse": null, "testseed": null, "vnext": null},
+                    "streamSettings": {"network": "tcp", "security": "tls", "address": null, "sockopt": null, "realitySettings": null,
+                        "tlsSettings": {"serverName": "a.invalid", "alpn": null, "certificates": null}},
+                }],
+            }}]}],
+            "routes": [{"id": "r1", "enabled": true, "edited": false, "profile": {
+                "Name": null, "LastUpdated": null, "FakeDNS": null, "RouteOrder": "block-proxy-direct",
+                "DnsHosts": {"a.invalid": "192.0.2.1", "b.invalid": null},
+            }}],
+            "assignments": {},
+            "policyGroups": [],
+        });
+        let sanitized =
+            parse_and_sanitize_backup_v2(&serde_json::to_vec(&catalog).unwrap(), 0).unwrap();
+        let sealed = serde_json::to_value(&sanitized.catalog).unwrap();
+        assert_eq!(
+            sealed["subscriptions"][0]["nodes"][0]["config"],
+            json!({"outbounds": [{
+                "tag": "proxy", "protocol": "vless",
+                "settings": {"address": "a.invalid", "port": 443, "id": "11111111-1111-1111-1111-111111111111", "encryption": "none"},
+                "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "a.invalid"}},
+            }]})
+        );
+        assert_eq!(
+            sealed["routes"][0]["profile"],
+            json!({"RouteOrder": "block-proxy-direct", "DnsHosts": {"a.invalid": "192.0.2.1"}})
+        );
+    }
+
+    #[test]
+    fn a_choice_group_needs_no_capability() {
+        let catalog = json!({
+            "version": 2,
+            "subscriptions": [{"id": "s1", "name": "S", "nodes": [{"id": "n1", "name": "N", "format": "xrayProfile", "config": {
+                "outbounds": [
+                    {"tag": "one", "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": 1080}]}},
+                    {"tag": "PROXY", "protocol": "blackhole", "settings": {}},
+                ],
+                "elarniGroups": [{"name": "PROXY", "type": "select", "options": ["one"], "selected": "one"}],
+            }}]}],
+            "routes": [], "assignments": {}, "policyGroups": [],
+        });
+        assert!(parse_backup_catalog_v2(&serde_json::to_vec(&catalog).unwrap(), 0).is_ok());
+    }
+
+    /// The new IDs are longer than the short ones a file may hold.
+    #[test]
+    fn a_catalog_the_new_ids_make_too_large_is_refused() {
+        let node = |i: usize, provider: usize| {
+            json!({"id": format!("n{i}"), "name": "x".repeat(1024), "providerName": "y".repeat(provider), "format": "xrayProfile",
+                "config": {"outbounds": [{"protocol": "freedom", "tag": "proxy"}]}})
+        };
+        let catalog = |provider: usize| {
+            let nodes: Vec<Value> = (0..4096).map(|i| node(i, provider)).collect();
+            serde_json::to_vec(
+                &json!({"version": 2, "subscriptions": [{"id": "s1", "name": "S", "nodes": nodes}],
+                "routes": [], "assignments": {}, "policyGroups": []}),
+            )
+            .unwrap()
+        };
+        let max = MAX_BACKUP_BYTES;
+        let provider = 512 + (max - catalog(512).len()) / 4096;
+        let raw = catalog(provider);
+        assert!(raw.len() <= max && raw.len() > max - 4096);
+        let parsed = parse_backup_catalog_v2(&raw, 0).unwrap();
+        assert!(matches!(
+            remap_backup_catalog_v2_fresh(&parsed, 0),
+            Err(PolicyError::LimitExceeded {
+                field: "backupBytes",
+                ..
+            })
+        ));
     }
 }

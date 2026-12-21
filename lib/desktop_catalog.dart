@@ -710,21 +710,6 @@ final class DesktopCatalog {
     return (document: document, excluded: excluded);
   }
 
-  /// Recursively removes explicit `null` properties from JSON objects so
-  /// Go-emitted Xray configs pass Rust's strict closed-schema v2 backup check.
-  static Object? _stripJsonNulls(Object? value) {
-    if (value is Map) {
-      return <String, Object?>{
-        for (final MapEntry(:key, :value) in value.entries)
-          if (key is String && value != null) key: _stripJsonNulls(value),
-      };
-    }
-    if (value is List) {
-      return [for (final item in value) _stripJsonNulls(item)];
-    }
-    return value;
-  }
-
   /// Pre-sanitization backup v2 catalog input carrying local sharing/eligibility
   /// metadata for Rust `sanitizeCatalogBackupV2`. Never includes private
   /// credentials, approvals, bindings, runtime choices, or downloaded assets.
@@ -735,9 +720,6 @@ final class DesktopCatalog {
     };
     CatalogMap backupNodeV2(CatalogMap node) {
       final base = backupNode(node);
-      if (base['config'] case final Map cfg) {
-        base['config'] = _stripJsonNulls(cfg);
-      }
       if (node['hideURL'] == true) base['hideURL'] = true;
       return base;
     }
@@ -804,16 +786,14 @@ final class DesktopCatalog {
                 rawDeps.any((dep) => !presentSourceIds.contains(dep));
             return <String, Object?>{
               'id': route['id'],
-              'profile': sanitizeHappProfileMap(catalogMap(route['profile'])),
+              'profile': route['profile'],
               'enabled': route['enabled'] == true,
               'edited': route['edited'] == true,
               if (route['providerSubscriptionId'] != null)
                 'providerSubscriptionId': route['providerSubscriptionId'],
               if (route['providerSubscriptionId'] != null &&
                   route['original'] != null)
-                'providerProfile': sanitizeHappProfileMap(
-                  catalogMap(route['original']),
-                ),
+                'providerProfile': route['original'],
               if (route['policy'] is Map) 'policy': route['policy'],
               if (hideUrl) 'hideURL': true,
               if (presentDeps.isNotEmpty)

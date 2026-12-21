@@ -208,7 +208,7 @@ void main() {
       );
     });
 
-    test('bridge asserts version markers on every FFI and backup v2 call', () async {
+    test('bridge asserts version markers on every FFI and backup v2 call', () {
       expect(
         () => assertPolicyVersion({'policyVersion': 2}),
         throwsPolicyCode('policy_runtime_unsupported'),
@@ -265,22 +265,6 @@ void main() {
           (_, _) => {'version': 2, 'catalog': {}},
           catalog: const {'version': 2},
           remapIds: true,
-        ),
-        throwsPolicyCode('policy_runtime_unsupported'),
-      );
-      await expectLater(
-        RoutingPolicyBridge.sealCatalogBackupV2(
-          (_, _) async => throw desktopError('invalid_request'),
-          catalog: const {'version': 2},
-          password: 'pw',
-        ),
-        throwsPolicyCode('policy_runtime_unsupported'),
-      );
-      await expectLater(
-        RoutingPolicyBridge.openCatalogBackupV2(
-          (_, _) async => {'version': 99, 'catalog': {}},
-          text: '{}',
-          password: 'pw',
         ),
         throwsPolicyCode('policy_runtime_unsupported'),
       );

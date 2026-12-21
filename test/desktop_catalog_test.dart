@@ -3439,7 +3439,7 @@ void main() {
         sub2HideUrl: true,
       );
       // Include an eligible confirmed remote subscription s3 alongside restricted s2
-      // to verify Go's ExportCatalogBackupV2 re-sanitization keeps eligible remotes.
+      // to verify an eligible remote is kept.
       (initialCatalog['subscriptions']! as List).add({
         'id': 's3',
         'name': 'EligibleRemote',
@@ -3465,52 +3465,26 @@ void main() {
         },
         onCore: (method, payload) async {
           if (method == 'sealCatalogBackup') {
-            sealedV1Catalog = catalogMap(payload['catalog']);
-            return {
-              'text': jsonEncode({
-                'version': 1,
-                'payload': sealedV1Catalog,
-              }),
-            };
-          }
-          if (method == 'sealCatalogBackupV2') {
-            // Mirror real Go ExportCatalogBackupV2: drop remote subs lacking
-            // confirmed/sharingStatus, then strip transient markers before sealing.
-            final raw = copyCatalog(catalogMap(payload['catalog']));
-            final keptSubs = <CatalogMap>[];
-            for (final s in catalogList(raw['subscriptions'])) {
-              if (s['url'] != null &&
-                  s['confirmed'] != true &&
-                  s['sharingStatus'] != 'eligible') {
-                continue;
-              }
-              keptSubs.add(
-                copyCatalog(s)
-                  ..remove('sharingStatus')
-                  ..remove('confirmed')
-                  ..remove('hideURL'),
-              );
+            // Go encrypts exactly what it is given, so what arrives here is
+            // what a sealed file would hold.
+            final document = copyCatalog(catalogMap(payload['catalog']));
+            if (document['version'] == 2) {
+              sealedV2Catalog = document;
+            } else {
+              sealedV1Catalog = document;
             }
-            raw['subscriptions'] = keptSubs;
-            sealedV2Catalog = raw;
-            return {
-              'version': 2,
-              'text': jsonEncode({
-                'version': 2,
-                'payload': sealedV2Catalog,
-              }),
-            };
+            return {'text': jsonEncode(document)};
           }
           if (method == 'openCatalogBackup') {
-            final env = catalogMap(jsonDecode(payload['text']! as String));
-            return {'catalog': env['payload']};
+            final document = catalogMap(jsonDecode(payload['text']! as String));
+            if (!const {1, 2}.contains(document['version'])) {
+              throw desktopError('invalid_backup');
+            }
+            return {'catalog': document};
           }
           if (method == 'validateCatalogBackup') {
+            expect(catalogMap(payload['catalog'])['version'], 1);
             return {'catalog': payload['catalog']};
-          }
-          if (method == 'openCatalogBackupV2') {
-            final env = catalogMap(jsonDecode(payload['text']! as String));
-            return {'version': 2, 'catalog': env['payload']};
           }
           return {'ok': true};
         },

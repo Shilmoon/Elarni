@@ -7890,11 +7890,10 @@ final class ElarniTests: XCTestCase {
     let routeJSON = #"{"Name":"Exportable","GlobalProxy":"true","RouteOrder":"block-proxy-direct","BlockSites":["geosite:category-ads-all"],"DirectSites":[],"ProxySites":[],"BlockIp":[],"DirectIp":[],"ProxyIp":[]}"#
     let subPub = try await store.registerProfiles(vlessPub)
     _ = try await store.refresh(id: subPub)
-    // v1 backup sealed before any v2 state exists
-    let v1 = try store.sealBackup(password: "ios-backup-password-v1")
-    XCTAssertEqual(v1.version, 1)
-    let goOpenedV1 = try await NativeAPI.perform("openCatalogBackupV2", ["text": v1.text, "password": "ios-backup-password-v1", "policyGroupImportVersion": 0])
-    XCTAssertEqual((goOpenedV1["catalog"] as? [String: Any])?["version"] as? Int, 1)
+    // A backup stays v1 before any v2 state exists.
+    let v1 = try await NativeAPI.perform("sealCatalogBackup", ["catalog": store.backupDocument().document, "password": "ios-backup-password-v1"])
+    let openedV1 = try await NativeAPI.perform("openCatalogBackup", ["text": XCTUnwrap(v1["text"] as? String), "password": "ios-backup-password-v1"])
+    XCTAssertEqual((openedV1["catalog"] as? [String: Any])?["version"] as? Int, 1)
 
     let subHid = try await store.registerProfiles("#hide-url: yes\n" + vlessHid)
     _ = try await store.refresh(id: subHid)
@@ -7929,31 +7928,29 @@ final class ElarniTests: XCTestCase {
     XCTAssertFalse(content.contains("g-ios-mix"))
     XCTAssertEqual(store.routing.profilePolicy(id: profileID), policy)
 
-    // Go libXray sealCatalogBackupV2 <-> Swift CatalogBackupEnvelope.open interoperability + sentinel scan.
+    // What the domain library sanitized is what Go seals and opens + sentinel scan.
     let pw = "ios-backup-password-v2"
-    let sanitized = try store.backupCatalogV2()
-    XCTAssertEqual(sanitized.excluded.count, 1)
-    let goSealed = try await NativeAPI.perform("sealCatalogBackupV2", [
-      "catalog": sanitized.document, "password": pw, "policyGroupImportVersion": 0,
-    ])
-    let goText = try XCTUnwrap(goSealed["text"] as? String)
-    let swiftOpened = try SubscriptionStore.openBackup(text: goText, password: pw)
-    XCTAssertEqual(swiftOpened.version, 2)
-    let swiftSealed = try store.sealBackup(password: pw)
-    let goOpened = try await NativeAPI.perform("openCatalogBackupV2", [
-      "text": swiftSealed.text, "password": pw, "policyGroupImportVersion": 0,
-    ])
+    let backup = try store.backupDocument()
+    XCTAssertEqual(backup.excluded.count, 1)
+    let sealed = try await NativeAPI.perform("sealCatalogBackup", ["catalog": backup.document, "password": pw])
+    let text = try XCTUnwrap(sealed["text"] as? String)
+    let goOpened = try await NativeAPI.perform("openCatalogBackup", ["text": text, "password": pw])
     let goPayload = try XCTUnwrap(goOpened["catalog"] as? [String: Any])
+    XCTAssertEqual(goPayload["version"] as? Int, 2)
+    XCTAssertEqual((goPayload["subscriptions"] as? [[String: Any]])?.count, 1, "the confirmed subscription is kept")
     let plainJSON = String(decoding: try JSONSerialization.data(withJSONObject: goPayload, options: [.sortedKeys]), as: UTF8.self)
     for sentinel in [subHid, hidNode, "ios-hidden-sentinel.invalid", "99999999-9999-4000-8000-000000000009"] {
       XCTAssertFalse(plainJSON.contains(sentinel), "v2 backup leaked sentinel \(sentinel)")
     }
-    XCTAssertThrowsError(try SubscriptionStore.openBackup(text: goText, password: "wrong-password-123456"))
+    do {
+      _ = try await NativeAPI.perform("openCatalogBackup", ["text": text, "password": "wrong-password-123456"])
+      XCTFail("a wrong password opened the backup")
+    } catch {}
 
     // Disconnected v2 restore allocates fresh IDs and keeps repair summary.
     let restoreFixture = try CatalogFixture(); defer { restoreFixture.remove() }
     let restored = try restoreFixture.store(releaseCheckpoint: .groups)
-    _ = try await restored.beginBackupRestore(goPayload, expectedVersion: 2)
+    _ = try await restored.beginBackupRestore(goPayload)
     try restored.finishBackupRestore()
     XCTAssertEqual(restored.routing.catalogSchemaVersion, 2)
     XCTAssertEqual(restored.routing.policyGroupsSnapshot().count, 1)
@@ -8261,7 +8258,7 @@ final class ElarniTests: XCTestCase {
     let iosRestoreStore = try iosRestoreFix.store(releaseCheckpoint: .groups)
     XCTAssertEqual(iosRestoreStore.budgetDeviceClass, "ios")
     do {
-      _ = try await iosRestoreStore.beginBackupRestore(overBudgetV2, expectedVersion: 2)
+      _ = try await iosRestoreStore.beginBackupRestore(overBudgetV2)
       XCTFail("iOS restore accepted over-budget 5-member desktop policy")
     } catch RoutingStoreError.policy(let err) {
       XCTAssertEqual(err.code, "policy_budget_exceeded")
@@ -8269,12 +8266,6 @@ final class ElarniTests: XCTestCase {
       XCTAssertEqual(err.allowed, 4)
     }
     XCTAssertTrue(iosRestoreFix.secrets.isEmpty)
-
-    // Finding 12: envelope/catalog version mismatch rejected on iOS
-    do {
-      _ = try await iosRestoreStore.beginBackupRestore(overBudgetV2, expectedVersion: 1)
-      XCTFail("expectedVersion mismatch succeeded")
-    } catch SubscriptionError.invalidFeed {}
 
     // Finding 4: finishBackupRestore preserves pinned credentials and records failed Keychain deletes before clearing journal
     let pinFix = try CatalogFixture(); defer { pinFix.remove() }
@@ -8285,7 +8276,7 @@ final class ElarniTests: XCTestCase {
     let pinnedRef = try pinStore.outboundRef(nodeID: pinNodes[0])
     let unpinnedRef = try pinStore.outboundRef(nodeID: pinNodes[1])
     let v1Backup = try pinStore.backupCatalog().document
-    _ = try await pinStore.beginBackupRestore(v1Backup, expectedVersion: 1)
+    _ = try await pinStore.beginBackupRestore(v1Backup)
     pinStore.pinActiveSnapshot(id: "ios-pin", secretRefs: [pinnedRef])
     pinFix.locked = true
     try pinStore.finishBackupRestore()
@@ -13931,7 +13922,7 @@ final class ElarniTests: XCTestCase {
         XCTFail("production default .legacy SubscriptionStore() allowed fixed policy write")
       } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_runtime_unsupported") }
       do {
-        _ = try await prodStore.beginBackupRestore(groupBackupDoc, expectedVersion: 2)
+        _ = try await prodStore.beginBackupRestore(groupBackupDoc)
         XCTFail("production default .legacy SubscriptionStore() allowed v2 backup restore")
       } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_runtime_unsupported") }
       XCTAssertEqual(prodStore.routing.catalogSchemaVersion, 1)
@@ -13953,7 +13944,7 @@ final class ElarniTests: XCTestCase {
       XCTFail("legacy checkpoint allowed fixed policy write")
     } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_runtime_unsupported") }
     do {
-      _ = try await legacyStore.beginBackupRestore(groupBackupDoc, expectedVersion: 2)
+      _ = try await legacyStore.beginBackupRestore(groupBackupDoc)
       XCTFail("legacy checkpoint allowed v2 backup restore")
     } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_runtime_unsupported") }
     XCTAssertEqual(legacyStore.routing.catalogSchemaVersion, 1)
@@ -13997,7 +13988,7 @@ final class ElarniTests: XCTestCase {
       XCTFail("fixed checkpoint allowed raw automatic elarniGroups JSON")
     } catch {}
     do {
-      _ = try await fixedStore.beginBackupRestore(groupBackupDoc, expectedVersion: 2)
+      _ = try await fixedStore.beginBackupRestore(groupBackupDoc)
       XCTFail("fixed checkpoint allowed group-bearing v2 backup")
     } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_runtime_unsupported") }
     XCTAssertEqual(fixedStore.coordinatedRevision, revBeforeRefusals)
@@ -14055,10 +14046,10 @@ final class ElarniTests: XCTestCase {
     let v1Backup = try v1Store.backupCatalog().document
     XCTAssertEqual(v1Backup["version"] as? Int, 1)
 
-    _ = try await groupsStore.beginBackupRestore(groupBackupDoc, expectedVersion: 2)
+    _ = try await groupsStore.beginBackupRestore(groupBackupDoc)
     try groupsStore.finishBackupRestore()
     XCTAssertEqual(groupsStore.routing.catalogSchemaVersion, 2)
-    _ = try await groupsStore.beginBackupRestore(v1Backup, expectedVersion: 1)
+    _ = try await groupsStore.beginBackupRestore(v1Backup)
     try groupsStore.finishBackupRestore()
     XCTAssertEqual(groupsStore.routing.catalogSchemaVersion, 1)
     XCTAssertTrue(groupsStore.routing.policyGroupsSnapshot().isEmpty)
