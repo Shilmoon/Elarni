@@ -55,10 +55,11 @@ sha256sum -c SHA256SUMS
 
 ## On the release machine
 
-A Linux machine with Docker, an image `scripts/check-linux-container` built, its `elarni-android-sdk`
-volume, and the Android keystore `elarni-release.p12` in `~/elarni-release-keys` (or
-`ELARNI_RELEASE_KEYS`). The image and the volume run with the key in reach, so whoever can change them,
-or use that machine's Docker, can take it: build both there from `main`, and keep CI jobs off the machine.
+A Linux machine where `sudo docker` asks for no password, with the Android keystore
+`elarni-release.p12` in `~/elarni-release-keys` (or `ELARNI_RELEASE_KEYS`). In a checkout of `main`,
+`python3 scripts/check-linux-container -- python scripts/prepare-android-linux` builds the image
+the APK is signed in and fills its `elarni-android-sdk` volume. Both run with the key in reach, so
+whoever can change them, or use that machine's Docker, can take it: keep CI jobs off the machine.
 Copy `scripts/release-machine/` there and run its scripts in a folder of their own with some 2 GB free.
 The GitHub token and the keystore password only pass through stdin.
 
@@ -179,10 +180,10 @@ after the change landed rather than missed it, so inspect the diff directly. On 
 conflict), inspect `git diff origin/main...<branch>`. A change meant for this release must be in
 the release commit; flag any that is not before starting the build.
 
-1. Set the version with `python3 scripts/bump-version <version>+<build>`, both higher than the last
-   published ones. It writes `pubspec.yaml` and the copies in the Android build, the core and the
-   iPhone project, and dates the changelog's Unreleased entries. CI fails when a copy differs
-   (`scripts/bump-version --check`).
+1. Set the version with `python3 scripts/bump-version <version>`, higher than the last published one;
+   the build number goes up by one (`<version>+<build>` names it). It writes `pubspec.yaml` and the
+   copies in the Android build, the core and the iPhone project, and dates the changelog's Unreleased
+   entries. CI fails when a copy differs (`scripts/bump-version --check`).
 2. Merge that commit and wait for its Development checks run to pass (CI runs the suites,
    including `python scripts/check-server-cores`, on Linux, Windows and macOS).
 

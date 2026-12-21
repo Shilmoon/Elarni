@@ -2,7 +2,7 @@
 """Move a release between GitHub and the release machine, which has no gh. The GitHub token arrives on stdin and is
 never stored.
 
-  gh_release.py download <run id> <dir>        unzip the run's unsigned-candidate-* artifacts into <dir>
+  gh_release.py download <run id> <dir>        unzip the build run's three unsigned-candidate artifacts into <dir>
   gh_release.py draft <tag> <notes.md> <run id> <files...>   draft release at the run's commit, upload the files;
       then publish it with the release workflow's publish stage (it signs SHA256SUMS)
 """
@@ -15,6 +15,8 @@ import urllib.request
 import zipfile
 
 REPO = 'https://api.github.com/repos/Shilmoon/elarni'
+# What assemble.sh takes from a build run.
+ARTIFACTS = {'unsigned-candidate-linux', 'unsigned-candidate-windows-2022', 'unsigned-candidate-provenance'}
 
 
 class KeepRedirect(urllib.request.HTTPRedirectHandler):
@@ -53,18 +55,17 @@ def download(token, run, target):
     partial = target.with_name(target.name + '.partial')
     shutil.rmtree(partial, ignore_errors=True)
     partial.mkdir(parents=True)
-    artifacts = call(token, f'{REPO}/actions/runs/{run}/artifacts?per_page=100')['artifacts']
+    artifacts = [artifact for artifact in call(token, f'{REPO}/actions/runs/{run}/artifacts?per_page=100')['artifacts']
+                 if artifact['name'] in ARTIFACTS]
+    if missing := ARTIFACTS - {artifact['name'] for artifact in artifacts}:
+        raise SystemExit(f'run {run} does not have {", ".join(sorted(missing))}')
     for artifact in artifacts:
-        if not artifact['name'].startswith('unsigned-candidate-'):
-            continue
         archive = partial / (artifact['name'] + '.zip')
         fetch(token, artifact['archive_download_url'], archive)
         with zipfile.ZipFile(archive) as package:
             package.extractall(partial / artifact['name'])
         archive.unlink()
         print('downloaded', artifact['name'], artifact['size_in_bytes'])
-    if not any(partial.iterdir()):
-        raise SystemExit(f'run {run} has no unsigned-candidate artifacts')
     partial.rename(target)
 
 

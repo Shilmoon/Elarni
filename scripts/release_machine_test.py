@@ -13,7 +13,7 @@ import zipfile
 
 MACHINE = Path(__file__).resolve().parent / 'release-machine'
 VERSION = '9.8.7-65'
-LINUX, WINDOWS = 'unsigned-candidate-linux', 'unsigned-candidate-windows-2022'
+LINUX, WINDOWS, PROVENANCE = 'unsigned-candidate-linux', 'unsigned-candidate-windows-2022', 'unsigned-candidate-provenance'
 # What a build run holds, by folder, and the name each file has in the release.
 RUN = {
     f'{LINUX}/release-candidate': {name: name for name in (
@@ -24,9 +24,9 @@ RUN = {
     f'{LINUX}/android-release': {'app-release-unsigned.apk': f'Elarni-{VERSION}-android-arm64.apk'},
     f'{WINDOWS}/release-candidate': {name: name for name in (
         f'Elarni-{VERSION}-windows-x64-UNSIGNED.msi', f'Elarni-{VERSION}-windows-x64-UNSIGNED.zip')},
-    'unsigned-candidate-provenance': {f'Elarni-{VERSION}.intoto.jsonl': f'Elarni-{VERSION}.intoto.jsonl'},
+    PROVENANCE: {f'Elarni-{VERSION}.intoto.jsonl': f'Elarni-{VERSION}.intoto.jsonl'},
 }
-SIGNER = 'read -r password; test "$password" = keystore-password; { cat "$1"; echo signed; } > "$2"; : > "$2.idsig"\n'
+SIGNER = 'set -e; read -r password; test "$password" = keystore-password; { cat "$1"; echo signed; } > "$2"; : > "$2.idsig"\n'
 
 
 @unittest.skipIf(sys.platform == 'win32', 'the release machine is Linux')
@@ -78,7 +78,7 @@ class Download(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix='elarni-download-')
         self.addCleanup(temporary.cleanup)
         self.target = Path(temporary.name) / 'run-7'
-        self.artifacts = [{'name': name, 'archive_download_url': name, 'size_in_bytes': 1} for name in ('logs', LINUX, WINDOWS)]
+        self.artifacts = [{'name': name, 'archive_download_url': name, 'size_in_bytes': 1} for name in ('logs', LINUX, WINDOWS, PROVENANCE)]
         for patch in (mock.patch.object(self.release, 'call', lambda *_: {'artifacts': self.artifacts}),
                       mock.patch('sys.stdout', io.StringIO())):
             patch.start()
@@ -100,13 +100,15 @@ class Download(unittest.TestCase):
         with self.fetch():
             self.release.download('token', '7', self.target)
         self.assertEqual(sorted(path.relative_to(self.target).as_posix() for path in self.target.rglob('*') if path.is_file()),
-                         [f'{LINUX}/file', f'{WINDOWS}/file'])
+                         [f'{name}/file' for name in sorted((LINUX, WINDOWS, PROVENANCE))])
 
-    def test_a_run_without_packages_is_an_error(self):
-        self.artifacts = [{'name': 'logs', 'archive_download_url': 'logs', 'size_in_bytes': 1}]
-        with self.fetch(), self.assertRaises(SystemExit):
-            self.release.download('token', '7', self.target)
-        self.assertFalse(self.target.exists())
+    def test_a_run_without_every_package_is_an_error(self):
+        whole = self.artifacts
+        for missing in (LINUX, WINDOWS, PROVENANCE):
+            self.artifacts = [artifact for artifact in whole if artifact['name'] != missing]
+            with self.subTest(missing), self.fetch(), self.assertRaisesRegex(SystemExit, missing):
+                self.release.download('token', '7', self.target)
+            self.assertFalse(self.target.exists())
 
 
 if __name__ == '__main__':
