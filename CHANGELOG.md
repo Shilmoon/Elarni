@@ -11,6 +11,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Windows Android acceptance tests use the host GPU with a software fallback and balance work across three emulators.
   The runner checks guest readiness, records stage timings and failure diagnostics, rejects duplicate devices and
   reports a failure if it cannot stop an emulator it started.
+- For contributors: `docs/ARCHITECTURE.md` explains how the apps, the Rust rules and the Go core fit together, and `docs/VENDORING.md` how to compare and update the forks in `Vendor/`. Xray-core, libXray and tun2proxy now describe their changes in `ELARNI_PATCHES.md`; a test fails when a changed file is not described.
 
 ## 0.7.1 - 2026-12-16
 

@@ -6,10 +6,15 @@ Report security problems privately (see [SECURITY.md](SECURITY.md)).
 ## Layout
 
 - `lib/`, `test/`: Flutter desktop app; `bin/elarni.dart` is `elarni-cli`.
-- `native/`: Rust profile compiler (`elarni-domain`) and TUN packet bridge.
-- `Vendor/`: forks of Xray-core, libXray and tun2proxy, edited in place.
+- `native/`: the rules every app shares in Rust (`elarni-domain`), the Apple
+  packet bridge and the ShadowQUIC client.
+- `Vendor/`: forks of Xray-core, libXray, quic-go (two), wireguard-go, shadowquic
+  and tun2proxy, edited in place; see [docs/VENDORING.md](docs/VENDORING.md).
 - `macos/`, `ios/`, `android/`, `windows/`, `linux/`: platform code.
 - `scripts/`: build, check and packaging scripts.
+
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) shows how these parts work together
+and where new code goes.
 
 ## Setup
 

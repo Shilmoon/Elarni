@@ -56,6 +56,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the layout, toolchains and checks.
 [Beside another VPN](docs/OTHER_VPNS.md) ·
 [Subscription providers](docs/PROVIDERS.md) ·
 [Diagnostics](docs/DIAGNOSTICS.md) ·
+[Architecture](docs/ARCHITECTURE.md) ·
+[Forks](docs/VENDORING.md) ·
 [Testing](docs/TESTING.md) ·
 [Releasing](docs/RELEASING.md)
 

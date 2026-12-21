@@ -35,6 +35,13 @@ client or server works with a stock v0.4.12 peer.
   that `native/elarni-shadowquic/tests/device_bind.rs` can refuse the binding of the socket
   for both families, as Windows does on an adapter with IPv6 switched off, and check that
   the client falls back to a socket of the server's family (`src/utils/socket_opt.rs`).
+- `ShadowQuicClientCfg` has two more options (`src/config/shadowquic.rs`).
+  `connect-timeout` limits the DNS lookup and the handshake together; unset, it follows the
+  transport's idle window (30 s by default). `datagram-receive-buffer-size` bounds the
+  datagrams held for a slow reader. Tests: `src/config/shadowquic.rs`,
+  `src/shadowquic/outbound.rs`.
+- `src/direct/udp_failure_tests.rs` reads the ID stores through the standard library's lock,
+  which replaced the async one so that an ID can be released while a value is dropped.
 - On Windows a dual-stack socket whose IPv4 interface option (`IP_UNICAST_IF`) fails no
   longer counts as bound: its IPv4 traffic would leave by the default route. The bind
   fails and the fallback above opens an IPv4 socket (`src/utils/platform/windows.rs`).
@@ -56,6 +63,6 @@ suite ran against this source, as a patch on the upstream tree, before it was co
 
 ## Updating
 
-Take the new upstream `shadowquic/src` and `shadowquic-macros`, reapply the four source
+Take the new upstream `shadowquic/src` and `shadowquic-macros`, reapply the source
 changes above, compare the dependency versions in `shadowquic/Cargo.toml` with upstream's
 workspace manifest, and run the two test commands.
