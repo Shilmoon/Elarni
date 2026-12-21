@@ -605,28 +605,6 @@ void main() {
       );
     });
 
-    test('isChainedServer and nodeEligibility detect dialerProxy and proxySettings.tag', () {
-      expect(DesktopCatalog.nodeEligibility(_vlessNode('ok')), 'eligible');
-      expect(
-        DesktopCatalog.nodeEligibility(_vlessNode('d', dialerProxy: 'hop')),
-        'chained',
-      );
-      expect(
-        DesktopCatalog.nodeEligibility(
-          _vlessNode('p', proxySettingsTag: 'legacy-hop'),
-        ),
-        'chained',
-      );
-      expect(
-        DesktopCatalog.nodeEligibility({
-          'id': 'tg',
-          'format': 'telegram',
-          'config': {'url': 'tg://proxy?server=1.1.1.1&port=443&secret=00'},
-        }),
-        'ineligible',
-      );
-    });
-
     test('resolveRoutingPolicy fails closed on missing managed lists but allows validated empty lists', () {
       final profile = <String, Object?>{
         'Name': 'ManagedPolicy',
@@ -851,7 +829,7 @@ void main() {
         CatalogMap payload, {
         Object? compilePolicyVersion,
       }) {
-        if (op == 'settingsPlan') {
+        if (op == 'settingsPlan' || op == 'policyNodeFacts') {
           return liveDomain(op, payload);
         }
         if (op == 'routingOverview') {

@@ -25,10 +25,10 @@ class PolicyEditingTest {
         val outbound = obj(
             "tag" to "proxy",
             "protocol" to if (freedomFirst) "freedom" else "vless",
-            "settings" to obj("address" to host, "port" to port),
+            "settings" to obj("address" to host, "port" to port, "id" to "11111111-1111-4111-8111-111111111111", "encryption" to "none"),
         )
         if (chained) outbound.put("streamSettings", obj("sockopt" to obj("dialerProxy" to "hop")))
-        if (ech) outbound.put("streamSettings", obj("tlsSettings" to obj("echConfigList" to "abc", "echSockopt" to obj("dialerProxy" to "hop"))))
+        if (ech) outbound.put("streamSettings", obj("tlsSettings" to obj("echSockopt" to obj("dialerProxy" to "hop"))))
         if (splitHttp) outbound.put("streamSettings", obj("network" to "xhttp", "xhttpSettings" to obj("extra" to obj("downloadSettings" to obj("sockopt" to obj("dialerProxy" to "hop"))))))
         val outbounds = mutableListOf(outbound)
         val cfg = obj("outbounds" to JSONArray(outbounds))
@@ -88,10 +88,9 @@ class PolicyEditingTest {
 
     @Test fun serverPickerDisambiguatesDuplicatesAndDisablesIneligibleNodes() {
         val cycleGroups = JSONArray(listOf(
-            obj("name" to "A", "type" to "select", "options" to JSONArray(listOf("B"))),
-            obj("name" to "B", "type" to "select", "options" to JSONArray(listOf("A"))),
+            obj("name" to "proxy", "type" to "select", "options" to JSONArray(listOf("proxy")), "selected" to "proxy"),
         ))
-        val autoGroups = JSONArray(listOf(obj("name" to "Auto", "type" to "url-test", "options" to JSONArray(listOf("p1")))))
+        val autoGroups = JSONArray(listOf(obj("name" to "proxy", "type" to "url-test", "options" to JSONArray(listOf("p1")))))
         val cat = sampleCatalog(sources = listOf(
             obj(
                 "id" to "sub-1", "name" to "Alpha Sub", "url" to "https://a.example/sub", "status" to "ready",
@@ -131,9 +130,9 @@ class PolicyEditingTest {
         assertEquals("chained", byId.getValue("sub-1" to "ch3").ineligibleReason)
         assertEquals("ambiguous", byId.getValue("sub-1" to "amb1").ineligibleReason)
         assertEquals("ambiguous", byId.getValue("sub-1" to "amb2").ineligibleReason)
-        assertEquals("cycle", byId.getValue("sub-1" to "cyc").ineligibleReason)
-        assertEquals("unsupported", byId.getValue("sub-1" to "auto").ineligibleReason)
-        assertEquals("unsupported", byId.getValue("sub-1" to "tg").ineligibleReason)
+        assertEquals("groupCycle", byId.getValue("sub-1" to "cyc").ineligibleReason)
+        assertEquals("ambiguous", byId.getValue("sub-1" to "auto").ineligibleReason)
+        assertEquals("ineligible", byId.getValue("sub-1" to "tg").ineligibleReason)
         assertEquals("hidden", byId.getValue("sub-1" to "hid").ineligibleReason)
         listOf("ch1", "ch2", "ch3", "amb1", "amb2", "cyc", "auto", "tg", "hid").forEach { nid ->
             assertFalse("Expected $nid ineligible", byId.getValue("sub-1" to nid).eligible)
@@ -671,32 +670,32 @@ class PolicyEditingTest {
         }
 
         val dialerChained = selectProfileNode("sel-dp", obj(
-            "tag" to "hop-node", "protocol" to "vless", "settings" to obj("address" to "198.51.100.1", "port" to 443),
+            "tag" to "hop-node", "protocol" to "vless", "settings" to obj("address" to "198.51.100.1", "port" to 443, "id" to "11111111-1111-4111-8111-111111111111", "encryption" to "none"),
             "streamSettings" to obj("sockopt" to obj("dialerProxy" to "relay")),
         ))
         val echChained = selectProfileNode("sel-ech", obj(
-            "tag" to "ech-node", "protocol" to "vless", "settings" to obj("address" to "198.51.100.2", "port" to 443),
+            "tag" to "ech-node", "protocol" to "vless", "settings" to obj("address" to "198.51.100.2", "port" to 443, "id" to "11111111-1111-4111-8111-111111111111", "encryption" to "none"),
             "streamSettings" to obj("tlsSettings" to obj("echSockopt" to obj("dialerProxy" to "relay"))),
         ))
         val splitHttpPenetrateChained = selectProfileNode("sel-split", obj(
-            "tag" to "split-node", "protocol" to "vless", "settings" to obj("address" to "198.51.100.3", "port" to 443),
+            "tag" to "split-node", "protocol" to "vless", "settings" to obj("address" to "198.51.100.3", "port" to 443, "id" to "11111111-1111-4111-8111-111111111111", "encryption" to "none"),
             "streamSettings" to obj(
                 "sockopt" to obj("penetrate" to true),
                 "splithttpSettings" to obj("extra" to obj("downloadSettings" to obj("sockopt" to obj("dialerProxy" to "relay")))),
             ),
         ))
         val xhttpDownloadEchChained = selectProfileNode("sel-xhttp", obj(
-            "tag" to "xhttp-node", "protocol" to "vless", "settings" to obj("address" to "198.51.100.4", "port" to 443),
+            "tag" to "xhttp-node", "protocol" to "vless", "settings" to obj("address" to "198.51.100.4", "port" to 443, "id" to "11111111-1111-4111-8111-111111111111", "encryption" to "none"),
             "streamSettings" to obj("xhttpSettings" to obj("downloadSettings" to obj("tlsSettings" to obj("echSockopt" to obj("dialerProxy" to "relay"))))),
         ))
         val proxySettingsChained = selectProfileNode("sel-proxy", obj(
-            "tag" to "legacy-hop", "protocol" to "vless", "settings" to obj("address" to "198.51.100.5", "port" to 443),
+            "tag" to "legacy-hop", "protocol" to "vless", "settings" to obj("address" to "198.51.100.5", "port" to 443, "id" to "11111111-1111-4111-8111-111111111111", "encryption" to "none"),
             "proxySettings" to obj("tag" to "relay"),
         ), nested = true)
         val freedomSelected = selectProfileNode("sel-direct", obj("tag" to "direct-out", "protocol" to "freedom", "settings" to JSONObject()))
         val cleanSelected = selectProfileNode(
             "sel-clean",
-            obj("tag" to "clean-node", "protocol" to "vless", "settings" to obj("address" to "198.51.100.6", "port" to 443)),
+            obj("tag" to "clean-node", "protocol" to "vless", "settings" to obj("address" to "198.51.100.6", "port" to 443, "id" to "11111111-1111-4111-8111-111111111111", "encryption" to "none")),
             extraOutbounds = listOf(obj("tag" to "unused-hop", "protocol" to "vless", "streamSettings" to obj("sockopt" to obj("dialerProxy" to "relay")))),
         )
 

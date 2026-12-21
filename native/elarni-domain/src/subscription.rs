@@ -8,8 +8,8 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Value, json};
 
 use crate::catalog::{
-    identity, keep_short_ids, node_identity, node_identity_digest, stable_node_identity,
-    stable_node_identity_digest,
+    PolicyNodeFacts, identity, keep_short_ids, node_identity, policy_node_facts,
+    stable_node_identity,
 };
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -682,19 +682,16 @@ pub struct MergedNode {
     /// True when multiple old or multiple new nodes share the same exact or stable identity key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ambiguous: Option<bool>,
-    /// Secret-free SHA-256 hex digest of post-merge effective canonical identity.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub identity_digest: Option<String>,
-    /// Secret-free SHA-256 hex digest of post-merge effective canonical stable identity.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stable_identity_digest: Option<String>,
+    /// Of the config after the merge.
+    #[serde(flatten)]
+    pub facts: Option<PolicyNodeFacts>,
 }
 
 impl fmt::Debug for MergedNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "MergedNode(pos={}, has_prev={}, unchanged={}, hidden={}, has_config={}, quality={:?}, ambiguous={:?}, has_digest={})",
+            "MergedNode(pos={}, has_prev={}, unchanged={}, hidden={}, has_config={}, quality={:?}, ambiguous={:?}, has_facts={})",
             self.position,
             self.previous_id.is_some(),
             self.unchanged,
@@ -702,7 +699,7 @@ impl fmt::Debug for MergedNode {
             self.config.is_some(),
             self.match_quality,
             self.ambiguous,
-            self.identity_digest.is_some()
+            self.facts.is_some()
         )
     }
 }
@@ -760,7 +757,7 @@ impl fmt::Debug for MergeReply {
 }
 
 /// Apple stored a bare outbound without a format, or as "xrayOutbound"; it is an Xray profile.
-fn normalized_format(format: &str) -> &str {
+pub(crate) fn normalized_format(format: &str) -> &str {
     match format {
         "" | "xrayOutbound" => "xrayProfile",
         other => other,
@@ -1534,27 +1531,15 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
                 unchanged = before == identity(config.clone());
             }
         }
-        let (match_quality, ambiguous, identity_digest, stable_identity_digest) =
-            if let Some(flags) = ambiguity_flags.as_ref() {
-                (
-                    Some(match_qualities[position]),
-                    Some(flags[position]),
-                    Some(node_identity_digest(&config)),
-                    Some(stable_node_identity_digest(&config)),
-                )
-            } else {
-                (None, None, None, None)
-            };
         nodes.push(MergedNode {
             position,
             previous_id: old.map(|old| old.id.clone()),
             unchanged,
             hidden: old.is_some_and(|old| old.hidden),
+            match_quality: ambiguity_flags.as_ref().map(|_| match_qualities[position]),
+            ambiguous: ambiguity_flags.as_ref().map(|flags| flags[position]),
+            facts: policy_version.map(|_| policy_node_facts(&node.format, &config)),
             config: (config != node.config).then_some(config),
-            match_quality,
-            ambiguous,
-            identity_digest,
-            stable_identity_digest,
         });
     }
 

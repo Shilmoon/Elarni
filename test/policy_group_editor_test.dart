@@ -11,6 +11,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/live_domain.dart';
+
 Widget _app({required Widget child, Locale locale = const Locale('en')}) {
   appLocale = locale;
   return MaterialApp(
@@ -73,85 +75,9 @@ List<PolicyServerOption> _sampleServers() => [
 ];
 
 void main() {
-  test('release gate remains disabled and eligibility rejects all chain kinds', () {
+  test('release gate remains disabled', () {
     expect(hostPolicyGroupImportReleaseCap, 0);
     expect(hostPolicyGroupImportReleaseCap, policyGroupImportDisabled);
-
-    expect(
-      detectPolicyNodeEligibility({
-        'outbounds': [
-          {
-            'protocol': 'vless',
-            'streamSettings': {
-              'sockopt': {'dialerProxy': 'hop'},
-            },
-          },
-        ],
-      }),
-      'chained',
-    );
-    expect(
-      detectPolicyNodeEligibility({
-        'outbounds': [
-          {
-            'protocol': 'vless',
-            'streamSettings': {
-              'tlsSettings': {
-                'echSockopt': {'dialerProxy': 'ech-hop'},
-              },
-            },
-          },
-        ],
-      }),
-      'chained',
-    );
-    expect(
-      detectPolicyNodeEligibility({
-        'outbounds': [
-          {
-            'protocol': 'vless',
-            'streamSettings': {
-              'xhttpSettings': {
-                'extra': {
-                  'downloadSettings': {
-                    'sockopt': {'dialerProxy': 'dl-hop'},
-                  },
-                },
-              },
-            },
-          },
-        ],
-      }),
-      'chained',
-    );
-    expect(
-      detectPolicyNodeEligibility({
-        'outbounds': [
-          {
-            'protocol': 'vless',
-            'proxySettings': {'tag': 'upstream'},
-          },
-        ],
-      }),
-      'chained',
-    );
-    expect(
-      detectPolicyNodeEligibility({
-        'outbounds': [
-          {'protocol': 'vless', 'tag': 'p1'},
-          {'protocol': 'trojan', 'tag': 'p2'},
-        ],
-      }),
-      'ambiguous',
-    );
-    expect(
-      detectPolicyNodeEligibility({
-        'outbounds': [
-          {'protocol': 'vless', 'tag': 'proxy'},
-        ],
-      }),
-      'eligible',
-    );
   });
 
   test('UTF-8 128-byte group name validation and structured domain errors', () {
@@ -932,7 +858,16 @@ void main() {
                           'protocol': 'vless',
                           'settings': {
                             'vnext': [
-                              {'address': '1.2.3.4', 'port': 443},
+                              {
+                                'address': '192.0.2.1',
+                                'port': 443,
+                                'users': [
+                                  {
+                                    'id': '11111111-1111-4111-8111-111111111111',
+                                    'encryption': 'none',
+                                  },
+                                ],
+                              },
                             ],
                           },
                         },
@@ -1015,6 +950,7 @@ void main() {
                       ],
                       'outbounds': [
                         {'tag': 'proxy', 'protocol': 'vless'},
+                        {'tag': 'grp-b', 'protocol': 'vless'},
                       ],
                     },
                   },
@@ -1024,7 +960,8 @@ void main() {
             'selected': 'n-ok',
           },
           (_, _) async => {},
-          (_, _) => {},
+          liveDomain,
+          releaseCheckpoint: PolicyReleaseCheckpoint.fixed,
         );
 
         final rawSnap = catalog.snapshot();
@@ -1033,15 +970,15 @@ void main() {
               in (rawSnap['subscriptions']! as List).single['nodes'] as List)
             Map<String, Object?>.from(n as Map),
         ];
-        final byId = {for (final n in rawNodes) n['id']! as String: n};
-        expect(byId['n-ok']!['policyEligible'], isTrue);
-        expect(byId['n-ok']!['eligibility'], 'eligible');
-        expect(byId['n-dialer']!['policyEligible'], isFalse);
-        expect(byId['n-dialer']!['policyIneligibleReason'], 'chained');
-        expect(byId['n-select-chain']!['policyEligible'], isFalse);
-        expect(byId['n-select-chain']!['policyIneligibleReason'], 'chained');
-        expect(byId['n-cycle']!['policyEligible'], isFalse);
-        expect(byId['n-cycle']!['policyIneligibleReason'], 'groupCycle');
+        expect(
+          {for (final node in rawNodes) node['id']: node['eligibility']},
+          {
+            'n-ok': 'eligible',
+            'n-dialer': 'chained',
+            'n-select-chain': 'chained',
+            'n-cycle': 'groupCycle',
+          },
+        );
 
         // Production pipeline: DesktopCatalog.snapshot() -> SubscriptionSnapshot.fromMap()
         // -> policyServerOptionsFromSnapshot() -> pickPolicyServer().

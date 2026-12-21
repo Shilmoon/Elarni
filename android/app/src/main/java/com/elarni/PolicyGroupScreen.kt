@@ -447,7 +447,7 @@ internal fun policyIneligibleReasonText(reason: String): String = when (reason) 
     "chained" -> tr(R.string.policy_server_ineligible_chained)
     "ambiguous" -> tr(R.string.policy_server_ineligible_ambiguous)
     "hidden" -> tr(R.string.policy_server_ineligible_hidden)
-    "cycle" -> tr(R.string.policy_server_ineligible_cycle)
+    "groupCycle" -> tr(R.string.policy_server_ineligible_cycle)
     else -> tr(R.string.policy_server_ineligible_unsupported)
 }
 
@@ -604,7 +604,7 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
                     val selectable = !busy && item.eligible && !alreadyExcluded
                     val chosen = item.ref == selectedRef
                     val reasonText = when {
-                        !item.eligible -> policyIneligibleReasonText(item.ineligibleReason ?: "unsupported")
+                        !item.eligible -> policyIneligibleReasonText(item.ineligibleReason.orEmpty())
                         alreadyExcluded -> tr(R.string.policy_already_in_group)
                         else -> null
                     }
@@ -962,7 +962,7 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
                     val isSelected = draft.strategy == "select" && draft.selectedMemberId == member.id
                     val problem = when {
                         cand == null -> tr(R.string.policy_unavailable_missing)
-                        !cand.eligible -> policyIneligibleReasonText(cand.ineligibleReason ?: "unsupported")
+                        !cand.eligible -> policyIneligibleReasonText(cand.ineligibleReason.orEmpty())
                         else -> null
                     }
                     SettingsTile(

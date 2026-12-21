@@ -1442,46 +1442,6 @@ void validateTrackedBindings(List<CatalogMap> rawBindings) {
   }
 }
 
-/// Computes Rust-compatible secret-free SHA-256 exact and stable identity digests
-/// for a server node config. Uses Rust `catalogIdentity`/`catalogStableIdentity`
-/// while preserving `elarniGroups[].selected` to match `effective_node_identity`.
-({String identityDigest, String stableIdentityDigest})
-computeNodeIdentityDigests(DomainRequest domain, CatalogMap config) {
-  Object? restoreSelected(String canonicalJsonText) {
-    final decoded = jsonDecode(canonicalJsonText);
-    if (decoded is Map && config['elarniGroups'] is List) {
-      final rawGroups = config['elarniGroups']! as List;
-      final outGroups = decoded['elarniGroups'];
-      if (outGroups is List && outGroups.length == rawGroups.length) {
-        for (var i = 0; i < rawGroups.length; i++) {
-          final src = rawGroups[i], dst = outGroups[i];
-          if (src is Map && dst is Map && src['selected'] is String) {
-            dst['selected'] = src['selected'];
-          }
-        }
-      }
-    }
-    return _canonicalJson(decoded);
-  }
-
-  String identityText;
-  String stableText;
-  try {
-    identityText = domain('catalogIdentity', config)['identity']! as String;
-  } on Object {
-    identityText = DesktopCatalog.identity(config);
-  }
-  try {
-    stableText = domain('catalogStableIdentity', config)['identity']! as String;
-  } on Object {
-    stableText = identityText;
-  }
-  return (
-    identityDigest: _sha256Hex(jsonEncode(restoreSelected(identityText))),
-    stableIdentityDigest: _sha256Hex(jsonEncode(restoreSelected(stableText))),
-  );
-}
-
 /// Computes a deterministic compiled dependency key covering a route's local
 /// policy, managed list revisions, referenced policy groups, and every
 /// transitively referenced server across all subscriptions.
@@ -2123,12 +2083,3 @@ void syncManagedDestinationsOnProfile(
         item,
   ];
 }
-
-/// Detects standalone target eligibility from a raw Xray node config map,
-/// matching `DesktopCatalog.nodeEligibility` (rejects `dialerProxy`, ECH
-/// sockopt, split-HTTP/xhttp download `dialerProxy`, `proxySettings.tag`,
-/// multi-outbound ambiguity, balancers, and non-`select` groups).
-String detectPolicyNodeEligibility(
-  Map<String, Object?> config, {
-  String format = 'xrayProfile',
-}) => DesktopCatalog.nodeEligibility({'format': format, 'config': config});

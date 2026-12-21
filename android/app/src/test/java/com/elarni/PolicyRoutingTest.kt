@@ -9,7 +9,8 @@ class PolicyRoutingTest {
     private val installId = "a".repeat(64)
 
     private fun xrayNode(id: String, host: String = "$id.example", chained: Boolean = false, groups: JSONArray? = null): JSONObject {
-        val outbound = obj("protocol" to "vless", "settings" to obj("address" to host, "port" to 443))
+        val outbound = obj("protocol" to "vless",
+            "settings" to obj("address" to host, "port" to 443, "id" to "11111111-1111-4111-8111-111111111111", "encryption" to "none"))
         if (chained) outbound.put("streamSettings", obj("sockopt" to obj("dialerProxy" to "hop")))
         val cfg = obj("outbounds" to JSONArray(listOf(outbound)))
         if (groups != null) cfg.put("elarniGroups", groups)
@@ -211,7 +212,10 @@ class PolicyRoutingTest {
             obj("name" to "g1", "type" to "select", "options" to JSONArray(listOf("g2")), "selected" to "g2"),
             obj("name" to "g2", "type" to "select", "options" to JSONArray(listOf("g1")), "selected" to "g1"),
         ))
-        cat.source("sub-b").getJSONArray("nodes").put(xrayNode("cyc1", groups = cyclicGroups))
+        val cyclic = xrayNode("cyc1", groups = cyclicGroups)
+        // An import names each group after an outbound.
+        listOf("g1", "g2").forEach { cyclic.getJSONObject("config").getJSONArray("outbounds").put(obj("tag" to it, "protocol" to "blackhole")) }
+        cat.source("sub-b").getJSONArray("nodes").put(cyclic)
         assertEquals(PolicyRouting.ERR_GROUP_CYCLE, assertThrows(AppFailure::class.java) {
             cat.updateRoutingPolicy("r1", serverPolicy("sub-b", "cyc1"), domain = ::strictPolicyDomain)
         }.code)
@@ -1159,15 +1163,7 @@ class PolicyRoutingTest {
         for (ip in acceptedIps) assertTrue("IP must be accepted: $ip", PolicyRouting.validMatcher(ip, isIp = true))
     }
 
-    @Test fun identityDigestRetainsFakeDnsAndLabelTruncationEnforces256Utf8Bytes() {
-        val cfgNoFakeDns = obj("outbounds" to JSONArray(listOf(obj("protocol" to "vless", "settings" to obj("address" to "a.example")))))
-        val cfgFakeDnsCamel = cfgNoFakeDns.copy().put("fakeDns", obj("ipPool" to "198.18.0.0/15"))
-        val cfgFakeDnsLower = cfgNoFakeDns.copy().put("fakedns", obj("ipPool" to "198.18.0.0/15"))
-        assertNotEquals("fakeDns must be retained in identityDigest",
-            PolicyRouting.nodeIdentityDigest(cfgNoFakeDns), PolicyRouting.nodeIdentityDigest(cfgFakeDnsCamel))
-        assertNotEquals("fakedns must be retained in stableNodeIdentityDigest",
-            PolicyRouting.stableNodeIdentityDigest(cfgNoFakeDns), PolicyRouting.stableNodeIdentityDigest(cfgFakeDnsLower))
-
+    @Test fun labelTruncationEnforces256Utf8Bytes() {
         // 129 × 'ñ' is 129 UTF-16 chars but 258 UTF-8 bytes -> must truncate to 128 × 'ñ' (256 UTF-8 bytes)!
         val n129 = "ñ".repeat(129)
         val truncN = PolicyRouting.truncateUtf8Label(n129)

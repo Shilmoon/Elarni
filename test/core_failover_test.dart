@@ -1374,6 +1374,7 @@ void main() {
           return subscriptionDomain(op, payload) ?? const {};
         case 'recoveryDecision':
         case 'recoveryLifecycle':
+        case 'policyNodeFacts':
           return liveDomain(op, payload);
         case 'validateRoutingPolicy':
         case 'routingOverview':
@@ -4891,7 +4892,7 @@ void main() {
           if (op == 'decodeRouting') {
             throw PlatformException(code: 'invalid_routing');
           }
-          if (op == 'catalogIdentity' || op == 'catalogStableIdentity') {
+          if (op == 'catalogIdentity') {
             return {'identity': jsonEncode(payload)};
           }
           if (op == 'subscriptionMerge') {

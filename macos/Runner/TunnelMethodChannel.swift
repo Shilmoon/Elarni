@@ -2813,43 +2813,11 @@ final class TunnelMethodChannel {
       if name == "geosite" { geoFiles["sites"] = original }
       if name == "geoip" { geoFiles["networks"] = original }
     }
-    var servers: [[String: Any]] = []
-    let subSnap = store.snapshot()
-    for sub in subSnap["subscriptions"] as? [[String: Any]] ?? [] {
-      guard let subID = sub["id"] as? String else { continue }
-      let sourceLabel = sub["name"] as? String ?? ""
-      for node in sub["nodes"] as? [[String: Any]] ?? [] {
-        guard let nodeID = node["id"] as? String else { continue }
-        let proto = (node["protocol"] as? String ?? "").uppercased()
-        servers.append([
-          "server": ["subscriptionId": subID, "nodeId": nodeID],
-          "label": node["name"] as? String ?? nodeID,
-          "sourceLabel": sourceLabel,
-          "hidden": false,
-          "eligibility": "eligible",
-          "carriesUdp": proto != "HTTP",
-        ])
-      }
-      for node in sub["hiddenNodes"] as? [[String: Any]] ?? [] {
-        guard let nodeID = node["id"] as? String else { continue }
-        servers.append([
-          "server": ["subscriptionId": subID, "nodeId": nodeID],
-          "label": node["name"] as? String ?? nodeID,
-          "sourceLabel": sourceLabel,
-          "hidden": true,
-          "eligibility": "eligible",
-          "carriesUdp": true,
-        ])
-      }
-    }
     let managed = try store.routing.managedListStates(profileID: profileID)
     var payload: [String: Any] = [
       "policyVersion": 1,
       "profile": profileJSON,
-      "catalog": [
-        "servers": servers,
-        "groups": try RoutingDomainDecoder.encodeJSONArray(store.routing.policyGroupsSnapshot()),
-      ],
+      "catalog": try store.explainCatalogPayload(groups: store.routing.policyGroupsSnapshot()),
       "files": geoFiles,
       "validationMode": "trustedRepair",
     ]

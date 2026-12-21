@@ -3535,14 +3535,7 @@ final class SubscriptionNode {
           )
           .toList(),
       location: location,
-      eligibility: switch (value['policyEligible']) {
-        true => 'eligible',
-        false =>
-          value['policyIneligibleReason'] as String? ??
-              value['eligibility'] as String? ??
-              'ineligible',
-        _ => value['eligibility'] as String?,
-      },
+      eligibility: value['eligibility'] as String?,
     );
   }
 
@@ -3868,19 +3861,8 @@ final class RoutingProfile {
 /// Derives searchable [PolicyServerOption] entries from [snapshot], preserving
 /// subscription disambiguation and including hidden nodes as disabled choices.
 List<PolicyServerOption> policyServerOptionsFromSnapshot(
-  SubscriptionSnapshot snapshot, {
-  Map<ServerRef, String> eligibilityOverrides = const {},
-}) {
-  String derive(SubscriptionNode node) {
-    if (!node.isVPN) return 'ineligible';
-    final proto = node.protocol.toLowerCase();
-    if (proto == 'freedom' || proto == 'blackhole') return 'ineligible';
-    if (node.protocol == 'Xray profile' && node.groups.isEmpty) {
-      return 'ambiguous';
-    }
-    return 'eligible';
-  }
-
+  SubscriptionSnapshot snapshot,
+) {
   return [
     for (final group in snapshot.subscriptions) ...[
       for (final node in group.nodes)
@@ -3890,12 +3872,9 @@ List<PolicyServerOption> policyServerOptionsFromSnapshot(
           subscriptionName: group.name,
           protocol: node.protocol,
           eligibility:
-              eligibilityOverrides[ServerRef(
-                subscriptionId: group.id,
-                nodeId: node.id,
-              )] ??
               node.eligibility ??
-              derive(node),
+              // A server saved before the app asked; saving a rule asks.
+              (node.isVPN ? 'eligible' : 'ineligible'),
         ),
       for (final hidden in group.hiddenNodes)
         PolicyServerOption(

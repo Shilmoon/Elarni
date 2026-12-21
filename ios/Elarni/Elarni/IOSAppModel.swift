@@ -136,7 +136,6 @@ final class IOSAppModel {
   private struct CachedExplainCatalog {
     let catalogRevision: Int
     let coordinatedRevision: UInt64
-    let groupImportVersion: Int
     let serversPayload: [[String: Any]]
   }
 
@@ -3010,170 +3009,8 @@ final class IOSAppModel {
 
   // MARK: - Policy Editing Coordinator (PR 35A)
 
-  /// Classifies a server outbound/profile for per-rule policy eligibility, matching Rust `compiler.rs` & `profile.rs`.
-  nonisolated static func classifyServerOutbound(
-    _ outbound: [String: Any],
-    format: String,
-    groupImportVersion: Int
-  ) -> PolicyServerEligibility {
-    if format == "telegram" { return .unsupported(reason: "telegram") }
-    if let rawGroups = outbound["elarniGroups"] as? [[String: Any]], !rawGroups.isEmpty {
-      var groupNames: Set<String> = []
-      var optionsByGroup: [String: [String]] = [:]
-      var hasAutomaticDisabled = false
-      var hasAmbiguousGroup = false
-      for group in rawGroups {
-        guard let name = group["name"] as? String, !name.isEmpty,
-              let options = group["options"] as? [String], !options.isEmpty else {
-          return .ambiguous
-        }
-        let kind = (group["type"] as? String) ?? "select"
-        groupNames.insert(name)
-        optionsByGroup[name] = options
-        if kind != "select" {
-          if groupImportVersion == 0 { hasAutomaticDisabled = true }
-          else { hasAmbiguousGroup = true }
-        } else {
-          let selected = (group["selected"] as? String) ?? ""
-          if selected.isEmpty || !options.contains(selected) { hasAmbiguousGroup = true }
-        }
-      }
-      // 3-color DFS cycle detection across elarniGroups before reporting ambiguity.
-      var state: [String: Int] = [:] // 0 unvisited, 1 visiting, 2 visited
-      func hasCycle(_ node: String) -> Bool {
-        state[node] = 1
-        for option in optionsByGroup[node] ?? [] where groupNames.contains(option) {
-          if state[option] == 1 { return true }
-          if state[option, default: 0] == 0 && hasCycle(option) { return true }
-        }
-        state[node] = 2
-        return false
-      }
-      for name in groupNames where state[name, default: 0] == 0 {
-        if hasCycle(name) { return .cycle }
-      }
-      if hasAutomaticDisabled { return .unsupported(reason: "automaticGroupDisabled") }
-      if hasAmbiguousGroup { return .ambiguous }
-    }
-
-    let first: [String: Any]
-    let allOutbounds: [[String: Any]]?
-    if outbound["outbounds"] != nil {
-      guard let outbounds = outbound["outbounds"] as? [[String: Any]], let head = outbounds.first else {
-        return .ambiguous
-      }
-      first = head
-      allOutbounds = outbounds
-    } else {
-      first = outbound
-      allOutbounds = nil
-    }
-
-    let proto = (first["protocol"] as? String ?? "").lowercased()
-    let nonClient: Set<String> = ["freedom", "blackhole", "dns", "loopback"]
-    // Matches `is_client_protocol` in native/elarni-domain/src/compiler.rs:614.
-    let supportedClients: Set<String> = [
-      "vless", "vmess", "trojan", "shadowsocks", "socks", "http",
-      "hysteria", "tuic", "shadowquic", "wireguard", "amneziawg",
-    ]
-    if nonClient.contains(proto) { return .ambiguous }
-    guard supportedClients.contains(proto) else { return .unsupported(reason: "protocol") }
-    if proto == "hysteria" {
-      let version = ((first["settings"] as? [String: Any])?["version"] as? NSNumber)?.intValue
-      if version != 2 { return .unsupported(reason: "protocol") }
-    }
-
-    // Check chained dependencies unconditionally before multi-server ambiguity, matching
-    // `check_fixed_outbound_unchained` in native/elarni-domain/src/compiler.rs:3474-3522
-    // (including XHTTP/SplitHTTP downloadSettings even when `penetrate == true`).
-    if let chainedCheck = Self.classifyFixedOutboundUnchained(first) { return chainedCheck }
-    if SubscriptionStore.outboundDialsThrough(outbound) { return .chained }
-
-    // Multi-server ambiguity (`chooses_among_servers` in profile.rs:501).
-    if let outbounds = allOutbounds, outbounds.count > 1 {
-      let otherClientTags: Set<String> = Set(outbounds.dropFirst().compactMap { entry in
-        guard let p = (entry["protocol"] as? String)?.lowercased(), supportedClients.contains(p),
-              let tag = entry["tag"] as? String, !tag.isEmpty else { return nil }
-        return tag
-      })
-      let rules = (outbound["routing"] as? [String: Any])?["rules"] as? [[String: Any]] ?? []
-      let chooses = rules.contains { rule in
-        if let balancer = rule["balancerTag"] as? String, !balancer.isEmpty { return true }
-        if let tag = rule["outboundTag"] as? String, otherClientTags.contains(tag) { return true }
-        return false
-      }
-      if chooses { return .ambiguous }
-    }
-    return .eligible
-  }
-
-  /// Mirrors `check_fixed_outbound_unchained` in `native/elarni-domain/src/compiler.rs:3474-3522`.
-  private nonisolated static func classifyFixedOutboundUnchained(_ raw: [String: Any]) -> PolicyServerEligibility? {
-    func checkSockopt(_ value: Any?) -> PolicyServerEligibility? {
-      guard let value, !(value is NSNull) else { return nil }
-      guard let sock = value as? [String: Any] else { return .unsupported(reason: "malformed") }
-      if let dp = sock["dialerProxy"], !(dp is NSNull) {
-        guard let tag = dp as? String else { return .unsupported(reason: "malformed") }
-        if !tag.isEmpty { return .chained }
-      }
-      return nil
-    }
-    func checkDownloadSettings(_ value: Any?) -> PolicyServerEligibility? {
-      guard let value, !(value is NSNull) else { return nil }
-      guard let dl = value as? [String: Any] else { return .unsupported(reason: "malformed") }
-      if let res = checkSockopt(dl["sockopt"]) { return res }
-      if let rawTLS = dl["tlsSettings"], !(rawTLS is NSNull) {
-        guard let tls = rawTLS as? [String: Any] else { return .unsupported(reason: "malformed") }
-        if let res = checkSockopt(tls["echSockopt"]) { return res }
-      }
-      return nil
-    }
-    if let rawStream = raw["streamSettings"], !(rawStream is NSNull) {
-      guard let stream = rawStream as? [String: Any] else { return .unsupported(reason: "malformed") }
-      if let res = checkSockopt(stream["sockopt"]) { return res }
-      if let rawTLS = stream["tlsSettings"], !(rawTLS is NSNull) {
-        guard let tls = rawTLS as? [String: Any] else { return .unsupported(reason: "malformed") }
-        if let res = checkSockopt(tls["echSockopt"]) { return res }
-      }
-      for transportKey in ["xhttpSettings", "splithttpSettings"] {
-        if let rawTransport = stream[transportKey], !(rawTransport is NSNull),
-           let transport = rawTransport as? [String: Any] {
-          if let res = checkDownloadSettings(transport["downloadSettings"]) { return res }
-          if let extra = transport["extra"] as? [String: Any],
-             let res = checkDownloadSettings(extra["downloadSettings"]) {
-            return res
-          }
-        }
-      }
-    }
-    if let rawProxy = raw["proxySettings"], !(rawProxy is NSNull) {
-      guard let proxy = rawProxy as? [String: Any] else { return .unsupported(reason: "malformed") }
-      if let rawTag = proxy["tag"], !(rawTag is NSNull) {
-        guard let tag = rawTag as? String else { return .unsupported(reason: "malformed") }
-        if !tag.isEmpty { return .chained }
-      }
-    }
-    return nil
-  }
-
-  /// Classifies a catalog server reference from live store state (including hidden, missing, chained, ambiguous, cycle, unsupported).
   func classifyServerEligibility(_ ref: PolicyServerRef) -> PolicyServerEligibility {
-    guard let store else { return .missing }
-    let snap = store.snapshot()
-    let rawSubs = snap["subscriptions"] as? [[String: Any]] ?? []
-    guard let subRaw = rawSubs.first(where: { $0["id"] as? String == ref.subscriptionId }) else { return .missing }
-    let sub = ServerSubscription(raw: subRaw)
-    if sub.hiddenNodes.contains(where: { $0.id == ref.nodeId }) { return .hidden }
-    guard let node = sub.nodes.first(where: { $0.id == ref.nodeId }) else { return .missing }
-    if node.format == "telegram" { return .unsupported(reason: "telegram") }
-    guard let outbound = try? store.outbound(nodeID: node.id) else {
-      return .unsupported(reason: "unreadable")
-    }
-    return Self.classifyServerOutbound(
-      outbound,
-      format: node.format,
-      groupImportVersion: store.trustedPolicyGroupImportVersion
-    )
+    PolicyServerEligibility(store?.policyEligibility()[ref])
   }
 
   /// Captures ONE atomic catalog snapshot at a single `coordinatedRevision` for opening or reloading any policy editor,
@@ -3201,7 +3038,7 @@ final class IOSAppModel {
       if let pol = store.routing.profilePolicy(id: profile.id) { policiesByID[profile.id] = pol }
     }
     let summary = store.routing.policyRepairSummary()
-    let groupCap = store.trustedPolicyGroupImportVersion
+    let eligibility = store.policyEligibility()
 
     // Build server choices with duplicate-name detection across all subscriptions.
     var nameCounts: [String: Int] = [:]
@@ -3214,14 +3051,6 @@ final class IOSAppModel {
     for sub in subs {
       for node in sub.nodes {
         let ref = PolicyServerRef(subscriptionId: sub.id, nodeId: node.id)
-        let eligibility: PolicyServerEligibility
-        if node.format == "telegram" {
-          eligibility = .unsupported(reason: "telegram")
-        } else if let outbound = try? store.outbound(nodeID: node.id) {
-          eligibility = Self.classifyServerOutbound(outbound, format: node.format, groupImportVersion: groupCap)
-        } else {
-          eligibility = .unsupported(reason: "unreadable")
-        }
         let display = ServerLocation.displayName(for: node)
         choices.append(PolicyServerChoice(
           ref: ref,
@@ -3231,7 +3060,7 @@ final class IOSAppModel {
           transport: node.transport,
           security: node.security,
           location: ServerLocation.of(node),
-          eligibility: eligibility,
+          eligibility: PolicyServerEligibility(eligibility[ref]),
           isDuplicateName: (nameCounts[display] ?? 0) > 1
         ))
       }
@@ -3594,10 +3423,8 @@ final class IOSAppModel {
     if !draft.isNew && !existingGroups.contains(where: { $0.id == draft.id }) {
       throw RoutingStoreError.policy(PolicyDomainError(code: "policy_reference_missing", reason: "groupDeleted"))
     }
-    let validated = try draft.validate(
-      existingGroupCount: existingGroups.count,
-      eligibility: classifyServerEligibility
-    )
+    let eligibility = store.policyEligibility()
+    let validated = try draft.validate(existingGroupCount: existingGroups.count) { PolicyServerEligibility(eligibility[$0]) }
     try savePolicyGroup(validated, expectedRevision: expectedRevision)
   }
 
@@ -4933,66 +4760,24 @@ final class IOSAppModel {
     return out.isEmpty ? fallback : out
   }
 
-  /// Linear single-pass memoized explain server catalog keyed by `(catalogRevision, coordinatedRevision,
-  /// groupImportVersion)` so repeated explain calls never re-run `store.snapshot()` or re-read Keychain.
+  /// The explain server catalog, built once per `(catalogRevision, coordinatedRevision)`.
   private func cachedExplainServersPayload() -> [[String: Any]] {
     let coordRev = store?.coordinatedRevision ?? policyCatalogRevision
-    let groupCap = store?.trustedPolicyGroupImportVersion ?? 0
     if let cached = cachedExplainCatalog,
        cached.catalogRevision == catalogRevision,
-       cached.coordinatedRevision == coordRev,
-       cached.groupImportVersion == groupCap {
+       cached.coordinatedRevision == coordRev {
       return cached.serversPayload
     }
     explainCatalogBuildCount += 1
-    var seenRefs: Set<PolicyServerRef> = []
-    var serversPayload: [[String: Any]] = []
-    for sub in subscriptions {
-      let subLabel = Self.sanitizeExplainLabel(sub.name, fallback: "Subscription")
-      for node in sub.nodes {
-        let ref = PolicyServerRef(subscriptionId: sub.id, nodeId: node.id)
-        guard seenRefs.insert(ref).inserted else { continue }
-        let eligibility: PolicyServerEligibility
-        if node.format == "telegram" {
-          eligibility = .unsupported(reason: "telegram")
-        } else if let outbound = try? store?.outbound(nodeID: node.id) {
-          eligibility = Self.classifyServerOutbound(outbound, format: node.format, groupImportVersion: groupCap)
-        } else {
-          eligibility = .unsupported(reason: "unreadable")
-        }
-        let eligString: String = switch eligibility {
-        case .eligible: "eligible"
-        case .chained: "chained"
-        case .ambiguous: "ambiguous"
-        case .cycle: "groupCycle"
-        case .hidden, .unsupported, .missing: "ineligible"
-        }
-        serversPayload.append([
-          "server": ["subscriptionId": sub.id, "nodeId": node.id],
-          "label": Self.sanitizeExplainLabel(node.name, fallback: "Server"),
-          "sourceLabel": subLabel,
-          "hidden": false,
-          "eligibility": eligString,
-          "carriesUdp": node.protocolName.uppercased() != "HTTP",
-        ])
-      }
-      for hidden in sub.hiddenNodes {
-        let ref = PolicyServerRef(subscriptionId: sub.id, nodeId: hidden.id)
-        guard seenRefs.insert(ref).inserted else { continue }
-        serversPayload.append([
-          "server": ["subscriptionId": sub.id, "nodeId": hidden.id],
-          "label": Self.sanitizeExplainLabel(hidden.name, fallback: "Server"),
-          "sourceLabel": subLabel,
-          "hidden": true,
-          "eligibility": "ineligible",
-          "carriesUdp": true,
-        ])
-      }
+    let serversPayload = ((try? store?.explainServers()) ?? []).map { server in
+      server.merging([
+        "label": Self.sanitizeExplainLabel(server["label"] as? String ?? "", fallback: "Server"),
+        "sourceLabel": Self.sanitizeExplainLabel(server["sourceLabel"] as? String ?? "", fallback: "Subscription"),
+      ]) { $1 }
     }
     cachedExplainCatalog = CachedExplainCatalog(
       catalogRevision: catalogRevision,
       coordinatedRevision: coordRev,
-      groupImportVersion: groupCap,
       serversPayload: serversPayload
     )
     return serversPayload

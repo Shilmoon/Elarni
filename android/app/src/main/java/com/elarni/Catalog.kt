@@ -394,12 +394,10 @@ class Catalog(
                 value.remove("providerName")
                 value.put("name", nodePlan.providerName)
             }
-            if (policyEvidence || merged.has("matchQuality") || merged.has("identityDigest")) {
+            if (policyEvidence || merged.has("matchQuality")) {
                 evidenceByNodeId[nodePlan.id] = obj("unchanged" to merged.optBoolean("unchanged"), "ambiguous" to merged.optBoolean("ambiguous")).apply {
                     if (!merged.isNull("previousId") && merged.string("previousId").isNotEmpty()) put("previousNodeId", merged.getString("previousId"))
                     merged.string("matchQuality").takeIf(String::isNotEmpty)?.let { put("matchQuality", it) }
-                    merged.string("identityDigest").takeIf(String::isNotEmpty)?.let { put("identityDigest", it) }
-                    merged.string("stableIdentityDigest").takeIf(String::isNotEmpty)?.let { put("stableIdentityDigest", it) }
                 }
             }
             (if (nodePlan.hidden) kept else shown).add(value)
@@ -663,8 +661,7 @@ class Catalog(
         if (merged.action != "keep") data.put("selectedNodeId", merged.selected ?: JSONObject.NULL)
         reconcileSelection()
         if (hasPolicyState) {
-            reconcilePolicy(preBindings, merged.evidenceByNodeId.mapKeys { (nid, _) -> id to nid },
-                policyGroupImportVersion = policyGroupImportVersion, domain = domain)
+            reconcilePolicy(preBindings, merged.evidenceByNodeId.mapKeys { (nid, _) -> id to nid }, domain = domain)
         }
         return null
     }
@@ -1507,12 +1504,11 @@ class Catalog(
         mergeEvidenceByServer: Map<Pair<String, String>, JSONObject> = emptyMap(),
         confirmations: List<JSONObject> = emptyList(),
         restoreRemaps: List<JSONObject> = emptyList(),
-        policyGroupImportVersion: Int = PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY,
         domain: (String, JSONObject) -> JSONObject = Native::domain,
     ): JSONObject {
         // Send exact current catalog revision so confirmation.expectedRevision == request.revision matches Rust policy_references.rs:2433.
         val request = PolicyRouting.buildReconcileRequest(this, revision, preBindings,
-            mergeEvidenceByServer, confirmations, restoreRemaps, policyGroupImportVersion)
+            mergeEvidenceByServer, confirmations, restoreRemaps)
         val reply = PolicyRouting.reconcileRoutingPolicy(request, domain)
         val byRoute = routes.associateBy { it.getString("id") }
         reply.objects("profiles").forEach { item ->
@@ -1531,17 +1527,15 @@ class Catalog(
     /** Creates or updates a catalog-level [PolicyGroup], enforcing Android activation budgets and lazily migrating catalog v1 -> v2. */
     fun upsertPolicyGroup(
         group: JSONObject,
-        policyGroupImportVersion: Int = PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY,
         releaseCheckpoint: PolicyRouting.PolicyReleaseCheckpoint? = null,
         domain: (String, JSONObject) -> JSONObject = Native::domain,
     ) {
         val cp = releaseCheckpoint ?: effectiveReleaseCheckpoint
         PolicyRouting.enforceCheckpointForMutation(cp, requiresPolicyGroups = true)
-        val effectiveGroupImport = minOf(policyGroupImportVersion.coerceIn(0, 1), cp.groupImportCapability)
         val clean = group.copy()
         val gid = clean.string("id")
         val next = policyGroups.filter { it.string("id") != gid } + clean
-        PolicyRouting.validatePolicyGroups(next, PolicyRouting.ValidationMode.USER_EDIT, this, effectiveGroupImport, userEditedGroupIds = setOf(gid))
+        PolicyRouting.validatePolicyGroups(next, PolicyRouting.ValidationMode.USER_EDIT, this, userEditedGroupIds = setOf(gid))
         val referencingRoutes = routes.filter { r ->
             r.optJSONObject("policy")?.objects("rules")?.any {
                 it.optJSONObject("target")?.let { t -> t.string("kind") == "group" && t.string("groupId") == gid } == true
@@ -1597,7 +1591,6 @@ class Catalog(
     fun updateRoutingPolicy(
         routeId: String,
         policy: JSONObject,
-        policyGroupImportVersion: Int = PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY,
         releaseCheckpoint: PolicyRouting.PolicyReleaseCheckpoint? = null,
         domain: (String, JSONObject) -> JSONObject = Native::domain,
     ) {
@@ -1607,14 +1600,13 @@ class Catalog(
             requiresFixedTargets = true,
             requiresPolicyGroups = PolicyRouting.policyDocumentUsesGroups(policy),
         )
-        val effectiveGroupImport = minOf(policyGroupImportVersion.coerceIn(0, 1), cp.groupImportCapability)
         route(routeId)
         val staged = copy()
         val stagedRoute = staged.route(routeId)
         val profile = stagedRoute.getJSONObject("profile").copy()
         val clean = policy.copy()
         PolicyRouting.syncProfileWithPolicy(profile, clean)
-        PolicyRouting.validateRoutingPolicy(staged, profile, clean, PolicyRouting.ValidationMode.USER_EDIT, policyGroupImportVersion = effectiveGroupImport, previousPolicy = stagedRoute.optJSONObject("policy"))
+        PolicyRouting.validateRoutingPolicy(staged, profile, clean, PolicyRouting.ValidationMode.USER_EDIT, previousPolicy = stagedRoute.optJSONObject("policy"))
         staged.ensureV2()
         stagedRoute.put("profile", profile).put("policy", clean).put("edited", true)
         staged.rebuildRouteModel(stagedRoute, domain)
@@ -1633,13 +1625,11 @@ class Catalog(
     /** Applies a revision-bound user decision for a pending identity change (`acceptCandidate`, `replaceWith`, `block`). */
     fun confirmPolicyTarget(
         confirmation: JSONObject,
-        policyGroupImportVersion: Int = PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY,
         domain: (String, JSONObject) -> JSONObject = Native::domain,
     ): JSONObject {
         val expected = confirmation.optLong("expectedRevision", -1L)
         if (expected != revision) throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
-        return reconcilePolicy(PolicyRouting.collectTrackedBindings(this), confirmations = listOf(confirmation),
-            policyGroupImportVersion = policyGroupImportVersion, domain = domain)
+        return reconcilePolicy(PolicyRouting.collectTrackedBindings(this), confirmations = listOf(confirmation), domain = domain)
     }
 
     /**
@@ -1653,7 +1643,6 @@ class Catalog(
         resolution: String? = null,
         replacement: JSONObject? = null,
         uid: (String) -> Int? = { null },
-        policyGroupImportVersion: Int = PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY,
         domain: (String, JSONObject) -> JSONObject = Native::domain,
     ): Boolean {
         if (!hasPolicyState || removedServers.isEmpty()) return false
@@ -1669,17 +1658,7 @@ class Catalog(
             val srv = replacement ?: throw AppFailure("invalid_input")
             val ref = srv.string("subscriptionId") to srv.string("nodeId")
             if (ref.first.isEmpty() || ref.second.isEmpty() || ref in removedServers) throw AppFailure(PolicyRouting.ERR_REFERENCE_MISSING)
-            val nodesIdx = PolicyRouting.catalogNodeIndex(this)
-            val (node, hidden) = nodesIdx[ref] ?: throw AppFailure(PolicyRouting.ERR_REFERENCE_MISSING)
-            if (hidden || node.string("format") != "xrayProfile") throw AppFailure(PolicyRouting.ERR_REFERENCE_MISSING)
-            PolicyRouting.validateElarniGroupsGate(node.getJSONObject("config"), policyGroupImportVersion)
-            when (PolicyPickerHelper.nodeIneligibilityReason(node, false, policyGroupImportVersion)) {
-                null -> Unit
-                "chained" -> throw AppFailure(PolicyRouting.ERR_TARGET_CHAINED)
-                "cycle" -> throw AppFailure(PolicyRouting.ERR_GROUP_CYCLE)
-                "ambiguous" -> throw AppFailure(PolicyRouting.ERR_TARGET_AMBIGUOUS)
-                else -> throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
-            }
+            PolicyRouting.serverTargetCheck(this, PolicyRouting.ValidationMode.USER_EDIT)(ref)
             ref
         } else null
         fun matchesRemoved(srv: JSONObject?): Boolean =
@@ -2314,34 +2293,6 @@ class Catalog(
                 val target = targets.string(app)
                 target.startsWith("node:") && target != before?.string(app) && target.substring(5) !in servers
             }.toList()
-        }
-        fun dialsThrough(config: JSONObject): Boolean {
-            val outbound = if (config.has("outbounds")) config.optJSONArray("outbounds")?.optJSONObject(0) else config
-            val stream = outbound?.optJSONObject("streamSettings") ?: return false
-            fun dialer(sockopt: JSONObject?): Any? = sockopt?.opt("dialerProxy")
-            fun invalid(value: Any?) = value != null && value !== JSONObject.NULL && value !is String
-            fun chained(value: Any?) = value is String && value.isNotEmpty()
-            val sockopt = stream.optJSONObject("sockopt")
-            val mainDialer = dialer(sockopt)
-            val echDialer = dialer(stream.optJSONObject("tlsSettings")?.optJSONObject("echSockopt"))
-            val download = downloadSettings(stream)
-            val downloadDialer = dialer(download?.optJSONObject("sockopt"))
-            val downloadEchDialer = dialer(download?.optJSONObject("tlsSettings")?.optJSONObject("echSockopt"))
-            if (invalid(mainDialer) || invalid(echDialer) || invalid(downloadDialer) || invalid(downloadEchDialer)) return false
-            if (chained(mainDialer) || chained(echDialer)) return true
-            val penetrate = sockopt?.opt("penetrate") == true
-            return (!penetrate && chained(downloadDialer)) || chained(downloadEchDialer)
-        }
-        private fun downloadSettings(stream: JSONObject): JSONObject? {
-            val rawMethod = stream.opt("method").takeIf { it != null && it !== JSONObject.NULL }
-            val rawNetwork = rawMethod ?: stream.opt("network")
-            val network = (rawNetwork as? String)?.lowercase() ?: "raw"
-            if (network != "xhttp" && network != "splithttp") return null
-            val key = if (stream.optJSONObject("xhttpSettings") != null) "xhttpSettings" else "splithttpSettings"
-            val transport = stream.optJSONObject(key) ?: return null
-            val rawExtra = transport.opt("extra").takeIf { it != null && it !== JSONObject.NULL }
-            val container = if (rawExtra != null) rawExtra as? JSONObject else transport
-            return container?.optJSONObject("downloadSettings")
         }
         fun restoreTargets(targets: JSONObject, nodeIDs: Map<String, String>, previous: List<JSONObject>, shown: List<JSONObject>,
             identity: (JSONObject) -> String?): List<String> {

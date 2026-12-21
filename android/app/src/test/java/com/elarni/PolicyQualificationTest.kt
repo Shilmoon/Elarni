@@ -27,7 +27,8 @@ class PolicyQualificationTest {
 
     private fun xrayNode(id: String, host: String = "$id.example.invalid"): JSONObject = obj(
         "id" to id, "name" to "Node $id", "format" to "xrayProfile",
-        "config" to obj("outbounds" to JSONArray(listOf(obj("protocol" to "vless", "settings" to obj("address" to host, "port" to 443))))),
+        "config" to obj("outbounds" to JSONArray(listOf(obj("protocol" to "vless",
+            "settings" to obj("address" to host, "port" to 443, "id" to "11111111-1111-4111-8111-111111111111", "encryption" to "none"))))),
         "configurationRevision" to "rev-$id",
     )
 

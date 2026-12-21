@@ -2393,9 +2393,9 @@ class Repository(private val app: ElarniApplication) {
                 if (args.optBoolean("preview")) return catalog.resetRouting(id, preview = true)
                 candidate.resetRouting(id, preview = false)
             }
-            "upsertPolicyGroup" -> candidate.upsertPolicyGroup(args.getJSONObject("group"), policyGroupImportVersion = PolicyRouting.negotiatedGroupImportCapability())
+            "upsertPolicyGroup" -> candidate.upsertPolicyGroup(args.getJSONObject("group"))
             "deletePolicyGroup" -> candidate.deletePolicyGroup(id.ifEmpty { args.string("groupId") })
-            "updateRoutingPolicy" -> candidate.updateRoutingPolicy(id, args.getJSONObject("policy"), policyGroupImportVersion = PolicyRouting.negotiatedGroupImportCapability())
+            "updateRoutingPolicy" -> candidate.updateRoutingPolicy(id, args.getJSONObject("policy"))
             "confirmPolicyTarget" -> candidate.confirmPolicyTarget(args.getJSONObject("confirmation"))
             "deleteRouting" -> {
                 candidate.route(id); candidate.data.put("profiles", JSONArray(candidate.routes.filter { it.string("id") != id }))

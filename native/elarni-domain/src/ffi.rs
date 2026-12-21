@@ -918,6 +918,23 @@ fn reply(operation: &str, payload: Value, raw: &[u8]) -> Result<ExecuteBody, Ref
                     .map_err(policy_refused)?
             )
         }
+        "policyNodeFacts" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Node {
+                format: String,
+                config: Value,
+            }
+            let refused = "invalid policy node facts payload";
+            let mut payload = policy_payload(raw, refused, "node facts")?;
+            let nodes = payload.remove("nodes").unwrap_or_default();
+            let nodes: Vec<Node> = decode(nodes, policy_invalid(refused).1)?;
+            let facts = |node: &Node| crate::catalog::policy_node_facts(&node.format, &node.config);
+            json!({
+                "policyVersion": ROUTING_POLICY_VERSION,
+                "nodes": nodes.iter().map(facts).collect::<Vec<_>>(),
+            })
+        }
         "exportRoutingProfile" => {
             use crate::routing_export::ExportRoutingError;
             let request = strict(raw, policy_invalid("invalid routing export payload"))?;

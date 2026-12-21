@@ -619,64 +619,9 @@ object PolicyRouting {
         }
     }
 
-    private fun hasElarniGroupCycle(config: JSONObject): Boolean {
-        val groups = config.optJSONArray("elarniGroups") ?: return false
-        val byName = HashMap<String, List<String>>()
-        for (i in 0 until groups.length()) {
-            val g = groups.optJSONObject(i) ?: continue
-            val name = g.string("name")
-            if (name.isNotEmpty()) byName[name] = g.strings("options")
-        }
-        val state = HashMap<String, Int>()
-        fun dfs(node: String): Boolean {
-            when (state[node]) {
-                1 -> return true
-                2 -> return false
-            }
-            state[node] = 1
-            for (next in byName[node].orEmpty()) if (next in byName && dfs(next)) return true
-            state[node] = 2
-            return false
-        }
-        return byName.keys.any(::dfs)
-    }
-
     // -----------------------------------------------------------------------
-    // Canonical serde-compatible JSON & secret-free identity/list digests
+    // Canonical serde-compatible JSON & secret-free list digests
     // -----------------------------------------------------------------------
-
-    private val supportedProfileKeys = setOf(
-        "remarks", "name", "inbounds", "outbounds", "dns", "routing",
-        "observatory", "burstobservatory", "policy", "stats", "fakedns",
-        "log", "api", "env", "transport", "metrics", "reverse",
-    )
-    private val rotatedRealityFields = setOf("shortId", "serverName", "spiderX")
-
-    private fun effectiveNodeIdentity(config: JSONObject): JSONObject {
-        val root = config.copy().apply { remove("name"); remove("remarks") }
-        if (root.has("outbounds")) {
-            root.keys().asSequence().toList().forEach { key ->
-                if (key != "elarniGroups" && key.lowercase() !in supportedProfileKeys) root.remove(key)
-            }
-        }
-        val normalized = if (root.has("protocol")) obj("outbounds" to JSONArray(listOf(root))) else root
-        if (normalized.length() == 1) {
-            normalized.optJSONArray("outbounds")?.takeIf { it.length() == 1 }?.optJSONObject(0)?.apply {
-                remove("tag"); remove("name"); remove("remarks")
-            }
-        }
-        return normalized
-    }
-
-    private fun forgetRotatedReality(value: Any?) {
-        when (value) {
-            is JSONObject -> {
-                value.optJSONObject("realitySettings")?.let { r -> rotatedRealityFields.forEach(r::remove) }
-                value.keys().forEach { forgetRotatedReality(value.opt(it)) }
-            }
-            is JSONArray -> for (i in 0 until value.length()) forgetRotatedReality(value.opt(i))
-        }
-    }
 
     private fun escapeSerdeString(text: String): String = buildString(text.length + 2) {
         append('"')
@@ -706,12 +651,6 @@ object PolicyRouting {
 
     internal fun sha256Hex(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 255) }
-
-    fun nodeIdentityDigest(config: JSONObject): String =
-        sha256Hex(canonicalSerdeJson(effectiveNodeIdentity(config)).toByteArray(Charsets.UTF_8))
-
-    fun stableNodeIdentityDigest(config: JSONObject): String =
-        sha256Hex(canonicalSerdeJson(effectiveNodeIdentity(config).also(::forgetRotatedReality)).toByteArray(Charsets.UTF_8))
 
     fun managedListDigest(domains: JSONArray): String =
         sha256Hex(canonicalSerdeJson(domains).toByteArray(Charsets.UTF_8))
@@ -1035,37 +974,30 @@ object PolicyRouting {
         return prefix in 0..(if (isIpv4) 32 else 128)
     }
 
-    private fun nodeEligibility(node: JSONObject, hidden: Boolean, policyGroupImportVersion: Int): String {
-        if (hidden) return "hidden"
-        if (node.string("format") != "xrayProfile") return "ineligible"
-        val cfg = node.optJSONObject("config") ?: return "ineligible"
-        if (runCatching { validateElarniGroupsGate(cfg, policyGroupImportVersion) }.isFailure) return "ineligible"
-        if (hasElarniGroupCycle(cfg)) return "cycle"
-        val (resolved, groupErr) = PolicyPickerHelper.resolveStaticGroupSelections(cfg)
-        if (groupErr != null || resolved == null) return if (groupErr == "cycle") "cycle" else "ineligible"
-        val first = resolved.objects("outbounds").firstOrNull()
-        if (first != null) {
-            when (PolicyPickerHelper.outboundChainError(first)) {
-                "chained" -> return "chained"
-                "unsupported" -> return "ineligible"
-            }
-        }
-        if (Catalog.dialsThrough(resolved)) return "chained"
-        return "eligible"
-    }
+    /** What the shared library says about a server as a policy target: its [eligibility] is what a connect would answer,
+     *  and the digests recognize it after a refresh. */
+    class NodeFacts(val eligibility: String, val identityDigest: String, val stableIdentityDigest: String)
 
-    private fun validateServerTarget(
-        ref: Pair<String, String>,
-        catalogNodes: Map<Pair<String, String>, Pair<JSONObject, Boolean>>,
-        policyGroupImportVersion: Int,
-    ) {
-        val (node, hidden) = catalogNodes[ref] ?: throw AppFailure(ERR_REFERENCE_MISSING)
-        if (hidden) throw AppFailure(ERR_REFERENCE_MISSING)
-        when (nodeEligibility(node, false, policyGroupImportVersion)) {
-            "eligible" -> Unit
-            "chained" -> throw AppFailure(ERR_TARGET_CHAINED)
-            "cycle" -> throw AppFailure(ERR_GROUP_CYCLE)
-            else -> throw AppFailure(ERR_POLICY_INVALID)
+    /** The [NodeFacts] of [nodes], in their order. */
+    internal fun nodeFacts(nodes: List<JSONObject>, domain: (String, JSONObject) -> JSONObject): List<NodeFacts> =
+        domain("policyNodeFacts", obj(
+            "policyVersion" to ROUTING_POLICY_VERSION,
+            "nodes" to JSONArray(nodes.map { obj("format" to it.string("format"), "config" to it.getJSONObject("config")) }),
+        )).objects("nodes").map { NodeFacts(it.getString("eligibility"), it.getString("identityDigest"), it.getString("stableIdentityDigest")) }
+
+    /** Refuses a server that a rule or a group of [catalog] cannot name: one gone or hidden and, in a user's edit, one that a
+     *  connect would refuse. A saved catalog opens with such a server, and the connect says what is wrong with it. */
+    internal fun serverTargetCheck(catalog: Catalog, mode: ValidationMode): (Pair<String, String>) -> Unit {
+        val nodes = catalogNodeIndex(catalog)
+        return { ref ->
+            val node = nodes[ref]?.takeUnless { (_, hidden) -> hidden }?.first ?: throw AppFailure(ERR_REFERENCE_MISSING)
+            if (mode == ValidationMode.USER_EDIT) when (nodeFacts(listOf(node), catalog.domain).single().eligibility) {
+                "eligible" -> Unit
+                "chained" -> throw AppFailure(ERR_TARGET_CHAINED)
+                "ambiguous" -> throw AppFailure(ERR_TARGET_AMBIGUOUS)
+                "groupCycle" -> throw AppFailure(ERR_GROUP_CYCLE)
+                else -> throw AppFailure(ERR_POLICY_INVALID)
+            }
         }
     }
 
@@ -1081,8 +1013,7 @@ object PolicyRouting {
     fun validatePolicyGroup(
         group: JSONObject,
         mode: ValidationMode,
-        catalogNodes: Map<Pair<String, String>, Pair<JSONObject, Boolean>>? = null,
-        policyGroupImportVersion: Int = RELEASE_GROUP_IMPORT_CAPABILITY,
+        checkServer: (Pair<String, String>) -> Unit = {},
     ) {
         requireKeys(group, setOf("id", "name", "strategy", "members"), setOf("id", "name", "strategy", "members", "selectedMemberId", "blockedReason"))
         val id = requireString(group, "id")
@@ -1103,7 +1034,7 @@ object PolicyRouting {
             if (!validPolicyId(mid) || !seenMemberIds.add(mid)) throw AppFailure(ERR_POLICY_INVALID)
             val ref = validServerRef(m.optJSONObject("server") ?: throw AppFailure(ERR_POLICY_INVALID))
             if (!seenServers.add(ref)) throw AppFailure(ERR_POLICY_INVALID)
-            if (catalogNodes != null) validateServerTarget(ref, catalogNodes, policyGroupImportVersion)
+            checkServer(ref)
         }
         val selectedId = if (group.has("selectedMemberId")) requireString(group, "selectedMemberId") else null
         val blockedReason = if (group.has("blockedReason")) requireString(group, "blockedReason") else null
@@ -1125,17 +1056,16 @@ object PolicyRouting {
     fun validatePolicyGroups(
         groups: List<JSONObject>,
         mode: ValidationMode,
-        catalog: Catalog? = null,
-        policyGroupImportVersion: Int = RELEASE_GROUP_IMPORT_CAPABILITY,
+        catalog: Catalog,
         userEditedGroupIds: Set<String>? = null,
     ): Set<String> {
         if (groups.size > MAX_POLICY_GROUPS) throw AppFailure(ERR_BUDGET_EXCEEDED)
-        val nodes = catalog?.let(::catalogNodeIndex)
+        val checkServer = serverTargetCheck(catalog, mode)
         val ids = LinkedHashSet<String>(); var total = 0
         for (group in groups) {
             val gid = group.string("id")
             val effectiveMode = if (userEditedGroupIds != null && gid !in userEditedGroupIds) ValidationMode.TRUSTED_REPAIR else mode
-            validatePolicyGroup(group, effectiveMode, nodes, policyGroupImportVersion)
+            validatePolicyGroup(group, effectiveMode, checkServer)
             if (!ids.add(group.getString("id"))) throw AppFailure(ERR_POLICY_INVALID)
             total += group.getJSONArray("members").length()
             if (total > MAX_POLICY_TOTAL_MEMBERSHIPS) throw AppFailure(ERR_BUDGET_EXCEEDED)
@@ -1147,16 +1077,14 @@ object PolicyRouting {
         target: JSONObject,
         mode: ValidationMode,
         groupIds: Set<String>?,
-        catalogNodes: Map<Pair<String, String>, Pair<JSONObject, Boolean>>?,
-        policyGroupImportVersion: Int,
+        checkServer: (Pair<String, String>) -> Unit,
         preservedUnavailableReason: String? = null,
     ) {
         when (requireString(target, "kind")) {
             "block", "direct", "proxy" -> requireKeys(target, setOf("kind"), setOf("kind"))
             "server" -> {
                 requireKeys(target, setOf("kind", "server"), setOf("kind", "server"))
-                val ref = validServerRef(target.optJSONObject("server") ?: throw AppFailure(ERR_POLICY_INVALID))
-                if (catalogNodes != null) validateServerTarget(ref, catalogNodes, policyGroupImportVersion)
+                checkServer(validServerRef(target.optJSONObject("server") ?: throw AppFailure(ERR_POLICY_INVALID)))
             }
             "group" -> {
                 requireKeys(target, setOf("kind", "groupId"), setOf("kind", "groupId"))
@@ -1232,7 +1160,6 @@ object PolicyRouting {
         policy: JSONObject,
         mode: ValidationMode = ValidationMode.USER_EDIT,
         groupIds: Set<String>? = null,
-        policyGroupImportVersion: Int = RELEASE_GROUP_IMPORT_CAPABILITY,
         previousPolicy: JSONObject? = null,
     ): String {
         requireKeys(policy, setOf("version", "rules"), setOf("version", "rules"))
@@ -1249,7 +1176,7 @@ object PolicyRouting {
             else routingManaged.add(sid) && sid !in dnsManaged
             if (!ok) throw AppFailure(ERR_POLICY_INVALID)
         }
-        val nodes = catalogNodeIndex(catalog)
+        val checkServer = serverTargetCheck(catalog, mode)
         val validGroups = groupIds ?: catalog.policyGroups.mapTo(LinkedHashSet()) { it.string("id") }
         val preservedUnavailable = unavailableRuleReasons(previousPolicy)
         val seenBuiltins = LinkedHashSet<String>(); val seenCustom = HashSet<String>(); val seenManaged = HashSet<String>()
@@ -1278,7 +1205,7 @@ object PolicyRouting {
                     if (totalMatchers > MAX_ROUTING_TARGETS) throw AppFailure(ERR_BUDGET_EXCEEDED)
                     validateTarget(
                         rule.optJSONObject("target") ?: throw AppFailure(ERR_POLICY_INVALID),
-                        mode, validGroups, nodes, policyGroupImportVersion,
+                        mode, validGroups, checkServer,
                         preservedUnavailableReason = preservedUnavailable["c:$rid"],
                     )
                 }
@@ -1289,7 +1216,7 @@ object PolicyRouting {
                     if (sid !in routingManaged) throw AppFailure(ERR_REFERENCE_MISSING)
                     validateTarget(
                         rule.optJSONObject("target") ?: throw AppFailure(ERR_POLICY_INVALID),
-                        mode, validGroups, nodes, policyGroupImportVersion,
+                        mode, validGroups, checkServer,
                         preservedUnavailableReason = preservedUnavailable["m:$sid"],
                     )
                 }
@@ -1303,7 +1230,7 @@ object PolicyRouting {
         return order
     }
 
-    fun validateCatalogV2(catalog: Catalog, policyGroupImportVersion: Int = RELEASE_GROUP_IMPORT_CAPABILITY) {
+    fun validateCatalogV2(catalog: Catalog) {
         val version = catalog.data.opt("version")
         val hasGroups = catalog.data.optJSONArray("policyGroups")?.let { it.length() > 0 } == true
         val hasPolicies = catalog.routes.any { it.has("policy") && !it.isNull("policy") }
@@ -1320,13 +1247,13 @@ object PolicyRouting {
             is JSONArray -> (0 until rawGroups.length()).map { rawGroups.optJSONObject(it) ?: throw AppFailure("storage_corrupt") }
             else -> throw AppFailure("storage_corrupt")
         }
-        val groupIds = try { validatePolicyGroups(groups, ValidationMode.TRUSTED_REPAIR, catalog, policyGroupImportVersion) }
+        val groupIds = try { validatePolicyGroups(groups, ValidationMode.TRUSTED_REPAIR, catalog) }
         catch (e: AppFailure) { throw if (e.code == ERR_BUDGET_EXCEEDED) AppFailure("catalog_limit") else AppFailure("storage_corrupt", e) }
         val referencedGroups = HashSet<String>()
         for (route in catalog.routes) {
             if (!route.has("policy")) continue
             val policy = route.optJSONObject("policy") ?: throw AppFailure("storage_corrupt")
-            try { validateRoutingPolicy(catalog, route.getJSONObject("profile"), policy, ValidationMode.TRUSTED_REPAIR, groupIds, policyGroupImportVersion) }
+            try { validateRoutingPolicy(catalog, route.getJSONObject("profile"), policy, ValidationMode.TRUSTED_REPAIR, groupIds) }
             catch (e: AppFailure) { throw if (e.code == ERR_BUDGET_EXCEEDED) AppFailure("catalog_limit") else AppFailure("storage_corrupt", e) }
             policy.objects("rules").forEach { r ->
                 r.optJSONObject("target")?.takeIf { it.string("kind") == "group" }?.let { referencedGroups.add(it.string("groupId")) }
@@ -1738,7 +1665,6 @@ object PolicyRouting {
         existingBindings: List<JSONObject> = catalog.policyBindings,
         pruneAbsentGroupIds: Set<String> = emptySet(),
         pruneMemberKeys: Set<String> = emptySet(),
-        digestOf: (JSONObject) -> Pair<String, String> = { cfg -> nodeIdentityDigest(cfg) to stableNodeIdentityDigest(cfg) },
     ): List<JSONObject> {
         fun keyOf(loc: JSONObject) = when (loc.string("kind")) {
             "customRule" -> "c:${loc.string("profileId")}:${loc.string("ruleId")}"
@@ -1755,9 +1681,9 @@ object PolicyRouting {
                 if (ps.string("subscriptionId") == ref.first && ps.string("nodeId") == ref.second) return prior.getJSONObject("evidence").copy()
             }
             val (node, _) = nodesByRef[ref] ?: return null
-            val (idD, stD) = digestOf(node.getJSONObject("config"))
+            val facts = nodeFacts(listOf(node), catalog.domain).single()
             return obj("server" to obj("subscriptionId" to ref.first, "nodeId" to ref.second),
-                "identityDigest" to idD, "stableIdentityDigest" to stD).apply {
+                "identityDigest" to facts.identityDigest, "stableIdentityDigest" to facts.stableIdentityDigest).apply {
                 truncateUtf8Label(node.string("name")).takeIf(String::isNotEmpty)?.let { put("label", it) }
             }
         }
@@ -1809,34 +1735,17 @@ object PolicyRouting {
         mergeEvidenceByServer: Map<Pair<String, String>, JSONObject> = emptyMap(),
         confirmations: List<JSONObject> = emptyList(),
         restoreRemaps: List<JSONObject> = emptyList(),
-        policyGroupImportVersion: Int = RELEASE_GROUP_IMPORT_CAPABILITY,
-        digestOf: (JSONObject) -> Pair<String, String> = { cfg -> nodeIdentityDigest(cfg) to stableNodeIdentityDigest(cfg) },
     ): JSONObject {
-        val nodes = JSONArray()
-        catalog.sources.forEach { source ->
-            val sid = source.string("id")
-            fun add(node: JSONObject, hidden: Boolean) {
-                val nid = node.getString("id"); val merge = mergeEvidenceByServer[sid to nid]; val cfg = node.getJSONObject("config")
-                val digests by lazy { digestOf(cfg) }
-                val idD = merge?.string("identityDigest").orEmpty().ifEmpty { digests.first }
-                val stD = merge?.string("stableIdentityDigest").orEmpty().ifEmpty { digests.second }
-                val elig = when (nodeEligibility(node, false, policyGroupImportVersion)) {
-                    "chained" -> "chained"; "eligible" -> "eligible"; else -> "ineligible"
-                }
-                val entry = obj("server" to obj("subscriptionId" to sid, "nodeId" to nid), "hidden" to hidden,
-                    "eligibility" to elig, "identityDigest" to idD, "stableIdentityDigest" to stD)
-                truncateUtf8Label(node.string("name")).takeIf(String::isNotEmpty)?.let { entry.put("label", it) }
-                if (merge != null && merge.has("matchQuality")) {
-                    entry.put("mergeEvidence", obj("matchQuality" to merge.getString("matchQuality"),
-                        "ambiguous" to merge.optBoolean("ambiguous"), "unchanged" to merge.optBoolean("unchanged")).apply {
-                        merge.string("previousNodeId").takeIf(String::isNotEmpty)?.let { put("previousNodeId", it) }
-                    })
-                }
-                nodes.put(entry)
+        val index = catalogNodeIndex(catalog)
+        val facts = nodeFacts(index.values.map { (node, _) -> node }, catalog.domain)
+        val nodes = JSONArray(index.entries.mapIndexed { position, (ref, stored) ->
+            val (node, hidden) = stored; val fact = facts[position]
+            obj("server" to obj("subscriptionId" to ref.first, "nodeId" to ref.second), "hidden" to hidden,
+                "eligibility" to fact.eligibility, "identityDigest" to fact.identityDigest, "stableIdentityDigest" to fact.stableIdentityDigest).apply {
+                truncateUtf8Label(node.string("name")).takeIf(String::isNotEmpty)?.let { put("label", it) }
+                mergeEvidenceByServer[ref]?.takeIf { it.has("matchQuality") }?.let { put("mergeEvidence", it) }
             }
-            source.objects("nodes").forEach { add(it, false) }
-            source.objects("hiddenNodes").forEach { add(it, true) }
-        }
+        })
         val profiles = JSONArray(catalog.routes.mapNotNull { r -> r.optJSONObject("policy")?.let { obj("id" to r.getString("id"), "policy" to it) } })
         return obj("policyVersion" to ROUTING_POLICY_VERSION, "revision" to targetRevision, "catalogNodes" to nodes,
             "profiles" to profiles, "policyGroups" to JSONArray(catalog.policyGroups), "bindings" to JSONArray(bindings),

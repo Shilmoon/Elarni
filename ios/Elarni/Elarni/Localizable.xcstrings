@@ -12352,16 +12352,6 @@
         }
       }
     },
-    "Uses an automatic provider group that is not enabled in this build." : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Использует автоматическую группу провайдера, отключённую в этой сборке."
-          }
-        }
-      }
-    },
     "Uses the server you pick from the group. Traffic is blocked if that server is unavailable." : {
       "localizations" : {
         "ru" : {

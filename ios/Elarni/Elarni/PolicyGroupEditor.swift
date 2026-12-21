@@ -18,6 +18,20 @@ enum PolicyServerEligibility: Equatable {
   case unsupported(reason: String?)
   case missing
 
+  /// `answer`: what `SubscriptionStore.policyEligibility()` says of the server; nil when it knows no such server.
+  init(_ answer: String?) {
+    self = switch answer {
+    case nil: .missing
+    case "eligible": .eligible
+    case "chained": .chained
+    case "ambiguous": .ambiguous
+    case "groupCycle": .cycle
+    case "hidden": .hidden
+    case "telegram": .unsupported(reason: "telegram")
+    default: .unsupported(reason: nil)
+    }
+  }
+
   var isEligible: Bool { self == .eligible }
 
   var errorCode: String {
@@ -27,8 +41,7 @@ enum PolicyServerEligibility: Equatable {
     case .ambiguous: "policy_target_ambiguous"
     case .hidden: "policy_member_unavailable"
     case .cycle: "policy_group_cycle"
-    case .unsupported(let reason):
-      reason == "automaticGroupDisabled" ? "policy_runtime_unsupported" : "policy_member_unavailable"
+    case .unsupported: "policy_member_unavailable"
     case .missing: "policy_reference_missing"
     }
   }
@@ -56,8 +69,6 @@ enum PolicyServerEligibility: Equatable {
       String(localized: "Contains a group cycle and cannot be used as a routing target.")
     case .unsupported(let reason):
       switch reason {
-      case "automaticGroupDisabled":
-        String(localized: "Uses an automatic provider group that is not enabled in this build.")
       case "telegram":
         String(localized: "Telegram proxies cannot be used as routing targets.")
       default:

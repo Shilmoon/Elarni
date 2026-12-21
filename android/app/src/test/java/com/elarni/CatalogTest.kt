@@ -674,7 +674,6 @@ class CatalogTest {
                 obj("policyVersion" to 1, "nodes" to JSONArray(listOf(obj(
                     "position" to 0, "previousId" to "n1", "unchanged" to false, "hidden" to false,
                     "matchQuality" to "nameOnly", "ambiguous" to true,
-                    "identityDigest" to "1".repeat(64), "stableIdentityDigest" to "2".repeat(64),
                 ))), "selection" to obj("action" to "keep", "candidates" to JSONArray()), "skipped" to obj("count" to 0, "kinds" to JSONArray()))
             } },
         )
@@ -685,7 +684,6 @@ class CatalogTest {
         val ev = merged.evidenceByNodeId["n1"]!!
         assertEquals("nameOnly", ev.getString("matchQuality"))
         assertTrue(ev.getBoolean("ambiguous"))
-        assertEquals("1".repeat(64), ev.getString("identityDigest"))
     }
 
     @Test fun v1BackupExcludesUnconfirmedSubscriptionsInOrderAndFailsWhenNothingRemains() {

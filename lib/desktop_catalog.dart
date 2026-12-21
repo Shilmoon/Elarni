@@ -11,6 +11,14 @@ import 'tunnel_channel.dart';
 typedef CatalogMap = Map<String, Object?>;
 typedef DesktopRequest = Future<CatalogMap> Function(String, CatalogMap);
 typedef DomainRequest = CatalogMap Function(String, CatalogMap);
+
+/// What the routing policy needs to know about a server: whether a rule may
+/// name it, and the digests that recognize it after a refresh.
+typedef NodeFacts = ({
+  String eligibility,
+  String identityDigest,
+  String stableIdentityDigest,
+});
 typedef PerAppTargetEligibility = ({
   List<String> chained,
   List<String> missing,
@@ -200,7 +208,9 @@ final class DesktopCatalog {
     CatalogMap? portableDefaults,
     int policyGroupImportVersion = policyGroupImportDisabled,
     this.releaseCheckpoint = hostPolicyReleaseCheckpoint,
-  }) : clock = clock ?? DateTime.now,
+    Map<Object?, NodeFacts>? facts,
+  }) : _facts = facts ?? {},
+       clock = clock ?? DateTime.now,
        _portableDefaults = portableDefaults,
        policyGroupImportVersion = _checkedImportCap(policyGroupImportVersion);
 
@@ -212,6 +222,8 @@ final class DesktopCatalog {
     return version;
   }
   final CatalogMap data;
+  // By configurationRevision, shared with the copies.
+  final Map<Object?, NodeFacts> _facts;
   final DesktopRequest native;
   final DomainRequest domain;
   // Tests move the refresh schedule's clock instead of waiting for it.
@@ -255,6 +267,7 @@ final class DesktopCatalog {
     portableDefaults: _portableDefaults,
     policyGroupImportVersion: policyGroupImportVersion,
     releaseCheckpoint: releaseCheckpoint,
+    facts: _facts,
   );
 
   /// What a compile of one server reads: that server alone in its
@@ -1500,181 +1513,40 @@ final class DesktopCatalog {
       .where((node) => node['id'] == target.substring(5))
       .firstOrNull?['config'];
 
-  /// Whether [server] dials through another outbound (`dialerProxy` on main
-  /// sockopt, ECH sockopt, any XHTTP/SplitHTTP downloadSettings path, or legacy
-  /// `proxySettings.tag`), matching Rust `check_fixed_outbound_unchained`.
-  static bool _outboundIsChained(Map<Object?, Object?> outbound) {
-    if (outbound['protocol'] == 'loopback') return true;
-    final proxySettings = outbound['proxySettings'];
-    if (proxySettings is Map &&
-        proxySettings['tag'] is String &&
-        (proxySettings['tag']! as String).isNotEmpty) {
-      return true;
-    }
-    final stream = outbound['streamSettings'];
-    if (stream is! Map) return false;
-    bool chained(Object? sockopt) =>
-        sockopt is Map &&
-        sockopt['dialerProxy'] is String &&
-        (sockopt['dialerProxy']! as String).isNotEmpty;
-    if (chained(stream['sockopt'])) return true;
-    final tls = stream['tlsSettings'];
-    if (tls is Map && chained(tls['echSockopt'])) return true;
-    for (final transportKey in const ['xhttpSettings', 'splithttpSettings']) {
-      final transport = stream[transportKey];
-      if (transport is! Map) continue;
-      for (final container in [transport, transport['extra']]) {
-        if (container is! Map) continue;
-        final download = container['downloadSettings'];
-        if (download is! Map) continue;
-        if (chained(download['sockopt'])) return true;
-        final dlTls = download['tlsSettings'];
-        if (dlTls is Map && chained(dlTls['echSockopt'])) return true;
-      }
-    }
-    return false;
-  }
+  static Object? _revisionOf(CatalogMap node) =>
+      node['configurationRevision'] ?? node['id'];
 
-  /// Resolves static `elarniGroups` `select` indirection starting at [startTag].
-  /// Returns `(outbound, cycle, missing)` where [outbound] is the final
-  /// concrete outbound (or null if missing/cycle).
-  static ({CatalogMap? outbound, bool cycle}) _resolveStaticSelectChain(
-    String startTag,
-    Map<String, CatalogMap> byTag,
-    Map<String, CatalogMap> groupsByName,
-  ) {
-    final visited = <String>{};
-    var current = startTag;
-    while (groupsByName.containsKey(current)) {
-      if (!visited.add(current)) {
-        return (outbound: null, cycle: true);
-      }
-      final group = groupsByName[current]!;
-      final rawSelected = group['selected'];
-      String? next = rawSelected is String && rawSelected.isNotEmpty
-          ? rawSelected
-          : null;
-      if (next == null && group['options'] is List) {
-        final opts = group['options']! as List;
-        if (opts.isNotEmpty && opts.first is String) {
-          next = opts.first as String;
-        }
-      }
-      if (next == null || next.isEmpty) {
-        return (outbound: null, cycle: false);
-      }
-      current = next;
-    }
-    return (outbound: byTag[current], cycle: false);
-  }
-
-  static bool isChainedServer(Object? server) {
-    if (server is! Map) return false;
-    if (!server.containsKey('outbounds')) {
-      return _outboundIsChained(server);
-    }
-    final outbounds = catalogList(server['outbounds']);
-    if (outbounds.isEmpty) return false;
-    final first = outbounds.first;
-    final groups = catalogList(server['elarniGroups']);
-    if (groups.isEmpty) return _outboundIsChained(first);
-    final byTag = <String, CatalogMap>{
-      for (final ob in outbounds)
-        if (ob['tag'] case final String t when t.isNotEmpty) t: ob,
+  /// The library's [NodeFacts] of [node]. The first question asks for every
+  /// server it was not asked about yet.
+  NodeFacts nodeFacts(CatalogMap node) {
+    if (_facts[_revisionOf(node)] case final known?) return known;
+    final servers = {
+      for (final source in sources)
+        for (final key in const ['nodes', 'hiddenNodes'])
+          for (final item in catalogList(source[key] ?? const []))
+            _revisionOf(item): item,
+      _revisionOf(node): node,
     };
-    final groupsByName = <String, CatalogMap>{
-      for (final g in groups)
-        if (g['name'] case final String n when n.isNotEmpty) n: g,
-    };
-    final firstTag = first['tag'] as String?;
-    if (firstTag != null && groupsByName.containsKey(firstTag)) {
-      final resolved = _resolveStaticSelectChain(firstTag, byTag, groupsByName);
-      return resolved.outbound != null && _outboundIsChained(resolved.outbound!);
+    _facts.removeWhere((revision, _) => !servers.containsKey(revision));
+    servers.removeWhere((revision, _) => _facts.containsKey(revision));
+    final reply = domain('policyNodeFacts', {
+      'policyVersion': routingPolicyVersion,
+      'nodes': [
+        for (final item in servers.values)
+          {'format': item['format'] ?? '', 'config': item['config']},
+      ],
+    });
+    for (final (index, facts) in catalogList(reply['nodes']).indexed) {
+      _facts[servers.keys.elementAt(index)] = _readFacts(facts);
     }
-    if (_outboundIsChained(first)) return true;
-    for (final g in groups) {
-      if (g['type'] != null && g['type'] != 'select') continue;
-      final name = g['name'] as String?;
-      if (name == null || name.isEmpty) continue;
-      final resolved = _resolveStaticSelectChain(name, byTag, groupsByName);
-      if (resolved.outbound != null && _outboundIsChained(resolved.outbound!)) {
-        return true;
-      }
-    }
-    return false;
+    return _facts[_revisionOf(node)]!;
   }
 
-  /// Policy-target eligibility of a catalog server node, matching Rust
-  /// `NodeEligibility` (`eligible`, `ineligible`, `chained`, `ambiguous`,
-  /// `groupCycle`).
-  static String nodeEligibility(CatalogMap node) {
-    if (node['format'] != 'xrayProfile' || node['config'] is! Map) {
-      return 'ineligible';
-    }
-    final config = catalogMap(node['config']);
-    final outbounds = catalogList(config['outbounds']);
-    if (outbounds.isEmpty) return 'ineligible';
-    final routing = config['routing'];
-    if (routing is Map && catalogList(routing['balancers']).isNotEmpty) {
-      return 'ambiguous';
-    }
-    final groups = catalogList(config['elarniGroups']);
-    if (groups.any((g) => g['type'] != null && g['type'] != 'select')) {
-      return 'ambiguous';
-    }
-    if (groups.isNotEmpty) {
-      final byTag = <String, CatalogMap>{
-        for (final ob in outbounds)
-          if (ob['tag'] case final String t when t.isNotEmpty) t: ob,
-      };
-      final groupsByName = <String, CatalogMap>{
-        for (final g in groups)
-          if (g['name'] case final String n when n.isNotEmpty) n: g,
-      };
-      final firstTag = outbounds.first['tag'] as String?;
-      if (firstTag != null && groupsByName.containsKey(firstTag)) {
-        final resolved = _resolveStaticSelectChain(
-          firstTag,
-          byTag,
-          groupsByName,
-        );
-        if (resolved.cycle) return 'groupCycle';
-        final target = resolved.outbound;
-        if (target == null) return 'ineligible';
-        final targetProto = target['protocol'] as String? ?? '';
-        if (targetProto.isEmpty ||
-            const {'freedom', 'blackhole'}.contains(targetProto)) {
-          return 'ineligible';
-        }
-        return _outboundIsChained(target) ? 'chained' : 'eligible';
-      }
-      for (final g in groups) {
-        final name = g['name'] as String?;
-        if (name == null || name.isEmpty) continue;
-        final resolved = _resolveStaticSelectChain(name, byTag, groupsByName);
-        if (resolved.cycle) return 'groupCycle';
-        if (resolved.outbound != null &&
-            _outboundIsChained(resolved.outbound!)) {
-          return 'chained';
-        }
-      }
-    }
-    final protocol = outbounds.first['protocol'] as String? ?? '';
-    if (protocol.isEmpty ||
-        const {'freedom', 'blackhole'}.contains(protocol)) {
-      return 'ineligible';
-    }
-    if (isChainedServer(config)) return 'chained';
-    if (outbounds.length > 1 && groups.isEmpty) {
-      final proxyCount = outbounds
-          .where(
-            (o) => !const {'freedom', 'blackhole'}.contains(o['protocol']),
-          )
-          .length;
-      if (proxyCount > 1) return 'ambiguous';
-    }
-    return 'eligible';
-  }
+  static NodeFacts _readFacts(CatalogMap facts) => (
+    eligibility: facts['eligibility']! as String,
+    identityDigest: facts['identityDigest']! as String,
+    stableIdentityDigest: facts['stableIdentityDigest']! as String,
+  );
 
   List<CatalogMap> get sources => catalogList(data['subscriptions']);
   List<CatalogMap> get routes => catalogList(data['profiles']);
@@ -2036,30 +1908,26 @@ final class DesktopCatalog {
             'notices': source['notices'] ?? const <Object?>[],
             'nodes': [
               for (final node in catalogList(source['nodes']))
-                () {
-                  final elig = nodeEligibility(node);
-                  return {
-                    'id': node['id'],
-                    'name': node['manualName'] ?? node['name'],
-                    'location': locations[node['manualName'] ?? node['name']],
-                    ..._nodeDisplay(node),
-                    'format': node['format'],
-                    'ipPreference': node['ipPreference'],
-                    'selected': node['id'] == selected,
-                    'favorite': node['favorite'] == true,
-                    'configurationRevision':
-                        node['configurationRevision'] ?? node['id'],
-                    'lastSuccessAt': node['lastSuccessAt'],
-                    'lastSuccessCurrent':
-                        node['lastSuccessRevision'] != null &&
-                        node['lastSuccessRevision'] ==
-                            (node['configurationRevision'] ?? node['id']),
-                    'groups': catalogMap(node['config'])['elarniGroups'] ?? [],
-                    'eligibility': elig,
-                    'policyEligible': elig == 'eligible',
-                    if (elig != 'eligible') 'policyIneligibleReason': elig,
-                  };
-                }(),
+                {
+                  'id': node['id'],
+                  'name': node['manualName'] ?? node['name'],
+                  'location': locations[node['manualName'] ?? node['name']],
+                  ..._nodeDisplay(node),
+                  'format': node['format'],
+                  'ipPreference': node['ipPreference'],
+                  'selected': node['id'] == selected,
+                  'favorite': node['favorite'] == true,
+                  'configurationRevision':
+                      node['configurationRevision'] ?? node['id'],
+                  'lastSuccessAt': node['lastSuccessAt'],
+                  'lastSuccessCurrent':
+                      node['lastSuccessRevision'] != null &&
+                      node['lastSuccessRevision'] ==
+                          (node['configurationRevision'] ?? node['id']),
+                  'groups': catalogMap(node['config'])['elarniGroups'] ?? [],
+                  if (releaseCheckpoint.fixedTargetsEnabled)
+                    'eligibility': nodeFacts(node).eligibility,
+                },
             ],
           },
       ],
@@ -2315,11 +2183,11 @@ final class DesktopCatalog {
       final subId = source['id']! as String;
       for (final item in catalogList(source['nodes'])) {
         index[ServerRef(subscriptionId: subId, nodeId: item['id']! as String)] =
-            (hidden: false, eligibility: nodeEligibility(item));
+            (hidden: false, eligibility: nodeFacts(item).eligibility);
       }
       for (final item in catalogList(source['hiddenNodes'] ?? const [])) {
         index[ServerRef(subscriptionId: subId, nodeId: item['id']! as String)] =
-            (hidden: true, eligibility: nodeEligibility(item));
+            (hidden: true, eligibility: nodeFacts(item).eligibility);
       }
     }
     return index;
@@ -2340,7 +2208,7 @@ final class DesktopCatalog {
             'label': (item['manualName'] ?? item['name'] ?? '') as String,
             if (source['name'] is String) 'sourceLabel': source['name'],
             'hidden': hidden,
-            'eligibility': nodeEligibility(item),
+            'eligibility': nodeFacts(item).eligibility,
             'carriesUdp': _nodeDisplay(item)['protocol'] != 'HTTP',
           },
   ];
@@ -2348,25 +2216,21 @@ final class DesktopCatalog {
   /// Secret-free `ReconcileCatalogNode` list for Rust `reconcileRoutingPolicy`.
   List<CatalogMap> reconcileCatalogNodes({
     Map<ServerRef, CatalogMap> mergeEvidenceByServer = const {},
-    Map<ServerRef, ({String identityDigest, String stableIdentityDigest})>
-        digestsByServer = const {},
   }) {
     CatalogMap entry(CatalogMap source, CatalogMap item, bool hidden) {
       final ref = ServerRef(
         subscriptionId: source['id']! as String,
         nodeId: item['id']! as String,
       );
-      final digests =
-          digestsByServer[ref] ??
-          computeNodeIdentityDigests(domain, catalogMap(item['config']));
+      final facts = nodeFacts(item);
       final label = (item['manualName'] ?? item['name']) as String?;
       final merge = mergeEvidenceByServer[ref];
       return {
         'server': ref.toMap(),
         'hidden': hidden,
-        'eligibility': nodeEligibility(item),
-        'identityDigest': digests.identityDigest,
-        'stableIdentityDigest': digests.stableIdentityDigest,
+        'eligibility': facts.eligibility,
+        'identityDigest': facts.identityDigest,
+        'stableIdentityDigest': facts.stableIdentityDigest,
         if (label != null && label.isNotEmpty) 'label': label,
         if (merge != null) 'mergeEvidence': merge,
       };
@@ -2391,15 +2255,12 @@ final class DesktopCatalog {
         'stableIdentityDigest': '0' * 64,
       };
     }
-    final digests = computeNodeIdentityDigests(
-      domain,
-      catalogMap(found.node['config']),
-    );
+    final facts = nodeFacts(found.node);
     final label = (found.node['manualName'] ?? found.node['name']) as String?;
     return {
       'server': server.toMap(),
-      'identityDigest': digests.identityDigest,
-      'stableIdentityDigest': digests.stableIdentityDigest,
+      'identityDigest': facts.identityDigest,
+      'stableIdentityDigest': facts.stableIdentityDigest,
       if (label != null && label.isNotEmpty) 'label': label,
     };
   }
@@ -3348,8 +3209,6 @@ final class DesktopCatalog {
   /// Direct or Default Proxy.
   CatalogMap reconcilePolicies({
     Map<ServerRef, CatalogMap> mergeEvidenceByServer = const {},
-    Map<ServerRef, ({String identityDigest, String stableIdentityDigest})>
-        digestsByServer = const {},
     List<CatalogMap> restoreRemaps = const [],
     List<CatalogMap> confirmations = const [],
   }) {
@@ -3381,7 +3240,6 @@ final class DesktopCatalog {
       revision: revision,
       catalogNodes: reconcileCatalogNodes(
         mergeEvidenceByServer: mergeEvidenceByServer,
-        digestsByServer: digestsByServer,
       ),
       profiles: policyProfiles,
       policyGroups: policyGroups,
@@ -3885,7 +3743,6 @@ final class DesktopCatalog {
     bool hideURL,
     CatalogMap formatLinks,
     Map<String, CatalogMap> mergeEvidence,
-    Map<String, ({String identityDigest, String stableIdentityDigest})> digests,
   })
   mergeNodes(
     CatalogMap imported,
@@ -4098,8 +3955,6 @@ final class DesktopCatalog {
     final byID = {for (final node in previous) node['id']: node};
     final nodes = <CatalogMap>[], hiddenNodes = <CatalogMap>[];
     final mergeEvidence = <String, CatalogMap>{};
-    final digests =
-        <String, ({String identityDigest, String stableIdentityDigest})>{};
     for (final nodePlan in catalogList(plan['nodePlans'])) {
       final position = nodePlan['position']! as int;
       final item = accepted[position];
@@ -4137,12 +3992,8 @@ final class DesktopCatalog {
           'unchanged': merged['unchanged'] == true,
         };
       }
-      if (merged['identityDigest'] is String &&
-          merged['stableIdentityDigest'] is String) {
-        digests[id] = (
-          identityDigest: merged['identityDigest']! as String,
-          stableIdentityDigest: merged['stableIdentityDigest']! as String,
-        );
+      if (merged['eligibility'] != null) {
+        _facts[_revisionOf(node)] = _readFacts(merged);
       }
       (nodePlan['hidden'] == true ? hiddenNodes : nodes).add(node);
     }
@@ -4185,7 +4036,6 @@ final class DesktopCatalog {
       hideURL: plan['hideURL'] == true,
       formatLinks: catalogMap(plan['formatLinks'] ?? const {}),
       mergeEvidence: mergeEvidence,
-      digests: digests,
     );
   }
 
@@ -4482,7 +4332,11 @@ final class DesktopCatalog {
       nextConfig,
       policyGroupImportVersion: policyGroupImportVersion,
     );
-    updateNode(id, {'config': nextConfig});
+    updateNode(id, {
+      'config': nextConfig,
+      if (identity(current['config']) != identity(nextConfig))
+        'configurationRevision': desktopID(),
+    });
     if (hasV2Features) {
       final summary = reconcilePolicies();
       bumpRevision();
@@ -5033,14 +4887,8 @@ final class DesktopCatalog {
         for (final MapEntry(:key, :value) in merged.mergeEvidence.entries)
           ServerRef(subscriptionId: id, nodeId: key): value,
       };
-      final digestsByServer =
-          <ServerRef, ({String identityDigest, String stableIdentityDigest})>{
-            for (final MapEntry(:key, :value) in merged.digests.entries)
-              ServerRef(subscriptionId: id, nodeId: key): value,
-          };
       lastReconcileSummary = reconcilePolicies(
         mergeEvidenceByServer: mergeEvidenceByServer,
-        digestsByServer: digestsByServer,
       );
       bumpRevision();
     } else {
@@ -5277,6 +5125,7 @@ final class DesktopCatalog {
       nodes[index] = {
         ...node,
         'config': config,
+        'configurationRevision': desktopID(),
         'groupOverrides': {
           ...catalogMap(node['groupOverrides'] ?? {}),
           groupName: choice,

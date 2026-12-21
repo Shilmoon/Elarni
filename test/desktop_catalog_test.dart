@@ -37,8 +37,8 @@ DesktopCatalog feedCatalog(
           domain?.call(operation, payload) ??
           subscriptionDomain(operation, payload) ??
           switch (operation) {
-            'catalogIdentity' ||
-            'catalogStableIdentity' => {'identity': jsonEncode(payload)},
+            'catalogIdentity' => {'identity': jsonEncode(payload)},
+            'policyNodeFacts' => liveDomain(operation, payload),
             _ => throw StateError(operation),
           },
     )..putSource({

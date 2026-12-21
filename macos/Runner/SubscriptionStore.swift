@@ -2069,26 +2069,15 @@ final class SubscriptionStore {
   }
 
   private func policyNodeDependencyInfo(_ ref: PolicyServerRef) -> PolicyNodeDependencyInfo? {
-    guard let record = catalog.subscriptions.first(where: { $0.id == ref.subscriptionId }) else { return nil }
-    if let node = record.nodes.first(where: { $0.id == ref.nodeId }) {
-      return PolicyNodeDependencyInfo(
-        outboundRef: node.outboundRef,
-        format: node.format ?? "xrayOutbound",
-        ipPreference: node.ipPreference ?? "inherit",
-        hidden: false,
-        identityDigest: node.identityDigest ?? ""
-      )
-    }
-    if let node = record.hiddenNodes?.first(where: { $0.id == ref.nodeId }) {
-      return PolicyNodeDependencyInfo(
-        outboundRef: node.outboundRef,
-        format: node.format ?? "xrayOutbound",
-        ipPreference: node.ipPreference ?? "inherit",
-        hidden: true,
-        identityDigest: node.identityDigest ?? ""
-      )
-    }
-    return nil
+    guard let record = catalog.subscriptions.first(where: { $0.id == ref.subscriptionId }),
+          let node = record.allNodes.first(where: { $0.id == ref.nodeId }) else { return nil }
+    return PolicyNodeDependencyInfo(
+      outboundRef: node.outboundRef,
+      format: node.format ?? "xrayOutbound",
+      ipPreference: node.ipPreference ?? "inherit",
+      hidden: !record.nodes.contains { $0.id == node.id },
+      identityDigest: node.policyFacts?.identityDigest ?? ""
+    )
   }
 
   private func revisionScope(subscriptionID: String, context: String) throws -> RevisionScope {
@@ -2127,6 +2116,8 @@ final class SubscriptionStore {
     return value
   }
   private var revisions: [String: (key: String, value: String)] = [:]
+  /// Facts of servers whose record holds none, by secret: a changed config always gets a new one.
+  private var olderNodeFacts: [String: PolicyNodeFacts] = [:]
 
   func recordSuccess(nodeID: String, revision: String, session: String? = nil) throws {
     guard try configurationRevision(nodeID: nodeID) == revision else { return }
@@ -2887,16 +2878,12 @@ final class SubscriptionStore {
         let ref = "subscription.\(id).node.\(UUID().uuidString.lowercased())"
         try storeSecret(node.outbound, ref: ref); refs.append(ref)
         let provider = try (item.raw["providerName"] as? String).map(storedName)
-        let digests = try computeNodeDigests([(node.format, node.outbound)]).first
-        let chained = node.format == "telegram" ? false :
-          ((try? JSONSerialization.jsonObject(with: node.outbound) as? [String: Any]).map(Self.outboundDialsThrough) ?? false)
         return SubscriptionNode(id: nodeID, name: provider ?? node.name, protocolName: node.protocolName,
           transport: node.transport, security: node.security, outboundRef: ref, format: node.format,
           groups: node.groups, groupOverrides: item.raw["groupOverrides"] as? [String: String],
           ipPreference: item.raw["ipPreference"] as? String, favorite: item.raw["favorite"] as? Bool == true ? true : nil,
           manualName: provider == nil ? nil : node.name, probeKeys: probeKeys(outbound: node.outbound).sorted(),
-          serverRouting: node.serverRouting, identityDigest: digests?.identity,
-          stableIdentityDigest: digests?.stable, chainedOutbound: chained)
+          serverRouting: node.serverRouting, policyFacts: try requestNodeFacts([(node.format, node.outbound)]).first)
       }
     }
     do {
@@ -3005,7 +2992,8 @@ final class SubscriptionStore {
     // Evaluate device-class policy budget for every assigned & enabled restored policy BEFORE writing secrets or stores (Plan §2.2, §3.4).
     var parsedNodeBytes: [PolicyServerRef: UInt64] = [:]
     var backupServersPayload: [[String: Any]] = []
-    var budgetIter = parsed.makeIterator()
+    let parsedFacts = try requestNodeFacts(parsed.map { let node = try $0.get(); return (node.format, node.outbound) })
+    var budgetIter = zip(parsed, parsedFacts).makeIterator()
     for source in sources {
       guard let subID = source["id"] as? String else { throw SubscriptionError.invalidFeed }
       let sourceLabel = (source["name"] as? String) ?? (source["providerName"] as? String) ?? subID
@@ -3013,17 +3001,15 @@ final class SubscriptionStore {
       let hiddenRaw = source["hiddenNodes"] as? [[String: Any]] ?? []
       for (isHidden, list) in [(false, shownRaw), (true, hiddenRaw)] {
         for raw in list {
-          guard let nodeID = raw["id"] as? String, let nextResult = budgetIter.next() else { throw SubscriptionError.invalidFeed }
-          let node = try nextResult.get()
+          guard let nodeID = raw["id"] as? String, let (result, facts) = budgetIter.next() else { throw SubscriptionError.invalidFeed }
+          let node = try result.get()
           parsedNodeBytes[PolicyServerRef(subscriptionId: subID, nodeId: nodeID)] = UInt64(node.outbound.count)
-          let chained = node.format == "telegram" ? false :
-            ((try? JSONSerialization.jsonObject(with: node.outbound) as? [String: Any]).map(Self.outboundDialsThrough) ?? false)
           backupServersPayload.append([
             "server": ["subscriptionId": subID, "nodeId": nodeID],
             "label": (raw["name"] as? String) ?? node.name,
             "sourceLabel": sourceLabel,
             "hidden": isHidden,
-            "eligibility": Self.nodeEligibility(format: node.format, chained: chained),
+            "eligibility": facts.eligibility,
             "carriesUdp": node.protocolName.uppercased() != "HTTP",
           ])
         }
@@ -3088,23 +3074,18 @@ final class SubscriptionStore {
         let ref = "subscription.\(id).node.\(UUID().uuidString.lowercased())"
         try storeSecret(node.outbound, ref: ref); refs.append(ref)
         let provider = try (raw["providerName"] as? String).map(storedName)
-        guard let digest = try computeNodeDigests([(node.format, node.outbound)]).first else {
-          throw SubscriptionError.invalidFeed
-        }
-        let chained = node.format == "telegram" ? false :
-          ((try? JSONSerialization.jsonObject(with: node.outbound) as? [String: Any]).map(Self.outboundDialsThrough) ?? false)
+        guard let facts = try requestNodeFacts([(node.format, node.outbound)]).first else { throw SubscriptionError.invalidFeed }
         let restored = SubscriptionNode(id: nodeID, name: provider ?? node.name, protocolName: node.protocolName,
           transport: node.transport, security: node.security, outboundRef: ref, format: node.format,
           groups: node.groups, groupOverrides: raw["groupOverrides"] as? [String: String],
           ipPreference: raw["ipPreference"] as? String, favorite: raw["favorite"] as? Bool == true ? true : nil,
           manualName: provider == nil ? nil : node.name, probeKeys: probeKeys(outbound: node.outbound).sorted(),
-          serverRouting: node.serverRouting, identityDigest: digest.identity,
-          stableIdentityDigest: digest.stable, chainedOutbound: chained)
+          serverRouting: node.serverRouting, policyFacts: facts)
         let serverRef = PolicyServerRef(subscriptionId: id, nodeId: nodeID)
         evidenceByServer[serverRef] = PolicyBindingEvidence(
           server: serverRef,
-          identityDigest: digest.identity,
-          stableIdentityDigest: digest.stable,
+          identityDigest: facts.identityDigest,
+          stableIdentityDigest: facts.stableIdentityDigest,
           label: restored.displayName
         )
         return restored
@@ -3356,7 +3337,7 @@ final class SubscriptionStore {
               let merged = response["nodes"] as? [[String: Any]], merged.count == parsed.count else { throw SubscriptionError.invalidFeed }
         var configByPosition: [Int: Data] = [:]
         var mergeMetaByPosition: [Int: (previousID: String?, matchQuality: String?, ambiguous: Bool, unchanged: Bool,
-                                        identityDigest: String?, stableIdentityDigest: String?)] = [:]
+                                        facts: PolicyNodeFacts?)] = [:]
         var mergedPlanNodes: [[String: Any]] = []
         var newNodeIDs: [String] = []
         for node in merged {
@@ -3372,8 +3353,7 @@ final class SubscriptionStore {
             node["matchQuality"] as? String,
             node["ambiguous"] as? Bool == true,
             unchanged,
-            node["identityDigest"] as? String,
-            node["stableIdentityDigest"] as? String
+            PolicyNodeFacts(node)
           )
           mergedPlanNodes.append([
             "position": position,
@@ -3461,7 +3441,6 @@ final class SubscriptionStore {
             previous?.lastSuccessAt ?? Date(timeIntervalSince1970: $0)
           }
           let decodedObj = parsedNode.format == "telegram" ? nil : (try? JSONSerialization.jsonObject(with: parsedNode.outbound) as? [String: Any])
-          let chained = decodedObj.map(Self.outboundDialsThrough) ?? false
           let meta = mergeMetaByPosition[position]
           if let quality = meta?.matchQuality {
             evidenceByNodeID[nodeID] = MergeNodeEvidenceRecord(
@@ -3491,9 +3470,7 @@ final class SubscriptionStore {
             probeKeys: probeKeys(outbound: parsedNode.outbound).sorted(),
             feedIndex: feedIndex,
             serverRouting: parsedNode.serverRouting,
-            identityDigest: meta?.identityDigest,
-            stableIdentityDigest: meta?.stableIdentityDigest,
-            chainedOutbound: chained
+            policyFacts: meta?.facts
           )
           if nodePlan["hidden"] as? Bool == true { hidden.append(node) } else { nodes.append(node) }
         }
@@ -3507,7 +3484,7 @@ final class SubscriptionStore {
       } else {
         guard old.nodes.count == parsed.count else { throw SubscriptionError.invalidState }
         for node in old.nodes { oldConfigurations[node.id] = try runtimeConfiguration(readSecret(ref: node.outboundRef)) }
-        let digests = try computeNodeDigests(parsed.map { ($0.format, $0.outbound) })
+        let facts = try requestNodeFacts(parsed.map { ($0.format, $0.outbound) })
         for (position, parsedNode) in parsed.enumerated() {
           let previous = old.nodes[position]
           let ref: String
@@ -3520,8 +3497,6 @@ final class SubscriptionStore {
             refs.append(ref)
           }
           let decodedObj = parsedNode.format == "telegram" ? nil : (try? JSONSerialization.jsonObject(with: parsedNode.outbound) as? [String: Any])
-          let chained = decodedObj.map(Self.outboundDialsThrough) ?? false
-          let digest = digests.indices.contains(position) ? digests[position] : nil
           evidenceByNodeID[previous.id] = MergeNodeEvidenceRecord(
             previousNodeID: previous.id,
             matchQuality: "exact",
@@ -3548,9 +3523,7 @@ final class SubscriptionStore {
             probeKeys: probeKeys(outbound: parsedNode.outbound).sorted(),
             feedIndex: position,
             serverRouting: parsedNode.serverRouting,
-            identityDigest: digest?.identity,
-            stableIdentityDigest: digest?.stable,
-            chainedOutbound: chained
+            policyFacts: facts[position]
           ))
         }
       }
@@ -4016,14 +3989,8 @@ final class SubscriptionStore {
     guard try runtimeConfiguration(oldRaw) != runtimeConfiguration(edit.outbound) else {
       return snapshot()
     }
-    let newDigest = try computeNodeDigests([(edit.format, edit.outbound)]).first
-    let oldDigest: (identity: String, stable: String)?
-    if let id = old.identityDigest, let stable = old.stableIdentityDigest {
-      oldDigest = (id, stable)
-    } else {
-      oldDigest = try computeNodeDigests([(old.format ?? "xrayOutbound", oldRaw)]).first
-    }
-    let chained = (try? JSONSerialization.jsonObject(with: edit.outbound) as? [String: Any]).map(Self.outboundDialsThrough) ?? false
+    let facts = try requestNodeFacts([(old.format ?? "xrayOutbound", oldRaw), (edit.format, edit.outbound)])
+    let oldFacts = old.policyFacts ?? facts[0]
     let ref = "subscription.\(record.id).node.\(UUID().uuidString.lowercased())"
     try storeSecret(edit.outbound, ref: ref)
     record.nodes[position] = SubscriptionNode(
@@ -4045,21 +4012,13 @@ final class SubscriptionStore {
       probeKeys: probeKeys(outbound: edit.outbound).sorted(),
       feedIndex: old.feedIndex,
       serverRouting: edit.serverRouting,
-      identityDigest: newDigest?.identity,
-      stableIdentityDigest: newDigest?.stable,
-      chainedOutbound: chained
+      policyFacts: facts[1]
     )
     record.retiredSecretRefs = (record.retiredSecretRefs ?? []) + [old.outboundRef]
     record.publishedRevision = UUID().uuidString.lowercased()
     let editMerge = MergeDecision(selected: catalog.selectedNodeID)
-    let matchQuality: String
-    if let oldDigest, let newDigest {
-      if oldDigest.identity == newDigest.identity { matchQuality = "exact" }
-      else if oldDigest.stable == newDigest.stable { matchQuality = "stableIdentity" }
-      else { matchQuality = "uniqueName" }
-    } else {
-      matchQuality = "uniqueName"
-    }
+    let matchQuality = oldFacts.identityDigest == facts[1].identityDigest ? "exact"
+      : oldFacts.stableIdentityDigest == facts[1].stableIdentityDigest ? "stableIdentity" : "uniqueName"
     editMerge.nodeEvidence[old.id] = MergeNodeEvidenceRecord(
       previousNodeID: old.id, matchQuality: matchQuality, ambiguous: false, unchanged: false
     )
@@ -4322,86 +4281,70 @@ final class SubscriptionStore {
     return container?["downloadSettings"] as? [String: Any]
   }
 
-  private func computeNodeDigests(_ items: [(format: String, outbound: Data)]) throws -> [(identity: String, stable: String)] {
-    guard !items.isEmpty else { return [] }
-    let imported: [[String: Any]] = try items.enumerated().map { idx, item in
-      guard var obj = try JSONSerialization.jsonObject(with: item.outbound) as? [String: Any] else {
-        throw SubscriptionError.invalidFeed
-      }
-      let normalizedFormat: String
-      if item.format == "telegram" {
-        normalizedFormat = "telegram"
-      } else {
-        normalizedFormat = "xrayProfile"
-        if obj["outbounds"] == nil { obj = ["outbounds": [obj]] }
-      }
-      return ["format": normalizedFormat, "config": obj, "name": "node-\(idx)", "refused": false]
-    }
-    let reply = try RoutingDomainDecoder.requestPolicy("subscriptionMerge", payload: [
-      "previous": [],
-      "imported": imported,
-      "now": 0,
+  /// Asks Rust `policyNodeFacts` about configs, in order.
+  private func requestNodeFacts(_ nodes: [(format: String, config: Data)]) throws -> [PolicyNodeFacts] {
+    guard !nodes.isEmpty else { return [] }
+    let reply = try RoutingDomainDecoder.requestPolicy("policyNodeFacts", payload: [
       "policyVersion": 1,
-      "policyGroupImportVersion": trustedPolicyGroupImportVersion,
+      "nodes": try nodes.map { ["format": $0.format, "config": try JSONSerialization.jsonObject(with: $0.config)] },
     ])
-    guard let nodes = reply["nodes"] as? [[String: Any]], nodes.count == items.count else {
-      throw SubscriptionError.invalidFeed
-    }
-    var result: [(String, String)] = Array(repeating: ("", ""), count: items.count)
-    for node in nodes {
-      guard let pos = node["position"] as? Int, result.indices.contains(pos),
-            let id = node["identityDigest"] as? String,
-            let stable = node["stableIdentityDigest"] as? String else {
-        throw SubscriptionError.invalidFeed
-      }
-      result[pos] = (id, stable)
-    }
-    return result
+    let facts = (reply["nodes"] as? [[String: Any]] ?? []).compactMap(PolicyNodeFacts.init)
+    guard facts.count == nodes.count else { throw SubscriptionError.invalidFeed }
+    return facts
   }
 
-  private func resolveNodeMetadata(_ node: SubscriptionNode) throws -> (identity: String, stable: String, chained: Bool)? {
-    if let id = node.identityDigest, !id.isEmpty,
-       let stable = node.stableIdentityDigest, !stable.isEmpty,
-       let chained = node.chainedOutbound {
-      return (id, stable, chained)
+  /// What Rust says of saved servers; nil: the server's secret is gone. A Keychain that cannot be read throws.
+  private func policyFacts(of nodes: [SubscriptionNode]) throws -> [PolicyNodeFacts?] {
+    let asked = try nodes.filter { $0.policyFacts == nil && olderNodeFacts[$0.outboundRef] == nil }.compactMap { node in
+      try storedSecret(ref: node.outboundRef).map { (ref: node.outboundRef, format: node.format ?? "xrayOutbound", config: $0) }
     }
-    // Fails closed with `keychainFailure` if Keychain is locked; returns nil only on `errSecItemNotFound`.
-    guard let raw = try storedSecret(ref: node.outboundRef) else { return nil }
-    guard let digest = try computeNodeDigests([(node.format ?? "xrayOutbound", raw)]).first else {
-      throw SubscriptionError.invalidFeed
+    for (node, facts) in zip(asked, try requestNodeFacts(asked.map { ($0.format, $0.config) })) {
+      olderNodeFacts[node.ref] = facts
     }
-    let chained = node.format == "telegram" ? false :
-      ((try? JSONSerialization.jsonObject(with: raw) as? [String: Any]).map(Self.outboundDialsThrough) ?? false)
-    return (digest.identity, digest.stable, chained)
+    return nodes.map { $0.policyFacts ?? olderNodeFacts[$0.outboundRef] }
   }
 
-  private static func nodeEligibility(format: String?, chained: Bool) -> String {
-    if format == "telegram" { return "ineligible" }
-    return chained ? "chained" : "eligible"
+  private func policyNodes(in catalog: SubscriptionCatalog) -> [(record: SubscriptionRecord, node: SubscriptionNode, hidden: Bool)] {
+    catalog.subscriptions.flatMap { record in
+      record.nodes.map { (record, $0, false) } + (record.hiddenNodes ?? []).map { (record, $0, true) }
+    }
   }
 
-  private func explainCatalogPayload(groups: [PolicyGroup]) throws -> [String: Any] {
-    var servers: [[String: Any]] = []
-    for record in catalog.subscriptions {
-      let sourceLabel = record.manualName ?? record.providerName
-      let hiddenIDs = Set((record.hiddenNodes ?? []).map(\.id))
-      for node in record.allNodes {
-        let meta = try resolveNodeMetadata(node)
-        let eligibility = meta.map { Self.nodeEligibility(format: node.format, chained: $0.chained) } ?? "ineligible"
-        servers.append([
-          "server": ["subscriptionId": record.id, "nodeId": node.id],
-          "label": node.displayName,
-          "sourceLabel": sourceLabel,
-          "hidden": hiddenIDs.contains(node.id),
-          "eligibility": eligibility,
-          "carriesUdp": node.protocolName.uppercased() != "HTTP",
-        ])
-      }
+  /// A shown server and its facts; nil when it or its secret is gone.
+  private func shownNode(_ ref: PolicyServerRef) throws -> (node: SubscriptionNode, facts: PolicyNodeFacts)? {
+    guard let node = catalog.subscriptions.first(where: { $0.id == ref.subscriptionId })?.nodes.first(where: { $0.id == ref.nodeId }),
+          let facts = try policyFacts(of: [node])[0] else { return nil }
+    return (node, facts)
+  }
+
+  /// Whether a rule may name each server: its eligibility, or "hidden" or "telegram".
+  func policyEligibility() -> [PolicyServerRef: String] {
+    let nodes = policyNodes(in: catalog)
+    let facts = try? policyFacts(of: nodes.map(\.node))
+    return Dictionary(uniqueKeysWithValues: nodes.enumerated().map { index, item in
+      (PolicyServerRef(subscriptionId: item.record.id, nodeId: item.node.id), item.hidden ? "hidden"
+        : item.node.format == "telegram" ? "telegram" : facts?[index]?.eligibility ?? "ineligible")
+    })
+  }
+
+  /// `ExplainServerMeta` of every server: no config, address or URL.
+  func explainServers() throws -> [[String: Any]] {
+    let nodes = policyNodes(in: catalog)
+    return zip(nodes, try policyFacts(of: nodes.map(\.node))).map { item, facts in
+      let (record, node, hidden) = item
+      return [
+        "server": ["subscriptionId": record.id, "nodeId": node.id],
+        "label": node.displayName,
+        "sourceLabel": record.manualName ?? record.providerName,
+        "hidden": hidden,
+        "eligibility": facts?.eligibility ?? "ineligible",
+        "carriesUdp": node.protocolName.uppercased() != "HTTP",
+      ]
     }
-    return [
-      "servers": servers,
-      "groups": try RoutingDomainDecoder.encodeJSONArray(groups),
-    ]
+  }
+
+  func explainCatalogPayload(groups: [PolicyGroup]) throws -> [String: Any] {
+    ["servers": try explainServers(), "groups": try RoutingDomainDecoder.encodeJSONArray(groups)]
   }
 
   private func reconcileCatalogNodesPayload(
@@ -4409,29 +4352,27 @@ final class SubscriptionStore {
     mergeEvidence: [String: MergeNodeEvidenceRecord]
   ) throws -> [[String: Any]] {
     var rows: [[String: Any]] = []
-    for record in targetCatalog.subscriptions {
-      let hiddenIDs = Set((record.hiddenNodes ?? []).map(\.id))
-      for node in record.allNodes {
-        guard let meta = try resolveNodeMetadata(node) else { continue }
-        var row: [String: Any] = [
-          "server": ["subscriptionId": record.id, "nodeId": node.id],
-          "hidden": hiddenIDs.contains(node.id),
-          "eligibility": Self.nodeEligibility(format: node.format, chained: meta.chained),
-          "identityDigest": meta.identity,
-          "stableIdentityDigest": meta.stable,
-          "label": node.displayName,
+    let nodes = policyNodes(in: targetCatalog)
+    for ((record, node, hidden), facts) in zip(nodes, try policyFacts(of: nodes.map(\.node))) {
+      guard let facts else { continue }
+      var row: [String: Any] = [
+        "server": ["subscriptionId": record.id, "nodeId": node.id],
+        "hidden": hidden,
+        "eligibility": facts.eligibility,
+        "identityDigest": facts.identityDigest,
+        "stableIdentityDigest": facts.stableIdentityDigest,
+        "label": node.displayName,
+      ]
+      if let ev = mergeEvidence[node.id] {
+        var evObj: [String: Any] = [
+          "matchQuality": ev.matchQuality,
+          "ambiguous": ev.ambiguous,
+          "unchanged": ev.unchanged,
         ]
-        if let ev = mergeEvidence[node.id] {
-          var evObj: [String: Any] = [
-            "matchQuality": ev.matchQuality,
-            "ambiguous": ev.ambiguous,
-            "unchanged": ev.unchanged,
-          ]
-          if let prev = ev.previousNodeID { evObj["previousNodeId"] = prev }
-          row["mergeEvidence"] = evObj
-        }
-        rows.append(row)
+        if let prev = ev.previousNodeID { evObj["previousNodeId"] = prev }
+        row["mergeEvidence"] = evObj
       }
+      rows.append(row)
     }
     return rows
   }
@@ -4706,15 +4647,13 @@ final class SubscriptionStore {
   }
 
   private func bindingEvidence(for ref: PolicyServerRef) throws -> PolicyBindingEvidence {
-    guard let record = catalog.subscriptions.first(where: { $0.id == ref.subscriptionId }),
-          let node = record.nodes.first(where: { $0.id == ref.nodeId }),
-          let meta = try resolveNodeMetadata(node) else {
+    guard let (node, facts) = try shownNode(ref) else {
       throw RoutingStoreError.policy(PolicyDomainError(code: "policy_reference_missing"))
     }
     return PolicyBindingEvidence(
       server: ref,
-      identityDigest: meta.identity,
-      stableIdentityDigest: meta.stable,
+      identityDigest: facts.identityDigest,
+      stableIdentityDigest: facts.stableIdentityDigest,
       label: node.displayName
     )
   }
@@ -5237,10 +5176,7 @@ final class SubscriptionStore {
         }
         switch decodedTarget {
         case .server(let ref):
-          guard let record = catalog.subscriptions.first(where: { $0.id == ref.subscriptionId }),
-                let node = record.nodes.first(where: { $0.id == ref.nodeId }),
-                let meta = try resolveNodeMetadata(node),
-                Self.nodeEligibility(format: node.format, chained: meta.chained) == "eligible" else {
+          guard try shownNode(ref)?.facts.eligibility == "eligible" else {
             throw RoutingStoreError.policy(PolicyDomainError(code: "policy_member_unavailable"))
           }
           replacementTarget = .server(ref)
@@ -5888,6 +5824,20 @@ struct ProviderReserve: Codable, Equatable {
   let reserve: [String]
 }
 
+/// What Rust `policyNodeFacts` says of a server: whether a rule may name it (`eligible`, `chained`, `ambiguous`,
+/// `groupCycle`, `ineligible`), and what a later catalog recognizes it by.
+struct PolicyNodeFacts: Codable, Equatable {
+  let eligibility: String
+  let identityDigest: String
+  let stableIdentityDigest: String
+
+  init?(_ raw: [String: Any]) {
+    guard let eligibility = raw["eligibility"] as? String, let identity = raw["identityDigest"] as? String,
+          let stable = raw["stableIdentityDigest"] as? String else { return nil }
+    (self.eligibility, identityDigest, stableIdentityDigest) = (eligibility, identity, stable)
+  }
+}
+
 private struct SubscriptionNode: Codable {
   let id: String
   let name: String
@@ -5914,10 +5864,8 @@ private struct SubscriptionNode: Codable {
   var feedIndex: Int? = nil
   /// Whether this node's Xray config defines its own routing graph (rules, multiple outbounds, or freedom/blackhole).
   var serverRouting: Bool? = nil
-  /// Canonical SHA-256 identity digests from Rust `subscriptionMerge` (`policyVersion: 1`).
-  var identityDigest: String? = nil
-  var stableIdentityDigest: String? = nil
-  var chainedOutbound: Bool? = nil
+  /// Nil in records saved before it until their next refresh.
+  var policyFacts: PolicyNodeFacts? = nil
   var displayName: String { manualName ?? name }
   var pacingKeys: [String] { probeKeys ?? probeKey.map { [probeFingerprint($0)] } ?? [] }
 }

@@ -3442,6 +3442,28 @@ fn extract_policy_server_target(
     })
 }
 
+/// Whether a rule may name the server [config]: what compiling a tunnel answers for it.
+pub(crate) fn policy_target_eligibility(config: &Value) -> crate::policy::NodeEligibility {
+    use crate::policy::{NodeEligibility, PolicyErrorCode};
+    let target = PolicyServerTarget {
+        slot: 0,
+        server: config.clone(),
+        preferred_ip: None,
+        dns_hosts: BTreeMap::new(),
+    };
+    let Err(error) =
+        extract_policy_server_target(&target, &Value::Null, &RuntimeOptions::default())
+    else {
+        return NodeEligibility::Eligible;
+    };
+    match error.policy_error_code() {
+        Some(PolicyErrorCode::PolicyTargetChained) => NodeEligibility::Chained,
+        Some(PolicyErrorCode::PolicyTargetAmbiguous) => NodeEligibility::Ambiguous,
+        Some(PolicyErrorCode::PolicyGroupCycle) => NodeEligibility::GroupCycle,
+        _ => NodeEligibility::Ineligible,
+    }
+}
+
 fn check_fixed_outbound_unchained(raw: &Value) -> Result<(), CompileError> {
     if has_malformed_sockopt(raw) || crate::profile::has_invalid_dialer_proxy(raw) {
         return Err(CompileError::PolicyTargetMalformed);

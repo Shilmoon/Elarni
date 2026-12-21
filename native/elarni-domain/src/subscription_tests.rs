@@ -998,6 +998,7 @@ fn v1_merge_omits_policy_metadata_and_policy_v1_reports_qualities_and_ambiguity(
     for key in [
         "matchQuality",
         "ambiguous",
+        "eligibility",
         "identityDigest",
         "stableIdentityDigest",
     ] {
@@ -1057,6 +1058,7 @@ fn v1_merge_omits_policy_metadata_and_policy_v1_reports_qualities_and_ambiguity(
         assert_eq!(nodes[idx]["matchQuality"], quality, "idx {idx}");
         assert_eq!(nodes[idx]["ambiguous"], ambig, "idx {idx}");
         assert_eq!(nodes[idx]["unchanged"], unchanged, "idx {idx}");
+        assert_eq!(nodes[idx]["eligibility"], "eligible", "idx {idx}");
         assert!(is_valid_identity_digest(
             nodes[idx]["identityDigest"].as_str().unwrap()
         ));
@@ -3476,8 +3478,8 @@ fn merge_types_redact_private_data_in_debug_output() {
     }))
     .unwrap();
     let reply = merge(req.clone()).unwrap();
-    let digest = reply.nodes[0].identity_digest.clone().unwrap();
-    let stable_digest = reply.nodes[0].stable_identity_digest.clone().unwrap();
+    let facts = reply.nodes[0].facts.clone().unwrap();
+    let (digest, stable_digest) = (facts.identity_digest, facts.stable_identity_digest);
 
     // Also trigger Candidate::Elsewhere by removing the selected previous node.
     let mut replace_req = req.clone();

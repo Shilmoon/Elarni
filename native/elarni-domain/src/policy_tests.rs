@@ -2213,6 +2213,182 @@ mod policy_references_tests {
                 "tlsSettings": {"serverName": addr}, "wsSettings": {"path": "/ws"}}}]})
     }
 
+    #[test]
+    fn node_facts_say_what_a_connect_would_answer_and_recognize_the_server() {
+        use NodeEligibility::{Ambiguous, Chained, Eligible, GroupCycle, Ineligible};
+
+        let vless = |tag: &str, extra: Value| {
+            let mut outbound = json!({"tag": tag, "protocol": "vless",
+                "settings": {"address": "a.example", "port": 443, "id": "11111111-1111-4111-8111-111111111111", "encryption": "none"}});
+            outbound
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            outbound
+        };
+        let plain = || vless("one", json!({}));
+        let dialer = || json!({"dialerProxy": "hop"});
+        let stream =
+            |stream: Value| json!({"outbounds": [vless("one", json!({"streamSettings": stream}))]});
+        // The first outbound is the choice "Proxy", whose servers follow it.
+        let choice = |server: Value, groups: Value| {
+            json!({"outbounds": [{"tag": "Proxy", "protocol": "blackhole"}, server, {"tag": "Sub", "protocol": "blackhole"},
+                vless("unused", json!({"streamSettings": {"sockopt": dialer()}}))], "elarniGroups": groups})
+        };
+        let select = |name: &str, option: &str| json!({"name": name, "type": "select", "options": [option], "selected": option});
+        let cases = [
+            (
+                "a server beside a direct outbound",
+                Eligible,
+                json!({"outbounds": [plain(), {"tag": "direct", "protocol": "freedom"}]}),
+            ),
+            ("a bare outbound, as Apple stored it", Eligible, plain()),
+            (
+                "a server never routed to",
+                Eligible,
+                json!({"outbounds": [plain(), vless("two", json!({}))]}),
+            ),
+            (
+                "a chosen server",
+                Eligible,
+                choice(plain(), json!([select("Proxy", "one")])),
+            ),
+            (
+                "dialerProxy",
+                Chained,
+                stream(json!({"network": "tcp", "sockopt": dialer()})),
+            ),
+            (
+                "the ECH dialer",
+                Chained,
+                stream(json!({"tlsSettings": {"echSockopt": dialer()}})),
+            ),
+            (
+                "a download through another server",
+                Chained,
+                stream(json!({"network": "xhttp", "sockopt": {"penetrate": true},
+                "xhttpSettings": {"extra": {"downloadSettings": {"sockopt": dialer()}}}})),
+            ),
+            (
+                "a download's ECH dialer",
+                Chained,
+                stream(json!({"network": "splithttp",
+                "splithttpSettings": {"downloadSettings": {"tlsSettings": {"echSockopt": dialer()}}}})),
+            ),
+            (
+                "proxySettings",
+                Chained,
+                json!({"outbounds": [vless("one", json!({"proxySettings": {"tag": "hop"}}))]}),
+            ),
+            (
+                "a chosen server that is chained",
+                Chained,
+                choice(
+                    vless("one", json!({"streamSettings": {"sockopt": dialer()}})),
+                    json!([select("Proxy", "Sub"), select("Sub", "one")]),
+                ),
+            ),
+            (
+                "no server first",
+                Ambiguous,
+                json!({"outbounds": [{"tag": "direct", "protocol": "freedom"}]}),
+            ),
+            (
+                "a balancer",
+                Ambiguous,
+                json!({"outbounds": [plain(), vless("two", json!({}))], "routing": {
+                "balancers": [{"tag": "all", "selector": ["one", "two"]}], "rules": [{"type": "field", "network": "tcp,udp", "balancerTag": "all"}]}}),
+            ),
+            (
+                "a choice not made",
+                Ambiguous,
+                choice(
+                    plain(),
+                    json!([{"name": "Proxy", "type": "select", "options": ["one"]}]),
+                ),
+            ),
+            (
+                "an automatic group",
+                Ambiguous,
+                choice(
+                    plain(),
+                    json!([{"name": "Proxy", "type": "url-test", "options": ["one"]}]),
+                ),
+            ),
+            (
+                "groups in a circle",
+                GroupCycle,
+                choice(
+                    plain(),
+                    json!([select("Proxy", "Sub"), select("Sub", "Proxy")]),
+                ),
+            ),
+            (
+                "Hysteria 1",
+                Ineligible,
+                json!({"outbounds": [{"tag": "one", "protocol": "hysteria", "settings": {"address": "a.example", "port": 443}}]}),
+            ),
+            (
+                "no address",
+                Ineligible,
+                json!({"outbounds": [{"tag": "one", "protocol": "vless", "settings": {}}]}),
+            ),
+        ];
+        let nodes: Vec<Value> = cases
+            .iter()
+            .map(|(_, _, config)| json!({"format": "xrayProfile", "config": config}))
+            .collect();
+        let (status, reply) = ffi_call(
+            "policyNodeFacts",
+            json!({"policyVersion": 1, "nodes": nodes}),
+        );
+        assert_eq!(status, ELARNI_STATUS_OK, "{reply}");
+        assert_eq!(reply["nodes"].as_array().unwrap().len(), cases.len());
+        for ((name, eligibility, config), facts) in
+            cases.iter().zip(reply["nodes"].as_array().unwrap())
+        {
+            assert_eq!(
+                *facts,
+                json!({"eligibility": eligibility,
+                "identityDigest": node_identity_digest(config),
+                "stableIdentityDigest": stable_node_identity_digest(config)}),
+                "{name}"
+            );
+        }
+
+        // FakeDNS is part of the server, however it is spelled.
+        let config = json!({"outbounds": [plain()]});
+        for key in ["fakeDns", "fakedns"] {
+            let mut changed = config.clone();
+            changed[key] = json!({"ipPool": "198.18.0.0/15"});
+            assert_ne!(
+                node_identity_digest(&config),
+                node_identity_digest(&changed)
+            );
+            assert_ne!(
+                stable_node_identity_digest(&config),
+                stable_node_identity_digest(&changed)
+            );
+        }
+
+        let telegram = json!({"format": "telegram", "config": {"server": "a.example"}});
+        let (_, reply) = ffi_call(
+            "policyNodeFacts",
+            json!({"policyVersion": 1, "nodes": [telegram]}),
+        );
+        assert_eq!(reply["nodes"][0]["eligibility"], "ineligible");
+        for (payload, code) in [
+            (
+                json!({"policyVersion": 2, "nodes": []}),
+                "policy_runtime_unsupported",
+            ),
+            (json!({"policyVersion": 1}), "policy_invalid"),
+        ] {
+            let (_, refused) = ffi_call("policyNodeFacts", payload);
+            assert_eq!(refused["code"], code);
+        }
+    }
+
     fn node(
         sub: &str,
         id: &str,

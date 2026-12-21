@@ -8,6 +8,7 @@ import 'package:elarni/desktop_integration.dart';
 import 'package:elarni/elarni_app.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'support/fake_tunnel_control.dart';
+import 'support/live_domain.dart';
 import 'support/subscription_domain.dart';
 import 'support/subscriptions_page.dart';
 
@@ -563,9 +564,10 @@ void main() {
           if (op == 'catalogMutation') {
             return subscriptionDomain(op, payload)!;
           }
-          if (op == 'catalogIdentity' || op == 'catalogStableIdentity') {
+          if (op == 'catalogIdentity') {
             return {'identity': DesktopCatalog.identity(payload)};
           }
+          if (op == 'policyNodeFacts') return liveDomain(op, payload);
           if (op == 'routingPolicyImpact') {
             final cat = catalogMap(payload['catalog']);
             return {

@@ -1,4 +1,5 @@
 //! Server identity of the same configurations consumed by the compiler.
+use serde::Serialize;
 use serde_json::{Value, json};
 
 /// Display metadata is not server identity, nor are the top-level profile keys the compiler
@@ -111,6 +112,27 @@ pub fn stable_node_identity_digest(config: &Value) -> String {
     let mut effective = effective_node_identity(config.clone());
     forget_rotated_reality(&mut effective);
     sha256_hex(effective.to_string().as_bytes())
+}
+
+/// What the routing policy needs to know about a server, none of it secret: whether a rule may name
+/// it, and the digests that recognize it after a refresh.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyNodeFacts {
+    pub eligibility: crate::policy::NodeEligibility,
+    pub identity_digest: String,
+    pub stable_identity_digest: String,
+}
+
+pub fn policy_node_facts(format: &str, config: &Value) -> PolicyNodeFacts {
+    PolicyNodeFacts {
+        eligibility: match crate::subscription::normalized_format(format) {
+            "xrayProfile" => crate::compiler::policy_target_eligibility(config),
+            _ => crate::policy::NodeEligibility::Ineligible,
+        },
+        identity_digest: node_identity_digest(config),
+        stable_identity_digest: stable_node_identity_digest(config),
+    }
 }
 
 /// Whether `digest` is a valid 64-character lowercase hexadecimal SHA-256 digest.
