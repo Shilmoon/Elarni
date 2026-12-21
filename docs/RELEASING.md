@@ -57,8 +57,10 @@ sha256sum -c SHA256SUMS
 
 A Linux machine with Docker, an image `scripts/check-linux-container` built, its `elarni-android-sdk`
 volume, and the Android keystore `elarni-release.p12` in `~/elarni-release-keys` (or
-`ELARNI_RELEASE_KEYS`). Copy `scripts/release-machine/` there and run its scripts in a folder of their
-own with some 2 GB free. The GitHub token and the keystore password only pass through stdin.
+`ELARNI_RELEASE_KEYS`). The image and the volume run with the key in reach, so whoever can change them,
+or use that machine's Docker, can take it: build both there from `main`, and keep CI jobs off the machine.
+Copy `scripts/release-machine/` there and run its scripts in a folder of their own with some 2 GB free.
+The GitHub token and the keystore password only pass through stdin.
 
 ```sh
 # Download the build run, check its checksums, sign the APK, write out/SHA256SUMS.
