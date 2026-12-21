@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:crypto/crypto.dart' show sha256;
 import 'package:flutter/services.dart';
@@ -901,13 +902,29 @@ void main() {
   });
 
   group('DesktopProxy policy runtime IPC, F3 repair, budget, and probe pacing', () {
+    // How long a test waits for something the proxy does by itself: a loaded machine needs most of it.
+    const patience = Duration(seconds: 20);
+
+    // Below the range systems hand out for port 0 (Linux starts at 32768), so no other test can be given a port between
+    // this look and the listener's bind.
+    Future<int> freePort() async {
+      for (;;) {
+        final port = 20000 + Random().nextInt(12000);
+        try {
+          await (await ServerSocket.bind(InternetAddress.loopbackIPv4, port)).close();
+          return port;
+        } on SocketException {
+          continue;
+        }
+      }
+    }
+
     Future<({int socks, int http})> allocPorts() async {
-      final s1 = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-      final socks = s1.port;
-      await s1.close();
-      final s2 = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-      final http = s2.port;
-      await s2.close();
+      final socks = await freePort();
+      var http = await freePort();
+      while (http == socks) {
+        http = await freePort();
+      }
       return (socks: socks, http: http);
     }
 
@@ -1483,7 +1500,7 @@ void main() {
 
       // Now DNS for member B recovers on the SAME stable network (no user action, no network move!).
       memberBResolved = true;
-      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      final deadline = DateTime.now().add(patience);
       var recovered = false;
       while (DateTime.now().isBefore(deadline)) {
         final snap = await proxy.request('readPolicyGroups');
@@ -1940,7 +1957,7 @@ void main() {
       // Now member A's DNS recovers on the stable network -> reload refuses with
       // vpn_reload_restart -> F3 performs protected replacement startup.
       memberAResolved = true;
-      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      final deadline = DateTime.now().add(patience);
       while (DateTime.now().isBefore(deadline) && coreStarts < 2) {
         await Future<void>.delayed(const Duration(milliseconds: 40));
       }
@@ -2342,7 +2359,7 @@ void main() {
       expect(startPayloads[0]['policyLatency'], isA<Map>());
 
       memberBResolved = true;
-      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      final deadline = DateTime.now().add(patience);
       while (DateTime.now().isBefore(deadline) && coreStarts < 2) {
         await Future<void>.delayed(const Duration(milliseconds: 40));
       }
@@ -2454,7 +2471,7 @@ void main() {
       // Wake up and allow DNS to resolve: F3 repair must still be armed and recover member B.
       wakeResolved = true;
       await proxy.handleSleep(false);
-      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      final deadline = DateTime.now().add(patience);
       var recovered = false;
       while (DateTime.now().isBefore(deadline)) {
         final snap = await proxy.request('readPolicyGroups');
@@ -2569,7 +2586,7 @@ void main() {
         'blackhole',
       );
       fixedResolved = true;
-      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      final deadline = DateTime.now().add(patience);
       while (DateTime.now().isBefore(deadline) && reloadedConfig == null) {
         await Future<void>.delayed(const Duration(milliseconds: 40));
       }
@@ -2765,7 +2782,7 @@ void main() {
 
       await proxy.request('connect');
       // Let several liveness ticks hit probe_cancelled: must stay connected with zero noTraffic/ping.
-      final liveDeadline = DateTime.now().add(const Duration(seconds: 5));
+      final liveDeadline = DateTime.now().add(patience);
       while (DateTime.now().isBefore(liveDeadline) && livenessReserveCount < 2) {
         now = now.add(const Duration(seconds: 2));
         await Future<void>.delayed(const Duration(milliseconds: 80));
@@ -2789,7 +2806,7 @@ void main() {
         ],
       });
       now = now.add(const Duration(seconds: 400));
-      final scoreDeadline = DateTime.now().add(const Duration(seconds: 6));
+      final scoreDeadline = DateTime.now().add(patience);
       while (DateTime.now().isBefore(scoreDeadline) && candidateReserveCount < 1) {
         now = now.add(const Duration(seconds: 10));
         await Future<void>.delayed(const Duration(milliseconds: 80));
@@ -2926,7 +2943,7 @@ void main() {
       // Resume the stale F3 prepareConfig: it must be discarded without reverting to A,
       // and the subsequent fresh F3 attempt must keep B active with A newly available.
       releaseStalePrepare.complete();
-      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      final deadline = DateTime.now().add(patience);
       while (DateTime.now().isBefore(deadline) && startManifests.length < 2) {
         now = now.add(const Duration(seconds: 5));
         await proxy.request('automationStatus');
@@ -3162,7 +3179,7 @@ void main() {
       await proxy.request('connect');
       // Wait for round 1 (target 1 ping_failed + target 2 probe_cancelled) AND
       // round 2 (wrapped diagnostics.code == 'probe_busy').
-      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      final deadline = DateTime.now().add(patience);
       while (DateTime.now().isBefore(deadline) && pingCalls < 2) {
         now = now.add(const Duration(seconds: 2));
         await Future<void>.delayed(const Duration(milliseconds: 60));
@@ -3313,7 +3330,7 @@ void main() {
         ],
       });
 
-      final deadline = DateTime.now().add(const Duration(seconds: 6));
+      final deadline = DateTime.now().add(patience);
       while (DateTime.now().isBefore(deadline) && !replacementProbeBusySeen) {
         now = now.add(const Duration(seconds: 5));
         await proxy.request('automationStatus');
@@ -3322,7 +3339,7 @@ void main() {
       expect(replacementProbeBusySeen, isTrue, reason: 'Recovery must test replacement candidate memA');
       expect(replacementPingCount, greaterThanOrEqualTo(2), reason: 'Both target_dns_failed and wrapped probe_busy targets must run');
       // Wait for _recoverAllowed rollback to settle.
-      final settleDeadline = DateTime.now().add(const Duration(seconds: 5));
+      final settleDeadline = DateTime.now().add(patience);
       while (DateTime.now().isBefore(settleDeadline)) {
         final st = await proxy.request('automationStatus');
         if (st['status'] != 'replacing') break;

@@ -5,7 +5,6 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Instant;
 
 use serde_json::{Value, json};
 
@@ -24,7 +23,7 @@ use crate::routing_explain::{
     check_target, describe_rule, find_overlaps, is_inverted_rule, is_plain_rule, list_items,
     overview, rule_label,
 };
-use crate::test_support::{assert_golden, ffi, ffi_json, ffi_raw, fixture_text};
+use crate::test_support::{WorkClock, assert_golden, ffi, ffi_json, ffi_raw, fixture_text};
 
 use RuleAction::{Block, Direct, Proxy};
 
@@ -782,7 +781,7 @@ fn overlaps_of_two_ten_thousand_rule_groups_are_fast() {
         ..RoutingRules::empty()
     };
     let lists = Lists::new(Vec::new());
-    let started = Instant::now();
+    let started = WorkClock::start();
     let found = find_overlaps(&rules, &|kind, code| lists.get(kind, code)).unwrap();
     let elapsed = started.elapsed();
     println!("overlaps of 2x10,000 rules: {elapsed:?}");
@@ -4916,7 +4915,7 @@ fn policy_explain_round2_regressions_dns_creds_snapshot_order_scoped_dns_geoip_a
         ],
         "fallbackAction": "proxy",
     });
-    let started = std::time::Instant::now();
+    let started = WorkClock::start();
     let (p_st, p_ov) = handle.call(
         "routingOverview",
         json!({"policyVersion": 1, "routesV2": perf_routes}),

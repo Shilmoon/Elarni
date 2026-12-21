@@ -10,7 +10,9 @@ use crate::subscription::{
     ManagedScheduleRequest, RefreshHours, SubscriptionError, approval_eligibility,
     managed_refresh_schedule, refresh_hours, valid_fallback_host, valid_refresh_hours,
 };
-use crate::test_support::{assert_golden, ffi as call, ffi_json, ffi_raw, fixture_text, outbound};
+use crate::test_support::{
+    WorkClock, assert_golden, ffi as call, ffi_json, ffi_raw, fixture_text, outbound,
+};
 
 const SCHEDULE: &str = include_str!("../tests/fixtures/subscription_schedule.json");
 const MERGE: &str = include_str!("../tests/fixtures/subscription_merge.json");
@@ -330,7 +332,7 @@ fn rotated_keys_keep_their_ids_quickly() {
         })
         .collect();
     let imported: Vec<Value> = (0..4000).map(|index| server(index, "new")).collect();
-    let started = std::time::Instant::now();
+    let started = WorkClock::start();
     let (status, reply) = call(
         "subscriptionMerge",
         json!({"previous": previous, "imported": imported, "now": 1.0}),
@@ -363,7 +365,7 @@ fn replacing_a_selection_in_a_large_feed_is_quick() {
         .rev()
         .map(|index| format!("id{index}"))
         .collect();
-    let started = std::time::Instant::now();
+    let started = WorkClock::start();
     let (status, reply) = call(
         "subscriptionMerge",
         json!({"previous": previous, "imported": imported, "now": 1.0, "selected": "id0",
@@ -388,7 +390,7 @@ fn a_large_feed_merges_quickly() {
         .rev()
         .map(|index| json!({"format": "xrayProfile", "config": server(index), "name": format!("S{index}")}))
         .collect();
-    let started = std::time::Instant::now();
+    let started = WorkClock::start();
     let (status, reply) = call(
         "subscriptionMerge",
         json!({"previous": previous, "imported": imported, "now": 1.0}),

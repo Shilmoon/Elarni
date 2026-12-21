@@ -16,6 +16,7 @@ use crate::routing::{
     HappRoutingProfile, ManagedDestination, ManagedMatchMode, ManagedSource, RouteOrder,
     RoutingImport, decode_routing, merge_managed_routing,
 };
+use crate::test_support::WorkClock;
 
 const CONTRACT_FIXTURE: &str = include_str!("../tests/fixtures/policy_contract.json");
 
@@ -7033,7 +7034,7 @@ mod portable_export_tests {
         r_nested_rep.restricted_urls = vec![RESTRICTED.into()];
         assert_refused(&r_nested_rep, ExportRefusalReason::SensitiveUrl);
 
-        let start = std::time::Instant::now();
+        let start = WorkClock::start();
         for _ in 0..25 {
             assert_eq!(
                 export_routing_profile(&r_site)

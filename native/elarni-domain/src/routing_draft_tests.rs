@@ -2,7 +2,6 @@
 //! for `routingDraft` (`normalize`, `describe`, `undo`, `matchPending`).
 
 use std::collections::HashSet;
-use std::time::Instant;
 
 use serde_json::{Value, json};
 
@@ -10,7 +9,7 @@ use crate::ffi::{
     ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ELARNI_STATUS_RESPONSE_TOO_LARGE,
     ElarniStatus,
 };
-use crate::test_support::{assert_golden, ffi, fixture_text};
+use crate::test_support::{WorkClock, assert_golden, ffi, fixture_text};
 
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -800,7 +799,7 @@ fn large_five_thousand_rule_list_diffs_in_linear_time() {
         "ProxySites": ["domain:keep.example", format!("domain:s{}.example", count - 2)],
     });
 
-    let started = Instant::now();
+    let started = WorkClock::start();
     let (status, response) = call(json!({
         "op": "describe",
         "before": before,

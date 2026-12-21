@@ -9,7 +9,7 @@ use crate::ffi::{
 };
 use crate::geodata_tests::{TempDir, networks_file};
 use crate::profile_tests::node;
-use crate::test_support::{ffi, ffi_json};
+use crate::test_support::{WorkClock, ffi, ffi_json};
 
 /// The compile operation [payload] is for: compileProfile with a "profile", else compileOutbound.
 fn operation(payload: &Value) -> &'static str {
@@ -2900,7 +2900,7 @@ fn round2_regressions_imported_group_filtering_unverified_marker_and_generated_p
             ]
         },
     });
-    let started = std::time::Instant::now();
+    let started = WorkClock::start();
     check_v2(
         &json!({
             "policyVersion": ROUTING_POLICY_VERSION,

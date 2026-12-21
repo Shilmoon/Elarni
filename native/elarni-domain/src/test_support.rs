@@ -1,5 +1,7 @@
 //! What the tests share: requests through the C ABI and the golden fixture files.
 
+use std::time::Duration;
+
 use serde_json::{Value, json};
 
 use crate::ffi::{
@@ -120,4 +122,37 @@ pub(crate) fn outbound<'a>(config: &'a Value, tag: &str) -> &'a Value {
         .collect();
     assert_eq!(found.len(), 1, "outbounds tagged {tag}");
     found[0]
+}
+
+/// Measures work done on the calling thread, for tests that limit it. On Unix it counts the
+/// processor time of that thread, so a busy machine does not use up the limit; elsewhere it is the
+/// time passed. Requests run on the thread that sends them.
+pub(crate) struct WorkClock(Duration);
+
+impl WorkClock {
+    pub(crate) fn start() -> Self {
+        Self(Self::now())
+    }
+
+    pub(crate) fn elapsed(&self) -> Duration {
+        Self::now() - self.0
+    }
+
+    #[cfg(unix)]
+    fn now() -> Duration {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // The call only fills the struct it is given.
+        let result = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+        assert_eq!(result, 0, "the thread's processor time");
+        Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+    }
+
+    #[cfg(not(unix))]
+    fn now() -> Duration {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed()
+    }
 }
