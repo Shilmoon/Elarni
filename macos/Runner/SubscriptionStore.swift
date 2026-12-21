@@ -129,6 +129,12 @@ struct RefreshSchedule: Codable, Equatable {
   }
 }
 
+/// A domain compile's operation and payload. The payload is built once and only read after that.
+struct CompileRequest: @unchecked Sendable {
+  let operation: String
+  let payload: [String: Any]
+}
+
 struct SubscriptionSecretAccess {
   var add: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus = SecItemAdd
   var copy: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus = SecItemCopyMatching
@@ -194,9 +200,11 @@ final class SubscriptionStore {
   }
 #endif
   var publishRefresh: ((RefreshCandidate) async throws -> Void)?
-  var compilePreview: (([String: Any], [String: Any]?, String?) throws -> [String: Any])?
+  /// The compile of one server under its routes and IP preference. It takes what it needs from the app at once; the
+  /// returned work runs off the main actor.
+  var compilePreview: (([String: Any], [String: Any]?, String?) throws -> @Sendable () throws -> [String: Any])?
   var previewContext: () -> String = { "" }
-  /// What compilePreview reads besides its arguments and previewContext; validateNodes compiles a server again when it changes.
+  /// What compilePreview reads besides its arguments and previewContext; validate compiles a server again when it changes.
   var compileContext: () -> String = { "" }
   private let challengeVault = SubscriptionApprovalChallengeVault()
   private let secretAccess: SubscriptionSecretAccess
@@ -642,11 +650,12 @@ final class SubscriptionStore {
       // Compiling every server validates the candidate before publication.
       let original = catalog
       let routingStage = try routing.beginStaging()
+      let unchecked: UncheckedServers
       do {
         catalog.subscriptions[index] = candidate.record
         if removedSelection { catalog.selectedNodeID = nil }
         if let content = candidate.routingContent { try routing.importProvider(content, subscriptionID: id) }
-        try validateNodes()
+        unchecked = try uncheckedServers()
         catalog = original
         try routing.endStaging(routingStage)
       } catch {
@@ -654,6 +663,7 @@ final class SubscriptionStore {
         try routing.endStaging(routingStage)
         throw error
       }
+      try await validate(unchecked)
       try await publishRefresh(candidate)
       newRefs = []
       return SubscriptionOperationResult(
@@ -1457,39 +1467,88 @@ final class SubscriptionStore {
     }
   }
 
-  private func compiledPreview(node: SubscriptionNode, routes: [String: Any]?) throws -> [String: Any] {
+  /// The compile of a stored server, nil for a Telegram proxy, which has none.
+  private func previewCompile(_ node: SubscriptionNode, routes: [String: Any]?) throws -> (@Sendable () throws -> [String: Any])? {
     guard let config = try JSONSerialization.jsonObject(with: readSecret(ref: node.outboundRef)) as? [String: Any] else { throw SubscriptionError.invalidFeed }
-    if node.format == "telegram" { return config }
+    if node.format == "telegram" { return nil }
     if let compilePreview { return try compilePreview(config, routes, node.ipPreference) }
     let profile = config["outbounds"] != nil
     var payload: [String: Any] = [profile ? "profile" : "outbound": config, "socksPort": 1080]
     if let routes { payload["routes"] = routes }
     else if !profile { payload["routes"] = ["rules": [], "dnsServers": ["1.1.1.1"], "fallbackAction": "proxy"] }
-    let response = try RoutingDomainDecoder.request(profile ? "compileProfile" : "compileOutbound", payload: payload)
-    guard let text = response["configUtf8"] as? String,
-          let compiled = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else { throw SubscriptionError.invalidFeed }
-    return compiled
+    let request = CompileRequest(operation: profile ? "compileProfile" : "compileOutbound", payload: payload)
+    return {
+      let response = try RoutingDomainDecoder.request(request.operation, payload: request.payload)
+      guard let text = response["configUtf8"] as? String,
+            let compiled = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else { throw SubscriptionError.invalidFeed }
+      return compiled
+    }
   }
 
-  /// Compiles every server, which validates a catalog before it is published. A server that compiled with the
-  /// same secret, routes and settings is not compiled again, so a refresh or a routing change costs what it changes.
-  func validateNodes() throws {
-    let context = previewContext() + "\n" + compileContext()
+  /// The servers of a catalog that have not compiled with their secret, routes and settings yet.
+  struct UncheckedServers {
+    fileprivate let context: String
+    fileprivate var servers: [(node: SubscriptionNode, routes: [String: Any]?, key: String)] = []
+  }
+
+  private func validationContext() -> String { previewContext() + "\n" + compileContext() }
+
+  /// What `validate` has to compile for the catalog and routing as they are now, so for a candidate while it is
+  /// staged. A server that compiled with the same secret, routes and settings is not in it, so a refresh or a routing
+  /// change costs what it changes.
+  func uncheckedServers() throws -> UncheckedServers {
+    var result = UncheckedServers(context: validationContext())
     for source in catalog.subscriptions {
-      let scope = try revisionScope(subscriptionID: source.id, context: context)
-      var routes: [String: Any]?
-      var parsed = false
-      for node in source.nodes {
-        let key = "\(node.outboundRef)\n\(node.format ?? "")\n\(node.ipPreference ?? "")\n\(scope.key)"
-        if validated.contains(key) { continue }
-        if !parsed { routes = try routing.previewRoutes(subscriptionID: source.id); parsed = true }
-        do { _ = try compiledPreview(node: node, routes: routes) }
-        // A catalog restored on another device names servers whose secrets stayed behind. Such a server cannot
-        // connect until its subscription refreshes, but it must not refuse every other change until then.
-        catch SubscriptionError.keychainFailure where secretIsMissing(ref: node.outboundRef) { continue }
-        if validated.count >= 16384 { validated.removeAll() }
-        validated.insert(key)
+      let scope = try revisionScope(subscriptionID: source.id, context: result.context)
+      let pending = source.nodes.map { node in
+        (node: node, key: "\(node.outboundRef)\n\(node.format ?? "")\n\(node.ipPreference ?? "")\n\(scope.key)")
+      }.filter { !validated.contains($0.key) }
+      if pending.isEmpty { continue }
+      let routes = try routing.previewRoutes(subscriptionID: source.id)
+      result.servers += pending.map { ($0.node, routes, $0.key) }
+    }
+    return result
+  }
+
+  /// Compiles the servers, which validates a catalog before it is published. Hundreds of servers under a large route
+  /// list take seconds, so the main actor only reads one secret at a time and the compiles run off it.
+  func validate(_ unchecked: UncheckedServers) async throws {
+    for (node, routes, key) in unchecked.servers {
+      try Task.checkCancellation()
+      do {
+        if let compile = try previewCompile(node, routes: routes) {
+          try await Task.detached(priority: .userInitiated) { _ = try autoreleasepool { try compile() } }.value
+        }
       }
+      // A catalog restored on another device names servers whose secrets stayed behind. Such a server cannot
+      // connect until its subscription refreshes, but it must not refuse every other change until then.
+      catch SubscriptionError.keychainFailure where secretIsMissing(ref: node.outboundRef) { continue }
+      // A setting saved during the compiles: the server compiled, but not under the settings the key names.
+      if validationContext() != unchecked.context { continue }
+      if validated.count >= 16384 { validated.removeAll() }
+      validated.insert(key)
+    }
+  }
+
+  /// The routing `mutation` leads to, as a checkpoint to restore, after every server compiled with it. `mutation`
+  /// edits a staged copy, and runs again when another edit was saved during the compiles.
+  func validatedRouting(_ mutation: () async throws -> Void) async throws -> Data {
+    while true {
+      let saved = try routing.beginStaging()
+      let proposed: Data
+      let unchecked: UncheckedServers
+      do {
+        try await mutation()
+        unchecked = try uncheckedServers()
+        proposed = try routing.checkpoint()
+        try routing.endStaging(saved)
+      } catch {
+        try routing.endStaging(saved)
+        throw error
+      }
+      let current = try routing.checkpoint()
+      try await validate(unchecked)
+      if try routing.checkpoint() == current { return proposed }
     }
   }
   private var validated = Set<String>()
@@ -3055,6 +3114,11 @@ final class SubscriptionStore {
   }
 
   private func readSecret(ref: String) throws -> Data {
+    try currentSecret(ref: ref) ?? migrateLegacySecret(ref: ref)
+  }
+
+  /// The secret `ref` of the data protection Keychain, or nil when it has none.
+  private func currentSecret(ref: String) throws -> Data? {
     var value: CFTypeRef?
     let status = secretAccess.copy([
       kSecClass: kSecClassGenericPassword,
@@ -3065,9 +3129,7 @@ final class SubscriptionStore {
       kSecReturnData: true,
       kSecMatchLimit: kSecMatchLimitOne,
     ] as CFDictionary, &value)
-    if status == errSecItemNotFound {
-      return try migrateLegacySecret(ref: ref)
-    }
+    if status == errSecItemNotFound { return nil }
     guard status == errSecSuccess, let data = value as? Data else {
       throw SubscriptionError.keychainFailure
     }
@@ -3076,18 +3138,13 @@ final class SubscriptionStore {
 
   /// The secret `ref`, or nil when neither Keychain has it (an item lost or removed); one that cannot be read fails.
   private func storedSecret(ref: String) throws -> Data? {
-    let accessGroup = try effectiveAccessGroup()
-    for dataProtection in [true, false] {
-      var query: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: Self.service,
-        kSecAttrAccount: ref, kSecAttrAccessGroup: accessGroup, kSecMatchLimit: kSecMatchLimitOne]
-      if dataProtection { query[kSecUseDataProtectionKeychain] = true }
-      switch secretAccess.copy(query as CFDictionary, nil) {
-      case errSecSuccess: return try readSecret(ref: ref)
-      case errSecItemNotFound: continue
-      default: throw SubscriptionError.keychainFailure
-      }
+    if let data = try currentSecret(ref: ref) { return data }
+    switch secretAccess.copy([kSecClass: kSecClassGenericPassword, kSecAttrService: Self.service,
+      kSecAttrAccount: ref, kSecAttrAccessGroup: try effectiveAccessGroup(), kSecMatchLimit: kSecMatchLimitOne] as CFDictionary, nil) {
+    case errSecSuccess: return try migrateLegacySecret(ref: ref)
+    case errSecItemNotFound: return nil
+    default: throw SubscriptionError.keychainFailure
     }
-    return nil
   }
 
   private func deleteSecret(_ ref: String) {

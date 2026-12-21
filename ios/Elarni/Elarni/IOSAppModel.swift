@@ -395,7 +395,9 @@ final class IOSAppModel {
       }
       catalog.compilePreview = { [weak self] config, routes, preference in
         guard let self else { throw IOSAppError.busy }
-        return try self.compile(config, routes: routes, preference: preference, port: self.settings.socksPort)
+        let prepared = try self.compilePayload(config, routes: routes, preference: preference, port: self.settings.socksPort)
+        let request = CompileRequest(operation: prepared.operation, payload: prepared.payload)
+        return { try Self.compiled(request) }
       }
       catalog.publishRefresh = { [weak self] candidate in
         guard let self else { throw IOSAppError.busy }
@@ -1303,11 +1305,8 @@ final class IOSAppModel {
 
   func editRouting(_ mutation: (RoutingStore) throws -> Void) async throws {
     let store = try catalog()
-    let previous = try store.routing.beginStaging()
-    let checkpoint: Data
     // Compiling every server validates the edit before it reaches the tunnel.
-    do { try mutation(store.routing); try store.validateNodes(); checkpoint = try store.routing.checkpoint(); try store.routing.endStaging(previous) }
-    catch { try store.routing.endStaging(previous); throw error }
+    let checkpoint = try await store.validatedRouting { try mutation(store.routing) }
     try await commitRouting { try $0.restore(checkpoint) }
   }
 
@@ -1516,6 +1515,10 @@ final class IOSAppModel {
   func compile(_ config: [String: Any], routes: [String: Any]?, preference: String?, port: Int,
                        probe: Bool = false, settings: IOSTunnelSettings? = nil) throws -> [String: Any] {
     let request = try compilePayload(config, routes: routes, preference: preference, port: port, probe: probe, settings: settings)
+    return try Self.compiled(CompileRequest(operation: request.operation, payload: request.payload))
+  }
+
+  nonisolated private static func compiled(_ request: CompileRequest) throws -> [String: Any] {
     let result = try RoutingDomainDecoder.request(request.operation, payload: request.payload)
     guard let json = result["configUtf8"] as? String,
           let compiled = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else { throw IOSAppError.nativeFailure }
