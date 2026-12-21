@@ -1200,7 +1200,7 @@ class _ElarniHomeState extends State<ElarniHome> {
         ],
       );
     }
-    final settingsSections = _settingsSections();
+    final settingsSections = _settingsSections(setState);
     final messageAction = _messageAction?.message == _message
         ? _messageAction
         : null;

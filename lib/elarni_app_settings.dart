@@ -2,8 +2,11 @@ part of 'elarni_app.dart';
 
 extension _HomeSettings on _ElarniHomeState {
   /// The rows of each Settings category, built for the open category or a
-  /// search only: together they are most of this page.
-  Map<SettingsCategory, List<Widget> Function()> _settingsSections() {
+  /// search only: together they are most of this page. [update] is the state's
+  /// own `setState`: `_set` also looks at the tray and at waiting notices.
+  Map<SettingsCategory, List<Widget> Function()> _settingsSections(
+    StateSetter update,
+  ) {
     final tiles = SettingsRows(busy: _busy, save: _saveSettings);
     return {
       SettingsCategory.general: () => GeneralSettings(
@@ -107,12 +110,12 @@ extension _HomeSettings on _ElarniHomeState {
         url: _pingURL,
         expectedStatus: _pingExpectedStatus,
         expectedBody: _pingExpectedBody,
-        onProtocol: (value) => _changePing(() => _pingProtocol = value),
-        onMethod: (value) => _changePing(() => _pingMethod = value),
-        onMode: (value) => _changePing(() => _pingMode = value),
-        onTimeout: (value) => _changePing(() => _pingTimeout = value),
+        onProtocol: (value) => _changePing(update, () => _pingProtocol = value),
+        onMethod: (value) => _changePing(update, () => _pingMethod = value),
+        onMode: (value) => _changePing(update, () => _pingMode = value),
+        onTimeout: (value) => _changePing(update, () => _pingTimeout = value),
         onEdited: _savePingSettings,
-        onOpenServerList: () => _set(() {
+        onOpenServerList: () => update(() {
           _routingOpenEpoch++;
           _page = DesktopPage.home;
         }),
@@ -130,8 +133,8 @@ extension _HomeSettings on _ElarniHomeState {
     }
   }
 
-  void _changePing(VoidCallback change) {
-    _set(change);
+  void _changePing(StateSetter update, VoidCallback change) {
+    update(change);
     _savePingSettings();
   }
 }
