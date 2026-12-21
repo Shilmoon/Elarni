@@ -85,12 +85,18 @@ func udpEcho(t *testing.T) int {
 // the inbound's port.
 func startCore(t *testing.T, settings string) int {
 	t.Helper()
+	return startCoreWith(t, fmt.Sprintf(`{"tag": "proxy", "protocol": "shadowquic", "settings": %s}`, settings))
+}
+
+// startCoreWith is startCore with any outbound.
+func startCoreWith(t *testing.T, outbound string) int {
+	t.Helper()
 	inbound := freePort(t)
 	config, err := serial.DecodeJSONConfig(strings.NewReader(fmt.Sprintf(`{
 		"log": {"loglevel": "warning"},
 		"inbounds": [{"listen": "127.0.0.1", "port": %d, "protocol": "socks", "settings": {"udp": true}}],
-		"outbounds": [{"tag": "proxy", "protocol": "shadowquic", "settings": %s}]
-	}`, inbound, settings)))
+		"outbounds": [%s]
+	}`, inbound, outbound)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,6 +196,23 @@ func TestTrafficThroughTheOutbound(t *testing.T) {
 			tcpRoundTrip(t, inbound, tcp, 4<<20)
 			udpRoundTrip(t, inbound, udp, 32)
 			udpRoundTrip(t, inbound, udp, 1100)
+		})
+	}
+}
+
+// A ShadowQUIC server may send its requests on through a SOCKS5 server, and a stock one repeats there the
+// address the client gave for its association. A SOCKS5 server takes datagrams from that address only, as
+// this core's inbound does, so the client's own loopback port must not get that far.
+func TestTrafficThroughAServerBehindSOCKS(t *testing.T) {
+	shadowquic.UseClientProgram(t)
+	behind := startCoreWith(t, `{"protocol": "freedom", "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1/32"]}]}}`)
+	server := shadowquic.StartTestServerBehind(t, fmt.Sprintf("127.0.0.1:%d", behind))
+	tcp, udp := tcpEcho(t), udpEcho(t)
+	for name, overStream := range map[string]bool{"datagram": false, "stream": true} {
+		t.Run(name, func(t *testing.T) {
+			inbound := startCore(t, fmt.Sprintf(`{"address": "localhost", "port": %d, "username": "user", "password": "pass", "serverName": "localhost", "udpOverStream": %t}`, server, overStream))
+			tcpRoundTrip(t, inbound, tcp, 16)
+			udpRoundTrip(t, inbound, udp, 32)
 		})
 	}
 }
