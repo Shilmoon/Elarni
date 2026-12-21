@@ -12,6 +12,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   The runner checks guest readiness, records stage timings and failure diagnostics, rejects duplicate devices and
   reports a failure if it cannot stop an emulator it started.
 
+### Fixed
+
+- Hysteria2 with obfuscation and other masked QUIC servers: a fast download over a long distance no longer stands still for a round trip at a time or loses packets in a full socket buffer. At 100 ms one stream reaches 440 Mbit/s instead of 270.
+
 ## 0.7.1 - 2026-12-16
 
 ### Changed
