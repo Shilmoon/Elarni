@@ -1038,14 +1038,11 @@ extension _ProxyCommands on DesktopProxy {
           'issues': issues,
         };
       case 'routingPolicyImpact':
-        if (args['mutations'] is List) {
-          return _catalog!.policyBatchImpact(catalogList(args['mutations']));
-        }
-        if (args['mutation'] is Map) {
-          return _catalog!.policyImpact(catalogMap(args['mutation']));
-        }
-        if (args['kind'] is String) {
-          return _catalog!.policyImpact(args);
+        final mutations =
+            args['mutations'] ??
+            (args['mutation'] is Map ? [args['mutation']] : null);
+        if (mutations is List) {
+          return _catalog!.policyImpact(catalogList(mutations));
         }
         final impactProfileId = args['id'] ?? args['profileId'];
         if (impactProfileId is String && impactProfileId.isNotEmpty) {

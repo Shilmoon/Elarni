@@ -1572,12 +1572,8 @@ class Catalog(
         val cp = releaseCheckpoint ?: effectiveReleaseCheckpoint
         PolicyRouting.enforceCheckpointForMutation(cp, requiresPolicyGroups = true)
         policyGroup(groupId)
-        val impact = PolicyRouting.routingPolicyImpact(this, obj("kind" to "deleteGroup", "groupId" to groupId), domain = domain)
-        val referenced = impact.optBoolean("requiresResolution") || impact.objects("affectedProfiles").isNotEmpty() ||
-            routes.any { r -> r.optJSONObject("policy")?.objects("rules")?.any {
-                it.optJSONObject("target")?.let { t -> t.string("kind") == "group" && t.string("groupId") == groupId } == true
-            } == true }
-        if (referenced) throw AppFailure(PolicyRouting.ERR_GROUP_IN_USE)
+        val impact = PolicyRouting.routingPolicyImpact(this, listOf(obj("kind" to "deleteGroup", "groupId" to groupId)), domain = domain)
+        if (impact.optBoolean("requiresResolution")) throw AppFailure(PolicyRouting.ERR_GROUP_IN_USE)
         removePolicyGroup(groupId)
         data.put("policyBindings", JSONArray(PolicyRouting.collectTrackedBindings(this, pruneAbsentGroupIds = setOf(groupId))))
     }
@@ -1661,7 +1657,7 @@ class Catalog(
         domain: (String, JSONObject) -> JSONObject = Native::domain,
     ): Boolean {
         if (!hasPolicyState || removedServers.isEmpty()) return false
-        val impact = PolicyRouting.routingPolicyImpactBatch(this, mutations, uid = uid, domain = domain)
+        val impact = PolicyRouting.routingPolicyImpact(this, mutations, uid = uid, domain = domain)
         val requires = impact.optBoolean("requiresResolution")
         val touchedGroups = impact.objects("affectedGroups").isNotEmpty()
         val touchedProfiles = impact.objects("affectedProfiles").isNotEmpty()

@@ -3801,7 +3801,7 @@ struct SubscriptionChecks {
       } else { throw Failure(message: "confirmed rule did not restore to .server") }
 
       // In-use group deletion refused with policy_group_in_use
-      let impact = try store.policyImpact(mutation: .deleteGroup("g-cross"))
+      let impact = try store.policyImpact(mutations: [.deleteGroup("g-cross")])
       try expect(!(impact["affectedProfiles"] as? [Any] ?? []).isEmpty, "impact did not report referencing profile")
       do {
         _ = try store.deletePolicyGroup(id: "g-cross", expectedRevision: store.coordinatedRevision)

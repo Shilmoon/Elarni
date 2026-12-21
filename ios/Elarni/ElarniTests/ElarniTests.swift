@@ -11520,6 +11520,7 @@ final class ElarniTests: XCTestCase {
     let batchImpact = try model.previewPolicyImpact(mutations: [.deleteServer(refB), .deleteServer(refC)])
     XCTAssertTrue(batchImpact.hasImpact)
     XCTAssertEqual(batchImpact.affectedGroups.first(where: { $0.id == "g-alpha" })?.wouldEmptyGroup, true)
+    XCTAssertEqual(batchImpact.affectedRules.first(where: { $0.ruleID == "r-grp1" })?.consequence, "groupBecomesBlocked")
     try await model.deleteNodesWithResolution([nodeB, nodeC], expectedRevision: batchImpact.revision, resolution: .block)
     if case .custom("r-srv", _, _, .block) = model.routingPolicy(profileID: policyProf.id)?.rules.first(where: {
       if case .custom("r-srv", _, _, _) = $0 { return true }; return false

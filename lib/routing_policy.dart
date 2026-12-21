@@ -1857,7 +1857,7 @@ abstract final class RoutingPolicyBridge {
     required List<CatalogMap> profiles,
     required List<CatalogMap> perAppTargets,
     required List<CatalogMap> sourceAssignments,
-    required CatalogMap mutation,
+    required List<CatalogMap> mutations,
   }) {
     final reply = domain('routingPolicyImpact', {
       'policyVersion': routingPolicyVersion,
@@ -1868,7 +1868,7 @@ abstract final class RoutingPolicyBridge {
         'perAppTargets': perAppTargets,
         'sourceAssignments': sourceAssignments,
       },
-      'mutation': mutation,
+      'mutations': mutations,
     });
     assertPolicyVersion(reply);
     if (reply['revision'] != revision) {

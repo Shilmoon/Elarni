@@ -2454,7 +2454,7 @@ mod policy_references_tests {
             let r = routing_policy_impact(&PolicyImpactRequest {
                 policy_version: 1,
                 catalog: catalog.clone(),
-                mutation,
+                mutations: vec![mutation],
             })
             .unwrap();
             assert_eq!(
@@ -2538,9 +2538,9 @@ mod policy_references_tests {
         let sub = routing_policy_impact(&PolicyImpactRequest {
             policy_version: 1,
             catalog: catalog.clone(),
-            mutation: CatalogMutation::RemoveSubscription {
+            mutations: vec![CatalogMutation::RemoveSubscription {
                 subscription_id: "s1".into(),
-            },
+            }],
         })
         .unwrap();
         let fb_g = sub
@@ -2577,9 +2577,9 @@ mod policy_references_tests {
         let in_use = routing_policy_impact(&PolicyImpactRequest {
             policy_version: 1,
             catalog: catalog.clone(),
-            mutation: CatalogMutation::DeleteGroup {
+            mutations: vec![CatalogMutation::DeleteGroup {
                 group_id: "g-fb".into(),
-            },
+            }],
         })
         .unwrap();
         assert_eq!(
@@ -2604,9 +2604,9 @@ mod policy_references_tests {
         let unused = routing_policy_impact(&PolicyImpactRequest {
             policy_version: 1,
             catalog: catalog.clone(),
-            mutation: CatalogMutation::DeleteGroup {
+            mutations: vec![CatalogMutation::DeleteGroup {
                 group_id: "g-unused".into(),
-            },
+            }],
         })
         .unwrap();
         assert_eq!(
@@ -2618,13 +2618,97 @@ mod policy_references_tests {
             (false, false, None)
         );
 
+        // Several mutations are judged by what is left after all of them: each server alone leaves
+        // the fallback group working, both together empty it.
+        let delete = |node: &str| CatalogMutation::DeleteServer {
+            server: srv("s1", node),
+        };
+        let both = |extra: Vec<CatalogMutation>| {
+            let mutations = [vec![delete("n1"), delete("n3")], extra].concat();
+            routing_policy_impact(&PolicyImpactRequest {
+                policy_version: 1,
+                catalog: catalog.clone(),
+                mutations,
+            })
+            .unwrap()
+        };
+        let group = |report: &PolicyImpactReport, id: &str| {
+            let found = report.affected_groups.iter().find(|g| g.group_id == id);
+            found.map(|g| (g.affected_member_ids.clone(), g.consequence))
+        };
+        let emptied = both(vec![]);
+        assert_eq!(
+            group(&emptied, "g-fb"),
+            Some((
+                vec!["m3".into(), "m4".into()],
+                GroupImpactConsequence::BecomesEmptyBlocked
+            ))
+        );
+        let via_group = |report: &PolicyImpactReport| -> Vec<_> {
+            report
+                .affected_profiles
+                .iter()
+                .flat_map(|p| &p.affected_rules)
+                .filter(|r| r.group_id.as_deref() == Some("g-fb"))
+                .map(|r| (r.reference_kind, r.consequence, r.requires_decision))
+                .collect()
+        };
+        assert_eq!(
+            via_group(&emptied),
+            [(
+                RuleReferenceImpactKind::ViaGroup,
+                RuleImpactConsequence::GroupBecomesBlocked,
+                true
+            ); 2]
+        );
+        // A group that goes with its servers is only a missing target, not a group to repair.
+        let deleted = both(vec![CatalogMutation::DeleteGroup {
+            group_id: "g-fb".into(),
+        }]);
+        assert_eq!(group(&deleted, "g-fb"), None);
+        assert_eq!(
+            via_group(&deleted),
+            [(
+                RuleReferenceImpactKind::DirectGroup,
+                RuleImpactConsequence::RequiresReplacementOrBlock,
+                true
+            ); 2]
+        );
+        assert_eq!(
+            deleted.blocking_error,
+            Some(PolicyErrorCode::PolicyGroupInUse)
+        );
+        // An assignment lost with its subscription is reported once.
+        let removed = both(vec![CatalogMutation::RemoveSubscription {
+            subscription_id: "s1".into(),
+        }]);
+        let reasons: Vec<_> = removed
+            .affected_assignments
+            .iter()
+            .map(|a| (a.subscription_id.as_str(), a.reason))
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                ("s1", AssignmentImpactReason::SubscriptionRemoved),
+                ("s2", AssignmentImpactReason::AssignedProfileAffected)
+            ]
+        );
+        let nothing = routing_policy_impact(&PolicyImpactRequest {
+            policy_version: 1,
+            catalog: catalog.clone(),
+            mutations: vec![],
+        })
+        .unwrap();
+        assert!(!nothing.has_impact && !nothing.requires_resolution);
+
         err_code(
             routing_policy_impact(&PolicyImpactRequest {
                 policy_version: 1,
                 catalog,
-                mutation: CatalogMutation::DeleteGroup {
+                mutations: vec![CatalogMutation::DeleteGroup {
                     group_id: "g-missing".into(),
-                },
+                }],
             }),
             PolicyErrorCode::PolicyReferenceMissing,
         );
@@ -3550,7 +3634,7 @@ mod policy_references_tests {
                         {"kind": "custom", "id": "r1", "domains": ["domain:a.example"], "ips": [], "target": {"kind": "group", "groupId": "g1"}}
                     ]}}]
                 },
-                "mutation": {"kind": "deleteGroup", "groupId": "g1"}
+                "mutations": [{"kind": "deleteGroup", "groupId": "g1"}]
             }),
         );
         assert_eq!(
@@ -3607,7 +3691,7 @@ mod policy_references_tests {
         // Unsupported policyVersion returns ELARNI_STATUS_UNSUPPORTED_VERSION.
         let (st, err) = ffi_call(
             "routingPolicyImpact",
-            json!({"policyVersion": 2, "catalog": {"revision": 1}, "mutation": {"kind": "removeSubscription", "subscriptionId": "s1"}}),
+            json!({"policyVersion": 2, "catalog": {"revision": 1}, "mutations": [{"kind": "removeSubscription", "subscriptionId": "s1"}]}),
         );
         assert_eq!(
             (st, err["policyVersionMin"].as_u64()),
@@ -3626,12 +3710,12 @@ mod policy_references_tests {
         // positional arrays, and non-string enums.
         let z = "0".repeat(64);
         for bad_raw in [
-            r#"[1,"routingPolicyImpact",{"policyVersion":1,"catalog":{"revision":1},"mutation":{"kind":"removeSubscription","subscriptionId":"s1"}}]"#.to_owned(),
+            r#"[1,"routingPolicyImpact",{"policyVersion":1,"catalog":{"revision":1},"mutations":[{"kind":"removeSubscription","subscriptionId":"s1"}]}]"#.to_owned(),
             r#"[1,"reconcileRoutingPolicy",{"policyVersion":1,"revision":1}]"#.to_owned(),
-            r#"{"schemaVersion":1,"operation":"routingPolicyImpact","payload":{"policyVersion":1,"policyVersion":1,"catalog":{"revision":1},"mutation":{"kind":"removeSubscription","subscriptionId":"s1"}}}"#.to_owned(),
-            r#"{"schemaVersion":1,"operation":"routingPolicyImpact","payload":{"policyVersion":1,"catalog":{"revision":1,"extra":true},"mutation":{"kind":"removeSubscription","subscriptionId":"s1"}}}"#.to_owned(),
-            r#"{"schemaVersion":1,"operation":"routingPolicyImpact","payload":{"policyVersion":1,"catalog":{"revision":1},"mutation":{"kind":"removeSubscription","subscriptionId":"s1","groupId":null}}}"#.to_owned(),
-            r#"{"schemaVersion":1,"operation":"routingPolicyImpact","payload":[1,{"revision":1},{"kind":"removeSubscription","subscriptionId":"s1"}]}"#.to_owned(),
+            r#"{"schemaVersion":1,"operation":"routingPolicyImpact","payload":{"policyVersion":1,"policyVersion":1,"catalog":{"revision":1},"mutations":[{"kind":"removeSubscription","subscriptionId":"s1"}]}}"#.to_owned(),
+            r#"{"schemaVersion":1,"operation":"routingPolicyImpact","payload":{"policyVersion":1,"catalog":{"revision":1,"extra":true},"mutations":[{"kind":"removeSubscription","subscriptionId":"s1"}]}}"#.to_owned(),
+            r#"{"schemaVersion":1,"operation":"routingPolicyImpact","payload":{"policyVersion":1,"catalog":{"revision":1},"mutations":[{"kind":"removeSubscription","subscriptionId":"s1","groupId":null}]}}"#.to_owned(),
+            r#"{"schemaVersion":1,"operation":"routingPolicyImpact","payload":[1,{"revision":1},[{"kind":"removeSubscription","subscriptionId":"s1"}]]}"#.to_owned(),
             r#"{"schemaVersion":1,"operation":"reconcileRoutingPolicy","payload":{"policyVersion":1,"revision":1,"revision":2}}"#.to_owned(),
             format!(r#"{{"schemaVersion":1,"operation":"reconcileRoutingPolicy","payload":{{"policyVersion":1,"revision":1,"catalogNodes":[{{"server":{{"subscriptionId":"s1","nodeId":"n1"}},"identityDigest":"{z}","stableIdentityDigest":"{z}","label":null}}]}}}}"#),
             format!(r#"{{"schemaVersion":1,"operation":"reconcileRoutingPolicy","payload":{{"policyVersion":1,"revision":1,"catalogNodes":[{{"server":{{"subscriptionId":"s1","nodeId":"n1"}},"identityDigest":"{z}","stableIdentityDigest":"{z}","mergeEvidence":{{"matchQuality":{{"exact":null}}}}}}]}}}}"#),
@@ -3671,9 +3755,9 @@ mod policy_references_tests {
                     profile_id: "SENTINEL_PROF".into(),
                 }],
             },
-            mutation: CatalogMutation::DeleteServer {
+            mutations: vec![CatalogMutation::DeleteServer {
                 server: srv("SENTINEL_SUB", "SENTINEL_NODE"),
-            },
+            }],
         };
         let imp_rep = routing_policy_impact(&imp_req).unwrap();
         let rec_r = rec_req(

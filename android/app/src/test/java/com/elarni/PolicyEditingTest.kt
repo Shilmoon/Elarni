@@ -65,30 +65,7 @@ class PolicyEditingTest {
         "catalogIdentity" -> obj("identity" to Catalog.canonical(req))
         "mergeManagedRouting" -> obj("routeModel" to obj("rules" to JSONArray()))
         "routingPolicyBudget" -> obj("admitted" to true, "policyVersion" to 1)
-        "routingPolicyImpact" -> {
-            val mut = req.getJSONObject("mutation")
-            val kind = mut.string("kind")
-            val srv = mut.optJSONObject("server")
-            obj(
-                "policyVersion" to 1,
-                "revision" to req.optLong("revision"),
-                "hasImpact" to true,
-                "requiresResolution" to true,
-                "affectedProfiles" to JSONArray(listOf(obj(
-                    "profileId" to "r1",
-                    "isProviderOriginal" to false,
-                    "affectedRules" to JSONArray(listOf(obj("ruleKind" to "custom", "ruleId" to "c-${srv?.string("nodeId") ?: kind}", "position" to 1))),
-                ))),
-                "affectedGroups" to JSONArray(listOf(obj(
-                    "groupId" to "g1",
-                    "affectedMemberIds" to JSONArray(listOf("m-${srv?.string("nodeId") ?: kind}")),
-                    "selectedMemberAffected" to (srv?.string("nodeId") == "n1"),
-                    "wouldBlockGroup" to (srv?.string("nodeId") == "n2"),
-                ))),
-                "affectedPerApp" to JSONArray(),
-                "affectedAssignments" to JSONArray(),
-            )
-        }
+        "routingPolicyImpact" -> Native.domain(op, req)
         "exportRoutingProfile" -> {
             val mode = req.string("mode")
             val acceptLoss = req.optBoolean("acceptLoss")
@@ -363,20 +340,15 @@ class PolicyEditingTest {
         assertEquals(999999L, stored.getLong("nextManagedRefreshAt"))
         assertEquals("n1", stored.getJSONObject("policy").objects("rules")[1].getJSONObject("target").getJSONObject("server").string("nodeId"))
 
-        // Batch impact aggregates multiple mutations cleanly.
-        val batch = Repository.routingPolicyImpactBatch(
+        val summary = PolicyEditingSupport.parseImpactReport(PolicyRouting.routingPolicyImpact(
             cat,
             listOf(
                 obj("kind" to "deleteServer", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n1")),
                 obj("kind" to "deleteServer", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n2")),
             ),
-            domain = ::mockDomain,
-        )
-        val summary = PolicyEditingSupport.parseImpactReport(batch)
+        ))
         assertTrue(summary.hasImpact && summary.requiresResolution)
-        assertEquals(2, summary.totalAffectedRules)
-        assertTrue(summary.affectedGroups.single().optBoolean("wouldBlockGroup"))
-        assertTrue(summary.affectedGroups.single().optBoolean("selectedMemberAffected"))
+        assertEquals(1, summary.totalAffectedRules)
 
         // Safe export preview never generates QR; confirmed export generates QR from safe content only.
         var qrInputs = mutableListOf<String>()
@@ -543,61 +515,11 @@ class PolicyEditingTest {
             groups = listOf(fallback2, urlTest2, fallback3),
         )
 
-        // Rust-faithful per-mutation mock: each single removal leaves remainingMemberCount=1, wouldBlockGroup=false, requiresResolution=false.
-        fun rustSingleImpactDomain(op: String, req: JSONObject): JSONObject = when (op) {
-            "routingPolicyImpact" -> {
-                val target = req.getJSONObject("mutation").getJSONObject("server")
-                val targetRef = target.string("subscriptionId") to target.string("nodeId")
-                val affGroups = JSONArray()
-                val affGroupIds = HashSet<String>()
-                req.getJSONObject("catalog").objects("policyGroups").forEach { g ->
-                    val hitIds = g.objects("members").filter {
-                        val s = it.getJSONObject("server")
-                        (s.string("subscriptionId") to s.string("nodeId")) == targetRef
-                    }.map { it.string("id") }
-                    if (hitIds.isNotEmpty()) {
-                        val rem = g.objects("members").size - hitIds.size
-                        affGroupIds += g.string("id")
-                        affGroups.put(obj(
-                            "groupId" to g.string("id"), "strategy" to g.string("strategy"),
-                            "affectedMemberIds" to JSONArray(hitIds), "selectedMemberAffected" to false,
-                            "remainingMemberCount" to rem, "wouldEmptyGroup" to (rem == 0),
-                            "wouldBlockGroup" to (rem == 0), "consequence" to if (rem == 0) "becomesEmptyBlocked" else "continuesWithRemainingMembers",
-                        ))
-                    }
-                }
-                val affProfiles = JSONArray()
-                req.getJSONObject("catalog").objects("profiles").forEach { p ->
-                    val rules = JSONArray()
-                    p.optJSONObject("policy")?.objects("rules")?.forEachIndexed { pos, r ->
-                        val t = r.optJSONObject("target") ?: return@forEachIndexed
-                        if (t.string("kind") == "group" && t.string("groupId") in affGroupIds) {
-                            rules.put(obj(
-                                "ruleKind" to r.string("kind"), "position" to pos, "ruleId" to r.string("id"),
-                                "referenceKind" to "viaGroup", "groupId" to t.string("groupId"),
-                                "requiresDecision" to false, "consequence" to "groupMembershipChanged",
-                            ))
-                        }
-                    }
-                    if (rules.length() > 0) {
-                        affProfiles.put(obj("profileId" to p.string("id"), "enabled" to true, "isProviderOriginal" to false, "affectedRules" to rules))
-                    }
-                }
-                obj(
-                    "policyVersion" to 1, "revision" to req.getJSONObject("catalog").optLong("revision"),
-                    "hasImpact" to (affGroups.length() > 0), "requiresResolution" to false,
-                    "affectedProfiles" to affProfiles, "affectedGroups" to affGroups,
-                    "affectedPerApp" to JSONArray(), "affectedAssignments" to JSONArray(),
-                )
-            }
-            else -> mockDomain(op, req)
-        }
-
         val mutations = listOf(
             obj("kind" to "deleteServer", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n1")),
             obj("kind" to "deleteServer", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n2")),
         )
-        val batch = Repository.routingPolicyImpactBatch(cat, mutations, domain = ::rustSingleImpactDomain)
+        val batch = PolicyRouting.routingPolicyImpact(cat, mutations)
         assertTrue("Batch removal emptying fallback/url-test groups MUST require resolution", batch.optBoolean("requiresResolution"))
         val byGroup = batch.objects("affectedGroups").associateBy { it.string("groupId") }
         assertEquals(0, byGroup.getValue("g-fb").getInt("remainingMemberCount"))
@@ -620,7 +542,7 @@ class PolicyEditingTest {
                 mutations,
                 removedServers = setOf("sub-1" to "n1", "sub-1" to "n2"),
                 resolution = null,
-                domain = ::rustSingleImpactDomain,
+                domain = ::mockDomain,
             )
         }
         assertEquals(PolicyRouting.ERR_REFERENCE_MISSING, err.code)
@@ -632,7 +554,7 @@ class PolicyEditingTest {
             removedServers = setOf("sub-1" to "n1", "sub-1" to "n2"),
             resolution = "replace",
             replacement = obj("subscriptionId" to "sub-1", "nodeId" to "n3"),
-            domain = ::rustSingleImpactDomain,
+            domain = ::mockDomain,
         )
         val fbAfter = applied.policyGroup("g-fb")
         assertEquals(1, fbAfter.objects("members").size)

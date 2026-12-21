@@ -2527,8 +2527,9 @@ final class DesktopCatalog {
     ];
   }
 
-  /// Evaluates cross-source dependency impact via Rust `routingPolicyImpact`.
-  CatalogMap policyImpact(CatalogMap mutation) {
+  /// What the catalog loses when all [mutations] are applied, via Rust
+  /// `routingPolicyImpact`.
+  CatalogMap policyImpact(List<CatalogMap> mutations) {
     final perApp = <CatalogMap>[];
     final currentSettings = settings;
     if (currentSettings.perAppMode != 'off') {
@@ -2566,285 +2567,8 @@ final class DesktopCatalog {
         for (final MapEntry(:key, :value) in assignments.entries)
           if (value is String) {'subscriptionId': key, 'profileId': value},
       ],
-      mutation: mutation,
+      mutations: mutations,
     );
-  }
-
-  /// Evaluates a batch of destructive [mutations] cumulatively at the current
-  /// catalog revision on a cloned in-memory catalog without persisting or
-  /// mutating `this`.
-  CatalogMap policyBatchImpact(List<CatalogMap> mutations) {
-    if (mutations.isEmpty) {
-      return {
-        'policyVersion': routingPolicyVersion,
-        'revision': revision,
-        'hasImpact': false,
-        'requiresResolution': false,
-        'affectedProfiles': const <Object?>[],
-        'affectedGroups': const <Object?>[],
-        'affectedPerApp': const <Object?>[],
-        'affectedAssignments': const <Object?>[],
-      };
-    }
-    if (mutations.length == 1) return policyImpact(mutations.single);
-
-    const groupSeverity = <String, int>{
-      'continuesWithRemainingMembers': 1,
-      'selectedMemberLostBlocked': 2,
-      'becomesEmptyBlocked': 3,
-    };
-    const ruleSeverity = <String, int>{
-      'groupMembershipChanged': 1,
-      'groupBecomesBlocked': 2,
-      'requiresReplacementOrBlock': 3,
-    };
-
-    final sim = copy();
-    final baseRevision = revision;
-    var hasImpact = false;
-    var requiresResolution = false;
-    String? blockingError;
-    final profilesById = <String, CatalogMap>{};
-    final profileRulesByKey = <String, Map<String, CatalogMap>>{};
-    final groupsById = <String, CatalogMap>{};
-    final perAppByKey = <String, CatalogMap>{};
-    final assignmentsByKey = <String, CatalogMap>{};
-
-    String ruleIdentityKey(CatalogMap rule) {
-      final server = rule['server'];
-      return canonicalJsonEncode({
-        'ruleKind': rule['ruleKind'],
-        'position': rule['position'],
-        'ruleId': rule['ruleId'],
-        'sourceId': rule['sourceId'],
-        'referenceKind': rule['referenceKind'],
-        'groupId': rule['groupId'],
-        'server': server,
-      });
-    }
-
-    void advanceSimulation(CatalogMap mutation) {
-      final kind = mutation['kind'] as String?;
-      final removedRefs = <ServerRef>{};
-      String? removedSubId;
-      String? removedGroupId;
-      if ((kind == 'deleteServer' || kind == 'hideServer') &&
-          mutation['server'] is Map) {
-        final ref = ServerRef.fromMap(catalogMap(mutation['server']));
-        removedRefs.add(ref);
-        final hide = kind == 'hideServer';
-        for (final src in sim.sources) {
-          if (src['id'] != ref.subscriptionId) continue;
-          final nodes = catalogList(src['nodes']);
-          final removed = nodes
-              .where((n) => n['id'] == ref.nodeId)
-              .firstOrNull;
-          if (removed == null) break;
-          sim.putSource({
-            ...src,
-            'nodes': [
-              for (final n in nodes)
-                if (n['id'] != ref.nodeId) n,
-            ],
-            if (hide)
-              'hiddenNodes': [
-                ...catalogList(src['hiddenNodes'] ?? []),
-                removed,
-              ],
-          });
-          break;
-        }
-      } else if (kind == 'removeSubscription' &&
-          mutation['subscriptionId'] is String) {
-        removedSubId = mutation['subscriptionId']! as String;
-        sim.data['subscriptions'] = sim.sources
-            .where((s) => s['id'] != removedSubId)
-            .toList();
-      } else if (kind == 'deleteGroup' && mutation['groupId'] is String) {
-        removedGroupId = mutation['groupId']! as String;
-        sim.data['policyGroups'] = [
-          for (final g in sim.policyGroups)
-            if (g['id'] != removedGroupId) g,
-        ];
-      }
-      if (removedRefs.isNotEmpty || removedSubId != null) {
-        bool matches(ServerRef s) =>
-            removedRefs.contains(s) ||
-            (removedSubId != null && s.subscriptionId == removedSubId);
-        final nextGroups = <CatalogMap>[];
-        for (final rawGroup in sim.policyGroups) {
-          final group = PolicyGroup.fromMap(rawGroup);
-          final nextMembers = [
-            for (final m in group.members)
-              if (!matches(m.server)) m,
-          ];
-          if (nextMembers.length == group.members.length) {
-            nextGroups.add(rawGroup);
-            continue;
-          }
-          String? nextSelected = group.selectedMemberId;
-          String? nextBlocked = group.blockedReason;
-          if (nextMembers.isEmpty) {
-            nextSelected = null;
-            nextBlocked = 'missing';
-          } else if (group.strategy == 'select' &&
-              (nextSelected == null ||
-                  !nextMembers.any((m) => m.id == nextSelected))) {
-            nextSelected = null;
-            nextBlocked = 'missing';
-          }
-          nextGroups.add(
-            PolicyGroup(
-              id: group.id,
-              name: group.name,
-              strategy: group.strategy,
-              members: nextMembers,
-              selectedMemberId: nextSelected,
-              blockedReason: nextBlocked,
-            ).toMap(),
-          );
-        }
-        sim.data['policyGroups'] = nextGroups;
-      }
-    }
-
-    for (final mutation in mutations) {
-      final step = sim.policyImpact(mutation);
-      if (step['hasImpact'] == true) hasImpact = true;
-      if (step['requiresResolution'] == true) requiresResolution = true;
-      if (step['blockingError'] case final String err when err.isNotEmpty) {
-        blockingError ??= err;
-      }
-      for (final rawPerApp in catalogList(step['affectedPerApp'])) {
-        final key = canonicalJsonEncode(rawPerApp);
-        perAppByKey[key] = copyCatalog(rawPerApp);
-      }
-      for (final rawAssign in catalogList(step['affectedAssignments'])) {
-        final key = canonicalJsonEncode(rawAssign);
-        assignmentsByKey[key] = copyCatalog(rawAssign);
-      }
-      for (final rawProfile in catalogList(step['affectedProfiles'])) {
-        final pid = rawProfile['profileId'] as String?;
-        if (pid == null || pid.isEmpty) continue;
-        final existing = profilesById[pid];
-        final rulesMap = profileRulesByKey.putIfAbsent(
-          pid,
-          () => <String, CatalogMap>{},
-        );
-        for (final rawRule in catalogList(rawProfile['affectedRules'])) {
-          final key = ruleIdentityKey(rawRule);
-          final prevRule = rulesMap[key];
-          if (prevRule == null) {
-            rulesMap[key] = copyCatalog(rawRule);
-          } else {
-            final prevCons = prevRule['consequence'] as String? ?? '';
-            final nextCons = rawRule['consequence'] as String? ?? '';
-            final bestCons =
-                (ruleSeverity[nextCons] ?? 0) >= (ruleSeverity[prevCons] ?? 0)
-                ? nextCons
-                : prevCons;
-            rulesMap[key] = {
-              ...prevRule,
-              ...rawRule,
-              'requiresDecision':
-                  prevRule['requiresDecision'] == true ||
-                  rawRule['requiresDecision'] == true,
-              'consequence': bestCons,
-            };
-          }
-        }
-        profilesById[pid] = {
-          ...(existing ?? rawProfile),
-          'profileId': pid,
-          'ownedByRemovedSubscription':
-              existing?['ownedByRemovedSubscription'] == true ||
-              rawProfile['ownedByRemovedSubscription'] == true,
-          'affectedRules': rulesMap.values.toList(),
-        };
-      }
-      for (final rawGroup in catalogList(step['affectedGroups'])) {
-        final gid = rawGroup['groupId'] as String?;
-        if (gid == null || gid.isEmpty) continue;
-        final prev = groupsById[gid];
-        if (prev == null) {
-          groupsById[gid] = copyCatalog(rawGroup);
-        } else {
-          final prevCons = prev['consequence'] as String? ?? '';
-          final nextCons = rawGroup['consequence'] as String? ?? '';
-          final bestCons =
-              (groupSeverity[nextCons] ?? 0) >= (groupSeverity[prevCons] ?? 0)
-              ? nextCons
-              : prevCons;
-          final prevRem = prev['remainingMemberCount'] as int?;
-          final nextRem = rawGroup['remainingMemberCount'] as int?;
-          final minRem = switch ((prevRem, nextRem)) {
-            (final int a, final int b) => a < b ? a : b,
-            (final int a, null) => a,
-            (null, final int b) => b,
-            _ => null,
-          };
-          final mergedMemberIds = <String>[
-            for (final id in prev['affectedMemberIds'] as List? ?? const [])
-              if (id is String) id,
-          ];
-          for (final id in rawGroup['affectedMemberIds'] as List? ?? const []) {
-            if (id is String && !mergedMemberIds.contains(id)) {
-              mergedMemberIds.add(id);
-            }
-          }
-          final selectedAffected =
-              prev['selectedMemberAffected'] == true ||
-              rawGroup['selectedMemberAffected'] == true;
-          final wouldEmpty =
-              prev['wouldEmptyGroup'] == true ||
-              rawGroup['wouldEmptyGroup'] == true ||
-              minRem == 0;
-          final wouldBlock =
-              prev['wouldBlockGroup'] == true ||
-              rawGroup['wouldBlockGroup'] == true ||
-              bestCons == 'becomesEmptyBlocked' ||
-              bestCons == 'selectedMemberLostBlocked';
-          groupsById[gid] = {
-            ...prev,
-            ...rawGroup,
-            if (mergedMemberIds.isNotEmpty)
-              'affectedMemberIds': mergedMemberIds,
-            'selectedMemberAffected': selectedAffected,
-            if (minRem != null) 'remainingMemberCount': minRem,
-            'wouldEmptyGroup': wouldEmpty,
-            'wouldBlockGroup': wouldBlock,
-            'consequence': bestCons,
-          };
-        }
-      }
-      advanceSimulation(mutation);
-    }
-
-    for (final g in groupsById.values) {
-      if (g['wouldBlockGroup'] == true ||
-          g['consequence'] == 'becomesEmptyBlocked' ||
-          g['consequence'] == 'selectedMemberLostBlocked') {
-        requiresResolution = true;
-      }
-    }
-    if (groupsById.isNotEmpty ||
-        profilesById.isNotEmpty ||
-        perAppByKey.isNotEmpty ||
-        assignmentsByKey.isNotEmpty) {
-      hasImpact = true;
-    }
-
-    return {
-      'policyVersion': routingPolicyVersion,
-      'revision': baseRevision,
-      'hasImpact': hasImpact,
-      'requiresResolution': requiresResolution,
-      if (blockingError != null) 'blockingError': blockingError,
-      'affectedProfiles': profilesById.values.toList(),
-      'affectedGroups': groupsById.values.toList(),
-      'affectedPerApp': perAppByKey.values.toList(),
-      'affectedAssignments': assignmentsByKey.values.toList(),
-    };
   }
 
   /// Computes policy budget admission via Rust `routingPolicyBudget`.
@@ -3180,7 +2904,9 @@ final class DesktopCatalog {
     if (!policyGroups.any((g) => g['id'] == groupId)) {
       throw desktopError('policy_reference_missing');
     }
-    final impact = policyImpact({'kind': 'deleteGroup', 'groupId': groupId});
+    final impact = policyImpact([
+      {'kind': 'deleteGroup', 'groupId': groupId},
+    ]);
     if (impact['requiresResolution'] == true ||
         impact['blockingError'] == 'policy_group_in_use') {
       if (resolution == null) {
@@ -3438,8 +3164,7 @@ final class DesktopCatalog {
   void _applyImpactResolution(
     CatalogMap impact,
     CatalogMap resolution, {
-    ServerRef? server,
-    bool hidden = false,
+    Set<ServerRef> servers = const {},
     String? removedSubscriptionId,
     String? deletedGroupId,
   }) {
@@ -3457,7 +3182,7 @@ final class DesktopCatalog {
       }
       if (replacement.kind == 'server') {
         final targetSrv = replacement.server!;
-        if (targetSrv == server ||
+        if (servers.contains(targetSrv) ||
             (removedSubscriptionId != null &&
                 targetSrv.subscriptionId == removedSubscriptionId)) {
           throw desktopError('policy_invalid');
@@ -3481,7 +3206,7 @@ final class DesktopCatalog {
     };
 
     bool matchesServer(ServerRef candidate) =>
-        (server != null && candidate == server) ||
+        servers.contains(candidate) ||
         (removedSubscriptionId != null &&
             candidate.subscriptionId == removedSubscriptionId);
 
@@ -3541,7 +3266,7 @@ final class DesktopCatalog {
     // Update affected policy groups (replace member server or preserve repair
     // state when removing a referenced member).
     final dropAbsentMemberKeys = <String>{};
-    if (server != null || removedSubscriptionId != null) {
+    if (servers.isNotEmpty || removedSubscriptionId != null) {
       final nextGroups = <CatalogMap>[];
       for (final rawGroup in policyGroups) {
         final group = PolicyGroup.fromMap(rawGroup);
@@ -4540,43 +4265,36 @@ final class DesktopCatalog {
       'automation': _automationInput(),
     });
     if (plan['ok'] != true) throw desktopError('invalid_profile');
-    CatalogMap? lastImpact;
+    CatalogMap? impact;
     if (hasV2Features) {
-      final pending = <({String subId, String nodeId, bool isRemote})>[];
-      for (final change in catalogList(plan['subscriptions'])) {
-        final subId = change['id']! as String;
-        final source = this.source(subId);
-        final isRemote = source['url'] != null;
-        for (final hid in List<String>.from(change['hideIds']! as List)) {
-          pending.add((subId: subId, nodeId: hid, isRemote: isRemote));
+      final removed = [
+        for (final change in catalogList(plan['subscriptions']))
+          for (final (key, kind) in const [
+            ('hideIds', 'hideServer'),
+            ('removeIds', 'deleteServer'),
+          ])
+            for (final nodeId in List<String>.from(change[key]! as List))
+              (
+                kind: kind,
+                server: ServerRef(
+                  subscriptionId: change['id']! as String,
+                  nodeId: nodeId,
+                ),
+              ),
+      ];
+      impact = policyImpact([
+        for (final (:kind, :server) in removed)
+          {'kind': kind, 'server': server.toMap()},
+      ]);
+      if (impact['requiresResolution'] == true) {
+        if (policyResolution == null) {
+          throw desktopError('policy_reference_missing', details: impact);
         }
-        for (final rid in List<String>.from(change['removeIds']! as List)) {
-          pending.add((subId: subId, nodeId: rid, isRemote: isRemote));
-        }
-      }
-      for (final target in pending) {
-        final impact = policyImpact({
-          'kind': target.isRemote ? 'hideServer' : 'deleteServer',
-          'server': {
-            'subscriptionId': target.subId,
-            'nodeId': target.nodeId,
-          },
-        });
-        lastImpact = impact;
-        if (impact['requiresResolution'] == true) {
-          if (policyResolution == null) {
-            throw desktopError('policy_reference_missing', details: impact);
-          }
-          _applyImpactResolution(
-            impact,
-            policyResolution,
-            server: ServerRef(
-              subscriptionId: target.subId,
-              nodeId: target.nodeId,
-            ),
-            hidden: target.isRemote,
-          );
-        }
+        _applyImpactResolution(
+          impact,
+          policyResolution,
+          servers: {for (final (kind: _, :server) in removed) server},
+        );
       }
     }
     for (final change in catalogList(plan['subscriptions'])) {
@@ -4610,7 +4328,7 @@ final class DesktopCatalog {
       reconcilePolicies();
       bumpRevision();
     }
-    return lastImpact;
+    return impact;
   }
 
   /// Removes subscription [subId], checking cross-source v2 policy impact and
@@ -4625,10 +4343,9 @@ final class DesktopCatalog {
     final id = current['id']! as String;
     CatalogMap? impact;
     if (hasV2Features) {
-      impact = policyImpact({
-        'kind': 'removeSubscription',
-        'subscriptionId': id,
-      });
+      impact = policyImpact([
+        {'kind': 'removeSubscription', 'subscriptionId': id},
+      ]);
       if (impact['requiresResolution'] == true) {
         if (policyResolution == null) {
           throw desktopError('policy_reference_missing', details: impact);

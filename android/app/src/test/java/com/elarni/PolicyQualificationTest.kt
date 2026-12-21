@@ -21,8 +21,7 @@ class PolicyQualificationTest {
         "decodeRouting" -> obj("import" to obj("profile" to JSONObject(req.getString("content"))))
         "mergeManagedRouting" -> obj("routeModel" to obj("rules" to JSONArray()))
         "routingPolicyBudget" -> obj("policyVersion" to 1, "admitted" to true, "counts" to obj(), "limits" to obj())
-        "routingPolicyImpact" -> obj("policyVersion" to 1, "requiresResolution" to false, "affectedProfiles" to JSONArray(), "affectedGroups" to JSONArray())
-        "catalogBackup" -> Native.domain(op, req)
+        "catalogBackup", "routingPolicyImpact" -> Native.domain(op, req)
         else -> obj("policyVersion" to 1)
     }
 

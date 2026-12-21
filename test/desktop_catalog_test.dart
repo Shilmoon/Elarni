@@ -5672,10 +5672,12 @@ void main() {
           final catalogBefore = jsonEncode(catalog.data);
 
           // Deleting only A leaves B in the 2-member fallback group (continues).
-          final singleA = catalog.policyImpact(const {
-            'kind': 'deleteServer',
-            'server': {'subscriptionId': 's1', 'nodeId': 'nA'},
-          });
+          final singleA = catalog.policyImpact(const [
+            {
+              'kind': 'deleteServer',
+              'server': {'subscriptionId': 's1', 'nodeId': 'nA'},
+            },
+          ]);
           final singleFb = catalogList(singleA['affectedGroups']).singleWhere(
             (g) => g['groupId'] == fbGroup['id'],
           );
@@ -5684,7 +5686,7 @@ void main() {
 
           // Batch deleting BOTH A and B empties and blocks the fallback group,
           // and blocks the select group with 1 remaining member (C).
-          final batch = catalog.policyBatchImpact(const [
+          final batch = catalog.policyImpact(const [
             {
               'kind': 'deleteServer',
               'server': {'subscriptionId': 's1', 'nodeId': 'nA'},
@@ -5728,6 +5730,37 @@ void main() {
 
           // Source catalog MUST remain completely untouched.
           expect(jsonEncode(catalog.data), catalogBefore);
+
+          // The deletion judges the pair together too: neither server alone
+          // needs a decision, and the one given covers both.
+          expect(
+            () => catalog.copy().deleteNodes(['nA', 'nB']),
+            throwsA(
+              isA<PlatformException>().having(
+                (e) => e.code,
+                'code',
+                'policy_reference_missing',
+              ),
+            ),
+          );
+          final replaced = catalog.copy()
+            ..deleteNodes(
+              ['nA', 'nB'],
+              policyResolution: {
+                'action': 'replaceWith',
+                'target': {
+                  'kind': 'server',
+                  'server': {'subscriptionId': 's1', 'nodeId': 'nC'},
+                },
+              },
+            );
+          for (final group in replaced.policyGroups) {
+            expect(catalogList(group['members']).single['server'], {
+              'subscriptionId': 's1',
+              'nodeId': 'nC',
+            });
+            expect(group['blockedReason'], isNull);
+          }
 
           // Also verify DesktopProxy routingPolicyImpact with mutations list.
           Object? stored = {'version': 1, 'committed': copyCatalog(catalog.data)};

@@ -225,7 +225,9 @@ void main() {
           profiles: const [],
           perAppTargets: const [],
           sourceAssignments: const [],
-          mutation: const {'kind': 'deleteGroup', 'groupId': 'g1'},
+          mutations: const [
+            {'kind': 'deleteGroup', 'groupId': 'g1'},
+          ],
         ),
         throwsPolicyCode('policy_runtime_unsupported'),
       );

@@ -3279,11 +3279,11 @@ enum RoutingDomainDecoder {
     return response
   }
 
-  static func policyImpact(catalog: [String: Any], mutation: PolicyCatalogMutation) throws -> [String: Any] {
+  static func policyImpact(catalog: [String: Any], mutations: [[String: Any]]) throws -> [String: Any] {
     try requestPolicy("routingPolicyImpact", payload: [
       "policyVersion": 1,
       "catalog": catalog,
-      "mutation": mutation.jsonObject,
+      "mutations": mutations,
     ])
   }
 

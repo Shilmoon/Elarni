@@ -3002,10 +3002,6 @@ final class IOSAppModel {
     return reply
   }
 
-  func policyImpact(mutation: PolicyCatalogMutation) throws -> [String: Any] {
-    try catalog().policyImpact(mutation: mutation)
-  }
-
   func exportRoutingProfile(profileID: String, mode: String = "export", format: String = "json",
                             acceptLoss: Bool = false, allowManagedSnapshot: Bool = false) throws -> [String: Any] {
     try catalog().exportRoutingProfile(profileID: profileID, mode: mode, format: format,
@@ -3605,110 +3601,60 @@ final class IOSAppModel {
     try savePolicyGroup(validated, expectedRevision: expectedRevision)
   }
 
-  /// Aggregates `routingPolicyImpact` across one or more catalog mutations at ONE single snapshot revision.
+  /// What the catalog loses when all `mutations` are applied, with the names the confirmation shows.
   func previewPolicyImpact(mutations: [PolicyCatalogMutation]) throws -> PolicyImpactPreview {
     let store = try catalog()
-    let rev = store.coordinatedRevision
-    let routeSnap = store.routing.snapshot()
-    let profiles = (routeSnap["profiles"] as? [[String: Any]] ?? []).map(RoutingProfile.init(raw:))
-    let profileByID = Dictionary(uniqueKeysWithValues: profiles.map { ($0.id, $0) })
-    let groupByID = Dictionary(uniqueKeysWithValues: store.routing.policyGroupsSnapshot().map { ($0.id, $0) })
+    let report = try store.policyImpact(mutations: mutations)
+    let profiles = (store.routing.snapshot()["profiles"] as? [[String: Any]] ?? []).map(RoutingProfile.init(raw:))
+    let profileNames = Dictionary(uniqueKeysWithValues: profiles.map { ($0.id, $0.name) })
+    let groupNames = Dictionary(uniqueKeysWithValues: store.routing.policyGroupsSnapshot().map { ($0.id, $0.name) })
 
-    var hasImpact = false
-    var requiresResolution = false
-    var blockingError: String?
     var rules: [PolicyImpactPreview.AffectedRuleItem] = []
     var seenRuleKeys: Set<String> = []
-    var groupsByID: [String: PolicyImpactPreview.AffectedGroupItem] = [:]
-    var assignmentKeys: Set<String> = []
-
-    for mutation in mutations {
-      let report = try store.policyImpact(mutation: mutation)
-      if report["hasImpact"] as? Bool == true { hasImpact = true }
-      if report["requiresResolution"] as? Bool == true { requiresResolution = true }
-      if blockingError == nil, let code = report["blockingError"] as? String, !code.isEmpty { blockingError = code }
-
-      for entry in report["affectedProfiles"] as? [[String: Any]] ?? [] {
-        guard let pid = entry["profileId"] as? String else { continue }
-        let name = profileByID[pid]?.name ?? pid
-        let enabled = entry["enabled"] as? Bool ?? true
-        for rule in entry["affectedRules"] as? [[String: Any]] ?? [] {
-          let kind = rule["ruleKind"] as? String ?? "custom"
-          let rid = rule["ruleId"] as? String
-          let sid = rule["sourceId"] as? String
-          let key = "\(pid):\(kind):\(rid ?? sid ?? "\(rule["position"] ?? 0)")"
-          guard seenRuleKeys.insert(key).inserted else { continue }
-          rules.append(PolicyImpactPreview.AffectedRuleItem(
-            id: key,
-            profileID: pid,
-            profileName: name,
-            profileEnabled: enabled,
-            ruleKind: kind,
-            ruleID: rid,
-            sourceID: sid,
-            referenceKind: rule["referenceKind"] as? String ?? "",
-            consequence: rule["consequence"] as? String ?? "",
-            requiresDecision: rule["requiresDecision"] as? Bool ?? false
-          ))
-        }
-      }
-
-      for entry in report["affectedGroups"] as? [[String: Any]] ?? [] {
-        guard let gid = entry["groupId"] as? String else { continue }
-        let groupName = groupByID[gid]?.name ?? gid
-        let strategy = (entry["strategy"] as? String).flatMap(PolicyGroupStrategy.init(rawValue:))
-          ?? groupByID[gid]?.strategy ?? .select
-        let affectedCount = (entry["affectedMemberIds"] as? [Any])?.count ?? 0
-        let remaining = entry["remainingMemberCount"] as? Int ?? 0
-        let selectedAffected = entry["selectedMemberAffected"] as? Bool ?? false
-        let wouldEmpty = entry["wouldEmptyGroup"] as? Bool ?? false
-        let wouldBlock = entry["wouldBlockGroup"] as? Bool ?? false
-        let consequence = entry["consequence"] as? String ?? ""
-        if let prev = groupsByID[gid] {
-          let totalAffected = min(groupByID[gid]?.members.count ?? (prev.affectedMemberCount + affectedCount),
-                                  prev.affectedMemberCount + affectedCount)
-          let totalRem = max(0, (groupByID[gid]?.members.count ?? 0) - totalAffected)
-          groupsByID[gid] = PolicyImpactPreview.AffectedGroupItem(
-            id: gid,
-            groupName: groupName,
-            strategy: strategy,
-            affectedMemberCount: totalAffected,
-            remainingMemberCount: totalRem,
-            selectedMemberAffected: prev.selectedMemberAffected || selectedAffected,
-            wouldEmptyGroup: totalRem == 0,
-            wouldBlockGroup: prev.wouldBlockGroup || wouldBlock || totalRem == 0,
-            consequence: totalRem == 0 ? "becomesEmptyBlocked" : (prev.selectedMemberAffected || selectedAffected ? "selectedMemberLostBlocked" : consequence)
-          )
-        } else {
-          groupsByID[gid] = PolicyImpactPreview.AffectedGroupItem(
-            id: gid,
-            groupName: groupName,
-            strategy: strategy,
-            affectedMemberCount: affectedCount,
-            remainingMemberCount: remaining,
-            selectedMemberAffected: selectedAffected,
-            wouldEmptyGroup: wouldEmpty,
-            wouldBlockGroup: wouldBlock,
-            consequence: consequence
-          )
-        }
-      }
-
-      for assign in report["affectedAssignments"] as? [[String: Any]] ?? [] {
-        let sid = assign["subscriptionId"] as? String ?? ""
-        let pid = assign["profileId"] as? String ?? ""
-        assignmentKeys.insert("\(sid):\(pid)")
+    for entry in report["affectedProfiles"] as? [[String: Any]] ?? [] {
+      guard let pid = entry["profileId"] as? String else { continue }
+      for rule in entry["affectedRules"] as? [[String: Any]] ?? [] {
+        let kind = rule["ruleKind"] as? String ?? "custom"
+        let rid = rule["ruleId"] as? String
+        let sid = rule["sourceId"] as? String
+        let key = "\(pid):\(kind):\(rid ?? sid ?? "\(rule["position"] ?? 0)")"
+        guard seenRuleKeys.insert(key).inserted else { continue }
+        rules.append(PolicyImpactPreview.AffectedRuleItem(
+          id: key,
+          profileID: pid,
+          profileName: profileNames[pid] ?? pid,
+          profileEnabled: entry["enabled"] as? Bool ?? true,
+          ruleKind: kind,
+          ruleID: rid,
+          sourceID: sid,
+          referenceKind: rule["referenceKind"] as? String ?? "",
+          consequence: rule["consequence"] as? String ?? "",
+          requiresDecision: rule["requiresDecision"] as? Bool ?? false
+        ))
       }
     }
-
+    let groups = (report["affectedGroups"] as? [[String: Any]] ?? []).compactMap { entry -> PolicyImpactPreview.AffectedGroupItem? in
+      guard let gid = entry["groupId"] as? String else { return nil }
+      return PolicyImpactPreview.AffectedGroupItem(
+        id: gid,
+        groupName: groupNames[gid] ?? gid,
+        strategy: (entry["strategy"] as? String).flatMap(PolicyGroupStrategy.init(rawValue:)) ?? .select,
+        affectedMemberCount: (entry["affectedMemberIds"] as? [Any])?.count ?? 0,
+        remainingMemberCount: entry["remainingMemberCount"] as? Int ?? 0,
+        selectedMemberAffected: entry["selectedMemberAffected"] as? Bool ?? false,
+        wouldEmptyGroup: entry["wouldEmptyGroup"] as? Bool ?? false,
+        wouldBlockGroup: entry["wouldBlockGroup"] as? Bool ?? false,
+        consequence: entry["consequence"] as? String ?? ""
+      )
+    }
     return PolicyImpactPreview(
-      revision: rev,
-      hasImpact: hasImpact || !rules.isEmpty || !groupsByID.isEmpty,
-      requiresResolution: requiresResolution,
-      blockingError: blockingError,
+      revision: store.coordinatedRevision,
+      hasImpact: report["hasImpact"] as? Bool ?? false,
+      requiresResolution: report["requiresResolution"] as? Bool ?? false,
+      blockingError: report["blockingError"] as? String,
       affectedRules: rules,
-      affectedGroups: Array(groupsByID.values).sorted { $0.groupName.localizedStandardCompare($1.groupName) == .orderedAscending },
-      affectedAssignmentCount: assignmentKeys.count
+      affectedGroups: groups.sorted { $0.groupName.localizedStandardCompare($1.groupName) == .orderedAscending },
+      affectedAssignmentCount: (report["affectedAssignments"] as? [Any])?.count ?? 0
     )
   }
 

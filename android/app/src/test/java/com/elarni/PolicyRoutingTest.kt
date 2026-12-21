@@ -88,7 +88,7 @@ class PolicyRoutingTest {
     private fun strictPolicyDomain(op: String, req: JSONObject): JSONObject = when (op) {
         "decodeRouting" -> obj("import" to obj("profile" to JSONObject(req.getString("content"))))
         "catalogIdentity" -> obj("identity" to Catalog.canonical(req))
-        "catalogMutation" -> Native.domain(op, req)
+        "catalogMutation", "routingPolicyImpact" -> Native.domain(op, req)
         "mergeManagedRouting" -> {
             val profile = req.getJSONObject("profile")
             val lists = req.mapObject("lists")
@@ -478,39 +478,26 @@ class PolicyRoutingTest {
 
         // Deleting an in-use group throws policy_group_in_use even when referenced only by disabled profile!
         assertEquals(PolicyRouting.ERR_GROUP_IN_USE, assertThrows(AppFailure::class.java) {
-            cat.deletePolicyGroup("g1") { _, _ -> obj("policyVersion" to 1, "requiresResolution" to true, "affectedProfiles" to JSONArray(listOf(obj("profileId" to "r-off")))) }
+            cat.deletePolicyGroup("g1", domain = ::strictPolicyDomain)
         }.code)
 
         // Removing referenced server without explicit resolution throws policy_reference_missing.
         val delMut = listOf(obj("kind" to "hideServer", "server" to obj("subscriptionId" to "sub-a", "nodeId" to "n1")))
         assertEquals(PolicyRouting.ERR_REFERENCE_MISSING, assertThrows(AppFailure::class.java) {
-            cat.applyPolicyRemoval(delMut, setOf("sub-a" to "n1"), resolution = null) { _, _ ->
-                obj("policyVersion" to 1, "requiresResolution" to true, "affectedProfiles" to JSONArray(listOf(obj("profileId" to "r-on"))),
-                    "affectedGroups" to JSONArray(listOf(obj("groupId" to "g1"))))
-            }
+            cat.applyPolicyRemoval(delMut, setOf("sub-a" to "n1"), resolution = null, domain = ::strictPolicyDomain)
         }.code)
 
         // With resolution = "replace" -> atomically replaces direct rule AND group member across both routes.
         val replaced = cat.copy()
         assertTrue(replaced.applyPolicyRemoval(delMut, setOf("sub-a" to "n1"), resolution = "replace",
-            replacement = obj("subscriptionId" to "sub-a", "nodeId" to "n2")) { op, req ->
-            if (op == "routingPolicyImpact") obj("policyVersion" to 1, "requiresResolution" to true,
-                "affectedProfiles" to JSONArray(listOf(obj("profileId" to "r-on"))),
-                "affectedGroups" to JSONArray(listOf(obj("groupId" to "g1"))))
-            else strictPolicyDomain(op, req)
-        })
+            replacement = obj("subscriptionId" to "sub-a", "nodeId" to "n2"), domain = ::strictPolicyDomain))
         assertEquals("n2", replaced.route("r-on").getJSONObject("policy").objects("rules")[1].getJSONObject("target").getJSONObject("server").getString("nodeId"))
         assertEquals("n2", replaced.policyGroup("g1").objects("members")[0].getJSONObject("server").getString("nodeId"))
         PolicyRouting.validateCatalogV2(replaced)
 
         // With resolution = "block" -> direct rule becomes block, blocked group rule becomes block.
         val blocked = cat.copy()
-        assertTrue(blocked.applyPolicyRemoval(delMut, setOf("sub-a" to "n1"), resolution = "block") { op, req ->
-            if (op == "routingPolicyImpact") obj("policyVersion" to 1, "requiresResolution" to true,
-                "affectedProfiles" to JSONArray(listOf(obj("profileId" to "r-on"))),
-                "affectedGroups" to JSONArray(listOf(obj("groupId" to "g1"))))
-            else strictPolicyDomain(op, req)
-        })
+        assertTrue(blocked.applyPolicyRemoval(delMut, setOf("sub-a" to "n1"), resolution = "block", domain = ::strictPolicyDomain))
         assertEquals("block", blocked.route("r-on").getJSONObject("policy").objects("rules")[1].getJSONObject("target").getString("kind"))
         assertEquals("block", blocked.route("r-off").getJSONObject("policy").objects("rules")[1].getJSONObject("target").getString("kind"))
         PolicyRouting.validateCatalogV2(blocked)
@@ -1389,15 +1376,11 @@ class PolicyRoutingTest {
         // Delete n1 and replace with existing member n2 -> m1 adopts n2, duplicate m2 is dropped AND its binding pruned,
         // selectedMemberId migrates cleanly from dropped m2 to m1, and unrelated m4 repair binding stays intact!
         catReplace.applyPolicyRemoval(
-            mutations = listOf(obj("kind" to "deleteNode", "server" to obj("subscriptionId" to "sub-a", "nodeId" to "n1"))),
+            mutations = listOf(obj("kind" to "deleteServer", "server" to obj("subscriptionId" to "sub-a", "nodeId" to "n1"))),
             removedServers = setOf("sub-a" to "n1"),
             resolution = "replace",
             replacement = obj("subscriptionId" to "sub-a", "nodeId" to "n2"),
-            domain = { op, req ->
-                if (op == "routingPolicyImpact") obj("policyVersion" to 1, "requiresResolution" to true,
-                    "affectedGroups" to JSONArray(listOf(obj("groupId" to "g1"))), "affectedProfiles" to JSONArray())
-                else strictPolicyDomain(op, req)
-            },
+            domain = ::strictPolicyDomain,
         )
         val afterGroup = catReplace.policyGroup("g1")
         assertEquals(listOf("m1", "m3"), afterGroup.objects("members").map { it.getString("id") })

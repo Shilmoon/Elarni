@@ -706,13 +706,6 @@ class Repository(private val app: ElarniApplication) {
             return savedId
         }
 
-        /** Aggregates one or more `routingPolicyImpact` reports together (used for multi-server hide/delete confirmations). */
-        internal fun routingPolicyImpactBatch(
-            catalog: Catalog,
-            mutations: List<JSONObject>,
-            uid: (String) -> Int? = { null },
-            domain: (String, JSONObject) -> JSONObject = Native::domain,
-        ): JSONObject = PolicyRouting.routingPolicyImpactBatch(catalog, mutations, uid, domain)
         internal fun runScheduledRefreshes(sources: List<JSONObject>, isDue: (JSONObject) -> Boolean, refresh: (String) -> JSONObject?, onNotice: (AppFailure) -> Unit) {
             val chained = LinkedHashSet<String>()
             try { for (source in sources) if (isDue(source)) refresh(source.getString("id"))?.let { chained.addAll(it.strings("perAppTargetsChained")) } }
@@ -2130,7 +2123,7 @@ class Repository(private val app: ElarniApplication) {
             "routingPolicyImpact" -> {
                 val mutations = args.optJSONArray("mutations")?.objects()?.takeIf { it.isNotEmpty() }
                     ?: listOf(args.getJSONObject("mutation"))
-                return routingPolicyImpactBatch(catalog, mutations, uid = ::appUid)
+                return PolicyRouting.routingPolicyImpact(catalog, mutations, uid = ::appUid)
             }
             "exportRouting" -> return exportRoutingResult(catalog, id, args, legacyTextOnly = true)
             "exportRoutingProfile" -> return exportRoutingResult(catalog, id, args, legacyTextOnly = false)

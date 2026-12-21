@@ -603,7 +603,7 @@ final class TunnelMethodChannel {
                 let store = try self.subscriptionStore()
                 let impact = (try? store.subscriptionID(nodeID: id)).flatMap { subID in
                   try? store.policyImpact(
-                    mutation: .deleteServer(PolicyServerRef(subscriptionId: subID, nodeId: id)),
+                    mutations: [.deleteServer(PolicyServerRef(subscriptionId: subID, nodeId: id))],
                     perAppTargets: self.settingsStore.current.perAppTargets
                   )
                 }
@@ -762,7 +762,7 @@ final class TunnelMethodChannel {
               } else {
                 policyResolution = nil
               }
-              let impact = (try? store.policyImpact(mutation: .deleteGroup(id), perAppTargets: self.settingsStore.current.perAppTargets)) ?? [:]
+              let impact = (try? store.policyImpact(mutations: [.deleteGroup(id)], perAppTargets: self.settingsStore.current.perAppTargets)) ?? [:]
               do {
                 var snapshot = try store.deletePolicyGroup(
                   id: id,
@@ -1124,7 +1124,7 @@ final class TunnelMethodChannel {
                 if case RoutingStoreError.policy(let policyError) = error,
                    policyError.reason == "impactApprovalRequired" {
                   let impact = try? store.policyImpact(
-                    mutation: .removeSubscription(id),
+                    mutations: [.removeSubscription(id)],
                     perAppTargets: self.settingsStore.current.perAppTargets
                   )
                   result(FlutterError(code: policyError.code, message: policyError.reason ?? "Impact approval required.", details: impact ?? policyError.details))
@@ -3151,15 +3151,11 @@ final class TunnelMethodChannel {
     arguments: [String: Any],
     perAppTargets: [String: String]
   ) throws -> [String: Any] {
-    if let list = arguments["mutations"] as? [Any] {
-      let parsed = try list.map { try parsePolicyMutation($0) }
-      return try store.policyBatchImpact(mutations: parsed, perAppTargets: perAppTargets)
-    }
-    if let rawMutation = arguments["mutation"] {
-      return try store.policyImpact(mutation: try parsePolicyMutation(rawMutation), perAppTargets: perAppTargets)
-    }
-    if arguments["kind"] is String {
-      return try store.policyImpact(mutation: try parsePolicyMutation(arguments), perAppTargets: perAppTargets)
+    if let mutations = arguments["mutations"] ?? arguments["mutation"].map({ [$0] }) {
+      guard let mutations = mutations as? [[String: Any]] else {
+        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
+      }
+      return try store.policyImpact(rawMutations: mutations, perAppTargets: perAppTargets)
     }
     if let profileID = (arguments["id"] as? String) ?? (arguments["profileId"] as? String), !profileID.isEmpty {
       let snap = store.routing.snapshot()
@@ -3216,38 +3212,6 @@ final class TunnelMethodChannel {
       ]
     }
     throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
-  }
-
-  private static func parsePolicyMutation(_ raw: Any?) throws -> PolicyCatalogMutation {
-    guard let map = raw as? [String: Any], let kind = map["kind"] as? String else {
-      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
-    }
-    switch kind {
-    case "deleteServer":
-      guard let srv = map["server"] as? [String: Any],
-            let subID = srv["subscriptionId"] as? String, let nodeID = srv["nodeId"] as? String else {
-        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
-      }
-      return .deleteServer(PolicyServerRef(subscriptionId: subID, nodeId: nodeID))
-    case "hideServer":
-      guard let srv = map["server"] as? [String: Any],
-            let subID = srv["subscriptionId"] as? String, let nodeID = srv["nodeId"] as? String else {
-        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
-      }
-      return .hideServer(PolicyServerRef(subscriptionId: subID, nodeId: nodeID))
-    case "removeSubscription":
-      guard let id = map["subscriptionId"] as? String else {
-        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
-      }
-      return .removeSubscription(id)
-    case "deleteGroup":
-      guard let id = map["groupId"] as? String else {
-        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
-      }
-      return .deleteGroup(id)
-    default:
-      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
-    }
   }
 
   private func deleteNodesAndCleanup(ids: [String], expectedRevision: UInt64? = nil, approvedImpact: Bool = false) async throws -> [String: Any] {

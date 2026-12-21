@@ -179,7 +179,7 @@ redacted_debug!(
     s.source_assignments.len()
 );
 
-/// Proposed catalog mutation previewed by [`routing_policy_impact`].
+/// One proposed catalog mutation previewed by [`routing_policy_impact`].
 #[derive(Clone, Eq, PartialEq, Serialize)]
 #[serde(
     tag = "kind",
@@ -258,7 +258,8 @@ closed_struct! {
     pub struct PolicyImpactRequest (RawPolicyImpactRequest) {
         pub policy_version: u32,
         pub catalog: CatalogGraphSnapshot,
-        pub mutation: CatalogMutation,
+        /// Applied together: the report describes the catalog after all of them.
+        pub mutations: Vec<CatalogMutation>,
     }
 }
 redacted_debug!(
@@ -266,7 +267,7 @@ redacted_debug!(
     "PolicyImpactRequest(v{}, {:?}, {:?})",
     |s| s.policy_version,
     s.catalog,
-    s.mutation
+    s.mutations
 );
 
 string_enum! { pub enum GroupImpactConsequence { ContinuesWithRemainingMembers => "continuesWithRemainingMembers", SelectedMemberLostBlocked => "selectedMemberLostBlocked", BecomesEmptyBlocked => "becomesEmptyBlocked" } }
@@ -396,44 +397,48 @@ redacted_debug!(
     s.affected_assignments.len()
 );
 
-/// Computes the cross-source dependency impact of deleting/hiding a server, removing a
-/// subscription, or deleting a shared policy group (Plan §2.4, §3.5).
+/// Computes the cross-source dependency impact of deleting/hiding servers, removing
+/// subscriptions, and deleting shared policy groups together (Plan §2.4, §3.5).
 pub fn routing_policy_impact(
     request: &PolicyImpactRequest,
 ) -> Result<PolicyImpactReport, PolicyError> {
     validate_policy_version(request.policy_version)?;
     validate_impact_snapshot(&request.catalog)?;
-    match &request.mutation {
-        CatalogMutation::DeleteServer { server } | CatalogMutation::HideServer { server } => {
-            server.validate()?
-        }
-        CatalogMutation::RemoveSubscription { subscription_id } => {
-            validate_id(subscription_id, "subscriptionId")?
-        }
-        CatalogMutation::DeleteGroup { group_id } => {
-            validate_id(group_id, "groupId")?;
-            if !request
-                .catalog
-                .policy_groups
-                .iter()
-                .any(|g| g.id == *group_id)
-            {
-                return Err(PolicyError::ReferenceMissing("groupId"));
+    let (mut servers, mut subscriptions, mut deleted_groups) =
+        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    for mutation in &request.mutations {
+        match mutation {
+            CatalogMutation::DeleteServer { server } | CatalogMutation::HideServer { server } => {
+                server.validate()?;
+                servers.insert(server);
+            }
+            CatalogMutation::RemoveSubscription { subscription_id } => {
+                validate_id(subscription_id, "subscriptionId")?;
+                subscriptions.insert(subscription_id.as_str());
+            }
+            CatalogMutation::DeleteGroup { group_id } => {
+                validate_id(group_id, "groupId")?;
+                if !request
+                    .catalog
+                    .policy_groups
+                    .iter()
+                    .any(|g| g.id == *group_id)
+                {
+                    return Err(PolicyError::ReferenceMissing("groupId"));
+                }
+                deleted_groups.insert(group_id.as_str());
             }
         }
     }
-
-    let server_matches = |server: &ServerRef| match &request.mutation {
-        CatalogMutation::DeleteServer { server: target }
-        | CatalogMutation::HideServer { server: target } => server == target,
-        CatalogMutation::RemoveSubscription { subscription_id } => {
-            server.subscription_id == *subscription_id
-        }
-        CatalogMutation::DeleteGroup { .. } => false,
+    let server_matches = |server: &ServerRef| {
+        servers.contains(server) || subscriptions.contains(server.subscription_id.as_str())
     };
 
     let (mut affected_groups, mut group_blocks) = (Vec::new(), BTreeMap::new());
     for group in &request.catalog.policy_groups {
+        if deleted_groups.contains(group.id.as_str()) {
+            continue;
+        }
         let member_ids: Vec<String> = group
             .members
             .iter()
@@ -471,22 +476,15 @@ pub fn routing_policy_impact(
         });
     }
 
-    let removed_sub = match &request.mutation {
-        CatalogMutation::RemoveSubscription { subscription_id } => Some(subscription_id.as_str()),
-        _ => None,
-    };
-    let deleted_group = match &request.mutation {
-        CatalogMutation::DeleteGroup { group_id } => Some(group_id.as_str()),
-        _ => None,
-    };
-
     let (mut affected_profiles, mut affected_profile_ids) = (Vec::new(), BTreeSet::new());
     let mut direct_group_in_use = false;
     let mut requires_resolution = affected_groups.iter().any(|g| g.would_block_group);
 
     for profile in &request.catalog.profiles {
-        let owned_by_removed_subscription =
-            removed_sub.is_some_and(|sub| profile.subscription_id.as_deref() == Some(sub));
+        let owned_by_removed_subscription = profile
+            .subscription_id
+            .as_deref()
+            .is_some_and(|sub| subscriptions.contains(sub));
         let mut affected_rules = Vec::new();
         for (position, rule) in profile
             .policy
@@ -516,7 +514,7 @@ pub fn routing_policy_impact(
                         RuleImpactConsequence::RequiresReplacementOrBlock,
                     ))
                 }
-                PolicyTarget::Group { group_id } if deleted_group == Some(group_id.as_str()) => {
+                PolicyTarget::Group { group_id } if deleted_groups.contains(group_id.as_str()) => {
                     direct_group_in_use = true;
                     requires_resolution = true;
                     Some((
@@ -587,7 +585,7 @@ pub fn routing_policy_impact(
         .source_assignments
         .iter()
         .filter_map(|a| {
-            let reason = if removed_sub == Some(a.subscription_id.as_str()) {
+            let reason = if subscriptions.contains(a.subscription_id.as_str()) {
                 AssignmentImpactReason::SubscriptionRemoved
             } else if affected_profile_ids.contains(a.profile_id.as_str()) {
                 AssignmentImpactReason::AssignedProfileAffected
