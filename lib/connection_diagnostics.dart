@@ -9,20 +9,6 @@ const supportIssueCodes = DiagnosticsAllowlists.desktopIssueCodes;
 const _policySnapshotStates = {'active', 'inactive', 'stale', 'unknown'};
 const _policyStrategies = {'select', 'fallback', 'url-test'};
 const _policyGroupStates = {'inactive', 'checking', 'ready', 'degraded', 'blocked'};
-const _policyReasonCodes = {
-  'missing',
-  'identity_changed',
-  'identityChanged',
-  'unsupported_chain',
-  'unsupportedChain',
-  'excluded',
-  'unprepared',
-  'probe_failed',
-  'no_available_member',
-  'blocked',
-  'offline',
-  'unknown',
-};
 
 /// Allowlists a policy runtime/diagnostics summary so zero credentials, raw
 /// server URLs, labels, domains, IPs, IDs, session tokens, or internal tags
@@ -61,7 +47,7 @@ Map<String, Object?> redactedPolicyDiagnostics(Map<String, Object?> raw) {
         'state': groupState,
         'memberCount': memberCount,
         'availableCount': availableCount,
-        if (reason is String && _policyReasonCodes.contains(reason))
+        if (reason is String && DiagnosticsAllowlists.policyReasonCodes.contains(reason))
           'reasonCode': reason,
       });
     }

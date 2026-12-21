@@ -2351,6 +2351,18 @@ final class TunnelMethodChannel {
     }
   }
 
+  /// The route models and asset sets a saved plan starts from; nil for a plan this build cannot read.
+  static func routingFiles(ofPlan payload: Data) -> (routes: Set<String>, assets: Set<String>)? {
+    guard let plan = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
+          [1, 2].contains(plan["schemaVersion"] as? Int),
+          plan["routingRevision"] == nil || plan["routingRevision"] is String,
+          plan["assetRevision"] == nil || plan["assetRevision"] is String else { return nil }
+    // The plan's backups under rules of their own are compiled from their route models at each start.
+    let members = (plan["failover"] as? [String: Any])?["members"] as? [[String: Any]] ?? []
+    return (Set(([plan] + members).compactMap { $0["routingRevision"] as? String }),
+            Set([plan["assetRevision"] as? String].compactMap { $0 }))
+  }
+
   @MainActor
   func reclaimRoutingFiles() async {
     guard let store = subscriptions, !store.publicationInProgress, !store.publicationRecoveryRequired else { return }
@@ -2366,16 +2378,8 @@ final class TunnelMethodChannel {
               let payload = configuration["planPayload"] as? Data,
               let digest = configuration["planDigest"] as? Data else { return }
         guard Data(SHA256.hash(data: payload)) == digest,
-              let plan = try JSONSerialization.jsonObject(with: payload) as? [String: Any],
-              plan["schemaVersion"] as? Int == 1,
-              plan["routingRevision"] == nil || plan["routingRevision"] is String,
-              plan["assetRevision"] == nil || plan["assetRevision"] is String else { return }
-        if let name = plan["routingRevision"] as? String { routes.insert(name) }
-        if let revision = plan["assetRevision"] as? String { assets.insert(revision) }
-        // The plan's backups under rules of their own are compiled from their route models at each start.
-        for member in (plan["failover"] as? [String: Any])?["members"] as? [[String: Any]] ?? [] {
-          if let name = member["routingRevision"] as? String { routes.insert(name) }
-        }
+              let files = Self.routingFiles(ofPlan: payload) else { return }
+        (routes, assets) = files
       }
       try store.routing.reclaimUnusedFiles(routeNames: routes, assetRevisions: assets)
     } catch { /* Retain files when the live/durable references cannot be established. */ }

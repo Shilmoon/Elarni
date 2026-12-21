@@ -1321,16 +1321,16 @@ extension RoutingWords {
   /// and Rust explain/unavailable codes (`native/elarni-domain/src/routing_explain.rs`).
   static func blockedReason(_ reason: String?, groupName: String? = nil) -> String {
     switch reason {
-    case "empty_group", "empty":
+    case "empty_group":
       if let groupName, !groupName.isEmpty { return String(localized: "\(groupName) has no servers. Traffic is blocked.") }
       return String(localized: "Group has no servers. Traffic is blocked.")
-    case "no_available_members", "noAvailableServers", "allUnavailable":
+    case "no_available_members":
       if let groupName, !groupName.isEmpty { return String(localized: "\(groupName) has no available servers. Traffic is blocked.") }
       return String(localized: "No available servers. Traffic is blocked.")
     case "all_members_failed":
       if let groupName, !groupName.isEmpty { return String(localized: "All servers in \(groupName) failed health checks. Traffic is blocked.") }
       return String(localized: "All servers failed health checks. Traffic is blocked.")
-    case "member_unavailable", "selectedMemberLost", "missingSelection":
+    case "member_unavailable":
       return String(localized: "Selected server is no longer available. Traffic is blocked.")
     case "unselected":
       if let groupName, !groupName.isEmpty { return String(localized: "No server is selected in \(groupName). Traffic is blocked.") }
@@ -1368,8 +1368,6 @@ extension RoutingWords {
     case "stalled": return String(localized: "Transfer check stalled")
     case "dial": return String(localized: "Connection failed")
     case "silent": return String(localized: "No response from server")
-    case "timeout": return String(localized: "Health check timed out")
-    case "cooldown": return String(localized: "Waiting before retrying")
     case "unresolved": return String(localized: "Address could not be resolved")
     case "missing": return String(localized: "Server is missing")
     case "identityChanged": return String(localized: "Server identity changed")

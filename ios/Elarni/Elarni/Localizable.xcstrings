@@ -5333,16 +5333,6 @@
         }
       }
     },
-    "Health check timed out" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Превышено время проверки"
-          }
-        }
-      }
-    },
     "Health check timed out." : {
       "localizations" : {
         "ru" : {
@@ -12448,16 +12438,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Дождитесь окончания текущей операции или остановите подключение."
-          }
-        }
-      }
-    },
-    "Waiting before retrying" : {
-      "localizations" : {
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ожидание перед повтором"
           }
         }
       }

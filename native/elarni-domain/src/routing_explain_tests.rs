@@ -3266,7 +3266,7 @@ fn policy_explain_targets_groups_shared_member_and_runtime_snapshot() {
     assert_eq!(fb_blocked["decision"]["blocked"], true);
     assert_eq!(
         fb_blocked["decision"]["blockedReason"],
-        "noAvailableServers"
+        "no_available_members"
     );
     assert_eq!(fb_blocked["decision"]["actualChoice"]["kind"], "blocked");
     assert_eq!(fb_blocked["decision"]["possibleChoices"], json!([]));
@@ -3837,7 +3837,7 @@ fn policy_explain_runtime_snapshot_canonical_identity_and_uniqueness() {
     // (b) Duplicate canonical group (by groupId + by slot) must be rejected in BOTH orders.
     let by_id = json!({"groupId": "g-media", "generation": 1, "state": "ready", "activeMemberId": "m-media-1"});
     let by_slot =
-        json!({"slot": 0, "generation": 2, "state": "blocked", "reason": "noAvailableServers"});
+        json!({"slot": 0, "generation": 2, "state": "blocked", "reason": "no_available_members"});
     for groups in [vec![by_id.clone(), by_slot.clone()], vec![by_slot, by_id]] {
         let (status, resp) = handle.call(
             "routingCheck",

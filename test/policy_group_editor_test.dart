@@ -353,7 +353,7 @@ void main() {
             ),
           ],
           selectedMemberId: 'm-alpha',
-          blockedReason: 'noAvailableServers',
+          blockedReason: 'missing',
         );
 
         await tester.pumpWidget(
@@ -1091,6 +1091,39 @@ void main() {
         expect(picked?.ref.nodeId, 'n-ok');
       },
     );
+
+    testWidgets('a list snapshot alone asks for no loss consent', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        _app(
+          child: Builder(
+            builder: (context) => ElevatedButton(
+              onPressed: () => showRoutingExportConsentDialog(
+                context,
+                profileName: 'Lists',
+                loss: const {
+                  'hasLoss': true,
+                  'snapshottedManagedSources': 1,
+                  'requiresLossConsent': false,
+                  'requiresManagedSnapshotConsent': true,
+                },
+              ),
+              child: const Text('Consent'),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Consent'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('policy-export-accept-loss')), findsNothing);
+      await tester.tap(find.byKey(const Key('policy-export-accept-snapshot')));
+      await tester.pump();
+      final confirm = tester.widget<FilledButton>(
+        find.byKey(const Key('policy-export-confirm')),
+      );
+      expect(confirm.onPressed, isNotNull);
+    });
 
     testWidgets(
       'export consent displays managed rule downgrade as a subset without double-counting (EN and RU)',

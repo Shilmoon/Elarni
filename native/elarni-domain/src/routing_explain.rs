@@ -5020,7 +5020,7 @@ impl PreparedPolicyExplain {
                             rt.raw
                                 .reason
                                 .clone()
-                                .or_else(|| Some("noAvailableServers".to_owned())),
+                                .or_else(|| Some("no_available_members".to_owned())),
                             Some(rt.raw.generation),
                         )
                     }
@@ -5028,17 +5028,16 @@ impl PreparedPolicyExplain {
                 ExplainGroupState::Blocked
                 | ExplainGroupState::Checking
                 | ExplainGroupState::Inactive => {
-                    let default_reason = match rt.raw.state {
-                        ExplainGroupState::Checking => "checking",
-                        ExplainGroupState::Inactive => "inactive",
-                        _ => group
+                    // The core's own words (xray/policy.go): one set of names for the apps.
+                    let default_reason = (rt.raw.state == ExplainGroupState::Blocked).then(|| {
+                        group
                             .and_then(|g| g.blocked_reason.map(unavailable_reason_str))
                             .unwrap_or(if member_count == 0 {
-                                "groupEmpty"
+                                "empty_group"
                             } else {
-                                "noAvailableServers"
-                            }),
-                    };
+                                "no_available_members"
+                            })
+                    });
                     (
                         rt.raw.state,
                         None,
@@ -5046,7 +5045,7 @@ impl PreparedPolicyExplain {
                         rt.raw
                             .reason
                             .clone()
-                            .or_else(|| Some(default_reason.to_owned())),
+                            .or_else(|| default_reason.map(str::to_owned)),
                         Some(rt.raw.generation),
                     )
                 }
@@ -5057,7 +5056,7 @@ impl PreparedPolicyExplain {
             {
                 let reason = group.blocked_reason.map(unavailable_reason_str).unwrap_or(
                     if group.members.is_empty() {
-                        "groupEmpty"
+                        "empty_group"
                     } else {
                         "missing"
                     },

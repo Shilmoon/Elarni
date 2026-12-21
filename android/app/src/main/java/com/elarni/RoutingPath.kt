@@ -719,13 +719,13 @@ object RoutingExplain {
         route.mapObject("profile").objects("ManagedSources").forEach { src ->
             val sid = src.string("id")
             if (sid.isEmpty()) return@forEach
-            val rev = revs.string(sid).filterNot(Char::isISOControl).trim().takeIf { it.isNotEmpty() && it.toByteArray(Charsets.UTF_8).size <= 128 }
+            val rev = revs.mapObject(sid).string("digest")
             val entry = if (lists.has(sid) && !lists.isNull(sid)) {
                 obj("state" to "ready", "domains" to (lists.optJSONArray(sid) ?: JSONArray()))
             } else {
                 obj("state" to "missing")
             }
-            if (rev != null) entry.put("revision", rev)
+            if (rev.isNotEmpty()) entry.put("revision", rev)
             out.put(sid, entry)
         }
         return out
@@ -2289,13 +2289,14 @@ object ConnectionHistoryResolver {
  * NEVER includes server/group labels, node/group/subscription/profile IDs, endpoints, domains, IPs, URLs, credentials, or historical labels.
  */
 object PolicyDiagnosticsSummary {
-    private val allowedReasonCodes = setOf(
+    /** `policyReasonCodes` of design/diagnostics_allowlists.json. */
+    internal val reasonCodes = setOf(
+        "higher_priority_unavailable", "empty_group", "member_unavailable", "no_available_members", "all_members_failed", "unselected",
         "missing", "identityChanged", "unsupportedChain", "excluded", "unresolved",
-        "not_prepared", "unprepared", "no_members", "no_selected_member", "blocked",
-        "unavailable", "stalled", "probe_failed", "probe_timeout", "probe_stalled",
-        "probe_cancelled", "probe_busy", "probe_rate_limited", "probe_budget_exhausted",
-        "probe_queue_timeout", "probe_network_changed", "checking", "probing",
-        "using_previous_config", "unknown", "connection_failed", "socket_protection_denied",
+        "unavailable", "unprepared", "probe", "stalled", "dial", "silent",
+    )
+    private val errorCodes = setOf(
+        "connection_failed", "socket_protection_denied",
         PolicyRouting.ERR_POLICY_INVALID, PolicyRouting.ERR_REFERENCE_MISSING,
         PolicyRouting.ERR_IDENTITY_CHANGED, PolicyRouting.ERR_TARGET_CHAINED,
         PolicyRouting.ERR_TARGET_AMBIGUOUS, PolicyRouting.ERR_GROUP_CYCLE,
@@ -2326,10 +2327,10 @@ object PolicyDiagnosticsSummary {
         val reasons = LinkedHashSet<String>()
         liveSnapshot?.groups?.forEach { g ->
             groupStates[g.state] = (groupStates[g.state] ?: 0) + 1
-            g.reason?.takeIf { it in allowedReasonCodes }?.let(reasons::add)
-            g.members.forEach { m -> m.reason?.takeIf { it in allowedReasonCodes }?.let(reasons::add) }
+            g.reason?.takeIf { it in reasonCodes }?.let(reasons::add)
+            g.members.forEach { m -> m.reason?.takeIf { it in reasonCodes }?.let(reasons::add) }
         }
-        liveSnapshot?.errorCode?.takeIf { it in allowedReasonCodes }?.let(reasons::add)
+        liveSnapshot?.errorCode?.takeIf { it in errorCodes }?.let(reasons::add)
         val health = PolicyRouting.summarizePolicyHealth(catalog)
         val liveState = when {
             liveSnapshot == null -> "inactive"

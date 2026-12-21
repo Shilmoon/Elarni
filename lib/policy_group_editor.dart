@@ -1245,9 +1245,8 @@ class _RoutingExportConsentDialogState
 
   int _count(String key) => widget.loss[key] is int ? widget.loss[key]! as int : 0;
 
-  bool get _needsLossConsent =>
-      widget.loss['requiresLossConsent'] == true ||
-      widget.loss['hasLoss'] == true;
+  // hasLoss also says that only the list snapshot needs consent.
+  bool get _needsLossConsent => widget.loss['requiresLossConsent'] == true;
 
   bool get _needsSnapshotConsent =>
       widget.loss['requiresManagedSnapshotConsent'] == true;

@@ -765,9 +765,9 @@ struct PreparationReadiness: Codable, Equatable, Sendable {
 }
 
 struct PreparedXray: Sendable {
-  let config: String
-  let addresses: [String]
-  let memoryLimitBytes: Int
+  var config: String
+  var addresses: [String]
+  var memoryLimitBytes: Int
   /// Digest of everything that produced `config`; equal digests mean an equal configuration.
   var source: Data? = nil
   /// What the core that runs `config` changes servers by; nil when it has one server.

@@ -431,7 +431,7 @@ void main() {
               'name': sentinels[4],
               'strategy': 'select',
               'state': 'degraded',
-              'reason': 'probe_failed',
+              'reason': 'higher_priority_unavailable',
               'outboundTag': sentinels[8],
               'domain': sentinels[6],
               'url': sentinels[2],
@@ -467,7 +467,7 @@ void main() {
         'state': 'degraded',
         'memberCount': 2,
         'availableCount': 1,
-        'reasonCode': 'probe_failed',
+        'reasonCode': 'higher_priority_unavailable',
       });
       // Arbitrary non-allowlisted reason codes are stripped (recording/normal parity).
       final arbitraryReason = redactedPolicyDiagnostics({

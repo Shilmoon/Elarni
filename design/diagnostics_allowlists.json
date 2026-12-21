@@ -29,6 +29,12 @@
     "policy_group_in_use", "policy_budget_exceeded", "policy_assets_missing",
     "policy_dns_conflict", "routing_export_not_representable"
   ],
+  "policyReasonCodes": [
+    "higher_priority_unavailable", "empty_group", "member_unavailable", "no_available_members",
+    "all_members_failed", "unselected",
+    "missing", "identityChanged", "unsupportedChain", "excluded", "unresolved",
+    "unavailable", "unprepared", "probe", "stalled", "dial", "silent"
+  ],
   "providerNumericFields": [
     "generation", "uptimeSeconds", "uplinkBytes", "downlinkBytes", "txBytes",
     "rxBytes", "tcpConnections", "udpConnections", "memoryBytes"

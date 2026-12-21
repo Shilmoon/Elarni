@@ -2347,32 +2347,22 @@ final class DesktopCatalog {
 
   /// Secret-free `ExplainServerMeta` list for Rust policy validation/overview.
   List<CatalogMap> explainServerMetadata() => [
-    for (final source in sources) ...[
-      for (final item in catalogList(source['nodes']))
-        {
-          'server': {
-            'subscriptionId': source['id']! as String,
-            'nodeId': item['id']! as String,
+    for (final source in sources)
+      for (final hidden in [false, true])
+        for (final item in catalogList(
+          source[hidden ? 'hiddenNodes' : 'nodes'] ?? const [],
+        ))
+          {
+            'server': {
+              'subscriptionId': source['id']! as String,
+              'nodeId': item['id']! as String,
+            },
+            'label': (item['manualName'] ?? item['name'] ?? '') as String,
+            if (source['name'] is String) 'sourceLabel': source['name'],
+            'hidden': hidden,
+            'eligibility': nodeEligibility(item),
+            'carriesUdp': _nodeDisplay(item)['protocol'] != 'HTTP',
           },
-          'label': (item['manualName'] ?? item['name'] ?? '') as String,
-          if (source['name'] is String) 'sourceLabel': source['name'],
-          'hidden': false,
-          'eligibility': nodeEligibility(item),
-          'carriesUdp': true,
-        },
-      for (final item in catalogList(source['hiddenNodes'] ?? const []))
-        {
-          'server': {
-            'subscriptionId': source['id']! as String,
-            'nodeId': item['id']! as String,
-          },
-          'label': (item['manualName'] ?? item['name'] ?? '') as String,
-          if (source['name'] is String) 'sourceLabel': source['name'],
-          'hidden': true,
-          'eligibility': nodeEligibility(item),
-          'carriesUdp': true,
-        },
-    ],
   ];
 
   /// Secret-free `ReconcileCatalogNode` list for Rust `reconcileRoutingPolicy`.

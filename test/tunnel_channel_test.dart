@@ -1016,7 +1016,7 @@ void main() {
           'generation': 2,
           'strategy': 'url-test',
           'state': 'blocked',
-          'reason': 'no_available_member',
+          'reason': 'no_available_members',
           'members': [
             {'id': 'm3', 'slot': 0, 'state': 'unavailable', 'reason': 'probe_failed'},
           ],

@@ -565,6 +565,15 @@ struct NativeControlChecks {
       }
     }
     print("PASS unreadable catalog does not prevent Stop or profile repair")
+    // Files a saved plan starts from are kept for ordinary and policy plans alike; an unknown plan keeps everything.
+    for version in 1...3 {
+      let plan = try JSONSerialization.data(withJSONObject: ["schemaVersion": version, "routingRevision": "own", "assetRevision": "geo",
+        "failover": ["members": [["routingRevision": "backup"], [:]]]])
+      let files = TunnelMethodChannel.routingFiles(ofPlan: plan)
+      guard version == 3 ? files == nil : files?.routes == ["own", "backup"] && files?.assets == ["geo"] else {
+        throw Failure(message: "routing files of a version \(version) plan: \(String(describing: files))")
+      }
+    }
     guard !TunnelMethodChannel.automationMutationMethods.contains("checkUpdate") else {
       throw Failure(message: "checkUpdate must not be an automation mutation")
     }

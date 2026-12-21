@@ -23,6 +23,11 @@ enum DiagnosticsAllowlists {
     "policy_session_changed", "policy_revision_conflict", "policy_member_unavailable",
     "policy_strategy_unsupported", "policy_runtime_unsupported", "policy_invalid",
   ]
+  static let policyReasonCodes: Set<String> = [
+    "higher_priority_unavailable", "empty_group", "member_unavailable", "no_available_members",
+    "all_members_failed", "unselected", "missing", "identityChanged", "unsupportedChain",
+    "excluded", "unresolved", "unavailable", "unprepared", "probe", "stalled", "dial", "silent",
+  ]
   static let providerNumericFields: [String] = [
     "generation", "uptimeSeconds", "uplinkBytes", "downlinkBytes", "txBytes", "rxBytes",
     "tcpConnections", "udpConnections", "memoryBytes",

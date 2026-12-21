@@ -3160,16 +3160,12 @@ final class SubscriptionStore {
           parsedNodeBytes[PolicyServerRef(subscriptionId: subID, nodeId: nodeID)] = UInt64(node.outbound.count)
           let chained = node.format == "telegram" ? false :
             ((try? JSONSerialization.jsonObject(with: node.outbound) as? [String: Any]).map(Self.outboundDialsThrough) ?? false)
-          let eligibility: String
-          if node.format == "telegram" { eligibility = "telegram" }
-          else if chained { eligibility = "chained" }
-          else { eligibility = "eligible" }
           backupServersPayload.append([
             "server": ["subscriptionId": subID, "nodeId": nodeID],
             "label": (raw["name"] as? String) ?? node.name,
             "sourceLabel": sourceLabel,
             "hidden": isHidden,
-            "eligibility": eligibility,
+            "eligibility": Self.nodeEligibility(format: node.format, chained: chained),
             "carriesUdp": node.protocolName.uppercased() != "HTTP",
           ])
         }
@@ -4525,8 +4521,8 @@ final class SubscriptionStore {
     return (digest.identity, digest.stable, chained)
   }
 
-  private func nodeEligibility(_ node: SubscriptionNode, chained: Bool) -> String {
-    if node.format == "telegram" { return "ineligible" }
+  private static func nodeEligibility(format: String?, chained: Bool) -> String {
+    if format == "telegram" { return "ineligible" }
     return chained ? "chained" : "eligible"
   }
 
@@ -4537,7 +4533,7 @@ final class SubscriptionStore {
       let hiddenIDs = Set((record.hiddenNodes ?? []).map(\.id))
       for node in record.allNodes {
         let meta = try resolveNodeMetadata(node)
-        let eligibility = meta.map { nodeEligibility(node, chained: $0.chained) } ?? "ineligible"
+        let eligibility = meta.map { Self.nodeEligibility(format: node.format, chained: $0.chained) } ?? "ineligible"
         servers.append([
           "server": ["subscriptionId": record.id, "nodeId": node.id],
           "label": node.displayName,
@@ -4566,7 +4562,7 @@ final class SubscriptionStore {
         var row: [String: Any] = [
           "server": ["subscriptionId": record.id, "nodeId": node.id],
           "hidden": hiddenIDs.contains(node.id),
-          "eligibility": nodeEligibility(node, chained: meta.chained),
+          "eligibility": Self.nodeEligibility(format: node.format, chained: meta.chained),
           "identityDigest": meta.identity,
           "stableIdentityDigest": meta.stable,
           "label": node.displayName,
@@ -5646,7 +5642,7 @@ final class SubscriptionStore {
           guard let record = catalog.subscriptions.first(where: { $0.id == ref.subscriptionId }),
                 let node = record.nodes.first(where: { $0.id == ref.nodeId }),
                 let meta = try resolveNodeMetadata(node),
-                nodeEligibility(node, chained: meta.chained) == "eligible" else {
+                Self.nodeEligibility(format: node.format, chained: meta.chained) == "eligible" else {
             throw RoutingStoreError.policy(PolicyDomainError(code: "policy_member_unavailable"))
           }
           replacementTarget = .server(ref)

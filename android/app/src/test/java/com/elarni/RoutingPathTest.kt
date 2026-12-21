@@ -431,7 +431,7 @@ class RoutingPathTest {
                 obj("id" to "route-1", "name" to "Everyday", "enabled" to true, "edited" to true,
                     "profile" to profile, "original" to profile.copy(),
                     "lists" to obj("list-1" to JSONArray(listOf("domain:stream.example"))),
-                    "listRevisions" to obj("list-1" to "ml-rev-3"),
+                    "listRevisions" to obj("list-1" to obj("digest" to "ml-rev-3", "count" to 1)),
                     "assetRevision" to "assets-42",
                     "routeModel" to obj("rules" to JSONArray()),
                     "policy" to policy),
@@ -536,6 +536,7 @@ class RoutingPathTest {
         assertEquals("trustedRepair", ovReq.getString("validationMode"))
         assertEquals("42", ovReq.getString("draftRevision"))
         assertEquals("assets-42", ovReq.getString("assetRevision"))
+        assertEquals("ml-rev-3", ovReq.getJSONObject("managedLists").getJSONObject("list-1").getString("revision"))
         assertTrue(ovReq.has("policy")); assertTrue(ovReq.has("catalog")); assertTrue(ovReq.has("managedLists")); assertTrue(ovReq.has("runtimeSnapshot"))
         val serialized = ovReq.toString()
         // Never leak server credentials, raw Xray configs, endpoints, or hidden subscription URLs to explanation calls.
@@ -662,7 +663,7 @@ class RoutingPathTest {
             "session" to "sess-9", "revision" to 42L, "policySequence" to 14L,
             "groups" to JSONArray(listOf(obj(
                 "slot" to 0, "groupId" to "grp-media-88", "generation" to 7L, "strategy" to "select",
-                "state" to "degraded", "active" to 1, "activeMemberId" to "mem-nl-2", "reason" to "probe_failed",
+                "state" to "degraded", "active" to 1, "activeMemberId" to "mem-nl-2", "reason" to "higher_priority_unavailable",
                 "members" to JSONArray(listOf(
                     obj("slot" to 0, "memberId" to "mem-us-1", "state" to "unavailable", "reason" to "unresolved"),
                     obj("slot" to 1, "memberId" to "mem-nl-2", "state" to "active", "latencyMs" to 41L, "sampleAgeMs" to 8000L),
@@ -926,6 +927,9 @@ class RoutingPathTest {
         assertEquals(1, policySummary.getJSONObject("groupStrategies").getInt("select"))
         assertEquals(1, policySummary.getJSONObject("groupStates").getInt("degraded"))
         assertEquals(listOf("unresolved"), policySummary.strings("reasonCodes"))
+
+        // One list of reasons for the core, the other apps and this one.
+        assertEquals(JSONObject(repoFile("design/diagnostics_allowlists.json").readText()).strings("policyReasonCodes").toSet(), PolicyDiagnosticsSummary.reasonCodes)
 
         // Redaction guard catches leaks if a naive string includes any private label/ID/endpoint/URL
         assertTrue(PolicyRedactionGuard.leakedSentinels("exported SENTINEL_OFFICE_DE", cat).contains("SENTINEL_OFFICE_DE"))

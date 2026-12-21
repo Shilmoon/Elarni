@@ -421,7 +421,7 @@ final class RoutingExplainTests: XCTestCase {
     XCTAssertTrue(autoCheck.uncertain)
     XCTAssertTrue(autoCheck.uncertaintyReasons.contains("missingManagedList"))
     XCTAssertEqual(autoCheck.decision?.blocked, true)
-    XCTAssertEqual(autoCheck.decision?.blockedReason, "noAvailableServers")
+    XCTAssertEqual(autoCheck.decision?.blockedReason, "no_available_members")
     XCTAssertEqual(autoCheck.dns?.path, "blocked")
 
     // Protected domain suppresses SystemDomains and flags F6 TCP-only / UDP-DNS conflict.
@@ -586,6 +586,13 @@ final class RoutingExplainTests: XCTestCase {
       XCTAssertTrue(text.localizedCaseInsensitiveContains(needle), "\(code) -> \(text)")
     }
 
+    // Every shared code has its own words, as a group's reason or as a member's.
+    let genericMember = RoutingWords.memberReason("unknown_code_xyz")
+    for code in DiagnosticsAllowlists.policyReasonCodes where code != "unavailable" {
+      XCTAssertTrue(RoutingWords.blockedReason(code, groupName: "Media") != genericBlocked || RoutingWords.memberReason(code) != genericMember,
+        "\(code) has no text")
+    }
+
     // `higher_priority_unavailable` is a non-blocked degraded fallback state.
     let degraded = RoutingWords.degradedReason("higher_priority_unavailable")
     XCTAssertTrue(degraded.localizedCaseInsensitiveContains("fallback"), degraded)
@@ -600,8 +607,6 @@ final class RoutingExplainTests: XCTestCase {
       ("stalled", "stalled"),
       ("dial", "Connection failed"),
       ("silent", "No response"),
-      ("timeout", "timed out"),
-      ("cooldown", "retrying"),
       ("unresolved", "resolved"),
     ] {
       let text = RoutingWords.memberReason(code)

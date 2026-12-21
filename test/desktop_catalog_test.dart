@@ -77,6 +77,31 @@ void main() {
     expect(kept.data['inboundCredentials'], isNull);
   });
 
+  test('routing explanations know which servers carry no UDP', () {
+    final catalog = feedCatalog((_) => throw StateError('import'));
+    CatalogMap server(String id, String protocol) => {
+      'id': id,
+      'name': id,
+      'config': {
+        'outbounds': [
+          {'protocol': protocol, 'settings': <String, Object?>{}},
+        ],
+      },
+    };
+    catalog.putSource({
+      ...catalog.sources.single,
+      'nodes': [server('a', 'vless'), server('b', 'http')],
+      'hiddenNodes': [server('c', 'http')],
+    });
+    expect(
+      [
+        for (final item in catalog.explainServerMetadata())
+          (item['label'], item['hidden'], item['carriesUdp']),
+      ],
+      [('a', false, true), ('b', false, false), ('c', true, false)],
+    );
+  });
+
   test('geofiles prepared before originals were named get their path', () {
     const revision =
         '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';

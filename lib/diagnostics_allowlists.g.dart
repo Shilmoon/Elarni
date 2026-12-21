@@ -32,6 +32,11 @@ abstract final class DiagnosticsAllowlists {
     'policy_dns_conflict', 'routing_export_not_representable',
   };
   static const desktopIssueCodes = <String>{...commonIssueCodes, ...desktopExtraIssueCodes};
+  static const policyReasonCodes = <String>{
+    'higher_priority_unavailable', 'empty_group', 'member_unavailable', 'no_available_members',
+    'all_members_failed', 'unselected', 'missing', 'identityChanged', 'unsupportedChain',
+    'excluded', 'unresolved', 'unavailable', 'unprepared', 'probe', 'stalled', 'dial', 'silent',
+  };
   static const providerNumericFields = <String>[
     'generation', 'uptimeSeconds', 'uplinkBytes', 'downlinkBytes', 'txBytes', 'rxBytes',
     'tcpConnections', 'udpConnections', 'memoryBytes',

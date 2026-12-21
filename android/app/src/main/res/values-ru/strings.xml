@@ -1478,6 +1478,9 @@
     <string name="policy_reason_not_prepared">Сервер не подготовлен для текущей сессии</string>
     <string name="policy_reason_stalled">Проверка передачи данных зависла</string>
     <string name="policy_reason_probe_failed">Проверка доступности не пройдена</string>
+    <string name="policy_reason_all_failed">Все серверы не прошли проверку</string>
+    <string name="policy_reason_higher_priority">Приоритетный сервер недоступен; используется резервный сервер</string>
+    <string name="policy_reason_silent">Нет ответа от сервера</string>
     <string name="policy_age_seconds">%1$d с назад</string>
     <string name="policy_age_minutes">%1$d мин назад</string>
     <string name="policy_age_hours">%1$d ч назад</string>

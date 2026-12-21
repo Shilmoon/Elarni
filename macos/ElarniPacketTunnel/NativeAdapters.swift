@@ -1458,22 +1458,10 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
       }
       return Data(digest.finalize())
     }
-    if let source, let current = lock.withLock({ started }), current.source == source {
-      return PreparedXray(
-        config: current.config,
-        addresses: addresses.sorted(),
-        memoryLimitBytes: plan.runtimeSettings.memoryLimitBytes,
-        source: source,
-        failover: current.failover,
-        perAppTargetUnresolved: current.perAppTargetUnresolved,
-        addressesByTag: current.addressesByTag,
-        standbyTags: current.standbyTags,
-        policyManifest: current.policyManifest,
-        preparationDigest: current.preparationDigest,
-        readiness: current.readiness,
-        pathOutcomes: current.pathOutcomes,
-        retryableOptionalPaths: current.retryableOptionalPaths
-      )
+    if let source, var current = lock.withLock({ started }), current.source == source {
+      current.addresses = addresses.sorted()
+      current.memoryLimitBytes = plan.runtimeSettings.memoryLimitBytes
+      return current
     }
     // The same inputs resolved to other addresses: compile again, as a first start does.
     let base: CompiledEndpoint
@@ -1824,21 +1812,9 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
     }
     let snapshot = try ProviderPolicySnapshot.parseStrict(object)
     lock.withLock {
-      if let current = started {
-        started = PreparedXray(
-          config: configJSON,
-          addresses: current.addresses,
-          memoryLimitBytes: current.memoryLimitBytes,
-          source: nil,
-          failover: current.failover,
-          perAppTargetUnresolved: current.perAppTargetUnresolved,
-          policyManifest: policyManifest,
-          preparationDigest: current.preparationDigest,
-          readiness: current.readiness,
-          pathOutcomes: current.pathOutcomes,
-          retryableOptionalPaths: current.retryableOptionalPaths
-        )
-      }
+      started?.config = configJSON
+      started?.source = nil
+      started?.policyManifest = policyManifest
     }
     return snapshot
   }

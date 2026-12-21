@@ -5408,11 +5408,6 @@ final class IOSAppModel {
     ]
     let allowedStrategies: Set<String> = ["select", "fallback", "url-test"]
     let allowedStates: Set<String> = ["inactive", "checking", "ready", "degraded", "blocked"]
-    let allowedReasons: Set<String> = [
-      "noAvailableServers", "empty", "allUnavailable", "missingSelection", "selectedMemberLost",
-      "missing", "identityChanged", "unsupportedChain", "excluded", "unresolved", "unprepared",
-      "timeout", "stalled", "cooldown",
-    ]
     let groupSummaries: [[String: Any]] = (livePolicySnapshot?.groups ?? []).map { group in
       var row: [String: Any] = [
         "strategy": allowedStrategies.contains(group.strategy) ? group.strategy : "unknown",
@@ -5420,7 +5415,7 @@ final class IOSAppModel {
         "memberCount": group.members.count,
         "availableMemberCount": group.members.filter { $0.state == "active" || $0.state == "available" }.count,
       ]
-      if let reason = group.reason, allowedReasons.contains(reason) { row["reason"] = reason }
+      if let reason = group.reason, DiagnosticsAllowlists.policyReasonCodes.contains(reason) { row["reason"] = reason }
       return row
     }
     var summary: [String: Any] = [

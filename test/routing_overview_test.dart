@@ -2502,7 +2502,7 @@ void main() {
           'state': autoState,
           if (autoState == 'ready') 'active': 0,
           if (autoState == 'ready') 'activeMemberId': 'm3',
-          if (autoState == 'blocked') 'reason': 'no_available_member',
+          if (autoState == 'blocked') 'reason': 'no_available_members',
           'members': [
             {
               'id': 'm3',

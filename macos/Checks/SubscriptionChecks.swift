@@ -4448,6 +4448,8 @@ struct SubscriptionChecks {
         ]),
         expectedRevision: budgetSrc.coordinatedRevision
       )
+      // A Telegram proxy beside an active policy is a server no rule may use, not a broken backup.
+      _ = try await budgetSrc.registerProfiles("tg://proxy?server=192.0.2.2&port=443&secret=000102030405060708090a0b0c0d0e0f")
       let fiveBackup = try budgetSrc.backupCatalogV2()
       // Restoring a 5-member active group onto an iOS-class device (cap 4) fails closed with policy_budget_exceeded!
       let iosTargetDir = dir.appendingPathComponent("budget-ios-target")

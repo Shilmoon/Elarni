@@ -350,7 +350,6 @@ object PolicyEditingSupport {
     data class SafeExportPreview(
         val status: String,
         val representable: Boolean,
-        val hasLoss: Boolean,
         val requiresLossConsent: Boolean,
         val requiresManagedSnapshotConsent: Boolean,
         val downgradedServerRules: Int,
@@ -400,7 +399,6 @@ object PolicyEditingSupport {
         return SafeExportPreview(
             status = reply.string("status"),
             representable = reply.optBoolean("representable", false),
-            hasLoss = loss.optBoolean("hasLoss", false),
             requiresLossConsent = loss.optBoolean("requiresLossConsent", false),
             requiresManagedSnapshotConsent = loss.optBoolean("requiresManagedSnapshotConsent", false),
             downgradedServerRules = loss.optInt("downgradedServerRules"),
@@ -1469,7 +1467,7 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
             loadError = errorMessage((err as? AppFailure)?.code ?: PolicyRouting.ERR_EXPORT_NOT_REPRESENTABLE)
         }.onSuccess { json ->
             val parsed = PolicyEditingSupport.parseExportPreview(json)
-            if (parsed.representable && !parsed.hasLoss && !parsed.requiresLossConsent && !parsed.requiresManagedSnapshotConsent) {
+            if (parsed.representable && !parsed.requiresLossConsent && !parsed.requiresManagedSnapshotConsent) {
                 runExport(acceptLoss = false, acceptSnapshot = false)
             } else {
                 preview = parsed
@@ -1491,7 +1489,7 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
                         Text(policyExportRefusalText(p.refusalReason), color = Palette.danger.current)
                     }
                     else -> {
-                        if (p.hasLoss || p.requiresLossConsent) {
+                        if (p.requiresLossConsent) {
                             Text(tr(R.string.policy_safe_export_downgrade_intro))
                         }
                         if (p.totalDowngradedRules > 0) {
@@ -1514,7 +1512,7 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
                                 Text(tr(R.string.policy_safe_export_allow_snapshot), style = MaterialTheme.typography.bodyMedium)
                             }
                         }
-                        if (p.hasLoss || p.requiresLossConsent) {
+                        if (p.requiresLossConsent) {
                             Row(
                                 Modifier.fillMaxWidth().testTag("policy-safe-export-accept-row")
                                     .toggleable(acceptedLoss, role = Role.Checkbox) { acceptedLoss = it }.padding(vertical = 4.dp),
@@ -1530,9 +1528,8 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
         },
         confirmButton = {
             if (p != null && p.representable && loadError == null) {
-                val needsLoss = p.hasLoss || p.requiresLossConsent
-                val ready = (!needsLoss || acceptedLoss) && (!p.requiresManagedSnapshotConsent || allowSnapshot) && !busy && !exporting
-                TextButton({ runExport(acceptLoss = needsLoss && acceptedLoss, acceptSnapshot = p.requiresManagedSnapshotConsent && allowSnapshot) }, Modifier.testTag("policy-safe-export-confirm"), enabled = ready) {
+                val ready = (!p.requiresLossConsent || acceptedLoss) && (!p.requiresManagedSnapshotConsent || allowSnapshot) && !busy && !exporting
+                TextButton({ runExport(acceptLoss = p.requiresLossConsent && acceptedLoss, acceptSnapshot = p.requiresManagedSnapshotConsent && allowSnapshot) }, Modifier.testTag("policy-safe-export-confirm"), enabled = ready) {
                     Text(tr(R.string.policy_safe_export_continue))
                 }
             }

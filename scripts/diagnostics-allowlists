@@ -20,7 +20,7 @@ HEADER = (
 INT_KEYS = ('schemaVersion', 'maxRecentIssues')
 LIST_KEYS = (
     'states', 'recoveryPolicies', 'commonRecoveryStatuses', 'appleExtraRecoveryStatuses',
-    'commonIssueCodes', 'desktopExtraIssueCodes', 'providerNumericFields', 'providerBoolFields',
+    'commonIssueCodes', 'desktopExtraIssueCodes', 'policyReasonCodes', 'providerNumericFields', 'providerBoolFields',
     'appleExtraProviderFields', 'commonProviderCounterFields', 'appleExtraProviderCounterFields',
 )
 DISJOINT_GROUPS = (
@@ -88,6 +88,7 @@ def dart(manifest):
         *_dart_field('commonIssueCodes', manifest['commonIssueCodes'], as_set=True),
         *_dart_field('desktopExtraIssueCodes', manifest['desktopExtraIssueCodes'], as_set=True),
         '  static const desktopIssueCodes = <String>{...commonIssueCodes, ...desktopExtraIssueCodes};',
+        *_dart_field('policyReasonCodes', manifest['policyReasonCodes'], as_set=True),
         *_dart_field('providerNumericFields', manifest['providerNumericFields'], as_set=False),
         *_dart_field('providerBoolFields', manifest['providerBoolFields'], as_set=False),
         *_dart_field('commonProviderCounterFields', manifest['commonProviderCounterFields'], as_set=False),
@@ -112,6 +113,7 @@ def swift(manifest):
         *_swift_field('appleExtraRecoveryStatuses', manifest['appleExtraRecoveryStatuses'], as_set=True),
         '  static let appleRecoveryStatuses: Set<String> = commonRecoveryStatuses.union(appleExtraRecoveryStatuses)',
         *_swift_field('commonIssueCodes', manifest['commonIssueCodes'], as_set=True),
+        *_swift_field('policyReasonCodes', manifest['policyReasonCodes'], as_set=True),
         *_swift_field('providerNumericFields', manifest['providerNumericFields'], as_set=False),
         *_swift_field('providerBoolFields', manifest['providerBoolFields'], as_set=False),
         *_swift_field('appleExtraProviderFields', manifest['appleExtraProviderFields'], as_set=False),

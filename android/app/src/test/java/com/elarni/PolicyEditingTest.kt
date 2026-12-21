@@ -302,7 +302,7 @@ class PolicyEditingTest {
             "loss" to obj("hasLoss" to true, "downgradedServerRules" to 2, "downgradedGroupRules" to 1,
                 "downgradedUnavailableRules" to 1, "downgradedManagedRules" to 2, "requiresLossConsent" to true, "requiresManagedSnapshotConsent" to true),
         ))
-        assertTrue(lossPreview.representable && lossPreview.hasLoss && lossPreview.requiresLossConsent && lossPreview.requiresManagedSnapshotConsent)
+        assertTrue(lossPreview.representable && lossPreview.requiresLossConsent && lossPreview.requiresManagedSnapshotConsent)
         assertEquals(4, lossPreview.totalDowngradedRules)
 
         val singleManagedPreview = PolicyEditingSupport.parseExportPreview(obj(
@@ -311,6 +311,13 @@ class PolicyEditingTest {
                 "downgradedUnavailableRules" to 0, "downgradedManagedRules" to 1, "requiresLossConsent" to true, "requiresManagedSnapshotConsent" to false),
         ))
         assertEquals(1, singleManagedPreview.totalDowngradedRules)
+
+        // A list snapshot alone asks only for the snapshot, not for accepting a loss.
+        val snapshotOnly = PolicyEditingSupport.parseExportPreview(obj(
+            "status" to "needsConsent", "representable" to true,
+            "loss" to obj("hasLoss" to true, "snapshottedManagedSources" to 1, "requiresLossConsent" to false, "requiresManagedSnapshotConsent" to true),
+        ))
+        assertTrue(snapshotOnly.requiresManagedSnapshotConsent && !snapshotOnly.requiresLossConsent)
 
         val refused = PolicyEditingSupport.parseExportPreview(obj(
             "status" to "refused", "representable" to false,
