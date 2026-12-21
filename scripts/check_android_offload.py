@@ -167,7 +167,10 @@ def watch(host, done, ci=ci_on_server, stop=stop_ours, poll=POLL_SECONDS, stop_p
 def offload(argv, avds, host, root, record=check_report.record, ci=ci_on_server, stop=stop_ours,
             poll=POLL_SECONDS, stop_poll=STOP_POLL_SECONDS):
     """Run check-android with `argv` in the host's Linux container; return (exit code, the CI run that stopped it)."""
-    script = 'set -e; python scripts/prepare-android-linux --emulators; python scripts/check-android ' + shlex.join(argv)
+    # The container starts with its own environment: a release stage asked for here goes along in the command.
+    stage = os.environ.get('ELARNI_POLICY_RELEASE')
+    script = ('set -e; python scripts/prepare-android-linux --emulators; '
+              + (f'ELARNI_POLICY_RELEASE={shlex.quote(stage)} ' if stage else '') + 'python scripts/check-android ' + shlex.join(argv))
     command = [sys.executable, str(Path(root) / 'scripts/check-linux-container'), '--host', host, '--', 'bash', '-c', script]
     done, result = threading.Event(), {}
     watcher = threading.Thread(target=lambda: result.update(ci=watch(host, done, ci, stop, poll, stop_poll)), daemon=True)

@@ -815,7 +815,7 @@ def isolated_main(core, selected, protocol='vless'):
                 reloaded = owner.request('reloadVPN', dict(options, configJSON=policy_cfg_2, policyManifest=policy_manifest_2, policySession=pol_session, expectedRevision=1))
                 assert reloaded['revision'] == 2 and reloaded['groups'][0]['active'] == 1 and resource_state()['links'] == [ready['adapter']], json.dumps(reloaded)
                 owner.request('reloadVPN', {'configJSON': json.dumps(config), 'routePolicy': routes, 'reuseSession': True, 'streamMetrics': True, 'memoryLimitMB': 64}, success=False)
-                permit = owner.request('reserveProbeStart', {'session': pol_session, 'networkGeneration': ready.get('networkGeneration', 0),
+                permit = owner.request('reserveProbeStart', {'session': pol_session,
                     'target': {'group': 0, 'member': 1}, 'priority': 'normal', 'ttlMs': 10000, 'maxQueueWaitMs': 500})
                 assert permit.get('permitId'), json.dumps(permit)
                 released = owner.request('releaseProbeStart', {'session': pol_session, 'permitId': permit['permitId']})

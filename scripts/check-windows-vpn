@@ -806,7 +806,7 @@ try:
             except RuntimeError as error:
                 assert 'policy_invalid' in str(error), str(error)
             # External probe reservation + release over the authenticated VPN channel.
-            permit = request(broker, 'reserveProbeStart', {'session': pol_session, 'networkGeneration': ready.get('networkGeneration', 0),
+            permit = request(broker, 'reserveProbeStart', {'session': pol_session,
                 'target': {'group': 0, 'member': 1}, 'priority': 'normal', 'ttlMs': 10000, 'maxQueueWaitMs': 500})
             assert permit.get('permitId'), str(permit)
             released = request(broker, 'releaseProbeStart', {'session': pol_session, 'permitId': permit['permitId']})

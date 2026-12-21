@@ -2084,9 +2084,11 @@ class AndroidVpnE2E {
                 val pw = "android-e2e-rollback-pw"
                 val subText = "socks://127.0.0.1:${exitA.port}#ExitA\nsocks://127.0.0.1:${exitB.port}#ExitB"
                 call("import", obj("text" to subText))
+                val v1BackupText = call("backup", obj("password" to pw)).getString("text")
+                // An earlier test's group leaves the catalog at version 2 for good; restoring a v1 backup starts it over.
+                call("restore", obj("text" to v1BackupText, "password" to pw))
                 val v1Catalog = snapshot()
                 assertEquals(1, v1Catalog.version)
-                val v1BackupText = call("backup", obj("password" to pw)).getString("text")
 
                 val subId = v1Catalog.sources.single().getString("id")
                 val nodeA = v1Catalog.nodes.first { it.string("name") == "ExitA" }.getString("id")
