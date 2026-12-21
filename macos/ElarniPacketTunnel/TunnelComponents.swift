@@ -405,69 +405,36 @@ struct PreparedFailover: Sendable, Equatable {
 
   /// `compiled` is compileProfile's "failover" for the servers it was given (`candidates`, each under its own rules,
   /// and `backups` under the tunnel's own: a member names its place in its list), `order` the order the plan tries
-  /// them in, and `config` that
-  /// configuration once its addresses are resolved, where a server that has none is a closed
-  /// outbound. Nil when there is nothing to move to, or no page to tell a server that answers by.
+  /// them in, and `config` that configuration once its addresses are resolved, where a server that has none is a closed
+  /// outbound. Rust decides (`native/elarni-domain/src/failover.rs`): nil when there is nothing to move to, or no page
+  /// to tell a server that answers by.
   init?(compiled: Any?, config: [String: Any], selected: String, backups: [String], candidates: [String] = [], order: [String] = [],
         targets: [String], transfers: [String], reserve metered: [String] = [], excluded: Set<String> = []) {
-    guard let compiled = compiled as? [String: Any], let balancer = compiled["balancer"] as? String,
-          let named = compiled["members"] as? [[String: Any]],
-          let outbounds = config["outbounds"] as? [[String: Any]],
-          let balancers = (config["routing"] as? [String: Any])?["balancers"] as? [[String: Any]],
-          balancers.contains(where: { $0["tag"] as? String == balancer }) else { return nil }
-    let open = Set(outbounds.filter { $0["protocol"] as? String != "blackhole" }.compactMap { $0["tag"] as? String })
-    var members: [String] = [], servers: [String: String] = [:]
-    // Every server the compiler took, resolved or not; the plan's own is the first.
-    var taken: Set<String> = [selected]
-    for (index, member) in named.enumerated() {
-      guard let tag = member["tag"] as? String else { return nil }
-      if index == 0 {
-        servers[tag] = selected
-      } else if let server = Self.server(member, backups: backups, candidates: candidates), servers[tag] == nil {
-        taken.insert(server)
-        servers[tag] = server
-      } else { continue }
-      members.append(tag)
+    let compiled = compiled as? [String: Any], named = compiled?["members"] as? [[String: Any]] ?? []
+    let balancers = (config["routing"] as? [String: Any])?["balancers"] as? [[String: Any]] ?? []
+    // The names and protocols alone: a config can be megabytes long, and the tunnel has little memory.
+    let outbounds = (config["outbounds"] as? [[String: Any]] ?? []).compactMap { outbound in
+      (outbound["tag"] as? String).map { ["tag": $0, "protocol": outbound["protocol"] as? String ?? ""] }
     }
-    // A provider's reserve group holds only whole: with a member the compiler left out, no metered server takes traffic.
-    // A whole group keeps a member whose name has no address for now, the plan's own too: the core starts on another.
-    let reserveTags = members.filter { servers[$0].map(metered.contains) == true }
-    let strict = !reserveTags.isEmpty && excluded.isDisjoint(with: members) && (order + metered).allSatisfy(taken.contains) && members.contains(where: open.contains)
-    if !strict {
-      // The plan's own server; the tunnel does not start without it.
-      guard let first = members.first, open.contains(first) else { return nil }
-      members.removeAll { !open.contains($0) || (!metered.isEmpty && servers[$0].map(metered.contains) == true) }
-      servers = servers.filter { members.contains($0.key) }
-    }
-    // The compiler names the backups under the tunnel's rules before the others; the core tries them in the plan's order.
-    if !order.isEmpty {
-      let place = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
-      let rest = members.dropFirst().enumerated().sorted { one, other in
-        let a = servers[one.element].flatMap { place[$0] } ?? Int.max, b = servers[other.element].flatMap { place[$0] } ?? Int.max
-        return a == b ? one.offset < other.offset : a < b
-      }
-      members = Array(members.prefix(1)) + rest.map(\.element)
-    }
-    guard members.count >= 2, !targets.isEmpty else { return nil }
+    func pages(_ urls: [String]) -> [[String: String]] { urls.map { ["url": $0] } }
+    guard let reply = try? DomainBridge.request("recoveryDecision", payload: [
+            "op": "failoverPlan", "compiled": compiled ?? NSNull(), "balancers": balancers.compactMap { $0["tag"] as? String },
+            "outbounds": outbounds, "selected": selected, "backups": backups, "candidates": candidates, "order": order,
+            // A group is checked by the app's own pages, never edited ones.
+            "targets": pages(targets), "groupTargets": pages(ProviderLiveness.targets), "transfers": pages(transfers),
+            "reserve": metered, "group": order, "whole": excluded.isDisjoint(with: named.compactMap { $0["tag"] as? String }),
+          ] as [String: Any]), reply.status == DomainBridge.okStatus,
+          let object = reply.jsonObject(), object["schemaVersion"] as? Int == 1,
+          let spec = object["failover"] as? [String: Any], let balancer = spec["balancer"] as? String,
+          let members = spec["members"] as? [String], let servers = object["servers"] as? [String],
+          members.count == servers.count, let asked = spec["targets"] as? [[String: Any]] else { return nil }
     self.balancer = balancer
     self.members = members
-    if strict {
-      self.reserve = reserveTags
-      self.missing = members.filter { !open.contains($0) }
-    }
-    // A group is checked by the app's own pages, never edited ones.
-    let targets = strict ? ProviderLiveness.targets : targets
-    self.targets = Array(targets.prefix(8))
-    self.transfers = Array(transfers.prefix(8))
-    self.servers = servers
-  }
-
-  /// The server a member of the compile's "failover" is: its place among the `candidates` (tunnels of their own), or
-  /// among the `backups` under the tunnel's own rules.
-  private static func server(_ member: [String: Any], backups: [String], candidates: [String]) -> String? {
-    if let place = member["candidate"] as? Int { return candidates.indices.contains(place) ? candidates[place] : nil }
-    if let place = member["server"] as? Int { return backups.indices.contains(place) ? backups[place] : nil }
-    return nil
+    self.targets = asked.compactMap { $0["url"] as? String }
+    self.transfers = (spec["transfers"] as? [[String: Any]] ?? []).compactMap { $0["url"] as? String }
+    self.servers = Dictionary(zip(members, servers), uniquingKeysWith: { first, _ in first })
+    self.reserve = spec["reserve"] as? [String] ?? []
+    self.missing = spec["missing"] as? [String] ?? []
   }
 
   /// This request for a core that `server` has become the plan's own of, by an adoption: it starts on

@@ -1845,7 +1845,7 @@ struct CoreChecks {
         let actual = try RecoveryDecisionBridge.call(payload)
         try expect(NSDictionary(dictionary: actual).isEqual(to: expected), "mismatch on \(name): got \(actual), want \(expected)")
       }
-      for op in ["round", "observe", "recoveryOrder", "recoveryCandidates", "choose", "tcp443", "planEditor"] {
+      for op in ["round", "observe", "recoveryOrder", "recoveryCandidates", "choose", "tcp443", "planEditor", "failoverPlan"] {
         try expect((opCounts[op] ?? 0) >= 3, "missing coverage for \(op)")
       }
       for badJSON in [#"{"schemaVersion":2,"tcp443":true}"#, #"{"schemaVersion":0,"tcp443":true}"#, #"{"tcp443":true}"#] {

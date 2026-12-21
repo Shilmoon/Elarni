@@ -161,6 +161,7 @@ void main() {
       'choose',
       'tcp443',
       'planEditor',
+      'failoverPlan',
     ]) {
       expect(opCounts[op] ?? 0, greaterThanOrEqualTo(3), reason: op);
     }
