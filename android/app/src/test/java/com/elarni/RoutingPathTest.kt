@@ -1309,7 +1309,6 @@ class RoutingPathTest {
             override fun readConnections(epoch: Long, after: Long): JSONObject = obj("connections" to JSONArray())
             override fun readFailover(): JSONObject = obj("running" to true)
             override fun activeCoreSessionId(): String = "sess-live"
-            override fun socketPathGeneration(): Long = 1L
             override fun reserveProbeStart(request: JSONObject): JSONObject = obj("permitId" to "p-1")
             override fun releaseProbeStart(request: JSONObject): JSONObject = obj("released" to true)
         }

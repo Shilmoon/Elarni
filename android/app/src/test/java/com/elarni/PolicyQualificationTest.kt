@@ -22,6 +22,7 @@ class PolicyQualificationTest {
         "mergeManagedRouting" -> obj("routeModel" to obj("rules" to JSONArray()))
         "routingPolicyBudget" -> obj("policyVersion" to 1, "admitted" to true, "counts" to obj(), "limits" to obj())
         "routingPolicyImpact" -> obj("policyVersion" to 1, "requiresResolution" to false, "affectedProfiles" to JSONArray(), "affectedGroups" to JSONArray())
+        "catalogBackup" -> Native.domain(op, req)
         else -> obj("policyVersion" to 1)
     }
 
@@ -90,7 +91,6 @@ class PolicyQualificationTest {
         override fun xrayRunning(): Boolean = running
         override fun readFailover(): JSONObject = obj()
         override fun activeCoreSessionId(): String = if (running) "sess-qual" else ""
-        override fun socketPathGeneration(): Long = 1L
         override fun readPolicyGroups(): JSONObject = obj(
             "session" to "sess-qual", "revision" to 1L, "policySequence" to 1L,
             "groups" to JSONArray(listOf(obj("slot" to 0, "generation" to 1L, "strategy" to "select", "state" to "ready", "active" to 0,

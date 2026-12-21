@@ -1906,9 +1906,10 @@ class AndroidVpnE2E {
         assertTrue("Waking took $wake ms to carry traffic", wake < 30_000)
     }
 
+    private fun tunInterfaces(): Set<String> =
+        NetworkInterface.getNetworkInterfaces().asSequence().map { it.name }.filter { it.startsWith("tun") }.toSet()
+
     @Test fun livePolicySwitchPreservesHistoricalExitAndRedactsDiagnostics() {
-        fun tunInterfaces(): Set<String> =
-            java.net.NetworkInterface.getNetworkInterfaces().asSequence().map { it.name }.filter { it.startsWith("tun") }.toSet()
         SocksFixture().use { exitA ->
             SocksFixture().use { exitB ->
                 try {
@@ -1996,6 +1997,136 @@ class AndroidVpnE2E {
                     snapshot().policyGroups.forEach { call("deletePolicyGroup", obj("id" to it.getString("id"))) }
                     snapshot().sources.forEach { call("deleteSource", obj("id" to it.getString("id"))) }
                 }
+            }
+        }
+    }
+
+    @Test fun policySelectSwitchesLiveWithoutVpnInterfaceRecreationAndDeniedProtectFailsProbe() {
+        val application = ui.activity.application as ElarniApplication
+        SocksFixture().use { exitA ->
+            SocksFixture().use { exitB ->
+                try {
+                    val checkpoint = PolicyRouting.RELEASE_CHECKPOINT
+                    val caps = call("policyCapabilities")
+                    assertEquals(if (checkpoint.fixedTargetsEnabled) 1 else 0, caps.getInt("manifest"))
+                    assertEquals(if (checkpoint.policyGroupsEnabled) 1 else 0, caps.getInt("selection"))
+                    assertEquals(if (checkpoint.fixedTargetsEnabled) 1 else 0, caps.getInt("reload"))
+                    assertEquals(checkpoint.groupImportCapability, caps.getInt("clashGroupImport"))
+                    if (!checkpoint.policyGroupsEnabled) return
+
+                    call("import", obj("text" to "socks://127.0.0.1:${exitA.port}#ExitA\nsocks://127.0.0.1:${exitB.port}#ExitB"))
+                    val cat0 = snapshot()
+                    val subId = cat0.sources.single().getString("id")
+                    val nodeA = cat0.nodes.first { it.string("name") == "ExitA" }.getString("id")
+                    val nodeB = cat0.nodes.first { it.string("name") == "ExitB" }.getString("id")
+                    call("select", obj("id" to nodeA))
+                    call("upsertPolicyGroup", obj("group" to obj(
+                        "id" to "g-live", "name" to "Live", "strategy" to "select", "selectedMemberId" to "m-a",
+                        "members" to JSONArray(listOf(
+                            obj("id" to "m-a", "server" to obj("subscriptionId" to subId, "nodeId" to nodeA)),
+                            obj("id" to "m-b", "server" to obj("subscriptionId" to subId, "nodeId" to nodeB)),
+                        )),
+                    )))
+                    call("saveRouting", obj("text" to obj("Name" to "PolicyE2E", "RouteOrder" to "block-proxy-direct", "GlobalProxy" to "true").toString()))
+                    val routeId = snapshot().routes.single().getString("id")
+                    call("assignRouting", obj("id" to subId, "routeId" to routeId, "enable" to true))
+                    call("updateRoutingPolicy", obj("id" to routeId, "policy" to obj("version" to 1, "rules" to JSONArray(listOf(
+                        obj("kind" to "builtin", "action" to "block"),
+                        obj("kind" to "custom", "id" to "r-live", "domains" to JSONArray(listOf("domain:policy.test")), "ips" to JSONArray(),
+                            "target" to obj("kind" to "group", "groupId" to "g-live")),
+                        obj("kind" to "builtin", "action" to "proxy"),
+                        obj("kind" to "builtin", "action" to "direct"),
+                    )))))
+
+                    connect()
+                    val tunBefore = tunInterfaces()
+                    val groupsBefore = call("readPolicyGroups")
+                    assertEquals("m-a", groupsBefore.objects("groups").single().string("activeMemberId"))
+
+                    // Live manual switch MUST NOT recreate the VPN TUN interface.
+                    val switched = call("selectPolicyMember", obj(
+                        "groupId" to "g-live", "memberId" to "m-b", "requestId" to "e2e-req-1",
+                        "session" to groupsBefore.getString("session"),
+                        "expectedRevision" to groupsBefore.getLong("revision"),
+                        "expectedGroupGeneration" to groupsBefore.objects("groups").single().getLong("generation"),
+                    ))
+                    assertEquals("m-b", switched.getJSONObject("snapshot").objects("groups").single().string("activeMemberId"))
+                    assertEquals("VPN TUN interface must stay identical on manual group switch", tunBefore, tunInterfaces())
+
+                    // Denied VpnService.protect fails direct TCP probe immediately with zero unprotected dials.
+                    application.protectSocketHook = { false }
+                    val failed = runCatching { repo.engine.probe(snapshot(), nodeA, obj("protocol" to "tcp", "timeout" to 2)) }.exceptionOrNull()
+                    assertEquals("socket_protection_denied", (failed as? AppFailure)?.code)
+                } finally {
+                    application.protectSocketHook = null
+                }
+            }
+        }
+    }
+
+    /** The release checkpoint gates, a rule with a fixed server on the real VPN engine, and the way back to a v1 backup. */
+    @Test fun policyRoutingReleaseCheckpointAndRollbackQualification() {
+        val compiled = PolicyRouting.RELEASE_CHECKPOINT
+        assertEquals(compiled.groupImportCapability, PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY)
+        val caps = PolicyRouting.queryCapabilities()
+        assertTrue(caps.clashGroupImport <= PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY)
+        val fixedCaps = PolicyRouting.intersectCapabilities(
+            obj("manifest" to 1, "selection" to 1, "reload" to 1, "dns" to 1, "clashGroupImport" to 1),
+            checkpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED,
+        )
+        assertEquals(1, fixedCaps.manifest)
+        assertEquals(0, fixedCaps.selection)
+        assertEquals(0, fixedCaps.clashGroupImport)
+
+        SocksFixture().use { exitA ->
+            SocksFixture().use { exitB ->
+                val pw = "android-e2e-rollback-pw"
+                val subText = "socks://127.0.0.1:${exitA.port}#ExitA\nsocks://127.0.0.1:${exitB.port}#ExitB"
+                call("import", obj("text" to subText))
+                val v1Catalog = snapshot()
+                assertEquals(1, v1Catalog.version)
+                val v1BackupText = call("backup", obj("password" to pw)).getString("text")
+
+                val subId = v1Catalog.sources.single().getString("id")
+                val nodeA = v1Catalog.nodes.first { it.string("name") == "ExitA" }.getString("id")
+                val nodeB = v1Catalog.nodes.first { it.string("name") == "ExitB" }.getString("id")
+                call("select", obj("id" to nodeA))
+                call("saveRouting", obj("text" to obj(
+                    "Name" to "QualFixed", "RouteOrder" to "block-proxy-direct",
+                    "RemoteDNSType" to "DoU", "RemoteDNSIP" to "192.0.2.53",
+                    "DomesticDNSType" to "DoU", "DomesticDNSIP" to "198.51.100.53",
+                ).toString()))
+                val routeId = snapshot().routes.single().getString("id")
+                call("assignRouting", obj("id" to subId, "routeId" to routeId, "enable" to true))
+
+                val fixedRulePolicy = obj("version" to 1, "rules" to JSONArray(listOf(
+                    obj("kind" to "builtin", "action" to "block"),
+                    obj("kind" to "custom", "id" to "r-fixed-b", "domains" to JSONArray(listOf("domain:fixed-b.test")), "ips" to JSONArray(),
+                        "target" to obj("kind" to "server", "server" to obj("subscriptionId" to subId, "nodeId" to nodeB))),
+                    obj("kind" to "builtin", "action" to "proxy"),
+                    obj("kind" to "builtin", "action" to "direct"),
+                )))
+                if (!PolicyRouting.RELEASE_FIXED_TARGETS_ENABLED) {
+                    val err = runCatching { call("updateRoutingPolicy", obj("id" to routeId, "policy" to fixedRulePolicy)) }.exceptionOrNull()
+                    assertEquals(PolicyRouting.ERR_RUNTIME_UNSUPPORTED, (err as? AppFailure)?.code)
+                    assertEquals(1, snapshot().version)
+                    return
+                }
+
+                // Fixed-target checkpoint rule targeting ExitB directly (zero groups) upgrades v1 -> v2.
+                call("updateRoutingPolicy", obj("id" to routeId, "policy" to fixedRulePolicy))
+                assertEquals(2, snapshot().version)
+
+                connect()
+                repo.requestStop()
+                ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" }
+
+                // Roll back explicitly to v1 encrypted backup and verify version == 1 with preserved servers.
+                call("restore", obj("text" to v1BackupText, "password" to pw))
+                val rolledBack = snapshot()
+                assertEquals(1, rolledBack.version)
+                assertTrue(rolledBack.policyGroups.isEmpty())
+                assertEquals(2, rolledBack.nodes.size)
             }
         }
     }
@@ -2173,184 +2304,6 @@ class AndroidProcessDeathE2E {
             repo.requestStop(); waitFor(10_000) { repo.state.value.connection == "disconnected" }
             Catalog(call("read")).sources.forEach { call("deleteSource", obj("id" to it.getString("id"))) }
             instrumentation.targetContext.getSharedPreferences("watch", android.content.Context.MODE_PRIVATE).edit().clear().commit()
-        }
-    }
-}
-
-/**
- * Policy routing engine & socket protection instrumentation tests kept in their own class so
- * `AndroidVpnE2E`'s pinned test count in `scripts/check-android` stays untouched.
- */
-class AndroidPolicyEngineE2E {
-    private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
-    private val app get() = instrumentation.targetContext.applicationContext as ElarniApplication
-    private val repo get() = app.repository
-    private fun call(command: String, args: JSONObject = JSONObject()) = runBlocking { repo.execute(command, args) }
-    private fun shell(command: String) = android.os.ParcelFileDescriptor.AutoCloseInputStream(instrumentation.uiAutomation.executeShellCommand(command)).bufferedReader().readText()
-    private fun waitFor(ms: Long, condition: () -> Boolean): Boolean {
-        val deadline = System.nanoTime() + ms * 1_000_000
-        while (System.nanoTime() < deadline) { if (condition()) return true; Thread.sleep(100) }
-        return condition()
-    }
-    private fun tunInterfaces(): Set<String> =
-        java.net.NetworkInterface.getNetworkInterfaces().asSequence().map { it.name }.filter { it.startsWith("tun") }.toSet()
-
-    @Test fun policySelectSwitchesLiveWithoutVpnInterfaceRecreationAndDeniedProtectFailsProbe() {
-        SocksFixture().use { exitA ->
-            SocksFixture().use { exitB ->
-                runBlocking { repo.awaitReady() }
-                Catalog(call("read")).routes.forEach { call("deleteRouting", obj("id" to it.getString("id"))) }
-                Catalog(call("read")).policyGroups.forEach { call("deletePolicyGroup", obj("id" to it.getString("id"))) }
-                Catalog(call("read")).sources.forEach { call("deleteSource", obj("id" to it.getString("id"))) }
-                try {
-                    val checkpoint = PolicyRouting.RELEASE_CHECKPOINT
-                    val caps = call("policyCapabilities")
-                    assertEquals(if (checkpoint.fixedTargetsEnabled) 1 else 0, caps.getInt("manifest"))
-                    assertEquals(if (checkpoint.policyGroupsEnabled) 1 else 0, caps.getInt("selection"))
-                    assertEquals(if (checkpoint.fixedTargetsEnabled) 1 else 0, caps.getInt("reload"))
-                    assertEquals(checkpoint.groupImportCapability, caps.getInt("clashGroupImport"))
-                    if (!checkpoint.policyGroupsEnabled) return
-
-                    call("import", obj("text" to "socks://127.0.0.1:${exitA.port}#ExitA\nsocks://127.0.0.1:${exitB.port}#ExitB"))
-                    val cat0 = Catalog(call("read"))
-                    val subId = cat0.sources.single().getString("id")
-                    val nodeA = cat0.nodes.first { it.string("name") == "ExitA" }.getString("id")
-                    val nodeB = cat0.nodes.first { it.string("name") == "ExitB" }.getString("id")
-                    call("select", obj("id" to nodeA))
-                    call("upsertPolicyGroup", obj("group" to obj(
-                        "id" to "g-live", "name" to "Live", "strategy" to "select", "selectedMemberId" to "m-a",
-                        "members" to JSONArray(listOf(
-                            obj("id" to "m-a", "server" to obj("subscriptionId" to subId, "nodeId" to nodeA)),
-                            obj("id" to "m-b", "server" to obj("subscriptionId" to subId, "nodeId" to nodeB)),
-                        )),
-                    )))
-                    call("saveRouting", obj("text" to obj("Name" to "PolicyE2E", "RouteOrder" to "block-proxy-direct", "GlobalProxy" to "true").toString()))
-                    val routeId = Catalog(call("read")).routes.single().getString("id")
-                    call("assignRouting", obj("id" to subId, "routeId" to routeId, "enable" to true))
-                    call("updateRoutingPolicy", obj("id" to routeId, "policy" to obj("version" to 1, "rules" to JSONArray(listOf(
-                        obj("kind" to "builtin", "action" to "block"),
-                        obj("kind" to "custom", "id" to "r-live", "domains" to JSONArray(listOf("domain:policy.test")), "ips" to JSONArray(),
-                            "target" to obj("kind" to "group", "groupId" to "g-live")),
-                        obj("kind" to "builtin", "action" to "proxy"),
-                        obj("kind" to "builtin", "action" to "direct"),
-                    )))))
-
-                    shell("appops set ${instrumentation.targetContext.packageName} ACTIVATE_VPN allow")
-                    runBlocking { repo.requestConnect() }
-                    assertTrue("Policy VPN failed to connect: ${repo.state.value.error}", waitFor(15_000) { repo.state.value.connection == "connected" })
-                    val tunBefore = tunInterfaces()
-                    val groupsBefore = call("readPolicyGroups")
-                    assertEquals("m-a", groupsBefore.objects("groups").single().string("activeMemberId"))
-
-                    // Live manual switch MUST NOT recreate the VPN TUN interface.
-                    val switched = call("selectPolicyMember", obj(
-                        "groupId" to "g-live", "memberId" to "m-b", "requestId" to "e2e-req-1",
-                        "session" to groupsBefore.getString("session"),
-                        "expectedRevision" to groupsBefore.getLong("revision"),
-                        "expectedGroupGeneration" to groupsBefore.objects("groups").single().getLong("generation"),
-                    ))
-                    assertEquals("m-b", switched.getJSONObject("snapshot").objects("groups").single().string("activeMemberId"))
-                    assertEquals("VPN TUN interface must stay identical on manual group switch", tunBefore, tunInterfaces())
-
-                    // Denied VpnService.protect fails direct TCP probe immediately with zero unprotected dials.
-                    app.protectSocketHook = { false }
-                    val failed = runCatching { repo.engine.probe(Catalog(call("read")), nodeA, obj("protocol" to "tcp", "timeout" to 2)) }.exceptionOrNull()
-                    assertEquals("socket_protection_denied", (failed as? AppFailure)?.code)
-                } finally {
-                    app.protectSocketHook = null
-                    repo.requestStop()
-                    waitFor(10_000) { repo.state.value.connection == "disconnected" }
-                    Catalog(call("read")).routes.forEach { call("deleteRouting", obj("id" to it.getString("id"))) }
-                    Catalog(call("read")).policyGroups.forEach { call("deletePolicyGroup", obj("id" to it.getString("id"))) }
-                    Catalog(call("read")).sources.forEach { call("deleteSource", obj("id" to it.getString("id"))) }
-                }
-            }
-        }
-    }
-
-    /**
-     * PR 36 Android E2E qualification: exercises fixed-target vs group release checkpoint gates,
-     * controlled responder routing (Exit A, Exit B), live switching without TUN recreation,
-     * and actual v1/v2 backup rollback on the real VPN engine.
-     */
-    @Test fun policyRoutingReleaseCheckpointAndRollbackQualification() {
-        assertTrue(BuildConfig.DEBUG)
-        val compiled = PolicyRouting.RELEASE_CHECKPOINT
-        assertEquals(compiled.groupImportCapability, PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY)
-        val caps = PolicyRouting.queryCapabilities()
-        assertTrue(caps.clashGroupImport <= PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY)
-        val fixedCaps = PolicyRouting.intersectCapabilities(
-            obj("manifest" to 1, "selection" to 1, "reload" to 1, "dns" to 1, "clashGroupImport" to 1),
-            checkpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED,
-        )
-        assertEquals(1, fixedCaps.manifest)
-        assertEquals(0, fixedCaps.selection)
-        assertEquals(0, fixedCaps.clashGroupImport)
-
-        SocksFixture().use { exitA ->
-            SocksFixture().use { exitB ->
-                runBlocking { repo.awaitReady() }
-                Catalog(call("read")).routes.forEach { call("deleteRouting", obj("id" to it.getString("id"))) }
-                Catalog(call("read")).policyGroups.forEach { call("deletePolicyGroup", obj("id" to it.getString("id"))) }
-                Catalog(call("read")).sources.forEach { call("deleteSource", obj("id" to it.getString("id"))) }
-                val pw = "android-e2e-rollback-pw"
-                try {
-                    val subText = "socks://127.0.0.1:${exitA.port}#ExitA\nsocks://127.0.0.1:${exitB.port}#ExitB"
-                    call("import", obj("text" to subText))
-                    val v1Catalog = Catalog(call("read"))
-                    assertEquals(1, v1Catalog.version)
-                    val v1BackupText = call("backup", obj("password" to pw)).getString("text")
-
-                    val subId = v1Catalog.sources.single().getString("id")
-                    val nodeA = v1Catalog.nodes.first { it.string("name") == "ExitA" }.getString("id")
-                    val nodeB = v1Catalog.nodes.first { it.string("name") == "ExitB" }.getString("id")
-                    call("select", obj("id" to nodeA))
-                    call("saveRouting", obj("text" to obj(
-                        "Name" to "QualFixed", "RouteOrder" to "block-proxy-direct",
-                        "RemoteDNSType" to "DoU", "RemoteDNSIP" to "192.0.2.53",
-                        "DomesticDNSType" to "DoU", "DomesticDNSIP" to "198.51.100.53",
-                    ).toString()))
-                    val routeId = Catalog(call("read")).routes.single().getString("id")
-                    call("assignRouting", obj("id" to subId, "routeId" to routeId, "enable" to true))
-
-                    val fixedRulePolicy = obj("version" to 1, "rules" to JSONArray(listOf(
-                        obj("kind" to "builtin", "action" to "block"),
-                        obj("kind" to "custom", "id" to "r-fixed-b", "domains" to JSONArray(listOf("domain:fixed-b.test")), "ips" to JSONArray(),
-                            "target" to obj("kind" to "server", "server" to obj("subscriptionId" to subId, "nodeId" to nodeB))),
-                        obj("kind" to "builtin", "action" to "proxy"),
-                        obj("kind" to "builtin", "action" to "direct"),
-                    )))
-                    if (!PolicyRouting.RELEASE_FIXED_TARGETS_ENABLED) {
-                        val err = runCatching { call("updateRoutingPolicy", obj("id" to routeId, "policy" to fixedRulePolicy)) }.exceptionOrNull()
-                        assertEquals(PolicyRouting.ERR_RUNTIME_UNSUPPORTED, (err as? AppFailure)?.code)
-                        assertEquals(1, Catalog(call("read")).version)
-                        return
-                    }
-
-                    // Fixed-target checkpoint rule targeting ExitB directly (zero groups) upgrades v1 -> v2.
-                    call("updateRoutingPolicy", obj("id" to routeId, "policy" to fixedRulePolicy))
-                    assertEquals(2, Catalog(call("read")).version)
-
-                    shell("appops set ${instrumentation.targetContext.packageName} ACTIVATE_VPN allow")
-                    runBlocking { repo.requestConnect() }
-                    assertTrue("Fixed-policy VPN failed to connect: ${repo.state.value.error}", waitFor(15_000) { repo.state.value.connection == "connected" })
-                    repo.requestStop()
-                    assertTrue(waitFor(10_000) { repo.state.value.connection == "disconnected" })
-
-                    // Roll back explicitly to v1 encrypted backup and verify version == 1 with preserved servers.
-                    call("restore", obj("text" to v1BackupText, "password" to pw))
-                    val rolledBack = Catalog(call("read"))
-                    assertEquals(1, rolledBack.version)
-                    assertTrue(rolledBack.policyGroups.isEmpty())
-                    assertEquals(2, rolledBack.nodes.size)
-                } finally {
-                    repo.requestStop()
-                    waitFor(10_000) { repo.state.value.connection == "disconnected" }
-                    Catalog(call("read")).routes.forEach { call("deleteRouting", obj("id" to it.getString("id"))) }
-                    Catalog(call("read")).policyGroups.forEach { call("deletePolicyGroup", obj("id" to it.getString("id"))) }
-                    Catalog(call("read")).sources.forEach { call("deleteSource", obj("id" to it.getString("id"))) }
-                }
-            }
         }
     }
 }

@@ -16,6 +16,7 @@ import 'support/subscription_domain.dart';
 // are the parts of it that Dart decides: which servers it may move to, what it
 // is told about them, and what its status says to the app.
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   DesktopCatalog catalog(
     String? selected, {
     int servers = 4,
@@ -1447,7 +1448,6 @@ void main() {
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-$coreStarts');
                 return {
                   'session': proc.sessionId,
-                  'networkGeneration': 0,
                   'policy': proc.snapshot(),
                 };
               case 'readPolicyGroups':
@@ -1574,7 +1574,7 @@ void main() {
                 unawaited(proc.exitCode.then((_) => listener?.close()));
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-stale-${proc.hashCode}');
                 runningCore = proc;
-                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+                return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'validateConfig':
                 return {'valid': true};
               case 'readPolicyGroups':
@@ -1745,7 +1745,7 @@ void main() {
                 listener ??= await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-pace');
                 liveCore = proc;
-                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+                return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'reserveProbeStart':
                 final keys = ['shared-sni.example'];
                 for (final k in keys) {
@@ -1762,7 +1762,7 @@ void main() {
                 for (final k in keys) {
                   activeByKey[k] = (activeByKey[k] ?? 0) + 1;
                 }
-                return {'permitId': id, 'session': proc.sessionId, 'networkGeneration': 0};
+                return {'permitId': id, 'session': proc.sessionId};
               case 'releaseProbeStart':
                 final id = payload['permitId'] as String?;
                 final held = id == null ? null : permits.remove(id);
@@ -1903,7 +1903,7 @@ void main() {
                 listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
                 unawaited(proc.exitCode.then((_) => listener?.close()));
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f1-$coreStarts');
-                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+                return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'readPolicyGroups':
                 return proc.snapshot();
               case 'selectPolicyMember':
@@ -2017,7 +2017,7 @@ void main() {
                 listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
                 unawaited(proc.exitCode.then((_) => listener?.close()));
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f2-$coreStarts');
-                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+                return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'readPolicyGroups':
                 return proc.snapshot();
               case 'selectPolicyMember':
@@ -2106,7 +2106,7 @@ void main() {
                   }),
                 );
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f2-persist');
-                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+                return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'readPolicyGroups':
                 return proc.snapshot();
               case 'selectPolicyMember':
@@ -2188,7 +2188,7 @@ void main() {
                 listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
                 unawaited(proc.exitCode.then((_) => listener?.close()));
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f3');
-                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+                return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'readPolicyGroups':
                 return proc.snapshot();
               case 'selectPolicyMember':
@@ -2308,7 +2308,7 @@ void main() {
                 listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
                 unawaited(proc.exitCode.then((_) => listener?.close()));
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f4-$coreStarts');
-                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+                return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'readPolicyGroups':
                 return proc.snapshot();
               case 'reloadRoutingWithPolicy':
@@ -2317,7 +2317,7 @@ void main() {
                 checkedGroups.add((payload['group']! as num).toInt());
                 return proc.snapshot();
               case 'reserveProbeStart':
-                return {'permitId': 'p-f4', 'session': proc.sessionId, 'networkGeneration': 0};
+                return {'permitId': 'p-f4', 'session': proc.sessionId};
               case 'releaseProbeStart':
                 return {'released': true};
               case 'ping':
@@ -2419,7 +2419,7 @@ void main() {
                 listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
                 unawaited(proc.exitCode.then((_) => listener?.close()));
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f5');
-                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+                return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'readPolicyGroups':
                 return proc.snapshot();
               case 'reloadRoutingWithPolicy':
@@ -2528,7 +2528,7 @@ void main() {
                 listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
                 unawaited(proc.exitCode.then((_) => listener?.close()));
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f6');
-                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+                return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'readPolicyGroups':
                 return proc.snapshot();
               case 'reloadRoutingWithPolicy':
@@ -2625,13 +2625,13 @@ void main() {
                 listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
                 unawaited(proc.exitCode.then((_) => listener?.close()));
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f7');
-                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+                return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'reserveProbeStart':
                 if (reserveMode == 'closed') {
                   throw PlatformException(code: 'probe_scheduler_closed');
                 }
                 if (reserveMode == 'missing') {
-                  return {'session': proc.sessionId, 'networkGeneration': 0};
+                  return {'session': proc.sessionId};
                 }
                 throw PlatformException(code: 'policy_invalid');
               case 'ping':
@@ -2728,7 +2728,7 @@ void main() {
                 listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
                 unawaited(proc.exitCode.then((_) => listener?.close()));
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f8');
-                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+                return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'reserveProbeStart':
                 final target = catalogMap(payload['target'] ?? const {});
                 // Candidate memA (group 0, member 0) gets scheduler cancellation/queue timeout.
@@ -2743,7 +2743,7 @@ void main() {
                   livenessReserveCount++;
                   throw PlatformException(code: 'probe_cancelled');
                 }
-                return {'permitId': 'p-f8-$livenessReserveCount', 'session': proc.sessionId, 'networkGeneration': 0};
+                return {'permitId': 'p-f8-$livenessReserveCount', 'session': proc.sessionId};
               case 'releaseProbeStart':
                 return {'released': true};
               case 'ping':
@@ -2885,7 +2885,7 @@ void main() {
                 startManifests.add(manifest);
                 proc.installPolicy(manifest, sessionId: 'sess-r2-f1-${startManifests.length}');
                 liveCore = proc;
-                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+                return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'selectPolicyMember':
                 return proc.selectMember(payload);
               case 'reloadRoutingWithPolicy':
@@ -3001,7 +3001,7 @@ void main() {
                   unawaited(proc.exitCode.then((_) => listener?.close()));
                   proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-r2-f3-$blockedA');
                   liveCore = proc;
-                  return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+                  return {'session': proc.sessionId, 'policy': proc.snapshot()};
                 case 'selectPolicyMember':
                   selectCalls++;
                   if (selectCalls == 1) {
@@ -3121,14 +3121,14 @@ void main() {
                 listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
                 unawaited(proc.exitCode.then((_) => listener?.close()));
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-r2-f8');
-                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+                return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'reserveProbeStart':
                 livenessCalls++;
                 // Round 1 target 2: scheduler cancels after target 1 returned ping_failed!
                 if (livenessCalls == 2) {
                   throw PlatformException(code: 'probe_cancelled');
                 }
-                return {'permitId': 'p-r2-f8-$livenessCalls', 'session': proc.sessionId, 'networkGeneration': 0};
+                return {'permitId': 'p-r2-f8-$livenessCalls', 'session': proc.sessionId};
               case 'releaseProbeStart':
                 return {'released': true};
               case 'ping':
@@ -3255,14 +3255,12 @@ void main() {
                 }
                 return {
                   'session': 'sess-r2-f8-rec-$activeStartCount',
-                  'networkGeneration': 0,
                   if (payload['policyManifest'] is Map) 'policy': proc.snapshot(),
                 };
               case 'reserveProbeStart':
                 return {
                   'permitId': 'p-rec-$activeStartCount',
                   'session': payload['session'] ?? 'sess-r2-f8-rec-$activeStartCount',
-                  'networkGeneration': 0,
                 };
               case 'releaseProbeStart':
                 return {'released': true};
@@ -3393,7 +3391,7 @@ void main() {
                 unawaited(proc.exitCode.then((_) => listener?.close()));
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-r1-f1');
                 liveCore = proc;
-                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+                return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'readPolicyGroups':
                 return proc.snapshot();
               case 'selectPolicyMember':
@@ -3604,7 +3602,7 @@ void main() {
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-r1-f4');
                 proc.groupGen = 3;
                 liveCore = proc;
-                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+                return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'readPolicyGroups':
                 readPolicyGroupsCalls++;
                 if (failFreshRead) {
@@ -3772,7 +3770,7 @@ void main() {
                 unawaited(proc.exitCode.then((_) => listener?.close()));
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-r1-f3');
                 liveCore = proc;
-                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+                return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'readPolicyGroups':
                 return proc.snapshot();
               default:
@@ -4209,7 +4207,7 @@ void main() {
                 unawaited(proc.exitCode.then((_) => listener?.close()));
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-tun-restore');
                 liveCore = proc;
-                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+                return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'readPolicyGroups':
                 controlOrder.add('readPolicyGroups:start');
                 if (readGate case final gate?) await gate.future;
@@ -4378,7 +4376,7 @@ void main() {
                 unawaited(proc.exitCode.then((_) => listener?.close()));
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-proxy-restore');
                 liveCore = proc;
-                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+                return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'restoreFailover':
                 restores.add(copyCatalog(payload));
                 return null;
@@ -4500,7 +4498,7 @@ void main() {
                 unawaited(proc.exitCode.then((_) => listener?.close()));
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-reload-sync');
                 liveCore = proc;
-                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+                return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'reloadVPN':
                 reloads.add(copyCatalog(payload));
                 if (payload['restoreToken'] == null) {
@@ -4764,7 +4762,7 @@ void main() {
                 listenerAlone = await ServerSocket.bind(InternetAddress.loopbackIPv4, portsAlone.socks);
                 unawaited(proc.exitCode.then((_) => listenerAlone?.close()));
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-no-arm');
-                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+                return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'stopVPN':
                 await listenerAlone?.close();
                 listenerAlone = null;
@@ -4859,7 +4857,7 @@ void main() {
                 listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
                 unawaited(proc.exitCode.then((_) => listener?.close()));
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f3-${runPayloads.length}');
-                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+                return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'reloadVPN':
                 reloadPayloads.add(copyCatalog(payload));
                 // Force restart fallback to pin BOTH reload payload AND restart runVPN payload.
@@ -5151,7 +5149,7 @@ void main() {
                 unawaited(proc.exitCode.then((_) => listener?.close()));
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-alias');
                 liveCore = proc;
-                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+                return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'readPolicyGroups':
                 return proc.snapshot();
               case 'selectPolicyMember':

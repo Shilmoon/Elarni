@@ -462,7 +462,8 @@ class PolicyEditingTest {
         val openedGroup = PolicyGroupDraft.decode(PolicyGroupDraft.open(groupAtRev5, baseRevision = 5L).rename("Renamed").encode())
         assertEquals(5L, openedGroup.baseRevision)
 
-        val ruleProfile = obj("Name" to "Rules", "RouteOrder" to "block-proxy-direct")
+        val ruleProfile = obj("Name" to "Rules", "RouteOrder" to "block-proxy-direct",
+            "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "77.88.8.8")
         val rulePolicyAtRev5 = obj("version" to 1, "rules" to JSONArray(listOf(
             obj("kind" to "builtin", "action" to "block"),
             obj("kind" to "custom", "id" to "c1", "domains" to JSONArray(listOf("domain:bank.example")),

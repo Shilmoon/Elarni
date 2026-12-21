@@ -668,15 +668,15 @@ class CatalogTest {
             refused = emptySet(),
             explicitImport = false,
             policyEvidence = true,
-            domain = { op, req ->
+            domain = { op, req -> if (op == "catalogMutation") Native.domain(op, req) else {
                 assertEquals("subscriptionMerge", op)
                 seenReq = req
                 obj("policyVersion" to 1, "nodes" to JSONArray(listOf(obj(
                     "position" to 0, "previousId" to "n1", "unchanged" to false, "hidden" to false,
                     "matchQuality" to "nameOnly", "ambiguous" to true,
                     "identityDigest" to "1".repeat(64), "stableIdentityDigest" to "2".repeat(64),
-                ))), "selection" to obj("action" to "keep"), "skipped" to obj("count" to 0, "kinds" to JSONArray()))
-            },
+                ))), "selection" to obj("action" to "keep", "candidates" to JSONArray()), "skipped" to obj("count" to 0, "kinds" to JSONArray()))
+            } },
         )
         val req = seenReq!!
         assertFalse("StrictMergeRequest must omit empty selected instead of sending JSONObject.NULL", req.has("selected"))
@@ -689,7 +689,7 @@ class CatalogTest {
     }
 
     @Test fun v1BackupExcludesUnconfirmedSubscriptionsInOrderAndFailsWhenNothingRemains() {
-        val bridge = CatalogBackupContractTest.fakeBackupBridge()
+        val bridge = CatalogBackup()
         fun unconfirmedSource(id: String, name: String, status: String) =
             backupSource(id, name, listOf(backupNode("$id-1", "$id.example")), "https://$id.example/sub", hideURL = false)
                 .put("status", status)

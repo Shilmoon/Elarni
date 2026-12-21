@@ -954,7 +954,7 @@ class RoutingDraftTest {
             when (payload.getString("op")) {
                 "normalize" -> {
                     normalizeCalls++
-                    DnsReplayFixture.routingDraftStandIn(payload)
+                    Native.domain(op, payload)
                 }
                 "describe" -> obj("schemaVersion" to 1, "changes" to JSONArray(listOf(
                     obj("id" to "order", "sign" to "~", "kind" to "order", "order" to JSONArray(listOf("direct", "block", "proxy"))),
@@ -1010,7 +1010,7 @@ class RoutingDraftTest {
         )))
 
         // 1. Normal encoded policy draft: Edit as text preserves policy and updates sites/networks.
-        val opened = RoutingDraft.open(original, policy = originalPolicy, domain = replay)
+        val opened = RoutingDraft.open(original, policy = originalPolicy)
         val edited = applyEditAsText(
             encoded = opened.encode(),
             original = original,
@@ -1018,7 +1018,6 @@ class RoutingDraftTest {
             action = PathAction.Direct,
             sites = "domain:one.example\ndomain:two.example",
             networks = "198.51.100.0/24",
-            domain = replay,
         )
         assertTrue(edited.hasPolicy)
         assertTrue(RoutingChanges.same(originalPolicy, edited.policy))

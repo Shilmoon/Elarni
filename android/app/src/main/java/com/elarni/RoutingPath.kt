@@ -120,33 +120,25 @@ object RoutingExplain {
     private fun JSONArray?.rules() = this?.objects()?.map(::rule) ?: emptyList()
     private fun host(value: JSONObject) = PathHost(value.getString("name"), value.getString("address"), value.optBoolean("wildcard"))
 
-    /** Reads a v1 routingOverview response. Rejects unknown schemaVersion, unexpected policyVersion, or unknown actions. */
+    /** Reads a v1 routingOverview response; an action this version does not know is left out. */
     fun overview(response: JSONObject): PathOverview {
         requireSupportedSchema(response)
-        if (response.has("policyVersion")) {
-            throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
-        }
+        if (response.has("policyVersion")) throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
         val dns = response.getJSONObject("dns")
-        val overlaps = response.optJSONArray("overlaps")?.objects()?.map { item ->
-            val action = requireAction(item.opt("action"), "overlaps.action")
-            val examples = item.optJSONArray("examples")?.objects()?.map { ex ->
-                PathOverlapExample(ex.getString("item"), requireAction(ex.opt("action"), "overlaps.examples.action"), ex.getString("rule"))
-            } ?: emptyList()
-            (action to item.getString("rule")) to PathOverlap(item.optBoolean("never"), item.optInt("taken"), item.optBoolean("sites", true), examples)
+        val overlaps = response.optJSONArray("overlaps")?.objects()?.mapNotNull { item ->
+            PathAction.of(item.opt("action"))?.let { (it to item.getString("rule")) to PathOverlap(item.optBoolean("never"), item.optInt("taken"), item.optBoolean("sites", true),
+                item.optJSONArray("examples")?.objects()?.mapNotNull { example -> PathAction.of(example.opt("action"))?.let { PathOverlapExample(example.getString("item"), it, example.getString("rule")) } } ?: emptyList()) }
         }?.toMap() ?: emptyMap()
         return PathOverview(
-            groups = response.getJSONArray("groups").objects().map { group ->
-                PathGroup(requireAction(group.opt("action"), "groups.action"), group.optJSONArray("rules").rules())
+            groups = response.getJSONArray("groups").objects().mapNotNull { group ->
+                PathAction.of(group.opt("action"))?.let { PathGroup(it, group.optJSONArray("rules").rules()) }
             },
-            managed = response.optJSONArray("managed")?.objects()?.map { list ->
-                PathList(requireAction(list.opt("action"), "managed.action"), list.getString("url"))
-            } ?: emptyList(),
+            managed = response.optJSONArray("managed")?.objects()?.mapNotNull { list -> PathAction.of(list.opt("action"))?.let { PathList(it, list.getString("url")) } } ?: emptyList(),
             proxyFallback = response.optBoolean("proxyFallback", true),
             networkNote = response.text("networkNote"),
             dns = PathDns(
                 resolvers = dns.optJSONArray("resolvers")?.objects()?.map {
-                    val route = if (it.has("route") && !it.isNull("route")) requireAction(it.opt("route"), "dns.resolvers.route") else null
-                    PathResolver(it.getString("type"), it.getString("host"), route, it.string("answers", "all"), it.optJSONArray("sites").rules(),
+                    PathResolver(it.getString("type"), it.getString("host"), PathAction.of(it.opt("route")), it.string("answers", "all"), it.optJSONArray("sites").rules(),
                         it.optJSONArray("lists")?.strings() ?: emptyList())
                 } ?: emptyList(),
                 system = dns.optJSONObject("system")?.let { it.optJSONArray("names")?.strings() ?: emptyList() },
@@ -157,20 +149,17 @@ object RoutingExplain {
         )
     }
 
-    /** Reads a v1 routingCheck response. Rejects unknown schemaVersion, unexpected policyVersion, or unknown actions. */
+    /** Reads a v1 routingCheck response; an action this version does not know is left out. */
     fun check(response: JSONObject): PathCheck {
         requireSupportedSchema(response)
-        if (response.has("policyVersion")) {
-            throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
-        }
+        if (response.has("policyVersion")) throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
         val target = response.optJSONObject("target")
         val hit = response.optJSONObject("hit")
         val dns = response.optJSONObject("dns")
-        val action = if (response.has("action") && !response.isNull("action")) requireAction(response.opt("action"), "action") else null
-        return PathCheck(target?.text("name"), target?.text("address"), response.optBoolean("outsideVpn"), action,
-            hit?.let { value -> requireAction(value.opt("action"), "hit.action") to value.getString("rule") },
+        return PathCheck(target?.text("name"), target?.text("address"), response.optBoolean("outsideVpn"), PathAction.of(response.opt("action")),
+            hit?.let { value -> PathAction.of(value.opt("action"))?.let { it to value.getString("rule") } },
             response.optJSONArray("unchecked")?.strings() ?: emptyList(), response.text("note"),
-            response.optJSONArray("alsoMatch")?.objects()?.map { value -> requireAction(value.opt("action"), "alsoMatch.action") to value.getString("rule") } ?: emptyList(),
+            response.optJSONArray("alsoMatch")?.objects()?.mapNotNull { value -> PathAction.of(value.opt("action"))?.let { it to value.getString("rule") } } ?: emptyList(),
             response.optBoolean("uncertain"),
             dns?.let { PathDnsCheck(it.optJSONObject("fixed")?.let(::host), it.text("system"), it.optBoolean("fake"),
                 it.optJSONArray("resolvers")?.let { items -> (0 until items.length()).map(items::getInt) } ?: emptyList(), it.optBoolean("uncertain")) })

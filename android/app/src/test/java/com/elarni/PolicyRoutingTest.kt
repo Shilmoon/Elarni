@@ -88,6 +88,7 @@ class PolicyRoutingTest {
     private fun strictPolicyDomain(op: String, req: JSONObject): JSONObject = when (op) {
         "decodeRouting" -> obj("import" to obj("profile" to JSONObject(req.getString("content"))))
         "catalogIdentity" -> obj("identity" to Catalog.canonical(req))
+        "catalogMutation" -> Native.domain(op, req)
         "mergeManagedRouting" -> {
             val profile = req.getJSONObject("profile")
             val lists = req.mapObject("lists")
@@ -687,7 +688,7 @@ class PolicyRoutingTest {
                     obj("position" to 1, "previousId" to "h1", "unchanged" to true, "hidden" to true,
                         "matchQuality" to "exact", "ambiguous" to false,
                         "identityDigest" to "7".repeat(64), "stableIdentityDigest" to "7".repeat(64)),
-                )), "selection" to obj("action" to "keep"), "skipped" to obj("count" to 0, "kinds" to JSONArray()))
+                )), "selection" to obj("action" to "keep", "candidates" to JSONArray()), "skipped" to obj("count" to 0, "kinds" to JSONArray()))
                 "subscriptionSchedule" -> obj("state" to obj("status" to "ready", "lastSuccessfulFetch" to 100.0, "nextRefreshAt" to 200.0))
                 "reconcileRoutingPolicy" -> {
                     reconcileRequests += req.copy()
