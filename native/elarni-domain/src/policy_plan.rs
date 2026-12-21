@@ -3,13 +3,14 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::model::{PolicyGroupRuntime, RouteModelV2};
 use crate::policy::{
     ManagedListState, MissingManagedListBehavior, PolicyCatalogContext, PolicyError, PolicyGroup,
-    PolicySlotMap, ROUTING_POLICY_VERSION, RouteModelV2Options, RoutingPolicy, ServerRef,
-    TargetSlotResolution, ValidationMode, resolve_effective_route_model_v2,
+    PolicySlotMap, ROUTING_POLICY_VERSION, ResolvedRouteModelV2, RouteModelV2Options,
+    RoutingPolicy, ServerRef, TargetSlotResolution, ValidationMode,
+    resolve_effective_route_model_v2,
 };
 use crate::routing::HappRoutingProfile;
 
@@ -24,12 +25,47 @@ pub(crate) struct PolicyPlanRequest {
 /// A routing profile as the catalogs keep it; one without a profile sends everything to the proxy.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PlanRoute {
+pub(crate) struct PlanRoute {
     profile: Option<HappRoutingProfile>,
-    policy: Option<RoutingPolicy>,
+    pub(crate) policy: Option<RoutingPolicy>,
     /// The domains of the managed lists that were downloaded.
-    #[serde(default)]
-    lists: BTreeMap<String, Vec<String>>,
+    #[serde(default, deserialize_with = "downloaded_lists")]
+    pub(crate) lists: BTreeMap<String, ManagedListState>,
+}
+
+fn downloaded_lists<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, ManagedListState>, D::Error> {
+    let lists = BTreeMap::deserialize(deserializer)?;
+    Ok(lists
+        .into_iter()
+        .map(|(id, domains)| (id, ManagedListState::Ready(domains)))
+        .collect())
+}
+
+impl PlanRoute {
+    /// Its rules, with the servers and groups they name after those of [slots].
+    pub(crate) fn resolve(
+        &self,
+        catalog: &PolicyCatalogContext,
+        slots: &PolicySlotMap,
+    ) -> Result<ResolvedRouteModelV2, PolicyError> {
+        let Some(profile) = &self.profile else {
+            return Ok(ResolvedRouteModelV2 {
+                route_model: RouteModelV2::proxy_only(),
+                slots: slots.clone(),
+                missing_managed_sources: Vec::new(),
+                managed_sources: Vec::new(),
+            });
+        };
+        let options = RouteModelV2Options {
+            validation_mode: ValidationMode::TrustedRepair,
+            catalog: Some(catalog),
+            missing_managed_lists: MissingManagedListBehavior::Record,
+            slot_resolution: TargetSlotResolution::After(slots),
+        };
+        resolve_effective_route_model_v2(profile, self.policy.as_ref(), &self.lists, &options)
+    }
 }
 
 #[derive(Serialize)]
@@ -52,31 +88,11 @@ struct PlannedRoute {
 }
 
 pub(crate) fn policy_plan(request: PolicyPlanRequest) -> Result<PolicyPlan, PolicyError> {
-    let mode = ValidationMode::TrustedRepair;
-    let catalog = PolicyCatalogContext::new(None, request.groups, mode)?;
+    let catalog = PolicyCatalogContext::new(None, request.groups, ValidationMode::TrustedRepair)?;
     let mut slots = PolicySlotMap::new();
     let mut routes = Vec::with_capacity(request.routes.len());
-    for route in request.routes {
-        let Some(profile) = route.profile else {
-            routes.push(PlannedRoute {
-                routes_v2: RouteModelV2::proxy_only(),
-                missing_managed_sources: Vec::new(),
-            });
-            continue;
-        };
-        let lists = route
-            .lists
-            .into_iter()
-            .map(|(id, domains)| (id, ManagedListState::Ready(domains)))
-            .collect();
-        let options = RouteModelV2Options {
-            validation_mode: mode,
-            catalog: Some(&catalog),
-            missing_managed_lists: MissingManagedListBehavior::Record,
-            slot_resolution: TargetSlotResolution::After(&slots),
-        };
-        let resolved =
-            resolve_effective_route_model_v2(&profile, route.policy.as_ref(), &lists, &options)?;
+    for route in &request.routes {
+        let resolved = route.resolve(&catalog, &slots)?;
         slots = resolved.slots;
         routes.push(PlannedRoute {
             routes_v2: resolved.route_model,

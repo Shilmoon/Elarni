@@ -370,6 +370,7 @@ extension _ProxyAutomation on DesktopProxy {
           'failover': repair.failoverCompiled,
         'allowRecoveryFallback': false,
         if (repair.preserveFailover) 'preserveFailoverMembers': true,
+        if (catalog.settings.xrayTunEnabled) 'desktopTunnel': true,
         'resolved': nextResolved,
         'unavailable': stillUnavailable,
         'pin': catalog.settings.resolveServer,
@@ -420,10 +421,6 @@ extension _ProxyAutomation on DesktopProxy {
       nextManifest['configDigest'] = sha256
           .convert(utf8.encode(nextConfigUtf8))
           .toString();
-      if (catalog.settings.xrayTunEnabled) {
-        await _recheckPostTunBudget(nextConfigUtf8, nextConfigMap);
-      }
-      if (isObsolete()) return;
       // Acquire operation slot so reload / fallback core switch never races
       // with user edits or disconnect.
       if (_operation != null || _disconnecting != null) {

@@ -193,7 +193,7 @@ final class TunnelMethodChannel {
     "automationStatus", "runtimeMetrics", "readLogs", "readConnections", "systemInfo", "routeTable",
     "nodeConfig", "qrCode", "shareLinks", "subscriptionDeviceID", "composeServer",
     "policyGroups", "readPolicyGroups", "policyGroupStatus", "policyRepairState", "policyCapabilities",
-    "routingPolicy", "validateRoutingPolicy", "routingPolicyImpact", "routingPolicyBudget", "exportRoutingProfile",
+    "routingPolicy", "validateRoutingPolicy", "routingPolicyImpact", "exportRoutingProfile",
   ]
   private var maintenanceTimer: Task<Void, Never>?
   private var maintenanceWork: Task<Void, Never>?
@@ -844,10 +844,6 @@ final class TunnelMethodChannel {
               self.policyRepairStatus.pendingCatalogRevision = store.coordinatedRevision
               self.channel.invokeMethod("subscriptionsChanged", arguments: nil)
               result(reply)
-            case "routingPolicyBudget":
-              var arguments = try Self.arguments(call)
-              arguments["deviceClass"] = SubscriptionStore.hostDeviceClass
-              result(try self.subscriptionStore().evaluatePolicyBudget(arguments))
             case "exportRoutingProfile":
               let arguments = try Self.arguments(call)
               guard let id = (arguments["id"] as? String) ?? (arguments["profileId"] as? String),

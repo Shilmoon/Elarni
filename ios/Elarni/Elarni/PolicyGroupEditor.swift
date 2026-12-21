@@ -102,52 +102,10 @@ struct PolicyServerChoice: Identifiable, Equatable {
   }
 }
 
-struct PolicyBudgetSummary: Equatable {
-  static let maxCatalogGroups = 16
-  static let maxUniqueServers = TunnelPolicyBudget.ios.maxAdditionalPolicyServers
-  static let maxReachableGroups = TunnelPolicyBudget.ios.maxReachableGroups
-  static let maxMembersPerGroup = TunnelPolicyBudget.ios.maxMembersPerGroup
-  static let maxRouteModelBytes = TunnelPolicyBudget.ios.maxEffectiveRouteModelBytes
-  static let maxRules = RoutingDraft.maxPolicyRules
-
-  let uniqueServers: Int
-  let reachableGroups: Int
-  let maxMembersInReachableGroup: Int
-  let ruleCount: Int
-  let estimatedRouteModelBytes: Int
-  let exceededDimension: String?
-  let actualValue: UInt64?
-  let allowedValue: UInt64?
-
-  var isWithinBudget: Bool { exceededDimension == nil }
-
-  var localizedProblem: String? {
-    guard let dimension = exceededDimension else { return nil }
-    let actual = Int64(clamping: actualValue ?? 0)
-    let allowed = Int64(clamping: allowedValue ?? 0)
-    switch dimension {
-    case "additionalUniquePolicyServers":
-      return String(localized: "Too many policy servers for iPhone (\(actual) of \(allowed)). Remove a server or share a server group.")
-    case "reachablePolicyGroups":
-      return String(localized: "Too many server groups in this profile (\(actual) of \(allowed)).")
-    case "membersPerReachableGroup":
-      return String(localized: "A server group exceeds iPhone’s limit (\(actual) of \(allowed) servers per group).")
-    case "effectiveRouteModelBytes":
-      return String(localized: "This routing profile exceeds iPhone’s 2 MB policy route limit.")
-    case "policyRules":
-      return String(localized: "Too many rules in this profile (\(actual) of \(allowed)).")
-    case "policyGroups":
-      return String(localized: "You can save at most \(allowed) shared server groups.")
-    default:
-      return String(localized: "This routing configuration exceeds iPhone’s policy budget (\(actual) of \(allowed)).")
-    }
-  }
-}
-
 /// Pure editable draft for a shared `PolicyGroup`, enforcing iOS caps, strategy invariants, and last-member safety.
 struct PolicyGroupDraft: Equatable {
-  static let maxCatalogGroups = PolicyBudgetSummary.maxCatalogGroups
-  static let maxMembersPerGroup = PolicyBudgetSummary.maxMembersPerGroup
+  static let maxCatalogGroups = 16
+  static let maxMembersPerGroup = TunnelPolicyBudget.ios.maxMembersPerGroup
   static let maxNameBytes = 128
 
   var id: String

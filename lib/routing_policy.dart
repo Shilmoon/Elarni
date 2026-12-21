@@ -1639,21 +1639,26 @@ abstract final class RoutingPolicyBridge {
     List<CatalogMap?> routes,
     List<CatalogMap> groups,
   ) {
-    final plan = domain('policyPlan', {
-      'policyVersion': routingPolicyVersion,
-      'routes': [
-        for (final route in routes)
-          {
-            'profile': route?['profile'],
-            'policy': route?['policy'],
-            'lists': route?['lists'] ?? const <String, Object?>{},
-          },
-      ],
-      'groups': groups,
-    });
+    final plan = domain('policyPlan', _planRequest(routes, groups));
     assertPolicyVersion(plan);
     return plan;
   }
+
+  static CatalogMap _planRequest(
+    List<CatalogMap?> routes,
+    List<CatalogMap> groups,
+  ) => {
+    'policyVersion': routingPolicyVersion,
+    'routes': [
+      for (final route in routes)
+        {
+          'profile': route?['profile'],
+          'policy': route?['policy'],
+          'lists': route?['lists'] ?? const <String, Object?>{},
+        },
+    ],
+    'groups': groups,
+  };
 
   /// Evaluates cross-source dependency impact via Rust `routingPolicyImpact`.
   static CatalogMap routingPolicyImpact(
@@ -1712,44 +1717,22 @@ abstract final class RoutingPolicyBridge {
     return reply;
   }
 
-  /// Evaluates device-class policy admission budget via Rust `routingPolicyBudget`.
-  static CatalogMap routingPolicyBudget(
-    DomainRequest domain, {
-    String deviceClass = 'desktop',
-    bool policyActive = true,
-    CatalogMap? primaryConfig,
-    CatalogMap? effectiveRouteModel,
-    List<CatalogMap> directPolicyServers = const [],
-    List<CatalogMap> reachableGroups = const [],
-    List<CatalogMap> policyServers = const [],
-    List<CatalogMap> helpers = const [],
-    CatalogMap? baseConfig,
-    int? baseOutbounds,
-    int requiredAdditionalPhysicalEndpoints = 0,
-  }) {
+  /// The [routes] whose policies a desktop cannot run: the index of each, and
+  /// the limit (`dimension`, `allowed`) that its `actual` size exceeds.
+  static List<CatalogMap> routingPolicyBudget(
+    DomainRequest domain,
+    List<CatalogMap> routes,
+    List<CatalogMap> groups,
+  ) {
     final reply = domain('routingPolicyBudget', {
-      'policyVersion': routingPolicyVersion,
-      'deviceClass': deviceClass,
-      'policyActive': policyActive,
-      if (primaryConfig != null) 'primaryConfig': primaryConfig,
-      if (effectiveRouteModel != null)
-        'effectiveRouteModel': effectiveRouteModel,
-      if (directPolicyServers.isNotEmpty)
-        'directPolicyServers': directPolicyServers,
-      if (reachableGroups.isNotEmpty) 'reachableGroups': reachableGroups,
-      if (policyServers.isNotEmpty) 'policyServers': policyServers,
-      if (helpers.isNotEmpty) 'helpers': helpers,
-      if (baseConfig != null) 'baseConfig': baseConfig,
-      if (baseOutbounds != null) 'baseOutbounds': baseOutbounds,
-      if (requiredAdditionalPhysicalEndpoints > 0)
-        'requiredAdditionalPhysicalEndpoints':
-            requiredAdditionalPhysicalEndpoints,
+      ..._planRequest(routes, groups),
+      'deviceClass': 'desktop',
     });
     assertPolicyVersion(reply);
-    if (reply['admitted'] is! bool) {
+    if (reply['exceeded'] is! List) {
       throw desktopError('policy_runtime_unsupported');
     }
-    return reply;
+    return catalogList(reply['exceeded']);
   }
 
   /// Projects a local routing profile to a safe portable Happ profile via Rust

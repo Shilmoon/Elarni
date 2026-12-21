@@ -130,14 +130,10 @@ struct RoutingEditor: View {
     }
     return !RoutingChanges.describe(baseline, current, name: ruleName).isEmpty
   }
-  private var budgetSummary: PolicyBudgetSummary? {
-    guard let policy = draft.policy else { return nil }
-    return model.evaluateDraftPolicyBudget(
-      profileID: profile?.id,
-      profileObject: composed,
-      policy: policy,
-      groups: activeSnapshot.policyGroups
-    )
+  private var policyProblem: String? {
+    draft.policy.flatMap {
+      model.draftPolicyProblem(profileID: profile?.id, profileObject: composed, policy: $0, groups: activeSnapshot.policyGroups)
+    }.map(IOSAppModel.describePolicyError)
   }
   private var title: String {
     if custom { return String(localized: "Custom DNS") }
@@ -211,7 +207,7 @@ struct RoutingEditor: View {
               .accessibilityLabel("Redo").accessibilityIdentifier("routing.editor.redo")
           }
           Button("Save") { save() }.appConfirmButton()
-            .disabled(model.busy || deletedRemotely || (budgetSummary?.isWithinBudget == false))
+            .disabled(model.busy || deletedRemotely || policyProblem != nil)
             .accessibilityIdentifier("routing.editor.save")
         }
       }
@@ -410,7 +406,7 @@ struct RoutingEditor: View {
           .accessibilityIdentifier("routing.editor.saveProblem")
       }
     }
-    if let budget = budgetSummary, let problem = budget.localizedProblem {
+    if let problem = policyProblem {
       Section {
         Label(problem, systemImage: "exclamationmark.triangle.fill")
           .font(.footnote).foregroundStyle(AppPalette.danger)
@@ -1025,7 +1021,7 @@ struct RoutingEditor: View {
     if custom { return saveCustomDNS() }
     saveProblem = nil
     conflictMessage = nil
-    if let budget = budgetSummary, let problem = budget.localizedProblem {
+    if let problem = policyProblem {
       saveProblem = problem
       return
     }

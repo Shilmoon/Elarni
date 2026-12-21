@@ -245,6 +245,8 @@ void main() {
       expect(
         () => RoutingPolicyBridge.routingPolicyBudget(
           (_, _) => {'policyVersion': 1},
+          const [],
+          const [],
         ),
         throwsPolicyCode('policy_runtime_unsupported'),
       );

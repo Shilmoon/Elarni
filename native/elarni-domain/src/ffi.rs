@@ -958,22 +958,13 @@ fn reply(operation: &str, payload: Value, raw: &[u8]) -> Result<ExecuteBody, Ref
             }
         }
         "routingPolicyBudget" => {
-            use crate::policy_budget::UniqueJsonObject;
-            let refused = || policy_invalid("invalid routing policy budget payload");
-            // Another version's payload may not decode: its version is what to report.
-            if let Ok(UniqueJsonObject(probe)) = strict(raw, refused())
-                && let Some(version) = probe.get("policyVersion").and_then(version_number)
-                && version != ROUTING_POLICY_VERSION
-            {
-                return Err(policy_refused(PolicyError::UnsupportedVersion {
-                    field: "policyVersion",
-                    version,
-                }));
-            }
-            json!(
-                crate::policy_budget::evaluate_policy_budget(&strict(raw, refused())?)
-                    .map_err(policy_refused)?
-            )
+            let refused = "invalid routing policy budget payload";
+            let mut payload = policy_payload(raw, refused, "budget")?;
+            payload.remove("policyVersion");
+            let request = decode(Value::Object(payload), policy_invalid(refused).1)?;
+            let exceeded =
+                crate::policy_budget::exceeded_budgets(request).map_err(policy_refused)?;
+            json!({"policyVersion": ROUTING_POLICY_VERSION, "exceeded": exceeded})
         }
         "sanitizeCatalogBackupV2" | "validateCatalogBackupV2" => {
             backup_v2_operation(raw, operation)?
@@ -1325,6 +1316,9 @@ fn endpoint_operation(raw: &[u8], operation: &str, payload: Value) -> Result<Val
         preserve_failover_members: Option<bool>,
         #[serde(default, deserialize_with = "crate::policy::some_non_null")]
         allow_recovery_fallback: Option<bool>,
+        /// The config is for the tunnel of Windows or Linux, which adds its own DNS to it.
+        #[serde(default)]
+        desktop_tunnel: bool,
     }
 
     let has_manifest = payload.get("policyManifest").is_some();
@@ -1434,6 +1428,11 @@ fn endpoint_operation(raw: &[u8], operation: &str, payload: Value) -> Result<Val
             body["groupStatuses"] = json!(report.group_statuses);
         }
         return Err((ELARNI_STATUS_COMPILE_ERROR, body));
+    }
+    if payload.desktop_tunnel && has_manifest {
+        crate::policy_budget::check_desktop_tunnel_budget(&report.config).map_err(|error| {
+            policy_compile_refused(crate::compiler::budget_error_to_compile(error))
+        })?;
     }
     body["schemaVersion"] = json!(1);
     if let Some(manifest) = report.policy_manifest {

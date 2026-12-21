@@ -82,14 +82,11 @@ class PolicyRoutingTest {
         "members" to JSONArray(members.map { (mid, sid, nid) -> obj("id" to mid, "server" to obj("subscriptionId" to sid, "nodeId" to nid)) }),
     ).apply { if (selectedMemberId != null) put("selectedMemberId", selectedMemberId) }
 
-    /**
-     * Rust-faithful mock domain enforcing real `mergeManagedRouting` and `routingPolicyBudget`
-     * (Android hard caps: 24 unique servers, 12 reachable groups, 12 members/group) contracts.
-     */
+    /** The policy rules come from the real library; decoding and the route model are simple stand-ins. */
     private fun strictPolicyDomain(op: String, req: JSONObject): JSONObject = when (op) {
         "decodeRouting" -> obj("import" to obj("profile" to JSONObject(req.getString("content"))))
         "catalogIdentity" -> obj("identity" to Catalog.canonical(req))
-        "catalogMutation", "routingPolicyImpact" -> Native.domain(op, req)
+        "catalogMutation", "routingPolicyBudget", "routingPolicyImpact" -> Native.domain(op, req)
         "mergeManagedRouting" -> {
             val profile = req.getJSONObject("profile")
             val lists = req.mapObject("lists")
@@ -103,39 +100,6 @@ class PolicyRoutingTest {
                 }
             }
             obj("routeModel" to obj("rules" to rules))
-        }
-        "routingPolicyBudget" -> {
-            assertEquals(1, req.getInt("policyVersion"))
-            assertEquals("android", req.getString("deviceClass"))
-            assertTrue(req.getBoolean("policyActive"))
-            assertEquals("json", req.getJSONObject("effectiveRouteModel").getJSONObject("payload").getString("kind"))
-            val uniqueServers = LinkedHashSet<Pair<String, String>>()
-            req.objects("directPolicyServers").forEach { uniqueServers.add(it.getString("subscriptionId") to it.getString("nodeId")) }
-            val groups = req.objects("reachableGroups")
-            var maxMembers = 0
-            groups.forEach { g ->
-                val members = g.objects("members")
-                if (members.size > maxMembers) maxMembers = members.size
-                members.forEach { uniqueServers.add(it.getString("subscriptionId") to it.getString("nodeId")) }
-            }
-            req.objects("policyServers").forEach { item ->
-                val srv = item.getJSONObject("server")
-                uniqueServers.add(srv.getString("subscriptionId") to srv.getString("nodeId"))
-                assertEquals("json", item.getJSONObject("config").getJSONObject("payload").getString("kind"))
-            }
-            val counts = obj("additionalUniquePolicyServers" to uniqueServers.size, "reachablePolicyGroups" to groups.size, "maxMembersPerReachableGroup" to maxMembers)
-            val rejected = when {
-                uniqueServers.size > 24 -> obj("dimension" to "additionalUniquePolicyServers", "actual" to uniqueServers.size, "allowed" to 24)
-                groups.size > 12 -> obj("dimension" to "reachablePolicyGroups", "actual" to groups.size, "allowed" to 12)
-                maxMembers > 12 -> obj("dimension" to "membersPerReachableGroup", "actual" to maxMembers, "allowed" to 12)
-                else -> null
-            }
-            if (rejected != null) {
-                obj("policyVersion" to 1, "deviceClass" to "android", "policyActive" to true,
-                    "admitted" to false, "code" to PolicyRouting.ERR_BUDGET_EXCEEDED, "counts" to counts, "rejected" to rejected)
-            } else {
-                obj("policyVersion" to 1, "deviceClass" to "android", "policyActive" to true, "admitted" to true, "counts" to counts)
-            }
         }
         else -> error("unexpected domain op: $op")
     }
@@ -1397,17 +1361,13 @@ class PolicyRoutingTest {
         val routesV2 = plan.objects("routes").single().getJSONObject("routesV2")
         assertTrue(routesV2.has("staticHosts"))
         assertFalse(routesV2.has("dnsHosts"))
-        val budgetReq = PolicyRouting.buildPolicyBudgetRequest(cat, cat.route("r1"))
-        assertEquals(24, budgetReq.objects("directPolicyServers").size)
-        assertEquals(24, budgetReq.objects("policyServers").size)
 
         // When the same managed source is MISSING (unfetched), it is conservatively counted -> 25 servers -> REJECTED!
         val missingCat = cat.copy()
         missingCat.route("r1").put("lists", JSONObject())
-        val missingReq = PolicyRouting.buildPolicyBudgetRequest(missingCat, missingCat.route("r1"))
-        assertEquals(25, missingReq.objects("policyServers").size)
-        assertEquals(PolicyRouting.ERR_BUDGET_EXCEEDED, assertThrows(AppFailure::class.java) {
-            PolicyRouting.evaluateCatalogBudgets(missingCat, setOf("r1"), domain = ::strictPolicyDomain)
-        }.code)
+        val rejected = PolicyRouting.oversizedPolicies(missingCat).single()
+        assertEquals("r1", rejected.getString("routeId"))
+        assertEquals("""{"actual":25,"allowed":24,"dimension":"additionalUniquePolicyServers"}""", Catalog.canonical(rejected.getJSONObject("rejected")))
+        assertEquals(PolicyRouting.ERR_BUDGET_EXCEEDED, assertThrows(AppFailure::class.java) { PolicyRouting.enforcePolicyBudget(missingCat, setOf("r1")) }.code)
     }
 }

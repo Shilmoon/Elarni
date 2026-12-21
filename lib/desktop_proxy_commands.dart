@@ -204,7 +204,6 @@ extension _ProxyCommands on DesktopProxy {
       'routingPolicy',
       'validateRoutingPolicy',
       'routingPolicyImpact',
-      'routingPolicyBudget',
       'exportRoutingProfile',
       'routingOverview',
       'routingCheck',
@@ -1108,12 +1107,6 @@ extension _ProxyCommands on DesktopProxy {
           };
         }
         throw desktopError('policy_invalid');
-      case 'routingPolicyBudget':
-        return _catalog!.policyBudget(
-          routeId: args['routeId'] as String?,
-          selectedNodeId: args['nodeId'] as String?,
-          deviceClass: args['deviceClass'] as String? ?? 'desktop',
-        );
       case 'exportRoutingProfile':
         final exportId = args['id'] ?? args['profileId'];
         if (exportId is! String || exportId.isEmpty) {

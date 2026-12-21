@@ -64,8 +64,7 @@ class PolicyEditingTest {
         "decodeRouting" -> obj("import" to obj("profile" to JSONObject(req.getString("content"))))
         "catalogIdentity" -> obj("identity" to Catalog.canonical(req))
         "mergeManagedRouting" -> obj("routeModel" to obj("rules" to JSONArray()))
-        "routingPolicyBudget" -> obj("admitted" to true, "policyVersion" to 1)
-        "routingPolicyImpact" -> Native.domain(op, req)
+        "routingPolicyBudget", "routingPolicyImpact" -> Native.domain(op, req)
         "exportRoutingProfile" -> {
             val mode = req.string("mode")
             val acceptLoss = req.optBoolean("acceptLoss")

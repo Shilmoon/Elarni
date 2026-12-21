@@ -4512,25 +4512,29 @@ void main() {
       );
     });
 
-    test('policyBudget uses strict Rust DTOs and restoreBackupV2 reports unactivatable routes', () {
+    test('restoreBackupV2 names the enabled routes over a limit', () {
       var rejectBudget = false;
+      final requests = <CatalogMap>[];
       final catalog = DesktopCatalog(
         baseCatalogV1(),
         (_, _) async => {},
         policyDomain(
           override: (op, payload) {
-            if (op == 'routingPolicyBudget' && rejectBudget) {
-              return {
-                'policyVersion': 1,
-                'admitted': false,
-                'code': 'policy_budget_exceeded',
-                'rejected': {
-                  'dimension': 'additionalUniquePolicyServers',
-                  'actual': 65,
-                  'allowed': 64,
-                },
-                'counts': {'additionalUniquePolicyServers': 65},
-              };
+            if (op == 'routingPolicyBudget') {
+              requests.add(payload);
+              if (rejectBudget) {
+                return {
+                  'policyVersion': 1,
+                  'exceeded': [
+                    {
+                      'route': 0,
+                      'dimension': 'additionalUniquePolicyServers',
+                      'actual': 65,
+                      'allowed': 64,
+                    },
+                  ],
+                };
+              }
             }
             return const {};
           },
@@ -4572,25 +4576,34 @@ void main() {
         ],
       });
 
-      // The library refuses a request whose DTOs have a wrong or unknown field.
-      final budget = catalog.policyBudget();
-      expect(budget['admitted'], isTrue);
-      expect(catalogMap(budget['counts'])['reachablePolicyGroups'], 1);
-      expect(catalogMap(budget['counts'])['additionalUniquePolicyServers'], 2);
-
-      // Restore with unactivatable budget still restores inactive catalog and explains why.
+      // The library itself admits the restored routes.
       final exported = catalog.backupAuto();
+      expect(catalog.restoreBackupV2(exported.document)['budget'], {
+        'admitted': true,
+        'unactivatableRoutes': isEmpty,
+      });
+
+      // One over a limit is restored too, and named.
       rejectBudget = true;
-      final restoreResult = catalog.restoreBackupV2(exported.document);
-      final restoreBudget = catalogMap(restoreResult['budget']);
-      expect(restoreBudget['admitted'], isFalse);
-      final unactivatable = catalogList(restoreBudget['unactivatableRoutes']);
-      expect(unactivatable, hasLength(1));
-      expect(unactivatable.single['code'], 'policy_budget_exceeded');
-      expect(
-        catalogMap(unactivatable.single['rejected'])['dimension'],
-        'additionalUniquePolicyServers',
-      );
+      final restored = catalog.restoreBackupV2(exported.document);
+      expect(restored['budget'], {
+        'admitted': false,
+        'unactivatableRoutes': [
+          {
+            'profileId': catalog.routes.single['id'],
+            'name': 'R1',
+            'code': 'policy_budget_exceeded',
+            'rejected': {
+              'dimension': 'additionalUniquePolicyServers',
+              'actual': 65,
+              'allowed': 64,
+            },
+          },
+        ],
+      });
+      expect(requests, hasLength(2));
+      expect(requests.last['deviceClass'], 'desktop');
+      expect(catalogList(requests.last['groups']).single['name'], 'Team');
     });
 
     test('v1 backup excludes needsApproval sources and their duplicates matching portable export', () {
@@ -4917,57 +4930,6 @@ void main() {
       }
     });
 
-    test('policyBudget excludes targets behind verified empty managed lists while counting missing ones', () {
-      final raw = baseCatalogV1();
-      (raw['profiles']! as List)[0] = baseRoute(
-        'r1',
-        name: 'R1',
-        managedSources: [
-          {
-            'id': 'm-empty',
-            'url': 'https://lists.example/empty.txt',
-            'destination': 'block',
-            'matchMode': 'exact',
-          },
-        ],
-        lists: {'m-empty': <String>[]},
-      );
-      final catalog = DesktopCatalog(
-        raw,
-        (_, _) async => {},
-        policyDomain(),
-        releaseCheckpoint: PolicyReleaseCheckpoint.groups,
-      );
-      final grp = catalog.createPolicyGroup(
-        name: 'BehindEmpty',
-        members: [
-          {'id': 'm1', 'server': {'subscriptionId': 's2', 'nodeId': 'n2'}},
-        ],
-      );
-      catalog.updateRoutingPolicy('r1', {
-        'version': 1,
-        'rules': [
-          {'kind': 'builtin', 'action': 'block'},
-          {
-            'kind': 'managed',
-            'sourceId': 'm-empty',
-            'target': {'kind': 'group', 'groupId': grp['id']},
-          },
-          {'kind': 'builtin', 'action': 'proxy'},
-          {'kind': 'builtin', 'action': 'direct'},
-        ],
-      });
-      final emptyBudget = catalog.policyBudget(routeId: 'r1');
-      expect(catalogMap(emptyBudget['counts'])['reachablePolicyGroups'], 0);
-      expect(catalogMap(emptyBudget['counts'])['additionalUniquePolicyServers'], 0);
-
-      // Removing the list makes it missing (unfetched) -> conservatively counted.
-      catalog.putRoute({...catalog.route('r1'), 'lists': <String, Object?>{}});
-      final missingBudget = catalog.policyBudget(routeId: 'r1');
-      expect(catalogMap(missingBudget['counts'])['reachablePolicyGroups'], 1);
-      expect(catalogMap(missingBudget['counts'])['additionalUniquePolicyServers'], 1);
-    });
-
     test('JSON unicode-escaped disabled group type (fall\\u0062ack) refuses feed with zero catalog writes', () async {
       final escapedFeed =
           r'{"outbounds":[{"protocol":"vless"}],"elarniGroups":[{"name":"Auto","type":"fall\u0062ack","options":["p1"]}]}';
@@ -5221,22 +5183,6 @@ void main() {
     expect(probeSubs.map((s) => s['id']).toList(), ['sub1']);
     final probeProfile = catalogList(probeOnly.data['profiles']).single;
     expect(probeProfile.containsKey('policy'), isFalse);
-
-    // Post-TUN-DNS budget helpers model Windows (dns=2) and Linux (dns=2 + platform dokodemo-door).
-    final winHelpers = DesktopCatalog.desktopTunBudgetHelpers(
-      {'outbounds': const [], 'elarniRuleSets': {'sets': [const {}]}},
-      linux: false,
-    );
-    expect(winHelpers, hasLength(1));
-    expect(winHelpers.single['kind'], 'dns');
-    expect(winHelpers.single['outbounds'], 2);
-    final linuxHelpers = DesktopCatalog.desktopTunBudgetHelpers(
-      {'outbounds': const [], 'elarniRuleSets': {'sets': [const {}]}},
-      linux: true,
-    );
-    expect(linuxHelpers.map((h) => h['kind']).toList(), ['dns', 'platform']);
-    expect(linuxHelpers[0]['outbounds'], 2);
-    expect(linuxHelpers[1]['outbounds'], 0);
   });
 
   group(

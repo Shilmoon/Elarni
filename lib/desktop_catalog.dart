@@ -482,98 +482,6 @@ final class DesktopCatalog {
     return v as String?;
   }
 
-  /// Helper descriptors modeling the DNS outbounds, rules, and platform
-  /// inbounds appended by `WindowsTunnelConfig` (and `linuxTunnelConfig`) so
-  /// post-TUN-DNS `routingPolicyBudget` rechecks match elevated TUN insertion.
-  static List<CatalogMap> desktopTunBudgetHelpers(
-    CatalogMap preparedConfig, {
-    required bool linux,
-  }) {
-    final dnsRuleInboundTags = linux
-        ? const ['elarni-tun', 'elarni-linux-dns0', 'elarni-linux-dns1']
-        : const ['elarni-tun'];
-    final dnsOutboundTag = linux ? 'elarni-linux-dns' : 'elarni-windows-dns';
-    final dnsHelperPayload = <Object?>[
-      const {
-        'tag': 'elarni-windows-dns-forward',
-        'protocol': 'dns',
-        'settings': {'nonIPQuery': 'skip'},
-      },
-      {
-        'tag': dnsOutboundTag,
-        'protocol': 'dns',
-        'settings': {'nonIPQuery': 'skip'},
-      },
-      {
-        'type': 'field',
-        'inboundTag': dnsRuleInboundTags,
-        'ip': const ['198.51.100.254', 'fd76:6f75:7465::2'],
-        'port': '53',
-        'network': 'tcp,udp',
-        'outboundTag': dnsOutboundTag,
-      },
-    ];
-    final ruleSets = preparedConfig['elarniRuleSets'];
-    if (ruleSets is Map && ruleSets['sets'] is List) {
-      for (final _ in ruleSets['sets'] as List) {
-        dnsHelperPayload.add({
-          'dnsOutbounds': {
-            dnsOutboundTag: {'nonIPQuery': 'skip'},
-          },
-          'rule': {
-            'type': 'field',
-            'inboundTag': dnsRuleInboundTags,
-            'ip': const ['198.51.100.254', 'fd76:6f75:7465::2'],
-            'port': '53',
-            'network': 'tcp,udp',
-            'outboundTag': dnsOutboundTag,
-          },
-        });
-      }
-    }
-    final dnsBytes = utf8.encode(jsonEncode(dnsHelperPayload)).length;
-    final helpers = <CatalogMap>[
-      {
-        'kind': 'dns',
-        'outbounds': 2,
-        'payload': {'kind': 'measuredBytes', 'bytes': dnsBytes},
-      },
-    ];
-    if (linux) {
-      const linuxInbounds = [
-        {
-          'tag': 'elarni-linux-dns0',
-          'protocol': 'dokodemo-door',
-          'listen': '127.0.0.1',
-          'port': 5353,
-          'settings': {
-            'address': '198.51.100.254',
-            'port': 53,
-            'network': 'tcp,udp',
-          },
-        },
-        {
-          'tag': 'elarni-linux-dns1',
-          'protocol': 'dokodemo-door',
-          'listen': '::1',
-          'port': 5353,
-          'settings': {
-            'address': '198.51.100.254',
-            'port': 53,
-            'network': 'tcp,udp',
-          },
-        },
-      ];
-      final linuxBytes = utf8.encode(jsonEncode(linuxInbounds)).length;
-      helpers.add({
-        'kind': 'platform',
-        'outbounds': 0,
-        'payload': {'kind': 'measuredBytes', 'bytes': linuxBytes},
-      });
-    }
-    return helpers;
-  }
-
   String? _backupExclusionReason(CatalogMap source) {
     final metadata = catalogMap(source['metadata'] ?? {});
     if (metadata['hideURL'] == true ||
@@ -1068,30 +976,25 @@ final class DesktopCatalog {
     if (hasPolicy) {
       data['policyGroups'] = [for (final g in restoredGroups) copyCatalog(g)];
       rebuildPolicyBindings();
-      final unactivatableRoutes = <CatalogMap>[];
-      for (final item in routes) {
-        if (item['enabled'] != true || item['policy'] is! Map) continue;
-        final routeBudget = policyBudget(routeId: item['id']! as String);
-        if (routeBudget['admitted'] != true) {
-          unactivatableRoutes.add({
-            'profileId': item['id']! as String,
-            'name': item['name'],
-            if (routeBudget['code'] != null) 'code': routeBudget['code'],
-            if (routeBudget['rejected'] != null)
-              'rejected': routeBudget['rejected'],
-            if (routeBudget['counts'] != null) 'counts': routeBudget['counts'],
-            if (routeBudget['limits'] != null) 'limits': routeBudget['limits'],
-          });
-        }
-      }
-      final selectedBudget = selected != null
-          ? policyBudget(selectedNodeId: selected)
-          : null;
+      final active = [
+        for (final item in routes)
+          if (item['enabled'] == true && item['policy'] is Map) item,
+      ];
+      final unactivatableRoutes = [
+        for (final over in RoutingPolicyBridge.routingPolicyBudget(
+          domain,
+          active,
+          policyGroups,
+        ))
+          {
+            'profileId': active[over['route']! as int]['id'],
+            'name': active[over['route']! as int]['name'],
+            'code': 'policy_budget_exceeded',
+            'rejected': {...over}..remove('route'),
+          },
+      ];
       budgetPreview = {
-        'admitted':
-            (selectedBudget == null || selectedBudget['admitted'] == true) &&
-            unactivatableRoutes.isEmpty,
-        if (selectedBudget != null) 'selected': selectedBudget,
+        'admitted': unactivatableRoutes.isEmpty,
         'unactivatableRoutes': unactivatableRoutes,
       };
     }
@@ -2429,121 +2332,6 @@ final class DesktopCatalog {
           if (value is String) {'subscriptionId': key, 'profileId': value},
       ],
       mutations: mutations,
-    );
-  }
-
-  /// Computes policy budget admission via Rust `routingPolicyBudget`.
-  CatalogMap policyBudget({
-    String? routeId,
-    String? selectedNodeId,
-    String deviceClass = 'desktop',
-  }) {
-    final activeNodeId = selectedNodeId ?? selected;
-    CatalogMap? activeRoute;
-    CatalogMap? baseConfig;
-    if (activeNodeId != null) {
-      final found = findNodeById(activeNodeId);
-      if (found != null) {
-        baseConfig = catalogMap(found.node['config']);
-        if (routeId == null) {
-          final assignedId = assignments[found.subscriptionId] as String?;
-          if (assignedId != null) activeRoute = route(assignedId);
-        }
-      }
-    }
-    if (routeId != null) {
-      activeRoute = route(routeId);
-    }
-    final budgetBaseConfig = baseConfig == null
-        ? null
-        : <String, Object?>{'kind': 'json', 'value': baseConfig};
-    final primaryConfig = baseConfig == null
-        ? null
-        : <String, Object?>{
-            'payload': {'kind': 'json', 'value': baseConfig},
-          };
-    if (activeRoute == null ||
-        activeRoute['enabled'] != true ||
-        activeRoute['policy'] is! Map) {
-      return RoutingPolicyBridge.routingPolicyBudget(
-        domain,
-        deviceClass: deviceClass,
-        policyActive: false,
-        primaryConfig: primaryConfig,
-        baseConfig: budgetBaseConfig,
-      );
-    }
-    final policy = RoutingPolicy.fromMap(catalogMap(activeRoute['policy']));
-    final groupById = {
-      for (final g in policyGroups) g['id']! as String: PolicyGroup.fromMap(g),
-    };
-    // Match Rust `policy_budget.rs:1551-1590`: exclude managed rules backed by
-    // a verified empty list (`[]`), while conservatively counting unfetched/missing lists.
-    final lists = catalogMap(activeRoute['lists'] ?? const {});
-    final directServers = <ServerRef>[];
-    final seenGroups = <String>{};
-    final refGroups = <PolicyGroup>[];
-    for (final rule in policy.rules) {
-      if (rule.kind == 'managed') {
-        final sid = rule.sourceId;
-        if (sid != null &&
-            lists.containsKey(sid) &&
-            lists[sid] is List &&
-            (lists[sid]! as List).isEmpty) {
-          continue;
-        }
-      }
-      final target = rule.target;
-      if (target == null) continue;
-      if (target.kind == 'server' && target.server != null) {
-        directServers.add(target.server!);
-      } else if (target.kind == 'group' && target.groupId != null) {
-        final gid = target.groupId!;
-        if (seenGroups.add(gid)) {
-          if (groupById[gid] case final g?) refGroups.add(g);
-        }
-      }
-    }
-    final allServers = <ServerRef>{
-      ...directServers,
-      for (final g in refGroups) ...g.members.map((m) => m.server),
-    };
-    final effectiveRouteModel = activeRoute['routeModel'] is Map
-        ? <String, Object?>{
-            'payload': {
-              'kind': 'json',
-              'value': catalogMap(activeRoute['routeModel']),
-            },
-          }
-        : null;
-    return RoutingPolicyBridge.routingPolicyBudget(
-      domain,
-      deviceClass: deviceClass,
-      policyActive: true,
-      primaryConfig: primaryConfig,
-      effectiveRouteModel: effectiveRouteModel,
-      directPolicyServers: [for (final s in directServers) s.toMap()],
-      reachableGroups: [
-        for (final g in refGroups)
-          {
-            'groupId': g.id,
-            'members': [for (final m in g.members) m.server.toMap()],
-          },
-      ],
-      policyServers: [
-        for (final s in allServers)
-          if (findServer(s) case final found?)
-            {
-              'server': s.toMap(),
-              'config': {
-                'payload': {
-                  'kind': 'json',
-                  'value': catalogMap(found.node['config']),
-                },
-              },
-            },
-      ],
-      baseConfig: budgetBaseConfig,
     );
   }
 

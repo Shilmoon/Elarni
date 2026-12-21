@@ -1231,8 +1231,7 @@ void main() {
     }
 
     DesktopRequest makeFakeDomain({
-      bool Function(CatalogMap payload)? budgetAdmitted,
-      List<CatalogMap>? budgetCalls,
+      List<CatalogMap>? desktopTunnels,
     }) {
       return (String op, CatalogMap payload) async {
         switch (op) {
@@ -1295,6 +1294,10 @@ void main() {
                   : copyCatalog(catalogMap(payload['config']));
               return {'schemaVersion': 1, 'config': cfg, 'configUtf8': jsonEncode(cfg)};
             }
+            if (desktopTunnels != null && payload['desktopTunnel'] == true) {
+              desktopTunnels.add(copyCatalog(payload));
+              throw PlatformException(code: 'policy_budget_exceeded');
+            }
             final rawText = payload['configUtf8']! as String;
             final cfg = copyCatalog(catalogMap(jsonDecode(rawText)));
             final manifest = copyCatalog(catalogMap(payload['policyManifest']));
@@ -1343,14 +1346,6 @@ void main() {
               'policyManifest': manifest,
               'readiness': {'defaultReady': true},
               'preparationDigest': prepDigest,
-            };
-          case 'routingPolicyBudget':
-            budgetCalls?.add(copyCatalog(payload));
-            final ok = budgetAdmitted?.call(payload) ?? true;
-            return {
-              'policyVersion': 1,
-              'admitted': ok,
-              if (!ok) 'code': 'policy_budget_exceeded',
             };
           case 'digests':
             final cat = catalogMap(payload['catalog']);
@@ -1647,9 +1642,9 @@ void main() {
       expect(runningCore, isNotNull);
     });
 
-    test('post-TUN-DNS budget rejection aborts VPN startup before elevation and preserves Wi-Fi/Kill Switch invariants', () async {
+    test('a config without room for the tunnel DNS stops VPN startup before elevation and preserves Wi-Fi/Kill Switch invariants', () async {
       final ports = await allocPorts();
-      final budgetCalls = <CatalogMap>[];
+      final desktopTunnels = <CatalogMap>[];
       var coreLaunchedForRunVpn = false;
 
       var storedRevision = 1;
@@ -1682,10 +1677,7 @@ void main() {
           }
           return {'stale': false};
         },
-        domainIO: makeFakeDomain(
-          budgetAdmitted: (_) => false,
-          budgetCalls: budgetCalls,
-        ),
+        domainIO: makeFakeDomain(desktopTunnels: desktopTunnels),
         domainSync: fakeDomainSync,
         startProcess: (_) async => _RuntimeFakeCore((method, payload) async {
           if (method == 'runVPN') coreLaunchedForRunVpn = true;
@@ -1701,11 +1693,8 @@ void main() {
         proxy.request('connect'),
         throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'policy_budget_exceeded')),
       );
-      expect(coreLaunchedForRunVpn, isFalse, reason: 'Post-TUN-DNS budget refusal must happen before starting elevated VPN');
-      expect(budgetCalls, hasLength(1));
-      final helpers = catalogList(budgetCalls.single['helpers']);
-      expect(helpers.map((h) => h['kind']).toList(), ['dns', 'platform']);
-      expect(helpers[0]['outbounds'], 2);
+      expect(coreLaunchedForRunVpn, isFalse, reason: 'the refusal comes before the elevated VPN');
+      expect(desktopTunnels.single['policyManifest'], isNotEmpty);
     });
 
     test('external probe pacing shares SNI/host key caps via reserveProbeStart/releaseProbeStart and survives helper crash', () async {

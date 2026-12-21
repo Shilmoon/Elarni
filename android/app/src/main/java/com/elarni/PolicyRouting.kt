@@ -1289,14 +1289,16 @@ object PolicyRouting {
     /** The rules of the [routes] of one tunnel, the server's own first and null for one without a profile, and the servers and
      *  groups that they name, each by its slot (native/elarni-domain/src/policy_plan.rs). */
     fun policyPlan(catalog: Catalog, routes: List<JSONObject?>): JSONObject =
-        requirePolicyVersionMarker(Native.domain("policyPlan", obj(
-            "policyVersion" to ROUTING_POLICY_VERSION,
-            "routes" to JSONArray(routes.map { route ->
-                if (route == null) JSONObject()
-                else obj("profile" to route.getJSONObject("profile"), "policy" to route.optJSONObject("policy"), "lists" to route.mapObject("lists"))
-            }),
-            "groups" to JSONArray(catalog.policyGroups),
-        )))
+        requirePolicyVersionMarker(Native.domain("policyPlan", planRequest(catalog, routes)))
+
+    private fun planRequest(catalog: Catalog, routes: List<JSONObject?>) = obj(
+        "policyVersion" to ROUTING_POLICY_VERSION,
+        "routes" to JSONArray(routes.map { route ->
+            if (route == null) JSONObject()
+            else obj("profile" to route.getJSONObject("profile"), "policy" to route.optJSONObject("policy"), "lists" to route.mapObject("lists"))
+        }),
+        "groups" to JSONArray(catalog.policyGroups),
+    )
 
     /** The compiler's `policyRouting` for [plan], and what its slots stand for in the catalog. [backupRoutes]: the route in
      *  [plan] of each backup that has its own. */
@@ -1368,101 +1370,17 @@ object PolicyRouting {
     fun reconcileRoutingPolicy(request: JSONObject, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject =
         requirePolicyVersionMarker(domain("reconcileRoutingPolicy", request))
 
-    fun routingPolicyBudget(request: JSONObject, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject =
-        requirePolicyVersionMarker(domain("routingPolicyBudget", request.copy().put("policyVersion", ROUTING_POLICY_VERSION).put("deviceClass", DEVICE_CLASS)))
-
-    /** Builds a Rust `PolicyBudgetRequest` (`deviceClass = "android"`) for one route's active policy closure. */
-    fun buildPolicyBudgetRequest(catalog: Catalog, route: JSONObject): JSONObject {
-        val routeModel = policyPlan(catalog, listOf(route)).objects("routes").single().getJSONObject("routesV2")
-        val policy = route.optJSONObject("policy") ?: materializeRoutingPolicy(route.getJSONObject("profile"))
-        val groupsById = catalog.policyGroups.associateBy { it.string("id") }
-        val nodesByRef = catalogNodeIndex(catalog)
-        val lists = route.mapObject("lists")
-        val directServers = mutableListOf<Pair<String, String>>()
-        val reachableGroupIds = LinkedHashSet<String>()
-        policy.objects("rules").forEach { rule ->
-            // Match Rust `policy_budget.rs:1563–1570`: verified empty managed lists emit zero effective rules
-            // and are NOT counted as reachable; unfetched/missing lists remain conservatively counted.
-            if (rule.string("kind") == "managed") {
-                val sid = rule.string("sourceId")
-                if (lists.has(sid) && (lists.optJSONArray(sid)?.length() ?: -1) == 0) return@forEach
-            }
-            val t = rule.optJSONObject("target") ?: return@forEach
-            when (t.string("kind")) {
-                "server" -> t.optJSONObject("server")?.let { s -> directServers.add(s.getString("subscriptionId") to s.getString("nodeId")) }
-                "group" -> reachableGroupIds.add(t.getString("groupId"))
-            }
-        }
-        val reachableGroups = JSONArray()
-        val allServers = LinkedHashSet<Pair<String, String>>(directServers)
-        reachableGroupIds.forEach { gid ->
-            val group = groupsById[gid] ?: throw AppFailure(ERR_REFERENCE_MISSING)
-            val members = JSONArray()
-            group.objects("members").forEach { m ->
-                val s = m.getJSONObject("server")
-                val ref = s.getString("subscriptionId") to s.getString("nodeId")
-                allServers.add(ref)
-                members.put(obj("subscriptionId" to ref.first, "nodeId" to ref.second))
-            }
-            reachableGroups.put(obj("groupId" to gid, "members" to members))
-        }
-        val policyServers = JSONArray()
-        allServers.forEach { ref ->
-            val (node, _) = nodesByRef[ref] ?: throw AppFailure(ERR_REFERENCE_MISSING)
-            policyServers.put(obj(
-                "server" to obj("subscriptionId" to ref.first, "nodeId" to ref.second),
-                "config" to obj("payload" to obj("kind" to "json", "value" to node.getJSONObject("config"))),
-            ))
-        }
-        return obj(
-            "policyVersion" to ROUTING_POLICY_VERSION,
-            "deviceClass" to DEVICE_CLASS,
-            "policyActive" to true,
-            "effectiveRouteModel" to obj("payload" to obj("kind" to "json", "value" to routeModel)),
-            "directPolicyServers" to JSONArray(directServers.map { obj("subscriptionId" to it.first, "nodeId" to it.second) }),
-            "reachableGroups" to reachableGroups,
-            "policyServers" to policyServers,
-        )
+    /** The policies among [routeIds] (null: every one) that are over this device's limits (native/elarni-domain/src/policy_budget.rs). */
+    fun oversizedPolicies(catalog: Catalog, routeIds: Set<String>? = null, domain: (String, JSONObject) -> JSONObject = Native::domain): List<JSONObject> {
+        val routes = catalog.routes.filter { (routeIds == null || it.getString("id") in routeIds) && it.optJSONObject("policy") != null }
+        if (routes.isEmpty()) return emptyList()
+        return requirePolicyVersionMarker(domain("routingPolicyBudget", planRequest(catalog, routes).put("deviceClass", DEVICE_CLASS)))
+            .objects("exceeded").map { obj("routeId" to routes[it.getInt("route")].getString("id"), "code" to ERR_BUDGET_EXCEEDED,
+                "rejected" to obj("dimension" to it.getString("dimension"), "actual" to it.getLong("actual"), "allowed" to it.getLong("allowed"))) }
     }
 
-    /**
-     * Evaluates Rust `routingPolicyBudget` (`deviceClass = "android"`) for policy routes in [catalog]
-     * (all routes with `policy`, or filtered by [routeIds]). Throws `policy_budget_exceeded` when
-     * [throwOnExceed] is true and any route exceeds Android's admission limits (e.g. 24 unique servers,
-     * 12 reachable groups, 12 members/group); otherwise returns the structured preview report.
-     */
-    fun evaluateCatalogBudgets(
-        catalog: Catalog,
-        routeIds: Set<String>? = null,
-        throwOnExceed: Boolean = true,
-        domain: (String, JSONObject) -> JSONObject = Native::domain,
-    ): JSONObject {
-        val checked = JSONArray()
-        val oversized = JSONArray()
-        var firstFailureCode: String? = null
-        catalog.routes.forEach { route ->
-            val rid = route.getString("id")
-            if (routeIds != null && rid !in routeIds) return@forEach
-            if (!route.has("policy") || route.isNull("policy")) return@forEach
-            val reply = routingPolicyBudget(buildPolicyBudgetRequest(catalog, route), domain)
-            val admitted = reply.optBoolean("admitted", false)
-            if (!admitted) {
-                val code = reply.string("code").ifEmpty { ERR_BUDGET_EXCEEDED }
-                if (throwOnExceed) throw AppFailure(code)
-                if (firstFailureCode == null) firstFailureCode = code
-                oversized.put(obj("routeId" to rid, "admitted" to false, "code" to code, "counts" to reply.mapObject("counts")).apply {
-                    reply.optJSONObject("rejected")?.let { put("rejected", it) }
-                    reply.optJSONObject("limits")?.let { put("limits", it) }
-                })
-            }
-            checked.put(obj("routeId" to rid, "admitted" to admitted, "counts" to reply.mapObject("counts")))
-        }
-        return obj("admitted" to (oversized.length() == 0), "checkedRoutes" to checked.length(), "routes" to checked).apply {
-            if (oversized.length() > 0) {
-                put("code", firstFailureCode ?: ERR_BUDGET_EXCEEDED)
-                put("oversizedRoutes", oversized)
-            }
-        }
+    fun enforcePolicyBudget(catalog: Catalog, routeIds: Set<String>, domain: (String, JSONObject) -> JSONObject = Native::domain) {
+        if (oversizedPolicies(catalog, routeIds, domain).isNotEmpty()) throw AppFailure(ERR_BUDGET_EXCEEDED)
     }
 
     fun collectTrackedBindings(

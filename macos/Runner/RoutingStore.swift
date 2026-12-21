@@ -653,10 +653,22 @@ final class RoutingStore {
   /// A subscription's rules as `policyPlan` takes them: its enabled profile, the lists downloaded for it and its policy.
   func planRoute(subscriptionID: String) throws -> [String: Any] {
     guard let record = enabledProfile(subscriptionID) else { return [:] }
+    return try Self.planRoute(record, policy: record.policy)
+  }
+
+  /// A profile as `routingPolicyBudget` takes it, with `policy` for its own.
+  func planRoute(profileID: String, policy: RoutingPolicyDocument) throws -> [String: Any] {
+    guard let record = catalog.profiles.first(where: { $0.id == profileID }) else {
+      throw RoutingStoreError.notFound
+    }
+    return try Self.planRoute(record, policy: policy)
+  }
+
+  private static func planRoute(_ record: RoutingRecord, policy: RoutingPolicyDocument?) throws -> [String: Any] {
     var route: [String: Any] = ["profile": try JSONSerialization.jsonObject(with: record.workingProfile)]
     route["lists"] = Dictionary((record.managedSources ?? []).filter { $0.lastSuccessfulFetch != nil }
       .map { ($0.source.id, $0.domains) }) { first, _ in first }
-    if let policy = record.policy { route["policy"] = try RoutingDomainDecoder.encodeJSONObject(policy) }
+    if let policy { route["policy"] = try RoutingDomainDecoder.encodeJSONObject(policy) }
     return route
   }
 
@@ -680,154 +692,6 @@ final class RoutingStore {
       }
     }
     return result
-  }
-
-  /// Serialized byte size of the effective `RouteModelV2` projected from `profile`, `legacyModel`,
-  /// `policy`, `managedLists`, and Rust `routingOverview` normalized matchers for `routingPolicyBudget`
-  /// admission (Plan §2.2/§3.1, matching Rust `policy.rs:1634` normalization & numeric slot encoding).
-  static func effectiveRouteModelBytes(
-    profile: [String: Any],
-    legacyModel: [String: Any],
-    policy: RoutingPolicyDocument,
-    managedLists: [String: [String: Any]],
-    overview: [String: Any]
-  ) throws -> UInt64 {
-    var normalizedByRuleID: [String: (domains: [String], ips: [String], targetSlot: Int?)] = [:]
-    for row in overview["rules"] as? [[String: Any]] ?? [] {
-      guard let rid = row["id"] as? String else { continue }
-      var domains: [String] = []
-      var ips: [String] = []
-      for matcher in row["matchers"] as? [[String: Any]] ?? [] {
-        guard let text = matcher["text"] as? String, let field = matcher["field"] as? String else { continue }
-        if field == "sites" { domains.append(text) }
-        else if field == "ips" { ips.append(text) }
-      }
-      let targetSlot: Int?
-      if let num = (row["target"] as? [String: Any])?["slot"] as? NSNumber,
-         CFGetTypeID(num) != CFBooleanGetTypeID() {
-        targetSlot = num.intValue
-      } else {
-        targetSlot = nil
-      }
-      normalizedByRuleID[rid] = (domains, ips, targetSlot)
-    }
-    var serverSlots: [PolicyServerRef: Int] = [:]
-    var groupSlots: [String: Int] = [:]
-    func encodeTarget(_ target: PolicyTarget, overviewSlot: Int?) -> [String: Any] {
-      switch target {
-      case .block: return ["kind": "block"]
-      case .proxy: return ["kind": "proxy"]
-      case .direct: return ["kind": "direct"]
-      case .server(let ref):
-        let slot: Int
-        if let overviewSlot {
-          slot = overviewSlot
-          serverSlots[ref] = overviewSlot
-        } else if let existing = serverSlots[ref] {
-          slot = existing
-        } else {
-          slot = serverSlots.count
-          serverSlots[ref] = slot
-        }
-        return ["kind": "server", "slot": slot]
-      case .group(let gid):
-        let slot: Int
-        if let overviewSlot {
-          slot = overviewSlot
-          groupSlots[gid] = overviewSlot
-        } else if let existing = groupSlots[gid] {
-          slot = existing
-        } else {
-          slot = groupSlots.count
-          groupSlots[gid] = slot
-        }
-        return ["kind": "group", "slot": slot]
-      case .unavailable(let reason):
-        return ["kind": "unavailable", "reason": reason.rawValue]
-      }
-    }
-    var effectiveRules: [[String: Any]] = []
-    for (idx, rule) in policy.rules.enumerated() {
-      switch rule {
-      case .builtin(let action):
-        let rid = "builtin:\(action)"
-        if let norm = normalizedByRuleID[rid], (!norm.domains.isEmpty || !norm.ips.isEmpty) {
-          effectiveRules.append([
-            "id": rid,
-            "target": ["kind": action],
-            "domains": norm.domains,
-            "ips": norm.ips,
-            "origin": ["kind": "builtin", "action": action, "index": idx],
-          ])
-        }
-      case .custom(let id, let rawDomains, let rawIps, let target):
-        let norm = normalizedByRuleID[id]
-        effectiveRules.append([
-          "id": id,
-          "target": encodeTarget(target, overviewSlot: norm?.targetSlot),
-          "domains": norm?.domains ?? rawDomains,
-          "ips": norm?.ips ?? rawIps,
-          "origin": ["kind": "custom", "index": idx],
-        ])
-      case .managed(let sid, let target):
-        if let state = managedLists[sid],
-           state["state"] as? String == "ready",
-           let rawDomains = state["domains"] as? [String], !rawDomains.isEmpty {
-          let rid = "managed:\(sid)"
-          let norm = normalizedByRuleID[rid]
-          let domains = norm?.domains ?? rawDomains
-          effectiveRules.append([
-            "id": rid,
-            "target": encodeTarget(target, overviewSlot: norm?.targetSlot),
-            "domains": domains,
-            "ips": [String](),
-            "origin": ["kind": "managed", "sourceId": sid, "index": idx],
-          ])
-        }
-      }
-    }
-    var routeModelV2: [String: Any] = [
-      "version": 2,
-      "rules": effectiveRules,
-      "fallbackAction": (profile["GlobalProxy"] as? String) == "false" ? "direct" : "proxy",
-      "domainStrategy": (profile["DomainStrategy"] as? String) ?? "IPIfNonMatch",
-    ]
-    if let dnsServers = legacyModel["dnsServers"] as? [Any], !dnsServers.isEmpty {
-      routeModelV2["dnsServers"] = dnsServers
-    }
-    if let staticHosts = legacyModel["staticHosts"] as? [String: Any], !staticHosts.isEmpty {
-      routeModelV2["staticHosts"] = staticHosts
-    }
-    if legacyModel["fakeDns"] as? Bool == true {
-      routeModelV2["fakeDns"] = true
-    }
-    if let dnsPolicy = legacyModel["dnsPolicy"], !(dnsPolicy is NSNull) {
-      routeModelV2["dnsPolicy"] = dnsPolicy
-    }
-    let data = try JSONSerialization.data(withJSONObject: routeModelV2, options: [.sortedKeys, .withoutEscapingSlashes])
-    return UInt64(data.count)
-  }
-
-  func effectiveRouteModelBytes(
-    profileID: String,
-    policy: RoutingPolicyDocument,
-    managedLists: [String: [String: Any]],
-    overview: [String: Any]
-  ) throws -> UInt64 {
-    guard let record = catalog.profiles.first(where: { $0.id == profileID }) else {
-      throw RoutingStoreError.notFound
-    }
-    guard let profile = try JSONSerialization.jsonObject(with: record.workingProfile) as? [String: Any],
-          let legacyModel = try JSONSerialization.jsonObject(with: record.routeModel) as? [String: Any] else {
-      throw RoutingStoreError.invalidCatalog
-    }
-    return try Self.effectiveRouteModelBytes(
-      profile: profile,
-      legacyModel: legacyModel,
-      policy: policy,
-      managedLists: managedLists,
-      overview: overview
-    )
   }
 
   func impactProfilesSnapshot() throws -> [[String: Any]] {

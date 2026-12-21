@@ -20,8 +20,7 @@ class PolicyQualificationTest {
     private fun stubDomain(op: String, req: JSONObject): JSONObject = when (op) {
         "decodeRouting" -> obj("import" to obj("profile" to JSONObject(req.getString("content"))))
         "mergeManagedRouting" -> obj("routeModel" to obj("rules" to JSONArray()))
-        "routingPolicyBudget" -> obj("policyVersion" to 1, "admitted" to true, "counts" to obj(), "limits" to obj())
-        "catalogBackup", "routingPolicyImpact" -> Native.domain(op, req)
+        "catalogBackup", "routingPolicyBudget", "routingPolicyImpact" -> Native.domain(op, req)
         else -> obj("policyVersion" to 1)
     }
 

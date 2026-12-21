@@ -584,7 +584,7 @@ class CatalogTest {
                     }
                     obj("routeModel" to obj("rules" to rules))
                 }
-                "routingPolicyBudget" -> obj("policyVersion" to 1, "deviceClass" to "android", "policyActive" to true, "admitted" to true, "counts" to JSONObject())
+                "routingPolicyBudget" -> Native.domain(op, payload)
                 else -> error("unexpected $op")
             }
         }

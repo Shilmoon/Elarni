@@ -1536,7 +1536,7 @@ class Catalog(
             val staged = copy()
             staged.ensureV2()
             staged.putPolicyGroup(clean.copy())
-            PolicyRouting.evaluateCatalogBudgets(staged, referencingRoutes, domain = domain)
+            PolicyRouting.enforcePolicyBudget(staged, referencingRoutes, domain = domain)
         }
         val oldGroup = policyGroups.firstOrNull { it.string("id") == gid }
         val oldMemberIds = oldGroup?.objects("members")?.mapTo(HashSet()) { it.string("id") }.orEmpty()
@@ -1602,7 +1602,7 @@ class Catalog(
         stagedRoute.put("profile", profile).put("policy", clean).put("edited", true)
         staged.rebuildRouteModel(stagedRoute, domain)
         staged.pruneUnreferencedEmptyGroups()
-        PolicyRouting.evaluateCatalogBudgets(staged, setOf(routeId), domain = domain)
+        PolicyRouting.enforcePolicyBudget(staged, setOf(routeId), domain = domain)
         ensureV2()
         val route = route(routeId)
         route.put("profile", stagedRoute.getJSONObject("profile").copy())
@@ -1749,7 +1749,7 @@ class Catalog(
         val finalGroups = updatedGroups.filter { it.getJSONArray("members").length() > 0 || it.getString("id") in referencedGroups }
         data.put("policyGroups", JSONArray(finalGroups))
         if (mode == "replace" && touchedRouteIds.isNotEmpty()) {
-            PolicyRouting.evaluateCatalogBudgets(this, touchedRouteIds, domain = domain)
+            PolicyRouting.enforcePolicyBudget(this, touchedRouteIds, domain = domain)
         }
         val pruneMembers = if (mode == "repair") emptySet() else removedMemberKeys
         data.put("policyBindings", JSONArray(PolicyRouting.collectTrackedBindings(this, pruneMemberKeys = pruneMembers)))
@@ -2036,7 +2036,8 @@ class Catalog(
         data.put("policyBindings", JSONArray(PolicyRouting.collectTrackedBindings(this)))
 
         // Enforce Android activation budgets before publication (throws policy_budget_exceeded unless preview=true).
-        val budget = PolicyRouting.evaluateCatalogBudgets(this, routeIds = null, throwOnExceed = !preview, domain = domain)
+        val oversized = PolicyRouting.oversizedPolicies(this, domain = domain)
+        if (oversized.isNotEmpty() && !preview) throw AppFailure(PolicyRouting.ERR_BUDGET_EXCEEDED)
 
         val nodeIDs = HashMap<String, String>()
         remap?.optJSONObject("nodes")?.let { map -> map.keys().forEach { k -> nodeIDs[k] = map.getString(k) } }
@@ -2052,7 +2053,9 @@ class Catalog(
         return obj(
             "perAppTargetsRouted" to JSONArray(moved),
             "repair" to (repair?.copy() ?: PolicyRouting.summarizePolicyHealth(this).toJson()),
-            "budget" to budget,
+            "budget" to obj("admitted" to oversized.isEmpty()).apply {
+                if (oversized.isNotEmpty()) put("code", PolicyRouting.ERR_BUDGET_EXCEEDED).put("oversizedRoutes", JSONArray(oversized))
+            },
         )
     }
     companion object {

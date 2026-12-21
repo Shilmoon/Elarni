@@ -11222,14 +11222,13 @@ final class ElarniTests: XCTestCase {
     overBudgetRules.append(.builtin(action: "proxy"))
     overBudgetRules.append(.builtin(action: "direct"))
     let overBudgetPolicy = RoutingPolicyDocument(rules: overBudgetRules)
-    let budgetPreview = defaultModel.evaluateDraftPolicyBudget(
+    let budgetProblem = defaultModel.draftPolicyProblem(
       profileID: prof0.id,
       profileObject: profAfterPolicyObj,
       policy: overBudgetPolicy,
       groups: snap2.policyGroups
     )
-    XCTAssertFalse(budgetPreview.isWithinBudget)
-    XCTAssertEqual(budgetPreview.exceededDimension, "additionalUniquePolicyServers")
+    XCTAssertEqual(budgetProblem?.dimension, "additionalUniquePolicyServers")
     let revBeforeOverBudget = defaultModel.coordinatedRevision
     do {
       _ = try await defaultModel.saveRoutingProfile(

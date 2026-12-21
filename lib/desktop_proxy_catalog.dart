@@ -414,6 +414,9 @@ extension _ProxyCatalog on DesktopProxy {
           if (compiled.failover != null) 'failover': compiled.failover,
           'allowRecoveryFallback': false,
           if (kept != null) 'preserveFailoverMembers': true,
+          // Checked before a running tunnel or an elevated helper is touched.
+          if (catalog.settings.xrayTunEnabled && manualProbe == null)
+            'desktopTunnel': true,
         } else ...{
           'config': config,
           'failover': ?kept,
@@ -450,13 +453,6 @@ extension _ProxyCatalog on DesktopProxy {
     } else {
       preparedConfigMap = const {};
       preparedConfigUtf8 = jsonEncode(prepared['config']);
-    }
-    // Recheck post-TUN-DNS budgets before touching a running tunnel or
-    // starting an elevated helper.
-    if (catalog.settings.xrayTunEnabled &&
-        preparedManifest != null &&
-        manualProbe == null) {
-      await _recheckPostTunBudget(preparedConfigUtf8, preparedConfigMap);
     }
     // The tunnel closes a server an app is routed through that did not
     // resolve: that app has no network, the others connect as before.
@@ -571,28 +567,6 @@ extension _ProxyCatalog on DesktopProxy {
       neutralTag: neutralTag,
       repairSeed: repairSeed,
     );
-  }
-
-  Future<void> _recheckPostTunBudget(
-    String preparedConfigUtf8,
-    CatalogMap preparedConfigMap,
-  ) async {
-    final reply = await _domainOffCall('routingPolicyBudget', {
-      'policyVersion': routingPolicyVersion,
-      'deviceClass': 'desktop',
-      'policyActive': true,
-      'baseConfig': {'kind': 'jsonString', 'text': preparedConfigUtf8},
-      'helpers': DesktopCatalog.desktopTunBudgetHelpers(
-        preparedConfigMap,
-        linux: _linux,
-      ),
-    });
-    assertPolicyVersion(reply);
-    if (reply['admitted'] != true) {
-      throw desktopError(
-        reply['code'] as String? ?? 'policy_budget_exceeded',
-      );
-    }
   }
 
   Future<String> _importContent(String source, Object? text) async {
@@ -2141,7 +2115,6 @@ extension _ProxyCatalog on DesktopProxy {
           : null,
       policySlotMap: slots.slotMap,
       policyServerNodes: slots.serverNodes,
-      budget: reply['budget'] is Map ? catalogMap(reply['budget']) : null,
     );
   }
 
@@ -2180,7 +2153,6 @@ extension _ProxyCatalog on DesktopProxy {
           : null,
       policySlotMap: slots.slotMap,
       policyServerNodes: slots.serverNodes,
-      budget: reply['budget'] is Map ? catalogMap(reply['budget']) : null,
     );
   }
 }

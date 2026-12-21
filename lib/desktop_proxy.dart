@@ -1134,7 +1134,7 @@ final class DesktopProxy {
 
   // The config of a tunnel whose core may move to [backups] by itself, and
   // under "failover" what the compiler made of them (corePlan reads it), plus
-  // any compiled PolicyManifest, budget, and host-private policy slot map.
+  // any compiled PolicyManifest and host-private policy slot map.
   static Future<CatalogMap> _compileTunnelOff(
     String path,
     CatalogMap data,
@@ -1854,7 +1854,6 @@ typedef _CompiledTunnel = ({
   CatalogMap? policyManifest,
   Map<String, _PolicyGroupSlotInfo> policySlotMap,
   Map<int, String> policyServerNodes,
-  CatalogMap? budget,
 });
 
 typedef _PolicyRepairSeed = ({

@@ -2506,102 +2506,37 @@ final class IOSAppModel {
     )
   }
 
-  /// Evaluates a routing draft's policy against iOS admission budgets (unique servers, reachable groups,
-  /// members per group, rule count, and effective route model bytes) before saving.
-  func evaluateDraftPolicyBudget(
+  /// Which of this device's limits a draft's policy is over, before it is saved.
+  func draftPolicyProblem(
     profileID: String?,
     profileObject: [String: Any],
     policy: RoutingPolicyDocument,
     groups: [PolicyGroup]? = nil
-  ) -> PolicyBudgetSummary {
-    let allGroups = groups ?? policyGroups()
-    let groupsByID = Dictionary(uniqueKeysWithValues: allGroups.map { ($0.id, $0) })
-    let managedLists = profileID.flatMap { try? store?.routing.managedListStates(profileID: $0) } ?? [:]
-
-    var directServers: [PolicyServerRef] = []
-    var seenGroupIDs: Set<String> = []
-    var reachableGroups: [PolicyGroup] = []
-    for rule in policy.rules {
-      let target: PolicyTarget?
-      switch rule {
-      case .builtin: target = nil
-      case .custom(_, _, _, let t): target = t
-      case .managed(let sid, let t):
-        if let state = managedLists[sid],
-           state["state"] as? String == "ready",
-           (state["domains"] as? [Any])?.isEmpty == true {
-          continue
-        }
-        target = t
-      }
-      guard let target else { continue }
-      switch target {
-      case .server(let ref): directServers.append(ref)
-      case .group(let gid):
-        if seenGroupIDs.insert(gid).inserted, let g = groupsByID[gid] { reachableGroups.append(g) }
-      default: break
-      }
+  ) -> PolicyDomainError? {
+    do {
+      try Self.checkRuleCount(policy)
+      // Only the lists known to be empty: their rules reach no server. The others are counted when it is saved.
+      let lists = try profileID.flatMap { try store?.routing.managedListStates(profileID: $0) } ?? [:]
+      let empty = lists.compactMapValues { $0["domains"] as? [String] }.filter { $0.value.isEmpty }
+      try store?.enforcePolicyBudget(
+        route: ["profile": profileObject, "policy": try RoutingDomainDecoder.encodeJSONObject(policy), "lists": empty],
+        policy: policy, groups: groups ?? policyGroups(), configBytes: { _ in nil }
+      )
+    } catch RoutingStoreError.policy(let error) where error.code == "policy_budget_exceeded" {
+      return error
+    } catch {
+      // Saving the draft names what else is wrong with it.
     }
-    var uniqueRefs = Set(directServers)
-    var maxMembers = 0
-    for g in reachableGroups {
-      maxMembers = max(maxMembers, g.members.count)
-      for m in g.members { uniqueRefs.insert(m.server) }
-    }
-    let ruleCount = policy.rules.count
-    let profileBytes = (try? JSONSerialization.data(withJSONObject: profileObject, options: [.sortedKeys]).count) ?? 0
-    let policyBytes = (try? JSONEncoder().encode(policy).count) ?? 0
-    let estimatedBytes = profileBytes + policyBytes
+    return nil
+  }
 
-    var exceeded: (String, UInt64, UInt64)?
-    if ruleCount > PolicyBudgetSummary.maxRules {
-      exceeded = ("policyRules", UInt64(ruleCount), UInt64(PolicyBudgetSummary.maxRules))
-    } else if reachableGroups.count > PolicyBudgetSummary.maxReachableGroups {
-      exceeded = ("reachablePolicyGroups", UInt64(reachableGroups.count), UInt64(PolicyBudgetSummary.maxReachableGroups))
-    } else if maxMembers > PolicyBudgetSummary.maxMembersPerGroup {
-      exceeded = ("membersPerReachableGroup", UInt64(maxMembers), UInt64(PolicyBudgetSummary.maxMembersPerGroup))
-    } else if uniqueRefs.count > PolicyBudgetSummary.maxUniqueServers {
-      exceeded = ("additionalUniquePolicyServers", UInt64(uniqueRefs.count), UInt64(PolicyBudgetSummary.maxUniqueServers))
-    } else if estimatedBytes > PolicyBudgetSummary.maxRouteModelBytes {
-      exceeded = ("effectiveRouteModelBytes", UInt64(estimatedBytes), UInt64(PolicyBudgetSummary.maxRouteModelBytes))
-    } else if let store {
-      let sortedDirect = Array(Set(directServers)).sorted { ($0.subscriptionId, $0.nodeId) < ($1.subscriptionId, $1.nodeId) }
-      let sortedAll = Array(uniqueRefs).sorted { ($0.subscriptionId, $0.nodeId) < ($1.subscriptionId, $1.nodeId) }
-      let payload: [String: Any] = [
-        "policyVersion": 1,
-        "deviceClass": TunnelPolicyBudget.ios.budgetClass,
-        "policyActive": true,
-        "directPolicyServers": sortedDirect.map { ["subscriptionId": $0.subscriptionId, "nodeId": $0.nodeId] },
-        "reachableGroups": reachableGroups.map { group in
-          [
-            "groupId": group.id,
-            "members": group.members.map { ["subscriptionId": $0.server.subscriptionId, "nodeId": $0.server.nodeId] },
-          ] as [String: Any]
-        },
-        "policyServers": sortedAll.map { ["server": ["subscriptionId": $0.subscriptionId, "nodeId": $0.nodeId]] },
-        "effectiveRouteModel": ["payload": ["kind": "measuredBytes", "bytes": UInt64(estimatedBytes)]],
-      ]
-      if let reply = try? store.evaluatePolicyBudget(payload),
-         reply["admitted"] as? Bool == false {
-        let rejected = reply["rejected"] as? [String: Any]
-        exceeded = (
-          rejected?["dimension"] as? String ?? "policyBudget",
-          (rejected?["actual"] as? NSNumber)?.uint64Value ?? 0,
-          (rejected?["allowed"] as? NSNumber)?.uint64Value ?? 0
-        )
-      }
+  private static func checkRuleCount(_ policy: RoutingPolicyDocument) throws {
+    guard policy.rules.count <= RoutingDraft.maxPolicyRules else {
+      throw RoutingStoreError.policy(PolicyDomainError(
+        code: "policy_budget_exceeded", reason: "policyBudgetExceeded",
+        dimension: "policyRules", actual: UInt64(policy.rules.count), allowed: UInt64(RoutingDraft.maxPolicyRules)
+      ))
     }
-
-    return PolicyBudgetSummary(
-      uniqueServers: uniqueRefs.count,
-      reachableGroups: reachableGroups.count,
-      maxMembersInReachableGroup: maxMembers,
-      ruleCount: ruleCount,
-      estimatedRouteModelBytes: estimatedBytes,
-      exceededDimension: exceeded?.0,
-      actualValue: exceeded?.1,
-      allowedValue: exceeded?.2
-    )
   }
 
   private func validatePolicyTargetEligible(
@@ -2639,12 +2574,7 @@ final class IOSAppModel {
     groups: [PolicyGroup],
     existingPolicy: RoutingPolicyDocument? = nil
   ) throws {
-    guard policy.rules.count <= RoutingDraft.maxPolicyRules else {
-      throw RoutingStoreError.policy(PolicyDomainError(
-        code: "policy_budget_exceeded", reason: "policyBudgetExceeded",
-        dimension: "policyRules", actual: UInt64(policy.rules.count), allowed: UInt64(RoutingDraft.maxPolicyRules)
-      ))
-    }
+    try Self.checkRuleCount(policy)
     let groupsByID = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
     var existingTargets: [String: PolicyTarget] = [:]
     if let existingPolicy {
@@ -2688,16 +2618,6 @@ final class IOSAppModel {
       let existingPolicyForProfile = profileID.flatMap { store.routing.profilePolicy(id: $0) }
       if let policy {
         try self.validatePolicyTargetsEligible(policy, groups: groups, existingPolicy: existingPolicyForProfile)
-        let budget = self.evaluateDraftPolicyBudget(profileID: profileID, profileObject: parsedObj, policy: policy, groups: groups)
-        if !budget.isWithinBudget {
-          throw RoutingStoreError.policy(PolicyDomainError(
-            code: "policy_budget_exceeded",
-            reason: "policyBudgetExceeded",
-            dimension: budget.exceededDimension,
-            actual: budget.actualValue,
-            allowed: budget.allowedValue
-          ))
-        }
       }
       let jsonChanged: Bool
       if let profileID {
@@ -2887,14 +2807,6 @@ final class IOSAppModel {
             }
           }
           try self.validatePolicyTargetsEligible(updated, groups: remainingGroups, existingPolicy: pol)
-          let workingObj = (try? JSONSerialization.jsonObject(with: Data((try store.routing.profileWorkingJSON(id: pid)).utf8)) as? [String: Any]) ?? [:]
-          let budget = self.evaluateDraftPolicyBudget(profileID: pid, profileObject: workingObj, policy: updated, groups: remainingGroups)
-          if !budget.isWithinBudget {
-            throw RoutingStoreError.policy(PolicyDomainError(
-              code: "policy_budget_exceeded", reason: "policyBudgetExceeded",
-              dimension: budget.exceededDimension, actual: budget.actualValue, allowed: budget.allowedValue
-            ))
-          }
           rewrittenMap[pid] = updated
         }
       }
@@ -5646,6 +5558,8 @@ final class IOSAppModel {
       switch err.dimension {
       case "policyGroups":
         return String(localized: "You can save at most \(allowed) shared server groups.")
+      case "policyRules":
+        return String(localized: "Too many rules in this profile (\(actual) of \(allowed)).")
       case "membersPerReachableGroup":
         return String(localized: "A server group exceeds iPhone’s limit (\(actual) of \(allowed) servers per group).")
       case "reachablePolicyGroups":

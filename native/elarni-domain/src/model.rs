@@ -585,17 +585,6 @@ impl DeviceClass {
     pub const fn is_ios(self) -> bool {
         matches!(self, Self::Ios)
     }
-
-    pub const fn policy_limits(self) -> crate::policy_budget::PolicyBudgetLimits {
-        crate::policy_budget::PolicyBudgetLimits::for_device_class(self, true)
-    }
-
-    pub const fn budget_limits(
-        self,
-        policy_active: bool,
-    ) -> crate::policy_budget::PolicyBudgetLimits {
-        crate::policy_budget::PolicyBudgetLimits::for_device_class(self, policy_active)
-    }
 }
 
 impl fmt::Display for DeviceClass {
@@ -1166,7 +1155,8 @@ impl RouteModelV2 {
         policy_active: bool,
     ) -> Result<(), PolicyError> {
         self.validate()?;
-        let limits = device_class.budget_limits(policy_active);
+        let limits =
+            crate::policy_budget::PolicyBudgetLimits::for_device_class(device_class, policy_active);
         let max_bytes = usize::try_from(limits.effective_route_model_bytes).unwrap_or(usize::MAX);
         let encoded_bytes = self.encoded_json_bytes()?;
         let actual = usize::try_from(encoded_bytes).unwrap_or(usize::MAX);

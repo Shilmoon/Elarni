@@ -2990,7 +2990,7 @@ final class SubscriptionStore {
     guard catalogRevision == revision, transaction == nil, !publicationRecoveryRequired,
           !runtimeReconciliationRequired, externalActiveSecretRefs.isEmpty else { throw SubscriptionError.invalidState }
     // Evaluate device-class policy budget for every assigned & enabled restored policy BEFORE writing secrets or stores (Plan §2.2, §3.4).
-    var parsedNodeBytes: [PolicyServerRef: UInt64] = [:]
+    var parsedNodeBytes: [PolicyServerRef: Int] = [:]
     var backupServersPayload: [[String: Any]] = []
     let parsedFacts = try requestNodeFacts(parsed.map { let node = try $0.get(); return (node.format, node.outbound) })
     var budgetIter = zip(parsed, parsedFacts).makeIterator()
@@ -3003,7 +3003,7 @@ final class SubscriptionStore {
         for raw in list {
           guard let nodeID = raw["id"] as? String, let (result, facts) = budgetIter.next() else { throw SubscriptionError.invalidFeed }
           let node = try result.get()
-          parsedNodeBytes[PolicyServerRef(subscriptionId: subID, nodeId: nodeID)] = UInt64(node.outbound.count)
+          parsedNodeBytes[PolicyServerRef(subscriptionId: subID, nodeId: nodeID)] = node.outbound.count
           backupServersPayload.append([
             "server": ["subscriptionId": subID, "nodeId": nodeID],
             "label": (raw["name"] as? String) ?? node.name,
@@ -3032,30 +3032,19 @@ final class SubscriptionStore {
       let rawData = try JSONSerialization.data(withJSONObject: rawProfile, options: [.sortedKeys])
       let rawJSON = String(decoding: rawData, as: UTF8.self)
       let decoded = try RoutingDomainDecoder.decode(rawJSON, keepSystemDns: true)
-      guard let normalizedProfile = decoded.profile, let model = decoded.routeModel else {
-        throw SubscriptionError.invalidFeed
-      }
+      guard let normalizedProfile = decoded.profile else { throw SubscriptionError.invalidFeed }
       let normalizedData = try JSONSerialization.data(withJSONObject: normalizedProfile, options: [.sortedKeys])
       let normalizedJSON = String(decoding: normalizedData, as: UTF8.self)
-      let overview = try RoutingDomainDecoder.validateAndResolvePolicy(
+      _ = try RoutingDomainDecoder.validateAndResolvePolicy(
         profileJSON: normalizedJSON,
         policy: policy,
         catalog: backupExplainCatalog,
         managedLists: [:],
         validationMode: "trustedRepair"
       )
-      let routeModelBytes = try RoutingStore.effectiveRouteModelBytes(
-        profile: normalizedProfile,
-        legacyModel: model,
-        policy: policy,
-        managedLists: [:],
-        overview: overview
-      )
       try enforcePolicyBudget(
-        policy: policy,
-        groups: policyGroups,
-        routeModelBytes: routeModelBytes,
-        serverConfigBytes: parsedNodeBytes
+        route: ["profile": normalizedProfile, "policy": rawPolicy], policy: policy, groups: policyGroups,
+        configBytes: { parsedNodeBytes[$0] }
       )
     }
     var nextParsed = parsed.makeIterator()
@@ -4502,133 +4491,72 @@ final class SubscriptionStore {
     return try RoutingDomainDecoder.policyImpact(catalog: snapshot, mutations: rawMutations)
   }
 
-  func evaluatePolicyBudget(_ request: [String: Any]) throws -> [String: Any] {
-    var payload = request
-    if payload["policyVersion"] == nil { payload["policyVersion"] = 1 }
-    return try RoutingDomainDecoder.policyBudget(payload)
-  }
-
-  private func enforcePolicyBudget(
+  /// Refuses a policy that is over this device's limits (native/elarni-domain/src/policy_budget.rs).
+  func enforcePolicyBudget(
+    route: [String: Any],
     policy: RoutingPolicyDocument,
     groups: [PolicyGroup],
-    managedLists: [String: [String: Any]] = [:],
-    routeModelBytes: UInt64,
-    serverConfigBytes: [PolicyServerRef: UInt64] = [:]
+    configBytes: (PolicyServerRef) throws -> Int?
   ) throws {
-    let groupsByID = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
-    // Match Rust `policy_budget.rs:1547-1590`: skip managed rules backed by a
-    // verified empty ready list, while conservatively counting missing/unfetched lists.
-    var directServers: [PolicyServerRef] = []
-    var seenGroupIDs: Set<String> = []
-    var reachableGroups: [PolicyGroup] = []
-    for rule in policy.rules {
-      let target: PolicyTarget?
-      switch rule {
-      case .builtin:
-        target = nil
-      case .custom(_, _, _, let t):
-        target = t
-      case .managed(let sid, let t):
-        if let state = managedLists[sid],
-           state["state"] as? String == "ready",
-           (state["domains"] as? [Any])?.isEmpty == true {
-          continue
-        }
-        target = t
-      }
-      guard let target else { continue }
-      switch target {
-      case .server(let ref):
-        directServers.append(ref)
-      case .group(let gid):
-        if seenGroupIDs.insert(gid).inserted, let g = groupsByID[gid] {
-          reachableGroups.append(g)
-        }
-      default:
-        break
-      }
-    }
-    let uniqueDirectServers = Array(Set(directServers)).sorted {
-      ($0.subscriptionId, $0.nodeId) < ($1.subscriptionId, $1.nodeId)
-    }
-    var allRefs = Set(uniqueDirectServers)
-    for group in reachableGroups {
-      for member in group.members { allRefs.insert(member.server) }
-    }
-    let sortedAllRefs = allRefs.sorted { ($0.subscriptionId, $0.nodeId) < ($1.subscriptionId, $1.nodeId) }
-    var serverItems: [[String: Any]] = []
-    for ref in sortedAllRefs {
-      var item: [String: Any] = ["server": ["subscriptionId": ref.subscriptionId, "nodeId": ref.nodeId]]
-      if let bytes = serverConfigBytes[ref] {
-        item["config"] = ["payload": ["kind": "measuredBytes", "bytes": bytes]]
-      }
-      serverItems.append(item)
-    }
-    let payload: [String: Any] = [
+    var payload: [String: Any] = [
       "policyVersion": 1,
       "deviceClass": budgetDeviceClass,
-      "policyActive": true,
-      "directPolicyServers": uniqueDirectServers.map { ["subscriptionId": $0.subscriptionId, "nodeId": $0.nodeId] },
-      "reachableGroups": reachableGroups.map { group in
-        [
-          "groupId": group.id,
-          "members": group.members.map { ["subscriptionId": $0.server.subscriptionId, "nodeId": $0.server.nodeId] },
-        ] as [String: Any]
-      },
-      "policyServers": serverItems,
-      "effectiveRouteModel": ["payload": ["kind": "measuredBytes", "bytes": routeModelBytes]],
+      "routes": [route],
+      "groups": try RoutingDomainDecoder.encodeJSONArray(groups),
     ]
-    let reply = try RoutingDomainDecoder.policyBudget(payload)
-    guard let admitted = reply["admitted"] as? Bool else {
+    // Only iOS limits the size of the servers' configurations.
+    if budgetDeviceClass == "ios" {
+      let reached = policy.referencedGroupIDs
+      let members = groups.filter { reached.contains($0.id) }.flatMap { $0.members.map(\.server) }
+      payload["serverBytes"] = try Set(policy.referencedServers + members).compactMap { ref -> [String: Any]? in
+        guard let bytes = try configBytes(ref) else { return nil }
+        return ["server": try RoutingDomainDecoder.encodeJSONObject(ref), "bytes": bytes]
+      }
+    }
+    guard let exceeded = try RoutingDomainDecoder.policyBudget(payload)["exceeded"] as? [[String: Any]] else {
       throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported"))
     }
-    guard admitted else {
-      let rejected = reply["rejected"] as? [String: Any]
+    if let first = exceeded.first {
       throw RoutingStoreError.policy(PolicyDomainError(
-        code: (reply["code"] as? String) ?? "policy_budget_exceeded",
+        code: "policy_budget_exceeded",
         reason: "policyBudgetExceeded",
-        dimension: rejected?["dimension"] as? String,
-        actual: (rejected?["actual"] as? NSNumber)?.uint64Value,
-        allowed: (rejected?["allowed"] as? NSNumber)?.uint64Value
+        dimension: first["dimension"] as? String,
+        actual: (first["actual"] as? NSNumber)?.uint64Value,
+        allowed: (first["allowed"] as? NSNumber)?.uint64Value
       ))
     }
   }
 
-  private func enforceMeasuredPolicyBudget(
+  private func enforcePolicyBudget(profileID: String, policy: RoutingPolicyDocument, groups: [PolicyGroup]) throws {
+    try enforcePolicyBudget(
+      route: try routing.planRoute(profileID: profileID, policy: policy), policy: policy, groups: groups
+    ) { ref in
+      try catalog.subscriptions.first { $0.id == ref.subscriptionId }?
+        .nodes.first { $0.id == ref.nodeId }
+        .map { try readSecret(ref: $0.outboundRef).count }
+    }
+  }
+
+  /// Refuses a policy that Rust refuses or that is over this device's limits. An edit may leave groups that
+  /// wait for a repair as they are, unless the policy names them.
+  private func checkPolicy(
     profileID: String,
     policy: RoutingPolicyDocument,
     groups: [PolicyGroup],
-    validated: [String: Any]
+    validationMode: String
   ) throws {
-    let managedLists = try routing.managedListStates(profileID: profileID)
-    let routeModelBytes = try routing.effectiveRouteModelBytes(
-      profileID: profileID,
-      policy: policy,
-      managedLists: managedLists,
-      overview: validated
-    )
-    let groupsByID = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
-    var refs = Set(policy.referencedServers)
-    for gid in policy.referencedGroupIDs {
-      for member in groupsByID[gid]?.members ?? [] { refs.insert(member.server) }
+    let referencedIDs = policy.referencedGroupIDs
+    let checked = validationMode == "userEdit"
+      ? groups.filter { !Self.isRepairBlocked($0) || referencedIDs.contains($0.id) }
+      : groups
+    if checked.count < groups.count {
+      try validatePolicyDraft(profileID: profileID, policy: policy, groups: groups, validationMode: "trustedRepair")
     }
-    var serverBytes: [PolicyServerRef: UInt64] = [:]
-    for ref in refs {
-      if let record = catalog.subscriptions.first(where: { $0.id == ref.subscriptionId }),
-         let node = record.nodes.first(where: { $0.id == ref.nodeId }) {
-        let raw = try readSecret(ref: node.outboundRef)
-        serverBytes[ref] = UInt64(raw.count)
-      }
-    }
-    try enforcePolicyBudget(
-      policy: policy,
-      groups: groups,
-      managedLists: managedLists,
-      routeModelBytes: routeModelBytes,
-      serverConfigBytes: serverBytes
-    )
+    try validatePolicyDraft(profileID: profileID, policy: policy, groups: checked, validationMode: validationMode)
+    try enforcePolicyBudget(profileID: profileID, policy: policy, groups: groups)
   }
 
+  @discardableResult
   func validatePolicyDraft(
     profileID: String,
     policy: RoutingPolicyDocument,
@@ -4767,18 +4695,7 @@ final class SubscriptionStore {
     }
     var policiesMap: [String: RoutingPolicyDocument?] = [:]
     for (pid, updatedPolicy) in rewrites.profilePolicies {
-      let validated = try validatePolicyDraft(
-        profileID: pid,
-        policy: updatedPolicy,
-        groups: groups,
-        validationMode: "trustedRepair"
-      )
-      try enforceMeasuredPolicyBudget(
-        profileID: pid,
-        policy: updatedPolicy,
-        groups: groups,
-        validated: validated
-      )
+      try checkPolicy(profileID: pid, policy: updatedPolicy, groups: groups, validationMode: "trustedRepair")
       bindings = try rebuiltProfileBindings(from: bindings, profileID: pid, policy: updatedPolicy)
       policiesMap[pid] = updatedPolicy
     }
@@ -4790,19 +4707,7 @@ final class SubscriptionStore {
               rewrites.profilePolicies[pid] == nil,
               let existingPolicy = routing.profilePolicy(id: pid),
               !existingPolicy.referencedGroupIDs.isDisjoint(with: rewrittenGroupIDs) else { continue }
-        let validated = try RoutingDomainDecoder.validateAndResolvePolicy(
-          profileJSON: try routing.profileWorkingJSON(id: pid),
-          policy: existingPolicy,
-          catalog: try explainCatalogPayload(groups: groups),
-          managedLists: try routing.managedListStates(profileID: pid),
-          validationMode: "trustedRepair"
-        )
-        try enforceMeasuredPolicyBudget(
-          profileID: pid,
-          policy: existingPolicy,
-          groups: groups,
-          validated: validated
-        )
+        try checkPolicy(profileID: pid, policy: existingPolicy, groups: groups, validationMode: "trustedRepair")
       }
     }
     try routing.applyPolicyState(
@@ -4864,30 +4769,7 @@ final class SubscriptionStore {
 
       if policyChanged {
         if let policy {
-          let referencedIDs = policy.referencedGroupIDs
-          let validationGroups = validationMode == "userEdit"
-            ? catalogGroups.filter { !Self.isRepairBlocked($0) || referencedIDs.contains($0.id) }
-            : catalogGroups
-          if validationGroups.count < catalogGroups.count {
-            _ = try validatePolicyDraft(
-              profileID: targetID,
-              policy: policy,
-              groups: catalogGroups,
-              validationMode: "trustedRepair"
-            )
-          }
-          let validated = try validatePolicyDraft(
-            profileID: targetID,
-            policy: policy,
-            groups: validationGroups,
-            validationMode: validationMode
-          )
-          try enforceMeasuredPolicyBudget(
-            profileID: targetID,
-            policy: policy,
-            groups: catalogGroups,
-            validated: validated
-          )
+          try checkPolicy(profileID: targetID, policy: policy, groups: catalogGroups, validationMode: validationMode)
         }
         let bindings = try rebuiltProfileBindings(
           from: routing.policyBindingsSnapshot(),
@@ -4914,30 +4796,7 @@ final class SubscriptionStore {
           }
         }) == true)
         let rawMode = existingHadRepairState ? "trustedRepair" : "userEdit"
-        let referencedIDs = reconciledPolicy.referencedGroupIDs
-        let validationGroups = rawMode == "userEdit"
-          ? catalogGroups.filter { !Self.isRepairBlocked($0) || referencedIDs.contains($0.id) }
-          : catalogGroups
-        if validationGroups.count < catalogGroups.count {
-          _ = try validatePolicyDraft(
-            profileID: targetID,
-            policy: reconciledPolicy,
-            groups: catalogGroups,
-            validationMode: "trustedRepair"
-          )
-        }
-        let validated = try validatePolicyDraft(
-          profileID: targetID,
-          policy: reconciledPolicy,
-          groups: validationGroups,
-          validationMode: rawMode
-        )
-        try enforceMeasuredPolicyBudget(
-          profileID: targetID,
-          policy: reconciledPolicy,
-          groups: catalogGroups,
-          validated: validated
-        )
+        try checkPolicy(profileID: targetID, policy: reconciledPolicy, groups: catalogGroups, validationMode: rawMode)
       }
 
       try validateNodes()
@@ -4982,18 +4841,7 @@ final class SubscriptionStore {
     }
     var policiesMap: [String: RoutingPolicyDocument?] = [:]
     for (pid, updatedPolicy) in rewrittenProfiles {
-      let validated = try validatePolicyDraft(
-        profileID: pid,
-        policy: updatedPolicy,
-        groups: remainingGroups,
-        validationMode: "trustedRepair"
-      )
-      try enforceMeasuredPolicyBudget(
-        profileID: pid,
-        policy: updatedPolicy,
-        groups: remainingGroups,
-        validated: validated
-      )
+      try checkPolicy(profileID: pid, policy: updatedPolicy, groups: remainingGroups, validationMode: "trustedRepair")
       bindings = try rebuiltProfileBindings(from: bindings, profileID: pid, policy: updatedPolicy)
       policiesMap[pid] = updatedPolicy
     }
@@ -5092,19 +4940,7 @@ final class SubscriptionStore {
       guard let pid = profileRecord["id"] as? String,
             let existingPolicy = routing.profilePolicy(id: pid),
             existingPolicy.referencedGroupIDs.contains(group.id) else { continue }
-      let validated = try RoutingDomainDecoder.validateAndResolvePolicy(
-        profileJSON: try routing.profileWorkingJSON(id: pid),
-        policy: existingPolicy,
-        catalog: try explainCatalogPayload(groups: groups),
-        managedLists: try routing.managedListStates(profileID: pid),
-        validationMode: "trustedRepair"
-      )
-      try enforceMeasuredPolicyBudget(
-        profileID: pid,
-        policy: existingPolicy,
-        groups: groups,
-        validated: validated
-      )
+      try checkPolicy(profileID: pid, policy: existingPolicy, groups: groups, validationMode: "trustedRepair")
     }
     var bindings = routing.policyBindingsSnapshot().filter {
       if case .groupMember(let gid, _) = $0.locator { return gid != group.id }
@@ -5218,19 +5054,14 @@ final class SubscriptionStore {
         }
         let nextPolicy = RoutingPolicyDocument(version: currentPolicy.version, rules: newRules)
         let validationMode = action == "repair" ? "trustedRepair" : "userEdit"
-        let validated = try validatePolicyDraft(
+        try validatePolicyDraft(
           profileID: pid,
           policy: nextPolicy,
           groups: remainingGroups,
           validationMode: validationMode
         )
         if action == "replaceWith" {
-          try enforceMeasuredPolicyBudget(
-            profileID: pid,
-            policy: nextPolicy,
-            groups: remainingGroups,
-            validated: validated
-          )
+          try enforcePolicyBudget(profileID: pid, policy: nextPolicy, groups: remainingGroups)
         }
         bindings.removeAll { changedRuleLocators.contains($0.locator) }
         bindings.append(contentsOf: addedBindings)
@@ -5314,30 +5145,7 @@ final class SubscriptionStore {
         throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "fixedTargetsDisabled"))
       }
       let catalogGroups = routing.policyGroupsSnapshot()
-      let referencedIDs = policy.referencedGroupIDs
-      let validationGroups = validationMode == "userEdit"
-        ? catalogGroups.filter { !Self.isRepairBlocked($0) || referencedIDs.contains($0.id) }
-        : catalogGroups
-      if validationGroups.count < catalogGroups.count {
-        _ = try validatePolicyDraft(
-          profileID: profileID,
-          policy: policy,
-          groups: catalogGroups,
-          validationMode: "trustedRepair"
-        )
-      }
-      let validated = try validatePolicyDraft(
-        profileID: profileID,
-        policy: policy,
-        groups: validationGroups,
-        validationMode: validationMode
-      )
-      try enforceMeasuredPolicyBudget(
-        profileID: profileID,
-        policy: policy,
-        groups: catalogGroups,
-        validated: validated
-      )
+      try checkPolicy(profileID: profileID, policy: policy, groups: catalogGroups, validationMode: validationMode)
     }
     let bindings = try rebuiltProfileBindings(
       from: routing.policyBindingsSnapshot(),

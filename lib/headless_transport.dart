@@ -422,7 +422,6 @@ final class HeadlessServer {
             ? catalogMap(details['diagnostics'])
             : const <String, Object?>{};
         final impact = _headlessImpactDetails(details);
-        final budget = _headlessBudgetDetails(details);
         socket.writeln(
           jsonEncode({
             'success': false,
@@ -442,7 +441,6 @@ final class HeadlessServer {
                   if (diagnostics.containsKey(key)) key: diagnostics[key],
               },
             if (impact.isNotEmpty) 'impact': impact,
-            if (budget.isNotEmpty) 'budget': budget,
           }),
         );
         await socket.flush();
@@ -479,18 +477,6 @@ final class HeadlessServer {
         'affectedPerApp',
         'affectedAssignments',
       ])
-        if (source.containsKey(key)) key: source[key],
-    };
-  }
-
-  // Allowlisted secret-free budget limit diagnostics on policy_budget_exceeded.
-  static CatalogMap _headlessBudgetDetails(CatalogMap details) {
-    final source = details['budget'] is Map
-        ? catalogMap(details['budget'])
-        : details;
-    if (source['dimension'] is! String) return const {};
-    return {
-      for (final key in const ['dimension', 'actual', 'allowed'])
         if (source.containsKey(key)) key: source[key],
     };
   }

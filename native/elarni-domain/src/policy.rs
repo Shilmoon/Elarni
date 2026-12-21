@@ -2551,7 +2551,10 @@ pub(crate) fn validate_policy_routing_structure(
                 }
             }
         }
-        limits = Some(rt.budget_class.policy_limits());
+        limits = Some(crate::policy_budget::PolicyBudgetLimits::for_device_class(
+            rt.budget_class,
+            true,
+        ));
     } else {
         routes.validate()?;
     }
