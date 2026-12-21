@@ -31,5 +31,16 @@ class ReleaseGate(unittest.TestCase):
         self.assertIn('    name: ${{ matrix.os }} server cores\n', text)
 
 
+class SignatureCheck(unittest.TestCase):
+    def test_the_publish_stage_runs_the_command_the_docs_give_users(self):
+        # A certificate names the repository as GitHub writes it (Shilmoon/Elarni), and cosign compares case.
+        def commands(path):
+            joined = path.read_text().replace('\\\n', ' ')
+            return [' '.join(line.split()) for line in joined.splitlines() if line.strip().startswith('cosign verify-blob ')]
+        documented = commands(WORKFLOWS.parent.parent / 'docs' / 'RELEASING.md')
+        self.assertEqual(len(documented), 1)
+        self.assertEqual(commands(WORKFLOWS / 'release.yml'), documented)
+
+
 if __name__ == '__main__':
     unittest.main()

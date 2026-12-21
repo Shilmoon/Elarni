@@ -12,6 +12,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   The runner checks guest readiness, records stage timings and failure diagnostics, rejects duplicate devices and
   reports a failure if it cannot stop an emulator it started.
 
+### Fixed
+
+- The command in `docs/RELEASING.md` that checks the signature of `SHA256SUMS` refused every real release: it named the repository in lower case. The publish stage now runs the same command on the signature it has just made.
+
 ## 0.7.1 - 2026-12-16
 
 ### Changed
