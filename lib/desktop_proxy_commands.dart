@@ -66,19 +66,7 @@ extension _ProxyCommands on DesktopProxy {
       if (url is! String || !isHttpsURL(url)) throw desktopError('invalid_url');
       return _platformRequest('openURL', {'url': url});
     }
-    if (method == 'checkUpdate') {
-      final url = arguments?['url'], held = arguments?['held'];
-      if (url is! String || !isHttpsURL(url)) throw desktopError('invalid_url');
-      if (held != null && held is! String)
-        throw desktopError('invalid_request');
-      // Through the tunnel while it is up, as the other downloads go.
-      final proxy = _tunnelFetchProxy();
-      return _native('checkUpdate', {
-        'url': url,
-        if (held is String && held.isNotEmpty) 'held': held,
-        if (proxy != null) 'proxy': proxy,
-      }, timeout: const Duration(seconds: 35));
-    }
+    if (method == 'checkUpdate') return _checkUpdate(arguments);
     // Updates replace the app, not the catalog. The core checks each file.
     if (method == 'updateStatus') return _native('updateStatus', {});
     if (method == 'discardUpdate') return _native('discardUpdate', {});
@@ -86,26 +74,7 @@ extension _ProxyCommands on DesktopProxy {
       final proxy = _tunnelFetchProxy();
       return <String, Object?>{if (proxy != null) 'proxy': proxy};
     }
-    if (method == 'reserveIdleUpdate') {
-      if (_catalog == null && !_storageLost) {
-        try {
-          await _initialize();
-        } on Object {
-          // A broken catalog has no active connection blocking startup install.
-        }
-      }
-      if (_disposed) throw desktopError('cancelled');
-      final idle =
-          !_updateReserved &&
-          _pendingConnects == 0 &&
-          _operation == null &&
-          _manualProbes == 0 &&
-          _disconnecting == null &&
-          !_automation.intent &&
-          (_state == 'disconnected' || _state == 'prepared');
-      if (idle) _updateReserved = true;
-      return <String, Object?>{'reserved': idle};
-    }
+    if (method == 'reserveIdleUpdate') return _reserveIdleUpdate();
     if (method == 'releaseIdleUpdate') {
       _updateReserved = false;
       return <String, Object?>{};
@@ -122,29 +91,8 @@ extension _ProxyCommands on DesktopProxy {
       return _storageStatus();
     }
     if (method == 'resetStorage') return _resetStorage();
-    if (method == 'downloadUpdate') {
-      final assets = arguments?['assets'];
-      if (assets is! List || assets.any((asset) => asset is! Map))
-        throw desktopError('invalid_request');
-      // Through the tunnel while it is up, as the other downloads go.
-      final proxy = _tunnelFetchProxy();
-      return _native('downloadUpdate', {
-        'assets': assets,
-        if (proxy != null) 'proxy': proxy,
-      }, timeout: const Duration(minutes: 35));
-    }
-    if (method == 'installUpdate') {
-      try {
-        final reply = await _native('installUpdate', {
-          'relaunch': arguments?['relaunch'] == true,
-        }, timeout: const Duration(minutes: 20));
-        if (reply['exit'] != true) _updateReserved = false;
-        return reply;
-      } on Object {
-        _updateReserved = false;
-        rethrow;
-      }
-    }
+    if (method == 'downloadUpdate') return _downloadUpdate(arguments);
+    if (method == 'installUpdate') return _installUpdate(arguments);
     if (method == 'checkProcessRules') {
       // Rule checks read this computer's programs, not the catalog.
       final rules = arguments?['rules'];
@@ -264,63 +212,11 @@ extension _ProxyCommands on DesktopProxy {
       case 'automationStatus':
         return _automationStatus();
       case 'systemInfo':
-        // Asked once: each question starts a core process.
-        try {
-          _coreVersion ??=
-              (await _native('xrayVersion', {}))['version'] as String?;
-        } on Object {
-          // The page is still useful without the core's version.
-        }
-        // The UI reloads on every backend event, so this one is asked again
-        // only after half a minute.
-        final known = _vpnService;
-        final vpnServicePlatform = Platform.isWindows || Platform.isLinux;
-        if (vpnServicePlatform &&
-            (known == null || _clock.elapsedMilliseconds - known.at >= 30000)) {
-          try {
-            final status = await _native('vpnServiceStatus', {});
-            _vpnService = (
-              enabled: status['enabled'],
-              // Windows always has its service; Linux needs systemd.
-              supported: Platform.isWindows || status['supported'] == true,
-              at: _clock.elapsedMilliseconds,
-            );
-          } on Object {
-            // The row then reads as off.
-            _vpnService = null;
-          }
-        }
-        return {
-          ...await _platformRequest(method, args),
-          'os': desktopOSVersion(),
-          'appVersion': ?desktopAppVersion,
-          'coreVersion': ?_coreVersion,
-          'vpnService': ?_vpnService?.enabled,
-          if (vpnServicePlatform)
-            'vpnServiceSupported':
-                Platform.isWindows || _vpnService?.supported == true,
-        };
+        return _systemInfo.systemInfo(args);
       case 'setVPNService':
-        if (!Platform.isWindows && !Platform.isLinux) {
-          throw desktopError('unsupported_method');
-        }
-        _vpnService = null;
-        // The consent prompt waits for the user.
-        final service = await _native('setVPNService', {
-          'enabled': args['enabled'] == true,
-        }, timeout: const Duration(seconds: 90));
-        _vpnService = (
-          enabled: service['enabled'],
-          supported: Platform.isWindows || service['supported'] == true,
-          at: _clock.elapsedMilliseconds,
-        );
-        return {'vpnService': service['enabled']};
-      // Settings replace their system info with this reply.
+        return _systemInfo.setVPNService(args);
       case 'setLaunchAtLogin':
-        return {
-          ...await _platformRequest(method, args),
-          'appVersion': ?desktopAppVersion,
-        };
+        return _systemInfo.setLaunchAtLogin(args);
       case 'routeTable':
         if (_platformIO == null && _linux) {
           return readLinuxRouteTableSnapshot(
@@ -332,85 +228,11 @@ extension _ProxyCommands on DesktopProxy {
       case 'runtimeMetrics':
         return _runtimeMetrics();
       case 'pingNode':
-        // The timeout reaches PowerShell and process deadlines; the UI offers 5-15 s.
-        final pingTimeout = args['timeout'];
-        if (pingTimeout is! int || pingTimeout < 1 || pingTimeout > 60)
-          throw desktopError('invalid_request');
-        _checkGeneration(requestGeneration);
-        final exclusive = args['protocol'] == 'icmp';
-        if (exclusive) {
-          if (_interruptingProbes > 0 ||
-              _operation != null ||
-              _manualProbes > 0 ||
-              {'connecting', 'disconnecting'}.contains(_state))
-            throw desktopError('busy');
-          final done = _operation = Completer<void>();
-          try {
-            return await _pingICMP(args, requestGeneration);
-          } finally {
-            _operation = null;
-            done.complete();
-            _scheduleAutomation();
-          }
-        }
-        if (_interruptingProbes > 0 ||
-            {'connecting', 'disconnecting'}.contains(_state))
-          throw desktopError('busy');
-        final probeClock = Stopwatch()..start();
-        final budget = Duration(seconds: DesktopAutomation.probeSeconds(pingTimeout, args['samples'] is int ? args['samples']! as int : 0));
-        while (_operation != null) {
-          final remaining = budget - probeClock.elapsed;
-          if (remaining <= Duration.zero) throw desktopError('ping_failed');
-          try {
-            await _operation!.future.timeout(remaining);
-          } on TimeoutException {
-            throw desktopError(
-              _stale(requestGeneration) ? 'cancelled' : 'ping_failed',
-            );
-          }
-          if (_disposed) throw desktopError('cancelled');
-          if (_interruptingProbes > 0 ||
-              _disconnecting != null ||
-              {'connecting', 'disconnecting'}.contains(_state))
-            throw desktopError('busy');
-          _checkGeneration(requestGeneration);
-        }
-        if (probeClock.elapsed >= budget) throw desktopError('ping_failed');
-        final done = _manualProbesDone ??= Completer<void>();
-        _manualProbes++;
-        try {
-          return await _ping(args, requestGeneration, manualProbe: _manualProbeGeneration, probeClock: probeClock);
-        } finally {
-          if (--_manualProbes == 0) {
-            _manualProbesDone = null;
-            done.complete();
-          }
-        }
+        return _pingNode(args, requestGeneration);
       case 'readLogs':
-        final after = args['after'] is int ? args['after']! as int : 0;
-        return {
-          'level': _catalog!.settings.logLevel,
-          'entries': [
-            for (final line in _logs)
-              if ((line['seq']! as int) > after) line,
-          ],
-          'last': _logSeq,
-        };
+        return _readLogs(args);
       case 'readConnections':
-        if (_state != 'connected')
-          return {'epoch': 0, 'seq': 0, 'connections': const <Object?>[]};
-        final epoch = args['epoch'] is int ? args['epoch']! as int : 0;
-        final after = epoch == _connectionsEpoch && args['after'] is int
-            ? args['after']! as int
-            : 0;
-        return {
-          'epoch': _connectionsEpoch,
-          'seq': _connections.isEmpty ? 0 : _connections.values.last['seq'],
-          'connections': [
-            for (final entry in _connections.values)
-              if ((entry['seq']! as int) > after) entry,
-          ],
-        };
+        return _readConnections(args);
       case 'saveLogs':
         final content = args['content'];
         if (content is! String ||
@@ -420,27 +242,7 @@ extension _ProxyCommands on DesktopProxy {
         await _platformRequest('saveLogs', {'content': content});
         return {};
       case 'saveFile':
-        final kind = args['kind'], bytes = args['bytes'];
-        if (!{'text', 'png', 'json'}.contains(kind) ||
-            bytes is! Uint8List ||
-            bytes.isEmpty ||
-            bytes.length > 16 * 1024 * 1024)
-          throw desktopError('invalid_request');
-        final CatalogMap picked;
-        try {
-          picked = await _platformRequest('pickSavePath', {'kind': kind});
-        } on PlatformException catch (error) {
-          if (error.code == 'cancelled') return {'saved': false};
-          rethrow;
-        }
-        final path = picked['path'];
-        if (path is! String || path.isEmpty) return {'saved': false};
-        try {
-          await File(path).writeAsBytes(bytes);
-        } on FileSystemException {
-          throw desktopError('save_failed');
-        }
-        return {'saved': true};
+        return _saveFile(args);
       case 'exportEvidence':
         final evidence = connectionDiagnostics(
           platform: Platform.isLinux ? 'linux' : 'windows',
@@ -458,35 +260,7 @@ extension _ProxyCommands on DesktopProxy {
         await _native('diagnostics', {'action': 'mark'});
         return {};
       case 'exportRecording' when recordingBuild:
-        if (args['headless'] == true) {
-          await _native('diagnostics', {
-            'action': 'export',
-            'destination': args['destination'],
-          });
-          return {};
-        }
-        // The ZIP is built first, so an empty recording says so before any dialog.
-        final temporary = await Directory.systemTemp.createTemp('elarni-');
-        try {
-          final source = '${temporary.path}${Platform.pathSeparator}rec.zip';
-          await _native('diagnostics', {
-            'action': 'export',
-            'destination': source,
-          });
-          final picked = await _platformRequest('pickRecordingPath', {});
-          final path = picked['path'];
-          if (path is! String || path.isEmpty) throw desktopError('cancelled');
-          try {
-            await File(source).copy(path);
-          } on FileSystemException {
-            throw desktopError('recording_failed');
-          }
-        } finally {
-          await temporary.delete(recursive: true).catchError((Object _) {
-            return temporary;
-          });
-        }
-        return {};
+        return _exportRecording(args);
       // Subscriptions a backup may not hold are left out; the result names them.
       case 'exportCatalogBackup':
         final (:document, :excluded) = _catalog!.backup();
@@ -533,157 +307,13 @@ extension _ProxyCommands on DesktopProxy {
         _challenges.clear();
         return restored;
       case 'repairTunnel':
-        // Repair lifts the kill switch itself, elevated if it must, so its
-        // stop asks for nothing.
-        await _stop(release: false);
-        if (_operation != null || _state != 'disconnected')
-          throw desktopError('busy');
-        final done = _operation = Completer<void>();
-        try {
-          final session = _vpnSession;
-          await _reap(session);
-          if (_vpnSession == session) _vpnSession = null;
-          // A stopped helper's DNS guard stays until a helper removes it.
-          if (Platform.isWindows || Platform.isLinux)
-            await _native(
-              'clearVPNGuard',
-              {},
-              timeout: const Duration(seconds: 90),
-            );
-          _guardKept = _guardHeld = false;
-          return {'state': _state};
-        } finally {
-          _operation = null;
-          done.complete();
-        }
-      // Showing a server's config is subject to the same provider limits as sharing it.
+        return _repairTunnel();
       case 'shareClient':
+        return DesktopSharing(_catalog!, _native).shareClient(args);
       case 'nodeConfig':
-        final id = args['id']! as String;
-        final subscription =
-            method == 'shareClient' && args['subscription'] == true;
-        final source = subscription
-            ? _catalog!.source(id)
-            : _catalog!.sources.firstWhere(
-                (source) => catalogList(
-                  source['nodes'],
-                ).any((node) => node['id'] == id),
-                orElse: () => throw desktopError('not_found'),
-              );
-        final sourceSummary = DesktopCatalog.sharingSourceSummary(source);
-        String text;
-        if (subscription) {
-          final eligibility = _catalog!.sharingEligibility({
-            'action': 'shareSubscription',
-            'source': sourceSummary,
-          });
-          if (eligibility['allowed'] != true) {
-            throw desktopError(eligibility['reason']! as String);
-          }
-          text = (source['shareLink'] ?? source['url'])! as String;
-        } else {
-          final node = _catalog!.node(id);
-          final eligibility = _catalog!.sharingEligibility({
-            'action': method == 'nodeConfig' ? 'nodeConfig' : 'shareNode',
-            'source': sourceSummary,
-            'node': DesktopCatalog.sharingNodeSummary(node),
-            if (method == 'nodeConfig') 'formatFirst': false,
-          });
-          if (eligibility['allowed'] != true) {
-            throw desktopError(eligibility['reason']! as String);
-          }
-          if (method == 'nodeConfig') {
-            return {'config': node['config']};
-          }
-          if (node['format'] == 'telegram') {
-            text = catalogMap(node['config'])['url']! as String;
-          } else {
-            text = jsonEncode({
-              ...catalogMap(node['config']),
-              'remarks': node['manualName'] ?? node['name'],
-            });
-          }
-        }
-        return {
-          'text': text,
-          ...await _native('clientQR', {'text': text}),
-        };
-      // A local group has no subscription link; its servers are shared as
-      // their links, one per line in group order, as macOS, iOS and Android do.
+        return DesktopSharing(_catalog!, _native).nodeConfig(args);
       case 'shareLinks':
-        final ids = args['nodeIds'];
-        if (ids is! List || ids.any((id) => id is! String))
-          throw desktopError('invalid_request');
-        final source = _catalog!.source(args['subscriptionId']! as String);
-        final nodes = [
-          for (final node in catalogList(source['nodes']))
-            if (ids.contains(node['id'])) node,
-        ];
-        final eligibility = _catalog!.sharingEligibility({
-          'action': 'shareLinks',
-          'source': DesktopCatalog.sharingSourceSummary(source),
-          'nodes': [
-            for (final node in nodes) DesktopCatalog.sharingNodeSummary(node),
-          ],
-          'checkLinkable': true,
-        });
-        final refusedNodeId = eligibility['nodeId'] as String?;
-        final refusedReason = eligibility['reason'] as String?;
-        if (eligibility['allowed'] != true && refusedNodeId == null) {
-          throw desktopError(refusedReason!);
-        }
-        final links = <String>[];
-        for (final node in nodes) {
-          if (refusedNodeId != null && node['id'] == refusedNodeId) {
-            if (refusedReason == 'no_share_link') {
-              final name = eligibility['nodeName'] as String? ?? '';
-              // The window words this in its language, with the name it is given.
-              throw PlatformException(
-                code: 'no_share_link',
-                message: '$name has no share link. Share it from its own page.',
-                details: name,
-              );
-            }
-            throw desktopError(refusedReason!);
-          }
-          if (node['format'] == 'telegram') {
-            links.add(catalogMap(node['config'])['url']! as String);
-            continue;
-          }
-          final name = (node['manualName'] ?? node['name'])! as String;
-          // The window words this in its language, with the name it is given.
-          final none = PlatformException(
-            code: 'no_share_link',
-            message: '$name has no share link. Share it from its own page.',
-            details: name,
-          );
-          final outbounds = catalogList(
-            catalogMap(node['config'])['outbounds'],
-          );
-          final CatalogMap converted;
-          try {
-            converted = await _native('convertXrayJsonToShareLinks', {
-              // The link takes its name from the outbound tag.
-              'xrayJson': jsonEncode({
-                'outbounds': [
-                  {...outbounds.single, 'tag': name},
-                ],
-              }),
-            });
-          } on PlatformException catch (error) {
-            // The core's refusal of a protocol it writes no link for, such as
-            // WireGuard or HTTP, reads as operation_failed.
-            if (error.code != 'operation_failed') rethrow;
-            throw none;
-          }
-          final text = converted['links'];
-          // An outbound whose link would lose settings comes back as the JSON
-          // it was given.
-          if (text is! String || text.isEmpty || text.startsWith('{'))
-            throw none;
-          links.add(text);
-        }
-        return {'text': links.join('\n')};
+        return DesktopSharing(_catalog!, _native).shareLinks(args);
       case 'qrCode':
         final text = args['text'];
         if (text is! String || text.isEmpty)

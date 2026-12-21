@@ -8,6 +8,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 - For contributors: the Flutter tests run on the real `elarni-domain` library instead of Dart copies of its rules. `scripts/check-tests flutter` builds it.
 - For contributors: the generated `lib/l10n/app_localizations*.dart` are no longer tracked. `flutter pub get` and `flutter build` write them from the `.arb` files; run `flutter gen-l10n` after an `.arb` change before a bare `flutter test` or `flutter analyze`, and after adding an `.arb` file before anything else.
+- For contributors: the desktop commands that need no connection state left `desktop_proxy_commands.dart` for `desktop_sharing.dart`, `desktop_system_info.dart` and `desktop_proxy_tools.dart`.
 - Windows Android acceptance tests use the host GPU with a software fallback and balance work across three emulators.
   The runner checks guest readiness, records stage timings and failure diagnostics, rejects duplicate devices and
   reports a failure if it cannot stop an emulator it started.

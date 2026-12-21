@@ -14,7 +14,8 @@ import 'tunnel_channel.dart';
 import 'wifi_network.dart';
 import 'desktop_catalog.dart';
 import 'desktop_automation.dart';
-import 'desktop_version.dart';
+import 'desktop_sharing.dart';
+import 'desktop_system_info.dart';
 import 'update_check.dart' show isHttpsURL;
 import 'connection_diagnostics.dart';
 import 'system_proxy.dart';
@@ -26,6 +27,7 @@ part 'desktop_proxy_probes.dart';
 part 'desktop_proxy_catalog.dart';
 part 'desktop_proxy_runtime.dart';
 part 'desktop_proxy_automation.dart';
+part 'desktop_proxy_tools.dart';
 
 final class DesktopProxy {
   static const defaultHelperExitGrace = Duration(seconds: 10);
@@ -329,8 +331,11 @@ final class DesktopProxy {
   int _manualProbes = 0;
   int _manualProbeGeneration = 0;
   int _interruptingProbes = 0;
-  String? _coreVersion;
-  ({Object? enabled, bool supported, int at})? _vpnService;
+  late final _systemInfo = DesktopSystemInfo(
+    native: _native,
+    platformRequest: _platformRequest,
+    elapsedMilliseconds: () => _clock.elapsedMilliseconds,
+  );
   Timer? _timer, _initRetry;
   // Why the last load failed, until one succeeds: its error code, and the
   // revision of a stored catalog that decrypted but was not one ('' else).
