@@ -20,9 +20,9 @@ A pull request that changes only one platform's own folder (`android/`, `ios/`, 
 `windows/`, `linux/`) runs only the CI jobs it can affect; the list is `PLATFORM_JOBS` in
 `scripts/check-changed`. Any other code runs every job, and so does every commit on `main`.
 
-CI runs on these self-hosted runners, picked by the `changes` job of `checks.yml` from one list of the
-runners, idle, busy or offline (read with the `RUNNER_HEALTH_TOKEN` secret; without it, or when the list cannot
-be read, each job takes its fallback runner):
+CI runs on these self-hosted runners, picked by the `changes` job of `checks.yml` (the rules are in
+`scripts/ci_plan.py`) from one list of the runners, idle, busy or offline (read with the `RUNNER_HEALTH_TOKEN`
+secret; without it, or when the list cannot be read, each job takes its fallback runner):
 
 | Runner | Labels | Takes |
 |---|---|---|
