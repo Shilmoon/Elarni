@@ -904,6 +904,33 @@ void main() {
     expect(manualStarted, 0);
   });
 
+  // The launch ping probes every server; each core process it starts for the host mappings costs a launch.
+  test('a direct probe asks the core for host mappings only when a dns.hosts rule can match its server', () async {
+    for (final (rule, asks) in const [
+      ('other.test', false), ('example.test', false), ('full:example.test', false), ('domain:other.test', false),
+      ('*.other.test', false), ('*.probe.example.test', false), ('domain:ample.test', false),
+      ('probe.example.test', true), ('full:Probe.Example.test.', true), ('domain:example.test', true),
+      ('domain:probe.example.test', true), ('*.example.test', true), ('full:*.example.test', true),
+      ('geosite:other', true), ('ext:other.dat:code', true), ('keyword:other', true), ('regexp:other', true),
+      ('dotless:other', true), ('b\u00fccher.test', true),
+    ]) {
+      final methods = <String>[];
+      final fixture = await connectedProxy(
+        dns: {'hosts': {rule: '192.0.2.7'}},
+        livenessTargets: const [], transferTargets: const [],
+        tcpDial: (_, _) async => (connected: Future<void>.value(), cancel: () {}),
+        endpoints: [{'physical': true, 'supportsTcpProbe': true, 'host': 'probe.example.test', 'port': 443, 'addressPath': '/outbounds/0/settings/servers/0/address', 'addresses': ['192.0.2.8']}],
+        onCore: (request, _) async {
+          methods.add(request['method'] as String);
+          return {'success': true, 'data': <String, Object?>{}};
+        },
+      );
+      await fixture.proxy.request('pingNode', {'nodeId': 'node-b', 'protocol': 'tcp', 'timeout': 2});
+      expect(methods.where((method) => method == 'profileHostMappings').length, asks ? 1 : 0, reason: rule);
+      await fixture.proxy.dispose();
+    }
+  });
+
   test('transfer check preempts manual probe preparation DNS workers before lookup releases', () async {
     for (final stalledMethod in ['lookupHost', 'profileHostMappings']) {
       final workerEntered = Completer<void>(), releaseWorker = Completer<void>(), transferSeen = Completer<void>();
@@ -911,7 +938,7 @@ void main() {
       final fixture = await connectedProxy(
         xrayTunEnabled: true,
         replyTimeout: const Duration(seconds: 15),
-        dns: stalledMethod == 'profileHostMappings' ? {'hosts': {'other.test': '1.2.3.4'}} : null,
+        dns: stalledMethod == 'profileHostMappings' ? {'hosts': {'domain:example.test': '1.2.3.4'}} : null,
         livenessTargets: const [],
         transferTargets: [{'id': 'tx', 'url': 'https://transfer.test/'}],
         transferDelay: const Duration(milliseconds: 300),

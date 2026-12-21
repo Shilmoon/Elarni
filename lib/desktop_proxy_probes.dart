@@ -659,7 +659,7 @@ extension _ProxyProbes on DesktopProxy {
         .where((host) => InternetAddress.tryParse(host) == null)
         .toSet()
         .toList();
-    return hosts.isEmpty || !_mayMapHosts(config)
+    return hosts.isEmpty || !_mayMapHosts(config, hosts)
         ? Future.value({})
         : _native('profileHostMappings', {
             'configJSON': config,
@@ -668,15 +668,20 @@ extension _ProxyProbes on DesktopProxy {
           }, manualProbe: manualProbe);
   }
 
-  // Skips a core launch only where the core would return no mappings: null or
-  // empty dns.hosts. Go matches keys case-insensitively, folding some non-ASCII.
-  static bool _mayMapHosts(String config) {
+  // Skips a core launch only where the core would return no mappings: no rule
+  // of dns.hosts can match one of [hosts]. Go matches the config's keys
+  // case-insensitively, folding some non-ASCII.
+  static bool _mayMapHosts(String config, List<String> hosts) {
     bool named(Object? key, String name) {
       final text = key.toString();
       return text.toLowerCase() == name || text.codeUnits.any((c) => c > 127);
     }
 
-    bool empty(Object? value) => value == null || value is Map && value.isEmpty;
+    final names = hosts.map(_ruleName).toList();
+    bool maps(Object? rules) =>
+        rules != null &&
+        (rules is! Map ||
+            rules.keys.any((rule) => _hostRuleMayMatch('$rule', names)));
     final Object? root;
     try {
       root = jsonDecode(config);
@@ -687,10 +692,40 @@ extension _ProxyProbes on DesktopProxy {
     for (final MapEntry(:key, :value) in root.entries) {
       if (!named(key, 'dns') || value == null) continue;
       if (value is! Map ||
-          value.entries.any((e) => named(e.key, 'hosts') && !empty(e.value)))
+          value.entries.any((e) => named(e.key, 'hosts') && maps(e.value)))
         return true;
     }
     return false;
+  }
+
+  static String _ruleName(String name) {
+    final lower = name.toLowerCase();
+    return lower.endsWith('.') ? lower.substring(0, lower.length - 1) : lower;
+  }
+
+  // Whether [rule] of dns.hosts can match one of [names]. The core decides a
+  // geosite list, a keyword, an expression and a name outside ASCII.
+  static bool _hostRuleMayMatch(String rule, List<String> names) {
+    final below = rule.startsWith('domain:');
+    final value = _ruleName(
+      below
+          ? rule.substring(7)
+          : rule.startsWith('full:')
+          ? rule.substring(5)
+          : rule,
+    );
+    final wildcard = !below && value.startsWith('*.');
+    final name = wildcard ? value.substring(2) : value;
+    if (name.isEmpty ||
+        name.startsWith('.') ||
+        name.contains(RegExp('[:*]')) ||
+        [name, ...names].any((text) => text.codeUnits.any((c) => c > 127)))
+      return true;
+    return names.any(
+      (host) =>
+          !wildcard && host == name ||
+          (wildcard || below) && host.endsWith('.$name'),
+    );
   }
 
   // Callers validate this revision after awaiting cleanup so a newer Stop wins.
