@@ -887,7 +887,6 @@ class RoutingPathTest {
     }
 
     @Test fun diagnosticsAndRedactionGuardLeakZeroTargetMetadataAndKeepGroupImportOff() {
-        assertEquals("PR 35D must keep RELEASE_GROUP_IMPORT_CAPABILITY == 0", 0, PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY)
         val cat = policyCatalogFixture()
         val liveRaw = obj(
             "session" to "sess-sentinel-99", "revision" to 42L, "policySequence" to 5L,

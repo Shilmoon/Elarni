@@ -681,7 +681,7 @@ class CatalogTest {
         val req = seenReq!!
         assertFalse("StrictMergeRequest must omit empty selected instead of sending JSONObject.NULL", req.has("selected"))
         assertEquals(1, req.getInt("policyVersion"))
-        assertEquals(0, req.getInt("policyGroupImportVersion"))
+        assertEquals(PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY, req.getInt("policyGroupImportVersion"))
         val ev = merged.evidenceByNodeId["n1"]!!
         assertEquals("nameOnly", ev.getString("matchQuality"))
         assertTrue(ev.getBoolean("ambiguous"))

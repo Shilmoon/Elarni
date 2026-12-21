@@ -1910,6 +1910,7 @@ class AndroidVpnE2E {
         NetworkInterface.getNetworkInterfaces().asSequence().map { it.name }.filter { it.startsWith("tun") }.toSet()
 
     @Test fun livePolicySwitchPreservesHistoricalExitAndRedactsDiagnostics() {
+        if (!PolicyRouting.RELEASE_POLICY_GROUPS_ENABLED) return
         SocksFixture().use { exitA ->
             SocksFixture().use { exitB ->
                 try {

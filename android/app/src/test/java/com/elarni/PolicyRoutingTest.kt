@@ -271,7 +271,7 @@ class PolicyRoutingTest {
             v2, "secret",
             domain = { op, payload ->
                 assertEquals("sanitizeCatalogBackupV2", op)
-                assertEquals(0, payload.getInt("policyGroupImportVersion"))
+                assertEquals(PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY, payload.getInt("policyGroupImportVersion"))
                 sanitizeExportInput = payload.getJSONObject("catalog")
                 // Return Rust's sanitized normalized DTO (only eligible sub-ok).
                 val normalized = obj(
@@ -288,7 +288,7 @@ class PolicyRoutingTest {
             },
             invoke = { method, payload ->
                 assertEquals("sealCatalogBackupV2", method)
-                assertEquals(0, payload.getInt("policyGroupImportVersion"))
+                assertEquals(PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY, payload.getInt("policyGroupImportVersion"))
                 sealedV2Input = payload.getJSONObject("catalog")
                 obj("version" to 2, "text" to "ELARNI-V2-BLOB", "excluded" to obj("totalExcludedSources" to 2))
             },
@@ -619,6 +619,15 @@ class PolicyRoutingTest {
         assertEquals("ALL 3 input paths sent host-computed policyGroupImportVersion == 0", listOf(0, 0, 0), seenCapVersions)
     }
 
+    @Test fun aFeedWithoutHeadersIsStillReadAsAProvidersReply() {
+        val sent = mutableListOf<JSONObject>()
+        val invoke = { _: String, payload: JSONObject -> sent.add(payload); obj("profiles" to JSONArray()) }
+        PolicyRouting.importClientProfiles("vless://feed", "https://a.example/sub", JSONObject(), invoke = invoke)
+        PolicyRouting.importClientProfiles("vless://pasted", invoke = invoke)
+        assertEquals(0, sent[0].getJSONObject("headers").length())
+        assertFalse(sent[1].has("headers"))
+    }
+
     // -----------------------------------------------------------------------
     // 7. Weak identity confirmation, policy-aware assets & automation tracking
     // -----------------------------------------------------------------------
@@ -909,7 +918,7 @@ class PolicyRoutingTest {
                     "sub-a",
                     fetchFeed = { obj("url" to "https://a.example/sub", "body" to "proxies: []\npolicyGroupImportVersion: 1", "headers" to JSONObject()) },
                     importProfiles = { t, u, h ->
-                        PolicyRouting.importClientProfiles(t, u, h, invoke = { _, _ ->
+                        PolicyRouting.importClientProfiles(t, u, h, policyGroupImportVersion = 0, invoke = { _, _ ->
                             PolicyRouting.decodeLibXray("importClientProfiles", obj("success" to false, "error" to goErr).toString())
                         })
                     },
@@ -923,7 +932,7 @@ class PolicyRoutingTest {
         // Even if Go rejects an earlier unrelated unknown field on a feed that also declares url-test proxy-groups, raw-input check catches it.
         val comboFeed = "custom-unknown: 1\nproxies:\n  - name: a\nproxy-groups:\n  - name: Auto\n    type: url-test\n    proxies: [a]"
         val comboErr = assertThrows(AppFailure::class.java) {
-            PolicyRouting.importClientProfiles(comboFeed, invoke = { _, _ ->
+            PolicyRouting.importClientProfiles(comboFeed, policyGroupImportVersion = 0, invoke = { _, _ ->
                 PolicyRouting.decodeLibXray("importClientProfiles", obj("success" to false, "error" to "unsupported Clash top-level field custom-unknown").toString())
             })
         }

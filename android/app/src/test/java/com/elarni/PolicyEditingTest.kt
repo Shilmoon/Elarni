@@ -393,9 +393,6 @@ class PolicyEditingTest {
     }
 
     @Test fun policyErrorCodesCapabilitiesAndEnglishRussianGlossaryParity() {
-        // Capability cap MUST remain 0 in PR 35C.
-        assertEquals(0, PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY)
-
         val expectedErrorCodes = listOf(
             PolicyRouting.ERR_POLICY_INVALID, PolicyRouting.ERR_REFERENCE_MISSING, PolicyRouting.ERR_IDENTITY_CHANGED,
             PolicyRouting.ERR_TARGET_CHAINED, PolicyRouting.ERR_TARGET_AMBIGUOUS, PolicyRouting.ERR_GROUP_CYCLE,

@@ -3179,12 +3179,13 @@ class AndroidUIE2E {
         ui.onNode(hasText("Expected response body") and hasClickAction()).performScrollTo().assertIsNotEnabled()
     }
     @Test fun policyEditingPickerGroupsUndoTalkBackAndRotation() {
+        if (!PolicyRouting.RELEASE_POLICY_GROUPS_ENABLED) return
         fun node(tag: String) = ui.onNodeWithTag(tag)
         fun has(tag: String) = ui.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
         fun list() = ui.onNode(hasScrollToIndexAction() and hasAnyAncestor(hasTestTag("routing-editor")))
         fun back() = InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
 
-        call("import", obj("text" to "vless://00000000-0000-4000-8000-000000000011@198.51.100.1:443?encryption=none#Tokyo"))
+        call("import", obj("text" to "vless://00000000-0000-4000-8000-000000000011@198.51.100.1:443?encryption=none&security=tls&sni=a.example#Tokyo"))
         val localId = snapshot().sources.single().string("id")
         call("renameSource", obj("id" to localId, "name" to "Alpha"))
         val chainedJson = obj(
@@ -3193,14 +3194,14 @@ class AndroidUIE2E {
                 obj("tag" to "proxy", "protocol" to "vless",
                     "settings" to obj("vnext" to JSONArray(listOf(obj("address" to "198.51.100.9", "port" to 443,
                         "users" to JSONArray(listOf(obj("id" to "00000000-0000-4000-8000-000000000019", "encryption" to "none"))))))),
-                    "streamSettings" to obj("sockopt" to obj("dialerProxy" to "hop"))),
+                    "streamSettings" to obj("security" to "tls", "sockopt" to obj("dialerProxy" to "hop"))),
                 obj("tag" to "hop", "protocol" to "socks",
                     "settings" to obj("servers" to JSONArray(listOf(obj("address" to "198.51.100.8", "port" to 1080))))),
             )),
         ).toString()
         call("import", obj("text" to chainedJson))
         HTTPFixture().use { feed ->
-            feed.body = "vless://00000000-0000-4000-8000-000000000012@203.0.113.5:8443?encryption=none#Tokyo"
+            feed.body = "vless://00000000-0000-4000-8000-000000000012@203.0.113.5:8443?encryption=none&security=tls&sni=b.example#Tokyo"
             call("approveSource", obj("token" to call("import", obj("text" to feed.url)).getJSONObject("warning").getString("token")))
         }
         val remoteId = snapshot().sources.single { it.string("id") != localId }.string("id")

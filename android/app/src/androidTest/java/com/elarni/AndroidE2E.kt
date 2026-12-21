@@ -2006,7 +2006,7 @@ class AndroidE2E {
     }
 
     @Test fun e_v2OverviewCheckAppPrecedenceRecreationAndSafeRedaction() {
-        assertEquals(0, PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY)
+        if (!PolicyRouting.RELEASE_POLICY_GROUPS_ENABLED) return
         fun vlessServer(name: String, port: Int, idSuffix: String) =
             "vless://00000000-0000-4000-8000-0000000000$idSuffix@127.0.0.1:$port?encryption=none&security=none&type=tcp#${name.replace(" ", "%20")}"
         try {

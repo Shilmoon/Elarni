@@ -114,6 +114,8 @@ class PolicyQualificationTest {
 
     @Test fun compiledReleaseCheckpointMatchesDerivedFlagsAndParsesFlagsStrictly() {
         val compiled = PolicyRouting.RELEASE_CHECKPOINT
+        assertEquals("A build that was not asked for more is legacy",
+            PolicyRouting.PolicyReleaseCheckpoint.fromBuildFlag(System.getenv("ELARNI_POLICY_RELEASE")), compiled)
         assertEquals(compiled.fixedTargetsEnabled, PolicyRouting.RELEASE_FIXED_TARGETS_ENABLED)
         assertEquals(compiled.policyGroupsEnabled, PolicyRouting.RELEASE_POLICY_GROUPS_ENABLED)
         assertEquals(compiled.groupImportCapability, PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY)

@@ -52,7 +52,7 @@ object PolicyRouting {
         }
     }
 
-    /** Immutable build-time release checkpoint selected via `-Pelarni.policyRelease=legacy|fixed|groups`. */
+    /** Immutable build-time release checkpoint selected via `ELARNI_POLICY_RELEASE=legacy|fixed|groups`. */
     val RELEASE_CHECKPOINT: PolicyReleaseCheckpoint =
         PolicyReleaseCheckpoint.fromBuildFlag(BuildConfig.POLICY_RELEASE_CHECKPOINT)
 
@@ -575,7 +575,8 @@ object PolicyRouting {
         }
         val payload = obj("text" to text, "policyGroupImportVersion" to policyGroupImportVersion)
         if (!sourceURL.isNullOrEmpty()) payload.put("sourceURL", sourceURL)
-        if (headers != null && headers.length() > 0) payload.put("headers", headers)
+        // Go reads the body's directives and notices as the provider's only when it gets headers, empty ones too.
+        if (headers != null) payload.put("headers", headers)
         if (allowBuiltinProbeSubstitution) payload.put("allowBuiltinProbeSubstitution", true)
         val result = try {
             invoke("importClientProfiles", payload)

@@ -391,7 +391,6 @@ class EngineTest {
     }
 
     @Test fun policyCompileContractEmitsRoutesV2ManifestDigestAndRefusesMissingManagedLists() {
-        assertEquals(0, PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY)
         val n1 = obj("id" to "n1", "name" to "N1", "format" to "xrayProfile", "configurationRevision" to "r1",
             "config" to obj("outbounds" to JSONArray(listOf(obj("tag" to "proxy", "protocol" to "socks")))))
         val n2 = obj("id" to "n2", "name" to "N2", "format" to "xrayProfile", "configurationRevision" to "r2",

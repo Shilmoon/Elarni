@@ -42,8 +42,10 @@ never override the compiled checkpoint. Any unknown build value fails closed to 
   Swift active compilation condition `-D ELARNI_POLICY_RELEASE_FIXED` (Checkpoint 1) or
   `-D ELARNI_POLICY_RELEASE_GROUPS` (Checkpoint 2); default builds without either flag compile as `.legacy`.
 - **Android (`android/app/build.gradle.kts`, `PolicyRouting.kt`):**
-  Gradle property `-Pelarni.policyRelease=legacy|fixed|groups` written to `BuildConfig.POLICY_RELEASE_CHECKPOINT`
-  (default `legacy`; unknown fails closed to `legacy`).
+  environment variable `ELARNI_POLICY_RELEASE=legacy|fixed|groups` of the Gradle build, written to
+  `BuildConfig.POLICY_RELEASE_CHECKPOINT` (default `legacy`; unknown fails closed to `legacy`).
+  `scripts/build-android-native` reads the same variable for the core. `scripts/check-android` sets it to
+  `groups` unless it is set.
 - **Go core (`Vendor/libXray/invoke.go`, `Vendor/libXray/xray/policy.go`):**
   `-ldflags "-X github.com/xtls/libxray.policyReleaseStage=legacy|fixed|groups"`
   (unset `""` keeps the default dev/test vector with `ClashGroupImport == 0`; any unknown non-empty

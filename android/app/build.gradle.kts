@@ -21,9 +21,8 @@ android {
         // gives scripts/build-android-native's core its recorder.
         buildConfigField("boolean", "ELARNI_RECORDING", (System.getenv("ELARNI_RECORDING") == "1").toString())
         // Build-time policy routing release checkpoint (Plan §5.1): legacy | fixed | groups (unknown fails closed to legacy).
-        val policyRelease = ((findProperty("elarni.policyRelease") as String?) ?: "legacy").let {
-            if (it == "fixed" || it == "groups") it else "legacy"
-        }
+        // The switch scripts/build-android-native gives the core, so the app and its core agree.
+        val policyRelease = System.getenv("ELARNI_POLICY_RELEASE").let { if (it == "fixed" || it == "groups") it else "legacy" }
         buildConfigField("String", "POLICY_RELEASE_CHECKPOINT", "\"$policyRelease\"")
     }
     buildTypes {
