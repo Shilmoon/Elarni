@@ -804,7 +804,8 @@ class Catalog(
         if (provider != null && previous?.optBoolean("edited") == true) { previous.put("original", profile); return id }
         val retained = JSONObject()
         profile.objects("ManagedSources").forEach { source ->
-            val old = previous?.mapObject("profile")?.objects("ManagedSources")?.firstOrNull { old -> listOf("id", "url", "destination", "matchMode").all { old.opt(it) == source.opt(it) } }
+            // A list with a new URL keeps its last download until the new one arrives.
+            val old = previous?.mapObject("profile")?.objects("ManagedSources")?.firstOrNull { old -> listOf("id", "destination", "matchMode").all { old.opt(it) == source.opt(it) } }
             val values = previous?.mapObject("lists")?.opt(source.string("id"))
             if (old != null && values != null) retained.put(source.string("id"), values)
         }

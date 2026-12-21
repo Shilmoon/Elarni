@@ -12,6 +12,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   The runner checks guest readiness, records stage timings and failure diagnostics, rejects duplicate devices and
   reports a failure if it cannot stop an emulator it started.
 
+### Fixed
+
+- Routing on Android: when a provider changes the address of a downloaded list, its rules keep working until the new list arrives. They were dropped at once.
+- Routing on Mac and iPhone: importing a routing profile again leaves it off if you had turned it off.
+
 ## 0.7.1 - 2026-12-16
 
 ### Changed
