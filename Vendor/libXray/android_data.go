@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/xtls/libxray/geo"
 	"github.com/xtls/libxray/share"
@@ -37,11 +38,17 @@ type androidFiles struct {
 	files      map[string][]byte
 }
 
-// heldFiles stays loaded while a probe that needs its directory runs or waits for its start.
+// heldFiles stays loaded while a probe that needs its directory runs or waits for its start, and for
+// heldFilesLinger after the last one.
 type heldFiles struct {
 	users  int
 	loaded *androidFiles
+	expiry *time.Timer
 }
+
+// Probes of servers that share an address or SNI start 500 ms apart (ProbeLanes.kt), and a server's
+// host mappings are asked for before its probe, so a batch may hold its files with gaps.
+var heldFilesLinger = 2 * time.Second
 
 var androidAssets struct {
 	sync.RWMutex
@@ -75,8 +82,9 @@ func useAndroidAssetsLocked(directory string) error {
 	if err != nil {
 		return err
 	}
-	if maps.EqualFunc(current.files, next.files, bytes.Equal) {
-		next.generation = current.generation
+	androidAssets.Lock()
+	if known := knownAndroidFiles(next.files); known != nil {
+		next.files, next.generation = known.files, known.generation
 	} else {
 		androidAssets.generation++
 		next.generation = androidAssets.generation
@@ -84,7 +92,22 @@ func useAndroidAssetsLocked(directory string) error {
 	if held != nil {
 		held.loaded = &next
 	}
+	androidAssets.Unlock()
 	installAndroidFiles(next)
+	return nil
+}
+
+// knownAndroidFiles returns the loaded content equal to files: two routes may have prepared the same
+// geofiles in a directory each. The caller holds the lock.
+func knownAndroidFiles(files map[string][]byte) *androidFiles {
+	if maps.EqualFunc(androidAssets.current.files, files, bytes.Equal) {
+		return &androidAssets.current
+	}
+	for _, held := range androidAssets.held {
+		if held.loaded != nil && maps.EqualFunc(held.loaded.files, files, bytes.Equal) {
+			return held.loaded
+		}
+	}
 	return nil
 }
 

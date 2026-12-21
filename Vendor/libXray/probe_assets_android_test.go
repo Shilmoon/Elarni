@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
@@ -30,6 +31,9 @@ func androidRevision(t *testing.T, prefix byte) string {
 // with a country's networks took longer than 5 s on a slow phone, and the last ones failed): the
 // batch reads its files once and its probes share what is built from them. Then nothing stays loaded.
 func TestAndroidProbeBatchReadsGeofilesOnce(t *testing.T) {
+	linger := heldFilesLinger
+	heldFilesLinger = 100 * time.Millisecond
+	t.Cleanup(func() { heldFilesLinger = linger })
 	directory := androidRevision(t, 198)
 	start := func() (uint64, error) {
 		restore, err := prepareProbeAssets(&directory)
@@ -56,8 +60,44 @@ func TestAndroidProbeBatchReadsGeofilesOnce(t *testing.T) {
 		t.Fatalf("the next probe of the batch read the files again: generation %d, not %d: %v", next, generation, err)
 	}
 	second()
+	// A probe that starts after the others ended: their servers share an address.
+	third := holdProbeAssets(&directory)
+	time.Sleep(2 * heldFilesLinger)
+	if next, err := start(); err != nil || next != generation {
+		t.Fatalf("a later probe of the batch read the files again: generation %d, not %d: %v", next, generation, err)
+	}
+	third()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		androidAssets.RLock()
+		held := len(androidAssets.held)
+		androidAssets.RUnlock()
+		if held == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the files stayed loaded after the batch")
+		}
+	}
 	if _, err := start(); err == nil {
-		t.Fatal("the files stayed loaded after the batch")
+		t.Fatal("a new batch did not read its files")
+	}
+}
+
+// Two routes with the same geofiles have a revision directory each; what a batch builds from one
+// serves the other.
+func TestAndroidProbeRoutesWithEqualGeofilesShareThem(t *testing.T) {
+	var generations []uint64
+	for _, directory := range []string{androidRevision(t, 198), androidRevision(t, 198), androidRevision(t, 203)} {
+		defer holdProbeAssets(&directory)()
+		restore, err := prepareProbeAssets(&directory)
+		if err != nil {
+			t.Fatal(err)
+		}
+		generations = append(generations, filesystem.AssetGeneration.Load())
+		restore()
+	}
+	if generations[0] != generations[1] || generations[1] == generations[2] {
+		t.Fatalf("generations %v, want the first two equal and the third its own", generations)
 	}
 }
 

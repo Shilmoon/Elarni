@@ -2,8 +2,10 @@
 
 package libXray
 
-// holdProbeAssets keeps directory's geofiles loaded, once some probe has read them, until release.
-// A batch of probes starts its cores one after another while every probe's timeout runs, so each
+import "time"
+
+// holdProbeAssets keeps directory's geofiles loaded, once some probe has read them, until shortly
+// after release. A batch of probes starts its cores one after another while every probe's timeout runs, so each
 // core must not read the files and build their matchers again. A probe holds them from before it
 // waits for its start until it ends.
 func holdProbeAssets(directory *string) (release func()) {
@@ -22,12 +24,22 @@ func holdProbeAssets(directory *string) (release func()) {
 		androidAssets.held[name] = held
 	}
 	held.users++
+	if held.expiry != nil {
+		held.expiry.Stop()
+	}
 	return func() {
 		androidAssets.Lock()
 		defer androidAssets.Unlock()
-		if held.users--; held.users == 0 {
-			delete(androidAssets.held, name)
+		if held.users--; held.users > 0 {
+			return
 		}
+		held.expiry = time.AfterFunc(heldFilesLinger, func() {
+			androidAssets.Lock()
+			defer androidAssets.Unlock()
+			if held.users == 0 && androidAssets.held[name] == held {
+				delete(androidAssets.held, name)
+			}
+		})
 	}
 }
 
