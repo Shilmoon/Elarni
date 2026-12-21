@@ -774,7 +774,7 @@ class PolicyEditingTest {
         assertEquals(5L, draftRevision)
 
         // Step 2: Toggle GlobalProxy -> auto-save sends expectedRevision=5, commits revision 6, returns revision 6.
-        val flippedText = obj("Name" to "Work", "GlobalProxy" to "false", "RouteOrder" to "block-proxy-direct").toString()
+        val flippedText = storedProfile("Name" to "Work", "GlobalProxy" to "false", "RouteOrder" to "block-proxy-direct").toString()
         val flipReply = applySave(obj("id" to "rp-1", "text" to flippedText, "expectedRevision" to draftRevision))
         assertTrue(flipReply.optBoolean("saved"))
         assertEquals(6L, flipReply.getLong("revision"))
