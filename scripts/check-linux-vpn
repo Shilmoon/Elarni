@@ -27,6 +27,8 @@ CLIENT4, PEER4 = '10.212.77.1', '10.212.77.2'
 CLIENT6, PEER6 = 'fd42:726f:7574::1', 'fd42:726f:7574::2'
 # Outside FakeDNS's 198.18.0.0/15, which the tunnel takes whatever its routes say.
 TARGET4, TARGET6 = '203.0.113.2', '2001:db8:77::2'
+# Two more that check-headless's routing profiles tell apart.
+SPARE4 = ('203.0.113.3', '203.0.113.4')
 USER_ID = '00000000-0000-4000-8000-000000000001'
 # A systemd-resolved stub's address. The tunnel takes a lookup sent to either stub, 127.0.0.53 or
 # 127.0.0.54, and leaves one to any other loopback address to the resolver the user runs on it.
@@ -162,7 +164,7 @@ def peer_main(core, protocol='vless'):
             self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
             super().server_bind()
     servers = []
-    for cls, address in ((http.server.ThreadingHTTPServer, TARGET4), (V6HTTP, TARGET6)):
+    for cls, address in (*((http.server.ThreadingHTTPServer, address) for address in (TARGET4, *SPARE4)), (V6HTTP, TARGET6)):
         server = cls((address, 18081), Handler)
         servers.append(server)
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -194,8 +196,9 @@ def peer_main(core, protocol='vless'):
         if family == socket.AF_INET6: server.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
         server.bind((address, 18082))
         threading.Thread(target=udp, args=(server,), daemon=True).start()
+    # The resolver of check-headless's routing profiles is at TARGET4.
     for family, address, port, profile in ((socket.AF_INET, PEER4, 53, False), (socket.AF_INET6, PEER6, 53, False),
-                                           (socket.AF_INET, PEER4, 15353, True)):
+                                           (socket.AF_INET, TARGET4, 53, False), (socket.AF_INET, PEER4, 15353, True)):
         server = socket.socket(family, socket.SOCK_DGRAM)
         if family == socket.AF_INET6: server.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
         server.bind((address, port))
@@ -441,7 +444,7 @@ def setup_isolation():
     run(*peer, 'ip', 'addr', 'add', PEER4+'/30', 'dev', 'rvserver')
     run(*peer, 'ip', '-6', 'addr', 'add', PEER6+'/64', 'dev', 'rvserver', 'nodad')
     run(*peer, 'ip', 'link', 'set', 'rvserver', 'up')
-    run(*peer, 'ip', 'addr', 'add', TARGET4+'/32', 'dev', 'lo')
+    for address in (TARGET4, *SPARE4): run(*peer, 'ip', 'addr', 'add', address+'/32', 'dev', 'lo')
     run(*peer, 'ip', '-6', 'addr', 'add', TARGET6+'/128', 'dev', 'lo', 'nodad')
     run('ip', 'route', 'add', '203.0.113.0/24', 'via', PEER4)
     run('ip', '-6', 'route', 'add', '2001:db8:77::/64', 'via', PEER6)

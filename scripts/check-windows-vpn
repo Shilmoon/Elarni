@@ -202,9 +202,10 @@ def wait_clean(adapter, dns=True):
     raise RuntimeError('Owned adapter remained after shutdown: ' + adapter)
 
 
-def wait_parked(adapter):
+def wait_parked(adapter, dns=True):
     # A stopped tunnel keeps its adapter for the helper's next connect: media-down,
     # with no routes, addresses or DNS beyond what Windows gives every interface.
+    # dns: whether a resolver outside the tunnel answers then; a guard kept for a restart blocks it.
     script = ("$a = @(Get-NetAdapter -IncludeHidden -ErrorAction Stop | Where-Object Name -eq '" + adapter + "'); "
         "$i = if ($a.Count -eq 1) { $a[0].ifIndex } else { -1 }; "
         "@{ count = $a.Count; up = @($a | Where-Object Status -eq 'Up').Count; index = $i; "
@@ -216,7 +217,7 @@ def wait_parked(adapter):
     for _ in range(30):
         state = json.loads(powershell(script))
         if state['count'] == 1 and not state['up'] and not state['routes'] and not state['addresses'] and not state['dns']:
-            dns_probe(True)
+            dns_probe(dns)
             return state['index']
         time.sleep(0.2)
     raise RuntimeError('Stopped adapter was not parked clean: ' + json.dumps(state))
@@ -680,7 +681,7 @@ try:
             assert_fallback(adapter, True)
             # ...which take what this PC forwards while a restart's stop holds the guard without a tunnel.
             request(broker, 'stopVPN', {'hold': True})
-            wait_parked(adapter)
+            wait_parked(adapter, dns=False)
             assert_fallback(adapter, False)
             try:
                 with physical_connection():
@@ -690,6 +691,7 @@ try:
             # A disconnect releases the guard and its fallback routes; the next connect puts both back.
             request(broker, 'stopVPN', {})
             assert not loopback_fallback(), 'A disconnect kept fallback routes: ' + str(sorted(loopback_fallback()))
+            dns_probe(True)
             with physical_connection():
                 pass
             restarted = request(broker, 'runVPN', {'configJSON': json.dumps(current), **options})

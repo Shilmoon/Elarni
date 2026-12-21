@@ -17,7 +17,10 @@ on:
     paths:
       - .github/workflows/vpn-acceptance.yml
       - Vendor/libXray/cmd/elarni-core/**
+      - Vendor/Xray-core/proxy/shadowquic/**
       - Vendor/Xray-core/proxy/tun/**
+      - Vendor/shadowquic/**
+      - native/elarni-shadowquic/**
       - scripts/check-headless
       - scripts/check-linux-elevation
       - scripts/check-linux-storage
