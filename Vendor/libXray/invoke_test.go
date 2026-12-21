@@ -2046,8 +2046,8 @@ func TestInvokeRunXrayFromJSONQualifiesFailoverBeforePolicyControllers(t *testin
 	}
 }
 
-// The reply holds the catalog in a JSON string of its own characters: escaped for HTML, a backup of 4 MiB
-// of ampersands would no longer open.
+// The reply and the import of a server hold its config in its own characters: escaped for HTML, one of 3 MiB
+// of ampersands would exceed the limits of both.
 func TestCatalogBackupOpensAfterItWasSealed(t *testing.T) {
 	invoke := func(method string, payload map[string]any) map[string]json.RawMessage {
 		var request bytes.Buffer
@@ -2066,7 +2066,10 @@ func TestCatalogBackupOpensAfterItWasSealed(t *testing.T) {
 		}
 		return response.Data
 	}
-	catalog := `{"version":2,"subscriptions":[],"pad":"` + strings.Repeat("&", 4<<20) + `"}`
+	catalog := `{"version":2,"subscriptions":[{"id":"s","name":"S","nodes":[{"id":"n","name":"N","format":"xrayProfile","config":` +
+		`{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"10.0.0.1","port":443,` +
+		`"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]},` +
+		`"streamSettings":{"network":"ws","wsSettings":{"path":"/` + strings.Repeat("&", 3<<20) + `"}}}]}}]}]}`
 	var text string
 	sealed := invoke("sealCatalogBackup", map[string]any{"catalog": json.RawMessage(catalog), "password": "synthetic backup password"})
 	if err := json.Unmarshal(sealed["text"], &text); err != nil {

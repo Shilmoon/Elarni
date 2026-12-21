@@ -163,11 +163,14 @@ func importedBackupNode(node *BackupNode, options ClientImportOptions) (config j
 	content, _ := node.Config["url"].(string)
 	switch node.Format {
 	case "xrayProfile":
-		encoded, err := json.Marshal(node.Config)
-		if err != nil {
+		// Escaped for HTML, a config within the import's limit could exceed it.
+		var encoded strings.Builder
+		encoder := json.NewEncoder(&encoded)
+		encoder.SetEscapeHTML(false)
+		if encoder.Encode(node.Config) != nil {
 			return nil, false
 		}
-		content = string(encoded)
+		content = encoded.String()
 	case "telegram":
 		if !strings.HasPrefix(content, "tg://proxy?") {
 			return nil, false

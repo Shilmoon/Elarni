@@ -2,11 +2,11 @@ package share
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 )
@@ -470,6 +470,15 @@ func TestCatalogBackupEnvelopeAuthenticatesItsVersion(t *testing.T) {
 				t.Fatalf("version %d with %s: got %v, want invalid_backup", version, name, err)
 			}
 		}
+		var written backupEnvelope
+		if err := json.Unmarshal([]byte(sealed), &written); err != nil {
+			t.Fatal(err)
+		}
+		// The same 16 bytes in other forms: as numbers, and with one of the four bits set that the last
+		// character does not use.
+		numbers := strings.ReplaceAll(fmt.Sprint(written.Salt), " ", ",")
+		salt := base64.StdEncoding.EncodeToString(written.Salt)
+		loose := salt[:21] + string(salt[21]+1) + "=="
 		for name, text := range map[string]string{
 			"an unknown key":        strings.Replace(sealed, `"version":`, `"extra":1,"version":`, 1),
 			"a boolean version":     strings.Replace(sealed, fmt.Sprintf(`"version":%d`, version), `"version":true`, 1),
@@ -477,9 +486,8 @@ func TestCatalogBackupEnvelopeAuthenticatesItsVersion(t *testing.T) {
 			"a brace after the end": sealed + "}",
 			"a repeated version":    strings.Replace(sealed, `"version":`, fmt.Sprintf(`"Version":%d,"version":`, version), 1),
 			"another case":          strings.Replace(sealed, `"format":`, `"Format":`, 1),
-			"a salt of numbers":     regexp.MustCompile(`"salt":"[^"]*"`).ReplaceAllString(sealed, `"salt":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]`),
-			// 16 bytes leave four unused bits in the last character.
-			"a loose salt": regexp.MustCompile(`("salt":"[^"]*)[AQgw]==`).ReplaceAllString(sealed, `${1}B==`),
+			"a salt of numbers":     strings.Replace(sealed, `"`+salt+`"`, numbers, 1),
+			"a loose salt":          strings.Replace(sealed, salt, loose, 1),
 		} {
 			if text == sealed {
 				t.Fatalf("version %d with %s: the backup is unchanged", version, name)
