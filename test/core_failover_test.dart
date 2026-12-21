@@ -1409,7 +1409,6 @@ void main() {
 
     test('live selectPolicyMember switches without restart and F3 recovers member B on stable network', () async {
       final ports = await allocPorts();
-      ServerSocket? listener;
       var memberBResolved = false;
       final events = <String>[];
       final liveCores = <_RuntimeFakeCore>[];
@@ -1461,7 +1460,7 @@ void main() {
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
               case 'runXrayFromJson':
                 coreStarts++;
-                listener ??= await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
+                await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-$coreStarts');
                 return {
                   'session': proc.sessionId,
@@ -1481,10 +1480,7 @@ void main() {
           return proc;
         },
       );
-      addTearDown(() async {
-        await proxy.dispose();
-        await listener?.close();
-      });
+      addTearDown(proxy.dispose);
 
       await proxy.request('connect');
       expect(coreStarts, 1);
@@ -1525,7 +1521,6 @@ void main() {
 
     test('F3 stale DNS completion is discarded after path move and membership removal and never resurrects removed member', () async {
       final ports = await allocPorts();
-      ServerSocket? listener;
       final pathMoveDnsStarted = Completer<void>();
       final releasePathMoveDns = Completer<List<InternetAddress>>();
       final removeDnsStarted = Completer<void>();
@@ -1586,9 +1581,7 @@ void main() {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
               case 'runXrayFromJson':
-                await listener?.close();
-                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
-                unawaited(proc.exitCode.then((_) => listener?.close()));
+                await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-stale-${proc.hashCode}');
                 runningCore = proc;
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
@@ -1614,7 +1607,6 @@ void main() {
           releaseRemoveDns.complete([InternetAddress('192.0.2.99')]);
         }
         await proxy.dispose();
-        await listener?.close();
       });
 
       await proxy.request('connect');
@@ -1713,7 +1705,6 @@ void main() {
 
     test('external probe pacing shares SNI/host key caps via reserveProbeStart/releaseProbeStart and survives helper crash', () async {
       final ports = await allocPorts();
-      ServerSocket? listener;
       var activePermits = 0;
       var maxConcurrentPermits = 0;
       var permitSeq = 0;
@@ -1761,7 +1752,7 @@ void main() {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
               case 'runXrayFromJson':
-                listener ??= await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
+                await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-pace');
                 liveCore = proc;
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
@@ -1808,7 +1799,6 @@ void main() {
         if (!pingGate1.isCompleted) pingGate1.complete();
         if (!pingGate2.isCompleted) pingGate2.complete();
         await proxy.dispose();
-        await listener?.close();
       });
 
       await proxy.request('connect');
@@ -1862,7 +1852,6 @@ void main() {
     // when originally-selected member A later recovers DNS on a stable network.
     test('F3 restart recovery preserves saved live manual selection B when member A DNS recovers', () async {
       final ports = await allocPorts();
-      ServerSocket? listener;
       var memberAResolved = false;
       var coreStarts = 0;
       final startPayloads = <CatalogMap>[];
@@ -1918,9 +1907,7 @@ void main() {
               case 'runXrayFromJson':
                 coreStarts++;
                 startPayloads.add(copyCatalog(payload));
-                await listener?.close();
-                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
-                unawaited(proc.exitCode.then((_) => listener?.close()));
+                await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f1-$coreStarts');
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'readPolicyGroups':
@@ -1937,10 +1924,7 @@ void main() {
           return proc;
         },
       );
-      addTearDown(() async {
-        await proxy.dispose();
-        await listener?.close();
-      });
+      addTearDown(proxy.dispose);
 
       await proxy.request('connect');
       expect(coreStarts, 1);
@@ -1978,7 +1962,6 @@ void main() {
     // core keeps routing through unauthorized B.
     test('failed catalog persistence after live switch from blocked A to B prevents silent divergence and preserves journal on persistent failure', () async {
       final ports = await allocPorts();
-      ServerSocket? listener;
       var coreStarts = 0;
       var failCommitWrites = 0;
 
@@ -2032,9 +2015,7 @@ void main() {
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
               case 'runXrayFromJson':
                 coreStarts++;
-                await listener?.close();
-                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
-                unawaited(proc.exitCode.then((_) => listener?.close()));
+                await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f2-$coreStarts');
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'readPolicyGroups':
@@ -2048,10 +2029,7 @@ void main() {
           return proc;
         },
       );
-      addTearDown(() async {
-        await proxy.dispose();
-        await listener?.close();
-      });
+      addTearDown(proxy.dispose);
 
       await proxy.request('connect');
       expect(coreStarts, 1);
@@ -2116,14 +2094,8 @@ void main() {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
               case 'runXrayFromJson':
-                await listener?.close();
-                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
-                unawaited(
-                  proc.exitCode.then((_) {
-                    liveCore2Exited = true;
-                    listener?.close();
-                  }),
-                );
+                await proc.listen(ports.socks);
+                unawaited(proc.exitCode.then((_) => liveCore2Exited = true));
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f2-persist');
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'readPolicyGroups':
@@ -2139,7 +2111,6 @@ void main() {
       );
       addTearDown(proxy2.dispose);
       await proxy.dispose();
-      await listener?.close();
       await proxy2.request('connect');
       await expectLater(
         proxy2.request('selectPolicyMember', {'id': 'g1', 'memberId': 'mB'}),
@@ -2157,7 +2128,6 @@ void main() {
     // replay and live readPolicyGroups without misassociating late replies.
     test('delayed or lost selectPolicyMember ack reconciles via requestId replay and snapshot without reply misassociation', () async {
       final ports = await allocPorts();
-      ServerSocket? listener;
       final seenRequestIds = <String>[];
       var selectCalls = 0;
       var dropDedupOnSecondSwitch = false;
@@ -2203,9 +2173,7 @@ void main() {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
               case 'runXrayFromJson':
-                await listener?.close();
-                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
-                unawaited(proc.exitCode.then((_) => listener?.close()));
+                await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f3');
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'readPolicyGroups':
@@ -2236,10 +2204,7 @@ void main() {
           return proc;
         },
       );
-      addTearDown(() async {
-        await proxy.dispose();
-        await listener?.close();
-      });
+      addTearDown(proxy.dispose);
 
       await proxy.request('connect');
       // Switch 1: attempt 1 times out while core applies B; attempt 2 replays same requestId.
@@ -2265,7 +2230,6 @@ void main() {
     // controller specs into replacement startup.
     test('F3 restart recovery preserves automatic policyFallback and policyLatency controller specs', () async {
       final ports = await allocPorts();
-      ServerSocket? listener;
       var memberBResolved = false;
       var coreStarts = 0;
       final startPayloads = <CatalogMap>[];
@@ -2323,9 +2287,7 @@ void main() {
               case 'runXrayFromJson':
                 coreStarts++;
                 startPayloads.add(copyCatalog(payload));
-                await listener?.close();
-                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
-                unawaited(proc.exitCode.then((_) => listener?.close()));
+                await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f4-$coreStarts');
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'readPolicyGroups':
@@ -2348,10 +2310,7 @@ void main() {
           return proc;
         },
       );
-      addTearDown(() async {
-        await proxy.dispose();
-        await listener?.close();
-      });
+      addTearDown(proxy.dispose);
 
       await proxy.request('connect');
       expect(coreStarts, 1);
@@ -2376,7 +2335,6 @@ void main() {
     // in-flight DNS lookup and rearms F3 repair on the retained session.
     test('sleep/wake with disconnectOnSleep disabled invalidates pre-sleep F3 lookup and recovers member B after wake', () async {
       final ports = await allocPorts();
-      ServerSocket? listener;
       final preSleepDnsStarted = Completer<void>();
       final releasePreSleepDns = Completer<List<InternetAddress>>();
       var lookupCount = 0;
@@ -2434,9 +2392,7 @@ void main() {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
               case 'runXrayFromJson':
-                await listener?.close();
-                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
-                unawaited(proc.exitCode.then((_) => listener?.close()));
+                await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f5');
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'readPolicyGroups':
@@ -2456,7 +2412,6 @@ void main() {
           releasePreSleepDns.complete([InternetAddress('192.0.2.1')]);
         }
         await proxy.dispose();
-        await listener?.close();
       });
 
       await proxy.request('connect');
@@ -2490,7 +2445,6 @@ void main() {
     // IPv4-only primary preference during startup or F3 repair.
     test('fixed policy target with hash-based tag preserves IPv6 preference under IPv4-only primary during startup and F3 repair', () async {
       final ports = await allocPorts();
-      ServerSocket? listener;
       var fixedResolved = false;
       String? startedConfig;
       String? reloadedConfig;
@@ -2543,9 +2497,7 @@ void main() {
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
               case 'runXrayFromJson':
                 startedConfig = payload['configJSON']! as String;
-                await listener?.close();
-                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
-                unawaited(proc.exitCode.then((_) => listener?.close()));
+                await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f6');
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'readPolicyGroups':
@@ -2560,10 +2512,7 @@ void main() {
           return proc;
         },
       );
-      addTearDown(() async {
-        await proxy.dispose();
-        await listener?.close();
-      });
+      addTearDown(proxy.dispose);
 
       // Part A: Startup with IPv6-only fixed target already resolvable under IPv4-only primary.
       fixedResolved = true;
@@ -2598,7 +2547,6 @@ void main() {
     // launching any ping when reserveProbeStart refuses or omits permitId.
     test('external probes issue zero ping commands when connected session scheduler refuses or omits permitId', () async {
       final ports = await allocPorts();
-      ServerSocket? listener;
       var pingIssued = 0;
       var reserveMode = 'closed';
 
@@ -2640,9 +2588,7 @@ void main() {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
               case 'runXrayFromJson':
-                await listener?.close();
-                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
-                unawaited(proc.exitCode.then((_) => listener?.close()));
+                await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f7');
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'reserveProbeStart':
@@ -2663,10 +2609,7 @@ void main() {
           return proc;
         },
       );
-      addTearDown(() async {
-        await proxy.dispose();
-        await listener?.close();
-      });
+      addTearDown(proxy.dispose);
 
       await proxy.request('connect');
       for (final modeAndCode in const [
@@ -2694,7 +2637,6 @@ void main() {
     // in both liveness monitoring and optimization candidate scoring.
     test('scheduler cancellation and queue timeout do not trigger liveness failure or candidate cooldown', () async {
       final ports = await allocPorts();
-      ServerSocket? listener;
       var livenessReserveCount = 0;
       var candidateReserveCount = 0;
       var pingCount = 0;
@@ -2743,9 +2685,7 @@ void main() {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
               case 'runXrayFromJson':
-                await listener?.close();
-                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
-                unawaited(proc.exitCode.then((_) => listener?.close()));
+                await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f8');
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'reserveProbeStart':
@@ -2775,10 +2715,7 @@ void main() {
           return proc;
         },
       );
-      addTearDown(() async {
-        await proxy.dispose();
-        await listener?.close();
-      });
+      addTearDown(proxy.dispose);
 
       await proxy.request('connect');
       // Let several liveness ticks hit probe_cancelled: must stay connected with zero noTraffic/ping.
@@ -2825,7 +2762,6 @@ void main() {
     // already in-flight must invalidate the stale F3 attempt and keep B active.
     test('R2 #1: concurrent live manual selection during in-flight F3 preparation never reverts to A', () async {
       final ports = await allocPorts();
-      ServerSocket? listener;
       var memAResolved = false;
       var now = DateTime.utc(2026, 12, 17, 0, 0, 0);
       var prepareCount = 0;
@@ -2897,9 +2833,7 @@ void main() {
               case 'validateConfig':
                 return {'valid': true};
               case 'runXrayFromJson':
-                await listener?.close();
-                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
-                unawaited(proc.exitCode.then((_) => listener?.close()));
+                await proc.listen(ports.socks);
                 final manifest = copyCatalog(catalogMap(payload['policyManifest']));
                 startManifests.add(manifest);
                 proc.installPolicy(manifest, sessionId: 'sess-r2-f1-${startManifests.length}');
@@ -2920,7 +2854,6 @@ void main() {
       addTearDown(() async {
         if (!releaseStalePrepare.isCompleted) releaseStalePrepare.complete();
         await proxy.dispose();
-        await listener?.close();
       });
 
       await proxy.request('connect');
@@ -2965,7 +2898,6 @@ void main() {
       // sleep invalidates generation -> compensation restores A on surviving core.
       for (final blockedA in [false, true]) {
         final ports = await allocPorts();
-        ServerSocket? listener;
         var selectCalls = 0;
         final replayEntered = Completer<void>();
         final releaseReplay = Completer<void>();
@@ -3015,9 +2947,7 @@ void main() {
                 case 'policyCapabilities':
                   return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
                 case 'runXrayFromJson':
-                  await listener?.close();
-                  listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
-                  unawaited(proc.exitCode.then((_) => listener?.close()));
+                  await proc.listen(ports.socks);
                   proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-r2-f3-$blockedA');
                   liveCore = proc;
                   return {'session': proc.sessionId, 'policy': proc.snapshot()};
@@ -3047,7 +2977,6 @@ void main() {
         addTearDown(() async {
           if (!releaseReplay.isCompleted) releaseReplay.complete();
           await proxy.dispose();
-          await listener?.close();
         });
 
         await proxy.request('connect');
@@ -3087,7 +3016,6 @@ void main() {
     // inconclusive across liveness, health, and candidate scoring.
     test('R2 #8: mixed liveness cancellation and wrapped diagnostics probe_busy stay inconclusive', () async {
       final ports = await allocPorts();
-      ServerSocket? listener;
       var livenessCalls = 0;
       var pingCalls = 0;
       var now = DateTime.utc(2026, 12, 17, 0, 0, 0);
@@ -3136,9 +3064,7 @@ void main() {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
               case 'runXrayFromJson':
-                await listener?.close();
-                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
-                unawaited(proc.exitCode.then((_) => listener?.close()));
+                await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-r2-f8');
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'reserveProbeStart':
@@ -3171,10 +3097,7 @@ void main() {
           return proc;
         },
       );
-      addTearDown(() async {
-        await proxy.dispose();
-        await listener?.close();
-      });
+      addTearDown(proxy.dispose);
 
       await proxy.request('connect');
       // Wait for round 1 (target 1 ping_failed + target 2 probe_cancelled) AND
@@ -3212,7 +3135,6 @@ void main() {
     // candidateFailures or apply a 60s cooldown.
     test('R2 #8 verify: recovery candidate hitting wrapped diagnostics probe_busy is not penalized', () async {
       final ports = await allocPorts();
-      ServerSocket? listener;
       var activeStartCount = 0;
       var replacementPingCount = 0;
       var replacementProbeBusySeen = false;
@@ -3263,9 +3185,7 @@ void main() {
                 return {'valid': true};
               case 'runXrayFromJson':
                 activeStartCount++;
-                await listener?.close();
-                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
-                unawaited(proc.exitCode.then((_) => listener?.close()));
+                await proc.listen(ports.socks);
                 if (payload['policyManifest'] is Map) {
                   proc.installPolicy(
                     catalogMap(payload['policyManifest']),
@@ -3312,10 +3232,7 @@ void main() {
           return proc;
         },
       );
-      addTearDown(() async {
-        await proxy.dispose();
-        await listener?.close();
-      });
+      addTearDown(proxy.dispose);
 
       await proxy.request('connect');
       await proxy.request('configureAutomation', {
@@ -3359,7 +3276,6 @@ void main() {
     // guards on both catalog expectedRevision and live expectedLiveRevision/gen.
     test('PR 34B R1 #1: consecutive live selectPolicyMember A -> B -> A succeeds without reconnecting and enforces both revision guards', () async {
       final ports = await allocPorts();
-      ServerSocket? listener;
       var coreStarts = 0;
       _RuntimeFakeCore? liveCore;
 
@@ -3405,9 +3321,7 @@ void main() {
                 return {'valid': true};
               case 'runXrayFromJson':
                 coreStarts++;
-                await listener?.close();
-                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
-                unawaited(proc.exitCode.then((_) => listener?.close()));
+                await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-r1-f1');
                 liveCore = proc;
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
@@ -3422,10 +3336,7 @@ void main() {
           return proc;
         },
       );
-      addTearDown(() async {
-        await proxy.dispose();
-        await listener?.close();
-      });
+      addTearDown(proxy.dispose);
 
       await proxy.request('connect');
       expect(coreStarts, 1);
@@ -3567,7 +3478,6 @@ void main() {
     // (cached gen 3 vs fresh native gen 4 => 1 fresh read, 0 check dispatches).
     test('PR 34B R1 #4: checkPolicyGroup reads fresh native generation and fails closed on stale cache', () async {
       final ports = await allocPorts();
-      ServerSocket? listener;
       _RuntimeFakeCore? liveCore;
       var readPolicyGroupsCalls = 0;
       var checkPolicyGroupCalls = 0;
@@ -3615,9 +3525,7 @@ void main() {
               case 'validateConfig':
                 return {'valid': true};
               case 'runXrayFromJson':
-                await listener?.close();
-                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
-                unawaited(proc.exitCode.then((_) => listener?.close()));
+                await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-r1-f4');
                 proc.groupGen = 3;
                 liveCore = proc;
@@ -3638,10 +3546,7 @@ void main() {
           return proc;
         },
       );
-      addTearDown(() async {
-        await proxy.dispose();
-        await listener?.close();
-      });
+      addTearDown(proxy.dispose);
 
       await proxy.request('connect');
       final cachedSnap = await proxy.request('readPolicyGroups');
@@ -3700,7 +3605,6 @@ void main() {
     // (NOT catalog order and NOT nonexistent `server` field) for [unused, used] catalogs.
     test('PR 34B R1 #3: DesktopProxy resolves historical connection labels from real manifest slots for [unused, used] catalog', () async {
       final ports = await allocPorts();
-      ServerSocket? listener;
       _RuntimeFakeCore? liveCore;
 
       final cat = buildPolicyCatalog(
@@ -3784,9 +3688,7 @@ void main() {
               case 'validateConfig':
                 return {'valid': true};
               case 'runXrayFromJson':
-                await listener?.close();
-                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
-                unawaited(proc.exitCode.then((_) => listener?.close()));
+                await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-r1-f3');
                 liveCore = proc;
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
@@ -3799,10 +3701,7 @@ void main() {
           return proc;
         },
       );
-      addTearDown(() async {
-        await proxy.dispose();
-        await listener?.close();
-      });
+      addTearDown(proxy.dispose);
 
       await proxy.request('connect');
       final installedRev = liveCore!.revision;
@@ -4157,7 +4056,6 @@ void main() {
       final controlOrder = <String>[];
       Completer<void>? readGate;
       _RuntimeFakeCore? liveCore;
-      ServerSocket? listener;
 
       const reserveTargets = <CatalogMap>[
         {
@@ -4221,9 +4119,7 @@ void main() {
               case 'validateConfig':
                 return {'valid': true};
               case 'runVPN':
-                await listener?.close();
-                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
-                unawaited(proc.exitCode.then((_) => listener?.close()));
+                await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-tun-restore');
                 liveCore = proc;
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
@@ -4237,8 +4133,7 @@ void main() {
                 reloads.add(copyCatalog(payload));
                 return proc.snapshot();
               case 'stopVPN':
-                await listener?.close();
-                listener = null;
+                await proc.freePort();
                 return {};
               default:
                 return {};
@@ -4247,10 +4142,7 @@ void main() {
           return proc;
         },
       );
-      addTearDown(() async {
-        await proxy.dispose();
-        await listener?.close();
-      });
+      addTearDown(proxy.dispose);
 
       await proxy.request('connect');
       expect(liveCore, isNotNull);
@@ -4341,7 +4233,6 @@ void main() {
       var primaryResolvable = false;
       final restores = <CatalogMap>[];
       _RuntimeFakeCore? liveCore;
-      ServerSocket? listener;
 
       const reserveTargets = <CatalogMap>[
         {
@@ -4390,9 +4281,7 @@ void main() {
               case 'validateConfig':
                 return {'valid': true};
               case 'runXrayFromJson':
-                await listener?.close();
-                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
-                unawaited(proc.exitCode.then((_) => listener?.close()));
+                await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-proxy-restore');
                 liveCore = proc;
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
@@ -4406,10 +4295,7 @@ void main() {
           return proc;
         },
       );
-      addTearDown(() async {
-        await proxy.dispose();
-        await listener?.close();
-      });
+      addTearDown(proxy.dispose);
 
       await proxy.request('connect');
       final beforeRestore = proxy.runningCoreSnapshot!;
@@ -4457,7 +4343,6 @@ void main() {
       var primaryResolvable = false;
       final reloads = <CatalogMap>[];
       _RuntimeFakeCore? liveCore;
-      ServerSocket? listener;
 
       const reserveTargets = <CatalogMap>[
         {
@@ -4512,9 +4397,7 @@ void main() {
               case 'validateConfig':
                 return {'valid': true};
               case 'runVPN':
-                await listener?.close();
-                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
-                unawaited(proc.exitCode.then((_) => listener?.close()));
+                await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-reload-sync');
                 liveCore = proc;
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
@@ -4528,8 +4411,7 @@ void main() {
                 }
                 return proc.snapshot();
               case 'stopVPN':
-                await listener?.close();
-                listener = null;
+                await proc.freePort();
                 return {};
               default:
                 return {};
@@ -4538,10 +4420,7 @@ void main() {
           return proc;
         },
       );
-      addTearDown(() async {
-        await proxy.dispose();
-        await listener?.close();
-      });
+      addTearDown(proxy.dispose);
 
       await proxy.request('connect');
       // Live policy edit triggers _reloadTunnel and advances manifest revision.
@@ -4722,7 +4601,6 @@ void main() {
         httpPort: portsAlone.http,
         tun: true,
       );
-      ServerSocket? listenerAlone;
       var aloneRev = 1;
       CatalogMap aloneStored = {
         'version': 1,
@@ -4778,13 +4656,11 @@ void main() {
                 }
                 return {'addresses': ['127.0.0.1']};
               case 'runVPN':
-                listenerAlone = await ServerSocket.bind(InternetAddress.loopbackIPv4, portsAlone.socks);
-                unawaited(proc.exitCode.then((_) => listenerAlone?.close()));
+                await proc.listen(portsAlone.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-no-arm');
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'stopVPN':
-                await listenerAlone?.close();
-                listenerAlone = null;
+                await proc.freePort();
                 return {};
               default:
                 return {};
@@ -4793,10 +4669,7 @@ void main() {
           return proc;
         },
       );
-      addTearDown(() async {
-        await proxyAlone.dispose();
-        await listenerAlone?.close();
-      });
+      addTearDown(proxyAlone.dispose);
       await proxyAlone.request('connect');
       expect(reserveOnly.preparePayloads, hasLength(1));
       await Future<void>.delayed(const Duration(milliseconds: 90));
@@ -4816,7 +4689,6 @@ void main() {
       var memberBResolvable = false;
       final runPayloads = <CatalogMap>[];
       final reloadPayloads = <CatalogMap>[];
-      ServerSocket? listener;
 
       final proxy = DesktopProxy(
         corePath: '/fake/core',
@@ -4872,9 +4744,7 @@ void main() {
                 return {'valid': true};
               case 'runVPN':
                 runPayloads.add(copyCatalog(payload));
-                await listener?.close();
-                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
-                unawaited(proc.exitCode.then((_) => listener?.close()));
+                await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f3-${runPayloads.length}');
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
               case 'reloadVPN':
@@ -4882,8 +4752,7 @@ void main() {
                 // Force restart fallback to pin BOTH reload payload AND restart runVPN payload.
                 throw PlatformException(code: 'vpn_reload_restart');
               case 'stopVPN':
-                await listener?.close();
-                listener = null;
+                await proc.freePort();
                 return {};
               default:
                 return {};
@@ -4892,10 +4761,7 @@ void main() {
           return proc;
         },
       );
-      addTearDown(() async {
-        await proxy.dispose();
-        await listener?.close();
-      });
+      addTearDown(proxy.dispose);
 
       await proxy.request('connect');
       expect(runPayloads, hasLength(1));
@@ -5131,7 +4997,6 @@ void main() {
       };
       var storedRev = 1;
       _RuntimeFakeCore? liveCore;
-      ServerSocket? listener;
 
       final proxy = DesktopProxy(
         corePath: '/fake/core',
@@ -5163,9 +5028,7 @@ void main() {
               case 'validateConfig':
                 return {'valid': true};
               case 'runXrayFromJson':
-                await listener?.close();
-                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
-                unawaited(proc.exitCode.then((_) => listener?.close()));
+                await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-alias');
                 liveCore = proc;
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
@@ -5180,10 +5043,7 @@ void main() {
           return proc;
         },
       );
-      addTearDown(() async {
-        await proxy.dispose();
-        await listener?.close();
-      });
+      addTearDown(proxy.dispose);
 
       await proxy.request('connect');
       // Idempotent selection of already-selected 'mA' using 'groupId' alias + matching expectedGroupGeneration.
@@ -5225,6 +5085,8 @@ final class _RuntimeFakeCore implements Process {
   final Set<String> keepAliveOn;
   final _output = StreamController<List<int>>();
   final _exit = Completer<int>();
+  ServerSocket? _listener;
+  bool _ended = false;
   bool _keepAlive = false;
 
   String sessionId = '';
@@ -5348,12 +5210,22 @@ final class _RuntimeFakeCore implements Process {
     }
   }
 
-  void crash() {
-    if (!_exit.isCompleted) {
-      _exit.complete(1);
-      unawaited(_output.close());
-    }
+  Future<void> listen(int port) async {
+    _listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, port);
   }
+
+  Future<void> freePort() async => _listener?.close();
+
+  /// As a process does, frees its port before its exit is known.
+  Future<void> _end(int code) async {
+    if (_ended) return;
+    _ended = true;
+    unawaited(_output.close());
+    await freePort();
+    _exit.complete(code);
+  }
+
+  void crash() => unawaited(_end(1));
 
   @override
   late final IOSink stdin = _RuntimeCoreSink(
@@ -5397,10 +5269,7 @@ final class _RuntimeFakeCore implements Process {
   int get pid => 99;
   @override
   bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
-    if (!_exit.isCompleted) {
-      _exit.complete(0);
-      unawaited(_output.close());
-    }
+    unawaited(_end(0));
     return true;
   }
 }
