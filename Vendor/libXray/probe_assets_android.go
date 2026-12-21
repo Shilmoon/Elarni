@@ -26,6 +26,7 @@ func holdProbeAssets(directory *string) (release func()) {
 	held.users++
 	if held.expiry != nil {
 		held.expiry.Stop()
+		held.expiry = nil
 	}
 	return func() {
 		androidAssets.Lock()
@@ -33,13 +34,16 @@ func holdProbeAssets(directory *string) (release func()) {
 		if held.users--; held.users > 0 {
 			return
 		}
-		held.expiry = time.AfterFunc(heldFilesLinger, func() {
+		var expiry *time.Timer
+		expiry = time.AfterFunc(heldFilesLinger, func() {
 			androidAssets.Lock()
 			defer androidAssets.Unlock()
-			if held.users == 0 && androidAssets.held[name] == held {
+			// Stop does not wait for a call that already began: a later hold has cleared or replaced expiry.
+			if held.expiry == expiry {
 				delete(androidAssets.held, name)
 			}
 		})
+		held.expiry = expiry
 	}
 }
 

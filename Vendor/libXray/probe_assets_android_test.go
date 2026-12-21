@@ -32,7 +32,10 @@ func androidRevision(t *testing.T, prefix byte) string {
 // batch reads its files once and its probes share what is built from them. Then nothing stays loaded.
 func TestAndroidProbeBatchReadsGeofilesOnce(t *testing.T) {
 	linger := heldFilesLinger
-	heldFilesLinger = 100 * time.Millisecond
+	if linger <= 5*time.Second {
+		t.Fatalf("the files stay for %v, less than a server's name may take between its mappings and its ping", linger)
+	}
+	heldFilesLinger = 200 * time.Millisecond
 	t.Cleanup(func() { heldFilesLinger = linger })
 	directory := androidRevision(t, 198)
 	start := func() (uint64, error) {
@@ -60,7 +63,8 @@ func TestAndroidProbeBatchReadsGeofilesOnce(t *testing.T) {
 		t.Fatalf("the next probe of the batch read the files again: generation %d, not %d: %v", next, generation, err)
 	}
 	second()
-	// A probe that starts after the others ended: their servers share an address.
+	// A probe that starts a while after the others ended: their servers share an address, or its name was looked up.
+	time.Sleep(heldFilesLinger / 4)
 	third := holdProbeAssets(&directory)
 	time.Sleep(2 * heldFilesLinger)
 	if next, err := start(); err != nil || next != generation {
@@ -69,9 +73,9 @@ func TestAndroidProbeBatchReadsGeofilesOnce(t *testing.T) {
 	third()
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 		androidAssets.RLock()
-		held := len(androidAssets.held)
+		_, held := androidAssets.held[directory]
 		androidAssets.RUnlock()
-		if held == 0 {
+		if !held {
 			break
 		}
 		if time.Now().After(deadline) {

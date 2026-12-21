@@ -46,9 +46,10 @@ type heldFiles struct {
 	expiry *time.Timer
 }
 
-// Probes of servers that share an address or SNI start 500 ms apart (ProbeLanes.kt), and a server's
-// host mappings are asked for before its probe, so a batch may hold its files with gaps.
-var heldFilesLinger = 2 * time.Second
+// Probes of servers that share an address or SNI start 500 ms apart (ProbeLanes.kt), and between a server's
+// host mappings and its ping its names are looked up, for up to 5 s (Lookups.await in Engine.kt): a batch may
+// hold its files with such gaps.
+var heldFilesLinger = 6 * time.Second
 
 var androidAssets struct {
 	sync.RWMutex
