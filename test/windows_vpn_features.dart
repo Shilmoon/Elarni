@@ -643,21 +643,7 @@ void main() {
           'hosts': {'node.backup.test': address},
         },
         'outbounds': [
-          {
-            'tag': 'proxy',
-            'protocol': 'vless',
-            'settings': {
-              'vnext': [
-                {
-                  'address': 'node.backup.test',
-                  'port': port,
-                  'users': [
-                    {'id': fixture.userID, 'encryption': 'none'},
-                  ],
-                },
-              ],
-            },
-          },
+          fixture.vlessOutbound('node.backup.test', port, tag: 'proxy'),
         ],
       });
       final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);

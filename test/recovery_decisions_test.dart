@@ -4,36 +4,29 @@ import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-import 'support/recovery_domain.dart';
+import 'support/live_domain.dart';
 
 void main() {
-  final fixture = RecoveryDecisionsFixture.shared;
+  final cases = fixtureCases('recovery_decisions.json');
 
   test('all golden fixture cases replay cleanly through DesktopAutomation and connection_recovery', () {
-    expect(fixture.cases.length, greaterThanOrEqualTo(60));
+    expect(cases.length, greaterThanOrEqualTo(60));
     final opCounts = <String, int>{};
 
-    for (final entry in fixture.cases) {
+    for (final entry in cases) {
       expect(entry.operation, 'recoveryDecision', reason: entry.name);
       final op = entry.payload['op']! as String;
       opCounts[op] = (opCounts[op] ?? 0) + 1;
 
-      // 1. Exact replay through recoveryDecision helper (validates schemaVersion == 1).
-      final direct = recoveryDecision(entry.payload, domain: fixture.call);
+      // 1. The helper's reply (validates schemaVersion == 1).
+      final direct = recoveryDecision(entry.payload, domain: replaying(entry));
       expect(direct, entry.response, reason: entry.name);
 
-      // 2. Test stand-in parity: recoveryTestDomain must match Rust golden response 100%.
-      expect(
-        recoveryTestDomain('recoveryDecision', entry.payload),
-        entry.response,
-        reason: 'stand-in drift on ${entry.name}',
-      );
-
-      // 3. Replay through DesktopAutomation / connection_recovery public APIs when applicable.
+      // 2. Replay through DesktopAutomation / connection_recovery public APIs when applicable.
       switch (op) {
         case 'round':
           if (entry.payload['invalid'] == null) {
-            final policy = DesktopAutomation({}, domain: fixture.call)
+            final policy = DesktopAutomation({}, domain: replaying(entry))
               ..rotation = (entry.payload['rotation']! as num).toInt();
             for (final e in (entry.payload['cooldown']! as Map).entries) {
               policy.cooldown[e.key as String] = (e.value! as num).toDouble();
@@ -50,7 +43,7 @@ void main() {
             expect(policy.rotation, entry.response['nextRotation'], reason: entry.name);
           }
         case 'observe':
-          final policy = DesktopAutomation({}, domain: fixture.call)
+          final policy = DesktopAutomation({}, domain: replaying(entry))
             ..whitelist = entry.payload['whitelist']! as bool;
           // Seed foreignFailures via observe calls only when empty; otherwise verify via domain wrapper.
           if ((entry.payload['foreignFailures']! as List).isEmpty) {
@@ -62,7 +55,7 @@ void main() {
             expect(policy.whitelist, entry.response['whitelist'], reason: entry.name);
           }
         case 'recoveryOrder':
-          final policy = DesktopAutomation({}, domain: fixture.call)
+          final policy = DesktopAutomation({}, domain: replaying(entry))
             ..whitelist = entry.payload['whitelist']! as bool;
           final ordered = policy.recoveryOrder(
             (entry.payload['order']! as List).cast<String>(),
@@ -73,7 +66,7 @@ void main() {
           expect(ordered, entry.response['ordered'], reason: entry.name);
         case 'recoveryCandidates':
           if (entry.payload['invalid'] == null) {
-            final policy = DesktopAutomation({}, domain: fixture.call);
+            final policy = DesktopAutomation({}, domain: replaying(entry));
             for (final e in (entry.payload['cooldown']! as Map).entries) {
               policy.cooldown[e.key as String] = (e.value! as num).toDouble();
             }
@@ -88,7 +81,7 @@ void main() {
         case 'choose':
           if (entry.payload['requireHealthyCurrentScore'] == false &&
               entry.payload['excludeUnhealthyCurrent'] == true) {
-            final policy = DesktopAutomation({}, domain: fixture.call)
+            final policy = DesktopAutomation({}, domain: replaying(entry))
               ..lastSwitch = (entry.payload['lastSwitch'] as num?)?.toDouble();
             final chosen = policy.choose(
               entry.payload['policy']! as String,
@@ -107,7 +100,7 @@ void main() {
           expect(
             DesktopAutomation.tcp443(
               CatalogMap.from(entry.payload['config']! as Map),
-              domain: fixture.call,
+              domain: replaying(entry),
             ),
             entry.response['tcp443'],
             reason: entry.name,
@@ -147,7 +140,7 @@ void main() {
                   ? null
                   : toTarget(entry.payload['typedTarget']),
               savedTargets: [for (final t in entry.payload['savedTargets']! as List) toTarget(t)],
-              domain: fixture.call,
+              domain: replaying(entry),
             );
             expect(plan.targetsAreAutomatic, entry.response['targetsAreAutomatic'], reason: entry.name);
             expect(plan.backups, entry.response['backups'], reason: entry.name);
@@ -190,36 +183,6 @@ void main() {
     }
   });
 
-  test('choose explicitly pins Desktop vs Android/Apple requireHealthyCurrentScore difference', () {
-    final desktop = recoveryDecision({
-      'op': 'choose',
-      'policy': 'orderedFallback',
-      'order': ['0', '1'],
-      'current': '0',
-      'scores': {'1': 20.0},
-      'healthy': true,
-      'now': 0.0,
-      'requireHealthyCurrentScore': false,
-      'excludeUnhealthyCurrent': true,
-    }, domain: fixture.call);
-    expect(desktop['chosen'], '0');
-    expect(desktop['reason'], 'orderedKeepHealthy');
-
-    final mobile = recoveryDecision({
-      'op': 'choose',
-      'policy': 'orderedFallback',
-      'order': ['a', 'b'],
-      'current': 'a',
-      'scores': {'b': 20.0},
-      'healthy': true,
-      'now': 0.0,
-      'requireHealthyCurrentScore': true,
-      'excludeUnhealthyCurrent': false,
-    }, domain: fixture.call);
-    expect(mobile['chosen'], 'b');
-    expect(mobile['reason'], 'orderedFallback');
-  });
-
   test('deriveRecoveryConfiguration handles disabled recovery, fixed selection, and reordered backups', () {
     final groups = [
       SubscriptionGroup(
@@ -247,7 +210,7 @@ void main() {
       savedPolicy: AutomationSelectionPolicy.orderedFallback,
       savedNodeIds: const ['a', 'removed', 'b'],
       savedTargets: const [defaultRecoveryPrimaryTarget, defaultRecoverySecondTarget],
-      domain: recoveryTestDomain,
+      domain: liveDomain,
     );
     expect(disabled.enabled, isFalse);
     expect(disabled.policy, AutomationSelectionPolicy.orderedFallback);
@@ -266,7 +229,7 @@ void main() {
       savedPolicy: AutomationSelectionPolicy.orderedFallback,
       savedNodeIds: const ['a', 'b'],
       savedTargets: const [defaultRecoveryPrimaryTarget, defaultRecoverySecondTarget],
-      domain: recoveryTestDomain,
+      domain: liveDomain,
     );
     expect(fixed.policy, AutomationSelectionPolicy.fixed);
     expect(fixed.nodeIds, ['a']);
@@ -285,7 +248,7 @@ void main() {
       savedPolicy: AutomationSelectionPolicy.orderedFallback,
       savedNodeIds: const ['a', 'b', 'c'],
       savedTargets: const [defaultRecoveryPrimaryTarget, defaultRecoverySecondTarget],
-      domain: recoveryTestDomain,
+      domain: liveDomain,
     );
     expect(reordered.policy, AutomationSelectionPolicy.orderedFallback);
     expect(reordered.nodeIds, ['a', 'c', 'b']);

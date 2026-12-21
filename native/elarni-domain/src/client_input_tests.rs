@@ -3,30 +3,10 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 
 use crate::client_input::{ClientInput, ClientInputKind, normalize_client_input};
-use crate::ffi::{
-    ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ELARNI_STATUS_PARSE_ERROR, ElarniBuffer,
-    elarni_buffer_free, elarni_handle_free, elarni_handle_new, elarni_request,
-};
+use crate::ffi::{ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ELARNI_STATUS_PARSE_ERROR};
+use crate::test_support::ffi;
 
 const PINNED_CRYPT1_VECTOR: &str = "incy://crypt1/AAECAwQFBgcICQoLNyIQL3rDwRZqnyoD8pGKSLXP6o8NdSXQVSSALNbbUyIr__tWGFUexdIfKvvmDnuDGbmBvuppfNef6aKNZUwOm4c-Sg";
-
-fn call_ffi(request: Value) -> (u32, Value) {
-    let bytes = serde_json::to_vec(&request).expect("serialize ffi request");
-    let handle = elarni_handle_new();
-    let mut output = ElarniBuffer::default();
-    let status = unsafe { elarni_request(handle, bytes.as_ptr(), bytes.len(), &mut output) };
-    let body = if output.data.is_null() {
-        Value::Null
-    } else {
-        let slice = unsafe { std::slice::from_raw_parts(output.data, output.len) };
-        serde_json::from_slice(slice).expect("valid json response")
-    };
-    unsafe {
-        elarni_buffer_free(output);
-        elarni_handle_free(handle);
-    }
-    (status, body)
-}
 
 /// Vendor/libXray/share/testdata/client_input_cases.json: Go's NormalizeClientInput wrote each
 /// answer (client_input_cases_test.go), crypt1 links included, and the Mac GUI must give the same.
@@ -378,30 +358,24 @@ fn base64_accepts_nonzero_unused_trailing_bits_matching_go() {
 
 #[test]
 fn ffi_normalize_client_input_roundtrip_and_errors() {
-    let (status, body) = call_ffi(json!({
-        "schemaVersion": 1,
-        "operation": "normalizeClientInput",
-        "payload": {"text": PINNED_CRYPT1_VECTOR}
-    }));
+    let (status, body) = ffi(
+        "normalizeClientInput",
+        json!({"text": PINNED_CRYPT1_VECTOR}),
+    );
     assert_eq!(status, ELARNI_STATUS_OK);
     assert_eq!(body["text"], "https://sub.example.com/test-vector");
     assert_eq!(body["shareLink"], PINNED_CRYPT1_VECTOR);
     assert_eq!(body["kind"], "subscription");
     assert!(body.get("name").is_none());
 
-    let (status, body) = call_ffi(json!({
-        "schemaVersion": 1,
-        "operation": "normalizeClientInput",
-        "payload": {"text": "incy://crypt1/invalid"}
-    }));
+    let (status, body) = ffi(
+        "normalizeClientInput",
+        json!({"text": "incy://crypt1/invalid"}),
+    );
     assert_eq!(status, ELARNI_STATUS_PARSE_ERROR);
     assert_eq!(body["code"], "invalidClientInput");
 
-    let (status, body) = call_ffi(json!({
-        "schemaVersion": 1,
-        "operation": "normalizeClientInput",
-        "payload": {"unexpected": 1}
-    }));
+    let (status, body) = ffi("normalizeClientInput", json!({"unexpected": 1}));
     assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT);
     assert_eq!(body["code"], "invalidPayload");
 }

@@ -64,6 +64,7 @@ struct NativeControlChecks {
 
   static func run() async throws {
     currentCheck = "startup"
+    AppTunnelSettings.unprobedPorts = [AppTunnelSettings.defaults.socksPort]
     let suite = "com.elarni.control-checks.\(UUID())"
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
@@ -280,8 +281,8 @@ struct NativeControlChecks {
         }
       }
       // Changing a Rust default propagates through TunnelSettingsStore initialization and omitted-field loads.
-      defer { AppTunnelSettings.domainPlan = nil }
-      AppTunnelSettings.domainPlan = { payload in
+      defer { SettingsPlanDomain.hook = nil }
+      SettingsPlanDomain.hook = { payload in
         var reply = try RoutingDomainDecoder.request("settingsPlan", payload: payload)
         if payload["op"] as? String == "defaults" {
           reply["socksPort"] = 10_999
@@ -346,9 +347,7 @@ struct NativeControlChecks {
       legacyDefaults.set(try JSONEncoder().encode(legacy), forKey: "ElarniTunnelSettingsV1")
       let (legacyStore, legacySelected, _) = try await twoSubscriptions(legacyDir)
       let legacyManager = SwitchManager(plan: Data("{}".utf8)); legacyManager.fixtureSession.startable = true
-      let legacyMessenger = ControlMessenger()
-      let legacyController = TunnelMethodChannel(messenger: legacyMessenger, defaults: legacyDefaults,
-        observesSystem: false, makeSubscriptions: { legacyStore }, loadPreferences: { [legacyManager] })
+      let (legacyMessenger, legacyController) = channel(legacyDefaults, legacyStore, legacyManager)
       defer { withExtendedLifetime(legacyController) {} }
       let loaded = legacyController.settingsStore.current
       guard loaded.includeAllNetworks, loaded.muxEnabled, loaded.includedRoutes == ["10.0.0.0/8"],
@@ -382,9 +381,7 @@ struct NativeControlChecks {
       legacyDefaults.set(try JSONEncoder().encode(legacyMapped), forKey: "ElarniTunnelSettingsV1")
       let (legacyStore, legacySelected, _) = try await twoSubscriptions(legacyDir)
       let legacyManager = SwitchManager(plan: Data("{}".utf8)); legacyManager.fixtureSession.startable = true
-      let legacyMessenger = ControlMessenger()
-      let legacyController = TunnelMethodChannel(messenger: legacyMessenger, defaults: legacyDefaults,
-        observesSystem: false, makeSubscriptions: { legacyStore }, loadPreferences: { [legacyManager] })
+      let (legacyMessenger, legacyController) = channel(legacyDefaults, legacyStore, legacyManager)
       defer { withExtendedLifetime(legacyController) {} }
       let loaded = legacyController.settingsStore.current
       guard loaded.includeAllNetworks, loaded.protectOnFailure, loaded.inboundAuthEnabled, loaded.muxEnabled,
@@ -451,11 +448,11 @@ struct NativeControlChecks {
       guard cases.count >= 40 else { throw Failure(message: "missing link_actions.json golden cases") }
       var seenActions = Set<String>(), nonCommands = 0
       for item in cases {
-        let name = item["name"] as? String ?? "unnamed"
-        guard item["operation"] as? String == "classifyLinkAction",
+        guard let name = item["name"] as? String, item["operation"] as? String == "classifyLinkAction",
               let link = (item["payload"] as? [String: Any])?["link"] as? String,
-              let response = item["response"] as? [String: Any], let kind = response["kind"] as? String else {
-          throw Failure(message: "malformed link_actions.json case \(name)")
+              let response = item["response"] as? [String: Any], let kind = response["kind"] as? String,
+              kind != "action" || response["action"] is String else {
+          throw Failure(message: "malformed link_actions.json case \(item)")
         }
         let expected: String? = kind == "action" ? response["action"] as? String : nil
         if let expected { seenActions.insert(expected) } else { nonCommands += 1 }
@@ -804,13 +801,17 @@ struct NativeControlChecks {
     }
 
     let tcpMs = try await DarwinNetworkProbe.tcp(host: "127.0.0.1", port: UInt16(port), timeout: 2, preference: "ipv4", prohibitedInterfaceTypes: [.other])
+    // The iPhone app's arguments: no prohibited interface and no floor.
+    let tcpDefault = try await DarwinNetworkProbe.tcp(host: "127.0.0.1", port: UInt16(port), timeout: 2, preference: "ipv4")
     let tcpFloored = try await DarwinNetworkProbe.tcp(host: "127.0.0.1", port: UInt16(port), timeout: 2, preference: "ipv4", prohibitedInterfaceTypes: [], minimumMilliseconds: 1)
-    guard tcpMs >= 0, tcpMs < 2000, tcpFloored >= 1 else { throw Failure(message: "loopback TCP timing: \(tcpMs), \(tcpFloored)") }
+    guard tcpMs >= 0, tcpMs < 2000, tcpDefault >= 0, tcpFloored >= 1 else { throw Failure(message: "loopback TCP timing: \(tcpMs), \(tcpDefault), \(tcpFloored)") }
     do { _ = try await DarwinNetworkProbe.tcp(host: "127.0.0.1", port: 0, timeout: 1, preference: "ipv4"); throw Failure(message: "port 0 accepted") }
     catch DarwinNetworkProbe.Failure.invalidPort {}
     let closedPort = try DarwinNetworkProbe.freePort()
-    do { _ = try await DarwinNetworkProbe.tcp(host: "127.0.0.1", port: UInt16(closedPort), timeout: 2, preference: "ipv4", prohibitedInterfaceTypes: [.other]); throw Failure(message: "closed port succeeded") }
-    catch DarwinNetworkProbe.Failure.unavailable {}
+    for prohibited: [NWInterface.InterfaceType] in [[.other], []] {
+      do { _ = try await DarwinNetworkProbe.tcp(host: "127.0.0.1", port: UInt16(closedPort), timeout: 2, preference: "ipv4", prohibitedInterfaceTypes: prohibited); throw Failure(message: "closed port succeeded") }
+      catch DarwinNetworkProbe.Failure.unavailable {}
+    }
     func stalledConn() -> NWConnection {
       let params = NWParameters.tcp
       params.defaultProtocolStack.applicationProtocols.insert(NWProtocolFramer.Options(definition: StallingProbeFramer.definition), at: 0)
@@ -939,8 +940,7 @@ struct NativeControlChecks {
     let manager = SwitchManager(plan: Data("{}".utf8))
     manager.fixtureSession.fixtureStatus = .connected; manager.isOnDemandEnabled = true; manager.onDemandRules = [NEOnDemandRuleConnect()]
     (manager.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks = true
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false, makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     controller.automationSleep = { _ in }
     defer { withExtendedLifetime(controller) {} }
     // Replay macOS inclusive deadline admission (`<=`) through production `spaceProbe` with a fake clock.
@@ -1518,9 +1518,7 @@ struct NativeControlChecks {
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = try makeFixtureStore(in: dir)
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults,
-      observesSystem: false, makeSubscriptions: { store }, loadPreferences: { [] })
+    let (messenger, controller) = channel(defaults, store)
     defer { withExtendedLifetime(controller) {} }
     var fetchedURLs: [String] = []
     var openedURLs: [String] = []
@@ -1807,9 +1805,7 @@ struct NativeControlChecks {
       manager.onDemandRules = [NEOnDemandRuleConnect()]
       manager.isOnDemandEnabled = true
       configure(manager.fixtureSession)
-      let messenger = ControlMessenger()
-      let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults,
-        observesSystem: false, makeSubscriptions: { store }, loadPreferences: { [manager] })
+      let (messenger, controller) = channel(defaults, store, manager)
       controller.automationSleep = { _ in }
       defer { withExtendedLifetime(controller) {} }
       let reply = try await messenger.call("disconnect")
@@ -1901,9 +1897,7 @@ struct NativeControlChecks {
     // If a duplicate remains after removeFromPreferences reports nil, repair must fail rather than report success.
     let sticky = SwitchManager(plan: plan)
     sticky.fixtureSession.fixtureStatus = .disconnected
-    let stickyMessenger = ControlMessenger()
-    let stickyController = TunnelMethodChannel(messenger: stickyMessenger, defaults: defaults,
-      observesSystem: false, makeSubscriptions: { store }, loadPreferences: { [sticky] })
+    let (stickyMessenger, stickyController) = channel(defaults, store, sticky)
     defer { withExtendedLifetime(stickyController) {} }
     do {
       _ = try await stickyMessenger.call("repairTunnel")
@@ -1952,9 +1946,7 @@ struct NativeControlChecks {
     manager.onDemandRules = [NEOnDemandRuleConnect()]
     (manager.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks = true
 
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults,
-      observesSystem: false, makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     controller.automationSleep = { _ in }
     defer { withExtendedLifetime(controller) {} }
 
@@ -2035,9 +2027,7 @@ struct NativeControlChecks {
     let secretRef = try store.outboundRef(nodeID: nodeID)
 
     defaults.set(try JSONEncoder().encode(AppTunnelSettings.defaults), forKey: "ElarniTunnelSettingsV1")
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults,
-      observesSystem: false, makeSubscriptions: { store }, loadPreferences: { [] })
+    let (messenger, controller) = channel(defaults, store)
     defer { withExtendedLifetime(controller) {} }
 
     // 80 entries * ~900 bytes = ~72 KiB (under individual count/length bounds, over 64 KiB envelope).
@@ -2326,9 +2316,7 @@ struct NativeControlChecks {
     try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
     let manager = SwitchManager(plan: Data("{}".utf8))
     manager.fixtureSession.fixtureStatus = .disconnected
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
     func ids() async throws -> [String]? {
       guard let answer = try await messenger.callAny("directSources") as? [String: Any] else { return nil }
@@ -2431,9 +2419,7 @@ struct NativeControlChecks {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-direct-sources-fresh-\(UUID())")
     defer { try? FileManager.default.removeItem(at: directory) }
     let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.direct-sources-fresh-checks")
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [] })
+    let (messenger, controller) = channel(defaults, store)
     defer { withExtendedLifetime(controller) {} }
     guard try await messenger.callAny("directSources") == nil, controller.subscriptions == nil,
           defaults.data(forKey: "ElarniTunnelSettingsV1") == nil, keychain.values.isEmpty else {
@@ -2751,9 +2737,7 @@ struct NativeControlChecks {
       }
       let store = try SubscriptionStore(directory: directory,
         routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets)
-      let messenger = ControlMessenger()
-      let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-        makeSubscriptions: { store }, loadPreferences: { [] })
+      let (messenger, controller) = channel(defaults, store)
       defer { withExtendedLifetime(controller) {} }
       let settings = try await messenger.call("tunnelSettings")
       let required = settings["inboundAuthEnabled"] as? Bool == true && settings["inboundCredentialsConfigured"] as? Bool == true
@@ -2820,9 +2804,7 @@ struct NativeControlChecks {
     defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false]), forKey: "ElarniTunnelSettingsV1")
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
     let manager = SwitchManager(plan: oldPlan)
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
     manager.pauseSave = true
     let switching = Task { try await messenger.call("selectNode", arguments: ["id": second]) }
@@ -2839,9 +2821,7 @@ struct NativeControlChecks {
     }
     let candidate = (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration!["planPayload"] as! Data
     let recoveredManager = SwitchManager(plan: candidate)
-    let recoveredMessenger = ControlMessenger()
-    let recoveredController = TunnelMethodChannel(messenger: recoveredMessenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { recovered }, loadPreferences: { [recoveredManager] })
+    let (recoveredMessenger, recoveredController) = channel(defaults, recovered, recoveredManager)
     defer { withExtendedLifetime(recoveredController) {} }
     _ = try await recoveredMessenger.call("state")
     let restored = try JSONSerialization.jsonObject(with:
@@ -2883,9 +2863,7 @@ struct NativeControlChecks {
     quarantined.fixtureSession.stopCode = "quarantined"
     quarantined.onDemandRules = [NEOnDemandRuleConnect()]
     quarantined.isOnDemandEnabled = true
-    let quarantinedMessenger = ControlMessenger()
-    let quarantinedController = TunnelMethodChannel(messenger: quarantinedMessenger, defaults: defaults,
-      observesSystem: false, makeSubscriptions: { store }, loadPreferences: { [quarantined] })
+    let (quarantinedMessenger, quarantinedController) = channel(defaults, store, quarantined)
     defer { withExtendedLifetime(quarantinedController) {} }
     _ = try await quarantinedMessenger.call("disconnect")
     guard quarantined.fixtureSession.status == .disconnected, !quarantined.isOnDemandEnabled else {
@@ -2896,9 +2874,7 @@ struct NativeControlChecks {
     // These replies mean the provider kept the previous plan running.
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
     let refused = SwitchManager(plan: candidate)
-    let refusedMessenger = ControlMessenger()
-    let refusedController = TunnelMethodChannel(messenger: refusedMessenger, defaults: defaults,
-      observesSystem: false, makeSubscriptions: { store }, loadPreferences: { [refused] })
+    let (refusedMessenger, refusedController) = channel(defaults, store, refused)
     defer { withExtendedLifetime(refusedController) {} }
     for (code, expected) in [("restored", "node_switch_failed_restored"), ("rejected", "node_switch_failed_restored"),
                              ("missing_credentials", "automation_missingCredentials"),
@@ -2926,9 +2902,7 @@ struct NativeControlChecks {
     let restarting = SwitchManager(plan: candidate)
     restarting.fixtureSession.switchCode = "rejected"
     restarting.fixtureSession.startable = true
-    let restartingMessenger = ControlMessenger()
-    let restartingController = TunnelMethodChannel(messenger: restartingMessenger, defaults: defaults,
-      observesSystem: false, makeSubscriptions: { store }, loadPreferences: { [restarting] })
+    let (restartingMessenger, restartingController) = channel(defaults, store, restarting)
     defer { withExtendedLifetime(restartingController) {} }
     do { _ = try await restartingMessenger.call("selectNode", arguments: ["id": first]) }
     catch let failure as Failure { throw Failure(message: "switch to another IP preference: \(failure.message)") }
@@ -2956,9 +2930,7 @@ struct NativeControlChecks {
     // already has, so a settings change or an ICMP ping must lift the rule while it restarts the provider.
     let demanding = SwitchManager(plan: candidate)
     demanding.fixtureSession.startable = true
-    let demandingMessenger = ControlMessenger()
-    let demandingController = TunnelMethodChannel(messenger: demandingMessenger, defaults: defaults,
-      observesSystem: false, makeSubscriptions: { store }, loadPreferences: { [demanding] })
+    let (demandingMessenger, demandingController) = channel(defaults, store, demanding)
     defer { withExtendedLifetime(demandingController) {} }
     _ = try await demandingMessenger.call("updateTunnelSettings", arguments: ["onDemandEnabled": true])
     guard demanding.isOnDemandEnabled, demanding.fixtureSession.starts == 0 else {
@@ -2980,9 +2952,7 @@ struct NativeControlChecks {
     // which this fixture could not validate without the core helper.
     try store.commitSelection(nodeID: second)
     let resetting = SwitchManager(plan: candidate)
-    let resettingMessenger = ControlMessenger()
-    let resettingController = TunnelMethodChannel(messenger: resettingMessenger, defaults: defaults,
-      observesSystem: false, makeSubscriptions: { store }, loadPreferences: { [resetting] })
+    let (resettingMessenger, resettingController) = channel(defaults, store, resetting)
     defer { withExtendedLifetime(resettingController) {} }
     _ = try await resettingMessenger.call("state")
     _ = try await store.setNodeIPPreference(nodeID: first, preference: nil)
@@ -3006,9 +2976,7 @@ struct NativeControlChecks {
   static func stateDuringAutomaticWorkCheck(store: SubscriptionStore, defaults: UserDefaults, plan: Data) async throws {
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
     let manager = SwitchManager(plan: plan)
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
     var measuring = false, finish: CheckedContinuation<Void, Never>?
     let round = Task { @MainActor in
@@ -3043,9 +3011,7 @@ struct NativeControlChecks {
       forKey: "ElarniTunnelSettingsV1")
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
     let manager = SwitchManager(plan: Data("{}".utf8))
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
     _ = try await messenger.call("configureAutomation", arguments: ["schemaVersion": 1, "enabled": true,
       "policy": "lowestLatency", "subscriptionID": try store.subscriptionID(nodeID: current), "nodeIDs": [current, other],
@@ -3200,9 +3166,7 @@ struct NativeControlChecks {
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
     let asked = SwitchManager(plan: Data("{}".utf8))
     asked.saveError = NSError(domain: NEVPNErrorDomain, code: 5)
-    let askedMessenger = ControlMessenger()
-    let askedController = TunnelMethodChannel(messenger: askedMessenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [asked] })
+    let (askedMessenger, askedController) = channel(defaults, store, asked)
     defer { withExtendedLifetime(askedController) {} }
     // The provider runs the selected server's plan, so the other server's is another plan to save.
     (asked.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload":
@@ -3225,9 +3189,7 @@ struct NativeControlChecks {
       forKey: "ElarniTunnelSettingsV1")
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
     let manager = SwitchManager(plan: Data("{}".utf8))
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
     _ = try await messenger.call("configureAutomation", arguments: ["schemaVersion": 1, "enabled": true,
       "policy": "orderedFallback", "subscriptionID": try store.subscriptionID(nodeID: current), "nodeIDs": [current, other],
@@ -3266,9 +3228,7 @@ struct NativeControlChecks {
       forKey: "ElarniTunnelSettingsV1")
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
     let roundManager = SwitchManager(plan: Data("{}".utf8))
-    let roundMessenger = ControlMessenger()
-    let roundController = TunnelMethodChannel(messenger: roundMessenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [roundManager] })
+    let (roundMessenger, roundController) = channel(defaults, store, roundManager)
     defer { withExtendedLifetime(roundController) {} }
     _ = try await roundMessenger.call("configureAutomation", arguments: ["schemaVersion": 1, "enabled": true,
       "policy": "orderedFallback", "subscriptionID": try store.subscriptionID(nodeID: current), "nodeIDs": [current, other],
@@ -3311,9 +3271,7 @@ struct NativeControlChecks {
     let stopManager = SwitchManager(plan: Data("{}".utf8))
     stopManager.saveError = NSError(domain: NEVPNErrorDomain, code: 5)
     stopManager.pauseSave = true
-    let stopMessenger = ControlMessenger()
-    let stopController = TunnelMethodChannel(messenger: stopMessenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [stopManager] })
+    let (stopMessenger, stopController) = channel(defaults, store, stopManager)
     defer { withExtendedLifetime(stopController) {} }
     (stopManager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": running]
     let failingSwitch = Task { @MainActor in
@@ -3355,9 +3313,7 @@ struct NativeControlChecks {
     pubManager.fixtureSession.providerState = "connected"
     pubManager.fixtureSession.transferStalled = true
     pubManager.fixtureSession.configurationDigest = Data(SHA256.hash(data: running)).base64EncodedString()
-    let pubMessenger = ControlMessenger()
-    let pubController = TunnelMethodChannel(messenger: pubMessenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [pubManager] })
+    let (pubMessenger, pubController) = channel(defaults, store, pubManager)
     defer { withExtendedLifetime(pubController) {} }
     try store.beginSelectionPublication()
     defer { if store.publicationInProgress { try? store.rollbackPublication() } }
@@ -3428,9 +3384,7 @@ struct NativeControlChecks {
     raceManager.fixtureSession.startable = true
     raceManager.saveError = NSError(domain: NEVPNErrorDomain, code: 5)
     raceManager.pauseSave = true
-    let raceMessenger = ControlMessenger()
-    let raceController = TunnelMethodChannel(messenger: raceMessenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [raceManager] })
+    let (raceMessenger, raceController) = channel(defaults, store, raceManager)
     defer { withExtendedLifetime(raceController) {} }
     (raceManager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": running]
     let rollingSwitch = Task { @MainActor in
@@ -3474,9 +3428,7 @@ struct NativeControlChecks {
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
     let manager = SwitchManager(plan: plan)
     let session = manager.fixtureSession
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
     func state() async throws -> String { try await messenger.call("state")["state"] as? String ?? "" }
     func stop() { session.fixtureStatus = .reasserting; session.providerState = "protectedFailure" }
@@ -3549,9 +3501,7 @@ struct NativeControlChecks {
     let manager = SwitchManager(plan: plan)
     let session = manager.fixtureSession
     session.startable = true
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
     var clock = 10_000.0
     controller.bridgeRestartNow = { clock }
@@ -3611,9 +3561,7 @@ struct NativeControlChecks {
       throw Failure(message: "lost bridge restarted more than twice in ten minutes")
     }
     // App relaunch retains the persisted ten-minute budget and still refuses a third restart.
-    let relaunchedMessenger = ControlMessenger()
-    let relaunched = TunnelMethodChannel(messenger: relaunchedMessenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (relaunchedMessenger, relaunched) = channel(defaults, store, manager)
     defer { withExtendedLifetime(relaunched) {} }
     relaunched.bridgeRestartNow = { clock }
     // Reload with the synthetic clock to verify persisted entries survive relaunch.
@@ -3660,9 +3608,7 @@ struct NativeControlChecks {
     // poll to retry within the restart budget.
     defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": false, "onDemandEnabled": true]),
       forKey: "ElarniTunnelSettingsV1")
-    let failMessenger = ControlMessenger()
-    let failController = TunnelMethodChannel(messenger: failMessenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (failMessenger, failController) = channel(defaults, store, manager)
     defer { withExtendedLifetime(failController) {} }
     failController.resetBridgeRestarts()
     failController.bridgeRestartNow = { clock }
@@ -3741,9 +3687,7 @@ struct NativeControlChecks {
     // and survives its own `.disconnected` status notification.
     let manualManager = SwitchManager(plan: Data("{}".utf8))
     manualManager.fixtureSession.startable = true
-    let manualMessenger = ControlMessenger()
-    let manualController = TunnelMethodChannel(messenger: manualMessenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manualManager] })
+    let (manualMessenger, manualController) = channel(defaults, store, manualManager)
     defer { withExtendedLifetime(manualController) {} }
     let currentPlan = try manualController.makePlan(secretRef: try store.outboundRef(nodeID: current))
     let otherPlan = try manualController.makePlan(secretRef: try store.outboundRef(nodeID: other))
@@ -3774,9 +3718,7 @@ struct NativeControlChecks {
     //     automatic refresh is refused by the spent budget.
     let refreshManager = SwitchManager(plan: currentPlan)
     refreshManager.fixtureSession.startable = true
-    let refreshMessenger = ControlMessenger()
-    let refreshController = TunnelMethodChannel(messenger: refreshMessenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [refreshManager] })
+    let (_, refreshController) = channel(defaults, store, refreshManager)
     defer { withExtendedLifetime(refreshController) {} }
     refreshController.validateRefresh = { _ in }
     refreshController.resetBridgeRestarts()
@@ -3813,9 +3755,7 @@ struct NativeControlChecks {
       forKey: "ElarniTunnelSettingsV1")
     let autoManager = SwitchManager(plan: Data("{}".utf8))
     autoManager.fixtureSession.startable = true
-    let autoMessenger = ControlMessenger()
-    let autoController = TunnelMethodChannel(messenger: autoMessenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [autoManager] })
+    let (autoMessenger, autoController) = channel(defaults, store, autoManager)
     defer { withExtendedLifetime(autoController) {} }
     autoController.resetBridgeRestarts()
     func target(_ id: String) -> [String: Any] {
@@ -3916,9 +3856,7 @@ struct NativeControlChecks {
     guard !pubProfileID.isEmpty else { throw Failure(message: "bridge routing fixture profile") }
     let pubManager = SwitchManager(plan: Data("{}".utf8))
     pubManager.fixtureSession.startable = true
-    let pubMessenger = ControlMessenger()
-    let pubController = TunnelMethodChannel(messenger: pubMessenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { pubStore }, loadPreferences: { [pubManager] })
+    let (pubMessenger, pubController) = channel(defaults, pubStore, pubManager)
     defer { withExtendedLifetime(pubController) {} }
     pubController.validateRefresh = { _ in }
     _ = try await pubMessenger.call("state")
@@ -3970,9 +3908,7 @@ struct NativeControlChecks {
     // after mutating the provider/saved plan.
     defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": false]),
       forKey: "ElarniTunnelSettingsV1")
-    let openMessenger = ControlMessenger()
-    let openController = TunnelMethodChannel(messenger: openMessenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { pubStore }, loadPreferences: { [pubManager] })
+    let (openMessenger, openController) = channel(defaults, pubStore, pubManager)
     defer { withExtendedLifetime(openController) {} }
     openController.validateRefresh = { _ in }
     _ = try await openMessenger.call("state")
@@ -4018,9 +3954,7 @@ struct NativeControlChecks {
     // tunnel must propagate RunnerTunnelError.protectedRestartForbidden instead of falling through to disconnect().
     defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": true, "includeAllNetworks": true]),
       forKey: "ElarniTunnelSettingsV1")
-    let xrayMessenger = ControlMessenger()
-    let xrayController = TunnelMethodChannel(messenger: xrayMessenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { pubStore }, loadPreferences: { [pubManager] })
+    let (xrayMessenger, xrayController) = channel(defaults, pubStore, pubManager)
     defer { withExtendedLifetime(xrayController) {} }
     xrayController.validateRefresh = { _ in }
     _ = try await xrayMessenger.call("state")
@@ -4102,9 +4036,7 @@ struct NativeControlChecks {
     try JSONSerialization.data(withJSONObject: pubCatalogJSON).write(to: pubCatalogURL, options: [.atomic])
     let reconciledStore = try SubscriptionStore(directory: pubDir,
       routing: RoutingStore(directory: pubDir.appendingPathComponent("routing")), secretAccess: pubSecrets)
-    let reconcileMessenger = ControlMessenger()
-    let reconcileController = TunnelMethodChannel(messenger: reconcileMessenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { reconciledStore }, loadPreferences: { [pubManager] })
+    let (reconcileMessenger, reconcileController) = channel(defaults, reconciledStore, pubManager)
     defer { withExtendedLifetime(reconcileController) {} }
     _ = try await reconcileMessenger.call("state")
     guard pubManager.fixtureSession.stops == stopsBeforeWifi, pubManager.isOnDemandEnabled,
@@ -4121,9 +4053,7 @@ struct NativeControlChecks {
     // runtimeReconciliationRequired pending because onMutated() runs before sending the request.
     defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": false]),
       forKey: "ElarniTunnelSettingsV1")
-    let liveMessenger = ControlMessenger()
-    let liveController = TunnelMethodChannel(messenger: liveMessenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { pubStore }, loadPreferences: { [pubManager] })
+    let (liveMessenger, liveController) = channel(defaults, pubStore, pubManager)
     defer { withExtendedLifetime(liveController) {} }
     liveController.validateRefresh = { _ in }
     _ = try await liveMessenger.call("state")
@@ -4150,9 +4080,7 @@ struct NativeControlChecks {
     // is pending; explicit `disconnect` reconciles and clears it.
     defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
       forKey: "ElarniTunnelSettingsV1")
-    let ksMessenger = ControlMessenger()
-    let ksController = TunnelMethodChannel(messenger: ksMessenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { pubStore }, loadPreferences: { [pubManager] })
+    let (ksMessenger, ksController) = channel(defaults, pubStore, pubManager)
     defer { withExtendedLifetime(ksController) {} }
     _ = try await ksMessenger.call("state")
     try pubStore.beginRoutingPublication()
@@ -4186,9 +4114,7 @@ struct NativeControlChecks {
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
     defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": false]),
       forKey: "ElarniTunnelSettingsV1")
-    let raceMessenger = ControlMessenger()
-    let raceController = TunnelMethodChannel(messenger: raceMessenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { pubStore }, loadPreferences: { [pubManager] })
+    let (raceMessenger, raceController) = channel(defaults, pubStore, pubManager)
     defer { withExtendedLifetime(raceController) {} }
     raceController.validateRefresh = { _ in }
     _ = try await raceMessenger.call("state")
@@ -4271,9 +4197,7 @@ struct NativeControlChecks {
     // 15. Provider quarantine during refresh fallback propagates AutomationFailure.quarantine
     // without calling disconnect(), leaves no reconciliation obligation (neither provider nor
     // saved plan changed), and a subsequent passive `state` poll does not disconnect the tunnel.
-    let quarantineMessenger = ControlMessenger()
-    let quarantineController = TunnelMethodChannel(messenger: quarantineMessenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { pubStore }, loadPreferences: { [pubManager] })
+    let (quarantineMessenger, quarantineController) = channel(defaults, pubStore, pubManager)
     defer { withExtendedLifetime(quarantineController) {} }
     quarantineController.validateRefresh = { _ in }
     _ = try await quarantineMessenger.call("state")
@@ -4336,9 +4260,7 @@ struct NativeControlChecks {
   static func extensionVersionCheck(store: SubscriptionStore, defaults: UserDefaults, plan: Data) async throws {
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
     let manager = SwitchManager(plan: plan)
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
     _ = try await messenger.call("state")
     guard messenger.notices.isEmpty else { throw Failure(message: "this app's own extension was reported as another copy's") }
@@ -4363,9 +4285,7 @@ struct NativeControlChecks {
     let manager = SwitchManager(plan: plan)
     manager.fixtureSession.providerState = "connected"
     manager.fixtureSession.configurationDigest = "digest-a"
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
     _ = try await messenger.call("state")
     guard messenger.notices.isEmpty else { throw Failure(message: "emitted notice when perAppTargetUnresolved was false: \(messenger.notices)") }
@@ -4437,9 +4357,7 @@ struct NativeControlChecks {
     guard let nodes = subscriptions.first(where: { $0["id"] as? String == id })?["nodes"] as? [[String: Any]],
           let node = nodes.first(where: { $0["name"] as? String == "Ping" })?["id"] as? String else { throw Failure(message: "ping fixture import") }
     try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [] })
+    let (messenger, controller) = channel(defaults, store)
     defer { withExtendedLifetime(controller) {} }
     func ping(_ pingProtocol: String) async throws -> [String: Any] {
       try await messenger.call("pingNode", arguments: ["nodeId": node, "protocol": pingProtocol,
@@ -4487,25 +4405,7 @@ struct NativeControlChecks {
   // [selecting] is false.
   static func twoSubscriptions(_ directory: URL, selecting: Bool = true) async throws
     -> (store: SubscriptionStore, selected: (subscription: String, node: String), other: (subscription: String, node: String)) {
-    var values: [String: Data] = [:]
-    func key(_ query: CFDictionary) -> String { (query as NSDictionary)[kSecAttrAccount] as! String }
-    let secrets = SubscriptionSecretAccess(add: { query, _ in
-      let account = key(query)
-      guard values[account] == nil else { return errSecDuplicateItem }
-      values[account] = (query as NSDictionary)[kSecValueData] as? Data
-      return errSecSuccess
-    }, copy: { query, output in
-      guard let data = values[key(query)] else { return errSecItemNotFound }
-      output?.pointee = data as CFData; return errSecSuccess
-    }, update: { query, attributes in
-      values[key(query)] = (attributes as NSDictionary)[kSecValueData] as? Data; return errSecSuccess
-    }, delete: { query in values.removeValue(forKey: key(query)); return errSecSuccess },
-      accessGroup: { "TEST.com.elarni.other-assets-checks" })
-    let store = try SubscriptionStore(directory: directory,
-      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets)
-    store.publishRefresh = { candidate in
-      _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
-    }
+    let store = try keychainStore(directory, group: "TEST.com.elarni.other-assets-checks").store
     func importNode(_ link: String) async throws -> (subscription: String, node: String) {
       let id = try await store.registerProfiles(link)
       _ = try await store.refresh(id: id)
@@ -4527,9 +4427,7 @@ struct NativeControlChecks {
     defer { try? FileManager.default.removeItem(at: directory) }
     let (store, local, hidden) = try await twoSubscriptions(directory, selecting: false)
     try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [] })
+    let (messenger, controller) = channel(defaults, store)
     defer { withExtendedLifetime(controller) {} }
     func shown() async throws -> String {
       guard let config = try await messenger.call("nodeConfig", arguments: ["id": local.node])["config"] as? [String: Any],
@@ -4654,9 +4552,7 @@ struct NativeControlChecks {
       throw Failure(message: "the HTTP or WireGuard server did not join the local group")
     }
     try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [] })
+    let (messenger, controller) = channel(defaults, store)
     defer { withExtendedLifetime(controller) {} }
     let text = try await messenger.call("shareLinks",
       arguments: ["subscriptionId": local.subscription, "nodeIds": [local.node]])["text"] as? String
@@ -4749,15 +4645,10 @@ struct NativeControlChecks {
     try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
     let manager = SwitchManager(plan: Data("{}".utf8))
     manager.fixtureSession.fixtureStatus = .disconnected
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
-    let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
-    defer {
-      defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1")
-      defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
-    }
+    let restoreSettings = settingsRestorer(defaults)
+    defer { restoreSettings() }
     // Backups are checked only through a tunnel that carries all traffic.
     _ = try await messenger.call("updateTunnelSettings", arguments: ["includeAllNetworks": true])
     func target(_ id: String) -> [String: Any] {
@@ -4853,11 +4744,8 @@ struct NativeControlChecks {
     guard store.providerGroup(nodeID: auto)?.reserve == [mobile] else {
       throw Failure(message: "the feed's reserve policy was not kept: \(String(describing: store.providerGroup(nodeID: auto)))")
     }
-    let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
-    defer {
-      defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1")
-      defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
-    }
+    let restoreSettings = settingsRestorer(defaults)
+    defer { restoreSettings() }
     defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
     if strict {
       defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
@@ -5027,11 +4915,8 @@ struct NativeControlChecks {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-core-failover-\(UUID())")
     defer { try? FileManager.default.removeItem(at: directory) }
     let (store, selected, other) = try await twoSubscriptions(directory)
-    let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
-    defer {
-      defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1")
-      defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
-    }
+    let restoreSettings = settingsRestorer(defaults)
+    defer { restoreSettings() }
     // Backups are checked only through a tunnel that carries all traffic.
     defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
       forKey: "ElarniTunnelSettingsV1")
@@ -5249,11 +5134,8 @@ struct NativeControlChecks {
     guard Set((store.routing.snapshot()["assignments"] as! [String: String]).values).count == 2 else {
       throw Failure(message: "rules fixture: the two subscriptions share one routing profile")
     }
-    let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
-    defer {
-      defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1")
-      defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
-    }
+    let restoreSettings = settingsRestorer(defaults)
+    defer { restoreSettings() }
     defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true,
       "preferredIP": "ipv4", "profilePreferredIP": "ipv4"]), forKey: "ElarniTunnelSettingsV1")
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
@@ -5356,11 +5238,8 @@ struct NativeControlChecks {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-core-order-\(UUID())")
     defer { try? FileManager.default.removeItem(at: directory) }
     let (store, selected, _) = try await twoSubscriptions(directory)
-    let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
-    defer {
-      defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1")
-      defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
-    }
+    let restoreSettings = settingsRestorer(defaults)
+    defer { restoreSettings() }
     defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
       forKey: "ElarniTunnelSettingsV1")
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
@@ -5425,9 +5304,7 @@ struct NativeControlChecks {
     let manager = SwitchManager(plan: plan)
     var removals = 0
     manager.removed = { removals += 1 }
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
     // The deletion's journal cannot be written while a folder that is not empty has its name.
     let journal = directory.appendingPathComponent("refresh-transaction-v1.json")
@@ -5480,15 +5357,10 @@ struct NativeControlChecks {
     let manager = SwitchManager(plan: Data("{}".utf8))
     manager.fixtureSession.fixtureStatus = .disconnected
     manager.fixtureSession.startable = true
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
-    let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
-    defer {
-      defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1")
-      defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
-    }
+    let restoreSettings = settingsRestorer(defaults)
+    defer { restoreSettings() }
     let apps = ["/Applications/A.app/", "/Applications/B.app/"]
     func update(_ targets: [String: String], mode: String = "bypass") async throws -> [String: Any] {
       try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
@@ -5597,15 +5469,10 @@ struct NativeControlChecks {
     try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
     let manager = SwitchManager(plan: Data("{}".utf8))
     manager.fixtureSession.fixtureStatus = .disconnected
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
-    let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
-    defer {
-      defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1")
-      defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
-    }
+    let restoreSettings = settingsRestorer(defaults)
+    defer { restoreSettings() }
     let app = "/Applications/A.app/"
     _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
       "perAppMode": "bypass", "perAppProcesses": [app], "perAppTargets": [app: "node:\(selected.node)"]])
@@ -5659,15 +5526,10 @@ struct NativeControlChecks {
     try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
     let manager = SwitchManager(plan: Data("{}".utf8))
     manager.fixtureSession.fixtureStatus = .disconnected
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
-    let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
-    defer {
-      defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1")
-      defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
-    }
+    let restoreSettings = settingsRestorer(defaults)
+    defer { restoreSettings() }
     let apps = ["/Applications/A.app/", "/Applications/B.app/", "/Applications/C.app/", "/Applications/D.app/"]
     // A link import joins the shown server's group: a server of this Mac that the backup does not have.
     let spareGroup = try await store.registerProfiles("socks://127.0.0.1:1082#Spare")
@@ -5720,15 +5582,10 @@ struct NativeControlChecks {
     try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
     let manager = SwitchManager(plan: Data("{}".utf8))
     manager.fixtureSession.fixtureStatus = .disconnected
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
-    let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
-    defer {
-      defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1")
-      defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
-    }
+    let restoreSettings = settingsRestorer(defaults)
+    defer { restoreSettings() }
     let app = "/Applications/A.app/"
     _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
       "perAppMode": "bypass", "perAppProcesses": [app], "perAppTargets": [app: "node:\(selected.node)"]])
@@ -5808,9 +5665,7 @@ struct NativeControlChecks {
     let selectedConfig = try store.outbound(nodeID: selected.node)
     try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
     let manager = SwitchManager(plan: Data("{}".utf8)); manager.fixtureSession.fixtureStatus = .disconnected
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
     let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
     defer { defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1"); defaults.removeObject(forKey: TunnelMethodChannel.automationKey) }
@@ -5957,25 +5812,7 @@ struct NativeControlChecks {
   static func perAppTargetRefreshCheck(defaults: UserDefaults) async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-per-app-refresh-\(UUID())")
     defer { try? FileManager.default.removeItem(at: directory) }
-    var values: [String: Data] = [:]
-    func key(_ query: CFDictionary) -> String { (query as NSDictionary)[kSecAttrAccount] as! String }
-    let secrets = SubscriptionSecretAccess(add: { query, _ in
-      let account = key(query)
-      guard values[account] == nil else { return errSecDuplicateItem }
-      values[account] = (query as NSDictionary)[kSecValueData] as? Data
-      return errSecSuccess
-    }, copy: { query, output in
-      guard let data = values[key(query)] else { return errSecItemNotFound }
-      output?.pointee = data as CFData; return errSecSuccess
-    }, update: { query, attributes in
-      values[key(query)] = (attributes as NSDictionary)[kSecValueData] as? Data; return errSecSuccess
-    }, delete: { query in values.removeValue(forKey: key(query)); return errSecSuccess },
-      accessGroup: { "TEST.com.elarni.per-app-refresh-checks" })
-    let store = try SubscriptionStore(directory: directory,
-      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets)
-    store.publishRefresh = { candidate in
-      _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
-    }
+    let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.per-app-refresh-checks")
     let id = try await store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Routed")
     _ = try await store.refresh(id: id)
     let groups = store.snapshot()["subscriptions"] as! [[String: Any]]
@@ -5988,15 +5825,10 @@ struct NativeControlChecks {
     defer { try? TunnelCommandCoordinator(defaults: defaults).persist(.disconnected) }
     let manager = SwitchManager(plan: Data("{}".utf8))
     manager.fixtureSession.fixtureStatus = .disconnected
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
-    let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
-    defer {
-      defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1")
-      defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
-    }
+    let restoreSettings = settingsRestorer(defaults)
+    defer { restoreSettings() }
     let app = "/Applications/A.app/"
     _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
       "perAppMode": "bypass", "perAppProcesses": [app], "perAppTargets": [app: "node:\(routed)"]])
@@ -6009,7 +5841,7 @@ struct NativeControlChecks {
     }
     // The tunnel now runs this plan, and the provider's next list leaves out the app's server.
     manager.fixtureSession.fixtureStatus = .connected
-    values["subscription.\(id).source"] = Data("socks://127.0.0.1:1080#Selected".utf8)
+    keychain.values["subscription.\(id).source"] = Data("socks://127.0.0.1:1080#Selected".utf8)
     let reply = try await messenger.call("refreshSubscription", arguments: ["id": id])
     let notice = "A server that an app is routed through is gone from its subscription. The connection keeps the old settings; " +
       "choose another server for that app in Per-app routing."
@@ -6019,7 +5851,7 @@ struct NativeControlChecks {
         "\(String(describing: reply["notice"]))")
     }
     guard manager.fixtureSession.status == .connected, manager.fixtureSession.switches == 0, savedPlan() == running,
-          TunnelCommandCoordinator(defaults: defaults).intent == .connected, values[routedRef] != nil else {
+          TunnelCommandCoordinator(defaults: defaults).intent == .connected, keychain.values[routedRef] != nil else {
       throw Failure(message: "a refresh that dropped a per-app target's server changed the running tunnel, its plan " +
         "or intent, or took that server's secret: \(manager.fixtureSession.switches) switches")
     }
@@ -6032,7 +5864,7 @@ struct NativeControlChecks {
       throw Failure(message: "a refused server edit changed the running tunnel or left a publication open")
     }
     _ = try await messenger.call("disconnect")
-    guard values[routedRef] == nil else { throw Failure(message: "the dropped per-app target's secret outlived the tunnel") }
+    guard keychain.values[routedRef] == nil else { throw Failure(message: "the dropped per-app target's secret outlived the tunnel") }
     do { _ = try await messenger.call("connect"); throw Failure(message: "Connect accepted a per-app target a refresh dropped") }
     catch let failure as Failure where failure.message == "connect: per_app_target_missing" {}
     print("PASS a refresh that drops a per-app target's server publishes while connected, keeps the tunnel and says why")
@@ -6044,25 +5876,7 @@ struct NativeControlChecks {
   static func perAppTargetSelectionRefreshCheck(defaults: UserDefaults) async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-per-app-selection-refresh-\(UUID())")
     defer { try? FileManager.default.removeItem(at: directory) }
-    var values: [String: Data] = [:]
-    func key(_ query: CFDictionary) -> String { (query as NSDictionary)[kSecAttrAccount] as! String }
-    let secrets = SubscriptionSecretAccess(add: { query, _ in
-      let account = key(query)
-      guard values[account] == nil else { return errSecDuplicateItem }
-      values[account] = (query as NSDictionary)[kSecValueData] as? Data
-      return errSecSuccess
-    }, copy: { query, output in
-      guard let data = values[key(query)] else { return errSecItemNotFound }
-      output?.pointee = data as CFData; return errSecSuccess
-    }, update: { query, attributes in
-      values[key(query)] = (attributes as NSDictionary)[kSecValueData] as? Data; return errSecSuccess
-    }, delete: { query in values.removeValue(forKey: key(query)); return errSecSuccess },
-      accessGroup: { "TEST.com.elarni.per-app-selection-refresh-checks" })
-    let store = try SubscriptionStore(directory: directory,
-      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets)
-    store.publishRefresh = { candidate in
-      _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
-    }
+    let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.per-app-selection-refresh-checks")
     let id = try await store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1081#Routed\nsocks://127.0.0.1:1082#Fallback")
     _ = try await store.refresh(id: id)
     let nodes = (store.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]]
@@ -6083,9 +5897,7 @@ struct NativeControlChecks {
     session.fixtureStatus = .disconnected
     // A start would be a failure this check reports, not a crash of the fixture.
     session.startable = true
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
     let app = "/Applications/A.app/"
     _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
@@ -6099,7 +5911,7 @@ struct NativeControlChecks {
     }
     // The tunnel now runs this plan, and the provider's next list keeps only the third server.
     session.fixtureStatus = .connected
-    values["subscription.\(id).source"] = Data("socks://127.0.0.1:1082#Fallback".utf8)
+    keychain.values["subscription.\(id).source"] = Data("socks://127.0.0.1:1082#Fallback".utf8)
     let reply: [String: Any]
     do { reply = try await messenger.call("refreshSubscription", arguments: ["id": id]) }
     catch let failure as Failure { throw Failure(message: "a refresh that dropped the selected and an app's server: \(failure.message)") }
@@ -6114,7 +5926,7 @@ struct NativeControlChecks {
     }
     guard session.stops == 0, session.starts == 0, session.switches == 0, session.fixtureStatus == .connected,
           savedPlan() == running, TunnelCommandCoordinator(defaults: defaults).intent == .connected,
-          controller.automationStatus != "selectedNodeRemoved", values[selectedRef] != nil, values[routedRef] != nil else {
+          controller.automationStatus != "selectedNodeRemoved", keychain.values[selectedRef] != nil, keychain.values[routedRef] != nil else {
       throw Failure(message: "a refresh that dropped the selected and an app's server changed the running tunnel, its plan " +
         "or intent, or took the dropped servers' secrets: \(session.stops) stops, \(session.starts) starts, " +
         "\(session.switches) switches, status \(session.fixtureStatus.rawValue), recovery \(controller.automationStatus)")
@@ -6125,7 +5937,7 @@ struct NativeControlChecks {
       throw Failure(message: "the state after the refresh changed the running tunnel: \(state["state"] ?? "none")")
     }
     _ = try await messenger.call("disconnect")
-    guard values[selectedRef] == nil, values[routedRef] == nil else {
+    guard keychain.values[selectedRef] == nil, keychain.values[routedRef] == nil else {
       throw Failure(message: "the dropped servers' secrets outlived the tunnel")
     }
     do { _ = try await messenger.call("connect"); throw Failure(message: "Connect accepted a per-app target a refresh dropped") }
@@ -6139,25 +5951,7 @@ struct NativeControlChecks {
   static func probePolicyRefreshHandoverCheck(defaults: UserDefaults) async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-probe-policy-handover-\(UUID())")
     defer { try? FileManager.default.removeItem(at: directory) }
-    var values: [String: Data] = [:]
-    func key(_ query: CFDictionary) -> String { (query as NSDictionary)[kSecAttrAccount] as! String }
-    let secrets = SubscriptionSecretAccess(add: { query, _ in
-      let account = key(query)
-      guard values[account] == nil else { return errSecDuplicateItem }
-      values[account] = (query as NSDictionary)[kSecValueData] as? Data
-      return errSecSuccess
-    }, copy: { query, output in
-      guard let data = values[key(query)] else { return errSecItemNotFound }
-      output?.pointee = data as CFData; return errSecSuccess
-    }, update: { query, attributes in
-      values[key(query)] = (attributes as NSDictionary)[kSecValueData] as? Data; return errSecSuccess
-    }, delete: { query in values.removeValue(forKey: key(query)); return errSecSuccess },
-      accessGroup: { "TEST.com.elarni.probe-policy-handover-checks" })
-    let store = try SubscriptionStore(directory: directory,
-      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets)
-    store.publishRefresh = { candidate in
-      _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
-    }
+    let (store, keychain) = try keychainStore(directory, group: "TEST.com.elarni.probe-policy-handover-checks")
     let id = try await store.registerProfiles("socks://127.0.0.1:1080#Selected\nsocks://127.0.0.1:1082#Fallback")
     _ = try await store.refresh(id: id)
     let nodes = (store.snapshot()["subscriptions"] as! [[String: Any]])[0]["nodes"] as! [[String: Any]]
@@ -6173,9 +5967,7 @@ struct NativeControlChecks {
     let session = manager.fixtureSession
     session.fixtureStatus = .disconnected
     session.startable = true
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     controller.validatePlanOverride = { _ in }
     defer { withExtendedLifetime(controller) {} }
     // includeAllNetworks: false makes requireProbePolicy throw AutomationFailure.unsupportedPolicy.
@@ -6189,7 +5981,7 @@ struct NativeControlChecks {
       targets: [AutomationConfiguration.Target(id: "probe", url: "https://probe.example/", expectedStatus: 204, expectedBody: "")]
     )
     session.fixtureStatus = .connected
-    values["subscription.\(id).source"] = Data("socks://127.0.0.1:1082#Fallback".utf8)
+    keychain.values["subscription.\(id).source"] = Data("socks://127.0.0.1:1082#Fallback".utf8)
     _ = try await messenger.call("refreshSubscription", arguments: ["id": id])
     guard store.selectedNodeID() == fallback, session.stops == 0, session.switches == 1,
           session.fixtureStatus == .connected, controller.automationStatus != "selectedNodeRemoved",
@@ -6225,9 +6017,7 @@ struct NativeControlChecks {
     session.fixtureStatus = .disconnected
     // A start would be a failure this check reports, not a crash of the fixture.
     session.startable = true
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
     // Not in alphabetical order, and the two rules on deleted servers are not next to each other.
     let apps = ["/Applications/Zed.app/", "/Applications/Proxy.app/", "/Applications/Kept.app/",
@@ -6553,6 +6343,23 @@ struct NativeControlChecks {
     return (store, keychain)
   }
 
+  // A control channel over [store] whose saved VPN configurations are [managers].
+  static func channel(_ defaults: UserDefaults, _ store: SubscriptionStore,
+                      _ managers: NETunnelProviderManager...) -> (ControlMessenger, TunnelMethodChannel) {
+    let messenger = ControlMessenger()
+    return (messenger, TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { managers }))
+  }
+
+  // Puts the saved tunnel settings back and drops the automation state when called.
+  static func settingsRestorer(_ defaults: UserDefaults) -> () -> Void {
+    let saved = defaults.data(forKey: "ElarniTunnelSettingsV1")
+    return {
+      defaults.set(saved, forKey: "ElarniTunnelSettingsV1")
+      defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
+    }
+  }
+
   // A server's stored profile, its first outbound dialing through an added one tagged "hop", as a provider's
   // chained server does.
   static func chainedProfile(_ profile: [String: Any]) throws -> [String: Any] {
@@ -6603,9 +6410,7 @@ struct NativeControlChecks {
     session.fixtureStatus = .disconnected
     // A start would be a failure this check reports, not a crash of the fixture.
     session.startable = true
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
     let apps = ["/Applications/Chained.app/", "/Applications/Gone.app/"]
     _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
@@ -6799,9 +6604,7 @@ struct NativeControlChecks {
     session.fixtureStatus = .disconnected
     // A start would be a failure this check reports, not a crash of the fixture.
     session.startable = true
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
     let app = "/Applications/A.app/"
     _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
@@ -6874,9 +6677,7 @@ struct NativeControlChecks {
     selProfile["remarks"] = "Selected"; aProfile["remarks"] = "RoutedA"; bChained["remarks"] = "RoutedB"
     let manager = SwitchManager(plan: Data("{}".utf8))
     manager.fixtureSession.fixtureStatus = .disconnected
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
     let appA = "/Applications/A.app/", appB = "/Applications/B.app/"
     _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
@@ -7069,9 +6870,7 @@ struct NativeControlChecks {
     session.fixtureStatus = .disconnected
     // A start would be a failure this check reports, not a crash of the fixture.
     session.startable = true
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
     let app = "/Applications/A.app/"
     _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
@@ -7149,9 +6948,7 @@ struct NativeControlChecks {
     // Whether the running server's secret was still there when the saved plan went.
     var removedWithSecret: Bool?
     manager.removed = { removedWithSecret = keychain.values[selectedRef] != nil }
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
     let app = "/Applications/A.app/"
     let app3 = "/Applications/Third.app/"
@@ -7226,9 +7023,7 @@ struct NativeControlChecks {
     let manager = SwitchManager(plan: Data("{}".utf8))
     manager.fixtureSession.fixtureStatus = .disconnected
     manager.fixtureSession.startable = true
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     let app = "/Applications/A.app/"
     _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
       "perAppMode": "bypass", "perAppProcesses": [app], "perAppTargets": [app: "node:\(other.node)"]])
@@ -7311,9 +7106,7 @@ struct NativeControlChecks {
       session.startable = true
       // A started tunnel is connecting until the change waits for it.
       session.startedStatus = .connecting
-      let messenger = ControlMessenger()
-      let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-        makeSubscriptions: { store }, loadPreferences: { [manager] })
+      let (messenger, controller) = channel(defaults, store, manager)
       defer { withExtendedLifetime(controller) {} }
       var waits = 0
       // Each wait lets a connecting tunnel settle: the first start fails when [startFails], any other connects.
@@ -7378,9 +7171,7 @@ struct NativeControlChecks {
       let session = manager.fixtureSession
       session.fixtureStatus = status
       session.startable = true
-      let messenger = ControlMessenger()
-      let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-        makeSubscriptions: { store }, loadPreferences: { [manager] })
+      let (messenger, controller) = channel(defaults, store, manager)
       defer { withExtendedLifetime(controller) {} }
       let current = controller.settingsStore.current
       do {
@@ -7441,9 +7232,7 @@ struct NativeControlChecks {
       let session = manager.fixtureSession
       session.fixtureStatus = status
       session.startable = true
-      let messenger = ControlMessenger()
-      let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-        makeSubscriptions: { store }, loadPreferences: { [manager] })
+      let (messenger, controller) = channel(defaults, store, manager)
       defer { withExtendedLifetime(controller) {} }
       do {
         try controller.settingsStore.current.checkListenerPorts()
@@ -7504,9 +7293,7 @@ struct NativeControlChecks {
     session.fixtureStatus = .connected
     // A start would be a failure this check reports, not a crash of the fixture.
     session.startable = true
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
     let current = controller.settingsStore.current
     guard current.perAppTargets == targets else {
@@ -7559,9 +7346,7 @@ struct NativeControlChecks {
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
     let manager = SwitchManager(plan: Data("{}".utf8))
     manager.fixtureSession.fixtureStatus = .connected
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     let logs = directory.appendingPathComponent("Logs", isDirectory: true)
     controller.logsDirectory = { logs }
     defer { withExtendedLifetime(controller) {} }
@@ -7629,9 +7414,7 @@ struct NativeControlChecks {
     try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
     let manager = SwitchManager(plan: Data("{}".utf8))
     manager.fixtureSession.fixtureStatus = .disconnected
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
     _ = try await messenger.call("selectNode", arguments: ["id": other.node])
     let saved = (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration!["planPayload"] as! Data
@@ -7686,9 +7469,7 @@ struct NativeControlChecks {
     let manager = SwitchManager(plan: Data(#"{"outboundFormat":"xrayProfile"}"#.utf8))
     manager.fixtureSession.fixtureStatus = .disconnected
     manager.fixtureSession.startable = true
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
 
     // 1. Direct Connect after restoreCatalogBackup (without selectNode) prepares pending geofiles.
@@ -7750,9 +7531,7 @@ struct NativeControlChecks {
     let manager = SwitchManager(plan: plan)
     manager.fixtureSession.fixtureStatus = .disconnected
     manager.fixtureSession.startable = true
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
     func armed() -> Bool {
       guard manager.isOnDemandEnabled, let rules = manager.onDemandRules, rules.count == 3 else { return false }
@@ -7841,9 +7620,7 @@ struct NativeControlChecks {
     let manager = SwitchManager(plan: plan)
     manager.fixtureSession.fixtureStatus = .disconnected
     manager.fixtureSession.startable = true
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (_, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
     func reached() -> [String] {
       ["\(manager.fixtureSession.fixtureStatus.rawValue)", controller.commands.intent?.rawValue ?? "none",
@@ -7911,9 +7688,7 @@ struct NativeControlChecks {
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
     let subscription = try store.subscriptionID(nodeID: pinned)
     let manager = SwitchManager(plan: plan)
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
     _ = try await messenger.call("configureAutomation", arguments: ["schemaVersion": 1, "enabled": true,
       "policy": "fixed", "subscriptionID": subscription, "nodeIDs": [pinned],
@@ -7941,9 +7716,7 @@ struct NativeControlChecks {
       forKey: "ElarniTunnelSettingsV1")
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
     let manager = SwitchManager(plan: Data("{}".utf8))
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
     func target(_ id: String) -> [String: Any] {
       ["id": id, "url": "https://\(id).invalid/", "expectedStatus": 204, "expectedBody": ""]
@@ -8222,11 +7995,6 @@ struct NativeControlChecks {
       let onWiFi = testCase["onWiFi"] as? Bool == true
       let ssid = (testCase["ssid"] is NSNull) ? nil : testCase["ssid"] as? String
       let expectConnect = testCase["expectConnect"] as? Bool == true
-      if onWiFi {
-        guard AppleProtectionPolicy.shouldConnectOnWiFi(ssid: ssid, trusted: trusted) == expectConnect else {
-          throw Failure(message: "\(name): shouldConnectOnWiFi mismatch")
-        }
-      }
       let rules = TunnelCommandCoordinator.untrustedWiFiRules(trusted: trusted)
       let action = evaluate(rules, onWiFi: onWiFi, ssid: ssid)
       guard (action == .connect) == expectConnect else {
@@ -8286,9 +8054,7 @@ struct NativeControlChecks {
       let session = manager.fixtureSession
       session.fixtureStatus = status
       session.startable = true
-      let messenger = ControlMessenger()
-      let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-        makeSubscriptions: { store }, loadPreferences: { [manager] })
+      let (messenger, controller) = channel(defaults, store, manager)
       defer { withExtendedLifetime(controller) {} }
       let reference = try store.outboundRef(nodeID: selected.node)
       var standard = controller.settingsStore.current
@@ -8503,9 +8269,7 @@ struct NativeControlChecks {
         session.providerState = "protectedFailure"
         session.bridgeLost = bridgeLost
       }
-      let messenger = ControlMessenger()
-      let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-        makeSubscriptions: { store }, loadPreferences: { [manager] })
+      let (messenger, controller) = channel(defaults, store, manager)
       defer { withExtendedLifetime(controller) {} }
       (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration =
         ["planPayload": try controller.makePlan(secretRef: reference)]
@@ -8559,9 +8323,7 @@ struct NativeControlChecks {
     session.startable = true
     manager.isOnDemandEnabled = true
     manager.onDemandRules = [NEOnDemandRuleConnect()]
-    let messenger = ControlMessenger()
-    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
-      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    let (messenger, controller) = channel(defaults, store, manager)
     defer { withExtendedLifetime(controller) {} }
     let plan = try controller.makePlan(secretRef: try store.outboundRef(nodeID: selected.node))
     let configuration = manager.protocolConfiguration as! NETunnelProviderProtocol
@@ -8732,8 +8494,8 @@ struct NativeControlChecks {
           let cases = fixture["cases"] as? [[String: Any]] else {
       throw Failure(message: "failed to parse route_plans.json fixture")
     }
-    guard cidrChecks.count >= 20 else {
-      throw Failure(message: "expected >= 20 cidrChecks, saw \(cidrChecks.count)")
+    guard cidrChecks.count >= 20, cases.count >= 55 else {
+      throw Failure(message: "expected >= 20 cidrChecks and >= 55 cases, saw \(cidrChecks.count) and \(cases.count)")
     }
 
     // After cutover onto Rust routePlan, macOS AppTunnelSettings matches every strict Rust cidrCheck

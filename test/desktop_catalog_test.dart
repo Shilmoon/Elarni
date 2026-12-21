@@ -8,13 +8,47 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/desktop_automation.dart';
 import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
-import 'package:elarni/domain_ffi.dart';
 import 'package:elarni/routing_policy.dart';
 import 'package:elarni/tunnel_channel.dart';
 
-import 'catalog_backup_contract_test.dart' show fakeCatalogBackup;
-import 'support/routing_explain_fixture.dart';
+import 'support/live_domain.dart';
 import 'support/subscription_domain.dart';
+
+/// A catalog with the remote source "feed" at [url], whose downloads the core
+/// imports as [imported] answers. [domain] answers first, null for an
+/// operation it leaves to the shared code; an identity is its payload.
+DesktopCatalog feedCatalog(
+  CatalogMap Function(CatalogMap payload) imported, {
+  CatalogMap? Function(String operation, CatalogMap payload)? domain,
+  String url = 'https://feed.example/sub',
+}) =>
+    DesktopCatalog(
+      DesktopCatalog.empty(),
+      (method, payload) async => switch (method) {
+        'fetchSubscription' => {
+          'body': 'feed',
+          'headers': {},
+          'url': payload['url'],
+        },
+        'importClientProfiles' => imported(payload),
+        _ => throw StateError(method),
+      },
+      (operation, payload) =>
+          domain?.call(operation, payload) ??
+          subscriptionDomain(operation, payload) ??
+          switch (operation) {
+            'catalogIdentity' ||
+            'catalogStableIdentity' => {'identity': jsonEncode(payload)},
+            _ => throw StateError(operation),
+          },
+    )..putSource({
+      'id': 'feed',
+      'name': 'Feed',
+      'url': url,
+      'format': 'source',
+      'status': 'ready',
+      'nodes': <CatalogMap>[],
+    });
 
 void main() {
   test('a new catalog requires a generated login for its local listeners', () {
@@ -217,7 +251,7 @@ void main() {
       (operation, payload) =>
           subscriptionDomain(operation, payload) ??
           switch (operation) {
-            'catalogBackup' => fakeCatalogBackup(payload),
+            'catalogBackup' => liveDomain('catalogBackup', payload),
             'catalogIdentity' => {'identity': jsonEncode(payload)},
             'decodeRouting' => {
               'import': {'profile': jsonDecode(payload['content']! as String)},
@@ -458,9 +492,9 @@ void main() {
         (operation, payload) =>
             subscriptionDomain(operation, payload) ??
             switch (operation) {
-              'catalogBackup' => fakeCatalogBackup(payload),
+              'catalogBackup' => liveDomain('catalogBackup', payload),
               'catalogIdentity' => {'identity': jsonEncode(payload)},
-              'perAppRouting' => _perAppTargetStandIn(payload),
+              'perAppRouting' => liveDomain('perAppRouting', payload),
               _ => throw StateError(operation),
             },
       );
@@ -519,14 +553,16 @@ void main() {
   // The compiler refuses a chained per-app server without saying for which
   // rule, so the window said "an app" whichever of several it was.
   test('the per-app targets on a chained server are named in order', () {
-    final fixture = _PerAppEligibilityFixture.load();
-    final path1 = fixture.byName(
+    CatalogMap serversOf(String name) => catalogMap(
+      fixtureCases('per_app_target_eligibility.json')
+          .singleWhere((c) => c.name == name)
+          .payload['servers'],
+    );
+    final servers1 = serversOf(
       'path 1: streamSettings.sockopt.dialerProxy wrapped and bare',
     );
-    final malformed = fixture.byName('malformed server shapes are unchained');
-    final servers1 = catalogMap(catalogMap(path1['payload'])['servers']);
-    final malformedServers = catalogMap(
-      catalogMap(malformed['payload'])['servers'],
+    final malformedServers = serversOf(
+      'malformed server shapes are unchained',
     );
     final sharedChained = servers1['wrapped-chained'];
     var calls = 0;
@@ -534,7 +570,7 @@ void main() {
     CatalogMap replay(String operation, CatalogMap payload) {
       calls++;
       lastPayload = payload;
-      return fixture.replay(operation, payload);
+      return liveDomain(operation, payload);
     }
 
     expect(
@@ -629,7 +665,7 @@ void main() {
       (operation, payload) =>
           subscriptionDomain(operation, payload) ??
           switch (operation) {
-            'catalogBackup' => fakeCatalogBackup(payload),
+            'catalogBackup' => liveDomain('catalogBackup', payload),
             'catalogIdentity' => () {
               identities++;
               // As the core refuses a configuration it cannot read.
@@ -637,7 +673,7 @@ void main() {
                 throw desktopError('invalid_routing');
               return {'identity': jsonEncode(payload)};
             }(),
-            'perAppRouting' => _perAppTargetStandIn(payload),
+            'perAppRouting' => liveDomain('perAppRouting', payload),
             _ => throw StateError(operation),
           },
     );
@@ -696,11 +732,11 @@ void main() {
         device
             .perAppTargets(device.settings)
             .map((target) => [target['process'], target['target']]),
-        [
+        unorderedEquals([
           ['telegram.exe', 'server'],
           ['game.exe', 'routing'],
           ['mail.exe', 'direct'],
-        ],
+        ]),
       );
     });
 
@@ -735,12 +771,12 @@ void main() {
       expect(catalog.missingPerAppTargets(catalog.settings), isEmpty);
       expect(
         catalog.perAppTargets(catalog.settings).map((t) => [t['process'], t['target']]),
-        [
+        unorderedEquals([
           ['telegram.exe', 'server'],
           ['browser.exe', 'server'],
           ['game.exe', 'routing'],
           ['mail.exe', 'direct'],
-        ],
+        ]),
       );
       // Visible same-device nodes match by direct ID without identity fallback;
       // only the hidden target fell through to check whether a visible copy existed.
@@ -762,15 +798,13 @@ void main() {
     test(
       'perAppTargetEligibility replays the shared Rust golden fixture and validates schemaVersion',
       () {
-        final fixture = _PerAppEligibilityFixture.load();
-        expect(fixture.cases.length, greaterThanOrEqualTo(14));
+        final cases = fixtureCases('per_app_target_eligibility.json');
+        expect(cases.length, greaterThanOrEqualTo(14));
 
-        for (final entry in fixture.cases) {
-          final name = entry['name']! as String;
-          final payload = catalogMap(entry['payload']);
+        for (final entry in cases) {
+          final (:name, operation: _, :payload, :response) = entry;
           final servers = catalogMap(payload['servers']);
           final rules = catalogList(payload['rules']);
-          final response = catalogMap(entry['response']);
           var calls = 0;
           final decoded = DesktopCatalog.perAppTargetEligibility(
             servers: servers,
@@ -807,7 +841,7 @@ void main() {
             existingTargets,
             domain: (op, sent) {
               targetCalls++;
-              return fixture.replay(op, sent);
+              return liveDomain(op, sent);
             },
           );
           expect(targetCalls, existingTargets.isEmpty ? 0 : 1, reason: name);
@@ -832,7 +866,7 @@ void main() {
               ],
             },
             (method, _) async => throw StateError(method),
-            fixture.replay,
+            liveDomain,
           );
           // TunnelSettings perAppTargets is keyed by unique process name.
           final targetMap = <String, String>{
@@ -1119,19 +1153,20 @@ void main() {
       isEmpty,
     );
     // Retargeting an app from chained server A to chained server B is newly chained.
-    final eligibilityFixture = _PerAppEligibilityFixture.load();
     final chainedConfig = catalogMap(
-      catalogMap(
-        eligibilityFixture.byName(
-          'path 1: streamSettings.sockopt.dialerProxy wrapped and bare',
-        )['payload'],
-      )['servers'],
+      fixtureCases('per_app_target_eligibility.json')
+          .singleWhere(
+            (c) =>
+                c.name ==
+                'path 1: streamSettings.sockopt.dialerProxy wrapped and bare',
+          )
+          .payload['servers'],
     )['wrapped-chained'];
     DesktopCatalog chainedCat(String id) => DesktopCatalog({
       ...DesktopCatalog.empty(),
       'settings': settings.copyWith(perAppProcesses: ['telegram.exe'], perAppTargets: {'telegram.exe': 'node:$id'}).toMap(),
       'subscriptions': [{'id': 'sub', 'nodes': [for (final n in ['a', 'b']) {'id': n, 'name': n, 'format': 'xrayProfile', 'config': chainedConfig}]}],
-    }, (m, p) async => throw StateError(m), eligibilityFixture.replay);
+    }, (m, p) async => throw StateError(m), liveDomain);
     expect(chainedCat('a').perAppTargetsChainedSince(chainedCat('a')), isEmpty);
     expect(chainedCat('b').perAppTargetsChainedSince(chainedCat('a')), ['telegram.exe']);
   });
@@ -1381,41 +1416,10 @@ void main() {
     late List<CatalogMap> feed;
     late List<String> notices;
     final sourceURLs = <Object?>[];
-    DesktopCatalog catalog(String url) =>
-        DesktopCatalog(
-          DesktopCatalog.empty(),
-          (method, payload) async {
-            if (method == 'importClientProfiles') {
-              sourceURLs.add(payload['sourceURL']);
-            }
-            return switch (method) {
-              'fetchSubscription' => {
-                'body': 'feed',
-                'headers': {},
-                'url': payload['url'],
-              },
-              'importClientProfiles' => {
-                'profiles': feed,
-                if (notices.isNotEmpty) 'notices': notices,
-              },
-              _ => throw StateError(method),
-            };
-          },
-          (operation, payload) =>
-              subscriptionDomain(operation, payload) ??
-              switch (operation) {
-                'catalogIdentity' ||
-                'catalogStableIdentity' => {'identity': jsonEncode(payload)},
-                _ => throw StateError(operation),
-              },
-        )..putSource({
-          'id': 'feed',
-          'name': 'Feed',
-          'url': url,
-          'format': 'source',
-          'status': 'ready',
-          'nodes': <CatalogMap>[],
-        });
+    DesktopCatalog catalog(String url) => feedCatalog((payload) {
+      sourceURLs.add(payload['sourceURL']);
+      return {'profiles': feed, if (notices.isNotEmpty) 'notices': notices};
+    }, url: url);
     SubscriptionGroup shown(DesktopCatalog catalog) =>
         SubscriptionGroup.fromMap(
           catalogList(catalog.snapshot()['subscriptions']).single,
@@ -1490,33 +1494,7 @@ void main() {
       },
     };
     var feed = [server('a'), server('b')];
-    final catalog = DesktopCatalog(
-      DesktopCatalog.empty(),
-      (method, payload) async => switch (method) {
-        'fetchSubscription' => {
-          'body': 'feed',
-          'headers': {},
-          'url': payload['url'],
-        },
-        'importClientProfiles' => {'profiles': feed},
-        _ => throw StateError(method),
-      },
-      (operation, payload) =>
-          subscriptionDomain(operation, payload) ??
-          switch (operation) {
-            'catalogIdentity' => {'identity': jsonEncode(payload)},
-            'catalogStableIdentity' => {'identity': jsonEncode(payload)},
-            _ => throw StateError(operation),
-          },
-    );
-    catalog.putSource({
-      'id': 'feed',
-      'name': 'Feed',
-      'url': 'https://feed.example/sub',
-      'format': 'source',
-      'status': 'ready',
-      'nodes': <CatalogMap>[],
-    });
+    final catalog = feedCatalog((_) => {'profiles': feed});
     await catalog.refresh('feed');
     final nodes = catalogList(catalog.source('feed')['nodes']);
     final removed = nodes.first['id']! as String;
@@ -1595,59 +1573,40 @@ void main() {
   // platform, only the last one Elarni accepts applies (N-4).
   test('the last provider routing link Elarni accepts applies', () async {
     var routing = <String>[];
-    final catalog = DesktopCatalog(
-      DesktopCatalog.empty(),
-      (method, payload) async => switch (method) {
-        'fetchSubscription' => {
-          'body': 'feed',
-          'headers': {},
-          'url': payload['url'],
-        },
-        'importClientProfiles' => {
-          'profiles': [
-            {
-              'format': 'xrayProfile',
-              'name': 'a',
-              'config': {
-                'outbounds': [
-                  {
-                    'protocol': 'vless',
-                    'settings': {'address': 'a.example', 'port': 443},
-                  },
-                ],
+    final catalog = feedCatalog(
+      (_) => {
+        'profiles': [
+          {
+            'format': 'xrayProfile',
+            'name': 'a',
+            'config': {
+              'outbounds': [
+                {
+                  'protocol': 'vless',
+                  'settings': {'address': 'a.example', 'port': 443},
+                },
+              ],
+            },
+          },
+        ],
+        'provider': {'routing': routing},
+      },
+      domain: (operation, payload) => switch (operation) {
+        'decodeRouting'
+            when !(payload['content']! as String).endsWith('/Unreadable') =>
+          {
+            'import': {
+              'action': 'add',
+              'profile': {
+                'Name': (payload['content']! as String).split('/').last,
               },
             },
-          ],
-          'provider': {'routing': routing},
-        },
-        _ => throw StateError(method),
-      },
-      (operation, payload) =>
-          subscriptionDomain(operation, payload) ??
-          switch (operation) {
-            'decodeRouting'
-                when !(payload['content']! as String).endsWith('/Unreadable') =>
-              {
-                'import': {
-                  'action': 'add',
-                  'profile': {
-                    'Name': (payload['content']! as String).split('/').last,
-                  },
-                },
-              },
-            'decodeRouting' => throw desktopError('invalid_routing'),
-            'mergeManagedRouting' => {'routeModel': {}},
-            _ => throw StateError(operation),
           },
+        'decodeRouting' => throw desktopError('invalid_routing'),
+        'mergeManagedRouting' => {'routeModel': {}},
+        _ => null,
+      },
     );
-    catalog.putSource({
-      'id': 'feed',
-      'name': 'Feed',
-      'url': 'https://feed.example/sub',
-      'format': 'source',
-      'status': 'ready',
-      'nodes': <CatalogMap>[],
-    });
     String? provided() =>
         catalog.routes
                 .where((route) => route['providerSubscriptionId'] == 'feed')
@@ -1680,70 +1639,49 @@ void main() {
     var routing = '';
     var name = 'a';
     var directives = <String>[];
-    final catalog = DesktopCatalog(
-      DesktopCatalog.empty(),
-      (method, payload) async => switch (method) {
-        'fetchSubscription' => {
-          'body': 'feed',
-          'headers': {},
-          'url': payload['url'],
+    final catalog = feedCatalog(
+      (_) => {
+        'profiles': [
+          {
+            'format': 'xrayProfile',
+            'name': name,
+            'config': {
+              'outbounds': [
+                {
+                  'protocol': 'vless',
+                  'settings': {'address': '$name.example', 'port': 443},
+                },
+              ],
+            },
+          },
+        ],
+        'directives': directives,
+        'provider': {
+          'routing': [if (routing.isNotEmpty) routing],
         },
-        'importClientProfiles' => {
-          'profiles': [
-            {
-              'format': 'xrayProfile',
-              'name': name,
-              'config': {
-                'outbounds': [
-                  {
-                    'protocol': 'vless',
-                    'settings': {'address': '$name.example', 'port': 443},
-                  },
-                ],
+      },
+      domain: (operation, payload) => switch (operation) {
+        // "Unreadable" does not decode; "Large" decodes but does not merge,
+        // as a profile over the routing limits.
+        'decodeRouting'
+            when !(payload['content']! as String).endsWith('/Unreadable') =>
+          {
+            'import': {
+              'action': 'add',
+              'activate': true,
+              'profile': {
+                'Name': (payload['content']! as String).split('/').last,
               },
             },
-          ],
-          'directives': directives,
-          'provider': {
-            'routing': [if (routing.isNotEmpty) routing],
           },
-        },
-        _ => throw StateError(method),
+        'mergeManagedRouting'
+            when catalogMap(payload['profile'])['Name'] != 'Large' =>
+          {'routeModel': <String, Object?>{}},
+        'decodeRouting' ||
+        'mergeManagedRouting' => throw desktopError('invalid_routing'),
+        _ => null,
       },
-      (operation, payload) =>
-          subscriptionDomain(operation, payload) ??
-          switch (operation) {
-            'catalogIdentity' => {'identity': jsonEncode(payload)},
-            'catalogStableIdentity' => {'identity': jsonEncode(payload)},
-            // "Unreadable" does not decode; "Large" decodes but does not merge,
-            // as a profile over the routing limits.
-            'decodeRouting'
-                when !(payload['content']! as String).endsWith('/Unreadable') =>
-              {
-                'import': {
-                  'action': 'add',
-                  'activate': true,
-                  'profile': {
-                    'Name': (payload['content']! as String).split('/').last,
-                  },
-                },
-              },
-            'mergeManagedRouting'
-                when catalogMap(payload['profile'])['Name'] != 'Large' =>
-              {'routeModel': <String, Object?>{}},
-            'decodeRouting' ||
-            'mergeManagedRouting' => throw desktopError('invalid_routing'),
-            _ => throw StateError(operation),
-          },
     );
-    catalog.putSource({
-      'id': 'feed',
-      'name': 'Feed',
-      'url': 'https://feed.example/sub',
-      'format': 'source',
-      'status': 'ready',
-      'nodes': <CatalogMap>[],
-    });
     CatalogMap metadata() => catalogMap(catalog.source('feed')['metadata']);
     List<Object?> names() => [
       for (final node in catalogList(catalog.source('feed')['nodes']))
@@ -1828,33 +1766,7 @@ void main() {
       },
     };
     var feed = [server('a'), server('b'), server('c')];
-    final catalog = DesktopCatalog(
-      DesktopCatalog.empty(),
-      (method, payload) async => switch (method) {
-        'fetchSubscription' => {
-          'body': 'feed',
-          'headers': {},
-          'url': payload['url'],
-        },
-        'importClientProfiles' => {'profiles': feed},
-        _ => throw StateError(method),
-      },
-      (operation, payload) =>
-          subscriptionDomain(operation, payload) ??
-          switch (operation) {
-            'catalogIdentity' => {'identity': jsonEncode(payload)},
-            'catalogStableIdentity' => {'identity': jsonEncode(payload)},
-            _ => throw StateError(operation),
-          },
-    );
-    catalog.putSource({
-      'id': 'feed',
-      'name': 'Feed',
-      'url': 'https://feed.example/sub',
-      'format': 'source',
-      'status': 'ready',
-      'nodes': <CatalogMap>[],
-    });
+    final catalog = feedCatalog((_) => {'profiles': feed});
     await catalog.refresh('feed');
     final ids = {
       for (final node in catalogList(catalog.source('feed')['nodes']))
@@ -2009,53 +1921,30 @@ void main() {
   });
 
   test('a provider DNS that asks the system resolver is noted', () async {
-    final catalog = DesktopCatalog(
-      DesktopCatalog.empty(),
-      (method, payload) async => switch (method) {
-        'fetchSubscription' => {
-          'body': 'profiles',
-          'headers': {},
-          'url': payload['url'],
-        },
-        'importClientProfiles' => {
-          'profiles': [
-            {
-              'format': 'xrayProfile',
-              'name': 'Server',
-              'config': {
-                'dns': {
-                  'servers': ['localhost'],
-                },
-                'outbounds': [
-                  {
-                    'protocol': 'vless',
-                    'settings': {'id': 'server'},
-                  },
-                ],
+    final catalog = feedCatalog(
+      (_) => {
+        'profiles': [
+          {
+            'format': 'xrayProfile',
+            'name': 'Server',
+            'config': {
+              'dns': {
+                'servers': ['localhost'],
               },
+              'outbounds': [
+                {
+                  'protocol': 'vless',
+                  'settings': {'id': 'server'},
+                },
+              ],
             },
-          ],
-          'provider': {
-            'notices': ['system_resolver_dns'],
           },
+        ],
+        'provider': {
+          'notices': ['system_resolver_dns'],
         },
-        _ => throw StateError(method),
       },
-      (operation, payload) =>
-          subscriptionDomain(operation, payload) ??
-          switch (operation) {
-            'catalogIdentity' => {'identity': jsonEncode(payload)},
-            _ => throw StateError(operation),
-          },
     );
-    catalog.putSource({
-      'id': 'feed',
-      'name': 'Feed',
-      'url': 'https://feed.example/sub',
-      'format': 'source',
-      'status': 'ready',
-      'nodes': <CatalogMap>[],
-    });
     await catalog.refresh('feed');
     expect(
       catalogMap(catalog.source('feed')['metadata'])['dnsNotice'],
@@ -2065,48 +1954,25 @@ void main() {
 
   test('servers the import skipped are counted and named', () async {
     var imported = <String, Object?>{};
-    final catalog = DesktopCatalog(
-      DesktopCatalog.empty(),
-      (method, payload) async => switch (method) {
-        'fetchSubscription' => {
-          'body': 'feed',
-          'headers': {},
-          'url': payload['url'],
-        },
-        'importClientProfiles' => {
-          'profiles': [
-            {
-              'format': 'xrayProfile',
-              'name': 'Server',
-              'config': {
-                'outbounds': [
-                  {
-                    'protocol': 'vless',
-                    'settings': {'id': 'server'},
-                  },
-                ],
-              },
+    final catalog = feedCatalog(
+      (_) => {
+        'profiles': [
+          {
+            'format': 'xrayProfile',
+            'name': 'Server',
+            'config': {
+              'outbounds': [
+                {
+                  'protocol': 'vless',
+                  'settings': {'id': 'server'},
+                },
+              ],
             },
-          ],
-          ...imported,
-        },
-        _ => throw StateError(method),
-      },
-      (operation, payload) =>
-          subscriptionDomain(operation, payload) ??
-          switch (operation) {
-            'catalogIdentity' => {'identity': jsonEncode(payload)},
-            _ => throw StateError(operation),
           },
+        ],
+        ...imported,
+      },
     );
-    catalog.putSource({
-      'id': 'feed',
-      'name': 'Feed',
-      'url': 'https://feed.example/sub',
-      'format': 'source',
-      'status': 'ready',
-      'nodes': <CatalogMap>[],
-    });
     CatalogMap metadata() => catalogMap(catalog.source('feed')['metadata']);
     imported = {
       // The core lists at most 32; the count is of all of them.
@@ -2148,41 +2014,17 @@ void main() {
       'primary': [0, 1],
       'reserve': [2],
     };
-    CatalogMap? selection;
     final merges = <CatalogMap>[];
-    final catalog = DesktopCatalog(
-      DesktopCatalog.empty(),
-      (method, payload) async => switch (method) {
-        'fetchSubscription' => {
-          'body': 'feed',
-          'headers': {},
-          'url': payload['url'],
-        },
-        'importClientProfiles' => {
-          'profiles': [server('a'), server('b'), server('c')],
-          'provider': {'reserve': ?policy},
-        },
-        _ => throw StateError(method),
+    final catalog = feedCatalog(
+      (_) => {
+        'profiles': [server('a'), server('b'), server('c')],
+        'provider': {'reserve': ?policy},
       },
-      (operation, payload) {
+      domain: (operation, payload) {
         if (operation == 'subscriptionMerge') merges.add(payload);
-        final reply = subscriptionDomain(operation, payload)!;
-        // The stand-in keeps every server, so positions stay as they came.
-        return {
-          ...reply,
-          'reserve': ?payload['reserve'],
-          'selection': ?selection,
-        };
+        return liveDomain(operation, payload);
       },
     );
-    catalog.putSource({
-      'id': 'feed',
-      'name': 'Feed',
-      'url': 'https://feed.example/sub',
-      'format': 'source',
-      'status': 'ready',
-      'nodes': <Object?>[],
-    });
     catalog.applyFeed('feed', await catalog.fetchFeed('feed'));
     final ids = [
       for (final node in catalogList(catalog.source('feed')['nodes']))
@@ -2196,17 +2038,15 @@ void main() {
     });
     // The provider names another entry, which the selected one follows.
     catalog.data['selectedNodeId'] = ids[0];
-    selection = {
-      'action': 'anchor',
-      'candidates': [
-        {'position': 1},
-      ],
+    policy = {
+      'primary': [1, 0],
+      'reserve': [2],
     };
     catalog.applyFeed('feed', await catalog.fetchFeed('feed'));
     expect(merges.last['previousAnchor'], ids[0]);
     expect(catalog.selected, ids[1]);
     // A refresh without a policy leaves the subscription without one.
-    policy = selection = null;
+    policy = null;
     catalog.applyFeed('feed', await catalog.fetchFeed('feed'));
     expect(catalog.source('feed').containsKey('reserve'), false);
     expect(catalog.selected, ids[1]);
@@ -2402,30 +2242,12 @@ void main() {
   providerCatalog() {
     var feed = <CatalogMap>[];
     var provider = <String, Object?>{};
-    final catalog = DesktopCatalog(
-      DesktopCatalog.empty(),
-      (method, payload) async => switch (method) {
-        'fetchSubscription' => {
-          'body': 'feed',
-          'headers': {},
-          'url': payload['url'],
-        },
-        'importClientProfiles' => {'profiles': feed, 'provider': provider},
-        _ => throw StateError(method),
-      },
-      (operation, payload) => operation == 'catalogBackup'
-          ? fakeCatalogBackup(payload)
-          : subscriptionDomain(operation, payload) ??
-              (throw StateError(operation)),
+    final catalog = feedCatalog(
+      (_) => {'profiles': feed, 'provider': provider},
+      domain: (operation, payload) => operation == 'catalogBackup'
+          ? liveDomain('catalogBackup', payload)
+          : null,
     );
-    catalog.putSource({
-      'id': 'feed',
-      'name': 'Feed',
-      'url': 'https://feed.example/sub',
-      'format': 'source',
-      'status': 'ready',
-      'nodes': <CatalogMap>[],
-    });
     return (
       catalog: catalog,
       serve: (servers, answer) {
@@ -2812,9 +2634,7 @@ void main() {
         return {};
       },
       platformIO: (_, _) async => {},
-      domainSync: (op, payload) => op == 'routePlan'
-          ? RoutePlanFixture.shared.domain(op, payload)
-          : settingsPlanDomain(op, payload),
+      domainSync: liveDomain,
     );
     addTearDown(proxy.dispose);
     final base = await proxy.control.tunnelSettings();
@@ -2852,9 +2672,7 @@ void main() {
           return {};
         },
         platformIO: (_, _) async => {},
-        domainSync: (op, payload) => op == 'routePlan'
-            ? RoutePlanFixture.shared.domain(op, payload)
-            : settingsPlanDomain(op, payload),
+        domainSync: liveDomain,
       );
       addTearDown(proxy.dispose);
       final base = (await proxy.control.tunnelSettings()).copyWith(xrayTunEnabled: true);
@@ -2903,7 +2721,7 @@ void main() {
       (operation, payload) =>
           subscriptionDomain(operation, payload) ??
           switch (operation) {
-            'perAppRouting' => _perAppTargetStandIn(payload),
+            'perAppRouting' => liveDomain('perAppRouting', payload),
             _ => throw StateError(operation),
           },
     );
@@ -2958,14 +2776,22 @@ void main() {
       String name = 'Main',
       String? providerSubId,
       List<CatalogMap> managedSources = const [],
+      CatalogMap lists = const {},
       CatalogMap? policy,
     }) {
-      final profile = <String, Object?>{
-        'Name': name,
-        'GlobalProxy': 'true',
-        'RouteOrder': 'block-proxy-direct',
-        if (managedSources.isNotEmpty) 'ManagedSources': managedSources,
-      };
+      // As an import stores it: every field filled in, with its route model.
+      final decoded = catalogMap(
+        liveDomain('decodeRouting', {
+          'content': jsonEncode({
+            'Name': name,
+            'GlobalProxy': 'true',
+            'RouteOrder': 'block-proxy-direct',
+            if (managedSources.isNotEmpty) 'ManagedSources': managedSources,
+          }),
+          'keepSystemDns': true,
+        })['import'],
+      );
+      final profile = catalogMap(decoded['profile']);
       return {
         'id': id,
         'name': name,
@@ -2975,11 +2801,13 @@ void main() {
         'enabled': true,
         'profile': profile,
         'original': copyCatalog(profile),
-        'lists': <String, Object?>{},
-        'routeModel': {
-          'rules': const <Object?>[],
-          'fallbackAction': 'proxy',
-        },
+        'lists': copyCatalog(lists),
+        'routeModel': lists.isEmpty
+            ? decoded['routeModel']
+            : liveDomain('mergeManagedRouting', {
+                'profile': profile,
+                'lists': lists,
+              })['routeModel'],
         if (policy != null) 'policy': policy,
       };
     }
@@ -3031,800 +2859,13 @@ void main() {
       'assignments': {'s1': 'r1'},
     };
 
-    /// Deterministic in-process domain harness implementing Rust FFI policy,
-    /// impact, reconciliation, export, and backup v2 contracts for DesktopCatalog
-    /// & DesktopProxy acceptance tests.
-    DomainRequest policyDomainHarness({
+    /// The real library, with [override]'s answer first where it gives one.
+    DomainRequest policyDomain({
       CatalogMap Function(String op, CatalogMap payload)? override,
-    }) {
-      return (operation, payload) {
-        if (override != null) {
-          final custom = override(operation, payload);
-          if (custom.isNotEmpty) return custom;
-        }
-        switch (operation) {
-          case 'catalogBackup':
-            return fakeCatalogBackup(payload);
-          case 'catalogIdentity':
-          case 'catalogStableIdentity':
-            return {'identity': DesktopCatalog.identity(payload)};
-          case 'decodeRouting':
-            final raw = (payload['content']! as String).trim();
-            if (raw == 'elarni://routing/off') {
-              return {
-                'import': {
-                  'action': 'off',
-                  'activate': false,
-                },
-              };
-            }
-            final decoded = jsonDecode(raw) as Map;
-            return {
-              'import': {
-                'action': 'apply',
-                'activate': false,
-                'profile': catalogMap(decoded),
-              },
-            };
-          case 'mergeManagedRouting':
-            final prof = catalogMap(payload['profile'] ?? const {});
-            final destById = <String, String>{
-              for (final src in catalogList(prof['ManagedSources']))
-                if (src['id'] case final String sid)
-                  sid: (src['destination'] as String?) ?? 'proxy',
-            };
-            final lists = catalogMap(payload['lists'] ?? const {});
-            return {
-              'routeModel': {
-                'rules': [
-                  for (final e in lists.entries)
-                    if (destById[e.key] != 'dns')
-                      {
-                        'action': destById[e.key] ?? 'proxy',
-                        'domains': e.value,
-                      },
-                ],
-                'fallbackAction': 'proxy',
-              },
-            };
-          case 'parseManagedDomains':
-            final lines = (payload['text']! as String)
-                .split('\n')
-                .map((l) => l.trim())
-                .where((l) => l.isNotEmpty)
-                .toList();
-            return {'domains': lines};
-          case 'routingOverview':
-            if (payload['policyVersion'] != 1) {
-              throw desktopError('policy_runtime_unsupported');
-            }
-            return {
-              'policyVersion': 1,
-              'schemaVersion': 1,
-              'warnings': const <Object?>[],
-              'overlaps': const <Object?>[],
-              'assets': const <String, Object?>{},
-              'cacheKey': 'k1',
-            };
-          case 'routingPolicyImpact':
-            final cat = catalogMap(payload['catalog']);
-            final mut = catalogMap(payload['mutation']);
-            final kind = mut['kind']! as String;
-            bool matchServer(CatalogMap srv) {
-              if (kind == 'deleteServer' || kind == 'hideServer') {
-                final t = catalogMap(mut['server']);
-                return srv['subscriptionId'] == t['subscriptionId'] &&
-                    srv['nodeId'] == t['nodeId'];
-              }
-              if (kind == 'removeSubscription') {
-                return srv['subscriptionId'] == mut['subscriptionId'];
-              }
-              return false;
-            }
-            final affectedProfiles = <CatalogMap>[];
-            final affectedGroups = <CatalogMap>[];
-            var requiresResolution = false;
-            var directGroupInUse = false;
-            for (final g in catalogList(cat['policyGroups'])) {
-              final members = catalogList(g['members']);
-              final hits = members
-                  .where((m) => matchServer(catalogMap(m['server'])))
-                  .toList();
-              if (hits.isNotEmpty) {
-                requiresResolution = true;
-                affectedGroups.add({'groupId': g['id'], 'members': hits});
-              }
-            }
-            for (final p in catalogList(cat['profiles'])) {
-              final pol = p['policy'];
-              if (pol is! Map) continue;
-              final rules = catalogList(pol['rules']);
-              final hits = <CatalogMap>[];
-              for (final r in rules) {
-                final t = r['target'];
-                if (t is! Map) continue;
-                if (t['kind'] == 'server' &&
-                    matchServer(catalogMap(t['server']))) {
-                  requiresResolution = true;
-                  hits.add({'rule': r});
-                } else if (kind == 'deleteGroup' &&
-                    t['kind'] == 'group' &&
-                    t['groupId'] == mut['groupId']) {
-                  requiresResolution = true;
-                  directGroupInUse = true;
-                  hits.add({'rule': r});
-                }
-              }
-              if (hits.isNotEmpty) {
-                affectedProfiles.add({
-                  'profileId': p['id'],
-                  'affectedRules': hits,
-                });
-              }
-            }
-            return {
-              'policyVersion': 1,
-              'revision': cat['revision'],
-              'hasImpact':
-                  affectedProfiles.isNotEmpty || affectedGroups.isNotEmpty,
-              'requiresResolution': requiresResolution,
-              if (directGroupInUse) 'blockingError': 'policy_group_in_use',
-              'affectedProfiles': affectedProfiles,
-              'affectedGroups': affectedGroups,
-              'affectedPerApp': [
-                for (final app in catalogList(cat['perAppTargets']))
-                  if (matchServer(catalogMap(app['server'])))
-                    {
-                      'appId': app['appId'],
-                      'server': app['server'],
-                      'consequence': 'followRoutingRules',
-                    },
-              ],
-              'affectedAssignments': const <Object?>[],
-            };
-          case 'reconcileRoutingPolicy':
-            final rev = payload['revision']! as int;
-            final nodes = {
-              for (final n in catalogList(payload['catalogNodes']))
-                '${catalogMap(n['server'])['subscriptionId']}:${catalogMap(n['server'])['nodeId']}':
-                    n,
-            };
-            final confirmations = catalogList(
-              payload['confirmations'] ?? const [],
-            );
-            for (final c in confirmations) {
-              if (c['expectedRevision'] != rev) {
-                throw desktopError('policy_revision_conflict');
-              }
-            }
-            final confByLoc = {
-              for (final c in confirmations)
-                jsonEncode(c['locator']): c,
-            };
-            final bindings = catalogList(payload['bindings']);
-            final bindingByLoc = {
-              for (final b in bindings) jsonEncode(b['locator']): copyCatalog(b),
-            };
-            final nextProfiles = <CatalogMap>[];
-            final nextGroups = <CatalogMap>[];
-            final outcomes = <CatalogMap>[];
-            var pendingCount = 0;
-
-            ({CatalogMap target, bool pending}) reconcileRef(
-              CatalogMap locator,
-              CatalogMap currentTarget,
-            ) {
-              final locKey = jsonEncode(locator);
-              final binding = bindingByLoc[locKey];
-              final conf = confByLoc[locKey];
-              if (conf != null && binding != null) {
-                final decision = catalogMap(conf['decision']);
-                if (decision['kind'] == 'acceptCandidate') {
-                  final srv = catalogMap(conf['candidateServer']);
-                  final n = nodes['${srv['subscriptionId']}:${srv['nodeId']}'];
-                  binding
-                    ..remove('pending')
-                    ..['evidence'] = {
-                      'server': srv,
-                      'identityDigest': n?['identityDigest'] ?? '0' * 64,
-                      'stableIdentityDigest':
-                          n?['stableIdentityDigest'] ?? '0' * 64,
-                    };
-                  return (
-                    target: {'kind': 'server', 'server': srv},
-                    pending: false,
-                  );
-                }
-                if (decision['kind'] == 'block') {
-                  binding.remove('pending');
-                  return (target: const {'kind': 'block'}, pending: false);
-                }
-              }
-              if (binding == null) return (target: currentTarget, pending: false);
-              final ev = catalogMap(binding['evidence']);
-              final srv = catalogMap(ev['server']);
-              final n = nodes['${srv['subscriptionId']}:${srv['nodeId']}'];
-              if (n == null || n['hidden'] == true) {
-                return (
-                  target: const {'kind': 'unavailable', 'reason': 'missing'},
-                  pending: false,
-                );
-              }
-              if (n['eligibility'] == 'chained') {
-                return (
-                  target: const {
-                    'kind': 'unavailable',
-                    'reason': 'unsupportedChain',
-                  },
-                  pending: false,
-                );
-              }
-              final merge = n['mergeEvidence'];
-              final weak =
-                  merge is Map &&
-                  (merge['ambiguous'] == true ||
-                      merge['matchQuality'] == 'nameOnly' ||
-                      merge['matchQuality'] == 'transportAndName');
-              final digestChanged =
-                  n['identityDigest'] != ev['identityDigest'] &&
-                  n['stableIdentityDigest'] != ev['stableIdentityDigest'];
-              if (weak || digestChanged || binding['pending'] is Map) {
-                binding['pending'] ??= {
-                  'candidateServer': srv,
-                  'candidateIdentityDigest': n['identityDigest'],
-                  'candidateStableIdentityDigest': n['stableIdentityDigest'],
-                  'reason': weak ? 'weakMatchNameOnly' : 'identityMismatch',
-                  'detectedRevision': rev,
-                };
-                pendingCount++;
-                return (
-                  target: const {
-                    'kind': 'unavailable',
-                    'reason': 'identityChanged',
-                  },
-                  pending: true,
-                );
-              }
-              return (
-                target: {'kind': 'server', 'server': srv},
-                pending: false,
-              );
-            }
-
-            for (final p in catalogList(payload['profiles'])) {
-              final pid = p['id']! as String;
-              final pol = copyCatalog(catalogMap(p['policy']));
-              final rules = catalogList(pol['rules']);
-              for (var i = 0; i < rules.length; i++) {
-                final r = rules[i];
-                if (r['kind'] != 'custom' && r['kind'] != 'managed') continue;
-                final t = catalogMap(r['target']);
-                if (t['kind'] != 'server' && t['kind'] != 'unavailable') {
-                  continue;
-                }
-                final loc = r['kind'] == 'custom'
-                    ? {'kind': 'customRule', 'profileId': pid, 'ruleId': r['id']}
-                    : {
-                        'kind': 'managedRule',
-                        'profileId': pid,
-                        'sourceId': r['sourceId'],
-                      };
-                final res = reconcileRef(loc, t);
-                rules[i] = {...r, 'target': res.target};
-              }
-              pol['rules'] = rules;
-              nextProfiles.add({'id': pid, 'policy': pol});
-            }
-            for (final g in catalogList(payload['policyGroups'])) {
-              final nextG = copyCatalog(g);
-              final keptMembers = <CatalogMap>[];
-              final seenMemberIds = <String>{};
-              String? blockedReason;
-              for (final m in catalogList(g['members'])) {
-                final mid = m['id']! as String;
-                seenMemberIds.add(mid);
-                final loc = {
-                  'kind': 'groupMember',
-                  'groupId': g['id'],
-                  'memberId': mid,
-                };
-                final res = reconcileRef(loc, {
-                  'kind': 'server',
-                  'server': m['server'],
-                });
-                if (res.target['kind'] == 'server') {
-                  keptMembers.add(m);
-                } else {
-                  blockedReason ??= res.target['reason'] as String?;
-                }
-              }
-              // Mirror real Rust reconcile_routing_policy: absent groupMember
-              // bindings whose server is present and eligible recover into members.
-              for (final b in bindings) {
-                final loc = catalogMap(b['locator']);
-                if (loc['kind'] != 'groupMember' || loc['groupId'] != g['id']) {
-                  continue;
-                }
-                final mid = loc['memberId']! as String;
-                if (seenMemberIds.contains(mid)) continue;
-                final ev = catalogMap(b['evidence']);
-                final res = reconcileRef(loc, {
-                  'kind': 'server',
-                  'server': ev['server'],
-                });
-                if (res.target['kind'] == 'server') {
-                  keptMembers.add({
-                    'id': mid,
-                    'server': res.target['server'],
-                  });
-                }
-              }
-              nextG['members'] = keptMembers;
-              if (blockedReason != null) {
-                nextG['blockedReason'] = blockedReason;
-                if (!keptMembers.any((m) => m['id'] == nextG['selectedMemberId'])) {
-                  nextG.remove('selectedMemberId');
-                }
-              } else if (keptMembers.isNotEmpty &&
-                  (nextG['strategy'] != 'select' ||
-                      nextG['selectedMemberId'] != null)) {
-                nextG.remove('blockedReason');
-              }
-              nextGroups.add(nextG);
-            }
-            return {
-              'policyVersion': 1,
-              'revision': rev,
-              'profiles': nextProfiles,
-              'policyGroups': nextGroups,
-              'bindings': bindingByLoc.values.toList(),
-              'outcomes': outcomes,
-              'cacheInvalidated': true,
-              'pendingIdentityChanges': pendingCount,
-            };
-          case 'routingPolicyBudget':
-            // Strictly enforce Rust policy_budget.rs:595-908 DTO shapes.
-            if (payload['policyVersion'] != 1) {
-              throw desktopError('policy_runtime_unsupported');
-            }
-            void checkBudgetPayload(Object? raw, String field) {
-              if (raw is! Map ||
-                  raw['kind'] != 'json' ||
-                  raw['value'] is! Map ||
-                  raw.keys.any((k) => k != 'kind' && k != 'value')) {
-                throw desktopError('policy_invalid');
-              }
-            }
-            void checkBudgetInput(Object? raw, String field) {
-              if (raw is! Map ||
-                  raw.keys.any((k) => k != 'payload' && k != 'sharedStorageId')) {
-                throw desktopError('policy_invalid');
-              }
-              checkBudgetPayload(raw['payload'], '$field.payload');
-            }
-            void checkServerRef(Object? raw) {
-              if (raw is! Map ||
-                  raw['subscriptionId'] is! String ||
-                  raw['nodeId'] is! String ||
-                  raw.keys.any((k) => k != 'subscriptionId' && k != 'nodeId')) {
-                throw desktopError('policy_invalid');
-              }
-            }
-            if (payload.containsKey('baseConfig')) {
-              checkBudgetPayload(payload['baseConfig'], 'baseConfig');
-            }
-            if (payload.containsKey('primaryConfig')) {
-              checkBudgetInput(payload['primaryConfig'], 'primaryConfig');
-            }
-            if (payload.containsKey('effectiveRouteModel')) {
-              checkBudgetInput(
-                payload['effectiveRouteModel'],
-                'effectiveRouteModel',
-              );
-            }
-            for (final srv in payload['directPolicyServers'] as List? ?? const []) {
-              checkServerRef(srv);
-            }
-            for (final grp in payload['reachableGroups'] as List? ?? const []) {
-              if (grp is! Map ||
-                  grp['groupId'] is! String ||
-                  grp['members'] is! List ||
-                  grp.keys.any((k) => k != 'groupId' && k != 'members')) {
-                throw desktopError('policy_invalid');
-              }
-              for (final m in grp['members'] as List) {
-                checkServerRef(m);
-              }
-            }
-            for (final item in payload['policyServers'] as List? ?? const []) {
-              if (item is! Map ||
-                  item.keys.any(
-                    (k) =>
-                        k != 'server' &&
-                        k != 'config' &&
-                        k != 'physicalEndpoints' &&
-                        k != 'outbounds' &&
-                        k != 'compiledOutbound',
-                  )) {
-                throw desktopError('policy_invalid');
-              }
-              checkServerRef(item['server']);
-              if (item.containsKey('config')) {
-                checkBudgetInput(item['config'], 'policyServers[].config');
-              }
-            }
-            return {
-              'policyVersion': 1,
-              'admitted': true,
-              'counts': {
-                'reachablePolicyGroups':
-                    (payload['reachableGroups'] as List? ?? const []).length,
-                'policyServers':
-                    (payload['policyServers'] as List? ?? const []).length,
-              },
-            };
-          case 'exportRoutingProfile':
-            // Strictly enforce Rust ExportProfileInput & RawExportManagedListState.
-            final profile = copyCatalog(catalogMap(payload['profile']));
-            if (profile.values.any((v) => v == null)) {
-              throw desktopError('policy_invalid');
-            }
-            for (final src in catalogList(profile['ManagedSources'])) {
-              if (src.values.any((v) => v == null)) {
-                throw desktopError('policy_invalid');
-              }
-            }
-            if (profile['DnsLookups'] is Map) {
-              final lookups = catalogMap(profile['DnsLookups']);
-              if (lookups.values.any((v) => v == null)) {
-                throw desktopError('policy_invalid');
-              }
-              for (final row in catalogList(lookups['Resolvers'])) {
-                if (row.values.any((v) => v == null)) {
-                  throw desktopError('policy_invalid');
-                }
-              }
-            }
-            if (profile['DnsHosts'] is Map &&
-                catalogMap(profile['DnsHosts']).values.any((v) => v == null)) {
-              throw desktopError('policy_invalid');
-            }
-            if (payload['managedLists'] is Map) {
-              for (final entry
-                  in catalogMap(payload['managedLists']).entries) {
-                final st = catalogMap(entry.value);
-                if (st['state'] == 'ready') {
-                  if (st['domains'] is! List ||
-                      st.keys.any((k) => k != 'state' && k != 'domains')) {
-                    throw desktopError('policy_invalid');
-                  }
-                } else if (st['state'] == 'missing') {
-                  if (st.keys.any((k) => k != 'state')) {
-                    throw desktopError('policy_invalid');
-                  }
-                } else {
-                  throw desktopError('policy_invalid');
-                }
-              }
-            }
-            if (payload['hideUrl'] == true) {
-              if (payload['mode'] == 'export') {
-                throw desktopError('routing_export_not_representable');
-              }
-              return {
-                'policyVersion': 1,
-                'status': 'refused',
-                'representable': false,
-                'refusalReason': 'sensitiveUrl',
-                'lossSummary': const <String>[],
-              };
-            }
-            final hasPolicy = payload['policy'] is Map;
-            final acceptLoss = payload['acceptLoss'] == true;
-            if (payload['mode'] == 'export' && hasPolicy && !acceptLoss) {
-              throw desktopError('routing_export_not_representable');
-            }
-            return {
-              'policyVersion': 1,
-              'status': hasPolicy ? 'lossy' : 'exact',
-              'representable': !hasPolicy || acceptLoss,
-              'lossSummary': hasPolicy
-                  ? ['local_policy_stripped']
-                  : const <String>[],
-              if (payload['mode'] == 'export')
-                'content': jsonEncode({
-                  if (profile['Name'] != null) 'Name': profile['Name'],
-                  'GlobalProxy': profile['GlobalProxy'],
-                  'RouteOrder': profile['RouteOrder'],
-                }),
-            };
-          case 'sanitizeCatalogBackupV2':
-            final cat = catalogMap(payload['catalog']);
-            final allSubIds = {
-              for (final s in catalogList(cat['subscriptions']))
-                s['id']! as String,
-            };
-            final keptSubs = <CatalogMap>[];
-            final removedSubIds = <String>{};
-            var excludedHideUrl = 0;
-            var excludedRefresh = 0;
-            var excludedUnconfirmed = 0;
-            var excludedRoutes = 0;
-            for (final s in catalogList(cat['subscriptions'])) {
-              final status = s['sharingStatus'];
-              if (s['hideURL'] == true || status == 'sharing_disabled') {
-                removedSubIds.add(s['id']! as String);
-                excludedHideUrl++;
-                continue;
-              }
-              if (status == 'sharing_refresh_required') {
-                removedSubIds.add(s['id']! as String);
-                excludedRefresh++;
-                continue;
-              }
-              if (status == 'unconfirmed' ||
-                  s['confirmed'] == false ||
-                  (s['url'] != null &&
-                      s['confirmed'] == null &&
-                      (status == null || status == ''))) {
-                removedSubIds.add(s['id']! as String);
-                excludedUnconfirmed++;
-                continue;
-              }
-              keptSubs.add({
-                'id': s['id'],
-                'name': s['name'],
-                if (s['url'] != null) 'url': s['url'],
-                'nodes': [
-                  for (final n in catalogList(s['nodes']))
-                    copyCatalog(n)..remove('hideURL'),
-                ],
-                if (catalogList(s['hiddenNodes'] ?? const []).isNotEmpty)
-                  'hiddenNodes': [
-                    for (final n in catalogList(s['hiddenNodes'] ?? const []))
-                      copyCatalog(n)..remove('hideURL'),
-                  ],
-              });
-            }
-            final keptRoutes = <CatalogMap>[];
-            for (final r in catalogList(cat['routes'])) {
-              if (r['derivedFromSubscriptionIds'] case final List deps) {
-                for (final dep in deps) {
-                  if (!allSubIds.contains(dep)) {
-                    throw desktopError('invalid_backup');
-                  }
-                }
-              }
-              final derivedExcluded =
-                  r['derivedFromSubscriptionIds'] is List &&
-                  (r['derivedFromSubscriptionIds'] as List).any(
-                    removedSubIds.contains,
-                  );
-              if (r['hideURL'] == true ||
-                  removedSubIds.contains(r['providerSubscriptionId']) ||
-                  derivedExcluded) {
-                excludedRoutes++;
-                continue;
-              }
-              final nextR = <String, Object?>{
-                'id': r['id'],
-                'profile': r['profile'],
-                'enabled': r['enabled'] == true,
-                'edited': r['edited'] == true,
-                if (r['providerSubscriptionId'] != null)
-                  'providerSubscriptionId': r['providerSubscriptionId'],
-                if (r['providerProfile'] != null)
-                  'providerProfile': r['providerProfile'],
-              };
-              if (r['policy'] is Map) {
-                final pol = copyCatalog(catalogMap(r['policy']));
-                final rules = catalogList(pol['rules']);
-                for (var i = 0; i < rules.length; i++) {
-                  final t = rules[i]['target'];
-                  if (t is Map &&
-                      t['kind'] == 'server' &&
-                      removedSubIds.contains(
-                        catalogMap(t['server'])['subscriptionId'],
-                      )) {
-                    rules[i] = {
-                      ...rules[i],
-                      'target': {'kind': 'unavailable', 'reason': 'excluded'},
-                    };
-                  }
-                }
-                pol['rules'] = rules;
-                nextR['policy'] = pol;
-              }
-              keptRoutes.add(nextR);
-            }
-            final keptGroups = <CatalogMap>[];
-            for (final g in catalogList(cat['policyGroups'])) {
-              final members = [
-                for (final m in catalogList(g['members']))
-                  if (!removedSubIds.contains(
-                    catalogMap(m['server'])['subscriptionId'],
-                  ))
-                    m,
-              ];
-              final ng = copyCatalog(g)..['members'] = members;
-              if (members.isEmpty) {
-                ng['blockedReason'] = 'excluded';
-                ng.remove('selectedMemberId');
-              }
-              keptGroups.add(ng);
-            }
-            return {
-              'version': 2,
-              'catalog': {
-                'version': 2,
-                'subscriptions': keptSubs,
-                'routes': keptRoutes,
-                'assignments': {
-                  for (final e in catalogMap(cat['assignments']).entries)
-                    if (!removedSubIds.contains(e.key) &&
-                        keptRoutes.any((r) => r['id'] == e.value))
-                      e.key: e.value,
-                },
-                if (cat['selectedNodeId'] != null)
-                  'selectedNodeId': cat['selectedNodeId'],
-                'policyGroups': keptGroups,
-              },
-              'excluded': {
-                'sharingDisabledSources': excludedHideUrl,
-                'sharingRefreshRequiredSources': excludedRefresh,
-                'unconfirmedSources': excludedUnconfirmed,
-                'totalExcludedSources':
-                    excludedHideUrl + excludedRefresh + excludedUnconfirmed,
-                'excludedRoutes': excludedRoutes,
-              },
-            };
-          case 'validateCatalogBackupV2':
-            final cat = copyCatalog(catalogMap(payload['catalog']));
-            if (cat['version'] != 2) throw desktopError('invalid_backup');
-            if (payload['remapIds'] != true) {
-              return {'version': 2, 'catalog': cat};
-            }
-            final subRemap = <String, String>{};
-            final nodeRemap = <String, String>{};
-            final routeRemap = <String, String>{};
-            final groupRemap = <String, String>{};
-            final remappedSubs = <CatalogMap>[];
-            for (final s in catalogList(cat['subscriptions'])) {
-              final oldS = s['id']! as String;
-              final newS = subRemap[oldS] = 'fresh-$oldS';
-              s['id'] = newS;
-              for (final listKey in const ['nodes', 'hiddenNodes']) {
-                if (s[listKey] is! List) continue;
-                final nextNodes = <CatalogMap>[];
-                for (final n in catalogList(s[listKey])) {
-                  final oldN = n['id']! as String;
-                  final newN = nodeRemap[oldN] = 'fresh-$oldN';
-                  n['id'] = newN;
-                  nextNodes.add(n);
-                }
-                s[listKey] = nextNodes;
-              }
-              remappedSubs.add(s);
-            }
-            cat['subscriptions'] = remappedSubs;
-            final remappedGroups = <CatalogMap>[];
-            for (final g in catalogList(cat['policyGroups'])) {
-              final oldG = g['id']! as String;
-              final newG = groupRemap[oldG] = 'fresh-$oldG';
-              g['id'] = newG;
-              final nextMembers = <CatalogMap>[];
-              for (final m in catalogList(g['members'])) {
-                final srv = catalogMap(m['server']);
-                m['server'] = {
-                  'subscriptionId':
-                      subRemap[srv['subscriptionId']] ?? srv['subscriptionId'],
-                  'nodeId': nodeRemap[srv['nodeId']] ?? srv['nodeId'],
-                };
-                nextMembers.add(m);
-              }
-              g['members'] = nextMembers;
-              remappedGroups.add(g);
-            }
-            cat['policyGroups'] = remappedGroups;
-            final remappedRoutes = <CatalogMap>[];
-            for (final r in catalogList(cat['routes'])) {
-              final oldR = r['id']! as String;
-              final newR = routeRemap[oldR] = 'fresh-$oldR';
-              r['id'] = newR;
-              if (r['providerSubscriptionId'] case final String oldSub) {
-                r['providerSubscriptionId'] = subRemap[oldSub];
-              }
-              if (r['policy'] is Map) {
-                final pol = catalogMap(r['policy']);
-                final nextRules = <CatalogMap>[];
-                for (final rule in catalogList(pol['rules'])) {
-                  final t = rule['target'];
-                  if (t is Map && t['kind'] == 'server') {
-                    final srv = catalogMap(t['server']);
-                    rule['target'] = {
-                      'kind': 'server',
-                      'server': {
-                        'subscriptionId':
-                            subRemap[srv['subscriptionId']] ??
-                            srv['subscriptionId'],
-                        'nodeId': nodeRemap[srv['nodeId']] ?? srv['nodeId'],
-                      },
-                    };
-                  } else if (t is Map && t['kind'] == 'group') {
-                    rule['target'] = {
-                      'kind': 'group',
-                      'groupId': groupRemap[t['groupId']] ?? t['groupId'],
-                    };
-                  }
-                  nextRules.add(rule);
-                }
-                pol['rules'] = nextRules;
-                r['policy'] = pol;
-              }
-              remappedRoutes.add(r);
-            }
-            cat['routes'] = remappedRoutes;
-            cat['assignments'] = {
-              for (final e in catalogMap(cat['assignments']).entries)
-                subRemap[e.key]!: routeRemap[e.value]!,
-            };
-            if (cat['selectedNodeId'] case final String sel) {
-              cat['selectedNodeId'] = nodeRemap[sel];
-            }
-            return {
-              'version': 2,
-              'catalog': cat,
-              'remap': {
-                'subscriptions': subRemap,
-                'nodes': nodeRemap,
-                'routes': routeRemap,
-                'policyGroups': groupRemap,
-              },
-              'repair': {'unavailableRules': 1, 'blockedGroups': 0},
-            };
-          case 'subscriptionMerge':
-            final usePolicy = payload['policyVersion'] == 1;
-            final base = subscriptionDomain(operation, payload)!;
-            if (!usePolicy) return base;
-            final previous = catalogList(payload['previous']);
-            final prevByName = {
-              for (final p in previous) p['name'] as String: p,
-            };
-            final imported = catalogList(payload['imported']);
-            final nodes = [
-              for (final m in catalogList(base['nodes']))
-                () {
-                  final pos = m['position']! as int;
-                  final imp = imported[pos];
-                  final cfg = catalogMap(m['config'] ?? imp['config']);
-                  final prevId = m['previousId'] ?? prevByName[imp['name']]?['id'];
-                  final unchanged = m['previousId'] != null && m['unchanged'] == true;
-                  final digest = sha256
-                      .convert(utf8.encode(DesktopCatalog.identity(cfg)))
-                      .toString();
-                  return {
-                    ...m,
-                    'previousId': prevId,
-                    'unchanged': unchanged,
-                    'matchQuality': unchanged
-                        ? 'exact'
-                        : (prevId != null ? 'nameOnly' : 'new'),
-                    'ambiguous': false,
-                    'identityDigest': digest,
-                    'stableIdentityDigest': digest,
-                  };
-                }(),
-            ];
-            return {
-              ...base,
-              'policyVersion': 1,
-              'nodes': nodes,
-            };
-          default:
-            return subscriptionDomain(operation, payload) ?? const {};
-        }
-      };
-    }
+    }) => (operation, payload) {
+      final custom = override?.call(operation, payload) ?? const {};
+      return custom.isNotEmpty ? custom : liveDomain(operation, payload);
+    };
 
     DesktopProxy buildProxy({
       required Object? Function() loadStored,
@@ -3833,7 +2874,7 @@ void main() {
       Future<CatalogMap> Function(String method, CatalogMap payload)? onCore,
       List<CatalogMap>? coreCalls,
     }) {
-      final sync = domainSync ?? policyDomainHarness();
+      final sync = domainSync ?? policyDomain();
       return DesktopProxy(
         corePath: 'fake-core',
         domainPath: 'fake-domain',
@@ -3976,12 +3017,12 @@ void main() {
               'id': 'm1',
               'url': 'https://lists.example/work.txt',
               'destination': 'proxy',
-              'matchMode': 'domain',
+              'matchMode': 'subdomains',
             },
           ],
         ),
         (_, _) async => {},
-        policyDomainHarness(),
+        policyDomain(),
         releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       final group = catalog.createPolicyGroup(
@@ -4099,7 +3140,7 @@ void main() {
       final catalog = DesktopCatalog(
         baseCatalogV1(remoteSub2: true, routeFromSub2: false),
         (_, _) async => {},
-        policyDomainHarness(),
+        policyDomain(),
         releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       final group = catalog.createPolicyGroup(
@@ -4189,7 +3230,7 @@ void main() {
       final catalog = DesktopCatalog(
         baseCatalogV1(remoteSub2: true),
         (_, _) async => {},
-        policyDomainHarness(),
+        policyDomain(),
         releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       catalog.updateRoutingPolicy('r1', {
@@ -4527,11 +3568,27 @@ void main() {
         'content': v2Export['text'],
       });
       expect(restored['backupVersion'], 2);
+      final after = catalogMap(catalogMap(stored)['committed']);
+      final sources = catalogList(after['subscriptions']);
+      expect(sources.map((s) => s['name']), ['Primary Local', 'EligibleRemote']);
+      final sourceIds = [for (final s in sources) s['id']! as String];
       expect(
-        catalogList(restored['subscriptions']).map((s) => s['id']).toList(),
-        ['fresh-s1', 'fresh-s3'],
+        catalogList(restored['subscriptions']).map((s) => s['id']),
+        sourceIds,
       );
-      expect(restored['selectedNodeId'], 'fresh-n1');
+      final nodes = [for (final s in sources) ...catalogList(s['nodes'])];
+      expect(nodes.map((n) => n['name']), ['n1', 'n1b', 'n4']);
+      final nodeIds = [for (final n in nodes) n['id']! as String];
+      final routeId = catalogList(after['profiles']).single['id']! as String;
+      final ids = [...sourceIds, ...nodeIds, routeId];
+      expect(ids.toSet(), hasLength(ids.length));
+      expect(
+        ids.toSet().intersection({'s1', 's2', 's3', 'n1', 'n1b', 'n2', 'n3', 'n4', 'r1'}),
+        isEmpty,
+      );
+      expect(restored['selectedNodeId'], nodeIds.first);
+      expect(after['selectedNodeId'], nodeIds.first);
+      expect(after['assignments'], {sourceIds.first: routeId});
       expect(catalogMap(restored['budget'])['admitted'], isTrue);
 
       // 5. v1 backup still restores cleanly onto a v2 catalog (reverts to v1).
@@ -4582,24 +3639,23 @@ void main() {
         'id': 'r1',
         'mode': 'preview',
       });
-      expect(preview['status'], 'lossy');
-      expect(preview['representable'], isFalse);
+      expect(preview['status'], 'preview');
+      expect(preview['representable'], isTrue);
+      final loss = catalogMap(preview['loss']);
+      expect(loss['hasLoss'], isTrue);
+      expect(loss['requiresLossConsent'], isTrue);
+      expect(loss['downgradedServerRules'], 1);
+      expect(preview.containsKey('exported'), isFalse);
 
-      // Export without acceptLoss refuses with routing_export_not_representable.
-      await expectLater(
-        proxy.request('exportRoutingProfile', {
-          'id': 'r1',
-          'mode': 'export',
-          'acceptLoss': false,
-        }),
-        throwsA(
-          isA<PlatformException>().having(
-            (e) => e.code,
-            'code',
-            'routing_export_not_representable',
-          ),
-        ),
-      );
+      // Export without acceptLoss asks for consent and hands out no content.
+      final unconsented = await proxy.request('exportRoutingProfile', {
+        'id': 'r1',
+        'mode': 'export',
+        'acceptLoss': false,
+      });
+      expect(unconsented['status'], 'consentRequired');
+      expect(unconsented['refusalReason'], 'lossConsentRequired');
+      expect(unconsented.containsKey('exported'), isFalse);
 
       // Export with acceptLoss strips local references & leaves catalog unmodified.
       final exported = await proxy.request('exportRoutingProfile', {
@@ -4607,10 +3663,17 @@ void main() {
         'mode': 'export',
         'acceptLoss': true,
       });
-      final content = exported['content']! as String;
-      expect(content, isNot(contains('s2')));
-      expect(content, isNot(contains('n2')));
-      expect(content, isNot(contains('private.example')));
+      expect(exported['status'], 'exported');
+      final content = catalogMap(exported['exported'])['content']! as String;
+      for (final local in ['s2', 'n2', 'local-only', 'Shared Source', 's2a.example']) {
+        expect(content, isNot(contains(local)), reason: local);
+      }
+      // Without its server the rule's domain is blocked, never sent direct or
+      // through the recipient's own server.
+      final portable = catalogMap(jsonDecode(content));
+      expect(portable['BlockSites'], ['domain:private.example']);
+      expect(portable['DirectSites'], isEmpty);
+      expect(portable['ProxySites'], isEmpty);
       expect(jsonEncode(stored), snapshotBefore);
     });
 
@@ -4963,7 +4026,7 @@ void main() {
       final catalog = DesktopCatalog(
         raw,
         (_, _) async => {},
-        policyDomainHarness(),
+        policyDomain(),
         releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       final dup1 = catalog.duplicateRoute('r1');
@@ -4982,7 +4045,8 @@ void main() {
 
       // Portable export refuses restricted duplicates via hideUrl: true.
       final preview = catalog.exportRoutingProfile(dup2['id']! as String);
-      expect(preview['status'], 'refused');
+      expect(preview['status'], 'notRepresentable');
+      expect(preview['representable'], isFalse);
       expect(preview['refusalReason'], 'sensitiveUrl');
       expect(
         () => catalog.exportRoutingProfile(
@@ -5031,7 +4095,7 @@ void main() {
       final cat2 = DesktopCatalog(
         rawUnrefreshed,
         (_, _) async => {},
-        policyDomainHarness(),
+        policyDomain(),
         releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       final unrefDup = cat2.duplicateRoute('r1');
@@ -5054,8 +4118,11 @@ void main() {
       final v2AfterDelete = cat2.backupAuto();
       expect(catalogList(v2AfterDelete.document['routes']), isEmpty);
       expect(
-        cat2.exportRoutingProfile(unrefDup['id']! as String)['status'],
-        'refused',
+        cat2.exportRoutingProfile(unrefDup['id']! as String),
+        allOf(
+          containsPair('status', 'notRepresentable'),
+          containsPair('refusalReason', 'sensitiveUrl'),
+        ),
       );
     });
 
@@ -5174,7 +4241,7 @@ void main() {
       final directCat = DesktopCatalog(
         copyCatalog(after),
         (_, _) async => {},
-        policyDomainHarness(),
+        policyDomain(),
         releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       directCat.data['selectedNodeId'] = 'n2';
@@ -5186,7 +4253,7 @@ void main() {
       final catalog = DesktopCatalog(
         baseCatalogV1(remoteSub2: true),
         (_, _) async => {},
-        policyDomainHarness(),
+        policyDomain(),
         releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       final group = catalog.createPolicyGroup(
@@ -5262,7 +4329,7 @@ void main() {
             'id': 'm1',
             'url': 'https://lists.example/a.txt',
             'destination': 'proxy',
-            'matchMode': 'domain',
+            'matchMode': 'subdomains',
           },
         ],
       );
@@ -5282,14 +4349,20 @@ void main() {
       final catalog = DesktopCatalog(
         raw,
         (_, _) async => {},
-        policyDomainHarness(),
+        policyDomain(),
         releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       final preview = catalog.exportRoutingProfile('r1', mode: 'preview');
-      expect(preview['status'], 'exact');
+      expect(preview['status'], 'preview');
       expect(preview['representable'], isTrue);
+      expect(catalogMap(preview['loss'])['hasLoss'], isFalse);
+      // Nothing is lost, so it exports without consent and keeps the list's link.
       final exported = catalog.exportRoutingProfile('r1', mode: 'export');
-      expect(exported['content'], isA<String>());
+      expect(exported['status'], 'exported');
+      final portable = catalogMap(
+        jsonDecode(catalogMap(exported['exported'])['content']! as String),
+      );
+      expect(portable['ManagedSources'], prof['ManagedSources']);
     });
 
     test('managed URL edit drops stale cached list and stale managedRevisions and invalidates compiledDependencyKey', () {
@@ -5299,7 +4372,7 @@ void main() {
             'id': 'm1',
             'url': 'https://lists.example/v1.txt',
             'destination': 'block',
-            'matchMode': 'domain',
+            'matchMode': 'subdomains',
           },
         ],
       );
@@ -5313,7 +4386,7 @@ void main() {
       final catalog = DesktopCatalog(
         raw,
         (_, _) async => {},
-        policyDomainHarness(),
+        policyDomain(),
         releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       catalog.updateRoutingPolicy('r1', {
@@ -5341,7 +4414,7 @@ void main() {
           'id': 'm1',
           'url': 'https://lists.example/v2.txt',
           'destination': 'block',
-          'matchMode': 'domain',
+          'matchMode': 'subdomains',
         },
       ];
       catalog.importRouting(jsonEncode(editedProfile), update: 'r1');
@@ -5358,13 +4431,13 @@ void main() {
             'id': 'm1',
             'url': 'https://lists.example/corp.txt',
             'destination': 'direct',
-            'matchMode': 'domain',
+            'matchMode': 'subdomains',
           },
           {
             'id': 'd1',
             'url': 'https://lists.example/dns.txt',
             'destination': 'dns',
-            'matchMode': 'domain',
+            'matchMode': 'subdomains',
           },
         ],
       );
@@ -5376,7 +4449,7 @@ void main() {
       final catalog = DesktopCatalog(
         raw,
         (_, _) async => {},
-        policyDomainHarness(),
+        policyDomain(),
         releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
 
@@ -5445,7 +4518,7 @@ void main() {
       final catalog = DesktopCatalog(
         baseCatalogV1(),
         (_, _) async => {},
-        policyDomainHarness(
+        policyDomain(
           override: (op, payload) {
             if (op == 'routingPolicyBudget' && rejectBudget) {
               return {
@@ -5500,11 +4573,11 @@ void main() {
         ],
       });
 
-      // Strict harness asserts BudgetPayload, ReachablePolicyGroupInput, PolicyServerBudgetItem.
+      // The library refuses a request whose DTOs have a wrong or unknown field.
       final budget = catalog.policyBudget();
       expect(budget['admitted'], isTrue);
       expect(catalogMap(budget['counts'])['reachablePolicyGroups'], 1);
-      expect(catalogMap(budget['counts'])['policyServers'], 2);
+      expect(catalogMap(budget['counts'])['additionalUniquePolicyServers'], 2);
 
       // Restore with unactivatable budget still restores inactive catalog and explains why.
       final exported = catalog.backupAuto();
@@ -5542,7 +4615,7 @@ void main() {
       final catalog = DesktopCatalog(
         raw,
         (_, _) async => {},
-        policyDomainHarness(),
+        policyDomain(),
         releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       final dup = catalog.duplicateRoute('r-prov');
@@ -5564,23 +4637,13 @@ void main() {
 
     test('automatic refresh refuses moving selection from one active policy to a different policy with zero writes', () async {
       final raw = baseCatalogV1(remoteSub2: true);
-      (raw['profiles']! as List).add({
-        'id': 'r2',
-        'name': 'Strict',
-        'source': 'local',
-        'enabled': true,
-        'edited': true,
-        'profile': {'Name': 'Strict', 'RouteOrder': 'block-proxy-direct'},
-        'original': {'Name': 'Strict', 'RouteOrder': 'block-proxy-direct'},
-        'lists': <String, Object?>{},
-        'routeModel': {'rules': <Object?>[]},
-      });
+      (raw['profiles']! as List).add(baseRoute('r2', name: 'Strict'));
       raw['assignments'] = {'s1': 'r1', 's2': 'r2'};
       raw['selectedNodeId'] = 'n2';
       final seed = DesktopCatalog(
         raw,
         (_, _) async => {},
-        policyDomainHarness(),
+        policyDomain(),
         releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       seed.updateRoutingPolicy('r1', {
@@ -5615,7 +4678,7 @@ void main() {
           stored = copyCatalog(catalogMap(payload['catalog']));
           return {'revision': 'rev-$catalogWrites'};
         },
-        domainSync: policyDomainHarness(
+        domainSync: policyDomain(
           override: (op, payload) {
             if (op == 'subscriptionMerge') {
               return {
@@ -5673,7 +4736,7 @@ void main() {
       final catalog = DesktopCatalog(
         baseCatalogV1(),
         (_, _) async => {},
-        policyDomainHarness(),
+        policyDomain(),
         releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       final grp = catalog.createPolicyGroup(
@@ -5778,45 +4841,21 @@ void main() {
 
     test('duplicateRoute synchronizes stale managed destination and rebuilds routeModel', () {
       final raw = baseCatalogV1();
-      (raw['profiles']! as List)[0] = {
-        'id': 'r1',
-        'name': 'R1',
-        'source': 'local',
-        'enabled': true,
-        'edited': true,
-        'profile': {
-          'Name': 'R1',
-          'RouteOrder': 'block-proxy-direct',
-          'ManagedSources': [
-            {
-              'id': 'm1',
-              'url': 'https://lists.example/a.txt',
-              'destination': 'direct',
-              'matchMode': 'exact',
-            },
-          ],
-        },
-        'original': {
-          'Name': 'R1',
-          'RouteOrder': 'block-proxy-direct',
-          'ManagedSources': [
-            {
-              'id': 'm1',
-              'url': 'https://lists.example/a.txt',
-              'destination': 'direct',
-              'matchMode': 'exact',
-            },
-          ],
-        },
-        'lists': {
+      final stale = baseRoute(
+        'r1',
+        name: 'R1',
+        managedSources: [
+          {
+            'id': 'm1',
+            'url': 'https://lists.example/a.txt',
+            'destination': 'direct',
+            'matchMode': 'exact',
+          },
+        ],
+        lists: {
           'm1': ['full:a.example'],
         },
-        'routeModel': {
-          'rules': [
-            {'action': 'direct', 'domains': ['full:a.example']},
-          ],
-        },
-        'policy': {
+        policy: {
           'version': 1,
           'rules': [
             {'kind': 'builtin', 'action': 'block'},
@@ -5832,11 +4871,16 @@ void main() {
             {'kind': 'builtin', 'action': 'direct'},
           ],
         },
-      };
+      );
+      expect(
+        catalogList(catalogMap(stale['routeModel'])['rules']).single['action'],
+        'direct',
+      );
+      (raw['profiles']! as List)[0] = stale;
       final catalog = DesktopCatalog(
         raw,
         (_, _) async => {},
-        policyDomainHarness(),
+        policyDomain(),
         releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       final dup = catalog.duplicateRoute('r1');
@@ -5864,17 +4908,7 @@ void main() {
         final boundedCatalog = DesktopCatalog(
           boundedRaw,
           (_, _) async => {},
-          policyDomainHarness(
-            override: (op, payload) {
-              if (op == 'mergeManagedRouting') {
-                final name = catalogMap(payload['profile'])['Name']! as String;
-                if (name.isEmpty || utf8.encode(name).length > 128) {
-                  throw desktopError('invalid_managed_routing');
-                }
-              }
-              return const {};
-            },
-          ),
+          policyDomain(),
         );
         final longDup = boundedCatalog.duplicateRoute('r1');
         final dupName = longDup['name']! as String;
@@ -5886,32 +4920,23 @@ void main() {
 
     test('policyBudget excludes targets behind verified empty managed lists while counting missing ones', () {
       final raw = baseCatalogV1();
-      (raw['profiles']! as List)[0] = {
-        'id': 'r1',
-        'name': 'R1',
-        'source': 'local',
-        'enabled': true,
-        'edited': true,
-        'profile': {
-          'Name': 'R1',
-          'RouteOrder': 'block-proxy-direct',
-          'ManagedSources': [
-            {
-              'id': 'm-empty',
-              'url': 'https://lists.example/empty.txt',
-              'destination': 'block',
-              'matchMode': 'exact',
-            },
-          ],
-        },
-        'original': {'Name': 'R1', 'RouteOrder': 'block-proxy-direct'},
-        'lists': {'m-empty': <String>[]},
-        'routeModel': {'rules': <Object?>[]},
-      };
+      (raw['profiles']! as List)[0] = baseRoute(
+        'r1',
+        name: 'R1',
+        managedSources: [
+          {
+            'id': 'm-empty',
+            'url': 'https://lists.example/empty.txt',
+            'destination': 'block',
+            'matchMode': 'exact',
+          },
+        ],
+        lists: {'m-empty': <String>[]},
+      );
       final catalog = DesktopCatalog(
         raw,
         (_, _) async => {},
-        policyDomainHarness(),
+        policyDomain(),
         releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       final grp = catalog.createPolicyGroup(
@@ -5935,13 +4960,13 @@ void main() {
       });
       final emptyBudget = catalog.policyBudget(routeId: 'r1');
       expect(catalogMap(emptyBudget['counts'])['reachablePolicyGroups'], 0);
-      expect(catalogMap(emptyBudget['counts'])['policyServers'], 0);
+      expect(catalogMap(emptyBudget['counts'])['additionalUniquePolicyServers'], 0);
 
       // Removing the list makes it missing (unfetched) -> conservatively counted.
       catalog.putRoute({...catalog.route('r1'), 'lists': <String, Object?>{}});
       final missingBudget = catalog.policyBudget(routeId: 'r1');
       expect(catalogMap(missingBudget['counts'])['reachablePolicyGroups'], 1);
-      expect(catalogMap(missingBudget['counts'])['policyServers'], 1);
+      expect(catalogMap(missingBudget['counts'])['additionalUniquePolicyServers'], 1);
     });
 
     test('JSON unicode-escaped disabled group type (fall\\u0062ack) refuses feed with zero catalog writes', () async {
@@ -6006,7 +5031,7 @@ void main() {
       final catalog = DesktopCatalog(
         baseCatalogV1(),
         (_, _) async => {},
-        policyDomainHarness(),
+        policyDomain(),
         releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       final grp = catalog.createPolicyGroup(
@@ -6056,7 +5081,7 @@ void main() {
       final catalog = DesktopCatalog(
         raw,
         (_, _) async => {},
-        policyDomainHarness(),
+        policyDomain(),
         releaseCheckpoint: PolicyReleaseCheckpoint.groups,
       );
       catalog.createPolicyGroup(
@@ -6070,15 +5095,28 @@ void main() {
       );
       final exported = catalog.backupAuto();
       final res = catalog.restoreBackupV2(exported.document);
+      final visible = catalogList(
+        catalog.sources.first['nodes'],
+      ).firstWhere((n) => n['name'] == 'n1');
+      final hidden = catalogList(catalog.sources.last['hiddenNodes']).single;
+      expect(hidden['name'], 'n-hidden');
+      expect(visible['id'], isNot('n1'));
+      expect(hidden['id'], isNot('n-hidden'));
       // Confirm validateCatalogBackupV2 remap included the hidden node ID too.
-      expect(
-        catalogMap(catalogMap(res['remap'])['nodes'])['n-hidden'],
-        'fresh-n-hidden',
-      );
+      final remap = catalogMap(catalogMap(res['remap'])['nodes']);
+      expect(remap['n1'], visible['id']);
+      expect(remap['n-hidden'], hidden['id']);
       // Visible target remaps to fresh visible ID; hidden target MUST become 'routing'.
       final targets = catalog.settings.perAppTargets;
-      expect(targets['visible.exe'], 'node:fresh-n1');
+      expect(targets['visible.exe'], 'node:${visible['id']}');
       expect(targets['hidden.exe'], 'routing');
+      final member = catalogMap(
+        catalogList(catalog.policyGroups.single['members']).single['server'],
+      );
+      expect(member, {
+        'subscriptionId': catalog.sources.first['id'],
+        'nodeId': visible['id'],
+      });
     });
   });
 
@@ -6205,57 +5243,6 @@ void main() {
   group(
     'Round 1 review regressions with real Rust FFI and DesktopCatalog',
     () {
-      late ElarniDomainFfi ffi;
-
-      String resolveDomainLibPath() {
-        final env = Platform.environment['ELARNI_TEST_DOMAIN'];
-        if (env != null && env.isNotEmpty && File(env).existsSync()) {
-          return env;
-        }
-        final libName = Platform.isWindows
-            ? 'elarni_domain.dll'
-            : (Platform.isMacOS
-                  ? 'libelarni_domain.dylib'
-                  : 'libelarni_domain.so');
-        final path = '.build/domain-ffi/debug/$libName';
-        if (!File(path).existsSync()) {
-          final build = Process.runSync('cargo', [
-            'build',
-            '-p',
-            'elarni-domain',
-            '--locked',
-            '--target-dir',
-            '.build/domain-ffi',
-          ]);
-          if (build.exitCode != 0) {
-            fail(
-              'Failed to build elarni-domain for FFI tests: ${build.stderr}',
-            );
-          }
-        }
-        return path;
-      }
-
-      setUpAll(() {
-        ffi = ElarniDomainFfi.openLibrary(resolveDomainLibPath());
-      });
-
-      tearDownAll(() {
-        ffi.dispose();
-      });
-
-      CatalogMap realDomain(String operation, CatalogMap payload) {
-        try {
-          return ffi.request({
-            'schemaVersion': 1,
-            'operation': operation,
-            'payload': payload,
-          });
-        } on Object catch (error) {
-          throw desktopError(domainFailureCode(operation, error));
-        }
-      }
-
       CatalogMap makeNode(
         String id,
         String name, {
@@ -6369,7 +5356,7 @@ void main() {
           return const <String, Object?>{};
         },
         platformIO: (_, _) async => const <String, Object?>{},
-        domainSync: realDomain,
+        domainSync: liveDomain,
         domainIO: (op, payload) async {
           if (op == 'digests') {
             final cat = catalogMap(payload['catalog']);
@@ -6377,7 +5364,7 @@ void main() {
             final catalog = DesktopCatalog(
               cat,
               (_, _) async => {},
-              realDomain,
+              liveDomain,
             );
             return {
               for (final id in ids)
@@ -6390,7 +5377,7 @@ void main() {
                     .toString(),
             };
           }
-          return realDomain(op, payload);
+          return liveDomain(op, payload);
         },
         startProcess: (_) async => _PolicyFakeCore((_, _) async => const {}),
       );
@@ -6416,7 +5403,7 @@ void main() {
               managedRevisions: {'m1': managedRev},
             ),
             (_, _) async => {},
-            realDomain,
+            liveDomain,
             releaseCheckpoint: PolicyReleaseCheckpoint.groups,
           );
 
@@ -6633,7 +5620,7 @@ void main() {
           final catalog = DesktopCatalog(
             makeBaseCatalog(),
             (_, _) async => {},
-            realDomain,
+            liveDomain,
             releaseCheckpoint: PolicyReleaseCheckpoint.groups,
           );
           final fbGroup = catalog.createPolicyGroup(
@@ -6777,7 +5764,7 @@ void main() {
           final catalog = DesktopCatalog(
             makeBaseCatalog(),
             (_, _) async => {},
-            realDomain,
+            liveDomain,
             releaseCheckpoint: PolicyReleaseCheckpoint.groups,
           );
 
@@ -6993,7 +5980,7 @@ void main() {
               managedRevisions: {'m1': managedRev},
             ),
             (_, _) async => {},
-            realDomain,
+            liveDomain,
             releaseCheckpoint: PolicyReleaseCheckpoint.groups,
           );
           catalog.updateRoutingPolicy('r1', {
@@ -7054,7 +6041,7 @@ void main() {
           final catalog = DesktopCatalog(
             makeBaseCatalog(),
             (_, _) async => {},
-            realDomain,
+            liveDomain,
             releaseCheckpoint: PolicyReleaseCheckpoint.groups,
           );
           catalog.updateRoutingPolicy('r1', {
@@ -7128,7 +6115,7 @@ void main() {
           final catalog = DesktopCatalog(
             makeBaseCatalog(),
             (_, _) async => {},
-            realDomain,
+            liveDomain,
             releaseCheckpoint: PolicyReleaseCheckpoint.groups,
           );
           final gSelect = catalog.createPolicyGroup(
@@ -7278,146 +6265,4 @@ final class _PolicyCoreSink implements IOSink {
   Future<void> close() async {}
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
-}
-
-/// Replays Rust-pinned verdicts from
-/// `native/elarni-domain/tests/fixtures/per_app_target_eligibility.json`
-/// without implementing any chain-detection logic in Dart.
-final class _PerAppEligibilityFixture {
-  _PerAppEligibilityFixture._(this.cases, this._chainedByServerJson);
-
-  final List<CatalogMap> cases;
-  final Map<String, bool> _chainedByServerJson;
-
-  factory _PerAppEligibilityFixture.load() {
-    final raw = File(
-      'native/elarni-domain/tests/fixtures/per_app_target_eligibility.json',
-    ).readAsStringSync();
-    final decoded = catalogMap(jsonDecode(raw));
-    final cases = catalogList(decoded['cases']);
-    final byConfig = <String, bool>{};
-    for (final entry in cases) {
-      final servers = catalogMap(catalogMap(entry['payload'])['servers']);
-      final chainedServers = {
-        for (final id in catalogMap(entry['response'])['chainedServers']! as List)
-          id! as String,
-      };
-      for (final MapEntry(:key, :value) in servers.entries) {
-        final canonical = _canonicalJson(value);
-        final isChained = chainedServers.contains(key);
-        final previous = byConfig.putIfAbsent(canonical, () => isChained);
-        if (previous != isChained) {
-          throw StateError('Conflicting fixture verdict for $key');
-        }
-      }
-    }
-    return _PerAppEligibilityFixture._(cases, byConfig);
-  }
-
-  CatalogMap byName(String name) =>
-      cases.singleWhere((entry) => entry['name'] == name);
-
-  CatalogMap replay(String operation, CatalogMap payload) {
-    if (operation != 'perAppTargetEligibility') {
-      throw StateError('Unexpected operation: $operation');
-    }
-    final servers = catalogMap(payload['servers']);
-    final rules = catalogList(payload['rules']);
-    final chainedServers = <String>[];
-    final chainedSet = <String>{};
-    for (final MapEntry(:key, :value) in servers.entries) {
-      final canonical = _canonicalJson(value);
-      final isChained = _chainedByServerJson[canonical];
-      if (isChained == null) {
-        throw StateError('Server config not pinned in fixture: $canonical');
-      }
-      if (isChained) {
-        chainedSet.add(key);
-        chainedServers.add(key);
-      }
-    }
-    chainedServers.sort();
-    final chained = <String>[];
-    final missing = <String>[];
-    for (final rule in rules) {
-      final id = rule['id']! as String;
-      final serverId = rule['serverId']! as String;
-      if (!servers.containsKey(serverId)) {
-        missing.add(id);
-      } else if (chainedSet.contains(serverId)) {
-        chained.add(id);
-      }
-    }
-    return {
-      'schemaVersion': 1,
-      'chained': chained,
-      'missing': missing,
-      'chainedServers': chainedServers,
-    };
-  }
-
-  static String _canonicalJson(Object? value) => jsonEncode(_sortKeys(value));
-
-  static Object? _sortKeys(Object? value) => switch (value) {
-    final Map map => {
-      for (final k in map.keys.map((k) => '$k').toList()..sort())
-        k: _sortKeys(map[k]),
-    },
-    final List list => [for (final item in list) _sortKeys(item)],
-    _ => value,
-  };
-}
-
-CatalogMap _perAppTargetStandIn(CatalogMap payload) {
-  final op = payload['op'];
-  final targets = Map<String, String>.from(payload['targets']! as Map);
-  if (op == 'deleteTargets') {
-    final deleted = (payload['deletedNodeIds']! as List).cast<String>().toSet();
-    final updated = <String, String>{};
-    var changed = false;
-    final moved = <String>[];
-    for (final MapEntry(:key, :value) in targets.entries) {
-      if (value.startsWith('node:') && deleted.contains(value.substring(5))) {
-        updated[key] = 'routing';
-        changed = true;
-        moved.add(key);
-      } else {
-        updated[key] = value;
-      }
-    }
-    return {
-      'schemaVersion': 1,
-      'targets': updated,
-      'moved': moved,
-      'changed': changed,
-    };
-  }
-  if (op == 'remapTargets') {
-    final nodeIdMap = Map<String, String>.from(payload['nodeIdMap']! as Map);
-    final shown = (payload['shownNodeIds'] as List?)?.cast<String>().toSet();
-    final fallback = Map<String, String>.from(
-      payload['identityFallback'] as Map? ?? const {},
-    );
-    final updated = <String, String>{};
-    final moved = <String>[];
-    for (final MapEntry(:key, :value) in targets.entries) {
-      if (value.startsWith('node:')) {
-        final id = value.substring(5);
-        final direct = nodeIdMap[id];
-        final found = (direct != null && (shown == null || shown.contains(direct)))
-            ? direct
-            : fallback[id];
-        if (found != null) {
-          updated[key] = 'node:$found';
-        } else {
-          updated[key] = 'routing';
-          moved.add(key);
-        }
-      } else {
-        updated[key] = value;
-      }
-    }
-    return {'schemaVersion': 1, 'targets': updated, 'moved': moved};
-  }
-  throw StateError('unexpected perAppRouting op: $op');
 }

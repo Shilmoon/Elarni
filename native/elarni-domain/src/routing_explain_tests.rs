@@ -11,8 +11,7 @@ use serde_json::{Value, json};
 
 use crate::ffi::{
     ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ELARNI_STATUS_PARSE_ERROR,
-    ELARNI_STATUS_RESPONSE_TOO_LARGE, ELARNI_STATUS_UNSUPPORTED_VERSION, ElarniBuffer,
-    ElarniStatus, elarni_buffer_free, elarni_handle_free, elarni_handle_new, elarni_request,
+    ELARNI_STATUS_RESPONSE_TOO_LARGE, ELARNI_STATUS_UNSUPPORTED_VERSION, ElarniStatus,
 };
 use crate::geodata::{
     Addr, GeoEntries, GeoIndex, GeoListInfo, ListKind, Network, SiteEntry, SiteMatch,
@@ -25,6 +24,7 @@ use crate::routing_explain::{
     check_target, describe_rule, find_overlaps, is_inverted_rule, is_plain_rule, list_items,
     overview, rule_label,
 };
+use crate::test_support::{assert_golden, ffi, ffi_json, ffi_raw, fixture_text};
 
 use RuleAction::{Block, Direct, Proxy};
 
@@ -1743,49 +1743,16 @@ fn prefixes_are_read_as_the_core_reads_them() {
 
 // The JSON operations.
 
-pub(crate) struct Handle(*mut crate::ffi::ElarniHandle);
+/// Each call on a handle of its own (dns_editor_tests and dns_lookups_tests call so too).
+pub(crate) struct Handle;
 
 impl Handle {
     pub(crate) fn new() -> Self {
-        Self(elarni_handle_new())
+        Self
     }
 
     pub(crate) fn call(&self, operation: &str, payload: Value) -> (ElarniStatus, Value) {
-        let request =
-            json!({"schemaVersion": 1, "operation": operation, "payload": payload}).to_string();
-        self.call_raw(&request)
-    }
-
-    pub(crate) fn call_raw(&self, request: &str) -> (ElarniStatus, Value) {
-        let (status, response) = self.call_raw_bytes(request);
-        (status, serde_json::from_slice(&response).unwrap())
-    }
-
-    pub(crate) fn call_bytes(&self, operation: &str, payload: Value) -> (ElarniStatus, Vec<u8>) {
-        let request =
-            json!({"schemaVersion": 1, "operation": operation, "payload": payload}).to_string();
-        self.call_raw_bytes(&request)
-    }
-
-    pub(crate) fn call_raw_bytes(&self, request: &str) -> (ElarniStatus, Vec<u8>) {
-        let mut output = ElarniBuffer::default();
-        // The handle, the request bytes and the output buffer live for the call.
-        unsafe {
-            let status = elarni_request(self.0, request.as_ptr(), request.len(), &mut output);
-            let response = if output.data.is_null() || output.len == 0 {
-                Vec::new()
-            } else {
-                std::slice::from_raw_parts(output.data, output.len).to_vec()
-            };
-            elarni_buffer_free(output);
-            (status, response)
-        }
-    }
-}
-
-impl Drop for Handle {
-    fn drop(&mut self) {
-        unsafe { elarni_handle_free(self.0) }
+        ffi(operation, payload)
     }
 }
 
@@ -2174,10 +2141,19 @@ const EXPLAIN_FIXTURE: &str = concat!(
     "/tests/fixtures/routing_explain.json"
 );
 
+const EXPLAIN_SITES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/explain_geosite.dat"
+);
+const EXPLAIN_NETWORKS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/explain_geoip.dat"
+);
+
 const EXPLAIN_FIXTURE_ABOUT: &str = "Golden cases for routingOverview, routingCheck, routingLists, \
     routingEntries and routingDescribe. Regenerate with ELARNI_UPDATE_FIXTURES=1 cargo test -p \
-    elarni-domain routing_explain_fixture. File placeholders @sites and @networks name the test \
-    geofiles materialized by the Rust pin test.";
+    elarni-domain routing_explain_fixture. File placeholders @sites and @networks name \
+    explain_geosite.dat and explain_geoip.dat.";
 
 fn explain_fixture_sites_file() -> Vec<u8> {
     file(&[
@@ -2907,40 +2883,22 @@ fn explain_policy_fixture_cases() -> Vec<(&'static str, &'static str, Value)> {
     ]
 }
 
-fn format_explain_fixture(about: &str, cases: &[Value], policy_cases: &[Value]) -> String {
-    let mut out = String::from("{\n");
-    out.push_str(&format!(
-        " \"about\": {},\n",
-        serde_json::to_string(about).unwrap()
-    ));
-    out.push_str(" \"cases\": [\n");
-    for (index, case) in cases.iter().enumerate() {
-        out.push_str("  ");
-        out.push_str(&serde_json::to_string(case).unwrap());
-        if index + 1 < cases.len() {
-            out.push(',');
-        }
-        out.push('\n');
-    }
-    out.push_str(" ],\n");
-    out.push_str(" \"policyCases\": [\n");
-    for (index, case) in policy_cases.iter().enumerate() {
-        out.push_str("  ");
-        out.push_str(&serde_json::to_string(case).unwrap());
-        if index + 1 < policy_cases.len() {
-            out.push(',');
-        }
-        out.push('\n');
-    }
-    out.push_str(" ]\n}\n");
-    out
-}
-
 #[test]
 fn routing_explain_fixture_matches_the_library() {
-    let directory = TempDir::new("explain-fixture");
-    let sites = directory.write("geosite.original.dat", &explain_fixture_sites_file());
-    let networks = directory.write("geoip.original.dat", &explain_fixture_networks_file());
+    let (sites, networks) = (EXPLAIN_SITES.to_owned(), EXPLAIN_NETWORKS.to_owned());
+    for (path, bytes) in [
+        (&sites, explain_fixture_sites_file()),
+        (&networks, explain_fixture_networks_file()),
+    ] {
+        if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
+            std::fs::write(path, &bytes).unwrap();
+        }
+        assert_eq!(
+            std::fs::read(path).unwrap_or_default(),
+            bytes,
+            "stale {path}: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_explain_fixture"
+        );
+    }
     let handle = Handle::new();
 
     let run_cases = |items: Vec<(&'static str, &'static str, Value)>| -> Vec<Value> {
@@ -2975,49 +2933,33 @@ fn routing_explain_fixture_matches_the_library() {
     let expected_cases = run_cases(explain_fixture_cases());
     let expected_policy_cases = run_cases(explain_policy_fixture_cases());
 
-    let expected_text = format_explain_fixture(
-        EXPLAIN_FIXTURE_ABOUT,
-        &expected_cases,
-        &expected_policy_cases,
+    let expected_text = fixture_text(
+        &[("about", json!(EXPLAIN_FIXTURE_ABOUT))],
+        &[
+            ("cases", &expected_cases),
+            ("policyCases", &expected_policy_cases),
+        ],
+        1,
     );
-    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
-        std::fs::write(EXPLAIN_FIXTURE, &expected_text).unwrap();
+    let replay = |case: &Value| {
+        let operation = case["operation"].as_str().unwrap();
+        handle.call(
+            operation,
+            substitute_paths(&case["payload"], &sites, &networks),
+        )
+    };
+    assert_golden(
+        EXPLAIN_FIXTURE,
+        &expected_text,
+        "routing_explain_fixture",
+        replay,
+    );
+    // assert_golden compared these with the committed ones; it replays only "cases".
+    for case in &expected_policy_cases {
+        let (status, actual) = replay(case);
+        assert_eq!(status, ELARNI_STATUS_OK, "{}: {actual}", case["name"]);
+        assert_eq!(actual, case["response"], "{}", case["name"]);
     }
-
-    let committed_text = std::fs::read_to_string(EXPLAIN_FIXTURE).expect(
-        "missing fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_explain_fixture",
-    );
-    let committed: Value = serde_json::from_str(&committed_text).unwrap();
-    for (section, expected_section) in [
-        ("cases", &expected_cases),
-        ("policyCases", &expected_policy_cases),
-    ] {
-        let committed_section = committed[section].as_array().unwrap_or_else(|| {
-            panic!("missing fixture section '{section}': run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_explain_fixture")
-        });
-        assert_eq!(
-            committed_section.len(),
-            expected_section.len(),
-            "stale fixture '{section}' case count: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_explain_fixture"
-        );
-        for (committed_case, expected_case) in committed_section.iter().zip(expected_section) {
-            let name = expected_case["name"].as_str().unwrap();
-            assert_eq!(
-                committed_case, expected_case,
-                "stale fixture case '{name}': run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_explain_fixture"
-            );
-            let operation = committed_case["operation"].as_str().unwrap();
-            let resolved = substitute_paths(&committed_case["payload"], &sites, &networks);
-            let (status, actual) = handle.call(operation, resolved);
-            assert_eq!(status, ELARNI_STATUS_OK, "{name}: {actual}");
-            assert_eq!(actual, committed_case["response"], "{name}");
-        }
-    }
-    assert_eq!(
-        committed_text.replace("\r\n", "\n"),
-        expected_text,
-        "stale fixture formatting: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_explain_fixture"
-    );
 }
 
 // --- PR 22: Policy-aware one explanation model tests ---
@@ -3092,12 +3034,12 @@ fn ffi_policy_explain_version_negotiation_and_secret_rejection() {
     }
 
     // Duplicate JSON keys and positional arrays are rejected on policy payloads.
-    let (status, _) = handle.call_raw(
-        r#"{"schemaVersion":1,"operation":"routingCheck","payload":{"policyVersion":1,"policyVersion":1,"target":"mail.ru"}}"#,
+    let (status, _) = ffi_json(
+        r#"{"schemaVersion":1,"operation":"routingCheck","payload":{"policyVersion":1,"policyVersion":1,"target":"mail.ru"}}"#.as_bytes(),
     );
     assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT);
-    let (status, _) = handle.call_raw(
-        r#"{"schemaVersion":1,"operation":"routingCheck","payload":[1,null,null,null,null,{},{},"mail.ru",null,null,true,false,null,null,null,null]}"#,
+    let (status, _) = ffi_json(
+        r#"{"schemaVersion":1,"operation":"routingCheck","payload":[1,null,null,null,null,{},{},"mail.ru",null,null,true,false,null,null,null,null]}"#.as_bytes(),
     );
     assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT);
 
@@ -4302,7 +4244,11 @@ fn policy_explain_dns_transport_compatibility_matches_compilation() {
 
 #[test]
 fn policy_explain_compact_overlaps_and_incremental_byte_budget() {
-    let handle = Handle::new();
+    let call_text = |payload: Value| {
+        let request =
+            json!({"schemaVersion": 1, "operation": "routingOverview", "payload": payload});
+        ffi_raw(request.to_string().as_bytes())
+    };
     // Scenario 1: 64-member group + 180 identical matchers across two rules (~49 KiB request)
     // stays compact (no member-list duplication in overlaps/examples) and succeeds cleanly.
     let mut servers = Vec::with_capacity(64);
@@ -4335,14 +4281,15 @@ fn policy_explain_compact_overlaps_and_incremental_byte_budget() {
             "groupSlots": ["g1", "g2"],
         },
     });
-    let (status, bytes) = handle.call_bytes("routingOverview", payload);
+    let (status, text) = call_text(payload);
+    let text = text.expect("a response");
     assert_eq!(status, ELARNI_STATUS_OK);
     assert!(
-        bytes.len() < 512 * 1024,
+        text.len() < 512 * 1024,
         "expected compact response < 512 KiB, got {} bytes",
-        bytes.len()
+        text.len()
     );
-    let ov: Value = serde_json::from_slice(&bytes).unwrap();
+    let ov: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(ov["overlaps"].as_array().unwrap().len(), 180);
     assert_eq!(ov["overlaps"][0]["target"]["memberCount"], 64);
     assert!(ov["overlaps"][0]["target"].get("members").is_none());
@@ -4373,9 +4320,9 @@ fn policy_explain_compact_overlaps_and_incremental_byte_budget() {
             "fallbackAction": "proxy",
         },
     });
-    let (status, bytes) = handle.call_bytes("routingOverview", huge_payload);
+    let (status, text) = call_text(huge_payload);
     assert_eq!(status, ELARNI_STATUS_RESPONSE_TOO_LARGE);
-    assert!(bytes.is_empty());
+    assert_eq!(text, None);
 }
 
 #[test]

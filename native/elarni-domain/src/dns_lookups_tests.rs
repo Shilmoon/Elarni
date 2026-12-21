@@ -10,6 +10,7 @@ use crate::ffi::ELARNI_STATUS_OK;
 use crate::model::{PacketBackend, RouteModel, RuntimeOptions};
 use crate::routing::{RoutingError, RoutingImport, decode_routing, merge_managed_routing};
 use crate::routing_explain_tests::Handle;
+use crate::test_support::outbound;
 
 fn exact(name: &str) -> Option<DnsName> {
     Some(DnsName::Exact(name.to_owned()))
@@ -165,12 +166,7 @@ fn listed_resolvers_are_asked_in_their_order_and_scoped_ones_only_for_their_site
     assert!(config["dns"].get("systemLookup").is_none());
     // Lookups other than A and AAAA go to the first resolver for every name that has an address,
     // as with the remote and domestic pair.
-    let forward = config["outbounds"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|outbound| outbound["tag"] == "elarni-dns")
-        .unwrap();
+    let forward = outbound(&config, "elarni-dns");
     assert_eq!(forward["settings"]["address"], "9.9.9.9");
 }
 
@@ -725,49 +721,21 @@ fn dns_editor_fixture_matches_compiler_and_format() {
             })
             .unwrap_or_default();
 
-        let default_compiled = if case["outcome"]["ok"].as_bool().unwrap() {
+        // all_51_dns_editor_fixture_cases_replay_through_ffi_and_compile checks the unchanged legacy
+        // cases and that no case has divergences.
+        if case["outcome"]["ok"].as_bool().unwrap() {
             let saved = &case["outcome"]["saved"];
             if case.get("rustDecodeOk").and_then(Value::as_bool) == Some(false) {
                 assert!(decode_routing(&saved.to_string()).is_err(), "{name}");
                 case.as_object_mut().unwrap().remove("compiledDns");
-                None
             } else {
                 let dns = compile_editor_dns(saved, &lists).expect(&name);
-                if case.get("unchangedLegacy").and_then(Value::as_bool) == Some(true) {
-                    let init_dns = compile_editor_dns(&case["initial"], &lists).expect(&name);
-                    assert_eq!(init_dns, dns, "{name}: unchanged legacy drifted");
-                }
                 case.as_object_mut()
                     .unwrap()
-                    .insert("compiledDns".to_owned(), dns.clone());
-                Some(dns)
+                    .insert("compiledDns".to_owned(), dns);
             }
         } else {
             assert!(case.get("compiledDns").is_none(), "{name}");
-            None
-        };
-
-        if let Some(divs) = case.get_mut("divergences").and_then(Value::as_object_mut) {
-            for (host, div) in divs.iter_mut() {
-                assert!(matches!(host.as_str(), "dart" | "kotlin" | "swift"));
-                assert!(!div["reason"].as_str().unwrap_or("").trim().is_empty());
-                if div["outcome"]["ok"].as_bool() == Some(true) {
-                    let saved = &div["outcome"]["saved"];
-                    if div.get("rustDecodeOk").and_then(Value::as_bool) == Some(false) {
-                        assert!(decode_routing(&saved.to_string()).is_err(), "{name}/{host}");
-                        div.as_object_mut().unwrap().remove("compiledDns");
-                    } else {
-                        let dns = compile_editor_dns(saved, &lists).expect(&name);
-                        if default_compiled.as_ref() == Some(&dns) {
-                            div.as_object_mut().unwrap().remove("compiledDns");
-                        } else {
-                            div.as_object_mut()
-                                .unwrap()
-                                .insert("compiledDns".to_owned(), dns);
-                        }
-                    }
-                }
-            }
         }
 
         if case.get("projectCustomDns").and_then(Value::as_bool) == Some(true) {

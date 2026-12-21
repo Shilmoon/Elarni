@@ -319,7 +319,7 @@ void main() {
         final draft = RoutingEditorDraft();
         String? saved;
         final explain = RoutingExplainClient(
-          StandaloneFakeRoutingExplain(handler: editorDraftOverview),
+          StandaloneFakeRoutingExplain(),
         );
         await tester.pumpWidget(
           MaterialApp(
@@ -392,7 +392,7 @@ void main() {
       'routingDraft handles ManagedSources reorder and undo without phantom dirty state',
       () async {
         final client = RoutingExplainClient(
-          StandaloneFakeRoutingExplain(handler: editorDraftOverview),
+          StandaloneFakeRoutingExplain(),
         );
         final before = _managedProfileJson();
         final reordered = _managedProfileJson();

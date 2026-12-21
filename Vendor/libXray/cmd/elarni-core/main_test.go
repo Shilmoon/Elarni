@@ -169,10 +169,22 @@ func TestShareLinkConversionNamesTheServer(t *testing.T) {
 	}
 }
 
+// corePipes returns the core's input and the owner's end of it, and the core's output and the
+// owner's end of that. All four close when the test ends, after its deferred calls.
+func corePipes(t *testing.T) (input *io.PipeReader, parent *io.PipeWriter, output *io.PipeReader, child *io.PipeWriter) {
+	input, parent = io.Pipe()
+	output, child = io.Pipe()
+	t.Cleanup(func() {
+		child.Close()
+		output.Close()
+		parent.Close()
+		input.Close()
+	})
+	return input, parent, output, child
+}
+
 func TestParentEOFDuringStartupDoesNotWaitForStartup(t *testing.T) {
-	input, parent := io.Pipe()
-	defer input.Close()
-	defer parent.Close()
+	input, parent, _, _ := corePipes(t)
 	started, release, stopped := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	defer close(release)
 	done := make(chan int, 1)
@@ -198,12 +210,7 @@ func TestParentEOFDuringStartupDoesNotWaitForStartup(t *testing.T) {
 }
 
 func TestParentEOFAfterReadinessStopsCore(t *testing.T) {
-	input, parent := io.Pipe()
-	output, child := io.Pipe()
-	defer input.Close()
-	defer parent.Close()
-	defer output.Close()
-	defer child.Close()
+	input, parent, output, child := corePipes(t)
 	stopped := make(chan struct{})
 	done := make(chan int, 1)
 	go func() {
@@ -228,12 +235,7 @@ func TestParentEOFAfterReadinessStopsCore(t *testing.T) {
 // A running local proxy core takes the outbounds of a reserve policy's missing servers on its
 // input, without a reply; any other later line ends it, as a second one-shot command does.
 func TestLocalProxyCoreTakesRestoresOnly(t *testing.T) {
-	input, parent := io.Pipe()
-	output, child := io.Pipe()
-	defer input.Close()
-	defer parent.Close()
-	defer output.Close()
-	defer child.Close()
+	input, parent, output, child := corePipes(t)
 	restored := make(chan string, 1)
 	done := make(chan int, 1)
 	go func() {
@@ -274,9 +276,7 @@ type failedWriter struct{}
 func (failedWriter) Write([]byte) (int, error) { return 0, errors.New("closed") }
 
 func TestOutputFailureStopsCore(t *testing.T) {
-	input, parent := io.Pipe()
-	defer input.Close()
-	defer parent.Close()
+	input, parent, _, _ := corePipes(t)
 	go func() { _, _ = io.WriteString(parent, "{}\n") }()
 	stopped := false
 	code := serve(input, failedWriter{}, func(string) response {
@@ -296,9 +296,7 @@ func (w blockedWriter) Write(data []byte) (int, error) {
 }
 
 func TestParentEOFWhileOutputIsBlockedStopsCore(t *testing.T) {
-	input, parent := io.Pipe()
-	defer input.Close()
-	defer parent.Close()
+	input, parent, _, _ := corePipes(t)
 	writer := blockedWriter{make(chan struct{}), make(chan struct{})}
 	defer close(writer.release)
 	done := make(chan int, 1)
@@ -328,12 +326,7 @@ func TestOversizedInputNeverInvokesCore(t *testing.T) {
 }
 
 func TestVPNSessionReconnectAndOwnerEOF(t *testing.T) {
-	input, parent := io.Pipe()
-	output, child := io.Pipe()
-	defer input.Close()
-	defer parent.Close()
-	defer output.Close()
-	defer child.Close()
+	input, parent, output, child := corePipes(t)
 	stopped := make(chan struct{})
 	done := make(chan int, 1)
 	go func() {
@@ -373,12 +366,7 @@ func TestVPNSessionReconnectAndOwnerEOF(t *testing.T) {
 // Regression: any failed start or lost tunnel ended the session, so the next
 // connect asked for UAC or polkit consent again.
 func TestVPNSessionOwnerOutlivesFailedStartsAndLostTunnels(t *testing.T) {
-	input, parent := io.Pipe()
-	output, child := io.Pipe()
-	defer input.Close()
-	defer parent.Close()
-	defer output.Close()
-	defer child.Close()
+	input, parent, output, child := corePipes(t)
 	var alive, tunnel, refuse, lost atomic.Bool
 	alive.Store(true)
 	refuse.Store(true)
@@ -472,12 +460,7 @@ func TestVPNSessionOwnerOutlivesFailedStartsAndLostTunnels(t *testing.T) {
 // A reload leaves the session as it is: the tunnel stays the active one whether it took the new
 // routing or refused it, and with no tunnel the reload is answered without reaching the runtime.
 func TestVPNSessionReloadsTheRunningTunnel(t *testing.T) {
-	input, parent := io.Pipe()
-	output, child := io.Pipe()
-	defer input.Close()
-	defer parent.Close()
-	defer output.Close()
-	defer child.Close()
+	input, parent, output, child := corePipes(t)
 	var reloads atomic.Int32
 	done := make(chan int, 1)
 	go func() {
@@ -557,12 +540,7 @@ func TestVPNSessionRejectsUnrelatedCommandsAndCancelsRestart(t *testing.T) {
 }
 
 func TestCatalogLeaseServesStorageUntilOwnerEOF(t *testing.T) {
-	input, parent := io.Pipe()
-	output, child := io.Pipe()
-	defer input.Close()
-	defer parent.Close()
-	defer output.Close()
-	defer child.Close()
+	input, parent, output, child := corePipes(t)
 	replies := map[string][]string{
 		"acquireCatalog": {`{"success":true}`},
 		"loadCatalog":    {`{"success":true,"data":{"revision":""}}`},
@@ -788,13 +766,8 @@ func TestProxyCoreHearsAPathChangeUntilItStops(t *testing.T) {
 		stop := observePath(pathSource[testRoute]{read: path.read, subscriptions: []pathSubscribe{path.subscription}}, testPathTiming, moved)
 		return func() { stop(); stopped.Store(true) }
 	}
-	defer func() { proxyPathWatch = previous }()
-	input, parent := io.Pipe()
-	output, child := io.Pipe()
-	defer input.Close()
-	defer parent.Close()
-	defer output.Close()
-	defer child.Close()
+	t.Cleanup(func() { proxyPathWatch = previous })
+	input, parent, output, child := corePipes(t)
 	done := make(chan int, 1)
 	go func() {
 		done <- serve(input, child, func(string) response {
@@ -835,13 +808,8 @@ func TestProxyCoreHearsAPathChangeDuringItsStart(t *testing.T) {
 	proxyPathWatch = func(moved func()) func() {
 		return observePath(pathSource[testRoute]{read: path.read, subscriptions: []pathSubscribe{path.subscription}}, testPathTiming, moved)
 	}
-	defer func() { proxyPathWatch = previous }()
-	input, parent := io.Pipe()
-	output, child := io.Pipe()
-	defer input.Close()
-	defer parent.Close()
-	defer output.Close()
-	defer child.Close()
+	t.Cleanup(func() { proxyPathWatch = previous })
+	input, parent, output, child := corePipes(t)
 	done := make(chan int, 1)
 	go func() {
 		done <- serve(input, child, func(string) response {
@@ -900,13 +868,8 @@ func TestVPNSessionReportsTheTunnelsPathGeneration(t *testing.T) {
 	generation.Store(7)
 	previous := platformPath
 	platformPath = func() (uint64, bool) { return generation.Load(), true }
-	defer func() { platformPath = previous }()
-	input, parent := io.Pipe()
-	output, child := io.Pipe()
-	defer input.Close()
-	defer parent.Close()
-	defer output.Close()
-	defer child.Close()
+	t.Cleanup(func() { platformPath = previous })
+	input, parent, output, child := corePipes(t)
 	done := make(chan int, 1)
 	go func() {
 		done <- serve(input, child, func(raw string) response {
@@ -977,13 +940,8 @@ func TestVPNSessionReportsWhySystemDNSIsUnavailable(t *testing.T) {
 	reason.Store("encrypted_protected")
 	previous := platformSystemDNSState
 	platformSystemDNSState = func() (string, bool) { return reason.Load().(string), true }
-	defer func() { platformSystemDNSState = previous }()
-	input, parent := io.Pipe()
-	output, child := io.Pipe()
-	defer input.Close()
-	defer parent.Close()
-	defer output.Close()
-	defer child.Close()
+	t.Cleanup(func() { platformSystemDNSState = previous })
+	input, parent, output, child := corePipes(t)
 	done := make(chan int, 1)
 	go func() {
 		done <- serve(input, child, func(raw string) response {

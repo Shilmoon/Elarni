@@ -93,24 +93,6 @@ pub fn default_custom_dns() -> serde_json::Value {
     serde_json::Value::Object(fields)
 }
 
-/// Trims and drops empty entries, preserves `existing` entries first in order,
-/// deduplicates, and appends any missing entries from `preset` (idempotent).
-pub fn apply_site_preset(existing: &[String], preset: &[&str]) -> Vec<String> {
-    let mut seen = BTreeSet::new();
-    let mut result = Vec::with_capacity(existing.len() + preset.len());
-    for entry in existing
-        .iter()
-        .map(String::as_str)
-        .chain(preset.iter().copied())
-    {
-        let trimmed = entry.trim();
-        if !trimmed.is_empty() && seen.insert(trimmed) {
-            result.push(trimmed.to_owned());
-        }
-    }
-    result
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ManagedMatchMode {

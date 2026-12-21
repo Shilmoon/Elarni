@@ -5,32 +5,11 @@ use serde_json::{Value, json};
 use crate::direct_sources::{Certainty, Source, Sources, classified};
 use crate::ffi::{
     ELARNI_STATUS_COMPILE_ERROR, ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK,
-    ELARNI_STATUS_RESPONSE_TOO_LARGE, ElarniBuffer, ElarniStatus, elarni_buffer_free,
-    elarni_handle_free, elarni_handle_new, elarni_request,
+    ELARNI_STATUS_RESPONSE_TOO_LARGE,
 };
 use crate::geodata_tests::{TempDir, networks_file};
 use crate::profile_tests::node;
-
-fn call(operation: &str, payload: &Value) -> (ElarniStatus, Value) {
-    let request =
-        json!({"schemaVersion": 1, "operation": operation, "payload": payload}).to_string();
-    let mut output = ElarniBuffer::default();
-    // The handle, the request bytes and the output buffer live for the call.
-    unsafe {
-        let handle = elarni_handle_new();
-        let status = elarni_request(handle, request.as_ptr(), request.len(), &mut output);
-        // A response too large to answer comes without a buffer.
-        let response = match output.data.is_null() {
-            true => Value::Null,
-            false => {
-                serde_json::from_slice(std::slice::from_raw_parts(output.data, output.len)).unwrap()
-            }
-        };
-        elarni_buffer_free(output);
-        elarni_handle_free(handle);
-        (status, response)
-    }
-}
+use crate::test_support::{ffi, ffi_json};
 
 /// The compile operation [payload] is for: compileProfile with a "profile", else compileOutbound.
 fn operation(payload: &Value) -> &'static str {
@@ -44,7 +23,7 @@ fn operation(payload: &Value) -> &'static str {
 fn compiled(payload: &Value) -> Value {
     let mut payload = payload.clone();
     payload.as_object_mut().unwrap().remove("files");
-    let (status, response) = call(operation(&payload), &payload);
+    let (status, response) = ffi(operation(&payload), payload);
     assert_eq!(status, ELARNI_STATUS_OK, "{response}");
     serde_json::from_str(response["configUtf8"].as_str().unwrap()).unwrap()
 }
@@ -52,7 +31,7 @@ fn compiled(payload: &Value) -> Value {
 /// That the sources of [payload] are [expected] ("rules:certain dns:possible"), and that every
 /// rule of its config that may send Direct is classified.
 fn check(payload: &Value, expected: &str) {
-    let (status, response) = call("directSources", payload);
+    let (status, response) = ffi("directSources", payload.clone());
     assert_eq!(status, ELARNI_STATUS_OK, "{response}");
     let profile = payload.get("profile").is_some();
     for (rule, source) in classified(&compiled(payload), "elarni-", profile) {
@@ -404,20 +383,24 @@ fn what_a_compile_refuses_is_refused_alike() {
         both_kinds,
         json!("text"),
     ] {
-        let answer = call("directSources", &payload);
+        let answer = ffi("directSources", payload.clone());
         assert_ne!(answer.0, ELARNI_STATUS_OK, "{payload}");
-        assert_eq!(answer, call(operation(&payload), &payload), "{payload}");
+        assert_eq!(
+            answer,
+            ffi(operation(&payload), payload.clone()),
+            "{payload}"
+        );
         if payload.is_object() {
             let mut with_files = payload.clone();
             with_files["files"] = json!({});
-            assert_eq!(call("directSources", &with_files), answer, "{payload}");
+            assert_eq!(ffi("directSources", with_files), answer, "{payload}");
         }
     }
-    let no_apps = call("directSources", &per_app(json!({"perAppMode": "bypass"})));
+    let no_apps = ffi("directSources", per_app(json!({"perAppMode": "bypass"})));
     assert_eq!(no_apps.0, ELARNI_STATUS_COMPILE_ERROR);
     let mut bad_files = good;
     bad_files["files"] = json!({"geoip": "/x"});
-    let answer = call("directSources", &bad_files);
+    let answer = ffi("directSources", bad_files);
     assert_eq!(answer.0, ELARNI_STATUS_INVALID_ARGUMENT);
 }
 
@@ -735,8 +718,8 @@ fn a_compile_too_large_to_answer_is_refused_alike() {
     let spare = json!({"tag": "spare", "protocol": "freedom", "settings": {"note": note}});
     let payload = profile(json!({"outbounds": [vless(), spare]}), None);
     let refused = (ELARNI_STATUS_RESPONSE_TOO_LARGE, Value::Null);
-    assert_eq!(call("compileProfile", &payload), refused);
-    assert_eq!(call("directSources", &payload), refused);
+    assert_eq!(ffi("compileProfile", payload.clone()), refused);
+    assert_eq!(ffi("directSources", payload), refused);
 }
 
 /// A DNS outbound that sends on to 1.1.1.1, with [dialer] as its socket dialer.
@@ -872,7 +855,7 @@ fn expected_sources(expected: &str) -> Vec<Value> {
 }
 
 fn check_v2(payload: &Value, expected: &str) {
-    let (status, response) = call("directSources", payload);
+    let (status, response) = ffi("directSources", payload.clone());
     assert_eq!(status, ELARNI_STATUS_OK, "{response}");
     assert_eq!(
         response,
@@ -883,22 +866,6 @@ fn check_v2(payload: &Value, expected: &str) {
         }),
         "{payload}"
     );
-}
-
-fn call_raw(request: &str) -> (ElarniStatus, Value) {
-    let mut output = ElarniBuffer::default();
-    unsafe {
-        let handle = elarni_handle_new();
-        let status = elarni_request(handle, request.as_ptr(), request.len(), &mut output);
-        let response = if output.data.is_null() {
-            Value::Null
-        } else {
-            serde_json::from_slice(std::slice::from_raw_parts(output.data, output.len)).unwrap()
-        };
-        elarni_buffer_free(output);
-        elarni_handle_free(handle);
-        (status, response)
-    }
 }
 
 fn v2_dns_policy(system_domains: &[&str]) -> Value {
@@ -981,7 +948,7 @@ fn v2_explicit_direct_fallback_shadowing_and_geodata_certainty() {
     check_v2(&payload, "rules:certain");
 
     // Verify classified_with_context classifies every v2 compiled Direct rule cleanly.
-    let (status, compiled_resp) = call("compileOutbound", &payload);
+    let (status, compiled_resp) = ffi("compileOutbound", payload.clone());
     assert_eq!(status, ELARNI_STATUS_OK, "{compiled_resp}");
     let cfg: Value = serde_json::from_str(compiled_resp["configUtf8"].as_str().unwrap()).unwrap();
     let manifest: PolicyManifest =
@@ -1172,11 +1139,11 @@ fn v2_blocked_member_unavailable_target_and_prepared_blackhole_never_false_direc
         json!([{"group": 0, "member": 0}, {"group": 0, "member": 1}]);
     check_v2(&with_unprepared, "");
 
-    let (status, compiled_resp) = call("compileOutbound", &compile_req);
+    let (status, compiled_resp) = ffi("compileOutbound", compile_req.clone());
     assert_eq!(status, ELARNI_STATUS_OK, "{compiled_resp}");
-    let (status, prep_resp) = call(
+    let (status, prep_resp) = ffi(
         "prepareConfig",
-        &json!({
+        json!({
             "configUtf8": compiled_resp["configUtf8"],
             "policyManifest": compiled_resp["policyManifest"],
             "resolved": {"edge.example.com": "198.51.100.1"},
@@ -1595,7 +1562,7 @@ fn v2_inactive_backup_direct_and_promoted_recovery_rule_sets() {
     check_v2(&payload, "rules:possible");
 
     // Live activeRuleSet switches to backup set -> backup Direct becomes rules:certain!
-    let (status, comp) = call("compileProfile", &payload);
+    let (status, comp) = ffi("compileProfile", payload.clone());
     assert_eq!(status, ELARNI_STATUS_OK, "{comp}");
     let set_name = comp["policyManifest"]["requiredRuleSets"][0]
         .as_str()
@@ -1607,9 +1574,9 @@ fn v2_inactive_backup_direct_and_promoted_recovery_rule_sets() {
 
     // Promoted Recovery via prepareConfig when primary fails:
     // backup is promoted into elarniRuleSets.start.set -> its Direct rule is now rules:certain!
-    let (status, prep) = call(
+    let (status, prep) = ffi(
         "prepareConfig",
-        &json!({
+        json!({
             "configUtf8": comp["configUtf8"],
             "policyManifest": comp["policyManifest"],
             "failover": comp["failover"],
@@ -1675,11 +1642,11 @@ fn v2_inactive_backup_direct_and_promoted_recovery_rule_sets() {
         }),
     );
     check_v2(&reverse_payload, "rules:certain");
-    let (status, rev_comp) = call("compileProfile", &reverse_payload);
+    let (status, rev_comp) = ffi("compileProfile", reverse_payload.clone());
     assert_eq!(status, ELARNI_STATUS_OK, "{rev_comp}");
-    let (status, rev_prep) = call(
+    let (status, rev_prep) = ffi(
         "prepareConfig",
-        &json!({
+        json!({
             "configUtf8": rev_comp["configUtf8"],
             "policyManifest": rev_comp["policyManifest"],
             "failover": rev_comp["failover"],
@@ -1886,7 +1853,10 @@ fn system_dns_active_vs_suppressed_under_strict() {
         json!({"policyRouting": pr}),
     );
     // Without Strict, opaque protected rule overlapping SystemDomains is refused.
-    assert_ne!(call("directSources", &opaque_strict).0, ELARNI_STATUS_OK);
+    assert_ne!(
+        ffi("directSources", opaque_strict.clone()).0,
+        ELARNI_STATUS_OK
+    );
     opaque_strict["strictKillSwitch"] = json!(true);
     check_v2(&opaque_strict, "");
 
@@ -1909,7 +1879,7 @@ fn system_dns_active_vs_suppressed_under_strict() {
 
     // Prepared config containing dns.systemLookup: active when strictKillSwitch=false,
     // suppressed when strictKillSwitch=true!
-    let (status, comp) = call("compileOutbound", &v2_sys);
+    let (status, comp) = ffi("compileOutbound", v2_sys.clone());
     assert_eq!(status, ELARNI_STATUS_OK, "{comp}");
     check_v2(
         &json!({
@@ -2017,7 +1987,7 @@ fn conservative_unknown_evidence_and_v2_ffi_validation() {
     // 5. Unsupported policyVersion -> ELARNI_STATUS_UNSUPPORTED_VERSION with bounds.
     let mut bad_ver = payload_direct.clone();
     bad_ver["policyVersion"] = json!(99);
-    let (status, resp) = call("directSources", &bad_ver);
+    let (status, resp) = ffi("directSources", bad_ver.clone());
     assert_eq!(status, ELARNI_STATUS_UNSUPPORTED_VERSION, "{resp}");
     assert_eq!(resp["policyVersionMin"], json!(ROUTING_POLICY_VERSION));
     assert_eq!(resp["policyVersionMax"], json!(ROUTING_POLICY_VERSION));
@@ -2025,19 +1995,19 @@ fn conservative_unknown_evidence_and_v2_ffi_validation() {
     // Missing policyVersion on v2 field -> rejected.
     let mut no_ver = payload_direct.clone();
     no_ver.as_object_mut().unwrap().remove("policyVersion");
-    let (status, resp) = call("directSources", &no_ver);
+    let (status, resp) = ffi("directSources", no_ver.clone());
     assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{resp}");
     assert_eq!(resp["code"], json!("policy_invalid"));
 
     // Tampered PolicyManifest configDigest -> rejected; unsupported manifest version -> UNSUPPORTED_VERSION.
-    let (status, comp) = call("compileOutbound", &payload_direct);
+    let (status, comp) = ffi("compileOutbound", payload_direct.clone());
     assert_eq!(status, ELARNI_STATUS_OK, "{comp}");
     let mut bad_digest = comp["policyManifest"].clone();
     bad_digest["configDigest"] = json!("a".repeat(64));
     assert_eq!(
-        call(
+        ffi(
             "directSources",
-            &json!({
+            json!({
                 "policyVersion": ROUTING_POLICY_VERSION,
                 "configUtf8": comp["configUtf8"],
                 "policyManifest": bad_digest
@@ -2049,9 +2019,9 @@ fn conservative_unknown_evidence_and_v2_ffi_validation() {
     let mut bad_mver = comp["policyManifest"].clone();
     bad_mver["version"] = json!(2);
     assert_eq!(
-        call(
+        ffi(
             "directSources",
-            &json!({
+            json!({
                 "policyVersion": ROUTING_POLICY_VERSION,
                 "configUtf8": comp["configUtf8"],
                 "policyManifest": bad_mver
@@ -2063,7 +2033,7 @@ fn conservative_unknown_evidence_and_v2_ffi_validation() {
 
     // Duplicate JSON keys in v2 request -> rejected.
     let dup = r#"{"schemaVersion":1,"operation":"directSources","payload":{"policyVersion":1,"policyVersion":1,"config":{}}}"#;
-    assert_eq!(call_raw(dup).0, ELARNI_STATUS_INVALID_ARGUMENT);
+    assert_eq!(ffi_json(dup.as_bytes()).0, ELARNI_STATUS_INVALID_ARGUMENT);
 
     // Invalid liveState shapes -> rejected.
     for bad_live in [
@@ -2076,7 +2046,7 @@ fn conservative_unknown_evidence_and_v2_ffi_validation() {
         let mut req = payload_direct.clone();
         req["liveState"] = bad_live;
         assert_eq!(
-            call("directSources", &req).0,
+            ffi("directSources", req.clone()).0,
             ELARNI_STATUS_INVALID_ARGUMENT
         );
     }
@@ -2088,7 +2058,7 @@ fn conservative_unknown_evidence_and_v2_ffi_validation() {
     });
     let huge_req = v2_profile_payload(huge_profile, v2_routes(json!([]), "proxy", &[]), json!({}));
     assert_eq!(
-        call("directSources", &huge_req),
+        ffi("directSources", huge_req),
         (ELARNI_STATUS_RESPONSE_TOO_LARGE, Value::Null)
     );
 }
@@ -2378,7 +2348,7 @@ fn prepared_config_rejects_malformed_structure_and_duplicate_folded_keys() {
             json!({"policyVersion": ROUTING_POLICY_VERSION, "config": bad}),
             json!({"policyVersion": ROUTING_POLICY_VERSION, "configUtf8": bad.to_string()}),
         ] {
-            let (status, resp) = call("directSources", &req);
+            let (status, resp) = ffi("directSources", req.clone());
             assert_eq!(
                 status, ELARNI_STATUS_INVALID_ARGUMENT,
                 "expected INVALID_ARGUMENT for {req}, got {resp}"
@@ -2420,7 +2390,7 @@ fn recovery_backup_manual_alternatives_preserve_reachability_and_provenance() {
     v1_unreachable["runtime"] = json!({
         "failoverCandidates": [{"server": make_backup("REJECT", true), "sameRoutes": true}]
     });
-    let (status, comp) = call("compileProfile", &v1_unreachable);
+    let (status, comp) = ffi("compileProfile", v1_unreachable.clone());
     assert_eq!(status, ELARNI_STATUS_OK, "{comp}");
     assert!(
         comp["failover"]["members"]
@@ -2466,7 +2436,7 @@ fn recovery_backup_manual_alternatives_preserve_reachability_and_provenance() {
     check_v2(&v2_reachable, "profileOwn:possible");
 
     // Sibling: dead Recovery backup listed in failedOutbounds produces no warning in v2.
-    let (status, comp_reach) = call("compileProfile", &v2_reachable);
+    let (status, comp_reach) = ffi("compileProfile", v2_reachable.clone());
     assert_eq!(status, ELARNI_STATUS_OK, "{comp_reach}");
     let backup_tag = comp_reach["failover"]["members"]
         .as_array()
@@ -2515,7 +2485,7 @@ fn recovery_backup_manual_alternatives_preserve_reachability_and_provenance() {
     v1_bak_hop_reach["runtime"] = json!({
         "failoverCandidates": [{"server": backup_dialed_loopback("REJECT", false), "sameRoutes": true}]
     });
-    let (status, comp_hop) = call("compileProfile", &v1_bak_hop_reach);
+    let (status, comp_hop) = ffi("compileProfile", v1_bak_hop_reach.clone());
     assert_eq!(status, ELARNI_STATUS_OK, "{comp_hop}");
     assert!(
         comp_hop["failover"]["members"]
@@ -2595,11 +2565,11 @@ fn manual_groups_reject_reserved_policy_and_helper_tags_and_block_tag_stays_term
         ),
         json!({"policyRouting": pr}),
     );
-    let (status, comp) = call("compileOutbound", &compile_req);
+    let (status, comp) = ffi("compileOutbound", compile_req.clone());
     assert_eq!(status, ELARNI_STATUS_OK, "{comp}");
-    let (status, prep) = call(
+    let (status, prep) = ffi(
         "prepareConfig",
-        &json!({
+        json!({
             "configUtf8": comp["configUtf8"],
             "policyManifest": comp["policyManifest"],
             "resolved": {"edge.example.com": "198.51.100.1"},
@@ -2636,7 +2606,7 @@ fn manual_groups_reject_reserved_policy_and_helper_tags_and_block_tag_stays_term
             if let Some(prefix) = prefix_override {
                 req["prefix"] = json!(prefix);
             }
-            let (status, resp) = call("directSources", &req);
+            let (status, resp) = ffi("directSources", req.clone());
             assert_eq!(
                 status, ELARNI_STATUS_INVALID_ARGUMENT,
                 "expected INVALID_ARGUMENT for {req}, got {resp}"
@@ -2665,9 +2635,9 @@ fn manual_groups_reject_reserved_policy_and_helper_tags_and_block_tag_stays_term
         json!([{"name": "CHOICE", "options": ["p1", "elarni-direct"], "selected": "p1"}]),
         json!([{"name": "CHOICE", "options": ["p1", "ELARNI-POLICY-BLOCK"], "selected": "p1"}]),
     ] {
-        let (status, resp) = call(
+        let (status, resp) = ffi(
             "directSources",
-            &json!({
+            json!({
                 "policyVersion": ROUTING_POLICY_VERSION,
                 "config": custom_block_cfg,
                 "isProfile": true,
@@ -2847,9 +2817,9 @@ fn round2_regressions_imported_group_filtering_unverified_marker_and_generated_p
         json!([v2_server_slot(0, "m0.example.com")]),
         json!([{"slot": 0, "strategy": "select", "members": [0], "selected": 0}]),
     );
-    let (status, comp) = call(
+    let (status, comp) = ffi(
         "compileProfile",
-        &v2_profile_payload(
+        v2_profile_payload(
             collision_profile,
             v2_routes(
                 json!([v2_rule(
@@ -2898,7 +2868,7 @@ fn round2_regressions_imported_group_filtering_unverified_marker_and_generated_p
         if let Some(p) = prefix_override {
             req["prefix"] = json!(p);
         }
-        let (status, resp) = call("directSources", &req);
+        let (status, resp) = ffi("directSources", req.clone());
         assert_eq!(
             status, ELARNI_STATUS_INVALID_ARGUMENT,
             "expected INVALID_ARGUMENT for prefix={prefix_override:?}, got {resp}"

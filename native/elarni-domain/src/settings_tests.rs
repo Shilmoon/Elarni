@@ -2,30 +2,20 @@
 
 use serde_json::{Value, json};
 
-use crate::ffi::{
-    ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ElarniBuffer, ElarniStatus,
-    elarni_buffer_free, elarni_handle_free, elarni_handle_new, elarni_request,
-};
+use crate::ffi::{ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ElarniStatus};
 use crate::model::RuntimeOptions;
+use crate::test_support::{assert_golden, ffi, fixture_text};
 
 const FIXTURE_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/settings_plan.json"
 );
+const FIXTURE_ABOUT: &str = "Golden cases for settingsPlan (defaults, validate, runtime). \
+    Regenerate with ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain \
+    settings_plan_golden_fixture.";
 
 fn call_raw(payload: Value) -> (ElarniStatus, Value) {
-    let request =
-        json!({"schemaVersion": 1, "operation": "settingsPlan", "payload": payload}).to_string();
-    let handle = elarni_handle_new();
-    let mut output = ElarniBuffer::default();
-    // Safety: the test owns the handle, request buffer, and returned buffer.
-    unsafe {
-        let status = elarni_request(handle, request.as_ptr(), request.len(), &mut output);
-        let reply = std::slice::from_raw_parts(output.data, output.len).to_vec();
-        elarni_buffer_free(output);
-        elarni_handle_free(handle);
-        (status, serde_json::from_slice(&reply).unwrap())
-    }
+    ffi("settingsPlan", payload)
 }
 
 fn valid_custom_dns() -> Value {
@@ -566,53 +556,23 @@ fn golden_cases() -> Vec<(&'static str, Value)> {
     ]
 }
 
-fn build_fixture() -> Value {
+#[test]
+fn settings_plan_golden_fixture() {
     let mut cases = Vec::new();
     for (name, payload) in golden_cases() {
         let (status, response) = call_raw(payload.clone());
         assert_eq!(status, ELARNI_STATUS_OK, "{name}: {response}");
         assert_eq!(response["schemaVersion"], json!(1), "{name}: {response}");
-        cases.push(json!({
-            "name": name,
-            "payload": payload,
-            "response": response,
-        }));
+        cases.push(json!({"name": name, "payload": payload, "response": response}));
     }
-    json!({
-        "about": "Golden cases for settingsPlan (defaults, validate, runtime). Regenerate with ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain settings_plan_golden_fixture.",
-        "schemaVersion": 1,
-        "cases": cases,
-    })
-}
-
-fn format_fixture(fixture: &Value) -> String {
-    let about = serde_json::to_string(&fixture["about"]).unwrap();
-    let cases = fixture["cases"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|case| format!("  {}", serde_json::to_string(case).unwrap()))
-        .collect::<Vec<_>>()
-        .join(",\n");
-    format!("{{\n \"about\": {about},\n \"schemaVersion\": 1,\n \"cases\": [\n{cases}\n ]\n}}\n")
-}
-
-#[test]
-fn settings_plan_golden_fixture() {
-    let generated = build_fixture();
-    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
-        std::fs::create_dir_all(std::path::Path::new(FIXTURE_PATH).parent().unwrap()).unwrap();
-        std::fs::write(FIXTURE_PATH, format_fixture(&generated)).unwrap();
-    }
-    let expected: Value =
-        serde_json::from_str(&std::fs::read_to_string(FIXTURE_PATH).unwrap()).unwrap();
-    let expected_cases = expected["cases"].as_array().unwrap();
-    let generated_cases = generated["cases"].as_array().unwrap();
-    assert_eq!(generated_cases.len(), expected_cases.len());
-    for (got, want) in generated_cases.iter().zip(expected_cases) {
-        assert_eq!(got, want, "{}", want["name"]);
-    }
-    assert_eq!(generated, expected);
+    let header = [("about", json!(FIXTURE_ABOUT)), ("schemaVersion", json!(1))];
+    let expected_text = fixture_text(&header, &[("cases", &cases)], 1);
+    assert_golden(
+        FIXTURE_PATH,
+        &expected_text,
+        "settings_plan_golden_fixture",
+        |case| call_raw(case["payload"].clone()),
+    );
 }
 
 #[test]

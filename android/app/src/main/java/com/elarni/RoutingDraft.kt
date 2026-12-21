@@ -1,7 +1,6 @@
 package com.elarni
 
 import org.json.JSONArray
-import org.json.JSONException
 import org.json.JSONObject
 
 /*
@@ -108,18 +107,6 @@ object DnsDomain {
         for (key in DNS_OWNED_KEYS) if (profile.has(key)) put(key, deepCopyJson(profile.get(key)))
     }
 
-    private fun requireSchemaV1(response: JSONObject) {
-        val version = response.opt("schemaVersion")
-        if ((version !is Int && version !is Long) || (version as Number).toLong() != 1L) throw AppFailure("invalid_input")
-    }
-    private fun JSONObject.strictString(key: String): String = opt(key) as? String ?: throw AppFailure("invalid_input")
-    private fun JSONObject.strictOptionalString(key: String): String? = if (!has(key) || isNull(key)) null else opt(key) as? String ?: throw AppFailure("invalid_input")
-    private fun JSONObject.strictBoolean(key: String): Boolean = opt(key) as? Boolean ?: throw AppFailure("invalid_input")
-    private fun JSONObject.strictArray(key: String): JSONArray = opt(key) as? JSONArray ?: throw AppFailure("invalid_input")
-    private fun JSONObject.strictObject(key: String): JSONObject = (opt(key) as? JSONObject)?.copy() ?: throw AppFailure("invalid_input")
-    private fun JSONArray.strictStrings(): List<String> = (0 until length()).map { opt(it) as? String ?: throw AppFailure("invalid_input") }
-    private fun JSONArray.strictObjects(): List<JSONObject> = (0 until length()).map { opt(it) as? JSONObject ?: throw AppFailure("invalid_input") }
-
     private fun decodeRow(row: JSONObject) = DnsRow(row.strictString("id"), row.strictOptionalString("type"), row.strictString("url"), row.strictString("ip"),
         if (!row.has("domains") || row.isNull("domains")) null else row.strictArray("domains").strictStrings(), row.strictArray("lists").strictStrings())
 
@@ -133,8 +120,8 @@ object DnsDomain {
     fun dnsDraft(profile: JSONObject, managedListIds: List<String>? = null, domain: (String, JSONObject) -> JSONObject = Native::domain): DnsDraftResult {
         val payload = JSONObject().put("profile", dnsSnapshot(profile)).put("managedListIds", JSONArray(managedListIds ?: listIds(profile)))
         val response = domain("dnsDraft", payload)
-        return try {
-            requireSchemaV1(response)
+        return strictReply {
+            response.requireSchemaV1()
             DnsDraftResult(
                 rows = response.strictArray("rows").strictObjects().map(::decodeRow),
                 placedRows = response.strictArray("placedRows").strictObjects().map(::decodeRow),
@@ -146,7 +133,7 @@ object DnsDomain {
                 implicitOwnerId = response.strictOptionalString("implicitOwnerId"),
                 unsupported = response.strictBoolean("unsupported"),
             )
-        } catch (error: AppFailure) { throw error } catch (error: JSONException) { throw AppFailure("invalid_input", error) }
+        }
     }
 
     /** Calls Rust v1 `dnsCompose` to validate and compose edited DNS state against [original]. */
@@ -167,19 +154,19 @@ object DnsDomain {
         if (previewPatch) payload.put("previewPatch", true)
         if (deduplicateSystem) payload.put("deduplicateSystem", true)
         val response = domain("dnsCompose", payload)
-        return try {
-            requireSchemaV1(response)
+        return strictReply {
+            response.requireSchemaV1()
             DnsComposeResult(
                 ok = response.strictBoolean("ok"),
                 issues = response.strictArray("issues").strictObjects().map(::decodeIssue),
                 placedRows = response.strictArray("placedRows").strictObjects().map(::decodeRow),
-                set = response.strictObject("set"),
+                set = response.strictObject("set").copy(),
                 remove = response.strictArray("remove").strictStrings(),
-                previewSet = if (!response.has("previewSet") || response.isNull("previewSet")) null else response.strictObject("previewSet"),
+                previewSet = if (!response.has("previewSet") || response.isNull("previewSet")) null else response.strictObject("previewSet").copy(),
                 previewRemove = if (!response.has("previewRemove") || response.isNull("previewRemove")) null else response.strictArray("previewRemove").strictStrings(),
                 normalizedSystem = if (!response.has("normalizedSystem") || response.isNull("normalizedSystem")) null else response.strictArray("normalizedSystem").strictStrings(),
             )
-        } catch (error: AppFailure) { throw error } catch (error: JSONException) { throw AppFailure("invalid_input", error) }
+        }
     }
 
     /** Applies a canonical `dnsCompose` patch onto [target], removing keys in [remove] and deep-copying values in [set]
@@ -409,8 +396,8 @@ object RoutingDraftDomain {
         return decodeMatchPending(response, previous.size)
     }
 
-    internal fun decodeNormalize(response: JSONObject): RoutingDraftNormalizeResult = try {
-        requireSchemaV1(response)
+    internal fun decodeNormalize(response: JSONObject): RoutingDraftNormalizeResult = strictReply {
+        response.requireSchemaV1()
         val profile = response.strictObject("profile").copy()
         val routeOrder = strictRouteOrder(response.strictArray("routeOrder"))
         val fallback = if (!response.has("proxyFallback") || response.isNull("proxyFallback")) {
@@ -419,44 +406,28 @@ object RoutingDraftDomain {
             response.strictBoolean("proxyFallback")
         }
         RoutingDraftNormalizeResult(profile, routeOrder, fallback)
-    } catch (error: AppFailure) {
-        throw error
-    } catch (error: JSONException) {
-        throw AppFailure("invalid_input", error)
     }
 
-    internal fun decodeDescribe(response: JSONObject): List<RoutingDraftChange> = try {
-        requireSchemaV1(response)
+    internal fun decodeDescribe(response: JSONObject): List<RoutingDraftChange> = strictReply {
+        response.requireSchemaV1()
         response.strictArray("changes").strictObjects().map(::decodeChange)
-    } catch (error: AppFailure) {
-        throw error
-    } catch (error: JSONException) {
-        throw AppFailure("invalid_input", error)
     }
 
-    internal fun decodeDescribePage(response: JSONObject): DescribePage = try {
-        requireSchemaV1(response)
+    internal fun decodeDescribePage(response: JSONObject): DescribePage = strictReply {
+        response.requireSchemaV1()
         val total = response.strictNonNegativeInt("total")
         val hasMore = response.strictBoolean("hasMore")
         val changes = response.strictArray("changes").strictObjects().map(::decodeChange)
         DescribePage(changes, total, hasMore)
-    } catch (error: AppFailure) {
-        throw error
-    } catch (error: JSONException) {
-        throw AppFailure("invalid_input", error)
     }
 
-    internal fun decodeUndo(response: JSONObject): JSONObject = try {
-        requireSchemaV1(response)
+    internal fun decodeUndo(response: JSONObject): JSONObject = strictReply {
+        response.requireSchemaV1()
         response.strictObject("profile").copy()
-    } catch (error: AppFailure) {
-        throw error
-    } catch (error: JSONException) {
-        throw AppFailure("invalid_input", error)
     }
 
-    internal fun decodeMatchPending(response: JSONObject, previousSize: Int): List<Int?> = try {
-        requireSchemaV1(response)
+    internal fun decodeMatchPending(response: JSONObject, previousSize: Int): List<Int?> = strictReply {
+        response.requireSchemaV1()
         val raw = response.strictArray("matches")
         (0 until raw.length()).map { index ->
             val item = raw.opt(index)
@@ -470,10 +441,6 @@ object RoutingDraftDomain {
                 throw AppFailure("invalid_input")
             }
         }
-    } catch (error: AppFailure) {
-        throw error
-    } catch (error: JSONException) {
-        throw AppFailure("invalid_input", error)
     }
 
     private fun decodeChange(item: JSONObject): RoutingDraftChange {
@@ -546,13 +513,6 @@ object RoutingDraftDomain {
         }
     }
 
-    private fun requireSchemaV1(response: JSONObject) {
-        val version = response.opt("schemaVersion")
-        if ((version !is Int && version !is Long) || (version as Number).toLong() != 1L) {
-            throw AppFailure("invalid_input")
-        }
-    }
-
     private fun strictRouteOrder(array: JSONArray): List<PathAction> {
         val names = array.strictStrings()
         val parsed = names.mapNotNull(PathAction::of)
@@ -565,12 +525,6 @@ object RoutingDraftDomain {
     private fun strictIn(value: String, allowed: Set<String>): String =
         if (value in allowed) value else throw AppFailure("invalid_input")
 
-    private fun JSONObject.strictString(key: String): String =
-        opt(key) as? String ?: throw AppFailure("invalid_input")
-
-    private fun JSONObject.strictBoolean(key: String): Boolean =
-        opt(key) as? Boolean ?: throw AppFailure("invalid_input")
-
     private fun JSONObject.strictNonNegativeInt(key: String): Int {
         val raw = opt(key)
         if (raw !is Int && raw !is Long) throw AppFailure("invalid_input")
@@ -578,18 +532,6 @@ object RoutingDraftDomain {
         if (value < 0L || value > Int.MAX_VALUE.toLong()) throw AppFailure("invalid_input")
         return value.toInt()
     }
-
-    private fun JSONObject.strictObject(key: String): JSONObject =
-        opt(key) as? JSONObject ?: throw AppFailure("invalid_input")
-
-    private fun JSONObject.strictArray(key: String): JSONArray =
-        opt(key) as? JSONArray ?: throw AppFailure("invalid_input")
-
-    private fun JSONArray.strictStrings(): List<String> =
-        (0 until length()).map { opt(it) as? String ?: throw AppFailure("invalid_input") }
-
-    private fun JSONArray.strictObjects(): List<JSONObject> =
-        (0 until length()).map { opt(it) as? JSONObject ?: throw AppFailure("invalid_input") }
 }
 
 /** The draft: the profile as edited, its DNS host rows (which may be empty or repeat a name until saved), its

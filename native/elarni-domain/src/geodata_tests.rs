@@ -9,15 +9,13 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
-use crate::ffi::{
-    ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ElarniBuffer, elarni_buffer_free,
-    elarni_handle_free, elarni_handle_new, elarni_request,
-};
+use crate::ffi::{ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK};
 use crate::geodata::{
     Addr, GeoEntries, GeodataFiles, ListKind, Network, SiteEntry, SiteMatch, decode_geo_list,
     geodata_list, in_network, index_geodata, sha256_hex,
 };
 use crate::routing_explain::{GeoFiles, ProfileLists};
+use crate::test_support::{assert_golden, ffi, fixture_text};
 
 // Protobuf wire format, as geofiles write it.
 pub(crate) fn varint(mut value: u64) -> Vec<u8> {
@@ -551,23 +549,6 @@ fn looking_a_name_or_an_address_up_agrees_with_each_entry() {
     }
 }
 
-fn call_geodata_requirements(payload: Value) -> (u32, Value) {
-    let (h, mut out) = (elarni_handle_new(), ElarniBuffer::default());
-    let req = json!({"schemaVersion": 1, "operation": "geodataRequirements", "payload": payload})
-        .to_string();
-    unsafe {
-        let status = elarni_request(h, req.as_ptr(), req.len(), &mut out);
-        let body = if out.data.is_null() {
-            Value::Null
-        } else {
-            serde_json::from_slice(std::slice::from_raw_parts(out.data, out.len)).unwrap()
-        };
-        elarni_buffer_free(out);
-        elarni_handle_free(h);
-        (status, body)
-    }
-}
-
 #[test]
 fn geodata_requirements_helpers_and_validation() {
     #[rustfmt::skip]
@@ -602,7 +583,7 @@ fn geodata_requirements_helpers_and_validation() {
     ];
     for bad in bad_cases {
         assert_eq!(
-            call_geodata_requirements(bad).0,
+            ffi("geodataRequirements", bad).0,
             ELARNI_STATUS_INVALID_ARGUMENT
         );
     }
@@ -618,17 +599,15 @@ fn geodata_requirements_fixture_matches_the_library() {
     let committed: Value = serde_json::from_str(&text).unwrap();
     let cases = committed["cases"].as_array().unwrap();
     assert!(cases.len() >= 15);
-    let (mut seen, mut updated, mut rows) = (HashSet::new(), Vec::new(), Vec::new());
+    let (mut seen, mut updated) = (HashSet::new(), Vec::new());
     let mut by = std::collections::HashMap::new();
     for case in cases {
         let name = case["name"].as_str().unwrap();
         assert!(seen.insert(name), "duplicate: {name}");
-        let (status, actual) = call_geodata_requirements(case["payload"].clone());
+        let (status, actual) = ffi("geodataRequirements", case["payload"].clone());
         assert_eq!(status, ELARNI_STATUS_OK, "{name}: {actual}");
         by.insert(name, actual.clone());
-        let row = json!({"name": name, "payload": case["payload"], "response": actual});
-        rows.push(format!("  {}", serde_json::to_string(&row).unwrap()));
-        updated.push(row);
+        updated.push(json!({"name": name, "payload": case["payload"], "response": actual}));
     }
     let d = |k| &by[k]["digest"];
     #[rustfmt::skip]
@@ -643,53 +622,53 @@ fn geodata_requirements_fixture_matches_the_library() {
         d("refresh invalidation: baseline") == d("refresh invalidation: unrelated edit preserves digest"),
     ];
     assert!(checks.into_iter().all(|ok| ok));
-    let about = serde_json::to_string(committed["about"].as_str().unwrap()).unwrap();
-    let body = rows.join(",\n");
-    let expected = format!("{{\n \"about\": {about},\n \"cases\": [\n{body}\n ]\n}}\n");
-    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
-        return std::fs::write(path, &expected).unwrap();
-    }
-    assert_eq!(cases, &updated, "stale; run with ELARNI_UPDATE_FIXTURES=1");
-    assert_eq!(text.replace("\r\n", "\n"), expected);
+    let about = [("about", json!(committed["about"].as_str().unwrap()))];
+    let expected = fixture_text(&about, &[("cases", &updated)], 1);
+    assert_golden(path, &expected, "geodata_requirements_fixture", |case| {
+        ffi("geodataRequirements", case["payload"].clone())
+    });
 }
 
 #[test]
 fn geodata_requirements_route_model_v2_direct_and_block_rules_are_optional() {
-    let (status, actual) = call_geodata_requirements(json!({
-        "routeModel": {
-            "version": 2,
-            "rules": [
-                {
-                    "id": "r-direct",
-                    "target": {"kind": "direct"},
-                    "domains": ["geosite:cn"],
-                    "ips": ["geoip:cn"],
-                    "origin": "user"
-                },
-                {
-                    "id": "r-block",
-                    "target": {"kind": "block"},
-                    "domains": ["geosite:category-ads-all"],
-                    "ips": ["!geoip:private"],
-                    "origin": "user"
-                },
-                {
-                    "id": "r-proxy",
-                    "target": {"kind": "proxy"},
-                    "domains": ["geosite:google"],
-                    "ips": [],
-                    "origin": "user"
-                },
-                {
-                    "id": "r-group",
-                    "target": {"kind": "group", "slot": 0},
-                    "domains": [],
-                    "ips": ["geoip:us"],
-                    "origin": "user"
-                }
-            ]
-        }
-    }));
+    let (status, actual) = ffi(
+        "geodataRequirements",
+        json!({
+            "routeModel": {
+                "version": 2,
+                "rules": [
+                    {
+                        "id": "r-direct",
+                        "target": {"kind": "direct"},
+                        "domains": ["geosite:cn"],
+                        "ips": ["geoip:cn"],
+                        "origin": "user"
+                    },
+                    {
+                        "id": "r-block",
+                        "target": {"kind": "block"},
+                        "domains": ["geosite:category-ads-all"],
+                        "ips": ["!geoip:private"],
+                        "origin": "user"
+                    },
+                    {
+                        "id": "r-proxy",
+                        "target": {"kind": "proxy"},
+                        "domains": ["geosite:google"],
+                        "ips": [],
+                        "origin": "user"
+                    },
+                    {
+                        "id": "r-group",
+                        "target": {"kind": "group", "slot": 0},
+                        "domains": [],
+                        "ips": ["geoip:us"],
+                        "origin": "user"
+                    }
+                ]
+            }
+        }),
+    );
     assert_eq!(status, ELARNI_STATUS_OK, "{actual}");
     assert_eq!(
         actual["optional"],

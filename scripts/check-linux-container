@@ -100,6 +100,7 @@ if [ ! -x /root/.cargo/bin/rustup ]; then
 fi
 rustup show active-toolchain > /dev/null 2>&1 || rustup show > /dev/null
 flutter pub get > /dev/null
+flutter gen-l10n > /dev/null  # pub get skips a localization file added since its last run here
 touch /tmp/started
 set +e
 "$@"
@@ -145,7 +146,8 @@ def run_native(directory, command):
     checkout('checkout', '-q', '-f', '--detach', commit)
     # Untracked leftovers go; ignored build outputs stay for incremental builds, as in the container's /src.
     checkout('clean', '-fdq')
-    subprocess.run(['flutter', 'pub', 'get'], cwd=directory, check=True, stdout=subprocess.DEVNULL)
+    for command_line in (['flutter', 'pub', 'get'], ['flutter', 'gen-l10n']):  # as in PREPARE
+        subprocess.run(command_line, cwd=directory, check=True, stdout=subprocess.DEVNULL)
     reports, results = directory / '.build/check-results', ROOT / '.build/check-results'
     before = set(reports.iterdir()) if reports.is_dir() else set()
     if command[:1] == ['python']:

@@ -5,10 +5,8 @@ import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
-/** Rust-backed DNS bridge and replay tests (`DnsDomain` + `dns_android_replay.json`, 100% JNI-free). */
+/** Rust-backed DNS bridge tests (`DnsDomain`). */
 class DnsLookupsTest {
-    private val replay = DnsReplayFixture.domain
-
     private fun legacy(more: String = "") = JSONObject("""{"RemoteDNSType": "DoH", "RemoteDNSDomain": "https://resolver.example/dns-query", "RemoteDNSIP": "192.0.2.53",
         "DomesticDNSType": "DoU", "DomesticDNSDomain": "", "DomesticDNSIP": "198.51.100.53"${if (more.isEmpty()) "" else ", $more"}}""")
     private fun dnsList(id: String) = """{"id": "$id", "url": "https://lists.example/$id.txt", "destination": "dns", "matchMode": "subdomains"}"""
@@ -17,7 +15,7 @@ class DnsLookupsTest {
     /** [profile] after Rust `dnsDraft` reads it, [edit] mutates it, and Rust `dnsCompose` + `applyDnsPatch` writes it. */
     private fun roundTrip(profile: JSONObject, edit: (DnsLookupsDraft, List<DnsRow>) -> DnsLookupsDraft = { draft, _ -> draft }): JSONObject {
         val copy = profile.copy()
-        val drafted = DnsDomain.dnsDraft(copy, domain = replay)
+        val drafted = DnsDomain.dnsDraft(copy)
         val edited = edit(drafted.toDraft(), drafted.placedRows)
         val composed = DnsDomain.dnsCompose(
             original = copy,
@@ -27,7 +25,6 @@ class DnsLookupsTest {
             implicitOwnerId = edited.implicitOwnerId,
             unsupported = edited.unsupported,
             managedListIds = DnsDomain.listIds(copy),
-            domain = replay,
         )
         assertTrue("Expected ok=true, got issues=${composed.issues}", composed.ok)
         DnsDomain.applyDnsPatch(copy, composed.set, composed.remove)
@@ -38,21 +35,21 @@ class DnsLookupsTest {
 
     @Test fun aLegacyProfileWithoutDomesticDomainsSavesAsItCame() {
         val profile = legacy()
-        assertEquals(listOf(true, true), DnsDomain.dnsDraft(profile, domain = replay).rows.map(DnsRow::general))
+        assertEquals(listOf(true, true), DnsDomain.dnsDraft(profile).rows.map(DnsRow::general))
         assertSame(profile, roundTrip(profile))
     }
 
     @Test fun aLegacyProfileWithDomesticDomainsSavesAsItCame() {
         for (domains in listOf("[]", """["domain:example.cn"]""")) {
             val profile = legacy(""""DomesticDNSDomains": $domains""")
-            assertEquals(JSONArray(domains).strings(), DnsDomain.dnsDraft(profile, domain = replay).rows[1].domains)
+            assertEquals(JSONArray(domains).strings(), DnsDomain.dnsDraft(profile).rows[1].domains)
             assertSame(profile, roundTrip(profile))
         }
     }
 
     @Test fun legacyDnsListsWithoutDomesticDomainsStayImplicit() {
         val profile = legacy(""""ManagedSources": [${dnsList("a")}, ${dnsList("b")}]""")
-        val read = DnsDomain.dnsDraft(profile, domain = replay)
+        val read = DnsDomain.dnsDraft(profile)
         assertTrue("Stored as it came: for every name", read.rows[1].general)
         val second = read.placedRows[1]
         assertEquals(emptyList<String>(), second.domains)
@@ -65,22 +62,21 @@ class DnsLookupsTest {
             domesticDomainsAbsent = read.domesticDomainsAbsent,
             implicitOwnerId = read.implicitOwnerId,
             managedListIds = emptyList(),
-            domain = replay,
         )
         assertTrue(withoutLists.placedRows[1].general)
         // With sites of its own too, both stay.
         val both = legacy(""""DomesticDNSDomains": ["full:example.cn"], "ManagedSources": [${dnsList("a")}]""")
-        assertEquals(listOf("a"), DnsDomain.dnsDraft(both, domain = replay).placedRows[1].lists)
+        assertEquals(listOf("a"), DnsDomain.dnsDraft(both).placedRows[1].lists)
         assertSame(both, roundTrip(both))
         // An explicit empty list stays explicit.
         val empty = legacy(""""DomesticDNSDomains": [], "ManagedSources": [${dnsList("a")}]""")
-        assertFalse(DnsDomain.dnsDraft(empty, domain = replay).domesticDomainsAbsent)
+        assertFalse(DnsDomain.dnsDraft(empty).domesticDomainsAbsent)
         assertSame(empty, roundTrip(empty))
     }
 
     @Test fun theAddressAliasesAreReadAndStrippedOnCompose() {
         val profile = legacy().apply { remove("RemoteDNSIP"); remove("DomesticDNSIP"); put("RemoteDNSIp", "192.0.2.9"); put("DomesticDns", "192.0.2.8") }
-        assertEquals(listOf("192.0.2.9", "192.0.2.8"), DnsDomain.dnsDraft(profile, domain = replay).rows.map(DnsRow::ip))
+        assertEquals(listOf("192.0.2.9", "192.0.2.8"), DnsDomain.dnsDraft(profile).rows.map(DnsRow::ip))
         val saved = roundTrip(profile)
         assertEquals("192.0.2.9", saved.string("RemoteDNSIP"))
         assertEquals("192.0.2.8", saved.string("DomesticDNSIP"))
@@ -135,7 +131,7 @@ class DnsLookupsTest {
 
     @Test fun aListNobodyNamesGoesToTheFirstScopedResolver() {
         val rows = DnsDomain.dnsDraft(listed("""[{"Type": "DoU", "IP": "192.0.2.1"}, {"Type": "DoU", "IP": "192.0.2.2", "Domains": [], "Lists": ["b"]},
-            {"Type": "DoU", "IP": "192.0.2.3", "Domains": []}]""", """"ManagedSources": [${dnsList("a")}, ${dnsList("b")}]"""), domain = replay).placedRows
+            {"Type": "DoU", "IP": "192.0.2.3", "Domains": []}]""", """"ManagedSources": [${dnsList("a")}, ${dnsList("b")}]""")).placedRows
         assertEquals(listOf("b", "a"), rows[1].lists)
         assertEquals(emptyList<String>(), rows[2].lists)
     }
@@ -152,13 +148,13 @@ class DnsLookupsTest {
     @Test fun listsGoneNamedTwiceOrOnAGeneralResolverAreDropped() {
         val rows = DnsDomain.dnsDraft(listed("""[{"Type": "DoU", "IP": "192.0.2.1", "Lists": ["a"]},
             {"Type": "DoU", "IP": "192.0.2.2", "Domains": [], "Lists": ["gone", "a", "a"]},
-            {"Type": "DoU", "IP": "192.0.2.3", "Domains": [], "Lists": ["a"]}]""", """"ManagedSources": [${dnsList("a")}]"""), domain = replay).placedRows
+            {"Type": "DoU", "IP": "192.0.2.3", "Domains": [], "Lists": ["a"]}]""", """"ManagedSources": [${dnsList("a")}]""")).placedRows
         assertEquals(listOf(emptyList(), listOf("a"), emptyList<String>()), rows.map(DnsRow::lists))
     }
 
     @Test fun anUnknownVersionReadsFallbackRowsAndRefusesOverwrite() {
         val profile = legacy(""""DnsLookups": {"Version": 2, "Resolvers": [{"Type": "DoU", "IP": "192.0.2.1"}]}""")
-        val drafted = DnsDomain.dnsDraft(profile, domain = replay)
+        val drafted = DnsDomain.dnsDraft(profile)
         assertTrue(drafted.unsupported)
         assertEquals(listOf("192.0.2.53", "198.51.100.53"), drafted.rows.map(DnsRow::ip))
         val composed = DnsDomain.dnsCompose(
@@ -168,7 +164,6 @@ class DnsLookupsTest {
             unsupported = drafted.unsupported,
             managedListIds = emptyList(),
             previewPatch = true,
-            domain = replay,
         )
         assertFalse(composed.ok)
         assertEquals(listOf("unsupportedDnsLookups"), composed.issues.map(DnsIssue::code))
@@ -187,7 +182,7 @@ class DnsLookupsTest {
 
     @Test fun systemNamesAcceptValidNamesWildcardsAndDeduplicate() {
         val profile = legacy()
-        val rows = DnsDomain.dnsDraft(profile, domain = replay).rows
+        val rows = DnsDomain.dnsDraft(profile).rows
         val composed = DnsDomain.dnsCompose(
             original = profile,
             rows = rows,
@@ -201,7 +196,6 @@ class DnsLookupsTest {
             domesticDomainsAbsent = true,
             managedListIds = emptyList(),
             deduplicateSystem = true,
-            domain = replay,
         )
         assertTrue("Expected ok=true, got ${composed.issues}", composed.ok)
         assertEquals(
@@ -212,7 +206,7 @@ class DnsLookupsTest {
 
     @Test fun systemNamesRefuseWhatIsNoName() {
         val profile = legacy()
-        val rows = DnsDomain.dnsDraft(profile, domain = replay).rows
+        val rows = DnsDomain.dnsDraft(profile).rows
         val invalid = listOf("", "*", "*.", "**.lan", "a.*.lan", "internal.*", "*internal.lan", "192.0.2.1", "::1", "2001:db8::1",
             "a..lan", "-a.lan", "a-.lan", "a b.lan", "host:53", "a/b", "123.456", "bad!.lan", "tab\tname")
         val composed = DnsDomain.dnsCompose(
@@ -221,7 +215,6 @@ class DnsLookupsTest {
             system = invalid,
             domesticDomainsAbsent = true,
             managedListIds = emptyList(),
-            domain = replay,
         )
         assertFalse(composed.ok)
         assertEquals(invalid.size, composed.issues.size)
@@ -234,7 +227,7 @@ class DnsLookupsTest {
 
     @Test fun hostsKeepImportedLegacyNamesAndCheckNewOnes() {
         val profile = legacy()
-        val rows = DnsDomain.dnsDraft(profile, domain = replay).rows
+        val rows = DnsDomain.dnsDraft(profile).rows
         val imported = listOf("Domain:Corp.Example", "Router.LAN", "bad!name", "*.Internal.lan", "nas.lan.")
         val accepted = DnsDomain.dnsCompose(
             original = profile,
@@ -249,7 +242,6 @@ class DnsLookupsTest {
             importedHosts = imported,
             domesticDomainsAbsent = true,
             managedListIds = emptyList(),
-            domain = replay,
         )
         assertTrue("Expected imported hosts accepted, got ${accepted.issues}", accepted.ok)
         val bad = listOf("", "  ", "a.*.lan", "*.", "a..lan.")
@@ -260,7 +252,6 @@ class DnsLookupsTest {
             importedHosts = bad.map(String::trim),
             domesticDomainsAbsent = true,
             managedListIds = emptyList(),
-            domain = replay,
         )
         assertFalse(rejected.ok)
         assertEquals(bad.size, rejected.issues.count { it.code == "invalidHostName" })
@@ -271,7 +262,6 @@ class DnsLookupsTest {
             importedHosts = emptyList(),
             domesticDomainsAbsent = true,
             managedListIds = emptyList(),
-            domain = replay,
         )
         assertFalse(freshBad.ok)
         assertEquals(listOf("invalidHostName"), freshBad.issues.map(DnsIssue::code))

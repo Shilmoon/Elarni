@@ -161,7 +161,7 @@ void main() {
         'DomesticDNSIP': '8.8.8.8',
       });
       final explain = RoutingExplainClient(
-        StandaloneFakeRoutingExplain(handler: editorDraftOverview),
+        StandaloneFakeRoutingExplain(),
       );
       await tester.binding.setSurfaceSize(const Size(1280, 900));
       addTearDown(() => tester.binding.setSurfaceSize(null));

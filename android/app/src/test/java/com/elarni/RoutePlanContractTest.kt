@@ -8,25 +8,15 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 import java.math.BigInteger
 import java.net.InetAddress
 
-/**
- * Shared JVM-only fixture replay for `native/elarni-domain/tests/fixtures/route_plans.json`.
- * Lets Android JVM tests exercise [RoutePlan], [Settings], and [RoutingExplain.routes]
- * with zero JNI calls.
- */
+/** The cases of `native/elarni-domain/tests/fixtures/route_plans.json`, and address checks without Android's resolver. */
 internal object RoutePlanFixture {
-    val root: JSONObject by lazy {
-        val start = File(System.getProperty("user.dir") ?: ".").absoluteFile
-        val file = generateSequence(start) { it.parentFile }
-            .map { File(it, "native/elarni-domain/tests/fixtures/route_plans.json") }
-            .first { it.isFile }
-        JSONObject(file.readText())
-    }
+    val root: JSONObject by lazy { fixture("route_plans.json") }
 
-    private fun canonicalKey(payload: JSONObject): String {
+    /** What tells one route plan request from another, an absent flag read as false. */
+    fun requestKey(payload: JSONObject): String {
         fun list(key: String): List<String> = payload.optJSONArray(key)?.let { arr ->
             (0 until arr.length()).map { arr.getString(it) }
         } ?: emptyList()
@@ -40,25 +30,6 @@ internal object RoutePlanFixture {
             "keepDiscovery" to payload.optBoolean("keepDiscovery", false),
             "enforceRoutes" to payload.optBoolean("enforceRoutes", false),
         ).toString()
-    }
-
-    private val responsesByKey: Map<String, JSONObject> by lazy {
-        val cases = root.getJSONArray("cases")
-        buildMap {
-            for (i in 0 until cases.length()) {
-                val entry = cases.getJSONObject(i)
-                put(canonicalKey(entry.getJSONObject("payload")), entry.getJSONObject("response"))
-            }
-        }
-    }
-
-    fun domain(operation: String, payload: JSONObject): JSONObject {
-        if (operation != "routePlan") {
-            throw AssertionError("Unexpected domain operation in RoutePlanFixture: $operation")
-        }
-        val hit = responsesByKey[canonicalKey(payload)]
-            ?: throw AssertionError("No route_plans.json fixture case for payload: $payload")
-        return JSONObject(hit.toString())
     }
 
     private val numericRegex = Regex("^[0-9a-fA-F:.]+$")
@@ -94,16 +65,15 @@ internal object RoutePlanFixture {
     }
 }
 
-/**
- * JVM-only contract test replaying `native/elarni-domain/tests/fixtures/route_plans.json`
- * through [RoutePlan] and [RoutingExplain.routes] without loading JNI.
- */
+/** Replays `native/elarni-domain/tests/fixtures/route_plans.json` through [RoutePlan] and [RoutingExplain.routes]. */
 class RoutePlanContractTest {
     private fun JSONArray.toStringList(): List<String> = (0 until length()).map { getString(it) }
 
     @Test
     fun androidRoutePlanAndRoutingExplainReplayRoutePlansFixture() {
         val cases = RoutePlanFixture.root.getJSONArray("cases")
+        // Each request RoutePlan and RoutingExplain send must be a fixture payload.
+        val requests = FixtureRequests("routePlan", cases.objects(), RoutePlanFixture::requestKey)
         var checked = 0
 
         for (i in 0 until cases.length()) {
@@ -124,7 +94,7 @@ class RoutePlanContractTest {
                 .put("excludedRoutes", payload.optJSONArray("excludedRoutes") ?: JSONArray())
 
             // 1. Typed decode via RoutePlan.plan.
-            val plan = RoutePlan.plan(settings, keepDiscovery = keepDiscovery, domain = RoutePlanFixture::domain)
+            val plan = RoutePlan.plan(settings, keepDiscovery = keepDiscovery, domain = requests.domain)
             assertEquals("$name: ok", ok, plan.ok)
             assertEquals(
                 "$name: error",
@@ -142,7 +112,7 @@ class RoutePlanContractTest {
                     RoutePlan.installedRoutes(
                         settings,
                         keepDiscovery = keepDiscovery,
-                        domain = RoutePlanFixture::domain,
+                        domain = requests.domain,
                         resolve = RoutePlanFixture::jvmNumericAddress,
                     )
                 }.exceptionOrNull()
@@ -150,17 +120,17 @@ class RoutePlanContractTest {
                 assertEquals("$name: expected invalid_settings", "invalid_settings", (installedFailure as AppFailure).code)
 
                 assertNull("$name: RoutingExplain.routes should return null on ok=false",
-                    RoutingExplain.routes(settings, lockdown = keepDiscovery, domain = RoutePlanFixture::domain))
+                    RoutingExplain.routes(settings, lockdown = keepDiscovery, domain = requests.domain))
 
                 if (!keepDiscovery) {
                     val error = if (response.isNull("error")) null else response.getString("error")
                     if (error == "noEffectiveRoutes" || error == "tooManyExpandedRoutes") {
-                        val (canonInc, canonExc) = RoutePlan.canonicalize(settings, domain = RoutePlanFixture::domain)
+                        val (canonInc, canonExc) = RoutePlan.canonicalize(settings, domain = requests.domain)
                         assertEquals("$name: canonicalize included", plan.canonicalIncluded, canonInc)
                         assertEquals("$name: canonicalize excluded", plan.canonicalExcluded, canonExc)
                     } else {
                         val canonFailure = runCatching {
-                            RoutePlan.canonicalize(settings, domain = RoutePlanFixture::domain)
+                            RoutePlan.canonicalize(settings, domain = requests.domain)
                         }.exceptionOrNull()
                         assertTrue("$name: canonicalize expected AppFailure", canonFailure is AppFailure)
                         assertEquals("$name: canonicalize code", "invalid_settings", (canonFailure as AppFailure).code)
@@ -173,7 +143,7 @@ class RoutePlanContractTest {
             val installed = RoutePlan.installedRoutes(
                 settings,
                 keepDiscovery = keepDiscovery,
-                domain = RoutePlanFixture::domain,
+                domain = requests.domain,
                 resolve = RoutePlanFixture::jvmNumericAddress,
             )
             assertEquals("$name: installed count", plan.installed.size, installed.size)
@@ -183,13 +153,13 @@ class RoutePlanContractTest {
 
             // 3. Canonicalize matches Rust canonicalIncluded / canonicalExcluded (when keepDiscovery=false).
             if (!keepDiscovery) {
-                val (canonInc, canonExc) = RoutePlan.canonicalize(settings, domain = RoutePlanFixture::domain)
+                val (canonInc, canonExc) = RoutePlan.canonicalize(settings, domain = requests.domain)
                 assertEquals("$name: canonicalize included", plan.canonicalIncluded, canonInc)
                 assertEquals("$name: canonicalize excluded", plan.canonicalExcluded, canonExc)
             }
 
             // 4. Preview routes via RoutingExplain.routes match fixture preview verbatim.
-            val preview = RoutingExplain.routes(settings, lockdown = keepDiscovery, domain = RoutePlanFixture::domain)
+            val preview = RoutingExplain.routes(settings, lockdown = keepDiscovery, domain = requests.domain)
             assertNotNull("$name: RoutingExplain.routes returned null", preview)
             val wantPreview = response.getJSONObject("preview")
             assertEquals("$name: preview.includeAll", wantPreview.getBoolean("includeAll"), preview!!.getBoolean("includeAll"))
@@ -202,7 +172,7 @@ class RoutePlanContractTest {
 
     @Test
     fun routePlanDecodeEnforcesSchemaVersionAndShape() {
-        val valid = RoutePlanFixture.domain(
+        val valid = Native.domain(
             "routePlan",
             obj("platform" to "android", "includedRoutes" to JSONArray(listOf("10.0.0.0/8")), "excludedRoutes" to JSONArray()),
         )
@@ -256,7 +226,7 @@ class RoutePlanContractTest {
             "includedRoutes" to JSONArray(listOf("10.0.0.0/8")),
             "excludedRoutes" to JSONArray(listOf("10.0.0.0/8")),
         )
-        val (canonInc, canonExc) = RoutePlan.canonicalize(savedFullyExcluded, domain = RoutePlanFixture::domain)
+        val (canonInc, canonExc) = RoutePlan.canonicalize(savedFullyExcluded)
         assertEquals(listOf("10.0.0.0/8"), canonInc)
         assertEquals(listOf("10.0.0.0/8"), canonExc)
         assertEquals(
@@ -265,7 +235,6 @@ class RoutePlanContractTest {
                 RoutePlan.installedRoutes(
                     savedFullyExcluded,
                     keepDiscovery = false,
-                    domain = RoutePlanFixture::domain,
                     resolve = RoutePlanFixture::jvmNumericAddress,
                 )
             }.exceptionOrNull() as? AppFailure)?.code,
@@ -278,7 +247,7 @@ class RoutePlanContractTest {
             "includedRoutes" to JSONArray(listOf("ff00::/8")),
             "excludedRoutes" to JSONArray(),
         )
-        val (discInc, discExc) = RoutePlan.canonicalize(savedDiscoveryOnly, domain = RoutePlanFixture::domain)
+        val (discInc, discExc) = RoutePlan.canonicalize(savedDiscoveryOnly)
         assertEquals(listOf("ff00::/8"), discInc)
         assertEquals(emptyList<String>(), discExc)
         assertEquals(
@@ -287,7 +256,6 @@ class RoutePlanContractTest {
                 RoutePlan.installedRoutes(
                     savedDiscoveryOnly,
                     keepDiscovery = false,
-                    domain = RoutePlanFixture::domain,
                     resolve = RoutePlanFixture::jvmNumericAddress,
                 )
             }.exceptionOrNull() as? AppFailure)?.code,
@@ -300,13 +268,12 @@ class RoutePlanContractTest {
             "includedRoutes" to JSONArray(listOf("10.0.0.0/8")),
             "excludedRoutes" to JSONArray(),
         )
-        val (repInc, repExc) = RoutePlan.canonicalize(repaired, domain = RoutePlanFixture::domain)
+        val (repInc, repExc) = RoutePlan.canonicalize(repaired)
         assertEquals(listOf("10.0.0.0/8"), repInc)
         assertEquals(emptyList<String>(), repExc)
         val installed = RoutePlan.installedRoutes(
             repaired,
             keepDiscovery = false,
-            domain = RoutePlanFixture::domain,
             resolve = RoutePlanFixture::jvmNumericAddress,
         )
         assertTrue(installed.isNotEmpty())

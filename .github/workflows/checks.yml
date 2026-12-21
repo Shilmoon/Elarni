@@ -504,7 +504,8 @@ jobs:
           # update, so no cache matched; rust-toolchain.toml, which pins the one in use, is in the key already.
           add-rust-environment-hash-key: false
       - name: Fetch Flutter dependencies
-        run: flutter pub get
+        # pub get skips a localization file added since its last run in a checkout a self-hosted runner keeps.
+        run: flutter pub get && flutter gen-l10n
       - name: Install WiX Toolset v5
         if: runner.os == 'Windows'
         run: |

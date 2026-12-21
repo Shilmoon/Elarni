@@ -68,143 +68,143 @@ extension _HomeEditors on _ElarniHomeState {
               (constraints.maxWidth - 80).clamp(280.0, 548.0) - 48 < 360;
           return StatefulBuilder(
             builder: (context, refresh) {
-          _troubleshootRefresh = (update) {
-            if (context.mounted) refresh(update);
-          };
-          final refreshButton = OutlinedButton(
-            key: const Key('troubleshoot-refresh'),
-            onPressed: () async {
-              await _refreshState();
-              await _refreshAutomation();
-              if (context.mounted) refresh(() {});
-            },
-            child: Text(l10n.refreshStatus),
-          );
-          final checkButton = OutlinedButton(
-            key: const Key('troubleshoot-check'),
-            onPressed:
-                _stateAvailable &&
-                    _state == TunnelState.connected &&
-                    !_busy &&
-                    (_health != 'checking' ||
-                        _healthNodeId != _selectedNode?.id)
-                ? () async {
-                    final check = _checkConnection();
-                    refresh(() {});
-                    await check;
-                    if (context.mounted) refresh(() {});
-                  }
-                : null,
-            child: Text(l10n.checkConnection),
-          );
-          final retryButton = OutlinedButton(
-            key: const Key('troubleshoot-retry'),
-            onPressed:
-                !_busy &&
+              _troubleshootRefresh = (update) {
+                if (context.mounted) refresh(update);
+              };
+              final refreshButton = OutlinedButton(
+                key: const Key('troubleshoot-refresh'),
+                onPressed: () async {
+                  await _refreshState();
+                  await _refreshAutomation();
+                  if (context.mounted) refresh(() {});
+                },
+                child: Text(l10n.refreshStatus),
+              );
+              final checkButton = OutlinedButton(
+                key: const Key('troubleshoot-check'),
+                onPressed:
                     _stateAvailable &&
-                    _selectedNode != null &&
-                    (_canConnect || _state == TunnelState.connected)
-                ? () async {
-                    final retry = _connect(retrySelected: true);
-                    refresh(() {});
-                    await retry;
-                    if (context.mounted) refresh(() {});
-                  }
-                : null,
-            child: Text(l10n.retrySelectedServer),
-          );
-          final exportButton = OutlinedButton(
-            key: const Key('troubleshoot-export'),
-            onPressed: _exportDiagnostics,
-            child: Text(l10n.exportDiagnostics),
-          );
-          final logsButton = OutlinedButton(
-            key: const Key('troubleshoot-logs'),
-            onPressed: _openLogs,
-            child: Text(l10n.logs),
-          );
-          Widget pair(Widget left, Widget right) => narrow
-              ? Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [left, const SizedBox(height: 8), right],
-                )
-              : Row(
-                  children: [
-                    Expanded(child: left),
-                    const SizedBox(width: 8),
-                    Expanded(child: right),
-                  ],
-                );
-          return AlertDialog(
-            constraints: const BoxConstraints(minWidth: 280, maxWidth: 548),
-            title: Text(l10n.connectionTroubleshooting),
-            scrollable: true,
-            content: SizedBox(
-              width: 500,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    _stateAvailable
-                        ? l10n.connectionStateLine(
-                            _connectionStateLabel(_state.name),
-                          )
-                        : l10n.connectionStatusUnavailable,
-                  ),
-                  if (_healthLabel.isNotEmpty) Text(_healthLabel),
-                  const SizedBox(height: 12),
-                  Text(l10n.passingCheckScope),
-                  if (_automation['enabled'] == true) ...[
-                    const SizedBox(height: 12),
-                    Text(
-                      _automation['policy'] == 'fixed'
-                          ? l10n.recoveryStaysOnServer
-                          : l10n.recoveryTriesAllowedBackups,
-                    ),
-                    if (const {
-                      'unsupportedPolicy',
-                      'exhausted',
-                      'exhaustedCandidates',
-                      'invalidTarget',
-                      'indeterminate',
-                      'healthFailure',
-                      'restorationFailed',
-                    }.contains(_automation['status']))
-                      Text(
-                        ConnectionIssue.forCode(
-                          _automation['status']! as String,
-                        ).description,
-                      ),
-                  ],
-                  for (final issue in _recentIssues.reversed)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 12),
-                      child: Text(issue.description),
-                    ),
-                  const SizedBox(height: 16),
-                  Text(l10n.diagnosticsContents),
-                  const SizedBox(height: 16),
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                        _state == TunnelState.connected &&
+                        !_busy &&
+                        (_health != 'checking' ||
+                            _healthNodeId != _selectedNode?.id)
+                    ? () async {
+                        final check = _checkConnection();
+                        refresh(() {});
+                        await check;
+                        if (context.mounted) refresh(() {});
+                      }
+                    : null,
+                child: Text(l10n.checkConnection),
+              );
+              final retryButton = OutlinedButton(
+                key: const Key('troubleshoot-retry'),
+                onPressed:
+                    !_busy &&
+                        _stateAvailable &&
+                        _selectedNode != null &&
+                        (_canConnect || _state == TunnelState.connected)
+                    ? () async {
+                        final retry = _connect(retrySelected: true);
+                        refresh(() {});
+                        await retry;
+                        if (context.mounted) refresh(() {});
+                      }
+                    : null,
+                child: Text(l10n.retrySelectedServer),
+              );
+              final exportButton = OutlinedButton(
+                key: const Key('troubleshoot-export'),
+                onPressed: _exportDiagnostics,
+                child: Text(l10n.exportDiagnostics),
+              );
+              final logsButton = OutlinedButton(
+                key: const Key('troubleshoot-logs'),
+                onPressed: _openLogs,
+                child: Text(l10n.logs),
+              );
+              Widget pair(Widget left, Widget right) => narrow
+                  ? Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [left, const SizedBox(height: 8), right],
+                    )
+                  : Row(
+                      children: [
+                        Expanded(child: left),
+                        const SizedBox(width: 8),
+                        Expanded(child: right),
+                      ],
+                    );
+              return AlertDialog(
+                constraints: const BoxConstraints(minWidth: 280, maxWidth: 548),
+                title: Text(l10n.connectionTroubleshooting),
+                scrollable: true,
+                content: SizedBox(
+                  width: 500,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      pair(refreshButton, checkButton),
-                      const SizedBox(height: 8),
-                      retryButton,
-                      const SizedBox(height: 8),
-                      pair(exportButton, logsButton),
+                      Text(
+                        _stateAvailable
+                            ? l10n.connectionStateLine(
+                                _connectionStateLabel(_state.name),
+                              )
+                            : l10n.connectionStatusUnavailable,
+                      ),
+                      if (_healthLabel.isNotEmpty) Text(_healthLabel),
+                      const SizedBox(height: 12),
+                      Text(l10n.passingCheckScope),
+                      if (_automation['enabled'] == true) ...[
+                        const SizedBox(height: 12),
+                        Text(
+                          _automation['policy'] == 'fixed'
+                              ? l10n.recoveryStaysOnServer
+                              : l10n.recoveryTriesAllowedBackups,
+                        ),
+                        if (const {
+                          'unsupportedPolicy',
+                          'exhausted',
+                          'exhaustedCandidates',
+                          'invalidTarget',
+                          'indeterminate',
+                          'healthFailure',
+                          'restorationFailed',
+                        }.contains(_automation['status']))
+                          Text(
+                            ConnectionIssue.forCode(
+                              _automation['status']! as String,
+                            ).description,
+                          ),
+                      ],
+                      for (final issue in _recentIssues.reversed)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 12),
+                          child: Text(issue.description),
+                        ),
+                      const SizedBox(height: 16),
+                      Text(l10n.diagnosticsContents),
+                      const SizedBox(height: 16),
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          pair(refreshButton, checkButton),
+                          const SizedBox(height: 8),
+                          retryButton,
+                          const SizedBox(height: 8),
+                          pair(exportButton, logsButton),
+                        ],
+                      ),
                     ],
                   ),
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(context),
+                    child: Text(l10n.close),
+                  ),
                 ],
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(context),
-                child: Text(l10n.close),
-              ),
-            ],
-          );
+              );
             },
           );
         },
@@ -611,25 +611,11 @@ extension _HomeEditors on _ElarniHomeState {
     }
   }
 
-  Future<bool> _confirmICMP() async =>
-      await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: Text(l10n.runIcmpTestQuestion),
-          content: Text(l10n.icmpDisconnectsTunnel),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: Text(l10n.cancel),
-            ),
-            ElarniDangerButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: Text(l10n.continueAction),
-            ),
-          ],
-        ),
-      ) ??
-      false;
+  Future<bool> _confirmICMP() => _confirm(
+    l10n.runIcmpTestQuestion,
+    Text(l10n.icmpDisconnectsTunnel),
+    l10n.continueAction,
+  );
 
   /// Edits the included or excluded routes; Save saves the list alone, on the
   /// route checkboxes as saved: ones flipped stay in the save bar. A list the
@@ -702,13 +688,15 @@ extension _HomeEditors on _ElarniHomeState {
                 }
                 await _commitEditor(context, () {
                   late final Future<bool> save;
-                  save = () async {
-                    final saved = await _saveSettings(next);
-                    if (saved && mounted) _set(() => _routesNotice = null);
-                    return saved;
-                  }().whenComplete(() {
-                    if (identical(_routeListSave, save)) _routeListSave = null;
-                  });
+                  save =
+                      () async {
+                        final saved = await _saveSettings(next);
+                        if (saved && mounted) _set(() => _routesNotice = null);
+                        return saved;
+                      }().whenComplete(() {
+                        if (identical(_routeListSave, save))
+                          _routeListSave = null;
+                      });
                   _routeListSave = save;
                   return save;
                 });
@@ -755,49 +743,46 @@ extension _HomeEditors on _ElarniHomeState {
       );
     }
 
-    Widget joinedNetwork(BuildContext context, String name) =>
-        ListenableBuilder(
-          listenable: controller,
-          builder: (context, _) {
-            final trusted = controller.text
-                .split('\n')
-                .any((line) => line.trim() == name);
-            // Save trims each line and splits at line ends: a name that would
-            // not come back as itself is shown, and cannot be trusted here.
-            final savable =
-                name == name.trim() &&
-                _settings
-                    .copyWith(trustedWiFiNetworks: [name])
-                    .validTrustedWiFi;
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  l10n.wifiConnectedNow,
-                  style: elarniFieldLabelStyle(context),
-                ),
-                const SizedBox(height: elarniFieldLabelGap),
-                // A plain ListTile: the scrollable AlertDialog measures its
-                // content's intrinsic size, which a LayoutBuilder cannot give.
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: Text(name),
-                  subtitle: Text(
-                    trusted ? l10n.wifiTrustedHere : l10n.wifiNotTrustedHere,
-                  ),
-                  onTap: trusted || !savable ? null : () => trust(name),
-                  trailing: trusted || !savable
-                      ? const SizedBox.shrink()
-                      : OutlinedButton(
-                          onPressed: () => trust(name),
-                          child: Text(l10n.trustWifi),
-                        ),
-                ),
-                const SizedBox(height: 12),
-              ],
-            );
-          },
+    Widget joinedNetwork(
+      BuildContext context,
+      String name,
+    ) => ListenableBuilder(
+      listenable: controller,
+      builder: (context, _) {
+        final trusted = controller.text
+            .split('\n')
+            .any((line) => line.trim() == name);
+        // Save trims each line and splits at line ends: a name that would
+        // not come back as itself is shown, and cannot be trusted here.
+        final savable =
+            name == name.trim() &&
+            _settings.copyWith(trustedWiFiNetworks: [name]).validTrustedWiFi;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(l10n.wifiConnectedNow, style: elarniFieldLabelStyle(context)),
+            const SizedBox(height: elarniFieldLabelGap),
+            // A plain ListTile: the scrollable AlertDialog measures its
+            // content's intrinsic size, which a LayoutBuilder cannot give.
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              title: Text(name),
+              subtitle: Text(
+                trusted ? l10n.wifiTrustedHere : l10n.wifiNotTrustedHere,
+              ),
+              onTap: trusted || !savable ? null : () => trust(name),
+              trailing: trusted || !savable
+                  ? const SizedBox.shrink()
+                  : OutlinedButton(
+                      onPressed: () => trust(name),
+                      child: Text(l10n.trustWifi),
+                    ),
+            ),
+            const SizedBox(height: 12),
+          ],
         );
+      },
+    );
     await _showEditorDialog<void>(
       context: context,
       builder: (context) => StatefulBuilder(
@@ -1100,8 +1085,10 @@ extension _HomeEditors on _ElarniHomeState {
   List<PolicyGroup> get _effectivePolicyGroups =>
       _policyGroupsOverride ?? _routing.policyGroups;
 
-  int get _effectivePolicyRevision =>
-      max(_policyRevisionOverride ?? 0, max(_routing.revision, _subscriptions.revision));
+  int get _effectivePolicyRevision => max(
+    _policyRevisionOverride ?? 0,
+    max(_routing.revision, _subscriptions.revision),
+  );
 
   Map<String, String> get _routingProfileNames => {
     for (final profile in _routing.profiles) profile.id: profile.name,
@@ -1209,9 +1196,7 @@ extension _HomeEditors on _ElarniHomeState {
         : preview;
     if (status == 'notRepresentable' ||
         preview['refusalCode'] == 'routing_export_not_representable' ||
-        (!representable &&
-            status != 'consentRequired' &&
-            status != 'lossy')) {
+        (!representable && status != 'consentRequired')) {
       if (mounted) {
         _set(() => _message = l10n.policyErrorExportNotRepresentable);
       }
@@ -1220,7 +1205,6 @@ extension _HomeEditors on _ElarniHomeState {
     int count(String key) => loss[key] is int ? loss[key]! as int : 0;
     final needsConsent =
         status == 'consentRequired' ||
-        status == 'lossy' ||
         loss['hasLoss'] == true ||
         loss['requiresLossConsent'] == true ||
         loss['requiresManagedSnapshotConsent'] == true ||
@@ -1236,10 +1220,7 @@ extension _HomeEditors on _ElarniHomeState {
       final consent = await showRoutingExportConsentDialog(
         context,
         profileName: profile.name,
-        loss: {
-          ...loss,
-          if (status == 'lossy') 'hasLoss': true,
-        },
+        loss: loss,
       );
       if (consent == null || !mounted) return null;
       acceptLoss = consent.acceptLoss;
@@ -1713,39 +1694,33 @@ extension _HomeEditors on _ElarniHomeState {
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                for (final (
-                                  key,
-                                  title,
-                                  help,
-                                  ctrl,
-                                  limit,
-                                  hint,
-                                ) in [
-                                  (
-                                    'subscription-user-agent',
-                                    l10n.userAgent,
-                                    l10n.userAgentHelp,
-                                    agent,
-                                    256,
-                                    l10n.appDefault,
-                                  ),
-                                  (
-                                    'subscription-connect-address',
-                                    l10n.connectAddress,
-                                    l10n.connectAddressHelp,
-                                    address,
-                                    253,
-                                    l10n.sameAsLink,
-                                  ),
-                                  (
-                                    'subscription-http-host',
-                                    l10n.httpHost,
-                                    l10n.httpHostHelp,
-                                    httpHost,
-                                    253,
-                                    l10n.sameAsLink,
-                                  ),
-                                ]) ...[
+                                for (final (key, title, help, ctrl, limit, hint)
+                                    in [
+                                      (
+                                        'subscription-user-agent',
+                                        l10n.userAgent,
+                                        l10n.userAgentHelp,
+                                        agent,
+                                        256,
+                                        l10n.appDefault,
+                                      ),
+                                      (
+                                        'subscription-connect-address',
+                                        l10n.connectAddress,
+                                        l10n.connectAddressHelp,
+                                        address,
+                                        253,
+                                        l10n.sameAsLink,
+                                      ),
+                                      (
+                                        'subscription-http-host',
+                                        l10n.httpHost,
+                                        l10n.httpHostHelp,
+                                        httpHost,
+                                        253,
+                                        l10n.sameAsLink,
+                                      ),
+                                    ]) ...[
                                   labelled(
                                     context,
                                     title,
@@ -1893,29 +1868,37 @@ extension _HomeEditors on _ElarniHomeState {
     interval.dispose();
   }
 
-  Future<void> _renameSubscription(SubscriptionGroup group) async {
-    final controller = TextEditingController(text: group.name);
+  /// Edits [text] in one field, [label] above it, in a dialog titled [title];
+  /// [save] saves what the field holds, and a refusal shows in the dialog. A
+  /// [wide] dialog scrolls, for a field as tall as a document.
+  Future<void> _editText(
+    String title,
+    String label,
+    String text,
+    TextField Function(TextEditingController controller) field,
+    Future<bool> Function(String text) save, {
+    String? action,
+    bool wide = false,
+  }) async {
+    final controller = TextEditingController(text: text);
     String? error;
     await _showEditorDialog<void>(
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, update) => AlertDialog(
-          title: Text(l10n.renameSubscription),
+          constraints: wide
+              ? const BoxConstraints(minWidth: 280, maxWidth: 768)
+              : null,
+          title: Text(title),
+          // The label above the field leaves it no height limit of its own.
+          scrollable: wide,
           content: SizedBox(
-            width: 360,
+            width: wide ? 720 : 360,
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                ElarniField(
-                  label: l10n.name,
-                  child: TextField(
-                    controller: controller,
-                    autofocus: true,
-                    maxLength: 256,
-                    buildCounter: _noCounter,
-                  ),
-                ),
+                ElarniField(label: label, child: field(controller)),
                 if (error != null) _dialogError(context, error!),
               ],
             ),
@@ -1926,21 +1909,14 @@ extension _HomeEditors on _ElarniHomeState {
               onPressed: () async {
                 if (_busy) return;
                 if (error != null) update(() => error = null);
-                final name = controller.text;
-                final saved = await _commitEditor(
-                  context,
-                  () => _saveSubscription(
-                    () =>
-                        widget.tunnelControl.renameSubscription(group.id, name),
-                    l10n.renameFailed,
-                  ),
-                );
+                final value = controller.text;
+                final saved = await _commitEditor(context, () => save(value));
                 if (saved == false && context.mounted) {
                   final failure = _takeDialogError();
                   if (failure != null) update(() => error = failure);
                 }
               },
-              child: Text(l10n.save),
+              child: Text(action ?? l10n.save),
             ),
           ],
         ),
@@ -1949,65 +1925,42 @@ extension _HomeEditors on _ElarniHomeState {
     controller.dispose();
   }
 
-  Future<void> _renameNode(SubscriptionNode node) async {
-    final controller = TextEditingController(text: node.name);
-    String? error;
-    await _showEditorDialog<void>(
-      context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, update) => AlertDialog(
-          title: Text(l10n.renameServer),
-          content: SizedBox(
-            width: 360,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                ElarniField(
-                  label: l10n.name,
-                  child: TextField(
-                    controller: controller,
-                    autofocus: true,
-                    maxLength: 256,
-                    buildCounter: _noCounter,
-                    decoration: InputDecoration(
-                      // helperText keeps the muted helper colour in both themes.
-                      helperText: l10n.emptyUsesProviderName,
-                      helperMaxLines: 3,
-                    ),
-                  ),
-                ),
-                if (error != null) _dialogError(context, error!),
-              ],
-            ),
-          ),
-          actions: <Widget>[
-            _EditorCancelButton(saving: _editorSaving),
-            FilledButton(
-              onPressed: () async {
-                if (_busy) return;
-                if (error != null) update(() => error = null);
-                final name = controller.text;
-                final saved = await _commitEditor(
-                  context,
-                  () => _saveSubscription(
-                    () => widget.tunnelControl.renameNode(node.id, name),
-                    l10n.renameFailed,
-                  ),
-                );
-                if (saved == false && context.mounted) {
-                  final failure = _takeDialogError();
-                  if (failure != null) update(() => error = failure);
-                }
-              },
-              child: Text(l10n.save),
-            ),
-          ],
-        ),
+  Future<void> _renameSubscription(SubscriptionGroup group) => _editText(
+    l10n.renameSubscription,
+    l10n.name,
+    group.name,
+    (controller) => TextField(
+      controller: controller,
+      autofocus: true,
+      maxLength: 256,
+      buildCounter: _noCounter,
+    ),
+    (name) => _saveSubscription(
+      () => widget.tunnelControl.renameSubscription(group.id, name),
+      l10n.renameFailed,
+    ),
+  );
+
+  Future<void> _renameNode(SubscriptionNode node) => _editText(
+    l10n.renameServer,
+    l10n.name,
+    node.name,
+    (controller) => TextField(
+      controller: controller,
+      autofocus: true,
+      maxLength: 256,
+      buildCounter: _noCounter,
+      decoration: InputDecoration(
+        // helperText keeps the muted helper colour in both themes.
+        helperText: l10n.emptyUsesProviderName,
+        helperMaxLines: 3,
       ),
-    );
-    controller.dispose();
-  }
+    ),
+    (name) => _saveSubscription(
+      () => widget.tunnelControl.renameNode(node.id, name),
+      l10n.renameFailed,
+    ),
+  );
 
   Future<void> _editNodeConfig(
     SubscriptionNode node,
@@ -2333,29 +2286,17 @@ extension _HomeEditors on _ElarniHomeState {
       perAppNodeIds: ids,
       excludedServers: {ServerRef(subscriptionId: group.id, nodeId: node.id)},
     );
-    if (!mounted) return;
-    if (impactResult != null && !impactResult.proceed) return;
-    if (impactResult == null) {
-      final confirmed = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: Text(title),
+    if (!mounted || impactResult?.proceed == false) return;
+    if (impactResult == null &&
+        !await _confirm(
+          title,
+          _deleteQuestion(question, _perAppRulesThrough(ids)),
+          actionLabel,
           scrollable: true,
-          content: _deleteQuestion(question, _perAppRulesThrough(ids)),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: Text(l10n.cancel),
-            ),
-            ElarniDangerButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: Text(actionLabel),
-            ),
-          ],
-        ),
-      );
-      if (!mounted || confirmed != true) return;
+        )) {
+      return;
     }
+    if (!mounted) return;
     if (_busy) return;
     final deleted = await _deleteMovingApps(
       ids,
@@ -2408,29 +2349,17 @@ extension _HomeEditors on _ElarniHomeState {
         for (final id in ids) ServerRef(subscriptionId: group.id, nodeId: id),
       },
     );
-    if (!mounted) return;
-    if (impactResult != null && !impactResult.proceed) return;
-    if (impactResult == null) {
-      final confirmed = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: Text(title),
+    if (!mounted || impactResult?.proceed == false) return;
+    if (impactResult == null &&
+        !await _confirm(
+          title,
+          _deleteQuestion(question, _perAppRulesThrough(ids)),
+          actionLabel,
           scrollable: true,
-          content: _deleteQuestion(question, _perAppRulesThrough(ids)),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: Text(l10n.cancel),
-            ),
-            ElarniDangerButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: Text(actionLabel),
-            ),
-          ],
-        ),
-      );
-      if (!mounted || confirmed != true) return;
+        )) {
+      return;
     }
+    if (!mounted) return;
     if (_busy) return;
     if (await _deleteMovingApps(
           ids,
@@ -2533,22 +2462,10 @@ extension _HomeEditors on _ElarniHomeState {
   }
 
   Future<void> _resetDeviceID(SubscriptionGroup group) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(l10n.resetDeviceIdQuestion(group.name)),
-        content: Text(l10n.deviceIdResetHelp(group.name)),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: Text(l10n.cancel),
-          ),
-          ElarniDangerButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(l10n.reset),
-          ),
-        ],
-      ),
+    final confirmed = await _confirm(
+      l10n.resetDeviceIdQuestion(group.name),
+      Text(l10n.deviceIdResetHelp(group.name)),
+      l10n.reset,
     );
     if (!mounted || confirmed != true || _busy) return;
     if (await _saveSubscription(
@@ -2615,32 +2532,20 @@ extension _HomeEditors on _ElarniHomeState {
           ServerRef(subscriptionId: group.id, nodeId: node.id),
       },
     );
-    if (!mounted) return;
-    if (impactResult != null && !impactResult.proceed) return;
-    if (impactResult == null) {
-      final confirmed = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: Text(l10n.deleteSubscriptionQuestion),
-          scrollable: true,
-          content: _deleteQuestion(
+    if (!mounted || impactResult?.proceed == false) return;
+    if (impactResult == null &&
+        !await _confirm(
+          l10n.deleteSubscriptionQuestion,
+          _deleteQuestion(
             l10n.deleteSubscriptionNamedQuestion(group.name),
             _perAppRulesThrough(ids),
           ),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: Text(l10n.cancel),
-            ),
-            ElarniDangerButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: Text(l10n.delete),
-            ),
-          ],
-        ),
-      );
-      if (!mounted || confirmed != true) return;
+          l10n.delete,
+          scrollable: true,
+        )) {
+      return;
     }
+    if (!mounted) return;
     // A tray Connect may have started while the dialog was open.
     if (_busy) return;
     await _deleteMovingApps(ids, () async {
@@ -2897,30 +2802,31 @@ extension _HomeEditors on _ElarniHomeState {
       context,
       servers: policyServerOptionsFromSnapshot(_subscriptions),
       expectedRevision: expectedRevision ?? _effectivePolicyRevision,
-      onSave: ({
-        required name,
-        required strategy,
-        required members,
-        selectedMemberId,
-        clearSelectedMember = false,
-        required expectedRevision,
-      }) async {
-        final reply = await control.createPolicyGroup(
-          name: name,
-          strategy: strategy,
-          members: members,
-          selectedMemberId: selectedMemberId,
-          expectedRevision: expectedRevision,
-        );
-        if (mounted) {
-          _set(() {
-            _policyGroupsOverride = reply.groups;
-            _policyRevisionOverride = reply.revision;
-          });
-        }
-        onRevisionAdvanced?.call(reply.revision);
-        return (revision: reply.revision, group: reply.group);
-      },
+      onSave:
+          ({
+            required name,
+            required strategy,
+            required members,
+            selectedMemberId,
+            clearSelectedMember = false,
+            required expectedRevision,
+          }) async {
+            final reply = await control.createPolicyGroup(
+              name: name,
+              strategy: strategy,
+              members: members,
+              selectedMemberId: selectedMemberId,
+              expectedRevision: expectedRevision,
+            );
+            if (mounted) {
+              _set(() {
+                _policyGroupsOverride = reply.groups;
+                _policyRevisionOverride = reply.revision;
+              });
+            }
+            onRevisionAdvanced?.call(reply.revision);
+            return (revision: reply.revision, group: reply.group);
+          },
       onReload: () async {
         final reply = await control.policyGroups();
         if (mounted) {
@@ -2988,32 +2894,33 @@ extension _HomeEditors on _ElarniHomeState {
       servers: policyServerOptionsFromSnapshot(_subscriptions),
       expectedRevision: groupRevision,
       linkedProfileCount: _linkedGroupCounts[currentGroup.id] ?? 0,
-      onSave: ({
-        required name,
-        required strategy,
-        required members,
-        selectedMemberId,
-        clearSelectedMember = false,
-        required expectedRevision,
-      }) async {
-        final reply = await control.updatePolicyGroup(
-          currentGroup.id,
-          name: name,
-          strategy: strategy,
-          members: members,
-          selectedMemberId: selectedMemberId,
-          clearSelectedMember: clearSelectedMember,
-          expectedRevision: expectedRevision,
-        );
-        if (mounted) {
-          _set(() {
-            _policyGroupsOverride = reply.groups;
-            _policyRevisionOverride = reply.revision;
-          });
-        }
-        onRevisionAdvanced?.call(reply.revision);
-        return (revision: reply.revision, group: reply.group);
-      },
+      onSave:
+          ({
+            required name,
+            required strategy,
+            required members,
+            selectedMemberId,
+            clearSelectedMember = false,
+            required expectedRevision,
+          }) async {
+            final reply = await control.updatePolicyGroup(
+              currentGroup.id,
+              name: name,
+              strategy: strategy,
+              members: members,
+              selectedMemberId: selectedMemberId,
+              clearSelectedMember: clearSelectedMember,
+              expectedRevision: expectedRevision,
+            );
+            if (mounted) {
+              _set(() {
+                _policyGroupsOverride = reply.groups;
+                _policyRevisionOverride = reply.revision;
+              });
+            }
+            onRevisionAdvanced?.call(reply.revision);
+            return (revision: reply.revision, group: reply.group);
+          },
       onReload: () async {
         final reply = await control.policyGroups();
         if (mounted) {
@@ -3095,7 +3002,9 @@ extension _HomeEditors on _ElarniHomeState {
     }
   }
 
-  Future<({Map<String, Object?> repair, List<PolicyGroup> groups, int revision})>
+  Future<
+    ({Map<String, Object?> repair, List<PolicyGroup> groups, int revision})
+  >
   _readConsistentRepairSnapshot(RoutingPolicyControl control) async {
     for (var attempt = 0; attempt < 3; attempt++) {
       final groupsReply = await control.policyGroups();
@@ -3128,17 +3037,15 @@ extension _HomeEditors on _ElarniHomeState {
         });
       }
       unawaited(_refreshRouting());
-      return {
-        ...consistent.repair,
-        'groups': consistent.groups,
-      };
+      return {...consistent.repair, 'groups': consistent.groups};
     }
 
     final ({
       Map<String, Object?> repair,
       List<PolicyGroup> groups,
       int revision,
-    }) initial;
+    })
+    initial;
     try {
       initial = await _readConsistentRepairSnapshot(control);
     } on Object catch (error) {
@@ -3163,10 +3070,9 @@ extension _HomeEditors on _ElarniHomeState {
       groups: initial.groups,
       profileNames: _routingProfileNames,
       onConfirmTarget: (confirmation, expectedRevision) async {
-        await control.confirmRoutingTarget(
-          [confirmation],
-          expectedRevision: expectedRevision,
-        );
+        await control.confirmRoutingTarget([
+          confirmation,
+        ], expectedRevision: expectedRevision);
         return repairStateWithGroups();
       },
       onRepairRule: (item, replacement, expectedRevision) async {
@@ -3187,7 +3093,9 @@ extension _HomeEditors on _ElarniHomeState {
         var matchedUnavailable = false;
         final nextRules = [
           for (final rule in current.rules)
-            if ((ruleId != null && rule.kind == 'custom' && rule.id == ruleId) ||
+            if ((ruleId != null &&
+                    rule.kind == 'custom' &&
+                    rule.id == ruleId) ||
                 (sourceId != null &&
                     rule.kind == 'managed' &&
                     rule.sourceId == sourceId)) ...[
@@ -3429,8 +3337,9 @@ extension _HomeEditors on _ElarniHomeState {
       if (presets == null || !mounted || _routingOpenEpoch != open) return;
       initialJson = jsonEncode(presets.profileDefaults);
     }
-    final openedRevision =
-        current != null ? snapshot.revision : _effectivePolicyRevision;
+    final openedRevision = current != null
+        ? snapshot.revision
+        : _effectivePolicyRevision;
     unawaited(_refreshPolicyState());
     _set(() {
       _routingOpenEpoch++;
@@ -3700,16 +3609,23 @@ extension _HomeEditors on _ElarniHomeState {
     }
   }
 
-  Future<bool> _confirmRouting(
+  Future<bool> _confirmRouting(String title, String message, String action) =>
+      _confirm(title, Text(message), action);
+
+  /// Asks [title] over [content], with Cancel and the red [action]: true when
+  /// [action] was chosen.
+  Future<bool> _confirm(
     String title,
-    String message,
-    String action,
-  ) async =>
+    Widget content,
+    String action, {
+    bool scrollable = false,
+  }) async =>
       await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
           title: Text(title),
-          content: Text(message),
+          scrollable: scrollable,
+          content: content,
           actions: <Widget>[
             TextButton(
               onPressed: () => Navigator.pop(context, false),

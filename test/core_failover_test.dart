@@ -9,7 +9,7 @@ import 'package:elarni/desktop_automation.dart';
 import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/routing_policy.dart';
-import 'support/recovery_domain.dart';
+import 'support/live_domain.dart';
 import 'support/subscription_domain.dart';
 
 // The core changes servers by itself (Vendor/libXray/xray/failover.go). These
@@ -1342,7 +1342,7 @@ void main() {
             return subscriptionDomain(op, payload) ?? const {};
           case 'recoveryDecision':
           case 'recoveryLifecycle':
-            return recoveryTestDomain(op, payload);
+            return liveDomain(op, payload);
           default:
             return {'policyVersion': 1};
         }
@@ -1356,7 +1356,7 @@ void main() {
           return subscriptionDomain(op, payload) ?? const {};
         case 'recoveryDecision':
         case 'recoveryLifecycle':
-          return recoveryTestDomain(op, payload);
+          return liveDomain(op, payload);
         case 'validateRoutingPolicy':
         case 'routingOverview':
           return {'policyVersion': 1, 'schemaVersion': 1, 'valid': true};

@@ -328,7 +328,7 @@ struct RoutingNetworkRoutes: Hashable, Sendable {
   }
   /// Effective tunnel routes computed by the Rust domain crate (`routePlan`, platform `"ios"`).
   var payload: [String: Any] {
-    if let preview = TunnelSettingsFactory.routePlan(
+    if let preview = DomainBridge.routePlan(
       platform: "ios",
       includedRoutes: included,
       excludedRoutes: excluded,

@@ -1295,15 +1295,13 @@ final class DesktopProxy {
     }
   }
 
-  /// Test-only fallback for `settingsPlan` when pure-Dart tests pass a
-  /// placeholder [domainPath] without [domainSync]. Always null in production.
-  static DomainRequest? testSettingsPlanFallback;
-
+  // Pure-Dart tests that pass a placeholder [domainPath] without [domainSync]
+  // ask recoveryDomainOverride, which is always null in production.
   DomainRequest get _settingsPlanDomain =>
       _domainSync == null &&
-          testSettingsPlanFallback != null &&
+          recoveryDomainOverride != null &&
           !File(domainPath).existsSync()
-      ? testSettingsPlanFallback!
+      ? recoveryDomainOverride!
       : _domainRequest;
 
   /// Calls `settingsPlan` through [domain] and enforces `schemaVersion == 1`.

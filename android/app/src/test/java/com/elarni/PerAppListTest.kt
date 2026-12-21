@@ -14,7 +14,7 @@ class PerAppListTest {
     // A package listed twice gave the editor two rows with one key, and the list crashed the app each time it opened.
     @Test fun aStoredListKeepsEachPackageOnceWhereItWasFirstListed() {
         val value = stored(listOf("com.x.gone", "org.b.app", "com.x.gone", "com.c.app", "org.b.app"), mapOf("com.x.gone" to "block", "com.c.app" to "direct"))
-        assertNull(PerAppList.refusal(value, self, ::perAppTestDomain))
+        assertNull(PerAppList.refusal(value, self))
         assertEquals(listOf("com.x.gone", "org.b.app", "com.c.app"), value.strings("perAppProcesses"))
         assertEquals("A repeated app keeps its target", mapOf("com.x.gone" to "block", "com.c.app" to "direct"), targets(value))
         assertEquals("bypass", value.getString("perAppMode"))
@@ -23,11 +23,11 @@ class PerAppListTest {
     // Elarni never routes itself by app; a stored list that names it opens without it.
     @Test fun aStoredListDropsElarniItselfWithItsTarget() {
         val value = stored(listOf(self, "org.b.app", self), mapOf(self to "direct", "org.b.app" to "block"))
-        assertNull(PerAppList.refusal(value, self, ::perAppTestDomain))
+        assertNull(PerAppList.refusal(value, self))
         assertEquals(listOf("org.b.app"), value.strings("perAppProcesses"))
         assertEquals(mapOf("org.b.app" to "block"), targets(value))
         val release = stored(listOf("com.elarni"), emptyMap())
-        assertNull(PerAppList.refusal(release, self, ::perAppTestDomain))
+        assertNull(PerAppList.refusal(release, self))
         assertEquals("The release build is another app to the debug build", listOf("com.elarni"), release.strings("perAppProcesses"))
     }
 
@@ -36,42 +36,42 @@ class PerAppListTest {
     @Test fun aStoredListOfElarniAloneTurnsPerAppRoutingOff() {
         for (mode in listOf("bypass", "proxyOnly")) {
             val value = settings("perAppMode" to mode, "perAppProcesses" to JSONArray(listOf(self, self)), "perAppTargets" to JSONObject().put(self, "block"))
-            assertNull(mode, PerAppList.refusal(value, self, ::perAppTestDomain))
+            assertNull(mode, PerAppList.refusal(value, self))
             assertEquals(mode, "off", value.getString("perAppMode"))
             assertEquals(mode, emptyList<String>(), value.strings("perAppProcesses"))
             assertEquals(mode, emptyMap<String, String>(), targets(value))
         }
         val off = stored(listOf(self), emptyMap()).put("perAppMode", "off")
-        assertNull(PerAppList.refusal(off, self, ::perAppTestDomain))
+        assertNull(PerAppList.refusal(off, self))
         assertEquals("off", off.getString("perAppMode"))
         val repeated = stored(listOf("org.b.app", "org.b.app"), emptyMap())
-        assertNull(PerAppList.refusal(repeated, self, ::perAppTestDomain))
+        assertNull(PerAppList.refusal(repeated, self))
         assertEquals("Another app keeps the mode", "bypass", repeated.getString("perAppMode"))
         // A list that was empty before cleaning is still refused: the user turned a mode on with no app.
-        assertEquals("per_app_needs_app", PerAppList.refusal(settings("perAppProcesses" to JSONArray()), self, ::perAppTestDomain))
+        assertEquals("per_app_needs_app", PerAppList.refusal(settings("perAppProcesses" to JSONArray()), self))
     }
 
     // "Use package list" took any text, which export then wrote and load refused.
     @Test fun aTypedListIsRefusedAtItsFirstEntryThatIsNoPackageName() {
-        assertNull(PerAppList.problem(listOf("com.a.app", "org.b_c.d1", "com.elarni"), self, ::perAppTestDomain))
-        assertEquals(PerAppList.NotAPackage("bad name"), PerAppList.problem(listOf("com.a.app", "bad name", "also bad"), self, ::perAppTestDomain))
+        assertNull(PerAppList.problem(listOf("com.a.app", "org.b_c.d1", "com.elarni"), self))
+        assertEquals(PerAppList.NotAPackage("bad name"), PerAppList.problem(listOf("com.a.app", "bad name", "also bad"), self))
         for (entry in listOf("nodot", "1com.a", "com..a", "com.a-b", "com.a.", ".com.a", "com.é.app"))
-            assertEquals(entry, PerAppList.NotAPackage(entry), PerAppList.problem(listOf("com.a.app", entry), self, ::perAppTestDomain))
+            assertEquals(entry, PerAppList.NotAPackage(entry), PerAppList.problem(listOf("com.a.app", entry), self))
         val longest = "a." + "b".repeat(1022)
-        assertNull("1024 bytes", PerAppList.problem(listOf(longest), self, ::perAppTestDomain))
-        assertEquals("1025 bytes", PerAppList.NotAPackage(longest + "b"), PerAppList.problem(listOf(longest + "b"), self, ::perAppTestDomain))
+        assertNull("1024 bytes", PerAppList.problem(listOf(longest), self))
+        assertEquals("1025 bytes", PerAppList.NotAPackage(longest + "b"), PerAppList.problem(listOf(longest + "b"), self))
     }
 
     @Test fun aTypedListCannotNameElarniItself() {
-        assertEquals(PerAppList.OwnApp, PerAppList.problem(listOf("com.a.app", self), self, ::perAppTestDomain))
-        assertEquals("The first bad entry is named", PerAppList.NotAPackage("bad name"), PerAppList.problem(listOf("bad name", self), self, ::perAppTestDomain))
+        assertEquals(PerAppList.OwnApp, PerAppList.problem(listOf("com.a.app", self), self))
+        assertEquals("The first bad entry is named", PerAppList.NotAPackage("bad name"), PerAppList.problem(listOf("bad name", self), self))
     }
 
     @Test fun aTypedListHoldsUpTo256Apps() {
         val apps = (1..257).map { "com.example.app$it" }
-        assertNull(PerAppList.problem(apps.take(256), self, ::perAppTestDomain))
-        assertEquals(PerAppList.TooMany, PerAppList.problem(apps, self, ::perAppTestDomain))
-        assertEquals("A bad entry is named before the count", PerAppList.NotAPackage("bad name"), PerAppList.problem(apps + "bad name", self, ::perAppTestDomain))
+        assertNull(PerAppList.problem(apps.take(256), self))
+        assertEquals(PerAppList.TooMany, PerAppList.problem(apps, self))
+        assertEquals("A bad entry is named before the count", PerAppList.NotAPackage("bad name"), PerAppList.problem(apps + "bad name", self))
     }
 
     // A search ending in a space found nothing.
@@ -214,7 +214,7 @@ class PerAppListTest {
             settings("perAppProcesses" to JSONArray((1..256).map { "com.example.app$it" })) to null,
             settings("perAppProcesses" to JSONArray((1..257).map { "com.example.app$it" })) to "per_app_too_many",
         )
-        for ((value, code) in table) assertEquals("$value", code, PerAppList.refusal(value, self, ::perAppTestDomain))
+        for ((value, code) in table) assertEquals("$value", code, PerAppList.refusal(value, self))
     }
 
     @Test fun malformedPerAppInputKeepsItsGeneralRefusal() {
@@ -233,18 +233,18 @@ class PerAppListTest {
             settings("perAppTargets" to JSONObject().put("com.a.app", "proxy:socks5://127.0.0.1:10890").put("org.b.app", "server")),
             settings("perAppProcesses" to JSONArray((1..257).map { "com.example.app$it" } + "bad name")),
         )
-        for (value in malformed) assertEquals("$value", "invalid_per_app", PerAppList.refusal(value, self, ::perAppTestDomain))
-        assertNull("The longest server target", PerAppList.refusal(settings(proxied("node:" + "x".repeat(128))), self, ::perAppTestDomain))
+        for (value in malformed) assertEquals("$value", "invalid_per_app", PerAppList.refusal(value, self))
+        assertNull("The longest server target", PerAppList.refusal(settings(proxied("node:" + "x".repeat(128))), self))
     }
 
     @Test fun theSystemVpnRefusalComesBeforeTheListAndThePort() {
-        assertEquals("per_app_needs_vpn", PerAppList.refusal(settings("xrayTunEnabled" to false, "perAppProcesses" to JSONArray()), self, ::perAppTestDomain))
-        assertEquals("per_app_needs_vpn", PerAppList.refusal(settings("xrayTunEnabled" to false, proxied("proxy:socks5://127.0.0.1:10890")), self, ::perAppTestDomain))
-        assertEquals("per_app_needs_app", PerAppList.refusal(settings("perAppProcesses" to JSONArray(), "perAppTargets" to JSONObject()), self, ::perAppTestDomain))
+        assertEquals("per_app_needs_vpn", PerAppList.refusal(settings("xrayTunEnabled" to false, "perAppProcesses" to JSONArray()), self))
+        assertEquals("per_app_needs_vpn", PerAppList.refusal(settings("xrayTunEnabled" to false, proxied("proxy:socks5://127.0.0.1:10890")), self))
+        assertEquals("per_app_needs_app", PerAppList.refusal(settings("perAppProcesses" to JSONArray(), "perAppTargets" to JSONObject()), self))
     }
 
     @Test fun aProxyTargetIsRefusedForOneReason() {
-        fun problem(text: String, vararg changes: Pair<String, Any>) = PerAppList.proxyProblem(text, settings(*changes), ::perAppTestDomain)
+        fun problem(text: String, vararg changes: Pair<String, Any>) = PerAppList.proxyProblem(text, settings(*changes))
         assertNull(problem("socks5://127.0.0.1:1080"))
         assertNull(problem(" socks://localhost:1080 "))
         assertNull(problem("http://[::1]:8080"))
@@ -268,14 +268,14 @@ class PerAppListTest {
     private fun profile(processes: List<String>, targets: Map<String, String>? = null, mode: String = "bypass") =
         JSONObject().put("format", "elarni-per-app").put("version", if (targets == null) 1 else 2).put("platform", "android").put("mode", mode)
             .put("processes", JSONArray(processes)).apply { targets?.let { put("targets", JSONObject(it)) } }.toString()
-    private fun loadFailure(text: String, into: JSONObject) = (runCatching { PerAppList.profile(text, into, self, ::perAppTestDomain) }.exceptionOrNull() as? AppFailure)?.code
+    private fun loadFailure(text: String, into: JSONObject) = (runCatching { PerAppList.profile(text, into, self) }.exceptionOrNull() as? AppFailure)?.code
 
     // A loaded profile was checked against the default ports: a target on the user's own SOCKS port loaded and only Save
     // refused it, and one on 10890 was refused although that port was free.
     @Test fun aProfileIsCheckedAgainstThePortsOfTheSettingsItIsLoadedInto() {
         val moved = settings("socksPort" to 10950)
         assertEquals("per_app_proxy_own_port", loadFailure(profile(listOf("com.a.app"), mapOf("com.a.app" to "proxy:socks5://127.0.0.1:10950")), moved))
-        val free = PerAppList.profile(profile(listOf("com.a.app"), mapOf("com.a.app" to "proxy:socks5://127.0.0.1:10890")), moved, self, ::perAppTestDomain)
+        val free = PerAppList.profile(profile(listOf("com.a.app"), mapOf("com.a.app" to "proxy:socks5://127.0.0.1:10890")), moved, self)
         assertEquals("proxy:socks5://127.0.0.1:10890", free.getJSONObject("targets").getString("com.a.app"))
         assertEquals("per_app_proxy_own_port", loadFailure(profile(listOf("com.a.app"), mapOf("com.a.app" to "proxy:socks5://127.0.0.1:10890")), settings()))
         assertNull("The HTTP listener is off", loadFailure(profile(listOf("com.a.app"), mapOf("com.a.app" to "proxy:http://127.0.0.1:10891")), settings()))
@@ -301,15 +301,15 @@ class PerAppListTest {
         val text = JSONObject().put("format", "elarni-per-app").put("version", 2).put("platform", "android").put("mode", "bypass")
             .put("processes", JSONArray(names)).put("targets", JSONObject(names.associateWith { "proxy:socks5://127.0.0.1:1080" })).toString(2)
         assertTrue("Past the old 512 KB", text.toByteArray().size > 512 * 1024)
-        assertEquals(names, PerAppList.profile(text, settings(), self, ::perAppTestDomain).strings("processes"))
+        assertEquals(names, PerAppList.profile(text, settings(), self).strings("processes"))
         assertNull("Up to 2 MB", loadFailure(text + " ".repeat(2 * 1024 * 1024 - text.toByteArray().size), settings()))
     }
 
     // A profile of Elarni alone failed its load with the generic message; the draft says Elarni cannot be listed.
     @Test fun aProfileOfElarniAloneLoadsForTheEditorToRefuse() {
-        val loaded = PerAppList.profile(profile(listOf(self), mapOf(self to "block")), settings(), self, ::perAppTestDomain)
+        val loaded = PerAppList.profile(profile(listOf(self), mapOf(self to "block")), settings(), self)
         assertEquals(listOf(self), loaded.strings("processes"))
-        assertEquals(PerAppList.OwnApp, PerAppList.problem(loaded.strings("processes").distinct(), self, ::perAppTestDomain))
+        assertEquals(PerAppList.OwnApp, PerAppList.problem(loaded.strings("processes").distinct(), self))
         assertEquals("invalid_per_app", loadFailure(profile(emptyList()), settings()))
     }
 

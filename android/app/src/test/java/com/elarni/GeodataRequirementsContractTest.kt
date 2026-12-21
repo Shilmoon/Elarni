@@ -4,7 +4,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
-import java.io.File
 import java.security.MessageDigest
 
 class GeodataRequirementsContractTest {
@@ -42,9 +41,7 @@ class GeodataRequirementsContractTest {
     }
 
     @Test fun fixtureDrivesPayloadBuilderDecoderAndStaleness() {
-        val file = generateSequence(File(System.getProperty("user.dir")!!).absoluteFile) { it.parentFile }
-            .map { File(it, "native/elarni-domain/tests/fixtures/geodata_requirements.json") }.first { it.isFile }
-        val cases = JSONObject(file.readText()).getJSONArray("cases")
+        val cases = fixture("geodata_requirements.json").getJSONArray("cases")
         assertTrue(cases.length() >= 15)
         val payloads = mutableMapOf<String, JSONObject>()
         val responses = mutableMapOf<String, JSONObject>()

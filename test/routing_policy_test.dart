@@ -9,7 +9,7 @@ import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/domain_ffi.dart';
 import 'package:elarni/routing_policy.dart';
 import 'package:elarni/src/generated/elarni_ffi.g.dart';
-import 'support/subscription_domain.dart';
+import 'support/live_domain.dart';
 
 Matcher throwsPolicyCode(String code) =>
     throwsA(isA<PlatformException>().having((e) => e.code, 'code', code));
@@ -865,7 +865,7 @@ void main() {
         Object? compilePolicyVersion,
       }) {
         if (op == 'settingsPlan') {
-          return settingsPlanDomain(op, payload);
+          return liveDomain(op, payload);
         }
         if (op == 'routingOverview') {
           return {

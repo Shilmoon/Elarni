@@ -7,6 +7,7 @@ import 'package:elarni/routing_explain.dart';
 import 'package:elarni/routing_policy.dart';
 import 'package:elarni/tunnel_channel.dart';
 
+import 'support/live_domain.dart';
 import 'support/routing_explain_fixture.dart';
 
 void main() {
@@ -673,9 +674,8 @@ void main() {
   );
 
   test('routing explain RPCs serialize payloads and decode replies verbatim', () async {
-    final fixture = RoutingExplainFixture.shared;
     Map<String, Object?> responseOf(String name) =>
-        fixture.cases.singleWhere((c) => c.name == name).response;
+        explainCases.singleWhere((c) => c.name == name).response;
     // StandardMethodCodec returns nested maps as Map<Object?, Object?>.
     Object? codecize(Object? value) => switch (value) {
       final Map map => <Object?, Object?>{for (final e in map.entries) e.key: codecize(e.value)},
@@ -920,9 +920,9 @@ void main() {
       final List list => [for (final item in list) codecize(item)],
       _ => value,
     };
-    final dnsFixture = DnsDomainReplay.load(const ['native/elarni-domain/tests/fixtures/dns_domain_ops.json']);
+    final dnsCases = fixtureCases('dns_domain_ops.json');
     Map<String, Object?> responseOf(String name) =>
-        dnsFixture.cases.singleWhere((c) => c.name == name).response;
+        dnsCases.singleWhere((c) => c.name == name).response;
 
     reply = codecize(responseOf('draft: legacy aliases and hosts'));
     final draft = await control.dnsDraft(

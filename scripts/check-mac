@@ -55,6 +55,7 @@ ln -sfn "$T" .toolchains
 export ELARNI_GO="$(go env GOROOT)/bin/go"
 [ -x .build/tuic/tools/sing-box ] || GOWORK=off GOBIN="$PWD/.build/tuic/tools" go install -tags=with_quic github.com/sagernet/sing-box/cmd/sing-box@v1.14.0
 flutter pub get > /dev/null
+flutter gen-l10n > /dev/null  # pub get skips a localization file added since its last run here
 touch "$W/runs/$RUN/started"
 set +e
 caffeinate -i "$@"

@@ -24,6 +24,26 @@ func warningCodes(check ProcessRuleCheck) []string {
 	return codes
 }
 
+// checkWarnings checks want's rules in sorted order: one result per rule, in that order, each
+// with the warnings want names. It returns the results.
+func checkWarnings(t *testing.T, want map[string][]string) []ProcessRuleCheck {
+	t.Helper()
+	rules := slices.Sorted(maps.Keys(want))
+	checks := checkProcessRules(rules).Rules
+	if len(checks) != len(rules) {
+		t.Fatalf("%d results for %d rules", len(checks), len(rules))
+	}
+	for i, check := range checks {
+		if check.Rule != rules[i] {
+			t.Fatalf("result %d is for %q, want %q", i, check.Rule, rules[i])
+		}
+		if got := warningCodes(check); !slices.Equal(got, want[check.Rule]) {
+			t.Errorf("%q: warnings %v, want %v", check.Rule, got, want[check.Rule])
+		}
+	}
+	return checks
+}
+
 // A rule that names no program the core will see matches nothing, silently. The editor
 // shows why: the path is gone, names a folder without the trailing separator, a script
 // (the interpreter runs) or the wrong letter case. A link names the program it leads to.
@@ -106,23 +126,7 @@ func TestProcessRuleChecksExplainRulesThatMatchNothing(t *testing.T) {
 		return previous(path)
 	}
 	t.Cleanup(func() { ruleLstat = previous })
-	var rules []string
-	for rule := range want {
-		rules = append(rules, rule)
-	}
-	slices.Sort(rules)
-	result := checkProcessRules(rules)
-	if len(result.Rules) != len(rules) {
-		t.Fatalf("%d results for %d rules", len(result.Rules), len(rules))
-	}
-	for i, check := range result.Rules {
-		if check.Rule != rules[i] {
-			t.Fatalf("result %d is for %q, want %q", i, check.Rule, rules[i])
-		}
-		if got := warningCodes(check); !slices.Equal(got, want[check.Rule]) {
-			t.Errorf("%q: warnings %v, want %v", check.Rule, got, want[check.Rule])
-		}
-	}
+	checkWarnings(t, want)
 	for _, path := range opened {
 		if strings.HasPrefix(path, `\\`) {
 			t.Errorf("opened %q, on another computer", path)
@@ -189,22 +193,7 @@ func TestProcessRuleChecksOfTypedRules(t *testing.T) {
 		want["service:wuauserv"] = nil
 		want["exact:appimage:/opt/Gone.AppImage"] = nil
 	}
-	var rules []string
-	for rule := range want {
-		rules = append(rules, rule)
-	}
-	slices.Sort(rules)
-	checks := checkProcessRules(rules).Rules
-	if len(checks) != len(rules) {
-		t.Fatalf("%d results for %d rules", len(checks), len(rules))
-	}
-	for i, check := range checks {
-		if check.Rule != rules[i] {
-			t.Fatalf("result %d is for %q, want %q", i, check.Rule, rules[i])
-		}
-		if got := warningCodes(check); !slices.Equal(got, want[check.Rule]) {
-			t.Errorf("%q: warnings %v, want %v", check.Rule, got, want[check.Rule])
-		}
+	for _, check := range checkWarnings(t, want) {
 		if runtime.GOOS == "windows" && strings.EqualFold(check.Rule, "service:RpcSs") && check.Running != 1 {
 			t.Errorf("%q: %d running", check.Rule, check.Running)
 		}
@@ -339,16 +328,7 @@ func TestProcessRuleChecksFollowTheVersionOnDisk(t *testing.T) {
 		t.Cleanup(func() { os.Chmod(locked, 0o755) })
 		want[filepath.Join(locked, "1.0", name)] = nil
 	}
-	var rules []string
-	for rule := range want {
-		rules = append(rules, rule)
-	}
-	slices.Sort(rules)
-	for _, check := range checkProcessRules(rules).Rules {
-		if got := warningCodes(check); !slices.Equal(got, want[check.Rule]) {
-			t.Errorf("%q: warnings %v, want %v", check.Rule, got, want[check.Rule])
-		}
-	}
+	checkWarnings(t, want)
 }
 
 // A rule that matches a running program is not missing, whatever the disk says: a Store app's
@@ -546,16 +526,7 @@ func TestProcessRuleChecksFollowAReplacedFolder(t *testing.T) {
 		"exact:" + at("java", "jdk-22"):                {"folder=exact:" + at("java", "jdk-22") + sep},
 		"children:exact:" + at("java", "jdk-21") + sep: {"missing="},
 	}
-	var rules []string
-	for rule := range want {
-		rules = append(rules, rule)
-	}
-	slices.Sort(rules)
-	for _, check := range checkProcessRules(rules).Rules {
-		if got := warningCodes(check); !slices.Equal(got, want[check.Rule]) {
-			t.Errorf("%q: warnings %v, want %v", check.Rule, got, want[check.Rule])
-		}
-	}
+	checkWarnings(t, want)
 
 	// The running program counts for the rule it replaced, and no other path is offered.
 	previous := listProcesses
@@ -665,16 +636,7 @@ func TestProcessRuleChecksGiveNoWarningForASearchThatDidNotFinish(t *testing.T) 
 		filepath.Join(root, "Few", "app-1.0.0", "bin", "tool"):  {"missing="},
 		filepath.Join(root, "Many", "app-1.0.0", "bin", "tool"): nil,
 	}
-	var rules []string
-	for rule := range want {
-		rules = append(rules, rule)
-	}
-	slices.Sort(rules)
-	for _, check := range checkProcessRules(rules).Rules {
-		if got := warningCodes(check); !slices.Equal(got, want[check.Rule]) {
-			t.Errorf("%q: warnings %v, want %v", check.Rule, got, want[check.Rule])
-		}
-	}
+	checkWarnings(t, want)
 }
 
 // linkFolder links a folder to another: with a junction on Windows, which needs no privilege.
@@ -825,16 +787,7 @@ func TestProcessRuleChecksOfMacCommandShims(t *testing.T) {
 		"/usr/bin/":              nil,
 		"children:/usr/bin/curl": nil,
 	}
-	var rules []string
-	for rule := range want {
-		rules = append(rules, rule)
-	}
-	slices.Sort(rules)
-	for _, check := range checkProcessRules(rules).Rules {
-		if got := warningCodes(check); !slices.Equal(got, want[check.Rule]) {
-			t.Errorf("%q: warnings %v, want %v", check.Rule, got, want[check.Rule])
-		}
-	}
+	checkWarnings(t, want)
 }
 
 // The programs that run WSL on Windows are known by their file names, bare or at the end of a
@@ -934,23 +887,7 @@ func TestProcessRuleChecksOfWindowsSubsystemHosts(t *testing.T) {
 			want[rule] = append(want[rule], "wsl=")
 		}
 	}
-	var rules []string
-	for rule := range want {
-		rules = append(rules, rule)
-	}
-	slices.Sort(rules)
-	checks := checkProcessRules(rules).Rules
-	if len(checks) != len(rules) {
-		t.Fatalf("%d results for %d rules", len(checks), len(rules))
-	}
-	for i, check := range checks {
-		if check.Rule != rules[i] {
-			t.Fatalf("result %d is for %q, want %q", i, check.Rule, rules[i])
-		}
-		if got := warningCodes(check); !slices.Equal(got, want[check.Rule]) {
-			t.Errorf("%q: warnings %v, want %v", check.Rule, got, want[check.Rule])
-		}
-	}
+	checkWarnings(t, want)
 }
 
 // A rule in a profile from elsewhere may name a path on a network drive. The check opens none,

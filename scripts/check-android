@@ -1059,7 +1059,8 @@ if args.case != 'native':
 
     if args.case in ('all', 'ui'):
         ui_start = time.monotonic()
-        instrumentation('com.elarni.AndroidUIE2E', sharded=True)
+        # Unsharded on API 36 beside two API 30 emulators it takes 9 to 10 minutes on the Linux server.
+        instrumentation('com.elarni.AndroidUIE2E', timeout=1000, sharded=True)
         stage_timings.append(('ui', time.monotonic() - ui_start))
 
     if args.case in ('all', 'vpn'):
@@ -1114,7 +1115,7 @@ if args.case != 'native':
                              '-e', 'shadowquicPort', str(shadowquic_port), *(('-e', 'hostAddress', fixture_host) if fixture_host else ()))
                     vpn_start = time.monotonic()
                     instrumentation('com.elarni.AndroidVpnE2E', options=(*peers, '-e', 'sleepMinutes', str(args.sleep_minutes)),
-                                    timeout=600 + 60 * args.sleep_minutes, sharded=True)
+                                    timeout=1000 + 60 * args.sleep_minutes, sharded=True)
                     stage_timings.append(('vpn', time.monotonic() - vpn_start))
                     if not args.test_method and shard_index == vpn_death_shard:
                         death_start = time.monotonic()

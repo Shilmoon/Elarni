@@ -633,22 +633,10 @@ extension _HomeController on _ElarniHomeState {
     final ports = _settings.httpInboundEnabled
         ? l10n.portsPair(_settings.socksPort, _settings.httpPort)
         : l10n.portSingle(_settings.socksPort);
-    final allow = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(l10n.allowAppsWithoutLogin),
-        content: Text(l10n.allowWithoutLoginBody(ports)),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: Text(l10n.cancel),
-          ),
-          ElarniDangerButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(l10n.allowWithoutLogin),
-          ),
-        ],
-      ),
+    final allow = await _confirm(
+      l10n.allowAppsWithoutLogin,
+      Text(l10n.allowWithoutLoginBody(ports)),
+      l10n.allowWithoutLogin,
     );
     if (allow == true && mounted)
       await _saveSettings(
@@ -1722,22 +1710,10 @@ extension _HomeController on _ElarniHomeState {
 
   Future<void> _toggleHideVPNIcon(bool enabled) async {
     if (enabled) {
-      final confirmed = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: Text(l10n.hideVpnIconQuestion),
-          content: Text(l10n.hideVpnIconBody),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: Text(l10n.cancel),
-            ),
-            ElarniDangerButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: Text(l10n.continueAction),
-            ),
-          ],
-        ),
+      final confirmed = await _confirm(
+        l10n.hideVpnIconQuestion,
+        Text(l10n.hideVpnIconBody),
+        l10n.continueAction,
       );
       if (confirmed != true) return;
     }
@@ -1827,26 +1803,12 @@ extension _HomeController on _ElarniHomeState {
   }
 
   Future<void> _repairTunnel() async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(l10n.repairVpnSetupQuestion),
-        content: Text(
-          widget.desktopCore
-              ? l10n.repairVpnDesktopBody
-              : l10n.repairVpnMacBody,
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: Text(l10n.cancel),
-          ),
-          ElarniDangerButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(l10n.repair),
-          ),
-        ],
+    final confirmed = await _confirm(
+      l10n.repairVpnSetupQuestion,
+      Text(
+        widget.desktopCore ? l10n.repairVpnDesktopBody : l10n.repairVpnMacBody,
       ),
+      l10n.repair,
     );
     if (confirmed != true || !mounted || _busy) return;
     _set(() => _busy = true);
@@ -1948,37 +1910,23 @@ extension _HomeController on _ElarniHomeState {
       });
       final warning = current.warning;
       if (warning == null) return true;
-      final approved = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: Text(l10n.approveUnsafeSubscription),
-          scrollable: true,
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            spacing: 6,
-            children: [
-              for (final risk in warning.risks) Text(_riskMessage(risk)),
-              // What the approval is for: each address this download goes to.
-              if (warning.destinations.isNotEmpty)
-                Text(
-                  l10n.subscriptionDestinations(
-                    warning.destinations.join(', '),
-                  ),
-                ),
-            ],
-          ),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: Text(l10n.cancel),
-            ),
-            ElarniDangerButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: Text(l10n.continueAction),
-            ),
+      final approved = await _confirm(
+        l10n.approveUnsafeSubscription,
+        Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          spacing: 6,
+          children: [
+            for (final risk in warning.risks) Text(_riskMessage(risk)),
+            // What the approval is for: each address this download goes to.
+            if (warning.destinations.isNotEmpty)
+              Text(
+                l10n.subscriptionDestinations(warning.destinations.join(', ')),
+              ),
           ],
         ),
+        l10n.continueAction,
+        scrollable: true,
       );
       if (approved != true) return false;
       current = await widget.tunnelControl.refreshSubscription(

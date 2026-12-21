@@ -354,10 +354,6 @@ class Automation(
         val defaultTargets: JSONArray get() = JSONArray(listOf(
             obj("id" to "gstatic", "url" to "https://www.gstatic.com/generate_204", "expectedStatus" to 204, "expectedBody" to ""),
             obj("id" to "cloudflare", "url" to "https://cp.cloudflare.com/generate_204", "expectedStatus" to 204, "expectedBody" to "")))
-        /** Normalized host of a check target [url], matching [validate]; null when [url] has no host. */
-        fun targetHost(url: String): String? = runCatching {
-            URI(url).host?.lowercase()?.trimEnd('.')?.takeIf(String::isNotEmpty)
-        }.getOrNull()
         /** Whether saved [targets] open in Automatic mode: empty, or default primary alone or with default second. */
         fun targetsAreAutomatic(
             targets: List<JSONObject>,
@@ -792,9 +788,8 @@ class Automation(
             if (backups.isEmpty()) "" else Catalog.canonical(obj("servers" to JSONArray(backups), "targets" to JSONArray(config.objects("targets").map { it.string("url") }),
                 // Which servers are a provider's reserve: a refresh that only moves one between the tiers changes the core's request.
                 "reserve" to JSONArray(config.strings("reserveNodeIDs"))))
-        /** The outbounds of the servers that stand behind the selected one, of compileProfile's "failover" ([compiled]). */
-        fun standInTags(compiled: JSONObject?): Set<String> = compiled?.objects("members").orEmpty().drop(1).map { it.string("tag") }.toSet()
-        /** The backup each of those outbounds is of, for the [backups] the compiler was given as candidates. */
+        /** The backup each outbound behind the selected one in compileProfile's "failover" ([compiled]) is of, for the [backups]
+         *  the compiler was given as candidates. */
         fun coreServers(compiled: JSONObject?, backups: List<String>): Map<String, String> = compiled?.objects("members").orEmpty().drop(1).mapNotNull { member ->
             (member.opt("candidate") as? Int)?.takeIf { it in backups.indices && member.string("tag").isNotEmpty() }?.let { member.string("tag") to backups[it] } }.toMap()
         /** The tag of the outbound an [endpoint] of [config] is of ("addressPath": "/outbounds/<index>/…"); null for another's. */

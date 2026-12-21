@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 import 'dart:ui' show Locale;
 
 import 'package:elarni/desktop_catalog.dart';
@@ -15,6 +14,7 @@ import 'package:elarni/strings.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/live_domain.dart';
 import 'support/fake_tunnel_control.dart';
 import 'support/routing_explain_fixture.dart';
 
@@ -40,15 +40,14 @@ NetworkRoutes? _routesFromPayload(Map<String, Object?> payload) {
 }
 
 void main() {
-  final fixture = RoutingExplainFixture.shared;
 
   test('all 55 golden fixture cases decode cleanly and replay via FakeTunnelControl', () async {
-    expect(fixture.cases.length, 55);
+    expect(explainCases.length, 55);
     final control = FakeTunnelControl();
     final counts = <String, int>{};
     final describeForms = <RuleMeaningForm>{};
 
-    for (final entry in fixture.cases) {
+    for (final entry in explainCases) {
       counts[entry.operation] = (counts[entry.operation] ?? 0) + 1;
       final payload = entry.payload;
       final files = _filesFromPayload(payload);
@@ -107,7 +106,7 @@ void main() {
 
   test('RuleView.plain, RuleMeaning extFile kind, overlaps, lists, and entries decode verbatim', () {
     Map<String, Object?> responseOf(String name) =>
-        fixture.cases.singleWhere((entry) => entry.name == name).response;
+        explainCases.singleWhere((entry) => entry.name == name).response;
 
     final roscom = RoutingOverviewData.fromMap(responseOf('overview: roscom with lists'));
     expect(roscom.proxyFallback, isTrue);
@@ -188,9 +187,8 @@ void main() {
     expect(yt.examples.length, 4);
   });
 
-  test('FakeRoutingExplain rejects unknown requests and honors handler and gate', () async {
+  test('FakeRoutingExplain honors handler and gate', () async {
     final fake = StandaloneFakeRoutingExplain();
-    await expectLater(fake.routingDescribe('unknown-not-in-fixture'), throwsStateError);
 
     final gate = Completer<void>();
     fake.explainGate = (_, _) => gate.future;
@@ -273,32 +271,20 @@ void main() {
   });
 
   test('DesktopProxy runs routing explain before catalog init and preserves error codes', () async {
-    final calls = <String>[];
+    final calls = <(String, Map<String, Object?>)>[];
     final proxy = DesktopProxy(
       corePath: 'unused',
       domainPath: 'unused',
       catalogIO: (method, _) => throw StateError('catalogIO must not run: $method'),
       domainIO: (operation, payload) async {
-        calls.add(operation);
+        calls.add((operation, payload));
         if (operation == 'routingEntries' && payload['rule'] == 'domain:ru') {
           throw PlatformException(code: 'not_a_list_rule');
         }
         if (operation == 'routingOverview' && payload['profile'] == '{bad') {
           throw PlatformException(code: 'invalid_routing');
         }
-        if (operation == 'routePlan') {
-          return RoutePlanFixture.shared.lookup(payload) ??
-              (throw PlatformException(code: 'native_unavailable'));
-        }
-        if (operation == 'routingPresets' && payload.isEmpty) {
-          return routingPresetsFixture;
-        }
-        if (operation == 'routingDraft') {
-          return RoutingChangesFixture.shared.lookup(operation, payload) ??
-              (throw PlatformException(code: 'native_unavailable'));
-        }
-        return fixture.lookup(operation, payload) ??
-            DnsDomainReplay.shared.call(operation, payload);
+        return liveDomain(operation, payload);
       },
     );
     addTearDown(proxy.dispose);
@@ -309,7 +295,7 @@ void main() {
     expect(plan.ok, isTrue);
     expect(plan.preview!.included, const ['10.0.0.0/8', '198.18.0.0/15', '198.51.100.252/30']);
     expect(await proxy.control.routingPresets(), RoutingPresetsData.fromMap(routingPresetsFixture));
-    final draftNorm = RoutingChangesFixture.shared.cases.firstWhere((c) => c.payload['op'] == 'normalize');
+    final draftNorm = fixtureCases('routing_changes.json').firstWhere((c) => c.payload['op'] == 'normalize');
     final normResult = await proxy.control.routingDraftNormalize(
       Map<String, Object?>.from(draftNorm.payload['profile']! as Map),
     );
@@ -318,7 +304,16 @@ void main() {
       proxy.control.routingOverview(profile: '{bad'),
       throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'invalid_routing')),
     );
-    expect(calls, ['routingDescribe', 'routingEntries', 'routePlan', 'routingPresets', 'routingDraft', 'routingOverview']);
+    expect([for (final (operation, _) in calls) operation],
+        ['routingDescribe', 'routingEntries', 'routePlan', 'routingPresets', 'routingDraft', 'routingOverview']);
+    expect(calls[0].$2, {'rule': 'domain:ru', 'files': {}});
+    expect(calls[2].$2, {
+      'platform': 'windows', 'includedRoutes': ['10.0.0.0/8'], 'excludedRoutes': [],
+      'includeAllNetworks': false, 'blockWithoutVpn': false, 'hideVpnIcon': false,
+      'keepDiscovery': false, 'enforceRoutes': false,
+    });
+    expect(calls[3].$2, isEmpty);
+    expect(calls[4].$2, draftNorm.payload);
   });
 
   test('DTO decoders reject unsupported schemaVersion or malformed shapes', () {
@@ -331,7 +326,7 @@ void main() {
 
   test('DTO decoders reject missing required fields and unknown enum values across all 5 operations', () {
     Map<String, Object?> copyOf(String name) =>
-        jsonDecode(jsonEncode(fixture.cases.singleWhere((c) => c.name == name).response)) as Map<String, Object?>;
+        jsonDecode(jsonEncode(explainCases.singleWhere((c) => c.name == name).response)) as Map<String, Object?>;
     Map<String, Object?> mutate(String name, void Function(Map<String, Object?> m) fn) { final m = copyOf(name); fn(m); return m; }
 
     for (final k in const ['schemaVersion', 'groups', 'managed', 'proxyFallback', 'domainStrategy', 'dns']) {
@@ -408,7 +403,7 @@ void main() {
 
     final overviewGate = Completer<void>();
     fake.explainGate = (op, _) => op == 'routingOverview' && !overviewGate.isCompleted ? overviewGate.future : Future<void>.value();
-    final ov = fixture.cases.firstWhere((c) => c.operation == 'routingOverview');
+    final ov = explainCases.firstWhere((c) => c.operation == 'routingOverview');
     final profile = ov.payload['profile']! as String, files = _filesFromPayload(ov.payload), udp = ov.payload['serverCarriesUdp'] as bool? ?? true;
     final staleOverview = client.routingOverview(profile: profile, files: files, serverCarriesUdp: udp);
     await Future<void>.delayed(Duration.zero);
@@ -868,42 +863,6 @@ void main() {
     });
 
     test('DesktopCatalog.routingSnapshot + real Rust FFI resolve downloaded managedLists to configured group with uncertain: false', () {
-      String? resolveDomainLibPath() {
-        final env = Platform.environment['ELARNI_TEST_DOMAIN'];
-        if (env != null && env.isNotEmpty && File(env).existsSync()) {
-          return env;
-        }
-        final libName = Platform.isWindows
-            ? 'elarni_domain.dll'
-            : (Platform.isMacOS
-                  ? 'libelarni_domain.dylib'
-                  : 'libelarni_domain.so');
-        final path = '.build/domain-ffi/debug/$libName';
-        if (File(path).existsSync()) return path;
-        final build = Process.runSync('cargo', [
-          'build',
-          '-p',
-          'elarni-domain',
-          '--locked',
-          '--target-dir',
-          '.build/domain-ffi',
-        ]);
-        if (build.exitCode != 0) return null;
-        return File(path).existsSync() ? path : null;
-      }
-
-      final libPath = resolveDomainLibPath();
-      expect(libPath, isNotNull, reason: 'elarni-domain FFI library must be available');
-      final ffi = ElarniDomainFfi.openLibrary(libPath!);
-      addTearDown(ffi.dispose);
-
-      Map<String, Object?> realDomain(String operation, Map<String, Object?> payload) =>
-          ffi.request({
-            'schemaVersion': 1,
-            'operation': operation,
-            'payload': payload,
-          });
-
       const serverRef = ServerRef(subscriptionId: 'sub-1', nodeId: 'n1');
       final profileJson = jsonEncode({
         'Name': 'Managed Policy',
@@ -977,7 +936,7 @@ void main() {
           },
         ],
         'assignments': {'sub-1': 'rp-1'},
-      }, (_, _) async => const {}, realDomain);
+      }, (_, _) async => const {}, liveDomain);
 
       final routingSnap = RoutingSnapshot.fromMap(catalog.routingSnapshot());
       final profile = routingSnap.profiles.single;
@@ -1012,7 +971,7 @@ void main() {
         target: 'example.org',
       );
       final withoutListsCheck = PolicyCheckData.fromMap(
-        realDomain('routingCheck', withoutListsPayload),
+        liveDomain('routingCheck', withoutListsPayload),
       );
       expect(withoutListsCheck.uncertain, isTrue);
       expect(
@@ -1029,7 +988,7 @@ void main() {
         groups: groups,
         managedLists: managedLists,
       );
-      final overviewRaw = realDomain('routingOverview', overviewPayload);
+      final overviewRaw = liveDomain('routingOverview', overviewPayload);
       final overview = PolicyOverviewData.fromMap(overviewRaw);
       final rawManaged = (overviewRaw['assets'] as Map?)?['managedLists'] as List? ?? const [];
       expect(
@@ -1063,7 +1022,7 @@ void main() {
         target: 'example.org',
       );
       final check = PolicyCheckData.fromMap(
-        realDomain('routingCheck', checkPayload),
+        liveDomain('routingCheck', checkPayload),
       );
       expect(check.uncertain, isFalse);
       expect(check.unchecked, isEmpty);

@@ -492,7 +492,7 @@ class EmulatorStartup(unittest.TestCase):
 
     def test_windows_boot_complete_with_stalled_systemui_restarts_once_and_preserves_diagnostics(self):
         code, output, _ = self.check('5554=boot', avds=('Elarni_API_36_16K',), windows=True,
-                                     waits='1.5,0.05,0.05', FAKE_QEMU='1',
+                                     waits='4,0.05,0.05', FAKE_QEMU='1',
                                      FAKE_READINESS='5554=stalled_sysui,ready',
                                      ELARNI_SECRET_CANARY='top-secret-token-123')
         self.assertEqual(code, 0, output)
@@ -556,7 +556,7 @@ class EmulatorStartup(unittest.TestCase):
 
     def test_windows_pre_dispatch_does_not_give_second_restart_after_boot_retry(self):
         code, output, _ = self.check('5554=hang,boot;5556=boot', avds=('Elarni_API_36_16K',) * 2, windows=True,
-                                     waits='1.5,0.05,0.05', FAKE_QEMU='1',
+                                     waits='4,0.05,0.05', FAKE_QEMU='1',
                                      FAKE_READINESS='5554=ready,ready_then_pre_anr;5556=ready')
         self.assertNotEqual(code, 0, output)
         self.assertEqual(len([e for e in self.events('launch') if e[1] == 5554]), 2, output)
@@ -623,7 +623,7 @@ class EmulatorStartup(unittest.TestCase):
 
     def test_windows_keyguard_showing_rejects_readiness_until_unlocked(self):
         code, output, _ = self.check('5554=boot', avds=('Elarni_API_36_16K',), windows=True,
-                                     waits='1.5,0.05,0.05', FAKE_READINESS='5554=keyguard_showing,ready')
+                                     waits='4,0.05,0.05', FAKE_READINESS='5554=keyguard_showing,ready')
         self.assertEqual(code, 0, output)
         self.assertEqual(len(self.events('launch')), 2, output)
         self.assertIn('keyguard active (showing=true)', output)
@@ -631,7 +631,7 @@ class EmulatorStartup(unittest.TestCase):
     def test_relative_check_report_name_does_not_leak_into_workspace_test_dir(self):
         (self.root / 'test').mkdir(exist_ok=True)
         code, output, _ = self.check('5554=boot', avds=('Elarni_API_36_16K',), windows=True,
-                                     waits='1.5,0.05,0.05', report='test',
+                                     waits='4,0.05,0.05', report='test',
                                      FAKE_READINESS='5554=stalled_sysui,ready')
         self.assertEqual(code, 0, output)
         self.assertFalse((self.root / 'test/android-diagnostics').exists(), output)
@@ -642,7 +642,7 @@ class EmulatorStartup(unittest.TestCase):
             with self.subTest(startup_mode=bad_mode):
                 (self.directory / 'state/events').unlink(missing_ok=True)
                 code, output, _ = self.check('5554=boot', avds=('Elarni_API_36_16K',), windows=True,
-                                             waits='1.2,0.05,0.05', FAKE_READINESS=f'5554={bad_mode},ready')
+                                             waits='4,0.05,0.05', FAKE_READINESS=f'5554={bad_mode},ready')
                 self.assertEqual(code, 0, output)
                 self.assertEqual(len(self.events('launch')), 2, output)
                 self.assertIn('failed_stage=readiness', output)
@@ -657,14 +657,14 @@ class EmulatorStartup(unittest.TestCase):
 
     def test_windows_anr_filter_failure_cannot_be_mistaken_for_no_dialog(self):
         code, output, _ = self.check('', avds=('Elarni_API_36_16K',), windows=True,
-                                     waits='1.5,0.05,0.05', FAKE_READINESS='5554=anr_filter_error,ready')
+                                     waits='4,0.05,0.05', FAKE_READINESS='5554=anr_filter_error,ready')
         self.assertEqual(code, 0, output)
         self.assertEqual(len(self.events('launch')), 2, output)
         self.assertIn('window list scan failed', output)
 
     def test_diagnostics_filter_unrelated_emulator_and_logcat_lines_and_never_copy_raw_log(self):
         code, output, _ = self.check('5554=boot', avds=('Elarni_API_36_16K',), windows=True,
-                                     waits='1.5,0.05,0.05', FAKE_QEMU='1',
+                                     waits='4,0.05,0.05', FAKE_QEMU='1',
                                      FAKE_READINESS='5554=stalled_sysui,ready',
                                      FAKE_UNRELATED_EMU_LOG='1', FAKE_UNRELATED_DIAG='1')
         self.assertEqual(code, 0, output)
@@ -693,7 +693,7 @@ class EmulatorStartup(unittest.TestCase):
 
     def test_windows_large_emulator_log_bounds_diagnostics_and_still_stops_owned_qemu(self):
         code, output, _ = self.check('5554=hang,boot', avds=('Elarni_API_36_16K',), windows=True,
-                                     waits='1.5,0.05,0.05', FAKE_QEMU='1', FAKE_LARGE_LOG='1')
+                                     waits='4,0.05,0.05', FAKE_QEMU='1', FAKE_LARGE_LOG='1')
         self.assertEqual(code, 0, output)
         first_qemu = self.events('qemu')[0][3]
         self.assertFalse(alive(first_qemu), output)

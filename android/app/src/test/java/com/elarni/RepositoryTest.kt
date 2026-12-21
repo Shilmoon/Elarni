@@ -11,7 +11,6 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 
 class RepositoryTest {
     // The monitor ticked every 2 s for as long as the VPN service existed, which was about half of the app's idle processor
@@ -286,9 +285,7 @@ class RepositoryTest {
     }
 
     private fun approvalFixture(): Pair<List<JSONObject>, Map<String, JSONObject>> {
-        val file = generateSequence(File(System.getProperty("user.dir")).absoluteFile) { it.parentFile }
-            .map { File(it, "native/elarni-domain/tests/fixtures/approval_eligibility.json") }.first { it.isFile }
-        val root = JSONObject(file.readText())
+        val root = fixture("approval_eligibility.json")
         assertEquals("approvalEligibility", root.getString("operation"))
         val cases = root.objects("cases")
         return cases to cases.associate { approvalKey(it.getJSONObject("payload")) to it.getJSONObject("response") }
@@ -458,7 +455,7 @@ class RepositoryTest {
     }
 
     @Test fun reimportingExistingSubscriptionAndScheduledRefreshSurfaceChainedTargetsOnce() {
-        val fixture = PerAppEligibilityFixture.shared
+        val fixture = PerAppEligibilityFixture
         val path1Case = "path 1: streamSettings.sockopt.dialerProxy wrapped and bare"
         val plainConfig = fixture.server(path1Case, "wrapped-plain")
         val chainedConfig = fixture.server(path1Case, "wrapped-chained")
@@ -484,18 +481,18 @@ class RepositoryTest {
                 publishExisting = { subId ->
                     assertEquals("sub", subId); publishedExisting = true
                     if (connected && !Repository.keepsTunnelOnRefresh(wasRunning = true, refresh = true, hasSelection = true) { true }) restarted = true
-                    Repository.annotateRefresh(obj("saved" to true), before, after, domain = fixture::replay)
+                    Repository.annotateRefresh(obj("saved" to true), before, after)
                 },
                 refreshNew = { error("existing URL must route through publishExisting") },
             )
             assertTrue(publishedExisting); assertFalse(restarted); assertNull(warning)
             assertEquals(listOf("com.a"), published!!.strings("perAppTargetsChained"))
         }
-        assertFalse(Repository.annotateRefresh(obj("saved" to true), after, after, domain = fixture::replay).has("perAppTargetsChained"))
+        assertFalse(Repository.annotateRefresh(obj("saved" to true), after, after).has("perAppTargetsChained"))
         var state = AppState(catalog = before.data); var current = before
         Repository.runScheduledRefreshes(before.sources, isDue = { false }, refresh = { error("not due") }) { error("unexpected") }
         assertEquals(0L, state.event)
-        fun runDue() = Repository.runScheduledRefreshes(before.sources, isDue = { true }, refresh = { val p = current; current = after; Repository.annotateRefresh(obj("saved" to true), p, current, domain = fixture::replay) }) { n ->
+        fun runDue() = Repository.runScheduledRefreshes(before.sources, isDue = { true }, refresh = { val p = current; current = after; Repository.annotateRefresh(obj("saved" to true), p, current) }) { n ->
             state = Repository.reported(state, n.code, null, null, apps = n.apps)
         }
         runDue()

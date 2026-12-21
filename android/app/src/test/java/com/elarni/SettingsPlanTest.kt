@@ -3,20 +3,12 @@ package com.elarni
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
-import java.io.File
 
 class SettingsPlanTest {
     private data class FixtureCase(val name: String, val payload: JSONObject, val response: JSONObject)
 
     private fun loadFixture(): List<FixtureCase> {
-        var dir: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile
-        var file: File? = null
-        while (dir != null) {
-            val candidate = File(dir, "native/elarni-domain/tests/fixtures/settings_plan.json")
-            if (candidate.isFile) { file = candidate; break }
-            dir = dir.parentFile
-        }
-        val fixture = JSONObject(requireNotNull(file) { "settings_plan.json fixture not found" }.readText())
+        val fixture = fixture("settings_plan.json")
         assertEquals(1, fixture.getInt("schemaVersion"))
         val cases = fixture.getJSONArray("cases")
         return (0 until cases.length()).map { index ->

@@ -2410,12 +2410,6 @@ final class SubscriptionStore {
     return Set(record.allNodes.map(\.id))
   }
 
-  func selectedOutboundRef() -> String? {
-    guard let selectedNodeID = catalog.selectedNodeID else { return nil }
-    return catalog.subscriptions.lazy.flatMap(\.nodes)
-      .first(where: { $0.id == selectedNodeID })?.outboundRef
-  }
-
   func outbound(nodeID: String) throws -> [String: Any] {
     if needsServerRoutingBackfill {
       backfillServerRouting()

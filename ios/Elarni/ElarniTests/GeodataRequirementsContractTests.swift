@@ -7,9 +7,7 @@ final class GeodataRequirementsContractTests: XCTestCase {
   private struct ProbeCancel: Error {}
 
   func testLiveFFIAndRoutingStoreCutoverOnApple() async throws {
-    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-    let data = try Data(contentsOf: root.appendingPathComponent("native/elarni-domain/tests/fixtures/geodata_requirements.json"))
-    let cases = try XCTUnwrap((JSONSerialization.jsonObject(with: data) as? [String: Any])?["cases"] as? [[String: Any]])
+    let cases = try XCTUnwrap(try domainFixture("geodata_requirements.json")["cases"] as? [[String: Any]])
     XCTAssertGreaterThanOrEqual(cases.count, 15)
     XCTAssertEqual(try RoutingDomainDecoder.requestStatus("geodataRequirements", payload: ["routeModel": [:], "unknownField": true]).status, ElarniStatus(ELARNI_STATUS_INVALID_ARGUMENT))
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("geodata-req-\(UUID().uuidString)", isDirectory: true)

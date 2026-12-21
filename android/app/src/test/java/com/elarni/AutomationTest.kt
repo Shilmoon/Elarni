@@ -2,14 +2,10 @@ package com.elarni
 
 import org.json.JSONArray
 import org.json.JSONObject
-import org.junit.After
 import org.junit.Assert.*
-import org.junit.Before
 import org.junit.Test
 
 class AutomationTest {
-    @Before fun setUpDomain() { Automation.defaultDomain = RecoveryTestDomain::invoke }
-    @After fun tearDownDomain() { Automation.defaultDomain = Native::domain }
 
     private fun ready() = Automation(JSONObject()).apply { intent = true; online = true }
 
@@ -69,25 +65,6 @@ class AutomationTest {
         automation.roundStopped("n4")
         assertEquals(listOf("n0") + (4..11).map { "n$it" } + "n1", automation.round(order, "n0", 0.0))
         assertEquals("A round that measured everything moves past it", "n2", automation.round(order, "n0", 0.0)[1])
-    }
-
-    @Test fun retriesBackOffThenExhaustTheEpisode() {
-        val automation = ready()
-        val retries = mutableListOf<Double>()
-        var time = 0.0
-        while (true) {
-            automation.schedule(time)
-            if (automation.exhausted) break
-            assertEquals("retrying", automation.status)
-            assertFalse("A retry waits for its time", automation.begin(automation.retryAt!! - 0.5))
-            time = automation.retryAt!!
-            retries.add(time)
-            assertTrue(automation.begin(time))
-        }
-        assertEquals(listOf(1.0, 3.0, 7.0, 15.0, 31.0, 61.0), retries)
-        assertEquals(6, automation.attempts)
-        assertEquals("exhausted", automation.status)
-        assertNull(automation.healthAt)
     }
 
     @Test fun anEpisodeEndsAfterTwoMinutes() {
@@ -1122,8 +1099,6 @@ class AutomationTest {
         assertEquals(listOf("proxy", "f-2"), plan.nodes.keys.toList())
         assertEquals("""{"balancer":"elarni-failover","members":["proxy","f-2"],"targets":[{"url":"https://one.example/"}],"transfers":[{"url":"https://big.example/file"}]}""",
             Catalog.canonical(plan.spec))
-        assertEquals(setOf("f-1", "f-2", "f-3"), Automation.standInTags(compiled))
-        assertEquals(emptySet<String>(), Automation.standInTags(null))
         assertNull("The tunnel does not start without its own server", plan(prepared("proxy")))
         assertNull("Nothing to move to", plan(prepared("f-1", "f-2")))
         assertNull("Nothing to tell a server that answers by", plan(prepared(), pages = emptyList()))

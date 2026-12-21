@@ -313,10 +313,6 @@ final class IOSAppModel {
     }
   }
 
-  static func gatewaysText(_ gateways: [Network.NWEndpoint]) -> String {
-    gateways.isEmpty ? String(localized: "None") : gateways.map { "\($0)" }.joined(separator: ", ")
-  }
-
   var busy: Bool { busyCount > 0 }
   var nodes: [ServerNode] {
     if nodesCache.revision != catalogRevision { nodesCache = (catalogRevision, subscriptions.flatMap(\.nodes)) }

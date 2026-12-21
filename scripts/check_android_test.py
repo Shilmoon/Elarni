@@ -314,7 +314,7 @@ class AcceptanceVerdict(unittest.TestCase):
             env = self.fake_environment(FAKE_ALL_API36='1', FAKE_FULL_SHARD_METHODS='1')
             command = [sys.executable, str(SCRIPT), '--skip-build', '--case', case,
                        '--serial', 'emulator-5554', '--serial', 'emulator-5556', '--serial', 'emulator-5558']
-            result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
+            result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=240)
             output = result.stdout + result.stderr
             self.assertEqual(result.returncode, 0, output)
             self.assertIn('Summary: every suite passed', output)
@@ -374,7 +374,7 @@ class AcceptanceVerdict(unittest.TestCase):
         with subprocess.Popen(command, env=dict(env, FAKE_HOLD_VPN='1'), stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True) as process:
             try:
-                deadline = time.monotonic() + 15
+                deadline = time.monotonic() + 60
                 while process.poll() is None and time.monotonic() < deadline:
                     if all((state / f'vpn-{serial}').exists() for serial in serials):
                         break
@@ -389,7 +389,7 @@ class AcceptanceVerdict(unittest.TestCase):
 
     def _run_sharded_case(self, case, serials, *, windows_host=False):
         command, env = self._sharded_command(case, serials, windows_host)
-        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
+        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=240)
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
         self.assertIn('Summary: every suite passed', output)

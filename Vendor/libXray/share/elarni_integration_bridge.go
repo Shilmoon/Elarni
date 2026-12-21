@@ -21,19 +21,6 @@ import (
 	"unsafe"
 )
 
-func compileElarniOutboundFFI(outbound json.RawMessage) ([]byte, error) {
-	return compileElarniFFI("compileOutbound", map[string]any{
-		"outbound": outbound,
-		"routes": map[string]any{
-			"rules":          []any{},
-			"dnsServers":     []string{"198.18.0.1"},
-			"staticHosts":    map[string]any{},
-			"fallbackAction": "proxy",
-		},
-		"socksPort": 1080,
-	})
-}
-
 func compileElarniProfileFFI(profile json.RawMessage, socksPort int) ([]byte, error) {
 	return compileElarniFFI("compileProfile", map[string]any{"profile": profile, "socksPort": socksPort})
 }

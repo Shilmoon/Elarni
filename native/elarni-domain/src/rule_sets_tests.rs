@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use crate::model::{PacketBackend, RouteModel, RuntimeOptions};
 use crate::profile::{ProfileEndpoint, compile_profile, prepare_config, profile_endpoints};
 use crate::profile_tests::node;
+use crate::test_support::outbound;
 
 /// A routing profile that sends one name direct and asks one resolver.
 fn routes(direct: &str, resolver: &str) -> Value {
@@ -177,17 +178,6 @@ fn alone_with(
         json!({"outbounds": [server]})
     };
     compile_with(profile, routes, runtime, preferred_ip).config
-}
-
-fn outbound<'a>(config: &'a Value, tag: &str) -> &'a Value {
-    let found: Vec<&Value> = config["outbounds"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|outbound| outbound["tag"] == tag)
-        .collect();
-    assert_eq!(found.len(), 1, "outbounds tagged {tag}");
-    found[0]
 }
 
 fn tags(config: &Value) -> BTreeSet<String> {

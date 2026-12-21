@@ -1787,11 +1787,11 @@ struct CoreChecks {
         (["10.0.0.0/8"], ["10.0.0.0/9", "10.128.0.0/9"]),
         (["0.0.0.0/0", "::/0"], ["0.0.0.0/0", "::/0"]),
       ] {
-        try expect(!TunnelSettingsFactory.hasEffectiveUserRoutes(included: included, excluded: excluded), "completely covered routes reported effective")
         let covered = try plan(settings: ["includedRoutes": included, "excludedRoutes": excluded])
         try rejects { _ = try TunnelSettingsFactory.make(plan: covered, excludedEndpointAddresses: ["203.0.113.1"]) }
       }
-      try expect(TunnelSettingsFactory.hasEffectiveUserRoutes(included: ["10.0.0.0/8"], excluded: ["10.0.0.0/9"]), "partial cover rejected")
+      let partial = try plan(settings: ["includedRoutes": ["10.0.0.0/8"], "excludedRoutes": ["10.0.0.0/9"]])
+      try expect((try? TunnelSettingsFactory.make(plan: partial, excludedEndpointAddresses: ["203.0.113.1"])) != nil, "partial cover rejected")
       for family in ["ipv4", "ipv6"] {
         let one = try TunnelSettingsFactory.make(plan: plan(settings: ["preferredIP": family]), excludedEndpointAddresses: ["203.0.113.1", "2001:db8::1"])
         try expect(one.ipv4Settings != nil && one.ipv6Settings != nil, "preferred family still routes both families")
@@ -2268,7 +2268,7 @@ struct CoreChecks {
       // Replay Stop during reconnect, stale completions, coreSwitch at-most-one-switch, and stalls.
       var policy = AutomationPolicy()
       _ = policy.pathChanged("wifi", available: true, now: 0)
-      _ = policy.scheduleRetry(now: 0, jitter: 0)
+      try expect(policy.scheduleRetry(now: 0, jitter: -1.0) == 0.8, "first retry with the lowest jitter is not 0.8 s")
       let beforeStop = policy.epoch
       policy.stop()
       try expect(policy.epoch > beforeStop && policy.retryAt == nil, "stop did not invalidate epoch")
@@ -2312,13 +2312,16 @@ struct CoreChecks {
       let fixed = AutomationConfiguration(enabled: true, policy: .fixed, subscriptionID: "s1", nodeIDs: ["a", "b"], targets: [target], russianEntryNodeIDs: ["a", "b"])
       let fixedNext = fixed.afterManualChoice(nodeID: "c", subscriptionID: "s2")
       try expect(fixedNext.nodeIDs == ["c"] && fixedNext.subscriptionID == "s2" && fixedNext.russianEntryNodeIDs == [], "fixed afterManualChoice failed")
+      try fixedNext.validate()
 
       let ordered = AutomationConfiguration(enabled: true, policy: .orderedFallback, subscriptionID: "s1", nodeIDs: ["a", "c", "b"], targets: [target], russianEntryNodeIDs: ["c", "b"])
       let promoted = ordered.afterManualChoice(nodeID: "b", subscriptionID: "s2")
       try expect(promoted.nodeIDs == ["b", "a", "c"] && promoted.subscriptionID == "s2" && promoted.russianEntryNodeIDs == ["c", "b"], "reordered backup list lost order")
+      try promoted.validate()
 
       let added = ordered.afterManualChoice(nodeID: "d", subscriptionID: "s3")
       try expect(added.nodeIDs == ["d", "a", "c", "b"] && added.subscriptionID == "s3", "new manual server dropped backups")
+      try added.validate()
 
       let huge = AutomationConfiguration(enabled: true, policy: .lowestLatency, subscriptionID: "s1", nodeIDs: (0..<1005).map { "n\($0)" }, targets: [target])
       try expect(huge.afterManualChoice(nodeID: "fresh", subscriptionID: "s2").nodeIDs.count == 1000, "afterManualChoice did not cap at 1000 nodes")

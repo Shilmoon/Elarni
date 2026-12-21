@@ -7,20 +7,17 @@ import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
 
-/** Replays native/elarni-domain/tests/fixtures/dns_editor.json against Rust-backed DnsDomain and RoutingDraft (JVM only, zero JNI). */
+/** Replays native/elarni-domain/tests/fixtures/dns_editor.json against Rust-backed DnsDomain and RoutingDraft. */
 class DnsEditorContractTest {
-    private val replay = DnsReplayFixture.routingDomain
-
     @Before fun installPresets() {
-        RoutingPresets.setLoaderForTest(::loadRoutingPresetsFixture)
+        RoutingPresets.setLoaderForTest { fixture("routing_presets.json") }
     }
 
     @After fun resetPresets() {
         RoutingPresets.resetForTest()
     }
 
-    private fun loadFixture(): JSONObject =
-        JSONObject(DnsReplayFixture.locateFixture("native/elarni-domain/tests/fixtures/dns_editor.json").readText())
+    private fun loadFixture() = fixture("dns_editor.json")
 
     private fun draftJson(rows: List<DnsRow>, system: List<String>?, absent: Boolean) = JSONObject().apply {
         put("rows", JSONArray(rows.map { row ->
@@ -84,39 +81,13 @@ class DnsEditorContractTest {
             }
             "checkpoint" -> draft to draft.compose()
             "undoRemovedSource" -> {
-                val before = checkpoint ?: RoutingDraft.open(initial, domain = replay).compose()
+                val before = checkpoint ?: RoutingDraft.open(initial).compose()
                 val after = draft.compose()
                 val host = edit.string("host")
-                val beforeSources = before.objects("ManagedSources")
-                val removed = beforeSources.single { it.string("url").contains(host) }
-                val id = removed.string("id")
-                val undoDomain: (String, JSONObject) -> JSONObject = { op, payload ->
-                    if (op == "routingDraft" && payload.getString("op") == "describe") {
-                        obj(
-                            "schemaVersion" to 1,
-                            "changes" to JSONArray(listOf(
-                                obj("id" to "source:remove:$id", "sign" to "−", "kind" to "sourceRemoved", "sourceId" to id, "host" to host, "from" to removed.string("destination")),
-                            )),
-                        )
-                    } else if (op == "routingDraft" && payload.getString("op") == "undo") {
-                        val reverted = after.copy().put("ManagedSources", JSONArray(beforeSources.map(JSONObject::copy)))
-                        val prevRows = before.optJSONObject("DnsLookups")?.optJSONArray("Resolvers")
-                        val curRows = reverted.optJSONObject("DnsLookups")?.optJSONArray("Resolvers")
-                        if (prevRows != null && curRows != null) {
-                            for (i in 0 until minOf(prevRows.length(), curRows.length())) {
-                                val prevLists = prevRows.getJSONObject(i).strings("Lists")
-                                if (id in prevLists) curRows.getJSONObject(i).put("Lists", JSONArray(prevLists))
-                            }
-                        }
-                        obj("schemaVersion" to 1, "profile" to reverted)
-                    } else {
-                        replay(op, payload)
-                    }
-                }
-                val change = RoutingChanges.describe(before, after, domain = undoDomain).single { it.kind == ChangeKind.Removed && it.subject.contains(host) }
-                RoutingDraft.load(change.revert(), draft, domain = replay) to checkpoint
+                val change = RoutingChanges.describe(before, after).single { it.kind == ChangeKind.Removed && it.subject.contains(host) }
+                RoutingDraft.load(change.revert(), draft) to checkpoint
             }
-            "reload" -> RoutingDraft.load(draft.compose(), draft, domain = replay) to checkpoint
+            "reload" -> RoutingDraft.load(draft.compose(), draft) to checkpoint
             else -> error("Unsupported editor op: $op")
         }
 
@@ -127,7 +98,7 @@ class DnsEditorContractTest {
     @Test fun nameChecksMatchSharedFixture() {
         val checks = loadFixture().objects("nameChecks")
         assertTrue(checks.isNotEmpty())
-        val baseDraft = RoutingDraft.open(null, domain = replay)
+        val baseDraft = RoutingDraft.open(null)
         for (entry in checks) {
             val input = entry.getString("input")
             val expectedRust = if (entry.isNull("rust")) null else entry.getString("rust")
@@ -160,7 +131,7 @@ class DnsEditorContractTest {
 
             if (mode == "helper") {
                 val working = initial.copy()
-                var draft = DnsDomain.dnsDraft(working, domain = replay).toDraft()
+                var draft = DnsDomain.dnsDraft(working).toDraft()
                 for (edit in edits) draft = applyHelperEdit(draft, edit)
                 val composed = DnsDomain.dnsCompose(
                     original = working,
@@ -170,7 +141,6 @@ class DnsEditorContractTest {
                     implicitOwnerId = draft.implicitOwnerId,
                     unsupported = draft.unsupported,
                     managedListIds = DnsDomain.listIds(working),
-                    domain = replay,
                 )
                 if (expectedDraft != null) {
                     assertSameJson("$name (draft)", expectedDraft, draftJson(composed.placedRows, draft.system, draft.domesticDomainsAbsent))
@@ -194,7 +164,7 @@ class DnsEditorContractTest {
                 continue
             }
 
-            var draft = RoutingDraft.open(initial, domain = replay)
+            var draft = RoutingDraft.open(initial)
             var checkpoint: JSONObject? = null
             for (edit in edits) {
                 val (next, nextCheckpoint) = applyEditorEdit(initial, draft, checkpoint, edit)
@@ -209,7 +179,7 @@ class DnsEditorContractTest {
                 assertSameJson("$name (saved)", expectedOutcome.getJSONObject("saved"), saved)
                 if (entry.optBoolean("projectCustomDns")) {
                     assertSameJson("$name (customDns)", entry.getJSONObject("expectedCustomDns"), DnsChoice.customFields(saved))
-                    var customDraft = RoutingDraft.open(initial, customDns = true, domain = replay)
+                    var customDraft = RoutingDraft.open(initial, customDns = true)
                     var customCheckpoint: JSONObject? = null
                     for (edit in edits) {
                         val (next, nextCheckpoint) = applyEditorEdit(initial, customDraft, customCheckpoint, edit)

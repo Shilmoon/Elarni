@@ -6,7 +6,6 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
-import 'package:elarni/domain_ffi.dart';
 import 'package:elarni/headless.dart';
 import 'package:elarni/routing_policy.dart';
 import 'package:elarni/tunnel_channel.dart'
@@ -16,7 +15,7 @@ import 'package:elarni/tunnel_channel.dart'
         RecentConnection,
         recordingBuild;
 import 'package:elarni/windows_private_directory.dart';
-import 'support/subscription_domain.dart';
+import 'support/live_domain.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -481,7 +480,7 @@ echo "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (f
             return {'schemaVersion': 1, 'kind': 'nonCommand', 'action': null};
           }
           if (operation == 'settingsPlan') {
-            return settingsPlanDomain(operation, payload);
+            return liveDomain(operation, payload);
           }
           throw UnsupportedError('Unexpected domain operation: $operation');
         },
@@ -1700,57 +1699,6 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
     group(
       'end-to-end DesktopProxy + Rust FFI + CLI shortcuts, conflicts, repairs, and safe export',
       () {
-        late ElarniDomainFfi ffi;
-
-        String resolveDomainLibPath() {
-          final env = Platform.environment['ELARNI_TEST_DOMAIN'];
-          if (env != null && env.isNotEmpty && File(env).existsSync()) {
-            return env;
-          }
-          final libName = Platform.isWindows
-              ? 'elarni_domain.dll'
-              : (Platform.isMacOS
-                    ? 'libelarni_domain.dylib'
-                    : 'libelarni_domain.so');
-          final path = '.build/domain-ffi/debug/$libName';
-          if (!File(path).existsSync()) {
-            final build = Process.runSync('cargo', [
-              'build',
-              '-p',
-              'elarni-domain',
-              '--locked',
-              '--target-dir',
-              '.build/domain-ffi',
-            ]);
-            if (build.exitCode != 0) {
-              fail(
-                'Failed to build elarni-domain for headless E2E tests: ${build.stderr}',
-              );
-            }
-          }
-          return path;
-        }
-
-        setUpAll(() {
-          ffi = ElarniDomainFfi.openLibrary(resolveDomainLibPath());
-        });
-
-        tearDownAll(() {
-          ffi.dispose();
-        });
-
-        CatalogMap realDomain(String operation, CatalogMap payload) {
-          try {
-            return ffi.request({
-              'schemaVersion': 1,
-              'operation': operation,
-              'payload': payload,
-            });
-          } on Object catch (error) {
-            throw desktopError(domainFailureCode(operation, error));
-          }
-        }
-
         CatalogMap vlessNode(
           String id,
           String name, {
@@ -1785,7 +1733,7 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
 
         CatalogMap decodedRouteModel(CatalogMap profile) => catalogMap(
           catalogMap(
-            realDomain('decodeRouting', {'content': jsonEncode(profile)})['import'],
+            liveDomain('decodeRouting', {'content': jsonEncode(profile)})['import'],
           )['routeModel'],
         );
 
@@ -1930,7 +1878,7 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
           CatalogMap stored = {'version': 1, 'committed': initialCatalog};
           return DesktopProxy(
             corePath: 'unused-core',
-            domainPath: resolveDomainLibPath(),
+            domainPath: liveDomainPath,
             unattended: unattended,
             policyGroupsEnabled: policyGroupsEnabled,
             catalogIO: (method, payload) async {
@@ -1945,7 +1893,7 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
               return const {};
             },
             platformIO: (_, _) async => const {},
-            domainSync: realDomain,
+            domainSync: liveDomain,
             startProcess: (_) async {
               if (coreMethods == null) {
                 throw const ProcessException('unused-core', []);
@@ -2341,7 +2289,7 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
             final prep = DesktopCatalog(
               baseCatalog(),
               (_, _) async => {},
-              realDomain,
+              liveDomain,
               releaseCheckpoint: PolicyReleaseCheckpoint.groups,
             );
             prep.updateRoutingPolicy('r1', {
@@ -2600,7 +2548,7 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
             final prepV2 = DesktopCatalog(
               copyCatalog(baseCatalog()),
               (_, _) async => {},
-              realDomain,
+              liveDomain,
               releaseCheckpoint: PolicyReleaseCheckpoint.groups,
             );
             final createdGroup = prepV2.createPolicyGroup(
