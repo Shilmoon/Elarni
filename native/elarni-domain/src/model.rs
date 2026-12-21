@@ -441,10 +441,11 @@ pub struct FailoverCandidate {
     /// Optional v2 effective route model for a distinct backup profile (`sameRoutes: false`).
     #[serde(default)]
     pub routes_v2: Option<RouteModelV2>,
-    /// When true, the candidate compiles with the tunnel's own `routes` (and `preferred_ip` if
-    /// unset), without duplicating a large route model in the request payload.
+    /// When true, the candidate compiles with the tunnel's own `routes`, without duplicating a
+    /// large route model in the request payload.
     #[serde(default)]
     pub same_routes: bool,
+    /// The candidate's own preference, automatic if unset: the tunnel's is not taken for it.
     #[serde(default)]
     pub preferred_ip: Option<PreferredIp>,
     /// Whether the geodata files its rules read are the files the tunnel runs with. A rule

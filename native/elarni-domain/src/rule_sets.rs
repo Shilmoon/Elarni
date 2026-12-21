@@ -577,9 +577,7 @@ impl Combined {
             && dns_outbounds.is_empty()
             && same_rules(&next.config["routing"], &routing)
             && &next.config["dns"] != dns
-            && candidate
-                .preferred_ip
-                .unwrap_or_else(|| own.preferred_ip.unwrap_or(PreferredIp::Automatic))
+            && candidate.preferred_ip.unwrap_or(PreferredIp::Automatic)
                 == own.preferred_ip.unwrap_or(PreferredIp::Automatic)
             && candidate_own_rules.same(&own.rules)
             && {

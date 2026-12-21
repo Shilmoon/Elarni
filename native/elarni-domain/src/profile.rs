@@ -1220,14 +1220,17 @@ fn compile_profile_internal(
                 if same_routes && candidate_routes_v2.is_some() {
                     return Err(CompileError::InvalidRoute);
                 }
-                let eff_ip = if same_routes && candidate_preferred_ip.is_none() {
-                    preferred_ip
-                } else {
-                    candidate_preferred_ip
-                };
                 if same_routes {
                     compile_tunnel_internal(
-                        server, routes, routes_v2, socks_port, backend, mtu, &own, eff_ip, retained,
+                        server,
+                        routes,
+                        routes_v2,
+                        socks_port,
+                        backend,
+                        mtu,
+                        &own,
+                        candidate_preferred_ip,
+                        retained,
                     )
                 } else if candidate_routes_v2.is_some() {
                     if routes_v2.is_none() {
@@ -1241,7 +1244,7 @@ fn compile_profile_internal(
                             backend,
                             mtu,
                             &own,
-                            eff_ip,
+                            candidate_preferred_ip,
                             retained,
                         )
                     }
@@ -1256,7 +1259,7 @@ fn compile_profile_internal(
                         backend,
                         mtu,
                         &v1_candidate_own,
-                        eff_ip,
+                        candidate_preferred_ip,
                         retained,
                     )
                 }

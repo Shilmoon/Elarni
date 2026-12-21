@@ -2372,11 +2372,11 @@ mod policy_composition_tests {
                     json!({"outbounds": [vless("b1", "b1.grp.test", "00000000-0000-4000-8000-000000000021")]}),
                     true,
                     None,
-                    None,
+                    Some(PreferredIp::Ipv4),
                     true,
                 ),
                 // 1: differs only in its own server host -> `elarniFailoverHosts`, no rule set.
-                cand(cand_own_hosts, true, None, None, true),
+                cand(cand_own_hosts, true, None, Some(PreferredIp::Ipv4), true),
                 // 2: different `preferredIp` (IPv6 vs IPv4) -> dedicated rule set `elarni-rules-1`.
                 cand(
                     json!({"outbounds": [vless("b3", "b3.grp.test", "00000000-0000-4000-8000-000000000023")]}),
@@ -2393,6 +2393,14 @@ mod policy_composition_tests {
                     Some(PreferredIp::Ipv6),
                     true,
                 ),
+                // 4: no preference of its own -> automatic, not the tunnel's IPv4.
+                cand(
+                    json!({"outbounds": [vless("b5", "b5.grp.test", "00000000-0000-4000-8000-000000000025")]}),
+                    true,
+                    None,
+                    None,
+                    true,
+                ),
             ],
         );
 
@@ -2400,19 +2408,24 @@ mod policy_composition_tests {
             compile_v2(primary, &routes, &runtime, Some(PreferredIp::Ipv4));
         assert!(compiled.left_out.is_empty(), "{:?}", compiled.left_out);
         let failover = compiled.failover.as_ref().expect("failover");
-        assert_eq!(failover.members.len(), 5);
+        assert_eq!(failover.members.len(), 6);
         assert_eq!(failover.members[1].set, None);
         assert_eq!(failover.members[2].set, None);
         assert_eq!(failover.members[3].set.as_deref(), Some("elarni-rules-1"));
         assert_eq!(failover.members[4].set.as_deref(), Some("elarni-rules-1"));
+        assert_eq!(failover.members[5].set.as_deref(), Some("elarni-rules-2"));
 
         assert_eq!(
             cfg["elarniFailoverHosts"][&failover.members[2].tag],
             json!({"b2.grp.test": ["198.51.100.22"]})
         );
-        assert_eq!(manifest.required_rule_sets, vec!["elarni-rules-1"]);
+        assert_eq!(
+            manifest.required_rule_sets,
+            vec!["elarni-rules-1", "elarni-rules-2"]
+        );
         let sets = cfg["elarniRuleSets"]["sets"].as_array().unwrap();
-        assert_eq!(sets.len(), 1);
+        assert_eq!(sets.len(), 2);
+        assert_eq!(sets[1]["members"], json!([failover.members[5].tag]));
         assert_eq!(
             sets[0]["members"],
             json!([failover.members[3].tag, failover.members[4].tag])

@@ -2292,17 +2292,12 @@ fn merge_admitted_candidate_manual_sources(
         } else {
             &v1_own_runtime
         };
-        let preferred_ip = if candidate.same_routes && candidate.preferred_ip.is_none() {
-            request.preferred_ip
-        } else {
-            candidate.preferred_ip
-        };
         let Ok(result) = request.compile_with(
             candidate.server.clone(),
             routes,
             routes_v2,
             runtime,
-            preferred_ip,
+            candidate.preferred_ip,
         ) else {
             continue;
         };
