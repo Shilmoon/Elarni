@@ -144,11 +144,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 def dns_server(server):
+    # Windows reports on this socket what became of an earlier answer, such as a client that closed before it
+    # came (WSAECONNRESET). Only the end of the check ends the resolver.
+    def ended(error):
+        if server.fileno() < 0:
+            return True
+        print(f'DNS fixture: {type(error).__name__} {error.winerror}', flush=True)
+        time.sleep(0.1)
+        return False
     while True:
         try:
             packet, peer = server.recvfrom(65536)
-        except OSError:
-            return
+        except OSError as error:
+            if ended(error): return
+            continue
         if len(packet) < 17:
             continue
         end = 12
@@ -169,7 +178,10 @@ def dns_server(server):
             address = ipaddress.ip_address('198.18.0.1' if kind == 1 else '2001:db8::1').packed
             answer = b'\xc0\x0c' + struct.pack('!HHIH', kind, 1, 1, len(address)) + address
         response = packet[:2] + struct.pack('!HHHHH', 0x8180 if answer else 0x8183, 1, int(bool(answer)), 0, 0) + question + answer
-        server.sendto(response, peer)
+        try:
+            server.sendto(response, peer)
+        except OSError as error:
+            if ended(error): return
 
 
 def dns_answers(address):
