@@ -544,10 +544,9 @@ func TestProbeSchedulerQueueWaitExceedsNetworkTimeoutAndSlowLastResponder(t *tes
 	sched.RegisterTargetDescriptor(OutboundProbeDescriptor{Tag: "dead-ob", Keys: []string{"dead.example"}})
 	ttl := int64(3500)
 	permit, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-		Session:           "sess-qwait",
-		NetworkGeneration: 0,
-		Target:            &ProbeReserveTarget{OutboundTag: "slow-ob"},
-		TTLMs:             &ttl,
+		Session: "sess-qwait",
+		Target:  &ProbeReserveTarget{OutboundTag: "slow-ob"},
+		TTLMs:   &ttl,
 	})
 	if err != nil {
 		t.Fatalf("ReserveExternal failed: %v", err)
@@ -600,10 +599,9 @@ func TestProbeSchedulerQueueWaitExceedsNetworkTimeoutAndSlowLastResponder(t *tes
 	// Case B: True network timeout after long queue wait expires at EXACTLY admittedAt + 3.0s.
 	ttl2 := int64(4000)
 	if _, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-		Session:           "sess-qwait",
-		NetworkGeneration: 0,
-		Target:            &ProbeReserveTarget{OutboundTag: "dead-ob"},
-		TTLMs:             &ttl2,
+		Session: "sess-qwait",
+		Target:  &ProbeReserveTarget{OutboundTag: "dead-ob"},
+		TTLMs:   &ttl2,
 	}); err != nil {
 		t.Fatalf("ReserveExternal(dead) failed: %v", err)
 	}
@@ -780,7 +778,7 @@ func TestProbeSchedulerPriorityWithoutBackgroundStarvation(t *testing.T) {
 	sched.RegisterTargetDescriptor(OutboundProbeDescriptor{Tag: "contended-ob", Keys: []string{"contended.example"}})
 	ttl := int64(500)
 	if _, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-		Session: "sess-prio", NetworkGeneration: 0, Target: &ProbeReserveTarget{OutboundTag: "contended-ob"}, TTLMs: &ttl,
+		Session: "sess-prio", Target: &ProbeReserveTarget{OutboundTag: "contended-ob"}, TTLMs: &ttl,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1030,22 +1028,17 @@ func TestProbeSchedulerExternalReservationsLifecycleAndSharedSpacing(t *testing.
 	sched.RegisterTargetDescriptor(OutboundProbeDescriptor{Tag: "expire-ob", Keys: []string{"expire.example"}})
 	sched.RegisterTargetDescriptor(OutboundProbeDescriptor{Tag: "stop-ob", Keys: []string{"stop.example"}})
 
-	// 1. Session & network generation rejections.
+	// 1. Session rejection.
 	if _, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-		Session: "wrong-session", NetworkGeneration: 0, Target: &ProbeReserveTarget{OutboundTag: "ext-ob"},
+		Session: "wrong-session", Target: &ProbeReserveTarget{OutboundTag: "ext-ob"},
 	}); !errors.Is(err, ErrPolicySessionChanged) {
 		t.Fatalf("wrong session err = %v, want ErrPolicySessionChanged", err)
-	}
-	if _, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-		Session: "sess-ext", NetworkGeneration: 99, Target: &ProbeReserveTarget{OutboundTag: "ext-ob"},
-	}); !errors.Is(err, ErrProbeNetworkChanged) {
-		t.Fatalf("wrong netGen err = %v, want ErrProbeNetworkChanged", err)
 	}
 
 	// 2. Oversized requested TTL is capped to MaxExternalReservationTTL (30s).
 	bigTTL := int64(90_000)
 	p1, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-		Session: "sess-ext", NetworkGeneration: 0, Target: &ProbeReserveTarget{OutboundTag: "ext-ob"}, TTLMs: &bigTTL,
+		Session: "sess-ext", Target: &ProbeReserveTarget{OutboundTag: "ext-ob"}, TTLMs: &bigTTL,
 	})
 	if err != nil {
 		t.Fatalf("ReserveExternal p1 failed: %v", err)
@@ -1057,7 +1050,7 @@ func TestProbeSchedulerExternalReservationsLifecycleAndSharedSpacing(t *testing.
 	// 3. Immediate zero-wait reservation on overlapping key fails with ErrProbeQueueTimeout.
 	zeroWait := int64(0)
 	if _, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-		Session: "sess-ext", NetworkGeneration: 0, Target: &ProbeReserveTarget{OutboundTag: "other-ob"}, MaxQueueWaitMs: &zeroWait,
+		Session: "sess-ext", Target: &ProbeReserveTarget{OutboundTag: "other-ob"}, MaxQueueWaitMs: &zeroWait,
 	}); !errors.Is(err, ErrProbeQueueTimeout) {
 		t.Fatalf("zero-wait overlapping reserve err = %v, want ErrProbeQueueTimeout", err)
 	}
@@ -1103,7 +1096,7 @@ func TestProbeSchedulerExternalReservationsLifecycleAndSharedSpacing(t *testing.
 	// 5. Permit auto-expiry frees concurrency slot and admits queued waiter.
 	shortTTL := int64(600)
 	p2, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-		Session: "sess-ext", NetworkGeneration: 0, Target: &ProbeReserveTarget{OutboundTag: "expire-ob"}, TTLMs: &shortTTL,
+		Session: "sess-ext", Target: &ProbeReserveTarget{OutboundTag: "expire-ob"}, TTLMs: &shortTTL,
 	})
 	if err != nil {
 		t.Fatalf("ReserveExternal p2 failed: %v", err)
@@ -1111,7 +1104,7 @@ func TestProbeSchedulerExternalReservationsLifecycleAndSharedSpacing(t *testing.
 	waiterDone := make(chan ProbeReserveResponse, 1)
 	go func() {
 		r, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-			Session: "sess-ext", NetworkGeneration: 0, Target: &ProbeReserveTarget{OutboundTag: "expire-ob"},
+			Session: "sess-ext", Target: &ProbeReserveTarget{OutboundTag: "expire-ob"},
 		})
 		if err != nil {
 			t.Errorf("queued ReserveExternal failed: %v", err)
@@ -1136,7 +1129,7 @@ func TestProbeSchedulerExternalReservationsLifecycleAndSharedSpacing(t *testing.
 	queuedNetErr := make(chan error, 1)
 	go func() {
 		_, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-			Session: "sess-ext", NetworkGeneration: 0, Target: &ProbeReserveTarget{OutboundTag: "expire-ob"},
+			Session: "sess-ext", Target: &ProbeReserveTarget{OutboundTag: "expire-ob"},
 		})
 		queuedNetErr <- err
 	}()
@@ -1150,16 +1143,15 @@ func TestProbeSchedulerExternalReservationsLifecycleAndSharedSpacing(t *testing.
 	}
 
 	// 7. Stop() cancels queued reservations cleanly and leaks zero goroutines.
-	newGen := sched.NetworkGeneration()
 	if _, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-		Session: "sess-ext", NetworkGeneration: newGen, Target: &ProbeReserveTarget{OutboundTag: "stop-ob"},
+		Session: "sess-ext", Target: &ProbeReserveTarget{OutboundTag: "stop-ob"},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	stopErr := make(chan error, 1)
 	go func() {
 		_, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-			Session: "sess-ext", NetworkGeneration: newGen, Target: &ProbeReserveTarget{OutboundTag: "stop-ob"},
+			Session: "sess-ext", Target: &ProbeReserveTarget{OutboundTag: "stop-ob"},
 		})
 		stopErr <- err
 	}()
@@ -1360,7 +1352,6 @@ func TestRunningCorePingAndTransferShareSchedulerSpacingAndCaps(t *testing.T) {
 	}
 	baseURL := "http://" + ln.Addr().String()
 	sessID := ActiveCoreSessionID()
-	netGen := ActiveProbeScheduler().NetworkGeneration()
 
 	// 1. PingRunningCore followed immediately by TransferRunningCore enforces >= 500 ms spacing.
 	t0 := time.Now()
@@ -1379,11 +1370,10 @@ func TestRunningCorePingAndTransferShareSchedulerSpacingAndCaps(t *testing.T) {
 	// Immediately after TransferRunningCore, a zero-wait external reservation on 127.0.0.1 MUST hit queue timeout.
 	zeroWait := int64(0)
 	if _, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
-		Session:           sessID,
-		NetworkGeneration: netGen,
-		Target:            &ProbeReserveTarget{OutboundTag: "direct"},
-		Keys:              []string{"127.0.0.1"},
-		MaxQueueWaitMs:    &zeroWait,
+		Session:        sessID,
+		Target:         &ProbeReserveTarget{OutboundTag: "direct"},
+		Keys:           []string{"127.0.0.1"},
+		MaxQueueWaitMs: &zeroWait,
 	}); !errors.Is(err, ErrProbeQueueTimeout) {
 		t.Fatalf("zero-wait ReserveProbeStart right after TransferRunningCore = %v, want ErrProbeQueueTimeout", err)
 	}
@@ -1392,15 +1382,15 @@ func TestRunningCorePingAndTransferShareSchedulerSpacingAndCaps(t *testing.T) {
 	// (not bypass) and cancel cleanly without hitting the HTTP server!
 	ttl := int64(5000)
 	p1, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
-		Session: sessID, NetworkGeneration: netGen,
-		Target: &ProbeReserveTarget{OutboundTag: "direct"}, Keys: []string{"127.0.0.1"}, TTLMs: &ttl,
+		Session: sessID,
+		Target:  &ProbeReserveTarget{OutboundTag: "direct"}, Keys: []string{"127.0.0.1"}, TTLMs: &ttl,
 	})
 	if err != nil {
 		t.Fatalf("ReserveProbeStart p1 failed: %v", err)
 	}
 	p2, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
-		Session: sessID, NetworkGeneration: netGen,
-		Target: &ProbeReserveTarget{OutboundTag: "direct"}, Keys: []string{"127.0.0.1"}, TTLMs: &ttl,
+		Session: sessID,
+		Target:  &ProbeReserveTarget{OutboundTag: "direct"}, Keys: []string{"127.0.0.1"}, TTLMs: &ttl,
 	})
 	if err != nil {
 		t.Fatalf("ReserveProbeStart p2 failed: %v", err)
@@ -1959,17 +1949,16 @@ func TestPolicyProbeStaleMembershipDNSViewAndTransferStallTimeout(t *testing.T) 
 	// (a) Queued policy probe whose membership is replaced by ReloadRoutingWithPolicy before admission
 	// MUST abort cleanly with non-failure ProbeOutcomeCancelled, never dial, and never cache.
 	sessID := snap1.Session
-	netGen := ActiveProbeScheduler().NetworkGeneration()
 	ttl := int64(5000)
 	g0, m0 := 0, 0
 	p1, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
-		Session: sessID, NetworkGeneration: netGen, Target: &ProbeReserveTarget{Group: &g0, Member: &m0}, TTLMs: &ttl,
+		Session: sessID, Target: &ProbeReserveTarget{Group: &g0, Member: &m0}, TTLMs: &ttl,
 	})
 	if err != nil {
 		t.Fatalf("ReserveProbeStart p1 failed: %v", err)
 	}
 	p2, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
-		Session: sessID, NetworkGeneration: netGen, Target: &ProbeReserveTarget{Group: &g0, Member: &m0}, TTLMs: &ttl,
+		Session: sessID, Target: &ProbeReserveTarget{Group: &g0, Member: &m0}, TTLMs: &ttl,
 	})
 	if err != nil {
 		t.Fatalf("ReserveProbeStart p2 failed: %v", err)
@@ -2033,7 +2022,7 @@ func TestProbeSchedulerExternalPermitTargetBindingAndSecretFreeErrors(t *testing
 
 	// Arbitrary/uninstalled target rejected.
 	if _, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-		Session: "sess-target", NetworkGeneration: 0, Target: &ProbeReserveTarget{OutboundTag: "unknown-ob"},
+		Session: "sess-target", Target: &ProbeReserveTarget{OutboundTag: "unknown-ob"},
 	}); !errors.Is(err, ErrPolicyInvalid) {
 		t.Fatalf("uninstalled target err = %v, want ErrPolicyInvalid", err)
 	}
@@ -2041,7 +2030,7 @@ func TestProbeSchedulerExternalPermitTargetBindingAndSecretFreeErrors(t *testing
 	// Installed target with omitted keys MUST still enforce real-sni.example and 203.0.113.9!
 	ttl := int64(5000)
 	p, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-		Session: "sess-target", NetworkGeneration: 0, Target: &ProbeReserveTarget{OutboundTag: "installed-ob"}, TTLMs: &ttl,
+		Session: "sess-target", Target: &ProbeReserveTarget{OutboundTag: "installed-ob"}, TTLMs: &ttl,
 	})
 	if err != nil {
 		t.Fatalf("ReserveExternal installed target failed: %v", err)
@@ -2065,10 +2054,10 @@ func TestProbeSchedulerExternalPermitTargetBindingAndSecretFreeErrors(t *testing
 	// Secret/URL in priority or unknown field MUST NEVER be echoed in decode/validation errors.
 	const secret = "ultra-secret-cred-777"
 	badPayloads := []string{
-		fmt.Sprintf(`{"session":"sess-target","networkGeneration":0,"target":{"outboundTag":"installed-ob"},"priority":"https://u:%s@evil.invalid/p"}`, secret),
-		fmt.Sprintf(`{"session":"sess-target","networkGeneration":0,"target":{"outboundTag":"installed-ob"},"https://u:%s@evil.invalid":1}`, secret),
-		fmt.Sprintf(`{"session":"sess-target","networkGeneration":0,"target":{"outboundTag":"installed-ob","https://u:%s@evil.invalid":1}}`, secret),
-		fmt.Sprintf(`{"session":"sess-target","networkGeneration":0,"target":{"outboundTag":"installed-ob"},"keys":["https://u:%s@evil.invalid/x"]}`, secret),
+		fmt.Sprintf(`{"session":"sess-target","target":{"outboundTag":"installed-ob"},"priority":"https://u:%s@evil.invalid/p"}`, secret),
+		fmt.Sprintf(`{"session":"sess-target","target":{"outboundTag":"installed-ob"},"https://u:%s@evil.invalid":1}`, secret),
+		fmt.Sprintf(`{"session":"sess-target","target":{"outboundTag":"installed-ob","https://u:%s@evil.invalid":1}}`, secret),
+		fmt.Sprintf(`{"session":"sess-target","target":{"outboundTag":"installed-ob"},"keys":["https://u:%s@evil.invalid/x"]}`, secret),
 	}
 	for i, raw := range badPayloads {
 		_, err := DecodeProbeReserveRequest(json.RawMessage(raw))
@@ -2106,7 +2095,7 @@ func TestProbeSchedulerCoalescedSubscriberTimeoutNeverReceivesFailureEvidenceAnd
 			// Hold coal-race.example busy for 500ms so both coalesced subscribers queue first.
 			ttl := int64(500)
 			if _, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-				Session: "sess-coal-race", NetworkGeneration: 0, Target: &ProbeReserveTarget{OutboundTag: "coal-ob"}, TTLMs: &ttl,
+				Session: "sess-coal-race", Target: &ProbeReserveTarget{OutboundTag: "coal-ob"}, TTLMs: &ttl,
 			}); err != nil {
 				t.Fatalf("iter %d ReserveExternal: %v", iter, err)
 			}
@@ -2516,7 +2505,6 @@ func TestRunningCoreProbesChargeRoutedNonDefaultOutboundKeys(t *testing.T) {
 
 	sched := ActiveProbeScheduler()
 	sessID := ActiveCoreSessionID()
-	netGen := sched.NetworkGeneration()
 
 	// 1. PingRunningCore routes to ob-routed -> must charge ob-routed's hostname & SNI (NOT ob-default).
 	if _, _, err := PingRunningCore(context.Background(), 2, "http://routed.target.test/ping", "GET", 0, &nodep.ExpectedResponse{Status: 204}); err != nil {
@@ -2570,13 +2558,13 @@ func TestRunningCoreProbesChargeRoutedNonDefaultOutboundKeys(t *testing.T) {
 	// 3. Fill MaxPerKeyConcurrency (2) on ob-routed via ReserveProbeStart -> PingRunningCore MUST queue!
 	ttl := int64(5000)
 	p1, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
-		Session: sessID, NetworkGeneration: netGen, Target: &ProbeReserveTarget{OutboundTag: "ob-routed"}, TTLMs: &ttl,
+		Session: sessID, Target: &ProbeReserveTarget{OutboundTag: "ob-routed"}, TTLMs: &ttl,
 	})
 	if err != nil {
 		t.Fatalf("ReserveProbeStart p1: %v", err)
 	}
 	p2, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
-		Session: sessID, NetworkGeneration: netGen, Target: &ProbeReserveTarget{OutboundTag: "ob-routed"}, TTLMs: &ttl,
+		Session: sessID, Target: &ProbeReserveTarget{OutboundTag: "ob-routed"}, TTLMs: &ttl,
 	})
 	if err != nil {
 		t.Fatalf("ReserveProbeStart p2: %v", err)
@@ -2916,19 +2904,18 @@ func TestReserveProbeStartRejectsAndReleasesQueuedPermitAfterReloadRemovesTarget
 	_, snap1 := startPolicyFixture(t, cfg1, manifest1)
 	sessID := snap1.Session
 	sched := ActiveProbeScheduler()
-	netGen := sched.NetworkGeneration()
 	g0, m0 := 0, 0
 	ttl := int64(5000)
 
 	// Fill MaxPerKeyConcurrency (2) on member 0.
 	p1, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
-		Session: sessID, NetworkGeneration: netGen, Target: &ProbeReserveTarget{Group: &g0, Member: &m0}, TTLMs: &ttl,
+		Session: sessID, Target: &ProbeReserveTarget{Group: &g0, Member: &m0}, TTLMs: &ttl,
 	})
 	if err != nil {
 		t.Fatalf("ReserveProbeStart p1: %v", err)
 	}
 	p2, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
-		Session: sessID, NetworkGeneration: netGen, Target: &ProbeReserveTarget{Group: &g0, Member: &m0}, TTLMs: &ttl,
+		Session: sessID, Target: &ProbeReserveTarget{Group: &g0, Member: &m0}, TTLMs: &ttl,
 	})
 	if err != nil {
 		t.Fatalf("ReserveProbeStart p2: %v", err)
@@ -2942,7 +2929,7 @@ func TestReserveProbeStartRejectsAndReleasesQueuedPermitAfterReloadRemovesTarget
 	p3Ch := make(chan reserveRes, 1)
 	go func() {
 		r, e := ReserveProbeStart(context.Background(), ProbeReserveRequest{
-			Session: sessID, NetworkGeneration: netGen, Target: &ProbeReserveTarget{Group: &g0, Member: &m0}, TTLMs: &ttl,
+			Session: sessID, Target: &ProbeReserveTarget{Group: &g0, Member: &m0}, TTLMs: &ttl,
 		})
 		p3Ch <- reserveRes{r, e}
 	}()
@@ -3201,18 +3188,17 @@ func TestPingRunningCoreRouteSwitchWhileQueuedRequeuesAndPacesNewOutbound(t *tes
 
 	sched := ActiveProbeScheduler()
 	sessID := ActiveCoreSessionID()
-	netGen := sched.NetworkGeneration()
 	ttl := int64(5000)
 
 	// Fill MaxPerKeyConcurrency (2) on ob-a so PingRunningCore queues against ob-a.
 	pA1, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
-		Session: sessID, NetworkGeneration: netGen, Target: &ProbeReserveTarget{OutboundTag: "ob-a"}, TTLMs: &ttl,
+		Session: sessID, Target: &ProbeReserveTarget{OutboundTag: "ob-a"}, TTLMs: &ttl,
 	})
 	if err != nil {
 		t.Fatalf("ReserveProbeStart pA1: %v", err)
 	}
 	pA2, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
-		Session: sessID, NetworkGeneration: netGen, Target: &ProbeReserveTarget{OutboundTag: "ob-a"}, TTLMs: &ttl,
+		Session: sessID, Target: &ProbeReserveTarget{OutboundTag: "ob-a"}, TTLMs: &ttl,
 	})
 	if err != nil {
 		t.Fatalf("ReserveProbeStart pA2: %v", err)
@@ -3232,13 +3218,13 @@ func TestPingRunningCoreRouteSwitchWhileQueuedRequeuesAndPacesNewOutbound(t *tes
 		t.Fatalf("Select(ob-b) failed: %v", err)
 	}
 	pB1, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
-		Session: sessID, NetworkGeneration: netGen, Target: &ProbeReserveTarget{OutboundTag: "ob-b"}, TTLMs: &ttl,
+		Session: sessID, Target: &ProbeReserveTarget{OutboundTag: "ob-b"}, TTLMs: &ttl,
 	})
 	if err != nil {
 		t.Fatalf("ReserveProbeStart pB1: %v", err)
 	}
 	pB2, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
-		Session: sessID, NetworkGeneration: netGen, Target: &ProbeReserveTarget{OutboundTag: "ob-b"}, TTLMs: &ttl,
+		Session: sessID, Target: &ProbeReserveTarget{OutboundTag: "ob-b"}, TTLMs: &ttl,
 	})
 	if err != nil {
 		t.Fatalf("ReserveProbeStart pB2: %v", err)
@@ -3541,7 +3527,6 @@ func TestProbeSchedulerVersionedDescriptorsIgnoreStaleConfigAndReserveAtomically
 
 	sched := ActiveProbeScheduler()
 	sessID := ActiveCoreSessionID()
-	netGen := sched.NetworkGeneration()
 
 	// Simulate delayed callers attempting to republish older v1 config (both unversioned and lower version).
 	sched.UpdateConfigDescriptors(string(v1Raw))
@@ -3556,13 +3541,13 @@ func TestProbeSchedulerVersionedDescriptorsIgnoreStaleConfigAndReserveAtomically
 	// ReserveProbeStart on ob-v2 with omitted keys MUST atomically enforce v2-sni.example!
 	ttl := int64(5000)
 	p1, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
-		Session: sessID, NetworkGeneration: netGen, Target: &ProbeReserveTarget{OutboundTag: "ob-v2"}, TTLMs: &ttl,
+		Session: sessID, Target: &ProbeReserveTarget{OutboundTag: "ob-v2"}, TTLMs: &ttl,
 	})
 	if err != nil {
 		t.Fatalf("ReserveProbeStart ob-v2 p1: %v", err)
 	}
 	p2, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
-		Session: sessID, NetworkGeneration: netGen, Target: &ProbeReserveTarget{OutboundTag: "ob-v2"}, TTLMs: &ttl,
+		Session: sessID, Target: &ProbeReserveTarget{OutboundTag: "ob-v2"}, TTLMs: &ttl,
 	})
 	if err != nil {
 		t.Fatalf("ReserveProbeStart ob-v2 p2: %v", err)
@@ -3602,7 +3587,7 @@ func TestProbeSchedulerCancelledQueuedFollowerOnAdmittedCallbackNeverRuns(t *tes
 	// Hold coal-cb.example busy so both coalesced subscribers wait in queue together.
 	ttl := int64(500)
 	if _, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-		Session: "sess-cancel-cb", NetworkGeneration: 0, Target: &ProbeReserveTarget{OutboundTag: "cb-ob"}, TTLMs: &ttl,
+		Session: "sess-cancel-cb", Target: &ProbeReserveTarget{OutboundTag: "cb-ob"}, TTLMs: &ttl,
 	}); err != nil {
 		t.Fatalf("ReserveExternal: %v", err)
 	}

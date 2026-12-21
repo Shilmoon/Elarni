@@ -50,47 +50,44 @@ type vpnReplyBase struct {
 	// The tunnel's path generation (SocketPathChanged calls), sent when it changed and first by each tunnel.
 	PathGeneration *uint64 `json:"pathGeneration,omitempty"`
 	// Policy runtime identity, snapshot updates, and in-session control replies.
-	Session           string                     `json:"session,omitempty"`
-	NetworkGeneration *uint64                    `json:"networkGeneration,omitempty"`
-	Policy            *xray.PolicyGroupsSnapshot `json:"policy,omitempty"`
-	Data              json.RawMessage            `json:"data,omitempty"`
+	Session string                     `json:"session,omitempty"`
+	Policy  *xray.PolicyGroupsSnapshot `json:"policy,omitempty"`
+	Data    json.RawMessage            `json:"data,omitempty"`
 }
 
 // marshalLinux emits the exact pre-refactor linuxReply JSON field order (including helperPid
 // between adapter and metrics, and error before adapter).
 func (b vpnReplyBase) marshalLinux(pid int, service string) ([]byte, error) {
 	return json.Marshal(struct {
-		Ready             bool                       `json:"ready"`
-		Error             string                     `json:"error,omitempty"`
-		Adapter           string                     `json:"adapter,omitempty"`
-		PID               int                        `json:"helperPid,omitempty"`
-		Metrics           *xray.RuntimeMetrics       `json:"metrics,omitempty"`
-		Logs              []xray.LogEntry            `json:"logs,omitempty"`
-		Connections       *xray.ConnectionsResult    `json:"connections,omitempty"`
-		Failover          *xray.FailoverStatus       `json:"failover,omitempty"`
-		Lost              bool                       `json:"lost,omitempty"`
-		PathGeneration    *uint64                    `json:"pathGeneration,omitempty"`
-		Service           string                     `json:"service,omitempty"`
-		Session           string                     `json:"session,omitempty"`
-		NetworkGeneration *uint64                    `json:"networkGeneration,omitempty"`
-		Policy            *xray.PolicyGroupsSnapshot `json:"policy,omitempty"`
-		Data              json.RawMessage            `json:"data,omitempty"`
+		Ready          bool                       `json:"ready"`
+		Error          string                     `json:"error,omitempty"`
+		Adapter        string                     `json:"adapter,omitempty"`
+		PID            int                        `json:"helperPid,omitempty"`
+		Metrics        *xray.RuntimeMetrics       `json:"metrics,omitempty"`
+		Logs           []xray.LogEntry            `json:"logs,omitempty"`
+		Connections    *xray.ConnectionsResult    `json:"connections,omitempty"`
+		Failover       *xray.FailoverStatus       `json:"failover,omitempty"`
+		Lost           bool                       `json:"lost,omitempty"`
+		PathGeneration *uint64                    `json:"pathGeneration,omitempty"`
+		Service        string                     `json:"service,omitempty"`
+		Session        string                     `json:"session,omitempty"`
+		Policy         *xray.PolicyGroupsSnapshot `json:"policy,omitempty"`
+		Data           json.RawMessage            `json:"data,omitempty"`
 	}{
-		Ready:             b.Ready,
-		Error:             b.Error,
-		Adapter:           b.Adapter,
-		PID:               pid,
-		Metrics:           b.Metrics,
-		Logs:              b.Logs,
-		Connections:       b.Connections,
-		Failover:          b.Failover,
-		Lost:              b.Lost,
-		PathGeneration:    b.PathGeneration,
-		Service:           service,
-		Session:           b.Session,
-		NetworkGeneration: b.NetworkGeneration,
-		Policy:            b.Policy,
-		Data:              b.Data,
+		Ready:          b.Ready,
+		Error:          b.Error,
+		Adapter:        b.Adapter,
+		PID:            pid,
+		Metrics:        b.Metrics,
+		Logs:           b.Logs,
+		Connections:    b.Connections,
+		Failover:       b.Failover,
+		Lost:           b.Lost,
+		PathGeneration: b.PathGeneration,
+		Service:        service,
+		Session:        b.Session,
+		Policy:         b.Policy,
+		Data:           b.Data,
 	})
 }
 
@@ -98,35 +95,33 @@ func (b vpnReplyBase) marshalLinux(pid int, service string) ([]byte, error) {
 // lost before failover, and systemDNS trailing).
 func (b vpnReplyBase) marshalWindows(systemDNS *string) ([]byte, error) {
 	return json.Marshal(struct {
-		Ready             bool                       `json:"ready"`
-		Adapter           string                     `json:"adapter,omitempty"`
-		Error             string                     `json:"error,omitempty"`
-		Metrics           *xray.RuntimeMetrics       `json:"metrics,omitempty"`
-		Logs              []xray.LogEntry            `json:"logs,omitempty"`
-		Connections       *xray.ConnectionsResult    `json:"connections,omitempty"`
-		Lost              bool                       `json:"lost,omitempty"`
-		Failover          *xray.FailoverStatus       `json:"failover,omitempty"`
-		PathGeneration    *uint64                    `json:"pathGeneration,omitempty"`
-		SystemDNS         *string                    `json:"systemDNS,omitempty"`
-		Session           string                     `json:"session,omitempty"`
-		NetworkGeneration *uint64                    `json:"networkGeneration,omitempty"`
-		Policy            *xray.PolicyGroupsSnapshot `json:"policy,omitempty"`
-		Data              json.RawMessage            `json:"data,omitempty"`
+		Ready          bool                       `json:"ready"`
+		Adapter        string                     `json:"adapter,omitempty"`
+		Error          string                     `json:"error,omitempty"`
+		Metrics        *xray.RuntimeMetrics       `json:"metrics,omitempty"`
+		Logs           []xray.LogEntry            `json:"logs,omitempty"`
+		Connections    *xray.ConnectionsResult    `json:"connections,omitempty"`
+		Lost           bool                       `json:"lost,omitempty"`
+		Failover       *xray.FailoverStatus       `json:"failover,omitempty"`
+		PathGeneration *uint64                    `json:"pathGeneration,omitempty"`
+		SystemDNS      *string                    `json:"systemDNS,omitempty"`
+		Session        string                     `json:"session,omitempty"`
+		Policy         *xray.PolicyGroupsSnapshot `json:"policy,omitempty"`
+		Data           json.RawMessage            `json:"data,omitempty"`
 	}{
-		Ready:             b.Ready,
-		Adapter:           b.Adapter,
-		Error:             b.Error,
-		Metrics:           b.Metrics,
-		Logs:              b.Logs,
-		Connections:       b.Connections,
-		Lost:              b.Lost,
-		Failover:          b.Failover,
-		PathGeneration:    b.PathGeneration,
-		SystemDNS:         systemDNS,
-		Session:           b.Session,
-		NetworkGeneration: b.NetworkGeneration,
-		Policy:            b.Policy,
-		Data:              b.Data,
+		Ready:          b.Ready,
+		Adapter:        b.Adapter,
+		Error:          b.Error,
+		Metrics:        b.Metrics,
+		Logs:           b.Logs,
+		Connections:    b.Connections,
+		Lost:           b.Lost,
+		Failover:       b.Failover,
+		PathGeneration: b.PathGeneration,
+		SystemDNS:      systemDNS,
+		Session:        b.Session,
+		Policy:         b.Policy,
+		Data:           b.Data,
 	})
 }
 

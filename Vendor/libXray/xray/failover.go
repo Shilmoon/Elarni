@@ -576,7 +576,7 @@ func startFailover(spec FailoverSpec, timings failoverTimings) (err error) {
 	forget := internet.OnSocketPathChange(func() {
 		f.pathMoved()
 		if f.ownsScheduler && f.scheduler != nil {
-			f.scheduler.SyncNetworkGeneration(internet.PathGeneration())
+			f.scheduler.NotifyNetworkChanged()
 		}
 	})
 	// A lookup that fails while the server in use is failing is made again once the traffic moved.

@@ -137,9 +137,8 @@ extension _ProxyProbes on DesktopProxy {
         _state == 'connected' &&
         catalog.settings.xrayTunEnabled)
       throw desktopError('unavailableProbePath');
-    final needsPermit = protocol != 'icmp';
     Future<void> Function()? releasePermit;
-    if (needsPermit) {
+    if (protocol != 'icmp') {
       releasePermit = await _acquireExternalProbePermit(
         catalog,
         id,
@@ -362,12 +361,9 @@ extension _ProxyProbes on DesktopProxy {
       );
     } finally {
       if (reserved != null) _probePorts.remove(reserved);
-      if (releasePermit != null) await releasePermit();
+      await releasePermit?.call();
     }
   }
-
-  static const int _maxDesktopSessionProbes = 8;
-  static const int _maxPerKeyExternalProbes = 2;
 
   static const Set<String> _probeSchedulerNonFailureCodes = {
     'probe_queue_timeout',
@@ -453,12 +449,12 @@ extension _ProxyProbes on DesktopProxy {
     return null;
   }
 
-  // Coordinates external DesktopProxy probe concurrency both locally (max 8
-  // session / max 2 per overlapping host or SNI key) and across processes
-  // through the running core's reserveProbeStart / releaseProbeStart IPC.
-  // Queue waiting time is excluded from the probe's network timeout, and
-  // scheduler errors never count as server failure evidence.
-  Future<Future<void> Function()> _acquireExternalProbePermit(
+  // While connected, a probe outside the running core starts only with the
+  // permit of that core's probe scheduler (reserveProbeStart), which spaces and
+  // limits the starts of the whole session. Queue waiting time is excluded from
+  // the probe's network timeout, and scheduler errors never count as server
+  // failure evidence. Returns the release, or null when no session runs.
+  Future<Future<void> Function()?> _acquireExternalProbePermit(
     DesktopCatalog catalog,
     String nodeId, {
     required bool automatic,
@@ -467,155 +463,52 @@ extension _ProxyProbes on DesktopProxy {
     double? deadline,
     required Duration timeout,
   }) async {
+    final session = _coreSessionId;
+    if (_state != 'connected' || session == null) return null;
     final keys = _normalizedExternalProbeKeys(catalog, nodeId);
-    final queueLimit = Duration(
-      milliseconds: (timeout.inMilliseconds * 2).clamp(500, 30000),
-    );
-    final queueDeadline = DateTime.now().add(queueLimit);
-    bool canAcquireLocal() {
-      if (_externalProbeActive >= _maxDesktopSessionProbes) return false;
-      for (final k in keys) {
-        if ((_externalProbeKeyCounts[k] ?? 0) >= _maxPerKeyExternalProbes) {
-          return false;
-        }
-      }
-      return true;
-    }
-
-    while (!canAcquireLocal()) {
+    final target = _externalProbeTarget(catalog, nodeId, keys);
+    if (target == null) throw desktopError('probe_scheduler_closed');
+    final queue = Stopwatch()..start();
+    final queueMs = (timeout.inMilliseconds * 2).clamp(500, 30000);
+    for (;;) {
       _checkGeneration(generation, manualProbe);
-      if (deadline != null && _now >= deadline) {
-        throw desktopError('deadline');
+      if (deadline != null && _now >= deadline) throw desktopError('deadline');
+      if (_state != 'connected' || _coreSessionId != session) {
+        throw desktopError('probe_scheduler_closed');
       }
-      final left = queueDeadline.difference(DateTime.now());
-      if (left <= Duration.zero) {
-        throw desktopError('probe_queue_timeout');
-      }
-      final waiter = Completer<void>();
-      _externalProbeWaiters.add(waiter);
-      void cancelWait() {
-        if (!waiter.isCompleted) waiter.complete();
-      }
-      if (manualProbe != null) _manualProbeCancels.add(cancelWait);
+      final leftMs = queueMs - queue.elapsedMilliseconds;
+      if (leftMs <= 0) throw desktopError('probe_queue_timeout');
       try {
-        await waiter.future.timeout(
-          left < const Duration(milliseconds: 250)
-              ? left
-              : const Duration(milliseconds: 250),
-        );
-      } on TimeoutException {
-        _externalProbeWaiters.remove(waiter);
-      } finally {
-        if (manualProbe != null) _manualProbeCancels.remove(cancelWait);
-      }
-    }
-    _checkGeneration(generation, manualProbe);
-    _externalProbeActive++;
-    for (final k in keys) {
-      _externalProbeKeyCounts[k] = (_externalProbeKeyCounts[k] ?? 0) + 1;
-    }
-    void releaseLocal() {
-      if (_externalProbeActive > 0) _externalProbeActive--;
-      for (final k in keys) {
-        final next = (_externalProbeKeyCounts[k] ?? 1) - 1;
-        if (next <= 0) {
-          _externalProbeKeyCounts.remove(k);
-        } else {
-          _externalProbeKeyCounts[k] = next;
-        }
-      }
-      final waiters = _externalProbeWaiters.toList();
-      _externalProbeWaiters.clear();
-      for (final w in waiters) {
-        if (!w.isCompleted) w.complete();
-      }
-    }
-
-    String? coreSession;
-    String? permitId;
-    try {
-      final session = _coreSessionId;
-      if (_state == 'connected' && session != null) {
-        final target = _externalProbeTarget(catalog, nodeId, keys);
-        if (target == null) {
-          throw desktopError('probe_scheduler_closed');
-        }
-        final ttlMs = (timeout.inMilliseconds + 10000).clamp(5000, 120000);
-        final priority = automatic ? 'background' : 'normal';
-        final useExtraKeys =
-            target['group'] == null &&
-            target['outboundTag'] != _corePrimaryOutboundTag &&
-            keys.isNotEmpty;
-        var networkRetries = 0;
-        for (;;) {
-          _checkGeneration(generation, manualProbe);
-          if (deadline != null && _now >= deadline) {
-            throw desktopError('deadline');
-          }
-          if (_state != 'connected' || _coreSessionId != session) {
-            throw desktopError('probe_scheduler_closed');
-          }
-          final leftMs = queueDeadline.difference(DateTime.now()).inMilliseconds;
-          if (leftMs <= 0) throw desktopError('probe_queue_timeout');
+        final permit = await _reserveProbeStartLive({
+          'session': session,
+          'target': target,
+          if (target['group'] == null &&
+              target['outboundTag'] != _corePrimaryOutboundTag &&
+              keys.isNotEmpty)
+            'keys': keys,
+          'priority': automatic ? 'background' : 'normal',
+          'ttlMs': (timeout.inMilliseconds + 10000).clamp(5000, 120000),
           // Keep each reserveProbeStart slice short so releaseProbeStart and
           // session control commands never deadlock behind a queued waiter.
-          final sliceMs = min(100, leftMs);
-          try {
-            final res = await _reserveProbeStartLive({
-              'session': session,
-              'networkGeneration': _coreNetworkGeneration,
-              'target': target,
-              if (useExtraKeys) 'keys': keys,
-              'priority': priority,
-              'ttlMs': ttlMs,
-              'maxQueueWaitMs': sliceMs,
-            });
-            final id = res['permitId'];
-            if (id is! String || id.isEmpty) {
-              throw desktopError('probe_scheduler_closed');
-            }
-            coreSession = session;
-            permitId = id;
-            break;
-          } on PlatformException catch (error) {
-            if (error.code == 'probe_queue_timeout' ||
-                error.code == 'probe_rate_limited') {
-              if (DateTime.now().isAfter(queueDeadline)) {
-                rethrow;
-              }
-              await Future<void>.delayed(const Duration(milliseconds: 50));
-              continue;
-            }
-            if (error.code == 'probe_network_changed') {
-              // Refresh against latest network generation once if still connected.
-              if (networkRetries++ == 0 &&
-                  _state == 'connected' &&
-                  _coreSessionId == session) {
-                continue;
-              }
-              rethrow;
-            }
-            rethrow;
-          }
+          'maxQueueWaitMs': min(100, leftMs),
+        });
+        final id = permit['permitId'];
+        if (id is! String || id.isEmpty) {
+          throw desktopError('probe_scheduler_closed');
         }
+        return () => _releaseProbeStartLive(session, id);
+      } on PlatformException catch (error) {
+        // The scheduler is full, or the network changed while this one waited.
+        if (!const {
+          'probe_queue_timeout',
+          'probe_rate_limited',
+          'probe_network_changed',
+        }.contains(error.code)) {
+          rethrow;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 50));
       }
-    } on Object {
-      releaseLocal();
-      rethrow;
     }
-
-    var released = false;
-    return () async {
-      if (released) return;
-      released = true;
-      try {
-        if (coreSession != null && permitId != null) {
-          await _releaseProbeStartLive(coreSession, permitId);
-        }
-      } finally {
-        releaseLocal();
-      }
-    };
   }
 
   Future<int> _directTcpConnect(InternetAddress address, int port, Duration timeout, int generation, int? manualProbe) async {

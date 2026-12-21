@@ -224,16 +224,14 @@ func TestAndroidPolicyLifecycleReloadCheckAndListenerIndependence(t *testing.T) 
 		t.Fatalf("CheckPolicyLatencyGroup(url-test) = %v", err)
 	}
 
-	// Probe reservation uses active session + PathGeneration and releases cleanly.
-	gen := xinternet.PathGeneration()
+	// Probe reservation uses the active session and releases cleanly.
 	ttlMs, waitMs := int64(5000), int64(1000)
 	res, err := xray.ReserveProbeStart(context.Background(), xray.ProbeReserveRequest{
-		Session:           session,
-		NetworkGeneration: gen,
-		Target:            &xray.ProbeReserveTarget{OutboundTag: "elarni-policy-m-0"},
-		Priority:          "normal",
-		TTLMs:             &ttlMs,
-		MaxQueueWaitMs:    &waitMs,
+		Session:        session,
+		Target:         &xray.ProbeReserveTarget{OutboundTag: "elarni-policy-m-0"},
+		Priority:       "normal",
+		TTLMs:          &ttlMs,
+		MaxQueueWaitMs: &waitMs,
 	})
 	if err != nil {
 		t.Fatalf("ReserveProbeStart failed: %v", err)

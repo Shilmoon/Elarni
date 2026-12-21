@@ -158,9 +158,6 @@ func SetPolicyListener(listener PolicyListener) {
 // ActiveCoreSessionID returns the running core's session identifier, or empty when stopped.
 func ActiveCoreSessionID() string { return xray.ActiveCoreSessionID() }
 
-// SocketPathGeneration returns the monotonic physical network path generation counter.
-func SocketPathGeneration() int64 { return int64(xinternet.PathGeneration()) }
-
 // ReloadRouting reloads routing rules and outbounds for a legacy non-policy session.
 // Policy-managed sessions and configs with policy markers fail closed.
 func ReloadRouting(configJSON string) error { return xray.ReloadRouting(configJSON) }

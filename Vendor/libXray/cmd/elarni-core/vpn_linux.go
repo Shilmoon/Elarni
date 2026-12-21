@@ -493,9 +493,6 @@ func startVPN(payload json.RawMessage) (any, error) {
 	if reply.Session != "" {
 		result["session"] = reply.Session
 	}
-	if reply.NetworkGeneration != nil {
-		result["networkGeneration"] = *reply.NetworkGeneration
-	}
 	if reply.Policy != nil {
 		result["policy"] = reply.Policy
 	}
@@ -1125,11 +1122,10 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 						if result.err == nil {
 							reply = linuxReply{
 								vpnReplyBase: vpnReplyBase{
-									Ready:             true,
-									Adapter:           network.Name,
-									Session:           result.reply.Session,
-									NetworkGeneration: result.reply.NetworkGeneration,
-									Policy:            result.reply.Policy,
+									Ready:   true,
+									Adapter: network.Name,
+									Session: result.reply.Session,
+									Policy:  result.reply.Policy,
 								},
 								PID: os.Getpid(),
 							}
@@ -1383,12 +1379,10 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 		_ = linuxWriteFrame(output, linuxReply{vpnReplyBase: vpnReplyBase{Ready: false, Error: policyErrorCode(err)}})
 		return 1
 	}
-	gen := internet.PathGeneration()
 	readyReply := linuxReply{
 		vpnReplyBase: vpnReplyBase{
-			Ready:             true,
-			Session:           xray.ActiveCoreSessionID(),
-			NetworkGeneration: &gen,
+			Ready:   true,
+			Session: xray.ActiveCoreSessionID(),
 		},
 	}
 	if snap, err := xray.ReadPolicyGroups(); err == nil {

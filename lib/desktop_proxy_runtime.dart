@@ -254,7 +254,6 @@ extension _ProxyRuntime on DesktopProxy {
     _policyRepairToken++;
     _policyRepair = null;
     _coreSessionId = null;
-    _coreNetworkGeneration = 0;
     _corePrimaryOutboundTag = null;
     _coreNeutralOutboundTag = null;
     _runningPolicyManifest = null;
@@ -972,16 +971,6 @@ extension _ProxyRuntime on DesktopProxy {
     );
     final session = data['session'];
     _coreSessionId = session is String && session.isNotEmpty ? session : null;
-    if (data['networkGeneration'] case final int netGen) {
-      if (_metricsProcess != null &&
-          (_pathCore != _metricsProcess || _pathGeneration == null)) {
-        _pathCore = _metricsProcess;
-        _pathGeneration = netGen;
-      }
-      _coreNetworkGeneration = _pathGeneration ?? netGen;
-    } else {
-      _coreNetworkGeneration = 0;
-    }
     _corePrimaryOutboundTag = ready.primaryTag;
     _coreNeutralOutboundTag = ready.neutralTag;
     _runningPolicyManifest = ready.policyManifest;
@@ -1782,7 +1771,6 @@ extension _ProxyRuntime on DesktopProxy {
     final known = _pathCore == process ? _pathGeneration : null;
     _pathCore = process;
     _pathGeneration = generation;
-    _coreNetworkGeneration = generation;
     if (known == null || known == generation) return;
     _pathEpoch++;
     _restoreAsked = null;

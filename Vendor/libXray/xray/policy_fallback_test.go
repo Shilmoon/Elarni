@@ -990,7 +990,6 @@ func TestPolicyFallbackNonFailureProbeOutcomesSupplyNoFailureEvidence(t *testing
 
 	// Saturate the single global concurrency slot with an external reservation so the fallback
 	// controller's check hits real ProbeOutcomeQueueTimeout!
-	netGen := sched.NetworkGeneration()
 	g0, m0 := 0, 0
 	ttlMs := int64(30_000)
 	desc, ok := sched.OutboundDescriptor("elarni-policy-a")
@@ -998,8 +997,8 @@ func TestPolicyFallbackNonFailureProbeOutcomesSupplyNoFailureEvidence(t *testing
 		t.Fatal("missing descriptor for elarni-policy-a")
 	}
 	permit, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-		Session: initial.Session, NetworkGeneration: netGen,
-		Target: &ProbeReserveTarget{OutboundTag: desc.Tag}, TTLMs: &ttlMs,
+		Session: initial.Session,
+		Target:  &ProbeReserveTarget{OutboundTag: desc.Tag}, TTLMs: &ttlMs,
 	})
 	if err != nil {
 		t.Fatalf("ReserveExternal failed: %v", err)

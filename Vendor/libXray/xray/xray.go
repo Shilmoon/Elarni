@@ -231,7 +231,7 @@ func runXrayFromJSON(configJSON string, manifestRaw json.RawMessage, hasManifest
 		policy.scheduler = scheduler
 	}
 	pathUnsub := internet.OnSocketPathChange(func() {
-		scheduler.SyncNetworkGeneration(internet.PathGeneration())
+		scheduler.NotifyNetworkChanged()
 		notifyPolicyFallbackNetworkChanged()
 		notifyPolicyLatencyNetworkChanged()
 	})

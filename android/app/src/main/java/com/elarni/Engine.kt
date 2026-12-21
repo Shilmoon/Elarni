@@ -401,7 +401,6 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         fun readConnections(epoch: Long, after: Long): JSONObject
         fun readFailover(): JSONObject
         fun activeCoreSessionId(): String
-        fun socketPathGeneration(): Long
         fun reserveProbeStart(request: JSONObject): JSONObject
         fun releaseProbeStart(request: JSONObject): JSONObject
     }
@@ -422,7 +421,6 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             Native.call("readConnections", obj("epoch" to epoch, "after" to after))
         override fun readFailover(): JSONObject = Native.call("readFailover")
         override fun activeCoreSessionId(): String = Native.activeCoreSessionId()
-        override fun socketPathGeneration(): Long = Native.socketPathGeneration()
         override fun reserveProbeStart(request: JSONObject): JSONObject = Native.reserveProbeStart(request)
         override fun releaseProbeStart(request: JSONObject): JSONObject = Native.releaseProbeStart(request)
     }
@@ -454,7 +452,6 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
 
         val probeCoordinator = ProbePermitCoordinator(
             sessionProvider = { bridge.activeCoreSessionId() },
-            networkGenerationProvider = { bridge.socketPathGeneration() },
             reserveCall = bridge::reserveProbeStart,
             releaseCall = bridge::releaseProbeStart,
         )

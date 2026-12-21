@@ -14,7 +14,6 @@ import (
 	"unsafe"
 
 	"github.com/xtls/libxray/xray"
-	"github.com/xtls/xray-core/transport/internet"
 )
 
 func invokePolicyCallRaw(t *testing.T, raw string) (invokeResponse, json.RawMessage) {
@@ -568,7 +567,7 @@ func TestInvokeReserveAndReleaseProbeStart(t *testing.T) {
 
 	// 1. Stopped core rejects reserveProbeStart and releaseProbeStart with policy_session_changed.
 	if resp, _ := invokePolicyCall(t, "reserveProbeStart", map[string]any{
-		"session": "missing-session", "networkGeneration": 0, "target": map[string]any{"outboundTag": "primary-secret-label"},
+		"session": "missing-session", "target": map[string]any{"outboundTag": "primary-secret-label"},
 	}); resp.Success || !strings.Contains(resp.Err, "policy_session_changed") {
 		t.Fatalf("reserveProbeStart while stopped = %+v, want policy_session_changed", resp)
 	}
@@ -591,7 +590,6 @@ func TestInvokeReserveAndReleaseProbeStart(t *testing.T) {
 	if err := json.Unmarshal(readData, &snap); err != nil {
 		t.Fatal(err)
 	}
-	netGen := internet.PathGeneration()
 
 	// 2. Strict envelope and closed payload rejections (unknown keys, bad apiVersion, missing/uninstalled target,
 	// URLs, ports, bounds, and ZERO echoing of sensitive caller values in validation errors).
@@ -603,24 +601,24 @@ func TestInvokeReserveAndReleaseProbeStart(t *testing.T) {
 	const secretToken = "s3cr3t-probe-token-999"
 	const secretURL = "https://user:" + secretToken + "@secret-host.invalid/probe"
 	badCalls := map[string]string{
-		"reserve omitted apiVersion":  fmt.Sprintf(`{"method":"reserveProbeStart","payload":{"session":%q,"networkGeneration":%d,"target":{"group":0,"member":0}}}`, snap.Session, netGen),
-		"reserve bad apiVersion":      fmt.Sprintf(`{"apiVersion":2,"method":"reserveProbeStart","payload":{"session":%q,"networkGeneration":%d,"target":{"group":0,"member":0}}}`, snap.Session, netGen),
-		"reserve unknown outer key":   fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart",%q:1,"payload":{"session":%q,"networkGeneration":%d,"target":{"group":0,"member":0}}}`, secretURL, snap.Session, netGen),
-		"reserve unknown field":       fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"networkGeneration":%d,"target":{"group":0,"member":0},%q:%q}}`, snap.Session, netGen, secretURL, secretURL),
-		"reserve duplicate field":     fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"session":%q,"networkGeneration":%d,"target":{"group":0,"member":0}}}`, snap.Session, snap.Session, netGen),
-		"reserve folded key":          fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"Session":%q,"networkGeneration":%d,"target":{"group":0,"member":0}}}`, snap.Session, netGen),
-		"reserve missing target":      fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"networkGeneration":%d,"keys":["a.example"]}}`, snap.Session, netGen),
-		"reserve mixed target":        fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"networkGeneration":%d,"target":{"outboundTag":"primary-secret-label","group":0,"member":0}}}`, snap.Session, netGen),
-		"reserve unknown target key":  fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"networkGeneration":%d,"target":{"group":0,"member":0,%q:1}}}`, snap.Session, netGen, secretURL),
-		"reserve uninstalled target":  fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"networkGeneration":%d,"target":{"outboundTag":"nonexistent-outbound"}}}`, snap.Session, netGen),
-		"reserve group out of bounds": fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"networkGeneration":%d,"target":{"group":99,"member":0}}}`, snap.Session, netGen),
-		"reserve too many keys":       fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"networkGeneration":%d,"target":{"group":0,"member":0},"keys":%s}}`, snap.Session, netGen, tooManyRaw),
-		"reserve URL key":             fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"networkGeneration":%d,"target":{"group":0,"member":0},"keys":[%q]}}`, snap.Session, netGen, secretURL),
-		"reserve port key":            fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"networkGeneration":%d,"target":{"group":0,"member":0},"keys":["example.com:443"]}}`, snap.Session, netGen),
-		"reserve secret priority":     fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"networkGeneration":%d,"target":{"group":0,"member":0},"priority":%q}}`, snap.Session, netGen, secretURL),
-		"reserve zero ttl":            fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"networkGeneration":%d,"target":{"group":0,"member":0},"ttlMs":0}}`, snap.Session, netGen),
-		"reserve negative ttl":        fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"networkGeneration":%d,"target":{"group":0,"member":0},"ttlMs":-100}}`, snap.Session, netGen),
-		"reserve huge ttl":            fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"networkGeneration":%d,"target":{"group":0,"member":0},"ttlMs":999999}}`, snap.Session, netGen),
+		"reserve omitted apiVersion":  fmt.Sprintf(`{"method":"reserveProbeStart","payload":{"session":%q,"target":{"group":0,"member":0}}}`, snap.Session),
+		"reserve bad apiVersion":      fmt.Sprintf(`{"apiVersion":2,"method":"reserveProbeStart","payload":{"session":%q,"target":{"group":0,"member":0}}}`, snap.Session),
+		"reserve unknown outer key":   fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart",%q:1,"payload":{"session":%q,"target":{"group":0,"member":0}}}`, secretURL, snap.Session),
+		"reserve unknown field":       fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"target":{"group":0,"member":0},%q:%q}}`, snap.Session, secretURL, secretURL),
+		"reserve duplicate field":     fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"session":%q,"target":{"group":0,"member":0}}}`, snap.Session, snap.Session),
+		"reserve folded key":          fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"Session":%q,"target":{"group":0,"member":0}}}`, snap.Session),
+		"reserve missing target":      fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"keys":["a.example"]}}`, snap.Session),
+		"reserve mixed target":        fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"target":{"outboundTag":"primary-secret-label","group":0,"member":0}}}`, snap.Session),
+		"reserve unknown target key":  fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"target":{"group":0,"member":0,%q:1}}}`, snap.Session, secretURL),
+		"reserve uninstalled target":  fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"target":{"outboundTag":"nonexistent-outbound"}}}`, snap.Session),
+		"reserve group out of bounds": fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"target":{"group":99,"member":0}}}`, snap.Session),
+		"reserve too many keys":       fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"target":{"group":0,"member":0},"keys":%s}}`, snap.Session, tooManyRaw),
+		"reserve URL key":             fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"target":{"group":0,"member":0},"keys":[%q]}}`, snap.Session, secretURL),
+		"reserve port key":            fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"target":{"group":0,"member":0},"keys":["example.com:443"]}}`, snap.Session),
+		"reserve secret priority":     fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"target":{"group":0,"member":0},"priority":%q}}`, snap.Session, secretURL),
+		"reserve zero ttl":            fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"target":{"group":0,"member":0},"ttlMs":0}}`, snap.Session),
+		"reserve negative ttl":        fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"target":{"group":0,"member":0},"ttlMs":-100}}`, snap.Session),
+		"reserve huge ttl":            fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"target":{"group":0,"member":0},"ttlMs":999999}}`, snap.Session),
 		"release omitted apiVersion":  fmt.Sprintf(`{"method":"releaseProbeStart","payload":{"session":%q,"permitId":"abc"}}`, snap.Session),
 		"release unknown field":       fmt.Sprintf(`{"apiVersion":1,"method":"releaseProbeStart","payload":{"session":%q,"permitId":"abc",%q:true}}`, snap.Session, secretURL),
 		"release empty permitId":      fmt.Sprintf(`{"apiVersion":1,"method":"releaseProbeStart","payload":{"session":%q,"permitId":""}}`, snap.Session),
@@ -639,31 +637,25 @@ func TestInvokeReserveAndReleaseProbeStart(t *testing.T) {
 
 	// Unprepared policy member target must be rejected cleanly with policy_member_unavailable.
 	if resp, _ := invokePolicyCall(t, "reserveProbeStart", map[string]any{
-		"session": snap.Session, "networkGeneration": netGen, "target": map[string]any{"group": 0, "member": 2},
+		"session": snap.Session, "target": map[string]any{"group": 0, "member": 2},
 	}); resp.Success || !strings.Contains(resp.Err, "policy_member_unavailable") {
 		t.Fatalf("unprepared target = %+v, want policy_member_unavailable", resp)
 	}
 
-	// 3. Session mismatch & stale networkGeneration rejections.
+	// 3. Session mismatch rejection.
 	if resp, _ := invokePolicyCall(t, "reserveProbeStart", map[string]any{
-		"session": "wrong-session", "networkGeneration": netGen, "target": map[string]any{"group": 0, "member": 0},
+		"session": "wrong-session", "target": map[string]any{"group": 0, "member": 0},
 	}); resp.Success || !strings.Contains(resp.Err, "policy_session_changed") {
 		t.Fatalf("wrong session = %+v, want policy_session_changed", resp)
-	}
-	if resp, _ := invokePolicyCall(t, "reserveProbeStart", map[string]any{
-		"session": snap.Session, "networkGeneration": netGen + 7, "target": map[string]any{"group": 0, "member": 0},
-	}); resp.Success || !strings.Contains(resp.Err, "probe_network_changed") {
-		t.Fatalf("stale netGen = %+v, want probe_network_changed", resp)
 	}
 
 	// 4. Valid reserveProbeStart bound to installed target caps oversized TTL (90s -> 30s),
 	// enforces the target's real host/IP keys even when caller omits keys, and never echoes secrets.
 	resResp, resData := invokePolicyCall(t, "reserveProbeStart", map[string]any{
-		"session":           snap.Session,
-		"networkGeneration": netGen,
-		"target":            map[string]any{"group": 0, "member": 0},
-		"priority":          "outage",
-		"ttlMs":             90_000,
+		"session":  snap.Session,
+		"target":   map[string]any{"group": 0, "member": 0},
+		"priority": "outage",
+		"ttlMs":    90_000,
 	})
 	if !resResp.Success {
 		t.Fatalf("reserveProbeStart failed: %+v", resResp)
@@ -677,7 +669,7 @@ func TestInvokeReserveAndReleaseProbeStart(t *testing.T) {
 	if err := json.Unmarshal(resData, &permit); err != nil {
 		t.Fatal(err)
 	}
-	if permit.PermitID == "" || permit.Session != snap.Session || permit.NetworkGeneration != netGen ||
+	if permit.PermitID == "" || permit.Session != snap.Session ||
 		permit.TTLMs != xray.MaxExternalReservationTTL.Milliseconds() {
 		t.Fatalf("unexpected permit response: %+v", permit)
 	}
@@ -686,22 +678,20 @@ func TestInvokeReserveAndReleaseProbeStart(t *testing.T) {
 	// caller omitted keys: zero-wait reserve MUST fail immediately with probe_queue_timeout,
 	// and queued reserve MUST wait >= 500ms!
 	if immResp, _ := invokePolicyCall(t, "reserveProbeStart", map[string]any{
-		"session":           snap.Session,
-		"networkGeneration": netGen,
-		"target":            map[string]any{"group": 0, "member": 1},
-		"maxQueueWaitMs":    0,
+		"session":        snap.Session,
+		"target":         map[string]any{"group": 0, "member": 1},
+		"maxQueueWaitMs": 0,
 	}); immResp.Success || !strings.Contains(immResp.Err, "probe_queue_timeout") {
 		t.Fatalf("overlapping target zero-wait reserve (omitted keys) = %+v, want probe_queue_timeout", immResp)
 	}
 
 	waitStart := time.Now()
 	waitResp, waitData := invokePolicyCall(t, "reserveProbeStart", map[string]any{
-		"session":           snap.Session,
-		"networkGeneration": netGen,
-		"target":            map[string]any{"outboundTag": "primary-secret-label"},
-		"keys":              []string{"extra-key.example"},
-		"maxQueueWaitMs":    2000,
-		"ttlMs":             5000,
+		"session":        snap.Session,
+		"target":         map[string]any{"outboundTag": "primary-secret-label"},
+		"keys":           []string{"extra-key.example"},
+		"maxQueueWaitMs": 2000,
+		"ttlMs":          5000,
 	})
 	elapsed := time.Since(waitStart)
 	if !waitResp.Success {
@@ -731,7 +721,7 @@ func TestInvokeReserveAndReleaseProbeStart(t *testing.T) {
 		t.Fatalf("duplicate releaseProbeStart = (%+v, %s), want released=false", rel2Resp, rel2Data)
 	}
 
-	// 7. socketPathChanged invalidates active permits and advances network generation.
+	// 7. socketPathChanged invalidates active permits; the next reservation is for the new path.
 	if spResp, _ := invokePolicyCall(t, "socketPathChanged", map[string]any{}); !spResp.Success {
 		t.Fatalf("socketPathChanged failed: %+v", spResp)
 	}
@@ -742,10 +732,10 @@ func TestInvokeReserveAndReleaseProbeStart(t *testing.T) {
 	if !relAfterNetResp.Success || json.Unmarshal(relAfterNetData, &relAfterNet) != nil || relAfterNet.Released {
 		t.Fatalf("releaseProbeStart after socketPathChanged = (%+v, %s), want released=false", relAfterNetResp, relAfterNetData)
 	}
-	if staleResp, _ := invokePolicyCall(t, "reserveProbeStart", map[string]any{
-		"session": snap.Session, "networkGeneration": netGen, "target": map[string]any{"group": 0, "member": 0},
-	}); staleResp.Success || !strings.Contains(staleResp.Err, "probe_network_changed") {
-		t.Fatalf("reserveProbeStart with old generation after socketPathChanged = %+v, want probe_network_changed", staleResp)
+	if next, _ := invokePolicyCall(t, "reserveProbeStart", map[string]any{
+		"session": snap.Session, "target": map[string]any{"group": 0, "member": 0}, "maxQueueWaitMs": 2000,
+	}); !next.Success {
+		t.Fatalf("reserveProbeStart after socketPathChanged failed: %+v", next)
 	}
 }
 

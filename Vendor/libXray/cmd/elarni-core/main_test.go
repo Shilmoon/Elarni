@@ -1402,7 +1402,6 @@ func TestLongLivedProxyPolicyIPCAndReload(t *testing.T) {
 	}
 	startData := startRes["data"].(map[string]any)
 	sessionID := startData["session"].(string)
-	netGen := uint64(startData["networkGeneration"].(float64))
 	if sessionID == "" {
 		t.Fatal("missing session ID in runXrayFromJson reply")
 	}
@@ -1473,7 +1472,7 @@ func TestLongLivedProxyPolicyIPCAndReload(t *testing.T) {
 	// Shared SNI pacing via reserveProbeStart / releaseProbeStart (max 2 per overlapping key).
 	reserve := func(member int, waitMs int) map[string]any {
 		return call("reserveProbeStart", map[string]any{
-			"session": sessionID, "networkGeneration": netGen,
+			"session":  sessionID,
 			"target":   map[string]any{"group": 0, "member": member},
 			"priority": "normal", "ttlMs": 10000, "maxQueueWaitMs": waitMs,
 		})
@@ -1489,15 +1488,15 @@ func TestLongLivedProxyPolicyIPCAndReload(t *testing.T) {
 	}
 	// Forged outbound tag or probe URL in keys must fail closed.
 	if forged := call("reserveProbeStart", map[string]any{
-		"session": sessionID, "networkGeneration": netGen,
-		"target": map[string]any{"outboundTag": "forged-nonexistent"},
+		"session": sessionID,
+		"target":  map[string]any{"outboundTag": "forged-nonexistent"},
 	}); forged["success"] != false || forged["error"] != "policy_invalid" {
 		t.Fatalf("forged target tag = %v, want policy_invalid", forged)
 	}
 	if badURL := call("reserveProbeStart", map[string]any{
-		"session": sessionID, "networkGeneration": netGen,
-		"target": map[string]any{"outboundTag": "elarni-policy-block"},
-		"keys":   []string{"https://evil.example/probe"},
+		"session": sessionID,
+		"target":  map[string]any{"outboundTag": "elarni-policy-block"},
+		"keys":    []string{"https://evil.example/probe"},
 	}); badURL["success"] != false || badURL["error"] != "policy_invalid" {
 		t.Fatalf("probe URL key = %v, want policy_invalid", badURL)
 	}

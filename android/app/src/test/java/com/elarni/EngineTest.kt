@@ -204,7 +204,6 @@ class EngineTest {
         var sessionId = ""
         var revision = 0L
         var policySequence = 0L
-        var pathGen = 1L
         var activeMemberByGroup = mutableMapOf<Int, Int>()
         var groupGenerations = mutableMapOf<Int, Long>()
         var failoverActive = "proxy"
@@ -301,7 +300,6 @@ class EngineTest {
         override fun readConnections(epoch: Long, after: Long): JSONObject = connectionsResponse.copy()
         override fun readFailover(): JSONObject = obj("running" to running, "status" to obj("active" to failoverActive, "exhausted" to false))
         override fun activeCoreSessionId(): String = if (running) sessionId else ""
-        override fun socketPathGeneration(): Long = pathGen
 
         override fun reserveProbeStart(request: JSONObject): JSONObject {
             reservedPermits.add(request.copy())
@@ -309,7 +307,6 @@ class EngineTest {
             return obj(
                 "permitId" to "permit-$permitSeq",
                 "session" to request.string("session"),
-                "networkGeneration" to request.optLong("networkGeneration"),
                 "expiresAtMs" to 60_000L,
                 "ttlMs" to request.optLong("ttlMs", 10_000L),
             )

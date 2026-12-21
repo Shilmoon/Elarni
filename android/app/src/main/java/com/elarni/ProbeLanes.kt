@@ -27,7 +27,6 @@ internal fun isProbeNonFailure(code: String): Boolean = code in PROBE_NON_FAILUR
 internal data class ProbePermit(
     val permitId: String,
     val session: String,
-    val networkGeneration: Long,
     val expiresAtMs: Long,
     val ttlMs: Long,
 )
@@ -39,7 +38,6 @@ internal data class ProbePermit(
  */
 internal class ProbePermitCoordinator(
     private val sessionProvider: () -> String = { runCatching { Native.activeCoreSessionId() }.getOrDefault("") },
-    private val networkGenerationProvider: () -> Long = { runCatching { Native.socketPathGeneration() }.getOrDefault(0L) },
     private val reserveCall: (JSONObject) -> JSONObject = Native::reserveProbeStart,
     private val releaseCall: (JSONObject) -> JSONObject = Native::releaseProbeStart,
 ) {
@@ -62,7 +60,6 @@ internal class ProbePermitCoordinator(
         }
         val req = obj(
             "session" to session,
-            "networkGeneration" to networkGenerationProvider().coerceAtLeast(0L),
             "target" to target,
             "priority" to priority,
             "ttlMs" to ttlMs.coerceIn(1_000L, 60_000L),
@@ -75,7 +72,6 @@ internal class ProbePermitCoordinator(
         val permit = ProbePermit(
             permitId = reply.getString("permitId"),
             session = reply.string("session", session),
-            networkGeneration = reply.optLong("networkGeneration", 0L),
             expiresAtMs = reply.optLong("expiresAtMs", 0L),
             ttlMs = reply.optLong("ttlMs", ttlMs),
         )

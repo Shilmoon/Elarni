@@ -398,24 +398,22 @@ type ProbeReserveTarget struct {
 
 // ProbeReserveRequest is the closed JSON contract for reserveProbeStart.
 type ProbeReserveRequest struct {
-	Session           string              `json:"session"`
-	NetworkGeneration uint64              `json:"networkGeneration"`
-	Target            *ProbeReserveTarget `json:"target"`
-	Keys              []string            `json:"keys,omitempty"`
-	Priority          string              `json:"priority,omitempty"`
-	TTLMs             *int64              `json:"ttlMs,omitempty"`
-	MaxQueueWaitMs    *int64              `json:"maxQueueWaitMs,omitempty"`
+	Session        string              `json:"session"`
+	Target         *ProbeReserveTarget `json:"target"`
+	Keys           []string            `json:"keys,omitempty"`
+	Priority       string              `json:"priority,omitempty"`
+	TTLMs          *int64              `json:"ttlMs,omitempty"`
+	MaxQueueWaitMs *int64              `json:"maxQueueWaitMs,omitempty"`
 }
 
 // ProbeReserveResponse is the secret-free response returned by reserveProbeStart.
 type ProbeReserveResponse struct {
-	PermitID          string `json:"permitId"`
-	Session           string `json:"session"`
-	NetworkGeneration uint64 `json:"networkGeneration"`
-	AdmittedAtMs      int64  `json:"admittedAtMs"`
-	ExpiresAtMs       int64  `json:"expiresAtMs"`
-	TTLMs             int64  `json:"ttlMs"`
-	QueueWaitMs       int64  `json:"queueWaitMs"`
+	PermitID     string `json:"permitId"`
+	Session      string `json:"session"`
+	AdmittedAtMs int64  `json:"admittedAtMs"`
+	ExpiresAtMs  int64  `json:"expiresAtMs"`
+	TTLMs        int64  `json:"ttlMs"`
+	QueueWaitMs  int64  `json:"queueWaitMs"`
 }
 
 // ProbeReleaseRequest is the closed JSON contract for releaseProbeStart.
@@ -806,24 +804,6 @@ func (s *ProbeScheduler) NotifyNetworkChanged() uint64 {
 		return gen
 	}
 	gen, oldCancel := s.advanceNetworkGenerationLocked(s.netGen + 1)
-	s.mu.Unlock()
-	if oldCancel != nil {
-		oldCancel(ErrProbeNetworkChanged)
-	}
-	return gen
-}
-
-// SyncNetworkGeneration advances the network generation to at least targetGen (always advancing
-// monotonically by at least 1 when notified of a socket path change).
-func (s *ProbeScheduler) SyncNetworkGeneration(targetGen uint64) uint64 {
-	s.mu.Lock()
-	if s.closed {
-		gen := s.netGen
-		s.mu.Unlock()
-		return gen
-	}
-	next := max(targetGen, s.netGen+1)
-	gen, oldCancel := s.advanceNetworkGenerationLocked(next)
 	s.mu.Unlock()
 	if oldCancel != nil {
 		oldCancel(ErrProbeNetworkChanged)
@@ -1595,10 +1575,6 @@ func (s *ProbeScheduler) reserveExternalResolved(
 	}
 	now := s.clock.Now()
 	s.processLocked(now)
-	if req.NetworkGeneration != s.netGen {
-		s.mu.Unlock()
-		return ProbeReserveResponse{}, fmt.Errorf("%w: network generation mismatch", ErrProbeNetworkChanged)
-	}
 	if s.totalQueued+s.activeSubscribers >= s.opts.MaxQueueDepth || len(s.permits) >= maxExternalActivePermits {
 		s.mu.Unlock()
 		return ProbeReserveResponse{}, ErrProbeRateLimited
@@ -1633,13 +1609,12 @@ func (s *ProbeScheduler) reserveExternalResolved(
 		return ProbeReserveResponse{}, admRes.err
 	}
 	return ProbeReserveResponse{
-		PermitID:          admRes.permitID,
-		Session:           s.opts.SessionID,
-		NetworkGeneration: admRes.netGen,
-		AdmittedAtMs:      admRes.admittedAt.UnixMilli(),
-		ExpiresAtMs:       admRes.expiresAt.UnixMilli(),
-		TTLMs:             admRes.ttl.Milliseconds(),
-		QueueWaitMs:       admRes.queueWait.Milliseconds(),
+		PermitID:     admRes.permitID,
+		Session:      s.opts.SessionID,
+		AdmittedAtMs: admRes.admittedAt.UnixMilli(),
+		ExpiresAtMs:  admRes.expiresAt.UnixMilli(),
+		TTLMs:        admRes.ttl.Milliseconds(),
+		QueueWaitMs:  admRes.queueWait.Milliseconds(),
 	}, nil
 }
 
@@ -2640,16 +2615,13 @@ func DecodeProbeReserveRequest(raw json.RawMessage) (ProbeReserveRequest, error)
 		return ProbeReserveRequest{}, fmt.Errorf("%w: reserveProbeStart payload must be a JSON object", ErrPolicyInvalid)
 	}
 	if err := checkClosedKeysSecretFree(root,
-		[]string{"session", "networkGeneration", "target"},
+		[]string{"session", "target"},
 		[]string{"keys", "priority", "ttlMs", "maxQueueWaitMs"},
 		"reserveProbeStart"); err != nil {
 		return ProbeReserveRequest{}, err
 	}
 	var req ProbeReserveRequest
 	if req.Session, err = strictValidTag(root["session"], "session"); err != nil {
-		return ProbeReserveRequest{}, err
-	}
-	if req.NetworkGeneration, err = strictUint64(root["networkGeneration"], "networkGeneration"); err != nil {
 		return ProbeReserveRequest{}, err
 	}
 	targetObj, ok := root["target"].(map[string]any)

@@ -308,7 +308,6 @@ final class DesktopProxy {
   bool _runningSnapshotDiverged = false;
   int? _runningPolicyRevision;
   String? _coreSessionId;
-  int _coreNetworkGeneration = 0;
   String? _coreNeutralOutboundTag;
   String? _corePrimaryOutboundTag;
   CatalogMap? _policyGroupsSnapshot;
@@ -326,9 +325,6 @@ final class DesktopProxy {
   final List<String> _timedOutControlIds = [];
   final List<_ControlEntry> _controlQueue = [];
   bool _controlBusy = false;
-  int _externalProbeActive = 0;
-  final Map<String, int> _externalProbeKeyCounts = {};
-  final List<Completer<void>> _externalProbeWaiters = [];
 
   PolicyCapabilities _intersectedPolicyCapabilities() {
     final queried = _policyCapabilities;

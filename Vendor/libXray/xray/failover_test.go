@@ -2279,7 +2279,7 @@ func TestFailoverQueueTimeoutNeverMarksServerFailed(t *testing.T) {
 	sched.RegisterTargetDescriptor(OutboundProbeDescriptor{Tag: "b", Keys: []string{"busy-b.example"}})
 	ttl := int64(5000)
 	if _, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-		Session: "sess-qt", NetworkGeneration: 0, Target: &ProbeReserveTarget{OutboundTag: "b"}, TTLMs: &ttl,
+		Session: "sess-qt", Target: &ProbeReserveTarget{OutboundTag: "b"}, TTLMs: &ttl,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -2401,7 +2401,7 @@ func TestFailoverQueueWaitExceedingProbeTimeoutPreservesFullNetworkTimeout(t *te
 	sched.RegisterTargetDescriptor(OutboundProbeDescriptor{Tag: "b", Keys: []string{"slow-last.example"}})
 	ttl := int64(3500)
 	if _, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-		Session: "sess-slow-last", NetworkGeneration: 0, Target: &ProbeReserveTarget{OutboundTag: "b"}, TTLMs: &ttl,
+		Session: "sess-slow-last", Target: &ProbeReserveTarget{OutboundTag: "b"}, TTLMs: &ttl,
 	}); err != nil {
 		t.Fatal(err)
 	}

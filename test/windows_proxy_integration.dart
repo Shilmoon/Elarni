@@ -11311,10 +11311,12 @@ if request['method'] == 'prepareRoutingAssets':
 child = subprocess.Popen([${jsonEncode(corePath)}], stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
 child.stdin.write(line.encode())
 child.stdin.flush()
-def forward_eof():
-    sys.stdin.read()
+def forward():
+    for line in sys.stdin:
+        child.stdin.write(line.encode())
+        child.stdin.flush()
     child.stdin.close()
-threading.Thread(target=forward_eof, daemon=True).start()
+threading.Thread(target=forward, daemon=True).start()
 sys.exit(child.wait())
 ''');
       await prepare();

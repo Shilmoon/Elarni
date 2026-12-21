@@ -153,8 +153,6 @@ object Native {
 
     fun activeCoreSessionId(): String = LibXray.activeCoreSessionID()
 
-    fun socketPathGeneration(): Long = LibXray.socketPathGeneration()
-
     fun policyCapabilities(): JSONObject = call("policyCapabilities")
 
     fun readPolicyGroups(): JSONObject = call("readPolicyGroups")

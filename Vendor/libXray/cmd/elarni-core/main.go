@@ -209,10 +209,7 @@ func dispatch(raw string) (result response) {
 		watchLocalProxyPath()
 	}
 	if result.run {
-		data := map[string]any{
-			"session":           xray.ActiveCoreSessionID(),
-			"networkGeneration": internet.PathGeneration(),
-		}
+		data := map[string]any{"session": xray.ActiveCoreSessionID()}
 		if snap, err := xray.ReadPolicyGroups(); err == nil {
 			data["policy"] = snap
 		}

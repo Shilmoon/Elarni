@@ -274,9 +274,6 @@ func startVPN(payload json.RawMessage) (any, error) {
 	if reply.Session != "" {
 		result["session"] = reply.Session
 	}
-	if reply.NetworkGeneration != nil {
-		result["networkGeneration"] = *reply.NetworkGeneration
-	}
 	if reply.Policy != nil {
 		result["policy"] = reply.Policy
 	}
@@ -1371,13 +1368,11 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 		writeFrame(pipe, map[string]any{"ready": false, "error": policyErrorCode(err)})
 		return 1, false, false
 	}
-	gen := internet.PathGeneration()
 	readyReply := vpnReply{
 		vpnReplyBase: vpnReplyBase{
-			Ready:             true,
-			Adapter:           iface.Alias(),
-			Session:           xray.ActiveCoreSessionID(),
-			NetworkGeneration: &gen,
+			Ready:   true,
+			Adapter: iface.Alias(),
+			Session: xray.ActiveCoreSessionID(),
 		},
 	}
 	if snap, err := xray.ReadPolicyGroups(); err == nil {
