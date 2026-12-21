@@ -6714,8 +6714,10 @@ pub(crate) fn evaluate_prepare_config_with_reserve(
             }
         }
         for section in ["observatory", "burstObservatory"] {
-            if let Some(selectors) = config[section]
-                .get_mut("subjectSelector")
+            // `config[section]` would add an absent section as null.
+            if let Some(selectors) = config
+                .get_mut(section)
+                .and_then(|section| section.get_mut("subjectSelector"))
                 .and_then(Value::as_array_mut)
             {
                 selectors.retain(|selector| {

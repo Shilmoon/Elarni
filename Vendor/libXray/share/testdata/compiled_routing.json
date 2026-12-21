@@ -6681,7 +6681,6 @@
   },
   "reserve-missing-anchor": {
     "config": {
-      "burstObservatory": null,
       "dns": {
         "disableFallbackIfMatch": false,
         "hosts": {},
@@ -6738,7 +6737,6 @@
         "error": "none",
         "loglevel": "none"
       },
-      "observatory": null,
       "outbounds": [
         {
           "protocol": "blackhole",

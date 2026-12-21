@@ -21,6 +21,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- iPhone, iPad and the macOS extension: after a network change, a backup server whose name resolves again rejoins the running tunnel; the tunnel no longer restarts for it.
 - Resolved cross-platform merge defects between `wave-2026-12-16` (provider reserve groups, `routingDraft`, privileged VPN IPC, `geodataRequirements`, `catalogBackup`) and Per-Rule Policy Routing across Rust, Go (`Xray-core` / `libXray` / `elarni-core`), Apple (`macOS` + `iOS`), Android, and Flutter/Desktop (`Windows` + `Linux` + `macOS` UI), including `TunnelPlanEnvelope` `failover.reserve` allowlisting, Windows/Linux `elarni-core` `vpnReplyBase` compilation, in-place reserve restoration with active policy manifests, atomic `ReloadPublishingWithPolicy` / `tagIncarnations`, F3 retry exclusions and reserve-missing isolation, `allowRecoveryFallback` parity, `RoutingEditor` v2 undo reconciliation, Android v1 backup `unconfirmed` filtering and `retryingGroup` state preservation, and Home banner Routing navigation.
 
 ## 0.7.1 - 2026-12-16

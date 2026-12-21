@@ -4923,6 +4923,10 @@ fn a_backup_without_an_address_is_closed_and_the_failover_stands() {
         config["routing"]["balancers"]
     );
     assert_eq!(fallback_rules(&prepared), fallback_rules(&config));
+    // The hosts compare the rest of the config to give the backup back without a restart.
+    let sections =
+        |config: &Value| -> Vec<String> { config.as_object().unwrap().keys().cloned().collect() };
+    assert_eq!(sections(&prepared), sections(&config));
     assert!(
         prepare(
             &[
