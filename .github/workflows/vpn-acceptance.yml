@@ -88,13 +88,19 @@ jobs:
           done
       - name: Approval through polkit and the VPN service
         if: ${{ !cancelled() }}
-        run: sudo python3 scripts/check-linux-elevation --core "$BUNDLE/elarni-core" --user "$USER"
+        # The runner image lets everyone write to /opt; Elarni starts its root helper only from a folder root alone can change.
+        run: |
+          sudo chmod go-w /opt
+          sudo python3 scripts/check-linux-elevation --core "$BUNDLE/elarni-core" --user "$USER"
       - name: Headless daemon
         if: ${{ !cancelled() }}
         run: sudo python3 scripts/check-headless --bundle "$BUNDLE"
       - name: Catalog key in the Secret Service
         if: ${{ !cancelled() }}
         run: python3 scripts/check-linux-storage --core "$BUNDLE/elarni-core"
+      - name: Let the upload read what the root checks wrote
+        if: always()
+        run: sudo chown -R "$USER" .build/check-results
       - name: Retain synthetic check results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

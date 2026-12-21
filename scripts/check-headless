@@ -219,10 +219,11 @@ def check(bundle):
             while True:
                 failure = command('probe', 'Primary fixture',
                                   f'http://127.0.0.1:{target.server_port}/check', success=False)
-                if failure.get('error') != 'busy' or time.monotonic() > deadline: break
+                # 'cancelled': the core moved to the backup while the probe ran through it.
+                if failure.get('error') not in ('busy', 'cancelled') or time.monotonic() > deadline: break
+                print('probe of the dead server: ' + failure['error'], flush=True)
                 time.sleep(.5)
-            assert failure.get('error') != 'busy', f'probe stayed busy: {failure}'
-            assert failure['diagnostics']['stage'] == 'target_request', failure
+            assert failure.get('diagnostics', {}).get('stage') == 'target_request', failure
             assert set(failure['diagnostics']) <= {'stage', 'code', 'httpStatus', 'cleanupState'}
             passed.append('failed-probe-has-safe-diagnostics')
             # Requests that fail are what tells the core: it probes the server they failed on and
@@ -441,7 +442,7 @@ def check(bundle):
             # server. The two profiles here say the opposite about every address, and the three
             # servers share one name, which each one's own DNS section pins to its own address.
             command('disconnect'); vpn['wait_clean']()
-            third, fourth = '198.18.77.3', '198.18.77.4'
+            third, fourth = '203.0.113.3', '203.0.113.4'
             second_client, second_peer = '10.212.78.1', '10.212.78.2'
             vpn['run']('ip', 'addr', 'add', second_client + '/30', 'dev', 'rvclient')
             vpn['run'](*beside, 'ip', 'addr', 'add', second_peer + '/30', 'dev', 'rvserver')
@@ -491,9 +492,9 @@ def check(bundle):
                 command('call', 'assignRoutingProfile', '-', data=json.dumps({'subscriptionId': source, 'profileId': route}))
             # Under the first profile the IPv4 target goes through the server; under the second the
             # IPv6 one does, and each sends direct or blocks what the other blocks or sends direct.
-            assign(local, profile('Rules first', '198.18.77.10',
+            assign(local, profile('Rules first', '203.0.113.10',
                                   [vpn['TARGET6'] + '/128', fourth + '/32'], [third + '/32']))
-            assign(warning['subscriptionId'], profile('Rules second', '198.18.77.11',
+            assign(warning['subscriptionId'], profile('Rules second', '203.0.113.11',
                                                       [vpn['TARGET4'] + '/32', third + '/32'], [fourth + '/32']))
             routes = [vpn['TARGET4'] + '/32', vpn['TARGET6'] + '/128']
             command('settings', '-', data=json.dumps({'includedRoutes': [*routes, third + '/32', fourth + '/32']}))
@@ -546,7 +547,7 @@ def check(bundle):
             assert [ask(vpn['TARGET4'], 'first-4'), ask(vpn['TARGET6'], 'first-6'), ask(third, 'first-third'),
                     ask(fourth, 'first-fourth')] == ['proxy', 'direct', None, 'direct'], command('status')
             vpn['check_udp'](vpn['TARGET4'], 'proxy'); vpn['check_udp'](vpn['TARGET6'], 'direct')
-            assert resolve('rules.elarni.test') == '198.18.77.10'
+            assert resolve('rules.elarni.test') == '203.0.113.10'
             assert resolve('seen-first.example.com') == vpn['TARGET4']
             started, worker = running['runtime']['connectedSince'], worker_pid()
             assert started and worker is not None
@@ -579,7 +580,7 @@ def check(bundle):
             assert [ask(vpn['TARGET4'], 'second-4'), ask(vpn['TARGET6'], 'second-6'), ask(third, 'second-third'),
                     ask(fourth, 'second-fourth')] == ['direct', 'proxy', 'direct', None], latest
             vpn['check_udp'](vpn['TARGET4'], 'direct'); vpn['check_udp'](vpn['TARGET6'], 'proxy')
-            assert resolve('rules.elarni.test') == '198.18.77.11'
+            assert resolve('rules.elarni.test') == '203.0.113.11'
             assert resolve('seen-second.example.com') == vpn['TARGET4']
             # What each profile blocks reached nobody, and the resolver both profiles name was asked
             # through the server in use: the first one's, then the backup's.

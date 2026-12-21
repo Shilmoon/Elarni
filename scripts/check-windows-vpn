@@ -424,8 +424,9 @@ try:
             # The router a reload hands its rules to exists only when the configuration has a routing section.
             current['routing'] = {'rules': []}
         if mode == 'route-enforcement':
-            options['routePolicy'] = {'includedRoutes': ['198.18.0.0/16', '2001:db8::/32', physical_address + '/32'],
-                'excludedRoutes': ['198.18.0.99/32'], 'includeAllNetworks': False, 'enforceRoutes': True, 'hideVPNIcon': False}
+            # The excluded address is outside FakeDNS's 198.18.0.0/15, which the tunnel takes whatever its routes say.
+            options['routePolicy'] = {'includedRoutes': ['198.18.0.0/16', '203.0.113.0/24', '2001:db8::/32', physical_address + '/32'],
+                'excludedRoutes': ['203.0.113.99/32'], 'includeAllNetworks': False, 'enforceRoutes': True, 'hideVPNIcon': False}
             with physical_connection():
                 pass
         if mode == 'block-broker-death':
@@ -488,8 +489,9 @@ try:
         assert_next_hops(adapter)
         if mode == 'route-enforcement':
             prefixes = [ipaddress.ip_network(value) for value in routes]
-            assert any(ipaddress.ip_address('198.18.0.1') in p for p in prefixes)
-            assert not any(ipaddress.ip_address('198.18.0.99') in p for p in prefixes), 'Excluded route was captured'
+            for address in ('198.18.0.1', '203.0.113.98'):
+                assert any(ipaddress.ip_address(address) in p for p in prefixes), 'Missing capture route for ' + address
+            assert not any(ipaddress.ip_address('203.0.113.99') in p for p in prefixes), 'Excluded route was captured'
             try:
                 with physical_connection():
                     raise AssertionError('Physical bypass of enforced route was allowed')
