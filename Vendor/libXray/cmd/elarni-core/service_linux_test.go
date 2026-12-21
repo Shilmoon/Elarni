@@ -203,12 +203,12 @@ func listenLinuxService(t *testing.T, answer serviceAnswer) (string, *atomic.Int
 	connections := make(chan net.Conn, 4)
 	t.Cleanup(func() {
 		listener.Close()
-		close(connections)
 		for connection := range connections {
 			connection.Close()
 		}
 	})
 	go func() {
+		defer close(connections)
 		for {
 			connection, err := listener.Accept()
 			if err != nil {
