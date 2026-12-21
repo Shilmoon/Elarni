@@ -917,8 +917,8 @@ final class DesktopProxy {
   // has neither; `error` is a per-app server that is gone, which fails the
   // connect, not every catalog change. [checking]: the inputs that tell
   // whether the compiler refuses a server (N-7): hidden servers too, and
-  // where a per-app server is gone, the context without per-app routing,
-  // which still refuses a server's own config.
+  // where a per-app server is gone or the policy cannot be resolved, the
+  // context without it, which still refuses a server's own config.
   static Iterable<
     ({
       CatalogMap node,
@@ -962,7 +962,6 @@ final class DesktopProxy {
                     routing,
                     settings,
                     nodeIpPreference: preference,
-                    checking: checking,
                   );
                   final chained = DesktopCatalog.chainedPerAppTargets(
                     catalogList(
@@ -990,7 +989,6 @@ final class DesktopProxy {
                         isPolicy ? null : routing,
                         settings.copyWith(perAppMode: 'off'),
                         nodeIpPreference: preference,
-                        checking: true,
                       ),
                       error: null,
                     );
@@ -1360,7 +1358,6 @@ final class DesktopProxy {
     String? nodeIpPreference,
     String? platform,
     List<CatalogMap> failoverCandidates = const [],
-    bool checking = false,
   }) => _compileContextWithSlots(
     catalog,
     routing,
@@ -1368,7 +1365,6 @@ final class DesktopProxy {
     nodeIpPreference: nodeIpPreference,
     platform: platform,
     failoverCandidates: failoverCandidates,
-    checking: checking,
   ).context;
 
   static ({
@@ -1383,7 +1379,6 @@ final class DesktopProxy {
     String? nodeIpPreference,
     String? platform,
     List<CatalogMap> failoverCandidates = const [],
-    bool checking = false,
   }) {
     final settings = nodeSettings.listeners;
     final plan = settingsPlanRequest(catalog.domain, {
@@ -1393,9 +1388,7 @@ final class DesktopProxy {
       if (nodeIpPreference != null) 'nodeIpPreference': nodeIpPreference,
     });
     CatalogMap? resolvedPolicy;
-    if (!checking &&
-        routing?['enabled'] == true &&
-        routing?['policy'] is Map) {
+    if (routing?['enabled'] == true && routing?['policy'] is Map) {
       final policy = RoutingPolicy.fromMap(catalogMap(routing!['policy']));
       final groups = validatePolicyGroups(
         catalog.policyGroups,

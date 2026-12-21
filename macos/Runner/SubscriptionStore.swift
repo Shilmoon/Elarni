@@ -6259,7 +6259,8 @@ enum SubscriptionError: Error, Equatable {
   case notFound
   case keychainFailure
   case fetchFailed
-  /// The core's download failure class, such as rate_limited, so the app can say whose fault it is.
+  /// The core's class of a failed download, such as rate_limited, so the app can say whose fault it is, or of a
+  /// backup that does not open (invalid_backup).
   case fetchClass(String)
   case feedTooLarge
   case hwidRequired

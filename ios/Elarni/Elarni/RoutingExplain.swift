@@ -402,6 +402,7 @@ enum RoutingExplain {
       if reply.status == ELARNI_STATUS_PARSE_ERROR, reply.response?["code"] as? String == "invalidRouting" {
         throw Failure.invalidRouting
       }
+      if let refusal = RoutingDomainDecoder.policyRefusal(reply.response) { throw refusal }
       throw Failure.failed
     }
     return data

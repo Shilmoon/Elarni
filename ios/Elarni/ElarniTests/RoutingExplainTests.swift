@@ -454,6 +454,15 @@ final class RoutingExplainTests: XCTestCase {
     } catch let failure as RoutingExplain.Failure {
       XCTAssertEqual(failure, .unsupportedVersion)
     }
+    // A policy the library refuses keeps the library's code.
+    badPayload["policyVersion"] = 1
+    badPayload["policy"] = ["version": 1, "rules": "none"] as [String: Any]
+    do {
+      _ = try await RoutingExplain.policyOverview(badPayload)
+      XCTFail("a policy without a list of rules must be refused")
+    } catch RoutingStoreError.policy(let refusal) {
+      XCTAssertEqual(refusal.code, "policy_invalid")
+    }
   }
 
   func testDirectSourcesWarningsHonorBothStandardAndStrictModes() async throws {

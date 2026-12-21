@@ -19,6 +19,19 @@ struct PolicyDomainError: Error, Equatable {
   }
 }
 
+extension PolicyDomainError {
+  /// What a refusal of the shared code says.
+  init(refusal: [String: Any]?) {
+    self.init(
+      code: refusal?["code"] as? String ?? "policy_invalid",
+      reason: refusal?["reason"] as? String ?? refusal?["error"] as? String,
+      dimension: refusal?["dimension"] as? String,
+      actual: (refusal?["actual"] as? NSNumber)?.uint64Value,
+      allowed: (refusal?["allowed"] as? NSNumber)?.uint64Value
+    )
+  }
+}
+
 enum RoutingStoreError: Error {
   case invalidCatalog
   case unsupportedSchemaVersion(Int)
@@ -3203,8 +3216,16 @@ enum RoutingDomainDecoder {
   static func request(_ operation: String, payload: [String: Any]) throws -> [String: Any] {
     let reply = try requestStatus(operation, payload: payload)
     if reply.status == ELARNI_STATUS_RESPONSE_TOO_LARGE { throw RoutingStoreError.responseTooLarge }
-    guard reply.status == ELARNI_STATUS_OK, let response = reply.response else { throw RoutingStoreError.invalidImport }
+    guard reply.status == ELARNI_STATUS_OK, let response = reply.response else {
+      throw policyRefusal(reply.response) ?? .invalidImport
+    }
     return response
+  }
+
+  /// The refusal a failed request's reply blames on a routing policy; nil when it blames something else.
+  static func policyRefusal(_ response: [String: Any]?) -> RoutingStoreError? {
+    guard let code = response?["code"] as? String, code.hasPrefix("policy_") else { return nil }
+    return .policy(PolicyDomainError(refusal: response))
   }
 
   static func encodeJSONObject<T: Encodable>(_ value: T) throws -> [String: Any] {
@@ -3239,16 +3260,10 @@ enum RoutingDomainDecoder {
   ) throws -> [String: Any] {
     let reply = try requestStatus(operation, payload: payload)
     guard reply.status == ELARNI_STATUS_OK, let response = reply.response else {
-      let code = reply.response?["code"] as? String ?? "policy_invalid"
+      let refusal = PolicyDomainError(refusal: reply.response)
       // As the core's own check of a backup (SubscriptionFeedFetcher).
-      if code == "invalid_backup" { throw SubscriptionError.invalidFeed }
-      throw RoutingStoreError.policy(PolicyDomainError(
-        code: code,
-        reason: (reply.response?["reason"] as? String) ?? (reply.response?["error"] as? String),
-        dimension: reply.response?["dimension"] as? String,
-        actual: (reply.response?["actual"] as? NSNumber)?.uint64Value,
-        allowed: (reply.response?["allowed"] as? NSNumber)?.uint64Value
-      ))
+      if refusal.code == "invalid_backup" { throw SubscriptionError.fetchClass(refusal.code) }
+      throw RoutingStoreError.policy(refusal)
     }
     guard let actualVersion = response[expectedVersionKey] as? Int, actualVersion == expectedVersion else {
       throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported"))
@@ -3360,9 +3375,12 @@ enum RoutingDomainDecoder {
             continuation.resume(returning: try JSONSerialization.data(withJSONObject: response))
             return
           }
+          if let refusal = policyRefusal(reply.response) { throw refusal }
           throw explainFailure(operation: operation, status: reply.status, response: reply.response)
         } catch let failure as ExplainError {
           continuation.resume(throwing: failure)
+        } catch RoutingStoreError.policy(let refusal) {
+          continuation.resume(throwing: RoutingStoreError.policy(refusal))
         } catch {
           continuation.resume(throwing: ExplainError.nativeUnavailable)
         }

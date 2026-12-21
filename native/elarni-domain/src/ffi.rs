@@ -1691,13 +1691,7 @@ impl CompileUriRequest {
     fn compile(self) -> Result<CompiledOutbound, Refused> {
         let policy_version = self.policy_version;
         let parsed = parse_hy2_uri(&self.uri, self.authentication_ref, self.obfuscation_ref)
-            .map_err(|error| {
-                let (_, body) = match policy_version {
-                    Some(_) => policy_invalid(error),
-                    None => invalid_error(error),
-                };
-                (ELARNI_STATUS_PARSE_ERROR, body)
-            })?;
+            .map_err(|error| (ELARNI_STATUS_PARSE_ERROR, invalid_error(error).1))?;
         let endpoint_host = parsed.endpoint.host.clone();
         let authentication = SecretMaterial {
             secret_ref: parsed.endpoint.secret_ref.clone(),
@@ -1746,7 +1740,7 @@ impl CompileOutboundRequest {
         ObjectOnly(request): ObjectOnly<StrictCompileOutboundRequest>,
     ) -> Result<Self, Refused> {
         if !request.outbound.0.is_object() {
-            return Err(policy_invalid("outbound must be a JSON object"));
+            return Err(invalid_error("outbound must be a JSON object"));
         }
         let runtime = request.runtime.0;
         Ok(Self {
@@ -1791,7 +1785,7 @@ impl CompileProfileRequest {
         ObjectOnly(request): ObjectOnly<StrictCompileProfileRequest>,
     ) -> Result<Self, Refused> {
         if !request.profile.0.is_object() {
-            return Err(policy_invalid("profile must be a JSON object"));
+            return Err(invalid_error("profile must be a JSON object"));
         }
         let runtime = request.runtime.0;
         Ok(Self {
