@@ -17,6 +17,9 @@ on:
     paths:
       - .github/workflows/vpn-acceptance.yml
       - Vendor/libXray/cmd/elarni-core/**
+      - Vendor/libXray/share/windows_*.go
+      - Vendor/Xray-core/infra/conf/shadowquic.go
+      - Vendor/Xray-core/infra/conf/tun.go
       - Vendor/Xray-core/proxy/shadowquic/**
       - Vendor/Xray-core/proxy/tun/**
       - Vendor/shadowquic/**
@@ -63,7 +66,7 @@ jobs:
         run: |
           python3 scripts/check-linux-container -- bash -c '
             flutter build linux --release --target=lib/main.dart && cp -r build/linux/x64/release/bundle /out/'
-          mkdir -p .build/acceptance && mv .build/check-results/bundle "$BUNDLE"
+          mkdir -p .build/acceptance && mv .build/check-results/bundle "$BUNDLE" && sudo rm -r .build/check-results
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: inputs.packaged
         with:
@@ -77,7 +80,9 @@ jobs:
           GOBIN="$PWD/.build/tuic/tools" go install -tags=with_quic "$SING_BOX"
           cargo build --locked -p elarni-shadowquic --lib --bins --examples
       - name: Install the tools the checks run
+        # The first check runs as root; the report folder must be this user's for the checks that do not.
         run: |
+          mkdir .build/check-results
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends dbus gnome-keyring iproute2 libglib2.0-bin libsecret-tools nftables \
             pkexec polkitd polkitd-pkla strace tcpdump
@@ -156,10 +161,11 @@ jobs:
           cargo build --locked -p elarni-shadowquic --lib --bins --examples
           cargo build --locked -p elarni-domain
       # Steps of their own, each with a limit: a case that takes the runner's network away shows as the step that never ends.
+      # --time-limit ends a check that crashes the helper before that, with time left to lift the block it leaves.
       - name: Tunnel, DNS guard, limits and cleanup
         timeout-minutes: 15
         run: |
-          python scripts/check-windows-vpn --case graceful --case reconnect --case startup-cancel --case helper-death \
+          python scripts/check-windows-vpn --time-limit 720 --case graceful --case reconnect --case startup-cancel --case helper-death \
             --case broker-death --case app-owner-death --case session-limits --case adapter-loss --case per-app-reload
       - name: Enforced routes
         if: ${{ !cancelled() }}
@@ -168,7 +174,7 @@ jobs:
       - name: Kill switch
         if: ${{ !cancelled() }}
         timeout-minutes: 10
-        run: python scripts/check-windows-vpn --case block-broker-death
+        run: python scripts/check-windows-vpn --time-limit 420 --case block-broker-death
       - name: Per-app rules
         if: ${{ !cancelled() }}
         timeout-minutes: 20
