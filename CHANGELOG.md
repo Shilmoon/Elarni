@@ -13,6 +13,11 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   reports a failure if it cannot stop an emulator it started.
 - For contributors: `.github/workflows/vpn-acceptance.yml` connects the real VPN on Linux and Windows for every release build, and for pull requests that change the tunnel's helper. A build that fails it cannot be published.
 
+### Fixed
+
+- ShadowQUIC: UDP and DNS work again through a server that sends its traffic on through a SOCKS5 server. Since 0.7.0
+  only TCP passed there, on every platform.
+
 ## 0.7.1 - 2026-12-16
 
 ### Changed

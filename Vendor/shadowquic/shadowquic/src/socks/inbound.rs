@@ -60,6 +60,16 @@ fn udp_associate_peer_filter(
     Ok((expected_ip, expected_port))
 }
 
+/// The address an association takes on to the outbound: none. The one in the client's request is its socket
+/// towards this server (RFC 1928, section 4), of use to `udp_associate_peer_filter` only. A server further on
+/// would take it for the one its own datagrams come from: a SOCKS server behind it drops all others.
+fn onward_bind_addr() -> socks5::SocksAddr {
+    socks5::SocksAddr {
+        addr: AddrOrDomain::V4([0; 4]),
+        port: 0,
+    }
+}
+
 pub struct SocksServer {
     pub cfg: SocksServerCfg,
     /// Shared with the manager's observer map when registering this inbound.
@@ -117,7 +127,7 @@ impl SocksServer {
                     recv: Box::new(wrap.clone()),
                     send: Arc::new(wrap),
                     stream: Some(Box::new(s)),
-                    bind_addr: req.dst.clone(),
+                    bind_addr: onward_bind_addr(),
                     dst: req.dst,
                     src_addr,
                     user_context,
@@ -324,7 +334,7 @@ async fn handle_tcp(
                     recv: Box::new(wrap.clone()),
                     send: Arc::new(wrap),
                     stream: Some(Box::new(s)),
-                    bind_addr: req.dst.clone(),
+                    bind_addr: onward_bind_addr(),
                     dst: req.dst, // rewrite later
                     src_addr: stream_src_addr,
                     user_context,
