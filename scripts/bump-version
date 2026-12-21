@@ -13,6 +13,7 @@ import datetime
 from pathlib import Path
 import re
 import shutil
+import tempfile
 
 from release_support import ROOT, VERSION, VERSION_LINE, VERSION_PART
 
@@ -87,24 +88,22 @@ def bumped(texts, new, today):
 
 def write(root, texts):
     """All the files or none: every new text and a copy of every old file are on the disk before the first changes."""
-    staged = [(root / name, root / f'{name}.new', root / f'{name}.old') for name in texts]
-    changed = []
-    try:
+    with tempfile.TemporaryDirectory(prefix='.bump-version-', dir=root) as folder:
+        staged = [(root / name, Path(folder, f'{index}.new'), Path(folder, f'{index}.old'))
+                  for index, name in enumerate(texts)]
         for (path, new, old), text in zip(staged, texts.values()):
             new.write_text(text, encoding='utf-8')
             shutil.copymode(path, new)
             shutil.copy2(path, old)
-        for path, new, old in staged:
-            new.replace(path)
-            changed.append((path, old))
-    except BaseException:
-        for path, old in changed:
-            old.replace(path)
-        raise
-    finally:
-        for _, new, old in staged:
-            new.unlink(missing_ok=True)
-            old.unlink(missing_ok=True)
+        changed = []
+        try:
+            for path, new, old in staged:
+                new.replace(path)
+                changed.append((path, old))
+        except BaseException:
+            for path, old in changed:
+                old.replace(path)
+            raise
 
 
 def main():

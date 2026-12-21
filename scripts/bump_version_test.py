@@ -94,6 +94,8 @@ class BumpVersion(unittest.TestCase):
         loader = importlib.machinery.SourceFileLoader('bump_version', str(SCRIPTS / 'bump-version'))
         module = importlib.util.module_from_spec(importlib.util.spec_from_loader('bump_version', loader))
         loader.exec_module(module)
+        for name in 'CHANGELOG.md.old', 'pubspec.yaml.new':
+            (self.root / name).write_text("the maintainer's own file")
         before, write_text, replace = self.files(), Path.write_text, Path.replace
 
         def full_disk(path, text, **options):
@@ -115,6 +117,9 @@ class BumpVersion(unittest.TestCase):
                         mock.patch.object(sys, 'argv', ['bump-version', '99.1.2+999', '--root', str(self.root)]):
                     self.assertRaises(OSError, module.main)
                 self.assertEqual(self.files(), before)
+        self.assertEqual(run('99.1.2+999', '--root', str(self.root)).returncode, 0)
+        self.assertEqual({path for path, data in self.files().items() if before.get(path) != data},
+                         {self.root / name for name in FILES})
 
     def test_it_refuses_a_version_or_build_that_does_not_grow_and_writes_nothing(self):
         before = self.texts()
