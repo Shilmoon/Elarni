@@ -12,6 +12,7 @@ import argparse
 import datetime
 from pathlib import Path
 import re
+import shutil
 
 from release_support import ROOT, VERSION, VERSION_LINE, VERSION_PART
 
@@ -84,18 +85,26 @@ def bumped(texts, new, today):
     return result
 
 
-def write(root, before, after):
-    """All the files or none: one that cannot be written puts the earlier ones back."""
-    started = []
+def write(root, texts):
+    """All the files or none: every new text and a copy of every old file are on the disk before the first changes."""
+    staged = [(root / name, root / f'{name}.new', root / f'{name}.old') for name in texts]
+    changed = []
     try:
-        for name, text in after.items():
-            started.append(name)
-            (root / name).write_text(text, encoding='utf-8')
+        for (path, new, old), text in zip(staged, texts.values()):
+            new.write_text(text, encoding='utf-8')
+            shutil.copymode(path, new)
+            shutil.copy2(path, old)
+        for path, new, old in staged:
+            new.replace(path)
+            changed.append((path, old))
     except BaseException:
-        # The one that failed comes last: putting it back may fail the same way.
-        for name in started:
-            (root / name).write_text(before[name], encoding='utf-8')
+        for path, old in changed:
+            old.replace(path)
         raise
+    finally:
+        for _, new, old in staged:
+            new.unlink(missing_ok=True)
+            old.unlink(missing_ok=True)
 
 
 def main():
@@ -111,8 +120,8 @@ def main():
     names = dict.fromkeys([PUBSPEC, *(copy[0] for copy in COPIES), CHANGELOG])
     texts = {name: (args.root / name).read_text(encoding='utf-8') for name in names}
     if args.version:
-        before, texts = texts, bumped(texts, args.version, datetime.date.today().isoformat())
-        write(args.root, before, texts)
+        texts = bumped(texts, args.version, datetime.date.today().isoformat())
+        write(args.root, texts)
     elif wrong := disagreements(texts):
         raise SystemExit('\n'.join(wrong))
     print(current(texts)[1])

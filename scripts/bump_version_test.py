@@ -30,6 +30,9 @@ class BumpVersion(unittest.TestCase):
             (self.root / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / name, self.root / name)
 
+    def files(self):
+        return {path: path.read_bytes() for path in self.root.rglob('*') if path.is_file()}
+
     def texts(self):
         return {name: (self.root / name).read_text(encoding='utf-8') for name in FILES}
 
@@ -91,21 +94,27 @@ class BumpVersion(unittest.TestCase):
         loader = importlib.machinery.SourceFileLoader('bump_version', str(SCRIPTS / 'bump-version'))
         module = importlib.util.module_from_spec(importlib.util.spec_from_loader('bump_version', loader))
         loader.exec_module(module)
-        before, write_text = self.texts(), Path.write_text
-        for failing in FILES:
-            calls = []
+        before, write_text, replace = self.files(), Path.write_text, Path.replace
 
-            def cut_short(path, text, **options):
-                calls.append(path)
-                if path == self.root / failing and calls.count(path) == 1:
-                    write_text(path, text[:100], **options)
-                    raise OSError('No space left on device')
-                return write_text(path, text, **options)
+        def full_disk(path, text, **options):
+            written.append(path)
+            if len(written) > failing:
+                write_text(path, text[:100], **options)
+                raise OSError('No space left on device')
+            return write_text(path, text, **options)
 
-            with self.subTest(failing), mock.patch.object(Path, 'write_text', cut_short), \
-                    mock.patch.object(sys, 'argv', ['bump-version', '99.1.2+999', '--root', str(self.root)]):
-                self.assertRaises(OSError, module.main)
-                self.assertEqual(self.texts(), before)
+        def held_file(path, target):
+            if Path(target) == self.root / FILES[failing] and path.suffix == '.new':
+                raise PermissionError('The file is open in another program')
+            return replace(path, target)
+
+        for failing in range(len(FILES)):
+            for name, broken in ('write_text', full_disk), ('replace', held_file):
+                written = []
+                with self.subTest(name, failing=failing), mock.patch.object(Path, name, broken), \
+                        mock.patch.object(sys, 'argv', ['bump-version', '99.1.2+999', '--root', str(self.root)]):
+                    self.assertRaises(OSError, module.main)
+                self.assertEqual(self.files(), before)
 
     def test_it_refuses_a_version_or_build_that_does_not_grow_and_writes_nothing(self):
         before = self.texts()
