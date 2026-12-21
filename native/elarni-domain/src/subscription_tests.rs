@@ -365,18 +365,23 @@ fn replacing_a_selection_in_a_large_feed_is_quick() {
         .rev()
         .map(|index| format!("id{index}"))
         .collect();
-    let started = WorkClock::start();
-    let (status, reply) = call(
-        "subscriptionMerge",
+    let merge = |request: Value| {
+        let started = WorkClock::start();
+        let (status, reply) = call("subscriptionMerge", request);
+        assert_eq!(status, ELARNI_STATUS_OK);
+        (reply, started.elapsed())
+    };
+    let (_, plain) = merge(json!({"previous": previous, "imported": imported, "now": 1.0}));
+    let (reply, replacing) = merge(
         json!({"previous": previous, "imported": imported, "now": 1.0, "selected": "id0",
             "automation": {"enabled": true, "nodeIDs": ids}}),
     );
-    assert_eq!(status, ELARNI_STATUS_OK);
     assert_eq!(reply["selection"]["action"], "replace");
     let candidates = reply["selection"]["candidates"].as_array().unwrap();
     assert_eq!(candidates.len(), 15_999);
     assert_eq!(candidates[0], json!({"position": 15_998}));
-    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+    // Against the same merge without a selection, so a busy machine slows both.
+    assert!(replacing < plain * 2, "{replacing:?} against {plain:?}");
 }
 
 /// Equal configs pair in one pass, so a large feed costs one identity per server.
