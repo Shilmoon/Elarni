@@ -673,9 +673,13 @@ void main() {
             activeNode = (jsonDecode(catalogMap(request['payload'])['configJSON']! as String) as Map)['elarniTestNode'] as String?;
             socksServer ??= await ServerSocket.bind(InternetAddress.loopbackIPv4, socksPort);
             if (httpPort != null) httpServer ??= await ServerSocket.bind(InternetAddress.loopbackIPv4, httpPort);
-            unawaited(proc.exitCode.then((_) async {
-              if (runtimeProcess == proc) { await socksServer?.close(); await httpServer?.close(); socksServer = httpServer = null; }
-            }));
+            proc.onExit = () async {
+              if (runtimeProcess != proc) return;
+              final (socks, http) = (socksServer, httpServer);
+              socksServer = httpServer = null;
+              await socks?.close();
+              await http?.close();
+            };
             return {'success': true, 'data': {}};
           }
           if (const {'stopVPN', 'staleVPNGuard', 'otherVPNNames', 'otherVPNs'}.contains(method)) {
@@ -1462,12 +1466,23 @@ class _FakeSessionProcess implements Process {
           unawaited(_dispatch(request));
         }
       },
-      onDone: () {
+      onDone: () => _afterListenersClosed(() {
         if (!_stdoutController.isClosed) _stdoutController.close();
         if (!_stderrController.isClosed) _stderrController.close();
         if (!_exit.isCompleted) _exit.complete(0);
-      },
+      }),
     );
+  }
+
+  // Closes the core's listeners. A real core's ports are free before its exit
+  // shows; a port freed after it fails the next start's port check.
+  Future<void> Function()? onExit;
+  Future<void>? _listenersClosed;
+
+  void _afterListenersClosed(void Function() exit) {
+    final close = onExit;
+    if (close == null) return exit();
+    unawaited((_listenersClosed ??= close()).then((_) => exit()));
   }
 
   Future<void> _dispatch(Map<String, Object?> request) async {
@@ -1475,6 +1490,7 @@ class _FakeSessionProcess implements Process {
     if (_stdoutController.isClosed) return;
     _stdoutController.add(utf8.encode('${jsonEncode(reply)}\n'));
     if (!keepOpen(request)) {
+      if (onExit case final close?) await (_listenersClosed ??= close());
       await _stdoutController.close();
       await _stderrController.close();
       if (!_exit.isCompleted) _exit.complete(0);
@@ -1512,9 +1528,11 @@ class _FakeSessionProcess implements Process {
 
   @override
   bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
-    if (!_stdoutController.isClosed) _stdoutController.close();
-    if (!_stderrController.isClosed) _stderrController.close();
-    if (!_exit.isCompleted) _exit.complete(0);
+    _afterListenersClosed(() {
+      if (!_stdoutController.isClosed) _stdoutController.close();
+      if (!_stderrController.isClosed) _stderrController.close();
+      if (!_exit.isCompleted) _exit.complete(0);
+    });
     return true;
   }
 }

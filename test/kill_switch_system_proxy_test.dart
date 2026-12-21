@@ -327,9 +327,9 @@ void main() {
             return {'success': true, 'data': {}};
           },
           keepOpen: (req) => const {'runVPN', 'stopVPN', 'runXrayFromJson'}.contains(req['method']),
-          onReap: () {
+          onReap: () async {
             methods.add('reap');
-            unawaited(closeListeners());
+            await closeListeners();
           },
         ),
       );
@@ -464,12 +464,16 @@ class _FakeCore implements Process {
         });
       }
     }, onDone: () {
-      if (!_exit.isCompleted) { onReap?.call(); _close(); }
+      if (!_exit.isCompleted) _reap();
     });
   }
   final Future<Map<String, Object?>> Function(Map<String, Object?>) _handle;
   final bool Function(Map<String, Object?>) keepOpen;
-  final void Function()? onReap;
+  // Closes the core's listeners. A real core's ports are free before its exit
+  // shows; a port freed after it fails the next start's port check.
+  final Future<void> Function()? onReap;
+  Future<void>? _reaped;
+  void _reap() => unawaited((_reaped ??= onReap?.call() ?? Future<void>.value()).then((_) => _close()));
   final _in = StreamController<List<int>>(), _out = StreamController<List<int>>(), _err = StreamController<List<int>>();
   final _exit = Completer<int>();
   late final IOSink _stdin = IOSink(_in.sink);
@@ -483,5 +487,5 @@ class _FakeCore implements Process {
   @override Stream<List<int>> get stderr => _err.stream;
   @override Future<int> get exitCode => _exit.future;
   @override int get pid => 1;
-  @override bool kill([ProcessSignal signal = ProcessSignal.sigterm]) { onReap?.call(); _close(); return true; }
+  @override bool kill([ProcessSignal signal = ProcessSignal.sigterm]) { _reap(); return true; }
 }
