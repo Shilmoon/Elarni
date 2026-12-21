@@ -127,12 +127,13 @@ def plan(event, ref, jobs, runners, external):
     }
 
 
-def output(command, **options):
+def output(command, sent=None):
     """What the command prints. Its failure ends the step with its exit code; its message is already in the log."""
-    result = subprocess.run(command, stdout=subprocess.PIPE, text=True, **options)
+    # Bytes, not text=True: that turns a carriage return in a file name into a line break, one name into two.
+    result = subprocess.run(command, stdout=subprocess.PIPE, input=None if sent is None else os.fsencode(sent))
     if result.returncode:
         sys.exit(result.returncode)
-    return result.stdout
+    return os.fsdecode(result.stdout)
 
 
 def changed_files(event, repository, pull_request, before, commit):
@@ -155,7 +156,7 @@ def needed_jobs(event, files):
     """The jobs scripts/check-changed names for the files. main and manual runs check everything but documentation."""
     command = [sys.executable, str(Path(__file__).with_name('check-changed')), '--ci-jobs']
     # An empty list still sends one empty line, which check-changed counts as code: every job runs.
-    return output(command + (['--all'] if event != 'pull_request' else []), input=files + '\n').split()
+    return output(command + (['--all'] if event != 'pull_request' else []), sent=files + '\n').split()
 
 
 def read_runners(repository, token, external):

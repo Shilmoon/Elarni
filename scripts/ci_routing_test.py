@@ -357,6 +357,12 @@ class ChangedFilesRouting(WorkflowStep):
                 with self.subTest(event=event, count=count):
                     self.assertEqual(self.changes(files=[f'docs/{number}.md' for number in range(count)], event=event).linux, expected)
 
+    def test_a_carriage_return_in_a_name_is_not_a_line_break(self):
+        # Read as one, the first name loses its odd ending and looks like a document, and the second list reaches 3000.
+        self.assertEqual(self.changes(files=('docs/notes.md\r\r',)).linux, 'true')
+        names = ['docs/a\rb.md', *(f'docs/{number}.md' for number in range(2998))]
+        self.assertEqual(self.changes(files=names).linux, 'false')
+
     def test_a_change_without_files_runs_every_job(self):
         self.assertEqual(self.changes(files=()).matrix, self.plan().matrix)
 
