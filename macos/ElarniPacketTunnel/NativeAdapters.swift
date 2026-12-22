@@ -62,9 +62,9 @@ struct CompiledEndpoint: Sendable {
     let named = try failover.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["members"] as? [[String: Any]]
     for member in named ?? [] {
       guard let tag = member["tag"] as? String, let candidate = member["candidate"] as? Int, candidates.indices.contains(candidate),
-            let backups = plan.failover, let place = backups.servers.firstIndex(of: candidates[candidate]) else { continue }
-      let its = backups.members.flatMap { $0.indices.contains(place) ? $0[place].preferredIP : nil }
-      backupPreferences[tag] = its ?? "automatic"
+            let place = plan.failover?.servers.firstIndex(of: candidates[candidate]),
+            let members = plan.failover?.members, members.indices.contains(place) else { continue }
+      backupPreferences[tag] = members[place].preferredIP ?? "automatic"
     }
     let forced = ["forceipv4": "ipv4", "forceipv6": "ipv6"]
     var preferences: [String: String] = [:]

@@ -1084,7 +1084,7 @@ struct LiveTunnelChecks {
     // With none left the server is closed, as one with no address is, never sent direct: as the plan's only way out
     // the tunnel does not start; beside the plan's own server it is a blackhole.
     let refused: Bool
-    do { _ = try await prepare([xdns([both[1]])], preferredIP: "ipv4"); refused = false } catch NativeAdapterError.operationFailed {
+    do { _ = try await prepare([xdns([both[1]])], preferredIP: "ipv4"); refused = false } catch NativeAdapterError.resolutionFailed {
       refused = true
     }
     try require(refused, "an XDNS profile with no resolver left started")
