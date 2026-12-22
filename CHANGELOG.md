@@ -42,6 +42,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 ### Fixed
 
 - Hysteria2 with obfuscation and other masked QUIC servers: a fast download over a long distance no longer stands still for a round trip at a time or loses packets in a full socket buffer. At 100 ms one stream reaches about 470 Mbit/s instead of 250.
+- For contributors: `docs/ARCHITECTURE.md` explains how the apps, the Rust rules and the Go core fit together, and `docs/VENDORING.md` how to compare and update the forks in `Vendor/`. Xray-core, libXray and tun2proxy now describe their changes in `ELARNI_PATCHES.md`; a test fails when a changed file is not described.
 
 ## 0.7.1 - 2026-12-16
 
