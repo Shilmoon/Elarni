@@ -169,9 +169,13 @@ class Repository(private val app: ElarniApplication) {
         val expectedGroupGeneration: Long,
     )
     companion object {
+        /** Refuses a change made on another revision than the [saved] one. */
+        fun checkRevision(saved: Catalog, expected: Long?) {
+            if (expected != null && saved.revision != expected) throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
+        }
         /** Gives [candidate] the revision after [before]'s, or refuses a change made on another revision than the saved one. */
         fun advanceRevision(before: Catalog, candidate: Catalog, expected: Long?) {
-            if (expected != null && before.revision != expected) throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
+            checkRevision(before, expected)
             if (candidate.isV2) candidate.data.put("revision", maxOf(before.revision + 1L, candidate.revision))
         }
         /** The saved revision and the one the tunnel runs, once [candidate] is saved: a refresh that kept the tunnel leaves it on
@@ -2148,6 +2152,9 @@ class Repository(private val app: ElarniApplication) {
                 return obj("results" to JSONArray(ids.map { byID.getValue(it) }))
             }
         }
+        // Before the edit: a stale one can name what is gone since, and would be refused for that instead.
+        val expectedRev = if (args.has("expectedRevision") && !args.isNull("expectedRevision")) args.getLong("expectedRevision") else null
+        checkRevision(catalog, expectedRev)
         val candidate = catalog.copy()
         var warning: JSONObject? = null
         // The routing profile a "saveRouting" without an id made, for the caller to show.
@@ -2364,8 +2371,11 @@ class Repository(private val app: ElarniApplication) {
         }
         check(generation)
         if (warning != null) return challenge(candidate, warning)
-        val expectedRev = if (args.has("expectedRevision") && !args.isNull("expectedRevision")) args.getLong("expectedRevision") else null
-        return apply(candidate, generation, targetsMoved = targetsMoved, expectedRevision = expectedRev).also { result -> createdRoute?.let { result.put("routeId", it) } }
+        return apply(candidate, generation, targetsMoved = targetsMoved, expectedRevision = expectedRev).also { result ->
+            createdRoute?.let { result.put("routeId", it) }
+            // What this save stored, for an editor that stays open: a refresh can change it before the editor reads it.
+            if (command == "saveRouting" && id.isNotEmpty()) result.put("stored", PolicyEditingSupport.storedProfile(candidate.route(id)))
+        }
     }
     /** Publishes the refresh of [id] that [refresh] makes in [candidate]: it applies, or the warning it returns waits for the
      *  user's approval ([awaitApproval], [challenge]); [explicitImport] goes with that review. A failure, applying included,

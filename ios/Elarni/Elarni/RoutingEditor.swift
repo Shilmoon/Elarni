@@ -1002,7 +1002,7 @@ struct RoutingEditor: View {
       saveProblem = problem
       return
     }
-    followCatalog()
+    takeRevision(of: model.policyEditingSnapshot())
     let expectedRevision = snapshot?.revision ?? openedRevision
     model.launch {
       do {
@@ -1055,8 +1055,16 @@ struct RoutingEditor: View {
     }
   }
 
-  /// Takes what the catalog holds now, after Server groups closes and before a save. Edits stay, and only a change of
-  /// this profile itself then holds their save up.
+  /// Moves the draft on to `fresh` when it stores this profile as the draft opened it: a change elsewhere does not hold
+  /// the save up, one of this profile does. The draft itself stays as it is.
+  @discardableResult private func takeRevision(of fresh: PolicyEditingSnapshot) -> Bool {
+    guard let existing = snapshot, profile.map({ existing.same(in: fresh, profile: $0.id) }) ?? true else { return false }
+    snapshot = fresh
+    openedRevision = fresh.revision
+    return true
+  }
+
+  /// Takes the groups as they are after Server groups closes, and this profile when nothing in it was edited.
   private func followCatalog() {
     let fresh = model.policyEditingSnapshot()
     if !dirty {
@@ -1074,13 +1082,8 @@ struct RoutingEditor: View {
           saveProblem = String(localized: "This routing profile was deleted.")
         }
       }
-    } else if let existing = snapshot {
-      if profile.map({ existing.same(in: fresh, profile: $0.id) }) ?? true {
-        snapshot = fresh
-        openedRevision = fresh.revision
-      } else {
-        conflictMessage = model.describe(RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict")))
-      }
+    } else if snapshot != nil, !takeRevision(of: fresh) {
+      conflictMessage = model.describe(RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict")))
     }
   }
 }

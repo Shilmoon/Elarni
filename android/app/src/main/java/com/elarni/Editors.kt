@@ -1124,7 +1124,7 @@ internal fun prettyJson(value: JSONObject): String =
     Regex("""\\(.)""").replace(value.toString(2)) { if (it.groupValues[1] == "/") "/" else it.value }
 
 /** The routing profile's JSON, as on the desktop; Rules, DNS and Advanced are in [RoutingRulesEditor]. */
-@Composable fun RoutingJsonEditor(record: JSONObject?, busy: Boolean, activity: MainActivity, done: () -> Unit) {
+@Composable fun RoutingJsonEditor(catalog: Catalog, record: JSONObject?, busy: Boolean, activity: MainActivity, done: () -> Unit) {
     val existing = record?.mapObject("profile")
     val original = if (existing != null) existing else {
         val presetsState by rememberRoutingPresets()
@@ -1134,15 +1134,20 @@ internal fun prettyJson(value: JSONObject): String =
         }
         presets.profileDefaults
     }
-    val hasLocalPolicy = record?.optJSONObject("policy") != null
-    RoutingJsonEditorContent(original, record?.string("id") ?: "", hasLocalPolicy, busy, activity, done)
+    RoutingJsonEditorContent(catalog, original, record, busy, activity, done)
 }
 
-@Composable private fun RoutingJsonEditorContent(original: JSONObject, id: String, hasLocalPolicy: Boolean, busy: Boolean, activity: MainActivity, done: () -> Unit) {
+@Composable private fun RoutingJsonEditorContent(catalog: Catalog, original: JSONObject, record: JSONObject?, busy: Boolean, activity: MainActivity, done: () -> Unit) {
+    val id = record?.string("id") ?: ""
+    val hasLocalPolicy = record?.optJSONObject("policy") != null
     var raw by rememberDraft(activity, "routing-json-$id") { prettyJson(original) }
     val openedText = rememberDraft(activity, "routing-opened-text-$id") { raw }.value
+    val openedRevision = rememberDraft(activity, "routing-json-rev-$id") { catalog.revision.toString() }.value
+    val openedProfile = rememberDraft(activity, "routing-json-stored-$id") { PolicyEditingSupport.storedProfile(record).toString() }.value
     val dirty = raw != openedText
-    fun save(move: String? = null) = activity.saveReviewed("saveRouting", obj("id" to id, "text" to raw), move)
+    fun save(move: String? = null) = activity.saveReviewed("saveRouting", obj("id" to id, "text" to raw).apply {
+        if (id.isNotEmpty()) put("expectedRevision", PolicyEditingSupport.revisionToSave(openedRevision.toLong(), JSONObject(openedProfile), catalog.revision, PolicyEditingSupport.storedProfile(record)))
+    }, move)
     SaveOnLeave(activity, dirty) { move -> save(move) }
     Column(Modifier.fillMaxSize()) {
         FormColumn(Modifier.weight(1f), bottomPadding = 24.dp) {

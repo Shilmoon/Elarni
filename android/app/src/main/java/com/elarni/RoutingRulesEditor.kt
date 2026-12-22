@@ -406,7 +406,7 @@ internal fun applyEditAsText(
                 encoded = DnsEditorBoundary.decode(encoded, original, policy = originalPolicy).carry(keys, original).encode()
             }) { reply ->
                 draftRevisionText = PolicyEditingSupport.advanceDraftRevision(draftRevisionText.toLong(), reply).toString()
-                storedText = PolicyEditingSupport.storedProfile(Catalog(activity.repository.state.value.catalog).route(id)).toString()
+                storedText = reply.getJSONObject("stored").toString()
                 baselineText = JSONObject(baselineText).apply { keys.forEach { key -> if (stored.has(key)) put(key, stored.get(key)) else remove(key) } }.toString()
             }
         }

@@ -783,7 +783,7 @@ class PolicyEditingTest {
         )).apply { testReleaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS }
         fun applySave(args: JSONObject): JSONObject {
             val expected = if (args.has("expectedRevision") && !args.isNull("expectedRevision")) args.getLong("expectedRevision") else null
-            if (expected != null && stored.revision != expected) throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
+            Repository.checkRevision(stored, expected)
             val cand = stored.copy()
             Repository.saveRoutingWithPolicy(cand, args.getString("id"), args.getString("text"), args.optJSONObject("policy"))
             if (cand.isV2) cand.data.put("revision", maxOf(stored.revision + 1L, cand.revision))
@@ -827,6 +827,10 @@ class PolicyEditingTest {
 
         // Step 5: this profile changed elsewhere meanwhile, so a save of the draft opened before is refused.
         stored = stored.copy().apply { data.put("revision", 10L); route("rp-1").getJSONObject("profile").put("Name", "Elsewhere") }
+        assertEquals(PolicyRouting.ERR_REVISION_CONFLICT, assertThrows(AppFailure::class.java) { saveOpened() }.code)
+
+        // Step 6: the same when what it names is gone since: the conflict is said, not the missing server.
+        stored = stored.copy().apply { data.put("revision", 11L); source("sub-1").put("nodes", JSONArray()) }
         assertEquals(PolicyRouting.ERR_REVISION_CONFLICT, assertThrows(AppFailure::class.java) { saveOpened() }.code)
     }
 }

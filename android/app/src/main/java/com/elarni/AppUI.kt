@@ -689,7 +689,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                                 "policyGroup" -> PolicyGroupEditorScreen(catalog, id, state.busy, activity, ::navigate) { back() }
                                 "policyRepair" -> PolicyRepairScreen(catalog, state, state.busy, activity, ::navigate)
                                 "customDNS" -> CustomDnsEditor(catalog, state.busy, activity)
-                                "routeJSON" -> RoutingJsonEditor(catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity) { back() }
+                                "routeJSON" -> RoutingJsonEditor(catalog, catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity) { back() }
                                 "routeDetail" -> RoutingDetailScreen(catalog, state, id, state.busy, activity, ::navigate) { titleText, text, action -> confirmation = Confirmation(titleText, text, action) }
                                 // Each server with its subscription's name, read once per catalog (Catalog.targetServerList).
                                 "perApp" -> PerAppEditor(catalog.settings, catalog.targetServerList, state.busy, activity, perAppSheet, { perAppSheet = "" }) { back() }

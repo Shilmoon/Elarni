@@ -5486,6 +5486,17 @@ struct NativeControlChecks {
     }
     print("PASS macOS assignRoutingProfile validates subscriptionID before enabling a disabled profile")
 
+    // The editor names this revision when it saves the first rule with a server of its own: no policy is stored yet.
+    guard store.routing.snapshot()["revision"] == nil else { throw Failure(message: "the fixture already has a policy") }
+    let duplicated = try await messenger.call("duplicateRoutingProfile", arguments: ["id": routeId])
+    let revisionOfCopy = store.coordinatedRevision
+    let deleted = try await messenger.call("deleteRoutingProfile", arguments: ["id": duplicated["duplicatedId"] as! String])
+    let revisions = [duplicated, deleted, try await messenger.call("routingProfiles")].map { ($0["revision"] as? NSNumber)?.uint64Value }
+    guard revisions == [revisionOfCopy, store.coordinatedRevision, store.coordinatedRevision], revisionOfCopy > 0 else {
+      throw Failure(message: "routing replies named the revisions \(revisions), not \(revisionOfCopy) and \(store.coordinatedRevision)")
+    }
+    print("PASS a routing reply names the revision before the first policy is stored")
+
     _ = try await messenger.call("disconnect")
     _ = try await update([apps[0]: "node:\(selected.node)"])
     let password = "per-app-target-check"

@@ -4486,6 +4486,14 @@ final class SubscriptionStore {
     return (savedID, staged, true)
   }
 
+  /// The routing the app gets, always with the revision its next save names: the first rule with a server of its own is
+  /// saved while the catalog still has schema 1, whose stored form has none.
+  func routingSnapshot() -> [String: Any] {
+    var snapshot = routing.snapshot()
+    snapshot["revision"] = coordinatedRevision
+    return snapshot
+  }
+
   private func commitRouting(_ staged: Data) throws {
     try commitCoordinatedStores(nextCatalog: catalog, nextRouting: staged, targetRevision: coordinatedRevision + 1)
   }

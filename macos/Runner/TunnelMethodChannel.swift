@@ -475,11 +475,11 @@ final class TunnelMethodChannel {
                 }
                 try await self.commands.perform { await self.reclaimRoutingFiles() }
                 if let failure { throw failure }
-                result(store.routing.snapshot())
+                result(store.routingSnapshot())
               } else {
-                let refreshed = try await store.routing.refreshGeofiles(id: id, force: true, file: arguments["file"] as? String)
+                _ = try await store.routing.refreshGeofiles(id: id, force: true, file: arguments["file"] as? String)
                 try await self.commands.perform { await self.reclaimRoutingFiles() }
-                result(refreshed)
+                result(store.routingSnapshot())
               }
             }
             return
@@ -621,7 +621,7 @@ final class TunnelMethodChannel {
               guard let id = arguments["id"] as? String else { throw SubscriptionError.invalidState }
               result(try self.subscriptionStore().resetDeviceID(subscriptionID: id))
             case "routingProfiles":
-              let snap = try self.subscriptionStore().routing.snapshot()
+              let snap = try self.subscriptionStore().routingSnapshot()
               let args = (call.arguments as? [String: Any]) ?? [:]
               let rawID = args["id"] ?? args["profileId"]
               if let rawID, !(rawID is NSNull) {
@@ -829,7 +829,10 @@ final class TunnelMethodChannel {
             case "duplicateRoutingProfile":
               let arguments = try Self.arguments(call)
               guard let id = arguments["id"] as? String else { throw RoutingStoreError.notFound }
-              result(try self.subscriptionStore().routing.duplicate(id: id))
+              let store = try self.subscriptionStore()
+              var snapshot = try store.routing.duplicate(id: id)
+              snapshot["revision"] = store.coordinatedRevision
+              result(snapshot)
             case "deleteRoutingProfile":
               let arguments = try Self.arguments(call)
               guard let id = arguments["id"] as? String else { throw RoutingStoreError.notFound }
@@ -1976,7 +1979,7 @@ final class TunnelMethodChannel {
         try store.commitRoutingRevision()
       }
       await reclaimRoutingFiles()
-      return store.routing.snapshot()
+      return store.routingSnapshot()
     } catch {
       let restoreFailed: Bool
       if case RunnerTunnelError.nodeSwitchRestoreFailed = error { restoreFailed = true }

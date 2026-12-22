@@ -2019,6 +2019,40 @@ void main() {
     );
 
     testWidgets(
+      'deleting an unused group names the revision its question was asked at',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1280, 860));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        final control = _PolicyAppControl()..noPolicyImpact = true;
+        await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+        await tester.pumpAndSettle();
+        await openRoutingOverview(tester);
+        await tester.tap(find.byKey(const Key('routing-edit-rules')));
+        await tester.pumpAndSettle();
+        final delete = find.byKey(
+          const ValueKey('policy-group-delete:g-secret-grp'),
+        );
+        await tester.ensureVisible(delete);
+        await tester.tap(delete);
+        await tester.pumpAndSettle();
+        expect(find.byType(AlertDialog), findsOneWidget);
+
+        // A refresh changes the group while the question is open.
+        control.bumpRevisionInBackground();
+        control.emitRoutingRefresh();
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.widgetWithText(ElarniDangerButton, 'Delete'),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(control.deletedGroupsWithPolicy.single.expectedRevision, 4);
+      },
+    );
+
+    testWidgets(
       'safe public export previews downgrades, requires consent, refuses non-representable, and leaks zero local data across Copy, File, and QR',
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(1280, 860));
@@ -3969,6 +4003,8 @@ class _PolicyAppControl extends FakeTunnelControl
     return routingSnapshot;
   }
 
+  /// Whether a change touches no rule and no other group.
+  var noPolicyImpact = false;
   void Function()? onPolicyGroupsRead;
   void Function()? onPolicyRepairStateRead;
   PlatformException? failNextRoutingProfiles;
@@ -4151,7 +4187,7 @@ class _PolicyAppControl extends FakeTunnelControl
   @override
   Future<Map<String, Object?>> routingPolicyImpact(
     Map<String, Object?> mutation,
-  ) async => {
+  ) async => noPolicyImpact ? {'revision': routingSnapshot.revision} : {
     'revision': routingSnapshot.revision,
     'requiresResolution': true,
     'affectedProfiles': [

@@ -2955,6 +2955,8 @@ extension _HomeEditors on _ElarniHomeState {
       if (mounted) _set(() => _message = l10n.policyErrorRuntimeUnsupported);
       return false;
     }
+    // The group as shown: one that changes while the question is open stays.
+    final shownRevision = expectedRevision ?? _effectivePolicyRevision;
     final impactResult = await _confirmPolicyDeleteImpact(
       title: l10n.delete,
       question: l10n.deleteNamedQuestion(group.name),
@@ -2981,7 +2983,7 @@ extension _HomeEditors on _ElarniHomeState {
         expectedRevision:
             expectedRevision ??
             impactResult?.expectedRevision ??
-            _effectivePolicyRevision,
+            shownRevision,
         policyResolution: impactResult?.policyResolution,
       );
       if (mounted) {
