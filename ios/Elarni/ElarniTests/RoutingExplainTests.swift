@@ -373,14 +373,14 @@ final class RoutingExplainTests: XCTestCase {
       "policyVersion": 1, "session": "s", "revision": 7, "policySequence": 3, "usingPreviousConfig": false,
       "groups": [
         [
-          "groupId": "g-media", "generation": 2, "state": "ready", "activeMemberId": "m-b",
+          "groupId": "g-media", "strategy": "select", "generation": 2, "state": "ready", "activeMemberId": "m-b",
           "members": [
             ["memberId": "m-a", "server": ["subscriptionId": "s1", "nodeId": "n-a"], "state": "available", "latencyMs": 95],
             ["memberId": "m-b", "server": ["subscriptionId": "s1", "nodeId": "n-b"], "state": "active", "latencyMs": 21],
           ],
         ],
         [
-          "groupId": "g-auto", "generation": 1, "state": "blocked",
+          "groupId": "g-auto", "strategy": "fallback", "generation": 1, "state": "blocked",
           "members": [
             ["memberId": "f-1", "server": ["subscriptionId": "s1", "nodeId": "n-a"], "state": "unavailable", "reason": "timeout"],
           ],

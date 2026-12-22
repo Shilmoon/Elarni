@@ -3076,8 +3076,11 @@ final class IOSAppModel {
     guard isPolicyGroupsEnabled else {
       throw PolicyLiveControlError.code("policy_runtime_unsupported")
     }
-    guard vpn.connected, let status = livePolicy.snapshot, let group = status.groups.first(where: { $0.groupId == id }) else {
+    guard vpn.connected, let status = livePolicy.snapshot else {
       throw PolicyLiveControlError.code(livePolicy.error ?? "policy_session_changed")
+    }
+    guard let group = status.groups.first(where: { $0.groupId == id }) else {
+      throw PolicyLiveControlError.code("policy_reference_missing")
     }
     return (status, group)
   }

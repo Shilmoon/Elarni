@@ -2833,7 +2833,9 @@ void main() {
         isNull,
       );
 
+      seenExplainPayloads.clear();
       await pumpPolicy(diverged: true, liveSnap: freshLive(autoState: 'blocked'));
+      expect((seenExplainPayloads.last['runtimeSnapshot'] as Map)['usingPreviousConfig'], isTrue);
       expect(find.byKey(const Key('routing-running-diverged')), findsOneWidget);
       expect(find.byKey(const ValueKey('routing-live-blocked:g-auto')), findsOneWidget);
       expect(

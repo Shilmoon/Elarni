@@ -91,7 +91,9 @@ struct PolicyLiveSnapshot: Codable, Equatable, Sendable {
 
 /// What an app knows of the server groups of its running tunnel.
 struct LivePolicyState {
-  private(set) var snapshot: PolicyLiveSnapshot?
+  /// The last status, kept while the running groups are unknown: it tells the next one of the same tunnel from another's.
+  private var last: PolicyLiveSnapshot?
+  var snapshot: PolicyLiveSnapshot? { error == nil ? last : nil }
   /// Why the running groups are unknown.
   private(set) var error: String?
   /// An answer asked for under another epoch is of a tunnel or catalog that is gone.
@@ -100,26 +102,23 @@ struct LivePolicyState {
   mutating func bump() { epoch &+= 1 }
 
   mutating func clear() {
-    snapshot = nil
+    last = nil
     error = nil
     bump()
   }
 
-  mutating func fail(_ code: String) {
-    snapshot = nil
-    error = code
-  }
+  mutating func fail(_ code: String) { error = code }
 
   /// Takes `next`, unless a later status of the same tunnel is known already.
   mutating func accept(_ next: PolicyLiveSnapshot) {
-    if let snapshot {
-      if snapshot.session != next.session || snapshot.revision != next.revision {
+    if let last {
+      if last.session != next.session || last.revision != next.revision {
         bump()
-      } else if next.policySequence < snapshot.policySequence {
+      } else if next.policySequence < last.policySequence {
         return
       }
     }
-    snapshot = next
+    last = next
     error = nil
   }
 }
@@ -165,7 +164,19 @@ extension LivePolicyHost {
       "session": session, "revision": revision, "expectedGroupGeneration": generation,
       "requestId": requestID, "group": group.slot, "member": member,
     ]
-    let chosen = try await askLivePolicy("selectPolicyMember", request, timeout: 10)
+    let chosen: PolicyLiveSnapshot
+    do {
+      chosen = try await askLivePolicy("selectPolicyMember", request, timeout: 10)
+    } catch let lost as PolicyLiveControlError where lost.errorCode == "policy_session_changed" {
+      // The core may have made the choice and only its answers are lost: then it has to be saved.
+      guard let status = try? await askLivePolicy("readPolicyGroups", timeout: 5) else { throw lost }
+      let running = status.groups.first { $0.groupId == choice.groupID }?.activeMemberId
+      guard status.session == session, status.revision == revision, running == choice.memberID else {
+        accept(status)
+        throw lost
+      }
+      chosen = status
+    }
     let saved: Saved
     do {
       saved = try save()
@@ -201,7 +212,7 @@ extension LivePolicyHost {
       throw PolicyLiveControlError.code("policy_revision_conflict")
     }
     guard let slot = mapping.groupSlot(for: id), let group = mapping.groupsBySlot[slot] else {
-      throw PolicyLiveControlError.code("policy_invalid")
+      throw PolicyLiveControlError.code("policy_reference_missing")
     }
     return group
   }

@@ -1630,13 +1630,14 @@ final class TunnelMethodChannel {
 
   @MainActor
   private func livePolicyStatus() -> [String: Any] {
-    var status = livePolicyMap ?? ["groups": [Any]()]
-    status["active"] = tunnelConnected
-    status["unknown"] = tunnelConnected && livePolicy.snapshot == nil
-    if tunnelConnected && livePolicy.snapshot == nil { status["error"] = livePolicy.error ?? "policy_session_changed" }
-    status["stale"] = policyRepairStatus.runningSnapshotDiverged
-    status["usingPreviousConfig"] = policyRepairStatus.usingPreviousConfig
-    status["runningSnapshotDiverged"] = policyRepairStatus.runningSnapshotDiverged
+    let connected = tunnelConnected
+    var status = (connected ? livePolicyMap : nil) ?? ["groups": [Any]()]
+    status["active"] = connected
+    status["unknown"] = connected && livePolicy.snapshot == nil
+    if connected && livePolicy.snapshot == nil { status["error"] = livePolicy.error ?? "policy_session_changed" }
+    status["stale"] = connected && policyRepairStatus.runningSnapshotDiverged
+    status["usingPreviousConfig"] = connected && policyRepairStatus.usingPreviousConfig
+    status["runningSnapshotDiverged"] = connected && policyRepairStatus.runningSnapshotDiverged
     if let subscriptions { status["catalogRevision"] = subscriptions.coordinatedRevision }
     return status
   }

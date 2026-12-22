@@ -1229,21 +1229,21 @@ fn policy_explain_parity_fixture() -> Value {
             "policySequence": sequence,
             "groups": [
                 {
-                    "groupId": "g-media", "generation": media_generation, "state": "ready", "activeMemberId": active,
+                    "groupId": "g-media", "strategy": "select", "generation": media_generation, "state": "ready", "activeMemberId": active,
                     "members": [
                         {"memberId": "m-a", "server": s_member_a, "state": media_a},
                         {"memberId": "m-shared", "server": s_shared, "state": media_shared},
                     ],
                 },
                 {
-                    "groupId": "g-work", "generation": 1, "state": "ready", "activeMemberId": "w-shared",
+                    "groupId": "g-work", "strategy": "fallback", "generation": 1, "state": "ready", "activeMemberId": "w-shared",
                     "members": [
                         {"memberId": "w-shared", "server": s_shared, "state": "active"},
                         {"memberId": "w-c", "server": s_member_c, "state": "available"},
                     ],
                 },
                 {
-                    "groupId": "g-blocked", "generation": 1, "state": "blocked",
+                    "groupId": "g-blocked", "strategy": "select", "generation": 1, "state": "blocked",
                     "members": [{"memberId": "b-c", "server": s_member_c, "state": "unavailable", "reason": "unresolved"}],
                 },
             ],

@@ -8880,20 +8880,39 @@ struct NativeControlChecks {
         try await select("m-a", generation: first, request: "req-live-1")
       }
 
-      // 4. A lost answer (B -> A): the request is sent again and confirmed. Lost twice, nothing is known or saved.
+      // 4. A lost answer (B -> A): the request is sent again and confirmed. Lost twice, the status tells whether the core
+      // made the choice. Without a status too, nothing is known or saved.
       core.lostSelections = 1
       _ = try await select("m-a", generation: core.groups[0].generation, request: "req-lost-1")
       guard saved() == "m-a", core.groups[0].active == 0, core.count["select"] == 2 else {
         throw Failure(message: "a selection with a lost answer failed")
       }
       core.lostSelections = 2
-      try await refused("policy_session_changed", "a selection without an answer") {
-        try await select("m-b", generation: core.groups[0].generation, request: "req-lost-2")
+      _ = try await select("m-b", generation: core.groups[0].generation, request: "req-lost-2")
+      guard saved() == "m-b", core.groups[0].active == 1, core.count["select"] == 3 else {
+        throw Failure(message: "a selection known only from the status was not saved")
       }
-      guard saved() == "m-a", controller.livePolicy.error == "policy_session_changed" else {
+      func losing(_ operation: String) -> ([String: Any]) -> [String: Any]? {
+        { $0["operation"] as? String == operation ? nil : core.reply($0) }
+      }
+      core.lostSelections = 2
+      session.livePolicyHandler = losing("readPolicyGroups")
+      try await refused("policy_session_changed", "a selection without an answer") {
+        try await select("m-a", generation: core.groups[0].generation, request: "req-lost-3")
+      }
+      guard saved() == "m-b", controller.livePolicy.error == "policy_session_changed" else {
         throw Failure(message: "a selection without an answer was saved or its groups stayed known")
       }
-      _ = try await select("m-a", generation: core.groups[0].generation, request: "req-lost-3")
+      session.livePolicyHandler = { core.reply($0) }
+      _ = try await select("m-a", generation: core.groups[0].generation, request: "req-lost-4")
+      session.livePolicyHandler = losing("selectPolicyMember")
+      try await refused("policy_session_changed", "a selection that never arrived") {
+        try await select("m-b", generation: core.groups[0].generation, request: "req-lost-5")
+      }
+      guard saved() == "m-a", core.groups[0].active == 0, controller.livePolicy.snapshot?.groups[0].active == 0 else {
+        throw Failure(message: "a selection that never arrived was saved or left the groups unknown")
+      }
+      session.livePolicyHandler = { core.reply($0) }
 
       // 5. A choice that cannot be saved goes back to the server before it, and its request is not confirmed later.
       controller.liveSelectPersistenceFailure = { throw SubscriptionError.invalidState }
@@ -8927,6 +8946,7 @@ struct NativeControlChecks {
           try await check([forbidden: "https://evil.invalid/"])
         }
       }
+      try await refused("policy_reference_missing", "a check of a group that is not installed") { try await check(["id": "grp-none"]) }
       guard core.count["message"] == messages else { throw Failure(message: "a check with an address reached the core") }
       core.groups[1].generation = 2
       try await refused("policy_revision_conflict", "a check of a group that changed") { try await check() }

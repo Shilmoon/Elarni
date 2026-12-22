@@ -557,8 +557,10 @@ class RoutingPathTest {
         val previewReq = RoutingExplain.policyOverviewRequest(cat, route, JSONObject(), node, false, true, liveSnapshot = live, includeRuntime = false)
         assertFalse(previewReq.has("runtimeSnapshot"))
 
-        // Neither does a stale or unknown status go out, for an overview or a check.
-        for (other in listOf(live.copy(stale = true), live.copy(unknown = true), PolicyLiveSnapshot.unknown(), null)) {
+        // Neither does an unknown status go out, or one of a revision that is not installed, for an overview or a check.
+        val replaced = PolicyLiveSnapshot.parse(liveRaw, connected = true, expectPolicySession = true, installedPolicyRevision = 43L)!!
+        assertTrue(replaced.stale)
+        for (other in listOf(replaced, live.copy(unknown = true), PolicyLiveSnapshot.unknown(), null)) {
             assertFalse(RoutingExplain.policyOverviewRequest(cat, route, JSONObject(), node, false, true, liveSnapshot = other).has("runtimeSnapshot"))
             assertFalse(RoutingExplain.policyCheckRequest(cat, route, JSONObject(), "youtube.com", null, node, false, true, liveSnapshot = other).has("runtimeSnapshot"))
         }
@@ -1003,15 +1005,15 @@ class RoutingPathTest {
         )!!
         assertTrue(snap42Diverged.stale)
 
-        // A stale status explains nothing about the pending catalog.
-        assertNull(snap42Diverged.explained())
-        // Even if it were not stale, the mismatched server binding behind mem-us-1 leaves its group out of the explanation!
+        // An explanation still takes the installed status, marked as such: a group the pending catalog left alone keeps its
+        // running choice, but the other server behind mem-us-1 leaves the group out!
+        assertTrue(snap42Diverged.explained()!!.getBoolean("usingPreviousConfig"))
         val snap42NoStale = snap42Diverged.copy(stale = false)
         fun runningChoice(cat: Catalog): PolicyExplainChoice? {
             val route = cat.routes.single().copy()
             route.getJSONObject("profile").remove("ManagedSources") // The library wants a rule for each, which the fixture has not.
             route.getJSONObject("policy").getJSONArray("rules").getJSONObject(2).put("domains", JSONArray(listOf("domain:media.test")))
-            val request = RoutingExplain.policyCheckRequest(cat, route, JSONObject(), "media.test", null, cat.node("node-office-99"), false, true, liveSnapshot = snap42NoStale)
+            val request = RoutingExplain.policyCheckRequest(cat, route, JSONObject(), "media.test", null, cat.node("node-office-99"), false, true, liveSnapshot = snap42Diverged)
             return RoutingExplain.policyCheck(Native.domain("routingCheck", request)).decision!!.actualChoice
         }
         assertEquals("mem-us-1", (runningChoice(catRev42) as PolicyExplainChoice.GroupMember).member.memberId)

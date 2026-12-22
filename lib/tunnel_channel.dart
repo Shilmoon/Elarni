@@ -2124,7 +2124,7 @@ final class LivePolicyGroupsSnapshot {
         groups: [
           for (final group in groups) LivePolicyGroupStatus._read(group as Map),
         ],
-        status: raw.cast(),
+        status: raw.containsKey('error') ? const {} : raw.cast(),
       );
     }
     return const LivePolicyGroupsSnapshot.unknown('policy_invalid');
@@ -2136,6 +2136,8 @@ final class LivePolicyGroupsSnapshot {
   final int? policySequence;
   final List<LivePolicyGroupStatus> groups;
   final String? errorCode;
+
+  /// The reply itself; empty for one that is kept after a failed reading.
   final Map<String, Object?> _status;
 
   bool get isFresh => snapshotState == LivePolicySnapshotState.active;
@@ -2161,10 +2163,11 @@ final class LivePolicyGroupsSnapshot {
     return null;
   }
 
-  /// What an explanation of the routing takes as `runtimeSnapshot`: the status as it came, while it is fresh.
-  Map<String, Object?>? explained({required bool usingPreviousConfig}) => isFresh
-      ? {..._status, 'usingPreviousConfig': usingPreviousConfig}
-      : null;
+  /// What an explanation of the routing takes as `runtimeSnapshot`: the status as it came. The library leaves out the
+  /// groups that the catalog changed since the tunnel started.
+  Map<String, Object?>? explained({required bool usingPreviousConfig}) => _status.isEmpty
+      ? null
+      : {..._status, 'usingPreviousConfig': usingPreviousConfig || isStale};
 }
 
 /// Immutable dispatch-time labels for one policy group in a specific revision.

@@ -3776,6 +3776,7 @@ fn a_running_group_that_the_catalog_changed_since_is_left_out() {
         "servers": [
             {"server": server("n1"), "label": "One"},
             {"server": server("n2"), "label": "Two"},
+            {"server": server("n3"), "label": "Three"},
         ],
         "groups": [group("a", ["n1", "n2"]), group("b", ["n1", "n2"])],
     });
@@ -3812,11 +3813,24 @@ fn a_running_group_that_the_catalog_changed_since_is_left_out() {
 
     let mut swapped = catalog.clone();
     swapped["groups"][0] = group("a", ["n2", "n1"]);
+    let mut reordered = catalog.clone();
     let mut shrunk = catalog.clone();
-    let members = shrunk["groups"][0]["members"].as_array_mut().unwrap();
-    members.remove(1);
-    for changed in [swapped, shrunk] {
-        assert_eq!(choice(&changed, "a.test"), Value::Null);
+    let mut grown = catalog.clone();
+    let members = |catalog: &mut Value, edit: fn(&mut Vec<Value>)| {
+        edit(catalog["groups"][0]["members"].as_array_mut().unwrap());
+    };
+    members(&mut reordered, |members| members.reverse());
+    members(&mut shrunk, |members| members.truncate(1));
+    members(&mut grown, |members| {
+        let mut added = members[1].clone();
+        added["id"] = json!("a-3");
+        added["server"]["nodeId"] = json!("n3");
+        members.push(added);
+    });
+    let mut automatic = catalog.clone();
+    automatic["groups"][0]["strategy"] = json!("url-test");
+    for changed in [swapped, reordered, shrunk, grown, automatic] {
+        assert_eq!(choice(&changed, "a.test"), Value::Null, "{changed}");
         assert_eq!(choice(&changed, "b.test"), "b-1");
     }
 }

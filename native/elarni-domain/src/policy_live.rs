@@ -4,7 +4,6 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::policy::{
     PolicyError, PolicyGroup, PolicyGroupStrategy, ROUTING_POLICY_VERSION, ServerRef,
@@ -33,7 +32,7 @@ struct InstalledGroup {
 struct InstalledMember {
     id: String,
     label: Option<String>,
-    server: Value,
+    server: ServerRef,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -78,7 +77,7 @@ struct LiveMember {
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     label: Option<String>,
     #[serde(skip_deserializing)]
-    server: Value,
+    server: Option<ServerRef>,
     state: MemberState,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
@@ -122,6 +121,7 @@ pub struct RunningStatus {
 pub(crate) struct RunningGroup {
     pub(crate) group_id: String,
     pub(crate) generation: u64,
+    strategy: PolicyGroupStrategy,
     pub(crate) state: GroupState,
     pub(crate) active_member_id: Option<String>,
     pub(crate) reason: Option<String>,
@@ -145,10 +145,9 @@ impl RunningStatus {
         let mut status = self.clone();
         status.groups.retain(|live| {
             groups.get(&live.group_id).is_some_and(|saved| {
-                live.members.iter().all(|member| {
-                    let same = saved.member(&member.member_id);
-                    same.is_some_and(|saved| saved.server == member.server)
-                })
+                let members = saved.members.iter().map(|m| (&m.id, &m.server));
+                saved.strategy == live.strategy
+                    && members.eq(live.members.iter().map(|m| (&m.member_id, &m.server)))
             })
         });
         status
@@ -193,7 +192,7 @@ impl LiveGroup {
             }
             live.member_id = installed.id;
             live.label = installed.label;
-            live.server = installed.server;
+            live.server = Some(installed.server);
         }
         ensure(running == self.active_member_id.is_some(), "active")?;
         self.group_id = installed.id;

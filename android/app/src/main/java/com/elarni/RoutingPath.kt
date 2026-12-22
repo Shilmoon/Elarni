@@ -1507,8 +1507,9 @@ data class PolicyLiveSnapshot(
     val errorCode: String? = null,
     private val reply: JSONObject? = null,
 ) {
-    /** What an explanation of the routing takes as `runtimeSnapshot`: the status as it came, null unless it is known and current. */
-    fun explained(): JSONObject? = reply?.takeUnless { unknown || stale }?.copy()?.put("usingPreviousConfig", false)
+    /** What an explanation of the routing takes as `runtimeSnapshot`: the status as it came, null unless it is known and of the
+     *  installed revision. The library leaves out the groups that the catalog changed since. */
+    fun explained(): JSONObject? = reply?.takeUnless { unknown }?.copy()?.put("usingPreviousConfig", stale)
 
     fun group(groupId: String): PolicyLiveGroupStatus? = groups.firstOrNull { it.groupId == groupId }
 
@@ -1596,8 +1597,9 @@ data class PolicyLiveSnapshot(
                 catalogRevision > 0L -> catalogRevision
                 else -> 0L
             }
-            val stale = revisionDiverged || (expectedRev > 0L && rev != expectedRev)
-            return PolicyLiveSnapshot(raw.getString("session"), rev, raw.getLong("policySequence"), groups, stale = stale, unknown = false, reply = raw)
+            val installed = expectedRev == 0L || rev == expectedRev
+            return PolicyLiveSnapshot(raw.getString("session"), rev, raw.getLong("policySequence"), groups,
+                stale = revisionDiverged || !installed, unknown = false, reply = raw.takeIf { installed })
         }
     }
 }

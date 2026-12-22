@@ -1038,6 +1038,15 @@ void main() {
       expect(stale.isStale, isTrue);
       expect(stale.explained(usingPreviousConfig: false), isNull);
 
+      // The tunnel runs an older catalog: its status is still true. One kept after a failed reading may not be.
+      final diverged = {...validLiveSnapshot(), 'stale': true, 'usingPreviousConfig': true};
+      final older = LivePolicyGroupsSnapshot.decode(diverged);
+      expect(older.isStale, isTrue);
+      expect(older.explained(usingPreviousConfig: false), diverged);
+      final kept = LivePolicyGroupsSnapshot.decode({...diverged, 'error': 'status_unavailable'});
+      expect(kept.isStale, isTrue);
+      expect(kept.explained(usingPreviousConfig: true), isNull);
+
       final inactive = LivePolicyGroupsSnapshot.decode({'active': false, 'groups': const []});
       expect(inactive.isInactive, isTrue);
       expect(inactive.explained(usingPreviousConfig: false), isNull);

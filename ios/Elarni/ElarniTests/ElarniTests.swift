@@ -10301,6 +10301,7 @@ final class ElarniTests: XCTestCase {
         groupID: "grp-g2", session: "ios-sess-1", expectedRevision: installedRev, expectedGroupGeneration: generation))
     }
     await assertLiveRefusal("policy_revision_conflict") { try await check(generation: staleGen) }
+    await assertLiveRefusal("policy_reference_missing") { try await model.checkPolicyGroupFromUI(groupID: "grp-none") }
     XCTAssertNil(core.count["check"])
     try await check(generation: core.groups[1].generation)
     XCTAssertEqual(core.count["check"], 1)
@@ -13208,7 +13209,8 @@ final class ElarniTests: XCTestCase {
     model.liveSelectPersistenceFailure = nil
 
     // R2 Finding 3f: Concurrent `readLivePolicy()` replacing session (`sess-f23` -> `sess-replacement`)
-    // WITHOUT an external epoch bump MUST bump the epoch and fence a delayed `checkPolicyGroup` reply for `sess-f23`!
+    // WITHOUT an external epoch bump MUST bump the epoch and fence a delayed `checkPolicyGroup` reply for `sess-f23`,
+    // also when a read between them failed!
     tunnel.session.asyncLivePolicyHandler = nil
     tunnel.session.livePolicyHandler = { _ in ["schemaVersion": 1, "code": "ok", "snapshot": validSnap(session: "sess-f23", seq: 10)] }
     await model.readLivePolicy()
@@ -13217,11 +13219,12 @@ final class ElarniTests: XCTestCase {
     var currentReadSession = "sess-f23"
     var currentReadRev = installedRev
     var currentReadSeq: UInt64 = 10
+    var readFails = false
     tunnel.session.livePolicyHandler = nil
     tunnel.session.asyncLivePolicyHandler = { req, complete in
       switch req["operation"] as? String {
       case "readPolicyGroups":
-        complete(["schemaVersion": 1, "code": "ok", "snapshot": validSnap(session: currentReadSession, revision: currentReadRev, seq: currentReadSeq)])
+        complete(readFails ? nil : ["schemaVersion": 1, "code": "ok", "snapshot": validSnap(session: currentReadSession, revision: currentReadRev, seq: currentReadSeq)])
       case "checkPolicyGroup":
         heldCheckReply = complete
       default:
@@ -13232,6 +13235,10 @@ final class ElarniTests: XCTestCase {
       try await checkAuto()
     }
     while heldCheckReply == nil { await Task.yield() }
+    readFails = true
+    await model.readLivePolicy()
+    XCTAssertTrue(model.isLivePolicyUnknown)
+    readFails = false
     currentReadSession = "sess-replacement"
     currentReadSeq = 1
     await model.readLivePolicy()
