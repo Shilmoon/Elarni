@@ -548,8 +548,15 @@ extension TunnelMethodChannel {
   nonisolated private static func decodeCoreResponse(_ data: Data, method: String, probeConfiguration: [String: Any]?) throws -> [String: Any] {
     guard let response = try JSONSerialization.jsonObject(
       with: data
-    ) as? [String: Any],
-          var result = response["data"] as? [String: Any] else {
+    ) as? [String: Any] else {
+      throw RunnerTunnelError.pingFailure
+    }
+    // A backup that does not open or gets no usable password says so; it was "operation failed".
+    if method != "ping", response["success"] as? Bool != true,
+       case SubscriptionError.fetchClass(let code) = SubscriptionFeedFetcher.error(from: response) {
+      throw SubscriptionError.fetchClass(code)
+    }
+    guard var result = response["data"] as? [String: Any] else {
       throw RunnerTunnelError.pingFailure
     }
     if method == "ping", let probeConfiguration,
