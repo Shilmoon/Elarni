@@ -9493,10 +9493,17 @@ struct NativeControlChecks {
   static func editorSaveAndDeletionChecks(store: SubscriptionStore, messenger: ControlMessenger) async throws {
     let subID = try await store.registerProfiles((1...4).map {
       "vless://11111111-1111-4000-8000-00000000005\($0)@198.51.100.\(110 + $0):443?encryption=none&security=tls&sni=e\($0).example.invalid&type=tcp#Editor\($0)"
-    }.joined(separator: "\n"))
+    }.joined(separator: "\n") + ["a1", "b2"].map {
+      "\nvless://11111111-1111-4000-8000-000000000056@198.51.100.116:443?encryption=none&security=reality&sni=twin.example.invalid&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=\($0)&type=tcp#Twin \($0)"
+    }.joined())
     _ = try await store.refresh(id: subID)
-    let nodes = ((store.snapshot()["subscriptions"] as? [[String: Any]])?
-      .first(where: { $0["id"] as? String == subID })?["nodes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+    // The local list has the servers of other checks, too.
+    let stored = (store.snapshot()["subscriptions"] as? [[String: Any]])?
+      .first(where: { $0["id"] as? String == subID })?["nodes"] as? [[String: Any]] ?? []
+    let nodes = try ["Editor1", "Editor2", "Editor3", "Editor4", "Twin a1", "Twin b2"].map { name in
+      guard let id = stored.first(where: { $0["name"] as? String == name })?["id"] as? String else { throw Failure(message: "no \(name)") }
+      return id
+    }
     // The selected server cannot be deleted: the import selected the first one.
     try store.commitSelection(nodeID: nodes[3])
     func server(_ index: Int) -> [String: Any] {
@@ -9583,9 +9590,10 @@ struct NativeControlChecks {
     try expect(rules(id).count == 128, "a list did not take the place of a rule")
 
     // A group replaced by Direct, Proxy or Block: its list goes there in the profile that is shared, too.
-    func group(_ name: String, _ members: [Int]) async throws -> String {
+    func group(_ name: String, _ members: [Int], selected: Int? = nil) async throws -> String {
       let reply = try await messenger.call("createPolicyGroup", arguments: [
         "name": name, "strategy": "select", "expectedRevision": store.coordinatedRevision,
+        "selectedMemberId": "m\(selected ?? members[0])",
         "members": members.map { ["id": "m\($0)", "server": ["subscriptionId": subID, "nodeId": nodes[$0]]] },
       ])
       guard let id = (reply["group"] as? [String: Any])?["id"] as? String else { throw Failure(message: "no group: \(reply)") }
@@ -9629,6 +9637,12 @@ struct NativeControlChecks {
     _ = try await messenger.call("deleteNode", arguments: ["nodeId": nodes[2], "expectedRevision": store.coordinatedRevision])
     let left = store.routing.policyGroupsSnapshot().first { $0.id == pool }?.members.map(\.server.nodeId)
     try expect(left == [nodes[3]], "the pool kept \(String(describing: left))")
+    // Its twin, the same server with another short id, stays itself.
+    let twins = try await group("Twins", [4, 5], selected: 5)
+    _ = try await messenger.call("deleteNode", arguments: ["nodeId": nodes[4], "expectedRevision": store.coordinatedRevision])
+    let twin = store.routing.policyGroupsSnapshot().first { $0.id == twins }
+    try expect(twin?.members.map(\.server.nodeId) == [nodes[5]] && twin?.selectedMemberId == "m5" && twin?.blockedReason == nil,
+      "deleting a server took its twin's place: \(String(describing: twin))")
     try await setRules([custom("one", server(3)), list(["kind": "block"])])
     _ = try await messenger.call("deleteSubscription", arguments: [
       "id": subID, "expectedRevision": store.coordinatedRevision, "policyResolution": ["action": "block"],

@@ -1400,13 +1400,10 @@ final class SubscriptionStore {
     let ownerRestricted = record.metadata?.hideURL == true || (record.isLocal != true && record.metadata?.hideURL == nil)
     let oldRouting = try routing.checkpoint()
     let targetRevision = coordinatedRevision + 1
-    var nextCatalog = catalog
-    nextCatalog.subscriptions.remove(at: index)
-    nextCatalog.selectedNodeID = nextSelected
     let reconciledRouting: Data? = routing.catalogSchemaVersion != 2 ? nil : try stagedRouting {
       try routing.removeSubscription(id: id, restricted: ownerRestricted)
       try removeFromPolicies(subscriptionID: id, resolution: policyResolution, approvedImpact: approvedImpact,
-                             in: nextCatalog, revision: targetRevision)
+                             revision: targetRevision)
     }
     let marker = RefreshTransaction(
       schemaVersion: 2,
@@ -1795,7 +1792,7 @@ final class SubscriptionStore {
     if routing.hasV2PolicyState {
       let reconciled = try stagedRouting {
         try removeFromPolicies(servers: removed, resolution: policyResolution, approvedImpact: approvedImpact,
-                               in: nextCatalog, revision: targetRevision)
+                               revision: targetRevision)
       }
       if inTransaction {
         try routing.restore(reconciled)
@@ -4317,10 +4314,10 @@ final class SubscriptionStore {
     ], revision: revision)
   }
 
-  /// Takes removed servers, or a removed subscription's, out of the policies in a staging of `routing`. Without a
-  /// `resolution` for an approved impact the rules that name them wait for a repair.
+  /// Takes the servers, or those of a subscription, that are about to be removed out of the policies in a staging of
+  /// `routing`. Without a `resolution` for an approved impact the rules that name them wait for a repair.
   private func removeFromPolicies(servers: [PolicyServerRef] = [], subscriptionID: String? = nil, resolution: [String: Any]?,
-                                  approvedImpact: Bool, in nextCatalog: SubscriptionCatalog, revision: UInt64) throws {
+                                  approvedImpact: Bool, revision: UInt64) throws {
     var edit: [String: Any] = [
       "kind": "removeServers",
       "servers": try RoutingDomainDecoder.encodeJSONArray(servers),
@@ -4328,7 +4325,8 @@ final class SubscriptionStore {
     ]
     edit["resolution"] = resolution ?? (approvedImpact ? ["action": "repair"] : nil)
     let touched = routing.profileIDs(servers: { servers.contains($0) || $0.subscriptionId == subscriptionID })
-    try reconcilePolicies(edit, in: nextCatalog, revision: revision)
+    // With the servers still in the catalog: a missing one would be looked for among those that are the same as it.
+    try reconcilePolicies(edit, revision: revision)
     if resolution?["target"] != nil { try enforcePolicyBudgets(profileIDs: touched) }
   }
 
