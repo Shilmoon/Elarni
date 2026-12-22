@@ -345,9 +345,11 @@ class ChangedFilesRouting(WorkflowStep):
                 outputs = self.changes(runners=fleet(busy={'elarni-linux-wsl'}), queue={RUN - 1: [(status, emulators)]})
                 self.assertEqual(outputs.routes['windows'], WINDOWS)
         # An unread queue cannot rule the emulators out: only an idle WSL does.
-        for runners, expected in ((fleet(busy={'elarni-linux-wsl'}), WINDOWS), (fleet(wsl='offline'), WINDOWS), (fleet(), POOL)):
-            with self.subTest('unread queue', expected=expected):
-                outputs = self.changes(runners=runners, queue=REFUSED)
+        unreadable = {RUN - 1: [('queued', None)]}
+        for runners, queue, expected in ((fleet(busy={'elarni-linux-wsl'}), REFUSED, WINDOWS), (fleet(wsl='offline'), REFUSED, WINDOWS),
+                                         (fleet(), REFUSED, POOL), (fleet(), unreadable, POOL)):
+            with self.subTest('unread queue', queue=queue, expected=expected):
+                outputs = self.changes(runners=runners, queue=queue)
                 self.assertEqual(outputs.routes['windows'], expected)
                 self.assertIn('::warning::Could not read the queue', outputs.log)
 

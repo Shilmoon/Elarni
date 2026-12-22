@@ -230,7 +230,8 @@ def read_queue(event, repository, run, runners):
     if others is not None:
         others = [other for other in others if other != run]
         with ThreadPoolExecutor(8) as pool:
-            replies = list(pool.map(lambda other: read(f'runs/{other}/jobs?per_page=100', '[.jobs[] | {name, status, labels}]'), others))
+            # .labels[] makes gh fail on a job without a list of labels too.
+            replies = list(pool.map(lambda other: read(f'runs/{other}/jobs?per_page=100', '[.jobs[] | {name, status, labels: [.labels[]]}]'), others))
     if others is None or None in replies:
         print('::warning::Could not read the queue; no job moves to a hosted runner because of it')
         return None
