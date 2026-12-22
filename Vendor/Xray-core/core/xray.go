@@ -202,6 +202,8 @@ func New(config *Config) (*Instance, error) {
 
 	done, err := initInstanceWithConfig(config, server)
 	if done {
+		// Elarni: a core that is not made leaves the system dialer it may have taken
+		server.ForgetSystemDialer()
 		return nil, err
 	}
 
@@ -213,6 +215,7 @@ func NewWithContext(ctx context.Context, config *Config) (*Instance, error) {
 
 	done, err := initInstanceWithConfig(config, server)
 	if done {
+		server.ForgetSystemDialer()
 		return nil, err
 	}
 

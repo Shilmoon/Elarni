@@ -91,10 +91,29 @@ func StartXrayFromJSON(configJSON string) (*core.Instance, error) {
 }
 
 // startCore starts a core, with the rule sets its configuration holds for its backup servers.
-func startCore(configJSON string) (_ *core.Instance, _ *ruleSets, startErr error) {
+func startCore(configJSON string) (*core.Instance, *ruleSets, error) {
 	if err := share.ValidateClientFileAccess([]byte(configJSON)); err != nil {
 		return nil, nil, fmt.Errorf("xray_config_invalid: %w", err)
 	}
+	return startLoaded(configJSON, nil, nil, nil)
+}
+
+// loadCore loads a core's configuration and the rule sets it holds; the caller holds the asset scope.
+func loadCore(configJSON string) (*core.Config, *ruleSetsSection, error) {
+	config, err := core.LoadConfig("json", bytes.NewReader([]byte(configJSON)))
+	if err != nil {
+		return nil, nil, fmt.Errorf("xray_config_invalid: %w", err)
+	}
+	section, err := readRuleSets(configJSON)
+	if err != nil {
+		return nil, nil, fmt.Errorf("xray_config_invalid: %w", err)
+	}
+	return config, section, nil
+}
+
+// startLoaded is startCore once file access is checked: config and section are configJSON loaded already, or nil.
+// previous is the core a switch replaces (switch.go), which the new one takes over from; nil for a start.
+func startLoaded(configJSON string, config *core.Config, section *ruleSetsSection, previous *core.Instance) (_ *core.Instance, _ *ruleSets, startErr error) {
 	if flightrecorder.Enabled() {
 		started := time.Now()
 		flightrecorder.Record(flightrecorder.Event{Name: "core_start"})
@@ -107,14 +126,13 @@ func startCore(configJSON string) (_ *core.Instance, _ *ruleSets, startErr error
 		sets   *ruleSets
 	)
 	if err := WithAssetScope(nil, func() error {
-		config, err := core.LoadConfig("json", bytes.NewReader([]byte(configJSON)))
-		if err != nil {
-			return fmt.Errorf("xray_config_invalid: %w", err)
+		if config == nil {
+			var err error
+			if config, section, err = loadCore(configJSON); err != nil {
+				return err
+			}
 		}
-		section, err := readRuleSets(configJSON)
-		if err != nil {
-			return fmt.Errorf("xray_config_invalid: %w", err)
-		}
+		var err error
 		server, err = core.New(config)
 		if err != nil {
 			return fmt.Errorf("xray_initialization_failed: %w", err)
@@ -125,9 +143,17 @@ func startCore(configJSON string) (_ *core.Instance, _ *ruleSets, startErr error
 	}); err != nil {
 		return nil, nil, err
 	}
+	if previous != nil {
+		takeOverFakeDNS(server, previous)
+	}
 	if err := server.Start(); err != nil {
 		_ = server.Close()
+		// Elarni: it took the system dialer when it was made
+		server.ForgetSystemDialer()
 		return nil, nil, fmt.Errorf("xray_start_failed: %w", err)
+	}
+	if previous != nil {
+		takeOverQUICNames(server, previous)
 	}
 	return server, sets, nil
 }
@@ -140,9 +166,14 @@ func RunXrayFromJSON(configJSON string) (err error) {
 	if coreServer != nil {
 		return ErrAlreadyRunning
 	}
+	return runCore(configJSON, func() (*core.Instance, *ruleSets, error) { return startCore(configJSON) })
+}
 
+// runCore makes the core that start starts, of configJSON, the running one; the caller holds coreServerMu, and no
+// core runs.
+func runCore(configJSON string, start func() (*core.Instance, *ruleSets, error)) (err error) {
 	memory.InitForceFree()
-	server, sets, err := startCore(configJSON)
+	server, sets, err := start()
 	if err != nil {
 		return
 	}
@@ -169,6 +200,11 @@ func GetXrayState() bool {
 func StopXray() error {
 	coreServerMu.Lock()
 	defer coreServerMu.Unlock()
+	return stopCore()
+}
+
+// stopCore stops the running core, if one runs; the caller holds coreServerMu.
+func stopCore() error {
 	if coreServer != nil {
 		// The selector's loop takes no lock of this file, so it is waited for here.
 		selector := coreFailover

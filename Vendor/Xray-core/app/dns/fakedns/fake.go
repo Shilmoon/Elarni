@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"math/big"
+	"slices"
 	"sync"
 	"time"
 
@@ -11,13 +12,14 @@ import (
 	"github.com/xtls/xray-core/common/cache"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/features"
 	"github.com/xtls/xray-core/features/dns"
 )
 
 type Holder struct {
 	domainToIP cache.Lru
 	ipRange    *net.IPNet
-	mu         sync.Mutex
+	mu         *sync.Mutex // Elarni: shared with the pool whose table it took over (TakeOver)
 
 	config *FakeDnsPool
 }
@@ -42,6 +44,9 @@ func (*Holder) Type() interface{} {
 }
 
 func (fkdns *Holder) Start() error {
+	if fkdns.domainToIP != nil {
+		return nil // Elarni: it took over a table (TakeOver)
+	}
 	if fkdns.config != nil && fkdns.config.IpPool != "" && fkdns.config.LruSize > 0 {
 		return fkdns.initializeFromConfig()
 	}
@@ -94,6 +99,37 @@ func (fkdns *Holder) initialize(ipPoolCidr string, lruSize int) error {
 	}
 	fkdns.domainToIP = cache.NewLru(lruSize)
 	fkdns.ipRange = ipRange
+	fkdns.mu = new(sync.Mutex)
+	return nil
+}
+
+// TakeOver gives each pool of next whose range and size are those of a started pool of previous that pool's table
+// of names and addresses with its lock, which both share from then on, and the pool keeps it when next starts
+// (Elarni). A switch of the tunnel's core calls it before the new core starts: the apps go on sending to the
+// addresses the old core gave them, through the new one. Each is a FakeDNS engine of a core, or nil.
+func TakeOver(next, previous features.Feature) {
+	older := holders(previous)
+	for _, holder := range holders(next) {
+		for i, old := range older {
+			if old.domainToIP != nil && old.config != nil && holder.config != nil && old.config.LruSize == holder.config.LruSize {
+				if _, ipRange, err := net.ParseCIDR(holder.config.IpPool); err == nil && ipRange.String() == old.ipRange.String() {
+					holder.domainToIP, holder.ipRange, holder.mu = old.domainToIP, old.ipRange, old.mu
+					older = slices.Delete(older, i, i+1)
+					break
+				}
+			}
+		}
+	}
+}
+
+// holders are the pools of a FakeDNS engine.
+func holders(engine features.Feature) []*Holder {
+	switch engine := engine.(type) {
+	case *HolderMulti:
+		return slices.Clone(engine.holders)
+	case *Holder:
+		return []*Holder{engine}
+	}
 	return nil
 }
 
