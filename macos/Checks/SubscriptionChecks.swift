@@ -3880,9 +3880,10 @@ struct SubscriptionChecks {
         try expect(!plainBytes.contains(sentinel), "v2 backup leaked sentinel: \(sentinel)")
       }
       // Active snapshot blocks backup restore (disconnected only)
-      store.pinActiveSnapshot(id: "live-tunnel", secretRefs: [try store.outboundRef(nodeID: pubNodes[0])])
+      let liveRef = try store.outboundRef(nodeID: pubNodes[0])
+      store.activeSnapshotSecretRefs = { [liveRef] }
       try await rejectsAsync { _ = try await store.beginBackupRestore(backup.document) }
-      store.releaseActiveSnapshot(id: "live-tunnel")
+      store.activeSnapshotSecretRefs = { [] }
 
       // Disconnected v2 restore allocates fresh IDs and preserves repair state
       let restoreDir = directory.appendingPathComponent("restore-v2")
@@ -4222,7 +4223,7 @@ struct SubscriptionChecks {
       let oldUnpinnedRef = try afterAsymStale.outboundRef(nodeID: nodesA[1])
       _ = try await afterAsymStale.beginBackupRestore(documentV2)
       // Simulate pin added & Keychain locked before finishBackupRestore
-      afterAsymStale.pinActiveSnapshot(id: "late-pin", secretRefs: [oldPinnedRef])
+      afterAsymStale.activeSnapshotSecretRefs = { [oldPinnedRef] }
       secrets.locked = true
       try afterAsymStale.finishBackupRestore()
       try expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("refresh-transaction-v1.json").path),
@@ -4232,11 +4233,11 @@ struct SubscriptionChecks {
         "finishBackupRestore deleted pinned or locked secrets")
       // Reopen to prove retryable refs were durably persisted BEFORE clearing the journal!
       let afterRestoreReopen = try openStore(at: dir, secrets: secrets, policyGroupsEnabled: true)
-      afterRestoreReopen.pinActiveSnapshot(id: "late-pin", secretRefs: [oldPinnedRef])
+      afterRestoreReopen.activeSnapshotSecretRefs = { [oldPinnedRef] }
       try afterRestoreReopen.reclaimRetiredSecrets()
       try expect(secrets.data(oldUnpinnedRef) == nil && secrets.data(oldPinnedRef) != nil,
         "reclaim after unlock did not delete unpinned ref or deleted pinned ref")
-      afterRestoreReopen.releaseActiveSnapshot(id: "late-pin")
+      afterRestoreReopen.activeSnapshotSecretRefs = { [] }
       try afterRestoreReopen.reclaimRetiredSecrets()
       try expect(secrets.data(oldPinnedRef) == nil, "released pinned ref was not reclaimed")
     }

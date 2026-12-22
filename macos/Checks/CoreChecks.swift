@@ -3254,7 +3254,7 @@ struct CoreChecks {
     try expect(seenGenerations.snapshot.contains(2) && !staleCoordinator.isInFlight,
                "stale generation completion interfered with newer F3 retry")
 
-    // 4. Finding #5: cancelAndWait joins in-flight retry callback before returning.
+    // 4. Finding #5: joining the tasks of cancelAndCaptureTasks waits for the in-flight retry callback.
     let entered = Signal(), release = Signal()
     let order = Locked<[String]>([])
     let drainCoord = EndpointRetryCoordinator(backoffSeconds: [0.001]) { _ in
@@ -3269,11 +3269,11 @@ struct CoreChecks {
     }
     await entered.wait()
     let stopper = Task {
-      await drainCoord.cancelAndWait()
+      for task in drainCoord.cancelAndCaptureTasks() { await task.value }
       order.withValue { $0.append("final-stop") }
     }
     try await Task.sleep(for: .milliseconds(10))
-    try expect(order.snapshot.isEmpty, "cancelAndWait returned before in-flight retry finished")
+    try expect(order.snapshot.isEmpty, "cancelled retry tasks finished before the in-flight retry")
     await release.fire()
     await stopper.value
     try expect(order.snapshot == ["retry-finished", "final-stop"], "shutdown did not join in-flight retry: \(order.snapshot)")

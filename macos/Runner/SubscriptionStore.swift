@@ -259,7 +259,6 @@ final class SubscriptionStore {
   var runtimeReconciliationRequired: Bool { catalog.runtimeReconciliationRequired == true }
   /// Secret references pinned by an active tunnel/snapshot; never reclaimed until released.
   var activeSnapshotSecretRefs: () -> Set<String> = { [] }
-  private var pinnedSnapshotSecretRefs: [String: Set<String>] = [:]
   /// Host-computed trusted capabilities; never sourced from untrusted inputs (Plan §3.7 F7, §5.1).
   let explicitReleaseCheckpoint: ApplePolicyReleaseCheckpoint?
   private let policyGroupsGate: Bool
@@ -956,7 +955,7 @@ final class SubscriptionStore {
       if transaction == nil {
         let retained = Set(catalog.subscriptions.flatMap {
           $0.allNodes.map(\.outboundRef) + ($0.retiredSecretRefs ?? []) + [$0.finalURLRef].compactMap { $0 }
-        }).union(externalActiveSecretRefs)
+        }).union(activeSnapshotSecretRefs())
         newRefs.filter { !retained.contains($0) }.forEach(deleteSecret)
       }
       if error is CancellationError { throw error }
@@ -1103,29 +1102,14 @@ final class SubscriptionStore {
     refreshGenerations.removeAll()
   }
 
-  func pinActiveSnapshot(id: String, secretRefs: Set<String>) {
-    if secretRefs.isEmpty { pinnedSnapshotSecretRefs.removeValue(forKey: id) }
-    else { pinnedSnapshotSecretRefs[id] = secretRefs }
-  }
-
-  func releaseActiveSnapshot(id: String) {
-    pinnedSnapshotSecretRefs.removeValue(forKey: id)
-  }
-
   private static func catalogLiveSecretRefs(_ catalog: SubscriptionCatalog) -> Set<String> {
     Set(catalog.subscriptions.flatMap {
       $0.allNodes.map(\.outboundRef) + [$0.sourceRef] + [$0.finalURLRef].compactMap { $0 }
     })
   }
 
-  private var externalActiveSecretRefs: Set<String> {
-    var refs = activeSnapshotSecretRefs()
-    for pinned in pinnedSnapshotSecretRefs.values { refs.formUnion(pinned) }
-    return refs
-  }
-
   var protectedSecretRefs: Set<String> {
-    Self.catalogLiveSecretRefs(catalog).union(externalActiveSecretRefs)
+    Self.catalogLiveSecretRefs(catalog).union(activeSnapshotSecretRefs())
   }
 
   private static func fileDigest(_ url: URL) -> String? {
@@ -1252,7 +1236,7 @@ final class SubscriptionStore {
       if !marker.candidateSecretRefs.isEmpty {
         if marker.catalogReplacement == true {
           let liveRestored = Self.catalogLiveSecretRefs(restored)
-          let activeExternal = externalActiveSecretRefs
+          let activeExternal = activeSnapshotSecretRefs()
           var deferred: [String] = []
           for ref in marker.candidateSecretRefs where !liveRestored.contains(ref) {
             if activeExternal.contains(ref) || !tryDeleteSecret(ref) {
@@ -1291,7 +1275,7 @@ final class SubscriptionStore {
     guard transaction == nil, !runtimeReconciliationRequired else { throw SubscriptionError.invalidState }
     let prior = catalog
     let liveRefs = Self.catalogLiveSecretRefs(catalog)
-    let activeExternal = externalActiveSecretRefs
+    let activeExternal = activeSnapshotSecretRefs()
     let protected = liveRefs.union(activeExternal)
     let allRetired = Set(catalog.subscriptions.flatMap { $0.retiredSecretRefs ?? [] })
       .union(catalog.detachedRetiredSecretRefs ?? [])
@@ -1448,7 +1432,7 @@ final class SubscriptionStore {
       capabilityRefusalBackoffUntil.removeValue(forKey: id)
       capabilityRefusalAttempts.removeValue(forKey: id)
       if !retiredToClean.isEmpty {
-        let activeExternal = externalActiveSecretRefs
+        let activeExternal = activeSnapshotSecretRefs()
         var deleted: Set<String> = []
         for ref in retiredToClean where !activeExternal.contains(ref) {
           if tryDeleteSecret(ref) { deleted.insert(ref) }
@@ -2705,7 +2689,7 @@ final class SubscriptionStore {
   /// found again by its configuration.
   func beginBackupRestore(_ payload: [String: Any], perAppServerIDs: Set<String> = []) async throws -> [String: Any] {
     guard transaction == nil, !publicationRecoveryRequired, !runtimeReconciliationRequired,
-          externalActiveSecretRefs.isEmpty else { throw SubscriptionError.invalidState }
+          activeSnapshotSecretRefs().isEmpty else { throw SubscriptionError.invalidState }
     guard let verNum = payload["version"] as? NSNumber,
           CFGetTypeID(verNum) != CFBooleanGetTypeID(),
           verNum.doubleValue == Double(verNum.intValue) else {
@@ -2736,7 +2720,7 @@ final class SubscriptionStore {
     })
     try Task.checkCancellation()
     guard catalogRevision == revision, transaction == nil, !publicationRecoveryRequired,
-          !runtimeReconciliationRequired, externalActiveSecretRefs.isEmpty else { throw SubscriptionError.invalidState }
+          !runtimeReconciliationRequired, activeSnapshotSecretRefs().isEmpty else { throw SubscriptionError.invalidState }
     var nextParsed = parsed.makeIterator()
     cancelRefreshes()
     let previous = catalog
@@ -2912,7 +2896,7 @@ final class SubscriptionStore {
     })
     try Task.checkCancellation()
     guard catalogRevision == revision, transaction == nil, !publicationRecoveryRequired,
-          !runtimeReconciliationRequired, externalActiveSecretRefs.isEmpty else { throw SubscriptionError.invalidState }
+          !runtimeReconciliationRequired, activeSnapshotSecretRefs().isEmpty else { throw SubscriptionError.invalidState }
     // Evaluate device-class policy budget for every assigned & enabled restored policy BEFORE writing secrets or stores (Plan §2.2, §3.4).
     var parsedNodeBytes: [PolicyServerRef: Int] = [:]
     var backupServersPayload: [[String: Any]] = []
@@ -3094,7 +3078,7 @@ final class SubscriptionStore {
     capabilityRefusalBackoffUntil.removeAll()
     capabilityRefusalAttempts.removeAll()
     if !retiredToClean.isEmpty {
-      let activeExternal = externalActiveSecretRefs
+      let activeExternal = activeSnapshotSecretRefs()
       var deleted: Set<String> = []
       for ref in retiredToClean where !activeExternal.contains(ref) {
         if tryDeleteSecret(ref) { deleted.insert(ref) }

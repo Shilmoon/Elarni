@@ -2318,10 +2318,6 @@ final class IOSAppModel {
 
   // MARK: - Policy Editing Coordinator (PR 35A)
 
-  func classifyServerEligibility(_ ref: PolicyServerRef) -> PolicyServerEligibility {
-    PolicyServerEligibility(store?.policyEligibility()[ref])
-  }
-
   /// Captures ONE atomic catalog snapshot at a single `coordinatedRevision` for opening or reloading any policy editor,
   /// raw JSON editor, shared group editor, or repair sheet.
   func policyEditingSnapshot() -> PolicyEditingSnapshot {
@@ -3197,10 +3193,6 @@ final class IOSAppModel {
       liveUnknown: vpn.connected && !isViewedOnly && isLivePolicyUnknown,
       usingPreviousConfig: vpn.connected && !isViewedOnly && usingPreviousConfig
     )
-  }
-
-  func loadPolicyOverview(profile: RoutingProfile, isViewedOnly: Bool) async throws -> PolicyOverviewData {
-    try await RoutingExplain.policyOverview(policyOverviewPayload(profile: profile, isViewedOnly: isViewedOnly))
   }
 
   func checkPolicyRoute(

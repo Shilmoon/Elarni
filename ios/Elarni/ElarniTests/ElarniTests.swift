@@ -7859,7 +7859,7 @@ final class ElarniTests: XCTestCase {
     // Changed secretRef under same node ID invalidates cross-source digest & preserves active snapshot secret.
     let revBefore = try store.configurationRevision(nodeID: nodeA)
     let oldRefB1 = try store.outboundRef(nodeID: nodeB1)
-    store.pinActiveSnapshot(id: "ios-live", secretRefs: [oldRefB1])
+    store.activeSnapshotSecretRefs = { [oldRefB1] }
 
     // Inaccessible Keychain fails closed cleanly.
     fixture.locked = true
@@ -7878,7 +7878,7 @@ final class ElarniTests: XCTestCase {
     XCTAssertNotEqual(try store.configurationRevision(nodeID: nodeA), revBefore)
     try store.reclaimRetiredSecrets()
     XCTAssertNotNil(fixture.secrets[oldRefB1], "active snapshot secret was prematurely reclaimed")
-    store.releaseActiveSnapshot(id: "ios-live")
+    store.activeSnapshotSecretRefs = { [] }
     try store.reclaimRetiredSecrets()
     XCTAssertNil(fixture.secrets[oldRefB1])
     XCTAssertNotNil(fixture.secrets[newRefB1])
@@ -8309,18 +8309,18 @@ final class ElarniTests: XCTestCase {
     let unpinnedRef = try pinStore.outboundRef(nodeID: pinNodes[1])
     let v1Backup = try pinStore.backupCatalog().document
     _ = try await pinStore.beginBackupRestore(v1Backup)
-    pinStore.pinActiveSnapshot(id: "ios-pin", secretRefs: [pinnedRef])
+    pinStore.activeSnapshotSecretRefs = { [pinnedRef] }
     pinFix.locked = true
     try pinStore.finishBackupRestore()
     pinFix.locked = false
     XCTAssertNotNil(pinFix.secrets[pinnedRef])
     XCTAssertNotNil(pinFix.secrets[unpinnedRef])
     let pinReopened = try pinFix.store()
-    pinReopened.pinActiveSnapshot(id: "ios-pin", secretRefs: [pinnedRef])
+    pinReopened.activeSnapshotSecretRefs = { [pinnedRef] }
     try pinReopened.reclaimRetiredSecrets()
     XCTAssertNil(pinFix.secrets[unpinnedRef])
     XCTAssertNotNil(pinFix.secrets[pinnedRef])
-    pinReopened.releaseActiveSnapshot(id: "ios-pin")
+    pinReopened.activeSnapshotSecretRefs = { [] }
     try pinReopened.reclaimRetiredSecrets()
     XCTAssertNil(pinFix.secrets[pinnedRef])
   }

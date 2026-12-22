@@ -1437,12 +1437,6 @@ final class EndpointRetryCoordinator: @unchecked Sendable {
     _ = cancelAndCaptureTasks()
   }
 
-  /// Cancels any active retry loop and awaits completion of all in-flight attempts.
-  func cancelAndWait() async {
-    let tasks = cancelAndCaptureTasks()
-    for task in tasks { await task.value }
-  }
-
   private func runLoop(
     epoch myEpoch: UInt64,
     onRetry: @escaping @Sendable (Context) async throws -> Outcome
