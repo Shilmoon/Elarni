@@ -147,7 +147,8 @@ type failoverTimings struct {
 	cooldown time.Duration
 	// With no other server left, a failed one is asked again once its failure is this old: the
 	// server the traffic left may be back when the one it went to fails. The waits between the
-	// rounds space what follows.
+	// rounds space what follows. A retry with none of them to ask asks one backup that only failed
+	// a probe sooner (round).
 	revisit time.Duration
 	// The waits between rounds while no server answers; the last repeats.
 	retries []time.Duration
@@ -1165,6 +1166,10 @@ func (f *failover) round(ctx context.Context, reason string, doubted time.Time) 
 	// the traffic, those that failed at least revisit ago. One that failed in this round waits.
 	// Under a reserve policy every ordinary server is asked, in the provider's order, before the
 	// reserve servers are: the reserve's traffic is metered.
+	// A retry while no server answers that has none of them to ask asks one backup that only failed
+	// a probe, however lately, the one asked longest ago: it may have been down for that moment
+	// only, and a retry adds one backup's probe at most.
+	early := -1
 	var candidates, cooling []int
 	for i, member := range f.members {
 		switch age := now.Sub(member.failedAt); {
@@ -1177,7 +1182,12 @@ func (f *failover) round(ctx context.Context, reason string, doubted time.Time) 
 			candidates = append(candidates, i)
 		case age >= f.timings.revisit:
 			cooling = append(cooling, i)
+		case f.exhausted && member.reason == "probe" && !member.carried && (early < 0 || member.probed.Before(f.members[early].probed)):
+			early = i
 		}
+	}
+	if early >= 0 && len(candidates)+len(cooling) == 0 {
+		cooling = append(cooling, early)
 	}
 	for _, i := range append(candidates, cooling...) {
 		member := f.members[i]
@@ -1185,8 +1195,11 @@ func (f *failover) round(ctx context.Context, reason string, doubted time.Time) 
 			return
 		}
 		if !f.probe(ctx, member, f.policy) {
-			member.fail("probe", time.Time{})
-			member.carried = false
+			// One asked early keeps the time of its failure, and so its revisit.
+			if i != early {
+				member.fail("probe", time.Time{})
+				member.carried = false
+			}
 			continue
 		}
 		if len(f.spec.Transfers) != 0 {
