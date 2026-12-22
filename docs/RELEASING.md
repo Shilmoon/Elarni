@@ -18,7 +18,10 @@ nothing they build is published.
    refuses any commit without a completed `Development checks` run whose platform, server-core and
    aggregate jobs all passed without skips. It then builds the Linux packages, the Windows ZIP and
    MSI, the source archives and the unsigned APK (checking APK `versionName`/`versionCode` against
-   `pubspec.yaml`), and records build provenance for each file.
+   `pubspec.yaml`), connects the real VPN with the Linux and Windows packages (the "vpn acceptance"
+   jobs, [TESTING.md](TESTING.md#disposable-test-hosts)), and records build provenance for each file.
+   A failed acceptance leaves the build without provenance, and `publish` refuses it; after a flaky
+   failure, re-run the failed jobs.
 2. [On the release machine](#on-the-release-machine), which holds the Android signing key, sign the APK,
    write `SHA256SUMS`, sign it with the release key and upload a draft release at the run's commit with
    every file of the run plus `SHA256SUMS` and `SHA256SUMS.sig`. Keep the updater-expected filenames
@@ -271,4 +274,14 @@ See [linux/README.md](../linux/README.md) for installation.
   Check that settings, servers and routing survive and no routes or DNS changes
   are left behind.
 - Check that uninstall keeps user data.
+- Connect the real VPN on the platforms the release workflow does not cover, when the release changes
+  their tunnel, DNS or kill switch code (`git diff --stat v<last release> -- ios macos android native Vendor`):
+  - macOS: `scripts/check-extension` on a disposable account
+    ([TESTING.md](TESTING.md#disposable-test-hosts)).
+  - iPhone: install the TestFlight build, connect, switch between Wi-Fi and mobile data, disconnect.
+    The simulator has no packet tunnel.
+  - Android: install the signed APK over the last release and do the same. The emulators cover the
+    tunnel itself on every `main` commit.
+  - Linux desktop: `scripts/check-linux-desktop`, for the camera and the window under X11 and Wayland.
+  Name each run, its commit and its result in the pull request that sets the version.
 - Read the notes against [Release notes](#release-notes): short, for users, the full list linked.

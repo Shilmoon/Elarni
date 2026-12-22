@@ -20,6 +20,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   The runner checks guest readiness, records stage timings and failure diagnostics, rejects duplicate devices and
   reports a failure if it cannot stop an emulator it started.
 - For contributors: the desktop Settings categories are built in `lib/settings_sections.dart` instead of inside `_ElarniHomeState.build`, a third of its former length. The page frame and the message banner are widgets of their own.
+- For contributors: `.github/workflows/vpn-acceptance.yml` connects the real VPN on Linux and Windows for every release build, and for pull requests that change the tunnel's helper. A build that fails it cannot be published.
 
 ### Fixed
 

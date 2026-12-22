@@ -1,0 +1,199 @@
+name: VPN acceptance
+
+# Connects the real tunnel, elevation, DNS guard and kill switch of Linux and Windows against synthetic peers
+# (docs/TESTING.md, "Disposable test hosts"). These checks change routes, DNS and adapters, so they run only on
+# GitHub-hosted runners, which end with the job: never on a self-hosted one.
+#   release.yml calls it on the packages it has just built; nothing is published without a pass
+#   a pull request that changes the tunnel's helper or these checks, and a manual run, build the app first
+on:
+  workflow_call:
+    inputs:
+      packaged:
+        description: Take the packages of the calling run's unsigned-candidate artifacts instead of building
+        type: boolean
+        default: false
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/vpn-acceptance.yml
+      - Vendor/libXray/cmd/elarni-core/**
+      - Vendor/libXray/share/windows_*.go
+      - Vendor/Xray-core/infra/conf/shadowquic.go
+      - Vendor/Xray-core/infra/conf/tun.go
+      - Vendor/Xray-core/proxy/shadowquic/**
+      - Vendor/Xray-core/proxy/tun/**
+      - Vendor/shadowquic/**
+      - native/elarni-shadowquic/**
+      - scripts/check-headless
+      - scripts/check-linux-elevation
+      - scripts/check-linux-storage
+      - scripts/check-linux-vpn
+      - scripts/check-windows-vpn
+      - scripts/shadowquic_fixture.py
+      - scripts/tuic_fixture.py
+      - test/windows_proxy_integration.dart
+      - test/windows_vpn_features.dart
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vpn-acceptance-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # docs/TESTING.md, "TUIC fixture".
+  SING_BOX: github.com/sagernet/sing-box/cmd/sing-box@v1.14.0
+
+jobs:
+  linux:
+    name: linux vpn
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      BUNDLE: .build/acceptance/bundle
+    steps:
+      - name: Free disk space for the container's toolchains
+        if: ${{ !inputs.packaged }}
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The container fetches the commit from this checkout, which a shallow clone cannot always serve.
+          fetch-depth: 0
+      - name: Build the app
+        if: ${{ !inputs.packaged }}
+        run: |
+          python3 scripts/check-linux-container -- bash -c '
+            flutter build linux --release --target=lib/main.dart && cp -r build/linux/x64/release/bundle /out/'
+          mkdir -p .build/acceptance && mv .build/check-results/bundle "$BUNDLE"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.packaged
+        with:
+          name: unsigned-candidate-linux
+          path: .build/acceptance/packages
+      - name: Unpack the portable archive
+        if: inputs.packaged
+        run: mkdir "$BUNDLE" && tar -xzf .build/acceptance/packages/release-candidate/elarni-*-linux-x64.tar.gz -C "$BUNDLE" --strip-components=1
+      - name: Build the test peers
+        run: |
+          GOBIN="$PWD/.build/tuic/tools" go install -tags=with_quic "$SING_BOX"
+          cargo build --locked -p elarni-shadowquic --lib --bins --examples
+      - name: Install the tools the checks run
+        # The first check runs as root; the report folder must be this user's for the checks that do not.
+        run: |
+          mkdir -p .build/check-results
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends dbus gnome-keyring iproute2 libglib2.0-bin libsecret-tools nftables \
+            pkexec polkitd polkitd-pkla strace tcpdump
+      - name: Tunnel, routes, DNS, per-app rules and cleanup
+        run: sudo python3 scripts/check-linux-vpn --core "$BUNDLE/elarni-core"
+      - name: The same tunnel over TUIC and ShadowQUIC
+        if: ${{ !cancelled() }}
+        run: |
+          for protocol in tuic-native tuic-quic shadowquic; do
+            sudo python3 scripts/check-linux-vpn --core "$BUNDLE/elarni-core" --protocol "$protocol"
+          done
+      - name: Approval through polkit and the VPN service
+        if: ${{ !cancelled() }}
+        # The runner image lets everyone write to /opt; Elarni starts its root helper only from a folder root alone can change.
+        run: |
+          sudo chmod go-w /opt
+          sudo python3 scripts/check-linux-elevation --core "$BUNDLE/elarni-core" --user "$USER"
+      - name: Headless daemon
+        if: ${{ !cancelled() }}
+        run: sudo python3 scripts/check-headless --bundle "$BUNDLE"
+      - name: Catalog key in the Secret Service
+        if: ${{ !cancelled() }}
+        run: python3 scripts/check-linux-storage --core "$BUNDLE/elarni-core"
+      - name: Let the upload read what the root checks wrote
+        if: always()
+        run: sudo chown -R "$USER" .build/check-results
+      - name: Retain synthetic check results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vpn-acceptance-linux
+          path: |
+            .build/check-results/*/summary.json
+            .build/check-results/*/output.log
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30
+
+  windows:
+    name: windows vpn
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      BUNDLE: build/windows/x64/runner/Release
+      ELARNI_TUIC_SERVER: .build/tuic/tools/sing-box.exe
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          version: 2026.9.8
+          cache: false
+      - name: Install the Rust toolchain selected by the repository
+        run: rustup show
+      - run: flutter pub get
+      - name: Build the app
+        if: ${{ !inputs.packaged }}
+        run: flutter build windows --release --target=lib/main.dart
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.packaged
+        with:
+          name: unsigned-candidate-windows-2022
+          path: .build/acceptance
+      - name: Unpack the portable ZIP
+        if: inputs.packaged
+        run: |
+          unzip -q .build/acceptance/release-candidate/Elarni-*-windows-x64-UNSIGNED.zip -d .build/acceptance/zip
+          mkdir -p "$(dirname "$BUNDLE")" && mv .build/acceptance/zip/* "$BUNDLE" && test -f "$BUNDLE/elarni-core.exe"
+      - name: Build the test peers and the library the Dart suite loads
+        run: |
+          GOBIN="$(cygpath -w "$PWD/.build/tuic/tools")" go install -tags=with_quic "$SING_BOX"
+          cargo build --locked -p elarni-shadowquic --lib --bins --examples
+          cargo build --locked -p elarni-domain
+      # Steps of their own, each with a limit: a case that takes the runner's network away shows as the step that never ends.
+      # --time-limit ends a check that crashes the helper before that, with time left to lift the block it leaves.
+      - name: Tunnel, DNS guard, limits and cleanup
+        timeout-minutes: 15
+        run: |
+          python scripts/check-windows-vpn --time-limit 720 --case graceful --case reconnect --case startup-cancel --case helper-death \
+            --case broker-death --case app-owner-death --case session-limits --case adapter-loss --case per-app-reload
+      - name: Enforced routes
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: python scripts/check-windows-vpn --case route-enforcement
+      - name: Kill switch
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: python scripts/check-windows-vpn --time-limit 420 --case block-broker-death
+      - name: Per-app rules
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        run: python scripts/check-windows-vpn --case per-app
+      - name: The same tunnel over TUIC and ShadowQUIC
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        run: |
+          for protocol in tuic-native tuic-quic shadowquic; do
+            python scripts/check-windows-vpn --protocol "$protocol" --case graceful --case reconnect --case route-enforcement
+          done
+      - name: Retain synthetic check results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vpn-acceptance-windows
+          path: |
+            .build/check-results/*/summary.json
+            .build/check-results/*/output.log
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30

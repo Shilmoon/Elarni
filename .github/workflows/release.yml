@@ -2,7 +2,8 @@ name: Release
 
 # Release files come from GitHub-hosted runners with no cache from earlier builds, never from the self-hosted
 # runners that also run pull request code. See docs/RELEASING.md for the whole flow:
-#   build    the unsigned packages, source archives and APK of the selected commit, with build provenance
+#   build    the unsigned packages, source archives and APK of the selected commit, the VPN acceptance on them
+#            (vpn-acceptance.yml), and build provenance
 #   publish  after the release machine has signed the APK and uploaded a draft: checks the draft's files against
 #            the provenance, signs SHA256SUMS and publishes the release
 on:
@@ -160,8 +161,17 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  provenance:
+  acceptance:
+    # The real tunnel of these very packages, on hosted runners of its own.
+    name: vpn acceptance
     needs: [linux, windows]
+    uses: ./.github/workflows/vpn-acceptance.yml
+    with:
+      packaged: true
+
+  provenance:
+    # The publish stage refuses files without provenance, so a build that failed its acceptance cannot be published.
+    needs: [linux, windows, acceptance]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
