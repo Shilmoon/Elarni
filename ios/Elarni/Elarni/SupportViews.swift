@@ -400,8 +400,10 @@ struct PrivacyNoticeView: View {
       Button { model.acceptPrivacyNotice() } label: {
         Text("Continue").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 14)
       }
-      .buttonStyle(AppPrimaryButtonStyle()).frame(maxWidth: 560).padding(.horizontal, 24).padding(.bottom, 12)
+      .buttonStyle(AppPrimaryButtonStyle()).frame(maxWidth: 560).padding(.horizontal, 24).padding(.vertical, 12)
       .accessibilityIdentifier("privacy.continue")
+      // The page's own color, so the text scrolls out of sight under the button.
+      .frame(maxWidth: .infinity).background(AppPalette.inset.ignoresSafeArea())
     }
     .background(AppPalette.inset.ignoresSafeArea())
     .foregroundStyle(AppPalette.text)
