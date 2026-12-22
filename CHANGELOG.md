@@ -15,6 +15,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Windows Android acceptance tests use the host GPU with a software fallback and balance work across three emulators.
   The runner checks guest readiness, records stage timings and failure diagnostics, rejects duplicate devices and
   reports a failure if it cannot stop an emulator it started.
+- For contributors: the desktop Settings categories are built in `lib/settings_sections.dart` instead of inside `_ElarniHomeState.build`, a third of its former length. The page frame and the message banner are widgets of their own.
 
 ### Fixed
 
