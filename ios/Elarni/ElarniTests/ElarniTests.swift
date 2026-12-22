@@ -10301,11 +10301,11 @@ final class ElarniTests: XCTestCase {
         groupID: "grp-g2", session: "ios-sess-1", expectedRevision: installedRev, expectedGroupGeneration: generation))
     }
     await assertLiveRefusal("policy_revision_conflict") { try await check(generation: staleGen) }
-    await assertLiveRefusal("policy_reference_missing") { try await model.checkPolicyGroupFromUI(groupID: "grp-none") }
     XCTAssertNil(core.count["check"])
     try await check(generation: core.groups[1].generation)
-    XCTAssertEqual(core.count["check"], 1)
     XCTAssertEqual(model.livePolicy.snapshot?.session, "ios-sess-1")
+    await assertLiveRefusal("policy_reference_missing") { try await model.checkPolicyGroupFromUI(groupID: "grp-none") }
+    XCTAssertEqual(core.count["check"], 1)
 
     // 4. readConnections preserves immutable dispatch-time revision labels across newer catalog rename.
     var renamed = g1; renamed.name = "G1 Renamed Later"
