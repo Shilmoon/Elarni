@@ -918,13 +918,19 @@ extension _ProxyAutomation on DesktopProxy {
   // One transfer check of a server: 'ok' when a target passed, 'stalled' when
   // every target that answered stalled, else 'inconclusive'. The selected
   // server is checked through its running tunnel, another through a probe core.
+  // A check with an [interrupt] starts no next target once that completes, which
+  // also kills the running worker, or once the tunnel stopped.
   Future<String> _transferCheck(
     DesktopCatalog catalog,
     String id,
-    int generation,
-  ) async {
+    int generation, {
+    Completer<void>? interrupt,
+  }) async {
     var stalled = false;
     for (final target in _transferTargets) {
+      if (interrupt != null &&
+          (interrupt.isCompleted || _state != 'connected'))
+        break;
       try {
         final result = await _ping(
           {
@@ -939,6 +945,7 @@ extension _ProxyAutomation on DesktopProxy {
           generation,
           usingCatalog: catalog,
           automatic: true,
+          interrupt: interrupt,
         );
         if (result['verdict'] == 'ok') return 'ok';
         if (result['verdict'] == 'stalled') stalled = true;
@@ -985,9 +992,11 @@ extension _ProxyAutomation on DesktopProxy {
     _transferBusy = true;
     _transferNow = false;
     // Like a health check it holds the operation slot, so no other probe
-    // competes with its download, and the user's edits wait for it.
+    // competes with its download; the user's actions end it instead of
+    // waiting for it.
     _automationBusy = true;
     final done = _operation = Completer<void>();
+    final interrupt = _transferInterrupt = Completer<void>();
     final catalog = _catalog!, runtime = _connectedAt;
     final path = _pathEpoch;
     late final int generation;
@@ -1000,10 +1009,21 @@ extension _ProxyAutomation on DesktopProxy {
         _transferNow = true;
         return;
       }
-      verdict = await _transferCheck(catalog, catalog.selected!, generation);
+      verdict = await _transferCheck(
+        catalog,
+        catalog.selected!,
+        generation,
+        interrupt: interrupt,
+      );
+      // An ended check has no verdict: it counts no stall, clears none and
+      // leaves the due time.
+      if (interrupt.isCompleted) return;
     } on Object {
       return;
     } finally {
+      _transferInterrupt = null;
+      // It is due again, at the next tick that finds the slot free.
+      if (interrupt.isCompleted) _transferNow = true;
       _operation = null;
       done.complete();
       _automationBusy = false;
@@ -1041,6 +1061,14 @@ extension _ProxyAutomation on DesktopProxy {
       _automation.healthAt = _now;
     _checkLivenessChanged();
     _scheduleAutomation();
+  }
+
+  // A user's action ends the transfer check _transferTick runs, up to two
+  // pages of 8 s, instead of waiting for it. Recovery's checks and other
+  // automatic work keep the slot until they end.
+  void _interruptTransferCheck() {
+    if (_transferInterrupt case final interrupt? when !interrupt.isCompleted)
+      interrupt.complete();
   }
 
   Future<void> _automationTick() async {

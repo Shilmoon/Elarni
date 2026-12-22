@@ -675,6 +675,8 @@ extension _ProxyRuntime on DesktopProxy {
     Duration? timeout,
     bool allowDisposed = false,
     int? manualProbe,
+    // Kills the worker when it completes, as a cancelled manual probe's is.
+    Future<void>? interrupt,
   }) async {
     final generation = _generation;
     final session = {'runVPN', 'stopVPN', 'reloadVPN'}.contains(method);
@@ -729,6 +731,12 @@ extension _ProxyRuntime on DesktopProxy {
     void cancelProbe() => process.kill();
     if (cancellable) _workers.add(process);
     if (manualProbe != null) _manualProbeCancels.add(cancelProbe);
+    var running = true;
+    unawaited(
+      interrupt?.then((_) {
+        if (running) cancelProbe();
+      }),
+    );
     var retained = leased;
     if (!reused)
       unawaited(
@@ -848,6 +856,7 @@ extension _ProxyRuntime on DesktopProxy {
     } finally {
       _workers.remove(process);
       if (manualProbe != null) _manualProbeCancels.remove(cancelProbe);
+      running = false;
       if (!retained) {
         if (timeout != null && !runtime && !lease) process.kill();
         await _reap(launch);

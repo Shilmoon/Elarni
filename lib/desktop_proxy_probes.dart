@@ -59,6 +59,8 @@ extension _ProxyProbes on DesktopProxy {
     double? deadline,
     int? manualProbe,
     Stopwatch? probeClock,
+    // Ends the probe when it completes (see _transferCheck).
+    Completer<void>? interrupt,
   }) async {
     final catalog = usingCatalog ?? _catalog!;
     final protocol = args['protocol']! as String;
@@ -120,7 +122,11 @@ extension _ProxyProbes on DesktopProxy {
           _probeSpacing.started(lanes, now);
           break;
         }
-        await Future<void>.delayed(Duration(milliseconds: nextStart - now));
+        await Future.any([
+          Future<void>.delayed(Duration(milliseconds: nextStart - now)),
+          ?interrupt?.future,
+        ]);
+        if (interrupt?.isCompleted ?? false) throw desktopError('cancelled');
       }
     }
     final clock = probeClock ?? (Stopwatch()..start());
@@ -276,6 +282,7 @@ extension _ProxyProbes on DesktopProxy {
               ? limit + const Duration(seconds: 5)
               : limit + const Duration(milliseconds: 250),
           manualProbe: manualProbe,
+          interrupt: interrupt?.future,
         );
         latency = response['delay']! as int;
         if (latency < 0) throw desktopError('ping_failed');

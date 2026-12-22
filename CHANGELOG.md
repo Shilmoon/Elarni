@@ -20,6 +20,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - The command in `docs/RELEASING.md` that checks the signature of `SHA256SUMS` refused every real release: it named the repository in lower case. The publish stage now runs the same command on the signature it has just made.
 - ShadowQUIC: UDP and DNS work again through a server that sends its traffic on through a SOCKS5 server. Since 0.7.0
   only TCP passed there, on every platform.
+- Windows and Linux: picking another server, Connect or a settings change no longer waits up to 16 s for the background check that the server can carry downloads; the check stops and runs again shortly after.
 
 ## 0.7.1 - 2026-12-16
 

@@ -245,6 +245,9 @@ final class DesktopProxy {
   int? _transferUplink;
   int _transferStalls = 0;
   bool _transferBusy = false, _transferNow = false;
+  // Completed by a user's action to end the check _transferTick runs (see
+  // _interruptTransferCheck); null while none runs.
+  Completer<void>? _transferInterrupt;
   // One restart per stall episode: the server (and revision) recovery
   // restarted for a confirmed stall. A frozen network still carries small
   // exchanges, and restarting in a loop would cut those too, so it is not
@@ -513,6 +516,7 @@ final class DesktopProxy {
             continue;
           if (_disposed) return;
           if (!stop) {
+            _interruptTransferCheck();
             await _operation?.future;
             if (_disposed || generation != _linkStopGeneration) continue;
             if ({
@@ -533,6 +537,7 @@ final class DesktopProxy {
             true)
           continue;
         if (_disposed) return;
+        _interruptTransferCheck();
         await _operation?.future;
         if (_disposed) return;
         await _invoke(routing ? 'importRouting' : 'importClientProfiles', {

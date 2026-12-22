@@ -164,6 +164,8 @@ extension _ProxyCommands on DesktopProxy {
         if (_updateReserved) throw desktopError('busy');
         if (!automatic) {
           final generation = await _interruptManualProbes();
+          // A transfer check may still hold it after the tunnel stopped.
+          _interruptTransferCheck();
           // A scheduled refresh can hold the controller while it reads
           // disconnected; queue behind it instead of failing busy.
           while (_operation != null) await _operation!.future;
@@ -195,6 +197,7 @@ extension _ProxyCommands on DesktopProxy {
         if (selected != null) proposed.data['selectedNodeId'] = selected;
         DesktopAutomation.validate(configuration, proposed);
         _automation.invalidate();
+        _interruptTransferCheck();
         if (_automationBusy) await _operation?.future;
         await _mutate((candidate) async {
           if (selected != null) candidate.data['selectedNodeId'] = selected;
@@ -409,6 +412,7 @@ extension _ProxyCommands on DesktopProxy {
       throw desktopError('unsupported_operation');
     if (!automatic) {
       _automation.invalidate();
+      _interruptTransferCheck();
       if (_automationBusy) await _operation?.future;
       if (_automation.intent) _automation.healthAt = _now;
     }
