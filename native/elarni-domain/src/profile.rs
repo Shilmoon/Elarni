@@ -4964,7 +4964,8 @@ impl OutboundOwnershipMap {
 /// The hosts each server of a compiled config is found by: those of its rule set's DNS for a server
 /// that stands in under one, as its own tunnel would find it, and the tunnel's for the others. A
 /// policy server's own answer (`POLICY_HOSTS_KEY`) stands alone before them, and a backup's own
-/// (`FAILOVER_HOSTS_KEY`) counts where they have none. Neither joins `config["dns"]`, which apps ask.
+/// (`FAILOVER_HOSTS_KEY`) counts where they have none but a wildcard's. Neither joins
+/// `config["dns"]`, which apps ask.
 struct EndpointHosts<'a> {
     config: &'a Value,
     sections: Vec<String>,
@@ -5039,12 +5040,26 @@ impl<'a> EndpointHosts<'a> {
                 .then(|| place_section(sections, json!({"dns": named})));
             (by_name, section)
         });
-        let found = match own(FAILOVER_HOSTS_KEY) {
-            Some(own) if !hosts.contains_key(&host_key(host)) => addresses(&own),
-            _ => bootstrap_addresses(hosts, host, &mut BTreeSet::new()),
-        };
-        (found, *section)
+        let name = host_key(host);
+        match own(FAILOVER_HOSTS_KEY).filter(|_| !hosts.contains_key(&name)) {
+            // The core lets an exact name answer before a wildcard, so this one stands alone.
+            Some(own) if under_wildcard(hosts, &name) => {
+                let section = place_section(sections, json!({"dns": {"hosts": own}}));
+                (addresses(&own), Some(section))
+            }
+            Some(own) => (addresses(&own), *section),
+            None => (
+                bootstrap_addresses(hosts, host, &mut BTreeSet::new()),
+                *section,
+            ),
+        }
     }
+}
+
+/// Whether a "*." name of `hosts` covers `name`.
+fn under_wildcard(hosts: &BTreeMap<String, Value>, name: &str) -> bool {
+    name.match_indices('.')
+        .any(|(dot, _)| dot > 0 && hosts.contains_key(&format!("*{}", &name[dot..])))
 }
 
 fn place_section(sections: &mut Vec<String>, section: Value) -> usize {

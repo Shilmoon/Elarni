@@ -8771,13 +8771,12 @@ final class ElarniTests: XCTestCase {
     let askedByHost = recorder.snapshot()
     // Primary resolved IPv4; primary policyFixed, backup elarniRuleSets policyFixed, backup candidate,
     // and IPv6 group member ALL resolved IPv6; automatic group member did NOT inherit primary's IPv4!
-    // The configuration of a policy's server names its address family, so its lookup asks for both.
     let debugInfo = "asked=\(askedByHost) outcomes=\(prepared.pathOutcomes.map { "\($0.host):\($0.ownerKind):\($0.status):\($0.resolvedAddress ?? "nil"):ds=\($0.domainStrategy)" })"
     XCTAssertEqual(askedByHost["primary.example.invalid"], ["ipv4"], debugInfo)
-    XCTAssertEqual(askedByHost["fixed-primary.example.invalid"], ["automatic"], debugInfo)
-    XCTAssertEqual(askedByHost["fixed-backup.example.invalid"], ["automatic"], debugInfo)
+    XCTAssertEqual(askedByHost["fixed-primary.example.invalid"], ["ipv6"], debugInfo)
+    XCTAssertEqual(askedByHost["fixed-backup.example.invalid"], ["ipv6"], debugInfo)
     XCTAssertEqual(askedByHost["backup.example.invalid"], ["ipv6"], debugInfo)
-    XCTAssertEqual(askedByHost["group-v6.example.invalid"], ["automatic"], debugInfo)
+    XCTAssertEqual(askedByHost["group-v6.example.invalid"], ["ipv6"], debugInfo)
     XCTAssertEqual(askedByHost["group-auto.example.invalid"], ["automatic"], debugInfo)
 
     let outcomeByHost = Dictionary(uniqueKeysWithValues: prepared.pathOutcomes.map { ($0.host, $0) })

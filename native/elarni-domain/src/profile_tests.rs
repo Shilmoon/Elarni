@@ -12030,6 +12030,18 @@ mod endpoint_ownership_readiness_tests {
         assert_eq!(endpoints[1], named("b.test", "192.0.2.7", 0));
         assert_eq!(endpoints[2], ("c.test".to_owned(), vec![], Some(1)));
         assert_eq!(sections[1], json!({"dns": {"hosts": {"c.test": []}}}));
+        // The core prefers an exact name to a wildcard, be it an address or a denial.
+        for wildcard in ["192.0.2.77", "#3"] {
+            let mut covered = config.clone();
+            covered["dns"]["hosts"] = json!({"*.test": wildcard});
+            let (endpoints, sections) = read(&covered);
+            assert_eq!(endpoints[0], ("a.test".to_owned(), vec![], Some(0)));
+            assert_eq!(endpoints[1], named("b.test", "192.0.2.2", 1));
+            assert_eq!(
+                sections[1],
+                json!({"dns": {"hosts": {"b.test": ["192.0.2.2"]}}})
+            );
+        }
         // Without hosts there is nothing to ask the core for.
         for key in [
             "dns",
