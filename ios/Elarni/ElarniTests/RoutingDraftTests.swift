@@ -83,13 +83,13 @@ final class RoutingDraftTests: XCTestCase {
     ])
     for change in changes {
       var undone = RoutingDraft(object: [:])
-      undone.load(change.revert())
+      undone.load(change.revert().profile)
       let left = RoutingChanges.describe(before, undone.composed(), name: { $0 }).map { "\($0.sign) \($0.text)" }
       XCTAssertEqual(left, changes.filter { $0.id != change.id }.map { "\($0.sign) \($0.text)" }, "undoing \(change.text) undid something else")
     }
     // The move undone puts the rule back where it was.
     var moved = RoutingDraft(object: [:])
-    moved.load(changes[1].revert())
+    moved.load(changes[1].revert().profile)
     XCTAssertEqual(moved.lines("ProxySites"), ["geosite:youtube"])
     XCTAssertEqual(moved.lines("DirectSites"), ["domain:ru", "full:intranet.example", "domain:example.org"])
   }
@@ -206,7 +206,7 @@ final class RoutingDraftTests: XCTestCase {
 
     let changes = RoutingChanges.describe(before, composed, name: { $0 })
     XCTAssertEqual(changes.count, 1)
-    reloaded.load(changes[0].revert())
+    reloaded.load(changes[0].revert().profile)
     XCTAssertTrue(reloaded.dnsRows[1].general)
     XCTAssertNil(reloaded.composed()["DomesticDNSDomains"])
 
@@ -468,7 +468,7 @@ final class RoutingDraftTests: XCTestCase {
     draft.sources.removeAll { $0["id"] as? String == id }
     let changes = RoutingChanges.describe(before, draft.composed(), name: { $0 })
     let change = try XCTUnwrap(changes.first { $0.text.contains("lists.example") })
-    draft.load(change.revert())
+    draft.load(change.revert().profile)
     XCTAssertEqual(draft.dnsRows[2].lists, [id])
     draft.hosts = [DNSHostDraft(host: "a..lan", address: "127.0.0.1")]
     draft.load(draft.composed())
@@ -489,7 +489,7 @@ final class RoutingDraftTests: XCTestCase {
     // One change, undone as one.
     let changes = RoutingChanges.describe(RoutingDraft(object: base).composed(), saved, name: { $0 })
     XCTAssertEqual(changes.map(\.text), ["Lookups changed"])
-    XCTAssertTrue(RoutingChanges.describe(RoutingDraft(object: base).composed(), changes[0].revert(), name: { $0 }).isEmpty)
+    XCTAssertTrue(RoutingChanges.describe(RoutingDraft(object: base).composed(), changes[0].revert().profile, name: { $0 }).isEmpty)
     // Moved first, the scoped resolver is asked first; the general one stays Remote for older readers.
     var moved = draft
     moved.moveDNSRow(2, by: -1); moved.moveDNSRow(1, by: -1)
@@ -574,14 +574,14 @@ final class RoutingDraftTests: XCTestCase {
     // Undoing each change individually leaves all other changes intact.
     for change in changes {
       var undone = RoutingDraft(object: [:])
-      undone.load(change.revert())
+      undone.load(change.revert().profile)
       let remaining = RoutingChanges.describe(before, undone.composed(), name: { $0 }).map { "\($0.sign) \($0.text)" }
       XCTAssertEqual(remaining, changes.filter { $0.id != change.id }.map { "\($0.sign) \($0.text)" }, "undoing \(change.text) affected other changes")
     }
 
     // Undoing just the reorder restores [a, b, c] order while keeping a's edit and d.
     var orderUndone = RoutingDraft(object: [:])
-    orderUndone.load(changes[2].revert())
+    orderUndone.load(changes[2].revert().profile)
     XCTAssertEqual(orderUndone.sources.prefix(3).compactMap { $0["id"] as? String }, ["a", "b", "c"])
     XCTAssertEqual(orderUndone.sources[0]["matchMode"] as? String, "exact")
     XCTAssertEqual(orderUndone.sources.count, 4)
@@ -619,7 +619,7 @@ final class RoutingDraftTests: XCTestCase {
     let changes = RoutingChanges.describe(before, draft.composed(), name: { $0 })
     let fakeDNSLabel = RoutingChanges.settingLabel("keepDomainIdentity")
     let fakeDNSChange = try XCTUnwrap(changes.first { $0.text.contains(fakeDNSLabel) })
-    draft.load(fakeDNSChange.revert())
+    draft.load(fakeDNSChange.revert().profile)
 
     // Materialized DnsLookups now holds row 1 explicitly scoped with the DNS list, while pending text survives.
     XCTAssertTrue(draft.dns.rows[0].general)
@@ -644,7 +644,7 @@ final class RoutingDraftTests: XCTestCase {
       "~ profileName changed",
     ])
     for change in changes {
-      let undone = change.revert()
+      let undone = change.revert().profile
       let remaining = RoutingChanges.describe(before, undone, name: { $0 }).map { "\($0.sign) \($0.text)" }
       XCTAssertEqual(remaining, changes.filter { $0.id != change.id }.map { "\($0.sign) \($0.text)" })
     }
@@ -672,7 +672,7 @@ final class RoutingDraftTests: XCTestCase {
     XCTAssertEqual(draft.dnsRows.map(\.pending), ["", "second.lan", "first.lan"])
     let lookupChanges = RoutingChanges.describe(initial, draft.composed(), name: { $0 })
     XCTAssertEqual(lookupChanges.count, 1)
-    draft.load(lookupChanges[0].revert())
+    draft.load(lookupChanges[0].revert().profile)
     XCTAssertEqual(draft.dnsRows.map(\.pending), ["", "first.lan", "second.lan"])
   }
 
@@ -829,7 +829,8 @@ final class RoutingDraftTests: XCTestCase {
     // Single-change revert restores legacy policy == nil and base destination == "direct".
     var reverted = RoutingDraft(object: [:])
     let onlyChange = try XCTUnwrap(changesAfterManaged.first)
-    reverted.load(onlyChange.revert(), policy: onlyChange.revertPolicy?() ?? nil)
+    let undone = onlyChange.revert()
+    reverted.load(undone.profile, policy: undone.policy)
     XCTAssertNil(reverted.policy)
     XCTAssertEqual(reverted.sources[0]["destination"] as? String, "direct")
     XCTAssertTrue(RoutingChanges.describe(

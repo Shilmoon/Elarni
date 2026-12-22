@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import Elarni
 
-/// Replays all 34 cases of the shared Rust contract fixture `native/elarni-domain/tests/fixtures/routing_changes.json`
+/// Replays all 38 cases of the shared Rust contract fixture `native/elarni-domain/tests/fixtures/routing_changes.json`
 /// live through Swift's `RoutingDraftDomain`, `RoutingChanges`, and `RoutingDraft` with zero divergences.
 @MainActor
 final class RoutingChangesContractTests: XCTestCase {
@@ -10,8 +10,29 @@ final class RoutingChangesContractTests: XCTestCase {
     try XCTUnwrap(try domainFixture("routing_changes.json")["cases"] as? [[String: Any]])
   }
 
-  private func destinationLabel(_ value: String) -> String {
-    RuleAction(rawValue: value).map(RoutingWords.action) ?? String(localized: "Direct DNS")
+  private func state(_ payload: [String: Any], _ side: String) throws -> RoutingDraftState {
+    let policy = try payload["\(side)Policy"].map {
+      try RoutingDomainDecoder.decodeJSONObject(RoutingPolicyDocument.self, from: $0)
+    }
+    return RoutingDraftState(profile: try XCTUnwrap(payload[side] as? [String: Any]), policy: policy)
+  }
+
+  private func targetName(_ target: PolicyTarget) -> String {
+    switch target {
+    case .server(let ref): "server \(ref.nodeId)"
+    case .group(let id): "group \(id)"
+    default: "other"
+    }
+  }
+
+  /// The server or group a change names, or what the profile itself can say.
+  private func end(_ change: [String: Any], _ side: String) throws -> String {
+    if let raw = change["\(side)Target"] as? [String: Any] {
+      if let server = raw["server"] as? [String: Any] { return "server \(try XCTUnwrap(server["nodeId"] as? String))" }
+      return "group \(try XCTUnwrap(raw["groupId"] as? String))"
+    }
+    let value = try XCTUnwrap(change[side] as? String)
+    return RuleAction(rawValue: value).map(RoutingWords.action) ?? String(localized: "Direct DNS")
   }
 
   private func settingLabel(_ settingID: String) -> String {
@@ -54,24 +75,33 @@ final class RoutingChangesContractTests: XCTestCase {
       text = String(localized: "\(name(rule, network)), from \(RoutingWords.action(from))")
     case "sourceAdded":
       let host = try XCTUnwrap(change["host"] as? String)
-      let to = try XCTUnwrap(change["to"] as? String)
-      text = String(localized: "\(host), in \(destinationLabel(to))")
+      let to = try end(change, "to")
+      text = String(localized: "\(host), in \(to)")
     case "sourceMoved":
       let host = try XCTUnwrap(change["host"] as? String)
-      let from = try XCTUnwrap(change["from"] as? String)
-      let to = try XCTUnwrap(change["to"] as? String)
-      text = String(localized: "\(host): \(destinationLabel(from)) to \(destinationLabel(to))")
+      let from = try end(change, "from"), to = try end(change, "to")
+      text = String(localized: "\(host): \(from) to \(to)")
     case "sourceEdited":
       let host = try XCTUnwrap(change["host"] as? String)
       text = String(localized: "\(host) changed")
     case "sourceRemoved":
       let host = try XCTUnwrap(change["host"] as? String)
-      let from = try XCTUnwrap(change["from"] as? String)
-      text = String(localized: "\(host), from \(destinationLabel(from))")
+      let from = try end(change, "from")
+      text = String(localized: "\(host), from \(from)")
     case "managedSourcesOrder":
       let hosts = try XCTUnwrap(change["orderHosts"] as? [String])
       let label = hosts.map { $0.isEmpty ? String(localized: "downloaded list") : $0 }.joined(separator: " → ")
       text = String(localized: "Downloaded lists order: \(label)")
+    case "customAdded", "customMoved", "customEdited", "customRemoved":
+      let summary = RoutingWords.join(try XCTUnwrap(change["matchers"] as? [String]).map { name($0, false) })
+      switch kind {
+      case "customAdded": text = String(localized: "\(summary), to \(try end(change, "to"))")
+      case "customMoved": text = String(localized: "\(summary): \(try end(change, "from")) to \(try end(change, "to"))")
+      case "customEdited": text = String(localized: "\(summary) changed")
+      default: text = String(localized: "\(summary), from \(try end(change, "from"))")
+      }
+    case "ruleOrder":
+      text = String(localized: "Rule order changed")
     case "order":
       let order = try XCTUnwrap(change["order"] as? [String]).compactMap(RuleAction.init(rawValue:))
       text = String(localized: "Order: \(order.map(RoutingWords.action).joined(separator: " → "))")
@@ -93,9 +123,9 @@ final class RoutingChangesContractTests: XCTestCase {
     try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
   }
 
-  func testFixtureCoversAll34CasesAcrossAllFourOperations() throws {
+  func testFixtureCoversAll38CasesAcrossAllFourOperations() throws {
     let cases = try loadCases()
-    XCTAssertEqual(cases.count, 34)
+    XCTAssertEqual(cases.count, 38)
     let ops = Set(cases.compactMap { ($0["payload"] as? [String: Any])?["op"] as? String })
     XCTAssertEqual(ops, ["normalize", "describe", "undo", "matchPending"])
   }
@@ -128,12 +158,11 @@ final class RoutingChangesContractTests: XCTestCase {
     for entry in cases {
       let name = try XCTUnwrap(entry["name"] as? String)
       let payload = try XCTUnwrap(entry["payload"] as? [String: Any])
-      let before = try XCTUnwrap(payload["before"] as? [String: Any])
-      let after = try XCTUnwrap(payload["after"] as? [String: Any])
+      let before = try state(payload, "before"), after = try state(payload, "after")
       let response = try XCTUnwrap(entry["response"] as? [String: Any])
       let expectedChanges = try XCTUnwrap(response["changes"] as? [[String: Any]])
 
-      let actual = RoutingChanges.describe(before, after, name: taggedName)
+      let actual = try RoutingChanges.describeResult(before, after, name: taggedName, targetName: targetName).get()
       let expected = try expectedChanges.map { try formatExpectedChange($0, name: taggedName) }
       XCTAssertEqual(actual.map { "\($0.sign) \($0.text)" }, expected, name)
       XCTAssertEqual(actual.map(\.changeID), expectedChanges.compactMap { $0["id"] as? String }, name)
@@ -147,15 +176,16 @@ final class RoutingChangesContractTests: XCTestCase {
     for entry in undoCases {
       let name = try XCTUnwrap(entry["name"] as? String)
       let payload = try XCTUnwrap(entry["payload"] as? [String: Any])
-      let before = try XCTUnwrap(payload["before"] as? [String: Any])
-      let after = try XCTUnwrap(payload["after"] as? [String: Any])
+      let before = try state(payload, "before"), after = try state(payload, "after")
       let changeID = try XCTUnwrap(payload["changeId"] as? String)
-      let expectedProfile = try XCTUnwrap((entry["response"] as? [String: Any])?["profile"] as? [String: Any])
+      let response = try XCTUnwrap(entry["response"] as? [String: Any])
+      let expected = try state(["undone": response["profile"], "undonePolicy": response["policy"]].compactMapValues { $0 }, "undone")
 
-      let changes = RoutingChanges.describe(before, after, name: { $0 })
+      let changes = try RoutingChanges.describeResult(before, after, name: { rule, _ in rule }, targetName: targetName).get()
       let match = try XCTUnwrap(changes.first { $0.changeID == changeID }, "Missing \(changeID) in \(name)")
       let reverted = match.revert()
-      XCTAssertEqual(try canonicalJSON(reverted), try canonicalJSON(expectedProfile), name)
+      XCTAssertEqual(try canonicalJSON(reverted.profile), try canonicalJSON(expected.profile), name)
+      XCTAssertEqual(reverted.policy, expected.policy, name)
     }
   }
 
@@ -216,7 +246,7 @@ final class RoutingChangesContractTests: XCTestCase {
     RoutingDraftDomain.requestDomain = { _, _ in
       ["schemaVersion": 2, "changes": []]
     }
-    XCTAssertThrowsError(try RoutingDraftDomain.describe(before: [:], after: [:]))
+    XCTAssertThrowsError(try RoutingDraftDomain.describe(before: .init(profile: [:]), after: .init(profile: [:])))
 
     XCTAssertThrowsError(try RoutingDraftDomain.decodeNormalize(["schemaVersion": 1, "profile": [:], "routeOrder": ["block", "block", "direct"], "proxyFallback": true]))
     XCTAssertThrowsError(try RoutingDraftDomain.decodeDescribe(["schemaVersion": 1, "changes": [["id": "x", "sign": "~", "kind": "futureKind"]]]))
@@ -251,7 +281,7 @@ final class RoutingChangesContractTests: XCTestCase {
       ]
     }
 
-    let result = RoutingChanges.describeResult([:], [:], name: { rule, _ in rule })
+    let result = RoutingChanges.describeResult(.init(profile: [:]), .init(profile: [:]), name: { rule, _ in rule }, targetName: targetName)
     let changes = try result.get()
     XCTAssertTrue(sawUnpaged)
     XCTAssertEqual(changes.count, 3)
@@ -263,7 +293,7 @@ final class RoutingChangesContractTests: XCTestCase {
 
     // Failed describe surfaces as .failure instead of silent empty success.
     RoutingDraftDomain.requestDomain = { _, _ in throw RoutingStoreError.invalidImport }
-    let failed = RoutingChanges.describeResult([:], [:], name: { rule, _ in rule })
+    let failed = RoutingChanges.describeResult(.init(profile: [:]), .init(profile: [:]), name: { rule, _ in rule }, targetName: targetName)
     if case .success = failed {
       XCTFail("expected describeResult failure to be preserved")
     }
@@ -272,12 +302,14 @@ final class RoutingChangesContractTests: XCTestCase {
   func testLiveFFILarge100kAdditionsDescribeAndUndo() throws {
     let total = 100_000
     let rules = (0..<total).map { "domain:s\($0).example" }
-    let before: [String: Any] = ["Name": "Large", "RouteOrder": "block-direct-proxy", "GlobalProxy": "true", "DirectSites": []]
-    let after: [String: Any] = ["Name": "Large", "RouteOrder": "block-direct-proxy", "GlobalProxy": "true", "DirectSites": rules]
+    func large(_ rules: [String]) -> RoutingDraftState {
+      RoutingDraftState(profile: ["Name": "Large", "RouteOrder": "block-direct-proxy", "GlobalProxy": "true", "DirectSites": rules])
+    }
+    let before = large([]), after = large(rules)
     let changes = try RoutingDraftDomain.describe(before: before, after: after)
     XCTAssertEqual(changes.count, total)
     let undone = try RoutingDraftDomain.undo(before: before, after: after, changeID: changes[42_000].id)
-    let remaining = try XCTUnwrap(undone["DirectSites"] as? [String])
+    let remaining = try XCTUnwrap(undone.profile["DirectSites"] as? [String])
     XCTAssertEqual(remaining.count, total - 1)
     XCTAssertFalse(remaining.contains("domain:s42000.example"))
   }

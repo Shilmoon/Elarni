@@ -407,17 +407,33 @@ struct RoutingDraftNormalizeResponse {
   let proxyFallback: Bool?
 }
 
+/// What the editor compares: a profile and, once it has one, its policy.
+struct RoutingDraftState {
+  var profile: [String: Any]
+  var policy: RoutingPolicyDocument? = nil
+}
+
 /// One decoded change item from Rust `routingDraft` `op: "describe"`.
 struct RoutingDraftChange: Equatable {
+  /// One side of a move: `name` is what the profile itself can say, `target` the server or group behind it.
+  struct End: Equatable {
+    let name: String
+    var target: PolicyTarget? = nil
+  }
   enum Detail: Equatable {
     case ruleAdded(rule: String, to: RuleAction, network: Bool)
     case ruleMoved(rule: String, from: RuleAction, to: RuleAction, network: Bool)
     case ruleRemoved(rule: String, from: RuleAction, network: Bool)
-    case sourceAdded(sourceID: String, host: String, to: String)
-    case sourceMoved(sourceID: String, host: String, from: String, to: String)
+    case sourceAdded(sourceID: String, host: String, to: End)
+    case sourceMoved(sourceID: String, host: String, from: End, to: End)
     case sourceEdited(sourceID: String, host: String)
-    case sourceRemoved(sourceID: String, host: String, from: String)
+    case sourceRemoved(sourceID: String, host: String, from: End)
     case managedSourcesOrder(orderHosts: [String])
+    case customAdded(matchers: [String], to: End)
+    case customMoved(matchers: [String], from: End, to: End)
+    case customEdited(matchers: [String])
+    case customRemoved(matchers: [String], from: End)
+    case ruleOrder
     case order([RuleAction])
     case fallback(proxy: Bool)
     case setting(settingID: String, rawKey: Bool)
@@ -450,30 +466,32 @@ enum RoutingDraftDomain {
     let hasMore: Bool
   }
 
-  static func describe(before: [String: Any], after: [String: Any]) throws -> [RoutingDraftChange] {
+  /// The request for `op` over both sides; a side without a policy names none.
+  private static func pair(_ op: String, _ before: RoutingDraftState, _ after: RoutingDraftState) throws -> [String: Any] {
+    var payload: [String: Any] = ["op": op, "before": before.profile, "after": after.profile]
+    if let policy = before.policy { payload["beforePolicy"] = try RoutingDomainDecoder.encodeJSONObject(policy) }
+    if let policy = after.policy { payload["afterPolicy"] = try RoutingDomainDecoder.encodeJSONObject(policy) }
+    return payload
+  }
+
+  static func describe(before: RoutingDraftState, after: RoutingDraftState) throws -> [RoutingDraftChange] {
+    let payload = try pair("describe", before, after)
     do {
-      let response = try requestDomain("routingDraft", ["op": "describe", "before": before, "after": after])
-      return try decodeDescribe(response)
+      return try decodeDescribe(requestDomain("routingDraft", payload))
     } catch RoutingStoreError.responseTooLarge {
-      return try describePaged(before: before, after: after)
+      return try describePaged(payload)
     }
   }
 
-  private static func describePaged(before: [String: Any], after: [String: Any]) throws -> [RoutingDraftChange] {
+  private static func describePaged(_ request: [String: Any]) throws -> [RoutingDraftChange] {
     var changes: [RoutingDraftChange] = []
     var offset = 0
     var limit = 10_000
     while true {
       let page: DescribePage
       do {
-        let response = try requestDomain("routingDraft", [
-          "op": "describe",
-          "before": before,
-          "after": after,
-          "offset": offset,
-          "limit": limit,
-        ])
-        page = try decodeDescribePage(response)
+        let payload = request.merging(["offset": offset, "limit": limit]) { $1 }
+        page = try decodeDescribePage(requestDomain("routingDraft", payload))
       } catch RoutingStoreError.responseTooLarge where limit > 1 {
         limit /= 2
         continue
@@ -488,14 +506,10 @@ enum RoutingDraftDomain {
     return changes
   }
 
-  static func undo(before: [String: Any], after: [String: Any], changeID: String) throws -> [String: Any] {
-    let response = try requestDomain("routingDraft", [
-      "op": "undo",
-      "before": before,
-      "after": after,
-      "changeId": changeID,
-    ])
-    return try decodeUndo(response)
+  static func undo(before: RoutingDraftState, after: RoutingDraftState, changeID: String) throws -> RoutingDraftState {
+    var payload = try pair("undo", before, after)
+    payload["changeId"] = changeID
+    return try decodeUndo(requestDomain("routingDraft", payload))
   }
 
   static func matchPending(previous: [PendingResolverRow], next: [PendingResolverRow]) throws -> [Int?] {
@@ -541,12 +555,15 @@ enum RoutingDraftDomain {
     return DescribePage(changes: try rawChanges.map(decodeChange), total: total, hasMore: hasMore)
   }
 
-  static func decodeUndo(_ response: [String: Any]) throws -> [String: Any] {
+  static func decodeUndo(_ response: [String: Any]) throws -> RoutingDraftState {
     guard intValue(response["schemaVersion"]) == 1,
           let profile = response["profile"] as? [String: Any] else {
       throw RoutingDraftDomainError.invalidResponse
     }
-    return profile
+    let policy = response["policy"].flatMap { $0 is NSNull ? nil : $0 }
+    return RoutingDraftState(profile: profile, policy: try policy.map {
+      try RoutingDomainDecoder.decodeJSONObject(RoutingPolicyDocument.self, from: $0)
+    })
   }
 
   static func decodeMatchPending(_ response: [String: Any], previousCount: Int) throws -> [Int?] {
@@ -570,6 +587,17 @@ enum RoutingDraftDomain {
           let kind = obj["kind"] as? String else {
       throw RoutingDraftDomainError.invalidResponse
     }
+    func end(_ side: String) throws -> RoutingDraftChange.End {
+      guard let name = obj[side] as? String, destinations.contains(name) else { throw RoutingDraftDomainError.invalidResponse }
+      let target = obj["\(side)Target"].flatMap { $0 is NSNull ? nil : $0 }
+      return .init(name: name, target: try target.map {
+        try RoutingDomainDecoder.decodeJSONObject(PolicyTarget.self, from: $0)
+      })
+    }
+    func matchers() throws -> [String] {
+      guard let matchers = stringArray(obj["matchers"]) else { throw RoutingDraftDomainError.invalidResponse }
+      return matchers
+    }
     let detail: RoutingDraftChange.Detail
     switch kind {
     case "ruleAdded":
@@ -590,27 +618,28 @@ enum RoutingDraftDomain {
       detail = .ruleRemoved(rule: rule, from: from, network: network)
     case "sourceAdded":
       guard let sourceID = obj["sourceId"] as? String,
-            let host = obj["host"] as? String,
-            let to = obj["to"] as? String, destinations.contains(to) else { throw RoutingDraftDomainError.invalidResponse }
-      detail = .sourceAdded(sourceID: sourceID, host: host, to: to)
+            let host = obj["host"] as? String else { throw RoutingDraftDomainError.invalidResponse }
+      detail = .sourceAdded(sourceID: sourceID, host: host, to: try end("to"))
     case "sourceMoved":
       guard let sourceID = obj["sourceId"] as? String,
-            let host = obj["host"] as? String,
-            let from = obj["from"] as? String, destinations.contains(from),
-            let to = obj["to"] as? String, destinations.contains(to) else { throw RoutingDraftDomainError.invalidResponse }
-      detail = .sourceMoved(sourceID: sourceID, host: host, from: from, to: to)
+            let host = obj["host"] as? String else { throw RoutingDraftDomainError.invalidResponse }
+      detail = .sourceMoved(sourceID: sourceID, host: host, from: try end("from"), to: try end("to"))
     case "sourceEdited":
       guard let sourceID = obj["sourceId"] as? String,
             let host = obj["host"] as? String else { throw RoutingDraftDomainError.invalidResponse }
       detail = .sourceEdited(sourceID: sourceID, host: host)
     case "sourceRemoved":
       guard let sourceID = obj["sourceId"] as? String,
-            let host = obj["host"] as? String,
-            let from = obj["from"] as? String, destinations.contains(from) else { throw RoutingDraftDomainError.invalidResponse }
-      detail = .sourceRemoved(sourceID: sourceID, host: host, from: from)
+            let host = obj["host"] as? String else { throw RoutingDraftDomainError.invalidResponse }
+      detail = .sourceRemoved(sourceID: sourceID, host: host, from: try end("from"))
     case "managedSourcesOrder":
       guard let hosts = stringArray(obj["orderHosts"]) else { throw RoutingDraftDomainError.invalidResponse }
       detail = .managedSourcesOrder(orderHosts: hosts)
+    case "customAdded": detail = .customAdded(matchers: try matchers(), to: try end("to"))
+    case "customMoved": detail = .customMoved(matchers: try matchers(), from: try end("from"), to: try end("to"))
+    case "customEdited": detail = .customEdited(matchers: try matchers())
+    case "customRemoved": detail = .customRemoved(matchers: try matchers(), from: try end("from"))
+    case "ruleOrder": detail = .ruleOrder
     case "order":
       guard let order = decodeRouteOrder(obj["order"]) else { throw RoutingDraftDomainError.invalidResponse }
       detail = .order(order)
@@ -671,12 +700,6 @@ extension RoutingProfile {
     guard let rawPolicy = raw["policy"] else { return nil }
     return try? RoutingDomainDecoder.decodeJSONObject(RoutingPolicyDocument.self, from: rawPolicy)
   }
-}
-
-/// Snapshot of a routing editor draft's portable profile and optional local policy.
-struct RoutingDraftState {
-  let profile: [String: Any]
-  let policy: RoutingPolicyDocument?
 }
 
 struct RoutingDraft {
@@ -779,19 +802,15 @@ struct RoutingDraft {
     redoStack.removeAll()
   }
 
-  /// Shows `object` and `policy` in the editor while preserving undo history unless `resetHistory` is set.
-  /// Applies a single `RoutingChange` revert onto this draft, recording an undo point and preserving
-  /// an intentional `nil` policy restoration (returning to legacy v1) without falling back to `self.policy`.
+  /// Applies a single `RoutingChange` revert onto this draft, recording an undo point. A `nil` policy returns the
+  /// draft to legacy v1.
   mutating func applyRevert(_ change: RoutingChange) {
     recordUndoPoint()
-    let nextProfile = change.revert()
-    if let revertPolicy = change.revertPolicy {
-      load(nextProfile, policy: revertPolicy())
-    } else {
-      load(nextProfile, policy: policy)
-    }
+    let undone = change.revert()
+    load(undone.profile, policy: undone.policy)
   }
 
+  /// Shows `object` and `policy` in the editor while preserving undo history unless `resetHistory` is set.
   mutating func load(_ object: [String: Any], policy: RoutingPolicyDocument?, resetHistory: Bool = false) {
     self.policy = policy
     load(object)
@@ -1578,30 +1597,13 @@ struct RoutingDraft {
 // MARK: - Changes
 
 /// A change Save makes: "+" added, "−" removed, "→" moved, "~" changed; `revert` delegates to Rust `routingDraft`
-/// `op: "undo"` for `changeID`, and `revertPolicy` gives the accompanying policy when local policy rules are present.
+/// `op: "undo"` for `changeID`.
 struct RoutingChange: Identifiable {
   let id: Int
   let changeID: String
   let sign: String
   let text: String
-  let revert: () -> [String: Any]
-  var revertPolicy: (() -> RoutingPolicyDocument?)? = nil
-
-  init(
-    id: Int,
-    changeID: String = "",
-    sign: String,
-    text: String,
-    revert: @escaping () -> [String: Any],
-    revertPolicy: (() -> RoutingPolicyDocument?)? = nil
-  ) {
-    self.id = id
-    self.changeID = changeID
-    self.sign = sign
-    self.text = text
-    self.revert = revert
-    self.revertPolicy = revertPolicy
-  }
+  let revert: () -> RoutingDraftState
 }
 
 enum RoutingChanges {
@@ -1611,15 +1613,6 @@ enum RoutingChanges {
     return left == right
   }
 
-  private static func copy(_ object: [String: Any]) -> [String: Any] {
-    guard let data = try? JSONSerialization.data(withJSONObject: object),
-          let cloned = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return object }
-    return cloned
-  }
-
-  private static func host(_ text: String) -> String {
-    URL(string: text)?.host ?? ""
-  }
   private static func destinationLabel(_ value: String) -> String {
     RuleAction(rawValue: value).map(RoutingWords.action) ?? String(localized: "Direct DNS")
   }
@@ -1643,7 +1636,13 @@ enum RoutingChanges {
 
   /// Formats a Rust `routingDraft` change into localized text, respecting `rawKey: true` so colliding provider keys
   /// are never mislocalized.
-  static func format(_ change: RoutingDraftChange, name: (String, Bool) -> String) -> String {
+  static func format(
+    _ change: RoutingDraftChange, name: (String, Bool) -> String, targetName: (PolicyTarget) -> String
+  ) -> String {
+    func label(_ end: RoutingDraftChange.End) -> String { end.target.map(targetName) ?? destinationLabel(end.name) }
+    func summary(_ matchers: [String]) -> String {
+      matchers.isEmpty ? String(localized: "Custom rule") : RoutingWords.join(matchers.map { name($0, false) })
+    }
     switch change.detail {
     case .ruleAdded(let rule, let to, let network):
       return String(localized: "\(name(rule, network)), in \(RoutingWords.action(to))")
@@ -1652,16 +1651,26 @@ enum RoutingChanges {
     case .ruleRemoved(let rule, let from, let network):
       return String(localized: "\(name(rule, network)), from \(RoutingWords.action(from))")
     case .sourceAdded(_, let host, let to):
-      return String(localized: "\(host), in \(destinationLabel(to))")
+      return String(localized: "\(host), in \(label(to))")
     case .sourceMoved(_, let host, let from, let to):
-      return String(localized: "\(host): \(destinationLabel(from)) to \(destinationLabel(to))")
+      return String(localized: "\(host): \(label(from)) to \(label(to))")
     case .sourceEdited(_, let host):
       return String(localized: "\(host) changed")
     case .sourceRemoved(_, let host, let from):
-      return String(localized: "\(host), from \(destinationLabel(from))")
+      return String(localized: "\(host), from \(label(from))")
     case .managedSourcesOrder(let hosts):
       let label = hosts.map { $0.isEmpty ? String(localized: "downloaded list") : $0 }.joined(separator: " → ")
       return String(localized: "Downloaded lists order: \(label)")
+    case .customAdded(let matchers, let to):
+      return String(localized: "\(summary(matchers)), to \(label(to))")
+    case .customMoved(let matchers, let from, let to):
+      return String(localized: "\(summary(matchers)): \(label(from)) to \(label(to))")
+    case .customEdited(let matchers):
+      return String(localized: "\(summary(matchers)) changed")
+    case .customRemoved(let matchers, let from):
+      return String(localized: "\(summary(matchers)), from \(label(from))")
+    case .ruleOrder:
+      return String(localized: "Rule order changed")
     case .order(let order):
       return String(localized: "Order: \(order.map(RoutingWords.action).joined(separator: " → "))")
     case .fallback(let proxy):
@@ -1672,287 +1681,23 @@ enum RoutingChanges {
     }
   }
 
-  /// What saving `after` changes in `before`, computed by Rust `routingDraft` `op: "describe"`, preserving
-  /// failures so callers distinguish a failed description from an empty change list.
-  static func describeResult(_ before: [String: Any], _ after: [String: Any], name: (String, Bool) -> String) -> Result<[RoutingChange], Error> {
-    do {
-      let items = try RoutingDraftDomain.describe(before: before, after: after)
-      return .success(items.enumerated().map { offset, item in
+  /// What saving `after` changes in `before`, computed by Rust `routingDraft` `op: "describe"`, each with independent
+  /// undo via `op: "undo"`. A failure is kept, so callers tell it from an empty change list. `name` reads a rule as its
+  /// chip does, disambiguated by `network`; `targetName` names a server or group.
+  static func describeResult(
+    _ before: RoutingDraftState, _ after: RoutingDraftState,
+    name: (String, Bool) -> String, targetName: (PolicyTarget) -> String
+  ) -> Result<[RoutingChange], Error> {
+    Result {
+      try RoutingDraftDomain.describe(before: before, after: after).enumerated().map { offset, item in
         RoutingChange(
           id: offset,
           changeID: item.id,
           sign: item.sign,
-          text: format(item, name: name),
+          text: format(item, name: name, targetName: targetName),
           revert: { (try? RoutingDraftDomain.undo(before: before, after: after, changeID: item.id)) ?? after }
         )
-      })
-    } catch {
-      return .failure(error)
-    }
-  }
-
-  /// What saving `after` changes in `before`, computed by Rust `routingDraft` `op: "describe"`, each with independent
-  /// undo via Rust `routingDraft` `op: "undo"`. `name` reads a rule as its chip does, disambiguated by `network`.
-  static func describe(_ before: [String: Any], _ after: [String: Any], name: (String, Bool) -> String) -> [RoutingChange] {
-    (try? describeResult(before, after, name: name).get()) ?? []
-  }
-
-  static func describe(_ before: [String: Any], _ after: [String: Any], name: (String) -> String) -> [RoutingChange] {
-    describe(before, after, name: { rule, _ in name(rule) })
-  }
-
-  /// Policy-aware change list: includes custom rules, managed list policy targets, and unified sequence order
-  /// while keeping pure legacy profiles on the exact existing `describe(_:_:name:)` behavior.
-  static func describe(
-    _ before: [String: Any],
-    beforePolicy: RoutingPolicyDocument?,
-    _ after: [String: Any],
-    afterPolicy: RoutingPolicyDocument?,
-    name: (String) -> String,
-    targetName: (PolicyTarget) -> String
-  ) -> [RoutingChange] {
-    guard beforePolicy != nil || afterPolicy != nil else { return describe(before, after, name: name) }
-
-    func ruleSummary(_ domains: [String], _ ips: [String]) -> String {
-      let items = (domains + ips).map(name)
-      return items.isEmpty ? String(localized: "Custom rule") : RoutingWords.join(items)
-    }
-    func sourceLabel(_ sourceID: String, in object: [String: Any]) -> String {
-      let url = (object["ManagedSources"] as? [[String: Any]] ?? [])
-        .first { $0["id"] as? String == sourceID }?["url"] as? String ?? ""
-      let hostText = host(url)
-      return hostText.isEmpty ? String(localized: "downloaded list") : hostText
-    }
-    func syncProfile(_ profile: [String: Any], with policy: RoutingPolicyDocument?) -> [String: Any] {
-      var draft = RoutingDraft(object: profile, policy: policy)
-      if let policy, let routeOrder = policy.builtinRouteOrder { draft["RouteOrder"] = routeOrder }
-      return draft.composed()
-    }
-    func effectiveRules(_ profile: [String: Any], _ policy: RoutingPolicyDocument?) -> [PolicyRule] {
-      policy?.rules ?? RoutingDraft(object: profile, policy: nil).effectiveSequence
-    }
-    func ruleKey(_ rule: PolicyRule) -> String {
-      switch rule {
-      case .builtin(let a): "builtin:\(a)"
-      case .custom(let id, _, _, _): "custom:\(id)"
-      case .managed(let sid, _): "managed:\(sid)"
       }
     }
-
-    let oldRules = effectiveRules(before, beforePolicy)
-    let newRules = effectiveRules(after, afterPolicy)
-    var oldCustomByID: [String: (domains: [String], ips: [String], target: PolicyTarget, index: Int)] = [:]
-    var oldManagedByID: [String: PolicyTarget] = [:]
-    for (idx, rule) in oldRules.enumerated() {
-      switch rule {
-      case .custom(let id, let domains, let ips, let target): oldCustomByID[id] = (domains, ips, target, idx)
-      case .managed(let sid, let target): oldManagedByID[sid] = target
-      case .builtin: break
-      }
-    }
-    let oldKeys = oldRules.map(ruleKey), newKeys = newRules.map(ruleKey)
-    let commonOld = oldKeys.filter { Set(newKeys).contains($0) }
-    let commonNew = newKeys.filter { Set(oldKeys).contains($0) }
-    let policyOrderChanged = commonOld != commonNew
-
-    // Mask policy-owned managed destination projections and policy-owned RouteOrder so baseChanges
-    // does not double-report them alongside the policy diff lines below.
-    var managedTargetChangedIDs: Set<String> = []
-    for rule in newRules {
-      if case .managed(let sid, let target) = rule, let oldTarget = oldManagedByID[sid], oldTarget != target {
-        managedTargetChangedIDs.insert(sid)
-      }
-    }
-    var afterForBase = copy(after)
-    if policyOrderChanged { afterForBase["RouteOrder"] = before["RouteOrder"] }
-    if !managedTargetChangedIDs.isEmpty,
-       var items = afterForBase["ManagedSources"] as? [[String: Any]],
-       let oldItems = before["ManagedSources"] as? [[String: Any]] {
-      let oldDestByID = Dictionary(oldItems.compactMap { item -> (String, String)? in
-        guard let sid = item["id"] as? String, let dest = item["destination"] as? String else { return nil }
-        return (sid, dest)
-      }, uniquingKeysWith: { first, _ in first })
-      for idx in items.indices {
-        if let sid = items[idx]["id"] as? String, managedTargetChangedIDs.contains(sid),
-           let oldDest = oldDestByID[sid] {
-          items[idx]["destination"] = oldDest
-        }
-      }
-      afterForBase["ManagedSources"] = items
-    }
-
-    var changes: [RoutingChange] = describe(before, afterForBase, name: name).map { change in
-      RoutingChange(id: change.id, sign: change.sign, text: change.text, revert: {
-        let revertedBase = change.revert()
-        let nextPolicy = reconcileRevertedPolicy(
-          revertedBase: revertedBase,
-          beforePolicy: beforePolicy,
-          afterPolicy: afterPolicy,
-          oldRules: oldRules,
-          oldManagedByID: oldManagedByID
-        )
-        return syncProfile(revertedBase, with: nextPolicy)
-      }, revertPolicy: {
-        let revertedBase = change.revert()
-        return reconcileRevertedPolicy(
-          revertedBase: revertedBase,
-          beforePolicy: beforePolicy,
-          afterPolicy: afterPolicy,
-          oldRules: oldRules,
-          oldManagedByID: oldManagedByID
-        )
-      })
-    }
-
-    var newCustomIDs: Set<String> = []
-    for rule in newRules {
-      switch rule {
-      case .custom(let id, let domains, let ips, let target):
-        newCustomIDs.insert(id)
-        if let old = oldCustomByID[id] {
-          if old.target != target {
-            let reverted: RoutingPolicyDocument? = afterPolicy.map { doc in
-              var c = doc
-              if let at = c.rules.firstIndex(where: { if case .custom(id, _, _, _) = $0 { return true }; return false }) {
-                c.rules[at] = .custom(id: id, domains: domains, ips: ips, target: old.target)
-              }
-              return c
-            }
-            changes.append(RoutingChange(
-              id: changes.count, sign: "→",
-              text: String(localized: "\(ruleSummary(domains, ips)): \(targetName(old.target)) to \(targetName(target))"),
-              revert: { syncProfile(after, with: reverted) }, revertPolicy: { reverted }
-            ))
-          }
-          if old.domains != domains || old.ips != ips {
-            let reverted: RoutingPolicyDocument? = afterPolicy.map { doc in
-              var c = doc
-              if let at = c.rules.firstIndex(where: { if case .custom(id, _, _, _) = $0 { return true }; return false }) {
-                c.rules[at] = .custom(id: id, domains: old.domains, ips: old.ips, target: target)
-              }
-              return c
-            }
-            changes.append(RoutingChange(
-              id: changes.count, sign: "~",
-              text: String(localized: "\(ruleSummary(domains, ips)) changed"),
-              revert: { syncProfile(after, with: reverted) }, revertPolicy: { reverted }
-            ))
-          }
-        } else {
-          let reverted: RoutingPolicyDocument? = {
-            guard var c = afterPolicy else { return beforePolicy }
-            c.rules.removeAll { if case .custom(id, _, _, _) = $0 { return true }; return false }
-            return beforePolicy == nil && c.rules == oldRules ? nil : c
-          }()
-          changes.append(RoutingChange(
-            id: changes.count, sign: "+",
-            text: String(localized: "\(ruleSummary(domains, ips)), to \(targetName(target))"),
-            revert: { syncProfile(after, with: reverted) }, revertPolicy: { reverted }
-          ))
-        }
-      case .managed(let sid, let target):
-        if let oldTarget = oldManagedByID[sid], oldTarget != target {
-          let label = sourceLabel(sid, in: after)
-          let reverted: RoutingPolicyDocument? = {
-            guard var c = afterPolicy else { return beforePolicy }
-            if let at = c.rules.firstIndex(where: { if case .managed(sid, _) = $0 { return true }; return false }) {
-              c.rules[at] = .managed(sourceId: sid, target: oldTarget)
-            }
-            return beforePolicy == nil && c.rules == oldRules ? nil : c
-          }()
-          changes.append(RoutingChange(
-            id: changes.count, sign: "→",
-            text: String(localized: "\(label): \(targetName(oldTarget)) to \(targetName(target))"),
-            revert: {
-              var next = syncProfile(after, with: reverted)
-              if var items = next["ManagedSources"] as? [[String: Any]],
-                 let at = items.firstIndex(where: { $0["id"] as? String == sid }) {
-                items[at]["destination"] = RoutingDraft.builtInAction(for: oldTarget)?.rawValue ?? "block"
-                next["ManagedSources"] = items
-              }
-              return next
-            }, revertPolicy: { reverted }
-          ))
-        }
-      case .builtin: break
-      }
-    }
-    for (id, old) in oldCustomByID.sorted(by: { $0.value.index < $1.value.index }) where !newCustomIDs.contains(id) {
-      let reverted: RoutingPolicyDocument? = {
-        var c = afterPolicy ?? RoutingPolicyDocument(version: 1, rules: newRules)
-        c.rules.insert(.custom(id: id, domains: old.domains, ips: old.ips, target: old.target), at: min(old.index, c.rules.count))
-        return c
-      }()
-      changes.append(RoutingChange(
-        id: changes.count, sign: "−",
-        text: String(localized: "\(ruleSummary(old.domains, old.ips)), from \(targetName(old.target))"),
-        revert: { syncProfile(after, with: reverted) }, revertPolicy: { reverted }
-      ))
-    }
-    if policyOrderChanged {
-      let reverted: RoutingPolicyDocument? = {
-        guard var c = afterPolicy else { return beforePolicy }
-        let byKey = Dictionary(c.rules.map { (ruleKey($0), $0) }, uniquingKeysWith: { first, _ in first })
-        var iter = commonOld.compactMap { byKey[$0] }.makeIterator()
-        let commonSet = Set(commonOld)
-        c.rules = c.rules.compactMap { commonSet.contains(ruleKey($0)) ? iter.next() : $0 }
-        return beforePolicy == nil && c.rules == oldRules ? nil : c
-      }()
-      changes.append(RoutingChange(
-        id: changes.count, sign: "~",
-        text: String(localized: "Rule order changed"),
-        revert: {
-          var next = syncProfile(after, with: reverted)
-          if reverted == nil { next["RouteOrder"] = before["RouteOrder"] }
-          return next
-        }, revertPolicy: { reverted }
-      ))
-    }
-    return changes.enumerated().map {
-      RoutingChange(id: $0.offset, sign: $0.element.sign, text: $0.element.text,
-                    revert: $0.element.revert, revertPolicy: $0.element.revertPolicy)
-    }
-  }
-
-  private static func reconcileRevertedPolicy(
-    revertedBase: [String: Any],
-    beforePolicy: RoutingPolicyDocument?,
-    afterPolicy: RoutingPolicyDocument?,
-    oldRules: [PolicyRule],
-    oldManagedByID: [String: PolicyTarget]
-  ) -> RoutingPolicyDocument? {
-    guard var next = afterPolicy else { return beforePolicy }
-    let rawSources = revertedBase["ManagedSources"] as? [[String: Any]] ?? []
-    var nonDNSOrder: [String] = []
-    var nonDNSDest: [String: String] = [:]
-    for entry in rawSources {
-      guard let sid = entry["id"] as? String else { continue }
-      let dest = entry["destination"] as? String ?? "block"
-      if dest != "dns" {
-        nonDNSOrder.append(sid)
-        nonDNSDest[sid] = dest
-      }
-    }
-    let nonDNSSet = Set(nonDNSOrder)
-    // Remove managed policy rules whose source was reverted away (added source undone or reverted back to DNS).
-    next.rules.removeAll { rule in
-      if case .managed(let sid, _) = rule { return !nonDNSSet.contains(sid) }
-      return false
-    }
-    // Restore managed policy rules whose source was restored by the revert (removed source undone or DNS->routing undone).
-    let presentManaged = Set(next.rules.compactMap { rule -> String? in
-      if case .managed(let sid, _) = rule { return sid }
-      return nil
-    })
-    for sid in nonDNSOrder where !presentManaged.contains(sid) {
-      let target = oldManagedByID[sid] ?? RoutingDraft.builtInTarget(for: nonDNSDest[sid] ?? "block")
-      let restoredRule = PolicyRule.managed(sourceId: sid, target: target)
-      if let origIdx = oldRules.firstIndex(where: { if case .managed(sid, _) = $0 { return true }; return false }) {
-        next.rules.insert(restoredRule, at: min(origIdx, next.rules.count))
-      } else {
-        next.rules.append(restoredRule)
-      }
-    }
-    return beforePolicy == nil && next.rules == oldRules ? nil : next
   }
 }

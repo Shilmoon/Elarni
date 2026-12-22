@@ -93,7 +93,7 @@ final class DNSEditorContractTests: XCTestCase {
       let host = try XCTUnwrap(edit["host"] as? String)
       let changes = RoutingChanges.describe(before, draft.composed(), name: { $0 })
       let match = try XCTUnwrap(changes.first { $0.sign == "−" && $0.text.contains(host) })
-      draft.load(match.revert())
+      draft.load(match.revert().profile)
     case "reload":
       draft.load(draft.composed())
     default:

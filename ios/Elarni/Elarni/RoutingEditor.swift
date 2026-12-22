@@ -116,20 +116,7 @@ struct RoutingEditor: View {
     return left == right
   }
   private var activeSnapshot: PolicyEditingSnapshot { snapshot ?? model.policyEditingSnapshot() }
-  private var dirty: Bool {
-    let current = composed
-    if !Self.sameJSON(baseline, current) || baselinePolicy != draft.policy { return true }
-    if baselinePolicy != nil || draft.policy != nil {
-      let snap = activeSnapshot
-      return !RoutingChanges.describe(
-        baseline, beforePolicy: baselinePolicy,
-        current, afterPolicy: draft.policy,
-        name: ruleName,
-        targetName: { snap.targetLabel($0) }
-      ).isEmpty
-    }
-    return !RoutingChanges.describe(baseline, current, name: ruleName).isEmpty
-  }
+  private var dirty: Bool { !Self.sameJSON(baseline, composed) || baselinePolicy != draft.policy }
   private var policyProblem: String? {
     draft.policy.flatMap {
       model.draftPolicyProblem(profileID: profile?.id, profileObject: composed, policy: $0, groups: activeSnapshot.policyGroups)
@@ -143,25 +130,15 @@ struct RoutingEditor: View {
 
   var body: some View {
     let current = composed
-    let (changes, describeFailed): ([RoutingChange], Bool) = {
-      if baselinePolicy != nil || draft.policy != nil {
-        let snap = activeSnapshot
-        return (
-          RoutingChanges.describe(
-            baseline, beforePolicy: baselinePolicy,
-            current, afterPolicy: draft.policy,
-            name: ruleName,
-            targetName: { snap.targetLabel($0) }
-          ),
-          false
-        )
-      }
-      let changesResult = RoutingChanges.describeResult(baseline, current, name: ruleName)
-      let items = (try? changesResult.get()) ?? []
-      if case .failure = changesResult { return (items, true) }
-      return (items, false)
-    }()
-    let dirty = !changes.isEmpty || !Self.sameJSON(baseline, current) || baselinePolicy != draft.policy
+    let snap = activeSnapshot
+    let described = RoutingChanges.describeResult(
+      RoutingDraftState(profile: baseline, policy: baselinePolicy),
+      RoutingDraftState(profile: current, policy: draft.policy),
+      name: ruleName, targetName: { snap.targetLabel($0) }
+    )
+    let changes = (try? described.get()) ?? []
+    let describeFailed = if case .failure = described { true } else { false }
+    let dirty = !Self.sameJSON(baseline, current) || baselinePolicy != draft.policy
     AppForm {
       if custom {
         // Its scope, before Save: every server, while it is chosen.

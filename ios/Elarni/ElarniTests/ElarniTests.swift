@@ -17,6 +17,25 @@ func domainFixture(_ name: String) throws -> [String: Any] {
   return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
 }
 
+extension RoutingChanges {
+  /// The change list the draft tests read: each rule by its own text.
+  static func describe(
+    _ before: [String: Any], beforePolicy: RoutingPolicyDocument? = nil,
+    _ after: [String: Any], afterPolicy: RoutingPolicyDocument? = nil,
+    name: (String) -> String, targetName: (PolicyTarget) -> String = { "\($0)" }
+  ) -> [RoutingChange] {
+    do {
+      return try describeResult(
+        RoutingDraftState(profile: before, policy: beforePolicy), RoutingDraftState(profile: after, policy: afterPolicy),
+        name: { rule, _ in name(rule) }, targetName: targetName
+      ).get()
+    } catch {
+      XCTFail("describe failed: \(error)")
+      return []
+    }
+  }
+}
+
 /// Real Swift catalog → Go importer → Rust compiler. No VPN activation.
 @MainActor
 final class ElarniTests: XCTestCase {
