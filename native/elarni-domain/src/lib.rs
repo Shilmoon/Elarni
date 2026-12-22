@@ -14,6 +14,7 @@ pub mod parser;
 mod per_app;
 pub mod policy;
 pub mod policy_budget;
+pub mod policy_edit;
 pub mod policy_manifest;
 mod policy_plan;
 pub mod policy_references;
@@ -101,6 +102,9 @@ mod dns_editor_tests;
 
 #[cfg(test)]
 mod routing_draft_tests;
+
+#[cfg(test)]
+mod policy_edit_tests;
 
 #[cfg(test)]
 mod policy_tests;

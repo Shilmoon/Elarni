@@ -21,6 +21,7 @@ use crate::policy::{
     validate_catalog_node_eligibility, validate_id, validate_managed_source_id,
     validate_policy_groups,
 };
+use crate::policy_edit::{self, PolicyEdit};
 use crate::policy_manifest::has_duplicate_folded_keys;
 use crate::profile::{POLICY_GROUP_IMPORT_V1, validate_elarni_groups};
 use crate::routing::{MAX_MANAGED_SOURCES, RouteOrder};
@@ -862,6 +863,11 @@ redacted_debug!(
     s.was_selected
 );
 impl TrackedBinding {
+    /// Whether this is what is known of `server`, or of what a repair waits for (None).
+    fn is_of(&self, server: Option<&ServerRef>) -> bool {
+        server.is_none_or(|server| self.evidence.server == *server && self.pending.is_none())
+    }
+
     fn validate(&self) -> Result<(), PolicyError> {
         self.locator.validate()?;
         self.evidence.validate()?;
@@ -941,7 +947,7 @@ impl ReconcileCatalogNode {
         Ok(())
     }
 
-    fn as_catalog_node(&self) -> CatalogNode {
+    pub(crate) fn as_catalog_node(&self) -> CatalogNode {
         CatalogNode {
             hidden: self.hidden,
             eligibility: self.eligibility,
@@ -1066,6 +1072,9 @@ closed_struct! {
         pub restore_remaps: Vec<ServerIdRemap>,
         #[serde(default)]
         pub confirmations: Vec<IdentityConfirmation>,
+        /// A change of the user, made before the rest.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
+        pub edit: Option<PolicyEdit>,
     }
 }
 redacted_debug!(
@@ -1170,6 +1179,9 @@ pub struct ReconcileReply {
     pub outcomes: Vec<BindingReconcileOutcome>,
     pub cache_invalidated: bool,
     pub pending_identity_changes: usize,
+    /// The routing profile of a saved policy, for the apps that read no policies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Value>,
 }
 redacted_debug!(
     ReconcileReply,
@@ -1250,8 +1262,19 @@ impl EvalResult {
 
 /// Reconciles local policy fixed/managed rules and shared group members against current catalog
 /// evidence, merge match quality, explicit restore ID remaps, and revision-bound confirmations.
+///
+/// A binding whose rule or member is gone or names another server now is replaced, so the apps
+/// only store the bindings of the reply.
 pub fn reconcile_routing_policy(request: &ReconcileRequest) -> Result<ReconcileReply, PolicyError> {
     validate_policy_version(request.policy_version)?;
+    if let Some(edit) = &request.edit {
+        validate_and_index_reconcile(request)?;
+        let (edited, profile) = policy_edit::apply(request, edit)?;
+        return Ok(ReconcileReply {
+            profile,
+            ..reconcile_routing_policy(&edited)?
+        });
+    }
     let index = validate_and_index_reconcile(request)?;
 
     let (mut profiles, mut groups) = (request.profiles.clone(), request.policy_groups.clone());
@@ -1289,18 +1312,9 @@ pub fn reconcile_routing_policy(request: &ReconcileRequest) -> Result<ReconcileR
             let current_server = match target {
                 PolicyTarget::Server { server } => Some(server.clone()),
                 PolicyTarget::Unavailable { .. } => None,
-                _ => {
-                    if existing.is_some() {
-                        return Err(PolicyError::InvalidField("bindings"));
-                    }
-                    continue;
-                }
+                _ => continue,
             };
-            if let (Some(b), Some(srv)) = (&existing, &current_server)
-                && (b.evidence.server != *srv || b.pending.is_some())
-            {
-                return Err(PolicyError::InvalidField("bindings"));
-            }
+            let existing = existing.filter(|b| b.is_of(current_server.as_ref()));
             if matches!(
                 target,
                 PolicyTarget::Unavailable {
@@ -1392,9 +1406,6 @@ pub fn reconcile_routing_policy(request: &ReconcileRequest) -> Result<ReconcileR
             request.revision,
         )?;
     }
-    if !input_bindings.is_empty() {
-        return Err(PolicyError::ReferenceMissing("bindings"));
-    }
 
     for confirmation in &request.confirmations {
         apply_confirmation(
@@ -1425,6 +1436,7 @@ pub fn reconcile_routing_policy(request: &ReconcileRequest) -> Result<ReconcileR
         outcomes: outcome_list,
         cache_invalidated,
         pending_identity_changes,
+        profile: None,
     })
 }
 
@@ -2238,12 +2250,9 @@ fn reconcile_group(
             member_id: member.id.clone(),
         };
         let existing = input_bindings.remove(&locator);
-        if let Some(ref b) = existing
-            && (b.evidence.server != member.server || b.pending.is_some())
-        {
-            return Err(PolicyError::InvalidField("bindings"));
-        }
-        active_entries.push((member, locator, existing));
+        let slot = existing.as_ref().and_then(|b| b.member_index);
+        let existing = existing.filter(|b| b.is_of(Some(&member.server)));
+        active_entries.push((member, locator, slot, existing));
     }
 
     let absent_keys: Vec<BindingLocator> = input_bindings
@@ -2272,7 +2281,7 @@ fn reconcile_group(
 
     let mut next_slot = active_entries
         .iter()
-        .filter_map(|(_, _, b)| b.as_ref().and_then(|tb| tb.member_index))
+        .filter_map(|(_, _, slot, _)| *slot)
         .chain(absent_entries.iter().filter_map(|(_, b)| b.member_index))
         .max()
         .map(|m| {
@@ -2293,12 +2302,11 @@ fn reconcile_group(
         (0..active_entries.len()).collect()
     } else {
         let mut slots = Vec::with_capacity(active_entries.len());
-        for (_, _, b) in &active_entries {
-            let slot = match b.as_ref().and_then(|tb| tb.member_index) {
-                Some(idx) => idx,
+        for (_, _, slot, _) in &active_entries {
+            slots.push(match slot {
+                Some(slot) => *slot,
                 None => alloc_slot()?,
-            };
-            slots.push(slot);
+            });
         }
         slots.sort_unstable();
         slots
@@ -2327,7 +2335,7 @@ fn reconcile_group(
         revision,
     };
 
-    for ((member, locator, existing), slot) in active_entries.into_iter().zip(active_slots) {
+    for ((member, locator, _, existing), slot) in active_entries.into_iter().zip(active_slots) {
         let was_selected = group.strategy == PolicyGroupStrategy::Select
             && prior_selected.as_deref() == Some(member.id.as_str());
         let eval = evaluate_binding(Some(&member.server), existing.as_ref(), index, revision)

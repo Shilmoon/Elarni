@@ -498,15 +498,6 @@ fn group_graph_cycle_and_in_use_checks() {
             PolicyErrorCode::PolicyGroupCycle,
         );
     }
-    let grp_target = PolicyTarget::Group {
-        group_id: "g-media".into(),
-    };
-    let policy = policy_with([custom("r1", &["geosite:youtube"], &[], grp_target)]);
-    err_code(
-        ensure_group_unused("g-media", [&policy]),
-        PolicyErrorCode::PolicyGroupInUse,
-    );
-    ensure_group_unused("g-unused", [&policy]).unwrap();
 }
 
 #[test]
@@ -1243,37 +1234,39 @@ fn materialize_policy_preserves_decoder_default_vs_explicit_order_and_excludes_d
 }
 
 #[test]
-fn sequence_edits_move_reorder_undo_sync_route_order_and_fail_atomically() {
-    let edit = ValidationMode::UserEdit;
+fn a_candidate_policy_gives_its_rule_order_and_is_refused_for_its_rules() {
+    use RouteAction::{Block, Direct, Proxy};
     let mut v = base_profile_json(Some("block-direct-proxy"));
     v["ManagedSources"] = json!([
         {"id": "list1", "url": "https://lists.example.invalid/l.txt", "destination": "direct", "matchMode": "subdomains"},
         {"id": "dns1", "url": "https://lists.example.invalid/dns.txt", "destination": "dns", "matchMode": "exact"}
     ]);
-    let mut prof = decode_profile(&v);
-    let mut pol = materialize_routing_policy(&prof).unwrap();
-    let init = pol.rules.clone();
-
+    let prof = decode_profile(&v);
+    let prepare = |rules: &[PolicyRule]| {
+        let mut policy = RoutingPolicy {
+            version: 1,
+            rules: rules.to_vec(),
+        };
+        prepare_candidate_policy(&prof, &mut policy, ValidationMode::UserEdit, None)
+    };
+    let list1 = managed_rule("list1", PolicyTarget::Direct);
     let r1 = custom("r1", &["geosite:youtube"], &[], PolicyTarget::Direct);
-    let s1 = insert_policy_rule(&mut prof, &mut pol, 0, r1, edit, None).unwrap();
-    assert_eq!(prof.route_order, RouteOrder::BlockDirectProxy);
-    // Move Block past Direct & Proxy (no hidden Block priority).
-    let s2 = move_policy_rule(&mut prof, &mut pol, 1, 4, edit, None).unwrap();
-    assert_eq!(prof.route_order, RouteOrder::DirectProxyBlock);
-    let s3 = move_policy_rule(&mut prof, &mut pol, 3, 0, edit, None).unwrap();
-    assert!(matches!(&pol.rules[0], PolicyRule::Managed { source_id, .. } if source_id == "list1"));
-    let s4 = reorder_policy_rules(&mut prof, &mut pol, &[3, 0, 4, 1, 2], edit, None).unwrap();
-    assert_eq!(prof.route_order, RouteOrder::ProxyBlockDirect);
+    // The order is that of the built-in rules, wherever the others stand between them.
+    for (order, want) in [
+        ([Block, Direct, Proxy], RouteOrder::BlockDirectProxy),
+        ([Direct, Proxy, Block], RouteOrder::DirectProxyBlock),
+        ([Proxy, Block, Direct], RouteOrder::ProxyBlockDirect),
+    ] {
+        let mut rules = builtins(order);
+        rules.insert(1, r1.clone());
+        rules.insert(3, list1.clone());
+        assert_eq!(prepare(&rules), Ok(want));
+    }
 
-    // Every invalid edit fails atomically without mutating profile or policy.
-    let (saved_prof, saved_pol) = (prof.clone(), pol.clone());
+    let mut rules = builtins([Block, Direct, Proxy]);
+    rules.extend([list1.clone(), r1]);
     for (rule, field) in [
-        (
-            PolicyRule::Builtin {
-                action: RouteAction::Block,
-            },
-            "builtin",
-        ),
+        (PolicyRule::Builtin { action: Block }, "builtin"),
         (managed_rule("list1", PolicyTarget::Block), "sourceId"),
         (managed_rule("dns1", PolicyTarget::Direct), "sourceId"),
         (
@@ -1282,43 +1275,11 @@ fn sequence_edits_move_reorder_undo_sync_route_order_and_fail_atomically() {
         ),
         (custom("r-empty", &[], &[], PolicyTarget::Block), "matchers"),
     ] {
-        err_field(
-            insert_policy_rule(&mut prof, &mut pol, 0, rule, edit, None),
-            field,
-        );
+        err_field(prepare(&[&rules[..], &[rule]].concat()), field);
     }
-    err_field(
-        remove_policy_rule(&mut prof, &mut pol, 0, edit, None),
-        "builtin",
-    );
-    err_field(
-        remove_policy_rule(&mut prof, &mut pol, 1, edit, None),
-        "managedSources",
-    );
-    err_field(
-        move_policy_rule(&mut prof, &mut pol, 0, 99, edit, None),
-        "index",
-    );
-    err_field(
-        reorder_policy_rules(&mut prof, &mut pol, &[0, 0, 1, 2, 3], edit, None),
-        "order",
-    );
-    assert_eq!((&prof, &pol), (&saved_prof, &saved_pol));
-
-    for (snap, want_order) in [
-        (s4, RouteOrder::DirectProxyBlock),
-        (s3, RouteOrder::DirectProxyBlock),
-        (s2, RouteOrder::BlockDirectProxy),
-        (s1, RouteOrder::BlockDirectProxy),
-    ] {
-        undo_policy_sequence_edit(&mut prof, &mut pol, snap, edit, None).unwrap();
-        assert_eq!(prof.route_order, want_order);
-    }
-    assert_eq!(pol.rules, init);
-    assert_eq!(
-        sync_profile_route_order(&mut prof, &pol).unwrap(),
-        RouteOrder::BlockDirectProxy
-    );
+    err_field(prepare(&rules[1..]), "builtin");
+    rules.retain(|rule| *rule != list1);
+    err_field(prepare(&rules), "managedSources");
 }
 
 #[test]
@@ -1507,15 +1468,7 @@ fn managed_lists_distinguish_missing_vs_empty_preserve_dns_and_revalidate_prefix
     let mut policy = materialize_routing_policy(&profile).unwrap();
     let last = policy.rules.len() - 1;
     policy.rules[last] = managed_rule("list1", PolicyTarget::Direct);
-    move_policy_rule(
-        &mut profile.clone(),
-        &mut policy,
-        last,
-        0,
-        ValidationMode::UserEdit,
-        None,
-    )
-    .unwrap();
+    policy.rules.rotate_right(1);
 
     // Valid empty Ready(vec![]) succeeds under Reject, emits no Xray rule, and reports 0 missing (legacy and local).
     let empty_ready = BTreeMap::from([("list1".into(), ready(&[])), ("dns1".into(), ready(&[]))]);
@@ -1690,17 +1643,6 @@ fn v2_compiler_expands_mixed_arms_handles_unavailable_rejects_server_group_and_r
         );
     }
 
-    let mut prof_copy = profile.clone();
-    let mut pol_copy = materialize_routing_policy(&prof_copy).unwrap();
-    let snap = move_policy_rule(
-        &mut prof_copy,
-        &mut pol_copy,
-        0,
-        2,
-        ValidationMode::UserEdit,
-        None,
-    )
-    .unwrap();
     let state = ready(&["domain:secret-managed.invalid"]);
     let slot_map = PolicySlotMap::from_slots(
         vec![srv("SECRET_SUB", "SECRET_NODE")],
@@ -1708,7 +1650,7 @@ fn v2_compiler_expands_mixed_arms_handles_unavailable_rejects_server_group_and_r
     )
     .unwrap();
     let dbg = format!(
-        "{snap:?} {state:?} {slot_map:?} {resolved:?} {:?} {compiled:?}",
+        "{state:?} {slot_map:?} {resolved:?} {:?} {compiled:?}",
         compiled.arms[0]
     );
     for sentinel in [
@@ -1754,21 +1696,13 @@ fn v2_resolution_enforces_exact_128_129_rules_100000_100001_targets_and_8mib_cei
     };
     res_v2(&profile, Some(&p128), &lists_ok).unwrap();
     let over_rule = custom("r-over", &["full:over.a"], &[], PolicyTarget::Block);
+    p128.rules.push(over_rule);
     err_limit(
-        insert_policy_rule(
-            &mut profile.clone(),
-            &mut p128,
-            0,
-            over_rule.clone(),
-            ValidationMode::UserEdit,
-            None,
-        ),
+        prepare_candidate_policy(&profile, &mut p128.clone(), ValidationMode::UserEdit, None),
         "rules",
         129,
         128,
     );
-    assert_eq!(p128.rules.len(), 128);
-    p128.rules.push(over_rule);
     err_limit(res_v2(&profile, Some(&p128), &lists_ok), "rules", 129, 128);
 
     // 100,000 vs 100,001 aggregate targets across built-in (25k) + custom (25k) + managed route (25k) + DNS (25k).
@@ -1832,222 +1766,29 @@ fn v2_resolution_enforces_exact_128_129_rules_100000_100001_targets_and_8mib_cei
 }
 
 #[test]
-fn local_managed_binding_sets_portable_destination_to_block_and_undo_restores() {
-    let catalog = fixture_catalog(&fixture());
-    let mut v = base_profile_json(Some("block-direct-proxy"));
-    v["ManagedSources"] = json!([
-        {"id": "list1", "url": "https://lists.example.invalid/l1.txt", "destination": "direct", "matchMode": "subdomains"},
-        {"id": "dns1", "url": "https://lists.example.invalid/dns.txt", "destination": "dns", "matchMode": "exact"}
-    ]);
-    let mut profile = decode_profile(&v);
-    let mut policy = materialize_routing_policy(&profile).unwrap();
-    let legacy_lists = BTreeMap::from([
-        ("list1".into(), vec!["domain:corp.example".into()]),
-        ("dns1".into(), vec!["full:dns.example".into()]),
-    ]);
-    let v2_lists = BTreeMap::from([
-        ("list1".into(), ready(&["domain:corp.example"])),
-        ("dns1".into(), ready(&["full:dns.example"])),
-    ]);
-    assert_eq!(
-        merge_managed_routing(&profile, &legacy_lists)
-            .unwrap()
-            .rules[0]
-            .action,
-        RouteAction::Direct
-    );
-
-    let apply_bind = |prof: &mut HappRoutingProfile,
-                      pol: &mut RoutingPolicy,
-                      target: PolicyTarget,
-                      mode: ValidationMode| {
-        let mut next = pol.rules.clone();
-        let idx = next
-            .iter()
-            .position(
-                |r| matches!(r, PolicyRule::Managed { source_id, .. } if source_id == "list1"),
-            )
-            .unwrap();
-        next[idx] = managed_rule("list1", target);
-        apply_policy_rules(prof, pol, next, mode, Some(&catalog))
-    };
-
-    // Binding Direct -> Group fails closed to Block in portable profile & legacy merge; DNS stays Dns.
-    let s_group = apply_bind(
-        &mut profile,
-        &mut policy,
-        PolicyTarget::Group {
-            group_id: "g-office".into(),
-        },
-        ValidationMode::UserEdit,
-    )
-    .unwrap();
-    assert_eq!(
-        profile.managed_sources[0].destination,
-        ManagedDestination::Block
-    );
-    assert_eq!(
-        profile.managed_sources[1].destination,
-        ManagedDestination::Dns
-    );
-    assert_eq!(
-        merge_managed_routing(&profile, &legacy_lists)
-            .unwrap()
-            .rules[0]
-            .action,
-        RouteAction::Block
-    );
-    let resolved = resolve_effective_route_model_v2(
-        &profile,
-        Some(&policy),
-        &v2_lists,
-        &RouteModelV2Options {
-            catalog: Some(&catalog),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        resolved.route_model.rules[0].target,
-        EffectiveTarget::Group { slot: 0 }
-    );
-
-    // Server & Unavailable also force Block; portable Proxy syncs to Proxy.
-    let s_srv = apply_bind(
-        &mut profile,
-        &mut policy,
-        PolicyTarget::Server {
-            server: srv("s1", "n2"),
-        },
-        ValidationMode::UserEdit,
-    )
-    .unwrap();
-    assert_eq!(
-        profile.managed_sources[0].destination,
-        ManagedDestination::Block
-    );
-
-    let s_proxy = apply_bind(
-        &mut profile,
-        &mut policy,
-        PolicyTarget::Proxy,
-        ValidationMode::UserEdit,
-    )
-    .unwrap();
-    assert_eq!(
-        profile.managed_sources[0].destination,
-        ManagedDestination::Proxy
-    );
-
-    let s_unavail = apply_bind(
-        &mut profile,
-        &mut policy,
-        PolicyTarget::Unavailable {
-            reason: UnavailableReason::Missing,
-        },
-        ValidationMode::TrustedRepair,
-    )
-    .unwrap();
-    assert_eq!(
-        profile.managed_sources[0].destination,
-        ManagedDestination::Block
-    );
-
-    // Failed edit leaves profile.managed_sources untouched.
-    let before = (profile.clone(), policy.clone());
-    err_code(
-        apply_bind(
-            &mut profile,
-            &mut policy,
-            PolicyTarget::Group {
-                group_id: "g-missing".into(),
-            },
-            ValidationMode::UserEdit,
-        ),
-        PolicyErrorCode::PolicyReferenceMissing,
-    );
-    assert_eq!((&profile, &policy), (&before.0, &before.1));
-
-    // Undo restores exact prior portable destinations all the way back to Direct.
-    for (snap, mode, want_dest) in [
-        (
-            s_unavail,
-            ValidationMode::UserEdit,
-            ManagedDestination::Proxy,
-        ),
-        (s_proxy, ValidationMode::UserEdit, ManagedDestination::Block),
-        (s_srv, ValidationMode::UserEdit, ManagedDestination::Block),
-        (
-            s_group,
-            ValidationMode::UserEdit,
-            ManagedDestination::Direct,
-        ),
-    ] {
-        undo_policy_sequence_edit(&mut profile, &mut policy, snap, mode, Some(&catalog)).unwrap();
-        assert_eq!(profile.managed_sources[0].destination, want_dest);
-        assert_eq!(
-            profile.managed_sources[1].destination,
-            ManagedDestination::Dns
-        );
-    }
-    assert_eq!(
-        merge_managed_routing(&profile, &legacy_lists)
-            .unwrap()
-            .rules[0]
-            .action,
-        RouteAction::Direct
-    );
-}
-
-#[test]
-fn atomic_edits_normalize_consistently_reject_bad_idn_and_accept_escaped_dotless() {
+fn candidate_rules_normalize_consistently_reject_bad_idn_and_accept_escaped_dotless() {
     let edit = ValidationMode::UserEdit;
-    let mut profile = decode_profile(&base_profile_json(Some("block-direct-proxy")));
-    let mut policy = materialize_routing_policy(&profile).unwrap();
-    let before = (profile.clone(), policy.clone());
-
-    // Unresolvable IDN fails normalization BEFORE commit and leaves profile + policy untouched.
-    for bad in ["domain:пример#bad.рф", "domain:пример%zz.рф"] {
-        err_field(
-            insert_policy_rule(
-                &mut profile,
-                &mut policy,
-                0,
-                custom("r-bad", &[bad], &[], PolicyTarget::Block),
-                edit,
-                None,
-            ),
-            "domains",
-        );
-    }
-    // Invalid dotless regexes are still rejected atomically.
-    for bad_dotless in [
+    let profile = decode_profile(&base_profile_json(Some("block-direct-proxy")));
+    // An IDN that does not resolve and a dotless regex the core refuses.
+    for bad in [
+        "domain:пример#bad.рф",
+        "domain:пример%zz.рф",
         "dotless:a.b",
         "dotless:(",
         "dotless:)",
         "dotless:[z-a]",
         "dotless:\\x",
     ] {
+        let mut policy = policy_with([custom("r-bad", &[bad], &[], PolicyTarget::Block)]);
         err_field(
-            insert_policy_rule(
-                &mut profile,
-                &mut policy,
-                0,
-                custom("r-bad-dotless", &[bad_dotless], &[], PolicyTarget::Block),
-                edit,
-                None,
-            ),
+            prepare_candidate_policy(&profile, &mut policy, edit, None),
             "domains",
         );
     }
-    assert_eq!((&profile, &policy), (&before.0, &before.1));
 
     // Raw duplicates + equivalent IDN/CIDR/negated-GeoIP spellings + escaped dotless normalize
     // consistently within a rule, while cross-rule duplicates stay preserved.
-    insert_policy_rule(
-        &mut profile,
-        &mut policy,
-        0,
+    let mut policy = policy_with([
         custom(
             "r1",
             &[
@@ -2062,24 +1803,14 @@ fn atomic_edits_normalize_consistently_reject_bad_idn_and_accept_escaped_dotless
             &["10.20.0.5/16", "10.20.0.0/16", "!geoip:cn", "geoip:!cn"],
             PolicyTarget::Direct,
         ),
-        edit,
-        None,
-    )
-    .unwrap();
-    insert_policy_rule(
-        &mut profile,
-        &mut policy,
-        1,
         custom(
             "r2",
             &["domain:dup.example", "dotless:\\d+"],
             &["10.20.0.0/16"],
             PolicyTarget::Block,
         ),
-        edit,
-        None,
-    )
-    .unwrap();
+    ]);
+    prepare_candidate_policy(&profile, &mut policy, edit, None).unwrap();
 
     let resolved = res_v2(&profile, Some(&policy), &BTreeMap::new()).unwrap();
     assert_eq!(
@@ -2626,6 +2357,7 @@ mod policy_references_tests {
             bindings,
             restore_remaps: vec![],
             confirmations: vec![],
+            edit: None,
         }
     }
 

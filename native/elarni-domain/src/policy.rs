@@ -656,6 +656,19 @@ impl PolicyRule {
             Self::Custom { target, .. } | Self::Managed { target, .. } => Some(target),
         }
     }
+
+    pub(crate) fn is_same_rule(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Custom { id, .. }, Self::Custom { id: other, .. }) => id == other,
+            (
+                Self::Managed { source_id, .. },
+                Self::Managed {
+                    source_id: other, ..
+                },
+            ) => source_id == other,
+            _ => false,
+        }
+    }
 }
 
 /// Profile-local versioned routing policy stored beside the portable Happ profile (Plan §3.1).
@@ -1071,21 +1084,6 @@ pub fn validate_acyclic_group_graph<'a>(
     Ok(())
 }
 
-/// Rejects deleting a shared group that any routing policy still references (Plan §2.4).
-pub fn ensure_group_unused<'a>(
-    group_id: &str,
-    policies: impl IntoIterator<Item = &'a RoutingPolicy>,
-) -> Result<(), PolicyError> {
-    validate_id(group_id, "groupId")?;
-    if policies
-        .into_iter()
-        .any(|p| p.referenced_groups().contains(group_id))
-    {
-        return Err(PolicyError::Code(PolicyErrorCode::PolicyGroupInUse));
-    }
-    Ok(())
-}
-
 /// Materializes an initial local [`RoutingPolicy`] from a portable [`HappRoutingProfile`]
 /// (Plan §2.1), preserving `profile.route_order` (decoder default `block-proxy-direct` vs explicit
 /// new-profile order) followed by non-DNS managed sources in declaration order.
@@ -1123,244 +1121,8 @@ pub fn materialize_routing_policy(
     })
 }
 
-/// Synchronizes `profile.route_order` with the relative order of the three built-in rules.
-pub fn sync_profile_route_order(
-    profile: &mut HappRoutingProfile,
-    policy: &RoutingPolicy,
-) -> Result<RouteOrder, PolicyError> {
-    let order = policy
-        .route_order()
-        .ok_or(PolicyError::InvalidField("builtin"))?;
-    profile.route_order = order;
-    Ok(order)
-}
-
-/// Validates `policy` against `profile`'s managed sources and optional catalog context.
-pub fn validate_policy_for_profile(
-    profile: &HappRoutingProfile,
-    policy: &RoutingPolicy,
-    mode: ValidationMode,
-    catalog: Option<&PolicyCatalogContext>,
-) -> Result<RouteOrder, PolicyError> {
-    ensure_limit(
-        "managedSources",
-        profile.managed_sources.len(),
-        MAX_MANAGED_SOURCES,
-    )?;
-    let managed = ManagedSourcesContext::from_sources(&profile.managed_sources)?;
-    policy.validate_with(mode, catalog, Some(&managed))?;
-    policy
-        .route_order()
-        .ok_or(PolicyError::InvalidField("builtin"))
-}
-
-/// Rollback/undo snapshot of a profile's rule sequence, synchronized [`RouteOrder`], and prior
-/// non-DNS managed source destinations.
-#[derive(Clone, Eq, PartialEq)]
-pub struct PolicySequenceSnapshot {
-    rules: Vec<PolicyRule>,
-    route_order: RouteOrder,
-    managed_destinations: BTreeMap<String, ManagedDestination>,
-}
-
-impl fmt::Debug for PolicySequenceSnapshot {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "PolicySequenceSnapshot(rules={}, route_order={:?})",
-            self.rules.len(),
-            self.route_order
-        )
-    }
-}
-
-impl PolicySequenceSnapshot {
-    pub fn rules(&self) -> &[PolicyRule] {
-        &self.rules
-    }
-
-    pub const fn route_order(&self) -> RouteOrder {
-        self.route_order
-    }
-}
-
-/// Atomically normalizes and replaces `policy.rules`, synchronizes `profile.route_order`, and
-/// synchronizes non-DNS `profile.managed_sources` destinations (setting `ManagedDestination::Block`
-/// whenever locally bound per Plan §3.1). Returns the prior snapshot for undo; leaves both inputs
-/// untouched on any normalization or validation failure.
-pub fn apply_policy_rules(
-    profile: &mut HappRoutingProfile,
-    policy: &mut RoutingPolicy,
-    next_rules: Vec<PolicyRule>,
-    mode: ValidationMode,
-    catalog: Option<&PolicyCatalogContext>,
-) -> Result<PolicySequenceSnapshot, PolicyError> {
-    let mut candidate = RoutingPolicy {
-        version: policy.version,
-        rules: next_rules,
-    };
-    let next_order = prepare_candidate_policy(profile, &mut candidate, mode, catalog)?;
-    let next_destinations: BTreeMap<&str, ManagedDestination> = candidate
-        .rules
-        .iter()
-        .filter_map(|rule| match rule {
-            PolicyRule::Managed { source_id, target } => {
-                Some((source_id.as_str(), portable_managed_destination(target)))
-            }
-            _ => None,
-        })
-        .collect();
-    if profile
-        .managed_sources
-        .iter()
-        .filter(|s| s.destination != ManagedDestination::Dns)
-        .any(|s| !next_destinations.contains_key(s.id.as_str()))
-    {
-        return Err(PolicyError::InvalidField("managedSources"));
-    }
-
-    let mut prior_destinations = BTreeMap::new();
-    for source in &mut profile.managed_sources {
-        if source.destination != ManagedDestination::Dns {
-            let next = next_destinations[source.id.as_str()];
-            prior_destinations.insert(
-                source.id.clone(),
-                std::mem::replace(&mut source.destination, next),
-            );
-        }
-    }
-    let prior = PolicySequenceSnapshot {
-        rules: std::mem::replace(&mut policy.rules, candidate.rules),
-        route_order: std::mem::replace(&mut profile.route_order, next_order),
-        managed_destinations: prior_destinations,
-    };
-    Ok(prior)
-}
-
-/// Atomically inserts a rule at `index` and synchronizes `profile.route_order`.
-pub fn insert_policy_rule(
-    profile: &mut HappRoutingProfile,
-    policy: &mut RoutingPolicy,
-    index: usize,
-    rule: PolicyRule,
-    mode: ValidationMode,
-    catalog: Option<&PolicyCatalogContext>,
-) -> Result<PolicySequenceSnapshot, PolicyError> {
-    if index > policy.rules.len() {
-        return Err(PolicyError::InvalidField("index"));
-    }
-    let mut next_rules = policy.rules.clone();
-    next_rules.insert(index, rule);
-    apply_policy_rules(profile, policy, next_rules, mode, catalog)
-}
-
-/// Atomically moves the rule at `from` to `to` and synchronizes `profile.route_order`.
-pub fn move_policy_rule(
-    profile: &mut HappRoutingProfile,
-    policy: &mut RoutingPolicy,
-    from: usize,
-    to: usize,
-    mode: ValidationMode,
-    catalog: Option<&PolicyCatalogContext>,
-) -> Result<PolicySequenceSnapshot, PolicyError> {
-    if from >= policy.rules.len() || to >= policy.rules.len() {
-        return Err(PolicyError::InvalidField("index"));
-    }
-    let mut next_rules = policy.rules.clone();
-    let item = next_rules.remove(from);
-    next_rules.insert(to, item);
-    apply_policy_rules(profile, policy, next_rules, mode, catalog)
-}
-
-/// Atomically removes the rule at `index` (rejecting built-ins or declared non-DNS managed lists).
-pub fn remove_policy_rule(
-    profile: &mut HappRoutingProfile,
-    policy: &mut RoutingPolicy,
-    index: usize,
-    mode: ValidationMode,
-    catalog: Option<&PolicyCatalogContext>,
-) -> Result<(PolicyRule, PolicySequenceSnapshot), PolicyError> {
-    if index >= policy.rules.len() {
-        return Err(PolicyError::InvalidField("index"));
-    }
-    let mut next_rules = policy.rules.clone();
-    let removed = next_rules.remove(index);
-    let prior = apply_policy_rules(profile, policy, next_rules, mode, catalog)?;
-    Ok((removed, prior))
-}
-
-/// Atomically reorders `policy.rules` by a complete permutation of `0..len` and syncs `RouteOrder`.
-pub fn reorder_policy_rules(
-    profile: &mut HappRoutingProfile,
-    policy: &mut RoutingPolicy,
-    order: &[usize],
-    mode: ValidationMode,
-    catalog: Option<&PolicyCatalogContext>,
-) -> Result<PolicySequenceSnapshot, PolicyError> {
-    let len = policy.rules.len();
-    if order.len() != len {
-        return Err(PolicyError::InvalidField("order"));
-    }
-    let mut seen = vec![false; len];
-    let mut next_rules = Vec::with_capacity(len);
-    for &idx in order {
-        let slot = seen
-            .get_mut(idx)
-            .ok_or(PolicyError::InvalidField("order"))?;
-        if std::mem::replace(slot, true) {
-            return Err(PolicyError::InvalidField("order"));
-        }
-        next_rules.push(policy.rules[idx].clone());
-    }
-    apply_policy_rules(profile, policy, next_rules, mode, catalog)
-}
-
-/// Atomically restores a prior [`PolicySequenceSnapshot`] (exact sequence, `RouteOrder`, and
-/// non-DNS managed source destinations).
-pub fn undo_policy_sequence_edit(
-    profile: &mut HappRoutingProfile,
-    policy: &mut RoutingPolicy,
-    snapshot: PolicySequenceSnapshot,
-    mode: ValidationMode,
-    catalog: Option<&PolicyCatalogContext>,
-) -> Result<(), PolicyError> {
-    let candidate = RoutingPolicy {
-        version: policy.version,
-        rules: snapshot.rules,
-    };
-    let derived_order = validate_policy_for_profile(profile, &candidate, mode, catalog)?;
-    if derived_order != snapshot.route_order {
-        return Err(PolicyError::InvalidField("routeOrder"));
-    }
-    let non_dns_count = profile
-        .managed_sources
-        .iter()
-        .filter(|s| s.destination != ManagedDestination::Dns)
-        .count();
-    if snapshot.managed_destinations.len() != non_dns_count
-        || snapshot
-            .managed_destinations
-            .values()
-            .any(|&dest| dest == ManagedDestination::Dns)
-        || profile
-            .managed_sources
-            .iter()
-            .filter(|s| s.destination != ManagedDestination::Dns)
-            .any(|s| !snapshot.managed_destinations.contains_key(&s.id))
-    {
-        return Err(PolicyError::InvalidField("managedSources"));
-    }
-    for source in &mut profile.managed_sources {
-        if source.destination != ManagedDestination::Dns {
-            source.destination = snapshot.managed_destinations[&source.id];
-        }
-    }
-    policy.rules = candidate.rules;
-    profile.route_order = snapshot.route_order;
-    Ok(())
-}
-
-fn portable_managed_destination(target: &PolicyTarget) -> ManagedDestination {
+/// Where a list goes in an app that reads no policy: never past the rule's server or group.
+pub(crate) fn portable_managed_destination(target: &PolicyTarget) -> ManagedDestination {
     match target {
         PolicyTarget::Direct => ManagedDestination::Direct,
         PolicyTarget::Proxy => ManagedDestination::Proxy,
@@ -1371,7 +1133,8 @@ fn portable_managed_destination(target: &PolicyTarget) -> ManagedDestination {
     }
 }
 
-fn prepare_candidate_policy(
+/// Normalizes `candidate`, checks it against the lists of `profile` and gives its rule order.
+pub(crate) fn prepare_candidate_policy(
     profile: &HappRoutingProfile,
     candidate: &mut RoutingPolicy,
     mode: ValidationMode,
@@ -1399,7 +1162,16 @@ fn prepare_candidate_policy(
         }
     }
     candidate.normalize()?;
-    validate_policy_for_profile(profile, candidate, mode, catalog)
+    ensure_limit(
+        "managedSources",
+        profile.managed_sources.len(),
+        MAX_MANAGED_SOURCES,
+    )?;
+    let managed = ManagedSourcesContext::from_sources(&profile.managed_sources)?;
+    candidate.validate_with(mode, catalog, Some(&managed))?;
+    candidate
+        .route_order()
+        .ok_or(PolicyError::InvalidField("builtin"))
 }
 
 /// State of a declared managed domain list (Plan §3.1): distinguishes valid empty `Ready(vec![])`
@@ -2061,7 +1833,7 @@ pub(crate) fn validate_catalog_node_eligibility(node: &CatalogNode) -> Result<()
     }
 }
 
-fn validate_server_in_catalog(
+pub(crate) fn validate_server_in_catalog(
     server: &ServerRef,
     nodes: Option<&BTreeMap<ServerRef, CatalogNode>>,
 ) -> Result<(), PolicyError> {
