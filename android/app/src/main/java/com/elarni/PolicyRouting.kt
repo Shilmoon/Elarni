@@ -965,9 +965,9 @@ object PolicyRouting {
 
     /** Refuses a server that a rule or a group of [catalog] cannot name: one gone or hidden and, in a user's edit, one that a
      *  connect would refuse. A saved catalog opens with such a server, and the connect says what is wrong with it. */
-    internal fun serverTargetCheck(catalog: Catalog, mode: ValidationMode): (Pair<String, String>) -> Unit {
+    internal fun serverTargetCheck(catalog: Catalog): (Pair<String, String>, ValidationMode) -> Unit {
         val nodes = catalogNodeIndex(catalog)
-        return { ref ->
+        return { ref, mode ->
             val node = nodes[ref]?.takeUnless { (_, hidden) -> hidden }?.first ?: throw AppFailure(ERR_REFERENCE_MISSING)
             if (mode == ValidationMode.USER_EDIT) when (nodeFacts(listOf(node), catalog.domain).single().eligibility) {
                 "eligible" -> Unit
@@ -1038,12 +1038,12 @@ object PolicyRouting {
         userEditedGroupIds: Set<String>? = null,
     ): Set<String> {
         if (groups.size > MAX_POLICY_GROUPS) throw AppFailure(ERR_BUDGET_EXCEEDED)
-        val checkServer = serverTargetCheck(catalog, mode)
+        val checkServer = serverTargetCheck(catalog)
         val ids = LinkedHashSet<String>(); var total = 0
         for (group in groups) {
             val gid = group.string("id")
             val effectiveMode = if (userEditedGroupIds != null && gid !in userEditedGroupIds) ValidationMode.TRUSTED_REPAIR else mode
-            validatePolicyGroup(group, effectiveMode, checkServer)
+            validatePolicyGroup(group, effectiveMode) { checkServer(it, effectiveMode) }
             if (!ids.add(group.getString("id"))) throw AppFailure(ERR_POLICY_INVALID)
             total += group.getJSONArray("members").length()
             if (total > MAX_POLICY_TOTAL_MEMBERSHIPS) throw AppFailure(ERR_BUDGET_EXCEEDED)
@@ -1054,8 +1054,9 @@ object PolicyRouting {
     private fun validateTarget(
         target: JSONObject,
         mode: ValidationMode,
-        groupIds: Set<String>?,
+        groupIds: Set<String>,
         checkServer: (Pair<String, String>) -> Unit,
+        checkGroup: (String) -> Unit,
         preservedUnavailableReason: String? = null,
     ) {
         when (requireString(target, "kind")) {
@@ -1068,7 +1069,8 @@ object PolicyRouting {
                 requireKeys(target, setOf("kind", "groupId"), setOf("kind", "groupId"))
                 val gid = requireString(target, "groupId")
                 if (!validPolicyId(gid)) throw AppFailure(ERR_POLICY_INVALID)
-                if (groupIds != null && gid !in groupIds) throw AppFailure(ERR_REFERENCE_MISSING)
+                if (gid !in groupIds) throw AppFailure(ERR_REFERENCE_MISSING)
+                checkGroup(gid)
             }
             "unavailable" -> {
                 requireKeys(target, setOf("kind", "reason"), setOf("kind", "reason"))
@@ -1154,7 +1156,13 @@ object PolicyRouting {
             else routingManaged.add(sid) && sid !in dnsManaged
             if (!ok) throw AppFailure(ERR_POLICY_INVALID)
         }
-        val checkServer = serverTargetCheck(catalog, mode)
+        val checkRef = serverTargetCheck(catalog)
+        val checkServer = { ref: Pair<String, String> -> checkRef(ref, mode) }
+        // The servers of a group that a rule names, too: a saved catalog may hold a group that a connect would refuse.
+        val groupsById by lazy { catalog.policyGroups.associateBy { it.string("id") } }
+        val checkGroup = { id: String ->
+            groupsById.getValue(id).objects("members").forEach { checkServer(validServerRef(it.getJSONObject("server"))) }
+        }
         val validGroups = groupIds ?: catalog.policyGroups.mapTo(LinkedHashSet()) { it.string("id") }
         val preservedUnavailable = unavailableRuleReasons(previousPolicy)
         val seenBuiltins = LinkedHashSet<String>(); val seenCustom = HashSet<String>(); val seenManaged = HashSet<String>()
@@ -1183,7 +1191,7 @@ object PolicyRouting {
                     if (totalMatchers > MAX_ROUTING_TARGETS) throw AppFailure(ERR_BUDGET_EXCEEDED)
                     validateTarget(
                         rule.optJSONObject("target") ?: throw AppFailure(ERR_POLICY_INVALID),
-                        mode, validGroups, checkServer,
+                        mode, validGroups, checkServer, checkGroup,
                         preservedUnavailableReason = preservedUnavailable["c:$rid"],
                     )
                 }
@@ -1194,7 +1202,7 @@ object PolicyRouting {
                     if (sid !in routingManaged) throw AppFailure(ERR_REFERENCE_MISSING)
                     validateTarget(
                         rule.optJSONObject("target") ?: throw AppFailure(ERR_POLICY_INVALID),
-                        mode, validGroups, checkServer,
+                        mode, validGroups, checkServer, checkGroup,
                         preservedUnavailableReason = preservedUnavailable["m:$sid"],
                     )
                 }

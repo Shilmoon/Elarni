@@ -933,7 +933,6 @@ extension _ProxyCommands on DesktopProxy {
           },
           if (managedLists.isNotEmpty) 'managedLists': managedLists,
           'files': geoFiles,
-          'validationMode': 'trustedRepair',
           if (runtimeSnapshot != null) 'runtimeSnapshot': runtimeSnapshot,
         };
         if (method == 'routingCheck') {

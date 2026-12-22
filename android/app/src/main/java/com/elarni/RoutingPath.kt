@@ -810,7 +810,6 @@ object RoutingExplain {
             "defaultProxy" to buildDefaultProxyMeta(catalog, node, serverRouting, serverCarriesUdp),
             "serverCarriesUdp" to serverCarriesUdp,
             "systemDnsUnavailable" to systemDnsUnavailable,
-            "validationMode" to "trustedRepair",
         )
         route.optJSONObject("policy")?.let { p ->
             (PolicyRouting.stripNullFields(p) as? JSONObject)?.let { payload.put("policy", it) }
@@ -852,7 +851,6 @@ object RoutingExplain {
             "defaultProxy" to buildDefaultProxyMeta(catalog, node, serverRouting, serverCarriesUdp),
             "serverCarriesUdp" to serverCarriesUdp,
             "systemDnsUnavailable" to systemDnsUnavailable,
-            "validationMode" to "trustedRepair",
         )
         if (route != null) {
             payload.put("profile", route.mapObject("profile").toString())

@@ -533,7 +533,8 @@ class RoutingPathTest {
 
         val ovReq = RoutingExplain.policyOverviewRequest(cat, route, obj("sites" to "/s.dat"), node, serverRouting = false, serverCarriesUdp = true, liveSnapshot = live)
         assertEquals(1, ovReq.getInt("policyVersion"))
-        assertEquals("trustedRepair", ovReq.getString("validationMode"))
+        // No mode: the overview of a saved policy shows a server that a connect would refuse as blocking.
+        assertFalse(ovReq.has("validationMode"))
         assertEquals("42", ovReq.getString("draftRevision"))
         assertEquals("assets-42", ovReq.getString("assetRevision"))
         assertEquals("ml-rev-3", ovReq.getJSONObject("managedLists").getJSONObject("list-1").getString("revision"))

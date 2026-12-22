@@ -1658,7 +1658,7 @@ class Catalog(
             val srv = replacement ?: throw AppFailure("invalid_input")
             val ref = srv.string("subscriptionId") to srv.string("nodeId")
             if (ref.first.isEmpty() || ref.second.isEmpty() || ref in removedServers) throw AppFailure(PolicyRouting.ERR_REFERENCE_MISSING)
-            PolicyRouting.serverTargetCheck(this, PolicyRouting.ValidationMode.USER_EDIT)(ref)
+            PolicyRouting.serverTargetCheck(this)(ref, PolicyRouting.ValidationMode.USER_EDIT)
             ref
         } else null
         fun matchesRemoved(srv: JSONObject?): Boolean =

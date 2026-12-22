@@ -2928,14 +2928,16 @@ impl From<RoutingError> for PolicyExplainError {
     }
 }
 
-/// Validation mode for policy-versioned explanations (defaults to `TrustedRepair` so
-/// repair-blocked targets and empty groups can still be explained).
+/// Validation mode for policy-versioned explanations. `Explain`, the default, says what a saved policy
+/// does: repair-blocked targets, empty groups and servers that a connect would refuse block. The other two
+/// check a policy and refuse such a server.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PolicyValidationMode {
     UserEdit,
-    #[default]
     TrustedRepair,
+    #[default]
+    Explain,
 }
 
 impl<'de> Deserialize<'de> for PolicyValidationMode {
@@ -2943,9 +2945,10 @@ impl<'de> Deserialize<'de> for PolicyValidationMode {
         match String::deserialize(deserializer)?.as_str() {
             "userEdit" => Ok(Self::UserEdit),
             "trustedRepair" => Ok(Self::TrustedRepair),
+            "explain" => Ok(Self::Explain),
             other => Err(de::Error::unknown_variant(
                 other,
-                &["userEdit", "trustedRepair"],
+                &["userEdit", "trustedRepair", "explain"],
             )),
         }
     }
@@ -2955,7 +2958,9 @@ impl From<PolicyValidationMode> for ValidationMode {
     fn from(mode: PolicyValidationMode) -> Self {
         match mode {
             PolicyValidationMode::UserEdit => Self::UserEdit,
-            PolicyValidationMode::TrustedRepair => Self::TrustedRepair,
+            PolicyValidationMode::TrustedRepair | PolicyValidationMode::Explain => {
+                Self::TrustedRepair
+            }
         }
     }
 }
@@ -4417,6 +4422,18 @@ pub fn normalize_explain_matcher(field: RuleField, text: &str) -> String {
     }
 }
 
+/// Why a rule cannot use a server; None when it can.
+fn unusable_reason(eligibility: NodeEligibility) -> Option<&'static str> {
+    match eligibility {
+        NodeEligibility::Eligible => None,
+        NodeEligibility::Chained => Some("unsupportedChain"),
+        NodeEligibility::IdentityChanged => Some("identityChanged"),
+        NodeEligibility::Ineligible | NodeEligibility::Ambiguous | NodeEligibility::GroupCycle => {
+            Some("unavailable")
+        }
+    }
+}
+
 fn unavailable_reason_str(reason: UnavailableReason) -> &'static str {
     match reason {
         UnavailableReason::Missing => "missing",
@@ -4655,7 +4672,10 @@ impl PreparedPolicyExplain {
                     meta.server.clone(),
                     CatalogNode {
                         hidden: meta.hidden,
-                        eligibility: meta.eligibility,
+                        eligibility: match validation_mode {
+                            PolicyValidationMode::Explain => NodeEligibility::Eligible,
+                            _ => meta.eligibility,
+                        },
                     },
                 ));
             }
@@ -4933,6 +4953,7 @@ impl PreparedPolicyExplain {
     }
 
     fn evaluate_group_status(
+        &self,
         group: Option<&PolicyGroup>,
         rt: Option<&ResolvedGroupSnapshot>,
     ) -> EvaluatedGroupStatus {
@@ -5029,25 +5050,32 @@ impl PreparedPolicyExplain {
                 }
             }
         } else if let Some(group) = group {
-            if group.is_repair_blocked()
+            let reason = if group.is_repair_blocked()
                 || (group.strategy == PolicyGroupStrategy::Select && intended_idx.is_none())
             {
-                let reason = group.blocked_reason.map(unavailable_reason_str).unwrap_or(
+                Some(group.blocked_reason.map(unavailable_reason_str).unwrap_or(
                     if group.members.is_empty() {
                         "empty_group"
                     } else {
                         "missing"
                     },
-                );
-                (
+                ))
+            } else {
+                // One such member and the connect is refused.
+                group
+                    .members
+                    .iter()
+                    .find_map(|member| self.unusable_server(&member.server))
+            };
+            match reason {
+                Some(_) => (
                     ExplainGroupState::Blocked,
                     None,
                     true,
-                    Some(reason.to_owned()),
+                    reason.map(str::to_owned),
                     None,
-                )
-            } else {
-                (ExplainGroupState::Inactive, None, false, None, None)
+                ),
+                None => (ExplainGroupState::Inactive, None, false, None, None),
             }
         } else {
             (ExplainGroupState::Inactive, None, false, None, None)
@@ -5063,26 +5091,38 @@ impl PreparedPolicyExplain {
         }
     }
 
+    /// Why a rule's server blocks its traffic: what the running core says or, of one it does not run, what a
+    /// connect would refuse.
+    fn server_blocked_reason(
+        &self,
+        server: Option<&ServerRef>,
+        slot: Option<u32>,
+    ) -> Option<String> {
+        match self.find_runtime_server(server, slot) {
+            Some(rt) if rt.available => None,
+            Some(rt) => Some(rt.reason.clone().unwrap_or_else(|| "unresolved".to_owned())),
+            None => self.unusable_server(server?).map(str::to_owned),
+        }
+    }
+
+    fn unusable_server(&self, server: &ServerRef) -> Option<&'static str> {
+        unusable_reason(self.servers_by_ref.get(server)?.eligibility)
+    }
+
     fn resolve_server_target(
         &self,
         server: Option<&ServerRef>,
         slot: Option<u32>,
     ) -> ExplainTarget {
         let meta = server.and_then(|s| self.servers_by_ref.get(s));
-        let rt = self.find_runtime_server(server, slot);
-        let available = rt.is_none_or(|r| r.available);
-        let blocked = !available;
-        let reason = (!available).then(|| {
-            rt.and_then(|r| r.reason.clone())
-                .unwrap_or_else(|| "unresolved".to_owned())
-        });
+        let reason = self.server_blocked_reason(server, slot);
         ExplainTarget::Server {
             slot,
             server: server.cloned(),
             label: meta.map(|m| m.label.clone()),
             source_label: meta.and_then(|m| m.source_label.clone()),
-            available,
-            blocked,
+            available: reason.is_none(),
+            blocked: reason.is_some(),
             reason,
         }
     }
@@ -5093,20 +5133,14 @@ impl PreparedPolicyExplain {
         slot: Option<u32>,
     ) -> ExplainTargetSummary {
         let meta = server.and_then(|s| self.servers_by_ref.get(s));
-        let rt = self.find_runtime_server(server, slot);
-        let available = rt.is_none_or(|r| r.available);
-        let blocked = !available;
-        let reason = (!available).then(|| {
-            rt.and_then(|r| r.reason.clone())
-                .unwrap_or_else(|| "unresolved".to_owned())
-        });
+        let reason = self.server_blocked_reason(server, slot);
         ExplainTargetSummary::Server {
             slot,
             server: server.cloned(),
             label: meta.map(|m| m.label.clone()),
             source_label: meta.and_then(|m| m.source_label.clone()),
-            available,
-            blocked,
+            available: reason.is_none(),
+            blocked: reason.is_some(),
             reason,
         }
     }
@@ -5124,6 +5158,10 @@ impl PreparedPolicyExplain {
                 let meta = self.servers_by_ref.get(&member.server);
                 let rt_member =
                     rt.and_then(|g| g.members.get(&CanonicalMemberKey::Id(member.id.clone())));
+                let unusable = match rt {
+                    Some(_) => None,
+                    None => self.unusable_server(&member.server),
+                };
                 members.push(ExplainGroupMember {
                     member_id: Some(member.id.clone()),
                     slot: Some(m_slot),
@@ -5131,8 +5169,12 @@ impl PreparedPolicyExplain {
                     server_slot: self.slots.server_slot(&member.server),
                     label: meta.map(|m| m.label.clone()),
                     source_label: meta.and_then(|m| m.source_label.clone()),
-                    state: rt_member.map(|rm| rm.state),
-                    reason: rt_member.and_then(|rm| rm.reason.clone()),
+                    state: rt_member
+                        .map(|rm| rm.state)
+                        .or(unusable.map(|_| ExplainMemberState::Unavailable)),
+                    reason: rt_member
+                        .and_then(|rm| rm.reason.clone())
+                        .or(unusable.map(str::to_owned)),
                     latency_ms: rt_member.and_then(|rm| rm.latency_ms),
                     sample_age_ms: rt_member.and_then(|rm| rm.sample_age_ms),
                 });
@@ -5155,7 +5197,7 @@ impl PreparedPolicyExplain {
             }
         }
 
-        let evaluated = Self::evaluate_group_status(group, rt);
+        let evaluated = self.evaluate_group_status(group, rt);
         let active_member = evaluated
             .active_idx
             .and_then(|idx| members.get(idx).cloned());
@@ -5185,7 +5227,7 @@ impl PreparedPolicyExplain {
     ) -> ExplainTargetSummary {
         let group = group_id.and_then(|id| self.groups_by_id.get(id));
         let rt = self.find_runtime_group(group_id, slot);
-        let evaluated = Self::evaluate_group_status(group, rt);
+        let evaluated = self.evaluate_group_status(group, rt);
         ExplainTargetSummary::Group {
             slot,
             group_id: group_id.map(str::to_owned),

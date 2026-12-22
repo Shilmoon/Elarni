@@ -2819,7 +2819,6 @@ final class TunnelMethodChannel {
       "profile": profileJSON,
       "catalog": try store.explainCatalogPayload(groups: store.routing.policyGroupsSnapshot()),
       "files": geoFiles,
-      "validationMode": "trustedRepair",
     ]
     if let policy = store.routing.profilePolicy(id: profileID) {
       payload["policy"] = try RoutingDomainDecoder.encodeJSONObject(policy)

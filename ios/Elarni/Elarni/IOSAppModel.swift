@@ -3010,7 +3010,7 @@ final class IOSAppModel {
   // MARK: - Policy Editing Coordinator (PR 35A)
 
   func classifyServerEligibility(_ ref: PolicyServerRef) -> PolicyServerEligibility {
-    PolicyServerEligibility(store?.policyEligibility()[ref])
+    PolicyServerEligibility(store?.policyEligibility(of: ref)[ref])
   }
 
   /// Captures ONE atomic catalog snapshot at a single `coordinatedRevision` for opening or reloading any policy editor,
@@ -4843,7 +4843,6 @@ final class IOSAppModel {
       "defaultProxy": buildDefaultProxyMeta(),
       "serverCarriesUdp": selected?.protocolName.uppercased() != "HTTP",
       "systemDnsUnavailable": settings.includeAllNetworks,
-      "validationMode": "trustedRepair",
     ]
     if let policy = store?.routing.profilePolicy(id: profile.id),
        let encodedPolicy = try? RoutingDomainDecoder.encodeJSONObject(policy) {
@@ -4871,7 +4870,6 @@ final class IOSAppModel {
       "defaultProxy": buildDefaultProxyMeta(),
       "serverCarriesUdp": selected?.protocolName.uppercased() != "HTTP",
       "systemDnsUnavailable": settings.includeAllNetworks,
-      "validationMode": "trustedRepair",
     ]
     if let routes { payload["routes"] = routes.payload }
     if let profile {

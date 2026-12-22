@@ -4157,6 +4157,7 @@ final class SubscriptionStore {
           "format": node.format ?? "xrayOutbound",
           "serverRouting": node.serverRouting ?? (node.protocolName == "Xray profile"),
           "ipPreference": node.ipPreference as Any? ?? NSNull(),
+          "eligibility": knownFacts(node)?.eligibility ?? NSNull(),
           "groups": (node.groups ?? []).map { group in
             var item: [String: Any] = ["name": group.name, "options": group.options]
             if let selected = group.selected { item["selected"] = selected }
@@ -4293,15 +4294,20 @@ final class SubscriptionStore {
     return facts
   }
 
-  /// What Rust says of saved servers; nil: the server's secret is gone. A Keychain that cannot be read throws.
+  private func knownFacts(_ node: SubscriptionNode) -> PolicyNodeFacts? {
+    node.policyFacts ?? olderNodeFacts[node.outboundRef]
+  }
+
+  /// What Rust says of saved servers; nil: the server's secret is gone, as after the device's backup was restored on
+  /// another one. A Keychain that cannot be read throws.
   private func policyFacts(of nodes: [SubscriptionNode]) throws -> [PolicyNodeFacts?] {
-    let asked = try nodes.filter { $0.policyFacts == nil && olderNodeFacts[$0.outboundRef] == nil }.compactMap { node in
+    let asked = try nodes.filter { knownFacts($0) == nil }.compactMap { node in
       try storedSecret(ref: node.outboundRef).map { (ref: node.outboundRef, format: node.format ?? "xrayOutbound", config: $0) }
     }
     for (node, facts) in zip(asked, try requestNodeFacts(asked.map { ($0.format, $0.config) })) {
       olderNodeFacts[node.ref] = facts
     }
-    return nodes.map { $0.policyFacts ?? olderNodeFacts[$0.outboundRef] }
+    return try nodes.map { try hasSecret(ref: $0.outboundRef) ? knownFacts($0) : nil }
   }
 
   private func policyNodes(in catalog: SubscriptionCatalog) -> [(record: SubscriptionRecord, node: SubscriptionNode, hidden: Bool)] {
@@ -4317,9 +4323,11 @@ final class SubscriptionStore {
     return (node, facts)
   }
 
-  /// Whether a rule may name each server: its eligibility, or "hidden" or "telegram".
-  func policyEligibility() -> [PolicyServerRef: String] {
-    let nodes = policyNodes(in: catalog)
+  /// Whether a rule may name each server, or only `ref`: its eligibility, or "hidden" or "telegram".
+  func policyEligibility(of ref: PolicyServerRef? = nil) -> [PolicyServerRef: String] {
+    let nodes = policyNodes(in: catalog).filter { item in
+      ref.map { $0.subscriptionId == item.record.id && $0.nodeId == item.node.id } ?? true
+    }
     let facts = try? policyFacts(of: nodes.map(\.node))
     return Dictionary(uniqueKeysWithValues: nodes.enumerated().map { index, item in
       (PolicyServerRef(subscriptionId: item.record.id, nodeId: item.node.id), item.hidden ? "hidden"
@@ -5572,18 +5580,23 @@ final class SubscriptionStore {
 
   /// The secret `ref`, or nil when neither Keychain has it (an item lost or removed); one that cannot be read fails.
   private func storedSecret(ref: String) throws -> Data? {
+    try hasSecret(ref: ref) ? readSecret(ref: ref) : nil
+  }
+
+  /// Whether the Keychain holds the secret; one that cannot be read throws.
+  private func hasSecret(ref: String) throws -> Bool {
     let accessGroup = try effectiveAccessGroup()
     for dataProtection in [true, false] {
       var query: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: Self.service,
         kSecAttrAccount: ref, kSecAttrAccessGroup: accessGroup, kSecMatchLimit: kSecMatchLimitOne]
       if dataProtection { query[kSecUseDataProtectionKeychain] = true }
       switch secretAccess.copy(query as CFDictionary, nil) {
-      case errSecSuccess: return try readSecret(ref: ref)
+      case errSecSuccess: return true
       case errSecItemNotFound: continue
       default: throw SubscriptionError.keychainFailure
       }
     }
-    return nil
+    return false
   }
 
   @discardableResult

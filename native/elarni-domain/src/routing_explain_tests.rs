@@ -4012,6 +4012,76 @@ fn policy_explain_routes_v2_enforces_user_edit_and_catalog_eligibility() {
     assert_eq!(repair_ok["decision"]["blocked"], true);
 }
 
+/// The overview of a saved policy shows a server that a connect would refuse as blocking its rule, or its whole
+/// group; a check of the policy still refuses it. What the running core says of it comes first.
+#[test]
+fn policy_explain_shows_a_server_a_connect_refuses_as_blocking() {
+    let handle = Handle::new();
+    let good = json!({"subscriptionId": "sub-1", "nodeId": "good"});
+    let bad = json!({"subscriptionId": "sub-1", "nodeId": "bad"});
+    let request = |eligibility: &str| {
+        json!({
+            "policyVersion": 1,
+            "routesV2": {"version": 2, "rules": [
+                {"id": "r-server", "target": {"kind": "server", "slot": 1}, "domains": ["domain:one.test"],
+                 "ips": [], "origin": {"kind": "custom", "index": 0}},
+                {"id": "r-group", "target": {"kind": "group", "slot": 0}, "domains": ["domain:two.test"],
+                 "ips": [], "origin": {"kind": "custom", "index": 1}},
+            ]},
+            "catalog": {
+                "servers": [{"server": good, "label": "Good"},
+                            {"server": bad, "label": "Bad", "eligibility": eligibility}],
+                "groups": [{"id": "g", "name": "G", "strategy": "fallback", "members": [
+                    {"id": "m-good", "server": good}, {"id": "m-bad", "server": bad}]}],
+                "serverSlots": [good, bad],
+                "groupSlots": ["g"],
+            },
+        })
+    };
+    for (eligibility, reason) in [
+        ("chained", "unsupportedChain"),
+        ("identityChanged", "identityChanged"),
+        ("ineligible", "unavailable"),
+        ("ambiguous", "unavailable"),
+    ] {
+        let mut request = request(eligibility);
+        let (status, overview) = handle.call("routingOverview", request.clone());
+        assert_eq!(status, ELARNI_STATUS_OK, "{overview}");
+        let server = &overview["rules"][0]["target"];
+        assert_eq!(server["available"], false, "{server}");
+        assert_eq!(server["blocked"], true, "{server}");
+        assert_eq!(server["reason"], reason, "{server}");
+        let group = &overview["rules"][1]["target"];
+        assert_eq!(group["state"], "blocked", "{group}");
+        assert_eq!(group["reason"], reason, "{group}");
+
+        request["target"] = json!("two.test");
+        let (status, check) = handle.call("routingCheck", request.clone());
+        assert_eq!(status, ELARNI_STATUS_OK, "{check}");
+        assert_eq!(check["decision"]["blocked"], true, "{check}");
+        let members = &check["decision"]["target"]["members"];
+        assert_eq!(members[0].get("reason"), None, "{members}");
+        assert_eq!(members[1]["state"], "unavailable", "{members}");
+        assert_eq!(members[1]["reason"], reason, "{members}");
+
+        request.as_object_mut().unwrap().remove("target");
+        for mode in ["userEdit", "trustedRepair"] {
+            request["validationMode"] = json!(mode);
+            let (status, refusal) = handle.call("routingOverview", request.clone());
+            assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{mode}: {refusal}");
+        }
+    }
+
+    let mut running = request("chained");
+    running["target"] = json!("one.test");
+    running["runtimeSnapshot"] = json!({
+        "version": 1, "groups": [], "servers": [{"server": bad, "slot": 1, "available": true}],
+    });
+    let (status, check) = handle.call("routingCheck", running);
+    assert_eq!(status, ELARNI_STATUS_OK, "{check}");
+    assert_eq!(check["decision"]["blocked"], false, "{check}");
+}
+
 #[test]
 fn policy_explain_dns_protected_resolver_routing_and_preliminary_skips_system_dns() {
     let handle = Handle::new();
