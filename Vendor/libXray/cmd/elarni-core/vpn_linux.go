@@ -47,7 +47,7 @@ const (
 )
 
 type linuxCommand struct {
-	// start, stop and reload come from the broker; pause goes only from the supervisor to its
+	// start, stop, reload and switch come from the broker; pause goes only from the supervisor to its
 	// worker, whose firewall keeper then stops, before the supervisor removes the firewall.
 	Action string `json:"action"`
 	// Hold marks a stop the app follows with another start: with Block traffic without
@@ -109,6 +109,10 @@ type linuxChild struct {
 	done       chan struct{}
 	err        error       // published by closing done
 	up         atomic.Bool // a started tunnel that was neither stopped nor lost, in pipe order
+	// A switch's reply that read is forwarding is its request's answer, however long the forward
+	// takes; a request that gave up has none forwarded after it (giveUp).
+	mu                 sync.Mutex
+	forwarding, gaveUp bool
 }
 
 var linuxBroker struct {
@@ -135,7 +139,7 @@ func linuxWriteFrame(writer io.Writer, value any) error {
 }
 func linuxReadCommand(reader io.Reader) (linuxCommand, error) {
 	var command linuxCommand
-	if linuxReadFrame(reader, &command) != nil || (command.Action != "start" && command.Action != "stop" && command.Action != "reload" && command.Action != "pause") || len(command.AssetSizes) > 2 {
+	if linuxReadFrame(reader, &command) != nil || (command.Action != "start" && command.Action != "stop" && command.Action != "reload" && command.Action != "switch" && command.Action != "pause") || len(command.AssetSizes) > 2 {
 		return command, errors.New("invalid_request")
 	}
 	command.assets = map[string][]byte{}
@@ -255,6 +259,17 @@ func (child *linuxChild) read(output io.Reader, shut func(), finish func() error
 			continue
 		}
 		child.up.Store(reply.Ready && reply.Adapter != "")
+		// The new core's first event follows a switch's reply at once, and events are not queued: the reply
+		// goes to events here, in order, before the next frame is read (switch.go).
+		if reply.Switched && events != nil {
+			child.mu.Lock()
+			forward := !child.gaveUp
+			child.forwarding = forward
+			child.mu.Unlock()
+			if forward {
+				events(reply)
+			}
+		}
 		select {
 		case child.replies <- reply:
 		default:
@@ -301,11 +316,24 @@ func (child *linuxChild) stop() error {
 		}
 	}
 }
+
+// giveUp ends a request's wait, unless read is forwarding a switch's reply, which is then its answer.
+func (child *linuxChild) giveUp() bool {
+	child.mu.Lock()
+	defer child.mu.Unlock()
+	child.gaveUp = !child.forwarding
+	return child.gaveUp
+}
 func (child *linuxChild) request(command linuxCommand, timeout time.Duration) (linuxReply, error) {
+	// One request at a time: the last one had its reply, or gave up and closed the input.
+	child.mu.Lock()
+	child.forwarding = false
+	child.mu.Unlock()
 	sent := make(chan error, 1)
 	go func() { sent <- linuxWriteCommand(child.input, command) }()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
+	expired := timer.C
 	select {
 	case err := <-sent:
 		if err != nil {
@@ -313,26 +341,34 @@ func (child *linuxChild) request(command linuxCommand, timeout time.Duration) (l
 		}
 	case <-child.done:
 		return linuxReply{}, errors.New("vpn_failed")
-	case <-timer.C:
-		child.input.Close()
-		return linuxReply{}, errors.New("vpn_timeout")
+	case <-expired:
+		if child.giveUp() {
+			child.input.Close()
+			return linuxReply{}, errors.New("vpn_timeout")
+		}
+		expired = nil
 	}
-	select {
-	case reply, ok := <-child.replies:
-		if !ok {
-			return linuxReply{}, errors.New("vpn_failed")
-		}
-		if !reply.Ready {
-			// Typed stage codes from the root helper never carry config or paths.
-			if strings.HasPrefix(reply.Error, "vpn_") && len(reply.Error) < 96 {
-				return reply, errors.New(reply.Error)
+	for {
+		select {
+		case reply, ok := <-child.replies:
+			if !ok {
+				return linuxReply{}, errors.New("vpn_failed")
 			}
-			return reply, errors.New("vpn_failed")
+			if !reply.Ready {
+				// Typed stage codes from the root helper never carry config or paths.
+				if strings.HasPrefix(reply.Error, "vpn_") && len(reply.Error) < 96 {
+					return reply, errors.New(reply.Error)
+				}
+				return reply, errors.New("vpn_failed")
+			}
+			return reply, nil
+		case <-expired:
+			if child.giveUp() {
+				child.input.Close()
+				return linuxReply{}, errors.New("vpn_timeout")
+			}
+			expired = nil
 		}
-		return reply, nil
-	case <-timer.C:
-		child.input.Close()
-		return linuxReply{}, errors.New("vpn_timeout")
 	}
 }
 func runVPN(payload json.RawMessage) (any, error) {
@@ -392,25 +428,7 @@ func startVPN(payload json.RawMessage) (any, error) {
 			}
 		}
 	}
-	events := func(reply linuxReply) {
-		linuxBroker.Lock()
-		defer linuxBroker.Unlock()
-		if linuxBroker.child != nil && !linuxBroker.closed {
-			if reply.Metrics != nil || reply.Lost {
-				linuxBroker.metrics = reply.Metrics
-			}
-			if reply.PathGeneration != nil {
-				linuxBroker.path = reply.PathGeneration
-			} else if reply.Lost {
-				linuxBroker.path = nil
-			}
-			xray.AppendLogs(reply.Logs)
-			relayedConnections.add(reply.Connections)
-			if reply.Failover != nil || reply.Lost {
-				relayFailover(reply.Failover)
-			}
-		}
-	}
+	events := linuxBrokerEvent
 	linuxBroker.Lock()
 	child := linuxBroker.child
 	if linuxBroker.closed {
@@ -454,6 +472,56 @@ func startVPN(payload json.RawMessage) (any, error) {
 		return nil, err
 	}
 	return map[string]any{"adapter": reply.Adapter, "helperPid": reply.PID}, nil
+}
+
+// linuxBrokerEvent keeps what the supervisor says by itself for the app's session, and forgets the old core's
+// part at the reply of a switch that took place.
+func linuxBrokerEvent(reply linuxReply) {
+	linuxBroker.Lock()
+	defer linuxBroker.Unlock()
+	if linuxBroker.child != nil && !linuxBroker.closed {
+		if reply.Metrics != nil || reply.Lost || reply.Switched {
+			linuxBroker.metrics = reply.Metrics
+		}
+		if reply.PathGeneration != nil {
+			linuxBroker.path = reply.PathGeneration
+		} else if reply.Lost {
+			linuxBroker.path = nil
+		}
+		xray.AppendLogs(reply.Logs)
+		relayedConnections.add(reply.Connections)
+		if reply.Failover != nil || reply.Lost {
+			relayFailover(reply.Failover)
+		}
+		if reply.Switched {
+			forgetReplacedCore()
+		}
+	}
+}
+
+// switchVPN hands the running tunnel the configuration of another server (switch.go).
+func switchVPN(payload json.RawMessage) (any, error) {
+	request, err := readLinuxVPNRequest(payload)
+	linuxBroker.Lock()
+	child := linuxBroker.child
+	linuxBroker.Unlock()
+	if err != nil || child == nil || !child.up.Load() {
+		return nil, errors.New(reloadCode(xray.ErrRestartNeeded))
+	}
+	reply, err := child.request(linuxCommand{Action: "switch", Request: request}, linuxStartWait)
+	if err == nil && reply.Error != "" {
+		// Refused: the tunnel runs on.
+		return nil, errors.New(reply.Error)
+	}
+	if err != nil {
+		if reply.Error == "" {
+			// No answer, or one out of turn: the next reply could not be told from this one.
+			_ = platformStop()
+		}
+		// A supervisor that answered ended only this tunnel and waits for the next connect.
+		return nil, err
+	}
+	return map[string]any{"adapter": reply.Adapter}, nil
 }
 
 // reloadVPN hands the running tunnel another configuration. vpn_reload_restart says the tunnel
@@ -938,6 +1006,50 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 				}
 				continue
 			}
+			if command.Action == "switch" {
+				// Refused as a reload is without a tunnel or with one. The worker runs it as a start
+				// (starting, so no pause goes to it): its reader sent the reply of one that took place.
+				reply := linuxReply{vpnReplyBase: vpnReplyBase{Error: reloadCode(xray.ErrRestartNeeded)}}
+				if worker != nil {
+					reply = linuxReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: network.Name, Error: reply.Error}, PID: os.Getpid()}
+				}
+				if worker != nil && validLinuxRequest(command.Request) == nil {
+					starting = true
+					answered := make(chan linuxReply, 1)
+					go func(child *linuxChild, command linuxCommand) {
+						answer, err := child.request(command, linuxWorkerStartWait)
+						if err != nil {
+							answer = linuxReply{}
+						}
+						answered <- answer
+					}(worker, linuxCommand{Action: "switch", Request: command.Request, Network: network})
+					var answer linuxReply
+					select {
+					case <-ctx.Done():
+						return 0
+					case <-closed:
+						return 0
+					case answer = <-answered:
+						starting = false
+					}
+					if answer.Switched {
+						continue
+					}
+					reply.Error = answer.Error
+					if !answer.Ready {
+						// The worker ended, or did not answer and was stopped: as after a failed start.
+						if ended() != nil {
+							return 1
+						}
+						unlock()
+						reply = linuxReply{vpnReplyBase: vpnReplyBase{Error: "vpn_start_failed"}}
+					}
+				}
+				if send(reply) != nil {
+					return 1
+				}
+				continue
+			}
 			if worker != nil || command.Action != "start" || validLinuxRequest(command.Request) != nil {
 				_ = send(linuxReply{vpnReplyBase: vpnReplyBase{Error: "invalid_vpn_request"}})
 				return 1
@@ -1032,6 +1144,27 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 			}
 		}
 	}
+}
+
+// switchLinuxTunnel runs another server's core over the running tunnel's device (switch.go).
+func switchLinuxTunnel(ctx context.Context, closed <-chan struct{}, running *linuxCommand, next linuxCommand) switchOutcome {
+	strip := func(request *vpnRequest) {
+		request.Config, request.ReuseSession, request.RestoreToken, request.Failover = "", false, "", nil
+	}
+	config, err := linuxTunnelConfig([]byte(next.Request.Config), running.Network, next.Request.RoutePolicy)
+	if err != nil || next.Network != running.Network || !switchable(running.Request, next.Request, strip, next.Request.RoutePolicy, next.Request.Failover) {
+		return switchRefused
+	}
+	outcome := runSwitch(ctx, closed, func() error {
+		return switchCore(string(config), func() { startFailoverUntil(ctx, closed, next.Request.Failover) })
+	})
+	if outcome == switched {
+		running.Request = next.Request
+		if running.Request.RecordDiagnostics && running.Owner >= 0 {
+			recordRuntimeConfig(next.Request.Config, next.Request.MemoryLimitMB, next.Request.TCPMaxConnections, next.Request.UDPMaxConnections, true)
+		}
+	}
+	return outcome
 }
 
 // reloadLinuxTunnel gives the running tunnel the next configuration's routing. Everything else the
@@ -1243,6 +1376,28 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 				if linuxWriteFrame(output, linuxReply{vpnReplyBase: vpnReplyBase{Ready: true}}) != nil {
 					return 1
 				}
+				continue
+			}
+			if next.Action == "switch" {
+				// Its network, firewall and path stay. A switch that ended the core ends this worker, as a
+				// failed start does.
+				reply := linuxReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: network.Name, Error: reloadCode(xray.ErrRestartNeeded)}}
+				switch switchLinuxTunnel(ctx, closed, &command, next) {
+				case switchFailed, switchCut:
+					return 1
+				case switched:
+					if dns.throughResolved {
+						linuxFlushResolved()
+					}
+					go moveOpenedConnections(moveCtx, routed, cut, keep, nil)
+					gate, connections, failover = metricsGate{}, connectionsCursor{}, failoverCursor{}
+					reply.Error, reply.Switched = "", true
+				}
+				if linuxWriteFrame(output, reply) != nil {
+					return 1
+				}
+				// The new core's first status follows the reply.
+				ticker.Reset(time.Second)
 				continue
 			}
 			if next.Action != "reload" {

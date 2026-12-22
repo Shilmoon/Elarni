@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/libxray/share"
 	"github.com/xtls/libxray/xray"
 	xerrors "github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/geodata"
@@ -964,5 +965,185 @@ func TestClosingPipeCancelsPendingFailoverAndReleasesDNSGuard(t *testing.T) {
 	guard.settle()
 	if released != 1 || guard.installed {
 		t.Fatalf("DNS guard not released on cancelled start with kill switch off: released=%d installed=%v", released, guard.installed)
+	}
+}
+
+// The broker forgets the old core's metrics and selector status when the reply of a switch arrives,
+// before the new core's first event that the child wrote right behind it; the child reads a switch.
+func TestVPNBrokerSwitchKeepsTheNewCoresFirstStatus(t *testing.T) {
+	read, write, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	replies := make(chan vpnReply, 1)
+	old := xray.RuntimeMetrics{UplinkBytes: 7}
+	vpnBroker.Lock()
+	vpnBroker.pipe, vpnBroker.replies, vpnBroker.closed, vpnBroker.metrics = read, replies, false, &old
+	vpnBroker.Unlock()
+	relayFailover(&xray.FailoverStatus{Seq: 7, Since: 1, Active: "a"})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		readVPNReplies(read, replies)
+	}()
+	t.Cleanup(func() {
+		write.Close()
+		<-done
+		read.Close()
+		vpnBroker.Lock()
+		vpnBroker.pipe, vpnBroker.replies, vpnBroker.closed, vpnBroker.up, vpnBroker.metrics = nil, nil, false, false, nil
+		vpnBroker.Unlock()
+		relayFailover(nil)
+	})
+	if err := writeFrame(write, vpnReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: "elarni-test", Switched: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFrame(write, vpnReply{vpnReplyBase: vpnReplyBase{Failover: &xray.FailoverStatus{Seq: 1, Since: 2, Active: "b"}}}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case reply := <-replies:
+		if !reply.Switched || !reply.Ready {
+			t.Fatalf("the reply came as %+v", reply)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the switch's reply was not delivered")
+	}
+	for limit := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		relayedFailover.Lock()
+		status := relayedFailover.status
+		relayedFailover.Unlock()
+		if status != nil && status.Active == "b" {
+			break
+		}
+		if time.Now().After(limit) {
+			t.Fatalf("the new core's status was dropped: %+v", status)
+		}
+	}
+	if _, err := platformMetrics(); err == nil || !platformTunnelUp() {
+		t.Fatal("the old core's metrics outlived the switch, or the tunnel was taken for gone")
+	}
+	var handshake bytes.Buffer
+	if writeFrame(&handshake, vpnRequest{Config: testVPNConfig}.handshake("switch")) != nil {
+		t.Fatal("write failed")
+	}
+	if command, err := readVPNCommand(&handshake); err != nil || command.Action != "switch" {
+		t.Fatalf("the child read a switch as %+v (%v)", command.vpnHandshake, err)
+	}
+}
+
+// The child's switch ends the mover's pass, then runs the other server's core over the adapter; the
+// running request becomes the new one, so that later reloads compare with it. A request the tunnel
+// cannot take is refused before either. A switch that hangs returns at once when the broker's pipe
+// closes, so that the guard is settled long before the broker kills the child after 5 s.
+func TestVPNChildSwitchTakesTheNewServer(t *testing.T) {
+	core := switchCore
+	t.Cleanup(func() { switchCore = core })
+	var steps []string
+	var answer error
+	hang := make(chan struct{})
+	t.Cleanup(func() { close(hang) })
+	switchCore = func(config string, started func()) error {
+		steps = append(steps, "switch")
+		if answer == errSwitchHangs {
+			<-hang
+		}
+		if answer == nil {
+			started()
+		}
+		return answer
+	}
+	stopMoves := func() { steps = append(steps, "moves") }
+	running := vpnCommand{vpnHandshake: vpnHandshake{Version: 1, Config: testVPNConfig, Failover: testFailoverSpec("a", "b")}}
+	const other = `{"inbounds":[{"protocol":"tun","settings":{}},{"protocol":"socks","listen":"127.0.0.1","port":10890}],"outbounds":[{"protocol":"freedom","tag":"proxy"},{"protocol":"freedom","tag":"direct"}]}`
+	next := vpnCommand{vpnHandshake: vpnRequest{Config: other}.handshake("switch")}
+	for name, asked := range map[string]vpnCommand{
+		"Kill switch":           {vpnHandshake: vpnRequest{Config: other, RoutePolicy: &share.WindowsRoutePolicy{BlockWithoutVPN: true}}.handshake("switch")},
+		"invalid configuration": {vpnHandshake: vpnRequest{Config: `{}`}.handshake("switch")},
+	} {
+		if got := switchVPNTunnel(&running, asked, "elarni-test", nil, stopMoves); got != switchRefused || len(steps) != 0 {
+			t.Fatalf("%s: %v after %v", name, got, steps)
+		}
+	}
+	for _, test := range []struct {
+		answer error
+		want   switchOutcome
+	}{
+		{fmt.Errorf("%w: xray_config_invalid", xray.ErrRestartNeeded), switchRefused},
+		{errors.New("xray_start_failed"), switchFailed},
+		{nil, switched},
+	} {
+		steps, answer = nil, test.answer
+		if got := switchVPNTunnel(&running, next, "elarni-test", nil, stopMoves); got != test.want || fmt.Sprint(steps) != "[moves switch]" {
+			t.Fatalf("%v: %v after %v", test.answer, got, steps)
+		}
+		if moved := running.Config == other && running.Failover == nil; moved != (test.want == switched) {
+			t.Fatalf("%v: the running request is %+v", test.answer, running.vpnHandshake)
+		}
+	}
+	reload := vpnCommand{vpnHandshake: vpnRequest{Config: other, RestoreToken: "token"}.handshake("reload")}
+	if err := reloadVPNTunnel(&running, reload, "elarni-test"); errors.Is(err, xray.ErrRestartNeeded) {
+		t.Fatalf("a reload after the switch: %v", err)
+	}
+	reload.Failover = testFailoverSpec("a", "b")
+	if err := reloadVPNTunnel(&running, reload, "elarni-test"); !errors.Is(err, xray.ErrRestartNeeded) {
+		t.Fatalf("a reload with the old server's failover: %v", err)
+	}
+	answer = errSwitchHangs
+	closed := make(chan struct{})
+	time.AfterFunc(50*time.Millisecond, func() { close(closed) })
+	began := time.Now()
+	if got := switchVPNTunnel(&running, next, "elarni-test", closed, func() {}); got != switchCut {
+		t.Fatalf("a hung switch: %v", got)
+	}
+	if took := time.Since(began); took > time.Second {
+		t.Fatalf("a hung switch returned after %v", took)
+	}
+}
+
+var errSwitchHangs = errors.New("hangs")
+
+// A switch whose frame was not written, or whose write stalls past the start's wait, ends the
+// tunnel before it answers vpn_failed: the app takes the tunnel for ended, so the child must not
+// keep running it. A configuration under the request's limits can grow past the frame's in JSON.
+func TestVPNSwitchWithAnUnwrittenFrameEndsTheTunnel(t *testing.T) {
+	prevWrite, prevReply := vpnStartWriteWait, vpnStartWait
+	vpnStartWriteWait, vpnStartWait = 30*time.Millisecond, 30*time.Millisecond
+	t.Cleanup(func() { vpnStartWriteWait, vpnStartWait = prevWrite, prevReply })
+	for name, size := range map[string]int{"over the frame limit": maxMessage / 5, "stalled": 1 << 20} {
+		read, write, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		vpnBroker.Lock()
+		vpnBroker.pipe, vpnBroker.replies, vpnBroker.closed, vpnBroker.up, vpnBroker.assets = write, make(chan vpnReply, 1), false, true, ""
+		vpnBroker.Unlock()
+		// Nothing reads the pipe until long after the write's wait, and a close may wait for the write.
+		var stoppedFirst atomic.Bool
+		noted := make(chan struct{})
+		drained := time.AfterFunc(time.Second, func() {
+			vpnBroker.Lock()
+			stoppedFirst.Store(vpnBroker.closed)
+			vpnBroker.Unlock()
+			close(noted)
+			_, _ = io.Copy(io.Discard, read)
+		})
+		config := strings.Replace(testVPNConfig, `"tag":"direct"}`, `"tag":"direct"},{"protocol":"freedom","tag":"`+strings.Repeat("<", size)+`"}`, 1)
+		payload, _ := json.Marshal(map[string]any{"configJSON": config})
+		_, err = switchVPN(payload)
+		if !drained.Stop() {
+			<-noted
+			if !stoppedFirst.Load() {
+				t.Errorf("%s: the write was not bounded", name)
+			}
+		}
+		vpnBroker.Lock()
+		closed, pipe := vpnBroker.closed, vpnBroker.pipe
+		vpnBroker.pipe, vpnBroker.replies, vpnBroker.closed, vpnBroker.up = nil, nil, false, false
+		vpnBroker.Unlock()
+		read.Close()
+		if err == nil || err.Error() != "vpn_failed" || !closed || pipe != nil {
+			t.Fatalf("%s: %v, transport closed %v", name, err, closed && pipe == nil)
+		}
 	}
 }

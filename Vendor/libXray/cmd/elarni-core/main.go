@@ -409,10 +409,10 @@ func serveVPNSession(requests <-chan string, closed <-chan struct{}, output io.W
 				} `json:"payload"`
 			}
 			if json.Unmarshal([]byte(raw), &request) != nil || request.APIVersion != 1 ||
-				(request.Method != "runVPN" && request.Method != "stopVPN" && request.Method != "reloadVPN") || request.Method == "runVPN" && active {
+				(request.Method != "runVPN" && request.Method != "stopVPN" && request.Method != "reloadVPN" && request.Method != "switchVPN") || request.Method == "runVPN" && active {
 				return 1
 			}
-			if request.Method == "reloadVPN" && !active {
+			if (request.Method == "reloadVPN" || request.Method == "switchVPN") && !active {
 				// The tunnel ended while the app asked: there is nothing to reload, and the app starts one.
 				if !write(json.RawMessage(`{"success":false,"error":"vpn_reload_restart"}`)) {
 					return 1
@@ -432,13 +432,24 @@ func serveVPNSession(requests <-chan string, closed <-chan struct{}, output io.W
 					}
 				}
 				var reply struct {
-					Success bool `json:"success"`
+					Success bool   `json:"success"`
+					Error   string `json:"error"`
 				}
 				if (json.Unmarshal([]byte(result.text), &reply) != nil || !reply.Success) && !running() {
 					return 1
 				}
 				if request.Method == "reloadVPN" {
 					// The tunnel runs on, with the new routing or the old.
+					continue
+				}
+				if request.Method == "switchVPN" {
+					// Switched, the new core reports anew on the same path; refused, the old one runs on. Any
+					// other answer ended the tunnel (switch.go).
+					if reply.Success {
+						gate, connections, failover = metricsGate{}, connectionsCursor{}, failoverCursor{}
+					} else if reply.Error != "vpn_reload_restart" {
+						active = false
+					}
 					continue
 				}
 				active = result.run

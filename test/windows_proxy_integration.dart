@@ -1851,7 +1851,7 @@ $passOnLast
   // The VPN also captures this app's own lookups, so a server reached through
   // the old tunnel, dead or alive, must not resolve its replacement.
   test(
-    'switching VPN servers resolves the new server after the old tunnel stops',
+    'a server switch the tunnel refuses resolves the new server after the old tunnel stops',
     () async {
       await prepare();
       final settings = await backend.control.tunnelSettings();
@@ -1874,6 +1874,8 @@ $bindInbounds
         for listener in listeners: listener.close()
         listeners.clear()
         print(json.dumps({'success': True, 'data': {}}), flush=True)
+    elif method == 'switchVPN':
+        print(json.dumps({'success': False, 'error': 'vpn_reload_restart'}), flush=True)
     else:
 $passOnLast
 ''');
@@ -1897,11 +1899,12 @@ $passOnLast
       final log = await events.readAsLines();
       expect(log.where((method) => method.endsWith('VPN')), [
         'runVPN',
+        'switchVPN',
         'stopVPN',
         'runVPN',
       ]);
       expect(
-        log.indexOf('profileHostMappings'),
+        log.lastIndexOf('profileHostMappings'),
         greaterThan(log.indexOf('stopVPN')),
       );
     },

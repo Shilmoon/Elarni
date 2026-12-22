@@ -441,6 +441,8 @@ extension _ProxyProbes on DesktopProxy {
 
   // An [optional] endpoint is a backup's: the tunnel starts without it.
   // [names]: where the names looked up are kept, else _hostAddresses.
+  // [live]: a switch of the running tunnel (_switchTunnel), whose lookups end
+  // with it.
   Future<List<InternetAddress>> _endpointAddresses(
     CatalogMap endpoint,
     TunnelSettings settings, {
@@ -448,6 +450,7 @@ extension _ProxyProbes on DesktopProxy {
     bool optional = false,
     int? manualProbe,
     Map<String, List<InternetAddress>>? names,
+    Future<void>? live,
   }) async {
     if (mapping?['blocked'] == true) throw desktopError('connection_failed');
     final host = mapping?['alias'] as String? ?? endpoint['host']! as String;
@@ -455,16 +458,74 @@ extension _ProxyProbes on DesktopProxy {
         (mapping?['addresses'] as List? ?? endpoint['addresses'] as List? ?? [])
             .cast<String>();
     final literal = InternetAddress.tryParse(host);
-    var addresses = hints.isNotEmpty
-        ? hints.map(InternetAddress.new).toList()
-        : literal != null
-        ? [literal]
-        : await _hostLookup(
-            host,
-            optional: optional,
-            manualProbe: manualProbe,
-            names: names,
-          );
+    if (live != null && hints.isEmpty && literal == null) {
+      // The running tunnel's core answers until [live] ends; without a usable
+      // answer, one from the last 10 minutes. Neither may be a Fake DNS
+      // placeholder or of a family the server does not take.
+      final fresh = await Future.any([
+        _native('lookupHost', {'host': host}).then(
+          (reply) => [
+            for (final address in reply['addresses']! as List)
+              InternetAddress(address as String),
+          ],
+          onError: (Object _) => <InternetAddress>[],
+        ),
+        live.then((_) => <InternetAddress>[]),
+      ]);
+      for (final answer in [fresh, ?_recentAddresses(host)]) {
+        final real = [
+          for (final address in answer)
+            if (!_fakeAddress(address)) address,
+        ];
+        final usable = _allowedAddresses(endpoint, settings, real);
+        if (usable.isEmpty) continue;
+        if (identical(answer, fresh)) names?[host] = real;
+        return usable;
+      }
+      throw desktopError('connection_failed');
+    }
+    final addresses = _allowedAddresses(
+      endpoint,
+      settings,
+      hints.isNotEmpty
+          ? hints.map(InternetAddress.new).toList()
+          : literal != null
+          ? [literal]
+          : await _hostLookup(
+              host,
+              optional: optional,
+              manualProbe: manualProbe,
+              names: names,
+            ),
+    );
+    if (addresses.isEmpty) throw desktopError('connection_failed');
+    return addresses;
+  }
+
+  // The answer for [host] from the last 10 minutes.
+  List<InternetAddress>? _recentAddresses(String host) =>
+      switch (_hostAnswered[host]) {
+        final at? when _refreshClock().difference(at) <= const Duration(minutes: 10) =>
+          _hostAddresses[host],
+        _ => null,
+      };
+
+  // Inside the default Fake DNS pools, 198.18.0.0/15 and fc00::/18: a
+  // placeholder of the tunnel's own DNS.
+  static bool _fakeAddress(InternetAddress address) {
+    final raw = address.rawAddress;
+    return address.type == InternetAddressType.IPv4
+        ? raw[0] == 198 && raw[1] & 0xfe == 18
+        : raw[0] == 0xfc && raw[1] == 0 && raw[2] & 0xc0 == 0;
+  }
+
+  // Of [addresses], those of the families [endpoint]'s server takes, in its
+  // order.
+  List<InternetAddress> _allowedAddresses(
+    CatalogMap endpoint,
+    TunnelSettings settings,
+    List<InternetAddress> addresses,
+  ) {
     final preferred = settings.profilePreferredIP == 'inherit'
         ? settings.preferredIP
         : settings.profilePreferredIP;
@@ -496,7 +557,6 @@ extension _ProxyProbes on DesktopProxy {
         _ => addresses,
       };
     }
-    if (addresses.isEmpty) throw desktopError('connection_failed');
     return addresses;
   }
 
@@ -535,8 +595,12 @@ extension _ProxyProbes on DesktopProxy {
         : await _hostLookupIO(host).timeout(const Duration(seconds: 5));
     if (found.isNotEmpty) {
       // Servers that were deleted since leave their entries behind.
-      if (names == null && _hostAddresses.length >= 2048) _hostAddresses.clear();
+      if (names == null && _hostAddresses.length >= 2048) {
+        _hostAddresses.clear();
+        _hostAnswered.clear();
+      }
       (names ?? _hostAddresses)[host] = found;
+      if (names == null) _hostAnswered[host] = _refreshClock();
     }
     return found;
   }

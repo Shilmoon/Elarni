@@ -55,6 +55,7 @@ type desktopPlatform struct {
 	catalogRoot          func() (string, error)
 	runVPN               func(json.RawMessage) (any, error)
 	reloadVPN            func(json.RawMessage) (any, error)
+	switchVPN            func(json.RawMessage) (any, error)
 	stopVPN              func(json.RawMessage) (any, error)
 	otherVPNNames        func() []string
 	otherVPNs            func() []otherVPN
@@ -107,6 +108,12 @@ func dispatchDesktopRequest(p desktopPlatform, method string, payload json.RawMe
 			return nil, nil, false
 		}
 		data, err := p.reloadVPN(payload)
+		return data, err, true
+	case "switchVPN":
+		if p.switchVPN == nil {
+			return nil, nil, false
+		}
+		data, err := p.switchVPN(payload)
 		return data, err, true
 	case "stopVPN":
 		if p.stopVPN == nil {

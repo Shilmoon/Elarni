@@ -41,6 +41,10 @@ func makeMockDesktopPlatform(t *testing.T, withICMP bool) (desktopPlatform, *[]s
 			record("reloadVPN:" + string(payload))
 			return map[string]any{"reloaded": true}, nil
 		},
+		switchVPN: func(payload json.RawMessage) (any, error) {
+			record("switchVPN:" + string(payload))
+			return map[string]any{"switched": true}, nil
+		},
 		stopVPN: func(payload json.RawMessage) (any, error) {
 			record("stopVPN:" + string(payload))
 			return map[string]any{"stopped": true}, nil
@@ -107,6 +111,7 @@ func TestDispatchDesktopRequestAllSharedMethodsAndAvailability(t *testing.T) {
 	}{
 		{"runVPN", `{"reuseSession":true}`, map[string]any{"started": true}},
 		{"reloadVPN", `{"config":"ok"}`, map[string]any{"reloaded": true}},
+		{"switchVPN", `{"config":"ok"}`, map[string]any{"switched": true}},
 		{"stopVPN", `{}`, map[string]any{"stopped": true}},
 		{"otherVPNNames", `{}`, map[string]any{"names": []string{"Tailscale", "WireGuard"}}},
 		{"otherVPNs", `{}`, map[string]any{"vpns": []otherVPN{{Name: "Tailscale", Full: true}, {Name: "Corp", Full: false}}}},
@@ -148,7 +153,7 @@ func TestDispatchDesktopRequestAllSharedMethodsAndAvailability(t *testing.T) {
 
 	// A zero desktopPlatform leaves optional hook methods unhandled without panicking.
 	for _, method := range []string{
-		"runVPN", "reloadVPN", "stopVPN", "otherVPNNames", "otherVPNs",
+		"runVPN", "reloadVPN", "switchVPN", "stopVPN", "otherVPNNames", "otherVPNs",
 		"staleVPNGuard", "clearVPNGuard", "vpnServiceStatus", "setVPNService",
 		"pingICMP", "pingEndpoint", "acquireCatalog", "loadCatalog", "saveCatalog", "setAsideCatalog",
 	} {

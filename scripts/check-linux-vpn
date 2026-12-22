@@ -663,6 +663,28 @@ def isolated_main(core, selected, protocol='vless'):
                 assert resource_state()['links'] == [ready['adapter']], 'The reload replaced the tunnel'
                 for address in (TARGET4, TARGET6):
                     check_http(address); check_udp(address)
+            if case == 'switch':
+                # Another server's core over the running tunnel (switchVPN): the interface and its
+                # firewall stay, and the new core carries the traffic and the DNS.
+                other = copy.deepcopy(current)
+                other['outbounds'][0] = dict(other['outbounds'][1], tag='proxy')
+                switched = owner.request('switchVPN', dict(options, configJSON=json.dumps(other)))
+                assert switched.get('adapter') == ready['adapter'] and resource_state()['links'] == [ready['adapter']], 'The switch replaced the tunnel'
+                for address in (TARGET4, TARGET6):
+                    check_http(address, 'direct'); check_udp(address, 'direct')
+                before = counts()
+                for kind in (1,28): check_dns(STUB_DNS,kind)
+                after = counts()
+                assert after['profileDNS'] > before['profileDNS'] and after['physicalDNS'] == before['physicalDNS'], 'DNS after the switch: '+json.dumps(after)
+                # The Kill switch needs a start: refused, and the new core runs on.
+                owner.send('switchVPN', dict(options, configJSON=json.dumps(current), routePolicy=dict(routes, blockWithoutVPN=True)))
+                refused = owner.replies.get(timeout=55)
+                assert refused.get('error') == 'vpn_reload_restart', 'A switch with the Kill switch: '+json.dumps(refused)
+                check_http(TARGET4, 'direct')
+                owner.request('switchVPN', options)
+                assert resource_state()['links'] == [ready['adapter']], 'The switch back replaced the tunnel'
+                for address in (TARGET4, TARGET6):
+                    check_http(address); check_udp(address)
             if case == 'enforcement':
                 check_http(TARGET4, interface='rvclient', allowed=False)
                 check_http(TARGET6, interface='rvclient', allowed=False)
@@ -800,7 +822,7 @@ def isolated_main(core, selected, protocol='vless'):
 if __name__ == '__main__':
     from check_report import record_check
     record_check(ROOT)
-    cases=['graceful','reconnect','dns-kept-socket','startup-cancel','include-all','enforcement','exclusions','per-app-path','per-app-name','per-app-folder','per-app-case','per-app-only-selected','per-app-only-other','per-app-only-kept','per-app-reload','session-limits','physical-probes','worker-death','supervisor-death','launcher-death','block-worker-death','block-launcher-death']
+    cases=['graceful','reconnect','dns-kept-socket','startup-cancel','include-all','enforcement','exclusions','per-app-path','per-app-name','per-app-folder','per-app-case','per-app-only-selected','per-app-only-other','per-app-only-kept','per-app-reload','switch','session-limits','physical-probes','worker-death','supervisor-death','launcher-death','block-worker-death','block-launcher-death']
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--core',type=Path,default=ROOT/'build/linux/x64/release/bundle/elarni-core')
     parser.add_argument('--case',choices=cases,action='append')
