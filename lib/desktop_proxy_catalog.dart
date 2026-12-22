@@ -660,11 +660,8 @@ extension _ProxyCatalog on DesktopProxy {
     // change or sleep since then moves it, and the change then stops before
     // it touches the running core.
     int? automationEpoch,
-    String? selectGroupId,
-    String? selectSession,
-    int? selectExpectedLiveRevision,
-    int? selectExpectedGroupGeneration,
-    String? selectRequestId,
+    // The arguments of `selectPolicyMember`: its group, and what the caller read of the running tunnel.
+    CatalogMap? selection,
   }) async {
     if (_operation != null || {'connecting', 'disconnecting'}.contains(_state))
       throw desktopError('busy');
@@ -674,14 +671,8 @@ extension _ProxyCatalog on DesktopProxy {
     final previousState = _state;
     final wasConnected = previousState == 'connected';
     var checkpoint = false, runtimeChanged = false;
-    ({
-      String session,
-      int revision,
-      int groupSlot,
-      int newMemberSlot,
-      int? previousMemberSlot,
-      int appliedGeneration,
-    })? livePolicySwitch;
+    // The choice a running group got, and how to take it back.
+    ({int group, int member, CatalogMap? undo})? livePolicySwitch;
     try {
       before.checkExpectedRevision(expectedRevision);
       generation = await _interruptManualProbes();
@@ -995,216 +986,35 @@ extension _ProxyCatalog on DesktopProxy {
         }
         throw desktopError('assets_missing');
       }
-      // Live manual policy group switch: apply directly via idempotent
-      // selectPolicyMember IPC without reloading or restarting the tunnel,
-      // reconcile ambiguous transport/timeout outcomes via requestId replay and
-      // live snapshot reads, and compensate or restart on persistence failure.
-      final hasLiveSelectGuards =
-          selectSession != null ||
-          selectExpectedLiveRevision != null ||
-          selectExpectedGroupGeneration != null;
-      if (journalKind == 'selectPolicyMember' &&
-          hasLiveSelectGuards &&
-          (!wasConnected ||
-              _coreSessionId == null ||
-              _runningPolicyManifest == null ||
-              (selectSession != null && selectSession != _coreSessionId))) {
-        throw desktopError('policy_session_changed');
-      }
-      if (journalKind == 'selectPolicyMember' &&
-          wasConnected &&
-          !forceRestart &&
-          verifyRuntime == null &&
-          _runningPolicyManifest != null &&
-          _coreSessionId != null) {
-        final switched = _findLiveManualPolicySwitch(before, candidate);
-        if (switched == null && hasLiveSelectGuards) {
-          final session = _coreSessionId!;
-          final snap = await _readPolicyGroupsLive();
-          _policyGroupsSnapshot = snap;
-          if (_state != 'connected' ||
-              _coreSessionId != session ||
-              snap['session'] != session) {
-            throw desktopError('policy_session_changed');
-          }
-          final rev =
-              (snap['revision'] as num?)?.toInt() ??
-              (_runningPolicyManifest?['revision'] as num?)?.toInt() ??
-              0;
-          if (selectExpectedLiveRevision != null &&
-              selectExpectedLiveRevision != rev) {
-            throw desktopError('policy_revision_conflict');
-          }
-          if (selectExpectedGroupGeneration != null) {
-            final groupSlot = selectGroupId == null
-                ? null
-                : _runningPolicySlotMap[selectGroupId]?.slot;
-            final liveGroup = groupSlot == null
-                ? null
-                : catalogList(snap['groups'])
-                      .where((g) => (g['slot'] as num?)?.toInt() == groupSlot)
-                      .firstOrNull;
-            final liveGen = (liveGroup?['generation'] as num?)?.toInt() ?? -1;
-            if (liveGroup == null || selectExpectedGroupGeneration != liveGen) {
-              throw desktopError('policy_revision_conflict');
-            }
-          }
-          result['live'] = _translatePolicyGroupsSnapshot(snap);
+      // A choice in a running group goes to the core alone: no reload, no restart. The core refuses it when the session,
+      // the revision or the group is not what the caller read.
+      if (selection != null) {
+        final session = selection['session'];
+        final running =
+            wasConnected &&
+            _coreSessionId != null &&
+            _runningPolicyManifest != null;
+        if (session != null && session != _coreSessionId ||
+            !running &&
+                (selection['expectedLiveRevision'] ??
+                        selection['expectedGroupGeneration']) !=
+                    null) {
+          throw desktopError('policy_session_changed');
         }
-        if (switched != null) {
-          final session = _coreSessionId!;
-          var snap = _policyGroupsSnapshot;
-          if (snap == null || snap['session'] != session) {
-            snap = await _readPolicyGroupsLive();
-            _policyGroupsSnapshot = snap;
+        if (running && !forceRestart && verifyRuntime == null) {
+          try {
+            livePolicySwitch = await _switchPolicyMember(
+              before,
+              candidate,
+              selection,
+            );
+          } on PlatformException catch (error) {
+            if (error.code == 'operation_failed') runtimeChanged = true;
+            rethrow;
           }
-          var rev =
-              (snap['revision'] as num?)?.toInt() ??
-              (_runningPolicyManifest?['revision'] as num?)?.toInt() ??
-              0;
-          if (selectExpectedLiveRevision != null &&
-              selectExpectedLiveRevision != rev) {
-            throw desktopError('policy_revision_conflict');
-          }
-          var liveGroup = catalogList(snap['groups'])
-              .where((g) => (g['slot'] as num?)?.toInt() == switched.groupSlot)
-              .firstOrNull;
-          if (liveGroup == null && selectExpectedGroupGeneration != null) {
-            throw desktopError('policy_revision_conflict');
-          }
-          if (liveGroup != null) {
-            var expectedGroupGen =
-                (liveGroup['generation'] as num?)?.toInt() ?? 0;
-            if (selectExpectedGroupGeneration != null &&
-                selectExpectedGroupGeneration != expectedGroupGen) {
-              snap = await _readPolicyGroupsLive();
-              _policyGroupsSnapshot = snap;
-              if (_state != 'connected' ||
-                  _coreSessionId != session ||
-                  snap['session'] != session) {
-                throw desktopError('policy_session_changed');
-              }
-              rev =
-                  (snap['revision'] as num?)?.toInt() ??
-                  (_runningPolicyManifest?['revision'] as num?)?.toInt() ??
-                  0;
-              if (selectExpectedLiveRevision != null &&
-                  selectExpectedLiveRevision != rev) {
-                throw desktopError('policy_revision_conflict');
-              }
-              liveGroup = catalogList(snap['groups'])
-                  .where(
-                    (g) => (g['slot'] as num?)?.toInt() == switched.groupSlot,
-                  )
-                  .firstOrNull;
-              expectedGroupGen =
-                  (liveGroup?['generation'] as num?)?.toInt() ?? -1;
-              if (liveGroup == null ||
-                  selectExpectedGroupGeneration != expectedGroupGen) {
-                throw desktopError('policy_revision_conflict');
-              }
-            }
-            final wireGroupGen =
-                selectExpectedGroupGeneration ?? expectedGroupGen;
-            final requestId = selectRequestId != null && selectRequestId.isNotEmpty
-                ? selectRequestId
-                : desktopID();
-            CatalogMap? applied;
-            PlatformException? lastError;
-            var ambiguous = false;
-            for (var attempt = 0; attempt < 2; attempt++) {
-              try {
-                applied = await _selectPolicyMemberLive(
-                  session: session,
-                  revision: rev,
-                  expectedGroupGeneration: wireGroupGen,
-                  requestId: requestId,
-                  groupSlot: switched.groupSlot,
-                  memberSlot: switched.newMemberSlot,
-                );
-                break;
-              } on PlatformException catch (error) {
-                lastError = error;
-                final retryable =
-                    _state == 'connected' &&
-                    _coreSessionId == session &&
-                    error.code == 'operation_failed';
-                if (attempt == 0 && retryable) {
-                  ambiguous = true;
-                  continue;
-                }
-                if (ambiguous &&
-                    _state == 'connected' &&
-                    _coreSessionId == session &&
-                    (error.code == 'operation_failed' ||
-                        error.code == 'policy_revision_conflict')) {
-                  break;
-                }
-                rethrow;
-              }
-            }
-            if (applied == null && ambiguous) {
-              if (_state == 'connected' && _coreSessionId == session) {
-                try {
-                  final liveSnap = await _readPolicyGroupsLive();
-                  _policyGroupsSnapshot = liveSnap;
-                  final reconciledGroup = catalogList(liveSnap['groups'])
-                      .where(
-                        (g) =>
-                            (g['slot'] as num?)?.toInt() == switched.groupSlot,
-                      )
-                      .firstOrNull;
-                  final liveActive =
-                      (reconciledGroup?['active'] as num?)?.toInt();
-                  final liveGen =
-                      (reconciledGroup?['generation'] as num?)?.toInt() ?? -1;
-                  if (liveSnap['session'] == session &&
-                      reconciledGroup != null &&
-                      liveActive == switched.newMemberSlot &&
-                      liveGen >= expectedGroupGen) {
-                    applied = liveSnap;
-                  } else if (liveSnap['session'] == session &&
-                      reconciledGroup != null &&
-                      liveGen == expectedGroupGen &&
-                      liveActive != switched.newMemberSlot) {
-                    throw lastError ?? desktopError('operation_failed');
-                  } else {
-                    runtimeChanged = true;
-                    throw lastError ?? desktopError('operation_failed');
-                  }
-                } on PlatformException catch (error) {
-                  if (identical(error, lastError)) rethrow;
-                  runtimeChanged = true;
-                  throw lastError ?? error;
-                } on Object {
-                  runtimeChanged = true;
-                  throw lastError ?? desktopError('operation_failed');
-                }
-              } else {
-                throw lastError ?? desktopError('policy_session_changed');
-              }
-            }
-            if (applied != null) {
-              _policyGroupsSnapshot = applied;
-              result['live'] = _translatePolicyGroupsSnapshot(applied);
-              final appliedGroup = catalogList(applied['groups'])
-                  .where(
-                    (g) => (g['slot'] as num?)?.toInt() == switched.groupSlot,
-                  )
-                  .firstOrNull;
-              final appliedGen =
-                  (appliedGroup?['generation'] as num?)?.toInt() ??
-                  expectedGroupGen;
-              livePolicySwitch = (
-                session: session,
-                revision: (applied['revision'] as num?)?.toInt() ?? rev,
-                groupSlot: switched.groupSlot,
-                newMemberSlot: switched.newMemberSlot,
-                previousMemberSlot: switched.previousMemberSlot,
-                appliedGeneration: appliedGen,
-              );
-              restart = false;
-            }
+          if (livePolicySwitch != null) {
+            result['live'] = _namedPolicyGroups(_policyGroupsSnapshot!);
+            restart = false;
           }
         }
       }
@@ -1325,8 +1135,8 @@ extension _ProxyCatalog on DesktopProxy {
       } else if (_policyRepair case final repair?) {
         _syncManifestManualSelection(
           repair.rawManifest,
-          livePolicySwitch.groupSlot,
-          livePolicySwitch.newMemberSlot,
+          livePolicySwitch.group,
+          livePolicySwitch.member,
         );
         // If an attempt was already mid-flight with the pre-switch manifest,
         // its token is now stale and will drop cleanly; schedule an immediate
@@ -1363,34 +1173,15 @@ extension _ProxyCatalog on DesktopProxy {
       _listener?.call(notices.isEmpty ? null : notices.join('\n'));
       return _currentResult(result, candidate);
     } on Object catch (error) {
-      // If a live manual selection succeeded in the core before ANY failure or
-      // cancellation (including sleep invalidating generation during replay or
-      // a catalog save failure), compensate back to the prior member ONLY if it
-      // is selectable and groupGeneration still matches; otherwise mark the
-      // runtime changed so rollback stops the unauthorized live choice.
-      if (livePolicySwitch case final sw?) {
-        var compensated = false;
-        if (sw.previousMemberSlot != null) {
-          try {
-            final restored = await _selectPolicyMemberLive(
-              session: sw.session,
-              revision: sw.revision,
-              expectedGroupGeneration: sw.appliedGeneration,
-              requestId: desktopID(),
-              groupSlot: sw.groupSlot,
-              memberSlot: sw.previousMemberSlot!,
-            );
-            _policyGroupsSnapshot = restored;
-            final restoredGroup = catalogList(restored['groups'])
-                .where((g) => (g['slot'] as num?)?.toInt() == sw.groupSlot)
-                .firstOrNull;
-            final activeAfter = (restoredGroup?['active'] as num?)?.toInt();
-            compensated = activeAfter == sw.previousMemberSlot;
-          } on Object {
-            compensated = false;
+      // The core has a choice that was not saved: it gets the old one back, or the rollback restarts the tunnel.
+      if (livePolicySwitch case final live?) {
+        try {
+          if (live.undo case final undo?) {
+            await _selectPolicyMemberLive(undo);
+          } else {
+            runtimeChanged = true;
           }
-        }
-        if (!compensated) {
+        } on Object {
           runtimeChanged = true;
         }
       }
@@ -1822,39 +1613,47 @@ extension _ProxyCatalog on DesktopProxy {
         assigned['policy'] is Map;
   }
 
-  ({int groupSlot, int newMemberSlot, int? previousMemberSlot})?
-  _findLiveManualPolicySwitch(
+  /// Gives the running group of [selection] the member chosen in [candidate]; null when this tunnel has no such group
+  /// or member.
+  Future<({int group, int member, CatalogMap? undo})?> _switchPolicyMember(
     DesktopCatalog before,
     DesktopCatalog candidate,
-  ) {
-    final beforeGroups = {
-      for (final g in before.policyGroups) g['id']! as String: g,
-    };
-    String? changedGroupId;
-    String? newMemberId;
-    String? previousMemberId;
-    for (final g in candidate.policyGroups) {
-      final id = g['id']! as String;
-      final prev = beforeGroups[id];
-      if (prev == null) return null;
-      if (g['selectedMemberId'] == prev['selectedMemberId']) continue;
-      if (changedGroupId != null) return null;
-      changedGroupId = id;
-      newMemberId = g['selectedMemberId'] as String?;
-      previousMemberId = prev['selectedMemberId'] as String?;
+    CatalogMap selection,
+  ) async {
+    final id = (selection['id'] ?? selection['groupId'])! as String;
+    final group = _runningPolicySlotMap[id];
+    int? chosen(DesktopCatalog catalog) =>
+        group?.memberSlots[catalog.policyGroups
+            .where((group) => group['id'] == id)
+            .firstOrNull?['selectedMemberId']];
+    final member = chosen(candidate), previous = chosen(before);
+    if (group == null || group.strategy != 'select' || member == null) {
+      if (selection['expectedGroupGeneration'] == null) return null;
+      throw desktopError('policy_revision_conflict');
     }
-    if (changedGroupId == null || newMemberId == null) return null;
-    final info = _runningPolicySlotMap[changedGroupId];
-    if (info == null || info.strategy != 'select') return null;
-    final newSlot = info.memberSlots[newMemberId];
-    if (newSlot == null) return null;
-    final prevSlot = previousMemberId == null
-        ? null
-        : info.memberSlots[previousMemberId];
+    final request = {
+      ...await _policyGroupGuards(
+        id,
+        revision: selection['expectedLiveRevision'] as int?,
+        generation: selection['expectedGroupGeneration'] as int?,
+      ),
+      'requestId': selection['requestId'] ?? desktopID(),
+      'member': member,
+    };
+    final status = await _selectPolicyMemberLive(request);
     return (
-      groupSlot: info.slot,
-      newMemberSlot: newSlot,
-      previousMemberSlot: prevSlot,
+      group: group.slot,
+      member: member,
+      undo: previous == null
+          ? null
+          : {
+              ...request,
+              'expectedGroupGeneration': catalogList(
+                status['groups'],
+              )[group.slot]['generation'],
+              'requestId': desktopID(),
+              'member': previous,
+            },
     );
   }
 
@@ -1894,13 +1693,14 @@ extension _ProxyCatalog on DesktopProxy {
     );
     final groupById = {
       for (final g in catalog.policyGroups)
-        g['id']! as String: PolicyGroup.fromMap(g),
+        g['id']! as String: g,
     };
     final slotMap = <String, _PolicyGroupSlotInfo>{};
     for (var slot = 0; slot < groupSlots.length; slot++) {
       final gid = groupSlots[slot];
-      final group = groupById[gid];
-      if (group == null) continue;
+      final installed = groupById[gid];
+      if (installed == null) continue;
+      final group = PolicyGroup.fromMap(installed);
       final memberSlots = <String, int>{};
       final memberBySlot = <int, String>{};
       final memberNodes = <int, String>{};
@@ -1911,6 +1711,7 @@ extension _ProxyCatalog on DesktopProxy {
         memberNodes[m] = member.server.nodeId;
       }
       slotMap[gid] = (
+        installed: installed,
         groupId: gid,
         slot: slot,
         strategy: group.strategy,

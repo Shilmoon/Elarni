@@ -998,7 +998,7 @@ void main() {
       'policySequence': 12,
       'groups': [
         {
-          'id': 'g-media',
+          'groupId': 'g-media',
           'slot': 0,
           'generation': 3,
           'strategy': 'select',
@@ -1006,25 +1006,25 @@ void main() {
           'active': 1,
           'activeMemberId': 'm2',
           'members': [
-            {'id': 'm1', 'slot': 0, 'state': 'available'},
-            {'id': 'm2', 'slot': 1, 'state': 'active', 'latencyMs': 38, 'sampleAgeMs': 1200},
+            {'memberId': 'm1', 'slot': 0, 'state': 'available'},
+            {'memberId': 'm2', 'slot': 1, 'state': 'active', 'latencyMs': 38, 'sampleAgeMs': 1200},
           ],
         },
         {
-          'id': 'g-auto',
+          'groupId': 'g-auto',
           'slot': 1,
           'generation': 2,
           'strategy': 'url-test',
           'state': 'blocked',
           'reason': 'no_available_members',
           'members': [
-            {'id': 'm3', 'slot': 0, 'state': 'unavailable', 'reason': 'probe_failed'},
+            {'memberId': 'm3', 'slot': 0, 'state': 'unavailable', 'reason': 'probe_failed'},
           ],
         },
       ],
     };
 
-    test('decodes valid active and inactive snapshots and fails closed to unknown on inconsistencies', () {
+    test('reads active, stale, inactive and unknown statuses', () {
       final active = LivePolicyGroupsSnapshot.decode(validLiveSnapshot());
       expect(active.isFresh, isTrue);
       expect(active.session, 'sess-1');
@@ -1042,107 +1042,13 @@ void main() {
       expect(inactive.isInactive, isTrue);
       expect(inactive.toRuntimeExplainSnapshot(), isNull);
 
-      // Unknown / malformed / inconsistent inputs must ALWAYS fail closed to unknown.
+      // What the shared library refused is unknown (`policy_live.rs`), as is anything without a status.
       final badPayloads = <Object?>[
         null,
         'not-a-map',
-        {...validLiveSnapshot(), 'version': 2},
-        {...validLiveSnapshot(), 'schemaVersion': 2},
-        {...validLiveSnapshot(), 'policyVersion': 2},
-        {...validLiveSnapshot(), 'session': ''},
-        {...validLiveSnapshot(), 'session': 'bad\nsession'},
-        {...validLiveSnapshot(), 'revision': -1},
-        {...validLiveSnapshot(), 'policySequence': -1},
-        // Out-of-bounds group slot
-        {
-          ...validLiveSnapshot(),
-          'groups': [
-            {
-              'id': 'g-media',
-              'slot': 5,
-              'generation': 1,
-              'strategy': 'select',
-              'state': 'ready',
-              'active': 0,
-              'members': [{'id': 'm1', 'slot': 0, 'state': 'active'}],
-            },
-          ],
-        },
-        // Out-of-bounds member slot
-        {
-          ...validLiveSnapshot(),
-          'groups': [
-            {
-              'id': 'g-media',
-              'slot': 0,
-              'generation': 1,
-              'strategy': 'select',
-              'state': 'ready',
-              'active': 0,
-              'members': [{'id': 'm1', 'slot': 2, 'state': 'active'}],
-            },
-          ],
-        },
-        // ready group whose active member has state != 'active'
-        {
-          ...validLiveSnapshot(),
-          'groups': [
-            {
-              'id': 'g-media',
-              'slot': 0,
-              'generation': 1,
-              'strategy': 'select',
-              'state': 'ready',
-              'active': 0,
-              'members': [{'id': 'm1', 'slot': 0, 'state': 'available'}],
-            },
-          ],
-        },
-        // degraded group missing active slot
-        {
-          ...validLiveSnapshot(),
-          'groups': [
-            {
-              'id': 'g-media',
-              'slot': 0,
-              'generation': 1,
-              'strategy': 'fallback',
-              'state': 'degraded',
-              'members': [{'id': 'm1', 'slot': 0, 'state': 'active'}],
-            },
-          ],
-        },
-        // blocked group with active member fabricated
-        {
-          ...validLiveSnapshot(),
-          'groups': [
-            {
-              'id': 'g-media',
-              'slot': 0,
-              'generation': 1,
-              'strategy': 'select',
-              'state': 'blocked',
-              'active': 0,
-              'members': [{'id': 'm1', 'slot': 0, 'state': 'active'}],
-            },
-          ],
-        },
-        // activeMemberId disagrees with member at active slot
-        {
-          ...validLiveSnapshot(),
-          'groups': [
-            {
-              'id': 'g-media',
-              'slot': 0,
-              'generation': 1,
-              'strategy': 'select',
-              'state': 'ready',
-              'active': 0,
-              'activeMemberId': 'm2',
-              'members': [{'id': 'm1', 'slot': 0, 'state': 'active'}],
-            },
-          ],
-        },
+        const <String, Object?>{},
+        const {'active': true, 'unknown': true, 'error': 'policy_invalid', 'groups': <Object?>[]},
+        {...validLiveSnapshot(), 'unknown': true},
       ];
       for (final bad in badPayloads) {
         final decoded = LivePolicyGroupsSnapshot.decode(bad);
@@ -1289,7 +1195,7 @@ void main() {
         'policySequence': 1,
         'groups': [
           {
-            'id': 'g1',
+            'groupId': 'g1',
             'slot': 0,
             'generation': 1,
             'strategy': 'select',
@@ -1297,8 +1203,8 @@ void main() {
             'active': 1,
             'activeMemberId': 'm2',
             'members': [
-              {'id': 'm1', 'slot': 0, 'state': 'available'},
-              {'id': 'm2', 'slot': 1, 'state': 'active'},
+              {'memberId': 'm1', 'slot': 0, 'state': 'available'},
+              {'memberId': 'm2', 'slot': 1, 'state': 'active'},
             ],
           },
         ],
@@ -1329,7 +1235,7 @@ void main() {
         'policySequence': 2,
         'groups': [
           {
-            'id': 'g1',
+            'groupId': 'g1',
             'slot': 0,
             'generation': 1,
             'strategy': 'select',
@@ -1337,7 +1243,7 @@ void main() {
             'active': 0,
             'activeMemberId': 'm1',
             'members': [
-              {'id': 'm1', 'slot': 0, 'state': 'active'},
+              {'memberId': 'm1', 'slot': 0, 'state': 'active'},
             ],
           },
         ],
@@ -1432,7 +1338,7 @@ void main() {
         'policySequence': 1,
         'groups': [
           {
-            'id': 'g-used',
+            'groupId': 'g-used',
             'slot': 0,
             'generation': 1,
             'strategy': 'select',
@@ -1440,7 +1346,7 @@ void main() {
             'active': 0,
             'activeMemberId': 'm-used',
             'members': [
-              {'id': 'm-used', 'slot': 0, 'state': 'active'},
+              {'memberId': 'm-used', 'slot': 0, 'state': 'active'},
             ],
           },
         ],

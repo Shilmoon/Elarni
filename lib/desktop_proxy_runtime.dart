@@ -24,25 +24,8 @@ extension _ProxyRuntime on DesktopProxy {
       }
       if (_runningPolicyManifest != null && _coreSessionId != null) {
         try {
-          final live = await _readPolicyGroupsLive();
-          final translated = _translatePolicyGroupsSnapshot(live);
-          final decoded = LivePolicyGroupsSnapshot.decode(translated);
-          if (decoded.isUnknown) {
-            return {
-              'active': true,
-              'unknown': true,
-              'stale': false,
-              'error': decoded.errorCode ?? 'policy_invalid',
-              'usingPreviousConfig': _runningSnapshotDiverged,
-              'runningSnapshotDiverged': _runningSnapshotDiverged,
-              'catalogRevision': _catalog!.revision,
-              'groups': const <Object?>[],
-            };
-          }
-          _policyGroupsSnapshot = live;
           return {
-            ...translated,
-            'unknown': false,
+            ..._namedPolicyGroups(await _readPolicyGroupsLive()),
             'stale': _runningSnapshotDiverged,
             'usingPreviousConfig': _runningSnapshotDiverged,
             'runningSnapshotDiverged': _runningSnapshotDiverged,
@@ -59,8 +42,7 @@ extension _ProxyRuntime on DesktopProxy {
           }
           if (_policyGroupsSnapshot case final cached?) {
             return {
-              ..._translatePolicyGroupsSnapshot(cached),
-              'unknown': false,
+              ..._namedPolicyGroups(cached),
               'stale': true,
               'error': error.code,
               'usingPreviousConfig': _runningSnapshotDiverged,
@@ -73,8 +55,7 @@ extension _ProxyRuntime on DesktopProxy {
       }
       if (_policyGroupsSnapshot case final cached?) {
         return {
-          ..._translatePolicyGroupsSnapshot(cached),
-          'unknown': false,
+          ..._namedPolicyGroups(cached),
           'stale': _runningSnapshotDiverged,
           'usingPreviousConfig': _runningSnapshotDiverged,
           'runningSnapshotDiverged': _runningSnapshotDiverged,
@@ -130,124 +111,47 @@ extension _ProxyRuntime on DesktopProxy {
           (callerSession is! String || callerSession != _coreSessionId)) {
         throw desktopError('policy_session_changed');
       }
-      final info = _runningPolicySlotMap[groupId];
-      if (info == null) throw desktopError('policy_reference_missing');
-      if (info.strategy != 'fallback' && info.strategy != 'url-test') {
-        throw desktopError('policy_strategy_unsupported');
-      }
       final revA = arguments?['expectedRevision'];
       final revB = arguments?['revision'];
-      if (revA != null && (revA is! int || revA < 0)) {
-        throw desktopError('policy_invalid');
-      }
-      if (revB != null && (revB is! int || revB < 0)) {
-        throw desktopError('policy_invalid');
-      }
-      if (revA != null && revB != null && revA != revB) {
-        throw desktopError('policy_invalid');
-      }
-      final expectedRev = revA ?? revB;
       final expectedGen = arguments?['expectedGroupGeneration'];
-      if (expectedGen != null && (expectedGen is! int || expectedGen < 0)) {
+      if ([revA, revB, expectedGen].any((v) => v != null && (v is! int || v < 0)) ||
+          (revA != null && revB != null && revA != revB)) {
         throw desktopError('policy_invalid');
       }
-      final sessionId = _coreSessionId!;
-      // Unconditionally read fresh native policy group status before
-      // dispatching checkPolicyGroup so stale cached generations never bypass
-      // concurrency validation (fail closed if unreadable or mismatched).
-      final CatalogMap fresh;
-      try {
-        fresh = await _readPolicyGroupsLive();
-      } on PlatformException catch (error) {
-        if (error.code == 'policy_session_changed') rethrow;
-        throw desktopError('policy_revision_conflict');
-      } on Object {
-        throw desktopError('policy_revision_conflict');
-      }
-      if (_disposed) throw desktopError('cancelled');
-      if (_state != 'connected' ||
-          _coreSessionId != sessionId ||
-          fresh['session'] != sessionId) {
-        throw desktopError('policy_session_changed');
-      }
-      _policyGroupsSnapshot = fresh;
-      final freshRev = (fresh['revision'] as num?)?.toInt();
-      if (freshRev == null ||
-          (expectedRev is int && expectedRev != freshRev)) {
-        throw desktopError('policy_revision_conflict');
-      }
-      final currentInfo = _runningPolicySlotMap[groupId];
-      if (currentInfo == null || currentInfo.slot != info.slot) {
-        throw desktopError('policy_revision_conflict');
-      }
-      final freshGroup = catalogList(fresh['groups'])
-          .where((g) => (g['slot'] as num?)?.toInt() == info.slot)
-          .firstOrNull;
-      final freshGen = (freshGroup?['generation'] as num?)?.toInt();
-      if (freshGroup == null ||
-          freshGen == null ||
-          (expectedGen is int && freshGen != expectedGen)) {
-        throw desktopError('policy_revision_conflict');
-      }
-      final live = await _checkPolicyGroupLive(
-        session: sessionId,
-        revision: freshRev,
-        groupSlot: info.slot,
+      return _namedPolicyGroups(
+        await _checkPolicyGroupLive(
+          groupId,
+          revision: (revA ?? revB) as int?,
+          generation: expectedGen as int?,
+        ),
       );
-      if (_disposed) throw desktopError('cancelled');
-      if (_state == 'connected' && _coreSessionId == sessionId) {
-        _policyGroupsSnapshot = live;
-      }
-      return _translatePolicyGroupsSnapshot(live);
     }
     return _invoke(method, arguments, automatic: automatic);
   }
 
-  CatalogMap _translatePolicyGroupsSnapshot(CatalogMap snap) {
-    final bySlot = {
-      for (final info in _runningPolicySlotMap.values) info.slot: info,
-    };
-    final rawGroups = snap['groups'] as List? ?? const [];
-    final groups = <CatalogMap>[];
-    for (final raw in rawGroups) {
-      if (raw is! Map) continue;
-      final slot = (raw['slot'] as num?)?.toInt();
-      final info = slot == null ? null : bySlot[slot];
-      final activeSlot = (raw['active'] as num?)?.toInt();
-      final members = <CatalogMap>[];
-      for (final m in raw['members'] as List? ?? const []) {
-        if (m is! Map) continue;
-        final mSlot = (m['slot'] as num?)?.toInt();
-        members.add({
-          if (mSlot != null && info?.memberBySlot[mSlot] != null)
-            'id': info!.memberBySlot[mSlot],
-          if (mSlot != null) 'slot': mSlot,
-          'state': m['state'],
-          if (m['reason'] != null) 'reason': m['reason'],
-          if (m['latencyMs'] != null) 'latencyMs': m['latencyMs'],
-          if (m['sampleAgeMs'] != null) 'sampleAgeMs': m['sampleAgeMs'],
-        });
-      }
-      groups.add({
-        if (info != null) 'id': info.groupId,
-        if (slot != null) 'slot': slot,
-        'generation': raw['generation'],
-        'strategy': raw['strategy'],
-        'state': raw['state'],
-        if (activeSlot != null) 'active': activeSlot,
-        if (activeSlot != null && info?.memberBySlot[activeSlot] != null)
-          'activeMemberId': info!.memberBySlot[activeSlot],
-        if (raw['reason'] != null) 'reason': raw['reason'],
-        'members': members,
-      });
+  /// What the core says of its server groups with their IDs and names, or `unknown` when it does not fit the groups
+  /// this tunnel was started with.
+  CatalogMap _namedPolicyGroups(CatalogMap status) {
+    try {
+      return {
+        ..._domainRequest('policyLiveStatus', {
+          'policyVersion': routingPolicyVersion,
+          'status': status,
+          'groups': [
+            for (final info in _runningPolicySlotMap.values) info.installed,
+          ],
+        }),
+        'active': true,
+        'unknown': false,
+      };
+    } on PlatformException catch (error) {
+      return {
+        'active': true,
+        'unknown': true,
+        'error': error.code,
+        'groups': const <Object?>[],
+      };
     }
-    return {
-      'active': true,
-      'session': snap['session'],
-      'revision': snap['revision'],
-      'policySequence': snap['policySequence'],
-      'groups': groups,
-    };
   }
 
   void _clearPolicyRuntimeState() {
@@ -1240,31 +1144,76 @@ extension _ProxyRuntime on DesktopProxy {
   }
 
   Future<CatalogMap> _readPolicyGroupsLive() =>
-      _sendLiveControl('readPolicyGroups', const {});
+      _policyGroupsLive('readPolicyGroups', const {});
 
-  Future<CatalogMap> _selectPolicyMemberLive({
-    required String session,
-    required int revision,
-    required int expectedGroupGeneration,
-    required String requestId,
-    required int groupSlot,
-    required int memberSlot,
-  }) => _sendLiveControl('selectPolicyMember', {
-    'session': session,
-    'revision': revision,
-    'expectedGroupGeneration': expectedGroupGeneration,
-    'requestId': requestId,
-    'group': groupSlot,
-    'member': memberSlot,
-  });
+  /// Sends a command of the running groups and keeps what the core answers.
+  Future<CatalogMap> _policyGroupsLive(
+    String method,
+    CatalogMap payload, {
+    Duration? timeout,
+  }) async {
+    final session = _coreSessionId;
+    final status = await _sendLiveControl(method, payload, timeout: timeout);
+    if (_disposed) throw desktopError('cancelled');
+    if (_state != 'connected' ||
+        _coreSessionId != session ||
+        status['session'] != session) {
+      throw desktopError('policy_session_changed');
+    }
+    return _policyGroupsSnapshot = status;
+  }
 
-  Future<CatalogMap> _checkPolicyGroupLive({
-    required String session,
-    required int revision,
-    required int groupSlot,
-  }) => _sendLiveControl(
+  /// The running group [groupId] as the core compares it before a command: the revision and the generation the caller
+  /// read, else the present ones.
+  Future<CatalogMap> _policyGroupGuards(
+    String groupId, {
+    int? revision,
+    int? generation,
+  }) async {
+    final slot = _runningPolicySlotMap[groupId]?.slot;
+    if (slot == null) throw desktopError('policy_reference_missing');
+    if (revision == null || generation == null) {
+      final now = await _readPolicyGroupsLive();
+      revision ??= now['revision'] as int?;
+      generation ??= catalogList(now['groups'])
+          .where((group) => group['slot'] == slot)
+          .firstOrNull?['generation'] as int?;
+    }
+    return {
+      'session': _coreSessionId,
+      'revision': revision,
+      'expectedGroupGeneration': generation,
+      'group': slot,
+    };
+  }
+
+  /// Selects a member of a running group. A lost reply is asked for once more: the core answers a request it has done
+  /// with what it did. `operation_failed` when that fails too, and nobody knows what the core has.
+  Future<CatalogMap> _selectPolicyMemberLive(CatalogMap payload) async {
+    try {
+      return await _policyGroupsLive('selectPolicyMember', payload);
+    } on PlatformException catch (error) {
+      if (error.code != 'operation_failed') rethrow;
+    }
+    try {
+      return await _policyGroupsLive('selectPolicyMember', payload);
+    } on PlatformException catch (error) {
+      if (error.code == 'policy_session_changed') rethrow;
+      throw desktopError('operation_failed');
+    }
+  }
+
+  Future<CatalogMap> _checkPolicyGroupLive(
+    String groupId, {
+    int? revision,
+    int? generation,
+  }) async => _policyGroupsLive(
     'checkPolicyGroup',
-    {'session': session, 'revision': revision, 'group': groupSlot},
+    await _policyGroupGuards(
+      groupId,
+      revision: revision,
+      generation: generation,
+    ),
     timeout: const Duration(seconds: 35),
   );
 

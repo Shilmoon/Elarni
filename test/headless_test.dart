@@ -1422,15 +1422,15 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
             },
             {
               'slot': 1,
-              'id': 'g-manual',
+              'groupId': 'g-manual',
               'strategy': 'select',
               'generation': 7,
               'state': 'ready',
               'active': 0,
               'activeMemberId': 'm1',
               'members': [
-                {'slot': 0, 'id': 'm1', 'state': 'active'},
-                {'slot': 1, 'id': 'm2', 'state': 'available'},
+                {'slot': 0, 'memberId': 'm1', 'state': 'active'},
+                {'slot': 1, 'memberId': 'm2', 'state': 'available'},
               ],
             },
           ],
@@ -1465,7 +1465,7 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
           };
         });
 
-        // Live snapshot decodes both macOS (groupId/memberId) and desktop (id) keys + stale flag.
+        // The live status keeps its stale flag.
         final status = await control.request({
           'command': 'groups',
           'action': 'status',
@@ -1542,13 +1542,8 @@ if ($env:ELARNI_TEST_CHANGE -eq 'inherited') {
           ),
         );
 
-        // Malformed active status fails closed to unknown: true.
+        // Nothing is checked on a status that cannot be read.
         liveStatus = {'active': true, 'session': 123, 'groups': 'bad'};
-        final unknownStatus = await control.request({
-          'command': 'groups',
-          'action': 'status',
-        });
-        expect(unknownStatus['unknown'], true);
         await expectLater(
           control.request({
             'command': 'groups',

@@ -1804,6 +1804,7 @@ String domainFailureCode(String operation, Object error) {
     'routingPolicyImpact' ||
     'reconcileRoutingPolicy' ||
     'routingPolicyBudget' ||
+    'policyLiveStatus' ||
     'exportRoutingProfile' => 'policy_invalid',
     'sanitizeCatalogBackupV2' || 'validateCatalogBackupV2' => 'invalid_backup',
     'compileProfile' => 'unsupported_profile',
@@ -1837,6 +1838,7 @@ String domainFailureCode(String operation, Object error) {
 // Host-private mapping for one installed policy group: maps catalog logical
 // group/member IDs to slot numbers without exposing raw Xray tags or balancers.
 typedef _PolicyGroupSlotInfo = ({
+  CatalogMap installed,
   String groupId,
   int slot,
   String strategy,

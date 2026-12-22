@@ -2472,7 +2472,7 @@ void main() {
       'policySequence': 7,
       'groups': [
         {
-          'id': 'g-media',
+          'groupId': 'g-media',
           'slot': 0,
           'generation': gen,
           'strategy': 'select',
@@ -2481,13 +2481,13 @@ void main() {
           'activeMemberId': activeMemberId,
           'members': [
             {
-              'id': 'm1',
+              'memberId': 'm1',
               'slot': 0,
               'state': activeSlot == 0 ? 'active' : 'available',
               'latencyMs': 35,
             },
             {
-              'id': 'm2',
+              'memberId': 'm2',
               'slot': 1,
               'state': activeSlot == 1 ? 'active' : 'available',
               'latencyMs': 52,
@@ -2495,7 +2495,7 @@ void main() {
           ],
         },
         {
-          'id': 'g-auto',
+          'groupId': 'g-auto',
           'slot': 1,
           'generation': 5,
           'strategy': 'url-test',
@@ -2505,13 +2505,13 @@ void main() {
           if (autoState == 'blocked') 'reason': 'no_available_members',
           'members': [
             {
-              'id': 'm3',
+              'memberId': 'm3',
               'slot': 0,
               'state': autoState == 'ready' ? 'active' : 'unavailable',
               if (autoState == 'ready') 'latencyMs': 24,
             },
             {
-              'id': 'm4',
+              'memberId': 'm4',
               'slot': 1,
               'state': autoState == 'ready' ? 'available' : 'unavailable',
             },
@@ -2945,7 +2945,7 @@ void main() {
         'policySequence': 1,
         'groups': [
           {
-            'id': 'g1',
+            'groupId': 'g1',
             'slot': 0,
             'generation': 1,
             'strategy': 'select',
@@ -2953,7 +2953,7 @@ void main() {
             'active': 0,
             'activeMemberId': 'm1',
             'members': [
-              {'id': 'm1', 'slot': 0, 'state': 'active'},
+              {'memberId': 'm1', 'slot': 0, 'state': 'active'},
             ],
           },
         ],
@@ -2965,7 +2965,7 @@ void main() {
         'policySequence': 2,
         'groups': [
           {
-            'id': 'g1',
+            'groupId': 'g1',
             'slot': 0,
             'generation': 1,
             'strategy': 'select',
@@ -2973,7 +2973,7 @@ void main() {
             'active': 0,
             'activeMemberId': 'm2',
             'members': [
-              {'id': 'm2', 'slot': 0, 'state': 'active'},
+              {'memberId': 'm2', 'slot': 0, 'state': 'active'},
             ],
           },
         ],
@@ -3261,7 +3261,7 @@ void main() {
         'policySequence': seq,
         'groups': [
           {
-            'id': 'g-media',
+            'groupId': 'g-media',
             'slot': 0,
             'generation': gen,
             'strategy': 'select',
@@ -3269,8 +3269,8 @@ void main() {
             'active': activeSlot,
             'activeMemberId': activeId,
             'members': [
-              {'id': 'm1', 'slot': 0, 'state': activeSlot == 0 ? 'active' : 'available'},
-              {'id': 'm2', 'slot': 1, 'state': activeSlot == 1 ? 'active' : 'available'},
+              {'memberId': 'm1', 'slot': 0, 'state': activeSlot == 0 ? 'active' : 'available'},
+              {'memberId': 'm2', 'slot': 1, 'state': activeSlot == 1 ? 'active' : 'available'},
             ],
           },
         ],
@@ -3442,7 +3442,7 @@ void main() {
         'policySequence': seq,
         'groups': [
           {
-            'id': 'g-media',
+            'groupId': 'g-media',
             'slot': 0,
             'generation': gen,
             'strategy': 'select',
@@ -3450,8 +3450,8 @@ void main() {
             'active': activeSlot,
             'activeMemberId': activeId,
             'members': [
-              {'id': 'm1', 'slot': 0, 'state': activeSlot == 0 ? 'active' : 'available'},
-              {'id': 'm2', 'slot': 1, 'state': activeSlot == 1 ? 'active' : 'available'},
+              {'memberId': 'm1', 'slot': 0, 'state': activeSlot == 0 ? 'active' : 'available'},
+              {'memberId': 'm2', 'slot': 1, 'state': activeSlot == 1 ? 'active' : 'available'},
             ],
           },
         ],
@@ -3577,7 +3577,7 @@ void main() {
         'policySequence': 2,
         'groups': [
           {
-            'id': 'g-media',
+            'groupId': 'g-media',
             'slot': 0,
             'generation': 1,
             'strategy': 'select',
@@ -3585,8 +3585,8 @@ void main() {
             'active': 0,
             'activeMemberId': 'm1',
             'members': [
-              {'id': 'm1', 'slot': 0, 'state': 'active'},
-              {'id': 'm2', 'slot': 1, 'state': 'available'},
+              {'memberId': 'm1', 'slot': 0, 'state': 'active'},
+              {'memberId': 'm2', 'slot': 1, 'state': 'available'},
             ],
           },
         ],
@@ -3699,7 +3699,7 @@ void main() {
           'policySequence': 1,
           'groups': [
             {
-              'id': 'g-media',
+              'groupId': 'g-media',
               'slot': 0,
               'generation': 1,
               'strategy': 'select',
@@ -3707,7 +3707,7 @@ void main() {
               'active': 0,
               'activeMemberId': 'm1',
               'members': [
-                {'id': 'm1', 'slot': 0, 'state': 'active'},
+                {'memberId': 'm1', 'slot': 0, 'state': 'active'},
               ],
             },
           ],
@@ -3902,7 +3902,7 @@ class _LiveReconcileControl extends FakeTunnelControl
         'policySequence': (liveSnapshot.policySequence ?? 0) + 1,
         'groups': [
           {
-            'id': g.id,
+            'groupId': g.id,
             'slot': g.slot,
             'generation': g.generation + 1,
             'strategy': g.strategy,
@@ -3912,7 +3912,7 @@ class _LiveReconcileControl extends FakeTunnelControl
             'members': [
               for (final m in g.members)
                 {
-                  'id': m.id,
+                  'memberId': m.id,
                   'slot': m.slot,
                   'state': m.slot == mSlot ? 'active' : 'available',
                 },

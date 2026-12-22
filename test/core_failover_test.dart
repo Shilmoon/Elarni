@@ -1372,6 +1372,7 @@ void main() {
         case 'recoveryLifecycle':
         case 'policyNodeFacts':
         case 'policyPlan':
+        case 'policyLiveStatus':
         case 'reconcileRoutingPolicy':
         case 'routingPolicyImpact':
         case 'routingOverview':
@@ -1479,7 +1480,7 @@ void main() {
       expect(initial['active'], isTrue);
       expect('$initial', isNot(contains('elarni-policy-')));
       final g0 = catalogList(initial['groups']).single;
-      expect(g0['id'], 'g1');
+      expect(g0['groupId'], 'g1');
       expect(g0['activeMemberId'], 'mA');
       expect(catalogList(g0['members'])[1]['state'], 'unavailable');
 
@@ -1627,7 +1628,7 @@ void main() {
       expect(reloads.length, reloadsBeforeLateDns);
       final snap = await proxy.request('readPolicyGroups');
       final members = catalogList(catalogList(snap['groups']).single['members']);
-      expect(members.map((m) => m['id']).toList(), ['mA']);
+      expect(members.map((m) => m['memberId']).toList(), ['mA']);
       expect(runningCore, isNotNull);
     });
 
@@ -2107,13 +2108,13 @@ void main() {
       );
     });
 
-    // Finding 3: Lost/delayed selectPolicyMember reply reconciles via requestId
-    // replay and live readPolicyGroups without misassociating late replies.
-    test('delayed or lost selectPolicyMember ack reconciles via requestId replay and snapshot without reply misassociation', () async {
+    // Finding 3: a delayed selectPolicyMember reply reconciles via requestId replay without misassociating late
+    // replies; when the replay is lost too, nobody knows what the core has.
+    test('delayed selectPolicyMember ack reconciles via requestId replay, a twice lost one restarts the saved choice', () async {
       final ports = await allocPorts();
       final seenRequestIds = <String>[];
       var selectCalls = 0;
-      var dropDedupOnSecondSwitch = false;
+      var starts = 0;
 
       var storedRevision = 1;
       CatalogMap storedEnvelope = {
@@ -2156,6 +2157,7 @@ void main() {
               case 'policyCapabilities':
                 return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
               case 'runXrayFromJson':
+                starts++;
                 await proc.listen(ports.socks);
                 proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f3');
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
@@ -2172,10 +2174,9 @@ void main() {
                   await Future<void>.delayed(const Duration(milliseconds: 220));
                   return applied;
                 }
-                if (selectCalls == 3 && dropDedupOnSecondSwitch) {
-                  // Apply A without storing requestId dedup and delay past timeout:
-                  // retry hits policy_revision_conflict -> reconciled via readPolicyGroups.
-                  final applied = proc.selectMember(payload, recordRequestId: false);
+                if (selectCalls == 3 || selectCalls == 4) {
+                  // Apply A, but both replies come after the timeout.
+                  final applied = proc.selectMember(payload);
                   await Future<void>.delayed(const Duration(milliseconds: 220));
                   return applied;
                 }
@@ -2200,13 +2201,18 @@ void main() {
       final snapAfter1 = await proxy.request('readPolicyGroups');
       expect(catalogList(snapAfter1['groups']).single['activeMemberId'], 'mB');
 
-      // Switch 2: lost ack + evicted dedup entry -> replay hits conflict -> readPolicyGroups reconciles A.
-      dropDedupOnSecondSwitch = true;
-      await proxy.request('selectPolicyMember', {'id': 'g1', 'memberId': 'mA'});
-      expect(catalogList(catalogMap(storedEnvelope['committed'])['policyGroups']).single['selectedMemberId'], 'mA');
-      await Future<void>.delayed(const Duration(milliseconds: 250));
+      // Switch 2: both replies lost. The choice is refused and the tunnel starts again on the saved server.
+      expect(starts, 1);
+      await expectLater(
+        proxy.request('selectPolicyMember', {'id': 'g1', 'memberId': 'mA'}),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'operation_failed')),
+      );
+      expect(seenRequestIds, hasLength(4));
+      expect(seenRequestIds[2], seenRequestIds[3]);
+      expect(starts, 2);
+      expect(catalogList(catalogMap(storedEnvelope['committed'])['policyGroups']).single['selectedMemberId'], 'mB');
       final snapAfter2 = await proxy.request('readPolicyGroups');
-      expect(catalogList(snapAfter2['groups']).single['activeMemberId'], 'mA');
+      expect(catalogList(snapAfter2['groups']).single['activeMemberId'], 'mB');
     });
 
     // Finding 4: F3 restart recovery must carry policyFallback and policyLatency
@@ -2279,7 +2285,7 @@ void main() {
                 throw PlatformException(code: 'vpn_reload_restart');
               case 'checkPolicyGroup':
                 checkedGroups.add((payload['group']! as num).toInt());
-                return proc.snapshot();
+                return proc.checkGroup(payload);
               case 'reserveProbeStart':
                 return {'permitId': 'p-f4', 'session': proc.sessionId};
               case 'releaseProbeStart':
@@ -2822,6 +2828,8 @@ void main() {
                 proc.installPolicy(manifest, sessionId: 'sess-r2-f1-${startManifests.length}');
                 liveCore = proc;
                 return {'session': proc.sessionId, 'policy': proc.snapshot()};
+              case 'readPolicyGroups':
+                return proc.snapshot();
               case 'selectPolicyMember':
                 return proc.selectMember(payload);
               case 'reloadRoutingWithPolicy':
@@ -2934,6 +2942,8 @@ void main() {
                   proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-r2-f3-$blockedA');
                   liveCore = proc;
                   return {'session': proc.sessionId, 'policy': proc.snapshot()};
+                case 'readPolicyGroups':
+                  return proc.snapshot();
                 case 'selectPolicyMember':
                   selectCalls++;
                   if (selectCalls == 1) {
@@ -3456,14 +3466,13 @@ void main() {
       expect(coreStarts, 1);
     });
 
-    // PR 34B R1 Finding 4: checkPolicyGroup must unconditionally read fresh
-    // native policyGroups status before dispatching and fail closed on mismatch
-    // (cached gen 3 vs fresh native gen 4 => 1 fresh read, 0 check dispatches).
-    test('PR 34B R1 #4: checkPolicyGroup reads fresh native generation and fails closed on stale cache', () async {
+    // PR 34B R1 Finding 4: the core compares what the caller read with what it has; the desktop hands the caller's
+    // revision and generation on and never answers from its cache.
+    test('PR 34B R1 #4: checkPolicyGroup hands the caller guards to the core, which refuses a stale generation', () async {
       final ports = await allocPorts();
       _RuntimeFakeCore? liveCore;
       var readPolicyGroupsCalls = 0;
-      var checkPolicyGroupCalls = 0;
+      final checks = <CatalogMap>[];
       var failFreshRead = false;
 
       var storedRevision = 1;
@@ -3520,8 +3529,8 @@ void main() {
                 }
                 return proc.snapshot();
               case 'checkPolicyGroup':
-                checkPolicyGroupCalls++;
-                return proc.snapshot();
+                checks.add(payload);
+                return proc.checkGroup(payload);
               default:
                 return {};
             }
@@ -3539,7 +3548,6 @@ void main() {
       // Native core silently advances to generation 4 while DesktopProxy's cache holds gen 3.
       liveCore!.groupGen = 4;
       readPolicyGroupsCalls = 0;
-      checkPolicyGroupCalls = 0;
 
       await expectLater(
         proxy.request('checkPolicyGroup', {
@@ -3550,37 +3558,32 @@ void main() {
         }),
         throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'policy_revision_conflict')),
       );
-      expect(readPolicyGroupsCalls, 1, reason: 'Must perform 1 fresh native read');
-      expect(checkPolicyGroupCalls, 0, reason: 'Must dispatch 0 checks when generation mismatches');
+      expect(checks.single, {
+        'session': 'sess-r1-f4',
+        'revision': rev,
+        'expectedGroupGeneration': 3,
+        'group': 0,
+      });
 
-      // Positive case: fresh gen 4 passes and dispatches 1 check.
-      readPolicyGroupsCalls = 0;
-      checkPolicyGroupCalls = 0;
+      // The present generation passes.
       final checked = await proxy.request('checkPolicyGroup', {
         'id': 'g1',
         'session': 'sess-r1-f4',
         'expectedRevision': rev,
         'expectedGroupGeneration': 4,
       });
-      expect(readPolicyGroupsCalls, 1);
-      expect(checkPolicyGroupCalls, 1);
+      expect(checks, hasLength(2));
+      expect(readPolicyGroupsCalls, 0);
       expect(catalogList(checked['groups']).single['generation'], 4);
 
-      // Unreadable fresh status fails closed without dispatching check.
+      // A caller that read nothing gets the present generation; an unreadable status sends no check.
       failFreshRead = true;
-      readPolicyGroupsCalls = 0;
-      checkPolicyGroupCalls = 0;
       await expectLater(
-        proxy.request('checkPolicyGroup', {
-          'id': 'g1',
-          'session': 'sess-r1-f4',
-          'expectedRevision': rev,
-          'expectedGroupGeneration': 4,
-        }),
-        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'policy_revision_conflict')),
+        proxy.request('checkPolicyGroup', {'id': 'g1'}),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'operation_failed')),
       );
       expect(readPolicyGroupsCalls, 1);
-      expect(checkPolicyGroupCalls, 0);
+      expect(checks, hasLength(2));
     });
 
     // PR 34B R1 Finding 3(c): DesktopProxy._capturePolicyRevisionLabels must map
@@ -5088,7 +5091,7 @@ final class _RuntimeFakeCore implements Process {
   String groupStrategy = 'select';
   int? activeMember = 0;
   List<CatalogMap> manifestMembers = const [];
-  final Map<String, CatalogMap> _selectAcks = {};
+  final Map<String, int> _selectAcks = {};
 
   void installPolicy(CatalogMap manifest, {required String sessionId}) {
     this.sessionId = sessionId;
@@ -5144,17 +5147,31 @@ final class _RuntimeFakeCore implements Process {
     ],
   };
 
-  CatalogMap selectMember(CatalogMap payload, {bool recordRequestId = true}) {
+  /// Refuses a command read from another session, revision or generation, as the core does.
+  void _checkGuards(CatalogMap payload) {
     if (payload['session'] != sessionId) {
       throw PlatformException(code: 'policy_session_changed');
     }
-    final reqId = payload['requestId'] as String?;
-    if (reqId != null && reqId.isNotEmpty && _selectAcks.containsKey(reqId)) {
-      return copyCatalog(_selectAcks[reqId]!);
-    }
-    if ((payload['expectedGroupGeneration'] as num?)?.toInt() != groupGen) {
+    if (payload['revision'] != revision ||
+        payload['expectedGroupGeneration'] != groupGen) {
       throw PlatformException(code: 'policy_revision_conflict');
     }
+  }
+
+  CatalogMap checkGroup(CatalogMap payload) {
+    _checkGuards(payload);
+    return snapshot();
+  }
+
+  CatalogMap selectMember(CatalogMap payload) {
+    final reqId = payload['requestId'] as String?;
+    if (payload['session'] == sessionId &&
+        payload['revision'] == revision &&
+        reqId != null &&
+        _selectAcks[reqId] == groupGen) {
+      return snapshot();
+    }
+    _checkGuards(payload);
     final member = (payload['member']! as num).toInt();
     final entry = manifestMembers
         .where((m) => (m['slot']! as num).toInt() == member)
@@ -5165,11 +5182,8 @@ final class _RuntimeFakeCore implements Process {
     activeMember = member;
     groupGen++;
     policySeq++;
-    final ack = snapshot();
-    if (recordRequestId && reqId != null && reqId.isNotEmpty) {
-      _selectAcks[reqId] = copyCatalog(ack);
-    }
-    return ack;
+    if (reqId != null && reqId.isNotEmpty) _selectAcks[reqId] = groupGen;
+    return snapshot();
   }
 
   CatalogMap reloadPolicy(CatalogMap payload) {

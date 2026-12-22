@@ -255,7 +255,7 @@ extension _ProxyAutomation on DesktopProxy {
     if (_listenerFailure case final failure?)
       'listener': {'port': failure.port, 'reason': failure.reason},
     if (_state == 'connected' && _policyGroupsSnapshot != null)
-      'policyGroups': _translatePolicyGroupsSnapshot(_policyGroupsSnapshot!),
+      'policyGroups': _namedPolicyGroups(_policyGroupsSnapshot!),
   };
 
   // F3 background retry backoff + protected repair for existing policy members
@@ -568,27 +568,13 @@ extension _ProxyAutomation on DesktopProxy {
               }
             }
           }
-          final bySlot = {
-            for (final info in _runningPolicySlotMap.values) info.slot: info,
-          };
-          final activeSession = _coreSessionId!;
-          final activeRev =
-              (_policyGroupsSnapshot?['revision'] as num?)?.toInt() ??
-              _runningPolicyRevision ??
-              0;
-          for (final gSlot in recoveredGroups) {
-            final info = bySlot[gSlot];
-            if (info == null ||
+          for (final info in _runningPolicySlotMap.values) {
+            if (!recoveredGroups.contains(info.slot) ||
                 (info.strategy != 'fallback' && info.strategy != 'url-test')) {
               continue;
             }
             try {
-              final checked = await _checkPolicyGroupLive(
-                session: activeSession,
-                revision: activeRev,
-                groupSlot: gSlot,
-              );
-              _policyGroupsSnapshot = checked;
+              await _checkPolicyGroupLive(info.groupId);
             } on Object {
               // Background controllers continue probing on their schedule.
             }

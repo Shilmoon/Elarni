@@ -2011,6 +2011,16 @@ final class LivePolicyMemberStatus {
     this.sampleAgeMs,
   });
 
+  LivePolicyMemberStatus._read(Map map)
+    : this(
+        id: map['memberId'] as String?,
+        slot: map['slot'] as int,
+        state: map['state'] as String,
+        reason: map['reason'] as String?,
+        latencyMs: map['latencyMs'] as int?,
+        sampleAgeMs: map['sampleAgeMs'] as int?,
+      );
+
   final String? id;
   final int slot;
   final String state; // available | active | unavailable
@@ -2032,6 +2042,22 @@ final class LivePolicyGroupStatus {
     required this.members,
   });
 
+  LivePolicyGroupStatus._read(Map map)
+    : this(
+        id: map['groupId'] as String?,
+        slot: map['slot'] as int,
+        generation: map['generation'] as int,
+        strategy: map['strategy'] as String,
+        state: map['state'] as String,
+        activeSlot: map['active'] as int?,
+        activeMemberId: map['activeMemberId'] as String?,
+        reason: map['reason'] as String?,
+        members: [
+          for (final member in map['members'] as List)
+            LivePolicyMemberStatus._read(member as Map),
+        ],
+      );
+
   final String? id;
   final int slot;
   final int generation;
@@ -2052,9 +2078,7 @@ final class LivePolicyGroupStatus {
   }
 }
 
-/// Strictly validated runtime snapshot of live policy group state.
-/// Any malformed, inconsistent, out-of-bounds, or unknown-version payload fails
-/// closed to [LivePolicySnapshotState.unknown] without fabricating choices.
+/// What the running core says of its server groups, as the shared library checked and named it (`policyLiveStatus`).
 final class LivePolicyGroupsSnapshot {
   const LivePolicyGroupsSnapshot._({
     required this.snapshotState,
@@ -2074,216 +2098,34 @@ final class LivePolicyGroupsSnapshot {
         errorCode: errorCode,
       );
 
-  static final _controlChar = RegExp(r'[\x00-\x1F\x7F]');
-  static const _strategies = {'select', 'fallback', 'url-test'};
-  static const _groupStates = {'inactive', 'checking', 'ready', 'degraded', 'blocked'};
-  static const _memberStates = {'available', 'active', 'unavailable'};
-
   static LivePolicyGroupsSnapshot decode(Object? raw) {
-    if (raw is! Map) {
-      return const LivePolicyGroupsSnapshot.unknown('malformed_snapshot');
-    }
-    for (final key in const ['version', 'schemaVersion', 'policyVersion']) {
-      if (raw.containsKey(key) && raw[key] != 1) {
-        return const LivePolicyGroupsSnapshot.unknown('unsupported_version');
-      }
-    }
-    final unknownFlag = raw['unknown'];
-    if (unknownFlag != null && unknownFlag is! bool) {
-      return const LivePolicyGroupsSnapshot.unknown('invalid_unknown_flag');
-    }
-    if (unknownFlag == true) {
-      final err = raw['error'];
+    if (raw case {'unknown': true}) {
       return LivePolicyGroupsSnapshot.unknown(
-        err is String && err.isNotEmpty ? err : 'policy_invalid',
+        raw['error'] as String? ?? 'policy_invalid',
       );
     }
-    final staleFlag = raw['stale'];
-    if (staleFlag != null && staleFlag is! bool) {
-      return const LivePolicyGroupsSnapshot.unknown('invalid_stale_flag');
-    }
-    final activeFlag = raw['active'];
-    if (activeFlag != null && activeFlag is! bool) {
-      return const LivePolicyGroupsSnapshot.unknown('invalid_active_flag');
-    }
-    if (activeFlag == false) {
-      final rawGroups = raw['groups'];
-      if (rawGroups != null && (rawGroups is! List || rawGroups.isNotEmpty)) {
-        return const LivePolicyGroupsSnapshot.unknown('invalid_inactive_groups');
-      }
+    if (raw case {'active': false}) {
       return const LivePolicyGroupsSnapshot.inactive();
     }
-    final session = raw['session'];
-    if (session is! String ||
-        session.isEmpty ||
-        _controlChar.hasMatch(session)) {
-      return const LivePolicyGroupsSnapshot.unknown('invalid_session');
-    }
-    final revision = raw['revision'];
-    final policySequence = raw['policySequence'];
-    final rawGroups = raw['groups'];
-    if (revision is! int ||
-        revision < 0 ||
-        policySequence is! int ||
-        policySequence < 0 ||
-        rawGroups is! List) {
-      return const LivePolicyGroupsSnapshot.unknown('invalid_header');
-    }
-    final seenGroupSlots = <int>{};
-    final groups = <LivePolicyGroupStatus>[];
-    for (final item in rawGroups) {
-      if (item is! Map) {
-        return const LivePolicyGroupsSnapshot.unknown('invalid_group');
-      }
-      final slot = item['slot'];
-      final generation = item['generation'];
-      final strategy = item['strategy'];
-      final state = item['state'];
-      final rawMembers = item['members'];
-      if (slot is! int ||
-          slot < 0 ||
-          slot >= rawGroups.length ||
-          !seenGroupSlots.add(slot) ||
-          generation is! int ||
-          generation < 0 ||
-          strategy is! String ||
-          !_strategies.contains(strategy) ||
-          state is! String ||
-          !_groupStates.contains(state) ||
-          rawMembers is! List) {
-        return const LivePolicyGroupsSnapshot.unknown('invalid_group_fields');
-      }
-      final rawId = item['id'];
-      final rawGroupId = item['groupId'];
-      if (rawId != null && (rawId is! String || rawId.isEmpty)) {
-        return const LivePolicyGroupsSnapshot.unknown('invalid_group_id');
-      }
-      if (rawGroupId != null && (rawGroupId is! String || rawGroupId.isEmpty)) {
-        return const LivePolicyGroupsSnapshot.unknown('invalid_group_id');
-      }
-      if (rawId != null && rawGroupId != null && rawId != rawGroupId) {
-        return const LivePolicyGroupsSnapshot.unknown('invalid_group_id');
-      }
-      final groupId = (rawId ?? rawGroupId) as String?;
-      final reason = item['reason'];
-      if (reason != null && reason is! String) {
-        return const LivePolicyGroupsSnapshot.unknown('invalid_group_reason');
-      }
-      final seenMemberSlots = <int>{};
-      final members = <LivePolicyMemberStatus>[];
-      var activeMemberCount = 0;
-      for (final m in rawMembers) {
-        if (m is! Map) {
-          return const LivePolicyGroupsSnapshot.unknown('invalid_member');
-        }
-        final mSlot = m['slot'];
-        final mState = m['state'];
-        if (mSlot is! int ||
-            mSlot < 0 ||
-            mSlot >= rawMembers.length ||
-            !seenMemberSlots.add(mSlot) ||
-            mState is! String ||
-            !_memberStates.contains(mState)) {
-          return const LivePolicyGroupsSnapshot.unknown('invalid_member_fields');
-        }
-        final rawMId = m['id'];
-        final rawMemberId = m['memberId'];
-        if (rawMId != null && (rawMId is! String || rawMId.isEmpty)) {
-          return const LivePolicyGroupsSnapshot.unknown('invalid_member_id');
-        }
-        if (rawMemberId != null &&
-            (rawMemberId is! String || rawMemberId.isEmpty)) {
-          return const LivePolicyGroupsSnapshot.unknown('invalid_member_id');
-        }
-        if (rawMId != null && rawMemberId != null && rawMId != rawMemberId) {
-          return const LivePolicyGroupsSnapshot.unknown('invalid_member_id');
-        }
-        final mId = (rawMId ?? rawMemberId) as String?;
-        final mReason = m['reason'];
-        if (mReason != null && mReason is! String) {
-          return const LivePolicyGroupsSnapshot.unknown('invalid_member_reason');
-        }
-        final latencyMs = m['latencyMs'];
-        if (latencyMs != null && (latencyMs is! int || latencyMs < 0)) {
-          return const LivePolicyGroupsSnapshot.unknown('invalid_latency');
-        }
-        final sampleAgeMs = m['sampleAgeMs'];
-        if (sampleAgeMs != null && (sampleAgeMs is! int || sampleAgeMs < 0)) {
-          return const LivePolicyGroupsSnapshot.unknown('invalid_sample_age');
-        }
-        if (mState == 'active') activeMemberCount++;
-        members.add(
-          LivePolicyMemberStatus(
-            id: mId,
-            slot: mSlot,
-            state: mState,
-            reason: mReason as String?,
-            latencyMs: latencyMs as int?,
-            sampleAgeMs: sampleAgeMs as int?,
-          ),
-        );
-      }
-      final activeSlot = item['active'];
-      if (activeSlot != null &&
-          (activeSlot is! int || activeSlot < 0 || activeSlot >= rawMembers.length)) {
-        return const LivePolicyGroupsSnapshot.unknown('active_slot_out_of_bounds');
-      }
-      final activeMemberId = item['activeMemberId'];
-      if (activeMemberId != null &&
-          (activeMemberId is! String || activeMemberId.isEmpty || activeSlot == null)) {
-        return const LivePolicyGroupsSnapshot.unknown('invalid_active_member_id');
-      }
-      LivePolicyMemberStatus? activeMember;
-      if (activeSlot is int) {
-        for (final m in members) {
-          if (m.slot == activeSlot) {
-            activeMember = m;
-            break;
-          }
-        }
-        if (activeMember == null) {
-          return const LivePolicyGroupsSnapshot.unknown('active_member_missing');
-        }
-        if (activeMemberId is String &&
-            activeMember.id != null &&
-            activeMember.id != activeMemberId) {
-          return const LivePolicyGroupsSnapshot.unknown('active_member_id_mismatch');
-        }
-      }
-      if (state == 'ready' || state == 'degraded') {
-        if (activeSlot == null ||
-            activeMember == null ||
-            activeMember.state != 'active' ||
-            activeMemberCount != 1) {
-          return const LivePolicyGroupsSnapshot.unknown('inconsistent_active_member');
-        }
-      } else {
-        if (activeSlot != null || activeMemberCount != 0) {
-          return const LivePolicyGroupsSnapshot.unknown('unexpected_active_member');
-        }
-      }
-      groups.add(
-        LivePolicyGroupStatus(
-          id: groupId,
-          slot: slot,
-          generation: generation,
-          strategy: strategy,
-          state: state,
-          activeSlot: activeSlot as int?,
-          activeMemberId: activeMemberId as String?,
-          reason: reason as String?,
-          members: List.unmodifiable(members),
-        ),
+    if (raw case {
+      'session': final String session,
+      'revision': final int revision,
+      'policySequence': final int policySequence,
+      'groups': final List groups,
+    }) {
+      return LivePolicyGroupsSnapshot._(
+        snapshotState: raw['stale'] == true
+            ? LivePolicySnapshotState.stale
+            : LivePolicySnapshotState.active,
+        session: session,
+        revision: revision,
+        policySequence: policySequence,
+        groups: [
+          for (final group in groups) LivePolicyGroupStatus._read(group as Map),
+        ],
       );
     }
-    final decoded = LivePolicyGroupsSnapshot._(
-      snapshotState: LivePolicySnapshotState.active,
-      session: session,
-      revision: revision,
-      policySequence: policySequence,
-      groups: List.unmodifiable(groups),
-    );
-    return staleFlag == true ? decoded.markStale() : decoded;
+    return const LivePolicyGroupsSnapshot.unknown('policy_invalid');
   }
 
   final LivePolicySnapshotState snapshotState;

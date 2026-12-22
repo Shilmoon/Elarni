@@ -576,20 +576,6 @@ final class HeadlessControl {
         'profiles': [match],
       };
     }
-    if (method == 'policyGroupStatus') {
-      if (result['unknown'] == true) return result;
-      if (result['active'] == true) {
-        final decoded = LivePolicyGroupsSnapshot.decode(result);
-        if (decoded.isUnknown) {
-          return {
-            'active': true,
-            'unknown': true,
-            'error': decoded.errorCode ?? 'policy_invalid',
-            'groups': const <Object?>[],
-          };
-        }
-      }
-    }
     return {...result, ...approval(result)};
   }
 

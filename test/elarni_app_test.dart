@@ -6159,7 +6159,7 @@ void main() {
         'policySequence': 1,
         'groups': [
           {
-            'id': 'g-blocked',
+            'groupId': 'g-blocked',
             'slot': 0,
             'generation': 1,
             'strategy': 'select',

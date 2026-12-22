@@ -511,7 +511,7 @@ extension _ProxyCommands on DesktopProxy {
                 ? repairPending.length
                 : (repairSummary['pendingConfirmations'] as int? ?? 0));
         final policyLive = _state == 'connected' && _policyGroupsSnapshot != null
-            ? _translatePolicyGroupsSnapshot(_policyGroupsSnapshot!)
+            ? _namedPolicyGroups(_policyGroupsSnapshot!)
             : null;
         final policyDiag = _catalog!.isV2 || policyLive != null
             ? <String, Object?>{
@@ -907,7 +907,7 @@ extension _ProxyCommands on DesktopProxy {
             _policyGroupsSnapshot != null &&
             selectedSub != null &&
             _catalog!.assignments[selectedSub] == route['id']) {
-          final translated = _translatePolicyGroupsSnapshot(
+          final translated = _namedPolicyGroups(
             _policyGroupsSnapshot!,
           );
           final decoded = LivePolicyGroupsSnapshot.decode(translated);
@@ -1197,9 +1197,12 @@ extension _ProxyCommands on DesktopProxy {
         ? args['expectedRevision'] as int
         : null;
     if (method == 'selectPolicyMember' &&
-        args['expectedLiveRevision'] != null &&
-        (args['expectedLiveRevision'] is! int ||
-            (args['expectedLiveRevision']! as int) < 0)) {
+        (['expectedLiveRevision', 'expectedGroupGeneration']
+                .map((key) => args[key])
+                .any((value) => value != null && (value is! int || value < 0)) ||
+            ['session', 'requestId']
+                .map((key) => args[key])
+                .any((value) => value is! String?))) {
       throw desktopError('policy_invalid');
     }
     if (!automatic) {
@@ -1900,27 +1903,7 @@ extension _ProxyCommands on DesktopProxy {
       journalSubscriptionId: method == 'refreshSubscription'
           ? args['id'] as String?
           : null,
-      selectGroupId:
-          method == 'selectPolicyMember' &&
-              (args['id'] ?? args['groupId']) is String
-          ? (args['id'] ?? args['groupId'])! as String
-          : null,
-      selectSession: method == 'selectPolicyMember' && args['session'] is String
-          ? args['session']! as String
-          : null,
-      selectExpectedLiveRevision:
-          method == 'selectPolicyMember' && args['expectedLiveRevision'] is int
-          ? args['expectedLiveRevision']! as int
-          : null,
-      selectExpectedGroupGeneration:
-          method == 'selectPolicyMember' &&
-              args['expectedGroupGeneration'] is int
-          ? args['expectedGroupGeneration']! as int
-          : null,
-      selectRequestId:
-          method == 'selectPolicyMember' && args['requestId'] is String
-          ? args['requestId']! as String
-          : null,
+      selection: method == 'selectPolicyMember' ? args : null,
     );
     final CatalogMap result;
     try {
