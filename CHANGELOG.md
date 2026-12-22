@@ -32,6 +32,10 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Routing on Android: when a provider changes the address of a downloaded list, its rules keep working until the new list arrives. They were dropped at once.
 - Routing on Mac and iPhone: importing a routing profile again leaves it off if you had turned it off.
 
+### Fixed
+
+- Android: testing many servers while disconnected no longer shows working servers as failed when the routing uses geofiles. Every test read the geofiles again, one test after another, while the time limit of the waiting tests was running. A batch now reads them once.
+
 ## 0.7.1 - 2026-12-16
 
 ### Changed
