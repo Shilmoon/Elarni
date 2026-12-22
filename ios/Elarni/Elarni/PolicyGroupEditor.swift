@@ -265,6 +265,17 @@ enum PolicyDeleteResolution: Equatable {
   case block
   case replaceWithServer(PolicyServerRef)
   case replaceWithTarget(PolicyTarget)
+
+  /// The `resolution` of a `PolicyEdit` (native/elarni-domain/src/policy_edit.rs).
+  var payload: [String: Any] {
+    let target: PolicyTarget
+    switch self {
+    case .block: return ["action": "block"]
+    case .replaceWithServer(let server): target = .server(server)
+    case .replaceWithTarget(let other): target = other
+    }
+    return ["action": "replaceWith", "target": (try? RoutingDomainDecoder.encodeJSONObject(target)) ?? [:]]
+  }
 }
 
 struct PolicyImpactPreview: Equatable {

@@ -676,7 +676,8 @@ final class TunnelMethodChannel {
               let discardRemoved = arguments["discardRemovedPolicyRules"] as? Bool ?? false
               let store = try self.subscriptionStore()
               result(try await self.performRoutingMutation(store) {
-                try store.routing.update(id: id, content: content, discardRemovedPolicyRules: discardRemoved)
+                try store.updateRoutingProfile(id: id, content: content, discardRemovedPolicyRules: discardRemoved)
+                return store.routing.snapshot()
               })
             case "policyGroups":
               let store = try self.subscriptionStore()
@@ -728,12 +729,7 @@ final class TunnelMethodChannel {
                 isUpdate: isUpdate,
                 existingGroups: store.routing.policyGroupsSnapshot()
               )
-              var snapshot = try store.savePolicyGroup(
-                group,
-                expectedRevision: expected,
-                createOnly: !isUpdate,
-                updateOnly: isUpdate
-              )
+              var snapshot = try store.savePolicyGroup(group, expectedRevision: expected)
               let savedGroups = store.routing.policyGroupsSnapshot()
               let encodedGroups = try RoutingDomainDecoder.encodeJSONArray(savedGroups)
               if let saved = savedGroups.first(where: { $0.id == group.id }) {
@@ -3071,8 +3067,7 @@ final class TunnelMethodChannel {
       }
       policy = RoutingPolicyDocument(rules: rules)
     }
-    let validationMode = (hasDraft || storedPolicy == nil) ? "userEdit" : "trustedRepair"
-    let reply = try store.validatePolicyDraft(profileID: profileID, policy: policy, validationMode: validationMode)
+    let reply = try store.policyReport(profileID: profileID, draft: hasDraft || storedPolicy == nil ? policy : nil)
     var issues: [[String: Any]] = []
     if !hasDraft && storedPolicy != nil {
       let referencedGroups = policy.referencedGroupIDs

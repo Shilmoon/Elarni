@@ -1165,23 +1165,9 @@ final class SubscriptionStore {
     nextCatalog.subscriptions[index] = record
     nextCatalog.publishedRevision = record.publishedRevision
     if removed { nextCatalog.selectedNodeID = nil }
-    let staged: Data
-    if routing.hasV2PolicyState {
-      // Reconcile policy bindings before writing any journal or store; a locked Keychain fails closed here.
-      staged = try reconcileRoutingCheckpoint(
-        nextCatalog: nextCatalog,
-        routingCheckpoint: stagedBase,
-        mergeEvidence: candidate.merge?.nodeEvidence ?? [:],
-        targetRevision: targetRevision
-      )
-    } else if routing.catalogSchemaVersion == 2 {
-      let stageBefore = try routing.beginStaging()
-      defer { try? routing.endStaging(stageBefore) }
-      try routing.restore(stagedBase)
-      routing.setCoordinatedRevision(targetRevision)
-      staged = try routing.checkpoint()
-    } else {
-      staged = stagedBase
+    // Before any journal or store is written; a locked Keychain fails closed here.
+    let staged = routing.catalogSchemaVersion != 2 ? stagedBase : try stagedRouting(from: stagedBase) {
+      try reconcilePolicies(in: nextCatalog, mergeEvidence: candidate.merge?.nodeEvidence ?? [:], revision: targetRevision)
     }
     let marker = RefreshTransaction(
       schemaVersion: 2,
@@ -1376,18 +1362,9 @@ final class SubscriptionStore {
     return snapshot()
   }
 
-  struct PolicyPreDeleteRewrites {
-    var groups: [PolicyGroup]
-    var profilePolicies: [String: RoutingPolicyDocument]
-    init(groups: [PolicyGroup] = [], profilePolicies: [String: RoutingPolicyDocument] = [:]) {
-      self.groups = groups
-      self.profilePolicies = profilePolicies
-    }
-  }
-
   func delete(id: String, perAppTargets: [String: String] = [:],
               expectedRevision: UInt64? = nil, approvedImpact: Bool = false,
-              preDeleteRewrites: PolicyPreDeleteRewrites? = nil,
+              policyResolution: [String: Any]? = nil,
               synchronize: () async throws -> Void = {}) async throws
     -> (snapshot: [String: Any], removedSelection: Bool) {
     guard transaction == nil else { throw SubscriptionError.invalidState }
@@ -1426,40 +1403,10 @@ final class SubscriptionStore {
     var nextCatalog = catalog
     nextCatalog.subscriptions.remove(at: index)
     nextCatalog.selectedNodeID = nextSelected
-    let reconciledRouting: Data?
-    if routing.hasV2PolicyState || preDeleteRewrites != nil {
-      let stageBefore = try routing.beginStaging()
-      do {
-        if let preDeleteRewrites {
-          try applyPreDeleteRewritesInStaging(preDeleteRewrites, targetRevision: targetRevision)
-        }
-        try routing.removeSubscription(id: id, restricted: ownerRestricted)
-        let afterRemove = try routing.checkpoint()
-        try routing.endStaging(stageBefore)
-        reconciledRouting = try reconcileRoutingCheckpoint(
-          nextCatalog: nextCatalog,
-          routingCheckpoint: afterRemove,
-          mergeEvidence: [:],
-          targetRevision: targetRevision
-        )
-      } catch {
-        try? routing.endStaging(stageBefore)
-        throw error
-      }
-    } else if routing.catalogSchemaVersion == 2 {
-      let stageBefore = try routing.beginStaging()
-      do {
-        try routing.removeSubscription(id: id, restricted: ownerRestricted)
-        routing.setCoordinatedRevision(targetRevision)
-        let afterRemove = try routing.checkpoint()
-        try routing.endStaging(stageBefore)
-        reconciledRouting = afterRemove
-      } catch {
-        try? routing.endStaging(stageBefore)
-        throw error
-      }
-    } else {
-      reconciledRouting = nil
+    let reconciledRouting: Data? = routing.catalogSchemaVersion != 2 ? nil : try stagedRouting {
+      try routing.removeSubscription(id: id, restricted: ownerRestricted)
+      try removeFromPolicies(subscriptionID: id, resolution: policyResolution, approvedImpact: approvedImpact,
+                             in: nextCatalog, revision: targetRevision)
     }
     let marker = RefreshTransaction(
       schemaVersion: 2,
@@ -1738,18 +1685,18 @@ final class SubscriptionStore {
 
   /// All or none, in one save: the selected server and a subscription's last one stay.
   func deleteNodes(ids: [String], expectedRevision: UInt64? = nil, approvedImpact: Bool = false,
-                   preDeleteRewrites: PolicyPreDeleteRewrites? = nil) throws -> [String: Any] {
+                   policyResolution: [String: Any]? = nil) throws -> [String: Any] {
     try deleteNodes(ids: ids, inTransaction: false, expectedRevision: expectedRevision, approvedImpact: approvedImpact,
-                    preDeleteRewrites: preDeleteRewrites)
+                    policyResolution: policyResolution)
   }
 
   /// Durable transactional node deletion: journals prior catalog and rewritten per-app targets before mutating.
   func deleteNodes(ids: [String], perAppTargets: [String: String] = [:],
                    expectedRevision: UInt64? = nil, approvedImpact: Bool = false,
-                   preDeleteRewrites: PolicyPreDeleteRewrites? = nil,
+                   policyResolution: [String: Any]? = nil,
                    synchronize: () async throws -> Void) async throws -> [String: Any] {
     guard transaction == nil else { throw SubscriptionError.invalidState }
-    let hasPolicy = routing.hasV2PolicyState || preDeleteRewrites != nil
+    let hasPolicy = routing.hasV2PolicyState
     let oldRouting = hasPolicy ? try routing.checkpoint() : Data()
     let targetRevision = coordinatedRevision + 1
     let marker = RefreshTransaction(
@@ -1772,7 +1719,7 @@ final class SubscriptionStore {
     var synced = false
     do {
       let result = try deleteNodes(ids: ids, inTransaction: true, expectedRevision: expectedRevision, approvedImpact: approvedImpact,
-                                   preDeleteRewrites: preDeleteRewrites)
+                                   policyResolution: policyResolution)
       try await synchronize(); synced = true; try Task.checkCancellation()
       try FileManager.default.removeItem(at: transactionURL); transaction = nil
       return result
@@ -1782,7 +1729,7 @@ final class SubscriptionStore {
   }
 
   private func deleteNodes(ids: [String], inTransaction: Bool, expectedRevision: UInt64? = nil, approvedImpact: Bool = false,
-                           preDeleteRewrites: PolicyPreDeleteRewrites? = nil) throws -> [String: Any] {
+                           policyResolution: [String: Any]? = nil) throws -> [String: Any] {
     guard inTransaction || transaction == nil else { throw SubscriptionError.invalidState }
     let plan = try Self.catalogMutation([
       "op": "deleteNodes",
@@ -1806,12 +1753,13 @@ final class SubscriptionStore {
       }
     }
     guard let changes = plan["subscriptions"] as? [[String: Any]] else { throw SubscriptionError.invalidFeed }
-    var mutations: [PolicyCatalogMutation] = []
+    var mutations: [PolicyCatalogMutation] = [], removed: [PolicyServerRef] = []
     for id in ids {
       guard let record = catalog.subscriptions.first(where: { $0.nodes.contains { $0.id == id } }) else {
         throw SubscriptionError.notFound
       }
       let ref = PolicyServerRef(subscriptionId: record.id, nodeId: id)
+      removed.append(ref)
       mutations.append(record.isLocal == true ? .deleteServer(ref) : .hideServer(ref))
     }
     if routing.hasV2PolicyState {
@@ -1844,27 +1792,11 @@ final class SubscriptionStore {
       }
     }
     let targetRevision = coordinatedRevision + 1
-    if routing.hasV2PolicyState || preDeleteRewrites != nil {
-      let baseRouting: Data
-      if let preDeleteRewrites {
-        let stageBefore = try routing.beginStaging()
-        do {
-          try applyPreDeleteRewritesInStaging(preDeleteRewrites, targetRevision: targetRevision)
-          baseRouting = try routing.checkpoint()
-          try routing.endStaging(stageBefore)
-        } catch {
-          try? routing.endStaging(stageBefore)
-          throw error
-        }
-      } else {
-        baseRouting = try routing.checkpoint()
+    if routing.hasV2PolicyState {
+      let reconciled = try stagedRouting {
+        try removeFromPolicies(servers: removed, resolution: policyResolution, approvedImpact: approvedImpact,
+                               in: nextCatalog, revision: targetRevision)
       }
-      let reconciled = try reconcileRoutingCheckpoint(
-        nextCatalog: nextCatalog,
-        routingCheckpoint: baseRouting,
-        mergeEvidence: [:],
-        targetRevision: targetRevision
-      )
       if inTransaction {
         try routing.restore(reconciled)
         try onTransactionPhase?("afterRoutingWrite")
@@ -1906,12 +1838,7 @@ final class SubscriptionStore {
     nextCatalog.subscriptions[index].hiddenNodes = hiddenIDs.compactMap { byID[$0] }
     if routing.hasV2PolicyState {
       let targetRevision = coordinatedRevision + 1
-      let reconciled = try reconcileRoutingCheckpoint(
-        nextCatalog: nextCatalog,
-        routingCheckpoint: try routing.checkpoint(),
-        mergeEvidence: [:],
-        targetRevision: targetRevision
-      )
+      let reconciled = try stagedRouting { try reconcilePolicies(in: nextCatalog, revision: targetRevision) }
       try commitCoordinatedStores(nextCatalog: nextCatalog, nextRouting: reconciled, targetRevision: targetRevision)
     } else {
       catalog = nextCatalog
@@ -3039,8 +2966,7 @@ final class SubscriptionStore {
         profileJSON: normalizedJSON,
         policy: policy,
         catalog: backupExplainCatalog,
-        managedLists: [:],
-        validationMode: "trustedRepair"
+        managedLists: [:]
       )
       try enforcePolicyBudget(
         route: ["profile": normalizedProfile, "policy": rawPolicy], policy: policy, groups: policyGroups,
@@ -3053,7 +2979,6 @@ final class SubscriptionStore {
     let targetRevision = coordinatedRevision + 1
     var records: [SubscriptionRecord] = [], refs: [String] = []
     var outbounds: [String: Data] = [:]
-    var evidenceByServer: [PolicyServerRef: PolicyBindingEvidence] = [:]
     func restoreNodesV2(_ rawNodes: [[String: Any]], subscriptionID id: String) throws -> [SubscriptionNode] {
       try rawNodes.map { raw in
         let result = nextParsed.next()
@@ -3064,20 +2989,12 @@ final class SubscriptionStore {
         try storeSecret(node.outbound, ref: ref); refs.append(ref)
         let provider = try (raw["providerName"] as? String).map(storedName)
         guard let facts = try requestNodeFacts([(node.format, node.outbound)]).first else { throw SubscriptionError.invalidFeed }
-        let restored = SubscriptionNode(id: nodeID, name: provider ?? node.name, protocolName: node.protocolName,
+        return SubscriptionNode(id: nodeID, name: provider ?? node.name, protocolName: node.protocolName,
           transport: node.transport, security: node.security, outboundRef: ref, format: node.format,
           groups: node.groups, groupOverrides: raw["groupOverrides"] as? [String: String],
           ipPreference: raw["ipPreference"] as? String, favorite: raw["favorite"] as? Bool == true ? true : nil,
           manualName: provider == nil ? nil : node.name, probeKeys: probeKeys(outbound: node.outbound).sorted(),
           serverRouting: node.serverRouting, policyFacts: facts)
-        let serverRef = PolicyServerRef(subscriptionId: id, nodeId: nodeID)
-        evidenceByServer[serverRef] = PolicyBindingEvidence(
-          server: serverRef,
-          identityDigest: facts.identityDigest,
-          stableIdentityDigest: facts.stableIdentityDigest,
-          label: restored.displayName
-        )
-        return restored
       }
     }
     do {
@@ -3099,44 +3016,16 @@ final class SubscriptionStore {
           fallbackHosts: source["fallbackHosts"] as? [String], fetchOptions: source["fetchOptions"] as? [String: String],
           hiddenNodes: hidden.isEmpty ? nil : hidden))
       }
-      var initialBindings: [TrackedPolicyBinding] = []
-      for group in policyGroups {
-        for (idx, member) in group.members.enumerated() {
-          if let ev = evidenceByServer[member.server] {
-            initialBindings.append(TrackedPolicyBinding(
-              locator: .groupMember(groupId: group.id, memberId: member.id),
-              evidence: ev,
-              wasSelected: group.selectedMemberId == member.id,
-              memberIndex: idx
-            ))
-          }
-        }
-      }
-      for entry in routes {
-        guard let routeID = entry["id"] as? String, let rawPolicy = entry["policy"] else { continue }
-        let policy = try RoutingDomainDecoder.decodeJSONObject(RoutingPolicyDocument.self, from: rawPolicy)
-        for rule in policy.rules {
-          switch rule {
-          case .custom(let rid, _, _, .server(let ref)):
-            if let ev = evidenceByServer[ref] {
-              initialBindings.append(TrackedPolicyBinding(locator: .customRule(profileId: routeID, ruleId: rid), evidence: ev))
-            }
-          case .managed(let sid, .server(let ref)):
-            if let ev = evidenceByServer[ref] {
-              initialBindings.append(TrackedPolicyBinding(locator: .managedRule(profileId: routeID, sourceId: sid), evidence: ev))
-            }
-          default: break
-          }
-        }
-      }
-      let stagedRouting = try routing.stageBackupV2(
+      let restoredRouting = try routing.stageBackupV2(
         routes: routes,
         assignments: assignments,
         policyGroups: policyGroups,
-        bindings: initialBindings,
         manual: sources.filter { $0["manualRouting"] as? Bool == true }.compactMap { $0["id"] as? String },
         revision: targetRevision
       )
+      let stagedRouting = try self.stagedRouting(from: restoredRouting) {
+        try reconcilePolicies(in: SubscriptionCatalog(schemaVersion: 1, subscriptions: records), revision: targetRevision)
+      }
       let marker = RefreshTransaction(schemaVersion: 2, subscriptions: try JSONEncoder().encode(previous),
         routing: try routing.checkpoint(), subscriptionID: "", approvedChain: [], candidateSecretRefs: refs,
         catalogReplacement: true, baseRevision: coordinatedRevision, targetRevision: targetRevision,
@@ -4299,13 +4188,6 @@ final class SubscriptionStore {
     }
   }
 
-  /// A shown server and its facts; nil when it or its secret is gone.
-  private func shownNode(_ ref: PolicyServerRef) throws -> (node: SubscriptionNode, facts: PolicyNodeFacts)? {
-    guard let node = catalog.subscriptions.first(where: { $0.id == ref.subscriptionId })?.nodes.first(where: { $0.id == ref.nodeId }),
-          let facts = try policyFacts(of: [node])[0] else { return nil }
-    return (node, facts)
-  }
-
   /// Whether a rule may name each server: its eligibility, or "hidden" or "telegram".
   func policyEligibility() -> [PolicyServerRef: String] {
     let nodes = policyNodes(in: catalog)
@@ -4366,21 +4248,34 @@ final class SubscriptionStore {
     return rows
   }
 
-  private func reconcileRoutingCheckpoint(
-    nextCatalog: SubscriptionCatalog,
-    routingCheckpoint: Data,
-    mergeEvidence: [String: MergeNodeEvidenceRecord],
-    targetRevision: UInt64,
-    confirmations: [PolicyIdentityConfirmation] = []
-  ) throws -> Data {
-    let stageBefore = try routing.beginStaging()
-    defer { try? routing.endStaging(stageBefore) }
-    try routing.restore(routingCheckpoint)
-    let catalogNodes = try reconcileCatalogNodesPayload(for: nextCatalog, mergeEvidence: mergeEvidence)
+  /// The routing after `change`, as the checkpoint that would store it.
+  private func stagedRouting(from checkpoint: Data? = nil, _ change: () throws -> Void) throws -> Data {
+    let before = try routing.beginStaging()
+    defer { try? routing.endStaging(before) }
+    if let checkpoint { try routing.restore(checkpoint) }
+    try change()
+    return try routing.checkpoint()
+  }
+
+  /// Settles, in a staging of `routing`, what the rules and groups of the policies are bound to among the servers of
+  /// `nextCatalog`, after `edit`, one change of them (`PolicyEdit` in native/elarni-domain/src/policy_edit.rs).
+  @discardableResult
+  private func reconcilePolicies(
+    _ edit: [String: Any]? = nil,
+    in nextCatalog: SubscriptionCatalog? = nil,
+    mergeEvidence: [String: MergeNodeEvidenceRecord] = [:],
+    confirmations: [PolicyIdentityConfirmation] = [],
+    revision: UInt64
+  ) throws -> [String: Any] {
+    guard edit != nil || routing.hasV2PolicyState else {
+      routing.setCoordinatedRevision(revision)
+      return [:]
+    }
     var payload: [String: Any] = [
       "policyVersion": 1,
-      "revision": targetRevision,
-      "catalogNodes": catalogNodes,
+      // A confirmation answers what was asked at the present revision.
+      "revision": confirmations.isEmpty ? revision : coordinatedRevision,
+      "catalogNodes": try reconcileCatalogNodesPayload(for: nextCatalog ?? catalog, mergeEvidence: mergeEvidence),
       "profiles": try routing.policyProfileEntriesForReconcile(),
       "policyGroups": try RoutingDomainDecoder.encodeJSONArray(routing.policyGroupsSnapshot()),
       "bindings": try RoutingDomainDecoder.encodeJSONArray(routing.policyBindingsSnapshot()),
@@ -4388,20 +4283,53 @@ final class SubscriptionStore {
     if !confirmations.isEmpty {
       payload["confirmations"] = try RoutingDomainDecoder.encodeJSONArray(confirmations)
     }
+    if let edit { payload["edit"] = edit }
     let reply = try RoutingDomainDecoder.reconcilePolicy(payload)
-    let groups: [PolicyGroup] = try (reply["policyGroups"] as? [Any] ?? []).map {
-      try RoutingDomainDecoder.decodeJSONObject(PolicyGroup.self, from: $0)
-    }
-    let bindings: [TrackedPolicyBinding] = try (reply["bindings"] as? [Any] ?? []).map {
-      try RoutingDomainDecoder.decodeJSONObject(TrackedPolicyBinding.self, from: $0)
+    func list<T: Decodable>(_ key: String) throws -> [T] {
+      try (reply[key] as? [Any] ?? []).map { try RoutingDomainDecoder.decodeJSONObject(T.self, from: $0) }
     }
     var policies: [String: RoutingPolicyDocument?] = [:]
     for entry in reply["profiles"] as? [[String: Any]] ?? [] {
-      guard let pid = entry["id"] as? String, let rawPolicy = entry["policy"] else { continue }
-      policies[pid] = try RoutingDomainDecoder.decodeJSONObject(RoutingPolicyDocument.self, from: rawPolicy)
+      guard let id = entry["id"] as? String, let policy = entry["policy"] else { continue }
+      policies[id] = try RoutingDomainDecoder.decodeJSONObject(RoutingPolicyDocument.self, from: policy)
     }
-    try routing.applyPolicyState(groups: groups, profilePolicies: policies, bindings: bindings, revision: targetRevision, persist: false)
-    return try routing.checkpoint()
+    try routing.applyPolicyState(groups: list("policyGroups"), profilePolicies: policies, bindings: list("bindings"),
+                                 revision: revision, edited: edit != nil)
+    if let id = edit?["profileId"] as? String, let profile = reply["profile"] as? [String: Any] {
+      try routing.storePolicyProfile(profile, id: id)
+    }
+    return reply
+  }
+
+  /// Saves the policy of a profile in a staging of `routing`; nil takes it away.
+  private func savePolicy(_ policy: RoutingPolicyDocument?, profileID: String, revision: UInt64) throws {
+    guard let policy else {
+      try routing.applyPolicyState(groups: routing.policyGroupsSnapshot(), profilePolicies: [profileID: nil],
+                                   bindings: routing.policyBindingsSnapshot(), revision: revision, edited: true)
+      try reconcilePolicies(revision: revision)
+      return
+    }
+    try reconcilePolicies([
+      "kind": "savePolicy",
+      "profileId": profileID,
+      "profile": try JSONSerialization.jsonObject(with: Data(routing.profileWorkingJSON(id: profileID).utf8)),
+      "policy": try RoutingDomainDecoder.encodeJSONObject(policy),
+    ], revision: revision)
+  }
+
+  /// Takes removed servers, or a removed subscription's, out of the policies in a staging of `routing`. Without a
+  /// `resolution` for an approved impact the rules that name them wait for a repair.
+  private func removeFromPolicies(servers: [PolicyServerRef] = [], subscriptionID: String? = nil, resolution: [String: Any]?,
+                                  approvedImpact: Bool, in nextCatalog: SubscriptionCatalog, revision: UInt64) throws {
+    var edit: [String: Any] = [
+      "kind": "removeServers",
+      "servers": try RoutingDomainDecoder.encodeJSONArray(servers),
+      "subscriptionIds": [subscriptionID].compactMap { $0 },
+    ]
+    edit["resolution"] = resolution ?? (approvedImpact ? ["action": "repair"] : nil)
+    let touched = routing.profileIDs(servers: { servers.contains($0) || $0.subscriptionId == subscriptionID })
+    try reconcilePolicies(edit, in: nextCatalog, revision: revision)
+    if resolution?["target"] != nil { try enforcePolicyBudgets(profileIDs: touched) }
   }
 
   private func commitCoordinatedStores(
@@ -4527,197 +4455,56 @@ final class SubscriptionStore {
     }
   }
 
-  private func enforcePolicyBudget(profileID: String, policy: RoutingPolicyDocument, groups: [PolicyGroup]) throws {
-    try enforcePolicyBudget(
-      route: try routing.planRoute(profileID: profileID, policy: policy), policy: policy, groups: groups
-    ) { ref in
-      try catalog.subscriptions.first { $0.id == ref.subscriptionId }?
-        .nodes.first { $0.id == ref.nodeId }
-        .map { try readSecret(ref: $0.outboundRef).count }
-    }
-  }
-
-  /// Refuses a policy that Rust refuses or that is over this device's limits. An edit may leave groups that
-  /// wait for a repair as they are, unless the policy names them.
-  private func checkPolicy(
-    profileID: String,
-    policy: RoutingPolicyDocument,
-    groups: [PolicyGroup],
-    validationMode: String
-  ) throws {
-    let referencedIDs = policy.referencedGroupIDs
-    let checked = validationMode == "userEdit"
-      ? groups.filter { !Self.isRepairBlocked($0) || referencedIDs.contains($0.id) }
-      : groups
-    if checked.count < groups.count {
-      try validatePolicyDraft(profileID: profileID, policy: policy, groups: groups, validationMode: "trustedRepair")
-    }
-    try validatePolicyDraft(profileID: profileID, policy: policy, groups: checked, validationMode: validationMode)
-    try enforcePolicyBudget(profileID: profileID, policy: policy, groups: groups)
-  }
-
-  @discardableResult
-  func validatePolicyDraft(
-    profileID: String,
-    policy: RoutingPolicyDocument,
-    groups: [PolicyGroup]? = nil,
-    validationMode: String = "userEdit"
-  ) throws -> [String: Any] {
-    let effectiveGroups = groups ?? routing.policyGroupsSnapshot()
-    let explainCatalog = try explainCatalogPayload(groups: effectiveGroups)
-    return try RoutingDomainDecoder.validateAndResolvePolicy(
-      profileJSON: try routing.profileWorkingJSON(id: profileID),
-      policy: policy,
-      catalog: explainCatalog,
-      managedLists: try routing.managedListStates(profileID: profileID),
-      validationMode: validationMode
-    )
-  }
-
-  private func bindingEvidence(for ref: PolicyServerRef) throws -> PolicyBindingEvidence {
-    guard let (node, facts) = try shownNode(ref) else {
-      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_reference_missing"))
-    }
-    return PolicyBindingEvidence(
-      server: ref,
-      identityDigest: facts.identityDigest,
-      stableIdentityDigest: facts.stableIdentityDigest,
-      label: node.displayName
-    )
-  }
-
-  /// Rebuilds bindings for `profileID` while preserving untouched `.unavailable` bindings
-  /// (including pending `.identityChanged` candidate & original evidence).
-  private func rebuiltProfileBindings(
-    from existing: [TrackedPolicyBinding],
-    profileID: String,
-    policy: RoutingPolicyDocument?
-  ) throws -> [TrackedPolicyBinding] {
-    var existingForProfile: [PolicyBindingLocator: TrackedPolicyBinding] = [:]
-    var bindings: [TrackedPolicyBinding] = []
-    for binding in existing {
-      switch binding.locator {
-      case .customRule(let pid, _) where pid == profileID,
-           .managedRule(let pid, _) where pid == profileID:
-        existingForProfile[binding.locator] = binding
-      default:
-        bindings.append(binding)
+  /// `enforcePolicyBudget` for profiles as they are stored or staged.
+  private func enforcePolicyBudgets(profileIDs: [String]) throws {
+    let groups = routing.policyGroupsSnapshot()
+    for id in profileIDs {
+      guard let policy = routing.profilePolicy(id: id) else { continue }
+      try enforcePolicyBudget(route: try routing.planRoute(profileID: id), policy: policy, groups: groups) { ref in
+        try catalog.subscriptions.first { $0.id == ref.subscriptionId }?
+          .nodes.first { $0.id == ref.nodeId }
+          .map { try readSecret(ref: $0.outboundRef).count }
       }
     }
-    if let policy {
-      for rule in policy.rules {
-        switch rule {
-        case .custom(let rid, _, _, .server(let ref)):
-          bindings.append(TrackedPolicyBinding(
-            locator: .customRule(profileId: profileID, ruleId: rid),
-            evidence: try bindingEvidence(for: ref)
-          ))
-        case .managed(let sid, .server(let ref)):
-          bindings.append(TrackedPolicyBinding(
-            locator: .managedRule(profileId: profileID, sourceId: sid),
-            evidence: try bindingEvidence(for: ref)
-          ))
-        case .custom(let rid, _, _, .unavailable):
-          let loc = PolicyBindingLocator.customRule(profileId: profileID, ruleId: rid)
-          if let preserved = existingForProfile[loc] { bindings.append(preserved) }
-        case .managed(let sid, .unavailable):
-          let loc = PolicyBindingLocator.managedRule(profileId: profileID, sourceId: sid)
-          if let preserved = existingForProfile[loc] { bindings.append(preserved) }
-        default:
-          break
-        }
-      }
-    }
-    return bindings
   }
 
-  /// Validates and applies pre-delete group and profile rewrites inside an active `routing` staging block.
-  private static func isRepairBlocked(_ group: PolicyGroup) -> Bool {
-    group.blockedReason != nil || group.members.isEmpty
-  }
-
-  private func validateFullGroupCatalog(
-    _ groups: [PolicyGroup],
-    syntheticProfile: String,
-    syntheticPolicy: RoutingPolicyDocument
-  ) throws {
-    // Enforce full-catalog Rust caps (128 groups, 1,024 total memberships, unique IDs, member eligibility)
-    // before excluding unrelated repair-blocked groups for `userEdit` validation.
-    _ = try RoutingDomainDecoder.validateAndResolvePolicy(
-      profileJSON: syntheticProfile,
-      policy: syntheticPolicy,
-      catalog: try explainCatalogPayload(groups: groups),
-      validationMode: "trustedRepair"
-    )
-  }
-
-  private func applyPreDeleteRewritesInStaging(
-    _ rewrites: PolicyPreDeleteRewrites,
-    targetRevision: UInt64
-  ) throws {
-    if !rewrites.groups.isEmpty && !trustedPolicyGroupsEnabled {
-      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "policyGroupsDisabled"))
-    }
-    var groups = routing.policyGroupsSnapshot()
-    let syntheticProfile = "{\"Name\":\"Validation\",\"GlobalProxy\":\"true\",\"RouteOrder\":\"block-proxy-direct\"}"
-    let syntheticPolicy = RoutingPolicyDocument(rules: [
-      .builtin(action: "block"), .builtin(action: "proxy"), .builtin(action: "direct"),
-    ])
-    for updatedGroup in rewrites.groups {
-      guard let idx = groups.firstIndex(where: { $0.id == updatedGroup.id }) else {
-        throw RoutingStoreError.notFound
-      }
-      groups[idx] = updatedGroup
-      try validateFullGroupCatalog(groups, syntheticProfile: syntheticProfile, syntheticPolicy: syntheticPolicy)
-      let groupValidationGroups = groups.filter { $0.id == updatedGroup.id || !Self.isRepairBlocked($0) }
-      _ = try RoutingDomainDecoder.validateAndResolvePolicy(
-        profileJSON: syntheticProfile,
-        policy: syntheticPolicy,
-        catalog: try explainCatalogPayload(groups: groupValidationGroups),
-        validationMode: "userEdit"
+  /// What Rust says of a profile's policy, or of `draft` in its place: one that cannot be saved throws.
+  func policyReport(profileID: String, draft: RoutingPolicyDocument?) throws -> [String: Any] {
+    var report: [String: Any] = [:]
+    _ = try stagedRouting {
+      if let draft { try savePolicy(draft, profileID: profileID, revision: coordinatedRevision) }
+      guard let policy = routing.profilePolicy(id: profileID) else { throw RoutingStoreError.notFound }
+      report = try RoutingDomainDecoder.validateAndResolvePolicy(
+        profileJSON: try routing.profileWorkingJSON(id: profileID),
+        policy: policy,
+        catalog: try explainCatalogPayload(groups: routing.policyGroupsSnapshot()),
+        managedLists: try routing.managedListStates(profileID: profileID)
       )
     }
-    var bindings = routing.policyBindingsSnapshot()
-    for updatedGroup in rewrites.groups {
-      bindings.removeAll {
-        if case .groupMember(let gid, _) = $0.locator { return gid == updatedGroup.id }
-        return false
-      }
-      for (idx, member) in updatedGroup.members.enumerated() {
-        let ev = try bindingEvidence(for: member.server)
-        bindings.append(TrackedPolicyBinding(
-          locator: .groupMember(groupId: updatedGroup.id, memberId: member.id),
-          evidence: ev,
-          wasSelected: updatedGroup.selectedMemberId == member.id,
-          memberIndex: idx
-        ))
-      }
+    return report
+  }
+
+  /// A policy edit needs an idle store, the revision its editor read and a release stage that has what it uses.
+  private func checkPolicyEdit(expectedRevision: UInt64?, policy: RoutingPolicyDocument? = nil, group: Bool = false) throws {
+    guard transaction == nil, !publicationRecoveryRequired, !runtimeReconciliationRequired else {
+      throw SubscriptionError.invalidState
     }
-    var policiesMap: [String: RoutingPolicyDocument?] = [:]
-    for (pid, updatedPolicy) in rewrites.profilePolicies {
-      try checkPolicy(profileID: pid, policy: updatedPolicy, groups: groups, validationMode: "trustedRepair")
-      bindings = try rebuiltProfileBindings(from: bindings, profileID: pid, policy: updatedPolicy)
-      policiesMap[pid] = updatedPolicy
+    if let expectedRevision, expectedRevision != coordinatedRevision {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
     }
-    // Also check budget for any un-rewritten profile referencing a rewritten group.
-    let rewrittenGroupIDs = Set(rewrites.groups.map(\.id))
-    if !rewrittenGroupIDs.isEmpty {
-      for profileRecord in routing.snapshot()["profiles"] as? [[String: Any]] ?? [] {
-        guard let pid = profileRecord["id"] as? String,
-              rewrites.profilePolicies[pid] == nil,
-              let existingPolicy = routing.profilePolicy(id: pid),
-              !existingPolicy.referencedGroupIDs.isDisjoint(with: rewrittenGroupIDs) else { continue }
-        try checkPolicy(profileID: pid, policy: existingPolicy, groups: groups, validationMode: "trustedRepair")
-      }
+    if group || policy?.referencedGroupIDs.isEmpty == false, !trustedPolicyGroupsEnabled {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "policyGroupsDisabled"))
     }
-    try routing.applyPolicyState(
-      groups: groups,
-      profilePolicies: policiesMap,
-      bindings: bindings,
-      revision: targetRevision,
-      markEditedProfileIDs: Set(rewrites.profilePolicies.keys),
-      persist: false
-    )
+    if policy != nil, !trustedFixedTargetsEnabled {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "fixedTargetsDisabled"))
+    }
+  }
+
+  /// Saves a profile's JSON in a staging of `routing`; its policy follows the lists it has now.
+  func updateRoutingProfile(id: String, content: String, discardRemovedPolicyRules: Bool = false) throws {
+    _ = try routing.update(id: id, content: content, discardRemovedPolicyRules: discardRemovedPolicyRules)
+    guard let policy = routing.profilePolicy(id: id) else { return }
+    try savePolicy(policy, profileID: id, revision: coordinatedRevision + 1)
   }
 
   /// Stages a single atomic routing + policy save (create, legacy update, policy-only update, combined update,
@@ -4729,392 +4516,77 @@ final class SubscriptionStore {
     applyPolicyUpdate: Bool,
     jsonChanged: Bool,
     expectedRevision: UInt64,
-    discardRemovedPolicyRules: Bool = false,
-    validationMode: String = "userEdit"
+    discardRemovedPolicyRules: Bool = false
   ) throws -> (profileID: String, stagedRouting: Data, changed: Bool) {
-    guard transaction == nil, !publicationRecoveryRequired, !runtimeReconciliationRequired else {
-      throw SubscriptionError.invalidState
-    }
-    guard expectedRevision == coordinatedRevision else {
-      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
-    }
-    if applyPolicyUpdate, let policy {
-      if !policy.referencedGroupIDs.isEmpty && !trustedPolicyGroupsEnabled {
-        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "policyGroupsDisabled"))
-      }
-      if !trustedFixedTargetsEnabled {
-        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "fixedTargetsDisabled"))
-      }
-    }
-    let catalogGroups = routing.policyGroupsSnapshot()
+    try checkPolicyEdit(expectedRevision: expectedRevision, policy: applyPolicyUpdate ? policy : nil)
     let existingPolicy = profileID.flatMap { routing.profilePolicy(id: $0) }
     let policyChanged = applyPolicyUpdate && (profileID == nil ? policy != nil : policy != existingPolicy)
     if let profileID, !jsonChanged && !policyChanged {
       return (profileID, try routing.checkpoint(), false)
     }
 
-    let targetRevision = coordinatedRevision + 1
-    let stageBefore = try routing.beginStaging()
-    do {
-      let targetID: String
-      if let profileID {
-        targetID = profileID
-        if jsonChanged {
-          let allowDiscard = discardRemovedPolicyRules || policyChanged
-          _ = try routing.update(id: targetID, content: content, discardRemovedPolicyRules: allowDiscard)
-        }
-      } else {
-        targetID = try routing.create(content)
+    var savedID = profileID ?? ""
+    let staged = try stagedRouting {
+      if profileID == nil {
+        savedID = try routing.create(content)
+      } else if jsonChanged {
+        _ = try routing.update(id: savedID, content: content, discardRemovedPolicyRules: discardRemovedPolicyRules || policyChanged)
       }
-
-      if policyChanged {
-        if let policy {
-          try checkPolicy(profileID: targetID, policy: policy, groups: catalogGroups, validationMode: validationMode)
-        }
-        let bindings = try rebuiltProfileBindings(
-          from: routing.policyBindingsSnapshot(),
-          profileID: targetID,
-          policy: policy
-        )
-        try routing.applyPolicyState(
-          groups: catalogGroups,
-          profilePolicies: [targetID: policy],
-          bindings: bindings,
-          revision: targetRevision,
-          markEditedProfileIDs: [targetID],
-          persist: false
-        )
-      } else if jsonChanged, let reconciledPolicy = routing.profilePolicy(id: targetID) {
-        // Raw JSON edit on a profile with a local policy (assigned OR unassigned):
-        // validate the reconciled policy via Rust and enforce measured policy budgets before committing.
-        let existingHadRepairState = (existingPolicy?.rules.contains(where: { rule in
-          switch rule {
-          case .custom(_, _, _, .unavailable), .managed(_, .unavailable): return true
-          case .custom(_, _, _, .group(let gid)), .managed(_, .group(let gid)):
-            return catalogGroups.first(where: { $0.id == gid }).map(Self.isRepairBlocked) == true
-          default: return false
-          }
-        }) == true)
-        let rawMode = existingHadRepairState ? "trustedRepair" : "userEdit"
-        try checkPolicy(profileID: targetID, policy: reconciledPolicy, groups: catalogGroups, validationMode: rawMode)
-      }
-
+      let saved = policyChanged ? policy : routing.profilePolicy(id: savedID)
+      if policyChanged || saved != nil { try savePolicy(saved, profileID: savedID, revision: coordinatedRevision + 1) }
+      try enforcePolicyBudgets(profileIDs: [savedID])
       try validateNodes()
-      let stagedRouting = try routing.checkpoint()
-      try routing.endStaging(stageBefore)
-      return (targetID, stagedRouting, true)
-    } catch {
-      try? routing.endStaging(stageBefore)
-      throw error
     }
+    return (savedID, staged, true)
   }
 
-  /// Stages an atomic policy group deletion together with all referencing profile rewrites without mutating live storage.
-  func stageDeletePolicyGroup(
-    id: String,
-    expectedRevision: UInt64,
-    rewrittenProfiles: [String: RoutingPolicyDocument]
-  ) throws -> Data {
-    guard trustedPolicyGroupsEnabled else {
-      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "policyGroupsDisabled"))
-    }
-    guard transaction == nil, !publicationRecoveryRequired, !runtimeReconciliationRequired else {
-      throw SubscriptionError.invalidState
-    }
-    guard expectedRevision == coordinatedRevision else {
-      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
-    }
-    let existing = routing.policyGroupsSnapshot()
-    guard existing.contains(where: { $0.id == id }) else { throw RoutingStoreError.notFound }
-    let remainingGroups = existing.filter { $0.id != id }
-    // Ensure no profile still references `id` after applying `rewrittenProfiles`.
-    for profileRecord in routing.snapshot()["profiles"] as? [[String: Any]] ?? [] {
-      guard let pid = profileRecord["id"] as? String else { continue }
-      let effectivePolicy = rewrittenProfiles[pid] ?? routing.profilePolicy(id: pid)
-      if effectivePolicy?.referencedGroupIDs.contains(id) == true {
-        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_group_in_use", reason: "groupReferencedByProfile"))
-      }
-    }
-    var bindings = routing.policyBindingsSnapshot().filter {
-      if case .groupMember(let gid, _) = $0.locator { return gid != id }
-      return true
-    }
-    var policiesMap: [String: RoutingPolicyDocument?] = [:]
-    for (pid, updatedPolicy) in rewrittenProfiles {
-      try checkPolicy(profileID: pid, policy: updatedPolicy, groups: remainingGroups, validationMode: "trustedRepair")
-      bindings = try rebuiltProfileBindings(from: bindings, profileID: pid, policy: updatedPolicy)
-      policiesMap[pid] = updatedPolicy
-    }
-    let targetRevision = coordinatedRevision + 1
-    let stageBefore = try routing.beginStaging()
-    do {
-      try routing.applyPolicyState(
-        groups: remainingGroups,
-        profilePolicies: policiesMap,
-        bindings: bindings,
-        revision: targetRevision,
-        markEditedProfileIDs: Set(rewrittenProfiles.keys),
-        persist: false
-      )
-      try validateNodes()
-      let stagedRouting = try routing.checkpoint()
-      try routing.endStaging(stageBefore)
-      return stagedRouting
-    } catch {
-      try? routing.endStaging(stageBefore)
-      throw error
-    }
-  }
-
-  private func stageAndCommitPolicyState(
-    groups: [PolicyGroup],
-    profilePolicies: [String: RoutingPolicyDocument?] = [:],
-    bindings: [TrackedPolicyBinding],
-    markEditedProfileIDs: Set<String> = []
-  ) throws {
-    let targetRevision = coordinatedRevision + 1
-    let stageBefore = try routing.beginStaging()
-    let stagedRouting: Data
-    do {
-      try routing.applyPolicyState(
-        groups: groups,
-        profilePolicies: profilePolicies,
-        bindings: bindings,
-        revision: targetRevision,
-        markEditedProfileIDs: markEditedProfileIDs,
-        persist: false
-      )
-      stagedRouting = try routing.checkpoint()
-      try routing.endStaging(stageBefore)
-    } catch {
-      try? routing.endStaging(stageBefore)
-      throw error
-    }
-    try commitCoordinatedStores(nextCatalog: catalog, nextRouting: stagedRouting, targetRevision: targetRevision)
+  private func commitRouting(_ staged: Data) throws {
+    try commitCoordinatedStores(nextCatalog: catalog, nextRouting: staged, targetRevision: coordinatedRevision + 1)
   }
 
   func savePolicyGroup(
     _ group: PolicyGroup,
-    expectedRevision: UInt64,
-    createOnly: Bool = false,
-    updateOnly: Bool = false
+    expectedRevision: UInt64
   ) throws -> [String: Any] {
-    guard trustedPolicyGroupsEnabled else {
-      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "policyGroupsDisabled"))
-    }
-    guard transaction == nil, !publicationRecoveryRequired, !runtimeReconciliationRequired else {
-      throw SubscriptionError.invalidState
-    }
-    guard expectedRevision == coordinatedRevision else {
-      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
-    }
-    var groups = routing.policyGroupsSnapshot()
-    let existingIdx = groups.firstIndex(where: { $0.id == group.id })
-    if createOnly && existingIdx != nil {
-      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid", reason: "groupIdAlreadyExists"))
-    }
-    if updateOnly && existingIdx == nil {
-      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_reference_missing", reason: "groupNotFound"))
-    }
-    if let idx = existingIdx { groups[idx] = group }
-    else { groups.append(group) }
-    // Validate full catalog limits (128 groups, 1,024 total memberships, unique IDs, member eligibility)
-    // via Rust `trustedRepair`, then validate the edited group in `userEdit` isolating unrelated
-    // repair-blocked groups (empty OR non-empty manual groups with `blockedReason != nil`).
-    let syntheticProfile = "{\"Name\":\"Validation\",\"GlobalProxy\":\"true\",\"RouteOrder\":\"block-proxy-direct\"}"
-    let syntheticPolicy = RoutingPolicyDocument(rules: [
-      .builtin(action: "block"), .builtin(action: "proxy"), .builtin(action: "direct"),
-    ])
-    try validateFullGroupCatalog(groups, syntheticProfile: syntheticProfile, syntheticPolicy: syntheticPolicy)
-    let groupValidationGroups = groups.filter { $0.id == group.id || !Self.isRepairBlocked($0) }
-    _ = try RoutingDomainDecoder.validateAndResolvePolicy(
-      profileJSON: syntheticProfile,
-      policy: syntheticPolicy,
-      catalog: try explainCatalogPayload(groups: groupValidationGroups),
-      validationMode: "userEdit"
-    )
-    // Also enforce device budget for every existing profile whose policy references this group,
-    // using `trustedRepair` so another empty group or untouched unavailable rule in the same profile
-    // cannot deadlock repairing this group while budgets remain strictly enforced (Plan §3.1/§3.2).
-    for profileRecord in routing.snapshot()["profiles"] as? [[String: Any]] ?? [] {
-      guard let pid = profileRecord["id"] as? String,
-            let existingPolicy = routing.profilePolicy(id: pid),
-            existingPolicy.referencedGroupIDs.contains(group.id) else { continue }
-      try checkPolicy(profileID: pid, policy: existingPolicy, groups: groups, validationMode: "trustedRepair")
-    }
-    var bindings = routing.policyBindingsSnapshot().filter {
-      if case .groupMember(let gid, _) = $0.locator { return gid != group.id }
-      return true
-    }
-    for (idx, member) in group.members.enumerated() {
-      let ev = try bindingEvidence(for: member.server)
-      bindings.append(TrackedPolicyBinding(
-        locator: .groupMember(groupId: group.id, memberId: member.id),
-        evidence: ev,
-        wasSelected: group.selectedMemberId == member.id,
-        memberIndex: idx
-      ))
-    }
-    try stageAndCommitPolicyState(groups: groups, bindings: bindings)
+    try checkPolicyEdit(expectedRevision: expectedRevision, group: true)
+    let edit: [String: Any] = ["kind": "saveGroup", "group": try RoutingDomainDecoder.encodeJSONObject(group)]
+    try commitRouting(try stagedRouting {
+      try reconcilePolicies(edit, revision: coordinatedRevision + 1)
+      try enforcePolicyBudgets(profileIDs: routing.profileIDs(namingGroups: [group.id]))
+    })
     return routing.snapshot()
   }
 
-  func deletePolicyGroup(
-    id: String,
-    expectedRevision: UInt64,
-    policyResolution: [String: Any]? = nil
-  ) throws -> [String: Any] {
-    guard trustedPolicyGroupsEnabled else {
-      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "policyGroupsDisabled"))
+  /// The routing without a group, whose rules get what `resolution` says.
+  func stagePolicyGroupDeletion(id: String, expectedRevision: UInt64, resolution: [String: Any]?) throws -> Data {
+    try checkPolicyEdit(expectedRevision: expectedRevision, group: true)
+    var edit: [String: Any] = ["kind": "deleteGroup", "groupId": id]
+    edit["resolution"] = resolution
+    let touched = routing.profileIDs(namingGroups: [id])
+    return try stagedRouting {
+      try reconcilePolicies(edit, revision: coordinatedRevision + 1)
+      if resolution?["target"] != nil { try enforcePolicyBudgets(profileIDs: touched) }
     }
-    guard transaction == nil, !publicationRecoveryRequired, !runtimeReconciliationRequired else {
-      throw SubscriptionError.invalidState
-    }
-    guard expectedRevision == coordinatedRevision else {
-      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
-    }
-    let existing = routing.policyGroupsSnapshot()
-    guard existing.contains(where: { $0.id == id }) else {
-      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_reference_missing"))
-    }
-    let impact = try policyImpact(mutations: [.deleteGroup(id)])
-    let affectedProfiles = impact["affectedProfiles"] as? [[String: Any]] ?? []
-    let remainingGroups = existing.filter { $0.id != id }
-    var bindings = routing.policyBindingsSnapshot().filter {
-      if case .groupMember(let gid, _) = $0.locator { return gid != id }
-      return true
-    }
-    var updatedPolicies: [String: RoutingPolicyDocument?] = [:]
-    var editedProfileIDs: Set<String> = []
-    if !affectedProfiles.isEmpty {
-      guard let resolution = policyResolution else {
-        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_group_in_use", reason: "groupReferencedByProfile"))
-      }
-      guard let action = resolution["action"] as? String,
-            ["block", "repair", "replaceWith"].contains(action) else {
-        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
-      }
-      let replacementTarget: PolicyTarget
-      switch action {
-      case "block":
-        replacementTarget = .block
-      case "repair":
-        replacementTarget = .unavailable(.missing)
-      default:
-        guard let rawTarget = resolution["target"] as? [String: Any] else {
-          throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
-        }
-        let decodedTarget: PolicyTarget
-        do {
-          decodedTarget = try RoutingDomainDecoder.decodeJSONObject(PolicyTarget.self, from: rawTarget)
-        } catch {
-          throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
-        }
-        switch decodedTarget {
-        case .server(let ref):
-          guard try shownNode(ref)?.facts.eligibility == "eligible" else {
-            throw RoutingStoreError.policy(PolicyDomainError(code: "policy_member_unavailable"))
-          }
-          replacementTarget = .server(ref)
-        case .group(let targetGroupID):
-          guard targetGroupID != id,
-                remainingGroups.contains(where: { $0.id == targetGroupID }) else {
-            throw RoutingStoreError.policy(PolicyDomainError(code: "policy_reference_missing"))
-          }
-          replacementTarget = .group(targetGroupID)
-        default:
-          throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
-        }
-      }
-      let affectedIDs = Set(affectedProfiles.compactMap { $0["profileId"] as? String })
-      for pid in affectedIDs.sorted() {
-        guard let currentPolicy = routing.profilePolicy(id: pid) else { continue }
-        var newRules: [PolicyRule] = []
-        var changedRuleLocators: Set<PolicyBindingLocator> = []
-        var addedBindings: [TrackedPolicyBinding] = []
-        for rule in currentPolicy.rules {
-          switch rule {
-          case .custom(let rid, let domains, let ips, .group(let gid)) where gid == id:
-            newRules.append(.custom(id: rid, domains: domains, ips: ips, target: replacementTarget))
-            let loc = PolicyBindingLocator.customRule(profileId: pid, ruleId: rid)
-            changedRuleLocators.insert(loc)
-            if case .server(let ref) = replacementTarget {
-              addedBindings.append(TrackedPolicyBinding(locator: loc, evidence: try bindingEvidence(for: ref)))
-            }
-          case .managed(let sid, .group(let gid)) where gid == id:
-            newRules.append(.managed(sourceId: sid, target: replacementTarget))
-            let loc = PolicyBindingLocator.managedRule(profileId: pid, sourceId: sid)
-            changedRuleLocators.insert(loc)
-            if case .server(let ref) = replacementTarget {
-              addedBindings.append(TrackedPolicyBinding(locator: loc, evidence: try bindingEvidence(for: ref)))
-            }
-          default:
-            newRules.append(rule)
-          }
-        }
-        let nextPolicy = RoutingPolicyDocument(version: currentPolicy.version, rules: newRules)
-        let validationMode = action == "repair" ? "trustedRepair" : "userEdit"
-        try validatePolicyDraft(
-          profileID: pid,
-          policy: nextPolicy,
-          groups: remainingGroups,
-          validationMode: validationMode
-        )
-        if action == "replaceWith" {
-          try enforcePolicyBudget(profileID: pid, policy: nextPolicy, groups: remainingGroups)
-        }
-        bindings.removeAll { changedRuleLocators.contains($0.locator) }
-        bindings.append(contentsOf: addedBindings)
-        updatedPolicies[pid] = nextPolicy
-        editedProfileIDs.insert(pid)
-      }
-    }
-    try stageAndCommitPolicyState(
-      groups: remainingGroups,
-      profilePolicies: updatedPolicies,
-      bindings: bindings,
-      markEditedProfileIDs: editedProfileIDs
-    )
+  }
+
+  func deletePolicyGroup(id: String, expectedRevision: UInt64, policyResolution: [String: Any]? = nil) throws -> [String: Any] {
+    try commitRouting(try stagePolicyGroupDeletion(id: id, expectedRevision: expectedRevision, resolution: policyResolution))
     return routing.snapshot()
   }
 
-  /// Updates a `select` policy group's persisted `selectedMemberId` and binding `wasSelected` markers.
-  /// Enforces optimistic `expectedRevision` when supplied and never accepts non-select groups or unknown members.
+  /// The user's choice in a `select` group.
   func selectPolicyMember(
     groupID: String,
     memberID: String,
     expectedRevision: UInt64?
   ) throws -> (revision: UInt64, group: PolicyGroup, groups: [PolicyGroup]) {
-    guard trustedPolicyGroupsEnabled else {
-      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "policyGroupsDisabled"))
-    }
-    guard transaction == nil, !publicationRecoveryRequired, !runtimeReconciliationRequired else {
-      throw SubscriptionError.invalidState
-    }
-    if let expectedRevision, expectedRevision != coordinatedRevision {
-      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
-    }
-    var groups = routing.policyGroupsSnapshot()
-    guard let idx = groups.firstIndex(where: { $0.id == groupID }) else {
-      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid", reason: "groupNotFound"))
-    }
-    guard groups[idx].strategy == .select else {
-      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_strategy_unsupported", reason: "notSelectGroup"))
-    }
-    guard groups[idx].members.contains(where: { $0.id == memberID }) else {
-      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_member_unavailable", reason: "memberNotFound"))
-    }
-    groups[idx].selectedMemberId = memberID
-    groups[idx].blockedReason = nil
-    let updatedGroup = groups[idx]
-    var bindings = routing.policyBindingsSnapshot()
-    for bIdx in bindings.indices {
-      if case .groupMember(let gid, let mid) = bindings[bIdx].locator, gid == groupID {
-        bindings[bIdx].wasSelected = (mid == memberID)
-      }
-    }
-    try stageAndCommitPolicyState(groups: groups, bindings: bindings)
-    return (coordinatedRevision, updatedGroup, groups)
+    try checkPolicyEdit(expectedRevision: expectedRevision, group: true)
+    try commitRouting(try stagedRouting {
+      try reconcilePolicies(["kind": "selectMember", "groupId": groupID, "memberId": memberID], revision: coordinatedRevision + 1)
+    })
+    let groups = routing.policyGroupsSnapshot()
+    guard let group = groups.first(where: { $0.id == groupID }) else { throw RoutingStoreError.notFound }
+    return (coordinatedRevision, group, groups)
   }
 
   func nodeDisplayName(subscriptionID: String, nodeID: String) -> String? {
@@ -5128,36 +4600,13 @@ final class SubscriptionStore {
   func updateRoutingPolicy(
     profileID: String,
     policy: RoutingPolicyDocument?,
-    expectedRevision: UInt64,
-    validationMode: String = "userEdit"
+    expectedRevision: UInt64
   ) throws -> [String: Any] {
-    guard transaction == nil, !publicationRecoveryRequired, !runtimeReconciliationRequired else {
-      throw SubscriptionError.invalidState
-    }
-    guard expectedRevision == coordinatedRevision else {
-      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
-    }
-    if let policy {
-      if !policy.referencedGroupIDs.isEmpty && !trustedPolicyGroupsEnabled {
-        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "policyGroupsDisabled"))
-      }
-      if !trustedFixedTargetsEnabled {
-        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "fixedTargetsDisabled"))
-      }
-      let catalogGroups = routing.policyGroupsSnapshot()
-      try checkPolicy(profileID: profileID, policy: policy, groups: catalogGroups, validationMode: validationMode)
-    }
-    let bindings = try rebuiltProfileBindings(
-      from: routing.policyBindingsSnapshot(),
-      profileID: profileID,
-      policy: policy
-    )
-    try stageAndCommitPolicyState(
-      groups: routing.policyGroupsSnapshot(),
-      profilePolicies: [profileID: policy],
-      bindings: bindings,
-      markEditedProfileIDs: [profileID]
-    )
+    try checkPolicyEdit(expectedRevision: expectedRevision, policy: policy)
+    try commitRouting(try stagedRouting {
+      try savePolicy(policy, profileID: profileID, revision: coordinatedRevision + 1)
+      try enforcePolicyBudgets(profileIDs: [profileID])
+    })
     return routing.snapshot()
   }
 
@@ -5184,29 +4633,10 @@ final class SubscriptionStore {
         throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid", reason: "duplicateConfirmationLocator"))
       }
     }
-    let catalogNodes = try reconcileCatalogNodesPayload(for: catalog, mergeEvidence: [:])
-    let payload: [String: Any] = [
-      "policyVersion": 1,
-      "revision": coordinatedRevision,
-      "catalogNodes": catalogNodes,
-      "profiles": try routing.policyProfileEntriesForReconcile(),
-      "policyGroups": try RoutingDomainDecoder.encodeJSONArray(routing.policyGroupsSnapshot()),
-      "bindings": try RoutingDomainDecoder.encodeJSONArray(routing.policyBindingsSnapshot()),
-      "confirmations": try confirmations.map { try RoutingDomainDecoder.encodeJSONObject($0) },
-    ]
-    let reply = try RoutingDomainDecoder.reconcilePolicy(payload)
-    let groups: [PolicyGroup] = try (reply["policyGroups"] as? [Any] ?? []).map {
-      try RoutingDomainDecoder.decodeJSONObject(PolicyGroup.self, from: $0)
-    }
-    let bindings: [TrackedPolicyBinding] = try (reply["bindings"] as? [Any] ?? []).map {
-      try RoutingDomainDecoder.decodeJSONObject(TrackedPolicyBinding.self, from: $0)
-    }
-    var policies: [String: RoutingPolicyDocument?] = [:]
-    for entry in reply["profiles"] as? [[String: Any]] ?? [] {
-      guard let pid = entry["id"] as? String, let rawPolicy = entry["policy"] else { continue }
-      policies[pid] = try RoutingDomainDecoder.decodeJSONObject(RoutingPolicyDocument.self, from: rawPolicy)
-    }
-    try stageAndCommitPolicyState(groups: groups, profilePolicies: policies, bindings: bindings)
+    var reply: [String: Any] = [:]
+    try commitRouting(try stagedRouting {
+      reply = try reconcilePolicies(confirmations: confirmations, revision: coordinatedRevision + 1)
+    })
     return [
       "revision": coordinatedRevision,
       "outcomes": reply["outcomes"] ?? [],

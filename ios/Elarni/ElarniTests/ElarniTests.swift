@@ -11988,7 +11988,7 @@ final class ElarniTests: XCTestCase {
   ///   never deadlock repairing another blocked group or editing unrelated profiles, while referencing a blocked group is refused.
   /// - Coordinated routing publication advances `coordinatedRevision` before `synchronize()` so the installed `TunnelPlan`
   ///   and `policyRevisionHistory` carry the new committed revision and slot mapping, and rejected switches roll back history.
-  /// - Filtering repair-blocked groups for `userEdit` still enforces the full 128-group catalog limit (`catalog.groups`) via Rust.
+  /// - Filtering repair-blocked groups for `userEdit` still enforces the full 128-group catalog limit (`policyGroups`) via Rust.
   @MainActor
   func testPR35ARound2NonEmptyBlockedGroupsInstalledPlanRevisionAndCatalogCap() async throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-35a-r2-\(UUID().uuidString)")
@@ -12104,7 +12104,7 @@ final class ElarniTests: XCTestCase {
       )
       XCTFail("userEdit must reject directly referencing a non-empty blocked manual group")
     } catch RoutingStoreError.policy(let err) {
-      XCTAssertEqual(err.code, "policy_invalid")
+      XCTAssertEqual(err.code, "policy_group_empty")
     }
 
     // --- 2. Connected coordinated publication installs the NEW revision & slot mapping in TunnelPlan & history ---
@@ -12325,7 +12325,7 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(capStore.routing.policyGroupsSnapshot().count, 128)
     XCTAssertTrue(capStore.routing.policyGroupsSnapshot().first(where: { $0.id == "g-cap-128" })?.members.isEmpty == true)
 
-    // Adding a 129th healthy group must fail closed with policy_budget_exceeded (catalog.groups, 129 > 128).
+    // Adding a 129th healthy group must fail closed with policy_budget_exceeded (policyGroups, 129 > 128).
     let revAt128 = capStore.coordinatedRevision
     let gOverflow = PolicyGroup(
       id: "g-cap-129",
@@ -12340,7 +12340,7 @@ final class ElarniTests: XCTestCase {
       XCTFail("129th group must be rejected even when one existing group is empty/blocked")
     } catch RoutingStoreError.policy(let err) {
       XCTAssertEqual(err.code, "policy_budget_exceeded")
-      XCTAssertEqual(err.dimension, "catalog.groups")
+      XCTAssertEqual(err.dimension, "policyGroups")
       XCTAssertEqual(err.actual, 129)
       XCTAssertEqual(err.allowed, 128)
     }

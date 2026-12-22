@@ -653,22 +653,20 @@ final class RoutingStore {
   /// A subscription's rules as `policyPlan` takes them: its enabled profile, the lists downloaded for it and its policy.
   func planRoute(subscriptionID: String) throws -> [String: Any] {
     guard let record = enabledProfile(subscriptionID) else { return [:] }
-    return try Self.planRoute(record, policy: record.policy)
+    return try Self.planRoute(record)
   }
 
-  /// A profile as `routingPolicyBudget` takes it, with `policy` for its own.
-  func planRoute(profileID: String, policy: RoutingPolicyDocument) throws -> [String: Any] {
-    guard let record = catalog.profiles.first(where: { $0.id == profileID }) else {
-      throw RoutingStoreError.notFound
-    }
-    return try Self.planRoute(record, policy: policy)
+  /// A profile as `routingPolicyBudget` takes it.
+  func planRoute(profileID: String) throws -> [String: Any] {
+    guard let record = catalog.profiles.first(where: { $0.id == profileID }) else { throw RoutingStoreError.notFound }
+    return try Self.planRoute(record)
   }
 
-  private static func planRoute(_ record: RoutingRecord, policy: RoutingPolicyDocument?) throws -> [String: Any] {
+  private static func planRoute(_ record: RoutingRecord) throws -> [String: Any] {
     var route: [String: Any] = ["profile": try JSONSerialization.jsonObject(with: record.workingProfile)]
     route["lists"] = Dictionary((record.managedSources ?? []).filter { $0.lastSuccessfulFetch != nil }
       .map { ($0.source.id, $0.domains) }) { first, _ in first }
-    if let policy { route["policy"] = try RoutingDomainDecoder.encodeJSONObject(policy) }
+    if let policy = record.policy { route["policy"] = try RoutingDomainDecoder.encodeJSONObject(policy) }
     return route
   }
 
@@ -720,6 +718,15 @@ final class RoutingStore {
       guard let profileID = catalog.assignments[subID] else { return nil }
       return ["subscriptionId": subID, "profileId": profileID]
     }
+  }
+
+  /// The profiles whose rules name one of `groups` or a server that `names` accepts, also through a group.
+  func profileIDs(namingGroups groups: Set<String> = [], servers names: (PolicyServerRef) -> Bool = { _ in false }) -> [String] {
+    let groups = groups.union(policyGroupsSnapshot().filter { $0.members.contains { names($0.server) } }.map(\.id))
+    return catalog.profiles.filter { record in
+      guard let policy = record.policy else { return false }
+      return !policy.referencedGroupIDs.isDisjoint(with: groups) || policy.referencedServers.contains(where: names)
+    }.map(\.id)
   }
 
   func policyProfileEntriesForReconcile() throws -> [[String: Any]] {
@@ -794,13 +801,14 @@ final class RoutingStore {
     ]
   }
 
+  /// Stores policy groups, the policies of the given profiles (nil takes one away) and their bindings. `edited`: the user
+  /// changed them, so a profile whose policy differs is the user's own now.
   func applyPolicyState(
     groups: [PolicyGroup],
     profilePolicies: [String: RoutingPolicyDocument?],
     bindings: [TrackedPolicyBinding],
     revision: UInt64,
-    markEditedProfileIDs: Set<String> = [],
-    persist: Bool = true
+    edited: Bool = false
   ) throws {
     let previous = catalog
     let previousRevision = currentRevision
@@ -811,17 +819,11 @@ final class RoutingStore {
         guard let index = catalog.profiles.firstIndex(where: { $0.id == profileID }) else {
           throw RoutingStoreError.notFound
         }
-        let priorRecord = catalog.profiles[index]
+        guard catalog.profiles[index].policy != policy else { continue }
         catalog.profiles[index].policy = policy
-        if markEditedProfileIDs.contains(profileID) {
+        if edited {
           catalog.profiles[index].edited = true
           catalog.profiles[index].updatedAt = now()
-        }
-        if let policy {
-          try synchronizeWorkingProfileWithPolicy(index: index, policy: policy)
-          if let profileObj = try JSONSerialization.jsonObject(with: catalog.profiles[index].workingProfile) as? [String: Any] {
-            invalidateReduction(index: index, profile: profileObj, previous: priorRecord)
-          }
         }
         catalog.profiles[index].publicationGeneration = UUID()
       }
@@ -835,7 +837,7 @@ final class RoutingStore {
         catalog.revision = nil
         catalog.routingMutationRevision = nil
       }
-      if persist { try save() }
+      try save()
     } catch {
       catalog = previous
       currentRevision = previousRevision
@@ -843,44 +845,18 @@ final class RoutingStore {
     }
   }
 
-  private func synchronizeWorkingProfileWithPolicy(index: Int, policy: RoutingPolicyDocument) throws {
-    guard var profile = try JSONSerialization.jsonObject(with: catalog.profiles[index].workingProfile) as? [String: Any] else {
-      throw RoutingStoreError.invalidCatalog
-    }
-    var changed = false
-    if let routeOrder = policy.builtinRouteOrder, profile["RouteOrder"] as? String != routeOrder {
-      profile["RouteOrder"] = routeOrder
-      changed = true
-    }
-    var boundManagedIDs: Set<String> = []
-    for rule in policy.rules {
-      if case .managed(let sourceID, let target) = rule {
-        switch target {
-        case .server, .group, .unavailable: boundManagedIDs.insert(sourceID)
-        default: break
-        }
-      }
-    }
-    if !boundManagedIDs.isEmpty, var sources = profile["ManagedSources"] as? [[String: Any]] {
-      for idx in sources.indices {
-        if let sid = sources[idx]["id"] as? String, boundManagedIDs.contains(sid),
-           sources[idx]["destination"] as? String != "block" {
-          sources[idx]["destination"] = "block"
-          changed = true
-        }
-      }
-      profile["ManagedSources"] = sources
-    }
-    if changed {
-      let encoded = try JSONSerialization.data(withJSONObject: profile, options: [.sortedKeys])
-      let decoded = try RoutingDomainDecoder.decode(String(decoding: encoded, as: UTF8.self), keepSystemDns: true)
-      guard let normalized = decoded.profile, let routeModel = decoded.routeModel else {
-        throw RoutingStoreError.invalidImport
-      }
-      catalog.profiles[index].workingProfile = try JSONSerialization.data(withJSONObject: normalized, options: [.sortedKeys])
-      catalog.profiles[index].routeModel = try JSONSerialization.data(withJSONObject: routeModel, options: [.sortedKeys])
-      try rebuildManaged(index: index)
-    }
+  /// Stores, in a staging, a profile as its saved policy leaves it: the route order and the lists' destinations.
+  func storePolicyProfile(_ profile: [String: Any], id: String) throws {
+    guard let index = catalog.profiles.firstIndex(where: { $0.id == id }) else { throw RoutingStoreError.notFound }
+    let previous = catalog.profiles[index]
+    let encoded = try JSONSerialization.data(withJSONObject: profile, options: [.sortedKeys])
+    guard encoded != previous.workingProfile else { return }
+    let decoded = try RoutingDomainDecoder.decode(String(decoding: encoded, as: UTF8.self), keepSystemDns: true)
+    guard let normalized = decoded.profile, let routeModel = decoded.routeModel else { throw RoutingStoreError.invalidImport }
+    catalog.profiles[index].workingProfile = try JSONSerialization.data(withJSONObject: normalized, options: [.sortedKeys])
+    catalog.profiles[index].routeModel = try JSONSerialization.data(withJSONObject: routeModel, options: [.sortedKeys])
+    try rebuildManaged(index: index)
+    invalidateReduction(index: index, profile: normalized, previous: previous)
   }
 
   func exportProfile(
@@ -1069,7 +1045,6 @@ final class RoutingStore {
     routes: [[String: Any]],
     assignments: [String: String],
     policyGroups: [PolicyGroup],
-    bindings: [TrackedPolicyBinding],
     manual: [String],
     revision: UInt64
   ) throws -> Data {
@@ -1118,14 +1093,10 @@ final class RoutingStore {
         policy: policy
       ))
       try rebuildManaged(index: catalog.profiles.count - 1)
-      if let policy {
-        try synchronizeWorkingProfileWithPolicy(index: catalog.profiles.count - 1, policy: policy)
-      }
     }
     catalog.assignments = assignments
     catalog.manualAssignments = manual.isEmpty ? nil : manual
     catalog.policyGroups = policyGroups.isEmpty ? nil : policyGroups
-    catalog.policyBindings = bindings.isEmpty ? nil : bindings
     currentRevision = revision
     if hasV2PolicyState || catalog.schemaVersion == 2 {
       catalog.routingMutationRevision = revision
@@ -1383,7 +1354,7 @@ final class RoutingStore {
     }
     // The editor's save: the user's own System DNS names stay.
     let decoded = try RoutingDomainDecoder.decode(content, keepSystemDns: true)
-    guard decoded.action == "add", var profile = decoded.profile,
+    guard decoded.action == "add", let profile = decoded.profile,
           let routeModel = decoded.routeModel else {
       throw RoutingStoreError.invalidImport
     }
@@ -1430,19 +1401,7 @@ final class RoutingStore {
           filteredRules.append(.managed(sourceId: sourceID, target: target))
         }
         existingPolicy.rules = filteredRules
-        if let routeOrder = existingPolicy.builtinRouteOrder {
-          profile["RouteOrder"] = routeOrder
-        }
         catalog.profiles[index].policy = existingPolicy
-        if var bindings = catalog.policyBindings {
-          bindings.removeAll { binding in
-            if case .managedRule(let pid, let sid) = binding.locator, pid == id, !nonDNSSet.contains(sid) {
-              return true
-            }
-            return false
-          }
-          catalog.policyBindings = bindings.isEmpty ? nil : bindings
-        }
       }
       catalog.profiles[index].name = name
       catalog.profiles[index].workingProfile = try JSONSerialization.data(
@@ -1456,11 +1415,7 @@ final class RoutingStore {
       catalog.profiles[index].edited = true
       catalog.profiles[index].updatedAt = Date()
       try rebuildManaged(index: index)
-      if let syncedPolicy = catalog.profiles[index].policy {
-        try synchronizeWorkingProfileWithPolicy(index: index, policy: syncedPolicy)
-      }
-      let finalProfile = (try? JSONSerialization.jsonObject(with: catalog.profiles[index].workingProfile) as? [String: Any]) ?? profile
-      invalidateReduction(index: index, profile: finalProfile, previous: previous)
+      invalidateReduction(index: index, profile: profile, previous: previous)
       bumpRevisionForMutation()
       try save(notifyRevision: true)
       return snapshot()
@@ -3139,15 +3094,14 @@ enum RoutingDomainDecoder {
     profileJSON: String,
     policy: RoutingPolicyDocument,
     catalog: [String: Any],
-    managedLists: [String: [String: Any]] = [:],
-    validationMode: String = "userEdit"
+    managedLists: [String: [String: Any]] = [:]
   ) throws -> [String: Any] {
     var payload: [String: Any] = [
       "policyVersion": 1,
       "profile": profileJSON,
       "policy": try encodeJSONObject(policy),
       "catalog": catalog,
-      "validationMode": validationMode,
+      "validationMode": "trustedRepair",
     ]
     if !managedLists.isEmpty { payload["managedLists"] = managedLists }
     let response = try requestPolicy("routingOverview", payload: payload)

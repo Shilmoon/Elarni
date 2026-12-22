@@ -4353,8 +4353,15 @@ struct SubscriptionChecks {
       )
       try expect((try mStore.routing.managedListStates(profileID: mProfileID))["list-1"]?["state"] as? String == "ready",
         "destination-only policy projection dropped cached managed domains")
+      @MainActor func saveJSON(_ content: String) throws {
+        let staged = try mStore.stageProfileSave(profileID: mProfileID, content: content, policy: nil, applyPolicyUpdate: false,
+          jsonChanged: true, expectedRevision: mStore.coordinatedRevision).stagedRouting
+        try mStore.beginRoutingPublication(checkpoint: mStore.routing.checkpoint())
+        try mStore.applyPreparedRoutingPublication(staged)
+        try mStore.finishRoutingPublication()
+      }
       // Raw-edit trying to restore destination=direct with same URL -> must stay projected to block!
-      _ = try mStore.routing.update(id: mProfileID, content: managedJSON)
+      try saveJSON(managedJSON)
       let afterRawManaged = try JSONSerialization.jsonObject(with: Data(mStore.routing.profileWorkingJSON(id: mProfileID).utf8)) as! [String: Any]
       let rawManagedDest = ((afterRawManaged["ManagedSources"] as? [[String: Any]])?.first)?["destination"] as? String
       try expect(rawManagedDest == "block", "raw edit restored destination=\(rawManagedDest ?? "nil") on locally bound managed list")
@@ -4362,7 +4369,7 @@ struct SubscriptionChecks {
         "unchanged URL raw edit needlessly dropped cached managed domains")
       // Changing URL must invalidate cached domains, revision, and fetch timestamp
       let changedURLJSON = managedJSON.replacingOccurrences(of: listURL1, with: listURL2)
-      _ = try mStore.routing.update(id: mProfileID, content: changedURLJSON)
+      try saveJSON(changedURLJSON)
       try expect((try mStore.routing.managedListStates(profileID: mProfileID))["list-1"]?["state"] as? String == "missing",
         "URL change retained stale validated managed list content")
 

@@ -1013,7 +1013,7 @@ final class IOSAppModel {
 
   func rename(_ group: ServerSubscription, name: String) throws { _ = try catalog().rename(id: group.id, name: name) }
   func delete(_ group: ServerSubscription, expectedRevision: UInt64? = nil, approvedImpact: Bool = false,
-              preDeleteRewrites: SubscriptionStore.PolicyPreDeleteRewrites? = nil) async throws {
+              resolution: PolicyDeleteResolution? = nil) async throws {
     let store = try catalog()
     let removesSelection = store.removesSelection(subscriptionID: group.id)
     // A provider's routing profile goes with it, also where the selected server's
@@ -1031,7 +1031,7 @@ final class IOSAppModel {
           id: group.id,
           expectedRevision: expectedRevision,
           approvedImpact: approvedImpact,
-          preDeleteRewrites: preDeleteRewrites
+          policyResolution: resolution?.payload
         ) {
           // The store has journaled and saved the deletion by now. One that fails earlier leaves the
           // subscription, so the tunnel, its saved plan and the intent stay as they were (as on macOS).
@@ -1045,7 +1045,7 @@ final class IOSAppModel {
           // take a server from a core that already has it.
           let named = (self.vpn.connected || self.onDemandWaiting) && self.vpn.savedPlan.flatMap {
             try? JSONDecoder().decode(TunnelPlan.self, from: $0) }?.failover != nil
-          let policyChanged = preDeleteRewrites != nil || store.routing.hasV2PolicyState
+          let policyChanged = resolution != nil || store.routing.hasV2PolicyState
           guard store.selectedNodeID() != nil,
                 try store.routing.runtimeRevision(subscriptionID: store.selectedSubscriptionID()) != revision || named || policyChanged else { return }
           synchronized = true
@@ -2539,67 +2539,6 @@ final class IOSAppModel {
     }
   }
 
-  private func validatePolicyTargetEligible(
-    _ target: PolicyTarget,
-    groupsByID: [String: PolicyGroup],
-    allowExistingUnavailable: Bool = false
-  ) throws {
-    switch target {
-    case .server(let ref):
-      let eligibility = classifyServerEligibility(ref)
-      guard eligibility.isEligible else { throw RoutingStoreError.policy(eligibility.domainError) }
-    case .group(let gid):
-      guard let group = groupsByID[gid] else {
-        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_reference_missing"))
-      }
-      if !allowExistingUnavailable {
-        guard !group.members.isEmpty else {
-          throw RoutingStoreError.policy(PolicyDomainError(code: "policy_group_empty"))
-        }
-        guard group.blockedReason == nil else {
-          throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid", reason: "blockedReason"))
-        }
-      }
-    case .unavailable:
-      if !allowExistingUnavailable {
-        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid", reason: "unavailableTargetNotAllowed"))
-      }
-    case .block, .direct, .proxy:
-      break
-    }
-  }
-
-  private func validatePolicyTargetsEligible(
-    _ policy: RoutingPolicyDocument,
-    groups: [PolicyGroup],
-    existingPolicy: RoutingPolicyDocument? = nil
-  ) throws {
-    try Self.checkRuleCount(policy)
-    let groupsByID = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
-    var existingTargets: [String: PolicyTarget] = [:]
-    if let existingPolicy {
-      for rule in existingPolicy.rules {
-        switch rule {
-        case .custom(let id, _, _, let t): existingTargets["c:\(id)"] = t
-        case .managed(let id, let t): existingTargets["m:\(id)"] = t
-        case .builtin: break
-        }
-      }
-    }
-    for rule in policy.rules {
-      let key: String?
-      let target: PolicyTarget?
-      switch rule {
-      case .builtin: key = nil; target = nil
-      case .custom(let id, _, _, let t): key = "c:\(id)"; target = t
-      case .managed(let id, let t): key = "m:\(id)"; target = t
-      }
-      guard let target else { continue }
-      let preservedExisting = key.flatMap { existingTargets[$0] } == target
-      try validatePolicyTargetEligible(target, groupsByID: groupsByID, allowExistingUnavailable: preservedExisting)
-    }
-  }
-
   /// Saves a new or existing routing profile and optional local policy as ONE atomic journaled transaction
   /// under `expectedRevision`, synchronizing the tunnel ONCE on commit and preserving legacy v1 untouched
   /// when no edits occurred.
@@ -2614,11 +2553,7 @@ final class IOSAppModel {
     let parsedObj = (try? JSONSerialization.jsonObject(with: Data(content.utf8)) as? [String: Any]) ?? [:]
     var savedID = profileID ?? ""
     try await commitCoordinatedRouting(expectedRevision: expectedRevision) { store in
-      let groups = store.routing.policyGroupsSnapshot()
-      let existingPolicyForProfile = profileID.flatMap { store.routing.profilePolicy(id: $0) }
-      if let policy {
-        try self.validatePolicyTargetsEligible(policy, groups: groups, existingPolicy: existingPolicyForProfile)
-      }
+      if let policy { try Self.checkRuleCount(policy) }
       let jsonChanged: Bool
       if let profileID {
         let existingJSON = try store.routing.profileWorkingJSON(id: profileID)
@@ -2629,30 +2564,6 @@ final class IOSAppModel {
       } else {
         jsonChanged = true
       }
-      let existingHasPreservedRepair = policy.map { pol in
-        guard let existing = existingPolicyForProfile else { return false }
-        var existingByKey: [String: PolicyTarget] = [:]
-        for r in existing.rules {
-          switch r {
-          case .custom(let id, _, _, let t): existingByKey["c:\(id)"] = t
-          case .managed(let id, let t): existingByKey["m:\(id)"] = t
-          case .builtin: break
-          }
-        }
-        return pol.rules.contains { rule in
-          let pair: (String, PolicyTarget)? = switch rule {
-          case .custom(let id, _, _, let t): ("c:\(id)", t)
-          case .managed(let id, let t): ("m:\(id)", t)
-          case .builtin: nil
-          }
-          guard let (k, t) = pair, existingByKey[k] == t else { return false }
-          switch t {
-          case .unavailable: return true
-          case .group(let gid): return groups.first(where: { $0.id == gid }).map { $0.members.isEmpty || $0.blockedReason != nil } == true
-          default: return false
-          }
-        }
-      } ?? false
       let staged = try store.stageProfileSave(
         profileID: profileID,
         content: content,
@@ -2660,8 +2571,7 @@ final class IOSAppModel {
         applyPolicyUpdate: true,
         jsonChanged: jsonChanged,
         expectedRevision: expectedRevision,
-        discardRemovedPolicyRules: discardRemovedPolicyRules,
-        validationMode: existingHasPreservedRepair ? "trustedRepair" : "userEdit"
+        discardRemovedPolicyRules: discardRemovedPolicyRules
       )
       savedID = staged.profileID
       return (staged.stagedRouting, staged.changed)
@@ -2773,160 +2683,7 @@ final class IOSAppModel {
     resolution: PolicyDeleteResolution?
   ) async throws {
     try await commitCoordinatedRouting(expectedRevision: expectedRevision) { store in
-      let routeSnap = store.routing.snapshot()
-      let profiles = (routeSnap["profiles"] as? [[String: Any]] ?? []).map(RoutingProfile.init(raw:))
-      let referencing = profiles.compactMap { profile -> (String, RoutingPolicyDocument)? in
-        guard let pol = store.routing.profilePolicy(id: profile.id), pol.referencedGroupIDs.contains(id) else { return nil }
-        return (profile.id, pol)
-      }
-      var rewrittenMap: [String: RoutingPolicyDocument] = [:]
-      if !referencing.isEmpty {
-        guard let resolution else {
-          throw RoutingStoreError.policy(PolicyDomainError(code: "policy_group_in_use", reason: "groupReferencedByProfile"))
-        }
-        let replacement: PolicyTarget
-        switch resolution {
-        case .block: replacement = .block
-        case .replaceWithServer(let ref): replacement = .server(ref)
-        case .replaceWithTarget(let target): replacement = target
-        }
-        if case .group(let targetGID) = replacement, targetGID == id {
-          throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid", reason: "cannotReplaceWithDeletedGroup"))
-        }
-        let remainingGroups = store.routing.policyGroupsSnapshot().filter { $0.id != id }
-        for (pid, pol) in referencing {
-          var updated = pol
-          updated.rules = pol.rules.map { rule in
-            switch rule {
-            case .custom(let rid, let d, let ips, .group(let gid)) where gid == id:
-              return .custom(id: rid, domains: d, ips: ips, target: replacement)
-            case .managed(let sid, .group(let gid)) where gid == id:
-              return .managed(sourceId: sid, target: replacement)
-            default:
-              return rule
-            }
-          }
-          try self.validatePolicyTargetsEligible(updated, groups: remainingGroups, existingPolicy: pol)
-          rewrittenMap[pid] = updated
-        }
-      }
-      let staged = try store.stageDeletePolicyGroup(
-        id: id,
-        expectedRevision: expectedRevision,
-        rewrittenProfiles: rewrittenMap
-      )
-      return (staged, true)
-    }
-  }
-
-  /// Purely computes pre-delete policy group and profile rewrites without committing them to storage,
-  /// so `SubscriptionStore.delete` / `deleteNodes` can apply them atomically inside the deletion transaction.
-  private func buildServerDeletionRewrites(
-    removedServerRefs: Set<PolicyServerRef>,
-    removedSubscriptionID: String?,
-    resolution: PolicyDeleteResolution,
-    store: SubscriptionStore
-  ) throws -> SubscriptionStore.PolicyPreDeleteRewrites {
-    let groups = store.routing.policyGroupsSnapshot()
-    let routeSnap = store.routing.snapshot()
-    let profiles = (routeSnap["profiles"] as? [[String: Any]] ?? []).map(RoutingProfile.init(raw:))
-    let matchesRemoved: (PolicyServerRef) -> Bool = { ref in
-      removedServerRefs.contains(ref) || (removedSubscriptionID != nil && ref.subscriptionId == removedSubscriptionID)
-    }
-
-    switch resolution {
-    case .block:
-      // Rewrite directly-affected profile rules to explicit Block; group membership removal is handled
-      // atomically by `store.delete` / `store.deleteNodes` reconciliation (including empty/blocked repair states).
-      var rewrittenProfiles: [String: RoutingPolicyDocument] = [:]
-      for profile in profiles where removedSubscriptionID == nil || profile.owner != removedSubscriptionID {
-        guard let pol = store.routing.profilePolicy(id: profile.id) else { continue }
-        var changed = false
-        var updated = pol
-        updated.rules = pol.rules.map { rule in
-          switch rule {
-          case .custom(let rid, let d, let ips, .server(let ref)) where matchesRemoved(ref):
-            changed = true
-            return .custom(id: rid, domains: d, ips: ips, target: .block)
-          case .managed(let sid, .server(let ref)) where matchesRemoved(ref):
-            changed = true
-            return .managed(sourceId: sid, target: .block)
-          default:
-            return rule
-          }
-        }
-        if changed { rewrittenProfiles[profile.id] = updated }
-      }
-      return SubscriptionStore.PolicyPreDeleteRewrites(groups: [], profilePolicies: rewrittenProfiles)
-
-    case .replaceWithServer(let replacement), .replaceWithTarget(.server(let replacement)):
-      guard !matchesRemoved(replacement) else {
-        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid", reason: "replacementBeingDeleted"))
-      }
-      let eligibility = classifyServerEligibility(replacement)
-      guard eligibility.isEligible else { throw RoutingStoreError.policy(eligibility.domainError) }
-
-      // Rewrite affected shared groups (deduplicating if replacement is already a member).
-      var rewrittenGroups: [PolicyGroup] = []
-      for group in groups {
-        guard group.members.contains(where: { matchesRemoved($0.server) }) else { continue }
-        var nextMembers: [PolicyGroupMember] = []
-        var existingReplacementMemberID: String? = group.members.first(where: { $0.server == replacement })?.id
-        var nextSelected = group.selectedMemberId
-        for member in group.members {
-          if matchesRemoved(member.server) {
-            if let existingID = existingReplacementMemberID {
-              if nextSelected == member.id { nextSelected = existingID }
-            } else {
-              let replaced = PolicyGroupMember(id: member.id, server: replacement)
-              nextMembers.append(replaced)
-              existingReplacementMemberID = replaced.id
-            }
-          } else {
-            nextMembers.append(member)
-          }
-        }
-        var updated = group
-        updated.members = nextMembers
-        if updated.strategy == .select {
-          if let sel = nextSelected, nextMembers.contains(where: { $0.id == sel }) {
-            updated.selectedMemberId = sel
-            updated.blockedReason = nil
-          } else {
-            updated.selectedMemberId = nextMembers.first?.id
-            updated.blockedReason = updated.selectedMemberId == nil ? .missing : nil
-          }
-        } else {
-          updated.selectedMemberId = nil
-          updated.blockedReason = nextMembers.isEmpty ? .missing : nil
-        }
-        rewrittenGroups.append(updated)
-      }
-
-      // Rewrite directly-affected surviving profiles.
-      var rewrittenProfiles: [String: RoutingPolicyDocument] = [:]
-      for profile in profiles where removedSubscriptionID == nil || profile.owner != removedSubscriptionID {
-        guard let pol = store.routing.profilePolicy(id: profile.id) else { continue }
-        var changed = false
-        var updated = pol
-        updated.rules = pol.rules.map { rule in
-          switch rule {
-          case .custom(let rid, let d, let ips, .server(let ref)) where matchesRemoved(ref):
-            changed = true
-            return .custom(id: rid, domains: d, ips: ips, target: .server(replacement))
-          case .managed(let sid, .server(let ref)) where matchesRemoved(ref):
-            changed = true
-            return .managed(sourceId: sid, target: .server(replacement))
-          default:
-            return rule
-          }
-        }
-        if changed { rewrittenProfiles[profile.id] = updated }
-      }
-      return SubscriptionStore.PolicyPreDeleteRewrites(groups: rewrittenGroups, profilePolicies: rewrittenProfiles)
-
-    case .replaceWithTarget:
-      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid", reason: "unsupportedResolution"))
+      (try store.stagePolicyGroupDeletion(id: id, expectedRevision: expectedRevision, resolution: resolution?.payload), true)
     }
   }
 
@@ -2947,14 +2704,10 @@ final class IOSAppModel {
     resolution: PolicyDeleteResolution?
   ) async throws {
     let ids = values.map(\.id)
-    let refs = Set(values.map { PolicyServerRef(subscriptionId: $0.subscriptionID, nodeId: $0.id) })
     try await changingTunnel { [self] in
       let store = try catalog()
       guard store.coordinatedRevision == expectedRevision else {
         throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
-      }
-      let rewrites: SubscriptionStore.PolicyPreDeleteRewrites? = try resolution.map {
-        try buildServerDeletionRewrites(removedServerRefs: refs, removedSubscriptionID: nil, resolution: $0, store: store)
       }
       let previous = vpn.savedPlan
       let wasConnected = vpn.connected
@@ -2974,7 +2727,7 @@ final class IOSAppModel {
           ids: ids,
           expectedRevision: expectedRevision,
           approvedImpact: resolution != nil,
-          preDeleteRewrites: rewrites
+          policyResolution: resolution?.payload
         ) {
           let active = self.vpn.connected || self.onDemandWaiting
           if active, store.selectedNodeID() != nil {
@@ -3025,15 +2778,7 @@ final class IOSAppModel {
     guard store.coordinatedRevision == expectedRevision else {
       throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
     }
-    let rewrites: SubscriptionStore.PolicyPreDeleteRewrites? = try resolution.map {
-      try buildServerDeletionRewrites(removedServerRefs: [], removedSubscriptionID: source.id, resolution: $0, store: store)
-    }
-    try await delete(
-      source,
-      expectedRevision: expectedRevision,
-      approvedImpact: resolution != nil,
-      preDeleteRewrites: rewrites
-    )
+    try await delete(source, expectedRevision: expectedRevision, approvedImpact: resolution != nil, resolution: resolution)
     reload()
   }
 
@@ -3052,10 +2797,6 @@ final class IOSAppModel {
     guard var policy = store.routing.profilePolicy(id: profileID) else {
       throw RoutingStoreError.notFound
     }
-    let groups = store.routing.policyGroupsSnapshot()
-    let groupsByID = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
-    try validatePolicyTargetEligible(replacement, groupsByID: groupsByID, allowExistingUnavailable: false)
-    let originalPolicy = policy
     var replaced = false
     policy.rules = policy.rules.map { rule in
       switch rule {
@@ -3070,13 +2811,7 @@ final class IOSAppModel {
       }
     }
     guard replaced else { throw RoutingStoreError.notFound }
-    try validatePolicyTargetsEligible(policy, groups: groups, existingPolicy: originalPolicy)
-    _ = try store.updateRoutingPolicy(
-      profileID: profileID,
-      policy: policy,
-      expectedRevision: expectedRevision,
-      validationMode: "trustedRepair"
-    )
+    _ = try store.updateRoutingPolicy(profileID: profileID, policy: policy, expectedRevision: expectedRevision)
     reload()
   }
 
