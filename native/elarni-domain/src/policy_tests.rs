@@ -2418,6 +2418,7 @@ mod policy_references_tests {
     fn impact_cross_source_delete_hide_remove_subscription_and_in_use_group() {
         let catalog = CatalogGraphSnapshot {
             revision: 42,
+            policy_bindings: vec![],
             policy_groups: vec![
                 sel_grp(
                     "g-sel",
@@ -3784,6 +3785,7 @@ mod policy_references_tests {
             policy_version: 1,
             catalog: CatalogGraphSnapshot {
                 revision: 1,
+                policy_bindings: vec![],
                 policy_groups: vec![fb(
                     "SENTINEL_GRP",
                     "SENTINEL_GNAME",

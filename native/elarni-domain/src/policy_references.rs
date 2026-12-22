@@ -162,6 +162,9 @@ closed_struct! {
         pub per_app_targets: Vec<PerAppTargetRef>,
         #[serde(default)]
         pub source_assignments: Vec<SourceAssignmentRef>,
+        /// Only checked: an app that loads its catalog has them checked with the rest.
+        #[serde(default)]
+        pub policy_bindings: Vec<TrackedBinding>,
     }
 }
 redacted_debug!(
@@ -613,7 +616,8 @@ pub fn routing_policy_impact(
 }
 
 fn validate_impact_snapshot(catalog: &CatalogGraphSnapshot) -> Result<(), PolicyError> {
-    validate_policy_groups(&catalog.policy_groups, ValidationMode::TrustedRepair, None)?;
+    let mode = ValidationMode::TrustedRepair;
+    let groups = PolicyCatalogContext::new(None, catalog.policy_groups.clone(), mode)?;
     ensure_limit("profiles", catalog.profiles.len(), MAX_IMPACT_PROFILES)?;
     ensure_limit(
         "perAppTargets",
@@ -637,7 +641,19 @@ fn validate_impact_snapshot(catalog: &CatalogGraphSnapshot) -> Result<(), Policy
             validate_id(sub, "subscriptionId")?;
         }
         if let Some(policy) = &profile.policy {
-            policy.validate(ValidationMode::TrustedRepair)?;
+            policy.validate_with(mode, Some(&groups), None)?;
+        }
+    }
+    ensure_limit(
+        "policyBindings",
+        catalog.policy_bindings.len(),
+        MAX_TRACKED_BINDINGS,
+    )?;
+    let mut seen_bindings = BTreeSet::new();
+    for binding in &catalog.policy_bindings {
+        binding.validate()?;
+        if !seen_bindings.insert(&binding.locator) {
+            return Err(PolicyError::InvalidField("policyBindings"));
         }
     }
     for app in &catalog.per_app_targets {
@@ -3832,6 +3848,13 @@ pub fn remap_backup_catalog_v2<F: FnMut() -> String>(
     mut alloc_id: F,
 ) -> Result<BackupRestoreReply, PolicyError> {
     let mut out = validate_backup_catalog_v2(input, policy_group_import_version)?;
+    for route in &mut out.routes {
+        if let Some(policy) = &route.policy
+            && let Some(order) = policy.route_order()
+        {
+            crate::policy_edit::write_into_profile(policy, order, &mut route.profile);
+        }
+    }
     let mut forbidden = BTreeSet::new();
     for sub in &out.subscriptions {
         forbidden.insert(sub.id.clone());

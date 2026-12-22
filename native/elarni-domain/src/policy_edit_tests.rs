@@ -690,3 +690,73 @@ fn an_edit_is_read_strictly() {
         assert_eq!(catalog.refused(edit), "policy_invalid");
     }
 }
+
+// An app that loads its catalog asks what removing nothing changes: the answer needs a whole one.
+#[test]
+fn a_loaded_catalog_is_checked_whole() {
+    let groups = [group("g", "fallback", &["a/1", "a/2"])];
+    let rules = [rule("r", to_server("a/3")), rule("g", to_group("g"))];
+    let catalog = Catalog::with(&groups, &rules);
+    let whole = json!({
+        "revision": 7, "policyGroups": catalog.groups, "policyBindings": catalog.bindings,
+        "profiles": [{
+            "id": "work", "enabled": true, "isProviderOriginal": false,
+            "policy": catalog.profiles[0]["policy"],
+        }],
+    });
+    let load = |catalog: &Value| {
+        let payload = json!({"policyVersion": 1, "catalog": catalog, "mutations": []});
+        request("routingPolicyImpact", payload)
+    };
+    assert_eq!(load(&whole).unwrap()["hasImpact"], false);
+
+    let broken = |change: &dyn Fn(&mut Value)| {
+        let mut catalog = whole.clone();
+        change(&mut catalog);
+        load(&catalog).unwrap_err()["code"].clone()
+    };
+    let no_group = broken(&|catalog| catalog["policyGroups"] = json!([]));
+    assert_eq!(no_group, "policy_reference_missing");
+    let digest = broken(&|catalog| {
+        catalog["policyBindings"][0]["evidence"]["identityDigest"] = json!("not a digest");
+    });
+    assert_eq!(digest, "policy_invalid");
+    let twice = broken(&|catalog| {
+        let first = catalog["policyBindings"][0].clone();
+        catalog["policyBindings"]
+            .as_array_mut()
+            .unwrap()
+            .push(first);
+    });
+    assert_eq!(twice, "policy_invalid");
+}
+
+// A backup may have the list's destination from before its rule was given a server.
+#[test]
+fn a_restored_profile_says_what_its_policy_does() {
+    let restore = |profile: Value| {
+        let catalog = json!({
+            "version": 2, "subscriptions": [], "assignments": {}, "policyGroups": [],
+            "routes": [{
+                "id": "work", "enabled": true, "edited": true, "profile": profile,
+                "policy": policy(&[list("corp", unavailable("missing"))]),
+            }],
+        });
+        request(
+            "validateCatalogBackupV2",
+            json!({"catalog": catalog, "remapIds": true}),
+        )
+    };
+    let mut stored = profile();
+    let fields = stored.as_object_mut().unwrap();
+    fields.remove("UseTags");
+    fields.remove("RouteOrder");
+    let reply = restore(stored.clone()).unwrap();
+    let profile = &reply["catalog"]["routes"][0]["profile"];
+    assert_eq!(profile["RouteOrder"], "block-proxy-direct");
+    assert_eq!(profile["ManagedSources"][0]["destination"], "block");
+    assert_eq!(profile["ManagedSources"][1]["destination"], "dns");
+
+    stored["RouteOrder"] = json!("direct-proxy-block");
+    assert_eq!(restore(stored).unwrap_err()["code"], "invalid_backup");
+}

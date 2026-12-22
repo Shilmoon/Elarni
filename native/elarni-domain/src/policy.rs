@@ -724,7 +724,7 @@ impl RoutingPolicy {
         self.validate_with(mode, Some(catalog), Some(managed_sources))
     }
 
-    fn validate_with(
+    pub(crate) fn validate_with(
         &self,
         mode: ValidationMode,
         catalog: Option<&PolicyCatalogContext>,

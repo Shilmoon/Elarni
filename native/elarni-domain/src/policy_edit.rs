@@ -13,7 +13,7 @@ use crate::policy::{
     validate_server_in_catalog,
 };
 use crate::policy_references::{BindingLocator, ReconcileProfileEntry, ReconcileRequest};
-use crate::routing::HappRoutingProfile;
+use crate::routing::{HappRoutingProfile, RouteOrder};
 
 /// What becomes of the rules and members that lose their server or group.
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -147,8 +147,24 @@ fn save_policy(
         Some(&catalog),
     )?;
     let mut portable = profile.clone();
-    portable["RouteOrder"] = json!(order);
-    let sources = portable
+    write_into_profile(policy, order, &mut portable);
+
+    let policy = policy.clone();
+    match place {
+        Some(index) => next.profiles[index].policy = policy,
+        None => next.profiles.push(ReconcileProfileEntry {
+            id: profile_id.to_owned(),
+            policy,
+        }),
+    }
+    Ok(portable)
+}
+
+/// Gives the stored `profile` the rule order and the list destinations of `policy`, for a version of
+/// the app that knows no policies.
+pub(crate) fn write_into_profile(policy: &RoutingPolicy, order: RouteOrder, profile: &mut Value) {
+    profile["RouteOrder"] = json!(order);
+    let sources = profile
         .get_mut("ManagedSources")
         .and_then(Value::as_array_mut);
     for source in sources.into_iter().flatten() {
@@ -160,16 +176,6 @@ fn save_policy(
             source["destination"] = json!(portable_managed_destination(target));
         }
     }
-
-    let policy = policy.clone();
-    match place {
-        Some(index) => next.profiles[index].policy = policy,
-        None => next.profiles.push(ReconcileProfileEntry {
-            id: profile_id.to_owned(),
-            policy,
-        }),
-    }
-    Ok(portable)
 }
 
 fn save_group(
