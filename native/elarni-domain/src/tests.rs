@@ -951,11 +951,34 @@ fn routing_ignores_other_clients_fields_but_not_other_json() {
     value["GlobalProxy"] = json!("yes");
     assert!(decode_routing(&value.to_string()).is_err());
     let server = json!({"remarks": "NL", "outbounds": [{"protocol": "vless"}]}).to_string();
+    let mixed = |field: &str| {
+        format!(r#"{{"Name":"Mixed","RouteOrder":"block-proxy-direct","{field}":[]}}"#)
+    };
+    let groups = mixed("elarniGroups");
     for input in [
         server.clone(),
         general_purpose::STANDARD.encode(&server),
         "{}".to_owned(),
         json!({"remoteDNSIP": "9.9.9.9"}).to_string(),
+        // A client profile's fields, or the apps' own, beside those of a routing profile.
+        mixed("outbounds"),
+        mixed(r"\u0065larniGroup\u017f"),
+        mixed("policyGroupImportVersion"),
+        mixed("AllowBuiltinProbeSubstitution"),
+        mixed("elarniPolicy"),
+        mixed("policyManifest"),
+        general_purpose::STANDARD.encode(&groups),
+        format!(
+            "happ://routing/onadd/{}",
+            general_purpose::URL_SAFE_NO_PAD.encode(&groups)
+        ),
+        format!(
+            "://routing/add?data={}",
+            general_purpose::STANDARD
+                .encode(&groups)
+                .replace('=', "%3D")
+        ),
+        groups,
     ] {
         assert_eq!(
             decode_routing(&input),
@@ -2131,14 +2154,14 @@ fn ffi_profile_endpoints_returns_endpoints_and_probe_lanes() {
 }
 
 // New server answers an Xray object in a one-element array (share/compose_server.go), which every client's
-// import checks as a routing profile first: an array is never one, whatever names its server carries.
+// import checks as a routing profile first: neither is one, whatever names its server carries.
 #[test]
-fn a_new_server_in_an_array_is_no_routing_profile() {
+fn a_new_server_is_no_routing_profile() {
     let server = json!({"Name": "Office", "outbounds": [{"protocol": "socks",
         "settings": {"address": "127.0.0.1", "port": 1080}}]});
     assert!(
-        decode_routing(&server.to_string()).is_ok(),
-        "the object alone reads as a profile"
+        decode_routing(&server.to_string()).is_err(),
+        "nor is the object alone: it carries servers"
     );
     assert!(decode_routing(&json!([server]).to_string()).is_err());
 }

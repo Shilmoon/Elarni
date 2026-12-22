@@ -650,6 +650,17 @@ pub fn decode_routing(input: &str) -> Result<RoutingImport, RoutingError> {
     if !fields.keys().any(|key| own.contains(&key.as_str())) {
         return Err(RoutingError::InvalidJson);
     }
+    // Nor is a client profile, or what only the apps may tell the core, a routing profile when it has such a field too: the
+    // servers go to the client import, which checks these fields.
+    if fields.keys().any(|key| {
+        let key = crate::policy_manifest::fold_key(key);
+        matches!(
+            key.as_str(),
+            "outbounds" | "elarnigroups" | "elarnipolicy" | "policymanifest"
+        ) || crate::profile::is_forged_capability_key(&key)
+    }) {
+        return Err(RoutingError::InvalidJson);
+    }
     canonical_values(&mut fields);
     let mut profile: HappRoutingProfile =
         serde_json::from_value(fields.into()).map_err(|_| RoutingError::InvalidJson)?;

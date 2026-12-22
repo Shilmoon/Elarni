@@ -163,8 +163,8 @@ func dispatch(raw string) (result response) {
 		Error   string `json:"error"`
 	}
 	if json.Unmarshal([]byte(result.text), &reply) != nil || !reply.Success {
-		// The one import failure whose reason the user can act on keeps its own code.
-		if code == "unsupported_profile" && reply.Error == "unencrypted_server" {
+		// The import failures the apps treat apart keep their own code.
+		if code == "unsupported_profile" && (reply.Error == "unencrypted_server" || reply.Error == share.ErrPolicyGroupImportDisabled.Error()) {
 			code = reply.Error
 		}
 		if code == "invalid_backup" && reply.Error == "invalid_backup_password" {

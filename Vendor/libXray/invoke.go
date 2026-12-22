@@ -140,13 +140,16 @@ func invokeRequest(request LibXrayInvokeRequest) string {
 			return encodeInvokeResponse(nil, err)
 		}
 		if payload.PolicyGroupImportVersion > 0 && CurrentReleasePolicyCapabilities().ClashGroupImport < 1 {
-			return encodeInvokeResponse(nil, fmt.Errorf("%w: policy_runtime_unsupported", share.ErrUnsupportedPolicyGroupImport))
+			return encodeInvokeResponse(nil, share.ErrPolicyGroupImportDisabled)
 		}
 		opts := share.ClientImportOptions{
 			PolicyGroupImportVersion:      payload.PolicyGroupImportVersion,
 			AllowBuiltinProbeSubstitution: payload.AllowBuiltinProbeSubstitution,
 		}
 		result, err := share.ImportFeedProfilesWithOptions(payload.Text, payload.SourceURL, opts)
+		if errors.Is(err, share.ErrPolicyGroupImportDisabled) {
+			err = share.ErrPolicyGroupImportDisabled // the code alone, never the provider's text
+		}
 		if payload.MigrationHeaders == nil && payload.Headers != nil {
 			payload.MigrationHeaders = map[string]string{}
 			for _, key := range []string{"new-url", "new-domain", "fallback-url"} {

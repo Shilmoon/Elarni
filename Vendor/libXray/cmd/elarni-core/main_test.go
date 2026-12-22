@@ -127,11 +127,12 @@ func TestDispatchOnlyAcceptsSafeOperationsAndRedactsErrors(t *testing.T) {
 	}
 }
 
-// An import failure is one fixed code, except the one whose reason the user can act on.
-func TestImportFailureNamesAnUnencryptedServer(t *testing.T) {
+// An import failure is one fixed code, except those the apps treat apart.
+func TestImportFailureNamesAnUnencryptedServerAndDisabledGroups(t *testing.T) {
 	for link, code := range map[string]string{
 		"vless://00000000-0000-4000-8000-000000000001@8.8.8.8:443?encryption=none&security=none": "unencrypted_server",
 		"vless://broken": "unsupported_profile",
+		"proxies: []\nproxy-groups:\n  - {name: private-secret, type: url-test, proxies: [private-secret]}\n": "policy_group_import_disabled",
 	} {
 		request, _ := json.Marshal(map[string]any{"apiVersion": 1, "method": "importClientProfiles", "payload": map[string]any{"text": link}})
 		if result := dispatch(string(request)); result.text != `{"success":false,"error":"`+code+`"}` {

@@ -1602,3 +1602,55 @@ rules:
 		}
 	}
 }
+
+// What the build does not import is told apart from a broken input, however the input is written and whatever else in it is
+// refused first: the apps keep the saved subscription as it is.
+func TestImportNamesDisabledPolicyGroups(t *testing.T) {
+	const proxies = "proxies:\n  - {name: A, type: socks5, server: 127.0.0.1, port: 1080}\n"
+	const auto = "proxy-groups:\n  - {name: Auto, type: url-test, proxies: [A], interval: 300}\n"
+	const outbounds = `"outbounds":[{"tag":"a","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]}},{"tag":"Auto","protocol":"blackhole","settings":{}}]`
+	const group = `[{"name":"Auto","type":"fallback","options":["a"]}]`
+	disabled := map[string]string{
+		"automatic group":                              proxies + auto,
+		"automatic group, not a proxy":                 auto,
+		"automatic group beside another refused field": proxies + "tun: {enable: true}\n" + auto,
+		"quoted keys":                                  proxies + "\"proxy-groups\":\n  - \"name\": Auto\n    \"type\": \"fallback\"\n    \"proxies\": [A]\n",
+		"merged from an anchor":                        proxies + "proxy-groups:\n  - &base {name: Auto, type: url-test, proxies: [A]}\n  - {<<: *base, name: Other}\n",
+		"relay":                                        proxies + "proxy-groups:\n  - {name: R, type: relay, proxies: [A]}\n",
+		"providers":                                    proxies + "tun: {enable: true}\nproxy-providers: {p: {type: http}}\n",
+		"providers alone":                              "proxy-providers:\n  p: {type: http}\n",
+		"rule providers":                               proxies + "rule-providers: {}\n",
+		"forged capability":                            proxies + "policyGroupImportVersion: 1\n",
+		"forged policy":                                proxies + "elarniPolicy: {}\n",
+		"Clash file in JSON":                           `{"proxies":[{"name":"A","type":"socks5","server":"127.0.0.1","port":1080}],"proxy-groups":[{"name":"Auto","type":"url-test","proxies":["A"]}]}`,
+		"group in Xray JSON":                           `{` + outbounds + `,"elarniGroups":` + group + `}`,
+		"group with escaped name":                      `{` + outbounds + `,"\u0065larniGroups":` + group + `}`,
+		"group with a folded key":                      `{` + outbounds + `,"elarniGroup\u017f":` + group + `}`,
+		"group with an escaped type":                   `{` + outbounds + `,"elarniGroups":[{"name":"Auto","type":"fall\u0062ack","options":["a"]}]}`,
+		"forged in Xray JSON":                          `{` + outbounds + `,"\u0070olicyGroupImportVersion":1}`,
+		"group in an Xray array":                       `[{` + outbounds + `},{` + outbounds + `,"elarniGroups":` + group + `}]`,
+	}
+	ordinary := map[string]string{
+		"broken manual group":  proxies + "proxy-groups:\n  - {name: M, type: select, proxies: [Missing]}\n",
+		"other refused field":  proxies + "tun: {enable: true}\n",
+		"broken link":          "vless://broken",
+		"broken Xray":          `{"outbounds":[{"protocol":"unknown"}]}`,
+		"name in a comment":    "# policyGroupImportVersion: 1\nvless://broken",
+		"broken Clash in JSON": `{"proxies":[]}`,
+	}
+	for want, inputs := range map[bool]map[string]string{true: disabled, false: ordinary} {
+		for name, input := range inputs {
+			for form, text := range map[string]string{"plain": input, "base64": base64.StdEncoding.EncodeToString([]byte(input))} {
+				_, err := ImportFeedProfiles(text, "https://feed.example/sub")
+				if err == nil || errors.Is(err, ErrPolicyGroupImportDisabled) != want {
+					t.Errorf("%s (%s): %v, disabled should be %v", name, form, err, want)
+				}
+			}
+		}
+	}
+	// With the capability a refused input is a broken one.
+	_, err := ImportClientProfilesWithOptions(proxies+"tun: {}\n"+auto, ClientImportOptions{PolicyGroupImportVersion: PolicyGroupImportV1})
+	if err == nil || errors.Is(err, ErrPolicyGroupImportDisabled) {
+		t.Errorf("enabled import: %v", err)
+	}
+}

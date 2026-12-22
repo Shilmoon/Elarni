@@ -20,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/xtls/xray-core/infra/conf"
+	"gopkg.in/yaml.v3"
 )
 
 type ClientProfile struct {
@@ -325,6 +326,10 @@ var (
 	ErrClashCustomProbeURLRequiresConsent = errors.New("clash_probe_url_consent_required: Clash group custom probe url requires explicit substitution consent")
 	// ErrInvalidElarniGroups indicates invalid, unsupported, or capability-gated elarniGroups.
 	ErrInvalidElarniGroups = errors.New("invalid or unsupported elarniGroups")
+	// ErrPolicyGroupImportDisabled is a refusal over what [PolicyGroupImportDisabled] leaves out: automatic server groups, a
+	// Clash file's providers, or an internal field that would admit them. Every app gets it as its own code: it keeps the
+	// saved subscription as it is, since an update of the app may take the same input.
+	ErrPolicyGroupImportDisabled = errors.New("policy_group_import_disabled")
 )
 
 // ClientImportOptions carries trusted host-supplied import capabilities and consent flags (F7).
@@ -360,6 +365,9 @@ func ImportClientProfilesWithOptions(text string, opts ClientImportOptions) (*Cl
 	}
 	text = input.Text
 	result, err := importClientProfilesWithOptions(text, opts)
+	if err != nil && opts.PolicyGroupImportVersion == PolicyGroupImportDisabled && needsPolicyGroupImport(text, err) {
+		err = fmt.Errorf("%w: %w", ErrPolicyGroupImportDisabled, err)
+	}
 	if err == nil {
 		for index, profile := range result.Profiles {
 			result.SystemResolverDNS = result.SystemResolverDNS || systemResolverDNS(profile.Config)
@@ -391,6 +399,36 @@ func ImportClientProfilesWithOptions(text string, opts ClientImportOptions) (*Cl
 		}
 	}
 	return result, err
+}
+
+// needsPolicyGroupImport reports whether an input refused with err asks for what [ErrPolicyGroupImportDisabled] names, even
+// when something else in it was refused first.
+func needsPolicyGroupImport(text string, err error) bool {
+	if errors.Is(err, ErrInvalidElarniGroups) {
+		return true
+	}
+	var doc yaml.Node // a Clash file in JSON reads the same
+	if yaml.Unmarshal([]byte(text), &doc) != nil || validateClashYAMLTree(&doc) != nil || validateClashRootMapping(&doc) != nil {
+		return false
+	}
+	fields := derefClashYAMLNode(doc.Content[0]).Content
+	for i := 0; i+1 < len(fields); i += 2 {
+		switch jsonKey(fields[i].Value) {
+		case "proxy-providers", "rule-providers", "policygroupimportversion", "allowbuiltinprobesubstitution",
+			"clashgroupimport", "elarnipolicy", "policymanifest":
+			return true
+		case "proxy-groups":
+			for _, group := range derefClashYAMLNode(fields[i+1]).Content {
+				var kind struct {
+					Type string `yaml:"type"`
+				}
+				if group.Decode(&kind) == nil && kind.Type != "" && kind.Type != "select" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 const maxNotices = 5

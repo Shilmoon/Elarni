@@ -2930,7 +2930,7 @@ fn is_reserved_clash_tag(tag: &str) -> bool {
     folded.starts_with("elarni-policy-") || folded.starts_with("elarni-exact:")
 }
 
-fn is_forged_capability_key(folded: &str) -> bool {
+pub(crate) fn is_forged_capability_key(folded: &str) -> bool {
     matches!(
         folded,
         "policygroupimportversion" | "allowbuiltinprobesubstitution" | "clashgroupimport"
