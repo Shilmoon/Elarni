@@ -4983,12 +4983,14 @@ void main() {
       expect(allNames, isNot(contains('Imported Bad')));
     });
 
-    test('a refresh and an import leave out only the server its routing policy cannot carry', () async {
+    // Without its own server an app's rule keeps every server from being compiled first.
+    for (final gone in [false, true])
+    test('a refresh and an import leave out only the server its routing policy cannot carry${gone ? ', with a per-app server gone' : ''}', () async {
       final ports = await allocPorts();
       final catalog = buildPolicyCatalog(
         socksPort: ports.socks,
         httpPort: ports.http,
-        tun: false,
+        tun: gone,
       );
       final subs = catalogList(catalog['subscriptions']);
       subs.first['url'] = 'https://sub.example/feed';
@@ -5003,6 +5005,14 @@ void main() {
       catalog['subscriptions'] = subs;
       catalog['assignments'] = {'sub1': 'route1', 'local': 'route1'};
       catalog['policyGroups'] = const <Object?>[];
+      if (gone) {
+        catalog['settings'] = {
+          ...catalogMap(catalog['settings']),
+          'perAppMode': 'bypass',
+          'perAppProcesses': ['app.exe'],
+          'perAppTargets': {'app.exe': 'node:gone'},
+        };
+      }
       // Its only resolvers use UDP, which an HTTP proxy does not carry.
       final decoded = catalogMap(
         liveDomain('decodeRouting', {
@@ -5044,6 +5054,7 @@ void main() {
           },
         ],
       };
+      final feed = {'VLESS': vless, 'HTTP': http};
       final proxy = DesktopProxy(
         corePath: '/fake/core',
         domainPath: File(liveDomainPath).absolute.path,
@@ -5078,10 +5089,7 @@ void main() {
             },
             'importClientProfiles' => {
               'profiles': [
-                for (final MapEntry(:key, :value) in {
-                  'VLESS': vless,
-                  'HTTP': http,
-                }.entries)
+                for (final MapEntry(:key, :value) in feed.entries)
                   {
                     'name': '${payload['text']} $key',
                     'protocol': key,
@@ -5109,6 +5117,25 @@ void main() {
         ))
           for (final node in catalogList(source['nodes'])) node['name'],
       ], ['feed VLESS', 'pasted VLESS']);
+
+      // With none the policy can carry it is the policy that is wrong.
+      feed.remove('VLESS');
+      for (final (method, args) in [
+        ('refreshSubscription', {'id': 'sub1'}),
+        ('importClientProfiles', {'source': 'text', 'content': 'pasted'}),
+      ]) {
+        await expectLater(
+          proxy.request(method, args),
+          throwsA(
+            isA<PlatformException>().having(
+              (error) => error.code,
+              'code',
+              'policy_dns_conflict',
+            ),
+          ),
+          reason: method,
+        );
+      }
     });
 
     test('Defect #7: idempotent selectPolicyMember with groupId alias and expectedGroupGeneration succeeds cleanly', () async {

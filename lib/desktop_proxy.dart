@@ -1056,9 +1056,10 @@ final class DesktopProxy {
     ),
   );
 
-  // The servers among [nodeIds] that the compiler refuses, hidden ones and
-  // those whose per-app server is gone included (see _compileInputs).
-  static Future<Set<String>> _refusedOff(
+  // The servers among [nodeIds] that the compiler refuses, each with its code,
+  // hidden ones and those whose per-app server is gone included (see
+  // _compileInputs).
+  static Future<Map<String, String>> _refusedOff(
     String path,
     CatalogMap data,
     Set<String> nodeIds, {
@@ -1067,7 +1068,7 @@ final class DesktopProxy {
     PolicyReleaseCheckpoint releaseCheckpoint = hostPolicyReleaseCheckpoint,
   }) => Isolate.run(
     () => _withDomain(path, (request) {
-      final refused = <String>{};
+      final refused = <String, String>{};
       for (final input in _compileInputs(
         _workerCatalog(
           data,
@@ -1084,7 +1085,7 @@ final class DesktopProxy {
           _compileIn(request, input.context!, input.node);
         } on PlatformException catch (error) {
           if (!compilerRefused(error)) rethrow;
-          refused.add(input.node['id']! as String);
+          refused[input.node['id']! as String] = error.code;
         }
       }
       return refused;
