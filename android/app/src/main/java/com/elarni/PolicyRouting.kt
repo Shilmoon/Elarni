@@ -134,14 +134,6 @@ object PolicyRouting {
         else -> value
     }
 
-    val HOST_CAPABILITIES = PolicyCapabilities(
-        manifest = if (RELEASE_FIXED_TARGETS_ENABLED) ROUTING_POLICY_VERSION else 0,
-        selection = if (RELEASE_POLICY_GROUPS_ENABLED) 1 else 0,
-        reload = if (RELEASE_FIXED_TARGETS_ENABLED) 1 else 0,
-        dns = if (RELEASE_FIXED_TARGETS_ENABLED) 1 else 0,
-        clashGroupImport = RELEASE_GROUP_IMPORT_CAPABILITY,
-    )
-
     /** Whether [error] refuses what this release leaves out: callers commit zero catalog writes. */
     fun isCapabilityRefusal(error: Throwable): Boolean =
         (error as? AppFailure)?.code in setOf(ERR_GROUP_IMPORT_DISABLED, ERR_STRATEGY_UNSUPPORTED, ERR_RUNTIME_UNSUPPORTED)
@@ -282,17 +274,6 @@ object PolicyRouting {
         if (checkpoint.groupImportCapability <= 0) return 0
         return queryCapabilities(invoke = invoke, releaseGroupImportVersion = checkpoint.groupImportCapability, checkpoint = checkpoint).clashGroupImport
     }
-
-    /** Host-computed trusted F7 capability version. Never read from untrusted input. */
-    fun trustedPolicyGroupImportVersion(
-        libXrayCaps: JSONObject? = null,
-        releaseGroupImportVersion: Int = RELEASE_GROUP_IMPORT_CAPABILITY,
-        checkpoint: PolicyReleaseCheckpoint = RELEASE_CHECKPOINT,
-    ): Int = if (releaseGroupImportVersion <= 0 || checkpoint.groupImportCapability <= 0) 0
-    else minOf(
-        releaseGroupImportVersion.coerceIn(0, 1),
-        intersectCapabilities(libXrayCaps, ROUTING_POLICY_VERSION, releaseGroupImportVersion, checkpoint = checkpoint).clashGroupImport,
-    )
 
     private val policyInvokePassThrough = setOf(
         "invalid_backup", "invalid_backup_password", "backup_failed",
@@ -1197,34 +1178,7 @@ object PolicyRouting {
         return candidate.selected.isNotEmpty() && compileBlocked()
     }
 
-    data class LiveSessionDivergence(
-        val runningRevision: Long,
-        val pendingRevision: Long,
-        val health: PolicyHealthSummary,
-        val perAppTargetsLeft: List<String> = emptyList(),
-        val perAppTargetsChained: List<String> = emptyList(),
-    ) {
-        val usingPreviousConfig get() = true
-        val affectedCount get() = health.affectedCount + perAppTargetsLeft.size + perAppTargetsChained.size
-    }
-
-    fun journalEnvelope(
-        committed: JSONObject,
-        pending: JSONObject? = null,
-        kind: TransactionKind? = null,
-        baseRevision: Long = 0L,
-        targetRevision: Long = 0L,
-        liveTunnel: Boolean = false,
-        sourceId: String? = null,
-    ): JSONObject = obj("journalVersion" to 1, "committed" to committed).apply {
-        if (pending != null) {
-            put("pending", pending)
-            put("transaction", obj("kind" to (kind ?: TransactionKind.MUTATION).wire, "baseRevision" to baseRevision,
-                "targetRevision" to targetRevision, "liveTunnel" to liveTunnel, "startedAt" to now()).apply {
-                if (!sourceId.isNullOrEmpty()) put("sourceId", sourceId)
-            })
-        }
-    }
+    fun journalEnvelope(committed: JSONObject): JSONObject = obj("journalVersion" to 1, "committed" to committed)
 
     /** Separate sibling staging envelope holding ONLY the candidate catalog + transaction metadata (full 12 MiB capacity). */
     fun stagedPendingEnvelope(
@@ -1247,66 +1201,5 @@ object PolicyRouting {
         if (saved.optInt("journalVersion") != 1) throw AppFailure("storage_corrupt")
         val committed = saved.optJSONObject("committed") ?: throw AppFailure("storage_corrupt")
         return Catalog(committed) to (hasSeparatePending || saved.has("pending") || saved.has("transaction"))
-    }
-
-    data class TransactionResult(
-        val committed: Catalog,
-        val runtimeApplied: Boolean,
-        val preservedLiveTunnel: Boolean,
-        val divergence: LiveSessionDivergence?,
-    )
-
-    fun runTransaction(
-        before: Catalog,
-        candidate: Catalog,
-        kind: TransactionKind,
-        expectedRevision: Long? = null,
-        sourceId: String? = null,
-        liveTunnel: Boolean = false,
-        alreadyUsingPreviousConfig: Boolean = false,
-        runtimeChanged: Boolean = false,
-        preserveLiveTunnel: Boolean = false,
-        perAppLeft: List<String> = emptyList(),
-        perAppChained: List<String> = emptyList(),
-        validateCandidate: (Catalog) -> Unit = { it.validate() },
-        saveJournal: (JSONObject) -> Unit,
-        stagePending: ((JSONObject) -> Unit)? = null,
-        clearPending: (() -> Unit)? = null,
-        applyRuntime: (Catalog) -> Unit = {},
-        rollbackRuntime: (Catalog) -> Unit = {},
-    ): TransactionResult {
-        if (expectedRevision != null && before.revision != expectedRevision) throw AppFailure(ERR_REVISION_CONFLICT)
-        if (candidate.isV2) candidate.data.put("revision", maxOf(before.revision + 1L, candidate.revision))
-        validateCandidate(candidate)
-        val isRefresh = kind == TransactionKind.MANUAL_REFRESH || kind == TransactionKind.SCHEDULED_REFRESH
-        val shouldPreserve = liveTunnel && (preserveLiveTunnel ||
-            shouldPreserveLiveTunnelOnRefresh(liveTunnel, isRefresh, alreadyUsingPreviousConfig, before, candidate) {
-                perAppLeft.isNotEmpty() || perAppChained.isNotEmpty()
-            })
-        val applyRuntimeNow = runtimeChanged && !shouldPreserve
-        val needsStage = applyRuntimeNow || kind != TransactionKind.MUTATION || candidate.isV2 || before.isV2
-        var staged = false; var runtimeStarted = false
-        try {
-            if (needsStage) {
-                if (stagePending != null) {
-                    stagePending(stagedPendingEnvelope(candidate.data, kind, before.revision, candidate.revision, liveTunnel, sourceId))
-                } else {
-                    saveJournal(journalEnvelope(before.data, candidate.data, kind, before.revision, candidate.revision, liveTunnel, sourceId))
-                }
-                staged = true
-            }
-            if (applyRuntimeNow) { applyRuntime(candidate); runtimeStarted = true }
-            saveJournal(journalEnvelope(candidate.data))
-            if (staged) clearPending?.invoke()
-            val divergence = if (shouldPreserve) LiveSessionDivergence(before.revision, candidate.revision, summarizePolicyHealth(candidate), perAppLeft, perAppChained) else null
-            return TransactionResult(candidate, applyRuntimeNow, shouldPreserve, divergence)
-        } catch (error: Exception) {
-            if (runtimeStarted) runCatching { rollbackRuntime(before) }
-            if (staged) {
-                if (clearPending != null) runCatching { clearPending() }
-                else runCatching { saveJournal(journalEnvelope(before.data)) }
-            }
-            throw error
-        }
     }
 }

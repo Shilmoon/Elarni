@@ -345,7 +345,7 @@ class PolicyRoutingTest {
     // 3. Journaled manual & scheduled refresh, crash recovery, rollback & live tunnel
     // -----------------------------------------------------------------------
 
-    @Test fun journaledRefreshPreservesLiveTunnelOnPolicyLossesAndRollsBackOnFailure() {
+    @Test fun refreshWithPolicyLossesKeepsTheLiveTunnelAndNamesItsTransaction() {
         val before = sampleCatalog(version = 2, revision = 4L, routes = listOf(sampleRoute("r1", policy = serverPolicy("sub-a", "n1"))))
         // Candidate refresh lost target server n1 -> rule became unavailable(identityChanged) with pending binding.
         val lostPolicy = obj("version" to 1, "rules" to JSONArray(listOf(
@@ -365,70 +365,34 @@ class PolicyRoutingTest {
                 "reason" to "weakMatchNameOnly", "detectedRevision" to 4),
         ))))
 
-        // Test BOTH manual and scheduled refresh while VPN tunnel is live!
-        for (kind in listOf(PolicyRouting.TransactionKind.MANUAL_REFRESH, PolicyRouting.TransactionKind.SCHEDULED_REFRESH)) {
-            val writes = mutableListOf<JSONObject>()
-            var runtimeApplied = false
-            val res = PolicyRouting.runTransaction(
-                before = before.copy(), candidate = after.copy(), kind = kind, sourceId = "sub-a",
-                liveTunnel = true, runtimeChanged = true,
-                validateCandidate = { PolicyRouting.validateCatalogV2(it) },
-                saveJournal = { writes += it.copy() },
-                applyRuntime = { runtimeApplied = true },
-            )
-            assertFalse("$kind must NOT tear down or restart live VPN tunnel on policy loss", runtimeApplied)
-            assertTrue(res.preservedLiveTunnel)
-            val div = res.divergence!!
-            assertTrue(div.usingPreviousConfig)
-            assertEquals(4L, div.runningRevision)
-            assertEquals(5L, div.pendingRevision)
-            assertEquals(1, div.health.pendingIdentityChanges)
-            assertEquals(1, div.health.unavailableRules)
-            // Verify staged journal -> clean committed journal write sequence!
-            assertEquals(2, writes.size)
-            assertTrue(writes[0].has("pending"))
-            assertEquals(kind.wire, writes[0].getJSONObject("transaction").getString("kind"))
-            assertEquals("sub-a", writes[0].getJSONObject("transaction").getString("sourceId"))
-            assertFalse(writes[1].has("pending"))
-            assertEquals(5L, writes[1].getJSONObject("committed").getLong("revision"))
+        assertTrue("A refresh must NOT tear down or restart the live VPN tunnel on policy loss",
+            PolicyRouting.shouldPreserveLiveTunnelOnRefresh(true, true, alreadyUsingPreviousConfig = false, before, after) { false })
+        val health = PolicyRouting.summarizePolicyHealth(after)
+        assertEquals(1, health.pendingIdentityChanges)
+        assertEquals(1, health.unavailableRules)
 
-            // Interrupted crash recovery discards pending & returns committed.
-            val (recovered, hadPending) = PolicyRouting.recoverJournal(writes[0])
-            assertTrue(hadPending)
-            assertEquals(4L, recovered.revision)
+        // Both refreshes stage the candidate under their own kind and source, then commit it alone.
+        after.data.put("revision", 5L)
+        PolicyRouting.validateCatalogV2(after)
+        for (kind in listOf(PolicyRouting.TransactionKind.MANUAL_REFRESH, PolicyRouting.TransactionKind.SCHEDULED_REFRESH)) {
+            var committed: JSONObject? = null; var pending: JSONObject? = null
+            fun persist(value: Catalog, candidate: Catalog? = null) = Repository.persistCatalog(
+                { committed = it.copy() }, { pending = it.copy() }, { pending = null }, value, candidate, kind, liveTunnel = true, sourceId = "sub-a")
+            persist(before, after)
+            assertNull(committed)
+            assertTrue(pending!!.has("pending"))
+            assertEquals(kind.wire, pending!!.getJSONObject("transaction").getString("kind"))
+            assertEquals("sub-a", pending!!.getJSONObject("transaction").getString("sourceId"))
+            persist(after)
+            assertNull(pending)
+            assertFalse(committed!!.has("pending"))
+            assertEquals(5L, committed!!.getJSONObject("committed").getLong("revision"))
         }
 
-        // Rollback on failure after runtime apply restores previous runtime AND committed journal.
-        val rollbackWrites = mutableListOf<JSONObject>()
-        var rolledBackToRev = -1L
-        val healthyAfter = before.copy()
-        assertEquals("disk_full", assertThrows(AppFailure::class.java) {
-            PolicyRouting.runTransaction(
-                before = before.copy(), candidate = healthyAfter, kind = PolicyRouting.TransactionKind.MANUAL_REFRESH,
-                liveTunnel = true, runtimeChanged = true,
-                validateCandidate = { PolicyRouting.validateCatalogV2(it) },
-                saveJournal = { env ->
-                    rollbackWrites += env.copy()
-                    if (!env.has("pending") && rollbackWrites.size == 2) throw AppFailure("disk_full")
-                },
-                applyRuntime = {},
-                rollbackRuntime = { rolledBackToRev = it.revision },
-            )
-        }.code)
-        assertEquals(4L, rolledBackToRev)
-        assertEquals(3, rollbackWrites.size)
-        assertFalse("Final rollback write clears pending", rollbackWrites.last().has("pending"))
-        assertEquals(4L, rollbackWrites.last().getJSONObject("committed").getLong("revision"))
-
-        // Revision conflict throws policy_revision_conflict with zero writes.
-        val zeroWrites = mutableListOf<JSONObject>()
-        assertEquals(PolicyRouting.ERR_REVISION_CONFLICT, assertThrows(AppFailure::class.java) {
-            PolicyRouting.runTransaction(
-                before = before.copy(), candidate = before.copy(), kind = PolicyRouting.TransactionKind.MUTATION,
-                expectedRevision = 99L, validateCandidate = {}, saveJournal = { zeroWrites += it },
-            )
-        }.code)
-        assertTrue(zeroWrites.isEmpty())
+        // Recovery from an interrupted journal discards what was pending and returns what was committed.
+        val (recovered, hadPending) = PolicyRouting.recoverJournal(obj("journalVersion" to 1, "committed" to before.data, "pending" to after.data))
+        assertTrue(hadPending)
+        assertEquals(4L, recovered.revision)
     }
 
     // -----------------------------------------------------------------------
@@ -533,7 +497,7 @@ class PolicyRoutingTest {
 
     @Test fun f7GatingDefaultsDisabledAndProducesZeroCatalogWritesOnPasteFeedAndEdit() {
         assertEquals(PolicyRouting.RELEASE_CHECKPOINT.groupImportCapability, PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY)
-        assertEquals(0, PolicyRouting.trustedPolicyGroupImportVersion(obj("clashGroupImport" to 1), releaseGroupImportVersion = 0, checkpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED))
+        assertEquals(0, PolicyRouting.queryCapabilities({ _, _ -> obj("manifest" to 1, "clashGroupImport" to 1) }, releaseGroupImportVersion = 0, checkpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED).clashGroupImport)
         assertEquals(0, PolicyRouting.intersectCapabilities(obj("manifest" to 1, "clashGroupImport" to 1), checkpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED).clashGroupImport)
 
         val seenCapVersions = mutableListOf<Int>()
@@ -628,22 +592,19 @@ class PolicyRoutingTest {
         assertEquals("b1", cat.route("r1").getJSONObject("policy").objects("rules")[1].getJSONObject("target").getJSONObject("server").getString("nodeId"))
         assertFalse(cat.policyBindings.single().has("pending"))
 
-        // Policy-aware assetSelectors & RoutingAssets.dependencyDigest track cross-source server config & listRevisions.
+        // Policy-aware assetSelectors & Automation.coreRules track cross-source server config & listRevisions.
         cat.source("sub-b").objects("nodes")[0].getJSONObject("config").put("routing", obj("rules" to JSONArray(listOf(obj("domain" to JSONArray(listOf("geosite:steam")))))))
         val (needed, _) = cat.assetSelectors("r1")
         assertTrue("Policy custom rule selector is needed", "geosite:netflix" in needed)
         assertTrue("Cross-source policy target server selector is needed", "geosite:steam" in needed)
 
-        val digest1 = RoutingAssets.dependencyDigest(cat, "r1")
+        fun coreRules() = Automation.coreRules(cat.sources, cat.routes, cat.assignments, cat.data.mapObject("settings"), "n1", listOf("n1"), cat.policyGroups)
+        val rules = coreRules()
         cat.source("sub-b").objects("nodes")[0].put("configurationRevision", "rev-b1-v2")
-        val digest2 = RoutingAssets.dependencyDigest(cat, "r1")
-        assertNotEquals("Cross-source target server config change invalidates dependency digest", digest1, digest2)
-
-        val coreBefore = Automation.coreRules(cat.sources, cat.routes, cat.assignments, cat.data.mapObject("settings"), "n1", listOf("n1"), cat.policyGroups)
+        val retargeted = coreRules()
+        assertNotEquals("Cross-source target server config change invalidates coreRules", rules, retargeted)
         cat.route("r1").put("listRevisions", obj("m1" to obj("digest" to "e".repeat(64), "status" to "ready")))
-        val coreAfter = Automation.coreRules(cat.sources, cat.routes, cat.assignments, cat.data.mapObject("settings"), "n1", listOf("n1"), cat.policyGroups)
-        assertNotEquals("Managed list revision change invalidates coreRules", coreBefore, coreAfter)
-        assertNotEquals("Managed list revision change invalidates dependency digest", digest2, RoutingAssets.dependencyDigest(cat, "r1"))
+        assertNotEquals("Managed list revision change invalidates coreRules", retargeted, coreRules())
     }
 
     @Test fun refreshReconcilesWeakIdentityAcrossRepeatedRefreshesAndUnhideRestoresTarget() {

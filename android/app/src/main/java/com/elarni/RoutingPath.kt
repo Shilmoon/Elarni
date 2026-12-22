@@ -1041,7 +1041,6 @@ sealed interface PolicyDestination {
     /** Users may never construct an [Unavailable] repair state as a new destination choice. */
     val isUserSelectable: Boolean get() = this !is Unavailable
     val isLocalBinding: Boolean get() = this is Server || this is Group || this is Unavailable
-    val isAdvanced: Boolean get() = this is Server || this is Group
     fun toJson(): JSONObject
 
     data object Block : PolicyDestination {
@@ -1215,7 +1214,6 @@ data class PolicyExplainMember(
 )
 
 sealed interface PolicyExplainTarget {
-    val isBlocked: Boolean get() = this is Block || this is Unavailable || (this is Server && blocked) || (this is Group && blocked)
     data object Block : PolicyExplainTarget
     data object Direct : PolicyExplainTarget
     data class Proxy(val defaultProxyKind: String, val label: String?, val sourceLabel: String?) : PolicyExplainTarget

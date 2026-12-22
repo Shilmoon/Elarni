@@ -109,22 +109,6 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             return (System.nanoTime() - start) / 1_000_000
         }
 
-        /** Updates `elarniPolicy.revision` inside [compiled]'s config and recomputes `policyManifest.configDigest`. */
-        internal fun bumpCompiledPolicyRevision(compiled: Catalog.CompiledTunnel, nextRevision: Long): Catalog.CompiledTunnel {
-            val manifest = compiled.policyManifest?.copy() ?: return compiled
-            val config = compiled.config.copy()
-            config.optJSONObject("elarniPolicy")?.put("revision", nextRevision)
-            val utf8 = config.toString()
-            manifest.put("revision", nextRevision)
-            manifest.put("configDigest", PolicyRouting.sha256Hex(utf8.toByteArray(Charsets.UTF_8)))
-            return compiled.copy(
-                config = config,
-                configUtf8 = utf8,
-                policyManifest = manifest,
-                slotMap = compiled.slotMap?.copy(revision = nextRevision),
-            )
-        }
-
         private val explicitIpStrategies = setOf(
             "forceipv4", "forceipv6", "useipv4", "useipv6",
             "forceipv4v6", "forceipv6v4", "useipv4v6", "useipv6v4",

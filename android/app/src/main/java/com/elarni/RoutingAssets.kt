@@ -27,33 +27,6 @@ class RoutingAssets(context: Context) {
         }
         /** Stable SHA-256 digest of a managed domain list's parsed entries. */
         fun managedListDigest(domains: JSONArray): String = PolicyRouting.managedListDigest(domains)
-        /**
-         * Dependency digest for routing profile [routeId] covering geofiles (`assetRevision` and original SHA-256 digests),
-         * managed list revisions (`listRevisions`), route-local `policy`, reachable `policyGroups`, and cross-source target
-         * servers' configuration revisions and IP preferences.
-         */
-        fun dependencyDigest(catalog: Catalog, routeId: String): String {
-            val route = catalog.route(routeId)
-            val policy = route.optJSONObject("policy")
-            val referencedGroups = LinkedHashSet<String>()
-            policy?.objects("rules")?.forEach { rule ->
-                rule.optJSONObject("target")?.takeIf { it.string("kind") == "group" }?.let { referencedGroups.add(it.string("groupId")) }
-            }
-            val groups = catalog.policyGroups.filter { it.string("id") in referencedGroups }
-            val targets = JSONArray(Automation.policyReferencedServers(route, catalog.sources, catalog.policyGroups).map { srv ->
-                val nid = srv.string("id")
-                obj("id" to nid, "rev" to srv.string("configurationRevision", nid), "ip" to srv.string("ipPreference"))
-            })
-            val digests = Automation.geofileDigests(route)?.let { JSONObject(it) } ?: JSONObject()
-            return PolicyRouting.sha256Hex(Catalog.canonical(obj(
-                "assetRevision" to route.string("assetRevision"),
-                "geofileDigests" to digests,
-                "listRevisions" to route.mapObject("listRevisions"),
-                "policy" to (policy ?: JSONObject.NULL),
-                "groups" to JSONArray(groups),
-                "targets" to targets,
-            )).toByteArray(Charsets.UTF_8))
-        }
     }
     /** [originals] of [route] in this app's assets. */
     fun originals(route: JSONObject) = originals(root, route)

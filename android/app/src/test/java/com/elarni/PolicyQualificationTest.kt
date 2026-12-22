@@ -113,9 +113,10 @@ class PolicyQualificationTest {
         assertEquals(compiled.fixedTargetsEnabled, PolicyRouting.RELEASE_FIXED_TARGETS_ENABLED)
         assertEquals(compiled.policyGroupsEnabled, PolicyRouting.RELEASE_POLICY_GROUPS_ENABLED)
         assertEquals(compiled.groupImportCapability, PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY)
-        assertEquals(if (compiled.fixedTargetsEnabled) PolicyRouting.ROUTING_POLICY_VERSION else 0, PolicyRouting.HOST_CAPABILITIES.manifest)
-        assertEquals(if (compiled.policyGroupsEnabled) 1 else 0, PolicyRouting.HOST_CAPABILITIES.selection)
-        assertEquals(compiled.groupImportCapability, PolicyRouting.HOST_CAPABILITIES.clashGroupImport)
+        val host = PolicyRouting.queryCapabilities(invoke = { _, _ -> obj("manifest" to 1, "selection" to 1, "reload" to 1, "dns" to 1, "clashGroupImport" to 1) })
+        assertEquals(if (compiled.fixedTargetsEnabled) PolicyRouting.ROUTING_POLICY_VERSION else 0, host.manifest)
+        assertEquals(if (compiled.policyGroupsEnabled) 1 else 0, host.selection)
+        assertEquals(compiled.groupImportCapability, host.clashGroupImport)
 
         assertEquals(PolicyRouting.PolicyReleaseCheckpoint.LEGACY, PolicyRouting.PolicyReleaseCheckpoint.fromBuildFlag("legacy"))
         assertEquals(PolicyRouting.PolicyReleaseCheckpoint.FIXED, PolicyRouting.PolicyReleaseCheckpoint.fromBuildFlag("fixed"))
