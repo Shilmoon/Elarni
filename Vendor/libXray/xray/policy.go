@@ -735,7 +735,10 @@ func DecodePolicyManifest(raw json.RawMessage) (*PolicyManifest, error) {
 	var head struct {
 		Version *uint `json:"version"`
 	}
-	if jsonv2.Unmarshal(raw, &head) == nil && head.Version != nil && *head.Version != PolicyManifestVersion {
+	if jsonv2.Unmarshal(raw, &head) != nil || head.Version == nil {
+		return nil, fmt.Errorf("%w: invalid policyManifest version", ErrPolicyInvalid)
+	}
+	if *head.Version != PolicyManifestVersion {
 		return nil, fmt.Errorf("%w: %w: unsupported version %d", ErrPolicyInvalid, ErrPolicyManifestVersion, *head.Version)
 	}
 	var manifest PolicyManifest
