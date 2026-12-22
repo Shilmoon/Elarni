@@ -788,7 +788,9 @@ class Automation(
          *  the running tunnel ([CorePlan.nodes]). */
         fun coreState(reply: JSONObject, nodes: Map<String, String>): CoreState? {
             val status = reply.optJSONObject("status")?.takeIf { reply.optBoolean("running") } ?: return null
-            return nodes[status.string("active")]?.let { CoreState(it, selects = !status.optBoolean("exhausted"), switches = status.optLong("switches"), resolve = status.optLong("resolve"),
+            val raw = status.opt("switches")
+            val switches = (raw as? Int)?.takeIf { it >= 0 } ?: (raw as? Long)?.takeIf { it in 0..Int.MAX_VALUE }?.toInt()
+            return nodes[status.string("active")]?.let { CoreState(it, selects = !status.optBoolean("exhausted"), switches = switches, resolve = status.optLong("resolve"),
                 restoreToken = status.string("restoreToken"),
                 missing = status.objects("members").filter { member -> member.string("state") == "missing" }.map { member -> member.string("tag") }.toSet()) }
         }
@@ -826,12 +828,12 @@ class Automation(
  *  outbound it names is, in its order. */
 class CorePlan(val spec: JSONObject, val nodes: Map<String, String>)
 
-/** The server a core that changes servers by itself uses ([Automation.coreState]), and whether it [selects]: with no server
- *  left that answers it stays where it is, and recovery is this app's again. */
-/** The running core's selector: the server it uses, whether it has one that answers, how many times it asked to look up the
- *  names of its [missing] servers again ([resolve]), and their outbounds. */
-data class CoreState(val active: String, val selects: Boolean, val resolve: Long = 0, val missing: Set<String> = emptySet(),
-                     val restoreToken: String = "", val switches: Long = 0)
+/** The running core's selector: the server it uses, whether it [selects] (with no server left that answers it stays where it
+ *  is, and recovery is this app's again), how many [switches] the selector has made so far (null when absent from the
+ *  status, which a check that must name the running member refuses: [Engine.nativeMatches]), how many times it asked to
+ *  look up the names of its [missing] servers again ([resolve]), and their outbounds. */
+data class CoreState(val active: String, val selects: Boolean, val switches: Int? = null, val resolve: Long = 0,
+                     val missing: Set<String> = emptySet(), val restoreToken: String = "")
 
 /** Resolved recovery check targets ([Automation.planTargets]), with the second check's host when one will be sent. */
 data class PlannedTargets(val targets: List<JSONObject>, val secondHost: String? = null, val secondAutomatic: Boolean = false)

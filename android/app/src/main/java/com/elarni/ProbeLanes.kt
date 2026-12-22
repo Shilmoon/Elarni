@@ -18,12 +18,14 @@ internal class ProbeStarts {
     }
 }
 
-internal data class ProbeAttempt<T>(val value: T?, val cut: Boolean)
+internal data class ProbeAttempt<T>(val value: T?, val cut: Boolean, val refused: Boolean = false)
 
 /**
  * Runs [probe] across [targets] until one yields a non-null result, spacing starts on [keys] via [starts].
  * With [deadline] (in [clock] seconds), a target whose [budget] seconds do not fit after spacing (or whose [probe]
  * throws `AppFailure("deadline")` after preparation) stops the attempt with `cut = true` rather than failing.
+ * A probe that refuses the server (`AppFailure("unsupported_ping_method")`, [Engine.probeable]) stops it with
+ * `refused = true`: no check of that server is possible, which is no failure.
  */
 internal suspend fun <T> spacedProbeAttempt(
     targets: List<JSONObject>,
@@ -61,6 +63,7 @@ internal suspend fun <T> spacedProbeAttempt(
                 cut = true
                 break
             }
+            if (failure.code == "unsupported_ping_method") return ProbeAttempt(null, cut = false, refused = true)
             null
         } catch (_: Throwable) {
             null

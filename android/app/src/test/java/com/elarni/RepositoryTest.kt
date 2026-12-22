@@ -1,5 +1,6 @@
 package com.elarni
 
+import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -37,6 +38,138 @@ class RepositoryTest {
         assertEquals("Connecting without a core", Repository.TICK, wait(stopped.copy(connection = "connecting", online = false)), 0.0)
         assertEquals("A wake resume without a core", Repository.TICK, wait(stopped.copy(exhausted = true, pending = true)), 0.0)
     }
+    // A server the running core carries over XDNS is never checked through it: liveness, recovery's health check and the
+    // transfer check stay overdue, and a tick that counted them kept the monitor at 2 s for as long as the core ran.
+    @Test fun checksThatNeverRunForAnXdnsServerAreNotDue() {
+        val quiet = Repository.TickView()
+        fun wait(attributable: Boolean, health: Double?, liveness: Double?, transfer: Double?) =
+            Repository.tickWait(quiet.copy(due = Repository.coreChecksDue(attributable, health, liveness, transfer)), 100.0)
+        assertEquals("Never run: none is due", Repository.calmTick, wait(false, 100.0, 100.0, 40.0), 0.0)
+        assertEquals("Overdue checks of a server they can check", Repository.TICK, wait(true, 100.0, null, null), 0.0)
+        assertEquals(Repository.TICK, wait(true, null, 100.0, null), 0.0)
+        assertEquals(Repository.TICK, wait(true, null, null, 40.0), 0.0)
+        assertEquals("The first transfer check, 5 s away", 5.0, wait(true, null, null, 105.0), 0.0)
+    }
+    private fun refreshed(b: String, selected: String) = Catalog(JSONObject().put("selectedNodeId", selected).put("subscriptions", JSONArray().put(
+        JSONObject().put("id", "s").put("nodes", JSONArray().put(JSONObject().put("id", "a").put("configurationRevision", "a1"))
+            .put(JSONObject().put("id", "b").put("configurationRevision", b))))))
+    // The core started on a with backup b1; a refresh brought b2 (XDNS) and kept the core, which then moved to b by itself. Its
+    // checks measure b1, and the restarts they lead to count against b1: b2, which a restart brings, is a server of its own.
+    @Test fun aRunningCoresChecksCountTheRevisionItCarriesAfterARefreshAndFailover() {
+        val carried = mapOf("a" to "a1", "b" to "b1")
+        val followed = refreshed("b2", selected = "b")
+        assertFalse("A retained b1 cannot verify b2", Engine.matchesRevision(followed, "b", carried))
+        assertFalse("A proposed member left out of the running plan cannot answer", Engine.matchesRevision(followed, "b", mapOf("a" to "a1")))
+        assertTrue("The running revision can answer", Engine.matchesRevision(refreshed("b1", "b"), "b", carried))
+        assertEquals("b:b1", Repository.runningServer(followed, carried))
+        assertEquals("Without a core, the catalog's", "b:b2", Repository.runningServer(followed, null))
+        // b1's transfers stall and recovery restarts it once; the restart starts b2, whose own stall may restart it once too.
+        val transfer = TransferCheck()
+        fun confirm(time: Double) { transfer.record(TransferCheck.STALLED, time, 0L); transfer.record(TransferCheck.STALLED, time + 2, 0L) }
+        transfer.started(0.0, Repository.runningServer(followed, carried)); confirm(1.0)
+        assertTrue(transfer.mayRestart(Repository.runningServer(followed, carried)))
+        transfer.restarting(Repository.runningServer(followed, carried)); transfer.stopped()
+        val restarted = mapOf("b" to "b2")
+        transfer.started(10.0, Repository.runningServer(followed, restarted)); confirm(11.0)
+        assertTrue("b1's restart is not b2's", transfer.mayRestart(Repository.runningServer(followed, restarted)))
+        // A refresh that kept the core while b ran: b1 passed, then failed twice, so its core restarts.
+        val liveness = LivenessCheck()
+        assertFalse(liveness.checked(Repository.runningServer(refreshed("b1", selected = "b"), carried), true, 0.0))
+        assertFalse(liveness.checked(Repository.runningServer(followed, carried), false, 60.0))
+        assertTrue("b1 failed twice after it passed", liveness.checked(Repository.runningServer(followed, carried), false, 120.0))
+    }
+    @Test fun selectingTheCurrentGroupOptionAgainRetiresRetainedChecks() {
+        val before = refreshed("b1", "b")
+        val group = JSONObject().put("name", "region").put("options", JSONArray().put("se")).put("selected", "se")
+        before.node("b").put("config", JSONObject().put("elarniGroups", JSONArray().put(group)))
+        val after = before.copy()
+        after.selectGroup("b", "region", "se")
+        assertEquals(before.node("b").getJSONObject("config").toString(), after.node("b").getJSONObject("config").toString())
+        assertNotEquals("b1", after.node("b").getString("configurationRevision"))
+        assertTrue("A group edit does not go through refresh", Repository.retainedSelectionChanged(true, before, after))
+        assertFalse(Repository.retainedSelectionChanged(false, before, after))
+        assertFalse(Repository.retainedSelectionChanged(true, before, before.copy()))
+        assertTrue(Repository.retainedSelectionChanged(true, before, refreshed("b1", "a")))
+    }
+
+    @Test fun retainedCoreDropsASecondStallWhenTheSelectionIsReplaced() {
+        val transfer = TransferCheck()
+        val checks = PathChecks(LivenessCheck(), transfer)
+        val recovery = Automation(JSONObject())
+        val carried = mapOf("b" to "b1")
+        val original = refreshed("b1", "b")
+        val replacement = refreshed("b2", "b")
+        transfer.started(0.0, "b:b1")
+        transfer.record(TransferCheck.STALLED, 1.0, 0)
+        val pending = transfer.begin(0)
+        checks.liveness.checked("b:b1", false, 1.0)
+        recovery.failures = 1
+        val warned = AppState(catalog = original.data, connection = "connected", liveness = "noTraffic", noTrafficSince = 1L)
+        val current = Engine.matchesRevision(replacement, "b", carried)
+        assertFalse(current)
+        Repository.resetRetainedChecks(checks, recovery, 2.0, Repository.runningServer(replacement, carried))
+        assertNull(checks.liveness.at)
+        assertEquals(0, recovery.failures)
+        fun wait() = Repository.tickWait(Repository.TickView(troubled =
+            Repository.coreTroubled(current, warned, transfer, recovery)), 2.0)
+        assertEquals(Repository.calmTick, wait(), 0.0)
+        pending.finish(TransferCheck.STALLED)
+        assertNull("The retained core's late verdict is obsolete", transfer.takeVerdict(0))
+        assertFalse(transfer.confirmed)
+        assertEquals(Repository.calmTick, wait(), 0.0)
+        assertTrue("A real warning on a matching member still needs a tick",
+            Repository.coreTroubled(true, warned, transfer, recovery))
+    }
+
+    @Test fun ambiguousNativeSwitchesLeaveLivenessRecoveryAndTransferUnverified() = runBlocking {
+        val targets = listOf(obj("id" to "one", "url" to "https://one.example/"), obj("id" to "two", "url" to "https://two.example/"))
+        val a0 = CoreState("a", true, 0); val b1 = CoreState("b", true, 1); val a2 = CoreState("a", true, 2)
+        suspend fun runProbe(strict: Boolean, states: ArrayDeque<CoreState?>, passes: Boolean) =
+            spacedProbeAttempt(targets, emptySet(), ProbeStarts(), { 0L }, wait = {}) {
+                Engine.runAttributedListenerProbe("a", strict, readNative = states::removeFirst) { if (passes) 12L else throw AppFailure("ping_failed") }
+            }
+
+        // Liveness: A passed and failed once; ambiguous transitions refuse without triggering restart; ordinary control restarts.
+        val liveness = LivenessCheck()
+        assertFalse(liveness.checked("a:a1", true, 1.0)); assertFalse(liveness.checked("a:a1", false, 2.0))
+        for ((before, after, passes) in listOf(Triple(b1, b1, true), Triple(a0, b1, true), Triple(a0, b1, false), Triple(a0, a2, true), Triple(a0, a2, false))) {
+            val attempt = runProbe(true, ArrayDeque(listOf(before, after)), passes)
+            assertTrue(attempt.refused); assertFalse(Repository.countsLivenessAttempt(liveness, 0L, attempt))
+        }
+        val ordinaryLiveness = runProbe(false, ArrayDeque(listOf(b1)), false)
+        assertFalse(ordinaryLiveness.refused); assertTrue(Repository.countsLivenessAttempt(liveness, 0L, ordinaryLiveness))
+        assertTrue(liveness.checked("a:a1", false, 3.0))
+
+        // Recovery health & failover round: ambiguous completion does not increment failures or switch; ordinary control counts.
+        val recovery = Automation(JSONObject()).apply { failures = 2 }; val healthLiveness = LivenessCheck()
+        for (after in listOf(b1, a2)) {
+            val attempt = runProbe(true, ArrayDeque(listOf(a0, after)), false)
+            assertTrue(attempt.refused); assertFalse(Repository.countsHealthAttempt(healthLiveness, 0L, false, attempt))
+        }
+        assertEquals(2, recovery.failures)
+        assertEquals("a", recovery.choose("lowestLatency", listOf("a", "b"), "a", mapOf("b" to 10.0), healthy = true, time = 100.0))
+        assertTrue(Repository.countsHealthAttempt(healthLiveness, 0L, false, runProbe(false, ArrayDeque(listOf(b1)), false)))
+
+        // Transfer check: 1 stall recorded; ambiguous transitions downgrade to inconclusive; ordinary control confirms 2nd stall.
+        val transfer = TransferCheck(); transfer.started(0.0, "a:a1")
+        assertFalse(transfer.record(TransferCheck.STALLED, 1.0, 0L))
+        for ((current, raw) in listOf(b1 to TransferCheck.STALLED, b1 to TransferCheck.OK, a2 to TransferCheck.STALLED, a2 to TransferCheck.OK, null to TransferCheck.STALLED)) {
+            val filtered = Repository.attributedTransferVerdict(raw, "a", true, a0, current)
+            assertEquals(TransferCheck.INCONCLUSIVE, filtered)
+            assertFalse(transfer.record(filtered, 2.0, 0L)); assertEquals(1, transfer.stalls); assertFalse(transfer.confirmed)
+        }
+        assertEquals(TransferCheck.STALLED, Repository.attributedTransferVerdict(TransferCheck.STALLED, "a", true, a0, a0))
+        val ordinaryVerdict = Repository.attributedTransferVerdict(TransferCheck.STALLED, "a", false, a0, b1)
+        assertEquals(TransferCheck.STALLED, ordinaryVerdict); assertTrue(transfer.record(ordinaryVerdict, 3.0, 0L)); assertTrue(transfer.confirmed)
+
+        // Tick eligibility: strict before-follow mismatch keeps monitor calm; ordinary control stays attributable.
+        assertFalse(Repository.canCheckSelected(false, true, true, "a", b1))
+        assertFalse(Repository.canCheckSelected(false, true, true, "a", null))
+        assertTrue(Repository.canCheckSelected(false, true, true, "a", a0))
+        assertTrue(Repository.canCheckSelected(false, false, true, "a", b1))
+        assertEquals(Repository.calmTick, Repository.tickWait(Repository.TickView(due = Repository.coreChecksDue(false, 10.0, 10.0, 10.0)), 100.0), 0.0)
+    }
+
     @Test fun calmTickWaitCountsFromTickStartAndRespectsFloor() {
         val quiet = Repository.TickView()
         assertEquals("A 4 s tick leaves 26 s so the next tick is at start + calmTick", 26.0, Repository.tickWait(quiet, time = 104.0, start = 100.0), 0.0)
@@ -572,6 +705,55 @@ class RepositoryTest {
                 assertEquals("per_app_target_unresolved", Repository.perAppTargetUnresolvedMessage(repeated, lastShown = afterLockdown.perAppTargetUnresolvedEvent))
             }
         }
+    }
+
+    // A test refused because no check can name an XDNS server's outbound is marked so, and nothing else is: the server row
+    // and the test screen then say it cannot be checked, not that it failed. The code stays as the lanes and failover read it.
+    @Test fun aTestRefusedForXdnsIsMarkedUncheckable() {
+        val xdns = Repository.pingFailure("a", AppFailure("unsupported_ping_method", Engine.XdnsCheckRefused()), 7.0)
+        assertEquals("a", xdns.string("nodeId")); assertEquals("failed", xdns.string("status")); assertEquals(7.0, xdns.getDouble("timestamp"), 0.0)
+        assertEquals("unsupported_ping_method", xdns.string("error"))
+        assertTrue(xdns.optBoolean("uncheckable"))
+        val ordinary = Repository.pingFailure("b", AppFailure("unsupported_ping_method"), 7.0)
+        assertEquals("unsupported_ping_method", ordinary.string("error"))
+        assertFalse(ordinary.has("uncheckable"))
+        val named = Repository.pingFailure("c", AppFailure("per_app_target_missing", apps = listOf("com.example")), 7.0)
+        assertEquals(listOf("com.example"), named.strings("apps"))
+        assertFalse(named.has("uncheckable"))
+        assertEquals("operation_failed", Repository.pingFailure("d", IllegalStateException(), 7.0).string("error"))
+        assertFalse(Repository.pingFailure("d", IllegalStateException(), 7.0).has("apps"))
+    }
+
+    // Home republishes when whether the selected server can be checked changes. The DNS tunnel labels are read with the
+    // catalog they describe, whose edits the signature counts.
+    @Test fun publishFollowsTheSessionsXdnsFacts() {
+        fun signature(edits: Long, uncheckable: Boolean) =
+            Repository.publishSignature(false, edits, null, "disabled", false, "connected", null, null, uncheckable)
+        val ordinary = signature(1L, false)
+        assertEquals(ordinary, Repository.publishSignature(false, 1L, null, "disabled", false, "connected", null, null))
+        assertNotEquals(ordinary, signature(1L, true))
+        assertNotEquals(signature(1L, true), signature(2L, true))
+    }
+
+    // A refresh kept a core whose checks had warned of no traffic or cut-off transfers and selected a server no check through
+    // it can verify; a transfer check that began before then ended late and stalled again. Home, the notification, the widget
+    // and the tile read the traffic state, which says nothing for that selection, and the state does not change for the late
+    // stall. The checks' own evidence stays, so the monitor's pace and recovery go on as before, and a checkable session
+    // still warns.
+    @Test fun anUncheckableSelectionShowsNoWarningOfTheCoreItReplaced() {
+        val warned = AppState(catalog = JSONObject(), connection = "connected", liveness = "noTraffic", noTrafficSince = 1_000L, stalled = true)
+        assertEquals("noTraffic", warned.trafficState)
+        assertEquals("stalled", warned.copy(liveness = "ok").trafficState)
+        val replaced = warned.copy(uncheckable = true)
+        assertNull("existing no traffic", replaced.trafficState)
+        assertNull("existing stall", replaced.copy(liveness = "ok").trafficState)
+        assertEquals("noTraffic", replaced.liveness); assertEquals(1_000L, replaced.noTrafficSince); assertTrue(replaced.stalled)
+        fun signature(state: AppState) = Repository.publishSignature(false, 1L, null, "healthy", false, state.connection, state.trafficState, null, state.uncheckable)
+        val quiet = AppState(catalog = JSONObject(), connection = "connected", liveness = "ok", uncheckable = true)
+        val late = quiet.copy(stalled = true)
+        assertNull("late stall", late.trafficState)
+        assertEquals(signature(quiet), signature(late))
+        assertEquals("stalled", late.copy(uncheckable = false).trafficState)
     }
 
     // A provider's reserve group (docs/PROVIDERS.md): its Connect waits out a lookup that failed for every member as boot

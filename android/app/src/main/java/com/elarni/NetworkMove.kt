@@ -16,9 +16,12 @@ class EndpointTable(entries: List<Entry>) {
      *  [preference] and the outbound's [strategy]; [pinned], "Resolve server until reconnect"; [fixed], addresses that are the
      *  same on every network (a host mapping's or the profile's own, a numeric server address, or a blocked name); [written],
      *  whether the config the core runs holds [selected] instead of the name, which the core otherwise looks up itself;
+     *  [resolver], the address of an XDNS outbound's resolver, the provider's literal and one of that outbound's alternatives,
+     *  which a start leaves out ("noRoute") while the network's link has no route for it ([Engine.prepareTunnel]);
      *  [managed], a closed outbound a provider group's running selector asks for again itself ([Engine.restore]). */
     data class Entry(val path: String, val host: String, val selected: InetAddress?, val preference: String, val strategy: String,
-        val pinned: Boolean, val fixed: Boolean, val written: Boolean, val closed: String?, val managed: Boolean = false)
+        val pinned: Boolean, val fixed: Boolean, val written: Boolean, val closed: String?, val resolver: InetAddress? = null,
+        val managed: Boolean = false)
     /** Whether the answer for [entry]'s name can change the decision: it is not fixed, and the start closed its outbound or
      *  wrote its address into the config without a pin. */
     fun open(entry: Entry) = !entry.fixed && (entry.selected == null && !entry.managed || entry.written && !entry.pinned)
@@ -26,6 +29,8 @@ class EndpointTable(entries: List<Entry>) {
     fun restored(updates: List<Entry>) { val byPath = updates.associateBy { it.path }; entries = entries.map { byPath[it.path] ?: it } }
     /** The names to look up on the next network: those whose answer can change the decision. */
     fun names() = entries.filter(::open).map { it.host }.distinct()
+    /** The XDNS outbounds' resolvers, by outbound ("/outbounds/<index>"). */
+    fun resolvers() = entries.filter { it.resolver != null }.groupBy { it.path.split('/').take(3).joinToString("/") }
 }
 
 /** Whether the core restarts after the network it started on left. A restart resets every connection the core carries, so
@@ -59,7 +64,8 @@ object NetworkMove {
      *  start closed now resolves. Either only when the address a start would take, the first the policy allows, routes on the
      *  new link: an IPv4-only answer on IPv6-only mobile data without 464XLAT would restart every flow for an endpoint that
      *  still cannot work. An unchanged address, an answer that still holds it, a public address that changed (geo DNS),
-     *  "Resolve server until reconnect" and static mappings keep it, as does a failed lookup. Recovery settings play no part. */
+     *  "Resolve server until reconnect" and static mappings keep it, as does a failed lookup. Recovery settings play no part.
+     *  An XDNS outbound's resolvers, which no lookup changes, follow [resolverReason]. */
     fun restartReason(table: EndpointTable, answers: Map<String, Result<List<InetAddress>>>, link: Link): String? {
         for (entry in table.entries) {
             // The running selector restores a member it holds as missing itself.
@@ -75,8 +81,26 @@ object NetworkMove {
             if (!link.routes(selected)) return "no route for ${entry.path}"
             if (local(selected) && selected !in usable) return "local address of ${entry.path} not on this network"
         }
-        return null
+        return resolverReason(table, link)
     }
+    /** Why the core restarts for an XDNS outbound's resolvers ([EndpointTable.resolvers]) on [link]: none it uses has a route
+     *  there, and one the start left out for its route has. One the family preference left out stays out, and with no other
+     *  to take, the outbound keeps those it uses, whose route may come. */
+    fun resolverReason(table: EndpointTable, link: Link): String? = table.resolvers().entries.firstOrNull { (_, resolvers) ->
+        unrouted(resolvers, link) && resolvers.any { it.closed == "noRoute" && link.routes(it.resolver!!) }
+    }?.let { "no resolver of ${it.key} routes" }
+    /** Whether an XDNS outbound of [table] waits for a route on [link]: none of the resolvers it uses has one, and one the
+     *  start left out for its route may get one, which restarts the core ([resolverReason]). */
+    fun resolversWait(table: EndpointTable, link: Link) = table.resolvers().values.any { resolvers ->
+        unrouted(resolvers, link) && resolvers.any { it.closed == "noRoute" }
+    }
+    private fun unrouted(resolvers: List<EndpointTable.Entry>, link: Link) = resolvers.none { it.selected?.let(link::routes) == true }
+    /** Why the core restarts for an XDNS outbound's resolvers while [used] stayed in [networks] and [selected] is the
+     *  physical network new sockets use now: [resolverReason] on [selected]'s link, which only a table with XDNS
+     *  resolvers reads. No lookup: resolvers are literals, and ordinary endpoints wait for [used] to leave ([MoveCheck]).
+     *  Null once [used] left, without a [selected] network, or without a link. */
+    fun <N> relinkReason(table: EndpointTable, used: N, selected: N?, networks: Collection<N>, link: (N) -> Link?): String? =
+        if (selected == null || used !in networks || table.resolvers().isEmpty()) null else link(selected)?.let { resolverReason(table, it) }
 
     /** The interface 464XLAT's CLAT stacks on the link interface [base]: "v4-" and its name, as AOSP's Nat464Xlat names it. */
     fun clatInterface(base: String) = "v4-$base"
@@ -126,7 +150,15 @@ class MoveLookups(val table: EndpointTable) {
     /** Each name's answer, which a change of the link judges again. */
     private val answers = LinkedHashMap<String, Result<List<InetAddress>>>()
     private var retries = 0
-    val complete get() = pending.isEmpty() && routePending.isEmpty()
+    /** Whether an XDNS outbound waits for a route on the link ([NetworkMove.resolversWait]). */
+    private var resolversWait = false
+    /** Whether the decision waits for the network's link, which Android may not have yet: none was judged, and an XDNS
+     *  outbound has a resolver the start left out for its route, which that link may route ([NetworkMove.resolverReason]).
+     *  Names need no such wait: without the link they stay [pending]. */
+    private var linkPending = table.resolvers().values.any { resolvers -> resolvers.any { it.closed == "noRoute" } }
+    val complete get() = pending.isEmpty() && routePending.isEmpty() && !resolversWait && !linkPending
+    /** Whether another round runs: names to look up, or the link to read. */
+    val again get() = pending.isNotEmpty() || linkPending
     /** Takes the [answers] a round of lookups of [pending] gave on the network [link] describes: the reason to restart the
      *  core ([NetworkMove.restartReason]) for these and the earlier answers, or null. Names without an answer stay pending.
      *  Without the link, which the network leaving takes, nothing is decided and every name stays pending. */
@@ -153,6 +185,7 @@ class MoveLookups(val table: EndpointTable) {
                 next != selected && (!link.routes(selected) || NetworkMove.local(selected) && selected !in usable)
             }
         }
+        resolversWait = NetworkMove.resolversWait(table, link); linkPending = false
         return NetworkMove.restartReason(table, answers, link)
     }
     /** Seconds until the next round of the pending names: 1, 2, 4, 8, 16, then 30. */
@@ -187,6 +220,21 @@ class MoveCheck<N>(val network: N, val path: Long, val table: EndpointTable, gen
     }
 }
 
+/** Judges XDNS resolvers on [selected]'s link while [used] stays listed ([NetworkMove.relinkReason]), at most once per
+ *  `(table, selected, observed)` once readable; ignores stale snapshots and leaves null links unjudged. */
+class ResolverRelink<N> {
+    private var table: EndpointTable? = null; private var selected: N? = null; private var generation = -1L
+    fun reason(table: EndpointTable, used: N, selected: N?, networks: Collection<N>, observed: Long, current: Long = observed,
+        link: (N) -> NetworkMove.Link?): String? {
+        if (observed != current || selected == null || used !in networks || table.resolvers().isEmpty()) return null
+        if (this.table === table && this.selected == selected && this.generation == observed) return null
+        var read = false
+        val reason = NetworkMove.relinkReason(table, used, selected, networks) { link(it)?.also { read = true } }
+        if (read) { this.table = table; this.selected = selected; this.generation = observed }
+        return reason
+    }
+}
+
 /** A restart or a switch of server decided on the network path at [generation] ([NetworkWatch.generation]) of [watch]. It
  *  goes with the start through its preparation (lookups, downloads) and failover's candidate round to the start's first
  *  change of the runtime, the stop of the running core ([Engine.start]). Once the path moved it says nothing about that core,
@@ -215,6 +263,8 @@ class NetworkWatch {
     fun capabilities(network: Long, signature: String) = networks[network]?.let { seen ->
         (seen.capabilities != null && seen.capabilities != signature).also { seen.capabilities = signature }
     } == true
+    /** Whether [network] has already reported link properties since it became available. */
+    fun hasLink(network: Long) = networks[network]?.link != null
     /** Its addresses and routes read [signature]; true when they changed since its first reading. */
     fun link(network: Long, signature: String) = networks[network]?.let { seen ->
         (seen.link != null && seen.link != signature).also { seen.link = signature }

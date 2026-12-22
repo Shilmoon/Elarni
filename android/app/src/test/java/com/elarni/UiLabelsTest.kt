@@ -1,5 +1,6 @@
 package com.elarni
 
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -211,5 +212,60 @@ class UiLabelsTest {
         val moved = deviceIDCacheKey("sub-1", "inst-1", source(jsonLink = "https://b.example/sub.json"))
         assertEquals("bbbb00002222", resolve(moved))
         assertEquals(3, calls)
+    }
+
+    // "DNS tunnel" follows the transport and security of the summary only where the caller passes it (a server whose own
+    // profile is one, [DnsTunnels]); the summary never shows a resolver, its URL or the logical server.
+    @Test fun theDnsTunnelQualifierFollowsTheTransportSummary() {
+        val mask = JSONObject().put("udp", JSONArray().put(JSONObject().put("type", "xdns").put("settings", JSONObject()
+            .put("domain", "t.example.net").put("resolvers", JSONArray().put(JSONObject().put("addrs", JSONArray(listOf("udp://192.0.2.53:53"))))))))
+        val xdns = JSONObject().put("config", JSONObject().put("outbounds", JSONArray()
+            .put(JSONObject().put("protocol", "vless").put("settings", JSONObject().put("address", "logical.example.org"))
+                .put("streamSettings", JSONObject().put("network", "kcp").put("security", "tls").put("finalmask", mask)))
+            .put(JSONObject().put("protocol", "freedom"))))
+        assertEquals(listOf("kcp", "tls"), transportParts(xdns, null))
+        val labelled = transportParts(xdns, "DNS tunnel")
+        assertEquals(listOf("kcp", "tls", "DNS tunnel"), labelled)
+        for (secret in listOf("192.0.2.53", "udp://", "t.example.net", "logical.example.org")) assertFalse(secret, labelled.any { secret in it })
+        // Raw TCP and no security leave only the qualifier, and a summary without it is the one before.
+        val plain = JSONObject().put("config", JSONObject().put("outbounds", JSONArray().put(JSONObject().put("protocol", "vless")
+            .put("streamSettings", JSONObject().put("network", "raw").put("security", "none")))))
+        assertEquals(listOf("DNS tunnel"), transportParts(plain, "DNS tunnel"))
+        assertEquals(emptyList<String>(), transportParts(plain, null))
+        assertEquals(listOf("vless", "kcp", "tls"), protocolParts(xdns))
+    }
+
+    // The VPN's own status stays "Connected"; the line that says the server cannot be checked shows only while the running
+    // core carries the selected server over XDNS, and a test refused for that reason is not shown as a failure.
+    @Test fun anUncheckableServerIsNeitherVerifiedNorFailed() {
+        assertTrue(connectionUncheckable("connected", uncheckable = true))
+        assertFalse(connectionUncheckable("connected", uncheckable = false))
+        for (state in listOf("connecting", "paused", "disconnecting", "failed", "disconnected")) assertFalse(state, connectionUncheckable(state, uncheckable = true))
+        assertEquals(R.string.connected, connectionStatusRes("connected"))
+        assertTrue(pingUncheckable(JSONObject().put("status", "failed").put("error", "unsupported_ping_method").put("uncheckable", true)))
+        assertFalse(pingUncheckable(JSONObject().put("status", "failed").put("error", "unsupported_ping_method")))
+        assertFalse(pingUncheckable(JSONObject().put("status", "success").put("latencyMs", 40).put("uncheckable", true)))
+    }
+
+    // A start or a switch sets recovery "healthy", which vouches for nothing while no check can verify the selected server:
+    // troubleshooting then says it cannot be checked, as Home does, and every other recovery state reads as before.
+    @Test fun anUncheckableSessionIsNotShownHealthy() {
+        val session = AppState(catalog = JSONObject(), connection = "connected", automationStatus = "healthy", uncheckable = true)
+        assertTrue(connectionUncheckable(session.connection, session.uncheckable))
+        assertEquals(R.string.cannot_check, recoveryStatusRes(session.automationStatus, session.uncheckable))
+        val checked = session.copy(uncheckable = false)
+        assertFalse(connectionUncheckable(checked.connection, checked.uncheckable))
+        assertEquals(R.string.recovery_healthy, recoveryStatusRes(checked.automationStatus, checked.uncheckable))
+        for ((status, res) in listOf("disabled" to R.string.off, "stopped" to R.string.recovery_stopped, "retrying" to R.string.recovery_retrying,
+            "exhausted" to R.string.recovery_exhausted)) assertEquals(status, res, recoveryStatusRes(status, uncheckable = true))
+    }
+
+    // An exit check refused because no check can verify the server carries the same mark as a refused test: its line says the
+    // server cannot be checked, not that the check failed. Any other failure still says so.
+    @Test fun aRefusedExitCheckIsNotShownAsFailed() {
+        val refused = Repository.pingFailure("a", AppFailure("unsupported_ping_method", Engine.XdnsCheckRefused()), 7.0)
+        assertEquals(R.string.cannot_check, exitFailureRes(refused))
+        assertEquals(R.string.exit_check_failed, exitFailureRes(Repository.pingFailure("a", AppFailure("unsupported_ping_method"), 7.0)))
+        assertEquals(R.string.exit_check_failed, exitFailureRes(Repository.pingFailure("a", AppFailure("ping_failed"), 7.0)))
     }
 }
