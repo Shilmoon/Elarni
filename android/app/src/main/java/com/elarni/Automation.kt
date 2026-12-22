@@ -734,42 +734,19 @@ class Automation(
         }
         /** [compiled] is compileProfile's "failover" for the [backups] it was given, and [prepared] that config once its addresses
          *  are resolved, where a server that has none is a closed outbound. Null when there is nothing to move to, or no page
-         *  to tell a server that answers by. [reserve] are a provider group's reserve servers and [group] its other members: the
-         *  core is told the reserve's outbounds, and checks the pages strictly, only while the compiler took every member; else
-         *  the reserve is left out. A whole group keeps the members whose names had no address, the selected one too, as
-         *  "missing": the core starts on another and asks for them again (docs/PROVIDERS.md). */
+         *  to tell a server that answers by. [reserve] are a provider group's reserve servers, [group] its other members and
+         *  [excluded] the outbounds whose names are blocked or unusable. Rust decides (native/elarni-domain/src/failover.rs). */
         fun corePlan(prepared: JSONObject, compiled: JSONObject?, selected: String, backups: List<String>, targets: List<JSONObject>, transfers: List<JSONObject>,
                      reserve: Set<String> = emptySet(), group: List<String> = emptyList(), excluded: Set<String> = emptySet()): CorePlan? {
-            val balancer = compiled?.string("balancer").orEmpty(); val members = compiled?.optJSONArray("members") ?: return null
-            if (balancer.isEmpty() || prepared.mapObject("routing").objects("balancers").none { it.string("tag") == balancer }) return null
-            val open = prepared.objects("outbounds").filter { it.string("protocol") != "blackhole" }.map { it.string("tag") }.toSet()
-            // Every server the compiler took, resolved or not, by its outbound; the first is the selected server's own.
-            val taken = LinkedHashMap<String, String>()
-            for (index in 0 until members.length()) {
-                val member = members.optJSONObject(index) ?: return null
-                val tag = member.string("tag").ifEmpty { return null }
-                if (index == 0) taken[tag] = selected
-                else if (member.opt("candidate") is Int && member.getInt("candidate") in backups.indices) taken.putIfAbsent(tag, backups[member.getInt("candidate")])
-            }
-            val strict = reserve.isNotEmpty() && taken.keys.none(excluded::contains) &&
-                (listOf(selected) + group + reserve).all(taken.values::contains) && taken.keys.any(open::contains)
-            val nodes = if (strict) taken else {
-                // Without a whole group the tunnel does not start without the selected server's own outbound, and no metered
-                // server takes the traffic.
-                if (taken.keys.firstOrNull() !in open) return null
-                taken.filter { (tag, server) -> tag in open && server !in reserve }
-            }
-            val reserveTags = if (strict) nodes.filterValues { it in reserve }.keys.toList() else emptyList()
-            val missing = nodes.keys.filter { it !in open }
-            fun pages(from: List<JSONObject>, expected: Boolean = false) = JSONArray(from.take(8).mapNotNull { page -> page.string("url").takeIf(String::isNotEmpty)?.let {
-                obj("url" to it).apply { if (expected && page.opt("expectedStatus") is Int) put("expectedStatus", page.getInt("expectedStatus")) } } })
-            val asked = pages(targets, strict); val fetched = pages(transfers)
-            if (nodes.size < 2 || asked.length() == 0) return null
-            val spec = obj("balancer" to balancer, "members" to JSONArray(nodes.keys.toList()), "targets" to asked)
-            if (fetched.length() > 0) spec.put("transfers", fetched)
-            if (strict) spec.put("reserve", JSONArray(reserveTags))
-            if (missing.isNotEmpty()) spec.put("missing", JSONArray(missing))
-            return CorePlan(spec, nodes)
+            // The names and protocols alone: a config can be megabytes long.
+            val outbounds = prepared.objects("outbounds").map { obj("tag" to it.string("tag"), "protocol" to it.string("protocol")) }
+            val reply = recoveryDecision(obj("op" to "failoverPlan", "compiled" to compiled,
+                "balancers" to JSONArray(prepared.mapObject("routing").objects("balancers").map { it.string("tag") }), "outbounds" to JSONArray(outbounds),
+                "selected" to selected, "candidates" to JSONArray(backups), "targets" to JSONArray(targets), "transfers" to JSONArray(transfers),
+                "reserve" to JSONArray(reserve.toList()), "group" to JSONArray(group),
+                "whole" to compiled?.objects("members").orEmpty().none { it.string("tag") in excluded }))
+            val spec = reply.optJSONObject("failover") ?: return null
+            return CorePlan(spec, spec.strings("members").zip(reply.strings("servers")).toMap())
         }
         /** What prepareConfig is told of a provider group's tunnel: the balancer the core's selector moves among and its members by
          *  their outbounds, so the balancer stays while the selected server's name has no address. Null without a group. */

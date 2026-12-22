@@ -11,6 +11,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - For contributors: the checks workflow picks its jobs and their runners in `scripts/ci_plan.py`, tested by `scripts/ci_routing_test.py`, instead of shell inside `checks.yml`.
 - For contributors: the generated `lib/l10n/app_localizations*.dart` are no longer tracked. `flutter pub get` and `flutter build` write them from the `.arb` files; run `flutter gen-l10n` after an `.arb` change before a bare `flutter test` or `flutter analyze`, and after adding an `.arb` file before anything else.
 - For contributors: the desktop sharing, system information and tools commands left `desktop_proxy_commands.dart` for `desktop_sharing.dart`, `desktop_system_info.dart` and `desktop_proxy_tools.dart`.
+- For contributors: which servers a running core may change to by itself is decided once, by the `failoverPlan` operation of `elarni-domain`; the copies in Dart, Kotlin and Swift are gone. `native/elarni-domain/tests/fixtures/recovery_decisions.json` holds its cases for all three.
 - Windows Android acceptance tests use the host GPU with a software fallback and balance work across three emulators.
   The runner checks guest readiness, records stage timings and failure diagnostics, rejects duplicate devices and
   reports a failure if it cannot stop an emulator it started.

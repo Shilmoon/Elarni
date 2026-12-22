@@ -432,6 +432,7 @@ extension _ProxyCatalog on DesktopProxy {
               for (final id in members)
                 if (id != node['id']) id,
             ],
+            domain: _recoveryDomain,
           );
     // The balancer kept for a group's selector leads nowhere without one
     // while the entry is closed.
