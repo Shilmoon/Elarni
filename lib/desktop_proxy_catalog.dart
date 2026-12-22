@@ -213,6 +213,13 @@ extension _ProxyCatalog on DesktopProxy {
     // unreadable, or its own addresses none the settings take. Only a lookup
     // that failed may answer on the next try.
     final structural = <String>{};
+    // An XDNS server's resolvers are alternatives: those that cannot have an
+    // address, by server. The server is structural only when none is left.
+    final droppedResolvers = <String, Set<String>>{};
+    void dropped(CatalogMap endpoint, String server, String path) =>
+        endpoint['role'] == 'xdnsResolver'
+        ? (droppedResolvers[server] ??= {}).add(path)
+        : structural.add(server);
     // A provider group's members and reserve (docs/PROVIDERS.md).
     final group = _coreConfig(catalog);
     final members = [
@@ -273,7 +280,7 @@ extension _ProxyCatalog on DesktopProxy {
       final server = owner ?? node['id']! as String;
       if (failedMappings.contains(path)) {
         unavailable.add(path);
-        structural.add(server);
+        dropped(endpoint, server, path);
         return;
       }
       // The endpoint as a whole, not only its host: its own address hints
@@ -316,7 +323,7 @@ extension _ProxyCatalog on DesktopProxy {
                   mapping?['alias'] as String? ?? endpoint['host']! as String,
                 ) !=
                 null)
-          structural.add(server);
+          dropped(endpoint, server, path);
       }
     }
 
@@ -335,15 +342,32 @@ extension _ProxyCatalog on DesktopProxy {
       await beside;
     }
     // A switch takes only a server whose own names have an address; one only
-    // per-app routing uses is closed, as at a start.
+    // per-app routing uses is closed, as at a start. An XDNS server's
+    // resolvers are alternatives: it needs one of them.
     if (live &&
         physical.any(
           (e) =>
               backup(e) == null &&
               unavailable.contains(e['addressPath']) &&
-              !perAppOnlyEndpoint(config, [e['addressPath']! as String]),
+              !perAppOnlyEndpoint(config, [e['addressPath']! as String]) &&
+              (e['role'] != 'xdnsResolver' ||
+                  physical.every(
+                    (other) =>
+                        other['role'] != 'xdnsResolver' ||
+                        backup(other) != null ||
+                        unavailable.contains(other['addressPath']),
+                  )),
         ))
       throw desktopError('connection_failed');
+    for (final MapEntry(key: server, value: paths) in droppedResolvers.entries) {
+      if (physical.every(
+        (endpoint) =>
+            endpoint['role'] != 'xdnsResolver' ||
+            (backup(endpoint) ?? node['id']) != server ||
+            paths.contains(endpoint['addressPath']),
+      ))
+        structural.add(server);
+    }
     // A provider group whose member cannot have an address is no group: its
     // entry runs as any server does, and no reserve takes the traffic.
     final whole = !members.any(structural.contains);
@@ -373,8 +397,25 @@ extension _ProxyCatalog on DesktopProxy {
       throw desktopError('connection_failed');
     }
     // The tunnel closes a server an app is routed through that did not
-    // resolve: that app has no network, the others connect as before.
-    if (perAppOnlyEndpoint(config, unavailable))
+    // resolve: that app has no network, the others connect as before. An XDNS
+    // server's resolvers are alternatives: one left out closes nothing while
+    // another is left, so only what the preparation closed counts.
+    final preparedOutbounds = switch (prepared['config']) {
+      {'outbounds': final List outbounds} => outbounds,
+      _ => const [],
+    };
+    bool closed(String path) {
+      final index = int.tryParse(path.split('/').elementAtOrNull(2) ?? '');
+      return index != null &&
+          index >= 0 &&
+          index < preparedOutbounds.length &&
+          switch (preparedOutbounds[index]) {
+            {'protocol': 'blackhole'} => true,
+            _ => false,
+          };
+    }
+
+    if (perAppOnlyEndpoint(config, unavailable.where(closed)))
       _listener?.call('per_app_target_unresolved');
     final plan = backups.isEmpty
         ? null

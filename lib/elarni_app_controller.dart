@@ -182,7 +182,7 @@ extension _HomeController on _ElarniHomeState {
         _pingResults.remove(id);
         _pingUnavailable.remove(id);
         _exitResults.remove(id);
-        _exitFailed.remove(id);
+        _exitProblems.remove(id);
       }
     }
   }
@@ -288,8 +288,14 @@ extension _HomeController on _ElarniHomeState {
               result.nodeId == node.id &&
               (result.configurationRevision == null ||
                   result.configurationRevision == node.revision);
+          // The check names no outbound: Direct or another server may have
+          // answered it, so it verifies no DNS tunnel.
           _health = compatible
-              ? (result.status == 'success' ? 'passed' : 'failed')
+              ? (result.status != 'success'
+                    ? 'failed'
+                    : node.dnsTunnel
+                    ? 'unverified'
+                    : 'passed')
               : 'unknown';
           _healthAt = compatible
               ? DateTime.fromMillisecondsSinceEpoch(
@@ -303,11 +309,18 @@ extension _HomeController on _ElarniHomeState {
         _set(() {
           if (_obsoleteProbe(error)) {
             _health = 'unknown';
+            _healthAt = null;
             return;
           }
-          final unavailable =
-              error is PlatformException &&
-              error.code == 'automation_unsupportedPolicy';
+          final code = error is PlatformException ? error.code : null;
+          // The backend refused a check of a DNS tunnel that would have named
+          // no outbound: that is neither a failure nor a pass.
+          if (code == 'unsupported_ping_method' && node.dnsTunnel) {
+            _health = 'unverified';
+            _healthAt = null;
+            return;
+          }
+          final unavailable = code == 'automation_unsupportedPolicy';
           _health = unavailable ? 'unavailable' : 'failed';
           _healthAt = unavailable ? null : DateTime.now();
           _recordIssue(ConnectionIssue.from(error));
@@ -710,7 +723,10 @@ extension _HomeController on _ElarniHomeState {
             _pingUnavailable[nodeId] = failure;
           }
           _message = switch (error.code) {
-            'unsupported_ping_method' => l10n.pingDirectTcpUnsupported,
+            'unsupported_ping_method' =>
+              _findNode(nodeId)?.dnsTunnel == true
+                  ? l10n.pingDnsTunnelUnsupported
+                  : l10n.pingDirectTcpUnsupported,
             'disconnect_to_test' => l10n.pingNeedsDisconnect,
             'unavailableProbePath' => l10n.pingIcmpUnavailable,
             'icmp_failed_restored' => l10n.pingIcmpNoReplyRestored,
@@ -1045,7 +1061,7 @@ extension _HomeController on _ElarniHomeState {
     _set(() {
       _exitPending.add(node.id);
       _exitResults.remove(node.id);
-      _exitFailed.remove(node.id);
+      _exitProblems.remove(node.id);
     });
     final path = _probePathFor(node.id);
     try {
@@ -1059,11 +1075,13 @@ extension _HomeController on _ElarniHomeState {
         expectedStatus: 200,
         trace: true,
       );
-      if (!mounted || path != _probePathFor(node.id)) return;
+      if (!mounted ||
+          path != _probePathFor(node.id) ||
+          _findNode(node.id)?.revision != node.revision) return;
+      if (result.configurationRevision != null &&
+          result.configurationRevision != node.revision) return;
       _set(() {
-        if (result.status == 'success' &&
-            result.exitCountry != null &&
-            _findNode(node.id)?.revision == node.revision) {
+        if (result.status == 'success' && result.exitCountry != null) {
           _exitResults[node.id] = PingResult(
             nodeId: node.id,
             status: result.status,
@@ -1074,14 +1092,20 @@ extension _HomeController on _ElarniHomeState {
             exitCountry: result.exitCountry,
           );
         } else {
-          _exitFailed.add(node.id);
+          _exitProblems[node.id] = (revision: node.revision, refused: false);
         }
       });
     } on Object catch (error) {
       if (_obsoleteProbe(error)) return;
-      if (mounted && path == _probePathFor(node.id)) {
-        _set(() => _exitFailed.add(node.id));
-      }
+      if (!mounted ||
+          path != _probePathFor(node.id) ||
+          _findNode(node.id)?.revision != node.revision) return;
+      final refused = node.dnsTunnel &&
+          error is PlatformException &&
+          error.code == 'unsupported_ping_method';
+      _set(() {
+        _exitProblems[node.id] = (revision: node.revision, refused: refused);
+      });
     } finally {
       if (mounted) _set(() => _exitPending.remove(node.id));
     }

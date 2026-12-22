@@ -115,6 +115,8 @@ final class _ReserveGroup {
   CatalogMap? tracePayload;
   Future<void>? reloadReply;
   bool perApp = false, third = false;
+  // B's XDNS resolvers, as profileEndpoints names them (none: B is ordinary).
+  List<String> resolvers = const [];
   // The members compileTunnel took (null: both), and the core's first status,
   // sent with its start's reply.
   List<CatalogMap>? members;
@@ -144,6 +146,8 @@ final class _ReserveGroup {
   _FakeCore? core;
   late final DesktopProxy proxy;
   static const entryPath = '/outbounds/0/settings/servers/0/address';
+  static String resolverPath(int index) =>
+      '/outbounds/1/streamSettings/finalmask/udp/0/settings/resolvers/0/addrs/$index';
 
   void emit(String event, CatalogMap data) =>
       core!.emit({'event': event, 'data': data});
@@ -371,6 +375,16 @@ final class _ReserveGroup {
                     'physical': true,
                     'addresses': <String>[],
                     'domainStrategy': 'AsIs',
+                  },
+                for (final (index, host) in resolvers.indexed)
+                  {
+                    'addressPath': resolverPath(index),
+                    'host': host,
+                    'port': 53,
+                    'physical': true,
+                    'addresses': [host],
+                    'domainStrategy': 'AsIs',
+                    'role': 'xdnsResolver',
                   },
               ],
             };
@@ -1937,6 +1951,49 @@ void main() {
   );
 
   test(
+    'an XDNS reserve with one resolver its address family allows keeps the provider group whole; one with none ends it',
+    () async {
+      for (final (resolvers, whole) in [
+        (['192.0.2.53', '2001:db8::53'], true),
+        (['2001:db8::53', '2001:db8::54'], false),
+      ]) {
+        final reason = '$resolvers';
+        final group = _ReserveGroup()
+          ..mapping = {
+            'addresses': ['192.0.2.10'],
+          }
+          ..resolvers = resolvers;
+        await group.open();
+        (group.committed['settings']! as Map)['preferredIP'] = 'ipv4';
+        await group.proxy.request('connect');
+        // The IPv6 resolvers are left out either way.
+        expect(group.prepared.single['unavailable'], unorderedEquals([
+          for (final (index, host) in resolvers.indexed)
+            if (host.contains(':')) _ReserveGroup.resolverPath(index),
+        ]), reason: reason);
+        final spec = group.started.single['failover'] as Map?;
+        if (whole) {
+          // The resolvers are alternatives: B still takes the group's traffic.
+          expect(group.prepared.single['failover'], {
+            'balancer': 'elarni-failover',
+            'members': ['proxy', 'elarni-failover-b'],
+          }, reason: reason);
+          expect(spec?['reserve'], ['elarni-failover-b'], reason: reason);
+          expect(
+            (spec?['targets'] as List).first,
+            containsPair('expectedStatus', 204),
+            reason: reason,
+          );
+        } else {
+          expect(group.prepared.single['failover'], isNull, reason: reason);
+          expect(spec, isNull, reason: reason);
+        }
+        await group.proxy.request('disconnect');
+      }
+    },
+  );
+
+  test(
     'a missing entry\'s address found before a path change is neither given to the core nor kept, and the newer ask is answered',
     () async {
       final group = _ReserveGroup();
@@ -2603,6 +2660,258 @@ void main() {
       await proxy.request('refreshSubscription', {'id': 'sub'});
       expect(started, hasLength(4));
       expect(servers('reserve'), ['node-c']);
+    },
+  );
+
+  test(
+    'a refresh that drops the member a provider group\'s core runs on, and keeps the tunnel for an app\'s missing server, leaves the state readable',
+    () async {
+      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final socksPort = probe.port;
+      await probe.close();
+      ServerSocket? socksServer;
+      addTearDown(() async => socksServer?.close());
+      final started = <CatalogMap>[];
+      final notices = <String?>[];
+      CatalogMap profile(String name, int port) => {
+        'name': name,
+        'format': 'xrayProfile',
+        'config': {
+          'outbounds': [
+            {
+              'tag': 'proxy',
+              'protocol': 'socks',
+              'settings': {
+                'servers': [
+                  {'address': '127.0.0.1', 'port': port},
+                ],
+              },
+            },
+          ],
+        },
+      };
+      var profiles = [
+        profile('Auto', 1080),
+        profile('NL', 1081),
+        profile('Mobile', 1082),
+      ];
+      CatalogMap policy = {
+        'primary': [0],
+        'reserve': [1, 2],
+      };
+      var committed = <String, Object?>{
+        ...DesktopCatalog.empty(),
+        'selectedNodeId': 'node-a',
+        'settings': {
+          ...DesktopCatalog.empty()['settings']! as Map<String, Object?>,
+          'xrayTunEnabled': true,
+          'httpInboundEnabled': false,
+          'socksPort': socksPort,
+          // An app routed through the reserve the core runs on.
+          'perAppMode': 'bypass',
+          'perAppProcesses': ['app.exe'],
+          'perAppTargets': {'app.exe': 'node:node-b'},
+        },
+        'subscriptions': [
+          {
+            'id': 'sub',
+            'name': 'Provider',
+            'url': 'https://provider.example/sub',
+            'status': 'ready',
+            'format': 'source',
+            'reserve': {
+              'primary': ['node-a'],
+              'reserve': ['node-b', 'node-c'],
+            },
+            'nodes': [
+              for (final (index, id) in ['node-a', 'node-b', 'node-c'].indexed)
+                {
+                  ...profiles[index],
+                  'id': id,
+                  'configurationRevision': 'cfg-$id',
+                },
+            ],
+          },
+        ],
+      };
+      var revision = 1;
+      String ok(Object? data) => jsonEncode({'success': true, 'data': data});
+      final proxy = DesktopProxy(
+        corePath: 'unused-core',
+        // A refresh compiles the servers of an app whose server is gone in
+        // workers of its own.
+        domainPath: liveDomainPath,
+        coreFailover: true,
+        replyTimeout: const Duration(seconds: 2),
+        helperExitGrace: const Duration(milliseconds: 50),
+        livenessTargets: const [
+          {'id': 't1', 'url': 'http://127.0.0.1:9/204', 'expectedStatus': 204},
+        ],
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {
+              'revision': '$revision',
+              'catalog': {'version': 1, 'committed': committed},
+            };
+          }
+          if (method == 'saveCatalog') {
+            committed = catalogMap(
+              (payload['catalog'] as Map)['committed'] as Map,
+            );
+            revision++;
+          }
+          return {'revision': '$revision'};
+        },
+        platformIO: (_, _) async => {},
+        // The domain names each server's endpoints, so a pass through the
+        // tunnel can speak for a member.
+        domainSync: liveDomain,
+        domainIO: (operation, payload) async {
+          final known = subscriptionDomain(operation, payload);
+          if (known != null) return known;
+          if (operation == 'compileTunnel') {
+            final backups = (payload['backups'] as List).cast<String>();
+            return {
+              'configUtf8': jsonEncode({
+                'outbounds': [
+                  for (final tag in [
+                    'proxy',
+                    for (var i = 0; i < backups.length; i++)
+                      'elarni-failover-$i',
+                  ])
+                    {'tag': tag, 'protocol': 'socks'},
+                ],
+                'routing': {
+                  'balancers': [
+                    {
+                      'tag': 'elarni-failover',
+                      'selector': ['elarni-exact:proxy'],
+                    },
+                  ],
+                },
+              }),
+              'failover': {
+                'balancer': 'elarni-failover',
+                'members': [
+                  {'tag': 'proxy'},
+                  for (var i = 0; i < backups.length; i++)
+                    {'tag': 'elarni-failover-$i', 'candidate': i},
+                ],
+              },
+            };
+          }
+          if (operation == 'profileEndpoints') {
+            return {'endpoints': <Object?>[]};
+          }
+          if (operation == 'digests') {
+            return {
+              for (final id in (payload['nodeIds'] as List).cast<String>())
+                id: '$id-digest',
+            };
+          }
+          if (operation == 'prepareConfig')
+            return {'config': payload['config']};
+          throw StateError('unexpected domain op: $operation');
+        },
+        startProcess: (_) async {
+          late final _FakeCore process;
+          process = _FakeCore(
+            (request) async {
+              final method = request['method'] as String;
+              final payload = catalogMap(
+                request['payload'] as Map? ?? const {},
+              );
+              switch (method) {
+                case 'runVPN':
+                  started.add(payload);
+                  socksServer ??= await ServerSocket.bind(
+                    InternetAddress.loopbackIPv4,
+                    socksPort,
+                  );
+                  // The core runs on node-b, the first reserve.
+                  process.emit({
+                    'event': 'failover',
+                    'data': {
+                      'seq': 1,
+                      'active': 'elarni-failover-0',
+                      'switches': 1,
+                      'exhausted': false,
+                      'members': [
+                        {'tag': 'proxy', 'state': 'failed'},
+                        {
+                          'tag': 'elarni-failover-0',
+                          'state': 'active',
+                          'reserve': true,
+                        },
+                        {
+                          'tag': 'elarni-failover-1',
+                          'state': 'standby',
+                          'reserve': true,
+                        },
+                      ],
+                    },
+                  });
+                case 'stopVPN':
+                  await socksServer?.close();
+                  socksServer = null;
+                case 'fetchSubscription':
+                  return ok({
+                    'url': 'https://provider.example/sub',
+                    'body': 'feed',
+                    'approvedChain': <String>[],
+                  });
+                case 'importClientProfiles':
+                  return ok({
+                    'profiles': profiles,
+                    'provider': {'reserve': policy},
+                  });
+                case 'validateConfig':
+                  return ok({'valid': true});
+                case 'ping':
+                  return ok({'delay': 5});
+              }
+              return ok(<String, Object?>{});
+            },
+            closeAfter: (request) =>
+                !{'runVPN', 'reloadVPN', 'stopVPN'}.contains(request['method']),
+          );
+          return process;
+        },
+      );
+      addTearDown(proxy.dispose);
+      proxy.control.setImportListener(notices.add);
+
+      await proxy.request('connect');
+      // A pass through the tunnel speaks for node-b, the member in use.
+      for (
+        var i = 0;
+        i < 150 && (await proxy.request('state'))['liveness'] != 'ok';
+        i++
+      ) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect((await proxy.request('state'))['liveness'], 'ok');
+
+      // The provider drops node-b. The app's server is gone, so the running
+      // tunnel stays as it is, still on node-b.
+      profiles = [profile('Auto', 1080), profile('Mobile', 1082)];
+      policy = {
+        'primary': [0],
+        'reserve': [1],
+      };
+      await proxy.request('refreshSubscription', {'id': 'sub'});
+      expect(notices.last, 'per_app_target_missing');
+      expect(started, hasLength(1));
+      final nodes = catalogList(
+        catalogList(committed['subscriptions']).single['nodes'],
+      ).map((node) => node['id']);
+      expect(nodes, isNot(contains('node-b')));
+
+      // The pass no longer speaks for a server the catalog has.
+      final state = await proxy.request('state');
+      expect(state['state'], 'connected');
+      expect(state['liveness'], isNull);
+      expect((await proxy.request('runtimeMetrics'))['liveness'], isNull);
     },
   );
 

@@ -29,6 +29,10 @@ void openLiveDomain() {
   _library = ElarniDomainFfi.openLibrary(file.path);
 }
 
+/// The library [liveDomain] answers with, for app code that opens its own,
+/// such as a refresh's compile workers.
+String get liveDomainPath => File(_path).absolute.path;
+
 /// Answers [operation] with the real native/elarni-domain library, so tests
 /// exercise the rules the apps ship instead of a copy of them. A failure carries
 /// the code the apps report it by.

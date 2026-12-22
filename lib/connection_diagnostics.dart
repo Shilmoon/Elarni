@@ -85,6 +85,7 @@ String supportIssueCode(String code) => switch (code.replaceFirst(
   'missingCredentials' || 'missing_credentials' => 'missing_credentials',
   'invalid_automation' || 'invalidConfiguration' => 'invalid_recovery',
   'unsupported_profile' ||
+  'unsupported_protection' ||
   'unencrypted_server' ||
   'invalid_profile' ||
   'invalid_configuration' ||

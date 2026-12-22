@@ -216,10 +216,8 @@ extension _ProxyAutomation on DesktopProxy {
     'policy': _automationConfig['policy'],
     'configuration': copyCatalog(_automationConfig),
     'policySupported': true,
-    'healthNodeID': _verifiedHealth?.epoch == _automation.epoch
-        ? _verifiedHealth?.node
-        : null,
-    'healthAgeSeconds': _verifiedHealth?.epoch == _automation.epoch
+    'healthNodeID': _healthNode(_catalog),
+    'healthAgeSeconds': _healthNode(_catalog) != null
         ? _now - _verifiedHealth!.at
         : null,
     'status': _automation.status,
@@ -485,14 +483,11 @@ extension _ProxyAutomation on DesktopProxy {
       final previous = catalog.selected, candidate = catalog.copy();
       candidate.data['selectedNodeId'] = node;
       candidate.validate();
-      // The core proved the config it has, which a refresh may have replaced
-      // in the catalog since.
-      _recordConnection(
-        candidate,
-        proven:
-            _coreRevisions[node] ==
-            (candidate.node(node)['configurationRevision'] ?? node),
-      );
+      // What the core's own check proved (_attributable): the config it has,
+      // which a refresh may have replaced in the catalog since, of a server
+      // Direct could not have answered for.
+      final proven = _attributable(candidate);
+      _recordConnection(candidate, proven: proven);
       await _save({'version': 1, 'committed': candidate.data});
       // What was saved is the catalog, also when a Stop arrived meanwhile: it
       // waits for this save, and its own then starts from the same catalog.
@@ -503,14 +498,14 @@ extension _ProxyAutomation on DesktopProxy {
         _automation.observe(previous, false, _russianEntry(previous));
         _automation.cooldown[previous] = _now + 60;
       }
-      _automation.observe(node, true, _russianEntry(node));
+      if (proven) _automation.observe(node, true, _russianEntry(node));
       _automation.lastSwitch = _now;
       _automation.coreSwitch(_now);
       _automation.healthy(_now);
-      _verifiedHealth = (node: node, at: _now, epoch: _automation.epoch);
+      _passed(candidate);
       _automation.status = 'selected';
       // The checks of the server that was left say nothing of this one.
-      _liveness = _livenessAt = null;
+      _liveness = _livenessAt = _trafficServer = null;
       _livenessFailures = 0;
       _transferStalls = 0;
       _stallRestart = null;
@@ -629,14 +624,13 @@ extension _ProxyAutomation on DesktopProxy {
     var invalidTarget = false;
     final targets = catalogList(_automationConfig['targets']);
     final runtime = _connectedAt, path = _pathEpoch;
+    final switches = _coreStatus?['switches'] ?? 0;
     // A server whose check passed before: when its requests are now refused,
     // reset or closed, its service or route has gone. One that never passed
     // may be rejecting the credentials, or its exit the check targets, which
     // a restart does not change: that counts only while failover can move to
     // another server, which must pass the same check to be kept.
-    final passedBefore =
-        _verifiedHealth?.node == catalog.selected &&
-        _verifiedHealth?.epoch == _automation.epoch;
+    final passedBefore = _healthNode(catalog) == catalog.selected;
     // "Can move" means a server to move to: with none allowed now (a list of
     // one, the others cooling down) such a failure stays indeterminate and
     // the connection is kept, not retried until the budget runs out.
@@ -674,21 +668,28 @@ extension _ProxyAutomation on DesktopProxy {
         // A pass measured on a path the core has since left says nothing
         // about the new one, which the path change asked to check at once.
         _checkPath(path);
-        _automation.observe(
-          catalog.selected!,
-          true,
-          _russianEntry(catalog.selected!),
-        );
-        _verifiedHealth = (
-          node: catalog.selected!,
-          at: _now,
-          epoch: _automation.epoch,
-        );
+        final sameCore = (_coreStatus?['switches'] ?? 0) == switches;
+        if (sameCore && _attributable(catalog))
+          _automation.observe(
+            catalog.selected!,
+            true,
+            _russianEntry(catalog.selected!),
+          );
+        if (sameCore) {
+          _passed(catalog);
+        } else {
+          _verifiedHealth = null;
+        }
         // Traffic passed, so liveness need not launch its own probe core.
-        if (_connectedAt == runtime && _state == 'connected') {
+        if (_connectedAt == runtime &&
+            _state == 'connected' &&
+            sameCore &&
+            (_coreGroup ||
+                (_coreNodes[_coreStatus?['active']] ?? catalog.selected) ==
+                    catalog.selected)) {
           _liveness = 'ok';
           _livenessFailures = 0;
-          _trafficServer = _serverRevision(catalog);
+          _trafficServer = _trafficIdentity(catalog);
           _livenessAt = _now;
           _livenessUplink = (_latestMetrics['uplinkBytes'] as num?)?.toInt();
           _checkLivenessChanged();
@@ -834,9 +835,80 @@ extension _ProxyAutomation on DesktopProxy {
     _automation.coreSwitch(_now, switchCountInEvent: switchesInEvent);
     switchesInEvent++;
     _automation.healthy(_now);
-    _verifiedHealth = (node: node, at: _now, epoch: _automation.epoch);
+    _passed(_catalog!);
     _automation.status = 'selected';
   }
+
+  // A check through the running tunnel passed: the last that speaks for
+  // [catalog]'s selected server, or for none when it cannot (_attributable).
+  void _passed(DesktopCatalog catalog) {
+    final id = catalog.selected!;
+    _verifiedHealth = _attributable(catalog)
+        ? (
+            node: id,
+            revision: catalog.node(id)['configurationRevision'] ?? id,
+            at: _now,
+            epoch: _automation.epoch,
+          )
+        : null;
+  }
+
+  // Whether a pass through the running tunnel speaks for [catalog]'s selected
+  // server as [catalog] has it: the core, when it said, sends new connections
+  // to it and runs that revision of it, which a refresh may have replaced in
+  // a backup the core moved to since its start (_coreRevisions). Neither this
+  // app's checks nor the core's name an outbound or the answer they expect,
+  // so Direct or another server could have answered them: a server not known
+  // to be role-free (DesktopCatalog.roleFree), such as an XDNS one, is left
+  // unverified by them.
+  // A provider group's core moves among its servers while its automatic entry
+  // stays selected: a pass then speaks for the server the core reported in
+  // use, by the same rules.
+  bool _attributable(DesktopCatalog catalog) {
+    final selected = catalog.selected!;
+    final id = _coreGroup
+        ? _coreNodes[_coreStatus?['active']] ?? selected
+        : selected;
+    final CatalogMap node;
+    try {
+      node = catalog.node(id);
+    } on PlatformException {
+      return false; // A refresh removed the member the core runs on.
+    }
+    final revision = node['configurationRevision'] ?? id;
+    return (_coreNodes[_coreStatus?['active']] ?? id) == id &&
+        _coreRevisions[id] == revision &&
+        catalog.roleFree(node);
+  }
+
+  // The server the last passed check speaks for: in this automation epoch,
+  // and while [catalog] has the revision of it that check went through, which
+  // a refresh may have replaced since.
+  String? _healthNode(DesktopCatalog? catalog) {
+    final health = _verifiedHealth;
+    if (health == null ||
+        health.epoch != _automation.epoch ||
+        catalog == null ||
+        catalog.selected != health.node ||
+        (_coreNodes[_coreStatus?['active']] ?? health.node) != health.node)
+      return null;
+    try {
+      final node = catalog.node(health.node);
+      final revision = node['configurationRevision'] ?? health.node;
+      return revision == health.revision &&
+              _coreRevisions[health.node] == revision
+          ? health.node
+          : null;
+    } on PlatformException {
+      return null; // Deleted since.
+    }
+  }
+
+  // What traffic that passed through the running tunnel says of the selected
+  // server: its revision, or nothing when the pass does not speak for it
+  // (_attributable).
+  String? _trafficIdentity(DesktopCatalog catalog) =>
+      _attributable(catalog) ? _serverRevision(catalog) : null;
 
   // Checks the connection once after Connect, then each interval while traffic
   // leaves or the last check failed. Two failures in a row restart the core
@@ -869,6 +941,7 @@ extension _ProxyAutomation on DesktopProxy {
     _livenessBusy = true;
     final generation = _generation, catalog = _catalog!, runtime = _connectedAt;
     final path = _pathEpoch, moves = _coreMoves;
+    final switches = _coreStatus?['switches'] ?? 0;
     var result = 'noTraffic';
     try {
       for (final target in _livenessTargets) {
@@ -888,7 +961,8 @@ extension _ProxyAutomation on DesktopProxy {
           );
           result = 'ok';
           break;
-        } on PlatformException {
+        } on PlatformException catch (error) {
+          if (error.code == 'cancelled') return;
           // The next target may still answer.
         }
       }
@@ -898,16 +972,25 @@ extension _ProxyAutomation on DesktopProxy {
     }
     // A restart during the check reset liveness for the new core. A result
     // measured on a path the core has since left says nothing about this one:
-    // the next tick checks again.
+    // the next tick checks again. Nor does one begun before the selection
+    // followed the core, which runs on, or a refresh changed the server.
     if (generation != _generation ||
         _state != 'connected' ||
         _connectedAt != runtime ||
         path != _pathEpoch ||
-        moves != _coreMoves)
+        moves != _coreMoves ||
+        _catalog?.selected == null ||
+        _serverRevision(catalog) != _serverRevision(_catalog!) ||
+        // A provider group's automatic entry stays selected while its core
+        // moves among the group's servers (_coreMoves above).
+        (!_coreGroup &&
+            (_coreNodes[_coreStatus?['active']] ?? catalog.selected) !=
+                catalog.selected) ||
+        (_coreStatus?['switches'] ?? 0) != switches)
       return;
     _liveness = result;
     _livenessFailures = result == 'ok' ? 0 : _livenessFailures + 1;
-    if (result == 'ok') _trafficServer = _serverRevision(catalog);
+    if (result == 'ok') _trafficServer = _trafficIdentity(catalog);
     _livenessAt = _now;
     _livenessUplink = counter('uplinkBytes');
     if (result == 'noTraffic') _transferNow = true;
@@ -1238,6 +1321,12 @@ extension _ProxyAutomation on DesktopProxy {
         String? unmeasured;
         for (final id in _automation.round(order, current, _now)) {
           _checkAutomation(epoch);
+          // A probe core's check names no outbound either, and the current
+          // server's goes through the running tunnel (_attributable).
+          bool measurable() => id == current
+              ? _catalog!.selected == current && _attributable(_catalog!)
+              : _catalog!.roleFree(_catalog!.node(id));
+          if (!measurable()) continue;
           // A measurement holds for the config it was taken with.
           final reference =
               '${_catalog!.node(id)['configurationRevision'] ?? id}';
@@ -1256,6 +1345,11 @@ extension _ProxyAutomation on DesktopProxy {
             unmeasured ??= id;
             continue;
           }
+          final switches = _coreStatus?['switches'] ?? 0;
+          bool stillCurrent() =>
+              measurable() &&
+              (id != current || (_coreStatus?['switches'] ?? 0) == switches) &&
+              '${_catalog!.node(id)['configurationRevision'] ?? id}' == reference;
           // The last measurement yielded; a user change may now own the slot.
           if (_operation != null) return;
           final done = _operation = Completer<void>();
@@ -1278,6 +1372,7 @@ extension _ProxyAutomation on DesktopProxy {
               deadline: deadline,
             );
             _checkAutomation(epoch);
+            if (!stillCurrent()) continue;
             _automation.observe(id, true, _russianEntry(id));
             _candidateFailures.remove(id);
             // Warm-up-only replies omit `delays` because they include the handshake
@@ -1294,6 +1389,8 @@ extension _ProxyAutomation on DesktopProxy {
             }
           } on PlatformException catch (error) {
             _checkAutomation(epoch);
+            if (error.code == 'cancelled') rethrow;
+            if (!stillCurrent()) continue;
             // Waiting its turn took the time it needed: it is not a failure.
             if (error.code == 'deadline') {
               unmeasured ??= id;
@@ -1399,7 +1496,7 @@ extension _ProxyAutomation on DesktopProxy {
         _automation.coreSwitch(_now, switchCountInEvent: switchesInEvent);
         switchesInEvent++;
         _automation.healthy(_now);
-        _verifiedHealth = (node: chosen, at: _now, epoch: _automation.epoch);
+        _passed(_catalog!);
         _automation.status = 'selected';
       } else if (!healthy) {
         throw desktopError('unavailableProbePath');

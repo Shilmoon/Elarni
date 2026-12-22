@@ -7,6 +7,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/system_proxy.dart';
+import 'package:elarni/tunnel_channel.dart' show TunnelSettings;
+
+import 'support/subscription_domain.dart';
 
 import 'support/live_domain.dart';
 import 'support/tun_guard_fixture.dart';
@@ -570,6 +573,18 @@ void main() {
     Map<String, Object?>? dns,
     List<String> probeLanes = const [],
     Duration replyTimeout = const Duration(seconds: 2),
+    TunnelSettings Function(TunnelSettings)? settings,
+    DomainRequest? domainSync,
+    // Replaces parts of the config a node compiles to.
+    CatalogMap Function(String? nodeId)? compiled,
+    // What prepareConfig answers; the config as it came by default.
+    CatalogMap Function(CatalogMap payload)? prepare,
+    String? sourceURL,
+    Duration? refreshInterval,
+    // The core is given backups behind node-a and moves among them by itself.
+    void Function(String method)? onRuntimeCommand,
+    bool coreFailover = false,
+    List<String> nodes = const ['node-a', 'node-b'],
   }) async {
     final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final socksPort = probe.port;
@@ -582,9 +597,9 @@ void main() {
     String? activeNode;
     final catalog = DesktopCatalog(DesktopCatalog.empty(), (_, _) async => {}, (_, _) => {});
     catalog.putSource({
-      'id': 'source', 'name': 'Provider', 'format': 'source', 'status': 'ready',
+      'id': 'source', 'name': 'Provider', 'format': 'source', 'status': 'ready', 'url': ?sourceURL,
       'nodes': [
-        for (final id in ['node-a', 'node-b'])
+        for (final id in nodes)
           // A user's edit replies with a snapshot, which shows each server's outbound.
           {'id': id, 'name': id, 'format': 'xrayProfile', 'configurationRevision': 'rev-$id', 'config': {'protocol': 'vless', 'id': id, 'outbounds': [{'protocol': 'vless'}]}},
       ],
@@ -593,14 +608,15 @@ void main() {
     catalog.data['settings'] = catalog.settings
         .copyWith(xrayTunEnabled: xrayTunEnabled, socksPort: socksPort, httpPort: httpPort ?? catalog.settings.httpPort, httpInboundEnabled: httpPort != null, systemProxyEnabled: httpPort != null)
         .toMap();
+    if (settings != null) catalog.data['settings'] = settings(catalog.settings).toMap();
     var committed = copyCatalog(catalog.data), revision = 1;
     final proxy = DesktopProxy(
       corePath: 'unused-core', domainPath: 'unused-domain',
       replyTimeout: replyTimeout, helperExitGrace: const Duration(milliseconds: 100),
-      coreFailover: false, livenessTargets: livenessTargets, livenessInterval: livenessInterval,
+      coreFailover: coreFailover, livenessTargets: livenessTargets, livenessInterval: livenessInterval,
       transferTargets: transferTargets, transferDelay: transferDelay, transferRecheck: transferRecheck,
       automationProbeSeconds: automationProbeSeconds, automationRetrySeconds: automationRetrySeconds,
-      systemProxy: systemProxy, tcpDial: tcpDial,
+      systemProxy: systemProxy, tcpDial: tcpDial, domainSync: domainSync ?? (probeLanes.isEmpty ? liveDomain : (op, payload) => op == 'profileEndpoints' ? {'probeLanes': probeLanes} : liveDomain(op, payload)), refreshInterval: refreshInterval,
       catalogIO: (method, payload) async {
         if (method == 'loadCatalog') return {'revision': '$revision', 'catalog': {'version': 1, 'committed': copyCatalog(committed)}};
         if (method == 'saveCatalog') {
@@ -610,14 +626,34 @@ void main() {
         return {'revision': '$revision'};
       },
       platformIO: (_, _) async => {},
-      domainSync: (op, payload) => op == 'profileEndpoints' && probeLanes.isNotEmpty ? {'probeLanes': probeLanes} : liveDomain(op, payload),
       domainIO: (op, payload) async => switch (op) {
+        'compileTunnel' when (payload['backups'] as List).isNotEmpty => {
+          'configUtf8': jsonEncode({
+            'elarniTestNode': payload['nodeId'],
+            'inbounds': [{'tag': 'socks-in', 'protocol': 'socks', 'listen': '127.0.0.1', 'port': socksPort}],
+            'outbounds': [
+              {'tag': 'proxy', 'protocol': 'socks', 'settings': {'servers': [{'address': '127.0.0.1', 'port': 1080}]}},
+              for (final (i, _) in (payload['backups'] as List).indexed)
+                {'tag': 'elarni-failover-$i', 'protocol': 'socks', 'settings': {'servers': [{'address': '127.0.0.1', 'port': 1081 + i}]}},
+            ],
+            'routing': {'balancers': [{'tag': 'elarni-failover', 'selector': ['elarni-exact:proxy']}]},
+          }),
+          'failover': {
+            'balancer': 'elarni-failover',
+            'members': [
+              {'tag': 'proxy'},
+              for (final (i, _) in (payload['backups'] as List).indexed)
+                {'tag': 'elarni-failover-$i', 'candidate': i},
+            ],
+          },
+        },
         'compileTunnel' || 'compileProfile' => {
           'configUtf8': jsonEncode({
             'elarniTestNode': payload['nodeId'],
             if (dns != null) 'dns': dns,
             'inbounds': [{'tag': 'socks-in', 'protocol': 'socks', 'listen': '127.0.0.1', 'port': socksPort}],
             'outbounds': [{'tag': 'proxy', 'protocol': 'socks', 'settings': {'servers': [{'address': '127.0.0.1', 'port': 1080}]}}],
+            ...?compiled?.call(payload['nodeId'] as String?),
           }),
         },
         'profileEndpoints' => {
@@ -626,20 +662,25 @@ void main() {
               : endpoints,
         },
         'digests' => {for (final id in (payload['nodeIds'] as List).cast<String>()) id: '$id-off'},
-        'prepareConfig' => {'config': payload['config']},
+        'prepareConfig' => prepare?.call(payload) ?? {'config': payload['config']},
         _ => {},
       },
       startProcess: (_) async {
         late final _FakeSessionProcess proc;
         return proc = _FakeSessionProcess((request) async {
           final method = request['method'] as String;
+          if (method == 'runVPN' || method == 'stopVPN') onRuntimeCommand?.call(method);
           if (method == 'runXrayFromJson' || method == 'runVPN') {
             runtimeProcess = proc;
             activeNode = (jsonDecode(catalogMap(request['payload'])['configJSON']! as String) as Map)['elarniTestNode'] as String?;
             socksServer ??= await ServerSocket.bind(InternetAddress.loopbackIPv4, socksPort);
             if (httpPort != null) httpServer ??= await ServerSocket.bind(InternetAddress.loopbackIPv4, httpPort);
-            proc.beforeExit = () async {
-              if (runtimeProcess == proc) { await socksServer?.close(); await httpServer?.close(); socksServer = httpServer = null; }
+            proc.onExit = () async {
+              if (runtimeProcess != proc) return;
+              final (socks, http) = (socksServer, httpServer);
+              socksServer = httpServer = null;
+              await socks?.close();
+              await http?.close();
             };
             return {'success': true, 'data': {}};
           }
@@ -654,6 +695,449 @@ void main() {
     addTearDown(() async { await proxy.dispose(); await socksServer?.close(); await httpServer?.close(); });
     return (proxy: proxy, stored: () => committed, runtime: () => runtimeProcess, runningNode: () => activeNode);
   }
+
+  // What profileEndpoints reports for an XDNS server (native/elarni-domain,
+  // xdns_endpoints_tests.rs): one physical endpoint per resolver address of
+  // its outbound at [outbound], never its logical server.
+  List<Map<String, Object?>> xdnsResolvers(int outbound, List<String> hosts) => [
+    for (final (index, host) in hosts.indexed)
+      {
+        'host': host, 'port': 53,
+        'addressPath': '/outbounds/$outbound/streamSettings/finalmask/udp/0/settings/resolvers/0/addrs/$index',
+        'streamPath': null, 'endpointString': true, 'physical': true, 'supportsTcpProbe': false,
+        'addresses': [host], 'domainStrategy': 'AsIs', 'role': 'xdnsResolver',
+      },
+  ];
+  const resolvers = ['192.0.2.53', '2001:db8::53'];
+  Matcher failsWith(String code) => throwsA(isA<PlatformException>().having((e) => e.code, 'code', code));
+
+  test('a direct probe never measures an XDNS server by its resolvers, and leaves the tunnel up', () async {
+    for (final tun in [false, true]) {
+      final native = <String>[];
+      var dials = 0;
+      final fixture = await connectedProxy(
+        xrayTunEnabled: tun, livenessTargets: const [], transferTargets: const [],
+        endpointsFor: (node) => node == 'node-b' ? xdnsResolvers(0, resolvers) : const [],
+        tcpDial: (_, _) async { dials++; throw const SocketException('dialed'); },
+        onCore: (request, _) async {
+          native.add(request['method']! as String);
+          return {'success': true, 'data': {'delay': 5, 'milliseconds': 5}};
+        },
+      );
+      await fixture.proxy.request('connect');
+      final runtime = fixture.runtime();
+      native.clear();
+      for (final protocol in ['tcp', 'icmp']) {
+        await expectLater(
+          fixture.proxy.request('pingNode', {'nodeId': 'node-b', 'protocol': protocol, 'timeout': 5}),
+          failsWith('unsupported_ping_method'), reason: '$protocol, tun $tun',
+        );
+      }
+      // Nothing dialed or pinged a resolver, and the tunnel was not stopped for it.
+      expect(dials, 0, reason: 'tun $tun');
+      expect(native, isEmpty, reason: 'tun $tun');
+      expect(fixture.runtime(), same(runtime), reason: 'tun $tun');
+      expect((await fixture.proxy.request('state'))['state'], 'connected');
+      await fixture.proxy.request('disconnect');
+    }
+  });
+
+  test('an XDNS server keeps the resolvers its address family allows; only one left with none is unresolved', () async {
+    // The selected server, and an XDNS server only a listed app is routed through.
+    final ordinary = {'host': '127.0.0.1', 'port': 1080, 'physical': true, 'supportsTcpProbe': true, 'addresses': ['127.0.0.1'], 'addressPath': '/outbounds/0/settings/servers/0/address'};
+    for (final tun in [false, true]) {
+      for (final (hosts, unresolved) in [(resolvers, false), (['2001:db8::53', '2001:db8::54'], true)]) {
+        final prepared = <CatalogMap>[], native = <String>[];
+        final notices = <String?>[];
+        final endpoints = [ordinary, ...xdnsResolvers(1, hosts)];
+        final fixture = await connectedProxy(
+          xrayTunEnabled: tun, livenessTargets: const [], transferTargets: const [],
+          settings: (s) => s.copyWith(preferredIP: 'ipv4'),
+          // A host entry for a resolver's literal address changes nothing.
+          dns: {'hosts': {'192.0.2.53': '192.0.2.99'}},
+          endpointsFor: (_) => endpoints,
+          compiled: (_) => {
+            'outbounds': [
+              {'tag': 'proxy', 'protocol': 'socks', 'settings': {'servers': [{'address': '127.0.0.1', 'port': 1080}]}},
+              {'tag': 'elarni-app-0', 'protocol': 'vless', 'streamSettings': {'network': 'kcp'}},
+            ],
+            'routing': {'rules': [
+              {'ruleTag': 'elarni-per-app-listed-0', 'outboundTag': 'elarni-app-0'},
+              {'outboundTag': 'proxy'},
+            ]},
+          },
+          // As the domain prepares it: the resolvers are alternatives, so the
+          // outbound is closed only when none is left.
+          prepare: (payload) {
+            prepared.add(payload);
+            final config = catalogMap(payload['config']);
+            final down = (payload['unavailable'] as List).toSet();
+            if (endpoints.where((e) => e['role'] != null).every((e) => down.contains(e['addressPath'])))
+              (config['outbounds'] as List)[1] = {'tag': 'elarni-app-0', 'protocol': 'blackhole', 'settings': {}};
+            return {'config': config};
+          },
+          onCore: (request, _) async {
+            native.add(request['method']! as String);
+            return {'success': true, 'data': {'delay': 5}};
+          },
+        );
+        fixture.proxy.control.setImportListener(notices.add);
+        await fixture.proxy.request('connect');
+        final reason = 'tun $tun, $hosts';
+        expect(prepared.single['unavailable'], [
+          for (final e in endpoints) if ((e['host']! as String).contains(':')) e['addressPath'],
+        ], reason: reason);
+        expect(prepared.single['pinHosts'], isEmpty, reason: reason);
+        expect(native, isNot(anyOf(contains('lookupHost'), contains('profileHostMappings'))), reason: reason);
+        expect(notices.contains('per_app_target_unresolved'), unresolved, reason: reason);
+        await fixture.proxy.request('disconnect');
+      }
+    }
+  });
+
+  test('no check that names no outbound verifies an XDNS server, or one whose endpoints are unknown, in proxy and tunnel mode', () async {
+    // What a lowest-latency round's probe measured: the selected node-a through the running tunnel, another in its own core.
+    String? measured(CatalogMap payload) => payload['samples'] == null ? null
+        : (jsonDecode(payload['configJSON'] as String? ?? '{}') as Map)['elarniTestNode'] as String? ?? 'node-a';
+    for (final tun in [false, true]) {
+      // An unknown or malformed server runs with resolvers the reply for its stored config did not name.
+      for (final kind in ['ordinary', 'compiled', 'xdns', 'unknown', 'failedDiscovery', 'malformed']) {
+        final checked = <CatalogMap>[];
+        var connected = false;
+        final reason = 'tun $tun, $kind';
+        final verified = kind == 'ordinary', manualAllowed = kind == 'ordinary' || kind == 'compiled';
+        bool special(Object? node) => kind != 'ordinary' && node == 'node-a';
+        final fixture = await connectedProxy(
+          xrayTunEnabled: tun, transferTargets: const [],
+          livenessTargets: [{'id': 'l', 'url': 'https://live.test/', 'expectedStatus': 204, 'expectedBody': ''}],
+          endpointsFor: (node) {
+            if (!special(node) || kind == 'compiled') return const [];
+            if (!connected) return xdnsResolvers(0, resolvers);
+            if (kind == 'failedDiscovery') throw desktopError('native_unavailable');
+            if (kind == 'malformed') return [<String, Object?>{}];
+            return xdnsResolvers(0, resolvers);
+          },
+          // The catalog asks the domain of the stored config, which names its node.
+          domainSync: (operation, payload) => operation != 'profileEndpoints' ? liveDomain(operation, payload) : switch (catalogMap(payload['config'])['id']) {
+            final node when !({'compiled', 'unknown', 'failedDiscovery'}.contains(kind) && special(node)) => {
+              'endpoints': !special(node) ? const <Object?>[] : kind == 'malformed' ? [<String, Object?>{}] : xdnsResolvers(0, resolvers),
+              'probeLanes': const <Object?>[],
+            },
+            _ => throw desktopError('native_unavailable'),
+          },
+          onCore: (request, _) async {
+            final payload = catalogMap(request['payload'] ?? {});
+            if (payload['url'] case 'https://health.test/' || 'https://live.test/') checked.add(payload);
+            return {'success': true, 'data': {'delay': 10}};
+          },
+        );
+        await fixture.proxy.request('connect');
+        connected = true;
+        // Liveness checks once after Connect, before any health check.
+        for (var i = 0; i < 150 && checked.isEmpty; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        await pumpEventQueue();
+        expect((await fixture.proxy.request('state'))['liveness'], verified ? 'ok' : isNull, reason: '$reason, liveness');
+        await fixture.proxy.request('configureAutomation', {
+          'schemaVersion': 1, 'enabled': true, 'policy': 'lowestLatency',
+          'subscriptionID': 'source', 'nodeIDs': ['node-a', 'node-b'],
+          'targets': [{'id': 'h', 'url': 'https://health.test/', 'expectedStatus': 204, 'expectedBody': ''}],
+        });
+        // A lowest-latency round follows the health check: node-a first, then node-b.
+        var status = <String, Object?>{};
+        for (var i = 0; i < 150 && (status['status'] != 'healthy' || !checked.any((p) => measured(p) == 'node-b')); i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          status = await fixture.proxy.request('automationStatus');
+        }
+        expect(status['status'], 'healthy', reason: reason);
+        // The checks passed through the running tunnel: its packet path, or its listener.
+        expect(checked.first['packetPath'] == true, tun, reason: reason);
+        expect(checked.first['proxy'] is String, !tun, reason: reason);
+        // They name no outbound, so Direct or another server could have answered them.
+        expect(status['healthNodeID'], verified ? 'node-a' : isNull, reason: reason);
+        expect((await fixture.proxy.request('state'))['liveness'], verified ? 'ok' : isNull, reason: reason);
+        // Nor does the round score node-a by one.
+        expect([...checked.map(measured).nonNulls], [if (verified) 'node-a', 'node-b'], reason: reason);
+        // Nor is the latency of a manual one shown as an XDNS server's, or as one's the domain could not tell.
+        for (final protocol in ['activeProxy', 'proxy']) {
+          await expectLater(
+            fixture.proxy.request('pingNode', {'nodeId': 'node-a', 'protocol': protocol, 'timeout': 5, 'url': 'https://health.test/', 'method': 'GET', 'mode': 'default'}),
+            manualAllowed ? completion(containsPair('status', 'success')) : failsWith('unsupported_ping_method'), reason: '$reason, $protocol',
+          );
+        }
+        await fixture.proxy.request('disconnect');
+      }
+    }
+  });
+
+  test('a scheduled refresh that gives the verified server another config leaves it unverified', () async {
+    var due = false;
+    final sampled = <String>[];
+    final fixture = await connectedProxy(
+      livenessTargets: [{'id': 'l', 'url': 'https://live.test/', 'expectedStatus': 204, 'expectedBody': ''}],
+      livenessInterval: const Duration(hours: 1), transferTargets: const [],
+      sourceURL: 'https://provider.test/sub', refreshInterval: const Duration(milliseconds: 20),
+      domainSync: (operation, payload) => switch (operation) {
+        'profileEndpoints' => {'endpoints': const <Object?>[], 'probeLanes': const <Object?>[]},
+        'subscriptionSchedule' when payload['op'] == 'due' => {'due': due},
+        // The feed has node-a with another config, node-b as it was.
+        'subscriptionMerge' => {
+          'nodes': [for (final (index, id) in ['node-a', 'node-b'].indexed) {'position': index, 'previousId': id, 'unchanged': id == 'node-b'}],
+          'selection': {'action': 'keep', 'candidates': const <Object?>[]}, 'skipped': {'count': 0, 'kinds': const <Object?>[]},
+        },
+        _ => subscriptionDomain(operation, payload) ?? {},
+      },
+      onCore: (request, _) async {
+        final payload = catalogMap(request['payload'] ?? {});
+        if (payload['samples'] != null) {
+          sampled.add((jsonDecode(payload['configJSON'] as String? ?? '{}') as Map)['elarniTestNode'] as String? ?? 'node-a');
+        }
+        return switch (request['method']) {
+          'fetchSubscription' => () {
+            due = false;
+            return {'success': true, 'data': {'url': 'https://provider.test/sub', 'body': 'feed', 'approvedChain': const <String>[]}};
+          }(),
+          'importClientProfiles' => {'success': true, 'data': {'profiles': [
+            for (final id in ['node-a', 'node-b']) {'name': id, 'format': 'xrayProfile', 'config': {'id': id, 'outbounds': [{'protocol': 'vless'}]}},
+          ]}},
+          _ => {'success': true, 'data': {'delay': 10, if (payload['samples'] != null) 'delays': [10, 10, 10]}},
+        };
+      },
+    );
+    Object? revision() => catalogList(catalogList(fixture.stored()['subscriptions']).single['nodes']).first['configurationRevision'];
+    await fixture.proxy.request('connect');
+    await fixture.proxy.request('configureAutomation', {
+      'schemaVersion': 1, 'enabled': true, 'policy': 'fixed',
+      'subscriptionID': 'source', 'nodeIDs': ['node-a'],
+      'targets': [{'id': 'h', 'url': 'https://health.test/', 'expectedStatus': 204, 'expectedBody': ''}],
+    });
+    Future<CatalogMap> status() => fixture.proxy.request('automationStatus');
+    for (var i = 0; i < 150 && (await status())['healthNodeID'] == null; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    expect((await status())['healthNodeID'], 'node-a');
+    expect((await fixture.proxy.request('state'))['liveness'], 'ok');
+    // The automatic refresh starts no new automation epoch; the check spoke for the old config.
+    due = true;
+    for (var i = 0; i < 150 && revision() == 'rev-node-a'; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    final after = await status();
+    expect([revision(), after['status'], after['healthNodeID']], [isNot('rev-node-a'), 'healthy', isNull]);
+    expect((await fixture.proxy.request('state'))['liveness'], isNull);
+    for (final protocol in ['activeProxy', 'proxy']) {
+      final manual = await fixture.proxy.request('pingNode', {
+        'nodeId': 'node-a', 'protocol': protocol, 'timeout': 5, 'url': 'https://health.test/', 'method': 'GET', 'mode': 'default',
+      });
+      expect(manual['configurationRevision'], 'rev-node-a', reason: protocol);
+    }
+    // Optimization skips the retained running server whose catalog config changed, while measuring node-b.
+    await fixture.proxy.request('configureAutomation', {
+      'schemaVersion': 1, 'enabled': true, 'policy': 'lowestLatency',
+      'subscriptionID': 'source', 'nodeIDs': ['node-a', 'node-b'],
+      'targets': [{'id': 'h', 'url': 'https://health.test/', 'expectedStatus': 204, 'expectedBody': ''}],
+    });
+    for (var i = 0; i < 150 && !sampled.contains('node-b'); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    expect(sampled, ['node-b']);
+    expect((await status())['healthNodeID'], isNull);
+    expect((await fixture.proxy.request('state'))['liveness'], isNull);
+    await fixture.proxy.request('disconnect');
+  });
+
+  test('failover to an XDNS server keeps it, unverified by the check that kept it', () async {
+    for (final xdns in [false, true]) {
+      late final ({DesktopProxy proxy, CatalogMap Function() stored, _FakeSessionProcess? Function() runtime, String? Function() runningNode}) fixture;
+      fixture = await connectedProxy(
+        livenessTargets: const [], transferTargets: const [],
+        automationProbeSeconds: 1, automationRetrySeconds: 1,
+        endpointsFor: (node) => xdns && node == 'node-b' ? xdnsResolvers(0, resolvers) : const [],
+        domainSync: (operation, payload) => operation == 'profileEndpoints'
+            ? {'endpoints': xdns && catalogMap(payload['config'])['id'] == 'node-b' ? xdnsResolvers(0, resolvers) : const <Object?>[], 'probeLanes': const <Object?>[]}
+            : liveDomain(operation, payload),
+        onCore: (request, _) async => catalogMap(request['payload'] ?? {})['url'] == 'https://health.test/' && fixture.runningNode() == 'node-a'
+            ? {'success': false, 'error': 'ping_failed', 'data': {'diagnostics': {'code': 'timeout'}}}
+            : {'success': true, 'data': {'delay': 10}},
+      );
+      await fixture.proxy.request('connect');
+      await fixture.proxy.request('configureAutomation', {
+        'schemaVersion': 1, 'enabled': true, 'policy': 'orderedFallback',
+        'subscriptionID': 'source', 'nodeIDs': ['node-a', 'node-b'],
+        'targets': [{'id': 'h', 'url': 'https://health.test/', 'expectedStatus': 204, 'expectedBody': ''}],
+      });
+      var status = <String, Object?>{};
+      for (var i = 0; i < 300 && (fixture.stored()['selectedNodeId'] != 'node-b' || status['status'] != 'selected'); i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        status = await fixture.proxy.request('automationStatus');
+      }
+      expect((fixture.stored()['selectedNodeId'], status['status']), ('node-b', 'selected'), reason: 'xdns $xdns');
+      expect(status['healthNodeID'], xdns ? isNull : 'node-b', reason: 'xdns $xdns');
+      await fixture.proxy.request('disconnect');
+    }
+  });
+
+  test('a core move to an XDNS, unknown or retained server leaves it unverified and unobserved, and discards checks begun before the move', () async {
+    for (final kind in ['ordinary', 'xdns', 'unknown', 'retained', 'late failure']) {
+      final release = Completer<void>();
+      var holding = false, livenessForB = 0;
+      final started = <String, Completer<void>>{'https://live.test/': Completer(), 'https://manual-a.test/': Completer(), 'https://manual-p.test/': Completer()};
+      final fixture = await connectedProxy(
+        coreFailover: true, nodes: const ['node-a', 'node-c', 'node-b'], sourceURL: 'https://provider.test/sub',
+        transferTargets: const [], livenessInterval: const Duration(hours: 1),
+        livenessTargets: [{'id': 'l', 'url': 'https://live.test/', 'expectedStatus': 204, 'expectedBody': ''}],
+        endpointsFor: (node) => kind == 'xdns' && node == 'node-b' ? xdnsResolvers(0, resolvers) : const [],
+        domainSync: (operation, payload) => switch (operation) {
+          'profileEndpoints' => switch (catalogMap(payload['config'])['id']) {
+            'node-c' => {'endpoints': [<String, Object?>{}], 'probeLanes': const <Object?>[]},
+            'node-b' when kind == 'unknown' => throw desktopError('native_unavailable'),
+            'node-b' when kind == 'xdns' => {'endpoints': xdnsResolvers(0, resolvers), 'probeLanes': const <Object?>[]},
+            _ => {'endpoints': const <Object?>[], 'probeLanes': const <Object?>[]},
+          },
+          'subscriptionMerge' => {
+            'nodes': [
+              for (final (i, id) in ['node-a', 'node-c', 'node-b'].indexed)
+                {'position': i, 'previousId': id, 'unchanged': id != 'node-b'},
+            ],
+            'selection': {'action': 'keep', 'candidates': const <Object?>[]}, 'skipped': {'count': 0, 'kinds': const <Object?>[]},
+          },
+          _ => subscriptionDomain(operation, payload) ?? {},
+        },
+        onCore: (request, _) async {
+          if (request['method'] == 'fetchSubscription') {
+            return {'success': true, 'data': {'url': 'https://provider.test/sub', 'body': 'feed', 'approvedChain': const <String>[]}};
+          }
+          if (request['method'] == 'importClientProfiles') {
+            return {'success': true, 'data': {'profiles': [
+              for (final id in ['node-a', 'node-c', 'node-b'])
+                {'name': id, 'format': 'xrayProfile', 'config': {'id': id, 'outbounds': [{'protocol': 'vless', 'rev': id == 'node-b' ? 2 : 1}]}},
+            ]}};
+          }
+          final url = catalogMap(request['payload'] ?? {})['url'];
+          // The health page answers with an error, which neither verifies nor fails a server.
+          if (url == 'https://health.test/') return {'success': false, 'error': 'ping_failed', 'data': {'diagnostics': {'httpStatus': 500}}};
+          if (holding) {
+            if (started[url] case final first? when !first.isCompleted) {
+              first.complete();
+              await release.future;
+              if (kind == 'late failure') {
+                return {'success': false, 'error': 'ping_failed', 'data': {'diagnostics': {'code': 'timeout'}}};
+              }
+            } else if (url == 'https://live.test/') {
+              livenessForB++;
+            }
+          }
+          return {'success': true, 'data': {'delay': 10}};
+        },
+      );
+      final reason = kind, verified = kind == 'ordinary' || kind == 'late failure';
+      await fixture.proxy.request('connect');
+      final plain = fixture.runtime();
+      holding = true;
+      // The tunnel starts again with node-c and node-b behind node-a, and checks its traffic once more.
+      await fixture.proxy.request('configureAutomation', {
+        'schemaVersion': 1, 'enabled': true, 'policy': 'orderedFallback',
+        'subscriptionID': 'source', 'nodeIDs': ['node-a', 'node-c', 'node-b'], 'russianEntryNodeIDs': ['node-b'],
+        'targets': [{'id': 'h', 'url': 'https://health.test/', 'expectedStatus': 204, 'expectedBody': ''}],
+      });
+      final failoverRuntime = fixture.runtime();
+      expect(failoverRuntime, isNot(same(plain)), reason: reason);
+      if (kind == 'retained') {
+        await fixture.proxy.request('refreshSubscription', {'id': 'source'});
+        expect(fixture.runtime(), same(failoverRuntime), reason: reason);
+      }
+      for (var i = 0; i < 150 && (await fixture.proxy.request('automationStatus'))['status'] != 'invalidTarget'; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      await started['https://live.test/']!.future;
+      final manualActive = fixture.proxy.request('pingNode', {'nodeId': 'node-a', 'protocol': 'activeProxy', 'timeout': 5, 'url': 'https://manual-a.test/', 'method': 'GET', 'mode': 'default'});
+      final manualProxy = fixture.proxy.request('pingNode', {'nodeId': 'node-a', 'protocol': 'proxy', 'timeout': 5, 'url': 'https://manual-p.test/', 'method': 'GET', 'mode': 'default'});
+      await Future.wait([started['https://manual-a.test/']!.future, started['https://manual-p.test/']!.future]);
+      // Move through node-c (unknown) so two foreign failures precede node-b without clearing them.
+      failoverRuntime!.emit({'event': 'failover', 'data': {
+        'seq': 1, 'active': 'elarni-failover-0', 'switches': 1, 'exhausted': false,
+        'members': [{'tag': 'proxy', 'state': 'failed', 'reason': 'dial'}, {'tag': 'elarni-failover-0', 'state': 'active'}, {'tag': 'elarni-failover-1', 'state': 'standby'}],
+      }});
+      for (var i = 0; i < 150 && fixture.stored()['selectedNodeId'] != 'node-c'; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      // The core moves new connections to node-b, which its own check found working; the selection follows it.
+      failoverRuntime.emit({'event': 'failover', 'data': {
+        'seq': 2, 'active': 'elarni-failover-1', 'switches': 2, 'exhausted': false,
+        'members': [{'tag': 'proxy', 'state': 'failed', 'reason': 'dial'}, {'tag': 'elarni-failover-0', 'state': 'failed', 'reason': 'dial'}, {'tag': 'elarni-failover-1', 'state': 'active'}],
+      }});
+      for (var i = 0; i < 150 && fixture.stored()['selectedNodeId'] != 'node-b'; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect(fixture.stored()['selectedNodeId'], 'node-b', reason: reason);
+      release.complete();
+      // What the checks begun on node-a saw says nothing of node-b.
+      await expectLater(manualActive, failsWith('stale_probe'), reason: '$reason, activeProxy');
+      await expectLater(manualProxy, failsWith('stale_probe'), reason: '$reason, proxy');
+      // Liveness checks node-b anew.
+      for (var i = 0; i < 75 && livenessForB == 0; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      await pumpEventQueue();
+      final nodeB = catalogList(catalogList(fixture.stored()['subscriptions']).single['nodes']).last;
+      final status = await fixture.proxy.request('automationStatus');
+      // The core's check expects no answer: it speaks only for a role-free server whose running revision matches.
+      expect(status['status'], 'selected', reason: reason);
+      expect(status['healthNodeID'], verified ? 'node-b' : isNull, reason: reason);
+      expect(status['whitelistMode'], verified, reason: reason);
+      expect(nodeB['lastSuccessRevision'], verified ? 'rev-node-b' : isNull, reason: reason);
+      expect((await fixture.proxy.request('state'))['liveness'], verified ? 'ok' : isNull, reason: reason);
+      if (kind == 'retained') {
+        expect(nodeB['configurationRevision'], isNot('rev-node-b'));
+        for (final protocol in ['activeProxy', 'proxy']) {
+          final reply = await fixture.proxy.request('pingNode', {'nodeId': 'node-b', 'protocol': protocol, 'timeout': 5, 'url': 'https://manual-a.test/', 'method': 'GET', 'mode': 'default'});
+          expect(reply['configurationRevision'], 'rev-node-b', reason: '$reason, $protocol');
+        }
+      }
+      await fixture.proxy.request('disconnect');
+    }
+  });
+
+  test('a direct ICMP probe whose target cannot be read leaves the tunnel up', () async {
+    for (final mode in ['compile', 'discovery', 'empty', 'blankHost', 'ipv6', 'blocked']) {
+      var broken = false;
+      final native = <String>[], commands = <String>[];
+      final fixture = await connectedProxy(
+        xrayTunEnabled: true, livenessTargets: const [], transferTargets: const [],
+        onRuntimeCommand: commands.add,
+        settings: (settings) => settings.copyWith(preferredIP: 'ipv4'),
+        dns: mode == 'blocked' ? {'hosts': {'blocked.test': 'blocked'}} : null,
+        // As after a refresh the running tunnel kept: an app's server is gone, so no server compiles.
+        compiled: (_) => broken && mode == 'compile' ? throw desktopError('per_app_target_missing') : const <String, Object?>{},
+        endpointsFor: (_) {
+          if (!broken || mode == 'compile') return const [];
+          if (mode == 'discovery') throw desktopError('native_unavailable');
+          if (mode == 'empty') return [<String, Object?>{}];
+          if (mode == 'ipv6') return [{'host': '::1', 'physical': true}];
+          if (mode == 'blocked') return [{'host': 'blocked.test', 'physical': true}];
+          return [{'host': '', 'physical': true}];
+        },
+        onCore: (request, _) async {
+          native.add(request['method']! as String);
+          if (request['method'] == 'profileHostMappings') {
+            return {'success': true, 'data': {'blocked.test': {'blocked': true}}};
+          }
+          return {'success': true, 'data': {'milliseconds': 5}};
+        },
+      );
+      await fixture.proxy.request('connect');
+      final runtime = fixture.runtime();
+      native.clear();
+      broken = true;
+      await expectLater(fixture.proxy.request('pingNode', {'nodeId': 'node-b', 'protocol': 'icmp', 'timeout': 5}), failsWith('ping_failed'), reason: mode);
+      expect(commands, ['runVPN'], reason: mode);
+      expect(fixture.runtime(), same(runtime), reason: mode);
+      expect(native, mode == 'blocked' ? ['profileHostMappings'] : isEmpty, reason: mode);
+      expect((await fixture.proxy.request('state'))['state'], 'connected', reason: mode);
+      await fixture.proxy.request('disconnect');
+    }
+  });
 
   test('manual pingNode probes do not block liveness and are preempted by transfer and failover', () async {
     final manualEntered = [Completer<void>(), Completer<void>()];
@@ -1187,12 +1671,23 @@ class _FakeSessionProcess implements Process {
           unawaited(_dispatch(request));
         }
       },
-      onDone: () {
+      onDone: () => _afterListenersClosed(() {
         if (!_stdoutController.isClosed) _stdoutController.close();
         if (!_stderrController.isClosed) _stderrController.close();
-        _finish();
-      },
+        if (!_exit.isCompleted) _exit.complete(0);
+      }),
     );
+  }
+
+  // Closes the core's listeners. A real core's ports are free before its exit
+  // shows; a port freed after it fails the next start's port check.
+  Future<void> Function()? onExit;
+  Future<void>? _listenersClosed;
+
+  void _afterListenersClosed(void Function() exit) {
+    final close = onExit;
+    if (close == null) return exit();
+    unawaited((_listenersClosed ??= close()).then((_) => exit()));
   }
 
   Future<void> _dispatch(Map<String, Object?> request) async {
@@ -1200,23 +1695,11 @@ class _FakeSessionProcess implements Process {
     if (_stdoutController.isClosed) return;
     _stdoutController.add(utf8.encode('${jsonEncode(reply)}\n'));
     if (!keepOpen(request)) {
+      if (onExit case final close?) await (_listenersClosed ??= close());
       await _stdoutController.close();
       await _stderrController.close();
-      _finish();
+      if (!_exit.isCompleted) _exit.complete(0);
     }
-  }
-
-  // Frees what the process holds before its exit shows, as the OS frees a real
-  // process's ports: a restart binds them as soon as it sees the exit.
-  Future<void> Function()? beforeExit;
-  var _finishing = false;
-
-  void _finish() {
-    if (_finishing) return;
-    _finishing = true;
-    final before = beforeExit;
-    if (before == null) return _exit.complete(0);
-    unawaited(before().whenComplete(() => _exit.complete(0)));
   }
 
   // A line the core writes by itself, such as an event.
@@ -1250,9 +1733,11 @@ class _FakeSessionProcess implements Process {
 
   @override
   bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
-    if (!_stdoutController.isClosed) _stdoutController.close();
-    if (!_stderrController.isClosed) _stderrController.close();
-    _finish();
+    _afterListenersClosed(() {
+      if (!_stdoutController.isClosed) _stdoutController.close();
+      if (!_stderrController.isClosed) _stderrController.close();
+      if (!_exit.isCompleted) _exit.complete(0);
+    });
     return true;
   }
 }

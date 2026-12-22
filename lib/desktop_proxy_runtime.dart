@@ -566,10 +566,15 @@ extension _ProxyRuntime on DesktopProxy {
       if (_coreGroup)
         for (final id in _coreNodes.values) id: catalog.probeLanes(catalog.node(id)),
     };
-    _coreRevisions = {
-      for (final id in _coreNodes.values)
-        id: catalog.node(id)['configurationRevision'] ?? id,
-    };
+    _coreRevisions = ready == null
+        ? const {}
+        : {
+            ready.server:
+                catalog.node(ready.server)['configurationRevision'] ??
+                ready.server,
+            for (final id in _coreNodes.values)
+              id: catalog.node(id)['configurationRevision'] ?? id,
+          };
   }
 
   // A provider group's start waits in the core for a server that qualifies,
