@@ -208,16 +208,17 @@ pub(crate) fn exceeded_budgets(
         let Some(policy) = &route.policy else {
             continue;
         };
-        let (servers, groups) = policy_reach(policy, &catalog, &route.lists)?;
+        let (fixed, grouped, groups) = policy_reach(policy, &catalog, &route.lists)?;
         let members = groups.iter().map(|group| group.members.len()).max();
-        let config_bytes = servers
-            .iter()
+        let config_bytes = fixed
+            .union(&grouped)
             .filter_map(|server| bytes.get(*server))
             .fold(0, |sum: u64, bytes| sum.saturating_add(*bytes));
         let counts = [
             (
                 BudgetDimension::AdditionalUniquePolicyServers,
-                servers.len() as u64,
+                // The compiler gives a rule and a group an outbound each for the same server.
+                (fixed.len() + grouped.len()) as u64,
                 limits.additional_unique_policy_servers,
             ),
             (
@@ -271,14 +272,17 @@ pub(crate) fn exceeded_budgets(
     Ok(exceeded)
 }
 
-/// The servers and groups that the rules of [policy] reach. A managed list that was not downloaded
-/// counts, for its rule applies once it is; an empty one has no rule.
+type Servers<'a> = BTreeSet<&'a ServerRef>;
+
+/// The servers that the rules of [policy] name, those of the groups they name, and these groups. A
+/// managed list that was not downloaded counts, for its rule applies once it is; an empty one has
+/// no rule.
 fn policy_reach<'a>(
     policy: &'a RoutingPolicy,
     catalog: &'a PolicyCatalogContext,
     managed_lists: &BTreeMap<String, ManagedListState>,
-) -> Result<(BTreeSet<&'a ServerRef>, Vec<&'a PolicyGroup>), PolicyError> {
-    let mut servers = BTreeSet::new();
+) -> Result<(Servers<'a>, Servers<'a>, Vec<&'a PolicyGroup>), PolicyError> {
+    let mut fixed = BTreeSet::new();
     let mut groups = BTreeMap::new();
     for rule in &policy.rules {
         let target = match rule {
@@ -291,7 +295,7 @@ fn policy_reach<'a>(
         };
         match target {
             PolicyTarget::Server { server } => {
-                servers.insert(server);
+                fixed.insert(server);
             }
             PolicyTarget::Group { group_id } => {
                 let group = catalog
@@ -304,13 +308,9 @@ fn policy_reach<'a>(
         }
     }
     let groups: Vec<_> = groups.into_values().collect();
-    servers.extend(
-        groups
-            .iter()
-            .flat_map(|group| &group.members)
-            .map(|member| &member.server),
-    );
-    Ok((servers, groups))
+    let members = groups.iter().flat_map(|group| &group.members);
+    let grouped = members.map(|member| &member.server).collect();
+    Ok((fixed, grouped, groups))
 }
 
 struct CountingWriter {

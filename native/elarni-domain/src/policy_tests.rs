@@ -7195,16 +7195,56 @@ mod policy_budget_tests {
                 over("membersPerReachableGroup", members)
             );
         }
-        // The members of a group are servers of the policy too, each counted once.
-        let targets = || (2..9).map(to_server).chain([to_group(0)]);
-        assert_eq!(
-            exceeded("ios", &[route_to(targets().skip(1))], &[group(0, 2)]),
-            json!([])
-        );
-        assert_eq!(
-            exceeded("ios", &[route_to(targets())], &[group(0, 3)])[0]["actual"],
-            9
-        );
+    }
+
+    #[test]
+    fn servers_of_rules_and_of_groups_are_counted_as_the_compiler_counts_them() {
+        // Two groups share their servers, and one of these is the server of a rule too.
+        for (fixed, fits) in [(6, true), (7, false)] {
+            let targets = (0..fixed).map(to_server).chain([to_group(0), to_group(1)]);
+            let over = json!([{"route": 0, "dimension": "additionalUniquePolicyServers", "actual": 9, "allowed": 8}]);
+            assert_eq!(
+                exceeded("ios", &[route_to(targets)], &[group(0, 2), group(1, 1)]),
+                if fits { json!([]) } else { over }
+            );
+
+            let servers = (0..fixed).map(|slot| {
+                json!({"slot": slot, "server": node(&format!("n{slot}"), &format!("n{slot}.example.com"))})
+            });
+            let target = |kind: &str, slot: usize| json!({"kind": kind, "slot": slot});
+            let targets = (0..fixed)
+                .map(|slot| target("server", slot))
+                .chain([target("group", 0), target("group", 1)]);
+            let rules = targets.enumerate().map(|(index, target)| {
+                json!({"id": format!("r{index}"), "target": target, "ips": [],
+                    "domains": [format!("full:r{index}.example")],
+                    "origin": {"kind": "custom", "index": index}})
+            });
+            let (status, reply) = ffi(
+                "compileProfile",
+                json!({
+                    "policyVersion": 1,
+                    "profile": {"outbounds": [node("proxy", "a.example.com")]},
+                    "routesV2": {"version": 2, "dnsServers": ["1.1.1.1"], "fallbackAction": "proxy",
+                        "rules": rules.collect::<Vec<_>>()},
+                    "socksPort": 1080,
+                    "runtime": {"policyRouting": {"version": 1, "budgetClass": "ios", "revision": 1,
+                        "servers": servers.collect::<Vec<_>>(), "groups": [
+                            {"slot": 0, "strategy": "fallback", "members": [0, 1]},
+                            {"slot": 1, "strategy": "fallback", "members": [0]}]}},
+                }),
+            );
+            if fits {
+                assert_eq!(status, ELARNI_STATUS_OK, "{reply}");
+            } else {
+                assert_eq!(status, ELARNI_STATUS_COMPILE_ERROR, "{reply}");
+                assert_eq!(reply["code"], "policy_budget_exceeded");
+                assert!(
+                    reply["error"].as_str().unwrap().contains("Servers"),
+                    "{reply}"
+                );
+            }
+        }
     }
 
     #[test]
