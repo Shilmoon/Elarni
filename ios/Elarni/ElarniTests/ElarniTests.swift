@@ -11215,7 +11215,7 @@ final class ElarniTests: XCTestCase {
 
     // 4. Over-budget (> 8 unique policy servers on iOS) is refused BEFORE saving with zero store mutation.
     let snap2 = defaultModel.policyEditingSnapshot()
-    var overBudgetRules: [PolicyRule] = [.builtin(action: "block")]
+    var overBudgetRules: [PolicyRule] = [.builtin(action: "block"), .managed(sourceId: "m-list", target: .server(snap2.serverChoices[0].ref))]
     for (i, choice) in snap2.serverChoices.enumerated() {
       overBudgetRules.append(.custom(id: "r-over-\(i)", domains: ["domain:over\(i).example.invalid"], ips: [], target: .server(choice.ref)))
     }
