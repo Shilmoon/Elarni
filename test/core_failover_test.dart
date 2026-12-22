@@ -210,7 +210,22 @@ void main() {
       final backups = DesktopAutomation.coreBackups(automation(ids), catalog);
       // Every allowed server but the selected one, in the user's order.
       expect(backups, [...ids]..remove(selected));
-      final given = DesktopAutomation.coreCandidates(catalog, backups);
+      final given = DesktopAutomation.coreCandidates(
+        catalog,
+        backups,
+        own: catalog.routes
+            .where(
+              (route) =>
+                  route['enabled'] == true &&
+                  route['id'] ==
+                      catalog.assignments[catalog.sources.firstWhere(
+                        (source) => catalogList(
+                          source['nodes'],
+                        ).any((node) => node['id'] == selected),
+                      )['id']],
+            )
+            .firstOrNull,
+      );
       expect(given, hasLength(backups.length));
       return {
         for (final (index, id) in backups.indexed) id: catalogMap(given[index]),
@@ -240,7 +255,6 @@ void main() {
     for (final id in ['f', 'g'])
       expect(behind[id], {
         'server': server(id)['config'],
-        'routes': null,
         'sameGeofiles': true,
       });
     // The core reads the geofiles of the selected server's profile. Rules that
@@ -338,7 +352,7 @@ void main() {
           return {'schemaVersion': 1, 'selectors': lists, 'optional': const <String>[], 'lists': lists, 'hasExternal': false, 'digest': 'stub-digest'};
         },
       );
-      final result = DesktopAutomation.coreCandidates(catalog, ['b']).single['sameGeofiles']! as bool;
+      final result = DesktopAutomation.coreCandidates(catalog, ['b'], own: catalog.route('r1')).single['sameGeofiles']! as bool;
       expect(calls, expectDomainCall ? 1 : 0);
       return result;
     }

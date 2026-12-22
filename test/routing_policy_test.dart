@@ -514,16 +514,19 @@ void main() {
             'rules': [...rules, for (final action in ['block', 'proxy', 'direct']) {'kind': 'builtin', 'action': action}],
           },
       };
-      DesktopCatalog catalogOf(List<CatalogMap> routes, Map<String, String> assigned, {List<String> hidden = const []}) => DesktopCatalog(
+      DesktopCatalog catalogOf(List<CatalogMap> routes, Map<String, String> assigned, {List<String> hidden = const [], String selected = 'a', CatalogMap? routing}) => DesktopCatalog(
         {
           ...DesktopCatalog.empty(),
           'version': 2, 'revision': 7, 'policyGroups': const <Object?>[], 'policyBindings': const <Object?>[],
-          'selectedNodeId': 'a',
+          'selectedNodeId': selected,
           'subscriptions': [
             for (final id in ['a', 'b', 'c', 'd'])
               {
                 'id': 's-$id', 'name': id,
-                hidden.contains(id) ? 'hiddenNodes' : 'nodes': [_vlessNode(id, host: '$id.example')],
+                hidden.contains(id) ? 'hiddenNodes' : 'nodes': [
+                  if (_vlessNode(id, host: '$id.example') case final node)
+                    {...node, 'config': {...catalogMap(node['config']), 'routing': ?routing}},
+                ],
               },
           ],
           'profiles': routes,
@@ -592,6 +595,25 @@ void main() {
             ['its', {'kind': 'server', 'slot': 0}],
           ]);
         }
+
+        // One without a profile beside it stands behind the server too.
+        final mixed = asked(catalogOf([other, plain], {'a': 'plain', 'c': 'other'}), backups: ['c', 'd']);
+        expect(catalogMap(mixed['reply'])['failover'], isNotNull);
+        final behind = catalogList(catalogMap(mixed['runtime'])['failoverCandidates']);
+        expect([for (final candidate in behind) candidate.containsKey('routes')], [false, false]);
+
+        // Reloaded after its core moved to a backup, which is selected since: the rules are still each server's own.
+        final moved = asked(catalogOf([own, other], {'a': 'own', 'c': 'other'}, selected: 'c'), backups: ['c']);
+        final active = catalogList(catalogMap(moved['runtime'])['failoverCandidates']).single;
+        expect(active.containsKey('sameRoutes'), isFalse);
+        expect(rules(active['routesV2']), [
+          ['its', {'kind': 'server', 'slot': 1}],
+        ]);
+
+        // A server without a profile keeps its provider's rules as they are, whatever its backups have.
+        final provided = catalogOf([other], {'c': 'other'}, routing: {'domainStrategy': 'IPOnDemand'});
+        final compiled = jsonDecode(catalogMap(asked(provided, backups: ['c'])['reply'])['configUtf8']! as String) as Map;
+        expect(catalogMap(compiled['routing'])['domainStrategy'], 'IPOnDemand');
 
         // One whose own start would be refused for a missing list is no backup of the core.
         final unready = catalogOf([

@@ -4099,7 +4099,10 @@ impl PreparedPolicyExplain {
         } else {
             ExplainedModel {
                 resolvers: Vec::new(),
-                route_model: RouteModelV2::proxy_only(),
+                route_model: RouteModelV2 {
+                    domain_strategy: Some(RouteDomainStrategy::IpIfNonMatch),
+                    ..RouteModelV2::proxy_only()
+                },
                 slots: PolicySlotMap::new(),
                 managed_sources: Vec::new(),
                 managed_revisions,
