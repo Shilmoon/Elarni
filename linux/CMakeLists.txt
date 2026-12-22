@@ -68,6 +68,11 @@ add_dependencies(${BINARY_NAME} flutter_assemble)
 if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64)$")
   message(FATAL_ERROR "Elarni Linux currently targets x86-64.")
 endif()
+# find_program keeps its first answer in the build folder's cache. Look again on every configure, or a
+# build folder made before a toolchain update keeps the old one (an old Go downloads the pinned Go each time).
+unset(CARGO_EXECUTABLE CACHE)
+unset(GO_EXECUTABLE CACHE)
+unset(DART_EXECUTABLE CACHE)
 find_program(CARGO_EXECUTABLE cargo REQUIRED)
 find_program(GO_EXECUTABLE go REQUIRED)
 get_filename_component(ELARNI_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
