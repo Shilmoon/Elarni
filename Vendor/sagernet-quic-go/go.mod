@@ -1,12 +1,12 @@
 module github.com/sagernet/quic-go
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/metacubex/utls v1.8.7
 	github.com/quic-go/qpack v0.6.0
 	golang.org/x/crypto v0.60.0
-	golang.org/x/net v0.63.0
+	golang.org/x/net v0.64.0
 	golang.org/x/sys v0.50.0
 )
 
