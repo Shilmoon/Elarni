@@ -2167,7 +2167,7 @@ void main() {
     );
 
     testWidgets(
-      'dirty structured routing draft keeps openedRevision 4 across background 4->5 refresh and triggers conflict until Reload',
+      'dirty structured routing draft keeps openedRevision 4 across a background change of its profile and triggers conflict until Reload',
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(1280, 860));
         addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -2189,7 +2189,9 @@ void main() {
         await tester.pumpAndSettle();
 
         // Simulate external/background import advancing catalog revision 4 -> 5.
-        control.bumpRevisionInBackground();
+        control.bumpRevisionInBackground(
+          jsonOverride: _profileJson('Corporate Routing Rev 5'),
+        );
         control.emitRoutingRefresh();
         await tester.pumpAndSettle();
 
@@ -2216,6 +2218,44 @@ void main() {
     );
 
     testWidgets(
+      'a change elsewhere in the catalog does not hold up the save of a routing draft or of its JSON',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(1280, 860));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final control = _PolicyAppControl();
+        await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+        await tester.pumpAndSettle();
+        await openRoutingOverview(tester);
+        await tester.tap(find.byKey(const Key('routing-edit-rules')));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('routing-custom-remove:r-srv')),
+        );
+        await tester.pumpAndSettle();
+
+        // A subscription refreshes twice: 4 -> 6.
+        control.bumpRevisionInBackground();
+        control.bumpRevisionInBackground();
+        await tester.tap(find.text('Validate and save'));
+        await tester.pumpAndSettle();
+        expect(control.lastUpdatePolicyExpectedRevision, 6);
+        expect(find.text(l10n.policyErrorRevisionConflict), findsNothing);
+        expect(control.routingSnapshot.revision, 7);
+
+        await tester.tap(find.byKey(const ValueKey('routing-actions:route-v2')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Edit JSON'));
+        await tester.pumpAndSettle();
+        control.bumpRevisionInBackground();
+        await tester.tap(find.text('Validate and save'));
+        await tester.pumpAndSettle();
+        expect(control.lastUpdateProfileExpectedRevision, 8);
+        expect(control.routingSnapshot.revision, 9);
+      },
+    );
+
+    testWidgets(
       'raw JSON editor captures openedRevision, surfaces conflict on 4->5 drift, and succeeds after Reload',
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(1280, 860));
@@ -2233,14 +2273,7 @@ void main() {
 
         // Advance catalog revision 4 -> 5 in background while raw JSON dialog is open.
         control.bumpRevisionInBackground(
-          jsonOverride: jsonEncode({
-            'Name': 'Corporate Routing Rev 5',
-            'RemoteDNSType': 'DoU',
-            'RemoteDNSIP': '1.1.1.1',
-            'DomesticDNSType': 'DoU',
-            'DomesticDNSIP': '8.8.8.8',
-            'RouteOrder': 'block-direct-proxy',
-          }),
+          jsonOverride: _profileJson('Corporate Routing Rev 5'),
         );
 
         await tester.tap(find.text('Validate and save'));
@@ -2279,14 +2312,7 @@ void main() {
         await tester.pumpAndSettle();
 
         rawControl.bumpRevisionInBackground(
-          jsonOverride: jsonEncode({
-            'Name': 'Corporate Routing Rev 5',
-            'RemoteDNSType': 'DoU',
-            'RemoteDNSIP': '1.1.1.1',
-            'DomesticDNSType': 'DoU',
-            'DomesticDNSIP': '8.8.8.8',
-            'RouteOrder': 'block-direct-proxy',
-          }),
+          jsonOverride: _profileJson('Corporate Routing Rev 5'),
         );
         await tester.tap(find.text('Validate and save'));
         await tester.pumpAndSettle();
@@ -2295,7 +2321,9 @@ void main() {
         // Advance 5 -> 6 concurrently when policyGroups() runs after routingProfiles().
         rawControl.onPolicyGroupsRead = () {
           rawControl.onPolicyGroupsRead = null;
-          rawControl.bumpRevisionInBackground();
+          rawControl.bumpRevisionInBackground(
+            jsonOverride: _profileJson('Corporate Routing Rev 6'),
+          );
         };
         await tester.tap(find.byKey(const Key('routing-raw-reload')));
         await tester.pumpAndSettle();
@@ -2328,14 +2356,18 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        structControl.bumpRevisionInBackground();
+        structControl.bumpRevisionInBackground(
+          jsonOverride: _profileJson('Corporate Routing Rev 5'),
+        );
         await tester.tap(find.text('Validate and save'));
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('routing-error-reload')), findsOneWidget);
 
         structControl.onPolicyGroupsRead = () {
           structControl.onPolicyGroupsRead = null;
-          structControl.bumpRevisionInBackground();
+          structControl.bumpRevisionInBackground(
+            jsonOverride: _profileJson('Corporate Routing Rev 6'),
+          );
         };
         await tester.tap(find.byKey(const Key('routing-error-reload')));
         await tester.pumpAndSettle();
@@ -2374,14 +2406,7 @@ void main() {
         );
         await tester.pump();
         rawControl.bumpRevisionInBackground(
-          jsonOverride: jsonEncode({
-            'Name': 'Concurrent Rev 5 Rename',
-            'RemoteDNSType': 'DoU',
-            'RemoteDNSIP': '1.1.1.1',
-            'DomesticDNSType': 'DoU',
-            'DomesticDNSIP': '8.8.8.8',
-            'RouteOrder': 'block-direct-proxy',
-          }),
+          jsonOverride: _profileJson('Concurrent Rev 5 Rename'),
         );
         rawControl.emitRoutingRefresh();
         await tester.pumpAndSettle();
@@ -2392,7 +2417,9 @@ void main() {
         expect(find.textContaining('Concurrent Rev 5 Rename'), findsOneWidget);
 
         // Trigger 5 -> 6 conflict, then fail routingProfiles() on Reload with storage_unavailable.
-        rawControl.bumpRevisionInBackground();
+        rawControl.bumpRevisionInBackground(
+          jsonOverride: _profileJson('Concurrent Rev 6 Rename'),
+        );
         await tester.tap(find.text('Validate and save'));
         await tester.pumpAndSettle();
         expect(rawControl.lastUpdateProfileExpectedRevision, 5);
@@ -3665,6 +3692,15 @@ void main() {
     );
   });
 }
+
+String _profileJson(String name) => jsonEncode({
+  'Name': name,
+  'RemoteDNSType': 'DoU',
+  'RemoteDNSIP': '1.1.1.1',
+  'DomesticDNSType': 'DoU',
+  'DomesticDNSIP': '8.8.8.8',
+  'RouteOrder': 'block-direct-proxy',
+});
 
 class _PolicyAppControl extends FakeTunnelControl
     implements RoutingPolicyControl {

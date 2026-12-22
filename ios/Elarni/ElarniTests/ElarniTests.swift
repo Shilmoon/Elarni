@@ -11497,10 +11497,27 @@ final class ElarniTests: XCTestCase {
     var editor = PolicyGroupEditorState(group: loadedGroup, snapshot: snapN)
     editor.draft.name = "LocalEdit"
 
-    // Concurrent edit advances catalog to rev N+1.
+    // A change elsewhere leaves what the editors opened as it was, so their saves name the new revision.
+    let profileID = try XCTUnwrap(snapN.profiles.first { $0.name == "TwoEmptyBase" }).id
+    var other = PolicyGroupDraft(newID: "g-other")
+    other.name = "Other"
+    try other.addMember(ref2, eligibility: .eligible)
+    try model.saveEditedPolicyGroup(other, expectedRevision: snapN.revision)
+    let later = model.policyEditingSnapshot()
+    XCTAssertGreaterThan(later.revision, snapN.revision)
+    XCTAssertTrue(snapN.same(in: later, group: "g-edit"))
+    XCTAssertTrue(snapN.same(in: later, profile: profileID))
+    try await model.saveRoutingProfileJSON(
+      profileID: profileID, content: routeJSON.replacingOccurrences(
+        of: #""DirectSites":[]"#, with: #""DirectSites":["domain:elsewhere.example"]"#),
+      expectedRevision: later.revision, discardRemovedPolicyRules: false)
+    XCTAssertFalse(snapN.same(in: model.policyEditingSnapshot(), profile: profileID))
+
+    // Concurrent edit of the group itself advances the catalog again.
     var concurrent = PolicyGroupDraft(group: loadedGroup)
     concurrent.name = "ConcurrentEdit"
-    try model.saveEditedPolicyGroup(concurrent, expectedRevision: snapN.revision)
+    try model.saveEditedPolicyGroup(concurrent, expectedRevision: model.coordinatedRevision)
+    XCTAssertFalse(snapN.same(in: model.policyEditingSnapshot(), group: "g-edit"))
     XCTAssertGreaterThan(model.coordinatedRevision, snapN.revision)
 
     // Finding 1a: Tapping Delete and cancelling MUST NOT advance editor.snapshot.revision!

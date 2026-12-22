@@ -324,8 +324,11 @@ internal fun applyEditAsText(
     // What Save compares with: the profile as it opened, moved along by each switch that saved itself.
     var baselineText by rememberDraft(activity, "routing-base-$id") { DnsEditorBoundary.baseline(original, policy = originalPolicy, defaults = defaults).toString() }
     var baselinePolicyText by rememberDraft(activity, "routing-base-policy-$id") { DnsEditorBoundary.open(original, policy = originalPolicy, defaults = defaults).composePolicy()?.toString().orEmpty() }
-    // Pin expectedRevision to the catalog revision captured when this draft opened (preserved across rotation/recreation).
+    // The catalog revision and the stored profile this draft opened with (kept across rotation), moved along by each
+    // switch that saved itself.
     var draftRevisionText by rememberDraft(activity, "routing-rev-$id") { catalog.revision.toString() }
+    var storedText by rememberDraft(activity, "routing-stored-$id") { PolicyEditingSupport.storedProfile(record).toString() }
+    fun revisionToSave() = PolicyEditingSupport.revisionToSave(draftRevisionText.toLong(), JSONObject(storedText), catalog.revision, PolicyEditingSupport.storedProfile(record))
     val draftOpenedV2Text by rememberDraft(activity, "routing-v2-$id") { if (catalog.isV2) "1" else "0" }
     var section by rememberDraft(activity, "routing-section-$id") { if (initialSection == "dns") "dns" else "rules" }
     val dnsPreview = remember(encoded) { DnsEditorBoundary.preview(draft) }
@@ -396,13 +399,14 @@ internal fun applyEditAsText(
         if (keys.isEmpty() || canonical(stored.toString()) == canonical(original.toString())) { if (activity.interaction.saveStatus == "saving") activity.interaction.saveStatus = "" }
         else {
             val flipArgs = obj("id" to id, "text" to stored.toString()).apply {
-                if (draftOpenedV2Text == "1" || originalPolicy != null) put("expectedRevision", draftRevisionText.toLong())
+                if (draftOpenedV2Text == "1" || originalPolicy != null) put("expectedRevision", revisionToSave())
             }
             activity.runShown("saveRouting", flipArgs, failed = {
                 // A refused switch goes back to what is stored.
                 encoded = DnsEditorBoundary.decode(encoded, original, policy = originalPolicy).carry(keys, original).encode()
             }) { reply ->
                 draftRevisionText = PolicyEditingSupport.advanceDraftRevision(draftRevisionText.toLong(), reply).toString()
+                storedText = PolicyEditingSupport.storedProfile(Catalog(activity.repository.state.value.catalog).route(id)).toString()
                 baselineText = JSONObject(baselineText).apply { keys.forEach { key -> if (stored.has(key)) put(key, stored.get(key)) else remove(key) } }.toString()
             }
         }
@@ -435,7 +439,7 @@ internal fun applyEditAsText(
             id = id,
             text = text,
             policy = policy,
-            draftRevision = draftRevisionText.toLong(),
+            draftRevision = revisionToSave(),
             openedV2 = draftOpenedV2Text == "1",
         )
         activity.saveReviewed("saveRouting", args)

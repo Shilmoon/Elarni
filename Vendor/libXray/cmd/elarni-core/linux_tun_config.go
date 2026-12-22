@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -182,6 +183,23 @@ func rejectCallerReservedLinuxInbounds(raw []byte) error {
 	return nil
 }
 
+// captureLinuxDNS leads the queries of the inbounds tags to the Linux DNS outbound: the first of rules is
+// the DNS rule. The outbound asks for a name by the rule its connection will follow (proxy/dns
+// dnsContextFor), found from the inbound the query came by: the rules of the TUN name these inbounds too.
+func captureLinuxDNS(rules []any, tags []string) {
+	first := rules[0].(map[string]any)
+	first["outboundTag"], first["inboundTag"] = "elarni-linux-dns", tags
+	for _, entry := range rules[1:] {
+		rule, _ := entry.(map[string]any)
+		if inbounds, _ := rule["inboundTag"].([]any); slices.Contains(inbounds, any("elarni-tun")) {
+			for _, tag := range tags[1:] {
+				inbounds = append(inbounds, tag)
+			}
+			rule["inboundTag"] = inbounds
+		}
+	}
+}
+
 func buildLinuxTunnelConfig(raw []byte, adapter string, dnsPort int, noIPv6 bool, policy *share.WindowsRoutePolicy) ([]byte, error) {
 	if err := rejectCallerReservedLinuxInbounds(raw); err != nil {
 		return nil, err
@@ -295,9 +313,7 @@ func buildLinuxTunnelConfig(raw []byte, adapter string, dnsPort int, noIPv6 bool
 	if !validateLinuxRoutingRules(rules[1:]) || !validateLinuxRoutingBalancers(routing) {
 		return nil, errors.New("invalid_vpn_config")
 	}
-	dnsRule := rules[0].(map[string]any)
-	dnsRule["outboundTag"] = "elarni-linux-dns"
-	dnsRule["inboundTag"] = dnsTags
+	captureLinuxDNS(rules, dnsTags)
 	// Under a backup's rule set (xray/rule_sets.go) the DNS is captured as under the tunnel's
 	// own rules; the validation above gave every rule set that rule and the outbound's settings.
 	if section, _ := config["elarniRuleSets"].(map[string]any); section != nil {
@@ -317,9 +333,7 @@ func buildLinuxTunnelConfig(raw []byte, adapter string, dnsPort int, noIPv6 bool
 			if !validateLinuxRoutingRules(setRules[1:]) || !validateLinuxRoutingBalancers(setRouting) {
 				return nil, errors.New("invalid_vpn_config")
 			}
-			setRule := setRules[0].(map[string]any)
-			setRule["outboundTag"] = "elarni-linux-dns"
-			setRule["inboundTag"] = dnsTags
+			captureLinuxDNS(setRules, dnsTags)
 		}
 	}
 	// Recheck outbound count and serialized byte budgets after Linux TUN DNS insertion.

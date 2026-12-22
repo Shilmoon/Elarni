@@ -288,7 +288,7 @@ struct RoutingEditor: View {
         onManageGroups: { managingGroups = true }
       )
     }
-    .sheet(isPresented: $managingGroups, onDismiss: { refreshGroupsSnapshotIfUnchanged() }) {
+    .sheet(isPresented: $managingGroups, onDismiss: { followCatalog() }) {
       PolicyGroupsListSheet(snapshot: model.policyEditingSnapshot())
     }
     .sheet(isPresented: $showChanges) {
@@ -1002,6 +1002,7 @@ struct RoutingEditor: View {
       saveProblem = problem
       return
     }
+    followCatalog()
     let expectedRevision = snapshot?.revision ?? openedRevision
     model.launch {
       do {
@@ -1054,9 +1055,9 @@ struct RoutingEditor: View {
     }
   }
 
-  /// Refreshes available server groups after closing Server groups, while keeping `openedRevision` consistent
-  /// when the user has not yet edited the profile (or keeping their edits cleanly).
-  private func refreshGroupsSnapshotIfUnchanged() {
+  /// Takes what the catalog holds now, after Server groups closes and before a save. Edits stay, and only a change of
+  /// this profile itself then holds their save up.
+  private func followCatalog() {
     let fresh = model.policyEditingSnapshot()
     if !dirty {
       snapshot = fresh
@@ -1074,24 +1075,11 @@ struct RoutingEditor: View {
         }
       }
     } else if let existing = snapshot {
-      // Keep the draft's original `openedRevision` so any concurrent edit to this profile still surfaces
-      // `policy_revision_conflict` cleanly on Save; refresh group list only when revision matches, else flag reload.
-      if fresh.revision == existing.revision {
+      if profile.map({ existing.same(in: fresh, profile: $0.id) }) ?? true {
         snapshot = fresh
+        openedRevision = fresh.revision
       } else {
-        // Group creation/edit bumped catalog revision; update snapshot only if this profile's own stored bytes
-        // and policy are unchanged since open so newly created groups can be chosen immediately without losing edits.
-        let sameProfile: Bool = {
-          guard let id = profile?.id else { return true }
-          return existing.profile(id: id)?.json == fresh.profile(id: id)?.json
-            && existing.policy(profileID: id) == fresh.policy(profileID: id)
-        }()
-        if sameProfile {
-          snapshot = fresh
-          openedRevision = fresh.revision
-        } else {
-          conflictMessage = model.describe(RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict")))
-        }
+        conflictMessage = model.describe(RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict")))
       }
     }
   }

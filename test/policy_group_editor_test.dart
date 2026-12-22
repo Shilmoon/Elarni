@@ -408,7 +408,7 @@ void main() {
         });
 
         var saveAttempts = 0;
-        var reloaded = false;
+        var reloads = 0;
         final initial = PolicyGroup(
           id: 'g-solo',
           name: 'Solo',
@@ -456,8 +456,18 @@ void main() {
                     );
                   },
                   onReload: () async {
-                    reloaded = true;
-                    return (revision: 5, group: initial);
+                    reloads++;
+                    // The group was renamed elsewhere meanwhile.
+                    return (
+                      revision: 5,
+                      group: PolicyGroup(
+                        id: initial.id,
+                        name: 'Renamed',
+                        strategy: initial.strategy,
+                        members: initial.members,
+                        selectedMemberId: initial.selectedMemberId,
+                      ),
+                    );
                   },
                 ),
                 child: const Text('Open'),
@@ -491,7 +501,8 @@ void main() {
 
         await tester.tap(reloadBtn);
         await tester.pumpAndSettle();
-        expect(reloaded, isTrue);
+        expect(reloads, 2);
+        expect(find.text('Renamed'), findsOneWidget);
 
         // Retry after reload succeeds with updated revision 5.
         await tester.tap(find.byKey(const Key('policy-group-save')));

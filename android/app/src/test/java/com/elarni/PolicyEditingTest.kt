@@ -818,9 +818,15 @@ class PolicyEditingTest {
         draftRevision = PolicyEditingSupport.advanceDraftRevision(draftRevision, saveReply)
         assertEquals(7L, draftRevision)
 
-        // Step 4: An intervening external refresh bumps stored catalog 7 -> 8 -> stale draft save (expectedRevision=7) conflicts!
+        // Step 4: a refreshed subscription or a group made from the editor bumps the catalog 7 -> 8; the save goes on from there.
+        val opened = PolicyEditingSupport.storedProfile(stored.route("rp-1"))
+        fun saveOpened() = applySave(PolicyEditingSupport.saveRoutingArgs("rp-1", flippedText, editedPolicy,
+            PolicyEditingSupport.revisionToSave(draftRevision, opened, stored.revision, PolicyEditingSupport.storedProfile(stored.route("rp-1"))), openedV2 = true))
         stored = stored.copy().apply { data.put("revision", 8L) }
-        val staleArgs = PolicyEditingSupport.saveRoutingArgs("rp-1", flippedText, editedPolicy, draftRevision, openedV2 = true)
-        assertEquals(PolicyRouting.ERR_REVISION_CONFLICT, assertThrows(AppFailure::class.java) { applySave(staleArgs) }.code)
+        assertEquals(9L, saveOpened().getLong("revision"))
+
+        // Step 5: this profile changed elsewhere meanwhile, so a save of the draft opened before is refused.
+        stored = stored.copy().apply { data.put("revision", 10L); route("rp-1").getJSONObject("profile").put("Name", "Elsewhere") }
+        assertEquals(PolicyRouting.ERR_REVISION_CONFLICT, assertThrows(AppFailure::class.java) { saveOpened() }.code)
     }
 }

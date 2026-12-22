@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:math';
 
 import 'package:flutter/cupertino.dart' show CupertinoIcons;
@@ -94,6 +95,7 @@ class _PolicyGroupEditorDialogState extends State<PolicyGroupEditorDialog> {
   String? _selectedMemberId;
   String? _blockedReason;
   late int _revision;
+  late String _opened;
   String? _error;
   bool _revisionConflict = false;
   bool _saving = false;
@@ -106,7 +108,10 @@ class _PolicyGroupEditorDialogState extends State<PolicyGroupEditorDialog> {
     _loadGroup(widget.initial);
   }
 
+  static String _stored(PolicyGroup? group) => jsonEncode(group?.toMap());
+
   void _loadGroup(PolicyGroup? group) {
+    _opened = _stored(group);
     _name.text = group?.name ?? '';
     _strategy = group?.strategy ?? 'select';
     _members = [for (final m in group?.members ?? const []) m];
@@ -253,6 +258,12 @@ class _PolicyGroupEditorDialogState extends State<PolicyGroupEditorDialog> {
       _revisionConflict = false;
     });
     try {
+      // A change elsewhere in the catalog, such as a refreshed subscription,
+      // does not hold the save up; one of this group does.
+      if (await widget.onReload?.call() case final now?
+          when _stored(now.group) == _opened) {
+        _revision = now.revision;
+      }
       final saved = await widget.onSave(
         name: trimmed,
         strategy: _strategy,

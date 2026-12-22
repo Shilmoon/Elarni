@@ -386,6 +386,15 @@ object PolicyEditingSupport {
             }
         }
 
+    /** What a routing editor edits of the stored profile [record]. */
+    fun storedProfile(record: JSONObject?): JSONObject = obj("profile" to record?.optJSONObject("profile"), "policy" to record?.optJSONObject("policy"))
+
+    /** The revision a save names for a draft of [opened], stored at revision [openedAt] when it opened. A change elsewhere in
+     *  the catalog, such as a refreshed subscription or a group made from the editor, does not hold the save up; one of
+     *  what it edits, stored as [stored] at [revision] now, does. */
+    fun revisionToSave(openedAt: Long, opened: JSONObject, revision: Long, stored: JSONObject): Long =
+        if (RoutingChanges.same(opened, stored)) revision else openedAt
+
     /** Advances a routing editor draft's pinned revision from a successful `saveRouting` reply. */
     fun advanceDraftRevision(currentRevision: Long, saveReply: JSONObject): Long =
         if (saveReply.has("revision")) saveReply.optLong("revision", currentRevision) else currentRevision
@@ -835,6 +844,8 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
     var encoded by rememberDraft(activity, "policy-group-$groupId") { baselineEncoded }
     val draft = remember(encoded) { PolicyGroupDraft.decode(encoded) }
     fun update(next: PolicyGroupDraft) { encoded = next.encode() }
+    fun revisionToSave() = PolicyEditingSupport.revisionToSave(draft.baseRevision, JSONObject(baselineEncoded), catalog.revision,
+        JSONObject(existing?.let { PolicyGroupDraft.open(it, draft.baseRevision).encode() } ?: baselineEncoded))
     val dirty = remember(encoded, baselineEncoded) { encoded != baselineEncoded }
     val candidates = remember(catalog) { PolicyPickerHelper.serverCandidates(catalog, includeHidden = true).associateBy { it.ref } }
     val linked = remember(catalog, draft.id) { if (draft.isNew) emptyList() else PolicyGroupDraft.linkedProfiles(catalog, draft.id) }
@@ -860,7 +871,7 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
             else -> { error = errorMessage(err); return }
         }
         error = null
-        activity.saveReviewed("upsertPolicyGroup", PolicyEditingSupport.upsertGroupArgs(current), move)
+        activity.saveReviewed("upsertPolicyGroup", PolicyEditingSupport.upsertGroupArgs(current.copy(baseRevision = revisionToSave())), move)
     }
 
     val latestSave by rememberUpdatedState(::save)
@@ -1124,7 +1135,7 @@ internal fun policyDestinationLabel(target: PolicyDestination, catalog: Catalog)
                 TextButton(
                     {
                         confirmDelete = false
-                        val args = obj("id" to draft.id, "expectedRevision" to draft.baseRevision)
+                        val args = obj("id" to draft.id, "expectedRevision" to revisionToSave())
                         activity.run("deletePolicyGroup", args) { done() }
                     },
                     Modifier.testTag("policy-group-delete-confirm"),

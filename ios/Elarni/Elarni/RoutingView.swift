@@ -209,6 +209,8 @@ struct RoutingJSONEditor: View {
 
   private func save(discardRemovedPolicyRules: Bool) {
     conflictMessage = nil
+    let fresh = model.policyEditingSnapshot()
+    if snapshot?.same(in: fresh, profile: profileID) == true { snapshot = fresh }
     let expected = snapshot?.revision ?? openedRevision
     model.launch {
       do {

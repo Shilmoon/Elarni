@@ -2581,7 +2581,10 @@ extension _HomeEditors on _ElarniHomeState {
     if (current == null) return;
     final controller = TextEditingController(text: current.json);
     var titleName = current.name;
-    var openedRevision = snapshot.revision;
+    final draft = RoutingEditorDraft(
+      openedRevision: snapshot.revision,
+      profile: current,
+    );
     var hasPolicy = current.policy != null;
     String? error;
     var revisionConflict = false;
@@ -2637,7 +2640,7 @@ extension _HomeEditors on _ElarniHomeState {
                       update(() {
                         controller.text = fresh.json;
                         titleName = fresh.name;
-                        openedRevision = snapshot.revision;
+                        draft.reopen(snapshot, fresh);
                         hasPolicy = fresh.policy != null;
                         error = null;
                         revisionConflict = false;
@@ -2670,14 +2673,18 @@ extension _HomeEditors on _ElarniHomeState {
                       !_policyUnsupported &&
                       (hasPolicy ||
                           _routing.catalogVersion >= 2 ||
-                          openedRevision > 0);
+                          draft.openedRevision > 0);
                   if (usePolicyCheck) {
                     try {
+                      final expected = draft.revisionToSave(
+                        profile.id,
+                        await widget.tunnelControl.routingProfiles(),
+                      );
                       final value = await policyControl
                           .updateRoutingProfileWithPolicy(
                             profile.id,
                             content,
-                            expectedRevision: openedRevision,
+                            expectedRevision: expected,
                           );
                       if (mounted) _set(() => _setRouting(value));
                       await _refreshPolicyState();
@@ -2723,7 +2730,7 @@ extension _HomeEditors on _ElarniHomeState {
                               .updateRoutingProfileWithPolicy(
                                 profile.id,
                                 content,
-                                expectedRevision: openedRevision,
+                                expectedRevision: draft.openedRevision,
                                 discardPolicy: true,
                               );
                           if (mounted) _set(() => _setRouting(value));
@@ -2789,10 +2796,7 @@ extension _HomeEditors on _ElarniHomeState {
     }
   }
 
-  Future<PolicyGroup?> _createPolicyGroup({
-    int? expectedRevision,
-    void Function(int revision)? onRevisionAdvanced,
-  }) async {
+  Future<PolicyGroup?> _createPolicyGroup() async {
     final control = _policyControl;
     if (control == null || _policyUnsupported) {
       if (mounted) _set(() => _message = l10n.policyErrorRuntimeUnsupported);
@@ -2801,7 +2805,7 @@ extension _HomeEditors on _ElarniHomeState {
     final result = await showPolicyGroupEditor(
       context,
       servers: policyServerOptionsFromSnapshot(_subscriptions),
-      expectedRevision: expectedRevision ?? _effectivePolicyRevision,
+      expectedRevision: _effectivePolicyRevision,
       onSave:
           ({
             required name,
@@ -2824,7 +2828,6 @@ extension _HomeEditors on _ElarniHomeState {
                 _policyRevisionOverride = reply.revision;
               });
             }
-            onRevisionAdvanced?.call(reply.revision);
             return (revision: reply.revision, group: reply.group);
           },
       onReload: () async {
@@ -2848,7 +2851,6 @@ extension _HomeEditors on _ElarniHomeState {
   Future<void> _editPolicyGroup(
     PolicyGroup group, {
     int? expectedRevision,
-    void Function(int revision)? onRevisionAdvanced,
     bool rethrowErrors = false,
   }) async {
     final control = _policyControl;
@@ -2918,7 +2920,6 @@ extension _HomeEditors on _ElarniHomeState {
                 _policyRevisionOverride = reply.revision;
               });
             }
-            onRevisionAdvanced?.call(reply.revision);
             return (revision: reply.revision, group: reply.group);
           },
       onReload: () async {
@@ -2937,7 +2938,6 @@ extension _HomeEditors on _ElarniHomeState {
       onDelete: () => _deletePolicyGroup(
         currentGroup,
         expectedRevision: groupRevision,
-        onRevisionAdvanced: onRevisionAdvanced,
       ),
     );
     if (result != null) {
@@ -2949,7 +2949,6 @@ extension _HomeEditors on _ElarniHomeState {
   Future<bool> _deletePolicyGroup(
     PolicyGroup group, {
     int? expectedRevision,
-    void Function(int revision)? onRevisionAdvanced,
   }) async {
     final control = _policyControl;
     if (control == null || _policyUnsupported) {
@@ -2991,7 +2990,6 @@ extension _HomeEditors on _ElarniHomeState {
           _policyRevisionOverride = reply.revision;
         });
       }
-      onRevisionAdvanced?.call(reply.revision);
       await _refreshRouting();
       await _refreshPolicyState();
       return true;
@@ -3153,7 +3151,7 @@ extension _HomeEditors on _ElarniHomeState {
     // so concurrent background updates can never mix an older profile with a
     // newer revision. Refresh auxiliary group/repair badges without touching
     // draft.openedRevision.
-    draft.openedRevision = snapshot.revision;
+    draft.reopen(snapshot, profile);
     unawaited(_refreshPolicyState());
     return (json: profile.json, policy: profile.policy);
   }
@@ -3167,7 +3165,13 @@ extension _HomeEditors on _ElarniHomeState {
     if (editing.customDns) return _saveCustomDns(content);
     final control = _policyControl;
     final id = editing.id;
-    final openedRevision = editing.draft.openedRevision;
+    final openedRevision = control == null || _policyUnsupported
+        ? editing.draft.openedRevision
+        : editing.draft.revisionToSave(
+            id,
+            await widget.tunnelControl.routingProfiles(),
+          );
+    if (!mounted) return false;
 
     if (id == null) {
       if (policy != null) {
@@ -3194,7 +3198,6 @@ extension _HomeEditors on _ElarniHomeState {
               _policyRevisionOverride = created.revision;
             });
           }
-          editing.draft.openedRevision = created.revision;
           await _refreshPolicyState();
           await _refreshState();
           return true;
@@ -3239,7 +3242,6 @@ extension _HomeEditors on _ElarniHomeState {
               _policyRevisionOverride = updated.revision;
             });
           }
-          editing.draft.openedRevision = updated.revision;
           await _refreshState();
           return true;
         } on Object catch (error) {
@@ -3276,7 +3278,6 @@ extension _HomeEditors on _ElarniHomeState {
           expectedRevision: openedRevision,
         );
         if (reply['revision'] case final int rev) {
-          editing.draft.openedRevision = rev;
           if (mounted) _set(() => _policyRevisionOverride = rev);
         }
         await _refreshRouting();
@@ -3288,7 +3289,6 @@ extension _HomeEditors on _ElarniHomeState {
           policy: policy,
           expectedRevision: openedRevision,
         );
-        editing.draft.openedRevision = updated.revision;
         if (mounted) {
           _set(() {
             _setRouting(updated);
@@ -3353,7 +3353,10 @@ extension _HomeEditors on _ElarniHomeState {
         // Settings' Edit DNS goes back to Settings.
         from: reopened ? _routingEditing?.from ?? _page : _page,
         back: reopened ? _routingEditing?.back : _routingTab,
-        draft: RoutingEditorDraft(openedRevision: openedRevision),
+        draft: RoutingEditorDraft(
+          openedRevision: openedRevision,
+          profile: current,
+        ),
         customDns: false,
       );
       _page = DesktopPage.routing;
@@ -3414,12 +3417,6 @@ extension _HomeEditors on _ElarniHomeState {
         ? null
         : _routing.profiles.where((p) => p.id == editing.id).firstOrNull;
     final policyActive = _policyControl != null && !_policyUnsupported;
-    void advanceIfContiguous(int rev) {
-      if (rev == editing.draft.openedRevision + 1) {
-        editing.draft.openedRevision = rev;
-      }
-    }
-
     return RoutingEditor(
       // Each opening starts from the profile as saved.
       key: ObjectKey(editing.draft),
@@ -3441,27 +3438,9 @@ extension _HomeEditors on _ElarniHomeState {
       servers: policyServerOptionsFromSnapshot(_subscriptions),
       policyGroups: _effectivePolicyGroups,
       linkedGroupCounts: _linkedGroupCounts,
-      onCreateGroup: !policyActive
-          ? null
-          : () => _createPolicyGroup(
-              expectedRevision: editing.draft.openedRevision,
-              onRevisionAdvanced: advanceIfContiguous,
-            ),
-      onEditGroup: !policyActive
-          ? null
-          : (group) => _editPolicyGroup(
-              group,
-              onRevisionAdvanced: advanceIfContiguous,
-            ),
-      onDeleteGroup: !policyActive
-          ? null
-          : (group) async {
-              await _deletePolicyGroup(
-                group,
-                expectedRevision: editing.draft.openedRevision,
-                onRevisionAdvanced: advanceIfContiguous,
-              );
-            },
+      onCreateGroup: !policyActive ? null : _createPolicyGroup,
+      onEditGroup: !policyActive ? null : _editPolicyGroup,
+      onDeleteGroup: !policyActive ? null : _deletePolicyGroup,
       runningSnapshotDiverged: _policyRepair['runningSnapshotDiverged'] == true,
       pendingRepairCount: _pendingRepairCount,
       onOpenRepair: !policyActive ? null : () => unawaited(_openPolicyRepair()),

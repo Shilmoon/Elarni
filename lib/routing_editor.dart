@@ -14,16 +14,38 @@ import 'routing_policy.dart';
 import 'routing_rule_text.dart';
 import 'routing_rules_editor.dart';
 import 'strings.dart';
+import 'tunnel_channel.dart' show RoutingProfile, RoutingSnapshot;
 
 /// What the app asks an open editor before it leaves it.
 final class RoutingEditorDraft {
-  RoutingEditorDraft({this.openedRevision = 0});
+  RoutingEditorDraft({this.openedRevision = 0, RoutingProfile? profile})
+    : _opened = _stored(profile);
 
   /// Whether Save would change the profile.
   bool dirty = false;
 
   /// Catalog revision captured when this draft was opened or explicitly reloaded.
   int openedRevision;
+  String _opened;
+
+  static String _stored(RoutingProfile? profile) =>
+      jsonEncode([profile?.json, profile?.policy?.toMap()]);
+
+  /// Starts again from [profile] as [now] stores it.
+  void reopen(RoutingSnapshot now, RoutingProfile profile) {
+    openedRevision = now.revision;
+    _opened = _stored(profile);
+  }
+
+  /// The revision a save of the profile [id] names, [now] being what is
+  /// stored. A change elsewhere in the catalog, such as a refreshed
+  /// subscription or a group made from the editor, does not hold the save up;
+  /// one of this profile does.
+  int revisionToSave(String? id, RoutingSnapshot now) {
+    final profile = now.profiles.where((p) => p.id == id).firstOrNull;
+    if (_stored(profile) == _opened) openedRevision = now.revision;
+    return openedRevision;
+  }
 }
 
 /// A routing profile's editor, as a page of the Routing page: the rules, DNS

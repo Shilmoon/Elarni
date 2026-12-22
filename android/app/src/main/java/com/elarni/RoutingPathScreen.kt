@@ -1689,9 +1689,11 @@ internal fun explainTargetLabel(target: PolicyExplainTarget): String = when (tar
             Text(detail, Modifier.padding(bottom = 4.dp).testTag("routing-overlap:${row.id}"), style = MaterialTheme.typography.bodySmall, color = Palette.warning.current)
         }
     }
-    if (overview.warnings.isNotEmpty()) {
+    // A blocked target says why beneath its own rule.
+    val warnings = overview.warnings.filterNot { it.code in setOf(PolicyRouting.ERR_MEMBER_UNAVAILABLE, PolicyRouting.ERR_GROUP_EMPTY, PolicyRouting.ERR_REFERENCE_MISSING) }
+    if (warnings.isNotEmpty()) {
         Column(Modifier.padding(top = 6.dp).testTag("routing-overview-warnings"), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            overview.warnings.take(4).forEach { w ->
+            warnings.take(4).forEach { w ->
                 Text(errorMessage(w.code), style = MaterialTheme.typography.bodySmall, color = Palette.warning.current)
             }
         }

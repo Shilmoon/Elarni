@@ -353,6 +353,14 @@ struct PolicyEditingSnapshot {
   func profile(id: String) -> RoutingProfile? { profiles.first { $0.id == id } }
   func policy(profileID: String) -> RoutingPolicyDocument? { profilePolicies[profileID] }
   func group(id: String) -> PolicyGroup? { policyGroups.first { $0.id == id } }
+
+  /// Whether `fresh` stores this profile or group as this snapshot does. A save then names the revision of `fresh`: a
+  /// change elsewhere, such as a refreshed subscription or a group made from the editor, does not hold it up.
+  func same(in fresh: Self, profile id: String) -> Bool {
+    profile(id: id)?.json == fresh.profile(id: id)?.json && policy(profileID: id) == fresh.policy(profileID: id)
+  }
+  func same(in fresh: Self, group id: String) -> Bool { group(id: id) == fresh.group(id: id) }
+
   func serverChoice(for ref: PolicyServerRef) -> PolicyServerChoice? { serverChoices.first { $0.ref == ref } }
 
   func linkedProfileCount(for groupID: String) -> Int {
@@ -1157,6 +1165,8 @@ struct PolicyGroupEditorView: View {
     guard editorState.canSave else { return }
     editorState.problem = nil
     editorState.conflictMessage = nil
+    let fresh = model.policyEditingSnapshot()
+    if snapshot.same(in: fresh, group: draft.id) { editorState.snapshot = fresh }
     model.launch {
       do {
         try model.saveEditedPolicyGroup(draft, expectedRevision: snapshot.revision)
