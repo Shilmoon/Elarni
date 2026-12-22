@@ -38,17 +38,29 @@ class RoutingChangesContractTest {
     private fun canonicalKey(operation: String, payload: JSONObject): String =
         "$operation:${Catalog.canonical(payload)}"
 
+    private fun state(payload: JSONObject, side: String) =
+        RoutingDraftState(payload.getJSONObject(side), payload.optJSONObject("${side}Policy"))
+
+    private fun label(target: PolicyDestination) = "target:${Catalog.canonical(target.toJson())}"
+
     private fun expectedLine(change: JSONObject): String {
         val sign = change.getString("sign")
+        fun end(side: String) = change.optJSONObject("${side}Target")?.let { "target:${Catalog.canonical(it)}" } ?: change.getString(side)
+        val custom = change.strings("matchers").let { it.firstOrNull().orEmpty() + if (it.size > 1) " (+${it.size - 1})" else "" }
         return when (val kind = change.getString("kind")) {
             "ruleAdded" -> "$sign Added ${change.getString("rule")} →${change.getString("to")} []"
             "ruleMoved" -> "$sign Moved ${change.getString("rule")} ${change.getString("from")}→${change.getString("to")} []"
             "ruleRemoved" -> "$sign Removed ${change.getString("rule")} ${change.getString("from")}→ []"
-            "sourceAdded" -> "$sign Added ${change.getString("host")} →${change.getString("to")} []"
-            "sourceMoved" -> "$sign Moved ${change.getString("host")} ${change.getString("from")}→${change.getString("to")} []"
+            "sourceAdded" -> "$sign Added ${change.getString("host")} →${end("to")} []"
+            "sourceMoved" -> "$sign Moved ${change.getString("host")} ${end("from")}→${end("to")} []"
             "sourceEdited" -> "$sign Edited ${change.getString("host")} → []"
-            "sourceRemoved" -> "$sign Removed ${change.getString("host")} ${change.getString("from")}→ []"
+            "sourceRemoved" -> "$sign Removed ${change.getString("host")} ${end("from")}→ []"
             "managedSourcesOrder" -> "$sign Setting managedSourcesOrder → []"
+            "customAdded" -> "$sign Added $custom →${end("to")} []"
+            "customMoved" -> "$sign Moved $custom ${end("from")}→${end("to")} []"
+            "customEdited" -> "$sign Edited $custom → []"
+            "customRemoved" -> "$sign Removed $custom ${end("from")}→ []"
+            "ruleOrder" -> "$sign Setting policyRuleOrder → []"
             "order" -> {
                 val actions = change.getJSONArray("order").let { arr ->
                     (0 until arr.length()).map { PathAction.of(arr.getString(it))!! }
@@ -62,8 +74,8 @@ class RoutingChangesContractTest {
     }
 
     @Test
-    fun fixtureCoversAll34CasesAcrossAllFourOperations() {
-        assertEquals(34, cases.size)
+    fun fixtureCoversAll38CasesAcrossAllFourOperations() {
+        assertEquals(38, cases.size)
         val ops = cases.map { it.getJSONObject("payload").getString("op") }.toSet()
         assertEquals(setOf("normalize", "describe", "undo", "matchPending"), ops)
     }
@@ -103,11 +115,11 @@ class RoutingChangesContractTest {
         for (entry in describeCases) {
             val name = entry.getString("name")
             val payload = entry.getJSONObject("payload")
-            val before = payload.getJSONObject("before")
-            val after = payload.getJSONObject("after")
+            val before = state(payload, "before")
+            val after = state(payload, "after")
             val expectedJson = entry.getJSONObject("response").getJSONArray("changes")
 
-            val actual = RoutingChanges.describe(before, after, fixtureDomain)
+            val actual = RoutingChanges.describe(before.profile, after.profile, before.policy, after.policy, fixtureDomain, ::label)
             val expectedLines = (0 until expectedJson.length()).map { expectedLine(expectedJson.getJSONObject(it)) }
             assertEquals("Exact ordered diff mismatch for '$name'", expectedLines, actual.map { it.toString() })
 
@@ -134,28 +146,24 @@ class RoutingChangesContractTest {
         for (entry in undoCases) {
             val name = entry.getString("name")
             val payload = entry.getJSONObject("payload")
-            val before = payload.getJSONObject("before")
-            val after = payload.getJSONObject("after")
+            val before = state(payload, "before")
+            val after = state(payload, "after")
             val changeId = payload.getString("changeId")
-            val expectedProfile = entry.getJSONObject("response").getJSONObject("profile")
+            val response = entry.getJSONObject("response")
+            val expected = state(JSONObject().put("undone", response.getJSONObject("profile")).put("undonePolicy", response.opt("policy")), "undone")
 
-            val revertedDirect = RoutingDraftDomain.undo(before, after, changeId, fixtureDomain)
-            assertEquals(
-                "Undo mismatch for '$name'",
-                Catalog.canonical(expectedProfile),
-                Catalog.canonical(revertedDirect),
-            )
+            fun check(message: String, actual: RoutingDraftState) {
+                assertEquals("$message for '$name'", Catalog.canonical(expected.profile), Catalog.canonical(actual.profile))
+                assertEquals("$message for '$name'", expected.policy?.let(Catalog::canonical), actual.policy?.let(Catalog::canonical))
+            }
+            check("Undo mismatch", RoutingDraftDomain.undo(before, after, changeId, fixtureDomain))
 
             // Whenever a matching describe fixture exists for (before, after), verify RoutingChange.revert() too.
-            val describeKey = canonicalKey("routingDraft", obj("op" to "describe", "before" to before, "after" to after))
+            val describeKey = canonicalKey("routingDraft", payload.copy().apply { put("op", "describe"); remove("changeId") })
             if (describeKey in responsesByKey) {
-                val change = RoutingChanges.describe(before, after, fixtureDomain).single { it.id == changeId }
-                val reverted = change.revert()
-                assertEquals(
-                    "RoutingChange.revert() mismatch for '$name'",
-                    Catalog.canonical(expectedProfile),
-                    Catalog.canonical(reverted),
-                )
+                val change = RoutingChanges.describe(before.profile, after.profile, before.policy, after.policy, fixtureDomain)
+                    .single { it.id == changeId }
+                check("RoutingChange.revert() mismatch", change.revert())
             }
         }
     }
@@ -245,7 +253,7 @@ class RoutingChangesContractTest {
                 ),
             )
         }
-        val changes = RoutingChanges.describe(obj(), obj(), rawDomain)
+        val changes = RoutingChanges.describe(obj(), obj(), domain = rawDomain)
         assertEquals(3, changes.size)
         assertTrue(changes[0].rawKey)
         assertEquals("dnsLookups", changes[0].subject)
@@ -277,13 +285,13 @@ class RoutingChangesContractTest {
                 "hasMore" to (end < all.size),
             )
         }
-        val changes = RoutingChanges.describe(obj(), obj(), pagedDomain)
+        val changes = RoutingChanges.describe(obj(), obj(), domain = pagedDomain)
         assertEquals(listOf("a.example", "b.example", "c.example"), changes.map { it.subject })
         assertNull(seenLimits.first())
 
         // Non-size failures remain failures instead of silently becoming an empty change list.
         val failure = assertThrows(AppFailure::class.java) {
-            RoutingChanges.describe(obj(), obj()) { _, _ -> throw AppFailure("invalid_input") }
+            RoutingChanges.describe(obj(), obj(), domain = { _, _ -> throw AppFailure("invalid_input") })
         }
         assertEquals("invalid_input", failure.code)
 

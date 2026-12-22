@@ -85,7 +85,7 @@ class DnsEditorContractTest {
                 val after = draft.compose()
                 val host = edit.string("host")
                 val change = RoutingChanges.describe(before, after).single { it.kind == ChangeKind.Removed && it.subject.contains(host) }
-                RoutingDraft.load(change.revert(), draft) to checkpoint
+                RoutingDraft.load(change.revert().profile, draft) to checkpoint
             }
             "reload" -> RoutingDraft.load(draft.compose(), draft) to checkpoint
             else -> error("Unsupported editor op: $op")

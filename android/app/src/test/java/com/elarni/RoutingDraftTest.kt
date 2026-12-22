@@ -370,7 +370,7 @@ class RoutingDraftTest {
             }
         }
 
-        val changes = RoutingChanges.describe(before, after, stubDomain)
+        val changes = RoutingChanges.describe(before, after, domain = stubDomain)
         assertEquals(listOf(
             "+ Added domain:example.org →direct []",
             "→ Moved 192.0.2.1 proxy→direct []",
@@ -387,7 +387,7 @@ class RoutingDraftTest {
         assertFalse(changes[6].rawKey)
         assertTrue(changes[7].rawKey)
 
-        val reverted = changes[6].revert()
+        val reverted = changes[6].revert().profile
         assertEquals("Home", reverted.string("Name"))
         assertEquals("routingDraft", calls[0].first)
         assertEquals("describe", calls[0].second.getString("op"))
@@ -402,7 +402,7 @@ class RoutingDraftTest {
         val before = obj("RouteOrder" to "block-direct-proxy", "DirectSites" to JSONArray(beforeDirect), "ProxySites" to JSONArray(listOf("domain:keep.example")))
         val after = obj("RouteOrder" to "block-direct-proxy", "DirectSites" to JSONArray(afterDirect), "ProxySites" to JSONArray(listOf("domain:keep.example", beforeDirect[count - 2])))
         val start = System.nanoTime()
-        val changes = RoutingChanges.describe(before, after) { op, payload ->
+        val changes = RoutingChanges.describe(before, after, domain = { op, payload ->
             assertEquals("routingDraft", op)
             assertEquals("describe", payload.getString("op"))
             assertEquals(count, payload.getJSONObject("before").getJSONArray("DirectSites").length())
@@ -414,7 +414,7 @@ class RoutingDraftTest {
                     obj("id" to "rule:remove:DirectSites:domain:s${count - 1}.example", "sign" to "−", "kind" to "ruleRemoved", "rule" to "domain:s${count - 1}.example", "from" to "direct", "network" to false),
                 )),
             )
-        }
+        })
         val elapsedMs = (System.nanoTime() - start) / 1_000_000
         assertEquals(listOf(
             "+ Added domain:added.example →direct []",
@@ -533,7 +533,7 @@ class RoutingDraftTest {
         val after = edited.compose()
         val changes = RoutingChanges.describe(before, after)
         val fakeDnsChange = changes.single { it.subject == "keepDomainIdentity" }
-        val reloaded = RoutingDraft.load(fakeDnsChange.revert(), edited)
+        val reloaded = RoutingDraft.load(fakeDnsChange.revert().profile, edited)
 
         // Materialized DnsLookups now holds row 1 explicitly scoped with the DNS list, while pending text survives.
         assertTrue(reloaded.dns.rows[0].general)
@@ -934,64 +934,49 @@ class RoutingDraftTest {
         )
     }
 
-    @Test fun policyDescribeForwardsInjectedDomainToRouteOrderWithoutTouchingNative() {
+    @Test fun ruleOrderNamesTheSectionsOnlyWhenNothingElseMoved() {
+        fun builtin(action: String) = obj("kind" to "builtin", "action" to action)
+        fun policy(vararg rules: JSONObject) = obj("version" to 1, "rules" to JSONArray(rules.toList()))
+        val custom = obj("kind" to "custom", "id" to "c1", "domains" to JSONArray(listOf("domain:example.com")), "ips" to JSONArray(), "target" to obj("kind" to "proxy"))
         val before = obj("Name" to "Home", "RouteOrder" to "block-direct-proxy", "GlobalProxy" to "true")
-        val after = obj("Name" to "Home", "RouteOrder" to "direct-block-proxy", "GlobalProxy" to "true")
-        val beforePolicy = obj("version" to 1, "rules" to JSONArray(listOf(
-            obj("kind" to "builtin", "action" to "block"),
-            obj("kind" to "builtin", "action" to "direct"),
-            obj("kind" to "builtin", "action" to "proxy"),
-        )))
-        val afterPolicy = obj("version" to 1, "rules" to JSONArray(listOf(
-            obj("kind" to "builtin", "action" to "direct"),
-            obj("kind" to "builtin", "action" to "block"),
-            obj("kind" to "builtin", "action" to "proxy"),
-        )))
+        val after = before.copy().put("RouteOrder", "direct-block-proxy")
+        val sections = policy(builtin("block"), builtin("direct"), builtin("proxy"))
 
-        var normalizeCalls = 0
-        val injectedDomain: (String, JSONObject) -> JSONObject = { op, payload ->
-            assertEquals("routingDraft", op)
-            when (payload.getString("op")) {
-                "normalize" -> {
-                    normalizeCalls++
-                    Native.domain(op, payload)
-                }
-                "describe" -> obj("schemaVersion" to 1, "changes" to JSONArray(listOf(
-                    obj("id" to "order", "sign" to "~", "kind" to "order", "order" to JSONArray(listOf("direct", "block", "proxy"))),
-                )))
-                "undo" -> obj("schemaVersion" to 1, "profile" to before.copy())
-                else -> error("Unexpected op: ${payload.getString("op")}")
-            }
+        val order = RoutingChanges.describe(before, after, sections, policy(builtin("direct"), builtin("block"), builtin("proxy"))).single()
+        assertEquals(ChangeKind.Order, order.kind)
+        assertEquals(listOf(PathAction.Direct, PathAction.Block, PathAction.Proxy), order.order)
+        val undone = order.revert()
+        assertTrue(RoutingChanges.same(before, undone.profile))
+        assertTrue(RoutingChanges.same(sections, undone.policy))
+
+        val first = policy(custom, builtin("block"), builtin("direct"), builtin("proxy"))
+        val second = policy(builtin("block"), custom, builtin("direct"), builtin("proxy"))
+        val moved = RoutingChanges.describe(before, before, first, second).single()
+        assertEquals(ChangeKind.Setting, moved.kind)
+        assertEquals("policyRuleOrder", moved.subject)
+        assertTrue(RoutingChanges.same(first, moved.revert().policy))
+    }
+
+    /** A new target and new matchers of one rule are two changes, and each undoes alone. */
+    @Test fun aCustomRulesTargetAndMatchersUndoSeparately() {
+        val server = PolicyDestination.Server("sub-1", "n1")
+        val opened = RoutingDraft.open(JSONObject(profile))
+            .addCustomRule(listOf("domain:a.example"), emptyList(), server, id = "c1")
+        val edited = opened.updateCustomRule("c1", listOf("domain:a.example", "domain:b.example"), listOf("192.0.2.0/24"), PolicyDestination.Direct)
+        val changes = RoutingChanges.describe(opened.compose(), edited.compose(), opened.composePolicy(), edited.composePolicy()) {
+            if (it is PolicyDestination.Server) "Server ${it.nodeId}" else it.kind
         }
-
-        // Built-in order change exercises BOTH line 1464 routeOrder(before/after, domain) AND line 1570 routeOrder(after, domain).
-        val orderChanges = RoutingChanges.describe(before, after, beforePolicy, afterPolicy, domain = injectedDomain)
-        assertEquals(1, orderChanges.size)
-        val orderChange = orderChanges.single()
-        assertEquals(ChangeKind.Order, orderChange.kind)
-        assertEquals("RouteOrder", orderChange.subject)
-        assertEquals(listOf(PathAction.Direct, PathAction.Block, PathAction.Proxy), orderChange.order)
-        assertEquals("routeOrder must invoke injected domain for before, after, and ChangeKind.Order output", 3, normalizeCalls)
-
-        // Reordering a custom rule alongside built-ins produces policyRuleOrder while still using injected domain.
-        normalizeCalls = 0
-        val customRule = obj("kind" to "custom", "id" to "c1", "domains" to JSONArray(listOf("domain:example.com")), "ips" to JSONArray(), "target" to obj("kind" to "proxy"))
-        val beforeWithCustom = obj("version" to 1, "rules" to JSONArray(listOf(
-            customRule,
-            obj("kind" to "builtin", "action" to "block"),
-            obj("kind" to "builtin", "action" to "direct"),
-            obj("kind" to "builtin", "action" to "proxy"),
-        )))
-        val afterWithCustom = obj("version" to 1, "rules" to JSONArray(listOf(
-            obj("kind" to "builtin", "action" to "block"),
-            customRule,
-            obj("kind" to "builtin", "action" to "direct"),
-            obj("kind" to "builtin", "action" to "proxy"),
-        )))
-        val customOrderChanges = RoutingChanges.describe(before, before, beforeWithCustom, afterWithCustom, domain = injectedDomain)
-        val settingChange = customOrderChanges.single { it.kind == ChangeKind.Setting && it.subject == "policyRuleOrder" }
-        assertTrue(settingChange.order.isEmpty())
-        assertEquals(2, normalizeCalls)
+        assertEquals(
+            listOf("→ Moved domain:a.example (+2) Server n1→direct []", "~ Edited domain:a.example (+2) → []"),
+            changes.map { it.toString() },
+        )
+        val target = changes[0].revertDraft(edited).policyRules().single { it.string("id") == "c1" }
+        assertEquals(server, PolicyDestination.fromJson(target.getJSONObject("target")))
+        assertEquals(listOf("192.0.2.0/24"), target.strings("ips"))
+        val matchers = changes[1].revertDraft(edited).policyRules().single { it.string("id") == "c1" }
+        assertEquals(PolicyDestination.Direct, PolicyDestination.fromJson(matchers.getJSONObject("target")))
+        assertEquals(listOf("domain:a.example"), matchers.strings("domains"))
+        assertTrue(matchers.strings("ips").isEmpty())
     }
 
     @Test fun editAsTextPreservesOriginalPolicyOnDecodeAndTransportFallback() {
