@@ -570,30 +570,12 @@ class CatalogTest {
     }
 
     @Test fun managedListRevisionsReuseOnTargetOnlyChangeAndSameNameImportProtectsLocalPolicy() {
-        val mockDomain: (String, JSONObject) -> JSONObject = { op, payload ->
-            when (op) {
-                "decodeRouting" -> obj("import" to obj("action" to "add", "profile" to JSONObject(payload.getString("content"))))
-                "mergeManagedRouting" -> {
-                    val profile = payload.getJSONObject("profile"); val lists = payload.mapObject("lists")
-                    val rules = JSONArray()
-                    profile.objects("ManagedSources").forEach { src ->
-                        val domains = lists.optJSONArray(src.string("id"))
-                        if (src.string("destination") != "dns" && domains != null && domains.length() > 0) {
-                            rules.put(obj("action" to src.string("destination"), "domains" to domains))
-                        }
-                    }
-                    obj("routeModel" to obj("rules" to rules))
-                }
-                "routingPolicyBudget" -> Native.domain(op, payload)
-                else -> error("unexpected $op")
-            }
-        }
         val cat = Catalog(obj("version" to 1, "installationID" to "b".repeat(64),
             "subscriptions" to JSONArray(listOf(obj("id" to "sub-1", "name" to "Sub", "nodes" to JSONArray(listOf(backupNode("n1", "n1.example")))))),
             "profiles" to JSONArray(), "assignments" to JSONObject()))
         val m1 = obj("id" to "m1", "url" to "https://lists.example/a.txt", "destination" to "proxy", "matchMode" to "exact")
         val initialProfile = storedProfile("Name" to "Work", "RouteOrder" to "block-proxy-direct", "ManagedSources" to JSONArray(listOf(m1)))
-        val rid = cat.importRouting(initialProfile.toString(), own = true, domain = mockDomain)!!
+        val rid = cat.importRouting(initialProfile.toString(), own = true)!!
 
         // refreshManaged records digest, count, url, matchMode, status="ready" vs "empty".
         cat.refreshManaged(rid, time = 100.0, fetch = { _, _ -> "a.example" },
@@ -607,14 +589,14 @@ class CatalogTest {
         // Target-only change (destination proxy -> direct) reuses cached list AND listRevisions!
         val targetOnly = storedProfile("Name" to "Work", "RouteOrder" to "block-proxy-direct",
             "ManagedSources" to JSONArray(listOf(m1.copy().put("destination", "direct"))))
-        cat.importRouting(targetOnly.toString(), update = rid, own = true, domain = mockDomain)
+        cat.importRouting(targetOnly.toString(), update = rid, own = true)
         assertEquals(listOf("full:a.example"), cat.route(rid).mapObject("lists").strings("m1"))
         assertEquals(rev1.getString("digest"), cat.route(rid).mapObject("listRevisions").getJSONObject("m1").getString("digest"))
 
         // URL change invalidates cached list and listRevisions.
         val urlChanged = storedProfile("Name" to "Work", "RouteOrder" to "block-proxy-direct",
             "ManagedSources" to JSONArray(listOf(m1.copy().put("url", "https://lists.example/b.txt"))))
-        cat.importRouting(urlChanged.toString(), update = rid, own = true, domain = mockDomain)
+        cat.importRouting(urlChanged.toString(), update = rid, own = true)
         assertFalse(cat.route(rid).mapObject("lists").has("m1"))
         assertFalse(cat.route(rid).mapObject("listRevisions").has("m1"))
 
@@ -630,20 +612,20 @@ class CatalogTest {
             obj("kind" to "builtin", "action" to "proxy"),
             obj("kind" to "builtin", "action" to "direct"),
         )))
-        cat.updateRoutingPolicy(rid, policy, releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS, domain = mockDomain)
-        val importedId = cat.importRouting(obj("Name" to "Work", "RouteOrder" to "block-proxy-direct").toString(), domain = mockDomain)!!
+        cat.updateRoutingPolicy(rid, policy, releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
+        val importedId = cat.importRouting(obj("Name" to "Work", "RouteOrder" to "block-proxy-direct").toString())!!
         assertNotEquals("Same-name import must not overwrite route with local policy", rid, importedId)
         assertEquals("Work 2", cat.route(importedId).getString("name"))
         assertTrue(cat.route(rid).has("policy"))
 
         // Duplicate assigns fresh custom rule IDs and reset previews/clears policy bindings.
-        val dupId = cat.duplicateRouting(rid, domain = mockDomain)
+        val dupId = cat.duplicateRouting(rid)
         assertNotEquals(rid, dupId)
         assertTrue(cat.route(dupId).has("policy"))
-        val preview = cat.resetRouting(rid, preview = true, domain = mockDomain)
+        val preview = cat.resetRouting(rid, preview = true)
         assertEquals(1, preview.getInt("removedPolicyBindings"))
         assertTrue(cat.route(rid).has("policy"))
-        cat.resetRouting(rid, preview = false, domain = mockDomain)
+        cat.resetRouting(rid, preview = false)
         assertFalse(cat.route(rid).has("policy"))
     }
 

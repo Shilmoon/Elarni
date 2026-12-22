@@ -17,13 +17,6 @@ class PolicyQualificationTest {
         assertTrue("Expected AppFailure($expected), got $err", err is AppFailure && err.code == expected)
     }
 
-    private fun stubDomain(op: String, req: JSONObject): JSONObject = when (op) {
-        "decodeRouting" -> obj("import" to obj("profile" to JSONObject(req.getString("content"))))
-        "mergeManagedRouting" -> obj("routeModel" to obj("rules" to JSONArray()))
-        "catalogBackup", "routingPolicyBudget", "routingPolicyImpact" -> Native.domain(op, req)
-        else -> obj("policyVersion" to 1)
-    }
-
     private fun xrayNode(id: String, host: String = "$id.example.invalid"): JSONObject = obj(
         "id" to id, "name" to "Node $id", "format" to "xrayProfile",
         "config" to obj("outbounds" to JSONArray(listOf(obj("protocol" to "vless",
@@ -136,10 +129,10 @@ class PolicyQualificationTest {
         val beforeProd = Catalog.canonical(prodCat.data)
         if (!compiled.fixedTargetsEnabled) {
             expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
-                prodCat.updateRoutingPolicy("r1", fixedPolicy(), domain = ::stubDomain)
+                prodCat.updateRoutingPolicy("r1", fixedPolicy())
             }
             expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
-                Repository.saveRoutingWithPolicy(prodCat, "r1", """{"Name":"Route 1","RouteOrder":"block-proxy-direct"}""", fixedPolicy(), domain = ::stubDomain)
+                Repository.saveRoutingWithPolicy(prodCat, "r1", """{"Name":"Route 1","RouteOrder":"block-proxy-direct"}""", fixedPolicy())
             }
             val fixedBackup = obj(
                 "version" to 2, "subscriptions" to JSONArray(),
@@ -147,13 +140,12 @@ class PolicyQualificationTest {
                 "assignments" to JSONObject(), "policyGroups" to JSONArray(),
             )
             expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
-                prodCat.restoreBackupV2(fixedBackup, domain = ::stubDomain)
+                prodCat.restoreBackupV2(fixedBackup)
             }
             expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
                 PolicyRouting.openBackupForRestore(
                     "blob", "pw",
                     invoke = { _, _ -> obj("catalog" to fixedBackup) },
-                    domain = ::stubDomain,
                 )
             }
             assertEquals(beforeProd, Catalog.canonical(prodCat.data))
@@ -165,7 +157,7 @@ class PolicyQualificationTest {
         }
         if (!compiled.policyGroupsEnabled) {
             expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
-                prodCat.upsertPolicyGroup(selectGroup(), domain = ::stubDomain)
+                prodCat.upsertPolicyGroup(selectGroup())
             }
             assertEquals(beforeProd, Catalog.canonical(prodCat.data))
         }
@@ -211,24 +203,24 @@ class PolicyQualificationTest {
         val cat = baseV1Catalog()
         // LEGACY rejects fixed rule without upgrading v1 catalog.
         expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
-            cat.updateRoutingPolicy("r1", fixedPolicy(), domain = ::stubDomain, releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.LEGACY)
+            cat.updateRoutingPolicy("r1", fixedPolicy(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.LEGACY)
         }
         assertEquals(1, cat.version)
 
         // FIXED accepts fixed-target rule and lazily migrates to v2.
-        cat.updateRoutingPolicy("r1", fixedPolicy(), domain = ::stubDomain, releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED)
+        cat.updateRoutingPolicy("r1", fixedPolicy(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED)
         assertEquals(2, cat.version)
         val beforeSnapshot = Catalog.canonical(cat.data)
 
         // FIXED rejects group creation, group deletion, group-targeting policy, automatic Clash YAML, raw group JSON, and group-bearing backup with zero mutations.
         expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
-            cat.upsertPolicyGroup(selectGroup(), domain = ::stubDomain, releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED)
+            cat.upsertPolicyGroup(selectGroup(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED)
         }
         expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
-            cat.deletePolicyGroup("g1", domain = ::stubDomain, releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED)
+            cat.deletePolicyGroup("g1", releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED)
         }
         expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
-            cat.updateRoutingPolicy("r1", groupPolicy(), domain = ::stubDomain, releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED)
+            cat.updateRoutingPolicy("r1", groupPolicy(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED)
         }
         val clashAuto = "proxies:\n  - {name: A, type: socks5, server: 127.0.0.1, port: 1080}\nproxy-groups:\n  - {name: Auto, type: url-test, proxies: [A], interval: 300}\nrules:\n  - MATCH,Auto\n"
         val rawAuto = """{"outbounds":[{"tag":"a","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]}},{"tag":"Auto","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"Auto","type":"fallback","options":["a"],"intervalSeconds":300}]}"""
@@ -245,13 +237,13 @@ class PolicyQualificationTest {
             "policyGroups" to JSONArray(listOf(selectGroup())),
         )
         expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
-            cat.restoreBackupV2(groupBackup, domain = ::stubDomain, releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED)
+            cat.restoreBackupV2(groupBackup, releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED)
         }
         assertEquals(beforeSnapshot, Catalog.canonical(cat.data))
 
         // FIXED also rejects offline selectPolicyMember on an existing group-bearing catalog without mutating selectedMemberId.
         val groupBearing = baseV1Catalog().apply {
-            upsertPolicyGroup(selectGroup(), domain = ::stubDomain, releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
+            upsertPolicyGroup(selectGroup(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
             testReleaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.FIXED
         }
         val beforeOfflineSelect = Catalog.canonical(groupBearing.data)
@@ -342,14 +334,14 @@ class PolicyQualificationTest {
         assertEquals(1, v1BackupDoc.getInt("version"))
 
         // Upgrade to v2 with a group and group-targeting rule.
-        cat.upsertPolicyGroup(selectGroup(), domain = ::stubDomain, releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
-        cat.updateRoutingPolicy("r1", groupPolicy(), domain = ::stubDomain, releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
+        cat.upsertPolicyGroup(selectGroup(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
+        cat.updateRoutingPolicy("r1", groupPolicy(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
         assertEquals(2, cat.version)
         assertEquals(1, cat.policyGroups.size)
         PolicyRouting.validateCatalogV2(cat)
 
         // Safe rollback to v1 backup restores version == 1 and preserves servers without silent Reset.
-        cat.restoreBackup(v1BackupDoc, domain = ::stubDomain)
+        cat.restoreBackup(v1BackupDoc)
         assertEquals(1, cat.version)
         assertTrue(cat.policyGroups.isEmpty())
         assertEquals(2, cat.nodes.size)

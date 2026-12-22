@@ -305,7 +305,9 @@ class PolicyEditingTest {
 
     @Test fun repositorySaveRoutingWithPolicyPreservesVerifiedManagedListsAndSafeExportQr() {
         val managed = obj("id" to "ms1", "url" to "https://lists.example/domains.txt", "destination" to "block", "matchMode" to "subdomains")
-        val profile = storedProfile("Name" to "Managed", "RouteOrder" to "block-proxy-direct", "ManagedSources" to JSONArray(listOf(managed)))
+        val profile = Native.domain("decodeRouting", obj("content" to
+            storedProfile("Name" to "Managed", "RouteOrder" to "block-proxy-direct", "ManagedSources" to JSONArray(listOf(managed))).toString()))
+            .getJSONObject("import").getJSONObject("profile")
         val route = obj(
             "id" to "r1", "name" to "Managed", "enabled" to true, "edited" to false,
             "profile" to profile, "original" to profile.copy(),
@@ -329,7 +331,7 @@ class PolicyEditingTest {
         )))
 
         // Pure target-only edit preserves verified managed list contents, digest, assetRevision, and refresh timestamp.
-        val savedId = Repository.saveRoutingWithPolicy(cat, "r1", profile.toString(), policy, domain = ::mockDomain)
+        val savedId = Repository.saveRoutingWithPolicy(cat, "r1", profile.toString(), policy)
         assertEquals("r1", savedId)
         val stored = cat.route("r1")
         assertEquals(listOf("domain:verified.example"), stored.getJSONObject("lists").strings("ms1"))
@@ -537,10 +539,7 @@ class PolicyEditingTest {
         // Applying batch removal without explicit resolution MUST fail instead of silently emptying and blocking.
         val err = assertThrows(AppFailure::class.java) {
             cat.copy().applyPolicyRemoval(
-                mutations,
                 removedServers = setOf("sub-1" to "n1", "sub-1" to "n2"),
-                resolution = null,
-                domain = ::mockDomain,
             )
         }
         assertEquals(PolicyRouting.ERR_REFERENCE_MISSING, err.code)
@@ -548,11 +547,9 @@ class PolicyEditingTest {
         // Applying with explicit replacement cleanly migrates both emptied groups to n3 without blocking them.
         val applied = cat.copy()
         applied.applyPolicyRemoval(
-            mutations,
             removedServers = setOf("sub-1" to "n1", "sub-1" to "n2"),
             resolution = "replace",
             replacement = obj("subscriptionId" to "sub-1", "nodeId" to "n3"),
-            domain = ::mockDomain,
         )
         val fbAfter = applied.policyGroup("g-fb")
         assertEquals(1, fbAfter.objects("members").size)
@@ -582,7 +579,8 @@ class PolicyEditingTest {
         val pendingC2 = obj(
             "locator" to obj("kind" to "customRule", "profileId" to "r1", "ruleId" to "c2"),
             "evidence" to obj("server" to obj("subscriptionId" to "sub-1", "nodeId" to "n1"), "identityDigest" to "a".repeat(64), "stableIdentityDigest" to "b".repeat(64)),
-            "pending" to obj("candidateServer" to obj("subscriptionId" to "sub-1", "nodeId" to "n2"), "candidateIdentityDigest" to "c".repeat(64), "reason" to "identityMismatch"),
+            "pending" to obj("candidateServer" to obj("subscriptionId" to "sub-1", "nodeId" to "n2"), "candidateIdentityDigest" to "c".repeat(64),
+                "candidateStableIdentityDigest" to "d".repeat(64), "reason" to "identityMismatch", "detectedRevision" to 1),
         )
         val cat = sampleCatalog(
             sources = listOf(obj("id" to "sub-1", "name" to "Sub 1", "nodes" to JSONArray(listOf(xrayNode("n1"), xrayNode("n2"))))),
@@ -595,7 +593,7 @@ class PolicyEditingTest {
         val items = PolicyEditingSupport.collectRepairItems(cat)
         val c1Item = items.filterIsInstance<PolicyRepairItem.UnavailableRule>().single { it.ruleId == "c1" }
         val repairedC1Policy = PolicyEditingSupport.repairUnavailableRulePolicy(cat.route("r1"), c1Item, PolicyDestination.Block)
-        cat.updateRoutingPolicy("r1", repairedC1Policy, domain = ::mockDomain)
+        cat.updateRoutingPolicy("r1", repairedC1Policy)
         val rulesAfterC1 = cat.route("r1").getJSONObject("policy").objects("rules")
         assertEquals("block", rulesAfterC1.single { it.string("id") == "c1" }.getJSONObject("target").string("kind"))
         assertEquals("identityChanged", rulesAfterC1.single { it.string("id") == "c2" }.getJSONObject("target").string("reason"))
@@ -608,7 +606,7 @@ class PolicyEditingTest {
                 "target" to obj("kind" to "unavailable", "reason" to "missing")))
         }
         assertEquals(PolicyRouting.ERR_POLICY_INVALID, assertThrows(AppFailure::class.java) {
-            cat.updateRoutingPolicy("r1", forgedNewUnavail, domain = ::mockDomain)
+            cat.updateRoutingPolicy("r1", forgedNewUnavail)
         }.code)
         val mutatedReason = repairedC1Policy.copy().apply {
             val rules = objects("rules").map { r ->
@@ -617,7 +615,7 @@ class PolicyEditingTest {
             put("rules", JSONArray(rules))
         }
         assertEquals(PolicyRouting.ERR_POLICY_INVALID, assertThrows(AppFailure::class.java) {
-            cat.updateRoutingPolicy("r1", mutatedReason, domain = ::mockDomain)
+            cat.updateRoutingPolicy("r1", mutatedReason)
         }.code)
 
         // 3. Repair empty group g1 individually while sibling g2 stays an untouched referenced empty repair group.
@@ -625,14 +623,14 @@ class PolicyEditingTest {
             "id" to "g1", "name" to "Empty 1", "strategy" to "select", "selectedMemberId" to "m1",
             "members" to JSONArray(listOf(obj("id" to "m1", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n1")))),
         )
-        cat.upsertPolicyGroup(healthyG1, domain = ::mockDomain)
+        cat.upsertPolicyGroup(healthyG1)
         assertEquals(1, cat.policyGroup("g1").objects("members").size)
         assertEquals(0, cat.policyGroup("g2").objects("members").size)
         assertEquals("missing", cat.policyGroup("g2").string("blockedReason"))
 
         // Attempting to save the edited group g1 still empty MUST fail strictly with ERR_GROUP_EMPTY.
         assertEquals(PolicyRouting.ERR_GROUP_EMPTY, assertThrows(AppFailure::class.java) {
-            cat.upsertPolicyGroup(obj("id" to "g1", "name" to "Empty 1", "strategy" to "fallback", "members" to JSONArray()), domain = ::mockDomain)
+            cat.upsertPolicyGroup(obj("id" to "g1", "name" to "Empty 1", "strategy" to "fallback", "members" to JSONArray()))
         }.code)
 
         // Repair remaining group g2 and remaining unavailable rules one by one -> all succeed cleanly.
@@ -640,7 +638,7 @@ class PolicyEditingTest {
             "id" to "g2", "name" to "Empty 2", "strategy" to "fallback",
             "members" to JSONArray(listOf(obj("id" to "m2", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n2")))),
         )
-        cat.upsertPolicyGroup(healthyG2, domain = ::mockDomain)
+        cat.upsertPolicyGroup(healthyG2)
         assertEquals(1, cat.policyGroup("g2").objects("members").size)
     }
 
@@ -711,7 +709,7 @@ class PolicyEditingTest {
                 cat.copy().upsertPolicyGroup(obj(
                     "id" to "g-bad", "name" to "Bad", "strategy" to "fallback",
                     "members" to JSONArray(listOf(obj("id" to "m1", "server" to obj("subscriptionId" to "sub-1", "nodeId" to chainedId)))),
-                ), domain = ::mockDomain)
+                ))
             }.code)
         }
         assertFalse(byId.getValue("sel-direct").eligible)
@@ -762,7 +760,7 @@ class PolicyEditingTest {
             val expected = if (args.has("expectedRevision") && !args.isNull("expectedRevision")) args.getLong("expectedRevision") else null
             if (expected != null && stored.revision != expected) throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
             val cand = stored.copy()
-            Repository.saveRoutingWithPolicy(cand, args.getString("id"), args.getString("text"), args.optJSONObject("policy"), domain = ::mockDomain)
+            Repository.saveRoutingWithPolicy(cand, args.getString("id"), args.getString("text"), args.optJSONObject("policy"))
             if (cand.isV2) cand.data.put("revision", maxOf(stored.revision + 1L, cand.revision))
             stored = cand
             return Repository.applySaveResult(stored.revision, preserveLive = false)

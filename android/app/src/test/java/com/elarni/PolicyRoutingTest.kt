@@ -82,28 +82,6 @@ class PolicyRoutingTest {
         "members" to JSONArray(members.map { (mid, sid, nid) -> obj("id" to mid, "server" to obj("subscriptionId" to sid, "nodeId" to nid)) }),
     ).apply { if (selectedMemberId != null) put("selectedMemberId", selectedMemberId) }
 
-    /** The policy rules come from the real library; decoding and the route model are simple stand-ins. */
-    private fun strictPolicyDomain(op: String, req: JSONObject): JSONObject = when (op) {
-        "decodeRouting" -> obj("import" to obj("profile" to JSONObject(req.getString("content"))))
-        "catalogIdentity" -> obj("identity" to Catalog.canonical(req))
-        "catalogMutation", "routingPolicyBudget", "routingPolicyImpact" -> Native.domain(op, req)
-        "mergeManagedRouting" -> {
-            val profile = req.getJSONObject("profile")
-            val lists = req.mapObject("lists")
-            val rules = JSONArray()
-            profile.objects("ManagedSources").forEach { src ->
-                val dest = src.string("destination")
-                val sid = src.string("id")
-                val domains = lists.optJSONArray(sid)
-                if (dest != "dns" && domains != null && domains.length() > 0) {
-                    rules.put(obj("action" to dest, "domains" to domains))
-                }
-            }
-            obj("routeModel" to obj("rules" to rules))
-        }
-        else -> error("unexpected domain op: $op")
-    }
-
     // -----------------------------------------------------------------------
     // 1. Lazy v1 -> v2 migration, closed validation & resolution
     // -----------------------------------------------------------------------
@@ -128,7 +106,7 @@ class PolicyRoutingTest {
 
         // First policy group write lazily upgrades v1 -> v2 with monotonic revision.
         val g1 = selectGroup("g-media", listOf(Triple("m1", "sub-a", "n1"), Triple("m2", "sub-b", "b1")), "m1")
-        v1.upsertPolicyGroup(g1, domain = ::strictPolicyDomain)
+        v1.upsertPolicyGroup(g1)
         assertEquals(2, v1.version)
         assertTrue(v1.isV2)
         assertEquals(1L, v1.revision)
@@ -136,7 +114,7 @@ class PolicyRoutingTest {
         PolicyRouting.validateCatalogV2(v1)
 
         // Update route policy referencing group & verify resolution produces deterministic routeModelV2 & policyRouting.
-        v1.updateRoutingPolicy("r1", groupPolicy("g-media"), domain = ::strictPolicyDomain)
+        v1.updateRoutingPolicy("r1", groupPolicy("g-media"))
         PolicyRouting.validateCatalogV2(v1)
         val plan = PolicyRouting.policyPlan(v1, listOf(v1.route("r1")))
         assertEquals(2, plan.objects("routes").single().getJSONObject("routesV2").getInt("version"))
@@ -153,26 +131,26 @@ class PolicyRoutingTest {
         val cat = sampleCatalog(version = 2, revision = 1L)
         // Hidden node cannot be targeted.
         assertEquals(PolicyRouting.ERR_REFERENCE_MISSING, assertThrows(AppFailure::class.java) {
-            cat.updateRoutingPolicy("r1", serverPolicy("sub-a", "h1"), domain = ::strictPolicyDomain)
+            cat.updateRoutingPolicy("r1", serverPolicy("sub-a", "h1"))
         }.code)
         // Chained node cannot be targeted.
         assertEquals(PolicyRouting.ERR_TARGET_CHAINED, assertThrows(AppFailure::class.java) {
-            cat.updateRoutingPolicy("r1", serverPolicy("sub-b", "c1"), domain = ::strictPolicyDomain)
+            cat.updateRoutingPolicy("r1", serverPolicy("sub-b", "c1"))
         }.code)
         // Empty user group rejected in USER_EDIT.
         assertEquals(PolicyRouting.ERR_GROUP_EMPTY, assertThrows(AppFailure::class.java) {
-            cat.upsertPolicyGroup(selectGroup("g-empty", emptyList(), null), domain = ::strictPolicyDomain)
+            cat.upsertPolicyGroup(selectGroup("g-empty", emptyList(), null))
         }.code)
         // Unknown key in policy rule rejected.
         val extraKey = serverPolicy("sub-a", "n1").apply { getJSONArray("rules").getJSONObject(1).put("unexpected", 1) }
         assertEquals(PolicyRouting.ERR_POLICY_INVALID, assertThrows(AppFailure::class.java) {
-            cat.updateRoutingPolicy("r1", extraKey, domain = ::strictPolicyDomain)
+            cat.updateRoutingPolicy("r1", extraKey)
         }.code)
-        // Nested groupId member rejected as cycle.
+        // A group cannot be a member of a group.
         val nested = obj("id" to "g-nest", "name" to "Nest", "strategy" to "fallback",
             "members" to JSONArray(listOf(obj("id" to "m1", "groupId" to "g-other"))))
-        assertEquals(PolicyRouting.ERR_GROUP_CYCLE, assertThrows(AppFailure::class.java) {
-            cat.upsertPolicyGroup(nested, domain = ::strictPolicyDomain)
+        assertEquals(PolicyRouting.ERR_POLICY_INVALID, assertThrows(AppFailure::class.java) {
+            cat.upsertPolicyGroup(nested)
         }.code)
         // Server containing elarniGroups cycle rejected as policy_group_cycle.
         val cyclicGroups = JSONArray(listOf(
@@ -184,21 +162,23 @@ class PolicyRoutingTest {
         listOf("g1", "g2").forEach { cyclic.getJSONObject("config").getJSONArray("outbounds").put(obj("tag" to it, "protocol" to "blackhole")) }
         cat.source("sub-b").getJSONArray("nodes").put(cyclic)
         assertEquals(PolicyRouting.ERR_GROUP_CYCLE, assertThrows(AppFailure::class.java) {
-            cat.updateRoutingPolicy("r1", serverPolicy("sub-b", "cyc1"), domain = ::strictPolicyDomain)
+            cat.updateRoutingPolicy("r1", serverPolicy("sub-b", "cyc1"))
         }.code)
         // Automatic group with selectedMemberId rejected.
         val badAuto = obj("id" to "g-auto", "name" to "Auto", "strategy" to "fallback",
             "selectedMemberId" to "m1",
             "members" to JSONArray(listOf(obj("id" to "m1", "server" to obj("subscriptionId" to "sub-a", "nodeId" to "n1")))))
         assertEquals(PolicyRouting.ERR_POLICY_INVALID, assertThrows(AppFailure::class.java) {
-            cat.upsertPolicyGroup(badAuto, domain = ::strictPolicyDomain)
+            cat.upsertPolicyGroup(badAuto)
         }.code)
-        // Unreferenced empty group rejected even in TRUSTED_REPAIR.
-        val orphanEmpty = cat.copy().apply {
-            data.put("policyGroups", JSONArray(listOf(obj("id" to "g-orphan", "name" to "Orphan",
-                "strategy" to "fallback", "members" to JSONArray(), "blockedReason" to "missing"))))
+        // A stored group or policy that no edit writes fails closed.
+        val strayChoice = selectGroup("g1", listOf(Triple("m1", "sub-a", "n1")), "m9")
+        for ((key, value) in listOf("policyGroups" to JSONArray(listOf(strayChoice)), "policyGroups" to "none", "policyBindings" to JSONArray(listOf(1)))) {
+            val broken = cat.copy().apply { data.put(key, value) }
+            assertEquals(key, "storage_corrupt", assertThrows(AppFailure::class.java) { PolicyRouting.validateCatalogV2(broken) }.code)
         }
-        assertEquals("storage_corrupt", assertThrows(AppFailure::class.java) { PolicyRouting.validateCatalogV2(orphanEmpty) }.code)
+        val brokenPolicy = cat.copy().apply { route("r1").put("policy", extraKey) }
+        assertEquals("storage_corrupt", assertThrows(AppFailure::class.java) { PolicyRouting.validateCatalogV2(brokenPolicy) }.code)
     }
 
     // -----------------------------------------------------------------------
@@ -319,7 +299,7 @@ class PolicyRoutingTest {
                 "perAppTargets" to obj("com.visible" to "node:ok1", "com.hidden" to "node:hid1", "com.gone" to "node:deleted"),
             ),
         )
-        val summary = targetCatalog.restoreBackupV2(opened.normalizedCatalog, opened.remap, opened.repair, domain = ::strictPolicyDomain)
+        val summary = targetCatalog.restoreBackupV2(opened.normalizedCatalog, opened.remap, opened.repair)
         assertEquals(2, targetCatalog.version)
         assertEquals("fresh-ok1", targetCatalog.selected)
         // Hidden node stays hidden and CANNOT carry a Per-App target!
@@ -350,8 +330,9 @@ class PolicyRoutingTest {
             "locator" to obj("kind" to "customRule", "profileId" to "r1", "ruleId" to "custom-1"),
             "evidence" to obj("server" to obj("subscriptionId" to "sub-a", "nodeId" to "n1"),
                 "identityDigest" to "a".repeat(64), "stableIdentityDigest" to "b".repeat(64)),
-            "pending" to obj("candidate" to obj("subscriptionId" to "sub-a", "nodeId" to "n1"),
-                "candidateIdentityDigest" to "c".repeat(64), "reason" to "weakMatch"),
+            "pending" to obj("candidateServer" to obj("subscriptionId" to "sub-a", "nodeId" to "n1"),
+                "candidateIdentityDigest" to "c".repeat(64), "candidateStableIdentityDigest" to "d".repeat(64),
+                "reason" to "weakMatchNameOnly", "detectedRevision" to 4),
         ))))
 
         // Test BOTH manual and scheduled refresh while VPN tunnel is live!
@@ -449,28 +430,28 @@ class PolicyRoutingTest {
 
         // Deleting an in-use group throws policy_group_in_use even when referenced only by disabled profile!
         assertEquals(PolicyRouting.ERR_GROUP_IN_USE, assertThrows(AppFailure::class.java) {
-            cat.deletePolicyGroup("g1", domain = ::strictPolicyDomain)
+            cat.deletePolicyGroup("g1")
         }.code)
 
         // Removing referenced server without explicit resolution throws policy_reference_missing.
-        val delMut = listOf(obj("kind" to "hideServer", "server" to obj("subscriptionId" to "sub-a", "nodeId" to "n1")))
         assertEquals(PolicyRouting.ERR_REFERENCE_MISSING, assertThrows(AppFailure::class.java) {
-            cat.applyPolicyRemoval(delMut, setOf("sub-a" to "n1"), resolution = null, domain = ::strictPolicyDomain)
+            cat.applyPolicyRemoval(setOf("sub-a" to "n1"))
         }.code)
 
         // With resolution = "replace" -> atomically replaces direct rule AND group member across both routes.
         val replaced = cat.copy()
-        assertTrue(replaced.applyPolicyRemoval(delMut, setOf("sub-a" to "n1"), resolution = "replace",
-            replacement = obj("subscriptionId" to "sub-a", "nodeId" to "n2"), domain = ::strictPolicyDomain))
+        replaced.applyPolicyRemoval(setOf("sub-a" to "n1"), resolution = "replace", replacement = obj("subscriptionId" to "sub-a", "nodeId" to "n2"))
         assertEquals("n2", replaced.route("r-on").getJSONObject("policy").objects("rules")[1].getJSONObject("target").getJSONObject("server").getString("nodeId"))
         assertEquals("n2", replaced.policyGroup("g1").objects("members")[0].getJSONObject("server").getString("nodeId"))
         PolicyRouting.validateCatalogV2(replaced)
 
-        // With resolution = "block" -> direct rule becomes block, blocked group rule becomes block.
+        // With resolution = "block" -> direct rule becomes block, the group that loses its chosen server blocks what its rule matches.
         val blocked = cat.copy()
-        assertTrue(blocked.applyPolicyRemoval(delMut, setOf("sub-a" to "n1"), resolution = "block", domain = ::strictPolicyDomain))
+        blocked.applyPolicyRemoval(setOf("sub-a" to "n1"), resolution = "block")
         assertEquals("block", blocked.route("r-on").getJSONObject("policy").objects("rules")[1].getJSONObject("target").getString("kind"))
-        assertEquals("block", blocked.route("r-off").getJSONObject("policy").objects("rules")[1].getJSONObject("target").getString("kind"))
+        assertEquals("g1", blocked.route("r-off").getJSONObject("policy").objects("rules")[1].getJSONObject("target").getString("groupId"))
+        assertEquals("missing", blocked.policyGroup("g1").getString("blockedReason"))
+        assertEquals(listOf("m2"), blocked.policyGroup("g1").objects("members").map { it.getString("id") })
         PolicyRouting.validateCatalogV2(blocked)
     }
 
@@ -594,38 +575,26 @@ class PolicyRoutingTest {
     // -----------------------------------------------------------------------
 
     @Test fun weakIdentityConfirmationEnforcesRevisionAndAssetsTrackCrossSourcePolicyDependencies() {
-        val cat = sampleCatalog(version = 2, revision = 7L, routes = listOf(sampleRoute("r1", policy = serverPolicy("sub-b", "b1"))))
+        val waiting = serverPolicy("sub-b", "b1").apply {
+            objects("rules")[1].put("target", obj("kind" to "unavailable", "reason" to "identityChanged"))
+        }
+        val cat = sampleCatalog(version = 2, revision = 7L, routes = listOf(sampleRoute("r1", policy = waiting)))
+        val digest = PolicyRouting.nodeFacts(listOf(cat.node("b1")), Native::domain).single().identityDigest
+        val rule = obj("kind" to "customRule", "profileId" to "r1", "ruleId" to "custom-1")
+        val b1 = obj("subscriptionId" to "sub-b", "nodeId" to "b1")
+        cat.data.put("policyBindings", JSONArray(listOf(obj("locator" to rule,
+            "evidence" to obj("server" to b1, "identityDigest" to "a".repeat(64), "stableIdentityDigest" to "b".repeat(64)),
+            "pending" to obj("candidateServer" to b1, "candidateIdentityDigest" to digest, "candidateStableIdentityDigest" to "d".repeat(64),
+                "reason" to "weakMatchNameOnly", "detectedRevision" to 7)))))
         // Stale revision rejected before invoking Rust domain!
         assertEquals(PolicyRouting.ERR_REVISION_CONFLICT, assertThrows(AppFailure::class.java) {
             cat.confirmPolicyTarget(obj("expectedRevision" to 6L)) { _, _ -> error("must not invoke domain on stale revision") }
         }.code)
-        // Matching revision invokes reconcileRoutingPolicy with exact matching revision (Rust policy_references.rs:2433) and rebuilds routeModel.
-        var called = false
-        cat.confirmPolicyTarget(obj(
-            "locator" to obj("kind" to "customRule", "profileId" to "r1", "ruleId" to "custom-1"),
-            "expectedRevision" to 7L,
-            "candidateServer" to obj("subscriptionId" to "sub-b", "nodeId" to "b1"),
-            "candidateIdentityDigest" to "d".repeat(64),
-            "decision" to obj("kind" to "acceptCandidate"),
-        )) { op, req ->
-            when (op) {
-                "reconcileRoutingPolicy" -> {
-                    called = true
-                    val conf = req.objects("confirmations").single()
-                    // Enforce real Rust contract: confirmation.expectedRevision == request.revision!
-                    if (conf.getLong("expectedRevision") != req.getLong("revision")) {
-                        throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
-                    }
-                    assertEquals(7L, req.getLong("revision"))
-                    obj("policyVersion" to 1, "revision" to 7L,
-                        "profiles" to JSONArray(listOf(obj("id" to "r1", "policy" to serverPolicy("sub-b", "b1")))),
-                        "policyGroups" to JSONArray(), "bindings" to JSONArray(), "outcomes" to JSONArray(),
-                        "cacheInvalidated" to false, "pendingIdentityChanges" to 0)
-                }
-                else -> strictPolicyDomain(op, req)
-            }
-        }
-        assertTrue(called)
+        // At the matching revision the rule gets the server the user accepted.
+        cat.confirmPolicyTarget(obj("locator" to rule, "expectedRevision" to 7L, "candidateServer" to b1,
+            "candidateIdentityDigest" to digest, "decision" to obj("kind" to "acceptCandidate")))
+        assertEquals("b1", cat.route("r1").getJSONObject("policy").objects("rules")[1].getJSONObject("target").getJSONObject("server").getString("nodeId"))
+        assertFalse(cat.policyBindings.single().has("pending"))
 
         // Policy-aware assetSelectors & RoutingAssets.dependencyDigest track cross-source server config & listRevisions.
         cat.source("sub-b").objects("nodes")[0].getJSONObject("config").put("routing", obj("rules" to JSONArray(listOf(obj("domain" to JSONArray(listOf("geosite:steam")))))))
@@ -647,45 +616,7 @@ class PolicyRoutingTest {
 
     @Test fun refreshReconcilesWeakIdentityAcrossRepeatedRefreshesAndUnhideRestoresTarget() {
         val cat = sampleCatalog(version = 2, revision = 1L, routes = listOf(sampleRoute("r1", policy = serverPolicy("sub-a", "n1"))))
-        cat.data.put("policyBindings", JSONArray(PolicyRouting.collectTrackedBindings(cat)))
-        val reconcileRequests = mutableListOf<JSONObject>()
-        val weakDomain: (String, JSONObject) -> JSONObject = { op, req ->
-            when (op) {
-                "subscriptionMerge" -> obj("policyVersion" to 1, "nodes" to JSONArray(listOf(
-                    obj("position" to 0, "previousId" to "n1", "unchanged" to false, "hidden" to false,
-                        "matchQuality" to "nameOnly", "ambiguous" to false,
-                        "identityDigest" to "9".repeat(64), "stableIdentityDigest" to "8".repeat(64)),
-                    obj("position" to 1, "previousId" to "h1", "unchanged" to true, "hidden" to true,
-                        "matchQuality" to "exact", "ambiguous" to false,
-                        "identityDigest" to "7".repeat(64), "stableIdentityDigest" to "7".repeat(64)),
-                )), "selection" to obj("action" to "keep", "candidates" to JSONArray()), "skipped" to obj("count" to 0, "kinds" to JSONArray()))
-                "subscriptionSchedule" -> obj("state" to obj("status" to "ready", "lastSuccessfulFetch" to 100.0, "nextRefreshAt" to 200.0))
-                "reconcileRoutingPolicy" -> {
-                    reconcileRequests += req.copy()
-                    val unavailPolicy = obj("version" to 1, "rules" to JSONArray(listOf(
-                        obj("kind" to "builtin", "action" to "block"),
-                        obj("kind" to "custom", "id" to "custom-1", "domains" to JSONArray(listOf("geosite:netflix", "example.com")),
-                            "target" to obj("kind" to "unavailable", "reason" to "identityChanged")),
-                        obj("kind" to "builtin", "action" to "proxy"),
-                        obj("kind" to "builtin", "action" to "direct"),
-                    )))
-                    // Preserve original tracked binding + pending candidate across repeated refreshes!
-                    val origEv = req.objects("bindings").first().getJSONObject("evidence")
-                    val pendingBinding = obj(
-                        "locator" to obj("kind" to "customRule", "profileId" to "r1", "ruleId" to "custom-1"),
-                        "evidence" to origEv,
-                        "pending" to obj("candidate" to obj("subscriptionId" to "sub-a", "nodeId" to "n1"),
-                            "candidateIdentityDigest" to "9".repeat(64), "reason" to "weakMatch"),
-                    )
-                    obj("policyVersion" to 1, "revision" to req.getLong("revision"),
-                        "profiles" to JSONArray(listOf(obj("id" to "r1", "policy" to unavailPolicy))),
-                        "policyGroups" to JSONArray(), "bindings" to JSONArray(listOf(pendingBinding)),
-                        "outcomes" to JSONArray(listOf(obj("action" to "markedIdentityChanged", "requiresConfirmation" to true))),
-                        "cacheInvalidated" to false, "pendingIdentityChanges" to 1)
-                }
-                else -> strictPolicyDomain(op, req)
-            }
-        }
+        cat.reconcilePolicy()
         val movedNode = xrayNode("n1", host = "different-server.example")
         val keptHidden = xrayNode("h1")
         fun runRefresh() = cat.refresh(
@@ -695,7 +626,6 @@ class PolicyRoutingTest {
                 obj("name" to "Node n1", "format" to "xrayProfile", "config" to movedNode.getJSONObject("config")),
                 obj("name" to "Node h1", "format" to "xrayProfile", "config" to keptHidden.getJSONObject("config")),
             ))) },
-            domain = weakDomain,
             validateRefused = { _, _, _ -> },
         )
         runRefresh()
@@ -704,27 +634,23 @@ class PolicyRoutingTest {
         assertEquals(1, PolicyRouting.summarizePolicyHealth(cat).pendingIdentityChanges)
         // Second refresh MUST still pass the original pending binding and NOT auto-approve!
         runRefresh()
-        assertEquals(2, reconcileRequests.size)
-        assertNotNull("Second refresh still carries pending binding for Rust", reconcileRequests[1].objects("bindings").first().optJSONObject("pending"))
+        assertNotNull(cat.policyBindings.single().optJSONObject("pending"))
         assertEquals("identityChanged", cat.route("r1").getJSONObject("policy").objects("rules")[1].getJSONObject("target").getString("reason"))
         assertEquals(1, PolicyRouting.summarizePolicyHealth(cat).pendingIdentityChanges)
 
-        // Unhide reconciliation: moving hidden node h1 back to visible invokes reconcileRoutingPolicy and restores target.
-        val sourceA = cat.source("sub-a")
-        val (unhidden, stillHidden) = sourceA.objects("hiddenNodes").partition { it.string("id") == "h1" }
-        sourceA.put("hiddenNodes", JSONArray(stillHidden)).put("nodes", JSONArray(sourceA.objects("nodes") + unhidden))
-        cat.reconcilePolicy(PolicyRouting.collectTrackedBindings(cat)) { op, req ->
-            if (op != "reconcileRoutingPolicy") return@reconcilePolicy strictPolicyDomain(op, req)
-            val h1Snap = req.objects("catalogNodes").first { it.getJSONObject("server").getString("nodeId") == "h1" }
-            assertFalse("Unhidden node reported as hidden=false", h1Snap.getBoolean("hidden"))
-            obj("policyVersion" to 1, "revision" to req.getLong("revision"),
-                "profiles" to JSONArray(listOf(obj("id" to "r1", "policy" to serverPolicy("sub-a", "h1")))),
-                "policyGroups" to JSONArray(), "bindings" to JSONArray(),
-                "outcomes" to JSONArray(listOf(obj("action" to "restoredFromUnavailable"))),
-                "cacheInvalidated" to false, "pendingIdentityChanges" to 0)
-        }
-        assertEquals("h1", cat.route("r1").getJSONObject("policy").objects("rules")[1].getJSONObject("target").getJSONObject("server").getString("nodeId"))
-        assertEquals(0, PolicyRouting.summarizePolicyHealth(cat).affectedCount)
+        // A rule kept for a hidden server is back with it.
+        val hiding = sampleCatalog(version = 2, revision = 1L, routes = listOf(sampleRoute("r1", policy = serverPolicy("sub-a", "n2"))))
+        hiding.reconcilePolicy()
+        fun target() = hiding.route("r1").getJSONObject("policy").objects("rules")[1].getJSONObject("target")
+        hiding.applyPolicyRemoval(setOf("sub-a" to "n2"), resolution = "repair")
+        hiding.deleteNodes(listOf("n2"))
+        assertEquals("missing", target().getString("reason"))
+        hiding.reconcilePolicy()
+        assertEquals("missing", target().getString("reason"))
+        hiding.showNode("n2")
+        hiding.reconcilePolicy()
+        assertEquals("n2", target().getJSONObject("server").getString("nodeId"))
+        assertEquals(0, PolicyRouting.summarizePolicyHealth(hiding).affectedCount)
     }
 
     // -----------------------------------------------------------------------
@@ -751,10 +677,10 @@ class PolicyRoutingTest {
             selected = "ok1",
         )
         // Duplicate restricted provider route AND chain-duplicate the duplicate!
-        val dupHide1 = cat.duplicateRouting("r-hide", domain = ::strictPolicyDomain)
-        val dupHide2 = cat.duplicateRouting(dupHide1, domain = ::strictPolicyDomain)
-        val dupUnconf = cat.duplicateRouting("r-unconf", domain = ::strictPolicyDomain)
-        val dupOk = cat.duplicateRouting("r-ok", domain = ::strictPolicyDomain)
+        val dupHide1 = cat.duplicateRouting("r-hide")
+        val dupHide2 = cat.duplicateRouting(dupHide1)
+        val dupUnconf = cat.duplicateRouting("r-unconf")
+        val dupOk = cat.duplicateRouting("r-ok")
 
         for (rid in listOf(dupHide1, dupHide2)) {
             assertEquals(listOf("sub-hide"), cat.route(rid).strings("derivedFromSubscriptionIds"))
@@ -988,52 +914,39 @@ class PolicyRoutingTest {
             obj("kind" to "builtin", "action" to "proxy"),
             obj("kind" to "builtin", "action" to "direct"),
         )))
-        cat.updateRoutingPolicy("r1", boundPolicy, domain = ::strictPolicyDomain)
+        cat.updateRoutingPolicy("r1", boundPolicy)
         assertEquals("block", cat.route("r1").getJSONObject("profile").objects("ManagedSources")[0].getString("destination"))
         assertEquals("block", cat.route("r1").getJSONObject("routeModel").objects("rules").single().getString("action"))
 
         // 2) Raw edit with destination="direct" on a policy-bound managed list MUST sync BEFORE mergeManagedRouting!
         val rawEdit = storedProfile("Name" to "Route r1", "RouteOrder" to "block-proxy-direct", "ManagedSources" to JSONArray(listOf(m1.copy())))
-        cat.importRouting(rawEdit.toString(), update = "r1", own = true, domain = ::strictPolicyDomain)
+        cat.importRouting(rawEdit.toString(), update = "r1", own = true)
         assertEquals("block", cat.route("r1").getJSONObject("profile").objects("ManagedSources")[0].getString("destination"))
         assertEquals("block", cat.route("r1").getJSONObject("routeModel").objects("rules").single().getString("action"))
 
-        // 3) Reconciliation switching managed target back to `direct` MUST rebuild routeModel to `direct`!
+        // 3) Switching the managed target back to `direct` MUST rebuild routeModel to `direct`!
         val directPolicy = obj("version" to 1, "rules" to JSONArray(listOf(
             obj("kind" to "builtin", "action" to "block"),
             obj("kind" to "managed", "sourceId" to "m1", "target" to obj("kind" to "direct")),
             obj("kind" to "builtin", "action" to "proxy"),
             obj("kind" to "builtin", "action" to "direct"),
         )))
-        cat.reconcilePolicy(PolicyRouting.collectTrackedBindings(cat)) { op, req ->
-            if (op == "reconcileRoutingPolicy") obj("policyVersion" to 1, "revision" to req.getLong("revision"),
-                "profiles" to JSONArray(listOf(obj("id" to "r1", "policy" to directPolicy))),
-                "policyGroups" to JSONArray(), "bindings" to JSONArray())
-            else strictPolicyDomain(op, req)
-        }
+        cat.updateRoutingPolicy("r1", directPolicy)
         assertEquals("direct", cat.route("r1").getJSONObject("routeModel").objects("rules").single().getString("action"))
     }
 
     @Test fun explicitlyRemovedGroupMembersArePrunedAndNeverResurrectedOnNextReconcile() {
         val cat = sampleCatalog(version = 2, revision = 1L)
-        cat.upsertPolicyGroup(selectGroup("g1", listOf(Triple("m1", "sub-a", "n1"), Triple("m2", "sub-b", "b1")), "m1"), domain = ::strictPolicyDomain)
-        cat.updateRoutingPolicy("r1", groupPolicy("g1"), domain = ::strictPolicyDomain)
+        cat.upsertPolicyGroup(selectGroup("g1", listOf(Triple("m1", "sub-a", "n1"), Triple("m2", "sub-b", "b1")), "m1"))
+        cat.updateRoutingPolicy("r1", groupPolicy("g1"))
         assertEquals(setOf("m1", "m2"), cat.policyBindings.map { it.getJSONObject("locator").getString("memberId") }.toSet())
 
         // User intentionally removes m1 -> m1's tracked binding MUST be pruned!
-        cat.upsertPolicyGroup(selectGroup("g1", listOf(Triple("m2", "sub-b", "b1")), "m2"), domain = ::strictPolicyDomain)
+        cat.upsertPolicyGroup(selectGroup("g1", listOf(Triple("m2", "sub-b", "b1")), "m2"))
         assertEquals(listOf("m2"), cat.policyBindings.map { it.getJSONObject("locator").getString("memberId") })
 
-        // Next reconciliation receives ONLY m2 (never m1), so Rust cannot resurrect m1.
-        var sentMemberBindings: List<String>? = null
-        cat.reconcilePolicy(PolicyRouting.collectTrackedBindings(cat)) { op, req ->
-            if (op != "reconcileRoutingPolicy") return@reconcilePolicy strictPolicyDomain(op, req)
-            sentMemberBindings = req.objects("bindings").map { it.getJSONObject("locator").getString("memberId") }
-            obj("policyVersion" to 1, "revision" to req.getLong("revision"),
-                "profiles" to JSONArray(listOf(obj("id" to "r1", "policy" to groupPolicy("g1")))),
-                "policyGroups" to JSONArray(cat.policyGroups), "bindings" to req.getJSONArray("bindings"))
-        }
-        assertEquals(listOf("m2"), sentMemberBindings)
+        // Nothing is left that could bring m1 back.
+        cat.reconcilePolicy()
         assertEquals(listOf("m2"), cat.policyGroup("g1").objects("members").map { it.getString("id") })
     }
 
@@ -1059,18 +972,18 @@ class PolicyRoutingTest {
         }
         val beforeBig = Catalog.canonical(bigCat.data)
         assertEquals(PolicyRouting.ERR_BUDGET_EXCEEDED, assertThrows(AppFailure::class.java) {
-            bigCat.updateRoutingPolicy("r1", obj("version" to 1, "rules" to over25Rules), domain = ::strictPolicyDomain)
+            bigCat.updateRoutingPolicy("r1", obj("version" to 1, "rules" to over25Rules))
         }.code)
         assertEquals("Rejected over-budget policy write leaves catalog untouched", beforeBig, Catalog.canonical(bigCat.data))
 
         // 2) upsertPolicyGroup growing a referenced group to 13 members (>12 Android cap) -> refused with zero mutation!
         val g12 = selectGroup("g12", (1..12).map { Triple("m$it", "sub-big", "n$it") }, "m1")
-        bigCat.upsertPolicyGroup(g12, domain = ::strictPolicyDomain)
-        bigCat.updateRoutingPolicy("r1", groupPolicy("g12"), domain = ::strictPolicyDomain)
+        bigCat.upsertPolicyGroup(g12)
+        bigCat.updateRoutingPolicy("r1", groupPolicy("g12"))
         val beforeGrow = Catalog.canonical(bigCat.data)
         val g13 = selectGroup("g12", (1..13).map { Triple("m$it", "sub-big", "n$it") }, "m1")
         assertEquals(PolicyRouting.ERR_BUDGET_EXCEEDED, assertThrows(AppFailure::class.java) {
-            bigCat.upsertPolicyGroup(g13, domain = ::strictPolicyDomain)
+            bigCat.upsertPolicyGroup(g13)
         }.code)
         assertEquals(beforeGrow, Catalog.canonical(bigCat.data))
 
@@ -1086,13 +999,12 @@ class PolicyRoutingTest {
         )
         val restoreTarget = sampleCatalog(version = 1)
         assertEquals(PolicyRouting.ERR_BUDGET_EXCEEDED, assertThrows(AppFailure::class.java) {
-            restoreTarget.copy().restoreBackupV2(overBudgetRemapped, preview = false, domain = ::strictPolicyDomain)
+            restoreTarget.copy().restoreBackupV2(overBudgetRemapped, preview = false)
         }.code)
         val preview = restoreTarget.copy().restoreBackupV2(
             overBudgetRemapped,
             repair = obj("unavailableTargets" to 2, "blockedManualGroups" to 1, "emptyGroups" to 0),
             preview = true,
-            domain = ::strictPolicyDomain,
         )
         assertFalse(preview.getJSONObject("budget").getBoolean("admitted"))
         assertEquals(PolicyRouting.ERR_BUDGET_EXCEEDED, preview.getJSONObject("budget").getString("code"))
@@ -1130,49 +1042,24 @@ class PolicyRoutingTest {
         for (ip in acceptedIps) assertTrue("IP must be accepted: $ip", PolicyRouting.validMatcher(ip, isIp = true))
     }
 
-    @Test fun unreferencedEmptyGroupDroppedCleanlyOnReconcileAndResetWithoutStorageCorrupt() {
-        val unusedGroup = selectGroup("g-unused", listOf(Triple("m1", "sub-a", "n1")), "m1")
-        val cat = sampleCatalog(version = 2, revision = 1L, policyGroups = listOf(unusedGroup))
-        cat.data.put("policyBindings", JSONArray(PolicyRouting.collectTrackedBindings(cat)))
-
-        // Reconcile returns g-unused now empty & blocked -> Android drops it cleanly instead of failing validateCatalogV2!
-        val emptyUnused = obj("id" to "g-unused", "name" to "Group g-unused", "strategy" to "select",
-            "members" to JSONArray(), "blockedReason" to "missing")
-        cat.reconcilePolicy(PolicyRouting.collectTrackedBindings(cat)) { op, req ->
-            if (op != "reconcileRoutingPolicy") return@reconcilePolicy strictPolicyDomain(op, req)
-            obj("policyVersion" to 1, "revision" to req.getLong("revision"),
-                "profiles" to JSONArray(), "policyGroups" to JSONArray(listOf(emptyUnused)),
-                "bindings" to req.getJSONArray("bindings"))
-        }
-        assertTrue("Unreferenced empty group must be pruned", cat.policyGroups.isEmpty())
-        assertTrue("Dropped group's bindings must be pruned", cat.policyBindings.isEmpty())
+    @Test fun aGroupThatLosesItsLastServerStaysBlockedUntilItGetsOneAgain() {
+        val cat = sampleCatalog(version = 2, revision = 1L, routes = listOf(sampleRoute("r1", policy = groupPolicy("g1"))),
+            policyGroups = listOf(selectGroup("g1", listOf(Triple("m1", "sub-a", "n1")))))
+        cat.applyPolicyRemoval(setOf("sub-a" to "n1"), resolution = "repair")
+        fun blockedReason() = cat.policyGroup("g1").string("blockedReason")
+        assertEquals("missing", blockedReason())
         PolicyRouting.validateCatalogV2(cat)
 
-        // Resetting the sole route referencing an empty blocked group also prunes the group cleanly!
-        val cat2 = sampleCatalog(version = 2, revision = 1L,
-            routes = listOf(sampleRoute("r1", policy = groupPolicy("g-empty-ref"))),
-            policyGroups = listOf(obj("id" to "g-empty-ref", "name" to "Empty", "strategy" to "select",
-                "members" to JSONArray(), "blockedReason" to "missing")))
-        PolicyRouting.validateCatalogV2(cat2)
-        cat2.resetRouting("r1", preview = false, domain = ::strictPolicyDomain)
-        assertTrue(cat2.policyGroups.isEmpty())
-        PolicyRouting.validateCatalogV2(cat2)
+        // It stays when the last rule that names it is gone too.
+        cat.resetRouting("r1")
+        assertEquals("missing", blockedReason())
+        PolicyRouting.validateCatalogV2(cat)
 
-        // Updating the sole route policy to remove the last reference to an empty blocked group ALSO prunes it cleanly!
-        val cat3 = sampleCatalog(version = 2, revision = 1L,
-            routes = listOf(sampleRoute("r1", policy = groupPolicy("g-empty-ref"))),
-            policyGroups = listOf(obj("id" to "g-empty-ref", "name" to "Empty", "strategy" to "select",
-                "members" to JSONArray(), "blockedReason" to "missing")))
-        PolicyRouting.validateCatalogV2(cat3)
-        val noGroupPolicy = obj("version" to 1, "rules" to JSONArray(listOf(
-            obj("kind" to "builtin", "action" to "block"),
-            obj("kind" to "custom", "id" to "c1", "domains" to JSONArray(listOf("geosite:youtube")), "target" to obj("kind" to "block")),
-            obj("kind" to "builtin", "action" to "proxy"),
-            obj("kind" to "builtin", "action" to "direct"),
-        )))
-        cat3.updateRoutingPolicy("r1", noGroupPolicy, domain = ::strictPolicyDomain)
-        assertTrue("updateRoutingPolicy must prune newly unreferenced empty group", cat3.policyGroups.isEmpty())
-        PolicyRouting.validateCatalogV2(cat3)
+        cat.upsertPolicyGroup(selectGroup("g1", listOf(Triple("m2", "sub-a", "n2"))))
+        assertEquals("", blockedReason())
+        cat.deletePolicyGroup("g1")
+        assertTrue(cat.policyGroups.isEmpty() && cat.policyBindings.isEmpty())
+        PolicyRouting.validateCatalogV2(cat)
     }
 
     @Test fun mixedQueryLinksBareBase64AndUnicodeEscapedKeysCannotBypassF7() {
@@ -1239,7 +1126,8 @@ class PolicyRoutingTest {
             obj("kind" to "builtin", "action" to "proxy"),
             obj("kind" to "builtin", "action" to "direct"),
         )))
-        val rPolicy = sampleRoute("r-pol", managed = listOf(m1), lists = lists, policy = boundPolicy).apply {
+        // A list with a server of its own is stored as "block" for an app version that knows no policies.
+        val rPolicy = sampleRoute("r-pol", managed = listOf(m1.copy().put("destination", "block")), lists = lists, policy = boundPolicy).apply {
             put("listRevisions", rev.copy())
         }
         val rPlain = sampleRoute("r-plain", managed = listOf(m1.copy()), lists = lists.copy()).apply {
@@ -1247,7 +1135,7 @@ class PolicyRoutingTest {
         }
         val cat = sampleCatalog(version = 2, revision = 1L, routes = listOf(rPolicy, rPlain))
 
-        val dupPolId = cat.duplicateRouting("r-pol", domain = ::strictPolicyDomain)
+        val dupPolId = cat.duplicateRouting("r-pol")
         val dupPol = cat.route(dupPolId)
         assertEquals(listOf("full:a.example"), dupPol.mapObject("lists").strings("m1"))
         assertEquals("ready", dupPol.mapObject("listRevisions").mapObject("m1").string("status"))
@@ -1255,7 +1143,7 @@ class PolicyRoutingTest {
         assertEquals("block", dupPol.getJSONObject("routeModel").objects("rules").single().string("action"))
         assertEquals(listOf("full:a.example"), dupPol.getJSONObject("routeModel").objects("rules").single().strings("domains"))
 
-        val dupPlainId = cat.duplicateRouting("r-plain", domain = ::strictPolicyDomain)
+        val dupPlainId = cat.duplicateRouting("r-plain")
         val dupPlain = cat.route(dupPlainId)
         assertEquals(listOf("full:a.example"), dupPlain.mapObject("lists").strings("m1"))
         assertEquals("direct", dupPlain.getJSONObject("routeModel").objects("rules").single().string("action"))
@@ -1271,23 +1159,24 @@ class PolicyRoutingTest {
             assignments = obj("sub-a" to "r1"),
             selected = "n1",
         )
-        cat.upsertPolicyGroup(selectGroup("g1", listOf(Triple("m1", "sub-a", "n1"), Triple("m2", "sub-a", "n2"), Triple("m3", "sub-a", "n3")), "m1"), domain = ::strictPolicyDomain)
-        cat.updateRoutingPolicy("r1", groupPolicy("g1"), domain = ::strictPolicyDomain)
+        cat.upsertPolicyGroup(selectGroup("g1", listOf(Triple("m1", "sub-a", "n1"), Triple("m2", "sub-a", "n2"), Triple("m3", "sub-a", "n3")), "m1"))
+        cat.updateRoutingPolicy("r1", groupPolicy("g1"))
         val allThreeBindings = cat.policyBindings.map { it.copy() }
         assertEquals(setOf("m1", "m2", "m3"), allThreeBindings.map { it.getJSONObject("locator").getString("memberId") }.toSet())
 
         // Simulate temporary disappearance of n3 after refresh: g1 has [m1, m2], while m3's repair binding remains stored.
-        cat.putPolicyGroup(selectGroup("g1", listOf(Triple("m1", "sub-a", "n1"), Triple("m2", "sub-a", "n2")), "m1"))
+        cat.source("sub-a").put("nodes", JSONArray(nodes.take(2)))
+        cat.data.put("policyGroups", JSONArray(listOf(selectGroup("g1", listOf(Triple("m1", "sub-a", "n1"), Triple("m2", "sub-a", "n2")), "m1"))))
         cat.data.put("policyBindings", JSONArray(allThreeBindings))
 
         // Renaming g1 while n3 is temporarily gone MUST preserve m3's absent repair binding!
         val renamed = selectGroup("g1", listOf(Triple("m1", "sub-a", "n1"), Triple("m2", "sub-a", "n2")), "m1").put("name", "Renamed Group")
-        cat.upsertPolicyGroup(renamed, domain = ::strictPolicyDomain)
+        cat.upsertPolicyGroup(renamed)
         assertEquals(setOf("m1", "m2", "m3"), cat.policyBindings.map { it.getJSONObject("locator").getString("memberId") }.toSet())
 
         // Explicitly removing m2 MUST prune ONLY m2, leaving m3's absent repair binding intact!
         val withoutM2 = selectGroup("g1", listOf(Triple("m1", "sub-a", "n1")), "m1").put("name", "Renamed Group")
-        cat.upsertPolicyGroup(withoutM2, domain = ::strictPolicyDomain)
+        cat.upsertPolicyGroup(withoutM2)
         assertEquals(setOf("m1", "m3"), cat.policyBindings.map { it.getJSONObject("locator").getString("memberId") }.toSet())
 
         // Replacing a deleted server with an EXISTING group member drops the duplicate member AND prunes its stale binding,
@@ -1303,22 +1192,20 @@ class PolicyRoutingTest {
         )
         catReplace.upsertPolicyGroup(
             selectGroup("g1", listOf(Triple("m1", "sub-a", "n1"), Triple("m2", "sub-a", "n2"), Triple("m3", "sub-a", "n3"), Triple("m4", "sub-a", "n4")), "m2"),
-            domain = ::strictPolicyDomain,
         )
-        catReplace.updateRoutingPolicy("r1", groupPolicy("g1"), domain = ::strictPolicyDomain)
+        catReplace.updateRoutingPolicy("r1", groupPolicy("g1"))
         val fourBindings = catReplace.policyBindings.map { it.copy() }
         // Simulate m4 temporarily missing (absent from members, repair binding kept).
-        catReplace.putPolicyGroup(selectGroup("g1", listOf(Triple("m1", "sub-a", "n1"), Triple("m2", "sub-a", "n2"), Triple("m3", "sub-a", "n3")), "m2"))
+        catReplace.source("sub-a").put("nodes", JSONArray(nodes4.take(3)))
+        catReplace.data.put("policyGroups", JSONArray(listOf(selectGroup("g1", listOf(Triple("m1", "sub-a", "n1"), Triple("m2", "sub-a", "n2"), Triple("m3", "sub-a", "n3")), "m2"))))
         catReplace.data.put("policyBindings", JSONArray(fourBindings))
 
         // Delete n1 and replace with existing member n2 -> m1 adopts n2, duplicate m2 is dropped AND its binding pruned,
         // selectedMemberId migrates cleanly from dropped m2 to m1, and unrelated m4 repair binding stays intact!
         catReplace.applyPolicyRemoval(
-            mutations = listOf(obj("kind" to "deleteServer", "server" to obj("subscriptionId" to "sub-a", "nodeId" to "n1"))),
             removedServers = setOf("sub-a" to "n1"),
             resolution = "replace",
             replacement = obj("subscriptionId" to "sub-a", "nodeId" to "n2"),
-            domain = ::strictPolicyDomain,
         )
         val afterGroup = catReplace.policyGroup("g1")
         assertEquals(listOf("m1", "m3"), afterGroup.objects("members").map { it.getString("id") })
@@ -1354,7 +1241,7 @@ class PolicyRoutingTest {
             put(obj("kind" to "builtin", "action" to "direct"))
         }
         val policy = obj("version" to 1, "rules" to rules)
-        cat.updateRoutingPolicy("r1", policy, domain = ::strictPolicyDomain)
+        cat.updateRoutingPolicy("r1", policy)
 
         val plan = PolicyRouting.policyPlan(cat, listOf(cat.route("r1")))
         assertEquals(24, plan.objects("servers").size)

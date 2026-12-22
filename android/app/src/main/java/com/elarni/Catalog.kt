@@ -140,8 +140,6 @@ class Catalog(
     fun putSource(value: JSONObject) = put("subscriptions", value)
     fun putRoute(value: JSONObject) = put("profiles", value)
     fun policyGroup(id: String) = policyGroups.firstOrNull { it.string("id") == id } ?: throw AppFailure("not_found")
-    fun putPolicyGroup(value: JSONObject) = put("policyGroups", value)
-    fun removePolicyGroup(id: String) { data.put("policyGroups", JSONArray(policyGroups.filter { it.string("id") != id })) }
     /** Lazily upgrades a v1 catalog to v2 only when writing a feature v1 cannot express (policy groups or route policy). */
     fun ensureV2() {
         if (version == PolicyRouting.CATALOG_VERSION_V1) {
@@ -581,7 +579,6 @@ class Catalog(
             val plan = CatalogMutation.refreshOutcome("emptyFeed", domain = domain)
             throw AppFailure(plan.error ?: "unsupported_profile")
         }
-        val preBindings = if (hasPolicyState) PolicyRouting.collectTrackedBindings(this) else emptyList()
         // Hidden servers are matched too, so that a refresh keeps them out.
         val previous = source.objects("nodes") + source.objects("hiddenNodes")
         val hiddenIDs = source.objects("hiddenNodes").mapTo(HashSet()) { it.string("id") }
@@ -660,9 +657,7 @@ class Catalog(
         // provider's new automatic entry for its last one.
         if (merged.action != "keep") data.put("selectedNodeId", merged.selected ?: JSONObject.NULL)
         reconcileSelection()
-        if (hasPolicyState) {
-            reconcilePolicy(preBindings, merged.evidenceByNodeId.mapKeys { (nid, _) -> id to nid }, domain = domain)
-        }
+        reconcilePolicy(mergeEvidenceByServer = merged.evidenceByNodeId.mapKeys { (nid, _) -> id to nid }, domain = domain)
         return null
     }
     /** What a fetch of [source]'s [url] sends: this device, the subscription's own options and device ID salt, and the chain the
@@ -870,7 +865,7 @@ class Catalog(
             if (target == null) throw AppFailure("no_selection")
             assignRouting(target, null, byUser = provider == null); return null
         }
-        val profile = parsed.getJSONObject("profile")
+        var profile = parsed.getJSONObject("profile")
         var title = display(profile.string("Name")) ?: "Routing profile"
         // Same-name external import never silently overwrites local policy bindings (Plan §3.1).
         val collidesWithPolicy = !forceNew && update == null && provider == null &&
@@ -910,7 +905,7 @@ class Catalog(
             .put("profile", profile).put("original", if (provider != null) profile else previous?.optJSONObject("original") ?: profile)
             .put("lists", retained)
         if (retainedRevs.length() > 0) value.put("listRevisions", retainedRevs) else value.remove("listRevisions")
-        // When updating a route that carries local policy, align managed rules and sync profile BEFORE building routeModel.
+        // An update keeps the policy: its rules follow the lists the profile has now.
         if (update != null && value.has("policy") && !value.isNull("policy")) {
             val policy = value.getJSONObject("policy").copy()
             val routingManaged = profile.objects("ManagedSources").filter { it.string("destination") != "dns" }.associateBy { it.string("id") }
@@ -926,8 +921,8 @@ class Catalog(
                 }
             }
             policy.put("rules", keptRules)
-            PolicyRouting.syncProfileWithPolicy(profile, policy)
-            value.put("policy", policy)
+            profile = reconcilePolicy(savePolicyEdit(id, profile, policy), domain = domain).getJSONObject("profile")
+            value.put("profile", profile).put("policy", route(id).getJSONObject("policy"))
         }
         value.put("routeModel", domain("mergeManagedRouting", obj("profile" to profile, "lists" to retained)).getJSONObject("routeModel"))
         if (previous == null || canonical(previous.mapObject("profile")) != canonical(profile)) {
@@ -944,10 +939,6 @@ class Catalog(
         if (previous == null || previous.isNull("nextManagedRefreshAt") || managedApprovalRequired(value).isEmpty())
             value.put("nextManagedRefreshAt", if (newSources.isEmpty()) JSONObject.NULL else now())
         putRoute(value)
-        if (hasPolicyState) {
-            pruneUnreferencedEmptyGroups()
-            data.put("policyBindings", JSONArray(PolicyRouting.collectTrackedBindings(this)))
-        }
         return id
     }
     // A full refresh updates each list on its own: a failed one keeps its last download,
@@ -1462,57 +1453,35 @@ class Catalog(
         route.put("routeModel", domain("mergeManagedRouting", obj("profile" to route.getJSONObject("profile"), "lists" to route.mapObject("lists"))).getJSONObject("routeModel"))
     }
 
-    /** Drops empty policy groups that no route references (and their tracked member bindings) so reconciliation/deletion never produces `storage_corrupt`. */
-    fun pruneUnreferencedEmptyGroups() {
-        if (!data.has("policyGroups")) return
-        val referenced = HashSet<String>()
-        routes.forEach { r ->
-            r.optJSONObject("policy")?.objects("rules")?.forEach { rule ->
-                rule.optJSONObject("target")?.takeIf { it.string("kind") == "group" }?.let { referenced.add(it.string("groupId")) }
-            }
-        }
-        val dropped = HashSet<String>()
-        val keptGroups = policyGroups.filter { g ->
-            val keep = g.objects("members").isNotEmpty() || g.getString("id") in referenced
-            if (!keep) dropped.add(g.getString("id"))
-            keep
-        }
-        if (dropped.isEmpty()) return
-        data.put("policyGroups", JSONArray(keptGroups))
-        if (data.has("policyBindings")) {
-            val keptBindings = policyBindings.filter { b ->
-                val loc = b.optJSONObject("locator")
-                !(loc?.string("kind") == "groupMember" && loc.string("groupId") in dropped)
-            }
-            data.put("policyBindings", JSONArray(keptBindings))
-        }
-    }
-
-    /** Reconciles catalog v2 policy targets & groups after refresh, unhide, or confirmation via Rust `reconcileRoutingPolicy`. */
+    /** Settles what the rules and groups of the stored policies are bound to, after [edit], one change of them
+     *  (native/elarni-domain/src/policy_edit.rs). Returns the shared library's reply. */
     fun reconcilePolicy(
-        preBindings: List<JSONObject>,
+        edit: JSONObject? = null,
         mergeEvidenceByServer: Map<Pair<String, String>, JSONObject> = emptyMap(),
         confirmations: List<JSONObject> = emptyList(),
-        restoreRemaps: List<JSONObject> = emptyList(),
-        domain: (String, JSONObject) -> JSONObject = Native::domain,
+        domain: (String, JSONObject) -> JSONObject = this.domain,
     ): JSONObject {
-        // Send exact current catalog revision so confirmation.expectedRevision == request.revision matches Rust policy_references.rs:2433.
-        val request = PolicyRouting.buildReconcileRequest(this, revision, preBindings,
-            mergeEvidenceByServer, confirmations, restoreRemaps)
-        val reply = PolicyRouting.reconcileRoutingPolicy(request, domain)
-        val byRoute = routes.associateBy { it.getString("id") }
-        reply.objects("profiles").forEach { item ->
-            val route = byRoute[item.getString("id")] ?: return@forEach
-            val policy = item.getJSONObject("policy").copy()
-            PolicyRouting.syncProfileWithPolicy(route.getJSONObject("profile"), policy)
-            route.put("policy", policy)
-            rebuildRouteModel(route, domain)
+        if (edit == null && !hasPolicyState) {
+            if (isV2) data.put("policyBindings", JSONArray())
+            return JSONObject()
         }
-        data.put("policyGroups", reply.optJSONArray("policyGroups")?.let { JSONArray(it.toString()) } ?: JSONArray())
-        data.put("policyBindings", reply.optJSONArray("bindings")?.let { JSONArray(it.toString()) } ?: JSONArray())
-        pruneUnreferencedEmptyGroups()
+        val reply = PolicyRouting.reconcileRoutingPolicy(this, edit, mergeEvidenceByServer, confirmations, domain)
+        ensureV2()
+        reply.objects("profiles").forEach { route(it.getString("id")).put("policy", it.getJSONObject("policy")) }
+        data.put("policyGroups", reply.getJSONArray("policyGroups")).put("policyBindings", reply.getJSONArray("bindings"))
         return reply
     }
+    /** Takes over what [edit] makes of a copy: refused, it leaves this catalog as it was. */
+    private fun whole(edit: Catalog.() -> Unit) = copy().apply(edit).data.let { next -> next.keys().forEach { data.put(it, next.get(it)) } }
+    private fun savePolicyEdit(routeId: String, profile: JSONObject, policy: JSONObject) =
+        obj("kind" to "savePolicy", "profileId" to routeId, "profile" to profile, "policy" to policy)
+
+    /** The routing profiles with a rule for one of [servers] or [groups]. */
+    private fun routesNaming(groups: Set<String>, servers: Set<Pair<String, String>> = emptySet()): Set<String> = routes.filter { route ->
+        route.mapObject("policy").objects("rules").map { it.mapObject("target") }.any { target ->
+            target.string("groupId") in groups || target.mapObject("server").let { it.string("subscriptionId") to it.string("nodeId") } in servers
+        }
+    }.mapTo(LinkedHashSet()) { it.getString("id") }
 
     /** Creates or updates a catalog-level [PolicyGroup], enforcing Android activation budgets and lazily migrating catalog v1 -> v2. */
     fun upsertPolicyGroup(
@@ -1522,29 +1491,10 @@ class Catalog(
     ) {
         val cp = releaseCheckpoint ?: effectiveReleaseCheckpoint
         PolicyRouting.enforceCheckpointForMutation(cp, requiresPolicyGroups = true)
-        val clean = group.copy()
-        val gid = clean.string("id")
-        val next = policyGroups.filter { it.string("id") != gid } + clean
-        PolicyRouting.validatePolicyGroups(next, PolicyRouting.ValidationMode.USER_EDIT, this, userEditedGroupIds = setOf(gid))
-        val referencingRoutes = routes.filter { r ->
-            r.optJSONObject("policy")?.objects("rules")?.any {
-                it.optJSONObject("target")?.let { t -> t.string("kind") == "group" && t.string("groupId") == gid } == true
-            } == true
-        }.mapTo(LinkedHashSet()) { it.getString("id") }
-        if (referencingRoutes.isNotEmpty()) {
-            val staged = copy()
-            staged.ensureV2()
-            staged.putPolicyGroup(clean.copy())
-            PolicyRouting.enforcePolicyBudget(staged, referencingRoutes, domain = domain)
+        whole {
+            reconcilePolicy(obj("kind" to "saveGroup", "group" to group), domain = domain)
+            PolicyRouting.enforcePolicyBudget(this, routesNaming(setOf(group.string("id"))), domain = domain)
         }
-        val oldGroup = policyGroups.firstOrNull { it.string("id") == gid }
-        val oldMemberIds = oldGroup?.objects("members")?.mapTo(HashSet()) { it.string("id") }.orEmpty()
-        val newMemberIds = clean.objects("members").mapTo(HashSet()) { it.string("id") }
-        val removedMemberKeys = (oldMemberIds - newMemberIds).mapTo(HashSet()) { "g:$gid:$it" }
-        ensureV2()
-        putPolicyGroup(clean)
-        // Prune ONLY members explicitly removed in this edit; preserve absent repair bindings for untouched missing members.
-        data.put("policyBindings", JSONArray(PolicyRouting.collectTrackedBindings(this, pruneMemberKeys = removedMemberKeys)))
     }
 
     /** Deletes a catalog-level [PolicyGroup], refusing if referenced by any route policy (enabled or disabled). */
@@ -1555,11 +1505,7 @@ class Catalog(
     ) {
         val cp = releaseCheckpoint ?: effectiveReleaseCheckpoint
         PolicyRouting.enforceCheckpointForMutation(cp, requiresPolicyGroups = true)
-        policyGroup(groupId)
-        val impact = PolicyRouting.routingPolicyImpact(this, listOf(obj("kind" to "deleteGroup", "groupId" to groupId)), domain = domain)
-        if (impact.optBoolean("requiresResolution")) throw AppFailure(PolicyRouting.ERR_GROUP_IN_USE)
-        removePolicyGroup(groupId)
-        data.put("policyBindings", JSONArray(PolicyRouting.collectTrackedBindings(this, pruneAbsentGroupIds = setOf(groupId))))
+        reconcilePolicy(obj("kind" to "deleteGroup", "groupId" to groupId), domain = domain)
     }
 
     /** Persists a manual group selection while disconnected, enforcing the active release checkpoint before writing. */
@@ -1567,14 +1513,11 @@ class Catalog(
         groupId: String,
         memberId: String,
         releaseCheckpoint: PolicyRouting.PolicyReleaseCheckpoint? = null,
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
     ) {
         val cp = releaseCheckpoint ?: effectiveReleaseCheckpoint
         PolicyRouting.enforceCheckpointForGroupSelection(cp)
-        val group = policyGroup(groupId)
-        if (group.string("strategy") != "select") throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
-        if (group.objects("members").none { it.string("id") == memberId }) throw AppFailure("not_found")
-        ensureV2()
-        group.put("selectedMemberId", memberId).remove("blockedReason")
+        reconcilePolicy(obj("kind" to "selectMember", "groupId" to groupId, "memberId" to memberId), domain = domain)
     }
 
     /** Updates a route's local policy (v1), syncing `RouteOrder`/managed destinations, rebuilding `routeModel`, enforcing Android budget, and lazily upgrading to v2. */
@@ -1590,26 +1533,13 @@ class Catalog(
             requiresFixedTargets = true,
             requiresPolicyGroups = PolicyRouting.policyDocumentUsesGroups(policy),
         )
-        route(routeId)
-        val staged = copy()
-        val stagedRoute = staged.route(routeId)
-        val profile = stagedRoute.getJSONObject("profile").copy()
-        val clean = policy.copy()
-        PolicyRouting.syncProfileWithPolicy(profile, clean)
-        PolicyRouting.validateRoutingPolicy(staged, profile, clean, PolicyRouting.ValidationMode.USER_EDIT, previousPolicy = stagedRoute.optJSONObject("policy"))
-        staged.ensureV2()
-        stagedRoute.put("profile", profile).put("policy", clean).put("edited", true)
-        staged.rebuildRouteModel(stagedRoute, domain)
-        staged.pruneUnreferencedEmptyGroups()
-        PolicyRouting.enforcePolicyBudget(staged, setOf(routeId), domain = domain)
-        ensureV2()
-        val route = route(routeId)
-        route.put("profile", stagedRoute.getJSONObject("profile").copy())
-            .put("policy", stagedRoute.getJSONObject("policy").copy())
-            .put("routeModel", stagedRoute.getJSONObject("routeModel").copy())
-            .put("edited", true)
-        pruneUnreferencedEmptyGroups()
-        data.put("policyBindings", JSONArray(PolicyRouting.collectTrackedBindings(this)))
+        whole {
+            val route = route(routeId)
+            val reply = reconcilePolicy(savePolicyEdit(routeId, route.getJSONObject("profile"), policy), domain = domain)
+            route.put("profile", reply.getJSONObject("profile")).put("edited", true)
+            rebuildRouteModel(route, domain)
+            PolicyRouting.enforcePolicyBudget(this, setOf(routeId), domain = domain)
+        }
     }
 
     /** Applies a revision-bound user decision for a pending identity change (`acceptCandidate`, `replaceWith`, `block`). */
@@ -1619,141 +1549,32 @@ class Catalog(
     ): JSONObject {
         val expected = confirmation.optLong("expectedRevision", -1L)
         if (expected != revision) throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
-        return reconcilePolicy(PolicyRouting.collectTrackedBindings(this), confirmations = listOf(confirmation), domain = domain)
+        return reconcilePolicy(confirmations = listOf(confirmation), domain = domain)
     }
 
-    /**
-     * Evaluates cross-source policy impact for removing/hiding [removedServers] (or [removedSourceId]) and applies
-     * explicit [resolution] (`block`, `replace`, `repair`) atomically across all routes and groups.
-     * Throws `policy_reference_missing` when resolution is required and none was supplied.
-     */
+    /** Takes [removedServers], about to be deleted or hidden, out of the policies. Rules and groups that lose their server
+     *  follow [resolution]: `block`, `replace` with [replacement], or `repair`, which keeps them until the server returns.
+     *  Without one that is needed the deletion is refused (`policy_reference_missing`). */
     fun applyPolicyRemoval(
-        mutations: List<JSONObject>,
         removedServers: Set<Pair<String, String>>,
         resolution: String? = null,
         replacement: JSONObject? = null,
-        uid: (String) -> Int? = { null },
         domain: (String, JSONObject) -> JSONObject = Native::domain,
-    ): Boolean {
-        if (!hasPolicyState || removedServers.isEmpty()) return false
-        val impact = PolicyRouting.routingPolicyImpact(this, mutations, uid = uid, domain = domain)
-        val requires = impact.optBoolean("requiresResolution")
-        val touchedGroups = impact.objects("affectedGroups").isNotEmpty()
-        val touchedProfiles = impact.objects("affectedProfiles").isNotEmpty()
-        if (!requires && !touchedGroups && !touchedProfiles) return false
-        if (requires && resolution.isNullOrEmpty()) throw AppFailure(PolicyRouting.ERR_REFERENCE_MISSING)
-        val mode = resolution ?: "prune"
-        if (mode !in setOf("prune", "block", "replace", "repair")) throw AppFailure("invalid_input")
-        val replacementRef = if (mode == "replace") {
-            val srv = replacement ?: throw AppFailure("invalid_input")
-            val ref = srv.string("subscriptionId") to srv.string("nodeId")
-            if (ref.first.isEmpty() || ref.second.isEmpty() || ref in removedServers) throw AppFailure(PolicyRouting.ERR_REFERENCE_MISSING)
-            PolicyRouting.serverTargetCheck(this, PolicyRouting.ValidationMode.USER_EDIT)(ref)
-            ref
-        } else null
-        fun matchesRemoved(srv: JSONObject?): Boolean =
-            srv != null && (srv.string("subscriptionId") to srv.string("nodeId")) in removedServers
-
-        // 1. Update policyGroups first.
-        val blockedGroups = HashSet<String>()
-        val touchedGroupIds = HashSet<String>()
-        val removedMemberKeys = HashSet<String>()
-        val updatedGroups = mutableListOf<JSONObject>()
-        policyGroups.forEach { rawGroup ->
-            val group = rawGroup.copy()
-            val gid = group.getString("id")
-            val oldSelected = group.string("selectedMemberId")
-            val oldMemberIds = group.objects("members").mapTo(HashSet()) { it.getString("id") }
-            val newMembers = mutableListOf<JSONObject>()
-            val seenServers = HashSet<Pair<String, String>>()
-            var memberChanged = false
-            var replacementMemberId: String? = null
-            group.objects("members").forEach { member ->
-                val mid = member.getString("id")
-                val srv = member.getJSONObject("server")
-                val ref = srv.getString("subscriptionId") to srv.getString("nodeId")
-                if (ref !in removedServers) {
-                    if (seenServers.add(ref)) {
-                        newMembers.add(member.copy())
-                        if (ref == replacementRef) replacementMemberId = mid
-                    } else {
-                        memberChanged = true
-                    }
-                } else {
-                    memberChanged = true
-                    if (replacementRef != null && seenServers.add(replacementRef)) {
-                        newMembers.add(obj("id" to mid, "server" to obj("subscriptionId" to replacementRef.first, "nodeId" to replacementRef.second)))
-                        replacementMemberId = mid
-                    }
-                }
-            }
-            val finalMemberIds = newMembers.mapTo(HashSet()) { it.getString("id") }
-            val selectedLost = oldSelected.isNotEmpty() && oldSelected !in finalMemberIds
-            (oldMemberIds - finalMemberIds).forEach { removedMemberKeys.add("g:$gid:$it") }
-            if (memberChanged) touchedGroupIds.add(gid)
-            group.put("members", JSONArray(newMembers))
-            if (selectedLost) {
-                if (mode == "replace" && replacementMemberId != null) {
-                    group.put("selectedMemberId", replacementMemberId).remove("blockedReason")
-                } else {
-                    group.remove("selectedMemberId")
-                    group.put("blockedReason", "missing")
-                    blockedGroups.add(gid)
-                }
-            } else if (newMembers.isEmpty()) {
-                group.remove("selectedMemberId")
-                group.put("blockedReason", "missing")
-                blockedGroups.add(gid)
-            }
-            updatedGroups.add(group)
+    ) {
+        if (!hasPolicyState) return
+        val decision = when (resolution) {
+            null -> null
+            "block", "repair" -> obj("action" to resolution)
+            "replace" -> obj("action" to "replaceWith", "target" to obj("kind" to "server", "server" to (replacement ?: throw AppFailure("invalid_input"))))
+            else -> throw AppFailure("invalid_input")
         }
-
-        // 2. Update all routes (enabled and disabled) referencing removed servers or blocked groups.
-        val referencedGroups = HashSet<String>()
-        val touchedRouteIds = LinkedHashSet<String>()
-        routes.forEach { route ->
-            val policy = route.optJSONObject("policy") ?: return@forEach
-            val nextPolicy = policy.copy()
-            var changed = false
-            nextPolicy.objects("rules").forEach { rule ->
-                val target = rule.optJSONObject("target") ?: return@forEach
-                when (target.string("kind")) {
-                    "server" -> if (matchesRemoved(target.optJSONObject("server"))) {
-                        val nextTarget = when (mode) {
-                            "block" -> obj("kind" to "block")
-                            "replace" -> obj("kind" to "server", "server" to obj("subscriptionId" to replacementRef!!.first, "nodeId" to replacementRef.second))
-                            else -> obj("kind" to "unavailable", "reason" to "missing")
-                        }
-                        rule.put("target", nextTarget)
-                        changed = true
-                    }
-                    "group" -> {
-                        val gid = target.string("groupId")
-                        if (mode == "block" && gid in blockedGroups) { rule.put("target", obj("kind" to "block")); changed = true }
-                        else {
-                            referencedGroups.add(gid)
-                            if (gid in touchedGroupIds) changed = true
-                        }
-                    }
-                }
-            }
-            PolicyRouting.syncProfileWithPolicy(route.getJSONObject("profile"), nextPolicy)
-            route.put("policy", nextPolicy)
-            if (changed) {
-                touchedRouteIds.add(route.getString("id"))
-                rebuildRouteModel(route, domain)
-            }
-        }
-        // Drop empty groups that are no longer referenced by any route.
-        val finalGroups = updatedGroups.filter { it.getJSONArray("members").length() > 0 || it.getString("id") in referencedGroups }
-        data.put("policyGroups", JSONArray(finalGroups))
-        if (mode == "replace" && touchedRouteIds.isNotEmpty()) {
-            PolicyRouting.enforcePolicyBudget(this, touchedRouteIds, domain = domain)
-        }
-        val pruneMembers = if (mode == "repair") emptySet() else removedMemberKeys
-        data.put("policyBindings", JSONArray(PolicyRouting.collectTrackedBindings(this, pruneMemberKeys = pruneMembers)))
-        pruneUnreferencedEmptyGroups()
-        return true
+        val servers = removedServers.map { (source, node) -> obj("subscriptionId" to source, "nodeId" to node) }
+        val touchedGroups = policyGroups.filter { group ->
+            group.objects("members").any { member -> member.getJSONObject("server").let { it.string("subscriptionId") to it.string("nodeId") } in removedServers }
+        }.mapTo(HashSet()) { it.getString("id") }
+        val touched = routesNaming(touchedGroups, removedServers)
+        reconcilePolicy(obj("kind" to "removeServers", "servers" to JSONArray(servers), "resolution" to decision), domain = domain)
+        if (resolution == "replace") PolicyRouting.enforcePolicyBudget(this, touched, domain = domain)
     }
 
     /** Safe portable export of route [id] via Rust `exportRoutingProfile` (never leaks local IDs, labels, secrets, or unknown fields). */
@@ -1792,13 +1613,19 @@ class Catalog(
         if (retainedRevs.length() > 0) copiedRoute.put("listRevisions", retainedRevs) else copiedRoute.remove("listRevisions")
         original.optJSONObject("policy")?.let { srcPolicy ->
             val copiedPolicy = srcPolicy.copy()
-            copiedPolicy.objects("rules").forEach { rule ->
-                if (rule.string("kind") == "custom") rule.put("id", newId())
+            val ruleIds = HashMap<String, String>()
+            copiedPolicy.objects("rules").filter { it.string("kind") == "custom" }.forEach { rule ->
+                rule.put("id", ruleIds.getOrPut(rule.getString("id"), ::newId))
             }
-            PolicyRouting.syncProfileWithPolicy(copiedRoute.getJSONObject("profile"), copiedPolicy)
             copiedRoute.put("policy", copiedPolicy)
-            ensureV2()
-            data.put("policyBindings", JSONArray(PolicyRouting.collectTrackedBindings(this)))
+            val copiedBindings = policyBindings.filter { it.getJSONObject("locator").string("profileId") == id }.map { binding ->
+                binding.copy().apply {
+                    val locator = getJSONObject("locator").put("profileId", copyId)
+                    ruleIds[locator.string("ruleId")]?.let { locator.put("ruleId", it) }
+                }
+            }
+            data.put("policyBindings", JSONArray(policyBindings + copiedBindings))
+            reconcilePolicy(domain = domain)
         }
         rebuildRouteModel(copiedRoute, domain)
         return copyId
@@ -1815,8 +1642,7 @@ class Catalog(
         target.remove("policy")
         importRouting(original, update = id, domain = domain)
         route(id).put("edited", false)
-        pruneUnreferencedEmptyGroups()
-        if (isV2) data.put("policyBindings", JSONArray(PolicyRouting.collectTrackedBindings(this)))
+        reconcilePolicy(domain = domain)
         return obj("removedPolicyBindings" to removedBindings)
     }
 
@@ -2002,7 +1828,6 @@ class Catalog(
             val profile = domain("decodeRouting", obj("content" to raw.getJSONObject("profile").toString(), "keepSystemDns" to true))
                 .getJSONObject("import").getJSONObject("profile")
             val policy = raw.optJSONObject("policy")?.copy()
-            if (policy != null) PolicyRouting.syncProfileWithPolicy(profile, policy)
             val title = display(profile.string("Name")) ?: "Routing profile"
             val psub = raw.string("providerSubscriptionId")
             val originalProfile = if (raw.has("providerProfile") && !raw.isNull("providerProfile")) {
@@ -2031,8 +1856,7 @@ class Catalog(
         remappedCatalog.mapObject("assignments").let { map -> map.keys().forEach { k -> assignments.put(k, map.getString(k)) } }
         val sel = remappedCatalog.string("selectedNodeId")
         data.put("selectedNodeId", sel.ifEmpty { JSONObject.NULL }).put("connectionIntent", false).remove("automation")
-        pruneUnreferencedEmptyGroups()
-        data.put("policyBindings", JSONArray(PolicyRouting.collectTrackedBindings(this)))
+        reconcilePolicy(domain = domain)
 
         // Enforce Android activation budgets before publication (throws policy_budget_exceeded unless preview=true).
         val oversized = PolicyRouting.oversizedPolicies(this, domain = domain)

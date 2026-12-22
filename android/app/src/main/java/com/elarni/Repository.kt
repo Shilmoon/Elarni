@@ -2296,33 +2296,20 @@ class Repository(private val app: ElarniApplication) {
                     // As on the desktop: all or none, and the selected server stays.
                     args.strings("ids").also { if (it.isEmpty() || it.size != it.distinct().size || candidate.selected in it) throw AppFailure("invalid_input") }
                 }
-                val removedServers = LinkedHashSet<Pair<String, String>>()
-                val mutations = ids.map { nodeID ->
-                    val source = candidate.sourceFor(nodeID)
-                    val sid = source.getString("id")
-                    removedServers.add(sid to nodeID)
-                    obj("kind" to if (source.has("url")) "hideServer" else "deleteServer", "server" to obj("subscriptionId" to sid, "nodeId" to nodeID))
-                }
-                if (candidate.hasPolicyState) {
-                    candidate.applyPolicyRemoval(mutations, removedServers, args.string("policyResolution").takeIf(String::isNotEmpty),
-                        args.optJSONObject("replacementServer"), uid = ::appUid)
-                }
+                candidate.applyPolicyRemoval(ids.mapTo(LinkedHashSet()) { candidate.sourceFor(it).getString("id") to it },
+                    args.string("policyResolution").takeIf(String::isNotEmpty), args.optJSONObject("replacementServer"))
                 candidate.deleteNodes(ids)
                 targetsMoved = true
             }
             "showNode" -> {
-                val preBindings = if (candidate.hasPolicyState) PolicyRouting.collectTrackedBindings(candidate) else emptyList()
                 candidate.showNode(id)
-                if (candidate.hasPolicyState) candidate.reconcilePolicy(preBindings)
+                candidate.reconcilePolicy()
             }
             "deleteSource" -> {
                 val source = candidate.source(id)
                 val sourceRestricted = PolicyRouting.sourceSharingStatus(source) != "eligible"
                 val removedServers = (source.objects("nodes") + source.objects("hiddenNodes")).mapTo(LinkedHashSet()) { id to it.string("id") }
-                if (candidate.hasPolicyState) {
-                    candidate.applyPolicyRemoval(listOf(obj("kind" to "removeSubscription", "subscriptionId" to id)), removedServers,
-                        args.string("policyResolution").takeIf(String::isNotEmpty), args.optJSONObject("replacementServer"), uid = ::appUid)
-                }
+                candidate.applyPolicyRemoval(removedServers, args.string("policyResolution").takeIf(String::isNotEmpty), args.optJSONObject("replacementServer"))
                 candidate.reconcileSelection(removedSourceId = id, applyPerAppTargets = true)
                 targetsMoved = true
                 candidate.data.put("subscriptions", JSONArray(candidate.sources.filter { it.string("id") != id }))
@@ -2331,8 +2318,7 @@ class Repository(private val app: ElarniApplication) {
                 cleanDeletedSourceProvenance(keptRoutes, id, sourceRestricted)
                 candidate.data.put("profiles", JSONArray(keptRoutes))
                 candidate.assignments.keys().asSequence().toList().filter { candidate.assignments.string(it) in removed }.forEach(candidate.assignments::remove)
-                candidate.pruneUnreferencedEmptyGroups()
-                if (candidate.hasPolicyState) candidate.data.put("policyBindings", JSONArray(PolicyRouting.collectTrackedBindings(candidate)))
+                candidate.reconcilePolicy()
             }
             "sourceOptions" -> {
                 val options = args.getJSONObject("options")
@@ -2400,8 +2386,7 @@ class Repository(private val app: ElarniApplication) {
             "deleteRouting" -> {
                 candidate.route(id); candidate.data.put("profiles", JSONArray(candidate.routes.filter { it.string("id") != id }))
                 candidate.assignments.keys().asSequence().toList().filter { candidate.assignments.string(it) == id }.forEach(candidate.assignments::remove)
-                candidate.pruneUnreferencedEmptyGroups()
-                if (candidate.isV2) candidate.data.put("policyBindings", JSONArray(PolicyRouting.collectTrackedBindings(candidate)))
+                candidate.reconcilePolicy()
             }
             "refreshManaged" -> candidate.refreshManaged(id, args.string("sourceId"))
             "refreshGeofiles" -> assets.prepare(candidate, id, refresh = true, only = args.string("kind"))
