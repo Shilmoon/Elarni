@@ -29,6 +29,7 @@ jobs:
     name: changed files
     runs-on: ubuntu-24.04
     permissions:
+      actions: read
       contents: read
       pull-requests: read
     outputs:
@@ -37,6 +38,7 @@ jobs:
       server_cores: ${{ steps.files.outputs.server_cores }}
       ios_ui: ${{ steps.files.outputs.ios_ui }}
       linux_runner: ${{ steps.files.outputs.linux_runner }}
+      linux_release_runner: ${{ steps.files.outputs.linux_release_runner }}
       pc_emulators: ${{ steps.files.outputs.pc_emulators }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -108,12 +110,13 @@ jobs:
 
   linux-release:
     # The Linux release candidate, the Android release build and, on main and manual runs, the Android emulators:
-    # these need the server's Docker container and KVM, so only its runner (elarni-linux-docker) takes them. With the
-    # runner in WSL online they run beside the Linux checks.
+    # these need the server's Docker container and KVM, so its runner (elarni-linux-docker) takes them; a pull request,
+    # which runs no emulators, leaves a long queue there for a GitHub-hosted runner. With the runner in WSL online they
+    # run beside the Linux checks.
     name: linux release
     needs: changes
     if: needs.changes.outputs.linux == 'true'
-    runs-on: ${{ ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) || inputs.hosted || vars.ELARNI_HOSTED == 'true') && 'ubuntu-24.04' || fromJSON('["self-hosted", "elarni-linux-docker"]') }}
+    runs-on: ${{ ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) || inputs.hosted || vars.ELARNI_HOSTED == 'true') && 'ubuntu-24.04' || fromJSON(needs.changes.outputs.linux_release_runner) }}
     timeout-minutes: 90
     steps:
       - name: Free disk space for the container's toolchains
