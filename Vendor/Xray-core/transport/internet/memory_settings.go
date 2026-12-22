@@ -89,6 +89,7 @@ func ToMemoryStreamConfig(s *StreamConfig) (*MemoryStreamConfig, error) {
 			case *net.PacketConnWrapper:
 				newConn = c.PacketConn
 				udpAddr = conn.RemoteAddr()
+				EnlargeUDPBuffers(newConn)
 			case *cnc.Connection:
 				newConn = &FakePacketConn{Conn: c}
 				udpAddr = &net.UDPAddr{IP: []byte{0, 0, 0, 0}, Port: 0}
