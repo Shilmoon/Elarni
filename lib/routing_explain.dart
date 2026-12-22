@@ -1999,118 +1999,6 @@ final class ExplainServerMeta extends _Value {
   ];
 }
 
-final class RuntimeMemberSnapshot extends _Value {
-  const RuntimeMemberSnapshot({
-    this.memberId,
-    this.slot,
-    required this.state,
-    this.reason,
-    this.latencyMs,
-    this.sampleAgeMs,
-  });
-
-  final String? memberId;
-  final int? slot;
-  final ExplainMemberState state;
-  final String? reason;
-  final int? latencyMs;
-  final int? sampleAgeMs;
-
-  Map<String, Object?> toMap() => {
-    if (memberId != null) 'memberId': memberId,
-    if (slot != null) 'slot': slot,
-    'state': state.name,
-    if (reason != null) 'reason': reason,
-    if (latencyMs != null) 'latencyMs': latencyMs,
-    if (sampleAgeMs != null) 'sampleAgeMs': sampleAgeMs,
-  };
-
-  @override
-  List<Object?> get _props => [memberId, slot, state, reason, latencyMs, sampleAgeMs];
-}
-
-final class RuntimeGroupSnapshot extends _Value {
-  const RuntimeGroupSnapshot({
-    this.groupId,
-    this.slot,
-    required this.generation,
-    required this.state,
-    this.activeMemberId,
-    this.activeSlot,
-    this.reason,
-    this.members = const [],
-  });
-
-  final String? groupId;
-  final int? slot;
-  final int generation;
-  final ExplainGroupState state;
-  final String? activeMemberId;
-  final int? activeSlot;
-  final String? reason;
-  final List<RuntimeMemberSnapshot> members;
-
-  Map<String, Object?> toMap() => {
-    if (groupId != null) 'groupId': groupId,
-    if (slot != null) 'slot': slot,
-    'generation': generation,
-    'state': state.name,
-    if (activeMemberId != null) 'activeMemberId': activeMemberId,
-    if (activeSlot != null) 'activeSlot': activeSlot,
-    if (reason != null) 'reason': reason,
-    if (members.isNotEmpty) 'members': [for (final m in members) m.toMap()],
-  };
-
-  @override
-  List<Object?> get _props => [
-    groupId,
-    slot,
-    generation,
-    state,
-    activeMemberId,
-    activeSlot,
-    reason,
-    members,
-  ];
-}
-
-final class RuntimeExplainSnapshot extends _Value {
-  const RuntimeExplainSnapshot({
-    this.version = 1,
-    this.revision,
-    this.policySequence,
-    this.routeGeneration,
-    this.usingPreviousConfig = false,
-    this.groups = const [],
-  });
-
-  final int version;
-  final int? revision;
-  final int? policySequence;
-  final int? routeGeneration;
-  final bool usingPreviousConfig;
-  final List<RuntimeGroupSnapshot> groups;
-
-  Map<String, Object?> toMap() => {
-    'version': version,
-    if (revision != null) 'revision': revision,
-    if (policySequence != null) 'policySequence': policySequence,
-    if (routeGeneration != null) 'routeGeneration': routeGeneration,
-    'usingPreviousConfig': usingPreviousConfig,
-    if (groups.isNotEmpty) 'groups': [for (final g in groups) g.toMap()],
-  };
-
-  @override
-  List<Object?> get _props => [
-    version,
-    revision,
-    policySequence,
-    routeGeneration,
-    usingPreviousConfig,
-    groups,
-  ];
-}
-
 /// Managed domain list state passed to policy-aware explain operations
 /// (`native/elarni-domain/src/routing_explain.rs` `ManagedListInput`).
 final class ManagedListInput extends _Value {
@@ -2151,7 +2039,7 @@ Map<String, Object?> policyRoutingOverviewPayload({
   DefaultProxyMeta? defaultProxy,
   bool serverCarriesUdp = true,
   bool systemDnsUnavailable = false,
-  RuntimeExplainSnapshot? runtimeSnapshot,
+  Map<String, Object?>? runtimeSnapshot,
   String? draftRevision,
   String? assetRevision,
 }) => {
@@ -2172,7 +2060,7 @@ Map<String, Object?> policyRoutingOverviewPayload({
   if (defaultProxy != null) 'defaultProxy': defaultProxy.toMap(),
   'serverCarriesUdp': serverCarriesUdp,
   'systemDnsUnavailable': systemDnsUnavailable,
-  if (runtimeSnapshot != null) 'runtimeSnapshot': runtimeSnapshot.toMap(),
+  if (runtimeSnapshot != null) 'runtimeSnapshot': runtimeSnapshot,
   if (draftRevision != null) 'draftRevision': draftRevision,
   if (assetRevision != null) 'assetRevision': assetRevision,
 };
@@ -2190,7 +2078,7 @@ Map<String, Object?> policyRoutingCheckPayload({
   DefaultProxyMeta? defaultProxy,
   bool serverCarriesUdp = true,
   bool systemDnsUnavailable = false,
-  RuntimeExplainSnapshot? runtimeSnapshot,
+  Map<String, Object?>? runtimeSnapshot,
   String? draftRevision,
   String? assetRevision,
 }) => {
@@ -2774,7 +2662,6 @@ final class RuntimeOverviewMeta extends _Value {
   const RuntimeOverviewMeta({
     this.revision,
     this.policySequence,
-    this.routeGeneration,
     required this.usingPreviousConfig,
   });
 
@@ -2783,18 +2670,16 @@ final class RuntimeOverviewMeta extends _Value {
     return RuntimeOverviewMeta(
       revision: map.intOrNull('revision'),
       policySequence: map.intOrNull('policySequence'),
-      routeGeneration: map.intOrNull('routeGeneration'),
       usingPreviousConfig: map.flag('usingPreviousConfig'),
     );
   }
 
   final int? revision;
   final int? policySequence;
-  final int? routeGeneration;
   final bool usingPreviousConfig;
 
   @override
-  List<Object?> get _props => [revision, policySequence, routeGeneration, usingPreviousConfig];
+  List<Object?> get _props => [revision, policySequence, usingPreviousConfig];
 }
 
 final class PolicyResolverView extends _Value {

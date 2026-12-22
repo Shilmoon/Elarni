@@ -2087,7 +2087,8 @@ final class LivePolicyGroupsSnapshot {
     this.policySequence,
     this.groups = const [],
     this.errorCode,
-  });
+    Map<String, Object?> status = const {},
+  }) : _status = status;
 
   const LivePolicyGroupsSnapshot.inactive()
     : this._(snapshotState: LivePolicySnapshotState.inactive);
@@ -2123,6 +2124,7 @@ final class LivePolicyGroupsSnapshot {
         groups: [
           for (final group in groups) LivePolicyGroupStatus._read(group as Map),
         ],
+        status: raw.cast(),
       );
     }
     return const LivePolicyGroupsSnapshot.unknown('policy_invalid');
@@ -2134,6 +2136,7 @@ final class LivePolicyGroupsSnapshot {
   final int? policySequence;
   final List<LivePolicyGroupStatus> groups;
   final String? errorCode;
+  final Map<String, Object?> _status;
 
   bool get isFresh => snapshotState == LivePolicySnapshotState.active;
   bool get isInactive => snapshotState == LivePolicySnapshotState.inactive;
@@ -2158,54 +2161,10 @@ final class LivePolicyGroupsSnapshot {
     return null;
   }
 
-  RuntimeExplainSnapshot? toRuntimeExplainSnapshot({
-    bool usingPreviousConfig = false,
-  }) {
-    if (!isFresh) return null;
-    ExplainGroupState mapGroupState(String s) => switch (s) {
-      'inactive' => ExplainGroupState.inactive,
-      'checking' => ExplainGroupState.checking,
-      'ready' => ExplainGroupState.ready,
-      'degraded' => ExplainGroupState.degraded,
-      'blocked' => ExplainGroupState.blocked,
-      _ => ExplainGroupState.inactive,
-    };
-    ExplainMemberState mapMemberState(String s) => switch (s) {
-      'available' => ExplainMemberState.available,
-      'active' => ExplainMemberState.active,
-      'unavailable' => ExplainMemberState.unavailable,
-      _ => ExplainMemberState.unavailable,
-    };
-    return RuntimeExplainSnapshot(
-      version: 1,
-      revision: revision,
-      policySequence: policySequence,
-      usingPreviousConfig: usingPreviousConfig,
-      groups: [
-        for (final g in groups)
-          RuntimeGroupSnapshot(
-            groupId: g.id,
-            slot: g.slot,
-            generation: g.generation,
-            state: mapGroupState(g.state),
-            activeMemberId: g.activeMemberId,
-            activeSlot: g.activeSlot,
-            reason: g.reason,
-            members: [
-              for (final m in g.members)
-                RuntimeMemberSnapshot(
-                  memberId: m.id,
-                  slot: m.slot,
-                  state: mapMemberState(m.state),
-                  reason: m.reason,
-                  latencyMs: m.latencyMs,
-                  sampleAgeMs: m.sampleAgeMs,
-                ),
-            ],
-          ),
-      ],
-    );
-  }
+  /// What an explanation of the routing takes as `runtimeSnapshot`: the status as it came, while it is fresh.
+  Map<String, Object?>? explained({required bool usingPreviousConfig}) => isFresh
+      ? {..._status, 'usingPreviousConfig': usingPreviousConfig}
+      : null;
 }
 
 /// Immutable dispatch-time labels for one policy group in a specific revision.

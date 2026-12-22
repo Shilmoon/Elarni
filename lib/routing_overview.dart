@@ -394,14 +394,12 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     null => GeoFilePaths.none,
   };
 
-  RuntimeExplainSnapshot? get _runtimeExplainSnapshot {
-    if (!widget.connected || _viewing) return null;
-    final live = widget.livePolicyGroups;
-    if (live == null || !live.isFresh) return null;
-    return live.toRuntimeExplainSnapshot(
-      usingPreviousConfig: widget.runningSnapshotDiverged,
-    );
-  }
+  Map<String, Object?>? get _runtimeExplainSnapshot =>
+      widget.connected && !_viewing
+      ? widget.livePolicyGroups?.explained(
+          usingPreviousConfig: widget.runningSnapshotDiverged,
+        )
+      : null;
 
   Map<String, Object?> _policyExplainBasePayload(RoutingProfile active) =>
       policyRoutingOverviewPayload(
@@ -448,7 +446,6 @@ class _RoutingOverviewState extends State<RoutingOverview> {
         files,
         serverCarriesUdp,
         _systemDnsNotice != null,
-        _runtimeExplainSnapshot,
         widget.policyGroups.length,
         widget.policyServers.length,
         payload.toString(),

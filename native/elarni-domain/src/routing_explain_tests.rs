@@ -1755,6 +1755,34 @@ impl Handle {
     }
 }
 
+/// What `policyLiveStatus` replies for [live], the core's rows of groups of [catalog] with their ids in `id`, on revision 9.
+fn running(catalog: &Value, mut live: Value) -> Value {
+    let mut groups = Vec::new();
+    for (slot, row) in live.as_array_mut().unwrap().iter_mut().enumerate() {
+        let id = row.as_object_mut().unwrap().remove("id").unwrap();
+        let saved = catalog["groups"].as_array().unwrap();
+        let group = saved.iter().find(|group| group["id"] == id).unwrap();
+        row["slot"] = json!(slot);
+        row["strategy"] = group["strategy"].clone();
+        for (slot, member) in row["members"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            member["slot"] = json!(slot);
+        }
+        groups.push(group.clone());
+    }
+    let status = json!({"session": "s", "revision": 9, "policySequence": 3, "groups": live});
+    let (code, reply) = ffi(
+        "policyLiveStatus",
+        json!({"policyVersion": 1, "status": status, "groups": groups}),
+    );
+    assert_eq!(code, ELARNI_STATUS_OK, "{reply}");
+    reply
+}
+
 /// Full geofiles on disk: geosite with youtube and google, geoip with ru and not-local.
 fn geofiles(directory: &TempDir) -> Value {
     json!({
@@ -2727,35 +2755,22 @@ fn explain_policy_fixture_cases() -> Vec<(&'static str, &'static str, Value)> {
         "list-media": {"state": "ready", "domains": ["domain:stream.example"], "revision": "ml-rev-3"},
         "list-missing": {"state": "missing"},
     });
-    let snapshot = json!({
-        "version": 1,
-        "revision": 42,
-        "policySequence": 7,
-        "routeGeneration": 11,
-        "usingPreviousConfig": false,
-        "groups": [
+    let snapshot = running(
+        &catalog,
+        json!([
             {
-                "groupId": "g-media",
-                "generation": 4,
-                "state": "ready",
-                "activeMemberId": "m-media-2",
+                "id": "g-media", "generation": 4, "state": "ready", "active": 1,
                 "members": [
-                    {"memberId": "m-media-1", "state": "available", "latencyMs": 95},
-                    {"memberId": "m-media-2", "state": "active", "latencyMs": 32},
+                    {"state": "available", "latencyMs": 95},
+                    {"state": "active", "latencyMs": 32},
                 ],
             },
             {
-                "groupId": "g-work",
-                "generation": 2,
-                "state": "ready",
-                "activeMemberId": "m-work-1",
-                "members": [
-                    {"memberId": "m-work-1", "state": "active"},
-                    {"memberId": "m-work-2", "state": "available"},
-                ],
+                "id": "g-work", "generation": 2, "state": "ready", "active": 0,
+                "members": [{"state": "active"}, {"state": "available"}],
             },
-        ],
-    });
+        ]),
+    );
     let default_proxy = json!({"kind": "providerProfile", "label": "Provider NL"});
     let vpn_routes = json!({"included": ["0.0.0.0/0", "::/0"], "excluded": ["192.168.0.0/16"]});
 
@@ -3008,7 +3023,6 @@ fn ffi_policy_explain_version_negotiation_and_secret_rejection() {
         json!({"policyVersion": 2, "profile": base, "target": "mail.ru"}),
         json!({"policyVersion": 1, "profile": base, "policy": {"version": 2, "rules": []}, "target": "mail.ru"}),
         json!({"policyVersion": 1, "routesV2": {"version": 9, "rules": []}, "target": "mail.ru"}),
-        json!({"policyVersion": 1, "profile": base, "runtimeSnapshot": {"version": 2}, "target": "mail.ru"}),
     ] {
         let (status, resp) = handle.call("routingCheck", bad);
         assert_eq!(status, ELARNI_STATUS_UNSUPPORTED_VERSION, "{resp}");
@@ -3041,25 +3055,6 @@ fn ffi_policy_explain_version_negotiation_and_secret_rejection() {
         r#"{"schemaVersion":1,"operation":"routingCheck","payload":[1,null,null,null,null,{},{},"mail.ru",null,null,true,false,null,null,null,null]}"#.as_bytes(),
     );
     assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT);
-
-    // Contradictory runtime snapshot (blocked with activeMemberId, or unknown member) is rejected.
-    let cat = json!({
-        "servers": [{"server": {"subscriptionId": "s1", "nodeId": "n1"}, "label": "A"}],
-        "groups": [{
-            "id": "g1", "name": "G1", "strategy": "select", "selectedMemberId": "m1",
-            "members": [{"id": "m1", "server": {"subscriptionId": "s1", "nodeId": "n1"}}],
-        }],
-    });
-    for bad_snap in [
-        json!({"version": 1, "groups": [{"groupId": "g1", "generation": 1, "state": "blocked", "activeMemberId": "m1"}]}),
-        json!({"version": 1, "groups": [{"groupId": "g1", "generation": 1, "state": "ready", "activeMemberId": "m-missing"}]}),
-    ] {
-        let (status, resp) = handle.call(
-            "routingCheck",
-            json!({"policyVersion": 1, "profile": base, "catalog": cat, "runtimeSnapshot": bad_snap, "target": "mail.ru"}),
-        );
-        assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{resp}");
-    }
 
     // validationMode: userEdit rejects repair-only unavailable target; trustedRepair explains it.
     let repair_policy = json!({
@@ -3183,41 +3178,31 @@ fn policy_explain_targets_groups_shared_member_and_runtime_snapshot() {
         1
     );
 
-    // Live snapshot: g-media and g-work BOTH share active server (s2, n2); g-fallback is blocked
-    // (no available servers); fixed server s1/n1 is marked unresolved -> blocked!
-    let snapshot = json!({
-        "version": 1,
-        "revision": 9,
-        "policySequence": 3,
-        "routeGeneration": 5,
-        "usingPreviousConfig": true,
-        "groups": [
+    // g-media and g-work both run on (s2, n2); g-fallback has no server left.
+    let mut snapshot = running(
+        &catalog,
+        json!([
             {
-                "groupId": "g-media", "generation": 2, "state": "ready", "activeMemberId": "m-b",
+                "id": "g-media", "generation": 2, "state": "ready", "active": 1,
                 "members": [
-                    {"memberId": "m-a", "state": "available", "latencyMs": 120},
-                    {"memberId": "m-b", "state": "active", "latencyMs": 28},
+                    {"state": "available", "latencyMs": 120},
+                    {"state": "active", "latencyMs": 28},
                 ],
             },
             {
-                "groupId": "g-work", "generation": 1, "state": "ready", "activeMemberId": "w-a",
-                "members": [
-                    {"memberId": "w-a", "state": "active"},
-                    {"memberId": "w-b", "state": "available"},
-                ],
+                "id": "g-work", "generation": 1, "state": "ready", "active": 0,
+                "members": [{"state": "active"}, {"state": "available"}],
             },
             {
-                "groupId": "g-fallback", "generation": 4, "state": "blocked",
+                "id": "g-fallback", "generation": 4, "state": "blocked",
                 "members": [
-                    {"memberId": "f-1", "state": "unavailable", "reason": "timeout"},
-                    {"memberId": "f-2", "state": "unavailable", "reason": "timeout"},
+                    {"state": "unavailable", "reason": "timeout"},
+                    {"state": "unavailable", "reason": "timeout"},
                 ],
             },
-        ],
-        "servers": [
-            {"server": {"subscriptionId": "s1", "nodeId": "n1"}, "available": false, "reason": "unresolved"},
-        ],
-    });
+        ]),
+    );
+    snapshot["usingPreviousConfig"] = json!(true);
 
     let (_, media_live) = handle.call(
         "routingCheck",
@@ -3270,17 +3255,6 @@ fn policy_explain_targets_groups_shared_member_and_runtime_snapshot() {
     assert_eq!(fb_blocked["decision"]["actualChoice"]["kind"], "blocked");
     assert_eq!(fb_blocked["decision"]["possibleChoices"], json!([]));
     assert_eq!(fb_blocked["dns"]["path"], "blocked");
-
-    // Unresolved fixed server blocks traffic cleanly.
-    let (_, fixed_blocked) = handle.call(
-        "routingCheck",
-        json!({
-            "policyVersion": 1, "profile": base, "policy": policy, "catalog": catalog,
-            "runtimeSnapshot": snapshot, "target": "fixed.test",
-        }),
-    );
-    assert_eq!(fixed_blocked["decision"]["blocked"], true);
-    assert_eq!(fixed_blocked["decision"]["blockedReason"], "unresolved");
 
     // Fallback distinguishes provider routing from a fixed node.
     let (_, default_provider) = handle.call(
@@ -3668,7 +3642,7 @@ fn policy_explain_asset_status_and_deterministic_cache_key() {
             "files": {"sites": sites_a, "networks": nets_a},
             "managedLists": {"m1": {"state": "ready", "domains": ["domain:a.test"], "revision": "rev-1"}},
             "draftRevision": "d-1", "assetRevision": "a-1",
-            "runtimeSnapshot": {"version": 1, "routeGeneration": 2},
+            "runtimeSnapshot": running(&json!({}), json!([])),
         }),
     ] {
         let (st, resp) = handle.call("routingOverview", mutated);
@@ -3783,146 +3757,68 @@ fn policy_explain_rejects_and_never_echoes_dns_credentials_and_malformed_resolve
     assert!(!resp.to_string().contains(secret), "echoed secret: {resp}");
 }
 
+// The catalog may have changed since the tunnel started: a group whose members are others now has no live choice.
 #[test]
-fn policy_explain_runtime_snapshot_canonical_identity_and_uniqueness() {
+fn a_running_group_that_the_catalog_changed_since_is_left_out() {
     let handle = Handle::new();
     let base = json!({"RouteOrder": "block-proxy-direct", "DomainStrategy": "AsIs"}).to_string();
-    let s1 = json!({"subscriptionId": "sub-1", "nodeId": "n-1"});
-    let s2 = json!({"subscriptionId": "sub-1", "nodeId": "n-2"});
-    let s_stale = json!({"subscriptionId": "sub-stale", "nodeId": "n-stale"});
+    let server = |node: &str| json!({"subscriptionId": "s", "nodeId": node});
+    let group = |id: &str, nodes: [&str; 2]| {
+        json!({
+            "id": id, "name": id, "strategy": "fallback",
+            "members": [
+                {"id": format!("{id}-1"), "server": server(nodes[0])},
+                {"id": format!("{id}-2"), "server": server(nodes[1])},
+            ],
+        })
+    };
     let catalog = json!({
         "servers": [
-            {"server": s1, "label": "Node 1"},
-            {"server": s2, "label": "Node 2"},
+            {"server": server("n1"), "label": "One"},
+            {"server": server("n2"), "label": "Two"},
         ],
-        "groups": [
-            {
-                "id": "g-media",
-                "name": "Media",
-                "strategy": "fallback",
-                "members": [
-                    {"id": "m-media-1", "server": s1},
-                    {"id": "m-media-2", "server": s2},
-                ],
-            }
-        ],
+        "groups": [group("a", ["n1", "n2"]), group("b", ["n1", "n2"])],
     });
-    let policy = json!({
-        "version": 1,
-        "rules": [
-            {"kind": "custom", "id": "r-media", "domains": ["domain:media.test"], "ips": [], "target": {"kind": "group", "groupId": "g-media"}},
-            {"kind": "custom", "id": "r-fixed", "domains": ["domain:fixed.test"], "ips": [], "target": {"kind": "server", "server": s1}},
-            {"kind": "builtin", "action": "block"},
-            {"kind": "builtin", "action": "proxy"},
-            {"kind": "builtin", "action": "direct"},
-        ],
-    });
-
-    // (a) Stale groupId paired with slot 0 must be rejected (never matched to g-media).
-    let (status, resp) = handle.call(
-        "routingCheck",
+    let row = |id: &str| {
         json!({
-            "policyVersion": 1, "profile": base, "policy": policy, "catalog": catalog,
-            "runtimeSnapshot": {
-                "version": 1,
-                "groups": [{"groupId": "g-stale", "slot": 0, "generation": 1, "state": "ready", "activeSlot": 0}],
-            },
-            "target": "media.test",
-        }),
-    );
-    assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{resp}");
-    assert_eq!(resp["code"], "policy_invalid");
-
-    // (b) Duplicate canonical group (by groupId + by slot) must be rejected in BOTH orders.
-    let by_id = json!({"groupId": "g-media", "generation": 1, "state": "ready", "activeMemberId": "m-media-1"});
-    let by_slot =
-        json!({"slot": 0, "generation": 2, "state": "blocked", "reason": "no_available_members"});
-    for groups in [vec![by_id.clone(), by_slot.clone()], vec![by_slot, by_id]] {
-        let (status, resp) = handle.call(
+            "id": id, "generation": 1, "state": "ready", "active": 0,
+            "members": [{"state": "active"}, {"state": "available"}],
+        })
+    };
+    let snapshot = running(&catalog, json!([row("a"), row("b")]));
+    let choice = |catalog: &Value, target: &str| {
+        let (status, reply) = handle.call(
             "routingCheck",
             json!({
-                "policyVersion": 1, "profile": base, "policy": policy, "catalog": catalog,
-                "runtimeSnapshot": {"version": 1, "groups": groups},
-                "target": "media.test",
-            }),
-        );
-        assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{resp}");
-        assert_eq!(resp["code"], "policy_invalid");
-    }
-
-    // (c) Sibling: stale server paired with slot 0, and duplicate canonical server (ref + slot) in both orders.
-    let (status, resp) = handle.call(
-        "routingCheck",
-        json!({
-            "policyVersion": 1, "profile": base, "policy": policy, "catalog": catalog,
-            "runtimeSnapshot": {
-                "version": 1,
-                "servers": [{"server": s_stale, "slot": 0, "available": false}],
-            },
-            "target": "fixed.test",
-        }),
-    );
-    assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{resp}");
-    let srv_ref = json!({"server": s1, "available": true});
-    let srv_slot = json!({"slot": 0, "available": false});
-    for servers in [
-        vec![srv_ref.clone(), srv_slot.clone()],
-        vec![srv_slot, srv_ref],
-    ] {
-        let (status, resp) = handle.call(
-            "routingCheck",
-            json!({
-                "policyVersion": 1, "profile": base, "policy": policy, "catalog": catalog,
-                "runtimeSnapshot": {"version": 1, "servers": servers},
-                "target": "fixed.test",
-            }),
-        );
-        assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{resp}");
-    }
-
-    // (d) Sibling: duplicate canonical member (by memberId + by slot) inside one group snapshot.
-    let m_by_id = json!({"memberId": "m-media-1", "state": "active"});
-    let m_by_slot = json!({"slot": 0, "state": "unavailable"});
-    for members in [
-        vec![m_by_id.clone(), m_by_slot.clone()],
-        vec![m_by_slot, m_by_id],
-    ] {
-        let (status, resp) = handle.call(
-            "routingCheck",
-            json!({
-                "policyVersion": 1, "profile": base, "policy": policy, "catalog": catalog,
-                "runtimeSnapshot": {
+                "policyVersion": 1, "profile": base, "catalog": catalog, "runtimeSnapshot": snapshot,
+                "policy": {
                     "version": 1,
-                    "groups": [{"groupId": "g-media", "generation": 1, "state": "ready", "activeMemberId": "m-media-1", "members": members}],
+                    "rules": [
+                        {"kind": "custom", "id": "ra", "domains": ["full:a.test"], "ips": [], "target": {"kind": "group", "groupId": "a"}},
+                        {"kind": "custom", "id": "rb", "domains": ["full:b.test"], "ips": [], "target": {"kind": "group", "groupId": "b"}},
+                        {"kind": "builtin", "action": "block"},
+                        {"kind": "builtin", "action": "proxy"},
+                        {"kind": "builtin", "action": "direct"},
+                    ],
                 },
-                "target": "media.test",
+                "target": target,
             }),
         );
-        assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{resp}");
-    }
+        assert_eq!(status, ELARNI_STATUS_OK, "{reply}");
+        reply["decision"]["actualChoice"]["member"]["memberId"].clone()
+    };
+    assert_eq!(choice(&catalog, "a.test"), "a-1");
+    assert_eq!(choice(&catalog, "b.test"), "b-1");
 
-    // Positive check: matching canonical (groupId, slot), (server, slot), and (memberId, slot) succeed.
-    let (status, ok) = handle.call(
-        "routingCheck",
-        json!({
-            "policyVersion": 1, "profile": base, "policy": policy, "catalog": catalog,
-            "runtimeSnapshot": {
-                "version": 1,
-                "groups": [{
-                    "groupId": "g-media", "slot": 0, "generation": 3, "state": "ready",
-                    "activeMemberId": "m-media-1", "activeSlot": 0,
-                    "members": [{"memberId": "m-media-1", "slot": 0, "state": "active"}],
-                }],
-                "servers": [{"server": s1, "slot": 0, "available": true}],
-            },
-            "target": "media.test",
-        }),
-    );
-    assert_eq!(status, ELARNI_STATUS_OK, "{ok}");
-    assert_eq!(
-        ok["decision"]["actualChoice"]["member"]["memberId"],
-        "m-media-1"
-    );
+    let mut swapped = catalog.clone();
+    swapped["groups"][0] = group("a", ["n2", "n1"]);
+    let mut shrunk = catalog.clone();
+    let members = shrunk["groups"][0]["members"].as_array_mut().unwrap();
+    members.remove(1);
+    for changed in [swapped, shrunk] {
+        assert_eq!(choice(&changed, "a.test"), Value::Null);
+        assert_eq!(choice(&changed, "b.test"), "b-1");
+    }
 }
 
 #[test]
@@ -4634,69 +4530,6 @@ fn policy_explain_round2_regressions_dns_creds_snapshot_order_scoped_dns_geoip_a
             assert!(!resp.to_string().contains(secret), "{op} echoed secret");
         }
     }
-
-    // R2 #2 (P1): Without a catalog, snapshot member identity must be 100% order-independent and
-    // must never substitute array index for an omitted slot.
-    let routes_group_slot = json!({
-        "version": 2,
-        "rules": [{
-            "id": "r-grp",
-            "target": {"kind": "group", "slot": 0},
-            "domains": ["domain:media.test"],
-            "ips": [],
-            "origin": {"kind": "custom", "index": 0},
-        }],
-        "fallbackAction": "proxy",
-    });
-    let order_a = json!([
-        {"memberId": "m1", "state": "unavailable"},
-        {"slot": 0, "state": "active"},
-    ]);
-    let order_b = json!([
-        {"slot": 0, "state": "active"},
-        {"memberId": "m1", "state": "unavailable"},
-    ]);
-    let (st_a, chk_a) = handle.call(
-        "routingCheck",
-        json!({
-            "policyVersion": 1,
-            "routesV2": routes_group_slot,
-            "runtimeSnapshot": {
-                "version": 1,
-                "groups": [{"slot": 0, "generation": 1, "state": "ready", "activeSlot": 0, "members": order_a}],
-            },
-            "target": "media.test",
-        }),
-    );
-    let (st_b, chk_b) = handle.call(
-        "routingCheck",
-        json!({
-            "policyVersion": 1,
-            "routesV2": routes_group_slot,
-            "runtimeSnapshot": {
-                "version": 1,
-                "groups": [{"slot": 0, "generation": 1, "state": "ready", "activeSlot": 0, "members": order_b}],
-            },
-            "target": "media.test",
-        }),
-    );
-    assert_eq!(st_a, ELARNI_STATUS_OK, "{chk_a}");
-    assert_eq!(st_b, ELARNI_STATUS_OK, "{chk_b}");
-    assert_eq!(chk_a, chk_b, "snapshot member order changed decision");
-    assert_eq!(
-        chk_a["decision"]["actualChoice"]["kind"], "groupMember",
-        "{chk_a}"
-    );
-    assert_eq!(
-        chk_a["decision"]["actualChoice"]["member"]["slot"], 0,
-        "{chk_a}"
-    );
-    assert_eq!(
-        chk_a["decision"]["actualChoice"]["member"]["state"], "active",
-        "{chk_a}"
-    );
-    assert_eq!(chk_a["decision"]["target"]["state"], "ready", "{chk_a}");
-    assert_eq!(chk_a["decision"]["target"]["blocked"], false, "{chk_a}");
 
     // R2 #4 (P1): Scoped IP-literal DoU resolver 192.0.2.4 inside Direct 192.0.2.0/24 must agree
     // with compileOutbound (pinned to elarni-proxy before Direct 192.0.2.0/24; blocked on HTTP-only

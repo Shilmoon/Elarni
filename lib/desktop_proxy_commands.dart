@@ -907,17 +907,9 @@ extension _ProxyCommands on DesktopProxy {
             _policyGroupsSnapshot != null &&
             selectedSub != null &&
             _catalog!.assignments[selectedSub] == route['id']) {
-          final translated = _namedPolicyGroups(
-            _policyGroupsSnapshot!,
-          );
-          final decoded = LivePolicyGroupsSnapshot.decode(translated);
-          if (decoded.isFresh) {
-            runtimeSnapshot = decoded
-                .toRuntimeExplainSnapshot(
-                  usingPreviousConfig: _runningSnapshotDiverged,
-                )
-                ?.toMap();
-          }
+          runtimeSnapshot = LivePolicyGroupsSnapshot.decode(
+            _namedPolicyGroups(_policyGroupsSnapshot!),
+          ).explained(usingPreviousConfig: _runningSnapshotDiverged);
         }
         final payload = <String, Object?>{
           ..._catalog!.overviewRequest(route),

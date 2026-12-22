@@ -28,14 +28,15 @@ use crate::model::{
     RouteModel, RouteModelV2,
 };
 use crate::policy::{
-    CatalogNode, MAX_POLICY_GROUP_MEMBERS, MAX_POLICY_GROUPS, ManagedListState,
-    ManagedSourceStatus, MissingManagedListBehavior, NodeEligibility, PolicyCatalogContext,
-    PolicyError, PolicyErrorCode, PolicyGroup, PolicyGroupStrategy, PolicySlotMap, PolicyTarget,
+    CatalogNode, MAX_POLICY_GROUPS, ManagedListState, ManagedSourceStatus,
+    MissingManagedListBehavior, NodeEligibility, PolicyCatalogContext, PolicyError,
+    PolicyErrorCode, PolicyGroup, PolicyGroupStrategy, PolicySlotMap, PolicyTarget,
     ROUTING_POLICY_VERSION, ResolvedManagedSource, RouteModelV2Options, RoutingPolicy, ServerRef,
     TargetSlotResolution, UnavailableReason, ValidationMode, deserialize_object,
     deserialize_unique_map, ensure_limit, resolve_effective_route_model_v2, some_label,
-    some_non_null, some_string_enum, validate_id,
+    some_non_null, some_string_enum,
 };
+use crate::policy_live::{GroupState, MemberState, RunningGroup, RunningStatus};
 use crate::routing::{
     DnsType, DomainStrategy, HappRoutingProfile, ManagedDestination, RoutingError, RoutingImport,
     decode_routing,
@@ -2904,7 +2905,6 @@ pub fn routing_describe(request: &DescribeRequest) -> RuleMeaning {
 // Driven by the exact same effective RouteModelV2 sequence as compilation.
 // ---------------------------------------------------------------------------
 
-const MAX_EXPLAIN_REASON_BYTES: usize = 128;
 const MAX_EXPLAIN_REVISION_BYTES: usize = 128;
 const MAX_EXPLAIN_SERVERS: usize = 16_384;
 
@@ -3213,297 +3213,6 @@ impl<'de> Deserialize<'de> for ManagedListInput {
     }
 }
 
-/// Live policy group state (aligned with Go `xray.PolicyGroupState`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ExplainGroupState {
-    Inactive,
-    Checking,
-    Ready,
-    Degraded,
-    Blocked,
-}
-
-impl<'de> Deserialize<'de> for ExplainGroupState {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match String::deserialize(deserializer)?.as_str() {
-            "inactive" => Ok(Self::Inactive),
-            "checking" => Ok(Self::Checking),
-            "ready" => Ok(Self::Ready),
-            "degraded" => Ok(Self::Degraded),
-            "blocked" => Ok(Self::Blocked),
-            other => Err(de::Error::unknown_variant(
-                other,
-                &["inactive", "checking", "ready", "degraded", "blocked"],
-            )),
-        }
-    }
-}
-
-/// Live policy member state (aligned with Go `xray.PolicyMemberState`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ExplainMemberState {
-    Available,
-    Active,
-    Unavailable,
-}
-
-impl<'de> Deserialize<'de> for ExplainMemberState {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match String::deserialize(deserializer)?.as_str() {
-            "available" => Ok(Self::Available),
-            "active" => Ok(Self::Active),
-            "unavailable" => Ok(Self::Unavailable),
-            other => Err(de::Error::unknown_variant(
-                other,
-                &["available", "active", "unavailable"],
-            )),
-        }
-    }
-}
-
-/// Read-only runtime status of one member inside a policy group snapshot.
-#[derive(Clone, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RuntimeMemberSnapshot {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub member_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub slot: Option<u32>,
-    pub state: ExplainMemberState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub latency_ms: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sample_age_ms: Option<i64>,
-}
-
-impl fmt::Debug for RuntimeMemberSnapshot {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "RuntimeMemberSnapshot(slot={:?}, state={:?})",
-            self.slot, self.state
-        )
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawRuntimeMemberSnapshot {
-    #[serde(default, deserialize_with = "some_non_null")]
-    member_id: Option<String>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    slot: Option<u32>,
-    state: ExplainMemberState,
-    #[serde(default, deserialize_with = "some_non_null")]
-    reason: Option<String>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    latency_ms: Option<i64>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    sample_age_ms: Option<i64>,
-}
-
-impl<'de> Deserialize<'de> for RuntimeMemberSnapshot {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawRuntimeMemberSnapshot = deserialize_object(deserializer)?;
-        Ok(Self {
-            member_id: raw.member_id,
-            slot: raw.slot,
-            state: raw.state,
-            reason: raw.reason,
-            latency_ms: raw.latency_ms,
-            sample_age_ms: raw.sample_age_ms,
-        })
-    }
-}
-
-/// Read-only runtime status of one policy group in an active session snapshot.
-#[derive(Clone, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RuntimeGroupSnapshot {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub slot: Option<u32>,
-    pub generation: u64,
-    pub state: ExplainGroupState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_member_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_slot: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub members: Vec<RuntimeMemberSnapshot>,
-}
-
-impl fmt::Debug for RuntimeGroupSnapshot {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "RuntimeGroupSnapshot(slot={:?}, gen={}, state={:?}, members={})",
-            self.slot,
-            self.generation,
-            self.state,
-            self.members.len()
-        )
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawRuntimeGroupSnapshot {
-    #[serde(default, deserialize_with = "some_non_null")]
-    group_id: Option<String>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    slot: Option<u32>,
-    #[serde(default)]
-    generation: u64,
-    state: ExplainGroupState,
-    #[serde(default, deserialize_with = "some_non_null")]
-    active_member_id: Option<String>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    active_slot: Option<u32>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    reason: Option<String>,
-    #[serde(default)]
-    members: Vec<RuntimeMemberSnapshot>,
-}
-
-impl<'de> Deserialize<'de> for RuntimeGroupSnapshot {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawRuntimeGroupSnapshot = deserialize_object(deserializer)?;
-        Ok(Self {
-            group_id: raw.group_id,
-            slot: raw.slot,
-            generation: raw.generation,
-            state: raw.state,
-            active_member_id: raw.active_member_id,
-            active_slot: raw.active_slot,
-            reason: raw.reason,
-            members: raw.members,
-        })
-    }
-}
-
-/// Read-only runtime availability of one fixed policy server target.
-#[derive(Clone, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RuntimeServerSnapshot {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub server: Option<ServerRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub slot: Option<u32>,
-    pub available: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
-impl fmt::Debug for RuntimeServerSnapshot {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "RuntimeServerSnapshot(slot={:?}, available={})",
-            self.slot, self.available
-        )
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawRuntimeServerSnapshot {
-    #[serde(default, deserialize_with = "some_non_null")]
-    server: Option<ServerRef>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    slot: Option<u32>,
-    available: bool,
-    #[serde(default, deserialize_with = "some_non_null")]
-    reason: Option<String>,
-}
-
-impl<'de> Deserialize<'de> for RuntimeServerSnapshot {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawRuntimeServerSnapshot = deserialize_object(deserializer)?;
-        Ok(Self {
-            server: raw.server,
-            slot: raw.slot,
-            available: raw.available,
-            reason: raw.reason,
-        })
-    }
-}
-
-/// Optional read-only runtime session snapshot supplied to policy explanations (never runs probes
-/// or advances selection).
-#[derive(Clone, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RuntimeExplainSnapshot {
-    pub version: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub policy_sequence: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub route_generation: Option<u64>,
-    pub using_previous_config: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub groups: Vec<RuntimeGroupSnapshot>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub servers: Vec<RuntimeServerSnapshot>,
-}
-
-impl fmt::Debug for RuntimeExplainSnapshot {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "RuntimeExplainSnapshot(v{}, rev={:?}, seq={:?}, gen={:?}, prev={}, groups={}, servers={})",
-            self.version,
-            self.revision,
-            self.policy_sequence,
-            self.route_generation,
-            self.using_previous_config,
-            self.groups.len(),
-            self.servers.len()
-        )
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawRuntimeExplainSnapshot {
-    version: u32,
-    #[serde(default, deserialize_with = "some_non_null")]
-    revision: Option<u64>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    policy_sequence: Option<u64>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    route_generation: Option<u64>,
-    #[serde(default)]
-    using_previous_config: bool,
-    #[serde(default)]
-    groups: Vec<RuntimeGroupSnapshot>,
-    #[serde(default)]
-    servers: Vec<RuntimeServerSnapshot>,
-}
-
-impl<'de> Deserialize<'de> for RuntimeExplainSnapshot {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawRuntimeExplainSnapshot = deserialize_object(deserializer)?;
-        Ok(Self {
-            version: raw.version,
-            revision: raw.revision,
-            policy_sequence: raw.policy_sequence,
-            route_generation: raw.route_generation,
-            using_previous_config: raw.using_previous_config,
-            groups: raw.groups,
-            servers: raw.servers,
-        })
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawStrictGeoFiles {
@@ -3565,7 +3274,7 @@ pub struct PolicyOverviewRequest {
     pub server_carries_udp: bool,
     pub system_dns_unavailable: bool,
     pub validation_mode: PolicyValidationMode,
-    pub runtime_snapshot: Option<RuntimeExplainSnapshot>,
+    pub runtime_snapshot: Option<RunningStatus>,
     pub draft_revision: Option<String>,
     pub asset_revision: Option<String>,
 }
@@ -3610,7 +3319,7 @@ struct RawPolicyOverviewRequest {
     #[serde(default, deserialize_with = "some_string_enum")]
     validation_mode: Option<PolicyValidationMode>,
     #[serde(default, deserialize_with = "some_non_null")]
-    runtime_snapshot: Option<RuntimeExplainSnapshot>,
+    runtime_snapshot: Option<RunningStatus>,
     #[serde(default, deserialize_with = "some_non_null")]
     draft_revision: Option<String>,
     #[serde(default, deserialize_with = "some_non_null")]
@@ -3655,7 +3364,7 @@ pub struct PolicyCheckRequest {
     pub server_carries_udp: bool,
     pub system_dns_unavailable: bool,
     pub validation_mode: PolicyValidationMode,
-    pub runtime_snapshot: Option<RuntimeExplainSnapshot>,
+    pub runtime_snapshot: Option<RunningStatus>,
     pub draft_revision: Option<String>,
     pub asset_revision: Option<String>,
 }
@@ -3703,7 +3412,7 @@ struct RawPolicyCheckRequest {
     #[serde(default, deserialize_with = "some_string_enum")]
     validation_mode: Option<PolicyValidationMode>,
     #[serde(default, deserialize_with = "some_non_null")]
-    runtime_snapshot: Option<RuntimeExplainSnapshot>,
+    runtime_snapshot: Option<RunningStatus>,
     #[serde(default, deserialize_with = "some_non_null")]
     draft_revision: Option<String>,
     #[serde(default, deserialize_with = "some_non_null")]
@@ -3818,7 +3527,7 @@ pub struct ExplainGroupMember {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub state: Option<ExplainMemberState>,
+    pub state: Option<MemberState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3867,7 +3576,7 @@ pub enum ExplainTarget {
         name: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         strategy: Option<PolicyGroupStrategy>,
-        state: ExplainGroupState,
+        state: GroupState,
         blocked: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
@@ -3954,7 +3663,7 @@ pub enum ExplainTargetSummary {
         name: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         strategy: Option<PolicyGroupStrategy>,
-        state: ExplainGroupState,
+        state: GroupState,
         blocked: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
@@ -4169,12 +3878,8 @@ pub struct ExplainDiagnostic {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeOverviewMeta {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub revision: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub policy_sequence: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub route_generation: Option<u64>,
+    pub revision: u64,
+    pub policy_sequence: u64,
     pub using_previous_config: bool,
 }
 
@@ -4490,35 +4195,6 @@ impl ExplainByteBudget {
     }
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-enum CanonicalGroupKey {
-    Id(String),
-    SlotOnly(u32),
-}
-
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-enum CanonicalServerKey {
-    Ref(ServerRef),
-    SlotOnly(u32),
-}
-
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-enum CanonicalMemberKey {
-    Id(String),
-    SlotOnly(u32),
-}
-
-struct ResolvedGroupSnapshot {
-    raw: RuntimeGroupSnapshot,
-    members: BTreeMap<CanonicalMemberKey, RuntimeMemberSnapshot>,
-}
-
-struct ResolvedRuntimeSnapshot {
-    raw: RuntimeExplainSnapshot,
-    groups: BTreeMap<CanonicalGroupKey, ResolvedGroupSnapshot>,
-    servers: BTreeMap<CanonicalServerKey, RuntimeServerSnapshot>,
-}
-
 struct PreparedPolicyResolver {
     kind: PolicyDnsType,
     transport: crate::compiler::DnsServerTransport,
@@ -4552,7 +4228,7 @@ fn ext_selector_parts(rule: &str, field: RuleField) -> Option<(ListKind, String,
 // --- Unified prepared policy explanation context ---
 
 struct EvaluatedGroupStatus {
-    state: ExplainGroupState,
+    state: GroupState,
     active_idx: Option<usize>,
     intended_idx: Option<usize>,
     blocked: bool,
@@ -4570,7 +4246,7 @@ struct PreparedPolicyExplain {
     groups_by_id: BTreeMap<String, PolicyGroup>,
     default_proxy: DefaultProxyMeta,
     system_dns_unavailable: bool,
-    runtime_snapshot: Option<ResolvedRuntimeSnapshot>,
+    running: Option<RunningStatus>,
     draft_revision: Option<String>,
     asset_revision: Option<String>,
     resolvers: Vec<PreparedPolicyResolver>,
@@ -4595,7 +4271,7 @@ impl PreparedPolicyExplain {
         server_carries_udp: bool,
         system_dns_unavailable: bool,
         validation_mode: PolicyValidationMode,
-        runtime_snapshot: Option<&RuntimeExplainSnapshot>,
+        runtime_snapshot: Option<&RunningStatus>,
         draft_revision: Option<&str>,
         asset_revision: Option<&str>,
         allow_empty_profile: bool,
@@ -4790,13 +4466,7 @@ impl PreparedPolicyExplain {
             crate::compiler::validate_policy_model_dns_syntax(&route_model)?;
         }
 
-        // Validate optional live runtime snapshot (never probes or advances selection) and index
-        // every group, server, and member by one canonical identity.
-        let validated_snapshot = if let Some(snap) = runtime_snapshot {
-            Some(resolve_runtime_snapshot(snap, &slots, &groups_by_id)?)
-        } else {
-            None
-        };
+        let running = runtime_snapshot.map(|status| status.still_in(&groups_by_id));
 
         // Build DNS resolver & host views directly from the resolved RouteModelV2.
         let resolvers = if has_explicit_routes {
@@ -4849,7 +4519,7 @@ impl PreparedPolicyExplain {
             groups_by_id,
             default_proxy,
             system_dns_unavailable,
-            runtime_snapshot: validated_snapshot,
+            running,
             draft_revision: draft_revision.map(str::to_owned),
             asset_revision: asset_revision.map(str::to_owned),
             resolvers,
@@ -4893,169 +4563,55 @@ impl PreparedPolicyExplain {
         }
     }
 
-    fn find_runtime_server(
-        &self,
-        server: Option<&ServerRef>,
-        slot: Option<u32>,
-    ) -> Option<&RuntimeServerSnapshot> {
-        let snap = self.runtime_snapshot.as_ref()?;
-        let key = match (server, slot) {
-            (Some(s), _) => CanonicalServerKey::Ref(s.clone()),
-            (None, Some(s)) => match self.slots.servers().get(s as usize) {
-                Some(known) => CanonicalServerKey::Ref(known.clone()),
-                None => CanonicalServerKey::SlotOnly(s),
-            },
-            (None, None) => return None,
-        };
-        snap.servers.get(&key)
+    fn running_group(&self, group_id: &str) -> Option<&RunningGroup> {
+        let running = self.running.as_ref()?;
+        running
+            .groups
+            .iter()
+            .find(|group| group.group_id == group_id)
     }
 
-    fn find_runtime_group(
-        &self,
-        group_id: Option<&str>,
-        slot: Option<u32>,
-    ) -> Option<&ResolvedGroupSnapshot> {
-        let snap = self.runtime_snapshot.as_ref()?;
-        let key = match (group_id, slot) {
-            (Some(id), _) => CanonicalGroupKey::Id(id.to_owned()),
-            (None, Some(s)) => match self.slots.groups().get(s as usize) {
-                Some(known) => CanonicalGroupKey::Id(known.clone()),
-                None => CanonicalGroupKey::SlotOnly(s),
-            },
-            (None, None) => return None,
+    fn evaluate_group_status(&self, group: Option<&PolicyGroup>) -> EvaluatedGroupStatus {
+        let position = |id: Option<&str>| {
+            let members = &group?.members;
+            members.iter().position(|member| Some(&*member.id) == id)
         };
-        snap.groups.get(&key)
-    }
-
-    fn evaluate_group_status(
-        group: Option<&PolicyGroup>,
-        rt: Option<&ResolvedGroupSnapshot>,
-    ) -> EvaluatedGroupStatus {
-        let canonical_rt_members: Vec<&RuntimeMemberSnapshot> = if group.is_none() {
-            rt.map_or_else(Vec::new, |g| g.members.values().collect())
-        } else {
-            Vec::new()
-        };
-        let member_count = group.map_or(canonical_rt_members.len(), |g| g.members.len());
-        let member_state = |idx: usize| -> Option<ExplainMemberState> {
-            match (group, rt) {
-                (Some(g), Some(rt)) => {
-                    let member = g.members.get(idx)?;
-                    rt.members
-                        .get(&CanonicalMemberKey::Id(member.id.clone()))
-                        .map(|rm| rm.state)
-                }
-                (None, Some(_)) => canonical_rt_members.get(idx).map(|rm| rm.state),
-                _ => None,
-            }
-        };
-        let intended_idx = group.and_then(|g| {
-            let selected = g.selected_member_id.as_deref()?;
-            g.members.iter().position(|m| m.id == selected)
-        });
-        let (state, active_idx, blocked, reason, generation) = if let Some(rt) = rt {
-            let find_active = || -> Option<usize> {
-                if let Some(id) = rt.raw.active_member_id.as_deref() {
-                    return match group {
-                        Some(g) => g.members.iter().position(|m| m.id == id),
-                        None => canonical_rt_members
-                            .iter()
-                            .position(|rm| rm.member_id.as_deref() == Some(id)),
-                    };
-                }
-                if let Some(s) = rt.raw.active_slot {
-                    return match group {
-                        Some(g) => ((s as usize) < g.members.len()).then_some(s as usize),
-                        None => canonical_rt_members
-                            .iter()
-                            .position(|rm| rm.slot == Some(s)),
-                    };
-                }
-                (0..member_count).find(|&idx| member_state(idx) == Some(ExplainMemberState::Active))
-            };
-            match rt.raw.state {
-                ExplainGroupState::Ready | ExplainGroupState::Degraded => {
-                    if let Some(active) = find_active()
-                        .filter(|&idx| member_state(idx) != Some(ExplainMemberState::Unavailable))
-                    {
-                        (
-                            rt.raw.state,
-                            Some(active),
-                            false,
-                            rt.raw.reason.clone(),
-                            Some(rt.raw.generation),
-                        )
-                    } else {
-                        (
-                            ExplainGroupState::Blocked,
-                            None,
-                            true,
-                            rt.raw
-                                .reason
-                                .clone()
-                                .or_else(|| Some("no_available_members".to_owned())),
-                            Some(rt.raw.generation),
-                        )
-                    }
-                }
-                ExplainGroupState::Blocked
-                | ExplainGroupState::Checking
-                | ExplainGroupState::Inactive => {
-                    // The core's own words (xray/policy.go): one set of names for the apps.
-                    let default_reason = (rt.raw.state == ExplainGroupState::Blocked).then(|| {
-                        group
-                            .and_then(|g| g.blocked_reason.map(unavailable_reason_str))
-                            .unwrap_or(if member_count == 0 {
-                                "empty_group"
-                            } else {
-                                "no_available_members"
-                            })
-                    });
-                    (
-                        rt.raw.state,
-                        None,
-                        true,
-                        rt.raw
-                            .reason
-                            .clone()
-                            .or_else(|| default_reason.map(str::to_owned)),
-                        Some(rt.raw.generation),
-                    )
-                }
-            }
-        } else if let Some(group) = group {
-            if group.is_repair_blocked()
-                || (group.strategy == PolicyGroupStrategy::Select && intended_idx.is_none())
-            {
-                let reason = group.blocked_reason.map(unavailable_reason_str).unwrap_or(
-                    if group.members.is_empty() {
-                        "empty_group"
-                    } else {
-                        "missing"
-                    },
-                );
-                (
-                    ExplainGroupState::Blocked,
-                    None,
-                    true,
-                    Some(reason.to_owned()),
-                    None,
-                )
-            } else {
-                (ExplainGroupState::Inactive, None, false, None, None)
-            }
-        } else {
-            (ExplainGroupState::Inactive, None, false, None, None)
-        };
-        EvaluatedGroupStatus {
-            state,
-            active_idx,
+        let intended_idx = position(group.and_then(|g| g.selected_member_id.as_deref()));
+        let mut status = EvaluatedGroupStatus {
+            state: GroupState::Inactive,
+            active_idx: None,
             intended_idx,
-            blocked,
-            reason,
-            generation,
-            member_count,
+            blocked: false,
+            reason: None,
+            generation: None,
+            member_count: group.map_or(0, |g| g.members.len()),
+        };
+        let Some(group) = group else {
+            return status;
+        };
+        // The core's own words (xray/policy.go): one set of names for the apps.
+        let blocked_reason = |other: &str| {
+            let reason = group.blocked_reason.map(unavailable_reason_str);
+            let empty = group.members.is_empty().then_some("empty_group");
+            Some(reason.or(empty).unwrap_or(other).to_owned())
+        };
+        if let Some(live) = self.running_group(&group.id) {
+            status.state = live.state;
+            status.active_idx = position(live.active_member_id.as_deref());
+            status.blocked = status.active_idx.is_none();
+            status.generation = Some(live.generation);
+            status.reason.clone_from(&live.reason);
+            if status.reason.is_none() && live.state == GroupState::Blocked {
+                status.reason = blocked_reason("no_available_members");
+            }
+        } else if group.is_repair_blocked()
+            || (group.strategy == PolicyGroupStrategy::Select && intended_idx.is_none())
+        {
+            status.state = GroupState::Blocked;
+            status.blocked = true;
+            status.reason = blocked_reason("missing");
         }
+        status
     }
 
     fn resolve_server_target(
@@ -5064,21 +4620,14 @@ impl PreparedPolicyExplain {
         slot: Option<u32>,
     ) -> ExplainTarget {
         let meta = server.and_then(|s| self.servers_by_ref.get(s));
-        let rt = self.find_runtime_server(server, slot);
-        let available = rt.is_none_or(|r| r.available);
-        let blocked = !available;
-        let reason = (!available).then(|| {
-            rt.and_then(|r| r.reason.clone())
-                .unwrap_or_else(|| "unresolved".to_owned())
-        });
         ExplainTarget::Server {
             slot,
             server: server.cloned(),
             label: meta.map(|m| m.label.clone()),
             source_label: meta.and_then(|m| m.source_label.clone()),
-            available,
-            blocked,
-            reason,
+            available: true,
+            blocked: false,
+            reason: None,
         }
     }
 
@@ -5088,27 +4637,20 @@ impl PreparedPolicyExplain {
         slot: Option<u32>,
     ) -> ExplainTargetSummary {
         let meta = server.and_then(|s| self.servers_by_ref.get(s));
-        let rt = self.find_runtime_server(server, slot);
-        let available = rt.is_none_or(|r| r.available);
-        let blocked = !available;
-        let reason = (!available).then(|| {
-            rt.and_then(|r| r.reason.clone())
-                .unwrap_or_else(|| "unresolved".to_owned())
-        });
         ExplainTargetSummary::Server {
             slot,
             server: server.cloned(),
             label: meta.map(|m| m.label.clone()),
             source_label: meta.and_then(|m| m.source_label.clone()),
-            available,
-            blocked,
-            reason,
+            available: true,
+            blocked: false,
+            reason: None,
         }
     }
 
     fn resolve_group_target(&self, group_id: Option<&str>, slot: Option<u32>) -> ExplainTarget {
         let group = group_id.and_then(|id| self.groups_by_id.get(id));
-        let rt = self.find_runtime_group(group_id, slot);
+        let running = group_id.and_then(|id| self.running_group(id));
         let strategy = group.map(|g| g.strategy);
 
         let mut members = Vec::new();
@@ -5117,8 +4659,8 @@ impl PreparedPolicyExplain {
             for (idx, member) in group.members.iter().enumerate() {
                 let m_slot = idx as u32;
                 let meta = self.servers_by_ref.get(&member.server);
-                let rt_member =
-                    rt.and_then(|g| g.members.get(&CanonicalMemberKey::Id(member.id.clone())));
+                let live = running
+                    .and_then(|group| group.members.iter().find(|m| m.member_id == member.id));
                 members.push(ExplainGroupMember {
                     member_id: Some(member.id.clone()),
                     slot: Some(m_slot),
@@ -5126,31 +4668,15 @@ impl PreparedPolicyExplain {
                     server_slot: self.slots.server_slot(&member.server),
                     label: meta.map(|m| m.label.clone()),
                     source_label: meta.and_then(|m| m.source_label.clone()),
-                    state: rt_member.map(|rm| rm.state),
-                    reason: rt_member.and_then(|rm| rm.reason.clone()),
-                    latency_ms: rt_member.and_then(|rm| rm.latency_ms),
-                    sample_age_ms: rt_member.and_then(|rm| rm.sample_age_ms),
-                });
-            }
-        } else if let Some(rt) = rt {
-            members.reserve(rt.members.len());
-            for rm in rt.members.values() {
-                members.push(ExplainGroupMember {
-                    member_id: rm.member_id.clone(),
-                    slot: rm.slot,
-                    server: None,
-                    server_slot: None,
-                    label: None,
-                    source_label: None,
-                    state: Some(rm.state),
-                    reason: rm.reason.clone(),
-                    latency_ms: rm.latency_ms,
-                    sample_age_ms: rm.sample_age_ms,
+                    state: live.map(|m| m.state),
+                    reason: live.and_then(|m| m.reason.clone()),
+                    latency_ms: live.and_then(|m| m.latency_ms),
+                    sample_age_ms: live.and_then(|m| m.sample_age_ms),
                 });
             }
         }
 
-        let evaluated = Self::evaluate_group_status(group, rt);
+        let evaluated = self.evaluate_group_status(group);
         let active_member = evaluated
             .active_idx
             .and_then(|idx| members.get(idx).cloned());
@@ -5179,8 +4705,7 @@ impl PreparedPolicyExplain {
         slot: Option<u32>,
     ) -> ExplainTargetSummary {
         let group = group_id.and_then(|id| self.groups_by_id.get(id));
-        let rt = self.find_runtime_group(group_id, slot);
-        let evaluated = Self::evaluate_group_status(group, rt);
+        let evaluated = self.evaluate_group_status(group);
         ExplainTargetSummary::Group {
             slot,
             group_id: group_id.map(str::to_owned),
@@ -5427,21 +4952,21 @@ impl PreparedPolicyExplain {
                 } else {
                     None
                 };
-                let possible = if *blocked && *state != ExplainGroupState::Checking {
+                let possible = if *blocked && *state != GroupState::Checking {
                     Vec::new()
                 } else if *strategy == Some(PolicyGroupStrategy::Select) {
                     active_member
                         .as_deref()
                         .or(intended_member.as_deref())
                         .cloned()
-                        .filter(|m| m.state != Some(ExplainMemberState::Unavailable))
+                        .filter(|m| m.state != Some(MemberState::Unavailable))
                         .map(wrap)
                         .into_iter()
                         .collect()
                 } else {
                     members
                         .iter()
-                        .filter(|m| m.state != Some(ExplainMemberState::Unavailable))
+                        .filter(|m| m.state != Some(MemberState::Unavailable))
                         .cloned()
                         .map(wrap)
                         .collect()
@@ -5461,14 +4986,11 @@ impl PreparedPolicyExplain {
     }
 
     fn runtime_meta(&self) -> Option<RuntimeOverviewMeta> {
-        self.runtime_snapshot
-            .as_ref()
-            .map(|snap| RuntimeOverviewMeta {
-                revision: snap.raw.revision,
-                policy_sequence: snap.raw.policy_sequence,
-                route_generation: snap.raw.route_generation,
-                using_previous_config: snap.raw.using_previous_config,
-            })
+        self.running.as_ref().map(|running| RuntimeOverviewMeta {
+            revision: running.revision,
+            policy_sequence: running.policy_sequence,
+            using_previous_config: running.using_previous_config,
+        })
     }
 
     fn collect_assets(&self, lists: &ProfileLists) -> AssetStatusSummary {
@@ -5569,35 +5091,6 @@ impl PreparedPolicyExplain {
                 })
             })
             .collect();
-        let canonical_snapshot = self.runtime_snapshot.as_ref().map(|s| {
-            let groups: Vec<_> = s
-                .groups
-                .values()
-                .map(|g| {
-                    let members: Vec<&RuntimeMemberSnapshot> = g.members.values().collect();
-                    serde_json::json!({
-                        "groupId": &g.raw.group_id,
-                        "slot": g.raw.slot,
-                        "generation": g.raw.generation,
-                        "state": g.raw.state,
-                        "activeMemberId": &g.raw.active_member_id,
-                        "activeSlot": g.raw.active_slot,
-                        "reason": &g.raw.reason,
-                        "members": members,
-                    })
-                })
-                .collect();
-            let servers: Vec<&RuntimeServerSnapshot> = s.servers.values().collect();
-            serde_json::json!({
-                "version": s.raw.version,
-                "revision": s.raw.revision,
-                "policySequence": s.raw.policy_sequence,
-                "routeGeneration": s.raw.route_generation,
-                "usingPreviousConfig": s.raw.using_previous_config,
-                "groups": groups,
-                "servers": servers,
-            })
-        });
         let payload = serde_json::json!({
             "policyVersion": ROUTING_POLICY_VERSION,
             "routeModel": &self.route_model,
@@ -5613,213 +5106,11 @@ impl PreparedPolicyExplain {
             "captureRoutes": capture_routes,
             "groups": &self.groups_by_id,
             "servers": servers,
-            "runtimeSnapshot": canonical_snapshot,
+            "running": &self.running,
         });
         let bytes = serde_json::to_vec(&payload).unwrap_or_default();
         crate::catalog::sha256_hex(&bytes)
     }
-}
-
-fn resolve_runtime_snapshot(
-    snap: &RuntimeExplainSnapshot,
-    slots: &PolicySlotMap,
-    groups_by_id: &BTreeMap<String, PolicyGroup>,
-) -> Result<ResolvedRuntimeSnapshot, PolicyError> {
-    if snap.version != ROUTING_POLICY_VERSION {
-        return Err(PolicyError::UnsupportedVersion {
-            field: "runtimeSnapshot.version",
-            version: snap.version,
-        });
-    }
-    ensure_limit(
-        "runtimeSnapshot.groups",
-        snap.groups.len(),
-        MAX_POLICY_GROUPS,
-    )?;
-    ensure_limit(
-        "runtimeSnapshot.servers",
-        snap.servers.len(),
-        crate::policy_budget::COMMON_MAX_OUTBOUNDS,
-    )?;
-    let mut resolved_groups = BTreeMap::new();
-    for group in &snap.groups {
-        let group_key = match (&group.group_id, group.slot) {
-            (Some(id), Some(slot)) => {
-                validate_id(id, "groupId")?;
-                let slot_matches = slots
-                    .groups()
-                    .get(slot as usize)
-                    .is_some_and(|known| known == id)
-                    && slots.group_slot(id) == Some(slot);
-                if !slot_matches {
-                    return Err(PolicyError::InvalidField("runtimeSnapshot.groups"));
-                }
-                CanonicalGroupKey::Id(id.clone())
-            }
-            (Some(id), None) => {
-                validate_id(id, "groupId")?;
-                CanonicalGroupKey::Id(id.clone())
-            }
-            (None, Some(slot)) => match slots.groups().get(slot as usize) {
-                Some(known) => CanonicalGroupKey::Id(known.clone()),
-                None => CanonicalGroupKey::SlotOnly(slot),
-            },
-            (None, None) => return Err(PolicyError::InvalidField("runtimeSnapshot.groups")),
-        };
-        if let Some(reason) = &group.reason {
-            validate_safe_text(
-                reason,
-                MAX_EXPLAIN_REASON_BYTES,
-                false,
-                "runtimeSnapshot.reason",
-            )?;
-        }
-        ensure_limit(
-            "runtimeSnapshot.members",
-            group.members.len(),
-            MAX_POLICY_GROUP_MEMBERS,
-        )?;
-        let catalog_group = match &group_key {
-            CanonicalGroupKey::Id(id) => groups_by_id.get(id),
-            CanonicalGroupKey::SlotOnly(_) => None,
-        };
-        let mut resolved_members = BTreeMap::new();
-        for member in &group.members {
-            let member_key = match (member.member_id.as_deref(), member.slot) {
-                (Some(mid), Some(mslot)) => {
-                    validate_id(mid, "memberId")?;
-                    let Some(cg) = catalog_group else {
-                        return Err(PolicyError::InvalidField("runtimeSnapshot.members"));
-                    };
-                    if cg.member(mid).is_none() {
-                        return Err(PolicyError::ReferenceMissing("memberId"));
-                    }
-                    if cg.members.get(mslot as usize).is_none_or(|m| m.id != mid) {
-                        return Err(PolicyError::InvalidField("runtimeSnapshot.members"));
-                    }
-                    CanonicalMemberKey::Id(mid.to_owned())
-                }
-                (Some(mid), None) => {
-                    validate_id(mid, "memberId")?;
-                    if let Some(cg) = catalog_group
-                        && cg.member(mid).is_none()
-                    {
-                        return Err(PolicyError::ReferenceMissing("memberId"));
-                    }
-                    CanonicalMemberKey::Id(mid.to_owned())
-                }
-                (None, Some(mslot)) => match catalog_group {
-                    Some(cg) => {
-                        let m = cg
-                            .members
-                            .get(mslot as usize)
-                            .ok_or(PolicyError::InvalidField("runtimeSnapshot.members"))?;
-                        CanonicalMemberKey::Id(m.id.clone())
-                    }
-                    None => CanonicalMemberKey::SlotOnly(mslot),
-                },
-                (None, None) => return Err(PolicyError::InvalidField("runtimeSnapshot.members")),
-            };
-            if let Some(reason) = &member.reason {
-                validate_safe_text(
-                    reason,
-                    MAX_EXPLAIN_REASON_BYTES,
-                    false,
-                    "runtimeSnapshot.members.reason",
-                )?;
-            }
-            if resolved_members
-                .insert(member_key, member.clone())
-                .is_some()
-            {
-                return Err(PolicyError::InvalidField("runtimeSnapshot.members"));
-            }
-        }
-        if let Some(active_id) = &group.active_member_id {
-            validate_id(active_id, "activeMemberId")?;
-        }
-        if matches!(
-            group.state,
-            ExplainGroupState::Blocked | ExplainGroupState::Checking | ExplainGroupState::Inactive
-        ) && (group.active_member_id.is_some() || group.active_slot.is_some())
-        {
-            return Err(PolicyError::InvalidField("runtimeSnapshot.groups"));
-        }
-        if let Some(cg) = catalog_group {
-            if let Some(active_id) = group.active_member_id.as_deref()
-                && cg.member(active_id).is_none()
-            {
-                return Err(PolicyError::ReferenceMissing("activeMemberId"));
-            }
-            if let Some(active_slot) = group.active_slot
-                && (active_slot as usize) >= cg.members.len()
-            {
-                return Err(PolicyError::InvalidField("runtimeSnapshot.groups"));
-            }
-            if let (Some(active_id), Some(active_slot)) =
-                (group.active_member_id.as_deref(), group.active_slot)
-                && cg
-                    .members
-                    .get(active_slot as usize)
-                    .is_none_or(|m| m.id != active_id)
-            {
-                return Err(PolicyError::InvalidField("runtimeSnapshot.groups"));
-            }
-        } else if group.active_member_id.is_some() && group.active_slot.is_some() {
-            return Err(PolicyError::InvalidField("runtimeSnapshot.groups"));
-        }
-        if resolved_groups
-            .insert(
-                group_key,
-                ResolvedGroupSnapshot {
-                    raw: group.clone(),
-                    members: resolved_members,
-                },
-            )
-            .is_some()
-        {
-            return Err(PolicyError::InvalidField("runtimeSnapshot.groups"));
-        }
-    }
-    let mut resolved_servers = BTreeMap::new();
-    for srv in &snap.servers {
-        let server_key = match (&srv.server, srv.slot) {
-            (Some(server), Some(slot)) => {
-                server.validate()?;
-                let slot_matches = slots.servers().get(slot as usize) == Some(server)
-                    && slots.server_slot(server) == Some(slot);
-                if !slot_matches {
-                    return Err(PolicyError::InvalidField("runtimeSnapshot.servers"));
-                }
-                CanonicalServerKey::Ref(server.clone())
-            }
-            (Some(server), None) => {
-                server.validate()?;
-                CanonicalServerKey::Ref(server.clone())
-            }
-            (None, Some(slot)) => match slots.servers().get(slot as usize) {
-                Some(known) => CanonicalServerKey::Ref(known.clone()),
-                None => CanonicalServerKey::SlotOnly(slot),
-            },
-            (None, None) => return Err(PolicyError::InvalidField("runtimeSnapshot.servers")),
-        };
-        if let Some(reason) = &srv.reason {
-            validate_safe_text(
-                reason,
-                MAX_EXPLAIN_REASON_BYTES,
-                false,
-                "runtimeSnapshot.servers.reason",
-            )?;
-        }
-        if resolved_servers.insert(server_key, srv.clone()).is_some() {
-            return Err(PolicyError::InvalidField("runtimeSnapshot.servers"));
-        }
-    }
-    Ok(ResolvedRuntimeSnapshot {
-        raw: snap.clone(),
-        groups: resolved_groups,
-        servers: resolved_servers,
-    })
 }
 
 fn classify_policy_resolver(
@@ -7029,9 +6320,9 @@ fn collect_overview_warnings(
         }
     }
     if prepared
-        .runtime_snapshot
+        .running
         .as_ref()
-        .is_some_and(|s| s.raw.using_previous_config)
+        .is_some_and(|running| running.using_previous_config)
     {
         warnings.push(ExplainDiagnostic {
             code: "using_previous_config".to_owned(),

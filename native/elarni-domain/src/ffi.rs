@@ -1563,11 +1563,6 @@ where
         "routesV2",
         crate::model::ROUTE_MODEL_V2_VERSION,
     )?;
-    check_version(
-        probe.get("runtimeSnapshot"),
-        "runtimeSnapshot",
-        ROUTING_POLICY_VERSION,
-    )?;
     let request = strict(raw, policy_invalid(invalid_policy))?;
     explained(explain_policy(&request).map_err(|error| match error {
         PolicyExplainError::Policy(error) => policy_refused(error),

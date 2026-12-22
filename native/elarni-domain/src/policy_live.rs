@@ -1,10 +1,14 @@
 //! The live status of a running tunnel's server groups, as the core gives it by slot, checked and
 //! joined with the groups the tunnel was made from.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::policy::{PolicyError, PolicyGroupStrategy, ROUTING_POLICY_VERSION};
+use crate::policy::{
+    PolicyError, PolicyGroup, PolicyGroupStrategy, ROUTING_POLICY_VERSION, ServerRef,
+};
 
 const MAX_TEXT_BYTES: usize = 128;
 
@@ -84,9 +88,9 @@ struct LiveMember {
     sample_age_ms: Option<u64>,
 }
 
-#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-enum GroupState {
+pub enum GroupState {
     Inactive,
     Checking,
     Ready,
@@ -94,12 +98,61 @@ enum GroupState {
     Blocked,
 }
 
-#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-enum MemberState {
+pub enum MemberState {
     Available,
     Active,
     Unavailable,
+}
+
+/// The reply of [policy_live_status] as an explanation takes it back, with whether the tunnel runs an older catalog.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunningStatus {
+    pub(crate) revision: u64,
+    pub(crate) policy_sequence: u64,
+    #[serde(default)]
+    pub(crate) using_previous_config: bool,
+    pub(crate) groups: Vec<RunningGroup>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RunningGroup {
+    pub(crate) group_id: String,
+    pub(crate) generation: u64,
+    pub(crate) state: GroupState,
+    pub(crate) active_member_id: Option<String>,
+    pub(crate) reason: Option<String>,
+    pub(crate) members: Vec<RunningMember>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RunningMember {
+    pub(crate) member_id: String,
+    server: ServerRef,
+    pub(crate) state: MemberState,
+    pub(crate) reason: Option<String>,
+    pub(crate) latency_ms: Option<i64>,
+    pub(crate) sample_age_ms: Option<i64>,
+}
+
+impl RunningStatus {
+    /// Without the groups that [groups], the catalog of today, has otherwise: what runs says nothing about those.
+    pub(crate) fn still_in(&self, groups: &BTreeMap<String, PolicyGroup>) -> Self {
+        let mut status = self.clone();
+        status.groups.retain(|live| {
+            groups.get(&live.group_id).is_some_and(|saved| {
+                live.members.iter().all(|member| {
+                    let same = saved.member(&member.member_id);
+                    same.is_some_and(|saved| saved.server == member.server)
+                })
+            })
+        });
+        status
+    }
 }
 
 /// [request]'s status with the IDs, names and servers of its groups and members. Refused as a whole

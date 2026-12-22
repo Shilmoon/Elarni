@@ -1032,15 +1032,15 @@ void main() {
       expect(active.policySequence, 12);
       expect(active.groupById('g-media')?.activeMember?.id, 'm2');
       expect(active.groupById('g-auto')?.state, 'blocked');
-      expect(active.toRuntimeExplainSnapshot()?.groups, hasLength(2));
+      expect(active.explained(usingPreviousConfig: true), {...validLiveSnapshot(), 'usingPreviousConfig': true});
 
       final stale = active.markStale();
       expect(stale.isStale, isTrue);
-      expect(stale.toRuntimeExplainSnapshot(), isNull);
+      expect(stale.explained(usingPreviousConfig: false), isNull);
 
       final inactive = LivePolicyGroupsSnapshot.decode({'active': false, 'groups': const []});
       expect(inactive.isInactive, isTrue);
-      expect(inactive.toRuntimeExplainSnapshot(), isNull);
+      expect(inactive.explained(usingPreviousConfig: false), isNull);
 
       // What the shared library refused is unknown (`policy_live.rs`), as is anything without a status.
       final badPayloads = <Object?>[
@@ -1054,7 +1054,7 @@ void main() {
         final decoded = LivePolicyGroupsSnapshot.decode(bad);
         expect(decoded.isUnknown, isTrue, reason: '$bad');
         expect(decoded.groups, isEmpty);
-        expect(decoded.toRuntimeExplainSnapshot(), isNull);
+        expect(decoded.explained(usingPreviousConfig: false), isNull);
       }
     });
 
