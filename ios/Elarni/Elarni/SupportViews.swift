@@ -522,3 +522,44 @@ struct ShortcutsView: View {
     }.navigationTitle("Shortcuts").navigationBarTitleDisplayMode(.inline)
   }
 }
+
+/// Shown once before first use (App Review 5.4): what Elarni sends, and to whom.
+struct PrivacyNoticeView: View {
+  @Environment(IOSAppModel.self) private var model
+  static let policyURL = URL(string: "https://elarni.app/privacy/")!
+  var body: some View {
+    ScrollView {
+      VStack(alignment: .leading, spacing: 20) {
+        Image(systemName: "hand.raised").font(.system(size: 40)).foregroundStyle(appTint(model.preferences.accent))
+          .accessibilityHidden(true)
+        Text("Your data").font(.largeTitle.bold()).accessibilityIdentifier("privacy.title")
+        point("person.crop.circle.badge.xmark", "Elarni has no account, analytics or ads. The developer receives no data from the app.")
+        point("server.rack", "Your traffic goes through the servers you add, or directly where your routing says so. Server operators can see what passes through them, as with any VPN or proxy.")
+        point("tray.full", "Updating a subscription or opening its details sends its provider the app version, the device’s system and a device ID made for that provider alone. Providers use it to limit devices.")
+        point("speedometer", "Connection checks open test pages at Google (gstatic.com) and Cloudflare, through your server unless your routing sends them directly.")
+        point("iphone", "Servers, subscriptions and settings stay on this device.")
+        Link("Privacy policy", destination: Self.policyURL).font(.body.weight(.medium))
+          .foregroundStyle(appTint(model.preferences.accent)).accessibilityIdentifier("privacy.policy")
+      }
+      .padding(24).frame(maxWidth: 560, alignment: .leading).frame(maxWidth: .infinity)
+    }
+    .safeAreaInset(edge: .bottom) {
+      Button { model.acceptPrivacyNotice() } label: {
+        Text("Continue").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 14)
+      }
+      .buttonStyle(AppPrimaryButtonStyle()).frame(maxWidth: 560).padding(.horizontal, 24).padding(.vertical, 12)
+      .accessibilityIdentifier("privacy.continue")
+      // The page's own color, so the text scrolls out of sight under the button.
+      .frame(maxWidth: .infinity).background(AppPalette.inset.ignoresSafeArea())
+    }
+    .background(AppPalette.inset.ignoresSafeArea())
+    .foregroundStyle(AppPalette.text)
+    .tint(appTint(model.preferences.accent))
+  }
+  private func point(_ systemImage: String, _ text: LocalizedStringKey) -> some View {
+    HStack(alignment: .top, spacing: 14) {
+      Image(systemName: systemImage).font(.title3).foregroundStyle(AppPalette.secondary).frame(width: 28).accessibilityHidden(true)
+      Text(text).fixedSize(horizontal: false, vertical: true)
+    }
+  }
+}

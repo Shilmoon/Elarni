@@ -1500,7 +1500,8 @@ internal fun sourceOptionsPayload(customRefresh: Boolean, values: Map<String, St
             results.forEach { (nodeID, result) ->
                 val node = catalog.nodeOrNull(nodeID)
                 // A failure names the apps it named; their labels are read once per result, not at each tick of the clock.
-                val outcome = key(nodeID) { remember(result) { if (result.string("status") == "success") tr(R.string.ms_value, result.optLong("latencyMs")) else errorMessage(result.string("error"), apps = result.strings("apps")) } }
+                val outcome = key(nodeID) { remember(result) { if (result.string("status") == "success") tr(R.string.ms_value, result.optLong("latencyMs"))
+                    else if (pingUncheckable(result)) tr(R.string.this_server_cannot_be_checked_so) else errorMessage(result.string("error"), apps = result.strings("apps")) } }
                 SettingsTile("${node?.string("name") ?: tr(R.string.server_word)}: $outcome",
                     "${pingScope(result)} · ${date(result.optDouble("timestamp"))}${if (node == null || !pingFresh(node, result, clock)) " · " + tr(R.string.outdated) else ""}")
             }

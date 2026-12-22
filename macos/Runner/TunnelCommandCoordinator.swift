@@ -124,9 +124,11 @@ final class TunnelCommandCoordinator {
     self.intent = intent
   }
 
+  /// `admit` runs when the command's turn comes, before a Connect saves its intent: what it refuses leaves the saved
+  /// intent and its revision as they were.
   @MainActor
   func perform(intent requested: Intent? = nil, automatic isAutomatic: Bool = false, concurrent: Bool = false,
-               readOnly: Bool = false,
+               readOnly: Bool = false, admit: (@MainActor () throws -> Void)? = nil,
                _ operation: @escaping @MainActor () async throws -> Void) async throws {
     if requested == .disconnected {
       // Stop supersedes active and queued work before waiting for ownership.
@@ -156,6 +158,7 @@ final class TunnelCommandCoordinator {
     let task = Task { @MainActor in
       await predecessor?.value
       try Task.checkCancellation()
+      try admit?()
       if requested == .connected { try self.persist(.connected) }
       try await operation()
     }

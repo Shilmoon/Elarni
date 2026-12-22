@@ -69,11 +69,12 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
     inputs.file(rootProject.file("../native/elarni-domain/tests/fixtures/update_and_url_checks.json"))
     inputs.file(rootProject.file("../native/elarni-domain/tests/fixtures/catalog_mutations.json"))
     inputs.file(rootProject.file("../native/elarni-domain/tests/fixtures/catalog_backup.json"))
+    inputs.file(rootProject.file("../native/elarni-domain/tests/fixtures/routing_import.json"))
 }
 kotlin { jvmToolchain(17) }
 dependencies {
     implementation(files("../../.build/android-native/elarni-libxray.aar"))
-    implementation(platform("androidx.compose:compose-bom:2026.11.01"))
+    implementation(platform("androidx.compose:compose-bom:2026.12.00"))
     implementation("androidx.compose.material3:material3")
     implementation("androidx.activity:activity-compose:1.13.0")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.4")
@@ -81,7 +82,7 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     // android.jar only stubs org.json; JVM tests need the real implementation.
     testImplementation("org.json:json:20260814")
-    androidTestImplementation(platform("androidx.compose:compose-bom:2026.11.01"))
+    androidTestImplementation(platform("androidx.compose:compose-bom:2026.12.00"))
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     androidTestImplementation("androidx.compose.ui:ui-test-junit4-accessibility")
     androidTestImplementation("androidx.test:core:1.7.0")

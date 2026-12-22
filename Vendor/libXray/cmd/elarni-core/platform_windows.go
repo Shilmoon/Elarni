@@ -98,6 +98,7 @@ var windowsPlatform = desktopPlatform{
 	catalogRoot:      windowsCatalogRoot,
 	runVPN:           runVPN,
 	reloadVPN:        reloadVPN,
+	switchVPN:        switchVPN,
 	stopVPN:          stopVPN,
 	tunnelUp:         platformTunnelUp,
 	controlVPN:       controlVPN,

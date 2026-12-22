@@ -5,10 +5,13 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1096,6 +1099,227 @@ func TestFailoverLeavesAServerThatJustFailedAlone(t *testing.T) {
 	if status, _ := ReadFailover(); !status.Exhausted || status.Active != "b" || status.Switches != 1 {
 		t.Fatalf("a server that just failed took the traffic back: %+v", status)
 	}
+}
+
+// With no server that answers, each retry also asks a backup that only failed a probe, however
+// lately: one that comes back takes the traffic at the next retry. Found in a loopback bench with
+// the production timings: both servers went down, the second came back 10 s later, and the traffic
+// moved to it 16 s after that.
+func TestFailoverTakesABackupThatComesBackWhileNoServerAnswers(t *testing.T) {
+	timings := testFailoverTimings()
+	timings.cooldown, timings.revisit = time.Hour, time.Hour
+	c := startFailoverCore(t, timings)
+	c.a.silent.Store(true)
+	c.b.silent.Store(true)
+	go c.fetch("site.test", "/", time.Second)
+	waitFailover(t, "with no server left", func(status FailoverStatus) bool { return status.Exhausted })
+	back := time.Now()
+	c.b.silent.Store(false)
+	waitFailover(t, "after the backup came back", func(status FailoverStatus) bool { return status.Active == "b" && !status.Exhausted })
+	// The retry under way when it came back, or the next one: each retry asks the server in use first.
+	retries := 0
+	for _, at := range c.a.arrived() {
+		if at.After(back) {
+			retries++
+		}
+	}
+	if retries > 1 {
+		t.Fatalf("the backup took the traffic %d retries after it came back", retries)
+	}
+}
+
+// startFailoverGroup starts a core whose balancer holds servers, the first one in use, and a
+// selector over them that probes with page.
+func startFailoverGroup(t *testing.T, timings failoverTimings, page string, servers ...*failoverServer) {
+	t.Helper()
+	var outbounds []any
+	var members []string
+	for _, server := range servers {
+		outbounds = append(outbounds, map[string]any{"tag": server.name, "protocol": "freedom", "settings": map[string]any{"redirect": server.address}})
+		members = append(members, server.name)
+	}
+	raw, err := json.Marshal(map[string]any{"log": map[string]any{"loglevel": "none"}, "outbounds": outbounds,
+		"routing": map[string]any{"domainStrategy": "AsIs",
+			"rules":     []any{map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"}},
+			"balancers": []any{map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:" + members[0]}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := RunXrayFromJSON(string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = StopXray() })
+	if err := startFailover(FailoverSpec{Balancer: "elarni-failover", Members: members, Targets: []FailoverTarget{{URL: page}}}, timings); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// With more servers down, each retry asks the server in use and then one backup that failed a
+// probe, the one asked longest ago, so the backups take turns: a retry asks one backup more at most,
+// the selector's connections keep their spacing, and the waits between retries keep growing. A
+// censor freezes a name that gets a burst of handshakes.
+func TestFailoverAsksTheBackupsInTurnWhileNoServerAnswers(t *testing.T) {
+	timings := testFailoverTimings()
+	timings.idle, timings.spacing, timings.cooldown, timings.revisit = 100*time.Millisecond, 50*time.Millisecond, time.Hour, time.Hour
+	timings.retries = []time.Duration{100 * time.Millisecond, 200 * time.Millisecond, 400 * time.Millisecond}
+	servers := map[string]*failoverServer{}
+	var group []*failoverServer
+	for _, name := range []string{"a", "b", "c", "d"} {
+		servers[name] = newFailoverServer(t, name)
+		group = append(group, servers[name])
+	}
+	// Each probe fails at once: the server takes its connection and closes it.
+	startFailoverGroup(t, timings, "http://probe.test/drop", group...)
+	waitFailover(t, "with no server left", func(status FailoverStatus) bool { return status.Exhausted })
+	// The first round asks each backup once; then b, c, d and b again.
+	deadline := time.Now().Add(10 * time.Second)
+	for len(servers["b"].arrived()) < 3 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the backups were not asked in turn: b %d, c %d, d %d connections",
+				len(servers["b"].arrived()), len(servers["c"].arrived()), len(servers["d"].arrived()))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	type arrival struct {
+		server string
+		at     time.Time
+	}
+	var timeline []arrival
+	// The backups first: a retry asks the server in use before its backup.
+	for _, name := range []string{"b", "c", "d", "a"} {
+		for _, at := range servers[name].arrived() {
+			timeline = append(timeline, arrival{name, at})
+		}
+	}
+	slices.SortFunc(timeline, func(x, y arrival) int { return x.at.Compare(y.at) })
+	first := servers["d"].arrived()[0]
+	backups, retries, since := "", 0, 1
+	for i, arrival := range timeline {
+		if i > 0 && arrival.at.Sub(timeline[i-1].at) < timings.spacing/2 {
+			t.Fatalf("connections %d and %d came %v apart: %v", i, i+1, arrival.at.Sub(timeline[i-1].at), timeline)
+		}
+		if !arrival.at.After(first) {
+			continue
+		}
+		if arrival.server == "a" {
+			// The retry waits its step after the last probe of the round before it.
+			if step := timings.retries[min(retries, len(timings.retries)-1)]; arrival.at.Sub(timeline[i-1].at) < step {
+				t.Fatalf("retry %d came %v after the round before it, its step is %v", retries+1, arrival.at.Sub(timeline[i-1].at), step)
+			}
+			retries, since = retries+1, 0
+			continue
+		}
+		if since++; since > 1 {
+			t.Fatalf("a retry asked more than one backup: %v", timeline)
+		}
+		backups += arrival.server
+	}
+	if len(backups) < 4 || !strings.HasPrefix("bcdbcdbcd", backups) {
+		t.Fatalf("the backups were asked %q over %d retries", backups, retries)
+	}
+}
+
+// A backup asked early that failed again is asked at its revisit all the same: the retry that finds
+// more than one backup due asks them all, as without the early requests.
+func TestFailoverAsksABackupAtItsRevisitAfterAnEarlyRequest(t *testing.T) {
+	timings := testFailoverTimings()
+	timings.idle, timings.cooldown, timings.revisit = 100*time.Millisecond, time.Hour, 600*time.Millisecond
+	// The first three retries come before the revisit and ask b, c and b early; the fourth comes
+	// after it, and sooner than a revisit after the last early request.
+	timings.retries = []time.Duration{50 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond, 400 * time.Millisecond}
+	a, b, c := newFailoverServer(t, "a"), newFailoverServer(t, "b"), newFailoverServer(t, "c")
+	startFailoverGroup(t, timings, "http://probe.test/drop", a, b, c)
+	waitFailover(t, "with no server left", func(status FailoverStatus) bool { return status.Exhausted })
+	first := c.arrived()[0]
+	// Each connection to the server in use after the first round begins a retry.
+	retries := func() []time.Time {
+		arrivals := a.arrived()
+		return arrivals[slices.IndexFunc(append(arrivals, time.Now()), first.Before):]
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for len(retries()) < 5 {
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d retries", len(retries()))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// A retry's connections may bear one time: a clock may step by 15 ms, as on Windows.
+	asked := func(server *failoverServer, from, to time.Time) bool {
+		return slices.ContainsFunc(server.arrived(), func(at time.Time) bool { return !at.Before(from) && at.Before(to) })
+	}
+	began := retries()
+	since := func(arrivals []time.Time) (ms []int64) {
+		for _, at := range arrivals {
+			ms = append(ms, at.Sub(first).Milliseconds())
+		}
+		return ms
+	}
+	for i := range began[:4] {
+		if asked(b, began[i], began[i+1]) && asked(c, began[i], began[i+1]) {
+			return
+		}
+	}
+	t.Fatalf("no retry asked both backups once their revisit had passed; ms after the first round: a %v, b %v, c %v",
+		since(a.arrived()), since(b.arrived()), since(c.arrived()))
+}
+
+// A backup whose transfers stalled passes small probes and is not asked before its revisit while
+// no server answers, nor is the server the traffic left, which is asked at its revisit; a reserve
+// policy asks each server at each retry, as before.
+func TestFailoverAsksNoOtherServerEarlyWhileNoServerAnswers(t *testing.T) {
+	timings := testFailoverTimings()
+	timings.cooldown, timings.revisit = time.Hour, time.Hour
+	t.Run("stalled", func(t *testing.T) {
+		c := newFailoverCore(t)
+		c.b.frozen.Store(200)
+		c.start(timings, true)
+		c.a.refuse()
+		_ = c.fetch("site.test", "/", 2*time.Second)
+		waitFailover(t, "with a backup that freezes", func(status FailoverStatus) bool { return status.Exhausted })
+		asked := c.b.accepted.Load()
+		// Several retries go by.
+		time.Sleep(500 * time.Millisecond)
+		if status, _ := ReadFailover(); !status.Exhausted || status.Members[1].Reason != "stalled" || c.b.accepted.Load() != asked {
+			t.Fatalf("with a backup that freezes: %+v, %d more connections", status, c.b.accepted.Load()-asked)
+		}
+	})
+	t.Run("carried the traffic", func(t *testing.T) {
+		timings := timings
+		timings.idle = 100 * time.Millisecond
+		c := startFailoverCore(t, timings)
+		c.a.silent.Store(true)
+		waitFailover(t, "after the first server failed its probes", func(status FailoverStatus) bool { return status.Active == "b" })
+		c.a.silent.Store(false)
+		c.b.silent.Store(true)
+		waitFailover(t, "with no server left", func(status FailoverStatus) bool { return status.Exhausted })
+		asked := c.a.accepted.Load()
+		time.Sleep(time.Second)
+		if status, _ := ReadFailover(); !status.Exhausted || status.Active != "b" || status.Members[0].Reason != "probe" || c.a.accepted.Load() != asked {
+			t.Fatalf("the server the traffic left was asked early: %+v, %d more connections", status, c.a.accepted.Load()-asked)
+		}
+	})
+	t.Run("reserve policy", func(t *testing.T) {
+		c := newReserveCore(t)
+		c.quiet("a", "b", "r", "s")
+		reserve := reserveTimings()
+		reserve.cooldown, reserve.revisit = time.Hour, time.Hour
+		c.start(reserve)
+		deadline := time.Now().Add(10 * time.Second)
+		for len(c.a.arrived()) < 3 {
+			if time.Now().After(deadline) {
+				t.Fatalf("no retries: %d connections to the server in use", len(c.a.arrived()))
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		// Each retry asks the server in use, then b, r and s once each.
+		b, r, s := len(c.b.arrived()), len(c.r.arrived()), len(c.s.arrived())
+		a := len(c.a.arrived())
+		for _, n := range []int{b, r, s} {
+			if n < a-1 || n > a {
+				t.Fatalf("over %d rounds the other servers were asked b %d, r %d, s %d times", a, b, r, s)
+			}
+		}
+	})
 }
 
 // lostQueries is the path of a DNS client whose queries get no answer; ids are those of the
@@ -2200,7 +2424,7 @@ func TestFailoverMultiPageRetriesAndHedgesRespect500msSpacing(t *testing.T) {
 
 	done := make(chan ProbeOutcome, 1)
 	go func() {
-		done <- f.probe(context.Background(), f.members[0], ProbePriorityOutage)
+		done <- f.probe(context.Background(), f.members[0], ProbePriorityOutage, false)
 	}()
 
 	// Page 1 (/drop) starts at 0 and fails; Page 2 (/slow) queues for 500ms.
@@ -2306,7 +2530,7 @@ func TestFailoverQueueTimeoutNeverMarksServerFailed(t *testing.T) {
 	// Active check hits queue timeout -> must return ProbeOutcomeQueueTimeout and NOT bump checks or fail member.
 	checkDone := make(chan ProbeOutcome, 1)
 	go func() {
-		checkDone <- f.check(context.Background(), ProbePriorityOutage)
+		checkDone <- f.check(context.Background(), ProbePriorityOutage, false)
 	}()
 	waitCondition(t, 2*time.Second, "check queued", func() bool { return sched.Stats().Queued == 1 })
 	clock.Advance(200 * time.Millisecond)
@@ -2530,7 +2754,7 @@ func TestFailoverMultiPageCancelBeforeHedgeDoesNotDeadlockStopXray(t *testing.T)
 	probeCtx, probeCancel := context.WithCancel(context.Background())
 	probeDone := make(chan ProbeOutcome, 1)
 	go func() {
-		probeDone <- f.probe(probeCtx, f.members[0], ProbePriorityOutage)
+		probeDone <- f.probe(probeCtx, f.members[0], ProbePriorityOutage, false)
 	}()
 	select {
 	case <-accepted:
@@ -2660,7 +2884,7 @@ func TestHTTPOutboundProbeIssuesStrictlyOnePhysicalDialPerAdmission(t *testing.T
 	f.cancel()
 	<-f.done
 
-	outcome := f.probe(context.Background(), f.members[0], ProbePriorityOutage)
+	outcome := f.probe(context.Background(), f.members[0], ProbePriorityOutage, false)
 	if outcome != ProbeOutcomeFailed {
 		t.Fatalf("HTTP outbound probe outcome = %q, want ProbeOutcomeFailed", outcome)
 	}
@@ -2669,5 +2893,394 @@ func TestHTTPOutboundProbeIssuesStrictlyOnePhysicalDialPerAdmission(t *testing.T
 	}
 	if got := observedDials.Load(); got != 1 {
 		t.Fatalf("physical dial observer fired %d times, want strictly 1", got)
+	}
+}
+
+// A probe of an ordinary server passes on anything that came back through it. Through an XDNS
+// outbound that is no proof: only a page that answered in full with a 2xx status is. And each of
+// its fetches is a new tunnel client, so the next page is asked only when the one before failed.
+func TestFailoverProbesAnXDNSMemberByACompletedAnswerOnly(t *testing.T) {
+	var (
+		mu    sync.Mutex
+		asked []string
+	)
+	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		asked = append(asked, r.URL.Path)
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/missing":
+			w.WriteHeader(http.StatusNotFound)
+		case "/held":
+			// Until the probe gives the fetch up.
+			<-r.Context().Done()
+		case "/partial":
+			// The answer begins and never ends.
+			if connection, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				_, _ = connection.Write([]byte("HTTP/1.1 200 OK\r\nContent-Le"))
+				_, _ = io.Copy(io.Discard, connection)
+				_ = connection.Close()
+			}
+		case "/truncated":
+			// The whole head, then one byte of the body it names, and the end.
+			if connection, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				_, _ = connection.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\nx"))
+				_ = connection.Close()
+			}
+		case "/stalled":
+			// The whole head and one byte, then nothing until the probe gives the fetch up.
+			w.Header().Set("Content-Length", "10")
+			_, _ = w.Write([]byte("x"))
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		}
+	}))
+	defer web.Close()
+	server, err := StartXrayFromJSON(fmt.Sprintf(`{"log":{"loglevel":"none"},
+		"outbounds":[{"tag":"a","protocol":"freedom","settings":{"redirect":%q}}],
+		"routing":{"rules":[{"type":"field","network":"tcp,udp","balancerTag":"elarni-failover"}],
+			"balancers":[{"tag":"elarni-failover","selector":["elarni-exact:a"]}]}}`, web.Listener.Addr().String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = server.Close() }()
+	timings := testFailoverTimings()
+	timings.probe, timings.hedge = 400*time.Millisecond, 50*time.Millisecond
+	probe := func(xdns bool, pages ...string) (bool, string) {
+		mu.Lock()
+		asked = nil
+		mu.Unlock()
+		f := &failover{spec: FailoverSpec{Balancer: "elarni-failover"}, timings: timings, server: server,
+			routes: server.GetFeature(routing.RouterType()).(*router.Router)}
+		for _, page := range pages {
+			f.spec.Targets = append(f.spec.Targets, FailoverTarget{URL: "http://probe.test" + page})
+		}
+		passed := f.probe(context.Background(), &failoverMember{tag: "a", xdns: xdns}, ProbePriorityOutage, false) == ProbeOutcomeSuccess
+		mu.Lock()
+		defer mu.Unlock()
+		return passed, strings.Join(asked, " ")
+	}
+	for _, check := range []struct {
+		name      string
+		pages     []string
+		passes    bool   // for an ordinary member; an XDNS member's probe passes when xdns is set
+		asked     string // by an ordinary member
+		xdns      bool
+		xdnsAsked string
+	}{
+		{"a page that is missing", []string{"/missing"}, true, "/missing", false, "/missing"},
+		{"an answer that began", []string{"/partial"}, true, "/partial", false, "/partial"},
+		{"a body cut short", []string{"/truncated"}, true, "/truncated", false, "/truncated"},
+		{"a body that stalls", []string{"/stalled"}, true, "/stalled", false, "/stalled"},
+		{"a body cut short before a quick page", []string{"/truncated", "/"}, true, "/truncated", true, "/truncated /"},
+		{"a slow page before a quick one", []string{"/held", "/"}, true, "/held /", false, "/held"},
+		{"a missing page before a quick one", []string{"/missing", "/"}, true, "/missing", true, "/missing /"},
+	} {
+		if passed, asked := probe(false, check.pages...); passed != check.passes || asked != check.asked {
+			t.Errorf("%s, an ordinary member: passed %v after asking %q", check.name, passed, asked)
+		}
+		if passed, asked := probe(true, check.pages...); passed != check.xdns || asked != check.xdnsAsked {
+			t.Errorf("%s, an XDNS member: passed %v after asking %q", check.name, passed, asked)
+		}
+	}
+}
+
+// While a selector runs, a reload of the core's routing may not take an XDNS member away: a check of
+// it under way would pass for an outbound that is gone, and its tag could come back as another one,
+// Direct too. That takes a restart. An XDNS outbound no selector holds goes as before.
+func TestReloadKeepsTheXDNSMembersOfARunningSelector(t *testing.T) {
+	silent, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = silent.Close() })
+	certificate, _ := xdnsTestLeaf(t)
+	config := xdnsTestClient(t, certificate, silent.LocalAddr().String(), 1)
+	runUnadmitted(t, config)
+	without := func(config, tag string) string {
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(config), &parsed); err != nil {
+			t.Fatal(err)
+		}
+		var kept []any
+		for _, outbound := range parsed["outbounds"].([]any) {
+			if outbound.(map[string]any)["tag"] != tag {
+				kept = append(kept, outbound)
+			}
+		}
+		parsed["outbounds"] = kept
+		return marshal(t, parsed)
+	}
+	timings := testFailoverTimings()
+	timings.stall = time.Hour
+	if err := startFailover(FailoverSpec{Balancer: "elarni-failover", Members: []string{"xdns", "other"},
+		Targets: []FailoverTarget{{URL: "http://probe.test/"}}}, timings); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReloadRouting(without(config, "xdns")); !errors.Is(err, ErrRestartNeeded) {
+		t.Fatalf("a reload that takes the selector's XDNS member away: %v", err)
+	}
+	StopFailover()
+	if err := ReloadRouting(without(config, "xdns")); err != nil {
+		t.Fatalf("a reload that takes an XDNS outbound no selector holds away: %v", err)
+	}
+}
+
+// heldPages answers "/" with "ok" and "/big" with a body a transfer check passes on; the page named
+// by hold, or every page while hold is "*", waits, after it is told on arrived, for release.
+type heldPages struct {
+	address string
+	hold    atomic.Value
+	arrived chan string
+	release chan struct{}
+}
+
+func newHeldPages(t *testing.T) *heldPages {
+	t.Helper()
+	pages := &heldPages{arrived: make(chan string, 16), release: make(chan struct{})}
+	pages.hold.Store("")
+	quit := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if held := pages.hold.Load().(string); held == "*" || r.URL.Path == held {
+			pages.arrived <- r.URL.Path
+			select {
+			case <-pages.release:
+			case <-quit:
+				return
+			}
+		}
+		if r.URL.Path == "/big" {
+			fmt.Fprint(w, strings.Repeat("x", failoverBody))
+			return
+		}
+		fmt.Fprint(w, "ok")
+	}))
+	t.Cleanup(server.Close)
+	t.Cleanup(func() { close(quit) })
+	pages.address = server.Listener.Addr().String()
+	return pages
+}
+
+// next waits for a page held to arrive.
+func (pages *heldPages) next() bool {
+	select {
+	case <-pages.arrived:
+		return true
+	case <-time.After(10 * time.Second):
+		return false
+	}
+}
+
+// config is a core whose server a no server answers and whose server b sends every connection to
+// the pages; rule, when set, is a name its rules send direct.
+func (pages *heldPages) config(rule string) string {
+	rules := `{"type":"field","network":"tcp,udp","balancerTag":"elarni-failover"}`
+	if rule != "" {
+		rules = fmt.Sprintf(`{"type":"field","domain":["full:%s"],"outboundTag":"direct"},`, rule) + rules
+	}
+	return fmt.Sprintf(`{"log":{"loglevel":"none"},"outbounds":[
+		{"tag":"a","protocol":"freedom","settings":{"redirect":"127.0.0.1:1"}},
+		{"tag":"b","protocol":"freedom","settings":{"redirect":%q}},{"tag":"direct","protocol":"freedom"}],
+		"routing":{"rules":[%s],"balancers":[{"tag":"elarni-failover","selector":["elarni-exact:a"]}]}}`, pages.address, rules)
+}
+
+// selector runs config("") as the core, again when one runs, and makes it a selector of a and b,
+// on a and not started; b carries XDNS when xdns is set. Its checks wait long for a page.
+func (pages *heldPages) selector(t *testing.T, xdns bool) *failover {
+	t.Helper()
+	_ = StopXray()
+	if err := RunXrayFromJSON(pages.config("")); err != nil {
+		t.Fatal(err)
+	}
+	timings := testFailoverTimings()
+	timings.probe = 5 * time.Second
+	timings.transfer = nodep.TransferLimits{Total: 5 * time.Second, Idle: 5 * time.Second, Pass: failoverBody / 2}
+	server := runningCore().(*core.Instance)
+	manager := server.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	f := &failover{spec: FailoverSpec{Balancer: "elarni-failover", Members: []string{"a", "b"},
+		Targets: []FailoverTarget{{URL: "http://probe.test/"}}, Transfers: []FailoverTarget{{URL: "http://probe.test/big"}}},
+		timings: timings, server: server, routes: server.GetFeature(routing.RouterType()).(*router.Router),
+		open: server.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher), done: make(chan struct{}), turn: make(chan struct{})}
+	for _, tag := range []string{"a", "b"} {
+		f.members = append(f.members, &failoverMember{tag: tag, xdns: tag == "b" && xdns,
+			health: manager.GetHandler(tag).(*proxyman.Handler).Health()})
+	}
+	// The path baseline a start takes: a path change an earlier test made is none under this one.
+	f.observeFromNow()
+	return f
+}
+
+// commitChange is what may come while the selector waits to apply a check (routingCommitMu, which a
+// reload holds from its new rules to its new generation): a check counts after it only when counts
+// is set and the member is no XDNS member.
+type commitChange struct {
+	name   string
+	apply  func(f *failover, cancel context.CancelFunc)
+	counts bool
+}
+
+var commitChanges = []commitChange{
+	{"a reload's commit", func(*failover, context.CancelFunc) { coreGeneration.Add(1) }, true},
+	{"a network change", func(f *failover, _ context.CancelFunc) { f.changed.Store(true) }, false},
+	{"the selector's end", func(_ *failover, cancel context.CancelFunc) { cancel() }, false},
+}
+
+// A probe or transfer check of an XDNS member that a reload of the core's routing came during says
+// nothing about it under the routing in place now. A round neither takes such a backup nor fails it.
+// An ordinary backup is taken as before.
+func TestFailoverTakesNoXDNSMemberOnACheckAReloadOutlived(t *testing.T) {
+	pages := newHeldPages(t)
+	t.Cleanup(func() { _ = StopXray() })
+	// across runs check while a reload comes after the page held arrived and before its answer.
+	across := func(held string, check func()) {
+		pages.hold.Store(held)
+		ended := make(chan struct{})
+		go func() {
+			defer close(ended)
+			check()
+		}()
+		if !pages.next() {
+			t.Fatalf("%s: the check did not arrive", held)
+		}
+		if err := ReloadRouting(pages.config("moved.test")); err != nil {
+			t.Error(err)
+		}
+		pages.release <- struct{}{}
+		<-ended
+	}
+	for _, check := range []struct {
+		held string
+		xdns bool
+		want int
+	}{{"/", true, 0}, {"/big", true, 0}, {"/", false, 1}, {"/big", false, 1}} {
+		f := pages.selector(t, check.xdns)
+		across(check.held, func() { f.round(context.Background(), "dial", time.Time{}) })
+		if f.active != check.want || !f.members[1].failedAt.IsZero() {
+			t.Errorf("%s held across a reload, XDNS %v: active %d, want %d; backup %+v", check.held, check.xdns, f.active, check.want, f.members[1])
+		}
+	}
+
+	// The commit window: a reload holds routingCommitMu from its new rules to its new generation. A
+	// round whose checks passed waits for it to move, and then takes no XDNS member; an ordinary one
+	// is taken as before. A network change or the selector's end while it waits takes neither.
+	pages.hold.Store("")
+	for _, change := range commitChanges {
+		for _, xdns := range []bool{true, false} {
+			f := pages.selector(t, xdns)
+			ctx, cancel := context.WithCancel(context.Background())
+			routingCommitMu.Lock()
+			ended := make(chan struct{})
+			go func() {
+				defer close(ended)
+				f.round(ctx, "dial", time.Time{})
+			}()
+			waited := waitLocking("(*failover).commit(")
+			change.apply(f, cancel)
+			routingCommitMu.Unlock()
+			<-ended
+			cancel()
+			want := 0
+			if change.counts && !xdns {
+				want = 1
+			}
+			if !waited || f.active != want || !f.members[1].failedAt.IsZero() {
+				t.Errorf("a move under %s, XDNS %v: waited %v, active %d, want %d; backup %+v", change.name, xdns, waited, f.active, want, f.members[1])
+			}
+		}
+	}
+	// A reload waits for a move under way before it replaces the rules or grows the generation.
+	routes := pages.selector(t, true).routes
+	rules, generation := len(routes.ListRule()), coreGeneration.Load()
+	routingCommitMu.Lock()
+	reloaded := make(chan error, 1)
+	go func() { reloaded <- ReloadRouting(pages.config("moved.test")) }()
+	waited := waitLocking("ReloadRoutingRestoring(")
+	kept := len(routes.ListRule()) == rules && coreGeneration.Load() == generation
+	routingCommitMu.Unlock()
+	if err := <-reloaded; !waited || !kept || err != nil || len(routes.ListRule()) == rules || coreGeneration.Load() == generation {
+		t.Errorf("a reload during a move: waited %v, rules and generation kept meanwhile %v, %v", waited, kept, err)
+	}
+}
+
+// The checks of the server in use count under the routing they ran under. An XDNS server's check that
+// a reload of the core's routing came during, or whose answer came while a reload was committing, neither
+// clears it when no other server answered nor counts as a probe or a transfer check; and no server's
+// check counts that the selector's end or a network change came after while it waited for that commit.
+// An ordinary server's check counts after a reload as before.
+func TestFailoverAppliesNoCheckOfTheServerInUseThatARoutingChangeOutlived(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+	for _, check := range []struct {
+		name    string
+		held    string
+		prepare func(f *failover)
+		counted func(f *failover) bool
+	}{
+		{"the probe of a server no other replaced", "/", func(f *failover) {
+			f.exhausted = true
+			f.members[1].fail("probe", time.Time{}, time.Now())
+		}, func(f *failover) bool { return !f.exhausted && !f.members[1].cleared.IsZero() }},
+		{"the transfer check of a stalled server no other replaced", "/big", func(f *failover) {
+			f.exhausted = true
+			f.members[1].fail("stalled", time.Time{}, time.Now())
+		}, func(f *failover) bool { return !f.exhausted && f.transfers == 1 }},
+		{"a probe nothing asked for", "/", func(f *failover) {
+			f.unchecked, f.transferAt = true, time.Now().Add(time.Hour)
+		}, func(f *failover) bool { return !f.unchecked && !f.members[1].cleared.IsZero() }},
+		{"a transfer check that was due", "/big", func(f *failover) { f.due = true },
+			func(f *failover) bool { return f.transfers == 1 }},
+	} {
+		t.Run(check.name, func(t *testing.T) {
+			// A reload whose commit came whole while the answer was held, then the commit window.
+			for _, change := range append([]commitChange{{name: "a reload across the check", counts: true}}, commitChanges...) {
+				for _, xdns := range []bool{true, false} {
+					pages := newHeldPages(t)
+					f := pages.selector(t, xdns)
+					f.active = 1
+					check.prepare(f)
+					pages.hold.Store(check.held)
+					ctx, cancel := context.WithCancel(context.Background())
+					go f.run(ctx)
+					name := fmt.Sprintf("%s, XDNS %v", change.name, xdns)
+					arrived := pages.next()
+					f.mu.Lock()
+					seq := f.status.Seq
+					f.mu.Unlock()
+					// Each check after this one waits until the selector's end.
+					waited := true
+					if arrived && change.apply == nil {
+						if err := ReloadRouting(pages.config("moved.test")); err != nil {
+							t.Errorf("%s: %v", name, err)
+						}
+						pages.hold.Store("*")
+						pages.release <- struct{}{}
+					} else if arrived {
+						routingCommitMu.Lock()
+						pages.hold.Store("*")
+						pages.release <- struct{}{}
+						waited = waitLocking("(*failover).commit(")
+						change.apply(f, cancel)
+						routingCommitMu.Unlock()
+					}
+					// Then the check was applied and published, or the next one began, or the selector ended.
+					counts, settled := change.counts && !xdns, ctx.Err() != nil
+					for deadline := time.Now().Add(10 * time.Second); arrived && counts && !settled && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+						f.mu.Lock()
+						settled = f.status.Seq != seq
+						f.mu.Unlock()
+					}
+					if arrived && !counts && !settled {
+						settled = pages.next()
+					}
+					cancel()
+					<-f.done
+					if !arrived || !waited || !settled {
+						t.Fatalf("%s: arrived %v, waited for the commit %v, settled %v", name, arrived, waited, settled)
+					}
+					if got := check.counted(f); got != counts {
+						t.Errorf("%s: counted %v, want %v", name, got, counts)
+					}
+				}
+			}
+		})
 	}
 }

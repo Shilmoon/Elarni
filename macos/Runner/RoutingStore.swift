@@ -1241,7 +1241,6 @@ final class RoutingStore {
       catalog.profiles[index].workingProfile = profileData
       catalog.profiles[index].routeModel = routeData
       catalog.profiles[index].edited = true
-      catalog.profiles[index].enabled = true
       catalog.profiles[index].updatedAt = Date()
     } else {
       previous = nil
@@ -1311,12 +1310,14 @@ final class RoutingStore {
       ?? "Routing Profile"
     let profileData = try JSONSerialization.data(withJSONObject: profile, options: [.sortedKeys])
     let routeData = try JSONSerialization.data(withJSONObject: routeModel, options: [.sortedKeys])
+    let id: String
     var previous: RoutingRecord?
     do {
       if let index = catalog.profiles.firstIndex(where: {
         $0.providerSubscriptionID == subscriptionID
       }) {
         previous = catalog.profiles[index]
+        id = catalog.profiles[index].id
         catalog.profiles[index].providerProfile = profileData
         catalog.profiles[index].providerRouteModel = routeData
         catalog.profiles[index].updatedAt = Date()
@@ -1326,7 +1327,7 @@ final class RoutingStore {
           catalog.profiles[index].routeModel = routeData
         }
       } else {
-        let id = UUID().uuidString.lowercased()
+        id = UUID().uuidString.lowercased()
         catalog.profiles.append(RoutingRecord(
           id: id,
           name: name,
@@ -1345,10 +1346,9 @@ final class RoutingStore {
           assetRevision: nil,
           reductionStatus: "disabled"
         ))
-        if catalog.assignments[subscriptionID] == nil, !isManual(subscriptionID: subscriptionID) {
-          catalog.assignments[subscriptionID] = id
-        }
       }
+      // Only an onadd link turns the profile on, and never over the user's own choice.
+      if decoded.activate, !isManual(subscriptionID: subscriptionID) { catalog.assignments[subscriptionID] = id }
       for index in catalog.profiles.indices where catalog.profiles[index].providerSubscriptionID == subscriptionID {
         try rebuildManaged(index: index)
         if let previous, !previous.edited && previous.policy == nil {
@@ -2397,19 +2397,19 @@ final class RoutingStore {
   private func rebuildManaged(index: Int) throws {
     let sources = try managedSources(catalog.profiles[index].workingProfile)
     let previous = catalog.profiles[index].managedSources
+    let targeted = catalog.profiles[index].policy != nil
     catalog.profiles[index].managedSources = sources.map { source in
       if let unchanged = previous?.first(where: { $0.source == source }) { return unchanged }
-      // Reuse verified contents and schedule only when ID, URL, and matchMode all match (Plan §3.1).
-      if let sameContent = previous?.first(where: {
-        $0.source.id == source.id && $0.source.url == source.url && $0.source.matchMode == source.matchMode
-      }) {
-        return ManagedSourceState(source: source, domains: sameContent.domains, revision: sameContent.revision,
-          lastSuccessfulFetch: sameContent.lastSuccessfulFetch, schedule: sameContent.schedule)
+      // A list with a new URL keeps its last download until the new one arrives, and one whose rule has a new target.
+      let retained = previous?.first {
+        $0.source.id == source.id && $0.source.matchMode == source.matchMode
+          && ($0.source.destination == source.destination
+            || targeted && $0.source.url == source.url && ![$0.source.destination, source.destination].contains("dns"))
       }
-      // Changing URL or matchMode invalidates cached domains, revision, and fetch timestamp until refetched.
-      return ManagedSourceState(source: source, domains: [], revision: nil,
-        lastSuccessfulFetch: nil,
-        schedule: .initial(last: nil, now: now(), interval: Self.managedInterval))
+      return ManagedSourceState(source: source, domains: retained?.domains ?? [], revision: retained?.revision,
+        lastSuccessfulFetch: retained?.lastSuccessfulFetch,
+        schedule: retained.flatMap { $0.source.url == source.url ? $0.schedule : nil }
+          ?? .initial(last: nil, now: now(), interval: Self.managedInterval))
     }
     catalog.profiles[index].routeModel = try effectiveManagedRoute(catalog.profiles[index])
   }

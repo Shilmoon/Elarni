@@ -3,6 +3,7 @@ package retry_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"testing"
@@ -55,6 +56,23 @@ func TestOnContextRetriesOnlyErrorsAnotherAttemptCanFix(t *testing.T) {
 				t.Fatalf("%d attempts, want %d", attempts, test.attempts)
 			}
 		})
+	}
+}
+
+// A dial the failover gave up is not made again, whichever way its proxy retries.
+func TestAGivenUpDialIsNotRepeated(t *testing.T) {
+	for name, strategy := range map[string]func(func() error) error{
+		"On": retry.ExponentialBackoff(5, 1).On,
+		"OnContext": func(method func() error) error {
+			return retry.ExponentialBackoff(5, 1).OnContext(context.Background(), method)
+		},
+	} {
+		for _, given := range []error{retry.ErrGivenUp, fmt.Errorf("dial: %w", retry.ErrGivenUp), retry.Again(retry.ErrGivenUp)} {
+			attempts := 0
+			if err := strategy(func() error { attempts++; return given }); !errors.Is(err, retry.ErrRetryFailed) || attempts != 1 {
+				t.Errorf("%s of %v: %v after %d attempts", name, given, err, attempts)
+			}
+		}
 	}
 }
 

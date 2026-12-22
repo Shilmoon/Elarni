@@ -339,6 +339,9 @@
     <string name="connected_no_traffic">Подключено · нет трафика</string>
     <string name="connected_transfers_cut_off">Подключено · передача обрывается</string>
     <string name="this_server_s_network_cuts_transfers_off">Подключено, но сеть этого сервера обрывает передачу данных. Страницы не загрузятся; выберите другой сервер.</string>
+    <string name="this_server_cannot_be_checked_so">Этот сервер нельзя проверить, поэтому Elarni не может подтвердить, что трафик проходит.</string>
+    <string name="cannot_check">Нельзя проверить</string>
+    <string name="dns_tunnel">DNS-туннель</string>
     <string name="connected">Подключено</string>
     <string name="connecting">Подключение…</string>
     <string name="paused">Пауза</string>

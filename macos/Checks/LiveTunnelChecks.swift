@@ -22,6 +22,7 @@ struct LiveTunnelChecks {
     try await resolverCancellation()
     try await preparedReuse()
     try await standbyAddressRefresh()
+    try await incompleteGroupIdentity()
     try await coreFailover()
     try await coreFailoverUnderOwnRules()
     try await backupOwnHosts()
@@ -30,6 +31,8 @@ struct LiveTunnelChecks {
     try await backupDnsMatcherUsesSelectedAssetsAndIsolatesFailures()
     try await livePolicySwitchKeepsDirectAndG2Alive()
     try await policyFixedCheckpointAndBlockedPathQualification()
+    try await xdnsResolvers()
+    try await xdnsCheckBinding()
     try require(elarni_packet_abi_version() == ELARNI_PACKET_ABI_VERSION, "packet bridge ABI")
     let hosts = try invoke("profileHostMappings", ["configJSON": "{\"dns\":{\"hosts\":{\"domain:provider.test\":\"192.0.2.8\"}}}", "hosts": ["edge.provider.test"]]) as! [String: Any]
     let host = hosts["edge.provider.test"] as? [String: Any]
@@ -534,6 +537,39 @@ struct LiveTunnelChecks {
     print("PASS a standby's extra DNS answer stays inside the tunnel")
   }
 
+  // A provider group whose reserve the core cannot hold (its Keychain item is gone) runs without it, and is still the
+  // group to the apps: the status names it, so they follow the core's active member. A plan without a reserve is not.
+  static func incompleteGroupIdentity() async throws {
+    let attempt = ProviderBoundaryEvidence.reset()
+    defer { ProviderBoundaryEvidence.finish(attempt) }
+    func profile(_ host: String) throws -> SecretValue {
+      let outbound: [String: Any] = ["protocol": "socks", "settings": ["servers": [["address": host, "port": 1080]]]]
+      return SecretValue(bytes: try JSONSerialization.data(withJSONObject: ["outbounds": [outbound]], options: [.sortedKeys]))
+    }
+    func prepare(reserve: [String]?, servers names: [String]) async throws -> (TunnelPlan, PreparedXray) {
+      let plan = TunnelPlan(schemaVersion: 1, secretRef: "entry", socksPort: 18085, mtu: 1500,
+        dnsServers: ["192.0.2.53"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile,
+        fallbackAction: nil, routingRevision: nil, routingDigest: nil, assetRevision: nil,
+        backend: .nativeTun2Proxy, settings: nil,
+        failover: TunnelFailover(servers: ["second", "metered"], targets: ["https://127.0.0.1/"], reserve: reserve))
+      let core = NativeXrayCore()
+      core.lookup = { name, _ in [name] }
+      var endpoint = try profile("127.0.0.1")
+      defer { endpoint.clear() }
+      var servers: [String: SecretValue] = [:]
+      for (index, name) in names.enumerated() { servers[name] = try profile("127.0.0.\(index + 2)") }
+      return (plan, try await core.prepare(plan: plan, endpoint: &endpoint, servers: servers, inboundCredentials: nil, attempt: attempt))
+    }
+    let (whole, wholeCore) = try await prepare(reserve: ["metered"], servers: ["second", "metered"])
+    try require(wholeCore.failover?.reserve.count == 1 && wholeCore.runsProviderGroup(of: whole), "a whole group was not a group")
+    let (cut, cutCore) = try await prepare(reserve: ["metered"], servers: ["second"])
+    try require(cutCore.failover?.reserve.isEmpty == true && cutCore.failover?.members.count == 2 && cutCore.runsProviderGroup(of: cut),
+      "a group without its reserve lost its identity: \(String(describing: cutCore.failover?.spec))")
+    let (plain, plainCore) = try await prepare(reserve: nil, servers: ["second", "metered"])
+    try require(plainCore.failover != nil && !plainCore.runsProviderGroup(of: plain), "recovery's backups became a provider group")
+    print("PASS a provider group without its reserve is still the group the apps follow; recovery's backups are not")
+  }
+
   /// Runs a fixture process; the semaphore is signalled when it exits. Async checks must not call
   /// `waitUntilExit()`: Foundation decides whether to wait for the launching thread's run loop by looking for the
   /// task's address in the waiting thread's list of tasks it launched. That list keeps the addresses of freed tasks,
@@ -970,6 +1006,386 @@ struct LiveTunnelChecks {
     let expected = ["ruled-first", "shared-1", "shared-2", "shared-3", "shared-4", "shared-5", "shared-6", "shared-7"]
     try require(kept == expected, "backup limit did not preserve configured order: got \(kept), expected \(expected)")
     print("PASS Apple 8-backup limit preserves configured order across ruled and shared backups")
+  }
+
+  // An XDNS server is reached through its resolvers, which the provider dials itself: they are literals that are
+  // never looked up or mapped, never become route exclusions, and are alternatives the IP preference may leave out.
+  // The domain library still refuses to compile XDNS (the import gate), so the compile's reply is injected; the
+  // endpoints and the runtime copy come from the library.
+  static func xdnsResolvers() async throws {
+    let attempt = ProviderBoundaryEvidence.reset()
+    defer { ProviderBoundaryEvidence.finish(attempt) }
+    func xdns(_ addrs: [String], tag: String = "proxy") -> [String: Any] {
+      ["tag": tag, "protocol": "vless",
+       "settings": ["vnext": [["address": "192.0.2.10", "port": 53,
+                               "users": [["id": "00000000-0000-4000-8000-000000000001", "encryption": "none"]]]]],
+       "streamSettings": ["network": "kcp", "security": "tls", "tlsSettings": ["serverName": "vpn.example.com"],
+         "kcpSettings": ["mtu": 1350, "tti": 200],
+         "finalmask": ["udp": [["type": "xdns", "settings": [
+           "domains": [["names": ["t.example.com"], "types": [16], "edns0": 1232]],
+           "resolvers": [["addrs": addrs]], "extraPoll": 0]]]]]]
+    }
+    func server(_ address: String) -> [String: Any] {
+      ["tag": "plain", "protocol": "vless",
+       "settings": ["vnext": [["address": address, "port": 443,
+                               "users": [["id": "00000000-0000-4000-8000-000000000001", "encryption": "none"]]]]],
+       "streamSettings": ["network": "tcp", "security": "none"]]
+    }
+    let plain = server("192.0.2.53")
+    let both = ["udp://192.0.2.53:53", "udp://[2001:db8::53]:53"]
+    final class Asked: @unchecked Sendable {
+      private let lock = NSLock()
+      private var names: [String] = []
+      func add(_ name: String) { lock.withLock { names.append(name) } }
+      var all: [String] { lock.withLock { names } }
+    }
+    let asked = Asked()
+    func prepare(_ outbounds: [[String: Any]], hosts: [String: Any] = [:], preferredIP: String? = nil,
+                 strict: Bool = false, answers: [String: [String]] = [:]) async throws -> (prepared: PreparedXray, outbounds: [[String: Any]]) {
+      var compiled: [String: Any] = ["outbounds": outbounds + [["tag": "direct", "protocol": "freedom"]]]
+      if !hosts.isEmpty { compiled["dns"] = ["hosts": hosts] }
+      let reply = String(decoding: try JSONSerialization.data(withJSONObject: compiled, options: [.sortedKeys]), as: UTF8.self)
+      var settings = TunnelRuntimeSettings.defaults
+      settings.profilePreferredIP = preferredIP
+      let plan = TunnelPlan(schemaVersion: 1, secretRef: "xdns-check", socksPort: 18083, mtu: 1500,
+        dnsServers: ["198.18.0.1"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile,
+        fallbackAction: nil, routingRevision: nil, routingDigest: nil, assetRevision: nil,
+        backend: .nativeTun2Proxy, settings: settings)
+      let core = NativeXrayCore()
+      core.compileReply = { _ in ["configUtf8": reply] }
+      core.systemDNSUnavailable = { strict }
+      core.lookup = { name, _ in asked.add(name); return answers[name] ?? [name] }
+      var endpoint = SecretValue(bytes: try JSONSerialization.data(withJSONObject: ["outbounds": outbounds]))
+      defer { endpoint.clear() }
+      let prepared = try await core.prepare(plan: plan, endpoint: &endpoint, servers: [:], inboundCredentials: nil, attempt: attempt)
+      let config = try JSONSerialization.jsonObject(with: Data(prepared.config.utf8)) as? [String: Any] ?? [:]
+      return (prepared, config["outbounds"] as? [[String: Any]] ?? [])
+    }
+    func addrs(_ outbound: [String: Any]?) -> [String]? {
+      let masks = ((outbound?["streamSettings"] as? [String: Any])?["finalmask"] as? [String: Any])?["udp"] as? [[String: Any]]
+      return ((masks?.first?["settings"] as? [String: Any])?["resolvers"] as? [[String: Any]])?.first?["addrs"] as? [String]
+    }
+
+    // A profile's hosts that name a resolver's address change nothing: the resolver is dialled as written.
+    let standard = try await prepare([xdns(both)], hosts: ["192.0.2.53": "198.51.100.7", "2001:db8::53": "198.51.100.8"])
+    try require(standard.prepared.addresses.isEmpty, "XDNS resolvers became route exclusions: \(standard.prepared.addresses)")
+    try require(asked.all.isEmpty, "XDNS resolvers or the logical server were looked up: \(asked.all)")
+    try require(addrs(standard.outbounds.first) == both, "the resolvers changed: \(String(describing: addrs(standard.outbounds.first)))")
+    try require(standard.prepared.resolversOnly && standard.prepared.checkRoute == .outbound("proxy"),
+      "an XDNS profile: resolvers only \(standard.prepared.resolversOnly), checked by \(standard.prepared.checkRoute)")
+    print("PASS XDNS resolvers are dialled as written: no lookup, mapping or route exclusion")
+
+    // The IP preference leaves out a resolver of the other family; the server keeps the rest, in order.
+    for (preference, kept) in [("ipv4", [both[0]]), ("ipv6", [both[1]])] {
+      let one = try await prepare([xdns(both)], preferredIP: preference)
+      try require(addrs(one.outbounds.first) == kept && one.outbounds.first?["protocol"] as? String == "vless",
+        "\(preference) kept \(String(describing: addrs(one.outbounds.first))) of \(one.outbounds.first?["protocol"] ?? "")")
+    }
+    // With none left the server is closed, as one with no address is, never sent direct: as the plan's only way out
+    // the tunnel does not start; beside the plan's own server it is a blackhole.
+    let refused: Bool
+    do { _ = try await prepare([xdns([both[1]])], preferredIP: "ipv4"); refused = false } catch NativeAdapterError.operationFailed {
+      refused = true
+    }
+    try require(refused, "an XDNS profile with no resolver left started")
+    let beside = try await prepare([plain, xdns([both[1]], tag: "x")], preferredIP: "ipv4")
+    try require(beside.outbounds.first?["protocol"] as? String == "vless" && beside.outbounds.dropFirst().first?["tag"] as? String == "x"
+      && beside.outbounds.dropFirst().first?["protocol"] as? String == "blackhole",
+      "an XDNS server with no resolver left was not closed: \(beside.outbounds.prefix(2))")
+    // Checks go through the profile's first server, which its routing falls back to.
+    try require(beside.prepared.checkRoute == .outbound("plain") && beside.prepared.addresses == ["192.0.2.53"],
+      "beside the plan's own server: checked by \(beside.prepared.checkRoute), exclusions \(beside.prepared.addresses)")
+    print("PASS XDNS resolvers are alternatives the IP preference may leave out; none left closes the server")
+
+    // In a provider's reserve group, an XDNS primary the IP preference leaves no resolver is blocked by the configuration,
+    // as an ordinary server whose address it rules out: the group does not start on its metered reserve. One that keeps a
+    // resolver stays a member, and the group keeps its reserve.
+    func group(_ addrs: [String]) async throws -> PreparedXray {
+      let members = ["proxy", "elarni-failover-1", "elarni-failover-2"]
+      var outbounds = [server("192.0.2.60"), xdns(addrs, tag: members[1]), server("192.0.2.61")]
+      outbounds[0]["tag"] = members[0]
+      outbounds[2]["tag"] = members[2]
+      let compiled: [String: Any] = [
+        "outbounds": outbounds + [["tag": "direct", "protocol": "freedom"]],
+        "routing": ["balancers": [["tag": "elarni-failover", "selector": members]]]]
+      let reply = String(decoding: try JSONSerialization.data(withJSONObject: compiled, options: [.sortedKeys]), as: UTF8.self)
+      var settings = TunnelRuntimeSettings.defaults
+      settings.profilePreferredIP = "ipv4"
+      let plan = TunnelPlan(schemaVersion: 1, secretRef: "xdns-group", socksPort: 18084, mtu: 1500,
+        dnsServers: ["198.18.0.1"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile,
+        fallbackAction: nil, routingRevision: nil, routingDigest: nil, assetRevision: nil,
+        backend: .nativeTun2Proxy, settings: settings,
+        failover: TunnelFailover(servers: ["xdns-primary", "metered"], targets: ["https://127.0.0.1/"], reserve: ["metered"]))
+      let core = NativeXrayCore()
+      core.compileReply = { _ in ["configUtf8": reply, "failover": ["balancer": "elarni-failover", "members": [
+        ["tag": members[0]], ["tag": members[1], "candidate": 0], ["tag": members[2], "candidate": 1]]]] }
+      core.lookup = { name, _ in [name] }
+      func secret(_ outbound: [String: Any]) throws -> SecretValue {
+        SecretValue(bytes: try JSONSerialization.data(withJSONObject: ["outbounds": [outbound]]))
+      }
+      var endpoint = try secret(outbounds[0])
+      defer { endpoint.clear() }
+      return try await core.prepare(plan: plan, endpoint: &endpoint,
+        servers: ["xdns-primary": try secret(outbounds[1]), "metered": try secret(outbounds[2])], inboundCredentials: nil, attempt: attempt)
+    }
+    let blocked = try await group([both[1]])
+    try require(blocked.failover?.reserve.isEmpty != false && blocked.failover?.missing.contains("elarni-failover-1") != true,
+      "an XDNS primary with no resolver left let the group start on its reserve: \(String(describing: blocked.failover?.spec))")
+    let kept = try await group(both)
+    try require(kept.failover?.reserve == ["elarni-failover-2"] && kept.failover?.members.contains("elarni-failover-1") == true &&
+      kept.failover?.missing.isEmpty == true,
+      "an XDNS primary with a resolver left was taken out of the group: \(String(describing: kept.failover?.spec))")
+    print("PASS an XDNS primary with no resolver left is blocked from a reserve group; one with a resolver stays a member")
+
+    // An ordinary server's exclusion would let every app reach a resolver at its address past the tunnel: such a
+    // profile does not start, however the address is written or the server named, and though the resolver has others.
+    let alias = ["edge.example.test": "relay.example.test"]
+    for (name, outbounds, hosts, answers) in [
+      ("an IPv4 server at a resolver's address", [xdns(both), plain], [:], [:]),
+      ("an IPv6 server at a resolver's address written otherwise", [xdns(both), server("2001:0db8:0:0::53")], [:], [:]),
+      ("an IPv4-mapped server at a resolver's address", [xdns(both), server("::ffff:192.0.2.53")], [:], [:]),
+      ("a server named by an alias whose other address is a resolver's", [server("edge.example.test"), xdns(both, tag: "x")], alias,
+       ["relay.example.test": ["198.51.100.9", "192.0.2.53"]]),
+    ] as [(String, [[String: Any]], [String: Any], [String: [String]])] {
+      let refused: Bool
+      do { _ = try await prepare(outbounds, hosts: hosts, answers: answers); refused = false } catch NativeAdapterError.exposedResolver {
+        refused = true
+      }
+      try require(refused, "\(name) started")
+    }
+    // An ordinary server elsewhere, or with no XDNS server beside it, keeps its exclusion.
+    let beside2 = try await prepare([xdns(both), server("2001:db8::54")])
+    try require(beside2.prepared.addresses == ["2001:db8::54"] && addrs(beside2.outbounds.first) == both,
+      "an ordinary server beside XDNS: exclusions \(beside2.prepared.addresses), resolvers \(String(describing: addrs(beside2.outbounds.first)))")
+    let only = try await prepare([plain])
+    try require(only.prepared.addresses == ["192.0.2.53"] && only.prepared.checkRoute == .routing,
+      "ordinary servers alone: \(only.prepared.addresses), \(only.prepared.checkRoute)")
+    let alone = try await prepare([xdns([both[0]])])
+    try require(alone.prepared.addresses.isEmpty, "a resolver alone became an exclusion: \(alone.prepared.addresses)")
+    print("PASS an ordinary server whose exclusion would expose a resolver is refused; others keep theirs")
+
+    // Strict (includeAllNetworks) drops the provider's own sockets but to its servers; an XDNS server is not started there.
+    let held: Bool
+    do { _ = try await prepare([xdns(both)], strict: true); held = false } catch NativeAdapterError.unsupportedProtection {
+      held = true
+    }
+    try require(held, "an XDNS server was prepared under Strict")
+    let ordinary = try await prepare([plain], strict: true)
+    try require(ordinary.prepared.addresses == ["192.0.2.53"] && ordinary.prepared.checkRoute == .routing,
+      "an ordinary server under Strict: \(ordinary.prepared.addresses), \(ordinary.prepared.checkRoute)")
+    print("PASS Strict holds an XDNS server closed and keeps ordinary servers")
+  }
+
+  // A running-core check by the core's routing can be answered by Direct while the server it names is down. An XDNS
+  // core's checks name its outbound, and are sent only when the library says at start that it binds them to it
+  // (getXrayState's supportsOutboundTag); a core without XDNS is checked as before.
+  static func xdnsCheckBinding() async throws {
+    let attempt = ProviderBoundaryEvidence.reset()
+    defer { ProviderBoundaryEvidence.finish(attempt) }
+    final class Served: @unchecked Sendable {
+      private let lock = NSLock()
+      private var value = 0
+      func add() { lock.withLock { value += 1 } }
+      var count: Int { lock.withLock { value } }
+    }
+    let served = Served()
+    let target = try boundSocket(SOCK_STREAM)
+    defer { Darwin.close(target.fd) }
+    try require(listen(target.fd, 16) == 0, "HTTP target listen")
+    Thread.detachNewThread {
+      let reply = Array("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+      while true {
+        let peer = accept(target.fd, nil, nil)
+        guard peer >= 0 else { return }
+        served.add()
+        setSocketTimeouts(peer)
+        var request = [UInt8](repeating: 0, count: 4096)
+        _ = read(peer, &request, request.count)
+        _ = reply.withUnsafeBytes { write(peer, $0.baseAddress, $0.count) }
+        Darwin.close(peer)
+      }
+    }
+    // The member "proxy" reaches the target through the core's own VLESS listener, or is down (a port nobody accepts
+    // on); Direct reaches the target either way.
+    let listener = try boundSocket(SOCK_STREAM), down = try boundSocket(SOCK_STREAM)
+    Darwin.close(listener.fd)
+    defer { Darwin.close(down.fd) }
+    let id = "00000000-0000-4000-8000-000000000001"
+    func config(member: UInt16) throws -> String {
+      let object: [String: Any] = [
+        "inbounds": [["tag": "member-server", "listen": "127.0.0.1", "port": Int(listener.port), "protocol": "vless",
+                      "settings": ["clients": [["id": id]], "decryption": "none"],
+                      "streamSettings": ["network": "tcp", "security": "none"]]],
+        "outbounds": [
+          ["tag": "proxy", "protocol": "vless", "streamSettings": ["network": "tcp", "security": "none"],
+           "settings": ["vnext": [["address": "127.0.0.1", "port": Int(member), "users": [["id": id, "encryption": "none"]]]]]],
+          ["tag": "direct", "protocol": "freedom", "settings": ["finalRules": [["action": "allow", "ip": ["127.0.0.1/32"]]]]],
+        ],
+        "routing": ["rules": [["type": "field", "inboundTag": ["member-server"], "outboundTag": "direct"],
+                              ["type": "field", "ip": ["127.0.0.1/32"], "outboundTag": "direct"]]],
+      ]
+      return String(decoding: try JSONSerialization.data(withJSONObject: object), as: UTF8.self)
+    }
+    let page = "http://127.0.0.1:\(target.port)/"
+    // Exercise the linked library's actual capability. Only the legacy cases override its reply.
+    enum Library { case linked, missing, unsupported }
+    func run(member: UInt16, route: CoreCheckRoute, library: Library = .linked) async throws
+      -> (route: CoreCheckRoute, passed: Bool, verdict: String, sent: Int) {
+      let core = NativeXrayCore()
+      if library != .linked {
+        core.stateReply = { state in
+          var state = state
+          state["supportsOutboundTag"] = library == .unsupported ? false : nil
+          return state
+        }
+      }
+      try await core.start(PreparedXray(config: try config(member: member), addresses: [],
+                                        memoryLimitBytes: TunnelRuntimeSettings.defaults.memoryLimitBytes, checkRoute: route),
+                           attempt: attempt)
+      let before = served.count
+      let passed = await core.passesTraffic(url: page, timeout: 3)
+      let verdict = await core.transfer(url: page, timeout: 3, idleMs: 1_000)
+      let checked = core.checkRoute
+      try await core.stop()
+      return (checked, passed, verdict, served.count - before)
+    }
+    // Control: by the routing, Direct answers though the member is down.
+    let control = try await run(member: down.port, route: .routing)
+    try require(control.route == .routing && control.passed && control.sent >= 2,
+      "a check of a core without XDNS: \(control)")
+    // A library that does not say it binds: neither check is sent, and none counts as a failure.
+    for library in [Library.missing, .unsupported] {
+      let unbound = try await run(member: down.port, route: .outbound("proxy"), library: library)
+      try require(unbound.route == .unattributable && !unbound.passed && unbound.verdict == ProviderTransferCheck.inconclusive
+        && unbound.sent == 0, "an XDNS core's checks under a library that binds none (\(String(describing: library))): \(unbound)")
+    }
+    // A linked core must not reach the page via Direct when the requested member is down.
+    let unavailable = try await run(member: down.port, route: .outbound("proxy"))
+    try require(unavailable.route == .outbound("proxy") && !unavailable.passed &&
+      unavailable.verdict != ProviderTransferCheck.ok && unavailable.sent == 0,
+      "Direct answered for an unavailable member or the core lost binding support: \(unavailable)")
+    let bound = try await run(member: listener.port, route: .outbound("proxy"))
+    try require(bound.route == .outbound("proxy") && bound.passed && bound.sent >= 2, "an XDNS core's checks under a binding library: \(bound)")
+    print("PASS an XDNS core's checks are sent only when its library binds them to the outbound")
+
+    // A switch replaces the core under the same adapter. A transfer check of the core before, whose first target
+    // answers only once the replacement starts, sends nothing more; nor does any check go out through the replacement
+    // before its start confirms how the library binds them, as Direct would answer for its member.
+    let held = try boundSocket(SOCK_STREAM)
+    defer { Darwin.close(held.fd) }
+    try require(listen(held.fd, 4) == 0, "held target listen")
+    let arrived = DispatchSemaphore(value: 0), answer = DispatchSemaphore(value: 0)
+    Thread.detachNewThread {
+      let peer = accept(held.fd, nil, nil)
+      guard peer >= 0 else { return }
+      arrived.signal()
+      answer.wait()
+      Darwin.close(peer)
+    }
+    func prepared(_ route: CoreCheckRoute) throws -> PreparedXray {
+      PreparedXray(config: try config(member: down.port), addresses: [],
+                   memoryLimitBytes: TunnelRuntimeSettings.defaults.memoryLimitBytes, checkRoute: route)
+    }
+    let core = NativeXrayCore()
+    try await core.start(try prepared(.routing), attempt: attempt)
+    let before = served.count
+    let check = Task { await ProviderTransferCheck.check(core: core, targets: ["http://127.0.0.1:\(held.port)/", page], timeout: 3, idleMs: 1_000) }
+    try require(arrived.wait(timeout: .now() + 10) == .success, "the first target was not asked")
+    check.cancel()
+    try await core.stop()
+    let confirming = DispatchSemaphore(value: 0), confirm = DispatchSemaphore(value: 0)
+    core.stateReply = { state in
+      confirming.signal()
+      confirm.wait()
+      return state.filter { $0.key != "supportsOutboundTag" }
+    }
+    let replacement = Task { try await core.start(try prepared(.outbound("proxy")), attempt: attempt) }
+    try require(confirming.wait(timeout: .now() + 10) == .success, "the replacement did not start")
+    answer.signal()
+    let verdict = await check.value
+    let starting = (route: core.checkRoute, passed: await core.passesTraffic(url: page, timeout: 3), verdict: await core.transfer(url: page, timeout: 3, idleMs: 1_000))
+    confirm.signal()
+    try await replacement.value
+    try require(core.checkRoute == .unattributable, "a replacement without tag support accepted checks")
+    let unbound = await core.passesTraffic(url: page, timeout: 3)
+    try await core.stop()
+    try require(served.count == before && verdict != ProviderTransferCheck.ok && starting.route == .unattributable
+      && !starting.passed && starting.verdict == ProviderTransferCheck.inconclusive && !unbound && core.checkRoute == .unattributable,
+      "checks across a replacement: sent \(served.count - before), \(verdict), while starting \(starting), unbound \(unbound), stopped route \(core.checkRoute)")
+    // Queued native work cancelled before dispatching `ping`, or held across stop/replacement, sends nothing.
+    core.stateReply = nil
+    try await core.start(try prepared(.routing), attempt: attempt)
+    for mode in ["cancel-ping", "cancel-transfer", "replace-ping"] {
+      let queued = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+      core.beforeCheckDispatch = { queued.signal(); release.wait() }
+      let pending = Task { () -> Bool in
+        mode == "cancel-transfer" ? await core.transfer(url: page, timeout: 3, idleMs: 1_000) == ProviderTransferCheck.ok
+          : await core.passesTraffic(url: page, timeout: 3)
+      }
+      try require(queued.wait(timeout: .now() + 10) == .success, "queued check (\(mode)) did not reach dispatch")
+      core.beforeCheckDispatch = nil
+      if mode == "replace-ping" {
+        try await core.stop()
+        try await core.start(try prepared(.routing), attempt: attempt)
+      } else {
+        pending.cancel()
+      }
+      release.signal()
+      let passed = await pending.value
+      try require(!passed && served.count == before, "queued check (\(mode)) dispatched: passed \(passed), sent \(served.count - before)")
+    }
+    // Post-admission gap: a check paused after epoch validation cannot dispatch against a replacement core B;
+    // a stalled worker fails stop and replacement closed within the drain bound.
+    for transfer in [false, true] {
+      let kind = transfer ? "transfer" : "ping"
+      func launchAdmitted(_ gate: DispatchSemaphore, _ release: DispatchSemaphore) -> Task<Bool, Never> {
+        core.afterCheckAdmission = { gate.signal(); release.wait() }
+        return Task {
+          transfer ? await core.transfer(url: page, timeout: 3, idleMs: 1_000) == ProviderTransferCheck.ok
+            : await core.passesTraffic(url: page, timeout: 3)
+        }
+      }
+      // 1. Paused after admission, released once core A stopped: fence holds unconfirmed B off until A drains.
+      let admitted = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0), pending = launchAdmitted(admitted, resume)
+      try require(admitted.wait(timeout: .now() + 10) == .success, "post-admission \(kind) did not reach admission")
+      core.afterCheckAdmission = nil
+      let stopTask = Task { try await core.stop() }
+      for _ in 0..<200 where await core.runningState() != .stopped { try await Task.sleep(for: .milliseconds(5)) }
+      // B uses the older library contract even when the linked core supports tagged checks.
+      core.stateReply = { state in state.filter { $0.key != "supportsOutboundTag" } }
+      let startB = Task { try await core.start(try prepared(.outbound("proxy")), attempt: attempt) }
+      try await Task.sleep(for: .milliseconds(30))
+      let heldOff = await core.runningState() == .stopped
+      try require(heldOff, "replacement B started while admitted \(kind) check was still paused")
+      resume.signal(); try await stopTask.value; try await startB.value
+      core.stateReply = nil
+      let passed = await pending.value
+      try require(!passed && served.count == before && core.checkRoute == .unattributable,
+        "post-admission \(kind) dispatched against B: passed \(passed), sent \(served.count - before), route \(core.checkRoute)")
+      try await core.stop()
+      // 2. Stalled worker after admission: stop and replacement both fail closed within the drain bound.
+      core.checkDrainTimeout = .milliseconds(150); defer { core.checkDrainTimeout = .seconds(2) }
+      try await core.start(try prepared(.routing), attempt: attempt)
+      let stalledAdmit = DispatchSemaphore(value: 0), stalledResume = DispatchSemaphore(value: 0)
+      let stalled = launchAdmitted(stalledAdmit, stalledResume)
+      try require(stalledAdmit.wait(timeout: .now() + 10) == .success, "stalled \(kind) did not reach admission")
+      core.afterCheckAdmission = nil
+      var stopTimedOut = false, startBlocked = false
+      do { try await core.stop() } catch NativeAdapterError.stopTimeout { stopTimedOut = true }
+      do { try await core.start(try prepared(.outbound("proxy")), attempt: attempt) } catch NativeAdapterError.stopTimeout { startBlocked = true }
+      let stoppedWhileStalled = await core.runningState() == .stopped
+      stalledResume.signal(); let stalledPassed = await stalled.value
+      try require(stopTimedOut && startBlocked && stoppedWhileStalled && !stalledPassed && served.count == before,
+        "stalled \(kind) did not fail closed: stop=\(stopTimedOut), start=\(startBlocked), stopped=\(stoppedWhileStalled), sent=\(served.count - before)")
+      core.checkDrainTimeout = .seconds(2); try await core.start(try prepared(.routing), attempt: attempt)
+    }
+    // Control: an ordinary replacement's checks go out once its start is confirmed.
+    let ordinaryRoute = core.checkRoute
+    let ordinary = await core.passesTraffic(url: page, timeout: 3)
+    try await core.stop()
+    try require(ordinaryRoute == .routing && ordinary && served.count == before + 1 && core.checkRoute == .unattributable,
+      "an ordinary replacement's check: route \(ordinaryRoute), \(ordinary), sent \(served.count - before), stopped \(core.checkRoute)")
+    print("PASS no check goes out across a core replacement before the replacement's route is confirmed")
   }
 
   // Backup dns.hosts matchers must resolve against the selected routing assets, and a failing backup matcher

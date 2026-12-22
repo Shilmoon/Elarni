@@ -217,6 +217,7 @@ func invokeRequest(request LibXrayInvokeRequest) string {
 			result, err := share.ProfileHostMappings(payload.ConfigJSON, payload.Hosts)
 			return encodeInvokeResponse(result, err)
 		}
+		defer holdProbeAssets(payload.AndroidAssetDirectory)()
 		var result map[string]any
 		err = xray.WithAssetScope(func() (func(), error) {
 			if payload.AndroidAssetDirectory != nil {
@@ -314,7 +315,10 @@ func invokeRequest(request LibXrayInvokeRequest) string {
 	case LibXrayMethodXrayVersion:
 		return encodeInvokeResponse(&XrayVersionResponse{Version: xray.XrayVersion()}, nil)
 	case LibXrayMethodGetXrayState:
-		return encodeInvokeResponse(&GetXrayStateResponse{Running: xray.GetXrayState()}, nil)
+		// Older bridges silently ignore outboundTag. The host checks this
+		// capability before asking the running core for a member-bound check.
+		running := xray.GetXrayState()
+		return encodeInvokeResponse(&GetXrayStateResponse{Running: running, SupportsOutboundTag: running}, nil)
 	case LibXrayMethodSetMemoryLimit:
 		return invokeSetMemoryLimit(request.Payload)
 	case LibXrayMethodGetRuntimeMetrics:
@@ -582,6 +586,12 @@ func invokePing(payload json.RawMessage) string {
 		request.Samples < 0 || request.Samples > 5 {
 		return encodeInvokeResponse(nil, errors.New("invalid_response_contract"))
 	}
+	// Only a check of the running core goes through an outbound it names.
+	if request.OutboundTag != "" && !request.RunningCore {
+		return encodeInvokeResponse(nil, errors.New("invalid_running_core_probe"))
+	}
+	// Before the wait for the probe's start, so that a batch reads its geofiles once.
+	defer holdProbeAssets(request.AndroidAssetDirectory)()
 	// A transfer check names no response contract.
 	expected := &nodep.ExpectedResponse{Status: request.ExpectedStatus}
 	if request.ExpectedBody != nil {
@@ -646,7 +656,7 @@ func invokePing(payload json.RawMessage) string {
 		if request.ConfigJSON != "" || request.Proxy != "" || request.PacketPath {
 			return encodeInvokeResponse(nil, errors.New("invalid_running_core_probe"))
 		}
-		delay, delays, err := xray.PingRunningCore(ctx, request.Timeout, request.URL, request.Method, request.Samples, expected)
+		delay, delays, err := xray.PingRunningCore(ctx, request.OutboundTag, request.Timeout, request.URL, request.Method, request.Samples, expected)
 		return encodeInvokeResponse(&PingResponse{Delay: delay, Exit: exit(err), Delays: delays}, err)
 	}
 	if request.PacketPath {
@@ -699,7 +709,7 @@ func invokeTransfer(ctx context.Context, request PingRequest) string {
 		if request.ConfigJSON != "" || request.Proxy != "" || request.PacketPath {
 			return encodeInvokeResponse(nil, errors.New("invalid_running_core_probe"))
 		}
-		result, err := xray.TransferRunningCore(ctx, request.URL, limits)
+		result, err := xray.TransferRunningCore(ctx, request.OutboundTag, request.URL, limits)
 		return respond(result, nil, err)
 	}
 	if request.PacketPath {

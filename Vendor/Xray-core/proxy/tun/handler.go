@@ -53,6 +53,11 @@ type Handler struct {
 	dnsIdle, udpIdle           time.Duration
 	// Elarni: the FakeDNS pool, when the instance has one; set while the instance is built.
 	fakeDNS atomic.Pointer[dns.FakeDNSEngineRev0]
+	// Elarni: the hold that has this handler's device: it gave the device to it, or took it over and Resume
+	// has not handed it the device yet (hold.go)
+	held *Hold
+	// Elarni: Start bound the outbounds to an interface; such a device is not held (hold.go)
+	boundOutbounds bool
 }
 
 // fakeAddress reports an address FakeDNS gave out for a name.
@@ -627,6 +632,10 @@ func (t *Handler) Init(ctx context.Context, pm policy.Manager, dispatcher routin
 }
 
 func (t *Handler) Start() error {
+	// Elarni: during a hold the handler takes over the held device instead of opening one (hold.go)
+	if held, err := takeHeld(t); held {
+		return err
+	}
 	tunName := t.config.Name
 	tunInterface, err := NewTun(t.config)
 	if err != nil {
@@ -634,6 +643,7 @@ func (t *Handler) Start() error {
 	}
 
 	if t.config.AutoOutboundsInterface != "" {
+		t.boundOutbounds = true // the config's "auto" reads "" from here on
 		tunIndex, err := tunInterface.Index()
 		if err != nil {
 			_ = tunInterface.Close()
@@ -671,14 +681,7 @@ func (t *Handler) Start() error {
 
 	errors.LogInfo(t.ctx, tunName, " created")
 
-	tunStackOptions := StackOptions{
-		Tun:         tunInterface,
-		MTU:         t.config.MTU,
-		IdleTimeout: t.policyManager.ForLevel(t.config.UserLevel).Timeouts.ConnectionIdle,
-		// Elarni: a tun that is gone marks the instance that started this inbound, not whichever runs by then
-		OnReadFailure: core.MustFromContext(t.ctx).ReportInboundFailure,
-	}
-	tunStack, err := NewStack(t.ctx, tunStackOptions, t)
+	tunStack, err := t.newStack(tunInterface)
 	if err != nil {
 		_ = tunInterface.Close()
 		return err
@@ -715,6 +718,17 @@ func (t *Handler) Start() error {
 
 	errors.LogInfo(t.ctx, tunName, " up")
 	return nil
+}
+
+// newStack builds the stack of this handler over the device.
+func (t *Handler) newStack(tunInterface Tun) (Stack, error) {
+	return NewStack(t.ctx, StackOptions{
+		Tun:         tunInterface,
+		MTU:         t.config.MTU,
+		IdleTimeout: t.policyManager.ForLevel(t.config.UserLevel).Timeouts.ConnectionIdle,
+		// Elarni: a tun that is gone marks the instance that started this inbound, not whichever runs by then
+		OnReadFailure: core.MustFromContext(t.ctx).ReportInboundFailure,
+	}, t)
 }
 
 // HandleConnection pass the connection coming from the ip stack to the routing dispatcher
@@ -882,7 +896,12 @@ func (t *Handler) Close() error {
 	if t.cancel != nil {
 		t.cancel()
 	}
-	return errors.Combine(common.CloseIfExists(t.stack), common.CloseIfExists(t.tun))
+	err := common.CloseIfExists(t.stack)
+	// Elarni: while a hold exists, it closes the device (hold.go)
+	if t.tun == nil || keptByHold(t) {
+		return err
+	}
+	return errors.Combine(err, t.tun.Close())
 }
 
 // Network implements proxy.Inbound

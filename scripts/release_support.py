@@ -19,6 +19,10 @@ PUBLIC_DIRECTORIES = {'.github', 'Vendor', 'android', 'docs', 'ios', 'bin', 'inc
                       'native', 'scripts', 'test', 'third_party', 'assets'}
 EXCLUDED_PARTS = {'.git', '.build', '.toolchains', '.dart_tool', 'build', 'target',
                   'Evidence', 'artifacts', 'ephemeral', '__pycache__', 'node_modules', '.gradle', '.kotlin'}
+# A version as Vendor/libXray/update/feed.go reads it: three numbers of at most nine ASCII digits.
+VERSION_PART = r'(?:0|[1-9][0-9]{0,8})'
+VERSION = rf'{VERSION_PART}\.{VERSION_PART}\.{VERSION_PART}'
+VERSION_LINE = re.compile(rf'^version:[ \t]*({VERSION}\+{VERSION_PART})[ \t]*$', re.M)
 PRIVATE_SUFFIXES = {'.key', '.pem', '.p12', '.pfx', '.jks', '.keystore', '.mobileprovision', '.token'}
 
 
@@ -31,8 +35,7 @@ def root_owned(info):
 
 
 def version(root=ROOT):
-    match = re.search(r'^version:\s*(\d+\.\d+\.\d+\+\d+)\s*$',
-                      (root / 'pubspec.yaml').read_text(), re.M)
+    match = VERSION_LINE.search((root / 'pubspec.yaml').read_text())
     if not match:
         raise ValueError('Unsupported app version in pubspec.yaml')
     return match[1]

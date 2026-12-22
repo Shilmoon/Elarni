@@ -101,8 +101,10 @@ final class _Requests implements IOSink {
 // that name (null: nothing, so it is looked up), [lookup] the answer of each
 // lookup of it, the system's before the tunnel runs and the core's after.
 final class _ReserveGroup {
-  _ReserveGroup({this.tun = true, this.block = false});
-  final bool tun, block;
+  _ReserveGroup({this.tun = true, this.block = false, this.reserve = true});
+  final bool tun, block, reserve;
+  // A's endpoint, a name or an address.
+  String host = 'edge-a.example';
   Map? mapping;
   Future<List<String>> Function() lookup = () async =>
       throw const SocketException('no answer');
@@ -113,6 +115,8 @@ final class _ReserveGroup {
   CatalogMap? tracePayload;
   Future<void>? reloadReply;
   bool perApp = false, third = false;
+  // B's XDNS resolvers, as profileEndpoints names them (none: B is ordinary).
+  List<String> resolvers = const [];
   // The members compileTunnel took (null: both), and the core's first status,
   // sent with its start's reply.
   List<CatalogMap>? members;
@@ -121,10 +125,29 @@ final class _ReserveGroup {
   final restores = <CatalogMap>[], prepared = <CatalogMap>[];
   final stops = <CatalogMap>[];
   final methods = <String>[];
+  // The core's answer to each switch (null: it took place), the event it
+  // writes in the same read as the reply, the switches asked, the logins
+  // compiled, the Fake DNS pool compiled into the config (null: none) and the
+  // refresh clock, which times the answers of lookups.
+  Future<String?> Function()? switchReply;
+  CatalogMap? switchEvent;
+  final switches = <CatalogMap>[];
+  // The server each switch was prepared for, and what each validation waits
+  // for.
+  final switchedTo = <Object?>[];
+  Object? compiledFor;
+  Future<void> Function()? validating;
+  final logins = <Object?>[];
+  String? pool;
+  DateTime now = DateTime(2026, 12, 18);
   late CatalogMap committed;
+  // The store holds a change's marker until the change is saved.
+  Object? pending;
   _FakeCore? core;
   late final DesktopProxy proxy;
   static const entryPath = '/outbounds/0/settings/servers/0/address';
+  static String resolverPath(int index) =>
+      '/outbounds/1/streamSettings/finalmask/udp/0/settings/resolvers/0/addrs/$index';
 
   void emit(String event, CatalogMap data) =>
       core!.emit({'event': event, 'data': data});
@@ -144,8 +167,8 @@ final class _ReserveGroup {
     ],
   });
 
-  Future<void> until(bool Function() done) async {
-    for (var i = 0; i < 300 && !done(); i++) {
+  Future<void> until(bool Function() done, {int tries = 300}) async {
+    for (var i = 0; i < tries && !done(); i++) {
       await Future<void>.delayed(const Duration(milliseconds: 10));
     }
   }
@@ -184,10 +207,11 @@ final class _ReserveGroup {
         {
           'id': 'sub-a',
           'name': 'Sub A',
-          'reserve': {
-            'primary': ['node-a'],
-            'reserve': ['node-b', if (third) 'node-c'],
-          },
+          if (reserve)
+            'reserve': {
+              'primary': ['node-a'],
+              'reserve': ['node-b', if (third) 'node-c'],
+            },
           'status': 'ready',
           'format': 'source',
           'nodes': [
@@ -210,6 +234,16 @@ final class _ReserveGroup {
         },
       ],
     };
+    // A server only per-app routing uses, as the compiler names it and its
+    // rule for the listed apps.
+    final appOnly = {
+      ...(server('app.example', 1082)['outbounds']! as List).single as Map,
+      'tag': 'elarni-app-1',
+    };
+    const appRule = {
+      'ruleTag': 'elarni-per-app-listed-0',
+      'outboundTag': 'elarni-app-1',
+    };
     final compiled = {
       'outbounds': [
         ...server('edge-a.example', 1080)['outbounds']! as List,
@@ -222,11 +256,7 @@ final class _ReserveGroup {
             ...(server('127.0.0.1', 1082)['outbounds']! as List).single as Map,
             'tag': 'elarni-failover-c',
           },
-        if (perApp)
-          {
-            ...(server('app.example', 1082)['outbounds']! as List).single as Map,
-            'tag': 'elarni-app-0',
-          },
+        if (perApp) appOnly,
       ],
       // Hosts that may name a server: its name is mapped first.
       'dns': {
@@ -239,13 +269,7 @@ final class _ReserveGroup {
             'selector': ['elarni-exact:proxy'],
           },
         ],
-        if (perApp)
-          'rules': [
-            {
-              'ruleTag': 'elarni-per-app-listed-0',
-              'outboundTag': 'elarni-app-0',
-            },
-          ],
+        if (perApp) 'rules': [appRule],
       },
     };
     String ok(Object? data) => jsonEncode({'success': true, 'data': data});
@@ -256,6 +280,9 @@ final class _ReserveGroup {
       coreFailover: true,
       replyTimeout: const Duration(seconds: 2),
       helperExitGrace: const Duration(milliseconds: 50),
+      automationProbeSeconds: 1,
+      automationRetrySeconds: 1,
+      clock: () => now,
       livenessTargets: const [
         {'id': 't1', 'url': 'http://127.0.0.1:9/204', 'expectedStatus': 204},
       ],
@@ -266,7 +293,11 @@ final class _ReserveGroup {
         if (method == 'loadCatalog') {
           return {
             'revision': '$revision',
-            'catalog': {'version': 1, 'committed': committed},
+            'catalog': {
+              'version': 1,
+              'committed': committed,
+              'pending': ?pending,
+            },
           };
         }
         if (method == 'saveCatalog') {
@@ -274,18 +305,43 @@ final class _ReserveGroup {
           committed = catalogMap(
             (payload['catalog'] as Map)['committed'] as Map,
           );
+          pending = (payload['catalog'] as Map)['pending'];
           revision++;
         }
         return {'revision': '$revision'};
       },
       platformIO: (_, _) async => {},
       domainSync: (operation, payload) =>
-          subscriptionDomain(operation, payload) ?? const {},
+          subscriptionDomain(operation, payload) ??
+          (operation == 'recoveryDecision'
+              ? liveDomain(operation, payload)
+              : const {}),
       domainIO: (operation, payload) async {
         switch (operation) {
           case 'compileProfile':
-            return {'configUtf8': jsonEncode(server('edge-a.example', 1080))};
+            // The logins of the tunnel's preparations only.
+            final catalog = payload['catalog'] as Map;
+            if ((catalog['settings'] as Map)['inboundAuthEnabled'] == true)
+              logins.add(catalog['inboundCredentials']);
+            compiledFor = payload['nodeId'];
+            return {
+              'configUtf8': jsonEncode({
+                'outbounds': [
+                  ...server('edge-a.example', 1080)['outbounds']! as List,
+                  if (perApp) appOnly,
+                ],
+                if (perApp)
+                  'routing': {
+                    'rules': [appRule],
+                  },
+                if (pool case final pool?)
+                  'fakeDns': [
+                    {'ipPool': pool, 'poolSize': 65535},
+                  ],
+              }),
+            };
           case 'compileTunnel':
+            compiledFor = payload['nodeId'];
             return {
               'configUtf8': jsonEncode(compiled),
               'failover': {
@@ -300,7 +356,30 @@ final class _ReserveGroup {
               },
             };
           case 'profileEndpoints':
-            return liveDomain(operation, payload);
+            final reply = liveDomain(operation, payload);
+            return {
+              ...reply,
+              'endpoints': [
+                for (final endpoint in catalogList(reply['endpoints']))
+                  {
+                    ...endpoint,
+                    if (endpoint['addressPath'] == entryPath) 'host': host,
+                  },
+                for (final (index, host) in resolvers.indexed)
+                  {
+                    'addressPath': resolverPath(index),
+                    'host': host,
+                    'port': 53,
+                    'physical': true,
+                    'addresses': [host],
+                    'domainStrategy': 'AsIs',
+                    'role': 'xdnsResolver',
+                    'outboundTag': 'elarni-failover-b',
+                    'ownerKind': 'recovery',
+                    'optional': true,
+                  },
+              ],
+            };
           case 'digests':
             return {
               for (final id in (payload['nodeIds'] as List).cast<String>())
@@ -349,6 +428,23 @@ final class _ReserveGroup {
               case 'reloadVPN':
                 reloads.add(payload);
                 await reloadReply;
+              case 'validateConfig':
+                await validating?.call();
+                return ok({'valid': true});
+              case 'switchVPN':
+                switches.add(payload);
+                switchedTo.add(compiledFor);
+                final reply = await switchReply?.call();
+                // A switch that ended the tunnel stopped its core.
+                if (reply != null && !reply.contains('vpn_reload_restart')) {
+                  await socks?.close();
+                  socks = null;
+                }
+                return [
+                  reply ?? ok({'adapter': 'elarni-tun'}),
+                  if (reply == null && switchEvent != null)
+                    jsonEncode(switchEvent),
+                ].join('\n');
               // A running local proxy core answers no restore.
               case 'restoreFailover':
                 restores.add(payload);
@@ -366,6 +462,7 @@ final class _ReserveGroup {
           closeAfter: (request) => !{
             'runVPN',
             'reloadVPN',
+            'switchVPN',
             'stopVPN',
             'runXrayFromJson',
             'restoreFailover',
@@ -1835,6 +1932,49 @@ void main() {
   );
 
   test(
+    'an XDNS reserve with one resolver its address family allows keeps the provider group whole; one with none ends it',
+    () async {
+      for (final (resolvers, whole) in [
+        (['192.0.2.53', '2001:db8::53'], true),
+        (['2001:db8::53', '2001:db8::54'], false),
+      ]) {
+        final reason = '$resolvers';
+        final group = _ReserveGroup()
+          ..mapping = {
+            'addresses': ['192.0.2.10'],
+          }
+          ..resolvers = resolvers;
+        await group.open();
+        (group.committed['settings']! as Map)['preferredIP'] = 'ipv4';
+        await group.proxy.request('connect');
+        // The IPv6 resolvers are left out either way.
+        expect(group.prepared.single['unavailable'], unorderedEquals([
+          for (final (index, host) in resolvers.indexed)
+            if (host.contains(':')) _ReserveGroup.resolverPath(index),
+        ]), reason: reason);
+        final spec = group.started.single['failover'] as Map?;
+        if (whole) {
+          // The resolvers are alternatives: B still takes the group's traffic.
+          expect(group.prepared.single['failover'], {
+            'balancer': 'elarni-failover',
+            'members': ['proxy', 'elarni-failover-b'],
+          }, reason: reason);
+          expect(spec?['reserve'], ['elarni-failover-b'], reason: reason);
+          expect(
+            (spec?['targets'] as List).first,
+            containsPair('expectedStatus', 204),
+            reason: reason,
+          );
+        } else {
+          expect(group.prepared.single['failover'], isNull, reason: reason);
+          expect(spec, isNull, reason: reason);
+        }
+        await group.proxy.request('disconnect');
+      }
+    },
+  );
+
+  test(
     'a missing entry\'s address found before a path change is neither given to the core nor kept, and the newer ask is answered',
     () async {
       final group = _ReserveGroup();
@@ -2506,6 +2646,259 @@ void main() {
   );
 
   test(
+    'a refresh that drops the member a provider group\'s core runs on, and keeps the tunnel for an app\'s missing server, leaves the state readable',
+    () async {
+      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final socksPort = probe.port;
+      await probe.close();
+      ServerSocket? socksServer;
+      addTearDown(() async => socksServer?.close());
+      final started = <CatalogMap>[];
+      final notices = <String?>[];
+      CatalogMap profile(String name, int port) => {
+        'name': name,
+        'format': 'xrayProfile',
+        'config': {
+          'outbounds': [
+            {
+              'tag': 'proxy',
+              'protocol': 'socks',
+              'settings': {
+                'servers': [
+                  {'address': '127.0.0.1', 'port': port},
+                ],
+              },
+            },
+          ],
+        },
+      };
+      var profiles = [
+        profile('Auto', 1080),
+        profile('NL', 1081),
+        profile('Mobile', 1082),
+      ];
+      CatalogMap policy = {
+        'primary': [0],
+        'reserve': [1, 2],
+      };
+      var committed = <String, Object?>{
+        ...DesktopCatalog.empty(),
+        'selectedNodeId': 'node-a',
+        'settings': {
+          ...DesktopCatalog.empty()['settings']! as Map<String, Object?>,
+          'xrayTunEnabled': true,
+          'httpInboundEnabled': false,
+          'socksPort': socksPort,
+          // An app routed through the reserve the core runs on.
+          'perAppMode': 'bypass',
+          'perAppProcesses': ['app.exe'],
+          'perAppTargets': {'app.exe': 'node:node-b'},
+        },
+        'subscriptions': [
+          {
+            'id': 'sub',
+            'name': 'Provider',
+            'url': 'https://provider.example/sub',
+            'status': 'ready',
+            'format': 'source',
+            'reserve': {
+              'primary': ['node-a'],
+              'reserve': ['node-b', 'node-c'],
+            },
+            'nodes': [
+              for (final (index, id) in ['node-a', 'node-b', 'node-c'].indexed)
+                {
+                  ...profiles[index],
+                  'id': id,
+                  'configurationRevision': 'cfg-$id',
+                },
+            ],
+          },
+        ],
+      };
+      var revision = 1;
+      String ok(Object? data) => jsonEncode({'success': true, 'data': data});
+      final proxy = DesktopProxy(
+        corePath: 'unused-core',
+        // A refresh compiles the servers of an app whose server is gone in
+        // workers of its own.
+        domainPath: liveDomainPath,
+        coreFailover: true,
+        replyTimeout: const Duration(seconds: 2),
+        helperExitGrace: const Duration(milliseconds: 50),
+        livenessTargets: const [
+          {'id': 't1', 'url': 'http://127.0.0.1:9/204', 'expectedStatus': 204},
+        ],
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {
+              'revision': '$revision',
+              'catalog': {'version': 1, 'committed': committed},
+            };
+          }
+          if (method == 'saveCatalog') {
+            committed = catalogMap(
+              (payload['catalog'] as Map)['committed'] as Map,
+            );
+            revision++;
+          }
+          return {'revision': '$revision'};
+        },
+        platformIO: (_, _) async => {},
+        // The domain names each server's endpoints, so a pass through the
+        // tunnel can speak for a member.
+        domainSync: liveDomain,
+        domainIO: (operation, payload) async {
+          final known = subscriptionDomain(operation, payload);
+          if (known != null) return known;
+          if (operation == 'compileTunnel') {
+            final backups = (payload['backups'] as List).cast<String>();
+            return {
+              'configUtf8': jsonEncode({
+                'outbounds': [
+                  for (final tag in [
+                    'proxy',
+                    for (var i = 0; i < backups.length; i++)
+                      'elarni-failover-$i',
+                  ])
+                    {'tag': tag, 'protocol': 'socks'},
+                ],
+                'routing': {
+                  'balancers': [
+                    {
+                      'tag': 'elarni-failover',
+                      'selector': ['elarni-exact:proxy'],
+                    },
+                  ],
+                },
+              }),
+              'failover': {
+                'balancer': 'elarni-failover',
+                'members': [
+                  {'tag': 'proxy'},
+                  for (var i = 0; i < backups.length; i++)
+                    {'tag': 'elarni-failover-$i', 'candidate': i},
+                ],
+              },
+            };
+          }
+          if (operation == 'profileEndpoints') {
+            return {'endpoints': <Object?>[]};
+          }
+          if (operation == 'digests') {
+            return {
+              for (final id in (payload['nodeIds'] as List).cast<String>())
+                id: '$id-digest',
+            };
+          }
+          if (operation == 'prepareConfig')
+            return {'config': payload['config']};
+          if (operation == 'refused') return {'nodeIds': <String>[]};
+          throw StateError('unexpected domain op: $operation');
+        },
+        startProcess: (_) async {
+          late final _FakeCore process;
+          process = _FakeCore(
+            (request) async {
+              final method = request['method'] as String;
+              final payload = catalogMap(
+                request['payload'] as Map? ?? const {},
+              );
+              switch (method) {
+                case 'runVPN':
+                  started.add(payload);
+                  socksServer ??= await ServerSocket.bind(
+                    InternetAddress.loopbackIPv4,
+                    socksPort,
+                  );
+                  // The core runs on node-b, the first reserve.
+                  process.emit({
+                    'event': 'failover',
+                    'data': {
+                      'seq': 1,
+                      'active': 'elarni-failover-0',
+                      'switches': 1,
+                      'exhausted': false,
+                      'members': [
+                        {'tag': 'proxy', 'state': 'failed'},
+                        {
+                          'tag': 'elarni-failover-0',
+                          'state': 'active',
+                          'reserve': true,
+                        },
+                        {
+                          'tag': 'elarni-failover-1',
+                          'state': 'standby',
+                          'reserve': true,
+                        },
+                      ],
+                    },
+                  });
+                case 'stopVPN':
+                  await socksServer?.close();
+                  socksServer = null;
+                case 'fetchSubscription':
+                  return ok({
+                    'url': 'https://provider.example/sub',
+                    'body': 'feed',
+                    'approvedChain': <String>[],
+                  });
+                case 'importClientProfiles':
+                  return ok({
+                    'profiles': profiles,
+                    'provider': {'reserve': policy},
+                  });
+                case 'validateConfig':
+                  return ok({'valid': true});
+                case 'ping':
+                  return ok({'delay': 5});
+              }
+              return ok(<String, Object?>{});
+            },
+            closeAfter: (request) =>
+                !{'runVPN', 'reloadVPN', 'stopVPN'}.contains(request['method']),
+          );
+          return process;
+        },
+      );
+      addTearDown(proxy.dispose);
+      proxy.control.setImportListener(notices.add);
+
+      await proxy.request('connect');
+      // A pass through the tunnel speaks for node-b, the member in use.
+      for (
+        var i = 0;
+        i < 150 && (await proxy.request('state'))['liveness'] != 'ok';
+        i++
+      ) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect((await proxy.request('state'))['liveness'], 'ok');
+
+      // The provider drops node-b. The app's server is gone, so the running
+      // tunnel stays as it is, still on node-b.
+      profiles = [profile('Auto', 1080), profile('Mobile', 1082)];
+      policy = {
+        'primary': [0],
+        'reserve': [1],
+      };
+      await proxy.request('refreshSubscription', {'id': 'sub'});
+      expect(notices.last, 'per_app_target_missing');
+      expect(started, hasLength(1));
+      final nodes = catalogList(
+        catalogList(committed['subscriptions']).single['nodes'],
+      ).map((node) => node['id']);
+      expect(nodes, isNot(contains('node-b')));
+
+      // The pass no longer speaks for a server the catalog has.
+      final state = await proxy.request('state');
+      expect(state['state'], 'connected');
+      expect(state['liveness'], isNull);
+      expect((await proxy.request('runtimeMetrics'))['liveness'], isNull);
+    },
+  );
+
+  test(
     'DesktopProxy serializes silent update reservation with Connect and reports local proxy listener for feed checks',
     () async {
       final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
@@ -2679,4 +3072,374 @@ void main() {
       expect(await proxy.control.connect(), 'connected');
     },
   );
+
+  // Kill switch off, the tunnel's helper starts the other server's core over
+  // the device it holds (switchVPN), so no app traffic leaves past the tunnel
+  // (plan 4b). Both servers compile to the same config here: the change of
+  // selection is the change of server.
+  group('a server change in a running tunnel', () {
+    // [setup] changes the stored catalog before the connect.
+    Future<_ReserveGroup> connected({
+      bool block = false,
+      String? pool,
+      bool reserve = false,
+      bool perApp = false,
+      bool third = false,
+      void Function(_ReserveGroup)? setup,
+    }) async {
+      final group = _ReserveGroup(reserve: reserve, block: block)
+        ..lookup = (() async => ['192.0.2.10'])
+        ..pool = pool
+        ..perApp = perApp
+        ..third = third;
+      await group.open();
+      setup?.call(group);
+      await group.proxy.request('connect');
+      expect(group.started, hasLength(1));
+      return group;
+    }
+
+    Future<void> pick(_ReserveGroup group, String id) =>
+        group.proxy.request('selectNode', {'id': id});
+    Future<String> state(_ReserveGroup group) async =>
+        (await group.proxy.request('state'))['state']! as String;
+    CatalogMap bare(CatalogMap payload) => {...payload}
+      ..remove('configJSON')
+      ..remove('failover')
+      ..remove('reuseSession');
+    String? resolved(_ReserveGroup group) =>
+        (group.prepared.last['resolved'] as Map)[_ReserveGroup.entryPath]
+            as String?;
+    // Failover among the three servers, whose checks fail while [failing].
+    _ReserveGroup Function(_ReserveGroup) failover(bool Function() failing) =>
+        (group) => group
+          ..committed['automation'] = {
+            'schemaVersion': 1,
+            'enabled': true,
+            'policy': 'orderedFallback',
+            'subscriptionID': 'sub-a',
+            'nodeIDs': ['node-a', 'node-b', 'node-c'],
+            'targets': [
+              {
+                'id': 'h',
+                'url': 'http://127.0.0.1:9/h',
+                'expectedStatus': 204,
+                'expectedBody': '',
+              },
+            ],
+          }
+          ..ping = () async => failing()
+              ? jsonEncode({
+                  'success': false,
+                  'error': 'ping_failed',
+                  'data': {
+                    'diagnostics': {'code': 'timeout'},
+                  },
+                })
+              : null;
+
+    test('switches the tunnel, with its login, and keeps the new core\'s first status', () async {
+      final group = await connected();
+      group.switchEvent = {
+        'event': 'metrics',
+        'data': {'uplinkBytes': 42},
+      };
+      await pick(group, 'node-b');
+      expect(group.switches, hasLength(1));
+      expect(group.stops, isEmpty);
+      expect(group.started, hasLength(1));
+      expect(bare(group.switches.single), bare(group.started.single));
+      expect(group.logins, hasLength(2));
+      expect(group.logins.last, group.logins.first);
+      expect(group.committed['selectedNodeId'], 'node-b');
+      expect(await state(group), 'connected');
+      // The status the new core wrote right behind the reply.
+      expect(
+        (await group.proxy.request('runtimeMetrics'))['counters'],
+        {'uplinkBytes': 42},
+      );
+    });
+
+    test('stops and starts when the tunnel cannot take the other server', () async {
+      // Kill switch on; another Fake DNS pool in the running config or in
+      // the new one; a switch the helper refused.
+      for (final (name, setup) in <(String, Future<_ReserveGroup> Function())>[
+        ('Kill switch', () => connected(block: true)),
+        ('pool that runs', () => connected(pool: '10.64.0.0/10')),
+        ('new pool', () async => (await connected())..pool = '10.64.0.0/10'),
+        ('refused', () async => (await connected())
+          ..switchReply = () async =>
+              jsonEncode({'success': false, 'error': 'vpn_reload_restart'})),
+      ]) {
+        final group = await setup();
+        await pick(group, 'node-b');
+        expect(group.switches, hasLength(name == 'refused' ? 1 : 0), reason: name);
+        expect(group.stops, hasLength(1), reason: name);
+        expect(group.started, hasLength(2), reason: name);
+        expect(await state(group), 'connected', reason: name);
+      }
+    });
+
+    test('a switch that ended the tunnel fails the change, which starts the old server again', () async {
+      final group = await connected()
+        ..switchReply = () async =>
+            jsonEncode({'success': false, 'error': 'vpn_core_failed'});
+      await expectLater(
+        pick(group, 'node-b'),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'connection_failed')),
+      );
+      expect(group.switches, hasLength(1));
+      expect(group.started, hasLength(2));
+      expect(group.committed['selectedNodeId'], 'node-a');
+      expect(await state(group), 'connected');
+    });
+
+    test('a change whose save failed goes back to the old server through the tunnel', () async {
+      final group = await connected();
+      var saves = 0;
+      group.saving = () async {
+        if (++saves == 2) throw PlatformException(code: 'storage_unavailable');
+      };
+      await expectLater(pick(group, 'node-b'), throwsA(isA<PlatformException>()));
+      expect(group.switches, hasLength(2));
+      expect(group.stops, isEmpty);
+      expect(group.started, hasLength(1));
+      expect(group.committed['selectedNodeId'], 'node-a');
+      expect(await state(group), 'connected');
+    });
+
+    test('asks the tunnel for the names, and takes a recent answer for a late or useless one', () async {
+      final group = await connected();
+      String? resolved() =>
+          (group.prepared.last['resolved'] as Map)[_ReserveGroup.entryPath] as String?;
+      // A Fake DNS placeholder: the answer of the connect.
+      group.lookup = () async => ['198.18.0.9'];
+      await pick(group, 'node-b');
+      expect((group.switches.length, resolved()), (1, '192.0.2.10'));
+      // A fresh answer.
+      group.lookup = () async => ['192.0.2.20'];
+      await pick(group, 'node-a');
+      expect((group.switches.length, resolved()), (2, '192.0.2.20'));
+      // Later than the 1 s a recent answer leaves it.
+      group.lookup = () async {
+        await Future<void>.delayed(const Duration(milliseconds: 1500));
+        return ['192.0.2.30'];
+      };
+      await pick(group, 'node-b');
+      expect((group.switches.length, resolved()), (3, '192.0.2.20'));
+      // No answer, and none from the last 10 minutes: no switch.
+      group.now = group.now.add(const Duration(minutes: 11));
+      group.lookup = () async => throw const SocketException('no answer');
+      try {
+        await pick(group, 'node-a');
+      } on PlatformException {
+        // The stop and start find no address either.
+      }
+      expect(group.switches, hasLength(3));
+      expect(group.stops, hasLength(1));
+    });
+
+    test('a Disconnect during a switch ends the tunnel and starts nothing', () async {
+      final group = await connected();
+      final held = Completer<String?>();
+      group.switchReply = () => held.future;
+      final change = expectLater(
+        pick(group, 'node-b'),
+        throwsA(isA<PlatformException>()),
+      );
+      await group.until(() => group.switches.isNotEmpty);
+      await group.proxy.request('disconnect');
+      await change;
+      expect(group.started, hasLength(1));
+      expect(await state(group), 'disconnected');
+    });
+
+    test('a Fake DNS placeholder is inside fc00::/18, an address past it is real', () async {
+      final group = await connected(
+        setup: (group) =>
+            (group.committed['settings']! as Map)['preferredIP'] = 'automatic',
+      );
+      // Past the pool, and no recent answer to fall back on.
+      group.now = group.now.add(const Duration(minutes: 11));
+      group.lookup = () async => ['fc00:4000::1'];
+      await pick(group, 'node-b');
+      expect((group.switches.length, resolved(group)), (1, 'fc00:4000::1'));
+      // The pool's last address: the recent answer instead.
+      group.lookup = () async => ['fc00:3fff:ffff:ffff:ffff:ffff:ffff:ffff'];
+      await pick(group, 'node-a');
+      expect((group.switches.length, resolved(group)), (2, 'fc00:4000::1'));
+      expect(group.stops, isEmpty);
+    });
+
+    test('a server only per-app routing uses may have no address, the selected one may not', () async {
+      final group = await connected(
+        perApp: true,
+        setup: (group) => group
+          ..host = '192.0.2.10'
+          ..lookup = () async => throw const SocketException('no answer'),
+      );
+      await pick(group, 'node-b');
+      expect(group.switches, hasLength(1));
+      expect(group.stops, isEmpty);
+      group.host = 'edge-a.example';
+      try {
+        await pick(group, 'node-a');
+      } on PlatformException {
+        // The stop and start find no address either.
+      }
+      expect(group.switches, hasLength(1));
+      expect(group.stops, hasLength(1));
+    });
+
+    test('a failed check moves to the next server and back by switches', () async {
+      final group = await connected(third: true, setup: failover(() => true));
+      await group.until(() => group.switchedTo.length == 3, tries: 1500);
+      await group.until(() => group.committed['selectedNodeId'] == 'node-a');
+      expect(group.switchedTo, ['node-b', 'node-c', 'node-a']);
+      expect(group.stops, isEmpty);
+      expect(group.started, hasLength(1));
+    });
+
+    test('a switch that ended the tunnel is followed by the next server\'s start', () async {
+      late final _ReserveGroup group;
+      group = await connected(
+        third: true,
+        setup: failover(() => group.started.length < 2),
+      );
+      group.switchReply = () async =>
+          jsonEncode({'success': false, 'error': 'vpn_core_failed'});
+      await group.until(
+        () => group.committed['selectedNodeId'] == 'node-c',
+        tries: 1500,
+      );
+      expect(group.committed['selectedNodeId'], 'node-c');
+      expect(group.switchedTo, ['node-b']);
+      expect(group.started, hasLength(2));
+      expect(await state(group), 'connected');
+    });
+
+    test('a newer pick cancels the next server while it is checked', () async {
+      final group = await connected(third: true, setup: failover(() => true));
+      await group.until(() => group.switchedTo.isNotEmpty, tries: 1500);
+      final entered = Completer<void>(), held = Completer<void>();
+      group.validating = () {
+        if (!entered.isCompleted) entered.complete();
+        return held.future;
+      };
+      await entered.future;
+      final newer = pick(group, 'node-b');
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      group.validating = null;
+      held.complete();
+      await newer;
+      expect(group.switchedTo.first, 'node-b');
+      expect(group.switchedTo, isNot(contains('node-c')));
+    });
+
+    test('other geofiles take the stop and start', () async {
+      final group = await connected(
+        setup: (group) {
+          // node-x's subscription has a routing profile of its own.
+          final source =
+              (group.committed['subscriptions']! as List).single as Map;
+          final node = (source['nodes']! as List)[1] as Map;
+          group.committed['subscriptions'] = [
+            source,
+            {
+              ...source,
+              'id': 'sub-b',
+              'nodes': [
+                {...node, 'id': 'node-x', 'name': 'node-x'},
+              ],
+            },
+          ];
+          group.committed['profiles'] = [
+            {
+              'id': 'route-x',
+              'name': 'Profile X',
+              'enabled': true,
+              'assetRevision': 'rev-x',
+              'profile': <String, Object?>{},
+              'routeModel': {
+                'rules': <Object?>[],
+                'dnsServers': ['1.1.1.1'],
+                'staticHosts': <String, Object?>{},
+                'fallbackAction': 'proxy',
+              },
+            },
+          ];
+          group.committed['assignments'] = {'sub-b': 'route-x'};
+        },
+      );
+      await pick(group, 'node-x');
+      expect(group.switches, isEmpty);
+      expect(group.stops, hasLength(1));
+      expect(group.started.last['assetRevision'], 'rev-x');
+    });
+
+    test('a reserve only in the old selector still switches, and the new core\'s first status is read with its servers', () async {
+      // The group runs the core's selector on node-a, with node-b in reserve.
+      final group = await connected(reserve: true)
+        ..switchEvent = {
+          'event': 'failover',
+          'data': {
+            'seq': 1,
+            'active': 'proxy',
+            'switches': 1,
+            'exhausted': false,
+            'members': [
+              {'tag': 'proxy', 'state': 'active'},
+            ],
+          },
+        };
+      await pick(group, 'node-b');
+      expect(group.switches, hasLength(1));
+      expect(group.stops, isEmpty);
+      await pumpEventQueue();
+      // To the old core, "proxy" was node-a.
+      expect(group.committed['selectedNodeId'], 'node-b');
+      expect((await group.proxy.request('automationStatus'))['core'], isNull);
+    });
+
+    test('the new core\'s first status, right behind the reply, is read with its own servers', () async {
+      // Both cores run a selector: "proxy" is node-a's in the old one and
+      // node-b's in the new one.
+      final group = await connected(third: true, setup: failover(() => false))
+        ..switchEvent = {
+          'event': 'failover',
+          'data': {
+            'seq': 1,
+            'active': 'proxy',
+            'switches': 0,
+            'exhausted': false,
+            'members': [
+              {'tag': 'proxy', 'state': 'active'},
+            ],
+          },
+        };
+      await pick(group, 'node-b');
+      expect(group.switches, hasLength(1));
+      expect(group.stops, isEmpty);
+      await pumpEventQueue();
+      expect(
+        (await group.proxy.request('automationStatus'))['core'],
+        containsPair('activeNodeID', 'node-b'),
+      );
+    });
+
+    test('a way back whose save fails too stops the server it restored', () async {
+      final group = await connected();
+      var saves = 0;
+      group.saving = () async {
+        if (++saves >= 2) throw PlatformException(code: 'storage_unavailable');
+      };
+      // Reported as failed: the storage that lost the catalog answers no more.
+      await expectLater(
+        pick(group, 'node-b'),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'rollback_failed')),
+      );
+      expect(group.switches, hasLength(2));
+      expect(group.stops, hasLength(1));
+    });
+  });
 }

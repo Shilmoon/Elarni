@@ -884,9 +884,14 @@ class Catalog(
         if (provider != null && previous?.optBoolean("edited") == true) { previous.put("original", profile); return id }
         val retained = JSONObject(); val retainedRevs = JSONObject()
         val oldRevs = previous?.mapObject("listRevisions")
+        // The user's own save of the profile keeps its policy, whose targets then stand over the text's destinations.
+        val targeted = policy != null || provider == null && previous?.optJSONObject("policy") != null
         profile.objects("ManagedSources").forEach { source ->
-            // Reuse verified managed list content when only destination/target changed; invalidate when url or matchMode changes (Plan §3.1).
-            val old = previous?.mapObject("profile")?.objects("ManagedSources")?.firstOrNull { old -> listOf("id", "url", "matchMode").all { old.opt(it) == source.opt(it) } }
+            // A list with a new URL keeps its last download until the new one arrives, and one whose rule has a new target.
+            val old = previous?.mapObject("profile")?.objects("ManagedSources")?.firstOrNull { old ->
+                listOf("id", "matchMode").all { old.opt(it) == source.opt(it) } && (old.opt("destination") == source.opt("destination") ||
+                    targeted && old.opt("url") == source.opt("url") && "dns" !in listOf(old.string("destination"), source.string("destination")))
+            }
             val sid = source.string("id")
             val values = previous?.mapObject("lists")?.opt(sid)
             if (old != null && values != null) {
@@ -1886,6 +1891,10 @@ class Catalog(
         }
         private fun sha256(text: String) = java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray())
             .joinToString("") { "%02x".format(it.toInt() and 255) }
+        /** The index of the outbound a server's transport summary describes ([protocolParts]): the first of its [profile]'s
+         *  outbounds that is no freedom, blackhole or dns one; null for none. */
+        fun summaryOutbound(profile: JSONObject): Int? =
+            profile.objects("outbounds").indexOfFirst { it.string("protocol") !in listOf("freedom", "blackhole", "dns") }.takeIf { it >= 0 }
         internal fun sharingSourceSummary(source: JSONObject): JSONObject {
             val metadata = source.mapObject("metadata")
             val hideUrl = if (metadata.has("hideURL") && !metadata.isNull("hideURL")) metadata.optBoolean("hideURL") else null

@@ -680,7 +680,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                             if (state.loading) Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) { CircularProgressIndicator(); Text(tr(R.string.opening_your_catalog), Modifier.padding(16.dp)) }
                             else screenStates.SaveableStateProvider("$page/$detail/$id") { when (detail) {
                                 "scanQR" -> QRImportScreen(activity, state.busy)
-                                "source" -> SourceScreen(catalog, id, activity, state.busy, state.pings, ::navigate, { routingViewed = it }) { titleText, text, button, destructive, action -> confirmation = Confirmation(titleText, text, action, button, destructive) }
+                                "source" -> SourceScreen(catalog, id, activity, state.busy, state.pings, state.dnsTunnels, ::navigate, { routingViewed = it }) { titleText, text, button, destructive, action -> confirmation = Confirmation(titleText, text, action, button, destructive) }
                                 "node" -> NodeScreen(catalog, id, activity, state, ::navigate, ::back) { titleText, text, button, destructive, action -> confirmation = Confirmation(titleText, text, action, button, destructive) }
                                 "nodeConfig" -> NodeConfigEditor(catalog, id, state.busy, activity) { back() }
                                 "route" -> RoutingRulesEditor(catalog, catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity, navigate = ::navigate)
@@ -732,7 +732,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                                 }
                                 else -> CompositionLocalProvider(LocalReselect provides reselect) { when (page) {
                                     "home" -> HomeScreen(catalog, state, splitHome, activity, ::navigate)
-                                    "sources" -> SourcesScreen(catalog, state.busy, state.refreshing, activity, ::navigate)
+                                    "sources" -> SourcesScreen(catalog, state.busy, state.refreshing, state.dnsTunnels, activity, ::navigate)
                                     "routing" -> RoutingScreen(
                                         catalog,
                                         state.busy,
@@ -851,7 +851,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                     tr(R.string.install) to { application.repository.scope.launch { UpdateCheck.installNow(application) } }, later)
             }
         }
-        val noTraffic = state.connection == "connected" && state.liveness == "noTraffic"
+        val noTraffic = state.connection == "connected" && state.trafficState == "noTraffic"
         // Small probes pass, but the server's network cuts longer transfers off.
         val stalled = state.connection == "connected" && state.trafficState == "stalled"
         val warning = Palette.warning.current
@@ -864,6 +864,8 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
             Text(tr(R.string.the_server_passed_no_traffic_at, time), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
         }
         if (stalled) Text(tr(R.string.this_server_s_network_cuts_transfers_off), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+        // No check names an XDNS server's outbound, so none says whether it carries traffic; the title is the VPN's own status.
+        if (connectionUncheckable(state.connection, state.uncheckable)) Text(tr(R.string.this_server_cannot_be_checked_so), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
         // A provider group's core may use another of its servers than the selected entry: the name says which.
         val activeName = state.activeNode?.let { id -> catalog.nodes.firstOrNull { it.string("id") == id }?.string("name") }
         Text(selected?.string("name")?.let { name -> name + activeName?.let { tr(R.string.route_via, it) }.orEmpty() } ?: tr(R.string.no_server_selected), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center, modifier = Modifier.heightIn(min = 48.dp).clickable(enabled = selected != null, onClick = scrollServers).wrapContentHeight(), color = if (selected != null) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1112,7 +1114,7 @@ fun updatedAgo(seconds: Double): String = when {
                                 }
                                 CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurfaceVariant, LocalTextStyle provides MaterialTheme.typography.bodyMedium) {
                                     // Under its subscription a server leaves the name out; across subscriptions it tells them apart.
-                                    ServerProtocol(node, if (provider) source.string("name") else null); if (exit != null) ExitLine(node, exit, locations)
+                                    ServerProtocol(node, if (provider) source.string("name") else null, node.string("id") in state.dnsTunnels); if (exit != null) ExitLine(node, exit, locations)
                                 }
                             }
                             // As on the iPhone, only a current test result shows, beside the menu.
@@ -1120,6 +1122,9 @@ fun updatedAgo(seconds: Double): String = when {
                                 if (ping != null && pingFresh(node, ping, clock)) {
                                     if (ping.string("status") == "success" && ping.optLong("latencyMs", -1) >= 0)
                                         LatencyBadge(ping.getLong("latencyMs"), Modifier.testTag("server-ping-${node.string("id")}"), trPlural(R.plurals.latency_with_scope, ping.getLong("latencyMs").toInt(), ping.getLong("latencyMs"), pingScope(ping)))
+                                    // No check could run: the server's state is unknown, not failed.
+                                    else if (pingUncheckable(ping)) Text(tr(R.string.cannot_check), Modifier.semantics { contentDescription = tr(R.string.this_server_cannot_be_checked_so) },
+                                        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     else Text(tr(R.string.failed), Modifier.semantics { contentDescription = tr(R.string.test_failed, pingScope(ping)) }, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.error)
                                 }
                                 if (node.optBoolean("favorite")) RouteIcon("star-filled", tr(R.string.favorite), MaterialTheme.colorScheme.primary)
@@ -1173,7 +1178,7 @@ fun updatedAgo(seconds: Double): String = when {
                     item(key = "source-$id") {
                         var menu by remember { mutableStateOf(false) }
                         Box(Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp)) {
-                        SourceMenu(catalog, source, activity, state.busy, menu) { menu = false }
+                        SourceMenu(catalog, source, activity, state.busy, menu, state.dnsTunnels) { menu = false }
                         Column {
                         Row(Modifier.clip(MaterialTheme.shapes.medium).combinedClickable(onLongClick = { menu = true }) { toggle(id) }.heightIn(min = 48.dp)
                             .padding(start = 16.dp, end = 24.dp).testTag("source-$id"), verticalAlignment = Alignment.CenterVertically) {
@@ -1277,13 +1282,14 @@ internal fun buildHomeServerList(
                 Text(tr(R.string.s_name_says_but_its_exit, locations.displayName(node.string("name")), named.name, actual.name), style = MaterialTheme.typography.bodySmall,
                     color = Palette.warning.current)
         }
-        else -> Text(tr(R.string.exit_check_failed), style = MaterialTheme.typography.bodySmall, color = muted)
+        else -> Text(tr(exitFailureRes(exit)), style = MaterialTheme.typography.bodySmall, color = muted)
     }
 }
 
 // Protocol, transport and security of a server's first proxy outbound; empty parts are "".
 internal fun protocolParts(node: JSONObject): List<String> {
-    val outbound = node.mapObject("config").objects("outbounds").firstOrNull { it.string("protocol") !in listOf("freedom", "blackhole", "dns") }
+    val config = node.mapObject("config")
+    val outbound = Catalog.summaryOutbound(config)?.let { config.objects("outbounds")[it] }
     val protocol = if (node.string("format") == "telegram") "Telegram" else outbound?.string("protocol").orEmpty()
     val stream = outbound?.mapObject("streamSettings")
     val quic = protocol in listOf("tuic", "shadowquic")
@@ -1292,15 +1298,23 @@ internal fun protocolParts(node: JSONObject): List<String> {
     return listOf(protocol, transport, security)
 }
 
-@Composable private fun ServerProtocol(node: JSONObject, provider: String? = null) {
-    val (protocol, transport, security) = protocolParts(node)
+/** What a server's transport summary lists after its protocol: transport and security ([protocolParts]), then [dnsTunnel]
+ *  ("DNS tunnel") for a server whose own profile is one ([AppState.dnsTunnels]), null for any other. */
+internal fun transportParts(node: JSONObject, dnsTunnel: String?): List<String> {
+    val (_, transport, security) = protocolParts(node)
+    return listOfNotNull(transport, security, dnsTunnel).filter(String::isNotEmpty)
+}
+
+/** [dnsTunnel]: the server's own profile is a DNS tunnel ([AppState.dnsTunnels]). */
+@Composable private fun ServerProtocol(node: JSONObject, provider: String? = null, dnsTunnel: Boolean = false) {
+    val protocol = protocolParts(node).first()
     // Each server takes two lines, with Home's provider on this one. ListItem counts
     // differing first and last baselines as a third line, so both texts share one baseline.
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Surface(Modifier.alignByBaseline(), color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.extraSmall) {
             Text(protocol.uppercase(), Modifier.padding(horizontal = 6.dp, vertical = 3.dp), style = MaterialTheme.typography.labelSmall)
         }
-        Text(listOf(transport, security, provider.orEmpty()).filter(String::isNotEmpty).joinToString(" · "), Modifier.alignByBaseline(), style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text((transportParts(node, if (dnsTunnel) tr(R.string.dns_tunnel) else null) + provider.orEmpty()).filter(String::isNotEmpty).joinToString(" · "), Modifier.alignByBaseline(), style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -1315,7 +1329,7 @@ internal fun protocolParts(node: JSONObject): List<String> {
     }
 }
 
-@Composable private fun SourcesScreen(catalog: Catalog, busy: Boolean, refreshing: Boolean, activity: MainActivity, navigate: (String, String) -> Unit) {
+@Composable private fun SourcesScreen(catalog: Catalog, busy: Boolean, refreshing: Boolean, dnsTunnels: Set<String>, activity: MainActivity, navigate: (String, String) -> Unit) {
     PullToRefreshBox(isRefreshing = refreshing, onRefresh = { if (!busy) activity.refreshAll(catalog.sources.filter { it.has("url") }.map { it.string("id") }) }) {
     val sources = catalog.sources.sortedByDescending { it.optBoolean("pinned") }
     LazyColumn(state = tabListState(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -1338,7 +1352,7 @@ internal fun protocolParts(node: JSONObject): List<String> {
         itemsIndexed(sources, key = { _, source -> source.string("id") }) { index, source ->
             var menu by remember { mutableStateOf(false) }
             Box {
-            SourceMenu(catalog, source, activity, busy, menu) { menu = false }
+            SourceMenu(catalog, source, activity, busy, menu, dnsTunnels) { menu = false }
             ListItem(headlineContent = { Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) { Text(source.string("name"), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium); if (source.optBoolean("pinned")) RouteIcon("pin", tr(R.string.pinned_subscription), MaterialTheme.colorScheme.onSurfaceVariant) } },
                 supportingContent = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     val count = source.objects("nodes").size
@@ -1448,7 +1462,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
 }
 
 @OptIn(ExperimentalFoundationApi::class)
-@Composable private fun SourceScreen(catalog: Catalog, id: String, activity: MainActivity, busy: Boolean, pings: Map<String, JSONObject>, navigate: (String, String) -> Unit, viewRouting: (String) -> Unit, confirm: (String, String, String, Boolean, () -> Unit) -> Unit) {
+@Composable private fun SourceScreen(catalog: Catalog, id: String, activity: MainActivity, busy: Boolean, pings: Map<String, JSONObject>, dnsTunnels: Set<String>, navigate: (String, String) -> Unit, viewRouting: (String) -> Unit, confirm: (String, String, String, Boolean, () -> Unit) -> Unit) {
     val source = catalog.sources.firstOrNull { it.string("id") == id }
     if (source == null) { EmptyDetail(); return }
     var selecting by rememberSaveable(id) { mutableStateOf(false) }
@@ -1579,10 +1593,10 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
             val colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh)
             if (selecting) {
                 val enabled = nodeID != catalog.selected
-                ListItem(headlineContent = { Text(node.string("name")) }, supportingContent = { ServerProtocol(node) },
+                ListItem(headlineContent = { Text(node.string("name")) }, supportingContent = { ServerProtocol(node, dnsTunnel = nodeID in dnsTunnels) },
                     leadingContent = { Checkbox(nodeID in chosen, null, enabled = enabled) }, colors = colors,
                     modifier = shape.testTag("select-node-$nodeID").toggleable(nodeID in chosen, enabled = enabled, role = Role.Checkbox) { chosen = if (it) chosen + nodeID else chosen - nodeID })
-            } else ListItem(headlineContent = { Text(node.string("name")) }, supportingContent = { ServerProtocol(node) },
+            } else ListItem(headlineContent = { Text(node.string("name")) }, supportingContent = { ServerProtocol(node, dnsTunnel = nodeID in dnsTunnels) },
                 trailingContent = { if (catalog.selected == nodeID) RouteIcon("check", color = MaterialTheme.colorScheme.primary) else RouteIcon("forward", color = MaterialTheme.colorScheme.onSurfaceVariant) }, colors = colors,
                 modifier = shape.clickable { navigate("node", nodeID) })
         }
@@ -1601,7 +1615,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
         }
     }, confirmButton = { TextButton({ showingHidden = false }) { Text(tr(R.string.close)) } })
     if (renaming) RenameSourceDialog(source, activity, busy) { renaming = false }
-    if (sharing) ShareServersSheet(catalog, source, activity, busy) { sharing = false }
+    if (sharing) ShareServersSheet(catalog, source, activity, busy, dnsTunnels) { sharing = false }
     if (deletingSourceImpact) {
         PolicyImpactDialog(
             catalog = catalog,
@@ -1690,7 +1704,7 @@ private fun nameValidationError(text: String): String? = nameValidationErrorRes(
 }
 
 // Touch and hold on a subscription, on Subscriptions and on Home: the actions of its page.
-@Composable private fun SourceMenu(catalog: Catalog, source: JSONObject, activity: MainActivity, busy: Boolean, open: Boolean, dismiss: () -> Unit) {
+@Composable private fun SourceMenu(catalog: Catalog, source: JSONObject, activity: MainActivity, busy: Boolean, open: Boolean, dnsTunnels: Set<String>, dismiss: () -> Unit) {
     val id = source.string("id")
     val remote = source.has("url")
     val pinned = source.optBoolean("pinned")
@@ -1705,7 +1719,7 @@ private fun nameValidationError(text: String): String? = nameValidationErrorRes(
         DropdownMenuItem({ Text(tr(if (remote) R.string.delete_subscription else R.string.delete_group), color = if (busy) Color.Unspecified else MaterialTheme.colorScheme.error) }, { dismiss(); deleting = true }, enabled = !busy)
     }
     if (renaming) RenameSourceDialog(source, activity, busy) { renaming = false }
-    if (sharing) ShareServersSheet(catalog, source, activity, busy) { sharing = false }
+    if (sharing) ShareServersSheet(catalog, source, activity, busy, dnsTunnels) { sharing = false }
     if (deleting) {
         if (catalog.hasPolicyState) {
             val allNodes = source.objects("nodes") + source.objects("hiddenNodes")
@@ -1747,7 +1761,7 @@ internal fun shareServersNotice(source: JSONObject, linkableIds: Set<String>): I
 
 // A local group has no subscription link, so it shares the links of the servers chosen here.
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable private fun ShareServersSheet(catalog: Catalog, source: JSONObject, activity: MainActivity, busy: Boolean, dismiss: () -> Unit) {
+@Composable private fun ShareServersSheet(catalog: Catalog, source: JSONObject, activity: MainActivity, busy: Boolean, dnsTunnels: Set<String>, dismiss: () -> Unit) {
     val allNodes = source.objects("nodes")
     val linkable = remember(catalog, source) { catalog.linkableIds(allNodes) }
     val nodes = allNodes.filter { it.string("id") in linkable }
@@ -1767,7 +1781,7 @@ internal fun shareServersNotice(source: JSONObject, linkableIds: Set<String>): I
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                         Checkbox(nodeId in chosen, null)
                         Text(node.string("name"), Modifier.weight(1f))
-                        ServerProtocol(node)
+                        ServerProtocol(node, dnsTunnel = nodeId in dnsTunnels)
                     }
                 }
             }
@@ -1793,8 +1807,8 @@ internal fun shareServersNotice(source: JSONObject, linkableIds: Set<String>): I
         SettingsGroup {
             SettingsText(tr(R.string.name), node.string("name"), enabled = !state.busy, label = tr(R.string.name), dialogTitle = tr(R.string.rename_server), confirm = tr(R.string.save),
                 sanitize = Repository::singleLineName, validate = ::nameValidationError) { activity.run("renameNode", obj("id" to id, "name" to it.trim())) }
-            val (protocol, transport, security) = protocolParts(node)
-            SettingsTile(tr(R.string.protocol), listOf(protocol.uppercase(), transport, security).filter(String::isNotEmpty).joinToString(" · "))
+            SettingsTile(tr(R.string.protocol), (listOf(protocolParts(node).first().uppercase()) + transportParts(node, if (id in state.dnsTunnels) tr(R.string.dns_tunnel) else null))
+                .filter(String::isNotEmpty).joinToString(" · "))
             if (node.has("lastSuccessAt")) SettingsTile(tr(R.string.last_connected_title), date(node.optDouble("lastSuccessAt")))
         }
         if (telegram) Button({ activity.openURL(node.mapObject("config").string("url"), true) }, Modifier.fillMaxWidth().heightIn(min = 48.dp), colors = accentButtonColors()) { Text(tr(R.string.open_in_telegram)) }
@@ -2089,6 +2103,14 @@ fun pingFresh(node: JSONObject, result: JSONObject, time: Double) = result.strin
 // it does not support, a cancel, and settings, asset and storage checks.
 private val pingNotRun = setOf("not_connected", "unsupported_ping_method", "unsupported_profile", "per_app_target_missing", "per_app_target_chained", "assets_unavailable",
     "probe_busy", "probe_cancelled", "cancelled", "not_found", "input_too_large")
+/** A failed test that no check could run for ([Engine.uncheckable]): the server's state is unknown, not failed. */
+internal fun pingUncheckable(result: JSONObject) = result.string("status") == "failed" && result.optBoolean("uncheckable")
+/** What an exit check's line says when it did not succeed: one refused because no check can verify the server
+ *  ([pingUncheckable]) did not fail, and says the server cannot be checked. */
+internal fun exitFailureRes(exit: JSONObject) = if (pingUncheckable(exit)) R.string.cannot_check else R.string.exit_check_failed
+/** Whether Home says the selected server cannot be checked: the VPN is connected, and no check through its core says anything
+ *  of that server ([AppState.uncheckable]), so none says whether it carries traffic. */
+internal fun connectionUncheckable(connection: String, uncheckable: Boolean) = connection == "connected" && uncheckable
 /** What Select unreachable ticks: a current test that failed to reach the server. */
 fun pingUnreachable(node: JSONObject, result: JSONObject, time: Double): Boolean {
     if (!pingFresh(node, result, time) || result.string("status") == "success" && result.optLong("latencyMs", -1) >= 0) return false
@@ -2105,10 +2127,12 @@ internal fun connectionStatusRes(connection: String): Int? = when (connection) {
     else -> null
 }
 
-internal fun recoveryStatusRes(status: String): Int? = when (status) {
+/** [uncheckable]: no check can verify the selected server ([AppState.uncheckable]), so the "healthy" a start or switch sets
+ *  vouches for nothing; recovery's schedule is its own. */
+internal fun recoveryStatusRes(status: String, uncheckable: Boolean = false): Int? = when (status) {
     "disabled" -> R.string.off
     "stopped" -> R.string.recovery_stopped
-    "healthy" -> R.string.recovery_healthy
+    "healthy" -> if (uncheckable) R.string.cannot_check else R.string.recovery_healthy
     "retrying" -> R.string.recovery_retrying
     "exhausted" -> R.string.recovery_exhausted
     else -> null
@@ -2156,7 +2180,7 @@ fun pingScope(result: JSONObject) = tr(pingScopeRes(result.string("protocol")))
         if (page == "diagnostics") {
             SettingsGroup {
                 SettingsTile(tr(R.string.connection_2), connectionStatusRes(state.connection)?.let(::tr) ?: state.connection)
-                SettingsTile(tr(R.string.connection_recovery), recoveryStatusRes(state.automationStatus)?.let(::tr) ?: state.automationStatus)
+                SettingsTile(tr(R.string.connection_recovery), recoveryStatusRes(state.automationStatus, state.uncheckable)?.let(::tr) ?: state.automationStatus)
                 if (state.whitelistMode) SettingsTile(tr(R.string.whitelist_mode_russian_entry_servers_first))
                 // As on the error's snackbar: only an unreadable catalog needs it.
                 val unreadable = state.error in Repository.unreadable && activity.repository.catalogUnreadable

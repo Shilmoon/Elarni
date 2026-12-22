@@ -2,7 +2,8 @@ name: Release
 
 # Release files come from GitHub-hosted runners with no cache from earlier builds, never from the self-hosted
 # runners that also run pull request code. See docs/RELEASING.md for the whole flow:
-#   build    the unsigned packages, source archives and APK of the selected commit, with build provenance
+#   build    the unsigned packages, source archives and APK of the selected commit, the VPN acceptance on them
+#            (vpn-acceptance.yml), and build provenance
 #   publish  after the release machine has signed the APK and uploaded a draft: checks the draft's files against
 #            the provenance, signs SHA256SUMS and publishes the release
 on:
@@ -137,7 +138,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           version: 2026.9.8
           cache: false
@@ -160,8 +161,17 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  provenance:
+  acceptance:
+    # The real tunnel of these very packages, on hosted runners of its own.
+    name: vpn acceptance
     needs: [linux, windows]
+    uses: ./.github/workflows/vpn-acceptance.yml
+    with:
+      packaged: true
+
+  provenance:
+    # The publish stage refuses files without provenance, so a build that failed its acceptance cannot be published.
+    needs: [linux, windows, acceptance]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -253,8 +263,14 @@ jobs:
         run: python3 scripts/release_draft.py dist --repo "$GH_REPO" --tag "$TAG" --commit "$COMMIT" --update-go Vendor/libXray/update/update.go
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Sign SHA256SUMS
-        # Keyless: the signature names this workflow; check it with cosign verify-blob (docs/RELEASING.md).
-        run: cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
+        # Keyless: the signature names this workflow. The check is the one docs/RELEASING.md gives users
+        # (scripts/release_gate_test.py keeps the two the same), so a release never ships one that fails.
+        run: |
+          cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
+          cd dist
+          cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
+            --certificate-identity-regexp '^https://github\.com/Shilmoon/Elarni/\.github/workflows/release\.yml@refs/heads/main$' \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
       - name: Publish
         # Immutable releases lock the tag and the files once the draft is published.
         run: |

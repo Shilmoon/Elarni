@@ -1,4 +1,5 @@
 """Validate third_party/modifications.json schema, uniqueness, vendor coverage, and on-disk existence."""
+from fnmatch import fnmatchcase
 import json
 from pathlib import Path
 import re
@@ -17,6 +18,24 @@ COMPONENT_ROOTS = {
     'wireguard-go': 'Vendor/wireguard-go/',
     'shadowquic': 'Vendor/shadowquic/',
 }
+
+
+def expand_braces(text):
+    group = re.search(r'\{([^{}]*)\}', text)
+    if not group:
+        return [text]
+    return [path for option in group[1].split(',')
+            for path in expand_braces(text[:group.start()] + option + text[group.end():])]
+
+
+def documents(pattern, path):
+    """Whether a backticked path of an ELARNI_PATCHES.md names path: a file, a glob or a folder ('dir/')."""
+    if pattern == '*_test.go':
+        return path.endswith('_test.go')
+    if pattern.endswith('/'):
+        return path.startswith(pattern)
+    names, parts = pattern.split('/'), path.split('/')
+    return pattern != '*' and len(names) == len(parts) and all(map(fnmatchcase, parts, names))
 
 
 class ModificationsManifestTest(unittest.TestCase):
@@ -80,6 +99,21 @@ class ModificationsManifestTest(unittest.TestCase):
             for clause in clauses:
                 self.assertNotIn(clause, seen, f'{name}: duplicated purpose clause: {clause[:80]}')
                 seen.add(clause)
+
+    def test_patches_documents_cover_the_manifest(self):
+        for component in self.data['components']:
+            name = component['name']
+            root = COMPONENT_ROOTS[name]
+            document = ROOT / root / 'ELARNI_PATCHES.md'
+            self.assertTrue(document.is_file(), f'{name}: describe its changes in {root}ELARNI_PATCHES.md')
+            if name not in ('Xray-core', 'libXray', 'tun2proxy'):
+                continue
+            patterns = [path for token in re.findall(r'`([^`\s]+)`', document.read_text(encoding='utf-8'))
+                        for path in expand_braces(token)]
+            files = [path.removeprefix(root) for path in component['files'] if path != f'{root}ELARNI_PATCHES.md']
+            uncovered = [path for path in files if not any(documents(pattern, path) for pattern in patterns)]
+            self.assertFalse(uncovered, f'{name}: say in {root}ELARNI_PATCHES.md what changed in these files and '
+                                        f'why, with their paths in backticks: {uncovered}')
 
 
 if __name__ == '__main__':

@@ -778,6 +778,13 @@ extension _ProxyRuntime on DesktopProxy {
       rethrow;
     }
     _checkGeneration(generation);
+    await _coreUp(catalog, generation);
+  }
+
+  // A core that answers on its listeners is connected, and its checks begin
+  // anew.
+  Future<void> _coreUp(DesktopCatalog catalog, int generation) async {
+    final listeners = catalog.settings.listeners;
     for (final port in [
       listeners.socksPort,
       if (listeners.httpInboundEnabled) listeners.httpPort,
@@ -813,7 +820,10 @@ extension _ProxyRuntime on DesktopProxy {
     final failover = ready?.failover;
     _coreReady = ready;
     // A reload keeps the session the tunnel was started in.
-    if (ready == null) _coreSession = null;
+    if (ready == null) {
+      _coreSession = null;
+      _coreSwitched = false;
+    }
     // Whose choice the running core's moves are: a provider group's stay
     // its selector's for as long as it runs, whatever a later catalog says.
     _coreGroup =
@@ -834,10 +844,15 @@ extension _ProxyRuntime on DesktopProxy {
       if (_coreGroup)
         for (final id in _coreNodes.values) id: catalog.probeLanes(catalog.node(id)),
     };
-    _coreRevisions = {
-      for (final id in _coreNodes.values)
-        id: catalog.node(id)['configurationRevision'] ?? id,
-    };
+    _coreRevisions = ready == null
+        ? const {}
+        : {
+            ready.server:
+                catalog.node(ready.server)['configurationRevision'] ??
+                ready.server,
+            for (final id in _coreNodes.values)
+              id: catalog.node(id)['configurationRevision'] ?? id,
+          };
   }
 
   // A provider group's start waits in the core for a server that qualifies,
@@ -1026,6 +1041,7 @@ extension _ProxyRuntime on DesktopProxy {
         }
         if (entry.timedOut) return;
         if (entry.completer.isCompleted) throw const FormatException();
+        if (value['success'] == true) entry.succeeded?.call();
         entry.completer.complete(value);
         return;
       }
@@ -1036,6 +1052,7 @@ extension _ProxyRuntime on DesktopProxy {
     final head = queue.removeAt(0);
     if (head.timedOut) return;
     if (head.completer.isCompleted) throw const FormatException();
+    if (value['success'] == true) head.succeeded?.call();
     head.completer.complete(value);
   }
 
@@ -1373,15 +1390,142 @@ extension _ProxyRuntime on DesktopProxy {
     }
   }
 
+  // Whether [to]'s server now runs in the running tunnel, whose helper starts
+  // its core over the device it holds (switchVPN): no app traffic leaves past
+  // the tunnel meanwhile. False, with the old server running on, when the
+  // tunnel or its helper cannot take it; the caller then stops and starts as
+  // for any other change. A switch that ended the tunnel throws, as a failed
+  // start does, after [changed]. [running]: the catalog the tunnel runs.
+  // [first]: the change's first attempt, a change of server when [running]
+  // selected another; later ones and the way back must differ from the
+  // server the tunnel runs and the one its core moved to.
+  // [automationEpoch]: an automatic change that a newer epoch cancels.
+  Future<bool> _switchTunnel(
+    DesktopCatalog running,
+    DesktopCatalog to,
+    int generation, {
+    bool first = false,
+    int? automationEpoch,
+    void Function()? changed,
+  }) async {
+    final launch = _process, ready = _coreReady, session = _coreSession;
+    CatalogMap bare(CatalogMap payload) =>
+        {...payload}..remove('configJSON')..remove('failover');
+    bool defaultPools(String config) {
+      final pools = catalogMap(jsonDecode(config))['fakeDns'];
+      return (pools is Map ? [pools] : pools as List? ?? const []).every(
+        (pool) =>
+            pool is Map &&
+            const {'198.18.0.0/15', 'fc00::/18'}.contains(pool['ipPool']),
+      );
+    }
+
+    bool live() =>
+        launch != null &&
+        _process == launch &&
+        launch == _vpnSession &&
+        _coreReady == ready &&
+        _vpnPendingReplies.isEmpty &&
+        _stopping == null &&
+        (_state == 'connected' || _state == 'connecting' && _coreSwitched);
+    if (!live() ||
+        ready == null ||
+        session == null ||
+        to.selected == null ||
+        !running.settings.xrayTunEnabled ||
+        to.settings.blockWithoutVPN ||
+        // A core takes the servers of routing rules at its start only.
+        ready.policyManifest != null ||
+        _ProxyCatalog._nodeHasActivePolicy(to, to.node(to.selected!)) ||
+        (first
+            ? running.selected == to.selected
+            : to.selected == ready.server ||
+                  to.selected == _coreNodes[_coreStatus?['active']]) ||
+        jsonEncode(_runtimeSettings(to.settings)) !=
+            jsonEncode(_runtimeSettings(running.settings)) ||
+        jsonEncode(bare(_corePayload(to, ''))) != jsonEncode(bare(session)) ||
+        !defaultPools(ready.config))
+      return false;
+    void Function()? publish;
+    final _Prepared next;
+    try {
+      next = await _prepareTunnel(
+        to,
+        stageAddresses: (apply) => publish = apply,
+        live: true,
+      );
+      final validation = await _native('validateConfig', {
+        'configJSON': next.config,
+        ...DesktopProxy._runtimeAssets(to),
+      });
+      if (validation['valid'] != true ||
+          next.failover?.spec['reserve'] != null ||
+          !defaultPools(next.config))
+        return false;
+    } on Object {
+      _checkGeneration(generation);
+      return false;
+    }
+    _checkGeneration(generation);
+    if (automationEpoch != null)
+      _checkAutomation(automationEpoch, failover: false);
+    if (!live()) return false;
+    final payload = _corePayload(to, next.config, failover: next.failover?.spec);
+    final previous = _state;
+    _state = 'connecting';
+    _vpnSwitched = () {
+      // As at a start, before the new core's first status: nothing of the
+      // old core's selector is left.
+      _coreRuns(to, null);
+      _coreRuns(to, next);
+      _coreSession = payload;
+      _coreSwitched = true;
+      _coreStatus = null;
+      _latestMetrics = {};
+      _metricsAt = null;
+      _connections.clear();
+    };
+    try {
+      await _native('switchVPN', payload);
+    } on PlatformException catch (error) {
+      if (error.code == 'vpn_reload_restart' && _process == launch) {
+        _state = previous;
+        return false;
+      }
+      // Ended, as a failed start.
+      changed?.call();
+      if (_process == launch) {
+        _process = null;
+        _metricsProcess = null;
+      }
+      _coreRuns(to, null);
+      rethrow;
+    } finally {
+      _vpnSwitched = null;
+    }
+    changed?.call();
+    _checkGeneration(generation);
+    publish?.call();
+    await _coreUp(to, generation);
+    return true;
+  }
+
   Future<CatalogMap> _native(
     String method,
     CatalogMap payload, {
     Duration? timeout,
     bool allowDisposed = false,
     int? manualProbe,
+    // Kills the worker when it completes, as a cancelled manual probe's is.
+    Future<void>? interrupt,
   }) async {
     final generation = _generation;
-    final session = {'runVPN', 'stopVPN', 'reloadVPN'}.contains(method);
+    final session = {
+      'runVPN',
+      'stopVPN',
+      'reloadVPN',
+      'switchVPN',
+    }.contains(method);
     final request = jsonEncode({
       'apiVersion': 1,
       'method': method,
@@ -1433,6 +1577,12 @@ extension _ProxyRuntime on DesktopProxy {
     void cancelProbe() => process.kill();
     if (cancellable) _workers.add(process);
     if (manualProbe != null) _manualProbeCancels.add(cancelProbe);
+    var running = true;
+    unawaited(
+      interrupt?.then((_) {
+        if (running) cancelProbe();
+      }),
+    );
     var retained = leased;
     if (!reused)
       unawaited(
@@ -1478,7 +1628,12 @@ extension _ProxyRuntime on DesktopProxy {
             : reused
             ? () {
                 final completer = Completer<CatalogMap>();
-                _vpnPendingReplies.add(_PendingControlReply(completer));
+                _vpnPendingReplies.add(
+                  _PendingControlReply(
+                    completer,
+                    succeeded: method == 'switchVPN' ? _vpnSwitched : null,
+                  ),
+                );
                 return completer.future;
               }()
             : runtime
@@ -1490,7 +1645,7 @@ extension _ProxyRuntime on DesktopProxy {
                 ? const Duration(seconds: 35)
                 : method == 'prepareRoutingAssets'
                 ? const Duration(seconds: 370)
-                : method == 'runVPN'
+                : method == 'runVPN' || method == 'switchVPN'
                 ? const Duration(seconds: 120)
                 // Longer than the helper waits for its tunnel to load the
                 // configuration, so the helper's answer is the one that counts.
@@ -1556,6 +1711,7 @@ extension _ProxyRuntime on DesktopProxy {
     } finally {
       _workers.remove(process);
       if (manualProbe != null) _manualProbeCancels.remove(cancelProbe);
+      running = false;
       if (!retained) {
         if (timeout != null && !runtime && !lease) process.kill();
         await _reap(launch);
@@ -2098,6 +2254,11 @@ String desktopFailureCode(
   // feed: the details then show no account status (D-4, review #17).
   if (method == 'subscriptionAccountInfo' && code == 'invalid_feed')
     return 'invalid_feed';
+  // A switch the running tunnel refused: it runs on, and the app restarts it.
+  if (method == 'switchVPN') {
+    if (code == 'vpn_reload_restart') return 'vpn_reload_restart';
+    runtime = true;
+  }
   const safe = {
     'invalid_assets',
     'invalid_geodata',

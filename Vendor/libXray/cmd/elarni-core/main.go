@@ -25,6 +25,7 @@ import (
 	"github.com/xtls/libxray/xray"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/finalmask/xdns"
 )
 
 const (
@@ -530,11 +531,11 @@ func serveVPNSession(requests <-chan string, closed <-chan struct{}, output io.W
 				return 1
 			}
 			isControl := slices.Contains(vpnControlMethods, request.Method)
-			if (request.Method != "runVPN" && request.Method != "stopVPN" && request.Method != "reloadVPN" && !isControl) ||
+			if (request.Method != "runVPN" && request.Method != "stopVPN" && request.Method != "reloadVPN" && request.Method != "switchVPN" && !isControl) ||
 				request.Method == "runVPN" && active {
 				return 1
 			}
-			if request.Method == "reloadVPN" && !active {
+			if (request.Method == "reloadVPN" || request.Method == "switchVPN") && !active {
 				// The tunnel ended while the app asked: there is nothing to reload, and the app starts one.
 				if !write(json.RawMessage(attachReplyID(`{"success":false,"error":"vpn_reload_restart"}`, request.ID))) {
 					select {
@@ -570,13 +571,24 @@ func serveVPNSession(requests <-chan string, closed <-chan struct{}, output io.W
 					}
 				}
 				var reply struct {
-					Success bool `json:"success"`
+					Success bool   `json:"success"`
+					Error   string `json:"error"`
 				}
 				if (json.Unmarshal([]byte(result.text), &reply) != nil || !reply.Success) && !running() {
 					return 1
 				}
 				if request.Method == "reloadVPN" || isControl {
 					// The tunnel runs on, with the new routing, selection, or the old.
+					continue
+				}
+				if request.Method == "switchVPN" {
+					// Switched, the new core reports anew on the same path; refused, the old one runs on. Any
+					// other answer ended the tunnel (switch.go).
+					if reply.Success {
+						gate, connections, failover = metricsGate{}, connectionsCursor{}, failoverCursor{}
+					} else if reply.Error != "vpn_reload_restart" {
+						active = false
+					}
 					continue
 				}
 				active = result.run
@@ -655,7 +667,8 @@ type metricsGate struct {
 }
 
 func (gate *metricsGate) due(metrics xray.RuntimeMetrics, logs bool, now time.Time) bool {
-	metrics.HeapAllocBytes, metrics.HeapSysBytes = 0, 0
+	// XDNS polls move its counts on an idle tunnel: they ride along too
+	metrics.HeapAllocBytes, metrics.HeapSysBytes, metrics.XDNS = 0, 0, xdns.Counters{}
 	if gate.sent && !logs && metrics == gate.last && now.Sub(gate.at) < metricsHeartbeat {
 		return false
 	}

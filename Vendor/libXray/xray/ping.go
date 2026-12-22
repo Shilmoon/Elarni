@@ -13,6 +13,7 @@ import (
 	"github.com/xtls/libxray/nodep"
 	"github.com/xtls/xray-core/app/router"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/probe"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/outbound"
@@ -20,9 +21,28 @@ import (
 	routing_session "github.com/xtls/xray-core/features/routing/session"
 )
 
+// Elarni: a check of the running core followed its routing rules, so an answer that came direct
+// or through another server passed for the server it was meant for. A check may now name the
+// outbound it goes through (outboundTag), and one of a core with an XDNS outbound must.
+
+// errStaleCore: the core was reloaded, stopped or started again while a tagged check ran.
+var errStaleCore = errors.New("stale_core")
+
 const maxRunningCoreRouteRetries = 4
 
 var errRunningCoreRouteChanged = errors.New("running core route changed while queued")
+
+// runningCoreCheck is what a check of the running core goes by: the outbound its target is routed to or,
+// with a tag, that outbound, whatever the rules say.
+type runningCoreCheck struct {
+	server     *core.Instance
+	sched      *ProbeScheduler
+	url, tag   string
+	route      runningCoreRouteInfo
+	staticKeys []string // of the outbound as it was then, for verify
+	keys       []string
+	generation uint64
+}
 
 type runningCoreRouteInfo struct {
 	outboundTag    string
@@ -30,11 +50,12 @@ type runningCoreRouteInfo struct {
 	owner          routing.FlowOwnerKey
 }
 
-// PingRunningCore checks a target through the running core's routing and shared ProbeScheduler,
-// the way app traffic goes, without a listener login or a second core. With samples it times that
+// PingRunningCore checks a target through the running core and its shared ProbeScheduler without a
+// listener login or a second core: by its routing, the way app traffic goes, or with outboundTag
+// through that outbound alone, whatever the rules say. With samples it times that
 // many requests over one connection, as nodep.MeasureContext does; delays are then the
 // samples in order. Admission wait is strictly separated from the per-request network timeout.
-func PingRunningCore(ctx context.Context, timeout int, rawURL, method string, samples int, expected *nodep.ExpectedResponse) (int64, []int64, error) {
+func PingRunningCore(ctx context.Context, outboundTag string, timeout int, rawURL, method string, samples int, expected *nodep.ExpectedResponse) (int64, []int64, error) {
 	perReqTimeout := time.Duration(timeout) * time.Second
 	if perReqTimeout <= 0 {
 		perReqTimeout = DefaultProbeNetworkTimeout
@@ -48,37 +69,42 @@ func PingRunningCore(ctx context.Context, timeout int, rawURL, method string, sa
 	}
 
 	for attempt := 0; attempt < maxRunningCoreRouteRetries; attempt++ {
-		server, sched, routeInfo, staticKeys, keys, err := runningCoreProbeContext(rawURL)
+		check, err := newRunningCoreCheck(rawURL, outboundTag)
 		if err != nil {
 			return nodep.PingDelayError, nil, err
+		}
+		// Only the expected answer says the named outbound carried the check.
+		if outboundTag != "" && expected == nil {
+			return nodep.PingDelayError, nil, errors.New("invalid_response_contract")
 		}
 		var (
 			delay   int64 = nodep.PingDelayError
 			delays  []int64
 			pingErr error
 			ran     bool
+			expired bool
 		)
-		res := sched.Run(ctx, ProbeRequest{
-			Keys:           keys,
-			OutboundTag:    routeInfo.outboundTag,
+		res := check.sched.Run(ctx, ProbeRequest{
+			Keys:           check.keys,
+			OutboundTag:    check.route.outboundTag,
 			Priority:       ProbePriorityNormal,
 			NetworkTimeout: netTimeout,
 			TrackDialStart: true,
 			BypassCache:    true,
 			BypassCoalesce: true,
 		}, func(dialCtx context.Context, adm ProbeAdmission) ProbeRunResult {
-			curRoute, routeErr := verifyRunningCoreAdmittedRoute(server, sched, rawURL, routeInfo, staticKeys)
-			if routeErr != nil {
-				return ProbeRunResult{Outcome: ProbeOutcomeCancelled, Err: routeErr}
+			if err := check.verify(); err != nil {
+				return ProbeRunResult{Outcome: ProbeOutcomeCancelled, Err: err}
 			}
 			ran = true
-			client := runningCoreScheduledClient(dialCtx, server, curRoute, perReqTimeout, samples > 0, adm.DialObserver())
+			client := check.client(dialCtx, perReqTimeout, samples > 0, adm.DialObserver())
 			if samples > 0 {
 				defer client.CloseIdleConnections()
 				delay, delays, pingErr = nodep.PingHTTPSamplesContext(dialCtx, client, rawURL, timeout, method, samples, expected)
 			} else {
 				delay, pingErr = nodep.PingHTTPRequestContext(dialCtx, client, rawURL, timeout, method, expected)
 			}
+			expired = errors.Is(dialCtx.Err(), context.DeadlineExceeded)
 			if pingErr == nil {
 				return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
 			}
@@ -87,6 +113,9 @@ func PingRunningCore(ctx context.Context, timeout int, rawURL, method string, sa
 			}
 			return ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: pingErr}
 		})
+		if check.stale() {
+			return nodep.PingDelayError, nil, errStaleCore
+		}
 		if errors.Is(res.Err, errRunningCoreRouteChanged) {
 			continue
 		}
@@ -96,14 +125,36 @@ func PingRunningCore(ctx context.Context, timeout int, rawURL, method string, sa
 		if !res.Outcome.IsFailureEvidence() && res.Outcome != ProbeOutcomeSuccess && res.Err != nil {
 			return nodep.PingDelayError, nil, res.Err
 		}
+		// The end of its time closes its connection, and the request may see that first.
+		if pingErr != nil && expired {
+			pingErr = context.DeadlineExceeded
+		}
+		if outboundTag != "" {
+			pingErr = checkFailure(pingErr)
+		}
 		return delay, delays, pingErr
 	}
 	return nodep.PingDelayError, nil, ErrProbeCancelled
 }
 
-// TransferRunningCore runs a transfer check through the running core's routing and shared
-// ProbeScheduler, over one connection. Transfer limits start strictly after admission.
-func TransferRunningCore(ctx context.Context, rawURL string, limits nodep.TransferLimits) (nodep.TransferResult, error) {
+// checkFailure is what a tagged check reports of err, which reaches the apps: a code of the response
+// contract or of a transfer check (nodep) as it is, anything else by its kind (probe.Code). Go's HTTP
+// client names the check's URL in its errors and quotes a header it could not read, a Location or a
+// Content-Length.
+func checkFailure(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch err.Error() {
+	case "unexpected_response_status", "unexpected_response_body", "short_response_body":
+		return err
+	}
+	return errors.New(probe.Code(err))
+}
+
+// TransferRunningCore runs a transfer check through the running core and its shared ProbeScheduler
+// over one connection, by its routing or with outboundTag through that outbound alone. Transfer limits start strictly after admission.
+func TransferRunningCore(ctx context.Context, outboundTag string, rawURL string, limits nodep.TransferLimits) (nodep.TransferResult, error) {
 	if limits.Pass <= 0 || limits.Total <= 0 || limits.Idle <= 0 {
 		limits = nodep.DefaultTransferLimits
 	}
@@ -114,7 +165,7 @@ func TransferRunningCore(ctx context.Context, rawURL string, limits nodep.Transf
 	netTimeout := headerTimeout + limits.Total
 
 	for attempt := 0; attempt < maxRunningCoreRouteRetries; attempt++ {
-		server, sched, routeInfo, staticKeys, keys, err := runningCoreProbeContext(rawURL)
+		check, err := newRunningCoreCheck(rawURL, outboundTag)
 		if err != nil {
 			return nodep.TransferResult{Verdict: nodep.TransferInconclusive, Err: err}, err
 		}
@@ -122,21 +173,20 @@ func TransferRunningCore(ctx context.Context, rawURL string, limits nodep.Transf
 			transferResult nodep.TransferResult
 			ran            bool
 		)
-		res := sched.Run(ctx, ProbeRequest{
-			Keys:           keys,
-			OutboundTag:    routeInfo.outboundTag,
+		res := check.sched.Run(ctx, ProbeRequest{
+			Keys:           check.keys,
+			OutboundTag:    check.route.outboundTag,
 			Priority:       ProbePriorityNormal,
 			NetworkTimeout: netTimeout,
 			TrackDialStart: true,
 			BypassCache:    true,
 			BypassCoalesce: true,
 		}, func(dialCtx context.Context, adm ProbeAdmission) ProbeRunResult {
-			curRoute, routeErr := verifyRunningCoreAdmittedRoute(server, sched, rawURL, routeInfo, staticKeys)
-			if routeErr != nil {
-				return ProbeRunResult{Outcome: ProbeOutcomeCancelled, Err: routeErr}
+			if err := check.verify(); err != nil {
+				return ProbeRunResult{Outcome: ProbeOutcomeCancelled, Err: err}
 			}
 			ran = true
-			client := runningCoreScheduledClient(dialCtx, server, curRoute, 0, false, adm.DialObserver())
+			client := check.client(dialCtx, 0, false, adm.DialObserver())
 			transferResult = nodep.TransferHTTPRequestWithHeaderTimeout(dialCtx, client, rawURL, headerTimeout, limits)
 			switch transferResult.Verdict {
 			case nodep.TransferOK:
@@ -147,6 +197,9 @@ func TransferRunningCore(ctx context.Context, rawURL string, limits nodep.Transf
 				return ProbeRunResult{Outcome: ProbeOutcomeInconclusive, TransferVerdict: transferResult.Verdict, TransferBytes: transferResult.Bytes, Err: transferResult.Err}
 			}
 		})
+		if check.stale() {
+			return nodep.TransferResult{Verdict: nodep.TransferInconclusive, Err: errStaleCore}, errStaleCore
+		}
 		if errors.Is(res.Err, errRunningCoreRouteChanged) {
 			continue
 		}
@@ -156,47 +209,84 @@ func TransferRunningCore(ctx context.Context, rawURL string, limits nodep.Transf
 		if !res.Outcome.IsFailureEvidence() && res.Outcome != ProbeOutcomeSuccess && res.Outcome != ProbeOutcomeInconclusive && res.Err != nil {
 			return nodep.TransferResult{Verdict: nodep.TransferInconclusive, Err: res.Err}, res.Err
 		}
+		// Its verdict stays; its error, as a ping's.
+		if outboundTag != "" {
+			transferResult.Err = checkFailure(transferResult.Err)
+		}
 		return transferResult, nil
 	}
 	return nodep.TransferResult{Verdict: nodep.TransferInconclusive, Err: ErrProbeCancelled}, ErrProbeCancelled
 }
 
-func runningCoreProbeContext(rawURL string) (*core.Instance, *ProbeScheduler, runningCoreRouteInfo, []string, []string, error) {
+// newRunningCoreCheck is a check of the running core. Without a tag the routing rules place it, which
+// a core with an XDNS outbound refuses: its rules may send the check direct. A tag must name an
+// outbound that leads to a server.
+func newRunningCoreCheck(rawURL, tag string) (*runningCoreCheck, error) {
 	coreServerMu.Lock()
-	server := coreServer
-	sched := coreProbeScheduler
-	if server == nil || !server.IsHealthy() || sched == nil {
-		coreServerMu.Unlock()
-		return nil, nil, runningCoreRouteInfo{}, nil, nil, errors.New("not_connected")
+	defer coreServerMu.Unlock()
+	if coreServer == nil || !coreServer.IsHealthy() || coreProbeScheduler == nil {
+		return nil, errors.New("not_connected")
 	}
-	routeInfo := resolveRunningCoreRouteWithFallback(server, sched, rawURL)
-	staticKeys, desc, _ := sched.OutboundDescriptorSnapshot(routeInfo.outboundTag)
-	coreServerMu.Unlock()
-
-	keys := desc.Keys
+	check := &runningCoreCheck{server: coreServer, sched: coreProbeScheduler, url: rawURL, tag: tag, generation: coreGeneration.Load()}
+	if tag == "" {
+		for _, outbound := range coreOutbounds {
+			if outbound.xdns {
+				return nil, errors.New("outbound_tag_required")
+			}
+		}
+	} else if outbound, known := coreOutbounds[tag]; !known {
+		return nil, errors.New("unknown_outbound")
+	} else if !outbound.server {
+		return nil, errors.New("outbound_not_a_server")
+	}
+	check.route = check.resolve()
+	staticKeys, desc, _ := check.sched.OutboundDescriptorSnapshot(check.route.outboundTag)
+	check.staticKeys, check.keys = staticKeys, desc.Keys
 	// When the routed outbound is direct/freedom (no remote server host/SNI/IP keys of its own),
 	// include the target URL's normalized hostname so direct probes still share spacing and caps.
-	if !slices.ContainsFunc(keys, func(k string) bool { return !strings.HasPrefix(k, "outbound:") }) {
+	if !slices.ContainsFunc(check.keys, func(k string) bool { return !strings.HasPrefix(k, "outbound:") }) {
 		if parsed, err := url.Parse(rawURL); err == nil {
 			if normHost, ok := NormalizeProbeKey(parsed.Hostname()); ok {
-				keys = append(slices.Clone(keys), normHost)
+				check.keys = append(slices.Clone(check.keys), normHost)
 			}
 		}
 	}
-	return server, sched, routeInfo, staticKeys, keys, nil
+	return check, nil
 }
 
-func verifyRunningCoreAdmittedRoute(server *core.Instance, sched *ProbeScheduler, rawURL string, expected runningCoreRouteInfo, expectedStaticKeys []string) (runningCoreRouteInfo, error) {
+// resolve is the check's route now. A tagged one takes the health account of the route the rules give
+// its target only when that leads through the same outbound.
+func (c *runningCoreCheck) resolve() runningCoreRouteInfo {
+	route := resolveRunningCoreRouteWithFallback(c.server, c.sched, c.url)
+	if c.tag != "" && route.outboundTag != c.tag {
+		return runningCoreRouteInfo{outboundTag: c.tag}
+	}
+	return route
+}
+
+// verify says, once the check may run, whether its route is still the one it was admitted for.
+func (c *runningCoreCheck) verify() error {
 	coreServerMu.Lock()
 	defer coreServerMu.Unlock()
-	if coreServer != server || server == nil || !server.IsHealthy() || coreProbeScheduler != sched {
-		return runningCoreRouteInfo{}, ErrPolicySessionChanged
+	if coreServer != c.server || !c.server.IsHealthy() || coreProbeScheduler != c.sched {
+		return ErrPolicySessionChanged
 	}
-	curRoute := resolveRunningCoreRouteWithFallback(server, sched, rawURL)
-	if curRoute != expected || !slices.Equal(sched.staticDescriptorKeys(expected.outboundTag), expectedStaticKeys) {
-		return runningCoreRouteInfo{}, errRunningCoreRouteChanged
+	if c.resolve() != c.route || !slices.Equal(c.sched.staticDescriptorKeys(c.route.outboundTag), c.staticKeys) {
+		return errRunningCoreRouteChanged
 	}
-	return curRoute, nil
+	return nil
+}
+
+// stale reports, after a tagged check, that the core is no longer the one the check began under.
+func (c *runningCoreCheck) stale() bool {
+	if c.tag == "" {
+		return false
+	}
+	// A start, stop or reload under way holds the lock and replaces the core's state before its
+	// generation grows: the comparison waits for its end. Never over a request.
+	coreServerMu.Lock()
+	defer coreServerMu.Unlock()
+	return coreGeneration.Load() != c.generation
 }
 
 func resolveRunningCoreRouteWithFallback(server *core.Instance, sched *ProbeScheduler, rawURL string) runningCoreRouteInfo {
@@ -283,9 +373,9 @@ func resolveRunningCoreRoutedOutbound(server *core.Instance, rawURL string) runn
 	}
 }
 
-// runningCoreScheduledClient dials through the running core with probe isolation and physical
+// client dials through the running core with probe isolation and physical
 // dial-start observation, a new connection for each request unless keepAlive keeps one between them.
-func runningCoreScheduledClient(check context.Context, server *core.Instance, routeInfo runningCoreRouteInfo, timeout time.Duration, keepAlive bool, dialObs session.ProbeDialObserver) *http.Client {
+func (c *runningCoreCheck) client(check context.Context, timeout time.Duration, keepAlive bool, dialObs session.ProbeDialObserver) *http.Client {
 	return &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{DisableKeepAlives: !keepAlive, DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -296,11 +386,15 @@ func runningCoreScheduledClient(check context.Context, server *core.Instance, ro
 			dialCtx, dialCancel := context.WithCancel(check)
 			stopTransport := context.AfterFunc(ctx, dialCancel)
 			defer stopTransport()
-			if routeInfo.outboundTag != "" {
-				dialCtx = session.SetForcedOutboundTagToContext(dialCtx, routeInfo.outboundTag)
+			if c.tag != "" {
+				// The server resolves the target.
+				dialCtx = session.ContextWithContent(dialCtx, &session.Content{SkipDNSResolve: true})
 			}
-			if routeInfo.owner.Role != routing.FlowOwnerUnknown {
-				dialCtx = routing.ContextWithFlowOwner(dialCtx, routeInfo.owner)
+			if c.route.outboundTag != "" {
+				dialCtx = session.SetForcedOutboundTagToContext(dialCtx, c.route.outboundTag)
+			}
+			if c.route.owner.Role != routing.FlowOwnerUnknown {
+				dialCtx = routing.ContextWithFlowOwner(dialCtx, c.route.owner)
 			}
 			if dialObs != nil {
 				dialCtx = session.ContextWithProbeDialObserver(dialCtx, dialObs)
@@ -308,7 +402,7 @@ func runningCoreScheduledClient(check context.Context, server *core.Instance, ro
 			// Run through the running core's verified routed outbound without proxyman.ContextWithProbe
 			// so passive health still observes a dead active server, while DialObserver enforces
 			// single-attempt dial semantics and 500 ms actual-dial-start spacing on coreProbeScheduler.
-			connection, err := core.Dial(dialCtx, server, destination)
+			connection, err := core.Dial(dialCtx, c.server, destination)
 			if err != nil {
 				dialCancel()
 				return nil, err

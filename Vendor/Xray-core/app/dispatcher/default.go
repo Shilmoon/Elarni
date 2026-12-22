@@ -422,6 +422,8 @@ func (d *DefaultDispatcher) resumedQUIC(ctx context.Context, ob *session.Outboun
 	errors.LogInfo(ctx, "resumed QUIC connection of ", domain)
 	destination.Address = net.ParseAddress(domain)
 	ob.RouteTarget = destination
+	// Elarni: and its protocol, which a rule may ask for with the name
+	session.ContentFromContext(ctx).Protocol = "quic"
 	return destination
 }
 

@@ -1857,7 +1857,7 @@ $passOnLast
   // The VPN also captures this app's own lookups, so a server reached through
   // the old tunnel, dead or alive, must not resolve its replacement.
   test(
-    'switching VPN servers resolves the new server after the old tunnel stops',
+    'a server switch the tunnel refuses resolves the new server after the old tunnel stops',
     () async {
       await prepare();
       final settings = await backend.control.tunnelSettings();
@@ -1880,6 +1880,8 @@ $bindInbounds
         for listener in listeners: listener.close()
         listeners.clear()
         print(json.dumps({'success': True, 'data': {}}), flush=True)
+    elif method == 'switchVPN':
+        print(json.dumps({'success': False, 'error': 'vpn_reload_restart'}), flush=True)
     else:
 $passOnLast
 ''');
@@ -1903,11 +1905,12 @@ $passOnLast
       final log = await events.readAsLines();
       expect(log.where((method) => method.endsWith('VPN')), [
         'runVPN',
+        'switchVPN',
         'stopVPN',
         'runVPN',
       ]);
       expect(
-        log.indexOf('profileHostMappings'),
+        log.lastIndexOf('profileHostMappings'),
         greaterThan(log.indexOf('stopVPN')),
       );
     },
@@ -2212,9 +2215,8 @@ $passOnLast
   // A refresh that took the server an app is routed through stopped the
   // tunnel, failed to start the new one and started the old one again: the
   // connection dropped at every scheduled retry, and the refresh never applied.
-  test(
-    'a scheduled refresh that drops a per-app server keeps the running tunnel',
-    () async {
+  void retainedTunnelTest(String description, {required bool replaced}) {
+    test(description, () async {
       var now = DateTime.now();
       await backend.dispose();
       backend = createBackend(
@@ -2228,10 +2230,16 @@ $passOnLast
           .replaceFirst(userID, '00000000-0000-4000-8000-000000000002')
           .replaceFirst('#Fixture', '#Pinned');
       var listed = true;
+      final remaining = replaced ? 'Replacement' : 'Fixture';
       final feed = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       addTearDown(() => feed.close(force: true));
       feed.listen((request) async {
-        request.response.write(listed ? '$profile\n$pinnedProfile' : profile);
+        final replacement = profile
+            .replaceFirst(userID, '00000000-0000-4000-8000-000000000003')
+            .replaceFirst('#Fixture', '#Replacement');
+        request.response.write(
+          listed ? '$profile\n$pinnedProfile' : replaced ? replacement : profile,
+        );
         await request.response.close();
       });
       final added = await backend.control.addSubscription(
@@ -2252,7 +2260,7 @@ $passOnLast
         perAppTargets: {'fixture.exe': 'node:$pinned'},
       );
       await backend.control.updateTunnelSettings(settings);
-      final events = File.fromUri(temporary.uri.resolve('vpn-pinned-events'));
+      final events = File.fromUri(temporary.uri.resolve('vpn-pinned-events-$replaced'));
       await useStub('''
 import json, socket, subprocess, sys
 listeners = []
@@ -2265,6 +2273,9 @@ for line in sys.stdin:
         config = json.loads(request['payload']['configJSON'])
 $bindInbounds
         print(json.dumps({'success': True, 'data': {}}), flush=True)
+    elif method == 'ping':
+        print(json.dumps({'success': True, 'data': {'delay': 1}}), flush=True)
+        break
     elif method in ('reloadVPN', 'stopVPN'):
         if method == 'stopVPN':
             for listener in listeners: listener.close()
@@ -2303,15 +2314,35 @@ $passOnLast
           catalogMap(storedCatalog!['committed'])['subscriptions'],
         ).single;
         expect(catalogList(source['nodes']).map((node) => node['name']), [
-          'Fixture',
+          remaining,
         ]);
         expect(source['failures'], 0);
         expect(
           (await backend.control.subscriptions()).subscriptions.single.nodes
               .map((node) => node.name),
-          ['Fixture'],
+          [remaining],
         );
         // The running tunnel keeps its old configuration.
+        expect(await backend.control.state(), 'connected');
+        expect(await events.readAsLines(), ['runVPN']);
+        // A direct ICMP test, whose server no longer compiles, leaves it so.
+        await expectLater(
+          backend.control.pingNode(
+            (await backend.control.subscriptions()).selectedNodeId!,
+            protocol: 'icmp',
+            method: 'GET',
+            mode: 'default',
+            timeout: 5,
+            url: '',
+          ),
+          throwsA(
+            isA<PlatformException>().having(
+              (error) => error.code,
+              'code',
+              'ping_failed',
+            ),
+          ),
+        );
         expect(await backend.control.state(), 'connected');
         expect(await events.readAsLines(), ['runVPN']);
 
@@ -2335,7 +2366,35 @@ $passOnLast
           (await backend.control.tunnelSettings()).excludedRoutes,
           settings.excludedRoutes,
         );
-        expect(notices, ['per_app_target_missing']);
+        expect(notices, [
+          'per_app_target_missing',
+          if (replaced) 'selected_server_replaced',
+        ]);
+
+        // This refresh also removes the selection. Only the original
+        // server is running, even though its replacement is selected.
+        if (replaced) {
+          final updated = await backend.control.subscriptions();
+          final replacement = updated.subscriptions.single.nodes.single;
+          expect(updated.selectedNodeId, replacement.id);
+          expect(nodes.map((n) => n.id), isNot(contains(replacement.id)));
+          expect((await backend.control.runtimeMetrics())['liveness'], isNull);
+          for (final method in ['proxy', 'activeProxy']) {
+            await expectLater(
+              backend.control.pingNode(
+                replacement.id,
+                protocol: method,
+                method: 'GET',
+                mode: 'default',
+                timeout: 5,
+                url: 'http://127.0.0.1:1/',
+              ),
+              throwsA(isA<PlatformException>()
+                  .having((error) => error.code, 'code', 'stale_probe')),
+            );
+          }
+          expect(await events.readAsLines(), ['runVPN']);
+        }
 
         // The next Connect names the app's rule.
         await backend.control.disconnect();
@@ -2350,8 +2409,12 @@ $passOnLast
       } finally {
         backend.control.setImportListener(null);
       }
-    },
-  );
+    });
+  }
+
+  const retained = 'a scheduled refresh that drops a per-app server keeps the running tunnel';
+  retainedTunnelTest(retained, replaced: false);
+  retainedTunnelTest('$retained with a new selection', replaced: true);
 
   // The same refresh with the tunnel down said nothing until a Connect failed.
   test(
@@ -7417,6 +7480,33 @@ $bindInbounds
         // the tunnel of the server it started with, and is asked as that one.
         await moved(2, 'S1');
         expect(await verified('S1'), true);
+        Future<Object?> health() async =>
+            (await backend.control.automationStatus())['healthNodeID'];
+        expect(await health(), id('S1'));
+        // A test through the tunnel names the config of the server it ran.
+        Future<String?> through(String name, String protocol) async =>
+            (await backend.control.pingNode(
+              id(name),
+              protocol: protocol,
+              method: 'GET',
+              mode: 'default',
+              timeout: 5,
+              url: 'http://127.0.0.1:${target.port}/fixture',
+              expectedStatus: 200,
+              expectedBody: body,
+            )).configurationRevision;
+        Future<String> revision(String name) async =>
+            (await backend.control.subscriptions()).subscriptions
+                .expand((source) => source.nodes)
+                .singleWhere((node) => node.id == id(name))
+                .revision;
+        for (final protocol in ['activeProxy', 'proxy']) {
+          expect(
+            await through('S1', protocol),
+            await revision('S1'),
+            reason: protocol,
+          );
+        }
         await backend.control.updateTunnelSettings(
           settings.copyWith(
             perAppMode: 'bypass',
@@ -7433,11 +7523,17 @@ $bindInbounds
 
         // A refresh changes a backup. The tunnel keeps the one it has, and a
         // move to it proves nothing of the new one.
+        final beforeS3 = await revision('S3');
         changed = 1;
         await backend.control.refreshSubscription(group);
         expect((await events.readAsLines()).length, 2);
+        expect(await revision('S3'), isNot(beforeS3));
         await moved(4, 'S3');
         expect(await verified('S3'), false);
+        expect(await health(), isNull);
+        for (final protocol in ['activeProxy', 'proxy']) {
+          expect(await through('S3', protocol), beforeS3, reason: protocol);
+        }
 
         // The core has the first eight backups; the order of the others is
         // not its business, and no reason to start again.

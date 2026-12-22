@@ -123,6 +123,7 @@ var linuxPlatform = desktopPlatform{
 	catalogRoot:          linuxCatalogRoot,
 	runVPN:               runVPN,
 	reloadVPN:            reloadVPN,
+	switchVPN:            switchVPN,
 	stopVPN:              stopVPN,
 	tunnelUp:             platformTunnelUp,
 	controlVPN:           controlVPN,

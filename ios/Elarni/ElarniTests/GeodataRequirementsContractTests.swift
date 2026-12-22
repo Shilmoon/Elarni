@@ -38,8 +38,8 @@ final class GeodataRequirementsContractTests: XCTestCase {
 
       // Replay through live RoutingStore.prepareAssets on iOS (always excludes relatedProfiles to protect PacketTunnel memory).
       let store = try RoutingStore(directory: dir.appendingPathComponent("c-\(idx)", isDirectory: true))
-      store.publishManaged = { try store.publish($0) }; try store.importProvider(base, subscriptionID: "own")
-      for rIdx in related.indices { try store.importProvider(base.replacingOccurrences(of: "\"Own\"", with: "\"Rel\(rIdx)\""), subscriptionID: "rel-\(rIdx)") }
+      store.publishManaged = { try store.publish($0) }; try store.importProviderOn(base, subscriptionID: "own")
+      for rIdx in related.indices { try store.importProviderOn(base.replacingOccurrences(of: "\"Own\"", with: "\"Rel\(rIdx)\""), subscriptionID: "rel-\(rIdx)") }
       var cp = try XCTUnwrap(JSONSerialization.jsonObject(with: store.checkpoint()) as? [String: Any]), profiles = try XCTUnwrap(cp["profiles"] as? [[String: Any]])
       profiles[0]["routeModel"] = try JSONSerialization.data(withJSONObject: routeModel).base64EncodedString()
       for (rIdx, rel) in related.enumerated() {

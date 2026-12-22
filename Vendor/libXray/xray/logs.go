@@ -251,5 +251,19 @@ func redactLog(text string) string {
 	return logHex.ReplaceAllString(text, "[key]")
 }
 
+// coreError is a core that did not load, start or reload: the code first, then the cause with the
+// redaction the logs get, since the apps show and record it (Elarni). Unwrap keeps the cause for
+// errors.Is and errors.As, which name a Wintun or permission failure on Windows.
+type coreError struct {
+	code string
+	err  error
+}
+
+func coreFailure(code string, err error) error { return &coreError{code: code, err: err} }
+
+func (e *coreError) Error() string { return e.code + ": " + redactLog(e.err.Error()) }
+
+func (e *coreError) Unwrap() error { return e.err }
+
 // Loopback and unspecified addresses say which local listener failed and identify no one.
 func keptAddress(ip net.IP) bool { return ip.IsLoopback() || ip.IsUnspecified() }

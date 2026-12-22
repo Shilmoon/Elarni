@@ -2,12 +2,17 @@ package share
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"maps"
+	"math/big"
 	"net"
 	"net/url"
 	"os"
@@ -19,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	xlog "github.com/xtls/xray-core/common/log"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/transport/internet"
@@ -384,6 +390,71 @@ func TestXDNSRefusesWrongIdentity(t *testing.T) {
 				t.Error("the client sent no TXT question under the tunnel suffix to its resolver")
 			}
 		})
+	}
+}
+
+func xdnsNamedCertTLS(t *testing.T, dnsName string) (map[string]any, []string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), DNSNames: []string{dnsName}, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certLines := strings.Split(string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})), "\n")
+	keyLines := strings.Split(string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})), "\n")
+	return map[string]any{"security": "tls", "tlsSettings": map[string]any{"certificates": []any{map[string]any{"certificate": certLines, "key": keyLines}}}}, certLines
+}
+
+// TestXDNSWrongTLSNameHidesNamesInLogs exercises a lazy mKCP TLS hostname failure on loopback with distinct
+// canaries and a raw log tap: XDNS logs omit requested, certificate, logical-server, tunnel-domain and
+// resolver names, while the ordinary mKCP control still logs its TLS names.
+func TestXDNSWrongTLSNameHidesNamesInLogs(t *testing.T) {
+	var mu sync.Mutex
+	var lines []string
+	xlog.SetTap(func(m xlog.Message) { mu.Lock(); lines = append(lines, m.String()); mu.Unlock() }, func() xlog.Severity { return xlog.Severity_Debug })
+	t.Cleanup(func() { xlog.SetTap(nil, nil) })
+	takeLogs := func() string { mu.Lock(); defer mu.Unlock(); out := strings.Join(lines, "\n"); lines = nil; return out }
+
+	runWrongTLS := func(mask bool, certName, reqName, serverAddr string) (string, string) {
+		f := newXDNSFixture(t)
+		f.domain = "t.xdns-zone.invalid"
+		f.serverTLS, f.certificate = xdnsNamedCertTLS(t, certName)
+		port := trafficPort(t)
+		f.startServer("127.0.0.1", port, mask)
+		resolver := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+		_ = takeLogs()
+		c := xdnsClient{address: "127.0.0.1", port: port, id: xdnsFixtureID, serverName: reqName}
+		if mask {
+			c.address, c.port, c.resolvers = serverAddr, 443, []string{"udp://" + resolver}
+		}
+		client, stop := startTrafficCore(t, f.profile(c))
+		_, reply, err := xdnsExchange(t, client, xnet.DestinationFromAddr(f.tcpEcho), 1024, 3*time.Second)
+		stop()
+		if err == nil || len(reply) > 0 || f.tcpAccepted.Load() != 0 {
+			t.Fatalf("wrong TLS name (%s) succeeded: reply=%d accepted=%d err=%v", reqName, len(reply), f.tcpAccepted.Load(), err)
+		}
+		return takeLogs(), resolver
+	}
+	xdnsLogs, resolver := runWrongTLS(true, "xdns-cert.invalid", "xdns-requested.invalid", "xdns-logical.invalid")
+	if !strings.Contains(xdnsLogs, "failed to process outbound traffic") {
+		t.Fatalf("expected outbound failure log on XDNS wrong TLS name:\n%s", xdnsLogs)
+	}
+	for _, canary := range []string{"xdns-cert.invalid", "xdns-requested.invalid", "xdns-logical.invalid", "xdns-zone.invalid", resolver} {
+		if strings.Contains(xdnsLogs, canary) {
+			t.Fatalf("XDNS failure logs exposed canary %q:\n%s", canary, xdnsLogs)
+		}
+	}
+	ordinaryLogs, _ := runWrongTLS(false, "ordinary-cert.invalid", "ordinary-requested.invalid", "")
+	if !strings.Contains(ordinaryLogs, "ordinary-cert.invalid") || !strings.Contains(ordinaryLogs, "ordinary-requested.invalid") {
+		t.Fatalf("ordinary mKCP failure logs missed TLS names:\n%s", ordinaryLogs)
 	}
 }
 

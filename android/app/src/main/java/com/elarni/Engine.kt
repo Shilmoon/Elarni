@@ -25,6 +25,9 @@ import java.io.File
 
 /** Called only by the repository actor. Native asset readers and the core share one owner. */
 class Engine(private val app: ElarniApplication, private val assets: RoutingAssets) {
+    /** The cause of a check refused because no check names a server's XDNS outbound ([probeable], [uncheckable]): the server
+     *  cannot be checked, which says nothing of whether it works. */
+    class XdnsCheckRefused : Exception("xdns_check_refused")
     companion object {
         // Android excludes this app from its own VPN (unless Only listed apps has none installed, when the tunnel goes with
         // its core); while the core runs, the app's subscription and resource fetches use its SOCKS inbound to stay in the tunnel.
@@ -82,6 +85,115 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         /** The value at JSON pointer [path] of [root], or null. */
         private fun pointer(root: JSONObject, path: String): Any? = path.split('/').drop(1).fold<String, Any?>(root) { node, key ->
             when (node) { is JSONObject -> node.opt(key); is JSONArray -> key.toIntOrNull()?.let(node::opt); else -> null }
+        }
+        /** The outbound of [prepared] an endpoint at [path] ("/outbounds/<index>/…") belongs to: preparation keeps each in its place. */
+        private fun preparedOutbound(prepared: JSONObject, path: String): JSONObject? {
+            val parts = path.split('/')
+            val index = if (parts.size > 2 && parts[0].isEmpty() && parts[1] == "outbounds") parts[2].toIntOrNull() else null
+            return index?.let { prepared.optJSONArray("outbounds")?.optJSONObject(it) }
+        }
+        /** Whether a server or proxy that only per-app routing uses ("ownerKind") lost its address: one of its [unavailable]
+         *  endpoints closes it only if preparation left it no alternative. */
+        fun perAppClosed(endpoints: List<JSONObject>, prepared: JSONObject, unavailable: Collection<String>): Boolean = endpoints.any {
+            val path = it.getString("addressPath")
+            it.string("ownerKind") == "perApp" && path in unavailable && preparedOutbound(prepared, path)?.opt("protocol") == "blackhole"
+        }
+        /** The outbounds a start lost for good ([Automation.corePlan]'s excluded): a blocked or fixed endpoint
+         *  without an address, or one in [failedMappings], cannot recover through another DNS lookup. An XDNS resolver is one of
+         *  its outbound's alternatives ([leftOut]): that outbound is lost only where [prepared] closed it, with none left. */
+        fun excludedOutbounds(prepared: JSONObject, entries: List<Pair<JSONObject, EndpointTable.Entry>>,
+            failedMappings: Set<String>): Set<String> = entries.mapNotNull { (endpoint, entry) ->
+            val lost = entry.selected == null && (entry.fixed || entry.path in failedMappings) &&
+                (!xdnsResolver(endpoint) || preparedOutbound(prepared, entry.path)?.opt("protocol") == "blackhole")
+            if (lost) entry.tag else null
+        }.toSet()
+        /** The role profileEndpoints gives an XDNS resolver (`native/elarni-domain/src/profile.rs`): an IP literal the provider
+         *  wrote, one of its outbound's alternatives. That outbound's own server address is logical and no endpoint. */
+        const val XDNS_RESOLVER = "xdnsResolver"
+        fun xdnsResolver(endpoint: JSONObject) = endpoint.string("role") == XDNS_RESOLVER
+        private fun xdnsRefusal() = AppFailure("unsupported_ping_method", XdnsCheckRefused())
+        /** Whether [error] refused a check of a server no check can name ([XdnsCheckRefused]). */
+        fun uncheckable(error: Throwable) = (error as? AppFailure)?.cause is XdnsCheckRefused
+        /** A server's physical [endpoints] for a probe, which refuses ("unsupported_ping_method") an XDNS server's before anything
+         *  is sent: a direct test reaches a resolver, not the server, and a probe core's routing, as the running core's, may be
+         *  answered by Direct or another outbound. No check here names the XDNS outbound, so the server stays unchecked. */
+        fun probeable(endpoints: List<JSONObject>): List<JSONObject> =
+            if (endpoints.any(::xdnsResolver)) throw xdnsRefusal() else endpoints
+        /** Whether a start on the network whose [link] it knows leaves [endpoint] at [address] out: an XDNS resolver whose family
+         *  has no route there, as an IPv4 literal on IPv6-only mobile data without 464XLAT, which a NAT64 prefix alone does not
+         *  carry ([NetworkMove.translates]). It is one of its outbound's alternatives, which keeps the others and closes only
+         *  with none left; no lookup or NAT64 prefix makes up another address. Any other endpoint, or any with no link known,
+         *  keeps its address. */
+        fun leftOut(endpoint: JSONObject, address: InetAddress, link: NetworkMove.Link?) = xdnsResolver(endpoint) && link != null && !link.routes(address)
+        /** The configuration revision of server [id] a check by [method] measures. One of the server the running core uses
+         *  ([inUse]: the selected one, or a provider group's active member, [coreServer]) through that core ("proxy" or
+         *  "activeProxy"), whose start [carried] these revisions (null while none runs), measures the one it started with: a
+         *  refresh changes a backup the core carries without a restart ([Repository.apply]), and the selection follows the core
+         *  to it ([Repository.followCore]). Such a success never stands for the configuration the refresh brought. Any other
+         *  check compiles the [catalog]'s; null for a server it lacks. */
+        fun checkedRevision(catalog: Catalog, id: String, method: String, carried: Map<String, String>?, inUse: String = catalog.selected): String? =
+            carried?.get(id)?.takeIf { inUse == id && method in setOf("proxy", "activeProxy") }
+                ?: catalog.nodeOrNull(id)?.string("configurationRevision", id)
+        /** The servers a tunnel with these [endpoints] carries over XDNS: the server of each resolver's outbound, a backup's by
+         *  its outbound tag in [owners], else [selected]. */
+        fun xdnsServers(endpoints: List<JSONObject>, owners: Map<String, String>, selected: String): Set<String> =
+            endpoints.filter(::xdnsResolver).mapTo(LinkedHashSet()) { owners[it.string("outboundTag")] ?: selected }
+        /** The compiler can omit a backup and preparation can close one without a route. */
+        fun carriedRevisions(catalog: Catalog, core: CorePlan?): Map<String, String> =
+            (core?.nodes?.values ?: listOf(catalog.selected)).associateWith { id ->
+                catalog.nodeOrNull(id)?.string("configurationRevision", id) ?: id
+            }
+        fun matchesRevision(catalog: Catalog, id: String, revisions: Map<String, String>): Boolean {
+            val node = catalog.nodeOrNull(id) ?: return false
+            return revisions[id] == node.string("configurationRevision", id)
+        }
+        /** Whether a check through a running core says nothing of server [id] of [catalog]. The core's start carried [revisions]
+         *  (each server's configuration revision, by id) and [carried] over XDNS ([xdnsServers]). [id] is none it started with at
+         *  the revision the catalog holds now (a refresh that kept the core running selected a replacement or changed [id]), the
+         *  core carries [id] over XDNS, or [id]'s own profile is a DNS tunnel ([tunnels]). */
+        fun uncheckable(carried: Set<String>, revisions: Map<String, String>, id: String, catalog: Catalog, tunnels: DnsTunnels): Boolean {
+            val node = catalog.nodeOrNull(id) ?: return true
+            return id in carried || !matchesRevision(catalog, id, revisions) || tunnels.of(node)
+        }
+        /** Strict native member+switch verification applies only when a native selector carries XDNS or a revised member. */
+        fun requiresNativeIdentity(running: Boolean, coreNodes: Map<String, String>?, xdnsServers: Set<String>,
+            coreRevisions: Map<String, String>, catalog: Catalog): Boolean =
+            running && coreNodes != null && (xdnsServers.isNotEmpty() || coreRevisions.keys.any { !matchesRevision(catalog, it, coreRevisions) })
+        fun nativeMatches(id: String, state: CoreState?): Boolean = state != null && state.active == id && state.switches != null
+        fun nativeStayed(id: String, before: CoreState?, after: CoreState?): Boolean =
+            nativeMatches(id, before) && nativeMatches(id, after) && after!!.switches == before!!.switches
+        internal fun <T> runAttributedListenerProbe(id: String, strict: Boolean, hasBefore: Boolean = false, before: CoreState? = null,
+            readNative: () -> CoreState?, run: () -> T): T {
+            if (!strict) return run()
+            val start = if (hasBefore) before else readNative()
+            if (!nativeMatches(id, start)) throw xdnsRefusal()
+            val outcome = try { Result.success(run()) } catch (error: Exception) {
+                if ((error as? AppFailure)?.code in setOf("cancelled", "probe_cancelled", "deadline")) throw error
+                Result.failure(error)
+            }
+            if (!nativeStayed(id, start, readNative())) throw xdnsRefusal()
+            return outcome.getOrThrow()
+        }
+        internal fun attributedRunningTransfer(id: String, strict: Boolean, hasBefore: Boolean = false, before: CoreState? = null,
+            readNative: () -> CoreState?, measure: () -> String): () -> String {
+            if (!strict) return measure
+            val start = if (hasBefore) before else readNative()
+            if (!nativeMatches(id, start)) throw xdnsRefusal()
+            return { val verdict = measure(); if (nativeStayed(id, start, readNative())) verdict else TransferCheck.INCONCLUSIVE }
+        }
+        /** The address the [prepared] config holds at [endpoint]'s path, without a port; null for an XDNS resolver: its URL is the
+         *  provider's literal, which a start never writes, and once an unavailable alternative left the runtime copy, its path
+         *  can hold another resolver. */
+        fun readBack(prepared: JSONObject, endpoint: JSONObject): String? = if (xdnsResolver(endpoint)) null else
+            (pointer(prepared, endpoint.getString("addressPath")) as? String)?.let { if (endpoint.optBoolean("endpointString")) it.substringBeforeLast(':').removeSurrounding("[", "]") else it }
+        /** The names a start of [endpoints] looks up in DNS: not one its host mapping blocks or gives addresses, nor an address. */
+        fun lookupNames(endpoints: List<JSONObject>, mappings: Map<String, JSONObject>): List<String> {
+            return endpoints.mapNotNull { endpoint ->
+                val mapping = mappings[endpoint.getString("addressPath")] ?: JSONObject()
+                val host = mapping.string("alias", endpoint.getString("host"))
+                val hints = if (mapping.has("addresses")) mapping.strings("addresses") else endpoint.strings("addresses")
+                host.takeIf { !mapping.optBoolean("blocked") && hints.isEmpty() && runCatching { Settings.numericAddress(host) }.isFailure }
+            }.distinct()
         }
         private fun sessionCredentials(): JSONObject {
             val random = java.security.SecureRandom()
@@ -698,7 +810,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         private set
     /** The servers the running core moves between by itself, by outbound in its order ([CorePlan.nodes]); null
      *  for a core that has only its own. */
-    var coreNodes: Map<String, String>? = null
+    @Volatile var coreNodes: Map<String, String>? = null
         private set
     /** What the running core was started with, for a provider group's missing servers to be restored into ([restore]): its
      *  config, its selected server and backups, and the revision of each server's config. Null while none runs. */
@@ -707,8 +819,10 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     @Volatile private var coreStart: CoreStart? = null
     /** The server a provider group's core uses when it is not the selected one ([Repository] reads the core); null otherwise. */
     @Volatile var activeNode: String? = null
+    /** The server the running core uses: a provider group's active member ([activeNode]), else the selected one. */
+    fun coreServer(catalog: Catalog) = activeNode ?: catalog.selected
     /** Whether a check of [id] goes through the running core: it is the server that core uses. */
-    fun usesRunningCore(catalog: Catalog, id: String) = running && (activeNode ?: catalog.selected) == id
+    fun usesRunningCore(catalog: Catalog, id: String) = running && coreServer(catalog) == id
     internal class CoreStart(val config: JSONObject, val selected: String, val backups: List<String>, val revisions: Map<String, String>)
     /** What the running core's start applied for its server endpoints; a restart replaces it, so it also tells one running
      *  core from the next. Null while none runs. */
@@ -717,6 +831,22 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     /** Whether a per-app target server's hostname failed resolution when the running core started. */
     @Volatile var perAppTargetUnresolved = false
         private set
+    /** The servers the running core's start carries over XDNS ([xdnsServers]); empty while none runs. */
+    @Volatile private var xdnsServers: Set<String> = emptySet()
+    /** Which servers' own profiles are DNS tunnels, read once per configuration revision. */
+    val dnsTunnels = DnsTunnels { config -> Native.domain("profileEndpoints", obj("config" to config)).objects("endpoints") }
+    /** Whether no check through the running core says anything of server [id] of [catalog] ([Companion.uncheckable]). Such a
+     *  check does not name the outbound it takes, so Direct or another outbound may answer it: [id]'s health stays unchecked. */
+    fun uncheckable(catalog: Catalog, id: String) = running && uncheckable(xdnsServers, coreRevisions, id, catalog, dnsTunnels)
+    fun requiresNativeIdentity(catalog: Catalog) = requiresNativeIdentity(running, coreNodes, xdnsServers, coreRevisions, catalog)
+    fun readNativeState(nodes: Map<String, String>? = coreNodes): CoreState? =
+        nodes?.let { runCatching { Automation.coreState(Native.call("readFailover"), it) }.getOrNull() }
+    /** The configuration revision of each server the running core's start carried, by id; empty while none runs. */
+    @Volatile private var coreRevisions: Map<String, String> = emptyMap()
+    /** [coreRevisions] while a core runs, else null. */
+    val carriedRevisions get() = coreRevisions.takeIf { running }
+    /** [Engine.checkedRevision] for the running core. */
+    fun checkedRevision(catalog: Catalog, id: String, method: String) = checkedRevision(catalog, id, method, carriedRevisions, coreServer(catalog))
     /** The network the core started on left, and the running core goes on over [next] without a restart. */
     fun follow(next: Network) { if (running) network = next }
     /** What [network]'s link offers for [NetworkMove]: its addresses and unicast routes, and whether 464XLAT carries IPv4 over
@@ -863,14 +993,6 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         val (mappings, failed) = mappings(catalog, id, reply, endpoints)
         return lookupNames(endpoints.filter { it.getString("addressPath") !in failed }, mappings)
     }
-    private fun lookupNames(endpoints: List<JSONObject>, mappings: Map<String, JSONObject>): List<String> {
-        return endpoints.mapNotNull { endpoint ->
-            val mapping = mappings[endpoint.getString("addressPath")] ?: JSONObject()
-            val host = mapping.string("alias", endpoint.getString("host"))
-            val hints = if (mapping.has("addresses")) mapping.strings("addresses") else endpoint.strings("addresses")
-            host.takeIf { !mapping.optBoolean("blocked") && hints.isEmpty() && runCatching { Settings.numericAddress(host) }.isFailure }
-        }.distinct()
-    }
     private fun profileEndpoints(compiled: Catalog.CompiledTunnel): JSONObject = Native.domain("profileEndpoints",
         (if (compiled.policyManifest != null) obj("configUtf8" to compiled.configUtf8, "policyManifest" to compiled.policyManifest)
         else obj("config" to compiled.config)).apply { compiled.failover?.let { put("failover", it) } })
@@ -881,7 +1003,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             Native.call("profileHostMappings", obj("configJSON" to section, "hosts" to JSONArray(hosts), "androidAssetDirectory" to assetDirectory))
         }
     }
-    /** [answers]: as for [addresses]. */
+    /** A probe core's config for server [id] ([probeable]). [answers]: as for [addresses]. */
     fun prepare(
         catalog: Catalog,
         id: String,
@@ -889,9 +1011,9 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         answers: Map<String, Result<List<InetAddress>>> = emptyMap(),
         bulk: Boolean = false,
         allowPolicy: Boolean = true,
-    ): JSONObject = prepareTunnel(catalog, id, inboundAuth, answers, emptyList(), bulk, allowPolicy = allowPolicy).config
+    ): JSONObject = prepareTunnel(catalog, id, inboundAuth, answers, emptyList(), bulk, allowPolicy = allowPolicy, probe = true).config
     /** A config with its addresses, exact UTF-8 bytes, optional re-prepared manifest/slotMap, failover plan,
-     *  endpoint table, and F3 failed retryable endpoint targets. */
+     *  endpoint table, F3 failed retryable endpoint targets, and the servers it carries over XDNS. */
     private class Prepared(
         val config: JSONObject,
         val configUtf8: String,
@@ -901,7 +1023,8 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         val endpoints: EndpointTable,
         val failedTargets: List<EndpointRecoveryBackoff.Target>,
         val activeMemberKeys: Set<String>,
-        val perAppTargetUnresolved: Boolean = false,
+        val perAppTargetUnresolved: Boolean,
+        val xdns: Set<String>,
     )
     private fun endpointMemberKey(endpoint: JSONObject, compiled: Catalog.CompiledTunnel, fallbackTag: String): String {
         val slots = compiled.slotMap
@@ -915,7 +1038,8 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         return "tag:$fallbackTag:${endpoint.getString("addressPath")}"
     }
     /** [backups]: the servers the core may move to by itself ([Catalog.coreBackups]). The tunnel starts without one whose
-     *  name has no address, as a closed outbound, and not without its own server. */
+     *  name has no address, as a closed outbound, and not without its own server. A [probe] core's is refused ([probeable]).
+     *  [link]: the start network's, when known, on which an XDNS resolver without a route is left out ([leftOut]). */
     private fun prepareTunnel(
         catalog: Catalog,
         id: String,
@@ -925,11 +1049,13 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         bulk: Boolean = false,
         revisionOverride: Long? = null,
         allowPolicy: Boolean = true,
+        probe: Boolean = false,
+        link: NetworkMove.Link? = null,
     ): Prepared {
         val compiled = catalog.compileTunnelWithPolicy(id, backups, app, inboundAuth, revisionOverride = revisionOverride, allowPolicy = allowPolicy)
         val failover = compiled.failover
         val manifest = compiled.policyManifest
-        val reply = profileEndpoints(compiled); val endpoints = Automation.physicalEndpoints(reply)
+        val reply = profileEndpoints(compiled); val endpoints = Automation.physicalEndpoints(reply).let { if (probe) probeable(it) else it }
         val resolved = JSONObject(); val unavailable = ArrayList<String>()
         val (mappings, failedMappings) = mappings(catalog, id, reply, endpoints)
         val standby = Automation.coreServers(failover, backups)
@@ -953,6 +1079,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             // The tunnel starts without it: that its name has no answer does not mark the start as unanswered.
             val isOptional = endpoint.optBoolean("optional")
             if (isOptional) optionalEndpointMembers.add(ownerTag to memberKey)
+            val resolver = if (xdnsResolver(endpoint)) runCatching { Settings.numericAddress(endpoint.getString("host")) }.getOrNull() else null
             var selected: InetAddress? = null; var closed: String? = null
             if (path in failedMappings) {
                 unavailable.add(path)
@@ -960,8 +1087,9 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
                 if (isOptional && !fixed) failedTargets.add(EndpointRecoveryBackoff.Target(path, host, ownerTag, memberKey, retryable = true))
             } else {
                 try {
-                    selected = addresses(endpoint, settings, mapping, known, bulk = bulk).first()
-                    resolved.put(path, selected.hostAddress)
+                    val address = addresses(endpoint, settings, mapping, known, bulk = bulk).first()
+                    if (leftOut(endpoint, address, link)) { unavailable.add(path); closed = "noRoute" }
+                    else { selected = address; resolved.put(path, address.hostAddress) }
                 } catch (error: Exception) {
                     unavailable.add(path)
                     closed = when { blocked -> "blocked"; lookupFailed(error) -> "lookup"; else -> "noAddress" }
@@ -971,10 +1099,8 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
                     if (unanswered == null && lookupFailed(error) && !isOptional) unanswered = java.net.UnknownHostException(endpoint.getString("host"))
                 }
             }
-            endpoint to EndpointTable.Entry(path, ownerTag, host, selected, preference(settings), endpoint.string("domainStrategy"), pin, fixed, false, closed)
+            endpoint to EndpointTable.Entry(path, ownerTag, host, selected, preference(settings), endpoint.string("domainStrategy"), pin, fixed, false, closed, resolver)
         }
-        // A blocked or fixed endpoint cannot recover through another DNS lookup.
-        val excluded = entries.map { it.second }.filter { it.selected == null && (it.fixed || it.path in failedMappings) }.map { it.tag }.toSet()
         val pinHosts = JSONArray(mappings.keys.sorted())
         val reserveFailover = Automation.preparedFailover(failover, catalog.coreConfig()?.strings("reserveNodeIDs").orEmpty().toSet())
         val prepareReply = try {
@@ -1003,16 +1129,16 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             preparedManifest = null
         }
         // The config holds the address where the domain engine pinned it (an explicit pin, a host mapping, WireGuard, a
-        // domain strategy); elsewhere it keeps the name, which the core looks up itself.
+        // domain strategy); elsewhere it keeps the name, which the core looks up itself. An XDNS resolver keeps its URL.
         val table = EndpointTable(entries.map { (endpoint, entry) ->
-            val value = (pointer(prepared, entry.path) as? String)?.let { if (endpoint.optBoolean("endpointString")) it.substringBeforeLast(':').removeSurrounding("[", "]") else it }
+            val value = readBack(prepared, endpoint)
             entry.copy(written = entry.selected != null && value != null && runCatching { Settings.numericAddress(value) }.isSuccess)
         })
         // A provider's reserve group is checked by the app's own pages, and its reserve servers are named to the core.
         val core = catalog.coreConfig()
         val reserve = core?.strings("reserveNodeIDs").orEmpty().toSet()
         val selector = Automation.corePlan(prepared, failover, id, backups, core?.objects("targets").orEmpty(), transferTargets(),
-            reserve, core?.strings("nodeIDs").orEmpty().filter { it != id }, excluded)
+            reserve, core?.strings("nodeIDs").orEmpty().filter { it != id }, excludedOutbounds(prepared, entries, failedMappings))
         // Only a whole group can start without its entry. Never start a closed balancer without a selector.
         if (selector == null && reserve.isNotEmpty() && failover != null) {
             val entry = failover.objects("members").firstOrNull()?.string("tag")
@@ -1033,7 +1159,8 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             endpoints = endpointTable,
             failedTargets = retryableFailedTargets,
             activeMemberKeys = activeMemberKeys,
-            perAppTargetUnresolved = endpoints.any { it.string("ownerKind") == "perApp" && it.getString("addressPath") in unavailable },
+            perAppTargetUnresolved = perAppClosed(endpoints, prepared, unavailable),
+            xdns = xdnsServers(endpoints, standby, id),
         )
     }
     // keepTunnel leaves a failed start's interface up, so traffic is dropped
@@ -1050,7 +1177,9 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         val network = physical()
         val auth = catalog.settings.takeIf { it.getBoolean("xrayTunEnabled") && !it.optBoolean("inboundAuthEnabled") }?.let { sessionCredentials() }
         val backups = catalog.coreBackups()
-        val prepared = prepareTunnel(catalog, catalog.selected, auth, answers, backups)
+        val prepared = prepareTunnel(catalog, catalog.selected, auth, answers, backups,
+            link = network?.let { runCatching { link(it) }.getOrNull() })
+        val revisions = carriedRevisions(catalog, prepared.core)
         // Fail-closed capability check BEFORE tearing down any running tunnel or establishing a new TUN interface.
         policy.verifyStartPreflight(prepared.policyManifest)
         val directory = assets.directory(catalog.routeFor(catalog.selected)?.string("assetRevision") ?: "")
@@ -1097,7 +1226,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             valid()
             activeAssets = directory; running = true; sessionAuth = auth; fetchProxy = socksProxy(catalog); this.network = network; this.endpoints = prepared.endpoints; listedUids = uids; perAppTargetUnresolved = prepared.perAppTargetUnresolved
             providerSelector = prepared.core != null && catalog.providerGroup() != null
-            coreNodes = prepared.core?.nodes
+            coreNodes = prepared.core?.nodes; xdnsServers = prepared.xdns; coreRevisions = revisions
             coreStart = prepared.core?.let { core -> CoreStart(prepared.config, catalog.selected, backups,
                 core.nodes.values.associateWith { id -> catalog.node(id).string("configurationRevision", id) }) }
             activePrimaryOutboundTag = prepared.config.objects("outbounds").firstOrNull()?.string("tag")?.takeIf(String::isNotEmpty)
@@ -1111,7 +1240,9 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         val start = coreStart ?: return; val nodes = coreNodes ?: return
         val wanted = missing.filter { tag -> nodes[tag]?.let { id -> start.revisions[id] == catalog.nodeOrNull(id)?.string("configurationRevision", id) } == true }.toSet()
         if (wanted.isEmpty() || catalog.selected != start.selected) return
-        val prepared = prepareTunnel(catalog, start.selected, sessionAuth, emptyMap(), start.backups); val next = prepared.config
+        // On the physical network now, as a start: an XDNS resolver without a route there stays out ([leftOut]).
+        val prepared = prepareTunnel(catalog, start.selected, sessionAuth, emptyMap(), start.backups,
+            link = physical()?.let { runCatching { link(it) }.getOrNull() }); val next = prepared.config
         val outbounds = Automation.restoredOutbounds(start.config, next, wanted)
         if (outbounds.isEmpty()) return
         synchronized(Native.runtimeLock) {
@@ -1267,7 +1398,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         try { Native.call("stopXray") }
         finally {
             policy.onStopped()
-            running = false; activeAssets = ""; fetchProxy = null; sessionAuth = null; listedUids = null; endpoints = null; coreNodes = null; perAppTargetUnresolved = false
+            running = false; activeAssets = ""; fetchProxy = null; sessionAuth = null; listedUids = null; endpoints = null; coreNodes = null; perAppTargetUnresolved = false; xdnsServers = emptySet(); coreRevisions = emptyMap()
             coreStart = null; activeNode = null
             providerSelector = false
             activePrimaryOutboundTag = null; recoveryContext = null
@@ -1310,7 +1441,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             probeTargets[id]
         }?.let { return it }
         val reply = Native.domain("profileEndpoints", obj("config" to catalog.compile(id, app)))
-        val endpoint = Automation.physicalEndpoints(reply).firstOrNull() ?: throw AppFailure("unsupported_ping_method")
+        val endpoint = probeable(Automation.physicalEndpoints(reply)).firstOrNull() ?: throw AppFailure("unsupported_ping_method")
         val target = endpoint to (mappings(catalog, id, reply, listOf(endpoint)).first[endpoint.getString("addressPath")] ?: JSONObject())
         if (keep) synchronized(probeTargets) { if (probeEpoch == epoch) probeTargets[id] = target }
         return target
@@ -1318,7 +1449,8 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     /** [epoch] counts the catalog's changes; with it a direct test reuses what the last one learned about the server.
      *  With [deadline] (in [clock] seconds), a probe whose timeout no longer fits after preparation throws `deadline`
      *  before dispatching to the native core. */
-    fun probe(catalog: Catalog, id: String, args: JSONObject, epoch: Long? = null, deadline: Double? = null, clock: () -> Double = Automation::clock): JSONObject {
+    fun probe(catalog: Catalog, id: String, args: JSONObject, epoch: Long? = null, deadline: Double? = null, clock: () -> Double = Automation::clock,
+        hasNative: Boolean = false, nativeBefore: CoreState? = null): JSONObject {
         val method = args.string("protocol", "proxy")
         if (method !in listOf("tcp", "icmp", "proxy", "activeProxy")) throw AppFailure("unsupported_ping_method")
         val timeout = args.optInt("timeout", 5)
@@ -1355,6 +1487,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         } else {
             val active = usesRunningCore(catalog, id)
             if (method == "activeProxy" && !active) throw AppFailure("not_connected")
+            if (active && uncheckable(catalog, id)) throw xdnsRefusal()
             val request = if (transfer) obj("timeout" to timeout, "url" to args.getString("url"), "method" to "GET", "transfer" to true)
                 .apply { if (args.has("transferIdleMs")) put("transferIdleMs", args.getInt("transferIdleMs")) }
             else obj("timeout" to timeout, "url" to args.string("url", "https://www.gstatic.com/generate_204"), "method" to args.string("method", "HEAD"), "mode" to args.string("mode", "default"))
@@ -1375,57 +1508,64 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
                         .put("androidAssetDirectory", assets.directory(catalog.routeFor(id)?.string("assetRevision") ?: ""))
                 }
                 if (deadline != null && clock() + timeout > deadline) throw AppFailure("deadline")
-                val permitTag = when {
-                    active -> activePrimaryOutboundTag
-                    running -> coreNodes?.entries?.firstOrNull { it.value == id }?.key
-                    else -> null
+                fun send(): JSONObject {
+                    val permitTag = when {
+                        active -> activePrimaryOutboundTag
+                        running -> coreNodes?.entries?.firstOrNull { it.value == id }?.key
+                        else -> null
+                    }
+                    val permitGroupMember = if (running && permitTag == null && policy.policyManaged) {
+                        runCatching { catalog.sourceFor(id).string("id") to id }.getOrNull()?.let { policy.installedPolicyTargetFor(it) }
+                    } else null
+                    val reply = if (running && (permitTag != null || permitGroupMember != null)) {
+                        policy.probeCoordinator.withPermit(
+                            outboundTag = permitTag,
+                            groupSlot = permitGroupMember?.first,
+                            memberSlot = permitGroupMember?.second,
+                            priority = if (transfer) "normal" else "background",
+                            ttlMs = (timeout + 5) * 1000L,
+                            maxQueueWaitMs = 2_000L,
+                        ) { Native.cancellable("ping", request) }
+                    } else {
+                        Native.cancellable("ping", request)
+                    }
+                    if (reply.getLong("delay") < 0) throw AppFailure("ping_failed")
+                    if (transfer && reply.optString("verdict").isEmpty()) throw AppFailure("ping_failed")
+                    return reply
                 }
-                val permitGroupMember = if (running && permitTag == null && policy.policyManaged) {
-                    runCatching { catalog.sourceFor(id).string("id") to id }.getOrNull()?.let { policy.installedPolicyTargetFor(it) }
-                } else null
-                val reply = if (running && (permitTag != null || permitGroupMember != null)) {
-                    policy.probeCoordinator.withPermit(
-                        outboundTag = permitTag,
-                        groupSlot = permitGroupMember?.first,
-                        memberSlot = permitGroupMember?.second,
-                        priority = if (transfer) "normal" else "background",
-                        ttlMs = (timeout + 5) * 1000L,
-                        maxQueueWaitMs = 2_000L,
-                    ) { Native.cancellable("ping", request) }
-                } else {
-                    Native.cancellable("ping", request)
-                }
-                delay = reply.getLong("delay")
-                if (delay < 0) throw AppFailure("ping_failed")
-                exit = reply.optJSONObject("exit")
-                if (transfer) {
-                    verdict = reply.optString("verdict").takeIf { it.isNotEmpty() } ?: throw AppFailure("ping_failed")
-                    transferBytes = reply.optLong("transferBytes")
-                }
+                val reply = if (active) runAttributedListenerProbe(id, requiresNativeIdentity(catalog), hasNative, nativeBefore, { readNativeState(coreNodes) }, ::send) else send()
+                delay = reply.getLong("delay"); exit = reply.optJSONObject("exit")
+                if (transfer) { verdict = reply.getString("verdict"); transferBytes = reply.optLong("transferBytes") }
             } finally {
                 if (reserved != 0) synchronized(probePorts) { probePorts.remove(reserved) }
             }
         }
-        return obj("nodeId" to id, "configurationRevision" to catalog.node(id).string("configurationRevision", id), "protocol" to method, "status" to "success", "latencyMs" to delay, "timestamp" to now())
+        return obj("nodeId" to id, "configurationRevision" to (checkedRevision(catalog, id, method) ?: throw AppFailure("not_found")), "protocol" to method, "status" to "success", "latencyMs" to delay, "timestamp" to now())
             .apply { exit?.let { put("exit", it) }; verdict?.let { put("verdict", it).put("transferBytes", transferBytes) } }
     }
     /** One transfer check of server [id] over the transfer targets ([TransferCheck.combine]): through the running core when it
      *  is the selected one, else through a probe core. A target the check could not reach says nothing about a freeze. */
-    fun transfer(catalog: Catalog, id: String): String = TransferCheck.over(transferTargets()) { target ->
-        val args = target.copy().put("protocol", if (usesRunningCore(catalog, id)) "activeProxy" else "proxy").put("timeout", 8).put("transfer", true)
-        TransferCheck.idleMs?.let { args.put("transferIdleMs", it) }
-        probe(catalog, id, args).getString("verdict")
-    }
-    /** The running core's transfer check as [transfer] runs it, for the repository actor to start. What it needs from the
-     *  engine is read here; the check it returns calls only the core, so it runs beside the actor, which may restart or
-     *  stop the core meanwhile. */
-    fun runningTransfer(): () -> String {
+    fun transfer(catalog: Catalog, id: String): String =
+        if (usesRunningCore(catalog, id)) try { runningTransfer(catalog)() } catch (error: Exception) {
+            if ((error as? AppFailure)?.code == "cancelled") throw error else TransferCheck.INCONCLUSIVE
+        } else TransferCheck.over(transferTargets()) { target ->
+            val args = target.copy().put("protocol", "proxy").put("timeout", 8).put("transfer", true)
+            TransferCheck.idleMs?.let { args.put("transferIdleMs", it) }
+            probe(catalog, id, args).getString("verdict")
+        }
+    /** The running core's transfer check of the server it uses ([coreServer]) as [transfer] runs it, for the repository actor
+     *  to start. What it needs from the engine is read here; the check it returns calls only the core, so it runs beside the
+     *  actor, which may restart or stop the core meanwhile. */
+    fun runningTransfer(catalog: Catalog, hasNative: Boolean = false, nativeBefore: CoreState? = null): () -> String {
         val proxy = fetchProxy?.takeIf { running } ?: throw AppFailure("not_connected")
+        val id = coreServer(catalog)
+        if (uncheckable(catalog, id)) throw xdnsRefusal()
+        val nodes = coreNodes
         val requests = transferTargets().map { target ->
             throughRunningCore(obj("timeout" to 8, "url" to target.getString("url"), "method" to "GET", "transfer" to true)
                 .apply { TransferCheck.idleMs?.let { put("transferIdleMs", it) } }, proxy)
         }
-        return {
+        return attributedRunningTransfer(id, requiresNativeIdentity(catalog), hasNative, nativeBefore, { readNativeState(nodes) }) {
             TransferCheck.over(requests) { request ->
                 val reply = Native.cancellable("ping", request)
                 if (reply.getLong("delay") < 0) throw AppFailure("ping_failed")
@@ -1474,5 +1614,27 @@ class Lookups(private val queries: Map<String, Future<List<InetAddress>>>) {
         return queries.mapValues { (_, query) ->
             try { runCatching { query.get(maxOf(0L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS) } } finally { query.cancel(true) }
         }
+    }
+}
+
+/** Which servers' transport summaries say "DNS tunnel": those whose own profile has an XDNS resolver, as profileEndpoints
+ *  ([endpoints]) reports it, on the outbound the summary describes ([Catalog.summaryOutbound]). A server is read once per
+ *  configuration revision, never in Compose or at each publication, and nothing the catalog says of it counts. */
+class DnsTunnels(private val endpoints: (JSONObject) -> List<JSONObject>) {
+    private var known = HashMap<String, Boolean>()
+    private fun key(node: JSONObject) = node.string("id") + "\n" + node.string("configurationRevision", node.string("id"))
+    /** Whether [node], at its current revision, is one; an unreadable profile is none. */
+    @Synchronized fun of(node: JSONObject?): Boolean = node != null && known.getOrPut(key(node)) {
+        val config = node.mapObject("config")
+        val summarized = Catalog.summaryOutbound(config) ?: return@getOrPut false
+        runCatching { endpoints(config) }.getOrDefault(emptyList()).any { endpoint ->
+            Engine.xdnsResolver(endpoint) && endpoint.string("addressPath").split('/').let { it.getOrNull(1) == "outbounds" && it.getOrNull(2)?.toIntOrNull() == summarized }
+        }
+    }
+    /** The servers of [catalog] that are; the revisions it no longer holds are forgotten. */
+    @Synchronized fun of(catalog: Catalog): Set<String> {
+        val nodes = catalog.nodes
+        known.keys.retainAll(nodes.mapTo(HashSet(), ::key))
+        return nodes.filter(::of).mapTo(LinkedHashSet()) { it.string("id") }
     }
 }

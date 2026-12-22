@@ -60,6 +60,9 @@ enum IOSAppError: LocalizedError, Equatable {
   case nativeFailure, noSelection, invalidSettings, unsupportedProcessRouting, unavailableSimulator
   case providerUnavailable, bridgeLost, switchFailed, switchRestoreFailed, operationTimedOut, invalidFile, busy
   case invalidRecovery, notificationPermission, cleanupFailed, serverUnresolvable, recordingEmpty, recordingFailed
+  /// The server is reached through XDNS resolvers, which the extension does not start under the Strict kill switch
+  /// (NativeAdapterError.unsupportedProtection); Strict stays on.
+  case unsupportedProtection
   /// A failed download whose text names the provider.
   case refreshFailed(String)
   /// The DNS tab cannot be saved as it is, and why.
@@ -84,6 +87,7 @@ enum IOSAppError: LocalizedError, Equatable {
     case .serverUnresolvable: String(localized: "Couldn’t confirm the switch. The server’s address could not be found. Check the address with your provider, or this network’s DNS.")
     case .recordingEmpty: String(localized: "Nothing is recorded yet. Turn on Record connection diagnostics, reproduce the problem, then export.")
     case .recordingFailed: String(localized: "The recording could not be updated. Check free storage and try again.")
+    case .unsupportedProtection: String(localized: "This server cannot run while the Strict kill switch is on. The kill switch stays on; choose another server.")
     case .refreshFailed(let message), .invalidDNS(let message): message
     }
   }

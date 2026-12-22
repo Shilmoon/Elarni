@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/vishvananda/netlink"
 	"github.com/xtls/xray-core/common/errors"
@@ -390,6 +391,17 @@ func (t *LinuxTun) Close() error {
 	_ = t.closeFile()
 
 	return nil
+}
+
+// interruptReads ends the reads of the tun for a hold (hold.go) without closing it: a read deadline in the past ends
+// the read that waits and fails every later one, of packets and of parts alike (Elarni).
+func (t *LinuxTun) interruptReads() error {
+	return t.file.SetReadDeadline(time.Unix(1, 0))
+}
+
+// resumeReads lifts the deadline of interruptReads (Elarni).
+func (t *LinuxTun) resumeReads() error {
+	return t.file.SetReadDeadline(time.Time{})
 }
 
 func (t *LinuxTun) Name() (string, error) {

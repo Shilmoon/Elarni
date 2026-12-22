@@ -586,17 +586,23 @@ class CatalogTest {
         assertEquals(1, rev1.getInt("count"))
         assertEquals(RoutingAssets.managedListDigest(JSONArray(listOf("full:a.example"))), rev1.getString("digest"))
 
-        // Target-only change (destination proxy -> direct) reuses cached list AND listRevisions!
+        // A new target for the list's rule (proxy -> direct) keeps the list and its revision.
         val targetOnly = storedProfile("Name" to "Work", "RouteOrder" to "block-proxy-direct",
             "ManagedSources" to JSONArray(listOf(m1.copy().put("destination", "direct"))))
-        cat.importRouting(targetOnly.toString(), update = rid, own = true)
+        cat.importRouting(targetOnly.toString(), update = rid, own = true, policy = obj("version" to 1, "rules" to JSONArray(listOf(
+            obj("kind" to "builtin", "action" to "block"), obj("kind" to "managed", "sourceId" to "m1", "target" to obj("kind" to "direct")),
+            obj("kind" to "builtin", "action" to "proxy"), obj("kind" to "builtin", "action" to "direct")))))
         assertEquals(listOf("full:a.example"), cat.route(rid).mapObject("lists").strings("m1"))
         assertEquals(rev1.getString("digest"), cat.route(rid).mapObject("listRevisions").getJSONObject("m1").getString("digest"))
 
-        // URL change invalidates cached list and listRevisions.
-        val urlChanged = storedProfile("Name" to "Work", "RouteOrder" to "block-proxy-direct",
-            "ManagedSources" to JSONArray(listOf(m1.copy().put("url", "https://lists.example/b.txt"))))
-        cat.importRouting(urlChanged.toString(), update = rid, own = true)
+        // A new URL keeps both until the new download arrives; a new match mode drops them.
+        val urlChanged = m1.copy().put("destination", "direct").put("url", "https://lists.example/b.txt")
+        cat.importRouting(storedProfile("Name" to "Work", "RouteOrder" to "block-proxy-direct",
+            "ManagedSources" to JSONArray(listOf(urlChanged))).toString(), update = rid, own = true)
+        assertEquals(listOf("full:a.example"), cat.route(rid).mapObject("lists").strings("m1"))
+        assertEquals(rev1.getString("digest"), cat.route(rid).mapObject("listRevisions").getJSONObject("m1").getString("digest"))
+        cat.importRouting(storedProfile("Name" to "Work", "RouteOrder" to "block-proxy-direct",
+            "ManagedSources" to JSONArray(listOf(urlChanged.copy().put("matchMode", "subdomains")))).toString(), update = rid, own = true)
         assertFalse(cat.route(rid).mapObject("lists").has("m1"))
         assertFalse(cat.route(rid).mapObject("listRevisions").has("m1"))
 

@@ -12,7 +12,10 @@ struct ContentView: View {
   @State private var readingClipboard = false
   @Environment(\.verticalSizeClass) private var verticalSizeClass
   var body: some View {
-    presentedContent.appErrors()
+    // In place of the app rather than over it: a question a link asks meanwhile could not be presented under a cover.
+    Group {
+      if model.privacyNoticeAccepted { presentedContent } else { PrivacyNoticeView() }
+    }.appErrors()
   }
   // An iPhone on its side is short: the tabs move to a rail at the leading edge, as on Android,
   // and leave the height to the content.
@@ -544,8 +547,9 @@ struct HomeView: View {
   private func connectionSection(scroll: ScrollViewProxy) -> some View {
     Section {
         VStack(spacing: 8) {
-          ConnectionArtwork(connected: model.vpn.providerReady && !model.vpn.noTraffic && !model.vpn.stalled, failed: model.vpn.failed,
-                            warning: model.vpn.noTraffic || model.vpn.stalled)
+          // An XDNS session no check has confirmed makes no claim that traffic passes: the glyph stays as while checking.
+          ConnectionArtwork(connected: model.vpn.providerReady && !model.vpn.noTraffic && !model.vpn.stalled && !model.dnsTunnelUnverified,
+                            failed: model.vpn.failed, warning: model.vpn.noTraffic || model.vpn.stalled)
           VStack(spacing: 6) {
             Text(model.vpn.stateLabel).font(.headline).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
               .foregroundStyle(model.vpn.noTraffic || model.vpn.stalled ? AppPalette.warning : Color.primary)
@@ -555,6 +559,10 @@ struct HomeView: View {
             }
             if model.vpn.stalled {
               Text("Connected, but this server’s network cuts transfers off. Pages will not load; choose another server.")
+                .font(.footnote).foregroundStyle(AppPalette.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+            }
+            if model.dnsTunnelUnverified {
+              Text("Elarni has not confirmed that traffic passes through this server.")
                 .font(.footnote).foregroundStyle(AppPalette.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             }
             if let selected = model.runningNode {
@@ -806,7 +814,7 @@ struct ServerRow: View {
     HStack(spacing: 6) {
       Text(node.protocolName.uppercased()).font(.caption2.weight(.semibold)).fixedSize(horizontal: true, vertical: false)
         .padding(.horizontal, 6).padding(.vertical, 3).background(AppPalette.field, in: RoundedRectangle(cornerRadius: 4))
-      Text(([node.transport, node.security].filter { !$0.isEmpty && $0 != "none" } + [provider ?? ""].filter { !$0.isEmpty }).joined(separator: " · "))
+      Text((node.transportParts + [provider ?? ""].filter { !$0.isEmpty }).joined(separator: " · "))
         .font(.caption).foregroundStyle(AppPalette.secondary)
         .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1).fixedSize(horizontal: false, vertical: dynamicTypeSize.isAccessibilitySize)
     }
@@ -858,7 +866,7 @@ struct ServerDetailView: View {
   var body: some View {
     AppList {
       if let node = model.nodes.first(where: { $0.id == nodeID }) {
-        Section { LabeledContent("Protocol", value: node.protocolName); LabeledContent("Transport", value: node.transport); LabeledContent("Security", value: Self.securityLabel(node.security)) }
+        Section { LabeledContent("Protocol", value: node.protocolName); LabeledContent("Transport", value: node.transportLabel); LabeledContent("Security", value: Self.securityLabel(node.security)) }
         Section {
           if node.format != "telegram" {
             Picker("IP type", selection: Binding(get: { node.ipPreference }, set: { value in model.launch { try await model.setIP(node, value: value) } })) { IPChoices(inherit: true) }

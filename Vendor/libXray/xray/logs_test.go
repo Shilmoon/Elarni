@@ -2,7 +2,9 @@ package xray
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -204,5 +206,24 @@ func TestLogsBuildOnlyMessagesTheKeptLevelShows(t *testing.T) {
 	}
 	if got := log.GetSeverity(); got != log.Severity_Unknown {
 		t.Fatalf("severity %v at none, want Unknown", got)
+	}
+}
+
+func TestCoreFailureRedactsItsTextAndKeepsItsCause(t *testing.T) {
+	cause := fmt.Errorf("dial 203.0.113.7 for secret.example.net: %w", os.ErrPermission)
+	err := coreFailure("xray_start_failed", cause)
+	if text := err.Error(); text != "xray_start_failed: dial [ip] for [host]: permission denied" {
+		t.Fatalf("got %q", text)
+	}
+	if !stderrors.Is(err, os.ErrPermission) {
+		t.Fatal("the cause is lost")
+	}
+	// A configuration the core cannot load names no host of it in the error the apps get.
+	_, err = StartXrayFromJSON(`{"outbounds":[{"protocol":"freedom","tag":"direct"}],"routing":{"rules":[{"type":"field","domain":["regexp:secret.example.net(("],"outboundTag":"direct"}]}}`)
+	if err == nil {
+		t.Fatal("the core started")
+	}
+	if text := err.Error(); !strings.HasPrefix(text, "xray_") || strings.Contains(text, "example") {
+		t.Fatalf("got %q", text)
 	}
 }

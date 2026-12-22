@@ -1410,10 +1410,10 @@ func TestRunningCorePingAndTransferShareSchedulerSpacingAndCaps(t *testing.T) {
 
 	// 1. PingRunningCore followed immediately by TransferRunningCore enforces >= 500 ms spacing.
 	t0 := time.Now()
-	if _, _, err := PingRunningCore(context.Background(), 2, baseURL+"/ping", "GET", 0, &nodep.ExpectedResponse{Status: 204}); err != nil {
+	if _, _, err := PingRunningCore(context.Background(), "", 2, baseURL+"/ping", "GET", 0, &nodep.ExpectedResponse{Status: 204}); err != nil {
 		t.Fatalf("PingRunningCore failed: %v", err)
 	}
-	trRes, err := TransferRunningCore(context.Background(), baseURL+"/big", nodep.TransferLimits{Total: 2 * time.Second, Idle: 500 * time.Millisecond, Pass: 96_000})
+	trRes, err := TransferRunningCore(context.Background(), "", baseURL+"/big", nodep.TransferLimits{Total: 2 * time.Second, Idle: 500 * time.Millisecond, Pass: 96_000})
 	elapsed := time.Since(t0)
 	if err != nil || trRes.Verdict != nodep.TransferOK || trRes.Bytes < 96_000 {
 		t.Fatalf("TransferRunningCore = (%+v, %v), want ok >= 96000 bytes", trRes, err)
@@ -1470,7 +1470,7 @@ func TestRunningCorePingAndTransferShareSchedulerSpacingAndCaps(t *testing.T) {
 	pingCtx, pingCancel := context.WithCancel(context.Background())
 	pingErrCh := make(chan error, 1)
 	go func() {
-		_, _, err := PingRunningCore(pingCtx, 1, baseURL+"/ping", "GET", 0, &nodep.ExpectedResponse{Status: 204})
+		_, _, err := PingRunningCore(pingCtx, "", 1, baseURL+"/ping", "GET", 0, &nodep.ExpectedResponse{Status: 204})
 		pingErrCh <- err
 	}()
 	waitCondition(t, 2*time.Second, "PingRunningCore queued behind permits", func() bool {
@@ -1490,7 +1490,7 @@ func TestRunningCorePingAndTransferShareSchedulerSpacingAndCaps(t *testing.T) {
 		err error
 	}, 1)
 	go func() {
-		r, e := TransferRunningCore(context.Background(), baseURL+"/big", nodep.TransferLimits{
+		r, e := TransferRunningCore(context.Background(), "", baseURL+"/big", nodep.TransferLimits{
 			Total: 800 * time.Millisecond, Idle: 400 * time.Millisecond, Pass: 96_000,
 		})
 		trDone <- struct {
@@ -2569,7 +2569,7 @@ func TestRunningCoreProbesChargeRoutedNonDefaultOutboundKeys(t *testing.T) {
 	sessID := ActiveCoreSessionID()
 
 	// 1. PingRunningCore routes to ob-routed -> must charge ob-routed's hostname & SNI (NOT ob-default).
-	if _, _, err := PingRunningCore(context.Background(), 2, "http://routed.target.test/ping", "GET", 0, &nodep.ExpectedResponse{Status: 204}); err != nil {
+	if _, _, err := PingRunningCore(context.Background(), "", 2, "http://routed.target.test/ping", "GET", 0, &nodep.ExpectedResponse{Status: 204}); err != nil {
 		t.Fatalf("PingRunningCore failed: %v", err)
 	}
 	if routedHits.Load() == 0 || defaultHits.Load() != 0 {
@@ -2606,7 +2606,7 @@ func TestRunningCoreProbesChargeRoutedNonDefaultOutboundKeys(t *testing.T) {
 
 	// 2. TransferRunningCore immediately after PingRunningCore must wait >= 500ms on ob-routed's keys.
 	t0 := time.Now()
-	trRes, err := TransferRunningCore(context.Background(), "http://routed.target.test/big", nodep.TransferLimits{
+	trRes, err := TransferRunningCore(context.Background(), "", "http://routed.target.test/big", nodep.TransferLimits{
 		Total: 2 * time.Second, Idle: 500 * time.Millisecond, Pass: 96_000,
 	})
 	elapsed := time.Since(t0)
@@ -2634,7 +2634,7 @@ func TestRunningCoreProbesChargeRoutedNonDefaultOutboundKeys(t *testing.T) {
 
 	pingDone := make(chan error, 1)
 	go func() {
-		_, _, perr := PingRunningCore(context.Background(), 2, "http://routed.target.test/ping", "GET", 0, &nodep.ExpectedResponse{Status: 204})
+		_, _, perr := PingRunningCore(context.Background(), "", 2, "http://routed.target.test/ping", "GET", 0, &nodep.ExpectedResponse{Status: 204})
 		pingDone <- perr
 	}()
 	waitCondition(t, 2*time.Second, "PingRunningCore queued behind ob-routed concurrency cap", func() bool {
@@ -3262,7 +3262,7 @@ func TestPingRunningCoreRouteSwitchWhileQueuedRequeuesAndPacesNewOutbound(t *tes
 
 	pingDone := make(chan error, 1)
 	go func() {
-		_, _, perr := PingRunningCore(context.Background(), 2, "http://route-switch.test/ping", "GET", 0, &nodep.ExpectedResponse{Status: 204})
+		_, _, perr := PingRunningCore(context.Background(), "", 2, "http://route-switch.test/ping", "GET", 0, &nodep.ExpectedResponse{Status: 204})
 		pingDone <- perr
 	}()
 	waitCondition(t, 2*time.Second, "PingRunningCore queued against ob-a", func() bool {
@@ -3764,7 +3764,7 @@ func TestPingAndTransferRunningCoreUntaggedDefaultHandlerNotSubstituted(t *testi
 		t.Fatalf("PrimaryOutboundTag() = %q for untagged default outbound, want empty", got)
 	}
 
-	if _, _, err := PingRunningCore(context.Background(), 2, "http://untagged-default-target.test/ping", "GET", 0, &nodep.ExpectedResponse{Status: 204}); err != nil {
+	if _, _, err := PingRunningCore(context.Background(), "", 2, "http://untagged-default-target.test/ping", "GET", 0, &nodep.ExpectedResponse{Status: 204}); err != nil {
 		t.Fatalf("PingRunningCore via untagged default failed: %v", err)
 	}
 	if hitsDefault.Load() != 1 || hitsOther.Load() != 0 {
@@ -3795,7 +3795,7 @@ func TestPingAndTransferRunningCoreUntaggedDefaultHandlerNotSubstituted(t *testi
 		t.Fatalf("unrelated tagged outbound key was unexpectedly paced: %+v", otherKeyRes)
 	}
 
-	tr, err := TransferRunningCore(context.Background(), "http://untagged-default-target.test/transfer", nodep.TransferLimits{
+	tr, err := TransferRunningCore(context.Background(), "", "http://untagged-default-target.test/transfer", nodep.TransferLimits{
 		Pass:  32 * 1024,
 		Total: 3 * time.Second,
 		Idle:  2 * time.Second,

@@ -157,6 +157,9 @@ type PingRequest struct {
 	ExpectedBody          *string `json:"expectedBody,omitempty"`
 	PacketPath            bool    `json:"packetPath,omitempty"`
 	RunningCore           bool    `json:"runningCore,omitempty"`
+	// OutboundTag, for a running-core probe or transfer check only, is the outbound it goes
+	// through whatever the routing rules say; a core with an XDNS outbound takes no check without it.
+	OutboundTag string `json:"outboundTag,omitempty"`
 	// Trace reads Cloudflare's /cdn-cgi/trace at URL to name the server's exit.
 	Trace bool `json:"trace,omitempty"`
 	// Transfer runs a transfer check instead of a latency probe: a GET of a large body at URL over one
@@ -222,5 +225,6 @@ type XrayVersionResponse struct {
 }
 
 type GetXrayStateResponse struct {
-	Running bool `json:"running"`
+	Running             bool `json:"running"`
+	SupportsOutboundTag bool `json:"supportsOutboundTag,omitempty"`
 }

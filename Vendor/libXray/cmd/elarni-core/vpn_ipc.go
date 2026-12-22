@@ -53,6 +53,8 @@ type vpnReplyBase struct {
 	Session string                     `json:"session,omitempty"`
 	Policy  *xray.PolicyGroupsSnapshot `json:"policy,omitempty"`
 	Data    json.RawMessage            `json:"data,omitempty"`
+	// The reply of a switch that took place: the core of another server runs the tunnel (switch.go).
+	Switched bool `json:"switched,omitempty"`
 }
 
 // marshalLinux emits the exact pre-refactor linuxReply JSON field order (including helperPid
@@ -73,6 +75,7 @@ func (b vpnReplyBase) marshalLinux(pid int, service string) ([]byte, error) {
 		Session        string                     `json:"session,omitempty"`
 		Policy         *xray.PolicyGroupsSnapshot `json:"policy,omitempty"`
 		Data           json.RawMessage            `json:"data,omitempty"`
+		Switched       bool                       `json:"switched,omitempty"`
 	}{
 		Ready:          b.Ready,
 		Error:          b.Error,
@@ -88,6 +91,7 @@ func (b vpnReplyBase) marshalLinux(pid int, service string) ([]byte, error) {
 		Session:        b.Session,
 		Policy:         b.Policy,
 		Data:           b.Data,
+		Switched:       b.Switched,
 	})
 }
 
@@ -108,6 +112,7 @@ func (b vpnReplyBase) marshalWindows(systemDNS *string) ([]byte, error) {
 		Session        string                     `json:"session,omitempty"`
 		Policy         *xray.PolicyGroupsSnapshot `json:"policy,omitempty"`
 		Data           json.RawMessage            `json:"data,omitempty"`
+		Switched       bool                       `json:"switched,omitempty"`
 	}{
 		Ready:          b.Ready,
 		Adapter:        b.Adapter,
@@ -122,6 +127,7 @@ func (b vpnReplyBase) marshalWindows(systemDNS *string) ([]byte, error) {
 		Session:        b.Session,
 		Policy:         b.Policy,
 		Data:           b.Data,
+		Switched:       b.Switched,
 	})
 }
 

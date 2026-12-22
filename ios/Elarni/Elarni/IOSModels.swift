@@ -19,6 +19,14 @@ struct ServerNode: Identifiable {
   var lastSuccess: Date? { (raw["lastSuccessAt"] as? Double).map(Date.init(timeIntervalSince1970:)) }
   var successCurrent: Bool { raw["lastSuccessCurrent"] as? Bool == true }
   var groups: [[String: Any]] { raw["groups"] as? [[String: Any]] ?? [] }
+  /// Its own outbound reaches it through XDNS resolvers: the store's fact from profileEndpoints, never its name.
+  var xdns: Bool { raw["dnsTunnel"] as? Bool == true }
+  /// Transport and security as its row shows them, then "DNS tunnel" for an XDNS server, as on Android.
+  var transportParts: [String] {
+    [transport, security].filter { !$0.isEmpty && $0 != "none" } + (xdns ? [String(localized: "DNS tunnel")] : [])
+  }
+  /// The transport its details show: "DNS tunnel" follows it for an XDNS server.
+  var transportLabel: String { xdns ? [transport, String(localized: "DNS tunnel")].joined(separator: " · ") : transport }
   /// As on desktop and Android: name, country, protocol, transport, security or provider.
   func matches(_ search: String, provider: String) -> Bool {
     search.isEmpty || [name, ServerLocation.of(self)?.name ?? "", protocolName, transport, security, provider]

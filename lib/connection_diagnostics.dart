@@ -155,6 +155,7 @@ String supportIssueCode(String code) => switch (code.replaceFirst(
   'invalid_automation' || 'invalidConfiguration' => 'invalid_recovery',
   'unsupported_profile' ||
   'policy_group_import_disabled' ||
+  'unsupported_protection' ||
   'unencrypted_server' ||
   'invalid_profile' ||
   'invalid_configuration' ||

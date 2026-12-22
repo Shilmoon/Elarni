@@ -61,6 +61,8 @@ final class IOSVPNController {
       && provider["resourceRecoveryRequired"] as? Bool != true
   }
   var noTraffic: Bool { providerReady && provider["liveness"] as? String == "noTraffic" }
+  /// The extension has no verdict on the server: no check yet, none since a path change, or none it can bind to it.
+  var unverified: Bool { providerReady && provider["liveness"] as? String == nil }
   /// Small probes pass, but two transfer checks in a row stalled: the server's network cuts transfers off.
   var stalled: Bool { providerReady && provider["liveness"] as? String == "stalled" }
   /// The provider holds routes but carries no traffic until it is restarted, or a bridge restart left it down, or a

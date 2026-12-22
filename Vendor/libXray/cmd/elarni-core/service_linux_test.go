@@ -200,15 +200,20 @@ func listenLinuxService(t *testing.T, answer serviceAnswer) (string, *atomic.Int
 		t.Fatal(err)
 	}
 	accepted := new(atomic.Int32)
-	connections := make(chan net.Conn, 4)
+	var mu sync.Mutex
+	var connections []net.Conn
+	done := make(chan struct{})
 	t.Cleanup(func() {
 		listener.Close()
-		for connection := range connections {
+		<-done
+		mu.Lock()
+		for _, connection := range connections {
 			connection.Close()
 		}
+		mu.Unlock()
 	})
 	go func() {
-		defer close(connections)
+		defer close(done)
 		for {
 			connection, err := listener.Accept()
 			if err != nil {
@@ -224,7 +229,9 @@ func listenLinuxService(t *testing.T, answer serviceAnswer) (string, *atomic.Int
 				connection.Close()
 				continue
 			}
-			connections <- connection
+			mu.Lock()
+			connections = append(connections, connection)
+			mu.Unlock()
 		}
 	}()
 	return path, accepted

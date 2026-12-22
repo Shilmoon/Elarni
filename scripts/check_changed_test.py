@@ -530,7 +530,7 @@ class CIJobSelection(unittest.TestCase):
         return result.stdout.strip()
 
     def test_it_runs_from_a_checkout_of_this_file_alone(self):
-        # The workflow's first job checks out only scripts/check-changed to pick the others.
+        # The workflow's first job checks out only scripts/check-changed and scripts/ci_plan.py to pick the others.
         with tempfile.TemporaryDirectory(prefix='elarni-sparse-') as directory:
             alone = Path(directory) / 'scripts/check-changed'
             alone.parent.mkdir()

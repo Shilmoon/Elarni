@@ -27,11 +27,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
   private let instanceID = UUID().uuidString
   private var sleeping = false
   private var sleepClock = ProviderSleepClock()
-  // The monitor's latest verdict, for the generation it watched.
-  private var liveness: (generation: UInt64, state: String?)?
-  // The monitor's transfer checks, for the generation it watched: whether they stalled twice in a row,
-  // and whether the last one that answered passed.
-  private var transferStalled: (generation: UInt64, confirmed: Bool, passed: Bool)?
+  // The monitor's latest liveness verdict and its transfer checks (whether they stalled twice in a row, and whether
+  // the last one that answered passed), for the generation it watched and what each spoke for.
+  private var checkEvidence = ProviderCheckEvidence()
 #if os(iOS)
   private let alerts: ProviderAlertPublisher
 #endif
@@ -556,36 +554,30 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       }
       let backend = currentBackend
       let counters = backend == .xrayTun ? await xray.metrics() : bridge.counters
-      let (checked, ownStalled, transferPassed) = backendLock.withLock {
-        let transfer = self.transferStalled.flatMap { $0.generation == lifecycleState.generation ? $0 : nil }
-        return (self.liveness.flatMap { $0.generation == lifecycleState.generation ? $0.state : nil },
-                transfer?.confirmed ?? false, transfer?.passed ?? false)
-      }
-      // The core's own selector, when it has other servers to move to: its transfer checks stand in for
-      // the provider's, and report a stall only once no server is left to move to.
-      let failover = await xray.failover()
-      // The provider's last verdict is from before the selector had a server to move to again.
-      let transferStalled = failover.map { $0.exhausted && (ownStalled || $0.stalled) } ?? ownStalled
-      // What the apps show: no traffic first, then transfers cut off, as on desktop and Android.
-      let group = backendLock.withLock { activeConfiguration?.1.failover?.reserve.isEmpty == false }
+      // What the checks found, read with the plan it is reported for after the last wait (ProviderCheckEvidence.report).
+      let (shown, failover, (configurationDigest, core, group)) = await ProviderCheckEvidence.report(
+        before: { self.backendLock.withLock { self.checkIdentity() } },
+        failover: { await self.xray.failover() },
+        snapshot: {
+          self.backendLock.withLock {
+            let current = self.checkIdentity()
+            return (self.checkEvidence.shown(generation: lifecycleState.generation, current: current),
+                    current,
+                    (self.activePlanDigest?.base64EncodedString() ?? "", self.activeConfiguration?.1,
+                     self.activeConfiguration.map { $0.1.runsProviderGroup(of: $0.0) } ?? false))
+          }
+        })
       guard lifecycle.state == lifecycleState, backendLock.withLock({ coreStops == stops }),
             !(group && lifecycleState.label == "connected" && failover == nil) else {
         completionHandler?(nil)
         return
       }
+      // A provider group whose selector found no server that answers passes no traffic, unless transfers were cut off.
       let exhausted = failover?.exhausted == true && group
-      let liveness = checked != "noTraffic" && transferStalled ? "stalled" : (exhausted ? "noTraffic" : checked)
+      let liveness = shown.transferStalled && shown.liveness != "noTraffic" ? shown.liveness : (exhausted ? "noTraffic" : shown.liveness)
       let bridgeLost = lifecycleState.generation.map {
         lifecycle.bridgeLost(ProviderLifecycleGeneration(rawValue: $0))
       } ?? false
-      let (configurationDigest, perAppTargetUnresolved, hasPolicyManifest, hasRetryableOptionalEndpoints) = backendLock.withLock {
-        (
-          activePlanDigest?.base64EncodedString() ?? "",
-          activeConfiguration?.1.perAppTargetUnresolved ?? false,
-          activeConfiguration?.1.policyManifest != nil,
-          activeConfiguration?.1.hasRetryableOptionalEndpoints ?? false
-        )
-      }
       var response: [String: Any] = [
         "schemaVersion": 1,
         "state": lifecycleState.label,
@@ -598,10 +590,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         "counters": counters,
         "liveness": liveness.map { $0 as Any } ?? NSNull(),
         // Recovery counts it as a failed health check whatever the liveness shows.
-        "transferStalled": transferStalled,
+        "transferStalled": shown.transferStalled,
         // Ends the hold on restarting a server for its stall (AutomationPolicy.transferRead).
-        "transferPassed": transferPassed,
-        "perAppTargetUnresolved": perAppTargetUnresolved,
+        "transferPassed": shown.transferPassed,
+        "perAppTargetUnresolved": core?.perAppTargetUnresolved ?? false,
         "endpoint": "[REDACTED]",
         "sharedKeychainResolved": runtime.sharedKeychainResolved,
         "backend": backend?.rawValue ?? "none",
@@ -618,8 +610,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         status["instance"] = "\(instanceID):\(lifecycleState.generation ?? 0):\(stops)"
         response["failover"] = status
       }
-      if hasPolicyManifest {
-        response["hasRetryableOptionalEndpoints"] = hasRetryableOptionalEndpoints
+      if let core, core.policyManifest != nil {
+        response["hasRetryableOptionalEndpoints"] = core.hasRetryableOptionalEndpoints
         if case .running = lifecycleState, let policySnap = try? await xray.readPolicyGroups() {
           response["policySession"] = policySnap.session
           response["policyRevision"] = policySnap.revision
@@ -644,9 +636,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     completionHandler()
   }
   override func wake() {
-    let asleep: Duration? = backendLock.withLock {
+#if os(macOS)
+    let mac = true
+#else
+    let mac = false
+#endif
+    let (asleep, wakePathVersion): (Duration?, UInt64) = backendLock.withLock {
       sleeping = false
-      return sleepClock.wake(at: .now)
+      let asleep = sleepClock.wake(at: .now)
+      // Pooled connections may be gone on the same path (ProviderPathCheck.movedOnWake).
+      if ProviderPathCheck.movedOnWake(mac: mac, asleep: asleep) { pathTracker.markMoved() }
+      // Give Wi-Fi time to reconnect after wake before acting on the pre-sleep path signature.
+      schedulePathCheck(after: ProviderPathCheck.wakeSettle)
+      return (asleep, pathTracker.token().version)
     }
     ProviderMonitorWake.shared.signal()
 #if os(iOS)
@@ -656,18 +658,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     }
 #endif
     DiagnosticLog.record("wake", ["asleep_s": asleep.map { $0.components.seconds } ?? -1])
-#if os(macOS)
-    let mac = true
-#else
-    let mac = false
-#endif
-    let wakePathVersion: UInt64 = backendLock.withLock {
-      // Pooled connections may be gone on the same path (ProviderPathCheck.movedOnWake).
-      if ProviderPathCheck.movedOnWake(mac: mac, asleep: asleep) { pathTracker.markMoved() }
-      // Give Wi-Fi time to reconnect after wake before acting on the pre-sleep path signature.
-      schedulePathCheck(after: ProviderPathCheck.wakeSettle)
-      return pathTracker.token().version
-    }
     endpointRetry.triggerNow(newPathToken: wakePathVersion)
   }
 
@@ -899,13 +889,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       try requireActive(generation)
       ProviderBoundaryEvidence.begin(.tunnelSettings, attempt: attempt)
       do {
-        let settings = try TunnelSettingsFactory.make(
-          plan: plan,
-          excludedEndpointAddresses: routeExclusions(prepared),
-          keepDiscovery: protocolConfiguration.includeAllNetworks,
-          allowEmptyEndpoints: prepared.readiness?.requiresDefaultProxy == false
-        )
-        try await apply(settings)
+        try await apply(settings(plan, prepared))
         ProviderBoundaryEvidence.success(.tunnelSettings, attempt: attempt)
       } catch {
         ProviderBoundaryEvidence.failure(
@@ -1080,10 +1064,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     var coreStopped = false
     var settingsAttempted = false
     let preparedPath = backendLock.withLock { pathTracker.token() }
+    var candidateRoute = oldCore.checkRoute
     do {
       // Resolve/compile while the old path can still carry DNS. Rollback uses
       // the retained configuration and never depends on new DNS or Keychain work.
       let candidate = try await prepareAgain(plan, attempt: attempt)
+      candidateRoute = candidate.checkRoute
       try requireActive(generation)
       let settingsChanged = plan.dnsServers != oldPlan.dnsServers || !candidate.sameEndpointAddresses(as: oldCore)
       let preparationChanged = !oldCore.preparationMatches(candidate)
@@ -1172,6 +1158,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 self.pathTracker.noteCore(token)
                 self.sleepClock.reset()
                 self.coreStalled = false
+                self.checkEvidence.commitSwitch(from: oldCore.checkRoute, to: candidate.checkRoute)
                 self.activeConfiguration = (plan, candidate)
                 if let digest { self.activePlanDigest = digest }
                 self.activeConfigurationEpoch &+= 1
@@ -1234,14 +1221,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         }
       }
       // Validate/build candidate network settings BEFORE stopping the old core or mutating active routes.
-      let candidateSettings: NEPacketTunnelNetworkSettings? = settingsChanged
-        ? try TunnelSettingsFactory.make(
-            plan: plan,
-            excludedEndpointAddresses: routeExclusions(candidate),
-            keepDiscovery: protocolConfiguration.includeAllNetworks,
-            allowEmptyEndpoints: candidate.readiness?.requiresDefaultProxy == false
-          )
-        : nil
+      let candidateSettings = settingsChanged ? try settings(plan, candidate) : nil
       try backendLock.withLock {
         if let toldPath, pathTracker.token() != toldPath { throw NativeAdapterError.notRunning }
         switchCommitted = generation
@@ -1250,17 +1230,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       rollbackCore = await runtime.pauseMonitor(generation) {
         backendLock.withLock { activeConfiguration?.1 ?? oldCore }
       }
+      backendLock.withLock { checkEvidence.commitSwitch(from: rollbackCore.checkRoute, to: candidateRoute) }
       try requireActive(generation)
       let routesChanged = plan.dnsServers != oldPlan.dnsServers ||
         routeExclusions(candidate).sorted() != routeExclusions(rollbackCore).sorted()
       let nextSettings: NEPacketTunnelNetworkSettings?
       if routesChanged {
-        nextSettings = try candidateSettings ?? TunnelSettingsFactory.make(
-          plan: plan,
-          excludedEndpointAddresses: routeExclusions(candidate),
-          keepDiscovery: protocolConfiguration.includeAllNetworks,
-          allowEmptyEndpoints: candidate.readiness?.requiresDefaultProxy == false
-        )
+        nextSettings = try candidateSettings ?? settings(plan, candidate)
       } else {
         nextSettings = nil
       }
@@ -1293,6 +1269,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         activeConfiguration = (plan, candidate)
         if let digest { activePlanDigest = digest }
         activeConfigurationEpoch &+= 1
+        checkEvidence.commitSwitch(from: rollbackCore.checkRoute, to: candidateRoute)
       }
       guard lifecycle.finishSwitch(generation, restored: true, started: true) else { return "cancelled" }
       reasserting = false
@@ -1314,12 +1291,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
           stopConfirmed = true
           try requireActive(generation)
           if settingsAttempted {
-            try await apply(TunnelSettingsFactory.make(
-              plan: oldPlan,
-              excludedEndpointAddresses: routeExclusions(rollbackCore),
-              keepDiscovery: protocolConfiguration.includeAllNetworks,
-              allowEmptyEndpoints: rollbackCore.readiness?.requiresDefaultProxy == false
-            ))
+            try await apply(settings(oldPlan, rollbackCore))
           }
           try requireActive(generation)
 #if DEBUG
@@ -1328,6 +1300,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             throw ProviderDebugFaults.Failure.injected
           }
 #endif
+          backendLock.withLock { checkEvidence.commitSwitch(from: rollbackCore.checkRoute, to: candidateRoute) }
           let restorePath = toldPath ?? preparedPath
           try await xray.start(rollbackCore, attempt: attempt)
           noteCorePath(restorePath)
@@ -1370,6 +1343,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
   /// The addresses `core` takes out of the tunnel's routes at this tunnel's kill switch level.
   private func routeExclusions(_ core: PreparedXray) -> [String] {
     core.routeExclusions(includeAllNetworks: protocolConfiguration.includeAllNetworks)
+  }
+
+  /// The tunnel's settings for `core`, which runs `plan`, at this kill switch level.
+  fileprivate static func settings(_ plan: TunnelPlan, _ core: PreparedXray,
+                               includeAllNetworks: Bool) throws -> NEPacketTunnelNetworkSettings {
+    try TunnelSettingsFactory.make(
+      plan: plan,
+      excludedEndpointAddresses: core.routeExclusions(includeAllNetworks: includeAllNetworks),
+      keepDiscovery: includeAllNetworks,
+      allowEmptyEndpoints: core.readiness?.requiresDefaultProxy == false,
+      resolversOnly: core.resolversOnly
+    )
+  }
+  private func settings(_ plan: TunnelPlan, _ core: PreparedXray) throws -> NEPacketTunnelNetworkSettings {
+    try Self.settings(plan, core, includeAllNetworks: protocolConfiguration.includeAllNetworks)
   }
 
   /// `plan` prepared again for the core that runs it: its secrets read and its servers' addresses looked up now.
@@ -1464,16 +1452,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     do {
       guard holds() else { throw CancellationError() }
       if changed {
-        try await applySettings(TunnelSettingsFactory.make(plan: plan, excludedEndpointAddresses: excluded,
-                                                           keepDiscovery: includeAllNetworks))
+        try await applySettings(settings(plan, restored, includeAllNetworks: includeAllNetworks))
         guard holds() else { throw CancellationError() }
       }
       try await xray.restoreFailover(outbounds, token: token)
     } catch {
       if changed, isStillRunning() {
-        try await applySettings(TunnelSettingsFactory.make(plan: plan,
-                                                           excludedEndpointAddresses: running.routeExclusions(includeAllNetworks: includeAllNetworks),
-                                                           keepDiscovery: includeAllNetworks))
+        try await applySettings(settings(plan, running, includeAllNetworks: includeAllNetworks))
       }
       throw error
     }
@@ -1528,17 +1513,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
   }
 
   // Waits up to 30 s while idle; core notifications and wake() end the wait early (see ProviderMonitorWake).
-  private func runMonitor(
-    generation: ProviderLifecycleGeneration,
-    attempt: ProviderBoundaryAttempt
-  ) async {
+  private func runMonitor(generation: ProviderLifecycleGeneration, attempt: ProviderBoundaryAttempt) async {
+    let transferRunner = ProviderTransferCheck.Runner()
+    await transferRunner.withCancellation { await runMonitorLoop(generation: generation, attempt: attempt, transferRunner: transferRunner) }
+  }
+
+  private func runMonitorLoop(generation: ProviderLifecycleGeneration, attempt: ProviderBoundaryAttempt,
+                              transferRunner: ProviderTransferCheck.Runner) async {
+    guard !Task.isCancelled, lifecycle.isActive(generation) else { return }
     var tracker = ProviderLiveness()
     var transfer = ProviderTransferCheck()
     transfer.started(at: ProcessInfo.processInfo.systemUptime)
-    backendLock.withLock { transferStalled = (generation.rawValue, false, false) }
-    // A check still running when this core's monitor ends says nothing about the next core.
-    var transferTask: Task<Void, Never>?
-    defer { transferTask?.cancel() }
+    backendLock.withLock { checkEvidence.transfer(confirmed: false, passed: false, generation: generation.rawValue, on: checkIdentity()) }
 #if os(iOS)
     var lastWidgetHeartbeat: TimeInterval = 0
     // A reserve group whose core has no server that answers shows as not connected until the core has one again.
@@ -1572,36 +1558,47 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       }
 #endif
       var probed = false
+      // A core with an XDNS outbound is checked through the plan's own outbound, or not at all (CoreCheckRoute).
+      let route = xray.checkRoute
       if tracker.due(at: now), !backendLock.withLock({ sleeping }),
          tracker.needsProbe(uplink: await xray.metrics()["uplinkBytes"] ?? 0, at: now) {
-        probed = true
-        var passed = false
-        for target in ProviderLiveness.targets where !passed {
-          passed = await xray.passesTraffic(url: target, timeout: 5)
-        }
         guard !Task.isCancelled, lifecycle.isActive(generation) else { return }
-        if !passed { transfer.noTraffic() }
-        tracker.record(passed: passed, uplink: await xray.metrics()["uplinkBytes"] ?? 0,
-                       at: ProcessInfo.processInfo.systemUptime)
-        let state = tracker.state, failures = tracker.failures
+        probed = true
+        let begun = backendLock.withLock { checkIdentity() }
+        let passed = begun.route == .unattributable ? false : await ProviderLiveness.passes(core: xray)
+        guard !Task.isCancelled, lifecycle.isActive(generation) else { return }
+        let uplink = await xray.metrics()["uplinkBytes"] ?? 0, checkedAt = ProcessInfo.processInfo.systemUptime
+        guard !Task.isCancelled, lifecycle.isActive(generation) else { return }
         // A core that moves to another server by itself is not restarted for the one that fails.
-        let selects = passed ? false : await coreSelects()
-        let stalled = backendLock.withLock { () -> Bool in
-          liveness = (generation.rawValue, state)
+        let selects = passed || begun.route == .unattributable ? false : await coreSelects()
+        guard !Task.isCancelled, lifecycle.isActive(generation) else { return }
+        // Published in one step after the last wait. No check, or one that began on another core, path or route, says
+        // nothing of an XDNS core: no success, no failure, no restart.
+        let (verified, stalled) = backendLock.withLock { () -> (Bool, Bool) in
+          let current = checkIdentity()
+          guard begun.route != .unattributable, begun.holds(for: current) else {
+            tracker.unverified(uplink: uplink, at: checkedAt)
+            checkEvidence.liveness(nil, generation: generation.rawValue, on: current)
+            return (false, false)
+          }
+          tracker.record(passed: passed, uplink: uplink, at: checkedAt, on: current)
+          checkEvidence.liveness(tracker.state, generation: generation.rawValue, on: current)
+          let failures = tracker.failures
           if passed {
             coreStalled = false
             stallRestarts = 0
-            return false
+            return (true, false)
           }
           // Two failed checks in a row restart the core as a path change does; after each restart
           // that did not help, twice as many, up to 16 (checks run a minute apart, while traffic leaves).
-          guard !selects, !coreStalled, failures >= 2 << min(stallRestarts, 3) else { return false }
+          guard !selects, !coreStalled, failures >= 2 << min(stallRestarts, 3) else { return (true, false) }
           coreStalled = true
           stallRestarts += 1
           schedulePathCheck(after: .zero)
-          return true
+          return (true, true)
         }
-        if stalled { DiagnosticLog.record("core_stalled", ["failures": Int64(failures)]) }
+        if verified, !passed { transfer.noTraffic() }
+        if stalled { DiagnosticLog.record("core_stalled", ["failures": Int64(tracker.failures)]) }
       }
       // A reserve group's member whose name had no address: the core asks for its name again on a schedule, at once
       // after a network change or a wake, and the member comes back without a restart once it has one.
@@ -1614,34 +1611,36 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       // A core that changes servers by itself checks their transfers itself. What this loop found of the
       // server that was in use says nothing of the one the core is on once it has none left to move to:
       // the checks start over, and one still running is not waited for.
+      guard !Task.isCancelled, lifecycle.isActive(generation) else { return }
       let selects = await coreSelects()
+      guard !Task.isCancelled, lifecycle.isActive(generation) else { return }
       if selects {
-        transferTask?.cancel()
+        transferRunner.cancelCurrent()
         transfer.started(at: now)
-        backendLock.withLock { transferStalled = (generation.rawValue, false, false) }
+        backendLock.withLock { checkEvidence.transfer(confirmed: false, passed: false, generation: generation.rawValue, on: checkIdentity()) }
       }
       // A transfer check runs beside this loop (see ProviderTransferCheck); this pass takes the verdict of
       // one that ended since the last.
       if let verdict = transfer.takeVerdict() {
-        _ = transfer.record(verdict: verdict, uplink: await xray.metrics()["uplinkBytes"] ?? 0,
-                            at: ProcessInfo.processInfo.systemUptime)
-        let confirmed = transfer.confirmed, passed = transfer.passed
-        backendLock.withLock { transferStalled = (generation.rawValue, confirmed, passed) }
+        let uplink = await xray.metrics()["uplinkBytes"] ?? 0, checkedAt = ProcessInfo.processInfo.systemUptime
+        guard !Task.isCancelled, lifecycle.isActive(generation) else { return }
+        // Published in one step after the last wait, for what the check began on (ProviderTransferCheck.record).
+        backendLock.withLock {
+          let current = checkIdentity()
+          _ = transfer.record(verdict: verdict, uplink: uplink, at: checkedAt, on: current)
+          checkEvidence.transfer(confirmed: transfer.confirmed, passed: transfer.passed, generation: generation.rawValue, on: current)
+        }
       }
       // About 100 KB, so none starts in a round that ran a liveness check.
-      if !probed, !ProviderTransferCheck.targets.isEmpty, transfer.due(at: now), !backendLock.withLock({ sleeping }),
-         !selects, transfer.needsCheck(uplink: await xray.metrics()["uplinkBytes"] ?? 0, at: now) {
-        let pending = transfer.begin(), xray = self.xray
-        transferTask = Task {
-          var verdicts: [String] = []
-          for target in ProviderTransferCheck.targets where !verdicts.contains(ProviderTransferCheck.ok) {
-            verdicts.append(await xray.transfer(url: target, timeout: 8, idleMs: ProviderTransferCheck.idleMs))
-          }
-          pending.finish(ProviderTransferCheck.combine(verdicts))
-        }
+      if !probed, route != .unattributable, !ProviderTransferCheck.targets.isEmpty, transfer.due(at: now),
+         !backendLock.withLock({ sleeping }), !selects {
+        guard await transferRunner.startIfNeeded(transfer: &transfer, core: xray, at: now,
+                                                 isActive: { lifecycle.isActive(generation) },
+                                                 identity: { backendLock.withLock { checkIdentity() } }) else { return }
       }
       if DiagnosticLog.isCollecting {
         let counters = currentBackend == .xrayTun ? await xray.metrics() : bridge.counters
+        guard !Task.isCancelled, lifecycle.isActive(generation) else { return }
         var diagnostic: [String: Int64] = ["generation": Int64(generation.rawValue), "memory_bytes": Int64(Self.memoryFootprint()), "malloc_bytes": Int64(Self.mallocInUse()), "sleeping": backendLock.withLock { sleeping ? 1 : 0 }]
         let allowed = ["packetsIn": "packets_in", "packetsOut": "packets_out", "bytesIn": "bytes_in", "bytesOut": "bytes_out", "malformed": "malformed", "overflows": "overflows", "uplinkBytes": "uplink_bytes", "downlinkBytes": "downlink_bytes", "activeTcpSessions": "tcp_sessions", "activeUdpSessions": "udp_sessions", "droppedTcpSessions": "dropped_tcp_sessions", "droppedUdpSessions": "dropped_udp_sessions"]
         for (key, value) in counters {
@@ -1685,7 +1684,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         busy: DiagnosticLog.isCollecting || transfer.running || lifecycle.state != .running(generation),
         // A sleeping tunnel starts no check; wake() ends the wait.
         due: asleep ? [] : [tracker.nextDue(at: time),
-                            selects || ProviderTransferCheck.targets.isEmpty ? nil : transfer.nextDue(at: time)],
+                            selects || route == .unattributable || ProviderTransferCheck.targets.isEmpty ? nil
+                              : transfer.nextDue(at: time)],
         now: time,
         since: now)
     }
@@ -1828,6 +1828,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
           self.pathSettle = nil
           self.pathRestart.reset()
           self.switchCommitted = nil
+          self.coreStops &+= 1
+          self.checkEvidence = ProviderCheckEvidence()
           self.pathTracker.reset()
           self.sleepClock = ProviderSleepClock()
           self.coreStalled = false
@@ -1879,6 +1881,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       sleepClock.reset()
       if clearStalled { coreStalled = false }
     }
+  }
+
+  /// Call with backendLock held. What a check now would speak for (ProviderCheckIdentity).
+  private func checkIdentity() -> ProviderCheckIdentity {
+    ProviderCheckIdentity(core: coreStops, path: pathTracker.token(), route: xray.checkRoute)
   }
 
   private func requireActive(_ generation: ProviderLifecycleGeneration) throws {
@@ -2295,13 +2302,7 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
         }
       }
       let nextSettings: NEPacketTunnelNetworkSettings? = settingsChanged
-        ? try TunnelSettingsFactory.make(
-            plan: plan,
-            excludedEndpointAddresses: candidate.routeExclusions(includeAllNetworks: hooks.includeAllNetworks()),
-            keepDiscovery: hooks.includeAllNetworks(),
-            allowEmptyEndpoints: candidate.readiness?.requiresDefaultProxy == false
-          )
-        : nil
+        ? try PacketTunnelProvider.settings(plan, candidate, includeAllNetworks: hooks.includeAllNetworks()) : nil
       await runtime.pauseMonitor(generation)
       monitorPaused = true
       try requireActive(generation)
@@ -2340,11 +2341,8 @@ final class ProviderEndpointRetryEngine: @unchecked Sendable {
           stopConfirmed = true
           try requireActive(generation)
           if settingsAttempted {
-            try await hooks.applySettings(NetworkSettingsBox(value: TunnelSettingsFactory.make(
-              plan: oldPlan,
-              excludedEndpointAddresses: oldCore.routeExclusions(includeAllNetworks: hooks.includeAllNetworks()),
-              keepDiscovery: hooks.includeAllNetworks(),
-              allowEmptyEndpoints: oldCore.readiness?.requiresDefaultProxy == false
+            try await hooks.applySettings(NetworkSettingsBox(value: PacketTunnelProvider.settings(
+              oldPlan, oldCore, includeAllNetworks: hooks.includeAllNetworks()
             )))
           }
           try requireActive(generation)

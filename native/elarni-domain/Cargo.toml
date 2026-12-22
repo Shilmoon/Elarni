@@ -9,7 +9,7 @@ rust-version.workspace = true
 crate-type = ["lib", "staticlib", "cdylib"]
 
 [dependencies]
-aes-gcm = { version = "=0.10.3", default-features = false, features = ["aes", "alloc"] }
+aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc"] }
 base64 = "=0.23.1"
 percent-encoding = "=2.3.2"
 # Go RE2 semantics for regexp: rules: perl classes and case folding as Go spells them, and the
@@ -17,7 +17,7 @@ percent-encoding = "=2.3.2"
 regex = { version = "=1.13.2", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case", "unicode-gencat", "unicode-script"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 # Times are Unix seconds with a fraction: read them exactly (the default reading can be one step off).
-serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
+serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
 thiserror = "=2.0.21"
 url = "=2.5.9"
 

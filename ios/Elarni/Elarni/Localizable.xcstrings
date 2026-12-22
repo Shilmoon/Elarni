@@ -3569,6 +3569,16 @@
         }
       }
     },
+    "DNS tunnel" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DNS-туннель"
+          }
+        }
+      }
+    },
     "DNS: %@ from the fixed address %@; nothing is asked." : {
       "localizations" : {
         "ru" : {
@@ -4510,6 +4520,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Elarni отключился, хотя вы не нажимали «Остановить». Нажмите «Подключить», чтобы подключиться снова."
+          }
+        }
+      }
+    },
+    "Elarni has not confirmed that traffic passes through this server." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Elarni не подтвердил, что трафик проходит через этот сервер."
           }
         }
       }
@@ -11467,6 +11487,16 @@
         }
       }
     },
+    "This server cannot run while the Strict kill switch is on. The kill switch stays on; choose another server." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Этот сервер не работает при включённом Kill switch «Строгий». Kill switch остаётся включённым; выберите другой сервер."
+          }
+        }
+      }
+    },
     "This server chains through another server and cannot be used as a routing target." : {
       "localizations" : {
         "ru" : {
@@ -13376,6 +13406,76 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "↓ %1$@/с   ↑ %2$@/с"
+          }
+        }
+      }
+    },
+    "Your data" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ваши данные"
+          }
+        }
+      }
+    },
+    "Elarni has no account, analytics or ads. The developer receives no data from the app." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "В Elarni нет аккаунтов, аналитики и рекламы. Разработчик не получает из приложения никаких данных."
+          }
+        }
+      }
+    },
+    "Your traffic goes through the servers you add, or directly where your routing says so. Server operators can see what passes through them, as with any VPN or proxy." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ваш трафик идёт через добавленные вами серверы или напрямую, если так задано в маршрутизации. Владельцы серверов могут видеть то, что через них проходит, как с любым VPN или прокси."
+          }
+        }
+      }
+    },
+    "Updating a subscription or opening its details sends its provider the app version, the device’s system and a device ID made for that provider alone. Providers use it to limit devices." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "При обновлении подписки или просмотре сведений о ней провайдер получает версию приложения, систему устройства и идентификатор устройства, созданный только для этого провайдера. По нему провайдеры ограничивают число устройств."
+          }
+        }
+      }
+    },
+    "Connection checks open test pages at Google (gstatic.com) and Cloudflare, through your server unless your routing sends them directly." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Проверки соединения открывают тестовые страницы Google (gstatic.com) и Cloudflare через ваш сервер, если маршрутизация не отправляет их напрямую."
+          }
+        }
+      }
+    },
+    "Servers, subscriptions and settings stay on this device." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Серверы, подписки и настройки хранятся только на этом устройстве."
+          }
+        }
+      }
+    },
+    "Privacy policy" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Политика конфиденциальности"
           }
         }
       }

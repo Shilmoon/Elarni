@@ -6,6 +6,7 @@ mod compiler;
 mod direct_sources;
 mod dns_editor;
 mod dns_names;
+mod failover;
 mod ffi;
 mod geodata;
 mod link_action;

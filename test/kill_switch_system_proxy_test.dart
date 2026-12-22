@@ -248,6 +248,8 @@ void main() {
       bool failConnect = false,
       bool scheduleDue = false,
       List<CatalogMap> feed = const [],
+      // What profileEndpoints names; read on each call.
+      List<Object?> endpoints = const [],
     }) async {
       final p1 = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
       final p2 = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
@@ -298,7 +300,7 @@ void main() {
         domainSync: (op, p) => subscriptionDomain(op, p) ?? {},
         domainIO: (op, p) async => subscriptionDomain(op, p) ?? switch (op) {
           'compileTunnel' || 'compileProfile' => {'configUtf8': compiled},
-          'profileEndpoints' => {'endpoints': <Object?>[]},
+          'profileEndpoints' => {'endpoints': [...endpoints]},
           'digests' => {for (final id in (p['nodeIds'] as List).cast<String>()) id: '$id-d'},
           'prepareConfig' => {'config': p['config']},
           _ => {},
@@ -325,9 +327,9 @@ void main() {
             return {'success': true, 'data': {}};
           },
           keepOpen: (req) => const {'runVPN', 'stopVPN', 'runXrayFromJson'}.contains(req['method']),
-          onReap: () {
+          onReap: () async {
             methods.add('reap');
-            unawaited(closeListeners());
+            await closeListeners();
           },
         ),
       );
@@ -416,11 +418,27 @@ void main() {
     }
 
     test('ICMP ping while connected with Kill Switch off continues to work', () async {
-      final h = await harness(const TunnelSettings(xrayTunEnabled: true, blockWithoutVPN: false));
+      final endpoints = <Object?>[];
+      // IPv6 loopback: the NAT behind Windows' own connection sharing can swallow pings to 127.0.0.1.
+      final h = await harness(const TunnelSettings(xrayTunEnabled: true, blockWithoutVPN: false, preferredIP: 'ipv6'), endpoints: endpoints);
+      // A server with no physical endpoint has nothing to ping, so the tunnel is not stopped for it.
+      final before = List<String>.from(h.methods);
       await expectLater(
         h.proxy.request('pingNode', {'nodeId': 'node-a', 'protocol': 'icmp', 'timeout': 5}),
-        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'icmp_failed_restored')),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'ping_failed')),
       );
+      expect(h.methods, before);
+      endpoints.add({
+        'host': '::1', 'port': 1080, 'physical': true, 'supportsTcpProbe': true, 'addresses': ['::1'],
+        'addressPath': '/outbounds/0/settings/servers/0/address', 'domainStrategy': 'AsIs',
+      });
+      // Linux asks the helper, Windows pings; elsewhere ICMP is unsupported, and the tunnel is restored either way.
+      final ping = h.proxy.request('pingNode', {'nodeId': 'node-a', 'protocol': 'icmp', 'timeout': 5});
+      if (Platform.isWindows || Platform.isLinux) {
+        expect(await ping, containsPair('status', 'success'));
+      } else {
+        await expectLater(ping, throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'icmp_failed_restored')));
+      }
       expect(h.methods.where((m) => m == 'stopVPN'), hasLength(1));
       expect(h.methods.where((m) => m == 'runVPN'), hasLength(2));
       expect((await h.proxy.request('state'))['state'], 'connected');
@@ -447,12 +465,16 @@ class _FakeCore implements Process {
         });
       }
     }, onDone: () {
-      if (!_exit.isCompleted) { onReap?.call(); _close(); }
+      if (!_exit.isCompleted) _reap();
     });
   }
   final Future<Map<String, Object?>> Function(Map<String, Object?>) _handle;
   final bool Function(Map<String, Object?>) keepOpen;
-  final void Function()? onReap;
+  // Closes the core's listeners. A real core's ports are free before its exit
+  // shows; a port freed after it fails the next start's port check.
+  final Future<void> Function()? onReap;
+  Future<void>? _reaped;
+  void _reap() => unawaited((_reaped ??= onReap?.call() ?? Future<void>.value()).then((_) => _close()));
   final _in = StreamController<List<int>>(), _out = StreamController<List<int>>(), _err = StreamController<List<int>>();
   final _exit = Completer<int>();
   late final IOSink _stdin = IOSink(_in.sink);
@@ -466,5 +488,5 @@ class _FakeCore implements Process {
   @override Stream<List<int>> get stderr => _err.stream;
   @override Future<int> get exitCode => _exit.future;
   @override int get pid => 1;
-  @override bool kill([ProcessSignal signal = ProcessSignal.sigterm]) { onReap?.call(); _close(); return true; }
+  @override bool kill([ProcessSignal signal = ProcessSignal.sigterm]) { _reap(); return true; }
 }

@@ -293,16 +293,16 @@ func TestAccountAdmitsClientsUpToItsCap(t *testing.T) {
 		return &net.PacketConnWrapper{PacketConn: &inertPacketConn{done: make(chan struct{})}, Dest: &net.UDPAddr{IP: net.IP{192, 0, 2, 53}, Port: 53}}, nil
 	}}
 	config := ownershipConfig("192.0.2.53:53")
-	first, err := newClientOn(a, config.newMask(), dialer)
+	first, err := newClientOn(a, config.newMask(), dialer, new(counts))
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := newClientOn(a, config.newMask(), dialer)
+	second, err := newClientOn(a, config.newMask(), dialer, new(counts))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer second.Close()
-	if _, err := newClientOn(a, config.newMask(), dialer); !errors.Is(err, errTooManyClients) || dials.Load() != 2 {
+	if _, err := newClientOn(a, config.newMask(), dialer, new(counts)); !errors.Is(err, errTooManyClients) || dials.Load() != 2 {
 		t.Fatalf("a third client: %v after %d dials, want %v after 2", err, dials.Load(), errTooManyClients)
 	}
 	first.Close()
@@ -312,11 +312,11 @@ func TestAccountAdmitsClientsUpToItsCap(t *testing.T) {
 	}
 	// a client that fails to start gives its place back
 	fail = true
-	if _, err := newClientOn(a, config.newMask(), dialer); err == nil || errors.Is(err, errTooManyClients) {
+	if _, err := newClientOn(a, config.newMask(), dialer, new(counts)); err == nil || errors.Is(err, errTooManyClients) {
 		t.Fatalf("a client without a socket: %v", err)
 	}
 	fail = false
-	third, err := newClientOn(a, config.newMask(), dialer)
+	third, err := newClientOn(a, config.newMask(), dialer, new(counts))
 	if err != nil {
 		t.Fatalf("a client after a Close and a failed start: %v", err)
 	}

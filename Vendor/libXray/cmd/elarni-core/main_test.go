@@ -511,6 +511,63 @@ func TestVPNSessionReloadsTheRunningTunnel(t *testing.T) {
 	}
 }
 
+// A switch to another server keeps the session's tunnel when it took place or was refused; one that
+// ended the tunnel leaves none, and the next switch is refused without reaching the runtime.
+func TestVPNSessionSwitchKeepsTheTunnelUnlessItEnded(t *testing.T) {
+	input, parent := io.Pipe()
+	output, child := io.Pipe()
+	defer input.Close()
+	defer parent.Close()
+	defer output.Close()
+	defer child.Close()
+	answers := []string{`{"success":true,"data":{}}`, `{"success":false,"error":"vpn_reload_restart"}`, `{"success":false,"error":"vpn_start_failed"}`}
+	var switches atomic.Int32
+	done := make(chan int, 1)
+	go func() {
+		code := serve(input, child, func(raw string) response {
+			var request struct {
+				Method string `json:"method"`
+			}
+			_ = json.Unmarshal([]byte(raw), &request)
+			if request.Method == "switchVPN" {
+				return response{text: answers[switches.Add(1)-1]}
+			}
+			return response{text: `{"success":true}`, run: request.Method == "runVPN", session: request.Method == "runVPN"}
+		}, func() error { return nil }, func() bool { return true }, func() bool { return true })
+		_ = child.Close()
+		done <- code
+	}()
+	reader := bufio.NewReader(output)
+	for _, step := range [][2]string{
+		{"runVPN", `{"success":true}`},
+		{"switchVPN", answers[0]},
+		{"switchVPN", answers[1]},
+		{"switchVPN", answers[2]},
+		// The tunnel ended: nothing to switch, and a start is taken.
+		{"switchVPN", `{"success":false,"error":"vpn_reload_restart"}`},
+		{"runVPN", `{"success":true}`},
+		{"stopVPN", `{"success":true}`},
+	} {
+		_, _ = io.WriteString(parent, `{"apiVersion":1,"method":"`+step[0]+`","payload":{"reuseSession":true}}`+"\n")
+		line, err := reader.ReadString('\n')
+		if err != nil || line != step[1]+"\n" {
+			t.Fatalf("%s answered %q %v", step[0], line, err)
+		}
+	}
+	if switches.Load() != 3 {
+		t.Fatalf("%d switches reached the runtime", switches.Load())
+	}
+	_ = parent.Close()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("exit %d", code)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the session survived its owner")
+	}
+}
+
 func TestVPNSessionRejectsUnrelatedCommandsAndCancelsRestart(t *testing.T) {
 	for _, method := range []string{"importClientProfiles", "runVPN"} {
 		t.Run(method, func(t *testing.T) {

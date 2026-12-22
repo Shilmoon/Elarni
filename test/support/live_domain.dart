@@ -7,7 +7,7 @@ import 'package:elarni/domain_ffi.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// The shared library the tests open: ELARNI_TEST_DOMAIN, or the local debug build.
-final String liveDomainPath = switch (Platform.environment['ELARNI_TEST_DOMAIN']) {
+final String _path = switch (Platform.environment['ELARNI_TEST_DOMAIN']) {
   final path? when path.isNotEmpty => path,
   _ => 'target/debug/${Platform.isWindows
       ? 'elarni_domain.dll'
@@ -21,7 +21,7 @@ late final ElarniDomainFfi _library;
 /// Opens the library before any test runs, so a missing one ends the run with
 /// the command that builds it instead of an app error from [liveDomain].
 void openLiveDomain() {
-  final file = File(liveDomainPath).absolute;
+  final file = File(_path).absolute;
   if (!file.existsSync()) {
     throw StateError(
       'No shared library at ${file.path}. Run: cargo build --locked -p elarni-domain --target-dir target',
@@ -29,6 +29,10 @@ void openLiveDomain() {
   }
   _library = ElarniDomainFfi.openLibrary(file.path);
 }
+
+/// The library [liveDomain] answers with, for app code that opens its own,
+/// such as a refresh's compile workers.
+String get liveDomainPath => File(_path).absolute.path;
 
 /// Answers [operation] with the real native/elarni-domain library, so tests
 /// exercise the rules the apps ship instead of a copy of them. A failure carries

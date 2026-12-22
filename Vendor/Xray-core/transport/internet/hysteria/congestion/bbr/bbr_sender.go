@@ -448,7 +448,12 @@ func (b *bbrSender) OnPacketSent(
 	bytes congestion.ByteCount,
 	isRetransmittable bool,
 ) {
-	b.pacer.SentPacket(sentTime, bytes)
+	// Elarni: acknowledgements alone are not paced (RFC 9002, section 7.7). A client that only downloads sends
+	// thousands of them a second, more than the rate its few other packets let BBR measure: charged to the pacer,
+	// they left no budget for the flow control updates, and the server stood still for a round trip.
+	if isRetransmittable {
+		b.pacer.SentPacket(sentTime, bytes)
+	}
 
 	b.lastSentPacket = packetNumber
 	b.bytesInFlight = bytesInFlight

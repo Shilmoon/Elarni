@@ -4188,7 +4188,7 @@ void main() {
       expect(portable['ManagedSources'], prof['ManagedSources']);
     });
 
-    test('managed URL edit drops stale cached list and stale managedRevisions and invalidates compiledDependencyKey', () {
+    test('managed URL edit keeps the last list until the new one arrives, a match mode edit drops it', () {
       final raw = baseCatalogV1(
         managedSources: [
           {
@@ -4230,17 +4230,27 @@ void main() {
       });
       final keyBefore = catalog.compiledDependencyKey('n1');
 
-      // Change ONLY the managed source URL (id, destination, matchMode unchanged).
-      final editedProfile = copyCatalog(catalogMap(catalog.route('r1')['profile']));
-      editedProfile['ManagedSources'] = [
-        {
-          'id': 'm1',
-          'url': 'https://lists.example/v2.txt',
-          'destination': 'block',
-          'matchMode': 'subdomains',
-        },
-      ];
-      catalog.importRouting(jsonEncode(editedProfile), update: 'r1');
+      void edit({required String matchMode}) {
+        final profile = copyCatalog(catalogMap(catalog.route('r1')['profile']));
+        profile['ManagedSources'] = [
+          {
+            'id': 'm1',
+            'url': 'https://lists.example/v2.txt',
+            'destination': 'block',
+            'matchMode': matchMode,
+          },
+        ];
+        catalog.importRouting(jsonEncode(profile), update: 'r1');
+      }
+
+      edit(matchMode: 'subdomains');
+      expect(catalogMap(catalog.route('r1')['lists']), {
+        'm1': ['domain:old.example'],
+      });
+      // The rules in use are the same.
+      expect(catalog.compiledDependencyKey('n1'), keyBefore);
+
+      edit(matchMode: 'exact');
       final after = catalog.route('r1');
       expect(catalogMap(after['lists']), isEmpty);
       expect(after.containsKey('managedRevisions'), isFalse);

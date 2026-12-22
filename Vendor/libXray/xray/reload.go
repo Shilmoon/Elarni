@@ -327,13 +327,13 @@ func loadReloadConfigAndSets(configJSON string, held *ruleSets) (*core.Config, *
 		var loadErr error
 		config, loadErr = core.LoadConfig("json", bytes.NewReader([]byte(configJSON)))
 		if loadErr != nil {
-			return fmt.Errorf("xray_config_invalid: %w", loadErr)
+			return coreFailure("xray_config_invalid", loadErr)
 		}
 		sets, loadErr = ruleSetRules(configJSON, held)
 		if errors.Is(loadErr, ErrRestartNeeded) {
 			return loadErr
 		} else if loadErr != nil {
-			return fmt.Errorf("xray_config_invalid: %w", loadErr)
+			return coreFailure("xray_config_invalid", loadErr)
 		}
 		return nil
 	}); err != nil {
@@ -379,7 +379,7 @@ func buildReopenedFromRaw(reopenedMap map[string]json.RawMessage) ([]restoring, 
 		}
 		cfg, err := detour.Build()
 		if err != nil {
-			return nil, fmt.Errorf("xray_config_invalid: %w", err)
+			return nil, coreFailure("xray_config_invalid", err)
 		}
 		all = append(all, restoring{tag: tag, config: cfg, leads: leads})
 	}
@@ -428,7 +428,7 @@ func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 		return err
 	}
 	if err := share.ValidateClientFileAccess([]byte(configJSON)); err != nil {
-		return fmt.Errorf("xray_config_invalid: %w", err)
+		return coreFailure("xray_config_invalid", err)
 	}
 	config, rules, sets, err := loadReloadConfigAndSets(configJSON, held)
 	if err != nil {
@@ -444,6 +444,11 @@ func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 	}
 	// Another core, or another reload, came in between: the comparison was with what no longer runs.
 	if runningConfig != running || coreRuleSets != held {
+		return ErrRestartNeeded
+	}
+	// A running selector keeps its XDNS members: a check of one under way would pass for an
+	// outbound that is gone, and its tag could come back as another outbound, Direct too.
+	if coreFailover.holdsXDNS(change.removed) {
 		return ErrRestartNeeded
 	}
 	// An outbound the next configuration opens where the running one is closed is a reserve
@@ -511,12 +516,16 @@ func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 					_ = common.Close(built)
 				}
 				swap.discard()
-				return fmt.Errorf("xray_reload_failed: %w", err)
+				return coreFailure("xray_reload_failed", err)
 			}
 			swap.staged = append(swap.staged, added)
 		}
 	}
+	// What the selector makes of a check, a move too, comes wholly before the new rules or after
+	// their generation (routingCommitMu), which a restore's hold of the selector's path comes after.
+	routingCommitMu.Lock()
 	if restoreTo != nil && !restoreTo.restoring(restoreToken) {
+		routingCommitMu.Unlock()
 		swap.discard()
 		return ErrRestoreStale
 	}
@@ -534,18 +543,16 @@ func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 		if restoreTo != nil {
 			restoreTo.path.Unlock()
 		}
-		return fmt.Errorf("xray_reload_failed: %w", err)
+		routingCommitMu.Unlock()
+		return coreFailure("xray_reload_failed", err)
 	}
 	swap.closeReplaced()
-	coreConfigSeq++
-	runningConfig = configJSON
-	if coreProbeScheduler != nil {
-		coreProbeScheduler.UpdateConfigDescriptorsVersioned(configJSON, coreConfigSeq)
-	}
+	noteRunningConfig(configJSON)
 	if restoreTo != nil {
 		restoreTo.restoredAll(swap.done)
 		restoreTo.path.Unlock()
 	}
+	routingCommitMu.Unlock()
 	replacedGate = &PerAppGate{rules: tunnelRules, rest: tunnelRest}
 	tunnelRules, tunnelRest = perAppGate(configJSON)
 	// The rules and outbounds are in place: an app whose per-app route changed reconnects by the
@@ -618,11 +625,11 @@ func ReloadRoutingWithPolicyRestoring(configJSON string, manifestRaw json.RawMes
 		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: manifest revision regressed", ErrPolicyRevisionConflict)
 	}
 	if err := share.ValidateClientFileAccessWithPolicy([]byte(configJSON)); err != nil {
-		return PolicyGroupsSnapshot{}, fmt.Errorf("xray_config_invalid: %w", err)
+		return PolicyGroupsSnapshot{}, coreFailure("xray_config_invalid", err)
 	}
 	graph, err := parseCompiledPolicyGraph(configJSON)
 	if err != nil {
-		return PolicyGroupsSnapshot{}, fmt.Errorf("xray_config_invalid: %w", err)
+		return PolicyGroupsSnapshot{}, coreFailure("xray_config_invalid", err)
 	}
 	if err := validatePolicyGraph(configJSON, graph, nextManifest); err != nil {
 		return PolicyGroupsSnapshot{}, err
@@ -686,12 +693,8 @@ func ReloadRoutingWithPolicyRestoring(configJSON string, manifestRaw json.RawMes
 				defer restoreTo.path.Unlock()
 				swap.commit()
 				swap.closeReplaced()
-				runningConfig = configJSON
 				corePolicy = corePolicy.withConfigDigest(nextManifest.ConfigDigest)
-				coreConfigSeq++
-				if coreProbeScheduler != nil {
-					coreProbeScheduler.UpdateConfigDescriptorsVersioned(runningConfig, coreConfigSeq)
-				}
+				noteRunningConfig(configJSON)
 				restoreTo.restoredAll(swap.done)
 				return buildPolicyGroupsSnapshotFromRouter(corePolicy, routes.Snapshot(), manager)
 			}
@@ -761,6 +764,10 @@ func ReloadRoutingWithPolicyRestoring(configJSON string, manifestRaw json.RawMes
 	if corePolicy != pol || runningConfig != running || coreRuleSets != held {
 		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: active policy state changed concurrently", ErrPolicyRevisionConflict)
 	}
+	// As without a policy (ReloadRoutingRestoring).
+	if coreFailover.holdsXDNS(change.removed) {
+		return PolicyGroupsSnapshot{}, ErrRestartNeeded
+	}
 	if coreFailover != nil {
 		if err := checkPolicyFailoverCompatibility(&coreFailover.spec, nextSession, change.removed); err != nil {
 			return PolicyGroupsSnapshot{}, err
@@ -820,7 +827,7 @@ func ReloadRoutingWithPolicyRestoring(configJSON string, manifestRaw json.RawMes
 					_ = common.Close(rawHandler)
 				}
 				swap.discard()
-				return PolicyGroupsSnapshot{}, fmt.Errorf("xray_reload_failed: %w", err)
+				return PolicyGroupsSnapshot{}, coreFailure("xray_reload_failed", err)
 			}
 			swap.staged = append(swap.staged, added)
 			stagedByTag[tag] = added
@@ -884,6 +891,8 @@ func ReloadRoutingWithPolicyRestoring(configJSON string, manifestRaw json.RawMes
 		}
 		swap.removed = append(swap.removed, tag)
 	}
+	routingCommitMu.Lock()
+	defer routingCommitMu.Unlock()
 	if restoreTo != nil && !restoreTo.restoring(restoreToken) {
 		swap.discard()
 		return PolicyGroupsSnapshot{}, ErrRestoreStale
@@ -900,7 +909,7 @@ func ReloadRoutingWithPolicyRestoring(configJSON string, manifestRaw json.RawMes
 		if restoreTo != nil {
 			restoreTo.path.Unlock()
 		}
-		return PolicyGroupsSnapshot{}, fmt.Errorf("xray_reload_failed: %w", err)
+		return PolicyGroupsSnapshot{}, coreFailure("xray_reload_failed", err)
 	}
 	swap.closeReplaced()
 	postSnap := routes.Snapshot()
@@ -909,11 +918,7 @@ func ReloadRoutingWithPolicyRestoring(configJSON string, manifestRaw json.RawMes
 	nextSession.replay = corePolicy.replay
 	nextSession.manualChoices = corePolicy.manualChoices
 	corePolicy = nextSession
-	coreConfigSeq++
-	runningConfig = configJSON
-	if coreProbeScheduler != nil {
-		coreProbeScheduler.UpdateConfigDescriptorsVersioned(configJSON, coreConfigSeq)
-	}
+	noteRunningConfig(configJSON)
 	if restoreTo != nil {
 		restoreTo.restoredAll(swap.done)
 		restoreTo.path.Unlock()

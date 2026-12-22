@@ -78,15 +78,18 @@ enum TunnelSettingsFactory {
     return (ipv4.sorted(), ipv6.sorted())
   }
 
+  /// `resolversOnly`: the core dials only XDNS resolvers, which never become exclusions (any app could then reach
+  /// them directly), so a server's own outbound needs none.
   static func make(
     plan: TunnelPlan,
     excludedEndpointAddresses: [String],
     keepDiscovery: Bool = false,
-    allowEmptyEndpoints: Bool = false
+    allowEmptyEndpoints: Bool = false,
+    resolversOnly: Bool = false
   ) throws -> NEPacketTunnelNetworkSettings {
     let endpointHosts = try normalizedEndpointHostExclusions(excludedEndpointAddresses)
     let hasEndpointHost = !endpointHosts.ipv4.isEmpty || !endpointHosts.ipv6.isEmpty
-    guard hasEndpointHost || allowEmptyEndpoints || plan.outboundFormat == .xrayProfile else {
+    guard hasEndpointHost || allowEmptyEndpoints || plan.outboundFormat == .xrayProfile || resolversOnly else {
       throw SettingsError.missingEndpointExclusion
     }
     let runtime = plan.runtimeSettings
@@ -148,6 +151,14 @@ enum TunnelSettingsFactory {
     dns.matchDomains = [""]
     settings.dnsSettings = dns
     return settings
+  }
+
+  /// A host address's bytes, an IPv4-mapped IPv6 address's as its IPv4 one: each spelling of a host gives the same.
+  static func hostBytes(_ address: String) -> [UInt8]? {
+    let ipv6 = address.contains(":")
+    var bytes = [UInt8](repeating: 0, count: ipv6 ? 16 : 4)
+    guard inet_pton(ipv6 ? AF_INET6 : AF_INET, address, &bytes) == 1 else { return nil }
+    return bytes.count == 16 && bytes.prefix(12).elementsEqual([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]) ? Array(bytes.suffix(4)) : bytes
   }
 
   static func endpointAddresses(_ candidates: [String], strategy: String, preferredIP: String) -> [String] {

@@ -45,6 +45,8 @@ type WindowsTun struct {
 	_       [56]byte // separate reader and writer cache lines
 	writeMu sync.RWMutex
 	closing atomic.Bool
+	// interrupted ends the reads for a hold, which keeps the session (Elarni: hold.go)
+	interrupted atomic.Bool
 
 	options  *Config
 	adapter  *wintun.Adapter
@@ -971,6 +973,10 @@ func (t *WindowsTun) ReadPacket(b []byte) ([]byte, error) {
 			// Elarni: the stack reads on after an error that does not say the tun is closed
 			return nil, fmt.Errorf("%w: %w", os.ErrClosed, windows.ERROR_HANDLE_EOF)
 		}
+		if t.interrupted.Load() {
+			t.readMu.Unlock()
+			return nil, os.ErrDeadlineExceeded
+		}
 		packet, err := t.session.ReceivePacket()
 		if err == nil {
 			n := copy(b, packet)
@@ -997,9 +1003,30 @@ func (t *WindowsTun) ReadPacket(b []byte) ([]byte, error) {
 		if t.closing.Load() {
 			return nil, fmt.Errorf("%w: %w", os.ErrClosed, windows.ERROR_HANDLE_EOF)
 		}
+		if t.interrupted.Load() {
+			return nil, os.ErrDeadlineExceeded
+		}
 		procyield(1)
 		_, _ = windows.WaitForSingleObject(t.readWait, windows.INFINITE)
 	}
+}
+
+// interruptReads ends ReadPacket for a hold (hold.go) without ending the session: one that waits for a packet is
+// woken by the session's read event, which stays signaled for the next reader if none waits, and what Wintun
+// queues meanwhile waits in its ring. The DNS cache is flushed as Close does (Elarni).
+func (t *WindowsTun) interruptReads() error {
+	t.interrupted.Store(true)
+	_ = windows.SetEvent(t.readWait)
+	if !t.beforeStartFailed && (len(t.options.DNS) > 0 || len(t.options.AutoSystemRoutingTable) > 0) {
+		_ = windowsDNSFlusher.flushSync()
+	}
+	return nil
+}
+
+// resumeReads lets ReadPacket reach the session again (Elarni).
+func (t *WindowsTun) resumeReads() error {
+	t.interrupted.Store(false)
+	return nil
 }
 
 const (

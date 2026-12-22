@@ -135,6 +135,7 @@ func TestVPNReplyBaseFlatWireFormatMatchesPlatformLayouts(t *testing.T) {
 		Lost           bool                    `json:"lost,omitempty"`
 		PathGeneration *uint64                 `json:"pathGeneration,omitempty"`
 		Service        string                  `json:"service,omitempty"`
+		Switched       bool                    `json:"switched,omitempty"`
 	}
 	type flatWindowsReply struct {
 		Ready          bool                    `json:"ready"`
@@ -147,6 +148,7 @@ func TestVPNReplyBaseFlatWireFormatMatchesPlatformLayouts(t *testing.T) {
 		Failover       *xray.FailoverStatus    `json:"failover,omitempty"`
 		PathGeneration *uint64                 `json:"pathGeneration,omitempty"`
 		SystemDNS      *string                 `json:"systemDNS,omitempty"`
+		Switched       bool                    `json:"switched,omitempty"`
 	}
 
 	genZero := uint64(0)
@@ -169,6 +171,11 @@ func TestVPNReplyBaseFlatWireFormatMatchesPlatformLayouts(t *testing.T) {
 			"start ready",
 			syntheticLinuxReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: "rv000000000001"}, PID: 4242},
 			flatLinuxReply{Ready: true, Adapter: "rv000000000001", PID: 4242},
+		},
+		{
+			"switched",
+			syntheticLinuxReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: "rv000000000001", Switched: true}},
+			flatLinuxReply{Ready: true, Adapter: "rv000000000001", Switched: true},
 		},
 		{
 			"reload failure with running adapter",
@@ -233,6 +240,11 @@ func TestVPNReplyBaseFlatWireFormatMatchesPlatformLayouts(t *testing.T) {
 			"systemDNS unavailable reason",
 			syntheticWindowsReply{SystemDNS: &dnsBlocked},
 			flatWindowsReply{SystemDNS: &dnsBlocked},
+		},
+		{
+			"switched",
+			syntheticWindowsReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: "elarni-tun-1", Switched: true}},
+			flatWindowsReply{Ready: true, Adapter: "elarni-tun-1", Switched: true},
 		},
 		{
 			"reload failure with running adapter",

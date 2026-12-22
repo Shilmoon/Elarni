@@ -8,6 +8,13 @@ import Security
 import ServiceManagement
 import UserNotifications
 
+extension RoutingStore {
+  /// A provider's profile behind an onadd link: its subscription uses it. Plain JSON only adds the profile.
+  func importProviderOn(_ json: String, subscriptionID: String) throws {
+    try importProvider("happ://routing/onadd/" + Data(json.utf8).base64EncodedString(), subscriptionID: subscriptionID)
+  }
+}
+
 // Exercises the registered production handler, with no OS VPN preferences,
 // subscriptions, network observers or automation timers available to the fixture.
 @main
@@ -705,6 +712,7 @@ struct NativeControlChecks {
     await record("unresponsivePrepareStopDisconnectAndRepairCheck") { try await unresponsivePrepareStopDisconnectAndRepairCheck(defaults: defaults) }
     await record("duplicateManagersRepairAndInvalidCacheCheck") { try await duplicateManagersRepairAndInvalidCacheCheck(defaults: defaults) }
     await record("icmpKillSwitchGuardAndSettingsRestartCheck") { try await icmpKillSwitchGuardAndSettingsRestartCheck(defaults: defaults) }
+    await record("xdnsStrictRefusalCheck") { try await xdnsStrictRefusalCheck(defaults: defaults) }
     await record("oversizedPlanCapCheck") { try await oversizedPlanCapCheck(defaults: defaults) }
     await record("routingExplainCheck") { try await routingExplainCheck(defaults: defaults) }
     await record("directSourcesCheck") { try await directSourcesCheck(defaults: defaults) }
@@ -2027,6 +2035,236 @@ struct NativeControlChecks {
     print("PASS ICMP enforces kill switch, occupied new ports fail before stop, and settings restart tracks providerRestartDepth")
   }
 
+  // The extension does not start a server reached through XDNS resolvers under the Strict kill switch
+  // (unsupportedProtection): a user's switch or Connect to one is refused with that reason before anything is sent,
+  // and Strict stays on. Under Standard the same switch goes ahead.
+  static func xdnsStrictRefusalCheck(defaults: UserDefaults) async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-xdns-strict-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let savedSettings = defaults.object(forKey: "ElarniTunnelSettingsV1")
+    let savedIntent = defaults.object(forKey: "ElarniConnectionIntentV1")
+    defer {
+      try? FileManager.default.removeItem(at: dir)
+      defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1")
+      defaults.set(savedIntent, forKey: "ElarniConnectionIntentV1")
+    }
+    var values: [String: Data] = [:]
+    func key(_ query: CFDictionary) -> String { (query as NSDictionary)[kSecAttrAccount] as! String }
+    func open() throws -> SubscriptionStore {
+      let secrets = SubscriptionSecretAccess(add: { query, _ in
+        values[key(query)] = (query as NSDictionary)[kSecValueData] as? Data; return errSecSuccess
+      }, copy: { query, output in
+        guard let data = values[key(query)] else { return errSecItemNotFound }
+        output?.pointee = data as CFData; return errSecSuccess
+      }, update: { query, attributes in
+        values[key(query)] = (attributes as NSDictionary)[kSecValueData] as? Data; return errSecSuccess
+      }, delete: { query in values.removeValue(forKey: key(query)); return errSecSuccess },
+        accessGroup: { "TEST.com.elarni.xdns-strict-checks" })
+      let store = try SubscriptionStore(directory: dir,
+        routing: RoutingStore(directory: dir.appendingPathComponent("routing")), secretAccess: secrets)
+      store.publishRefresh = { [weak store] candidate in
+        guard let store else { throw SubscriptionError.invalidState }
+        _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
+      }
+      return store
+    }
+    let imported = try open()
+    func importNode(_ link: String) async throws -> String {
+      let id = try await imported.registerProfiles(link)
+      _ = try await imported.refresh(id: id)
+      let groups = imported.snapshot()["subscriptions"] as! [[String: Any]]
+      return (groups.first(where: { $0["id"] as? String == id })!["nodes"] as! [[String: Any]])[0]["id"] as! String
+    }
+    let plain = try await importNode("socks://127.0.0.1:1080#Plain")
+    let tunnel = try await importNode("#hide-url: yes\nsocks://127.0.0.1:1081#Tunnel")
+    try imported.commitSelection(nodeID: plain)
+    // The app still refuses XDNS profiles at import, so the stored fact is written as an import would store it.
+    let catalogURL = dir.appendingPathComponent("subscriptions-v1.json")
+    var catalog = try JSONSerialization.jsonObject(with: Data(contentsOf: catalogURL)) as! [String: Any]
+    catalog["subscriptions"] = (catalog["subscriptions"] as! [[String: Any]]).map { record in
+      var record = record
+      record["nodes"] = (record["nodes"] as! [[String: Any]]).map { node in
+        var node = node
+        if node["id"] as? String == tunnel { node["xdns"] = true }
+        return node
+      }
+      return record
+    }
+    try JSONSerialization.data(withJSONObject: catalog).write(to: catalogURL, options: .atomic)
+    let store = try open()
+    guard store.xdns(nodeID: tunnel), !store.xdns(nodeID: plain) else { throw Failure(message: "XDNS fixture not stored") }
+    let plan = try JSONSerialization.data(withJSONObject: ["secretRef": store.outboundRef(nodeID: plain)])
+    func controller(strict: Bool, intent: TunnelCommandCoordinator.Intent = .connected,
+                    observesSystem: Bool = false) throws -> (TunnelMethodChannel, ControlMessenger, SwitchManager) {
+      var settings = AppTunnelSettings.defaults
+      settings.includeAllNetworks = strict
+      defaults.set(try JSONEncoder().encode(settings), forKey: "ElarniTunnelSettingsV1")
+      try TunnelCommandCoordinator(defaults: defaults).persist(intent)
+      let manager = SwitchManager(plan: plan)
+      let messenger = ControlMessenger()
+      return (TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: observesSystem,
+                                  makeSubscriptions: { store }, loadPreferences: { [manager] }), messenger, manager)
+    }
+    let (strict, strictMessenger, strictManager) = try controller(strict: true)
+    defer { withExtendedLifetime(strict) {} }
+    do {
+      _ = try await strictMessenger.call("selectNode", arguments: ["id": tunnel])
+      throw Failure(message: "a switch to an XDNS server under Strict was made")
+    } catch let failure as Failure where failure.message == "selectNode: unsupported_protection" {}
+    guard strictManager.fixtureSession.switches == 0, store.selectedNodeID() == plain,
+          strict.settingsStore.current.includeAllNetworks else {
+      throw Failure(message: "a refused XDNS switch changed the tunnel, the selection or Strict")
+    }
+    // A refused Connect, from the window, a link or Shortcuts, says why and changes nothing: the intent keeps its
+    // revision, recovery its retry, episode and pause, the tunnel its state and On Demand rules. From disconnected with
+    // fixed recovery on, recovery then schedules nothing through a retry interval; a running connection stays.
+    try store.commitSelection(nodeID: tunnel)
+    let reason = "This server cannot run while the Strict kill switch is on. The kill switch stays on; choose another server."
+    let keptRecovery = [TunnelMethodChannel.automationKey, "ElarniRecoveryEpisodeV1", "ElarniUntrustedWiFiArmedV1"].map { ($0, defaults.object(forKey: $0)) }
+    defer {
+      if store.runtimeReconciliationRequired { try? store.finishRuntimeReconciliation() }
+      for (key, value) in keptRecovery { defaults.set(value, forKey: key) }
+      TunnelMethodChannel.shared = nil
+    }
+    var refusals: [String] = []
+    for (prior, pending) in [(TunnelCommandCoordinator.Intent.disconnected, false), (.connected, false), (.connected, true)] {
+      let tag = pending ? "pending " : ""
+      for entry in ["window", "link", "Shortcuts"] {
+        for (key, _) in keptRecovery { defaults.removeObject(forKey: key) }
+        try store.commitSelection(nodeID: tunnel)
+        if pending && !store.runtimeReconciliationRequired {
+          try store.beginSelectionPublication(); try store.rollbackPublication(recoveringAfterInterruption: true)
+        }
+        // Recovery's scheduler runs only where the app observes the system; a connected app would then check for real.
+        let (refused, messenger, manager) = try controller(strict: true, intent: prior, observesSystem: prior == .disconnected)
+        defer { withExtendedLifetime(refused) {} }
+        let session = manager.fixtureSession; session.fixtureStatus = prior == .connected ? .connected : .disconnected; session.startable = true
+        manager.isOnDemandEnabled = prior == .connected; manager.onDemandRules = prior == .connected ? [NEOnDemandRuleConnect()] : nil
+        var clock = 1_000.0; refused.automationNow = { clock }; refused.automationJitter = { 0 }
+        refused.automationSleep = { if $0 > 30 { try await Task.sleep(for: .seconds($0)) } else { clock += $0 } }
+        refused.automationConfiguration = AutomationConfiguration(enabled: true, policy: .fixed,
+          subscriptionID: try store.subscriptionID(nodeID: tunnel), nodeIDs: [tunnel],
+          targets: [.init(id: "check", url: "https://check.invalid/204", expectedStatus: 204, expectedBody: "")])
+        if refused.observesSystem {
+          for _ in 0..<400 where refused.physicalPaths.count < refused.pathMonitors.count { try await Task.sleep(for: .milliseconds(5)) }
+          refused.pathMonitors.forEach { $0.cancel() }
+        }
+        refused.automation.pathChanged("fixture", available: true, now: clock); _ = refused.automation.scheduleRetry(now: clock, jitter: 0)
+        refused.automationPaused = prior == .connected; refused.confirmLinkAction = { _, _ in true }; TunnelMethodChannel.shared = refused
+        let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
+        func state() -> String {
+          let episode = (try? encoder.encode(refused.automation.episode)).map { String(decoding: $0, as: UTF8.self) }
+          return "intent \(defaults.data(forKey: "ElarniConnectionIntentV1")?.base64EncodedString() ?? "none"), retry " +
+            "\(refused.automation.retryAt.map { "\($0)" } ?? "none"), episode \(episode ?? ""), paused \(refused.automationPaused), " +
+            "status \(refused.automationStatus), timer \(refused.automationTimer != nil || refused.automationWork != nil), " +
+            "\(session.fixtureStatus.rawValue) after \(session.starts) starts \(session.stops) stops \(session.switches) switches, " +
+            "On Demand \(manager.isOnDemandEnabled) \(TunnelCommandCoordinator.sameRules(manager.onDemandRules ?? [], prior == .connected ? [NEOnDemandRuleConnect()] : [])), " +
+            "strict \(refused.settingsStore.current.includeAllNetworks), pending \(store.runtimeReconciliationRequired)"
+        }
+        let before = state()
+        let said: String
+        switch entry {
+        case "window":
+          do { _ = try await messenger.call("connect"); said = "nothing" }
+          catch let failure as Failure { said = failure.message == "connect: unsupported_protection" ? reason : failure.message }
+        case "link": await refused.processDeepLinks(["elarni://connect"]); said = messenger.notices.last ?? "nothing"
+        default:
+          do { try await ConnectionIntents.perform("connect"); said = "nothing" }
+          catch ConnectionIntentError.unsupportedProtection { said = ConnectionIntentError.unsupportedProtection.localizedStringResource.key }
+          catch { said = "\(error)" }
+        }
+        if refused.observesSystem { clock += 5; refused.scheduleAutomation(immediate: true) }
+        if said != reason { refusals.append("\(tag)\(entry) Connect from \(prior.rawValue) said \(said)") }
+        if state() != before { refusals.append("\(tag)\(entry) Connect from \(prior.rawValue) changed \(before) to \(state())") }
+        if prior == .connected && entry == "window" {
+          // Queued Connect refused in turn by `admit` must not mutate recovery or tear down before its turn, nor reverse a concurrent Stop.
+          try store.commitSelection(nodeID: plain)
+          var release: CheckedContinuation<Void, Never>?
+          let held = Task { try await refused.commands.perform { await withCheckedContinuation { release = $0 } } }
+          while release == nil { await Task.yield() }
+          let queued = Task { try await messenger.call("connect") }
+          for _ in 0..<5 { await Task.yield() }
+          try store.commitSelection(nodeID: tunnel); release?.resume(); try await held.value
+          do { _ = try await queued.value; refusals.append("\(tag)queued Connect was made") }
+          catch let failure as Failure where failure.message == "connect: unsupported_protection" {}
+          if state() != before { refusals.append("\(tag)queued Connect changed \(before) to \(state())") }
+          manager.pauseSave = true; let stop = Task { try await messenger.call("disconnect") }
+          while manager.pendingSave == nil { await Task.yield() }
+          let stoppedIntent = defaults.data(forKey: "ElarniConnectionIntentV1")
+          do { _ = try await messenger.call("connect"); refusals.append("\(tag)Connect during Stop was made") }
+          catch let failure as Failure where failure.message == "connect: unsupported_protection" {}
+          let afterConnect = defaults.data(forKey: "ElarniConnectionIntentV1")
+          manager.resumeSave(); _ = try await stop.value
+          if afterConnect != stoppedIntent || refused.commands.intent != .disconnected ||
+             (!pending && defaults.data(forKey: "ElarniConnectionIntentV1") != stoppedIntent) ||
+             TunnelCommandCoordinator(defaults: defaults).intent != .disconnected ||
+             session.starts != 0 || session.fixtureStatus != .disconnected || manager.isOnDemandEnabled ||
+             store.runtimeReconciliationRequired || !refused.settingsStore.current.includeAllNetworks {
+            refusals.append("\(tag)Connect during Stop changed intent/Strict or left pending marker")
+          }
+        }
+      }
+    }
+    if store.runtimeReconciliationRequired { try store.finishRuntimeReconciliation() }
+    // While Strict On Demand or untrusted Wi-Fi restart is armed in disconnected state, manual selection refuses
+    // XDNS before replacing the saved plan; fully offline selection stays allowed.
+    for mode in ["strictOnDemand", "untrustedWiFi", "offline"] {
+      for (key, _) in keptRecovery { defaults.removeObject(forKey: key) }
+      try store.commitSelection(nodeID: plain)
+      let armed = mode != "offline"
+      let (sel, messenger, manager) = try controller(strict: true, intent: mode == "strictOnDemand" ? .connected : .disconnected)
+      defer { withExtendedLifetime(sel) {} }
+      var settings = sel.settingsStore.current
+      settings.onDemandEnabled = mode != "untrustedWiFi"
+      settings.connectOnUntrustedWiFi = mode == "untrustedWiFi"
+      settings.trustedWiFiNetworks = mode == "untrustedWiFi" ? ["Home"] : []
+      try sel.settingsStore.save(settings)
+      if mode == "untrustedWiFi" { sel.commands.armUntrustedWiFi() }
+      let expectedRules: [NEOnDemandRule] = mode == "strictOnDemand" ? [NEOnDemandRuleConnect()]
+        : mode == "untrustedWiFi" ? TunnelCommandCoordinator.untrustedWiFiRules(trusted: ["Home"]) : []
+      manager.fixtureSession.fixtureStatus = .disconnected
+      manager.isOnDemandEnabled = armed; manager.onDemandRules = armed ? expectedRules : nil
+      var saves = 0; manager.onSave = { saves += 1 }
+      let recovery = AutomationConfiguration(enabled: true, policy: .orderedFallback,
+        subscriptionID: try store.subscriptionID(nodeID: plain), nodeIDs: [plain, tunnel],
+        targets: [.init(id: "check", url: "https://check.invalid/204", expectedStatus: 204, expectedBody: "")])
+      sel.automationConfiguration = recovery
+      let encodedRecovery = try JSONEncoder().encode(recovery)
+      defaults.set(encodedRecovery, forKey: TunnelMethodChannel.automationKey)
+      sel.automation.pathChanged("fixture", available: true, now: 1_000)
+      let retryBefore = sel.automation.scheduleRetry(now: 1_000, jitter: 0); sel.automationPaused = true
+      if armed {
+        do { _ = try await messenger.call("selectNode", arguments: ["id": tunnel]); refusals.append("\(mode) selectNode allowed XDNS") }
+        catch let failure as Failure where failure.message == "selectNode: unsupported_protection" {}
+        let savedPlan = (manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data
+        if savedPlan != plan || saves != 0 || !manager.isOnDemandEnabled ||
+           !TunnelCommandCoordinator.sameRules(manager.onDemandRules ?? [], expectedRules) ||
+           store.selectedNodeID() != plain || sel.automationConfiguration.nodeIDs != [plain, tunnel] ||
+           defaults.data(forKey: TunnelMethodChannel.automationKey) != encodedRecovery ||
+           sel.automation.retryAt != retryBefore || !sel.automationPaused || !sel.settingsStore.current.includeAllNetworks {
+          refusals.append("\(mode) refused selectNode mutated saved plan, rules, selection or recovery")
+        }
+      } else {
+        let reply = try await messenger.call("selectNode", arguments: ["id": tunnel])
+        let savedPlan = (manager.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data
+        if reply["state"] as? String != "prepared" || store.selectedNodeID() != tunnel ||
+           manager.isOnDemandEnabled || !(manager.onDemandRules ?? []).isEmpty || savedPlan == plan {
+          refusals.append("offline Strict selectNode failed or armed On Demand")
+        }
+      }
+    }
+    guard refusals.isEmpty else { throw Failure(message: refusals.joined(separator: "; ")) }
+    try store.commitSelection(nodeID: plain)
+    let (standard, standardMessenger, standardManager) = try controller(strict: false)
+    defer { withExtendedLifetime(standard) {} }
+    _ = try await standardMessenger.call("selectNode", arguments: ["id": tunnel])
+    guard standardManager.fixtureSession.switches == 1, store.selectedNodeID() == tunnel else {
+      throw Failure(message: "a switch to an XDNS server under Standard was refused")
+    }
+    print("PASS a switch or Connect to an XDNS server under Strict is refused as unsupported_protection, from a link or " +
+      "Shortcuts with its words, keeping the intent and recovery; Standard switches")
+  }
+
   // 5.10: Settings and makePlan enforce the provider's 64 KiB TunnelPlanEnvelope cap before saving.
   static func oversizedPlanCapCheck(defaults: UserDefaults) async throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-5-10-\(UUID().uuidString)")
@@ -2359,7 +2597,7 @@ struct NativeControlChecks {
       throw Failure(message: "the fixture does not compile: \(String(describing: compiled.response))")
     }
     let expected = try JSONSerialization.jsonObject(with: Data(text.utf8))
-    guard try sorted(store.compilePreview?(outbound, routes, "ipv6")) == sorted(expected) else {
+    guard try sorted(store.compilePreview?()(outbound, routes, "ipv6")()) == sorted(expected) else {
       throw Failure(message: "the preview compile changed with the shared payload")
     }
     let request = try controller.directSourcesRequest(store: store)
@@ -4194,7 +4432,7 @@ struct NativeControlChecks {
     _ = try await pubStore.refresh(id: providerSubID)
     // Re-bind publishRefresh to raceController cleanly (raceController already owns pubStore).
     _ = try await raceMessenger.call("state")
-    try pubStore.routing.importProvider(pubRoutingContent, subscriptionID: providerSubID)
+    try pubStore.routing.importProviderOn(pubRoutingContent, subscriptionID: providerSubID)
     let providerProfileID = (pubStore.routing.snapshot()["assignments"] as? [String: String])?[providerSubID] ?? ""
     guard !providerProfileID.isEmpty else { throw Failure(message: "provider routing fixture") }
     _ = try await raceMessenger.call("assignRoutingProfile", arguments: ["subscriptionId": pubSubID, "profileId": providerProfileID])
@@ -5166,11 +5404,11 @@ struct NativeControlChecks {
     func rules(_ name: String, site: String = "full:example.com") -> String {
       #"{"Name":"\#(name)","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["\#(site)"]}"#
     }
-    try store.routing.importProvider(rules("Core rules"), subscriptionID: selected.subscription)
+    try store.routing.importProviderOn(rules("Core rules"), subscriptionID: selected.subscription)
     // The other subscription has a routing profile of its own that says something else, and its server another IP
     // preference than the settings give the selected one: a tunnel of its own, which the core holds behind the
     // selected server's and moves to with its rules.
-    try store.routing.importProvider(rules("Other rules", site: "full:example.org"), subscriptionID: other.subscription)
+    try store.routing.importProviderOn(rules("Other rules", site: "full:example.org"), subscriptionID: other.subscription)
     _ = try await store.setNodeIPPreference(nodeID: other.node, preference: "ipv6")
     guard Set((store.routing.snapshot()["assignments"] as! [String: String]).values).count == 2 else {
       throw Failure(message: "rules fixture: the two subscriptions share one routing profile")
@@ -7465,7 +7703,7 @@ struct NativeControlChecks {
       seeded["refresh"] = false
       return try await RoutingResourceFetcher.prepareRoutingAssets(seeded)
     }
-    try store.routing.importProvider(#"{"Name":"Asset fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:TEST"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#,
+    try store.routing.importProviderOn(#"{"Name":"Asset fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:TEST"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#,
       subscriptionID: other.subscription)
     try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
     let manager = SwitchManager(plan: Data("{}".utf8))
@@ -7512,7 +7750,7 @@ struct NativeControlChecks {
       seeded["refresh"] = false
       return try await RoutingResourceFetcher.prepareRoutingAssets(seeded)
     }
-    try store.routing.importProvider(
+    try store.routing.importProviderOn(
       #"{"Name":"Backup asset fixture","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","DirectSites":["geosite:TEST"],"Geositeurl":"https://fixture.invalid/geosite.dat","UseChunkFiles":"true"}"#,
       subscriptionID: selected.subscription
     )

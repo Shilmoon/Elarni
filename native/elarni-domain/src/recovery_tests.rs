@@ -60,6 +60,46 @@ fn bare_outbound(protocol: &str, port: Value, network: &str, alpn: Option<Vec<&s
     server_profile(protocol, port, network, alpn)["outbounds"][0].clone()
 }
 
+/// A `failoverPlan` request for a tunnel through `a` with the backups `b`, `c` and `d`, of which
+/// the compiler took `b` and `d`; [change] sets what a case is about.
+fn failover_plan(change: Value) -> Value {
+    let mut payload = json!({
+        "op": "failoverPlan",
+        "compiled": {"balancer": "elarni-failover", "members": [
+            {"tag": "proxy"}, {"tag": "f-b", "candidate": 0}, {"tag": "f-d", "candidate": 2},
+        ]},
+        "balancers": ["elarni-failover"],
+        "outbounds": failover_outbounds(&[]),
+        "selected": "a",
+        "candidates": ["b", "c", "d"],
+        "targets": [
+            {"id": "one", "url": "https://one.test/204", "expectedStatus": 204},
+            {"id": "two", "url": "https://two.test/200", "expectedStatus": 200},
+        ],
+        "transfers": [{"id": "big", "url": "https://big.test/file"}],
+    });
+    for (key, value) in change.as_object().unwrap() {
+        payload[key] = value.clone();
+    }
+    payload
+}
+
+/// The resolved outbounds of that tunnel, those in [closed] without an address.
+fn failover_outbounds(closed: &[&str]) -> Value {
+    let outbound = |tag: &&str| {
+        let protocol = if closed.contains(tag) {
+            "blackhole"
+        } else {
+            "vless"
+        };
+        json!({"tag": tag, "protocol": protocol})
+    };
+    ["proxy", "f-b", "f-d", "direct"]
+        .iter()
+        .map(outbound)
+        .collect()
+}
+
 fn fixture_cases() -> Vec<(&'static str, Value)> {
     let nodes12: Vec<String> = (0..12).map(|i| format!("n{i}")).collect();
     let nodes20: Vec<String> = (0..20).map(|i| format!("{i}")).collect();
@@ -953,6 +993,120 @@ fn fixture_cases() -> Vec<(&'static str, Value)> {
                 "keepUnavailableSavedNodes": true,
             }),
         ),
+        // --- failoverPlan ---
+        (
+            "failoverPlan: ordinary backups the compiler took, in its order",
+            failover_plan(json!({})),
+        ),
+        (
+            "failoverPlan: a backup without an address is left out",
+            failover_plan(json!({"outbounds": failover_outbounds(&["f-b"])})),
+        ),
+        (
+            "failoverPlan: no plan when the selected server has no address",
+            failover_plan(json!({"outbounds": failover_outbounds(&["proxy"])})),
+        ),
+        (
+            "failoverPlan: the backup promoted while the selected server has no address comes first",
+            failover_plan(
+                json!({"outbounds": failover_outbounds(&["proxy"]), "order": ["b", "d"], "promoted": "f-d"}),
+            ),
+        ),
+        (
+            "failoverPlan: a promoted backup without an address starts nothing",
+            failover_plan(
+                json!({"outbounds": failover_outbounds(&["proxy", "f-d"]), "promoted": "f-d"}),
+            ),
+        ),
+        (
+            "failoverPlan: no plan with one server left",
+            failover_plan(json!({"outbounds": failover_outbounds(&["f-b", "f-d"])})),
+        ),
+        (
+            "failoverPlan: no plan when the config lost its balancer",
+            failover_plan(json!({"balancers": []})),
+        ),
+        (
+            "failoverPlan: no plan when the compiler made no failover",
+            failover_plan(json!({"compiled": null})),
+        ),
+        (
+            "failoverPlan: no plan without a page",
+            failover_plan(json!({"targets": []})),
+        ),
+        (
+            "failoverPlan: a member outside the lists and a repeated outbound are ignored",
+            failover_plan(
+                json!({"compiled": {"balancer": "elarni-failover", "members": [
+                    {"tag": "proxy"}, {"tag": "f-b", "candidate": 0}, {"tag": "f-b", "candidate": 1},
+                    {"tag": "f-c", "candidate": 3}, {"tag": "f-d", "candidate": 2},
+                ]}}),
+            ),
+        ),
+        (
+            "failoverPlan: no plan for a member without an outbound",
+            failover_plan(
+                json!({"compiled": {"balancer": "elarni-failover", "members": [
+                    {"tag": "proxy"}, {"candidate": 0}, {"tag": "f-d", "candidate": 2},
+                ]}}),
+            ),
+        ),
+        (
+            "failoverPlan: at most eight pages",
+            failover_plan(json!({"targets": (0..9)
+                .map(|page| json!({"url": format!("https://{page}.test/")}))
+                .collect::<Vec<_>>()})),
+        ),
+        (
+            "failoverPlan: a whole group names its reserve and checks the pages strictly",
+            failover_plan(json!({"group": ["b"], "reserve": ["d"]})),
+        ),
+        (
+            "failoverPlan: a whole group keeps members without an address as missing",
+            failover_plan(json!({
+                "group": ["b"],
+                "reserve": ["d"],
+                "outbounds": failover_outbounds(&["proxy", "f-d"]),
+            })),
+        ),
+        (
+            "failoverPlan: no plan for a whole group without any address",
+            failover_plan(json!({
+                "group": ["b"],
+                "reserve": ["d"],
+                "outbounds": failover_outbounds(&["proxy", "f-b", "f-d"]),
+            })),
+        ),
+        (
+            "failoverPlan: a group the compiler cut leaves its reserve out",
+            failover_plan(json!({"group": ["b", "c"], "reserve": ["d"]})),
+        ),
+        (
+            "failoverPlan: no plan when only the reserve is left of a cut group",
+            failover_plan(json!({"group": ["b"], "reserve": ["d"], "whole": false,
+                "outbounds": failover_outbounds(&["f-b"])})),
+        ),
+        (
+            "failoverPlan: apple's order across both lists, and the app's own pages for a group",
+            failover_plan(json!({
+                "compiled": {"balancer": "elarni-failover", "members": [
+                    {"tag": "proxy"}, {"tag": "f-d", "server": 0}, {"tag": "f-b", "candidate": 0},
+                ]},
+                "candidates": ["b"],
+                "backups": ["d"],
+                "order": ["a", "b", "d"],
+                "group": ["a", "b", "d"],
+                "reserve": ["d"],
+                "groupTargets": [{"url": "https://own.test/204", "expectedStatus": 204}],
+            })),
+        ),
+        (
+            "failoverPlan: apple keeps the edited pages without a whole group",
+            failover_plan(json!({
+                "order": ["d", "b"],
+                "groupTargets": [{"url": "https://own.test/204", "expectedStatus": 204}],
+            })),
+        ),
     ]
 }
 
@@ -991,6 +1145,7 @@ fn recovery_decisions_fixture_matches_the_library() {
         "choose",
         "tcp443",
         "planEditor",
+        "failoverPlan",
     ] {
         assert!(
             op_counts.get(op).copied().unwrap_or(0) >= 3,

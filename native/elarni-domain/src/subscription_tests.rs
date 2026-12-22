@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use serde_json::{Value, json};
 
-use crate::ffi::{ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK};
+use crate::ffi::{ELARNI_STATUS_COMPILE_ERROR, ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK};
 use crate::subscription::{
     AppleFailureKind, AppleScheduleState, AppleStepAction, ApprovalEligibilityRequest,
     ManagedScheduleRequest, RefreshHours, SubscriptionError, approval_eligibility,
@@ -443,6 +443,557 @@ fn times_read_back_exactly() {
     );
 }
 
+/// Example A of the XDNS corpus, a provider XDNS profile: VLESS with TLS over mKCP, whose
+/// FinalMask sends through DNS resolvers.
+fn xdns() -> Value {
+    serde_json::from_str(&crate::xdns_policy_tests::example_a()).unwrap()
+}
+
+/// Example A with another UUID: the provider rotated the credential, the transport stayed.
+fn xdns_rotated() -> Value {
+    let mut config = xdns();
+    config["outbounds"][0]["settings"]["vnext"][0]["users"][0]["id"] =
+        json!("00000000-0000-4000-8000-000000000002");
+    config
+}
+
+/// Another XDNS server of the same provider, under another tunnel name.
+fn xdns_sibling() -> Value {
+    let mut config = xdns();
+    config["outbounds"][0]["streamSettings"]["finalmask"]["udp"][0]["settings"]["domains"][0]["names"] =
+        json!(["u.example.com"]);
+    config
+}
+
+/// Example A without its mask: the same server, protocol, network and security, as a plain
+/// mKCP server.
+fn plain_kcp() -> Value {
+    let mut config = xdns();
+    config["outbounds"][0]["streamSettings"]
+        .as_object_mut()
+        .unwrap()
+        .remove("finalmask");
+    config
+}
+
+fn trojan(host: &str) -> Value {
+    json!({"outbounds": [{"protocol": "trojan", "tag": "proxy",
+        "settings": {"servers": [{"address": host, "port": 443, "password": "p"}]}}]})
+}
+
+fn stored(id: &str, name: &str, config: Value) -> Value {
+    json!({"id": id, "format": "xrayProfile", "config": config, "name": name})
+}
+
+fn fetched(name: &str, config: Value) -> Value {
+    json!({"format": "xrayProfile", "config": config, "name": name})
+}
+
+fn merge(payload: Value) -> Value {
+    let (status, reply) = call("subscriptionMerge", payload);
+    assert_eq!(status, ELARNI_STATUS_OK, "{reply}");
+    reply
+}
+
+/// A server of the same name that does not send through XDNS never continues a selected XDNS
+/// server, by name, protocol, network and security or by name alone, however the mask or the
+/// stored server is spelled; nor does an XDNS server continue a selected one that does not.
+#[test]
+fn another_transport_of_the_same_name_does_not_continue_a_server() {
+    let mut folded = xdns();
+    let stream = folded["outbounds"][0]["streamSettings"]
+        .as_object_mut()
+        .unwrap();
+    let mut mask = stream.remove("finalmask").unwrap();
+    mask["UDP"] = mask.as_object_mut().unwrap().remove("udp").unwrap();
+    mask["UDP"][0]["type"] = json!("XDNS");
+    stream.insert("FinalMask".into(), mask);
+    let bare = json!({"id": "x", "format": "xrayOutbound", "config": xdns()["outbounds"][0], "name": "DNS"});
+    let bare_profile = stored("x", "DNS", xdns()["outbounds"][0].clone());
+    for previous in [
+        stored("x", "DNS", xdns()),
+        stored("x", "DNS", folded),
+        bare,
+        bare_profile,
+    ] {
+        for replacement in [plain_kcp(), trojan("d1.example")] {
+            let reply = merge(json!({
+                "previous": [previous.clone(), stored("o", "Other", trojan("o.example"))],
+                "imported": [fetched("DNS", replacement), fetched("Other", trojan("o.example"))],
+                "selected": "x",
+                "now": 1.0,
+            }));
+            assert_eq!(reply["nodes"][0]["previousId"], Value::Null, "{reply}");
+            assert_eq!(reply["nodes"][1]["previousId"], "o", "{reply}");
+            assert_eq!(
+                reply["selection"],
+                json!({"action": "replace", "candidates": []}),
+                "{reply}"
+            );
+        }
+    }
+    // The other way: a plain server's selection does not move to an XDNS one of its name, and
+    // no XDNS server takes it over unlisted; the plain servers of the feed still do.
+    for previous in [plain_kcp(), trojan("d1.example")] {
+        let reply = merge(json!({
+            "previous": [stored("p", "DNS", previous)],
+            "imported": [fetched("DNS", xdns()), fetched("Other", trojan("o.example"))],
+            "selected": "p",
+            "now": 1.0,
+        }));
+        assert_eq!(reply["nodes"][0]["previousId"], Value::Null, "{reply}");
+        assert_eq!(
+            reply["selection"],
+            json!({"action": "replace", "candidates": [{"position": 1}]}),
+            "{reply}"
+        );
+    }
+}
+
+/// A refresh that removes the selected XDNS server hands over only to a server recovery's list
+/// names, in its order, that is still usable: not hidden, not a Telegram proxy, and of another
+/// subscription only where the app says recovery may use it now. With recovery off or nothing
+/// listed it hands over to none, and the app ends the connection under its protection.
+#[test]
+fn a_removed_xdns_selection_goes_only_to_a_listed_server() {
+    let tg = json!({"url": "tg://proxy?server=t.example&port=443&secret=ee000000000000000000000000000000"});
+    let mut hidden = stored("h", "Hidden", trojan("h.example"));
+    hidden["hidden"] = json!(true);
+    let previous = json!([
+        stored("x", "DNS", xdns()),
+        stored("s", "DNS 2", xdns_sibling()),
+        stored("c", "Plain", plain_kcp()),
+        hidden,
+        {"id": "t", "format": "telegram", "config": tg, "name": "Telegram"},
+    ]);
+    let imported = json!([
+        fetched("Hidden", trojan("h.example")),
+        {"format": "telegram", "config": tg, "name": "Telegram"},
+        fetched("Plain", plain_kcp()),
+        fetched("DNS 2", xdns_sibling()),
+        fetched("Spare", trojan("spare.example")),
+    ]);
+    let listed = json!(["x", "h", "t", "gone", "late", "c", "e", "s"]);
+    let selection = |automation: Value| {
+        let reply = merge(
+            json!({"previous": previous, "imported": imported, "selected": "x",
+            "automation": automation, "now": 1.0}),
+        );
+        let ids: Vec<&Value> = reply["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|node| &node["previousId"])
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                &json!("h"),
+                &json!("t"),
+                &json!("c"),
+                &json!("s"),
+                &Value::Null
+            ]
+        );
+        reply["selection"].clone()
+    };
+    assert_eq!(
+        selection(json!({"enabled": true, "nodeIDs": listed, "eligibleElsewhere": ["e"]})),
+        json!({"action": "replace", "candidates": [{"position": 2}, {"id": "e"}, {"position": 3}]})
+    );
+    let none = json!({"action": "replace", "candidates": []});
+    assert_eq!(
+        selection(json!({"enabled": false, "nodeIDs": listed, "eligibleElsewhere": ["e"]})),
+        none
+    );
+    assert_eq!(selection(json!({"enabled": true, "nodeIDs": []})), none);
+    assert_eq!(
+        selection(json!({"enabled": true, "nodeIDs": ["h", "t", "late"], "eligibleElsewhere": []})),
+        none
+    );
+}
+
+/// A provider that rotates an XDNS server's credential keeps its ID and selection, even beside a
+/// plain server of the same name; the changed config tells the apps to drop what the old one
+/// proved. An unchanged XDNS server stays as it was wherever the feed lists it.
+#[test]
+fn an_xdns_server_keeps_its_id_through_a_rotated_credential() {
+    let previous = json!([
+        stored("x", "DNS", xdns()),
+        stored("o", "Other", trojan("o.example"))
+    ]);
+    for imported in [
+        json!([
+            fetched("DNS", xdns_rotated()),
+            fetched("Other", trojan("o.example"))
+        ]),
+        json!([fetched("DNS", plain_kcp()), fetched("DNS", xdns_rotated())]),
+    ] {
+        let reply =
+            merge(json!({"previous": previous, "imported": imported, "selected": "x", "now": 1.0}));
+        let rotated = reply["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["previousId"] == "x")
+            .unwrap_or_else(|| panic!("x not continued: {reply}"));
+        let position = rotated["position"].as_u64().unwrap() as usize;
+        assert_eq!(imported[position]["config"], xdns_rotated(), "{reply}");
+        assert_eq!(rotated["unchanged"], false, "{reply}");
+        assert_eq!(reply["selection"]["action"], "keep", "{reply}");
+    }
+    let reply = merge(json!({
+        "previous": previous,
+        "imported": [fetched("Other", trojan("o.example")), fetched("DNS renamed", xdns())],
+        "selected": "x",
+        "now": 1.0,
+    }));
+    assert_eq!(reply["nodes"][1]["previousId"], "x", "{reply}");
+    assert_eq!(reply["nodes"][1]["unchanged"], true, "{reply}");
+    assert_eq!(reply["selection"]["action"], "keep", "{reply}");
+}
+
+/// A feed whose every server the app refused is a failed refresh, which leaves the catalog and
+/// the selection alone; a refused XDNS server beside accepted ones is gone, and a plain server
+/// of its name does not take over its selection.
+#[test]
+fn a_refused_feed_changes_nothing_and_a_refused_xdns_server_hands_over_to_none() {
+    let refused =
+        json!({"format": "xrayProfile", "config": xdns(), "name": "DNS", "refused": true});
+    let (status, reply) = call(
+        "subscriptionMerge",
+        json!({"previous": [stored("x", "DNS", xdns())], "imported": [refused],
+            "selected": "x", "now": 1.0}),
+    );
+    assert_eq!(status, ELARNI_STATUS_COMPILE_ERROR, "{reply}");
+    assert_eq!(reply["error"], "every_server_refused");
+    let reply = merge(json!({
+        "previous": [stored("x", "DNS", xdns())],
+        "imported": [refused, fetched("DNS", plain_kcp())],
+        "selected": "x",
+        "now": 1.0,
+    }));
+    assert_eq!(reply["nodes"][0]["previousId"], Value::Null, "{reply}");
+    assert_eq!(
+        reply["selection"],
+        json!({"action": "replace", "candidates": []})
+    );
+    assert_eq!(reply["skipped"]["count"], 1);
+}
+
+/// A removed plain selection still goes to recovery's list and then this feed's servers, as
+/// before, except that only a listed XDNS server takes it over.
+#[test]
+fn a_removed_plain_selection_reaches_xdns_only_through_the_list() {
+    let previous = json!([
+        stored("a", "A", trojan("a.example")),
+        stored("x", "DNS", xdns()),
+        stored("b", "B", trojan("b.example")),
+    ]);
+    let imported = json!([fetched("DNS", xdns()), fetched("B", trojan("b.example"))]);
+    let selection = |automation: Value| {
+        merge(
+            json!({"previous": previous, "imported": imported, "selected": "a",
+            "automation": automation, "now": 1.0}),
+        )["selection"]
+            .clone()
+    };
+    assert_eq!(
+        selection(json!({"enabled": false})),
+        json!({"action": "replace", "candidates": [{"position": 1}]})
+    );
+    assert_eq!(
+        selection(json!({"enabled": true, "nodeIDs": ["x"]})),
+        json!({"action": "replace", "candidates": [{"position": 0}, {"position": 1}]})
+    );
+}
+
+/// A mask only where the compiler drops it, a provider's own inbound, makes no server one that
+/// sends through XDNS: it and a plain server of its name are one server either way round, and
+/// fallback treats it as a plain server in both directions.
+#[test]
+fn a_mask_outside_the_outbounds_does_not_make_a_server_xdns() {
+    let mut masked = plain_kcp();
+    masked["inbounds"] = json!([{"protocol": "dokodemo-door", "port": 5353, "streamSettings":
+        {"finalmask": xdns()["outbounds"][0]["streamSettings"]["finalmask"]}}]);
+    for (before, after) in [(masked.clone(), plain_kcp()), (plain_kcp(), masked.clone())] {
+        let reply = merge(json!({"previous": [stored("p", "DNS", before)],
+            "imported": [fetched("DNS", after)], "selected": "p", "now": 1.0}));
+        assert_eq!(reply["nodes"][0]["previousId"], "p", "{reply}");
+        assert_eq!(reply["selection"]["action"], "keep", "{reply}");
+    }
+    for (removed, replacement) in [
+        (trojan("a.example"), masked.clone()),
+        (masked, trojan("a.example")),
+    ] {
+        let reply = merge(json!({"previous": [stored("a", "A", removed)],
+            "imported": [fetched("B", replacement)], "selected": "a", "now": 1.0}));
+        assert_eq!(
+            reply["selection"],
+            json!({"action": "replace", "candidates": [{"position": 0}]}),
+            "{reply}"
+        );
+    }
+}
+
+/// Another XDNS server under a stored one's name, by name, protocol, network and security or by
+/// name alone: the feed's sibling under the selected server's name, or another server in place
+/// of a backup recovery lists. Neither continues the stored server's ID, selection or listing;
+/// the listed backup with a rotated credential still takes over.
+#[test]
+fn another_xdns_server_of_the_same_name_does_not_continue_one() {
+    let mut unrelated = xdns_sibling();
+    unrelated["outbounds"][0]["settings"]["vnext"][0]["address"] = json!("192.0.2.99");
+    unrelated["outbounds"][0]["streamSettings"]["security"] = json!("none");
+    let mut other_resolver = xdns_sibling();
+    other_resolver["outbounds"][0]["streamSettings"]["finalmask"]["udp"][0]["settings"]["resolvers"]
+        [0]["addrs"] = json!(["udp://198.51.100.53:53"]);
+    for other in [xdns_sibling(), other_resolver.clone(), unrelated.clone()] {
+        let reply = merge(json!({"previous": [stored("x", "DNS", xdns())],
+            "imported": [fetched("DNS", other)], "selected": "x", "now": 1.0}));
+        assert_eq!(reply["nodes"][0]["previousId"], Value::Null, "{reply}");
+        assert_eq!(
+            reply["selection"],
+            json!({"action": "replace", "candidates": []}),
+            "{reply}"
+        );
+    }
+    let mut rotated = xdns_sibling();
+    rotated["outbounds"][0]["settings"]["vnext"][0]["users"][0]["id"] =
+        json!("00000000-0000-4000-8000-000000000003");
+    for (backup, id, candidates) in [
+        (other_resolver, Value::Null, json!([])),
+        (unrelated, Value::Null, json!([])),
+        (rotated, json!("b"), json!([{"position": 0}])),
+    ] {
+        let reply = merge(json!({
+            "previous": [stored("x", "DNS", xdns()), stored("b", "Backup", xdns_sibling())],
+            "imported": [fetched("Backup", backup)],
+            "selected": "x",
+            "automation": {"enabled": true, "nodeIDs": ["b"]},
+            "now": 1.0,
+        }));
+        assert_eq!(reply["nodes"][0]["previousId"], id, "{reply}");
+        assert_eq!(
+            reply["selection"],
+            json!({"action": "replace", "candidates": candidates}),
+            "{reply}"
+        );
+    }
+}
+
+/// In a feed with an XDNS member, a listed conventional backup keeps its ID and handover
+/// permission only for the same server and transport: neither an unrelated VLESS WebSocket (by
+/// name alone) nor a different Trojan server (by name, protocol, network and security) inherits
+/// it, with or without another listed backup behind it; rotating its credential still does, and
+/// ordinary-only feeds keep pairing by both weak stages.
+#[test]
+fn a_conventional_backup_for_xdns_keeps_its_identity_across_weak_stages() {
+    let trojan_tls = |host: &str, password: &str| {
+        json!({"outbounds": [{"protocol": "trojan", "tag": "proxy",
+            "settings": {"servers": [{"address": host, "port": 443, "password": password}]},
+            "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": host}}}]})
+    };
+    let vless_ws = |host: &str| {
+        json!({"outbounds": [{"protocol": "vless", "tag": "proxy",
+            "settings": {"vnext": [{"address": host, "port": 443,
+                "users": [{"id": "00000000-0000-4000-8000-000000000009", "encryption": "none"}]}]},
+            "streamSettings": {"network": "ws", "security": "tls",
+                "tlsSettings": {"serverName": host}, "wsSettings": {"path": "/ws"}}}]})
+    };
+    let check = |reply: &Value, id: Value, candidates: Value| {
+        assert_eq!(reply["nodes"][0]["previousId"], id, "{reply}");
+        assert_eq!(
+            reply["selection"],
+            json!({"action": "replace", "candidates": candidates}),
+            "{reply}"
+        );
+    };
+    let backup = trojan_tls("b.example", "p1");
+    let spare = trojan_tls("c.example", "p1");
+    let unrelated = [vless_ws("v.example"), trojan_tls("other.example", "p1")];
+    for name in ["DNS", "Backup"] {
+        for replacement in &unrelated {
+            for behind in [false, true] {
+                let mut previous = vec![
+                    stored("x", "DNS", xdns()),
+                    stored("b", name, backup.clone()),
+                ];
+                let mut imported = vec![fetched(name, replacement.clone())];
+                if behind {
+                    previous.push(stored("c", "Spare", spare.clone()));
+                    imported.push(fetched("Spare", spare.clone()));
+                }
+                let listed = if behind {
+                    json!(["b", "c", "e"])
+                } else {
+                    json!(["b"])
+                };
+                let want = if behind {
+                    json!([{"position": 1}, {"id": "e"}])
+                } else {
+                    json!([])
+                };
+                let reply = merge(json!({
+                    "previous": previous, "imported": imported, "selected": "x",
+                    "automation": {"enabled": true, "nodeIDs": listed, "eligibleElsewhere": ["e"]},
+                    "now": 1.0,
+                }));
+                check(&reply, Value::Null, want);
+            }
+        }
+    }
+    let bare = json!({"id": "b", "format": "xrayOutbound", "config": backup["outbounds"][0], "name": "DNS"});
+    for old_backup in [stored("b", "DNS", backup.clone()), bare] {
+        let reply = merge(json!({
+            "previous": [stored("x", "DNS", xdns()), old_backup],
+            "imported": [fetched("DNS", trojan_tls("b.example", "p2"))],
+            "selected": "x",
+            "automation": {"enabled": true, "nodeIDs": ["b"]},
+            "now": 1.0,
+        }));
+        assert_eq!(reply["nodes"][0]["unchanged"], false, "{reply}");
+        check(&reply, json!("b"), json!([{"position": 0}]));
+    }
+    for replacement in &unrelated {
+        let reply = merge(json!({
+            "previous": [stored("a", "Other", spare.clone()), stored("b", "DNS", backup.clone())],
+            "imported": [fetched("DNS", replacement.clone())],
+            "selected": "a",
+            "automation": {"enabled": true, "nodeIDs": ["b"]},
+            "now": 1.0,
+        }));
+        check(&reply, json!("b"), json!([{"position": 0}]));
+    }
+}
+
+/// A server stored before a restore that did not bring its Keychain item back (Apple): its config
+/// is gone, and the app's stored fact says it sent through XDNS.
+fn lost_xdns(id: &str, name: &str) -> Value {
+    json!({"id": id, "format": "xrayProfile", "config": {}, "name": name, "xdns": true})
+}
+
+/// A selected XDNS server whose config is lost does not hand its ID or selection to a server of
+/// its name that does not send through XDNS, and a refresh that leaves it out hands over only to
+/// a server recovery's list names.
+#[test]
+fn a_lost_xdns_server_keeps_apart_from_other_transports() {
+    for replacement in [plain_kcp(), trojan("d1.example")] {
+        let reply = merge(json!({
+            "previous": [lost_xdns("x", "DNS"), stored("o", "Other", trojan("o.example"))],
+            "imported": [fetched("DNS", replacement), fetched("Other", trojan("o.example"))],
+            "selected": "x",
+            "now": 1.0,
+        }));
+        assert_eq!(reply["nodes"][0]["previousId"], Value::Null, "{reply}");
+        assert_eq!(reply["nodes"][1]["previousId"], "o", "{reply}");
+        assert_eq!(
+            reply["selection"],
+            json!({"action": "replace", "candidates": []}),
+            "{reply}"
+        );
+    }
+    let previous = json!([
+        lost_xdns("x", "DNS"),
+        stored("s", "DNS 2", xdns_sibling()),
+        stored("c", "Plain", plain_kcp()),
+    ]);
+    let imported = json!([
+        fetched("Plain", plain_kcp()),
+        fetched("DNS 2", xdns_sibling()),
+        fetched("Spare", trojan("spare.example")),
+    ]);
+    let selection = |automation: Value| {
+        merge(
+            json!({"previous": previous, "imported": imported, "selected": "x",
+            "automation": automation, "now": 1.0}),
+        )["selection"]
+            .clone()
+    };
+    let none = json!({"action": "replace", "candidates": []});
+    assert_eq!(selection(json!({"enabled": false})), none);
+    assert_eq!(selection(json!({"enabled": true, "nodeIDs": []})), none);
+    // The backups the user allowed still take over, in the list's order.
+    assert_eq!(
+        selection(json!({"enabled": true, "nodeIDs": ["e", "s"], "eligibleElsewhere": ["e"]})),
+        json!({"action": "replace", "candidates": [{"id": "e"}, {"position": 1}]})
+    );
+}
+
+/// A lost secret leaves no server identity to compare, even with one XDNS namesake.
+#[test]
+fn an_xdns_name_alone_cannot_restore_selection_or_backup_consent() {
+    let reply = merge(json!({
+        "previous": [lost_xdns("x", "DNS")],
+        "imported": [fetched("DNS", plain_kcp()), fetched("DNS", xdns_rotated())],
+        "selected": "x",
+        "now": 1.0,
+    }));
+    assert_eq!(reply["nodes"][0]["previousId"], Value::Null, "{reply}");
+    assert_eq!(reply["nodes"][1]["previousId"], Value::Null, "{reply}");
+    assert_eq!(reply["nodes"][1]["unchanged"], false, "{reply}");
+    let none = json!({"action": "replace", "candidates": []});
+    assert_eq!(reply["selection"], none, "{reply}");
+    let backup = merge(json!({
+        "previous": [stored("a", "Active", xdns()), lost_xdns("b", "Backup")],
+        "imported": [fetched("Backup", xdns_sibling())],
+        "automation": {"enabled": true, "nodeIDs": ["b"]},
+        "selected": "a",
+        "now": 1.0,
+    }));
+    assert_eq!(backup["nodes"][0]["previousId"], Value::Null, "{backup}");
+    assert_eq!(backup["selection"], none, "{backup}");
+    let reply = merge(json!({
+        "previous": [lost_xdns("x", "DNS")],
+        "imported": [fetched("DNS", xdns()), fetched("DNS", xdns_sibling())],
+        "selected": "x",
+        "now": 1.0,
+    }));
+    assert_eq!(reply["nodes"][0]["previousId"], Value::Null, "{reply}");
+    assert_eq!(reply["nodes"][1]["previousId"], Value::Null, "{reply}");
+    assert_eq!(
+        reply["selection"],
+        json!({"action": "replace", "candidates": []}),
+        "{reply}"
+    );
+}
+
+/// Without the fact a lost server pairs by name as before; a config the app could read decides
+/// over a fact that says otherwise.
+#[test]
+fn the_xdns_fact_counts_only_for_a_lost_config() {
+    let mut unmarked = lost_xdns("p", "DNS");
+    unmarked.as_object_mut().unwrap().remove("xdns");
+    let mut unset = lost_xdns("p", "DNS");
+    unset["xdns"] = json!(false);
+    let mut marked_plain = stored("p", "DNS", plain_kcp());
+    marked_plain["xdns"] = json!(true);
+    for previous in [unmarked, unset, marked_plain] {
+        let reply = merge(json!({
+            "previous": [previous],
+            "imported": [fetched("DNS", trojan("d1.example"))],
+            "selected": "p",
+            "now": 1.0,
+        }));
+        assert_eq!(reply["nodes"][0]["previousId"], "p", "{reply}");
+        assert_eq!(reply["selection"]["action"], "keep", "{reply}");
+    }
+    let mut unmarked_xdns = stored("x", "DNS", xdns());
+    unmarked_xdns["xdns"] = json!(false);
+    let reply = merge(json!({
+        "previous": [unmarked_xdns],
+        "imported": [fetched("DNS", trojan("d1.example"))],
+        "selected": "x",
+        "now": 1.0,
+    }));
+    assert_eq!(reply["nodes"][0]["previousId"], Value::Null, "{reply}");
+    assert_eq!(
+        reply["selection"],
+        json!({"action": "replace", "candidates": []}),
+        "{reply}"
+    );
+}
+
 fn reserve_server(index: usize) -> Value {
     json!({"outbounds": [{"protocol": "trojan", "settings": {"servers": [{"address": format!("r{index}.example"), "port": 443, "password": "p"}]}}]})
 }
@@ -579,6 +1130,56 @@ fn a_selected_anchor_follows_the_new_anchor() {
     );
     assert_eq!(reply["selection"]["action"], "replace", "{reply}");
     assert_eq!(reply["selection"]["candidates"][0], json!({"position": 2}));
+}
+
+/// The provider's automatic entry carries no selection across XDNS: an XDNS server it had chosen
+/// stays selected while it stays, and removed, or with its config lost, goes to no server the
+/// recovery list does not name, whatever the new entry is.
+#[test]
+fn a_provider_anchor_does_not_carry_a_selection_across_xdns() {
+    let plain = |host: &str| json!({"outbounds": [{"protocol": "trojan", "settings": {"servers": [{"address": host, "port": 443, "password": "p"}]}}]});
+    let selection = |previous: Value, imported: Value, reserve: Value| {
+        let (status, reply) = call(
+            "subscriptionMerge",
+            json!({"previous": previous, "imported": imported, "now": 1.0, "selected": "x",
+                "previousAnchor": "x", "reserve": reserve, "automation": {"enabled": false}}),
+        );
+        assert_eq!(status, ELARNI_STATUS_OK, "{reply}");
+        assert!(reply.get("reserve").is_some(), "{reply}");
+        reply["selection"].clone()
+    };
+    let others = [
+        stored("a", "A", plain("a.example")),
+        stored("r", "R", plain("r.example")),
+    ];
+    let stays = json!([
+        fetched("DNS", xdns()),
+        fetched("A", plain("a.example")),
+        fetched("R", plain("r.example"))
+    ]);
+    let gone = json!([
+        fetched("A", plain("a.example")),
+        fetched("R", plain("r.example"))
+    ]);
+    assert_eq!(
+        selection(
+            json!([stored("x", "DNS", xdns()), others[0], others[1]]),
+            stays,
+            json!({"primary": [1], "reserve": [2]})
+        )["action"],
+        "keep"
+    );
+    let none = json!({"action": "replace", "candidates": []});
+    for x in [stored("x", "DNS", xdns()), lost_xdns("x", "DNS")] {
+        assert_eq!(
+            selection(
+                json!([x, others[0], others[1]]),
+                gone.clone(),
+                json!({"primary": [0], "reserve": [1]})
+            ),
+            none
+        );
+    }
 }
 
 /// A member whose own profile cannot stand in a failover group (its rules choose among its

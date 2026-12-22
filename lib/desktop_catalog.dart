@@ -11,6 +11,7 @@ import 'tunnel_channel.dart';
 typedef CatalogMap = Map<String, Object?>;
 typedef DesktopRequest = Future<CatalogMap> Function(String, CatalogMap);
 typedef DomainRequest = CatalogMap Function(String, CatalogMap);
+typedef _EndpointFacts = ({Set<String> lanes, bool? roles, bool dnsTunnel});
 
 /// What the routing policy needs to know about a server: whether a rule may
 /// name it, and the digests that recognize it after a refresh.
@@ -1823,6 +1824,7 @@ final class DesktopCatalog {
           ? 'TLS'
           : display(stream['security']) ?? (wireguard ? 'encrypted' : 'none'),
       'probeKeys': probeLanes(node).toList()..sort(),
+      if (_endpointFacts(node).dnsTunnel) 'dnsTunnel': true,
     };
   }
 
@@ -1831,28 +1833,80 @@ final class DesktopCatalog {
   /// WireGuard peer, never an interface address) and the SNI their handshakes
   /// send. TSPU counts handshakes per SNI and per server, so tests that share
   /// a lane start at least 500 ms apart and at most two run at a time.
-  Set<String> probeLanes(CatalogMap node) {
+  Set<String> probeLanes(CatalogMap node) => _endpointFacts(node).lanes;
+
+  /// Whether profileEndpoints names an endpoint of [node] with a role: the
+  /// resolvers of an XDNS server, whose own address is never dialed. A check
+  /// that names no outbound cannot tell such a server from Direct or another
+  /// server.
+  bool resolverRoles(CatalogMap node) => _endpointFacts(node).roles == true;
+
+  /// Whether profileEndpoints answered for [node] and named no endpoint with
+  /// a role. A reply that did not come or could not be read leaves this
+  /// unknown, so a check that names no outbound verifies no such server.
+  bool roleFree(CatalogMap node) => _endpointFacts(node).roles == false;
+
+  /// What a profileEndpoints [reply] says of roles: true when it names an
+  /// endpoint with one; false when it names each endpoint by a host and
+  /// whether it is physical, none with a role; null when it cannot be read.
+  static bool? endpointRoles(CatalogMap reply) => switch (reply['endpoints']) {
+    final List endpoints
+        when endpoints.any((e) => e is Map && e['role'] != null) =>
+      true,
+    final List endpoints
+        when endpoints.every(
+          (e) =>
+              e is Map &&
+              e['host'] is String &&
+              (e['host'] as String).isNotEmpty &&
+              e['physical'] is bool,
+        ) =>
+      false,
+    _ => null,
+  };
+
+  // [roles] is null when unknown.
+  // dnsTunnel: the first outbound, whose transport the summary shows, sends to
+  // xdnsResolver endpoints. The XDNS grammar admits it there only; a resolver
+  // of a later outbound is not this server's transport.
+  _EndpointFacts _endpointFacts(CatalogMap node) {
     final config = node['config'];
-    if (config is! Map) return const {};
-    return _probeLanes[config] ??= () {
+    if (config is! Map)
+      return (lanes: const {}, roles: null, dnsTunnel: false);
+    return _endpoints[config] ??= () {
       try {
-        final lanes = domain('profileEndpoints', {
+        final reply = domain('profileEndpoints', {
           'config': catalogMap(config),
-        })['probeLanes'];
-        return {
-          for (final lane in lanes as List? ?? const [])
-            if (lane is String && lane.isNotEmpty) lane,
+        });
+        final endpoints = switch (reply['endpoints']) {
+          final List endpoints => endpoints.whereType<Map>(),
+          _ => const <Map>[],
         };
+        return (
+          lanes: {
+            for (final lane in reply['probeLanes'] as List? ?? const [])
+              if (lane is String && lane.isNotEmpty) lane,
+          },
+          roles: endpointRoles(reply),
+          dnsTunnel: endpoints.any(
+            (endpoint) =>
+                endpoint['role'] == 'xdnsResolver' &&
+                switch (endpoint['addressPath']) {
+                  final String path => path.startsWith('/outbounds/0/'),
+                  _ => false,
+                },
+          ),
+        );
       } on Object {
         // A profile the domain rejects is not probed either.
-        return const <String>{};
+        return (lanes: const <String>{}, roles: null, dnsTunnel: false);
       }
     }();
   }
 
   // Snapshots ask for every server's lanes; a server's config map is replaced
   // whenever it changes.
-  static final _probeLanes = Expando<Set<String>>();
+  static final _endpoints = Expando<_EndpointFacts>();
 
   static List<CatalogMap> _managedStatus(CatalogMap item, String? managedCode) {
     final profile = item['profile'] is Map
@@ -4377,10 +4431,12 @@ final class DesktopCatalog {
     for (final item in managed) {
       if (oldSources.any(
             (old) =>
-                ['id', 'url', 'matchMode'].every((k) => old[k] == item[k]) &&
-                // A new target for its rule leaves the contents of a list.
+                ['id', 'matchMode'].every((k) => old[k] == item[k]) &&
+                // A list with a new URL keeps its last download until the
+                // new one arrives, and one whose rule has a new target.
                 (old['destination'] == item['destination'] ||
                     policy != null &&
+                        old['url'] == item['url'] &&
                         old['destination'] != 'dns' &&
                         item['destination'] != 'dns'),
           ) &&

@@ -207,6 +207,12 @@ struct RefreshSchedule: Codable, Equatable {
   }
 }
 
+/// A domain compile's operation and payload. The payload is built once and only read after that.
+struct CompileRequest: @unchecked Sendable {
+  let operation: String
+  let payload: [String: Any]
+}
+
 struct SubscriptionSecretAccess {
   var add: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus = SecItemAdd
   var copy: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus = SecItemCopyMatching
@@ -310,9 +316,12 @@ final class SubscriptionStore {
   }
 #endif
   var publishRefresh: ((RefreshCandidate) async throws -> Void)?
-  var compilePreview: (([String: Any], [String: Any]?, String?) throws -> [String: Any])?
+  /// The compile of one server under its routes and IP preference, whose work runs off the main actor.
+  typealias ServerCompiler = ([String: Any], [String: Any]?, String?) throws -> @Sendable () throws -> [String: Any]
+  /// A compiler that keeps the app's settings as they are now, however long the servers of a catalog take.
+  var compilePreview: (() throws -> ServerCompiler)?
   var previewContext: () -> String = { "" }
-  /// What compilePreview reads besides its arguments and previewContext; validateNodes compiles a server again when it changes.
+  /// What compilePreview reads besides previewContext; validate compiles a server again when it changes.
   var compileContext: () -> String = { "" }
   private let challengeVault = SubscriptionApprovalChallengeVault()
   private let secretAccess: SubscriptionSecretAccess
@@ -874,7 +883,8 @@ final class SubscriptionStore {
       }
       let routingContent = providerRouting.content
       if let routingContent { _ = try routing.stageProvider(routingContent, subscriptionID: id) }
-      var replacement = try buildReplacement(old: old, parsed: imported.nodes, metadata: metadata, links: links,
+      let reads = SecretReads()
+      var replacement = try buildReplacement(old: old, parsed: imported.nodes, metadata: metadata, links: links, reads: reads,
         title: old.isLocal == true ? "Local profiles" : imported.provider?["title"] as? String,
         // A source that never refreshed has a placeholder, not a provider's title.
         previousTitle: old.lastSuccessfulFetch == nil ? nil : old.providerName,
@@ -903,11 +913,12 @@ final class SubscriptionStore {
       // Compiling every server validates the candidate before publication.
       let original = catalog
       let routingStage = try routing.beginStaging()
+      let unchecked: UncheckedServers
       do {
         catalog.subscriptions[index] = candidate.record
         if removedSelection { catalog.selectedNodeID = nil }
         if let content = candidate.routingContent { try routing.importProvider(content, subscriptionID: id) }
-        try validateNodes()
+        unchecked = try uncheckedServers(reads: reads)
         catalog = original
         try routing.endStaging(routingStage)
       } catch {
@@ -915,6 +926,7 @@ final class SubscriptionStore {
         try routing.endStaging(routingStage)
         throw error
       }
+      try await validate(unchecked)
       try await publishRefresh(candidate)
       newRefs = []
       return SubscriptionOperationResult(
@@ -1140,12 +1152,13 @@ final class SubscriptionStore {
     let stagedBase = try candidate.routingContent.map {
       try routing.stageProvider($0, subscriptionID: candidate.record.id)
     } ?? oldRouting
-    let removed = catalog.subscriptions[index].nodes.contains { $0.id == catalog.selectedNodeID }
-      && !candidate.record.nodes.contains { $0.id == catalog.selectedNodeID }
+    let oldRecord = catalog.subscriptions[index]
+    let previous = oldRecord.nodes.first { $0.id == catalog.selectedNodeID }
+    let removed = previous != nil && !candidate.record.nodes.contains { $0.id == catalog.selectedNodeID }
     var record = candidate.record
-    record.manualName = catalog.subscriptions[index].manualName
+    record.manualName = oldRecord.manualName
     // A restriction learned while this candidate waited (an account page) stays (D-9b).
-    if catalog.subscriptions[index].metadata?.hideURL == true {
+    if oldRecord.metadata?.hideURL == true {
       if record.metadata == nil { record.metadata = ProviderMetadata() }
       record.metadata?.hideURL = true
     }
@@ -1174,13 +1187,6 @@ final class SubscriptionStore {
     transaction = marker
     do {
       candidate.merge?.removedAtPublication = removed
-      // The user selected another server since the merge, and this candidate removes it: ask Rust `catalogMutation`
-      // (`refreshPlan`) to recompute the D-5 handover list against the candidate's actual published node IDs.
-      if removed, let merge = candidate.merge,
-         merge.selected != catalog.selectedNodeID || merge.selection?.action != .replace {
-        merge.selection = try replacementSelection(old: catalog.subscriptions[index], candidate: candidate.record,
-          selectionAtMerge: merge.selected)
-      }
       catalog.subscriptions[index] = record
       catalog.publishedRevision = record.publishedRevision
       if removed { catalog.selectedNodeID = nil }
@@ -1190,7 +1196,7 @@ final class SubscriptionStore {
         catalog.selectedNodeID = first
       }
       // The user's import selects its first tunnel server when nothing is selected (D-6).
-      if catalog.selectedNodeID == nil, candidate.selection?.action == .select,
+      if !removed, catalog.selectedNodeID == nil, candidate.selection?.action == .select,
          let first = candidate.selection?.candidates.first,
          record.nodes.contains(where: { $0.id == first && $0.format != "telegram" }) {
         catalog.selectedNodeID = first
@@ -1200,6 +1206,17 @@ final class SubscriptionStore {
       try writeApprovalChain(candidate.approvedChain, subscriptionID: record.id)
       try saveCatalog(coordinatedTarget: targetRevision)
       try onTransactionPhase?("afterCatalogWrite")
+      // Read replacement secrets only after saving the feed. A failed fallback must leave the
+      // published catalog intact. Use its actual IDs and the recovery list at publication time.
+      if let merge = candidate.merge {
+        if removed {
+          // A plan that cannot be made hands over to nothing; the published catalog stays.
+          merge.selection = (try? replacementSelection(old: oldRecord, candidate: record, selectionAtMerge: merge.selected,
+            currentSelected: previous?.id, removing: previous)) ?? RefreshSelection(action: .replace, candidates: [])
+        } else if merge.selection?.action == .replace {
+          merge.selection = RefreshSelection(action: .keep, candidates: [])
+        }
+      }
       return removed
     } catch let crash as SimulatedCrashError {
       throw crash
@@ -1480,6 +1497,11 @@ final class SubscriptionStore {
     guard let node = catalog.subscriptions.lazy.flatMap(\.nodes).first(where: { $0.id == nodeID }),
           node.format != "telegram" else { throw SubscriptionError.notFound }
     return node.ipPreference
+  }
+
+  /// Whether the server's own outbound reaches it through XDNS resolvers (its stored `xdns`), with no Keychain read.
+  func xdns(nodeID: String) -> Bool {
+    catalog.subscriptions.lazy.flatMap(\.nodes).first(where: { $0.id == nodeID })?.xdns == true
   }
 
   /// The server's persisted hashed pacing lanes, with no Keychain read; `nil` for legacy records saved
@@ -2044,39 +2066,96 @@ final class SubscriptionStore {
     }
   }
 
-  private func compiledPreview(node: SubscriptionNode, routes: [String: Any]?) throws -> [String: Any] {
-    guard let config = try JSONSerialization.jsonObject(with: readSecret(ref: node.outboundRef)) as? [String: Any] else { throw SubscriptionError.invalidFeed }
-    if node.format == "telegram" { return config }
-    if let compilePreview { return try compilePreview(config, routes, node.ipPreference) }
+  /// The compile of a stored server, nil for a Telegram proxy, which has none.
+  private func previewCompile(_ node: SubscriptionNode, routes: [String: Any]?,
+                              in unchecked: UncheckedServers) throws -> (@Sendable () throws -> [String: Any])? {
+    let secret = try unchecked.reads?.secrets[node.outboundRef] ?? readSecret(ref: node.outboundRef)
+    guard let config = try JSONSerialization.jsonObject(with: secret) as? [String: Any] else { throw SubscriptionError.invalidFeed }
+    if node.format == "telegram" { return nil }
+    if let compiler = unchecked.compiler { return try compiler(config, routes, node.ipPreference) }
     let profile = config["outbounds"] != nil
     var payload: [String: Any] = [profile ? "profile" : "outbound": config, "socksPort": 1080]
     if let routes { payload["routes"] = routes }
     else if !profile { payload["routes"] = ["rules": [], "dnsServers": ["1.1.1.1"], "fallbackAction": "proxy"] }
-    let response = try RoutingDomainDecoder.request(profile ? "compileProfile" : "compileOutbound", payload: payload)
-    guard let text = response["configUtf8"] as? String,
-          let compiled = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else { throw SubscriptionError.invalidFeed }
-    return compiled
+    let request = CompileRequest(operation: profile ? "compileProfile" : "compileOutbound", payload: payload)
+    return {
+      let response = try RoutingDomainDecoder.request(request.operation, payload: request.payload)
+      guard let text = response["configUtf8"] as? String,
+            let compiled = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else { throw SubscriptionError.invalidFeed }
+      return compiled
+    }
   }
 
-  /// Compiles every server, which validates a catalog before it is published. A server that compiled with the
-  /// same secret, routes and settings is not compiled again, so a refresh or a routing change costs what it changes.
-  func validateNodes() throws {
+  /// The server secrets a refresh has read: hundreds of servers are not asked of the Keychain a second time.
+  fileprivate final class SecretReads {
+    var secrets: [String: Data] = [:]
+  }
+
+  /// The servers of a catalog that have not compiled with their secret, routes and settings yet, and those settings.
+  struct UncheckedServers {
+    fileprivate let compiler: ServerCompiler?
+    fileprivate let reads: SecretReads?
+    fileprivate var servers: [(node: SubscriptionNode, routes: [String: Any]?, key: String)] = []
+  }
+
+  /// What `validate` has to compile for the catalog and routing as they are now, so for a candidate while it is
+  /// staged. A server that compiled with the same secret, routes and settings is not in it, so a refresh or a routing
+  /// change costs what it changes.
+  func uncheckedServers() throws -> UncheckedServers { try uncheckedServers(reads: nil) }
+
+  private func uncheckedServers(reads: SecretReads?) throws -> UncheckedServers {
     let context = previewContext() + "\n" + compileContext()
+    var result = UncheckedServers(compiler: try compilePreview?(), reads: reads)
     for source in catalog.subscriptions {
       let scope = try revisionScope(subscriptionID: source.id, context: context)
-      var routes: [String: Any]?
-      var parsed = false
-      for node in source.nodes {
-        let key = "\(node.outboundRef)\n\(node.format ?? "")\n\(node.ipPreference ?? "")\n\(scope.key)"
-        if validated.contains(key) { continue }
-        if !parsed { routes = try routing.previewRoutes(subscriptionID: source.id); parsed = true }
-        do { _ = try compiledPreview(node: node, routes: routes) }
-        // A catalog restored on another device names servers whose secrets stayed behind. Such a server cannot
-        // connect until its subscription refreshes, but it must not refuse every other change until then.
-        catch SubscriptionError.keychainFailure where secretIsMissing(ref: node.outboundRef) { continue }
-        if validated.count >= 16384 { validated.removeAll() }
-        validated.insert(key)
+      let pending = source.nodes.map { node in
+        (node: node, key: "\(node.outboundRef)\n\(node.format ?? "")\n\(node.ipPreference ?? "")\n\(scope.key)")
+      }.filter { !validated.contains($0.key) }
+      if pending.isEmpty { continue }
+      let routes = try routing.previewRoutes(subscriptionID: source.id)
+      result.servers += pending.map { ($0.node, routes, $0.key) }
+    }
+    return result
+  }
+
+  /// Compiles the servers, which validates a catalog before it is published. Hundreds of servers under a large route
+  /// list take seconds, so the main actor only reads one secret at a time and the compiles run off it, all under the
+  /// settings `uncheckedServers` found, which the keys name.
+  func validate(_ unchecked: UncheckedServers) async throws {
+    for (node, routes, key) in unchecked.servers {
+      try Task.checkCancellation()
+      do {
+        if let compile = try previewCompile(node, routes: routes, in: unchecked) {
+          try await Task.detached(priority: .userInitiated) { _ = try autoreleasepool { try compile() } }.value
+        }
       }
+      // A catalog restored on another device names servers whose secrets stayed behind. Such a server cannot
+      // connect until its subscription refreshes, but it must not refuse every other change until then.
+      catch SubscriptionError.keychainFailure where secretIsMissing(ref: node.outboundRef) { continue }
+      if validated.count >= 16384 { validated.removeAll() }
+      validated.insert(key)
+    }
+  }
+
+  /// The routing `mutation` leads to, as a checkpoint to restore, after every server compiled with it. `mutation`
+  /// edits a staged copy, and runs again when another edit was saved during the compiles.
+  func validatedRouting(_ mutation: () async throws -> Void) async throws -> Data {
+    while true {
+      let saved = try routing.beginStaging()
+      let proposed: Data
+      let unchecked: UncheckedServers
+      do {
+        try await mutation()
+        unchecked = try uncheckedServers()
+        proposed = try routing.checkpoint()
+        try routing.endStaging(saved)
+      } catch {
+        try routing.endStaging(saved)
+        throw error
+      }
+      let current = try routing.checkpoint()
+      try await validate(unchecked)
+      if try routing.checkpoint() == current { return proposed }
     }
   }
   private var validated = Set<String>()
@@ -2105,10 +2184,16 @@ final class SubscriptionStore {
     return nil
   }
 
-  /// Delegates the D-5 handover recomputation to Rust `catalogMutation` (`refreshPlan`) when the selection changed
-  /// between the merge and publication.
+  /// Recomputes the D-5 handover list for the selection `currentSelected` that `record` removes, against its actual
+  /// published node IDs and recovery as it is at publication: Rust `catalogMutation` (`refreshPlan`) orders it, recovery's
+  /// list first, then this subscription's servers. Of those, this subscription's own stay only when they do not send
+  /// through XDNS, and only when the `removed` selection does not either (the shared merge's XDNS rule). A server whose
+  /// transport cannot be read counts as one that does: the user chose no such handover. Without recovery at publication,
+  /// a removed automatic entry of a whole reserve group hands over to the published policy's new one first when it is
+  /// among them (Rust `follow_anchor`).
   private func replacementSelection(old: SubscriptionRecord, candidate record: SubscriptionRecord,
-                                    selectionAtMerge: String?) throws -> RefreshSelection {
+                                    selectionAtMerge: String?, currentSelected: String?,
+                                    removing removed: SubscriptionNode?) throws -> RefreshSelection {
     let recovery = recovery()
     let elsewhere = Set(catalog.subscriptions.filter { $0.id != record.id }
       .flatMap { $0.nodes.filter { $0.format != "telegram" }.map(\.id) })
@@ -2154,7 +2239,7 @@ final class SubscriptionStore {
         "newNodeIds": newNodeIDs,
         "mergeSelection": ["action": "keep", "candidates": [] as [[String: Any]]],
         "selectionAtMerge": selectionAtMerge ?? NSNull(),
-        "currentSelected": catalog.selectedNodeID ?? NSNull(),
+        "currentSelected": currentSelected ?? NSNull(),
         "explicitImport": false,
         "recovery": ["enabled": recovery.enabled, "nodeIds": recovery.nodeIDs, "eligibleElsewhere": eligible],
         "skipped": ["count": 0, "kinds": [] as [String]],
@@ -2165,13 +2250,37 @@ final class SubscriptionStore {
         "migratedUrl": NSNull(),
       ] as [String: Any],
     ])
-    let candidates = plan["replacementCandidates"] as? [String] ?? []
+    let planned = plan["replacementCandidates"] as? [String] ?? []
+    let fromRecovery: Set<String> = recovery.enabled ? Set(recovery.nodeIDs) : []
+    let ownHandover = removed.map { sendsThroughXDNS($0) == false } ?? false
+    let here = Dictionary(record.nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    var candidates = planned.filter { id in
+      fromRecovery.contains(id) || (ownHandover && here[id].map { sendsThroughXDNS($0) == false } == true)
+    }
+    let shown = Set(old.nodes.filter { $0.format == "xrayProfile" }.map(\.id))
+    if !recovery.enabled, let policy = old.reserve, let removed, policy.primary.first == removed.id,
+       (policy.primary + policy.reserve).allSatisfy(shown.contains),
+       let anchor = record.reserve?.primary.first, let index = candidates.firstIndex(of: anchor) {
+      candidates.insert(candidates.remove(at: index), at: 0)
+    }
     return RefreshSelection(action: .replace, candidates: candidates)
   }
 
+  /// Whether a stored server sends through XDNS: profileEndpoints names an XDNS resolver among the endpoints of its
+  /// stored profile. Nil when that cannot be read: its Keychain item is missing (a catalog restored on another
+  /// device) or unreadable, or the shared domain refuses the profile.
+  private func sendsThroughXDNS(_ node: SubscriptionNode) -> Bool? {
+    guard let data = try? storedSecret(ref: node.outboundRef),
+          let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+    let config: [String: Any] = root["outbounds"] is [Any] ? root : ["outbounds": [root]]
+    guard let reply = try? RoutingDomainDecoder.request("profileEndpoints", payload: ["config": config]),
+          let endpoints = reply["endpoints"] as? [[String: Any]] else { return nil }
+    return endpoints.contains { $0["role"] as? String == "xdnsResolver" }
+  }
+
   /// The servers that may replace the selected one `candidate`'s refresh removed, in the shared merge's order (D-5):
-  /// recovery's list first when recovery is on, then the subscription's own servers, each still a published tunnel
-  /// server. Empty when the refresh kept the selection, or left nothing to hand over to.
+  /// recovery's list first when recovery is on, then the subscription's own servers its XDNS rule allows, each still a
+  /// published tunnel server. Empty when the refresh kept the selection, or left nothing to hand over to.
   func refreshCandidates(_ candidate: RefreshCandidate) -> [String] {
     guard let selection = candidate.selection, selection.action == .replace else { return [] }
     let usable = Set(catalog.subscriptions.flatMap { $0.nodes.filter { $0.format != "telegram" }.map(\.id) })
@@ -2793,11 +2902,12 @@ final class SubscriptionStore {
         let ref = "subscription.\(id).node.\(UUID().uuidString.lowercased())"
         try storeSecret(node.outbound, ref: ref); refs.append(ref)
         let provider = try (item.raw["providerName"] as? String).map(storedName)
+        let facts = storedEndpointFacts(outbound: node.outbound)
         return SubscriptionNode(id: nodeID, name: provider ?? node.name, protocolName: node.protocolName,
           transport: node.transport, security: node.security, outboundRef: ref, format: node.format,
           groups: node.groups, groupOverrides: item.raw["groupOverrides"] as? [String: String],
           ipPreference: item.raw["ipPreference"] as? String, favorite: item.raw["favorite"] as? Bool == true ? true : nil,
-          manualName: provider == nil ? nil : node.name, probeKeys: probeKeys(outbound: node.outbound).sorted(),
+          manualName: provider == nil ? nil : node.name, probeKeys: facts.probeKeys.sorted(), xdns: facts.xdns ? true : nil,
           serverRouting: node.serverRouting, policyFacts: try requestNodeFacts([(node.format, node.outbound)]).first)
       }
     }
@@ -3106,6 +3216,7 @@ final class SubscriptionStore {
     parsed: [ParsedNode],
     metadata: ProviderMetadata?,
     links: ProviderLinks,
+    reads: SecretReads? = nil,
     title: String?,
     previousTitle: String? = nil,
     finalURL: URL,
@@ -3131,16 +3242,19 @@ final class SubscriptionStore {
         let hiddenOld = Set((old.hiddenNodes ?? []).map(\.id))
         // Hidden servers are matched too, so that a refresh keeps them out.
         for node in old.allNodes {
-          // A server whose secret is gone (a lost Keychain item) still pairs by its name, with an empty config, and the
-          // refresh stores a new secret for it; a Keychain that cannot be read fails the refresh.
+          // A missing Keychain item leaves an empty config. Ordinary servers can still pair by name.
+          // The stored XDNS flag prevents restoring consent by name alone. An unreadable Keychain fails the refresh.
           var config: [String: Any] = [:]
-          if let stored = try storedSecret(ref: node.outboundRef) {
+          let stored = try storedSecret(ref: node.outboundRef)
+          if let stored {
+            reads?.secrets[node.outboundRef] = stored
             guard let decoded = try JSONSerialization.jsonObject(with: stored) as? [String: Any] else { throw SubscriptionError.invalidFeed }
             config = decoded
           }
           let isHidden = hiddenOld.contains(node.id)
           var entry: [String: Any] = ["id": node.id, "format": node.format ?? "", "config": config, "name": node.name,
             "hidden": isHidden, "groupOverrides": node.groupOverrides ?? [:]]
+          if stored == nil, node.xdns == true { entry["xdns"] = true }
           if let index = node.feedIndex { entry["feedIndex"] = index }
           if let last = node.lastSuccessAt { entry["lastSuccessAt"] = last.timeIntervalSince1970 }
           previous.append(entry)
@@ -3170,8 +3284,10 @@ final class SubscriptionStore {
         // A server whose secret is missing (a restored catalog's, from another device) cannot take over. The recovery
         // list is short, so asking the Keychain for each costs little.
         let eligible = recovery.nodeIDs.filter { id in
-          guard elsewhere.contains(id), let ref = try? outboundRef(nodeID: id) else { return false }
-          return ((try? storedSecret(ref: ref)) ?? nil) != nil
+          guard elsewhere.contains(id), let ref = try? outboundRef(nodeID: id),
+                let stored = (try? storedSecret(ref: ref)) ?? nil else { return false }
+          reads?.secrets[ref] = stored
+          return true
         }
         var request: [String: Any] = ["previous": previous, "imported": imported,
           "importSkipped": ["count": merge.skippedCount, "kinds": merge.skippedKinds],
@@ -3316,6 +3432,7 @@ final class SubscriptionStore {
               unchanged: meta?.unchanged == true
             )
           }
+          let facts = storedEndpointFacts(outbound: parsedNode.outbound)
           let node = SubscriptionNode(
             id: nodeID,
             name: providerName,
@@ -3333,7 +3450,8 @@ final class SubscriptionStore {
             lastSuccessAt: lastSuccessAt,
             lastSuccessRevision: nodePlan["lastSuccessRevision"] as? String,
             lastSuccessSession: nodePlan["lastSuccessSession"] as? String,
-            probeKeys: probeKeys(outbound: parsedNode.outbound).sorted(),
+            probeKeys: facts.probeKeys.sorted(),
+            xdns: facts.xdns ? true : nil,
             feedIndex: feedIndex,
             serverRouting: parsedNode.serverRouting,
             policyFacts: meta?.facts
@@ -3350,7 +3468,7 @@ final class SubscriptionStore {
       } else {
         guard old.nodes.count == parsed.count else { throw SubscriptionError.invalidState }
         for node in old.nodes { oldConfigurations[node.id] = try runtimeConfiguration(readSecret(ref: node.outboundRef)) }
-        let facts = try requestNodeFacts(parsed.map { ($0.format, $0.outbound) })
+        let policyFacts = try requestNodeFacts(parsed.map { ($0.format, $0.outbound) })
         for (position, parsedNode) in parsed.enumerated() {
           let previous = old.nodes[position]
           let ref: String
@@ -3369,6 +3487,7 @@ final class SubscriptionStore {
             ambiguous: false,
             unchanged: ref == previous.outboundRef
           )
+          let facts = storedEndpointFacts(outbound: parsedNode.outbound)
           nodes.append(SubscriptionNode(
             id: previous.id,
             name: parsedNode.name,
@@ -3386,10 +3505,11 @@ final class SubscriptionStore {
             lastSuccessAt: previous.lastSuccessAt,
             lastSuccessRevision: previous.lastSuccessRevision,
             lastSuccessSession: previous.lastSuccessSession,
-            probeKeys: probeKeys(outbound: parsedNode.outbound).sorted(),
+            probeKeys: facts.probeKeys.sorted(),
+            xdns: facts.xdns ? true : nil,
             feedIndex: position,
             serverRouting: parsedNode.serverRouting,
-            policyFacts: facts[position]
+            policyFacts: policyFacts[position]
           ))
         }
       }
@@ -3800,10 +3920,11 @@ final class SubscriptionStore {
     guard try runtimeConfiguration(oldRaw) != runtimeConfiguration(edit.outbound) else {
       return snapshot()
     }
-    let facts = try requestNodeFacts([(old.format ?? "xrayOutbound", oldRaw), (edit.format, edit.outbound)])
-    let oldFacts = old.policyFacts ?? facts[0]
+    let policyFacts = try requestNodeFacts([(old.format ?? "xrayOutbound", oldRaw), (edit.format, edit.outbound)])
+    let oldFacts = old.policyFacts ?? policyFacts[0]
     let ref = "subscription.\(record.id).node.\(UUID().uuidString.lowercased())"
     try storeSecret(edit.outbound, ref: ref)
+    let facts = storedEndpointFacts(outbound: edit.outbound)
     record.nodes[position] = SubscriptionNode(
       id: old.id,
       name: old.name,
@@ -3820,16 +3941,17 @@ final class SubscriptionStore {
       lastSuccessAt: old.lastSuccessAt,
       lastSuccessRevision: old.lastSuccessRevision,
       lastSuccessSession: old.lastSuccessSession,
-      probeKeys: probeKeys(outbound: edit.outbound).sorted(),
+      probeKeys: facts.probeKeys.sorted(),
+      xdns: facts.xdns ? true : nil,
       feedIndex: old.feedIndex,
       serverRouting: edit.serverRouting,
-      policyFacts: facts[1]
+      policyFacts: policyFacts[1]
     )
     record.retiredSecretRefs = (record.retiredSecretRefs ?? []) + [old.outboundRef]
     record.publishedRevision = UUID().uuidString.lowercased()
     let editMerge = MergeDecision(selected: catalog.selectedNodeID)
-    let matchQuality = oldFacts.identityDigest == facts[1].identityDigest ? "exact"
-      : oldFacts.stableIdentityDigest == facts[1].stableIdentityDigest ? "stableIdentity" : "uniqueName"
+    let matchQuality = oldFacts.identityDigest == policyFacts[1].identityDigest ? "exact"
+      : oldFacts.stableIdentityDigest == policyFacts[1].stableIdentityDigest ? "stableIdentity" : "uniqueName"
     editMerge.nodeEvidence[old.id] = MergeNodeEvidenceRecord(
       previousNodeID: old.id, matchQuality: matchQuality, ambiguous: false, unchanged: false
     )
@@ -3960,7 +4082,7 @@ final class SubscriptionStore {
       "nodes": record.nodes.map { node in
         let revision = scope.flatMap { try? nodeRevision(node, scope: $0) }
         let eligibility = lostSecrets.contains(node.outboundRef) ? "ineligible" : knownFacts(node)?.eligibility
-        return [
+        var map: [String: Any] = [
           "id": node.id,
           "name": node.displayName,
           "protocol": node.protocolName,
@@ -3986,7 +4108,10 @@ final class SubscriptionStore {
           // Computed where the server's profile was at hand; older records name only their SNI.
           "probeKeys": node.pacingKeys,
           "location": locations[node.displayName] ?? NSNull(),
-        ] as [String: Any]
+        ]
+        // Only an XDNS server carries the key, so every other server's map is as before.
+        if node.xdns == true { map["dnsTunnel"] = true }
+        return map
       },
     ]
   }
@@ -4453,7 +4578,8 @@ final class SubscriptionStore {
   }
 
   /// Stages a single atomic routing + policy save (create, legacy update, policy-only update, combined update,
-  /// or raw JSON update) without mutating live storage until committed.
+  /// or raw JSON update) without mutating live storage until committed. It is staged again when another edit was saved
+  /// while its servers compiled.
   func stageProfileSave(
     profileID: String?,
     content: String,
@@ -4462,28 +4588,31 @@ final class SubscriptionStore {
     jsonChanged: Bool,
     expectedRevision: UInt64,
     discardRemovedPolicyRules: Bool = false
-  ) throws -> (profileID: String, stagedRouting: Data, changed: Bool) {
-    try checkPolicyEdit(expectedRevision: expectedRevision, policy: applyPolicyUpdate ? policy : nil)
-    let existingPolicy = profileID.flatMap { routing.profilePolicy(id: $0) }
-    let policyChanged = applyPolicyUpdate && (profileID == nil ? policy != nil : policy != existingPolicy)
-    if let profileID, !jsonChanged && !policyChanged {
-      return (profileID, try routing.checkpoint(), false)
-    }
+  ) async throws -> (profileID: String, stagedRouting: Data, changed: Bool) {
+    while true {
+      try checkPolicyEdit(expectedRevision: expectedRevision, policy: applyPolicyUpdate ? policy : nil)
+      let existingPolicy = profileID.flatMap { routing.profilePolicy(id: $0) }
+      let policyChanged = applyPolicyUpdate && (profileID == nil ? policy != nil : policy != existingPolicy)
+      let current = try routing.checkpoint()
+      if let profileID, !jsonChanged && !policyChanged { return (profileID, current, false) }
 
-    var savedID = profileID ?? ""
-    let staged = try stagedRouting {
-      if profileID == nil {
-        savedID = try routing.create(content)
-      } else if jsonChanged {
-        _ = try routing.update(id: savedID, content: content, discardRemovedPolicyRules: discardRemovedPolicyRules,
-                               keepsPolicy: policyChanged)
+      var savedID = profileID ?? ""
+      var unchecked: UncheckedServers?
+      let staged = try stagedRouting {
+        if profileID == nil {
+          savedID = try routing.create(content)
+        } else if jsonChanged {
+          _ = try routing.update(id: savedID, content: content, discardRemovedPolicyRules: discardRemovedPolicyRules,
+                                 keepsPolicy: policyChanged)
+        }
+        let saved = policyChanged ? policy : routing.profilePolicy(id: savedID)
+        if policyChanged || saved != nil { try savePolicy(saved, profileID: savedID, revision: coordinatedRevision + 1) }
+        try enforcePolicyBudgets(profileIDs: [savedID])
+        unchecked = try uncheckedServers()
       }
-      let saved = policyChanged ? policy : routing.profilePolicy(id: savedID)
-      if policyChanged || saved != nil { try savePolicy(saved, profileID: savedID, revision: coordinatedRevision + 1) }
-      try enforcePolicyBudgets(profileIDs: [savedID])
-      try validateNodes()
+      if let unchecked { try await validate(unchecked) }
+      if try routing.checkpoint() == current { return (savedID, staged, true) }
     }
-    return (savedID, staged, true)
   }
 
   /// The routing the app gets, always with the revision its next save names: the first rule with a server of its own is
@@ -4719,6 +4848,17 @@ final class SubscriptionStore {
     return ["username": username, "password": password]
   }
 
+  /// `inboundCredentials` that asks the Keychain once: a validation sends them with every server.
+  func rememberedInboundCredentials() -> (String) throws -> [String: String] {
+    var known: [String: [String: String]] = [:]
+    return { ref in
+      if let credentials = known[ref] { return credentials }
+      let credentials = try self.inboundCredentials(ref: ref)
+      known[ref] = credentials
+      return credentials
+    }
+  }
+
   /// Whether the inbound credential Keychain item for `ref` is definitively absent (`errSecItemNotFound`),
   /// as on a device restored from backup without `ThisDeviceOnly` Keychain items.
   /// Throws `SubscriptionError.keychainFailure` when the Keychain is temporarily locked or unavailable.
@@ -4748,6 +4888,11 @@ final class SubscriptionStore {
   }
 
   private func readSecret(ref: String) throws -> Data {
+    try currentSecret(ref: ref) ?? migrateLegacySecret(ref: ref)
+  }
+
+  /// The secret `ref` of the data protection Keychain, or nil when it has none.
+  private func currentSecret(ref: String) throws -> Data? {
     var value: CFTypeRef?
     let status = secretAccess.copy([
       kSecClass: kSecClassGenericPassword,
@@ -4758,9 +4903,7 @@ final class SubscriptionStore {
       kSecReturnData: true,
       kSecMatchLimit: kSecMatchLimitOne,
     ] as CFDictionary, &value)
-    if status == errSecItemNotFound {
-      return try migrateLegacySecret(ref: ref)
-    }
+    if status == errSecItemNotFound { return nil }
     guard status == errSecSuccess, let data = value as? Data else {
       throw SubscriptionError.keychainFailure
     }
@@ -4769,13 +4912,14 @@ final class SubscriptionStore {
 
   /// The secret `ref`, or nil when neither Keychain has it (an item lost or removed); one that cannot be read fails.
   private func storedSecret(ref: String) throws -> Data? {
-    try hasSecret(ref: ref) ? readSecret(ref: ref) : nil
+    if let data = try currentSecret(ref: ref) { return data }
+    return try hasSecret(ref: ref, dataProtection: [false]) ? migrateLegacySecret(ref: ref) : nil
   }
 
   /// Whether the Keychain holds the secret; one that cannot be read throws.
-  private func hasSecret(ref: String) throws -> Bool {
+  private func hasSecret(ref: String, dataProtection keychains: [Bool] = [true, false]) throws -> Bool {
     let accessGroup = try effectiveAccessGroup()
-    for dataProtection in [true, false] {
+    for dataProtection in keychains {
       var query: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: Self.service,
         kSecAttrAccount: ref, kSecAttrAccessGroup: accessGroup, kSecMatchLimit: kSecMatchLimitOne]
       if dataProtection { query[kSecUseDataProtectionKeychain] = true }
@@ -4939,7 +5083,7 @@ struct MergeNodeEvidenceRecord: Equatable {
 
 /// What a refresh's shared merge (`subscriptionMerge`) and `catalogMutation` (`refreshPlan`) said about the
 /// selection, kept in memory only. A class, so that beginPublication's new decision reaches the caller's
-/// candidate when the user selected another server meanwhile.
+/// candidate when the user selected another server or changed recovery meanwhile.
 final class MergeDecision {
   /// The selection the merge decided for.
   let selected: String?
@@ -5062,6 +5206,9 @@ private struct SubscriptionNode: Codable {
   /// Its probes' lanes (`probeKeys(outbound:)`, hashed): computed at import, refresh and edit, so a
   /// snapshot reads no Keychain item. Nil in records saved before it until their next refresh.
   var probeKeys: [String]? = nil
+  /// True when its own outbound reaches it through XDNS resolvers (`storedEndpointFacts`), computed with `probeKeys`;
+  /// nil otherwise, and in records saved before it.
+  var xdns: Bool? = nil
   /// Its place in the feed it came from, the order the next refresh pairs in; nil until a refresh.
   var feedIndex: Int? = nil
   /// Whether this node's Xray config defines its own routing graph (rules, multiple outbounds, or freedom/blackhole).

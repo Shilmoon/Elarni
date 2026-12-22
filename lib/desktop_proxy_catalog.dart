@@ -127,6 +127,7 @@ extension _ProxyCatalog on DesktopProxy {
     bool reload = false,
     void Function(void Function())? stageAddresses,
     bool automatic = false,
+    bool live = false,
   }) {
     final layout = reload ? _coreLayout : null;
     return _prepare(
@@ -136,6 +137,7 @@ extension _ProxyCatalog on DesktopProxy {
       backups: layout?.backups ?? _coreBackups(catalog),
       stageAddresses: stageAddresses,
       automatic: automatic,
+      live: live,
     );
   }
 
@@ -143,7 +145,9 @@ extension _ProxyCatalog on DesktopProxy {
   // with the login and the server addresses the tunnel started with, since
   // another login or address would differ from it in more than routing rules.
   // [stageAddresses] defers cache publication until a live restore succeeds.
-  // [automatic] is a start no user asked for.
+  // [automatic] is a start no user asked for. [live] prepares another server
+  // for the running tunnel (_switchTunnel): with its login, as the tunnel
+  // keeps its listeners, and the names asked of its core.
   Future<_Prepared> _prepare(
     DesktopCatalog catalog,
     CatalogMap node, {
@@ -152,6 +156,7 @@ extension _ProxyCatalog on DesktopProxy {
     int? manualProbe,
     void Function(void Function())? stageAddresses,
     bool automatic = false,
+    bool live = false,
   }) async {
     if (catalog.settings.xrayTunEnabled &&
         !catalog.settings.inboundAuthEnabled) {
@@ -168,7 +173,7 @@ extension _ProxyCatalog on DesktopProxy {
           .copyWith(inboundAuthEnabled: true)
           .toMap();
       catalog.data['inboundCredentials'] = _vpnLogin =
-          reload && _vpnLogin != null
+          (reload || live) && _vpnLogin != null
           ? _vpnLogin
           : {'username': token(), 'password': token()};
     }
@@ -193,6 +198,13 @@ extension _ProxyCatalog on DesktopProxy {
     // unreadable, or its own addresses none the settings take. Only a lookup
     // that failed may answer on the next try.
     final structural = <String>{};
+    // An XDNS server's resolvers are alternatives: those that cannot have an
+    // address, by server. The server is structural only when none is left.
+    final droppedResolvers = <String, Set<String>>{};
+    void dropped(CatalogMap endpoint, String server, String path) =>
+        endpoint['role'] == 'xdnsResolver'
+        ? (droppedResolvers[server] ??= {}).add(path)
+        : structural.add(server);
     // A provider group's members and reserve (docs/PROVIDERS.md).
     final group = _coreConfig(catalog);
     final members = [
@@ -224,6 +236,30 @@ extension _ProxyCatalog on DesktopProxy {
       ),
       manualProbe: manualProbe,
     );
+    // A switch asks for every name at once, for at most 1 s when each has an
+    // answer from the last 10 minutes, else 2 s.
+    final deadline = live
+        ? Future<void>.delayed(
+            Duration(
+              seconds: physical.every((endpoint) {
+                final mapping = mappings[endpoint['addressPath']];
+                final host =
+                    mapping?['alias'] as String? ?? endpoint['host']! as String;
+                return (mapping?['addresses'] as List? ??
+                            endpoint['addresses'] as List? ??
+                            const [])
+                        .isNotEmpty ||
+                    InternetAddress.tryParse(host) != null ||
+                    _recentAddresses(host) != null;
+              })
+                  ? 1
+                  : 2,
+            ),
+          )
+        : null;
+    // A backup's endpoint is optional, and reached as that server's own
+    // settings say: the address family the user chose for the server in
+    // front of it says nothing of this one.
     Future<void> resolve(CatalogMap endpoint) async {
       final policyEp = _isPolicyEndpoint(endpoint);
       final optional = endpoint['optional'] == true;
@@ -233,7 +269,7 @@ extension _ProxyCatalog on DesktopProxy {
       if (failedMappings.contains(path)) {
         unavailable.add(path);
         if (!policyEp) {
-          structural.add(server);
+          dropped(endpoint, server, path);
           nonPolicyUnavailable.add(path);
         } else {
           unresolvedPolicyPaths.add(path);
@@ -243,7 +279,7 @@ extension _ProxyCatalog on DesktopProxy {
       if (mappings[path]?['blocked'] == true) {
         unavailable.add(path);
         if (!policyEp) {
-          structural.add(server);
+          dropped(endpoint, server, path);
           nonPolicyUnavailable.add(path);
         } else {
           staticUnavailable.add(path);
@@ -266,6 +302,7 @@ extension _ProxyCatalog on DesktopProxy {
               optional: optional || keepGuard,
               manualProbe: manualProbe,
               names: names,
+              live: deadline,
             )).first.address;
       } on Object catch (error) {
         // A declined clear of a crashed helper's kill switch is its own error.
@@ -277,21 +314,21 @@ extension _ProxyCatalog on DesktopProxy {
           rethrow;
         unavailable.add(path);
         final mapping = mappings[path];
-        if (!policyEp) {
-          nonPolicyUnavailable.add(path);
-          if (mapping?['blocked'] == true ||
-              (mapping?['addresses'] as List? ??
-                      endpoint['addresses'] as List? ??
-                      const [])
-                  .isNotEmpty ||
-              InternetAddress.tryParse(
-                    mapping?['alias'] as String? ?? endpoint['host']! as String,
-                  ) !=
-                  null)
-            structural.add(server);
-        } else {
+        if (policyEp) {
           unresolvedPolicyPaths.add(path);
+          return;
         }
+        nonPolicyUnavailable.add(path);
+        if (mapping?['blocked'] == true ||
+            (mapping?['addresses'] as List? ??
+                    endpoint['addresses'] as List? ??
+                    const [])
+                .isNotEmpty ||
+            InternetAddress.tryParse(
+                  mapping?['alias'] as String? ?? endpoint['host']! as String,
+                ) !=
+                null)
+          dropped(endpoint, server, path);
       }
     }
 
@@ -300,14 +337,43 @@ extension _ProxyCatalog on DesktopProxy {
     // startup.
     final beside = Future.wait([
       for (final endpoint in physical)
-        if (endpoint['optional'] == true) resolve(endpoint),
+        if (live || endpoint['optional'] == true) resolve(endpoint),
     ]);
     try {
-      for (final endpoint in physical.where((e) => e['optional'] != true)) {
+      for (final endpoint in physical.where(
+        (e) => !live && e['optional'] != true,
+      )) {
         await resolve(endpoint);
       }
     } finally {
       await beside;
+    }
+    // A switch takes only a server whose own names have an address; one only
+    // per-app routing uses is closed, as at a start. An XDNS server's
+    // resolvers are alternatives: it needs one of them.
+    if (live &&
+        physical.any(
+          (e) =>
+              e['optional'] != true &&
+              e['ownerKind'] != 'perApp' &&
+              unavailable.contains(e['addressPath']) &&
+              (e['role'] != 'xdnsResolver' ||
+                  physical.every(
+                    (other) =>
+                        other['role'] != 'xdnsResolver' ||
+                        other['optional'] == true ||
+                        unavailable.contains(other['addressPath']),
+                  )),
+        ))
+      throw desktopError('connection_failed');
+    for (final MapEntry(key: server, value: paths) in droppedResolvers.entries) {
+      if (physical.every(
+        (endpoint) =>
+            endpoint['role'] != 'xdnsResolver' ||
+            (standby[endpoint['outboundTag']] ?? node['id']) != server ||
+            paths.contains(endpoint['addressPath']),
+      ))
+        structural.add(server);
     }
     // A provider group whose member cannot have an address is no group: its
     // entry runs as any server does, and no reserve takes the traffic.
@@ -365,11 +431,27 @@ extension _ProxyCatalog on DesktopProxy {
       preparedConfigUtf8 = jsonEncode(prepared['config']);
     }
     // The tunnel closes a server an app is routed through that did not
-    // resolve: that app has no network, the others connect as before.
+    // resolve: that app has no network, the others connect as before. An XDNS
+    // server's resolvers are alternatives: one left out closes nothing while
+    // another is left, so only what the preparation closed counts.
+    final preparedOutbounds =
+        preparedConfigMap['outbounds'] as List? ?? const [];
+    bool closed(Object? path) {
+      final index = int.tryParse('$path'.split('/').elementAtOrNull(2) ?? '');
+      return index != null &&
+          index >= 0 &&
+          index < preparedOutbounds.length &&
+          switch (preparedOutbounds[index]) {
+            {'protocol': 'blackhole'} => true,
+            _ => false,
+          };
+    }
+
     if (physical.any(
       (endpoint) =>
           endpoint['ownerKind'] == 'perApp' &&
-          unavailable.contains(endpoint['addressPath']),
+          unavailable.contains(endpoint['addressPath']) &&
+          closed(endpoint['addressPath']),
     ))
       _listener?.call('per_app_target_unresolved');
     final plan = backups.isEmpty
@@ -387,6 +469,7 @@ extension _ProxyCatalog on DesktopProxy {
               for (final id in members)
                 if (id != node['id']) id,
             ],
+            domain: _recoveryDomain,
           );
     // The balancer kept for a group's selector leads nowhere without one
     // while the entry is closed.
@@ -402,7 +485,10 @@ extension _ProxyCatalog on DesktopProxy {
       }
     }
     void publishAddresses() {
-      if (names != null) _hostAddresses.addAll(names);
+      if (names != null) {
+        _hostAddresses.addAll(names);
+        for (final name in names.keys) _hostAnswered[name] = _refreshClock();
+      }
       if (catalog.settings.xrayTunEnabled) {
         _tunnelAddresses = addresses;
         _tunnelNames = {
@@ -420,8 +506,6 @@ extension _ProxyCatalog on DesktopProxy {
     } else {
       stageAddresses(publishAddresses);
     }
-    final preparedOutbounds =
-        preparedConfigMap['outbounds'] as List? ?? const [];
     final primaryTag = preparedOutbounds.isNotEmpty &&
             preparedOutbounds.first is Map &&
             (preparedOutbounds.first as Map)['tag'] is String
@@ -1058,12 +1142,25 @@ extension _ProxyCatalog on DesktopProxy {
         }
 
         // Semantics do not depend on the selection, so they hold for each try.
-        for (;;) {
+        for (var attempt = 0; ; attempt++) {
           if (candidate.selected != null) await beforeAttempt?.call(candidate);
           try {
             if (candidate.selected != null &&
                 _ProxyRuntime._missingGeofiles(candidate) != null) {
               throw desktopError('assets_missing');
+            }
+            // Another server in the tunnel that runs, which then sends nothing
+            // past it; else the stop and start below.
+            if (await _switchTunnel(
+              attempt == 0 ? before : candidate,
+              candidate,
+              generation,
+              first: attempt == 0,
+              automationEpoch: automationEpoch,
+              changed: () => runtimeChanged = true,
+            )) {
+              await verifyRuntime?.call(candidate);
+              break;
             }
             // A running VPN captures this app's lookups too, so the
             // replacement's servers would resolve through the old tunnel,
@@ -1186,12 +1283,32 @@ extension _ProxyCatalog on DesktopProxy {
         }
       }
       if (checkpoint) {
+        // The way back to the old server, through the tunnel that runs.
+        var back = false;
+        if (runtimeChanged &&
+            wasConnected &&
+            generation == _generation &&
+            !_disposed) {
+          try {
+            back = await _switchTunnel(candidate, before, generation);
+          } on Object {
+            // It ended the tunnel: the old one starts again below.
+          }
+        }
         try {
           // The restore below starts the old tunnel again; a cancelled change
           // is followed by the plain stop of whatever cancelled it.
-          if (runtimeChanged) await _stopProcess(hold: true);
+          if (runtimeChanged && !back) await _stopProcess(hold: true);
           await _save({'version': 1, 'committed': before.data});
         } on Object {
+          // The old server runs again, but not as saved.
+          if (back) {
+            try {
+              await _stopProcess(hold: true);
+            } on Object {
+              // 'failed' below already reports the runtime as unusable.
+            }
+          }
           _storageLost = true;
           _state = 'failed';
           throw desktopError('rollback_failed');
@@ -1200,6 +1317,7 @@ extension _ProxyCatalog on DesktopProxy {
         // only the runtime down; Disconnect and Repair must keep working.
         try {
           if (runtimeChanged &&
+              !back &&
               wasConnected &&
               generation == _generation &&
               !_disposed) {

@@ -12,6 +12,7 @@ enum ConnectionIntents {
     // Connect finds no saved VPN profile and no selected server to make one from.
     catch RunnerTunnelError.notPrepared { throw ConnectionIntentError.noServer }
     catch RoutingStoreError.noSelectedSubscription { throw ConnectionIntentError.noServer }
+    catch RunnerTunnelError.unsupportedProtection { throw ConnectionIntentError.unsupportedProtection }
     catch { throw ConnectionIntentError.failed }
   }
 
@@ -26,13 +27,14 @@ enum ConnectionIntents {
 }
 
 enum ConnectionIntentError: Error, CustomLocalizedStringResourceConvertible {
-  case noServer, failed, unavailable
+  case noServer, failed, unavailable, unsupportedProtection
 
   var localizedStringResource: LocalizedStringResource {
     switch self {
     case .noServer: "Select a server in Elarni first."
     case .failed: "Elarni could not change the connection. Try it in the Elarni window to see why."
     case .unavailable: "Elarni did not finish opening. Try again."
+    case .unsupportedProtection: "This server cannot run while the Strict kill switch is on. The kill switch stays on; choose another server."
     }
   }
 }

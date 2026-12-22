@@ -71,6 +71,8 @@ type xdnsClient struct {
 	queue []question
 	qhead int
 	wake  chan struct{}
+	// counts are those of the owner of the client (Elarni)
+	counts *counts
 
 	readCh  chan packet
 	poolCh  chan struct{}
@@ -92,12 +94,13 @@ type question struct {
 }
 
 func NewClient(c *Config, dialer *finalmask.Dialer) (net.PacketConn, error) {
-	return newClientOn(process, c.newMask(), dialer)
+	m := c.newMask()
+	return newClientOn(process, m, dialer, m.counts)
 }
 
-// newClientOn makes a client of the account a. It takes the place of a client there before it opens a
-// socket; a client that fails to start returns it, as Close does (Elarni).
-func newClientOn(a *account, mask *Mask, dialer *finalmask.Dialer) (net.PacketConn, error) {
+// newClientOn makes a client of the account a that adds to counts. It takes the place of a client there before
+// it opens a socket; a client that fails to start returns it, as Close does (Elarni).
+func newClientOn(a *account, mask *Mask, dialer *finalmask.Dialer, counts *counts) (net.PacketConn, error) {
 	c := mask.Config
 	if c.QueriesPerSecond < 0 || c.QueriesPerSecond > MaxQueriesPerSecond {
 		return nil, errors.New("xdns: invalid queriesPerSecond")
@@ -130,6 +133,7 @@ func newClientOn(a *account, mask *Mask, dialer *finalmask.Dialer) (net.PacketCo
 		domains = append(domains, domain)
 	}
 	if !a.admit() {
+		counts.clientsRefused.Add(1)
 		return nil, errTooManyClients
 	}
 	resolvers := make([]Resolver, 0, len(c.Resolvers))
@@ -147,13 +151,14 @@ func newClientOn(a *account, mask *Mask, dialer *finalmask.Dialer) (net.PacketCo
 		// clients of the same resolver share its rate and its cap
 		endpoints = append(endpoints, c.Resolvers[i].Type+":"+c.Resolvers[i].Addr)
 	}
-	client := newClient(a, domains, resolvers, endpoints, c.ExtraPoll, mask.queryPace(a))
+	client := newClient(a, domains, resolvers, endpoints, c.ExtraPoll, mask.queryPace(a), counts)
 	client.dialer = dialer
 	return client, nil
 }
 
-// newClient starts a client that has a place in the account a, and returns the place when it is closed.
-func newClient(a *account, domains []*Domain, resolvers []Resolver, endpoints []string, extraPoll int32, budget *queryBudget) *xdnsClient {
+// newClient starts a client that has a place in the account a, and returns the place when it is closed. It
+// adds to counts while it is open.
+func newClient(a *account, domains []*Domain, resolvers []Resolver, endpoints []string, extraPoll int32, budget *queryBudget, counts *counts) *xdnsClient {
 	client := &xdnsClient{
 		clientID:  NewClientID(),
 		domains:   domains,
@@ -168,12 +173,17 @@ func newClient(a *account, domains []*Domain, resolvers []Resolver, endpoints []
 		budget:        budget,
 		endpoints:     endpoints,
 		wake:          make(chan struct{}, 1),
+		counts:        counts,
 
 		readCh:  make(chan packet),
 		poolCh:  make(chan struct{}, pollLimit),
 		closeCh: make(chan struct{}),
 		done:    make(chan struct{}),
 	}
+	for i := range client.pending {
+		client.pending[i].expired = &counts.expired
+	}
+	counts.clients.Add(1)
 	go client.run()
 	return client
 }
@@ -234,6 +244,7 @@ func (c *xdnsClient) enqueue(p []byte, cl class) error {
 	}
 	tickets, ok := c.acct.reserve(c, n, cl)
 	if !ok {
+		c.counts.refused.Add(uint64(n))
 		return finalmask.ErrBackpressure
 	}
 	if c.qhead > 0 && len(c.queue)+n > cap(c.queue) {
@@ -333,6 +344,7 @@ func (c *xdnsClient) expire() {
 			}
 			c.acct.unqueue(c.endpoints[q.resolver], 1, c.budget)
 			c.acct.release(c.endpoints[q.resolver], 1)
+			c.counts.unsent.Add(1)
 		}
 		c.queue = live
 		c.mu.Unlock()
@@ -348,6 +360,7 @@ func (c *xdnsClient) dispatch(q *question, timer *time.Timer) {
 	if !c.now().Before(deadline) {
 		c.acct.unqueue(endpoint, 1, c.budget)
 		c.acct.release(endpoint, 1)
+		c.counts.unsent.Add(1)
 		return
 	}
 	msg := dnsmessage.Message{
@@ -383,7 +396,7 @@ func (c *xdnsClient) dispatch(q *question, timer *time.Timer) {
 	c.acct.release(endpoint, dropped)
 	// depart waits, under no lock, for the turn of the question to leave, for its deadline or for Close. The
 	// resolver may call it on a goroutine of its own, before Send returns
-	departed := false
+	departed, waited := false, false
 	depart := func() error {
 		for {
 			now := c.now()
@@ -394,6 +407,10 @@ func (c *xdnsClient) dispatch(q *question, timer *time.Timer) {
 			if wait == 0 {
 				departed = true
 				return nil
+			}
+			if !waited {
+				waited = true
+				c.counts.delayed.Add(1)
 			}
 			timer.Reset(min(wait, deadline.Sub(now)))
 			select {
@@ -413,16 +430,40 @@ func (c *xdnsClient) dispatch(q *question, timer *time.Timer) {
 	} else {
 		c.acct.unqueue(endpoint, 1, c.budget)
 	}
-	// a question that did not leave gets no answer: its credit goes back now, unless it has expired meanwhile
-	if err != nil && table.remove(id, key) {
+	// a question that left can expire from here on; one that did not leave gets no answer: its credit goes back
+	// now, unless it has expired meanwhile. A UDP resolver has written the question when Send returns nil, a
+	// TCP or HTTPS one has handed it to a worker, which may still drop it: such a question does not expire
+	// (Elarni)
+	_, udp := c.resolvers[q.resolver].(*UDPResolver)
+	if err == nil {
+		table.left(id, key, udp)
+	} else if table.remove(id, key) {
 		c.acct.release(endpoint, 1)
+	}
+	switch {
+	case err == nil && udp:
+		c.counts.sent.Add(1)
+	case err == nil:
+		c.counts.handedOver.Add(1)
+	case departed:
+		c.counts.sendFailed.Add(1)
+	default:
+		c.counts.unsent.Add(1)
 	}
 }
 
 // read takes what resolver i received. Only the answer to a question that was sent to this resolver and
 // still waits delivers anything or reports true; such an answer uses the question up, whatever it carries,
-// and any other leaves the questions as they are (Elarni).
+// and any other leaves the questions as they are (Elarni). Only a valid one counts as answered.
 func (c *xdnsClient) read(buf []byte, i int) bool {
+	valid := false
+	defer func() {
+		if valid {
+			c.counts.answered.Add(1)
+		} else {
+			c.counts.rejected.Add(1)
+		}
+	}()
 	var parser dnsmessage.Parser
 	header, err := parser.Start(buf)
 	if err != nil || !header.Response {
@@ -459,15 +500,7 @@ func (c *xdnsClient) read(buf []byte, i int) bool {
 		return false
 	}
 
-	edns0 := uint16(0)
-	for j := range msg.Additionals {
-		if msg.Additionals[j].Header.Type == dnsmessage.TypeOPT {
-			edns0 = uint16(msg.Additionals[j].Header.Class)
-			break
-		}
-	}
-	errors.LogDebug(context.Background(), addr, " edns0 ", edns0, " buf ", len(buf), " ", msg.Questions[0].Type)
-
+	// Elarni: no debug line of each answer, which named its resolver
 	resp := NewResp(msg, domain, 0)
 
 	limit := max(4096, int(domain.edns0))
@@ -476,7 +509,7 @@ func (c *xdnsClient) read(buf []byte, i int) bool {
 	}
 	pool := answerPool(limit)
 	p := pool.Get().([]byte)
-	n := resp.Decode(p[:limit:limit])
+	n, ok := resp.Decode(p[:limit:limit])
 	p = p[:n]
 
 	b := p
@@ -501,6 +534,18 @@ func (c *xdnsClient) read(buf []byte, i int) bool {
 		}
 	}
 	pool.Put(p[:cap(p)])
+	// Elarni: an EDNS OPT record carries the upper bits of a 12-bit RCODE (e.g. BADVERS with base RCODE 0);
+	// check it for accounting without changing delivery
+	ednsOK := true
+	for j := range msg.Additionals {
+		if msg.Additionals[j].Header.Type == dnsmessage.TypeOPT && msg.Additionals[j].Header.TTL>>24 != 0 {
+			ednsOK = false
+			break
+		}
+	}
+	// Elarni: a valid answer is as the server writes it, carries no EDNS error, and its frames end with the
+	// last one, unless it carries none
+	valid = ednsOK && ok && (n == 0 || len(bs) > 0)
 
 	for j := range bs {
 		select {
@@ -530,13 +575,16 @@ func (c *xdnsClient) run() {
 	for _, q := range c.queue[c.qhead:] {
 		c.acct.unqueue(c.endpoints[q.resolver], 1, c.budget)
 		c.acct.release(c.endpoints[q.resolver], 1)
+		c.counts.unsent.Add(1)
 	}
 	c.queue, c.qhead = nil, 0
 	c.mu.Unlock()
+	now := c.now()
 	for i := range c.pending {
-		c.acct.release(c.endpoints[i], c.pending[i].drain())
+		c.acct.release(c.endpoints[i], c.pending[i].drain(now))
 	}
 	c.acct.dismiss()
+	c.counts.clients.Add(-1)
 	close(c.readCh)
 	close(c.poolCh)
 	close(c.done)
@@ -556,7 +604,8 @@ func (c *xdnsClient) recv(i int) {
 			if c.closed() {
 				return
 			}
-			errors.LogErrorInner(context.Background(), err, "recv err ", i)
+			// Elarni: without the error, which may name the resolver
+			errors.LogError(context.Background(), "xdns: resolver ", i, " stopped receiving")
 			return
 		}
 		if c.read(buf[:n], i) {

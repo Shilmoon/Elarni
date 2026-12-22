@@ -9,6 +9,7 @@ import http.client
 import http.server
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -40,13 +41,16 @@ from check_report import record_check
 from shadowquic_fixture import shadowquic_outbound, shadowquic_peer
 from tuic_fixture import android_tuic_peer
 record_check(Path(__file__).resolve().parent.parent)
-modes = ('graceful', 'reconnect', 'startup-cancel', 'helper-death', 'broker-death', 'block-broker-death', 'app-owner-death', 'route-enforcement', 'session-limits', 'adapter-loss', 'per-app-reload', 'policy-fixed', 'policy-ipc', 'per-app')
+modes = ('graceful', 'reconnect', 'startup-cancel', 'helper-death', 'broker-death', 'block-broker-death', 'app-owner-death', 'route-enforcement', 'session-limits', 'adapter-loss', 'per-app-reload', 'switch', 'policy-fixed', 'policy-ipc', 'per-app')
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--deny-elevation', action='store_true')
 parser.add_argument('--case', choices=modes, action='append')
 parser.add_argument('--protocol', choices=['vless', 'tuic-native', 'tuic-quic', 'shadowquic'], default='vless')
+parser.add_argument('--time-limit', type=float, default=math.inf, metavar='SECONDS',
+    help='fail after this long, with the cleanup still to come; a run ended from outside can leave this PC blocked')
 arguments = parser.parse_args()
 deny_elevation = arguments.deny_elevation
+give_up = time.monotonic() + arguments.time_limit
 if sys.platform != 'win32' or (not deny_elevation and not ctypes.windll.shell32.IsUserAnAdmin()):
     raise SystemExit('Run this check from an elevated Windows terminal on the test host.')
 root = Path(__file__).resolve().parent.parent
@@ -68,6 +72,9 @@ session_adapter = 'elarni-tun-' + str(session.value)
 
 
 def powershell(script):
+    # Every wait for Windows to settle asks it through here.
+    if time.monotonic() > give_up:
+        raise RuntimeError('The check ran longer than --time-limit')
     value = subprocess.run(['powershell.exe', '-NoProfile', '-Command', script], capture_output=True, text=True, timeout=20)
     if value.returncode:
         raise RuntimeError(f'Windows resource inspection failed (exit {value.returncode}): {value.stderr.strip()}')
@@ -162,11 +169,20 @@ class FixedHandler(http.server.BaseHTTPRequestHandler):
 
 
 def dns_server(server):
+    # Windows reports on this socket what became of an earlier answer, such as a client that closed before it
+    # came (WSAECONNRESET). Only the end of the check ends the resolver.
+    def ended(error):
+        if server.fileno() < 0:
+            return True
+        print(f'DNS fixture: {type(error).__name__} {error.winerror}', flush=True)
+        time.sleep(0.1)
+        return False
     while True:
         try:
             packet, peer = server.recvfrom(65536)
-        except OSError:
-            return
+        except OSError as error:
+            if ended(error): return
+            continue
         if len(packet) < 17:
             continue
         end = 12
@@ -187,7 +203,10 @@ def dns_server(server):
             address = ipaddress.ip_address('198.18.0.1' if kind == 1 else '2001:db8::1').packed
             answer = b'\xc0\x0c' + struct.pack('!HHIH', kind, 1, 1, len(address)) + address
         response = packet[:2] + struct.pack('!HHHHH', 0x8180 if answer else 0x8183, 1, int(bool(answer)), 0, 0) + question + answer
-        server.sendto(response, peer)
+        try:
+            server.sendto(response, peer)
+        except OSError as error:
+            if ended(error): return
 
 
 def dns_answers(address):
@@ -220,9 +239,10 @@ def wait_clean(adapter, dns=True):
     raise RuntimeError('Owned adapter remained after shutdown: ' + adapter)
 
 
-def wait_parked(adapter):
+def wait_parked(adapter, dns=True):
     # A stopped tunnel keeps its adapter for the helper's next connect: media-down,
     # with no routes, addresses or DNS beyond what Windows gives every interface.
+    # dns: whether a resolver outside the tunnel answers then; a guard kept for a restart blocks it.
     script = ("$a = @(Get-NetAdapter -IncludeHidden -ErrorAction Stop | Where-Object Name -eq '" + adapter + "'); "
         "$i = if ($a.Count -eq 1) { $a[0].ifIndex } else { -1 }; "
         "@{ count = $a.Count; up = @($a | Where-Object Status -eq 'Up').Count; index = $i; "
@@ -234,7 +254,7 @@ def wait_parked(adapter):
     for _ in range(30):
         state = json.loads(powershell(script))
         if state['count'] == 1 and not state['up'] and not state['routes'] and not state['addresses'] and not state['dns']:
-            dns_probe(True)
+            dns_probe(dns)
             return state['index']
         time.sleep(0.2)
     raise RuntimeError('Stopped adapter was not parked clean: ' + json.dumps(state))
@@ -252,6 +272,22 @@ def loopback_fallback():
     return set(json.loads(powershell("$i = @(Get-NetIPAddress -IPAddress '127.0.0.1' -ErrorAction Stop)[0].InterfaceIndex; "
         'ConvertTo-Json -Compress -InputObject @(Get-NetRoute -InterfaceIndex $i -ErrorAction SilentlyContinue | '
         'Where-Object RouteMetric -eq ' + str(fallback_metric) + ' | ForEach-Object DestinationPrefix)')))
+
+
+def clear_left_block():
+    # A case that failed between a crash and its repair leaves the kill switch's block, and this PC without a
+    # network. While the crashed session's helper is still ending it owns the block, and clearing changes nothing.
+    until = time.monotonic() + 60
+    while True:
+        try:
+            left = subprocess.run([str(core), '--clear-guard'], stdin=subprocess.DEVNULL, timeout=30).returncode
+            if not left and dns_answers(physical_address) and not loopback_fallback():
+                return
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+            left = error
+        if time.monotonic() > until:
+            raise RuntimeError(f'The check left its block on this PC (--clear-guard: {left})')
+        time.sleep(0.5)
 
 
 def chosen_interfaces(address, adapter):
@@ -448,13 +484,16 @@ try:
             # As the app sends it: only such a session reports a lost tunnel and takes the next connect.
             options['reuseSession'] = True
         current = json.loads(json.dumps(config))
+        if mode == 'switch':
+            options['reuseSession'] = True
         if mode == 'per-app-reload':
             options['reuseSession'] = True
             # The router a reload hands its rules to exists only when the configuration has a routing section.
             current['routing'] = {'rules': []}
         if mode == 'route-enforcement':
-            options['routePolicy'] = {'includedRoutes': ['198.18.0.0/16', '2001:db8::/32', physical_address + '/32'],
-                'excludedRoutes': ['198.18.0.99/32'], 'includeAllNetworks': False, 'enforceRoutes': True, 'hideVPNIcon': False}
+            # The excluded address is outside FakeDNS's 198.18.0.0/15, which the tunnel takes whatever its routes say.
+            options['routePolicy'] = {'includedRoutes': ['198.18.0.0/16', '203.0.113.0/24', '2001:db8::/32', physical_address + '/32'],
+                'excludedRoutes': ['203.0.113.99/32'], 'includeAllNetworks': False, 'enforceRoutes': True, 'hideVPNIcon': False}
             with physical_connection():
                 pass
         if mode == 'block-broker-death':
@@ -607,8 +646,9 @@ try:
         assert_next_hops(adapter)
         if mode == 'route-enforcement':
             prefixes = [ipaddress.ip_network(value) for value in routes]
-            assert any(ipaddress.ip_address('198.18.0.1') in p for p in prefixes)
-            assert not any(ipaddress.ip_address('198.18.0.99') in p for p in prefixes), 'Excluded route was captured'
+            for address in ('198.18.0.1', '203.0.113.98'):
+                assert any(ipaddress.ip_address(address) in p for p in prefixes), 'Missing capture route for ' + address
+            assert not any(ipaddress.ip_address('203.0.113.99') in p for p in prefixes), 'Excluded route was captured'
             try:
                 with physical_connection():
                     raise AssertionError('Physical bypass of enforced route was allowed')
@@ -814,6 +854,29 @@ try:
             http_target('198.18.0.1', http_server.server_port)
             assert powershell("(Get-NetAdapter -IncludeHidden -Name '" + adapter + "').ifIndex") == index, 'Policy reload replaced the adapter'
             broker.stdin.close()
+        elif mode == 'switch':
+            # Another server's core over the running tunnel (switchVPN): the adapter and the elevated owner
+            # stay, and the new core carries the traffic; here a server that drops it.
+            index = powershell("(Get-NetAdapter -IncludeHidden -Name '" + adapter + "').ifIndex")
+            other = json.loads(json.dumps(current))
+            other['outbounds'][0] = {'tag': 'proxy', 'protocol': 'blackhole'}
+            switched = request(broker, 'switchVPN', {'configJSON': json.dumps(other), **options})
+            assert switched.get('adapter') == ready['adapter'], 'The switch replaced the tunnel: ' + json.dumps(switched)
+            http_target('198.18.0.1', http_server.server_port, False)
+            # The Kill switch needs a start: refused, and the new core runs on.
+            try:
+                request(broker, 'switchVPN', {'configJSON': json.dumps(current), **options, 'routePolicy': {
+                    'includedRoutes': ['0.0.0.0/0', '::/0'], 'excludedRoutes': [], 'includeAllNetworks': False,
+                    'enforceRoutes': False, 'hideVPNIcon': False, 'blockWithoutVPN': True}})
+                raise AssertionError('A switch with the Kill switch was taken')
+            except RuntimeError as error:
+                assert 'vpn_reload_restart' in str(error), str(error)
+            http_target('198.18.0.1', http_server.server_port, False)
+            request(broker, 'switchVPN', {'configJSON': json.dumps(current), **options})
+            http_target('198.18.0.1', http_server.server_port)
+            http_target('2001:db8::1', http_server.server_port)
+            assert powershell("(Get-NetAdapter -IncludeHidden -Name '" + adapter + "').ifIndex") == index, 'The switch replaced the adapter'
+            broker.stdin.close()
         elif mode == 'route-enforcement':
             broker.stdin.close()
         elif mode == 'adapter-loss':
@@ -857,7 +920,7 @@ try:
             assert_fallback(adapter, True)
             # ...which take what this PC forwards while a restart's stop holds the guard without a tunnel.
             request(broker, 'stopVPN', {'hold': True})
-            wait_parked(adapter)
+            wait_parked(adapter, dns=False)
             assert_fallback(adapter, False)
             try:
                 with physical_connection():
@@ -867,6 +930,7 @@ try:
             # A disconnect releases the guard and its fallback routes; the next connect puts both back.
             request(broker, 'stopVPN', {})
             assert not loopback_fallback(), 'A disconnect kept fallback routes: ' + str(sorted(loopback_fallback()))
+            dns_probe(True)
             with physical_connection():
                 pass
             restarted = request(broker, 'runVPN', {'configJSON': json.dumps(current), **options})
@@ -932,6 +996,7 @@ try:
         print(mode + ': IPv4/IPv6 traffic and resource cleanup passed', flush=True)
     print('Windows VPN acceptance passed: ' + ', '.join(arguments.case or modes), flush=True)
 finally:
+    give_up = math.inf
     fixtures.close()
     for process in reversed(processes):
         if process.poll() is None:
@@ -941,6 +1006,7 @@ finally:
             except (OSError, subprocess.TimeoutExpired):
                 process.kill()
                 process.wait(timeout=5)
+    clear_left_block()
     for adapter in adapters:
         wait_clean(adapter)
     dns.close()

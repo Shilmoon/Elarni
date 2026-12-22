@@ -2,7 +2,7 @@
 
 Elarni fetches subscriptions with the User-Agent `Elarni/<version> (Xray; <OS>)`,
 where the OS is `Windows`, `macOS`, `Linux`, `Android` or `iOS`, for example
-`Elarni/0.7.1 (Xray; Android)`. It also sends `X-Device-OS`. Panel rules that
+`Elarni/1.2.3 (Xray; Android)`. It also sends `X-Device-OS`. Panel rules that
 pick a response by client, such as Remnawave response rules, can match the
 `Elarni/` prefix. A subscription's User agent setting replaces the header.
 
@@ -11,6 +11,119 @@ lines in the body. When a response carries `elarni://routing/` links, only those
 apply and `happ://` or `incy://` links are ignored, so one response can carry
 routing for Happ and for Elarni side by side. Some panels, such as 3x-ui, send
 their Happ routing to every client.
+
+## DNS tunnel profiles (XDNS): pending
+
+**Pending until activation.** Elarni refuses every XDNS profile on all five
+platforms; the app lists such members as skipped and imports the rest of the
+feed. This section is the proposed contract under test, not a supported setup:
+no panel renderer version, provider tier, device protection mode or release is
+approved for XDNS.
+
+### Proposed minimum profile
+
+- One VLESS server with one lowercase UUID, `encryption: none` and no flow;
+  verified TLS to a DNS `serverName` (no `allowInsecure`, no session
+  resumption, no other TLS option); mKCP (`network` or `method` `kcp`/`mkcp`).
+- One FinalMask UDP mask of type `xdns` with one to four public tunnel names
+  that do not overlap, TXT only (`types` omitted or `[16]`), `edns0` 0 or
+  512-16384, `extraPoll` 0 and no `alphabet`. Each question must carry at least
+  64 bytes and an mKCP segment may take at most 32 questions.
+- `queriesPerSecond` omitted (the shared 100 questions per second) or 1-1000;
+  see "XDNS query rate and response size" below.
+- One or two resolvers you authorize for tunnel traffic: public IP literals over
+  UDP port 53, `worker` omitted, 0 or 32. No TCP, DoH, `tlsConfig` or
+  `quicConfig`.
+- `kcpSettings` within MTU 512-1350, TTI 50-250 ms, uplink 1-5, downlink 1-20,
+  `cwndMultiplier` 1, `maxSendingWindow` one MTU to 2 MiB, `congestion` absent
+  or false. Nothing is clamped: a value outside these limits refuses the node.
+- In a full profile the other outbounds may only be `freedom`, `blackhole` or
+  `dns`; nothing may chain to, balance over or observe the XDNS outbound.
+
+The server's mKCP MTU, window and admission are its own settings: publish the
+server preset beside the client profile and test the pair. No query rate is
+qualified yet; confirm what your resolvers allow before offering a profile.
+`validateXDNSCandidate` (`Vendor/libXray/share/xdns_policy.go`) and its corpus
+`testdata/xdns_cases.json` hold the exact grammar.
+
+### Templates
+
+- **JSON template** (preferred): one full Xray client object per node, such as a
+  Remnawave response rule with an Xray JSON template or a 3x-ui JSON
+  subscription. It can carry routes and fields a link cannot.
+- **URI template with `fm`**: only
+  `vless://ID@HOST:PORT?encryption=none&security=tls&sni=NAME&type=kcp&mtu=N&tti=N&fm=MASK#Name`,
+  each field once, where `encryption`, `mtu` and `tti` may be absent and `fm` is
+  the percent-encoded mask JSON. Another field (such as `headerType`, `seed`,
+  `fp` or `alpn`), a repeated field or a second `fm` refuses the link. Serve a
+  node whose settings a link cannot hold as JSON.
+- Raw and Base64 bodies are read the same way.
+- The client mask needs its resolvers: a server mask with names alone is
+  refused, and so is a server mask added again by a global override.
+
+`Vendor/libXray/share/testdata/xdns_panels.json` holds synthetic examples of both
+templates. No real panel output has been captured or qualified.
+
+### Older clients and conventional alternatives
+
+Give the XDNS node its own name beside an unchanged conventional node. Serve it
+only to Elarni versions that accept XDNS (none yet) by matching a minimum
+version in the User-Agent; the `Elarni/` prefix alone also matches older
+versions. Other and unknown clients get conventional nodes only. The User-Agent
+is a compatibility hint, not a security boundary. Elarni never converts a
+refused XDNS node into plain mKCP or another node.
+
+### Routing choices
+
+Routing for a feed with XDNS nodes follows the rules above: the `Routing` header
+first, then routing lines in the body; when any `elarni://routing/` link is
+present only those apply, and the app applies the last one it accepts.
+`Routing-Enable: 0` turns provider routing off. A JSON body has no routing
+lines: use the header, or the profile's own `routing` for that node.
+
+### DNS for apps and the tunnel carrier
+
+The resolvers in the mask carry the tunnel itself. The carrier may use only
+these resolvers, with no fallback to the system resolver or another public
+resolver. Application lookups still follow the user's DNS, routing and
+protection settings. For example, names selected for System DNS can use the
+network resolver when the current protection mode permits it.
+
+### Restrictions and rollback
+
+Other resolver transports, record types, chains and balancers stay refused
+until each is qualified separately, and each platform and
+protection mode needs its own device tests before the gate opens. Until then
+nothing needs rolling back. After activation, withdraw a node or publish its
+replacement through the feed as usual and keep the conventional node; a
+malformed or empty response is not a withdrawal, and offline clients see the
+change at their next refresh.
+
+### What to share with support
+
+Share the Elarni version and platform, panel name and version, the template
+(JSON or URI), the message Elarni shows for the skipped node and whether the
+conventional node works. Never share subscription URLs, UUIDs, server or
+resolver addresses, tunnel or TLS server names, the `fm` value or profile JSON.
+
+### Measured server cores (15 December 2026)
+
+`TestXDNSClientReachesUpstreamServerCores` (`scripts/check-server-cores`, see
+`docs/TESTING.md`) passed once per core on loopback, each core acting as its own
+authority with no recursive resolver:
+
+| Host | Core | Result |
+|---|---|---|
+| Linux amd64 | Xray v26.11.9 (676eaf6, go1.27.3) | Pass |
+| Linux amd64 | 3x-ui v3.12.0, core Xray 26.11.9 (676eaf6) | Pass |
+| Linux amd64 | Remnawave `sha256:3d5fde656a36`, core Xray 26.11.9 (676eaf6) | Pass |
+| macOS arm64 | Xray v26.11.9 (676eaf6, go1.27.3) | Pass |
+| macOS arm64 | 3x-ui, Remnawave | No cached binaries available for this run |
+
+`TestXDNSThroughRecursiveResolvers` passed through two loopback recursive
+resolvers on ports 25354 and 25355. The run did not record their versions.
+The server checks exercised the binaries listed above. External delegation,
+panel subscription rendering, devices and protection modes remain unverified.
 
 ## XDNS query rate and response size (preview)
 

@@ -18,6 +18,7 @@ import (
 	"github.com/xtls/xray-core/common/mux"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/probe"
+	"github.com/xtls/xray-core/common/retry"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
@@ -29,6 +30,7 @@ import (
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/finalmask"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"google.golang.org/protobuf/proto"
 )
@@ -57,6 +59,17 @@ func getStatCounter(v *core.Instance, tag string) (stats.Counter, stats.Counter)
 
 	return uplinkCounter, downlinkCounter
 }
+
+// logicalError hides the text of an error on a handler whose server is logical (such as a lazy TLS
+// handshake failure naming the requested and certificate hosts), while Unwrap keeps the cause for
+// errors.Is, errors.As and errors.Cause (Elarni).
+type logicalError struct {
+	msg string
+	err error
+}
+
+func (e logicalError) Error() string { return e.msg }
+func (e logicalError) Unwrap() error { return e.err }
 
 // Handler implements outbound.Handler.
 type Handler struct {
@@ -307,9 +320,12 @@ func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 				probe.Emit(ctx, "outbound_mux_done", err, 0)
 			}
 			if err != nil {
-				err := errors.New("failed to process mux outbound traffic").Base(err)
-				session.SubmitOutboundErrorToOriginator(ctx, err)
-				errors.LogInfo(ctx, err.Error())
+				var outErr error = errors.New("failed to process mux outbound traffic").Base(err)
+				if finalmask.LogicalDestination(h.UDPMasks()) {
+					outErr = logicalError{msg: "failed to process mux outbound traffic", err: err}
+				}
+				session.SubmitOutboundErrorToOriginator(ctx, outErr)
+				errors.LogInfo(ctx, outErr.Error())
 				common.Interrupt(link.Writer)
 				common.Interrupt(link.Reader)
 			}
@@ -349,9 +365,12 @@ out:
 	}
 	if err != nil {
 		// Ensure outbound ray is properly closed.
-		err := errors.New("failed to process outbound traffic").Base(err)
-		session.SubmitOutboundErrorToOriginator(ctx, err)
-		errors.LogInfo(ctx, err.Error())
+		var outErr error = errors.New("failed to process outbound traffic").Base(err)
+		if finalmask.LogicalDestination(h.UDPMasks()) {
+			outErr = logicalError{msg: "failed to process outbound traffic", err: err}
+		}
+		session.SubmitOutboundErrorToOriginator(ctx, outErr)
+		errors.LogInfo(ctx, outErr.Error())
 		common.Interrupt(link.Writer)
 	} else {
 		if errC != nil && goerrors.Is(errC, io.ErrClosedPipe) {
@@ -406,15 +425,31 @@ func (h *Handler) Dial(ctx context.Context, dest net.Destination) (stat.Connecti
 	health := h.health.Load()
 	probe := session.IsProbe(ctx)
 	var dial uint64
+	dialCtx, release := ctx, context.CancelFunc(nil)
 	if health != nil {
-		dial = health.dialBeganCtx(ctx, probe)
+		if !probe {
+			// The failover ends a dial that waits in vain on a server it left (health.go).
+			dialCtx, release = context.WithCancel(ctx)
+		}
+		dial = health.dialBegan(ctx, probe, release)
 	}
-	conn, err := internet.Dial(ctx, dest, h.streamSettings)
+	conn, err := internet.Dial(dialCtx, dest, h.streamSettings)
 	if health != nil {
 		// A dial that ended because its own connection did says nothing about the server.
-		health.dialEndedCtx(ctx, dial, err == nil || ctx.Err() == nil, err == nil)
+		if !health.dialEnded(dial, err == nil || ctx.Err() == nil, err == nil) {
+			// The failover ended it, perhaps as it connected: the connection may hang on dialCtx.
+			if err == nil {
+				_ = conn.Close()
+			}
+			return nil, retry.ErrGivenUp
+		}
 		if err == nil {
-			return health.watch(ctx, conn, h.downlinkCounter, h.uplinkCounter, probe), nil
+			// A transport may keep using dialCtx for the connection (a gRPC stream, WebSocket
+			// early data): it is released with the connection.
+			return health.watch(ctx, conn, h.downlinkCounter, h.uplinkCounter, probe, release), nil
+		}
+		if release != nil {
+			release()
 		}
 	}
 	if err == nil && probe {
@@ -520,6 +555,15 @@ func (h *Handler) Close() error {
 	common.Close(h.proxy)
 	internet.ReleaseTransport(h.streamSettings)
 	return nil
+}
+
+// UDPMasks returns the UDP masks of the handler's stream, which it owns while it lives (Elarni: the runtime
+// metrics read the counts of its XDNS mask there).
+func (h *Handler) UDPMasks() []finalmask.UDPMask {
+	if h.streamSettings == nil || h.streamSettings.FinalMask == nil {
+		return nil
+	}
+	return h.streamSettings.FinalMask.UDPMasks()
 }
 
 // SenderSettings implements outbound.Handler.
