@@ -186,6 +186,21 @@ final class ElarniUITests: XCTestCase {
     XCTAssertFalse(app.staticTexts["privacy.title"].exists)
   }
 
+  // A subscription link can be what opens Elarni for the first time: its import question waits for Continue.
+  @MainActor
+  func testLinkOpenedUnderThePrivacyNoticeAsksAfterContinue() throws {
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", UUID().uuidString, "--privacy-notice"]
+    app.launch()
+    XCTAssertTrue(app.staticTexts["privacy.title"].waitForExistence(timeout: 10))
+    app.open(URL(string: "elarni://import/https://127.0.0.1:9/sub")!)
+    XCTAssertTrue(app.buttons["privacy.continue"].waitForExistence(timeout: 10))
+    sleep(2)
+    XCTAssertFalse(app.staticTexts["Import this link?"].exists)
+    app.buttons["privacy.continue"].tap()
+    XCTAssertTrue(app.staticTexts["Import this link?"].waitForExistence(timeout: 10))
+  }
+
   // Home's toolbar refreshes every subscription with a link, beside Import; the user's own servers have none to refresh.
   @MainActor
   func testHomeToolbarRefreshesEverySubscription() throws {

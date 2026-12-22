@@ -406,7 +406,6 @@ struct PrivacyNoticeView: View {
     .background(AppPalette.inset.ignoresSafeArea())
     .foregroundStyle(AppPalette.text)
     .tint(appTint(model.preferences.accent))
-    .interactiveDismissDisabled()
   }
   private func point(_ systemImage: String, _ text: LocalizedStringKey) -> some View {
     HStack(alignment: .top, spacing: 14) {
