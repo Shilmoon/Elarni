@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use crate::closed::Strict;
 use crate::compiler::{
     CompileError, CompiledPolicyConfig, PolicyDnsWarning, compile_xray_config,
     compile_xray_config_v2_with_manifest, compile_xray_outbound_config_v2_with_manifest,
@@ -13,7 +14,7 @@ use crate::compiler::{
 };
 use crate::model::{
     CompileRequest, PacketBackend, PreferredIp, RouteModel, RouteModelV2, RuntimeOptions,
-    SecretMaterial, SecretRef, StrictRouteModel, StrictRuntimeOptions, StrictSecretRef,
+    SecretMaterial, SecretRef,
 };
 use crate::parser::parse_hy2_uri;
 use crate::policy::{PolicyError, PolicyErrorCode, ROUTING_POLICY_VERSION, UniqueJsonValue};
@@ -242,47 +243,47 @@ struct RoutingRequest {
     keep_system_dns: bool,
 }
 
-/// The routes a server is compiled with. A v1 payload names only the first kind, a policy payload
-/// either ("routes" or "routesV2").
-enum Routes {
-    V1(RouteModel),
-    V2(RouteModelV2),
-}
-
-impl<'de> Deserialize<'de> for Routes {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        RouteModel::deserialize(deserializer).map(Self::V1)
-    }
-}
-
-/// A policy payload's routes, if any: one kind, and the policy's own under policy routing.
-fn policy_routes(
-    routes: Option<StrictRouteModel>,
-    routes_v2: Option<RouteModelV2>,
+/// Refuses a compile request that names both kinds of routes ("routesV2" is a policy payload's), or
+/// that routes by a policy without the policy's own.
+fn check_routes(
+    routes: Option<&RouteModel>,
+    routes_v2: Option<&RouteModelV2>,
     runtime: &RuntimeOptions,
-) -> Result<Option<Routes>, Refused> {
+) -> Result<(), Refused> {
     match (routes, routes_v2) {
         (Some(_), Some(_)) => Err(policy_invalid("routes and routesV2 are mutually exclusive")),
-        (None, Some(routes)) => Ok(Some(Routes::V2(routes))),
         (_, None) if runtime.policy_routing.is_some() => Err(policy_invalid(
             "routesV2 is required when policyRouting is present",
         )),
-        (routes, None) => Ok(routes.map(|routes| Routes::V1(routes.0))),
+        _ => Ok(()),
     }
 }
 
-/// [policy_routes] for a lone server, which has no routes of its own.
-fn required_policy_routes(
-    routes: Option<StrictRouteModel>,
-    routes_v2: Option<RouteModelV2>,
-    runtime: &RuntimeOptions,
-) -> Result<Routes, Refused> {
-    let missing = || policy_invalid("routes or routesV2 is required");
-    if routes.is_none() && routes_v2.is_none() {
-        return Err(missing());
+/// A compile payload: a policy one is read closed from [raw], with no nulls, no arrays for objects
+/// and no duplicate keys.
+fn compile_request<T: DeserializeOwned>(
+    raw: &[u8],
+    payload: Value,
+    invalid_payload: &str,
+) -> Result<T, Refused> {
+    if !payload_requests_policy_compilation(&payload) {
+        return decode_object(payload, json!({"error": invalid_payload}));
     }
-    policy_routes(routes, routes_v2, runtime)?.ok_or_else(missing)
+    policy_compile_payload(raw)?;
+    strict::<Strict<T>>(raw, policy_invalid(invalid_payload)).map(|request| request.0)
 }
+
+/// What a lone server's payload without routes is refused with: it has none of its own.
+fn routes_required(policy_version: Option<u32>, invalid_payload: &str) -> Refused {
+    match policy_version {
+        Some(_) => policy_invalid("routes or routesV2 is required"),
+        None => invalid(json!({"error": invalid_payload})),
+    }
+}
+
+const INVALID_URI_PAYLOAD: &str = "invalid compile URI payload";
+const INVALID_OUTBOUND_PAYLOAD: &str = "invalid outbound compile payload";
+const INVALID_PROFILE_PAYLOAD: &str = "invalid profile compile payload";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -290,7 +291,8 @@ struct CompileUriRequest {
     uri: String,
     authentication_ref: SecretRef,
     obfuscation_ref: Option<SecretRef>,
-    routes: Routes,
+    routes: Option<RouteModel>,
+    routes_v2: Option<RouteModelV2>,
     socks_port: u16,
     #[serde(default)]
     packet_backend: PacketBackend,
@@ -298,8 +300,6 @@ struct CompileUriRequest {
     tun_mtu: u16,
     #[serde(default)]
     runtime: RuntimeOptions,
-    /// Set for a policy request, never read from a v1 payload.
-    #[serde(skip)]
     policy_version: Option<u32>,
 }
 
@@ -307,7 +307,8 @@ struct CompileUriRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CompileOutboundRequest {
     outbound: Value,
-    routes: Routes,
+    routes: Option<RouteModel>,
+    routes_v2: Option<RouteModelV2>,
     socks_port: u16,
     #[serde(default)]
     packet_backend: PacketBackend,
@@ -315,8 +316,6 @@ struct CompileOutboundRequest {
     tun_mtu: u16,
     #[serde(default)]
     runtime: RuntimeOptions,
-    /// Set for a policy request, never read from a v1 payload.
-    #[serde(skip)]
     policy_version: Option<u32>,
 }
 
@@ -324,7 +323,8 @@ struct CompileOutboundRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CompileProfileRequest {
     profile: Value,
-    routes: Option<Routes>,
+    routes: Option<RouteModel>,
+    routes_v2: Option<RouteModelV2>,
     socks_port: u16,
     #[serde(default)]
     packet_backend: PacketBackend,
@@ -333,71 +333,7 @@ struct CompileProfileRequest {
     #[serde(default)]
     runtime: RuntimeOptions,
     preferred_ip: Option<PreferredIp>,
-    /// Set for a policy request, never read from a v1 payload.
-    #[serde(skip)]
     policy_version: Option<u32>,
-}
-
-/// The policy forms of the compile requests ([policy_compile_payload]): no nulls, no arrays for
-/// objects, no duplicate keys.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StrictCompileUriRequest {
-    uri: String,
-    authentication_ref: StrictSecretRef,
-    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
-    obfuscation_ref: Option<StrictSecretRef>,
-    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
-    routes: Option<StrictRouteModel>,
-    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
-    routes_v2: Option<RouteModelV2>,
-    socks_port: u16,
-    #[serde(default, deserialize_with = "crate::policy::deserialize_string_enum")]
-    packet_backend: PacketBackend,
-    #[serde(default = "default_tun_mtu")]
-    tun_mtu: u16,
-    #[serde(default)]
-    runtime: StrictRuntimeOptions,
-    policy_version: u32,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StrictCompileOutboundRequest {
-    outbound: UniqueJsonValue,
-    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
-    routes: Option<StrictRouteModel>,
-    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
-    routes_v2: Option<RouteModelV2>,
-    socks_port: u16,
-    #[serde(default, deserialize_with = "crate::policy::deserialize_string_enum")]
-    packet_backend: PacketBackend,
-    #[serde(default = "default_tun_mtu")]
-    tun_mtu: u16,
-    #[serde(default)]
-    runtime: StrictRuntimeOptions,
-    policy_version: u32,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StrictCompileProfileRequest {
-    profile: UniqueJsonValue,
-    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
-    routes: Option<StrictRouteModel>,
-    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
-    routes_v2: Option<RouteModelV2>,
-    socks_port: u16,
-    #[serde(default, deserialize_with = "crate::policy::deserialize_string_enum")]
-    packet_backend: PacketBackend,
-    #[serde(default = "default_tun_mtu")]
-    tun_mtu: u16,
-    #[serde(default)]
-    runtime: StrictRuntimeOptions,
-    #[serde(default, deserialize_with = "crate::policy::some_string_enum")]
-    preferred_ip: Option<PreferredIp>,
-    policy_version: u32,
-    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
     policy_group_import_version: Option<u32>,
 }
 
@@ -655,7 +591,7 @@ fn reply(operation: &str, payload: Value, raw: &[u8]) -> Result<ExecuteBody, Ref
         "subscriptionMerge" => {
             let error = json!({"error": "invalid subscription merge payload"});
             let request = if payload.get("policyVersion").is_some() {
-                strict::<crate::subscription::StrictMergeRequest>(raw, invalid(error))?.0
+                strict::<Strict<crate::subscription::MergeRequest>>(raw, invalid(error))?.0
             } else {
                 strict(raw, invalid(error))?
             };
@@ -857,48 +793,25 @@ fn reply(operation: &str, payload: Value, raw: &[u8]) -> Result<ExecuteBody, Ref
         }
         "routingDraft" => return routing_draft(payload),
         "compileHy2Uri" => {
-            let request = if payload_requests_policy_compilation(&payload) {
-                policy_compile_payload(raw)?;
-                CompileUriRequest::from_policy(strict(
-                    raw,
-                    policy_invalid("invalid compile URI payload"),
-                )?)?
-            } else {
-                decode(payload, json!({"error": "invalid compile URI payload"}))?
-            };
+            let request: CompileUriRequest = compile_request(raw, payload, INVALID_URI_PAYLOAD)?;
             request.compile()?.response()
         }
         "compileProfile" => {
-            let mut request = if payload_requests_policy_compilation(&payload) {
-                policy_compile_payload(raw)?;
-                let request: ObjectOnly<StrictCompileProfileRequest> =
-                    strict(raw, policy_invalid("invalid profile compile payload"))?;
-                let import_version = request.0.policy_group_import_version;
-                let mut request = CompileProfileRequest::from_policy(request)?;
-                request.runtime.policy_group_import_version =
-                    import_version.unwrap_or(crate::profile::POLICY_GROUP_IMPORT_DISABLED);
-                request
-            } else {
-                let error = json!({"error": "invalid profile compile payload"});
-                let UniqueJsonValue(payload) = strict(raw, invalid(error.clone()))?;
-                decode_object(payload, error)?
-            };
+            if !payload_requests_policy_compilation(&payload) {
+                let refused = invalid(json!({"error": INVALID_PROFILE_PAYLOAD}));
+                strict::<UniqueJsonValue>(raw, refused)?;
+            }
+            let mut request: CompileProfileRequest =
+                compile_request(raw, payload, INVALID_PROFILE_PAYLOAD)?;
+            request.runtime.policy_group_import_version = request
+                .policy_group_import_version
+                .unwrap_or(crate::profile::POLICY_GROUP_IMPORT_DISABLED);
             let compiled = request.compile()?;
             request.response(&compiled)
         }
         "compileOutbound" => {
-            let request = if payload_requests_policy_compilation(&payload) {
-                policy_compile_payload(raw)?;
-                CompileOutboundRequest::from_policy(strict(
-                    raw,
-                    policy_invalid("invalid outbound compile payload"),
-                )?)?
-            } else {
-                decode(
-                    payload,
-                    json!({"error": "invalid outbound compile payload"}),
-                )?
-            };
+            let request: CompileOutboundRequest =
+                compile_request(raw, payload, INVALID_OUTBOUND_PAYLOAD)?;
             request.compile()?.response()
         }
         "directSources" => direct_sources(raw, &payload)?,
@@ -1539,15 +1452,13 @@ where
     PolicyReply: serde::Serialize,
 {
     use crate::routing_explain::PolicyExplainError;
-    const POLICY_EXPLAIN_KEYS: [&str; 11] = [
+    const POLICY_EXPLAIN_KEYS: [&str; 9] = [
         "policyVersion",
         "policy",
-        "routesV2",
         "catalog",
         "managedLists",
         "defaultProxy",
         "systemDnsUnavailable",
-        "validationMode",
         "runtimeSnapshot",
         "draftRevision",
         "assetRevision",
@@ -1558,11 +1469,6 @@ where
     }
     let probe = policy_payload(raw, "invalid policy explain payload", "explanations")?;
     check_version(probe.get("policy"), "policy", ROUTING_POLICY_VERSION)?;
-    check_version(
-        probe.get("routesV2"),
-        "routesV2",
-        crate::model::ROUTE_MODEL_V2_VERSION,
-    )?;
     let request = strict(raw, policy_invalid(invalid_policy))?;
     explained(explain_policy(&request).map_err(|error| match error {
         PolicyExplainError::Policy(error) => policy_refused(error),
@@ -1696,25 +1602,9 @@ impl CompiledOutbound {
 }
 
 impl CompileUriRequest {
-    fn from_policy(
-        ObjectOnly(request): ObjectOnly<StrictCompileUriRequest>,
-    ) -> Result<Self, Refused> {
-        let runtime = request.runtime.0;
-        Ok(Self {
-            uri: request.uri,
-            authentication_ref: request.authentication_ref.0,
-            obfuscation_ref: request.obfuscation_ref.map(|secret| secret.0),
-            routes: required_policy_routes(request.routes, request.routes_v2, &runtime)?,
-            socks_port: request.socks_port,
-            packet_backend: request.packet_backend,
-            tun_mtu: request.tun_mtu,
-            runtime,
-            policy_version: Some(request.policy_version),
-        })
-    }
-
     fn compile(self) -> Result<CompiledOutbound, Refused> {
         let policy_version = self.policy_version;
+        check_routes(self.routes.as_ref(), self.routes_v2.as_ref(), &self.runtime)?;
         let parsed = parse_hy2_uri(&self.uri, self.authentication_ref, self.obfuscation_ref)
             .map_err(|error| {
                 let (_, body) = match policy_version {
@@ -1738,8 +1628,9 @@ impl CompileUriRequest {
                 .clone(),
             value,
         });
-        match self.routes {
-            Routes::V1(routes) => compile_xray_config(&CompileRequest {
+        match (self.routes, self.routes_v2) {
+            (None, None) => return Err(routes_required(policy_version, INVALID_URI_PAYLOAD)),
+            (Some(routes), _) => compile_xray_config(&CompileRequest {
                 endpoint: parsed.endpoint,
                 authentication,
                 obfuscation_password,
@@ -1750,7 +1641,7 @@ impl CompileUriRequest {
                 runtime: self.runtime,
             })
             .map(|config| CompiledOutbound::v1(config, endpoint_host, policy_version)),
-            Routes::V2(routes) => compile_xray_config_v2_with_manifest(
+            (None, Some(routes)) => compile_xray_config_v2_with_manifest(
                 &parsed.endpoint,
                 &authentication,
                 obfuscation_password.as_ref(),
@@ -1767,28 +1658,14 @@ impl CompileUriRequest {
 }
 
 impl CompileOutboundRequest {
-    fn from_policy(
-        ObjectOnly(request): ObjectOnly<StrictCompileOutboundRequest>,
-    ) -> Result<Self, Refused> {
-        if !request.outbound.0.is_object() {
-            return Err(policy_invalid("outbound must be a JSON object"));
-        }
-        let runtime = request.runtime.0;
-        Ok(Self {
-            outbound: request.outbound.0,
-            routes: required_policy_routes(request.routes, request.routes_v2, &runtime)?,
-            socks_port: request.socks_port,
-            packet_backend: request.packet_backend,
-            tun_mtu: request.tun_mtu,
-            runtime,
-            policy_version: Some(request.policy_version),
-        })
-    }
-
     fn compile(self) -> Result<CompiledOutbound, Refused> {
         let policy_version = self.policy_version;
-        match &self.routes {
-            Routes::V1(routes) => compile_xray_outbound_config_with_options(
+        check_routes(self.routes.as_ref(), self.routes_v2.as_ref(), &self.runtime)?;
+        match (&self.routes, &self.routes_v2) {
+            (None, None) => {
+                return Err(routes_required(policy_version, INVALID_OUTBOUND_PAYLOAD));
+            }
+            (Some(routes), _) => compile_xray_outbound_config_with_options(
                 self.outbound,
                 routes,
                 self.socks_port,
@@ -1797,7 +1674,7 @@ impl CompileOutboundRequest {
                 &self.runtime,
             )
             .map(|(config, host)| CompiledOutbound::v1(config, host, policy_version)),
-            Routes::V2(routes) => compile_xray_outbound_config_v2_with_manifest(
+            (None, Some(routes)) => compile_xray_outbound_config_v2_with_manifest(
                 self.outbound,
                 routes,
                 self.socks_port,
@@ -1812,39 +1689,13 @@ impl CompileOutboundRequest {
 }
 
 impl CompileProfileRequest {
-    fn from_policy(
-        ObjectOnly(request): ObjectOnly<StrictCompileProfileRequest>,
-    ) -> Result<Self, Refused> {
-        if !request.profile.0.is_object() {
-            return Err(policy_invalid("profile must be a JSON object"));
-        }
-        let runtime = request.runtime.0;
-        Ok(Self {
-            profile: request.profile.0,
-            routes: policy_routes(request.routes, request.routes_v2, &runtime)?,
-            socks_port: request.socks_port,
-            packet_backend: request.packet_backend,
-            tun_mtu: request.tun_mtu,
-            runtime,
-            preferred_ip: request.preferred_ip,
-            policy_version: Some(request.policy_version),
-        })
-    }
-
     /// Compiles the profile, which is taken out of the request.
     fn compile(&mut self) -> Result<CompiledProfile, Refused> {
+        let (routes, routes_v2) = (self.routes.as_ref(), self.routes_v2.as_ref());
+        check_routes(routes, routes_v2, &self.runtime)?;
         let profile = std::mem::take(&mut self.profile);
-        let (routes, routes_v2) = self.routes();
         self.compile_with(profile, routes, routes_v2, &self.runtime, self.preferred_ip)
             .map_err(|error| compile_refused_for(self.policy_version, error))
-    }
-
-    fn routes(&self) -> (Option<&RouteModel>, Option<&RouteModelV2>) {
-        match &self.routes {
-            Some(Routes::V1(routes)) => (Some(routes), None),
-            Some(Routes::V2(routes)) => (None, Some(routes)),
-            None => (None, None),
-        }
     }
 
     /// [profile] compiled for this request's tunnel under [routes_v2], or else [routes].
@@ -1961,14 +1812,13 @@ fn policy_direct_sources(raw: &[u8]) -> Result<Value, Refused> {
     }
     let options = DirectSourcesOptions::take(&mut payload)?;
     let payload = Value::Object(payload);
+    let invalid_payload = |_| policy_invalid("invalid direct sources payload");
     if profile {
-        let request = serde_json::from_value(payload)
-            .map_err(|_| policy_invalid("invalid profile direct sources payload"))?;
-        profile_direct_sources(CompileProfileRequest::from_policy(request)?, options)
+        let Strict(request) = serde_json::from_value(payload).map_err(invalid_payload)?;
+        profile_direct_sources(request, options)
     } else {
-        let request = serde_json::from_value(payload)
-            .map_err(|_| policy_invalid("invalid outbound direct sources payload"))?;
-        outbound_direct_sources(CompileOutboundRequest::from_policy(request)?, options)
+        let Strict(request) = serde_json::from_value(payload).map_err(invalid_payload)?;
+        outbound_direct_sources(request, options)
     }
 }
 
@@ -2105,38 +1955,25 @@ fn prepared_direct_sources(raw: &[u8]) -> Result<Value, Refused> {
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct Payload {
         policy_version: u32,
-        #[serde(default, deserialize_with = "crate::policy::some_non_null")]
-        config: Option<UniqueJsonValue>,
-        #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+        config: Option<Value>,
         config_utf8: Option<String>,
-        #[serde(default, deserialize_with = "crate::policy::some_non_null")]
         policy_manifest: Option<Value>,
-        #[serde(default, deserialize_with = "crate::policy::some_non_null")]
         failover: Option<ProfileFailover>,
-        #[serde(default, deserialize_with = "crate::policy::some_non_null")]
         prefix: Option<String>,
-        #[serde(default, deserialize_with = "crate::policy::some_non_null")]
         is_profile: Option<bool>,
-        #[serde(default, deserialize_with = "crate::policy::some_non_null")]
-        files: Option<ObjectOnly<crate::routing_explain::GeoFiles>>,
-        #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+        files: Option<crate::routing_explain::GeoFiles>,
         strict_kill_switch: Option<bool>,
-        #[serde(default, deserialize_with = "crate::policy::some_non_null")]
         system_dns_unavailable: Option<bool>,
-        #[serde(default, deserialize_with = "crate::policy::some_non_null")]
         live_state: Option<crate::direct_sources::DirectSourcesLiveState>,
-        #[serde(default, deserialize_with = "crate::policy::some_non_null")]
         failed_outbounds: Option<std::collections::BTreeSet<String>>,
-        #[serde(default, deserialize_with = "crate::policy::some_non_null")]
         unprepared_members: Option<Vec<crate::direct_sources::UnpreparedMemberRef>>,
-        #[serde(default, deserialize_with = "crate::policy::some_non_null")]
         manual_groups: Option<Vec<crate::direct_sources::ManualGroupSpec>>,
     }
     let refused = policy_invalid("invalid prepared direct sources payload");
-    let ObjectOnly(request): ObjectOnly<Payload> = strict(raw, refused)?;
+    let Strict(request): Strict<Payload> = strict(raw, refused)?;
     let (config, config_bytes): (Value, Option<Vec<u8>>) =
         match (request.config, request.config_utf8) {
-            (Some(UniqueJsonValue(config)), None) if config.is_object() => (config, None),
+            (Some(config), None) => (config, None),
             (None, Some(text)) => {
                 let UniqueJsonValue(config) = serde_json::from_str(&text)
                     .map_err(|_| policy_invalid("invalid configUtf8 payload"))?;
@@ -2180,7 +2017,7 @@ fn prepared_direct_sources(raw: &[u8]) -> Result<Value, Refused> {
         compiled_from: None,
     }
     .sources(DirectSourcesOptions {
-        files: request.files.map(|files| files.0).unwrap_or_default(),
+        files: request.files.unwrap_or_default(),
         system_dns_unavailable: request.strict_kill_switch.unwrap_or(false)
             || request.system_dns_unavailable.unwrap_or(false),
         live_state: request.live_state,
@@ -2291,7 +2128,7 @@ fn merge_admitted_candidate_manual_sources(
             continue;
         }
         let (routes, routes_v2) = if candidate.same_routes {
-            request.routes()
+            (request.routes.as_ref(), request.routes_v2.as_ref())
         } else {
             (candidate.routes.as_ref(), candidate.routes_v2.as_ref())
         };

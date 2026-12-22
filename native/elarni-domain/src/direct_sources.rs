@@ -10,13 +10,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
-use serde::{Deserialize, Deserializer, Serialize, de};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::closed::{closed_input, closed_text};
 use crate::compiler::{PER_APP_RULE_PREFIX, fallback_rule};
 use crate::geodata::ListKind;
 use crate::outbound_registry::{POLICY_RULE_PREFIX, RULE_SET_HELPER_ROLE_SEGMENT};
-use crate::policy::{deserialize_object, some_non_null};
+use crate::policy::some_non_null;
 use crate::policy_manifest::{
     MAX_MANIFEST_GROUPS, MAX_MANIFEST_OWNERS, PRIMARY_FAILOVER_BALANCER, PolicyGroupLiveChoice,
     PolicyManifest, fold_key, folded_entry, has_duplicate_folded_keys, has_policy_prefix_fold,
@@ -29,75 +30,43 @@ use crate::routing_explain::{
 /// Maximum entries accepted in `failedOutbounds` or `manualGroups`.
 pub(crate) const MAX_DIRECT_SOURCE_GROUPS: usize = 1_024;
 
-macro_rules! strict_object_struct {
-    (
-        $(#[$meta:meta])*
-        $vis:vis struct $name:ident ($raw:ident) {
-            $( $(#[$fmeta:meta])* $fvis:vis $field:ident : $ty:ty ),* $(,)?
-        }
-    ) => {
-        $(#[$meta])*
-        $vis struct $name {
-            $( $fvis $field: $ty, )*
-        }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        struct $raw {
-            $( $(#[$fmeta])* $field: $ty, )*
-        }
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                let raw: $raw = deserialize_object(deserializer)?;
-                Ok(Self { $( $field: raw.$field, )* })
-            }
-        }
-    };
-}
+closed_input!(
+    DirectSourcesGroupState,
+    DirectSourcesLiveState,
+    UnpreparedMemberRef,
+    ManualGroupSpec,
+);
+closed_text!(LiveGroupSelectionState);
 
 /// Live selection state of one managed policy group (PR 23 `directSources` v2).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(remote = "Self", rename_all = "camelCase")]
 pub(crate) enum LiveGroupSelectionState {
     Active,
     Blocked,
     Unknown,
 }
 
-impl<'de> Deserialize<'de> for LiveGroupSelectionState {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match String::deserialize(deserializer)?.as_str() {
-            "active" => Ok(Self::Active),
-            "blocked" => Ok(Self::Blocked),
-            "unknown" => Ok(Self::Unknown),
-            other => Err(de::Error::unknown_variant(
-                other,
-                &["active", "blocked", "unknown"],
-            )),
-        }
-    }
+/// Live selection override for one declared `PolicyGroupManifest` slot.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct DirectSourcesGroupState {
+    pub(crate) slot: u32,
+    pub(crate) state: LiveGroupSelectionState,
+    #[serde(default, deserialize_with = "some_non_null")]
+    pub(crate) active_member: Option<u32>,
 }
 
-strict_object_struct! {
-    /// Live selection override for one declared `PolicyGroupManifest` slot.
-    #[derive(Clone, Debug, Eq, PartialEq)]
-    pub(crate) struct DirectSourcesGroupState(RawDirectSourcesGroupState) {
-        pub(crate) slot: u32,
-        pub(crate) state: LiveGroupSelectionState,
-        #[serde(default, deserialize_with = "some_non_null")]
-        pub(crate) active_member: Option<u32>,
-    }
-}
-
-strict_object_struct! {
-    /// Optional live session state supplied to v2 `directSources`.
-    #[derive(Clone, Debug, Default, Eq, PartialEq)]
-    pub(crate) struct DirectSourcesLiveState(RawDirectSourcesLiveState) {
-        #[serde(default)]
-        pub(crate) groups: Vec<DirectSourcesGroupState>,
-        #[serde(default, deserialize_with = "some_non_null")]
-        pub(crate) active_rule_set: Option<String>,
-        #[serde(default)]
-        pub(crate) recovery_state_unknown: bool,
-    }
+/// Optional live session state supplied to v2 `directSources`.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct DirectSourcesLiveState {
+    #[serde(default)]
+    pub(crate) groups: Vec<DirectSourcesGroupState>,
+    #[serde(default, deserialize_with = "some_non_null")]
+    pub(crate) active_rule_set: Option<String>,
+    #[serde(default)]
+    pub(crate) recovery_state_unknown: bool,
 }
 
 impl DirectSourcesLiveState {
@@ -164,13 +133,12 @@ impl DirectSourcesLiveState {
     }
 }
 
-strict_object_struct! {
-    /// Identifies one policy group member `(group, member)` treated as unprepared/blocked.
-    #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-    pub(crate) struct UnpreparedMemberRef(RawUnpreparedMemberRef) {
-        pub(crate) group: u32,
-        pub(crate) member: u32,
-    }
+/// Identifies one policy group member `(group, member)` treated as unprepared/blocked.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct UnpreparedMemberRef {
+    pub(crate) group: u32,
+    pub(crate) member: u32,
 }
 
 pub(crate) fn validate_unprepared_members(
@@ -195,14 +163,13 @@ pub(crate) fn validate_unprepared_members(
     Ok(set)
 }
 
-strict_object_struct! {
-    /// Optional manual provider group spec passed beside a compiled/prepared config.
-    #[derive(Clone, Debug, Eq, PartialEq)]
-    pub(crate) struct ManualGroupSpec(RawManualGroupSpec) {
-        pub(crate) name: String,
-        pub(crate) options: Vec<String>,
-        pub(crate) selected: String,
-    }
+/// Optional manual provider group spec passed beside a compiled/prepared config.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ManualGroupSpec {
+    pub(crate) name: String,
+    pub(crate) options: Vec<String>,
+    pub(crate) selected: String,
 }
 
 /// Inactive manual alternatives preserved from provider `elarniGroups` (or `manualGroups`).

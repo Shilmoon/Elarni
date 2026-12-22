@@ -8,17 +8,18 @@ use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::net::IpAddr;
 
-use serde::{Deserialize, Deserializer, Serialize, de};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::catalog::is_valid_identity_digest;
+use crate::closed::{closed_struct, closed_tagged, redacted_debug, string_enum};
 use crate::policy::{
     CatalogNode, MAX_POLICY_GROUPS, ManagedSourcesContext, NodeEligibility, PolicyCatalogContext,
     PolicyError, PolicyErrorCode, PolicyGroup, PolicyGroupMember, PolicyGroupStrategy, PolicyRule,
     PolicyTarget, ROUTING_POLICY_VERSION, RoutingPolicy, ServerRef, UnavailableReason,
-    ValidationMode, deserialize_object, deserialize_unique_map, ensure_limit, non_null_json_object,
-    some_label, some_non_null, some_non_null_json_object, validate_catalog_node_eligibility,
-    validate_id, validate_managed_source_id, validate_policy_groups,
+    ValidationMode, deserialize_unique_map, ensure_limit, non_null_json_object, some_label,
+    some_non_null, some_non_null_json_object, validate_catalog_node_eligibility, validate_id,
+    validate_managed_source_id, validate_policy_groups,
 };
 use crate::policy_edit::{self, PolicyEdit};
 use crate::policy_manifest::has_duplicate_folded_keys;
@@ -34,52 +35,6 @@ const MAX_TRACKED_BINDINGS: usize = 16_384;
 const MAX_CONFIRMATIONS: usize = 1_024;
 const MAX_APP_ID_BYTES: usize = 512;
 const ZERO_DIGEST: &str = "0000000000000000000000000000000000000000000000000000000000000000";
-
-macro_rules! string_enum {
-    ($(#[$meta:meta])* pub enum $name:ident { $($variant:ident => $wire:literal),+ $(,)? }) => {
-        $(#[$meta])*
-        #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-        #[serde(rename_all = "camelCase")]
-        pub enum $name { $($variant),+ }
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                match String::deserialize(deserializer)?.as_str() {
-                    $($wire => Ok(Self::$variant),)+
-                    other => Err(de::Error::unknown_variant(other, &[$($wire),+])),
-                }
-            }
-        }
-    };
-}
-
-macro_rules! closed_struct {
-    ($(#[$meta:meta])* pub struct $name:ident ($raw:ident) { $($(#[$fmeta:meta])* pub $field:ident : $ty:ty),* $(,)? }) => {
-        $(#[$meta])*
-        #[derive(Clone, Eq, PartialEq, Serialize)]
-        #[serde(rename_all = "camelCase")]
-        pub struct $name { $($(#[$fmeta])* pub $field: $ty,)* }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        struct $raw { $($(#[$fmeta])* $field: $ty,)* }
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                let raw: $raw = deserialize_object(deserializer)?;
-                Ok(Self { $($field: raw.$field,)* })
-            }
-        }
-    };
-}
-
-macro_rules! redacted_debug {
-    ($ty:ty, $fmt:literal $(, |$self:ident| $($arg:expr),+ )?) => {
-        impl fmt::Debug for $ty {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                $(let $self = self;)?
-                write!(f, $fmt $(, $($arg),+)?)
-            }
-        }
-    };
-}
 
 fn is_false(value: &bool) -> bool {
     !*value
@@ -114,7 +69,7 @@ fn validate_app_id(app_id: &str) -> Result<(), PolicyError> {
 
 closed_struct! {
     /// A routing or DNS list of a profile.
-    pub struct ManagedSourceRef (RawManagedSourceRef) {
+    pub struct ManagedSourceRef {
         pub id: String,
         pub destination: ManagedDestination,
     }
@@ -122,7 +77,7 @@ closed_struct! {
 
 closed_struct! {
     /// One profile in a [`CatalogGraphSnapshot`], including disabled profiles and provider originals.
-    pub struct CatalogProfileSnapshot (RawCatalogProfileSnapshot) {
+    pub struct CatalogProfileSnapshot {
         pub id: String,
         pub enabled: bool,
         #[serde(default, skip_serializing_if = "is_false")]
@@ -147,7 +102,7 @@ redacted_debug!(
 );
 
 closed_struct! {
-    pub struct PerAppTargetRef (RawPerAppTargetRef) {
+    pub struct PerAppTargetRef {
         pub app_id: String,
         pub server: ServerRef,
     }
@@ -155,7 +110,7 @@ closed_struct! {
 redacted_debug!(PerAppTargetRef, "PerAppTargetRef([REDACTED])");
 
 closed_struct! {
-    pub struct SourceAssignmentRef (RawSourceAssignmentRef) {
+    pub struct SourceAssignmentRef {
         pub subscription_id: String,
         pub profile_id: String,
     }
@@ -164,7 +119,7 @@ redacted_debug!(SourceAssignmentRef, "SourceAssignmentRef([REDACTED])");
 
 closed_struct! {
     /// Secret-free catalog graph snapshot evaluated by [`routing_policy_impact`].
-    pub struct CatalogGraphSnapshot (RawCatalogGraphSnapshot) {
+    pub struct CatalogGraphSnapshot {
         pub revision: u64,
         #[serde(default)]
         pub policy_groups: Vec<PolicyGroup>,
@@ -190,11 +145,13 @@ redacted_debug!(
 );
 
 /// One proposed catalog mutation previewed by [`routing_policy_impact`].
-#[derive(Clone, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(
+    remote = "Self",
     tag = "kind",
     rename_all = "camelCase",
-    rename_all_fields = "camelCase"
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
 )]
 pub enum CatalogMutation {
     DeleteServer { server: ServerRef },
@@ -203,54 +160,7 @@ pub enum CatalogMutation {
     DeleteGroup { group_id: String },
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawCatalogMutation {
-    kind: String,
-    #[serde(default, deserialize_with = "some_non_null")]
-    server: Option<ServerRef>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    subscription_id: Option<String>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    group_id: Option<String>,
-}
-
-impl<'de> Deserialize<'de> for CatalogMutation {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let r: RawCatalogMutation = deserialize_object(deserializer)?;
-        let (no_sub, no_grp) = (r.subscription_id.is_none(), r.group_id.is_none());
-        match r.kind.as_str() {
-            "deleteServer" if no_sub && no_grp => Ok(Self::DeleteServer {
-                server: r.server.ok_or_else(|| de::Error::missing_field("server"))?,
-            }),
-            "hideServer" if no_sub && no_grp => Ok(Self::HideServer {
-                server: r.server.ok_or_else(|| de::Error::missing_field("server"))?,
-            }),
-            "removeSubscription" if r.server.is_none() && no_grp => Ok(Self::RemoveSubscription {
-                subscription_id: r
-                    .subscription_id
-                    .ok_or_else(|| de::Error::missing_field("subscriptionId"))?,
-            }),
-            "deleteGroup" if r.server.is_none() && no_sub => Ok(Self::DeleteGroup {
-                group_id: r
-                    .group_id
-                    .ok_or_else(|| de::Error::missing_field("groupId"))?,
-            }),
-            "deleteServer" | "hideServer" | "removeSubscription" | "deleteGroup" => {
-                Err(de::Error::custom("unexpected field for catalog mutation"))
-            }
-            other => Err(de::Error::unknown_variant(
-                other,
-                &[
-                    "deleteServer",
-                    "hideServer",
-                    "removeSubscription",
-                    "deleteGroup",
-                ],
-            )),
-        }
-    }
-}
+closed_tagged!(CatalogMutation);
 
 impl fmt::Debug for CatalogMutation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -265,7 +175,7 @@ impl fmt::Debug for CatalogMutation {
 
 closed_struct! {
     /// Request payload for `routingPolicyImpact` (Plan §3.5).
-    pub struct PolicyImpactRequest (RawPolicyImpactRequest) {
+    pub struct PolicyImpactRequest {
         pub policy_version: u32,
         pub catalog: CatalogGraphSnapshot,
         /// Applied together: the report describes the catalog after all of them.
@@ -280,12 +190,12 @@ redacted_debug!(
     s.mutations
 );
 
-string_enum! { pub enum GroupImpactConsequence { ContinuesWithRemainingMembers => "continuesWithRemainingMembers", SelectedMemberLostBlocked => "selectedMemberLostBlocked", BecomesEmptyBlocked => "becomesEmptyBlocked" } }
-string_enum! { pub enum ImpactRuleKind { Custom => "custom", Managed => "managed" } }
-string_enum! { pub enum RuleReferenceImpactKind { DirectServer => "directServer", DirectGroup => "directGroup", ViaGroup => "viaGroup" } }
-string_enum! { pub enum RuleImpactConsequence { RequiresReplacementOrBlock => "requiresReplacementOrBlock", GroupBecomesBlocked => "groupBecomesBlocked", GroupMembershipChanged => "groupMembershipChanged" } }
-string_enum! { pub enum PerAppImpactConsequence { FollowRoutingRules => "followRoutingRules" } }
-string_enum! { pub enum AssignmentImpactReason { SubscriptionRemoved => "subscriptionRemoved", AssignedProfileAffected => "assignedProfileAffected" } }
+string_enum! { pub enum GroupImpactConsequence { ContinuesWithRemainingMembers, SelectedMemberLostBlocked, BecomesEmptyBlocked } }
+string_enum! { pub enum ImpactRuleKind { Custom, Managed } }
+string_enum! { pub enum RuleReferenceImpactKind { DirectServer, DirectGroup, ViaGroup } }
+string_enum! { pub enum RuleImpactConsequence { RequiresReplacementOrBlock, GroupBecomesBlocked, GroupMembershipChanged } }
+string_enum! { pub enum PerAppImpactConsequence { FollowRoutingRules } }
+string_enum! { pub enum AssignmentImpactReason { SubscriptionRemoved, AssignedProfileAffected } }
 
 #[derive(Clone, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -702,11 +612,13 @@ fn validate_impact_snapshot(catalog: &CatalogGraphSnapshot) -> Result<(), Policy
 // ---------------------------------------------------------------------------
 
 /// Stable locator for one fixed/managed rule binding or shared group member binding.
-#[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(
+    remote = "Self",
     tag = "kind",
     rename_all = "camelCase",
-    rename_all_fields = "camelCase"
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
 )]
 pub enum BindingLocator {
     CustomRule {
@@ -723,65 +635,7 @@ pub enum BindingLocator {
     },
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawBindingLocator {
-    kind: String,
-    #[serde(default, deserialize_with = "some_non_null")]
-    profile_id: Option<String>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    rule_id: Option<String>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    source_id: Option<String>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    group_id: Option<String>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    member_id: Option<String>,
-}
-
-impl<'de> Deserialize<'de> for BindingLocator {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let r: RawBindingLocator = deserialize_object(deserializer)?;
-        let no_grp = r.group_id.is_none() && r.member_id.is_none();
-        match r.kind.as_str() {
-            "customRule" if r.source_id.is_none() && no_grp => Ok(Self::CustomRule {
-                profile_id: r
-                    .profile_id
-                    .ok_or_else(|| de::Error::missing_field("profileId"))?,
-                rule_id: r
-                    .rule_id
-                    .ok_or_else(|| de::Error::missing_field("ruleId"))?,
-            }),
-            "managedRule" if r.rule_id.is_none() && no_grp => Ok(Self::ManagedRule {
-                profile_id: r
-                    .profile_id
-                    .ok_or_else(|| de::Error::missing_field("profileId"))?,
-                source_id: r
-                    .source_id
-                    .ok_or_else(|| de::Error::missing_field("sourceId"))?,
-            }),
-            "groupMember"
-                if r.profile_id.is_none() && r.rule_id.is_none() && r.source_id.is_none() =>
-            {
-                Ok(Self::GroupMember {
-                    group_id: r
-                        .group_id
-                        .ok_or_else(|| de::Error::missing_field("groupId"))?,
-                    member_id: r
-                        .member_id
-                        .ok_or_else(|| de::Error::missing_field("memberId"))?,
-                })
-            }
-            "customRule" | "managedRule" | "groupMember" => {
-                Err(de::Error::custom("unexpected field for binding locator"))
-            }
-            other => Err(de::Error::unknown_variant(
-                other,
-                &["customRule", "managedRule", "groupMember"],
-            )),
-        }
-    }
-}
+closed_tagged!(BindingLocator);
 
 impl fmt::Debug for BindingLocator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -823,7 +677,7 @@ impl BindingLocator {
 
 closed_struct! {
     /// Original trusted binding evidence stored separately from pending candidates (Plan §2.4).
-    pub struct BindingEvidence (RawBindingEvidence) {
+    pub struct BindingEvidence {
         pub server: ServerRef,
         pub identity_digest: String,
         pub stable_identity_digest: String,
@@ -844,16 +698,16 @@ impl BindingEvidence {
 string_enum! {
     /// Why a candidate node requires explicit revision-bound confirmation (Plan §2.4).
     pub enum IdentityChangeReason {
-        IdentityMismatch => "identityMismatch",
-        WeakMatchTransportAndName => "weakMatchTransportAndName",
-        WeakMatchNameOnly => "weakMatchNameOnly",
-        AmbiguousMatch => "ambiguousMatch",
+        IdentityMismatch,
+        WeakMatchTransportAndName,
+        WeakMatchNameOnly,
+        AmbiguousMatch,
     }
 }
 
 closed_struct! {
     /// Unapproved candidate evidence kept separate from original [`BindingEvidence`].
-    pub struct PendingIdentityChange (RawPendingIdentityChange) {
+    pub struct PendingIdentityChange {
         pub candidate_server: ServerRef,
         pub candidate_identity_digest: String,
         pub candidate_stable_identity_digest: String,
@@ -884,7 +738,7 @@ impl PendingIdentityChange {
 closed_struct! {
     /// Private host record pairing a [`BindingLocator`] with original [`BindingEvidence`] and
     /// optional [`PendingIdentityChange`].
-    pub struct TrackedBinding (RawTrackedBinding) {
+    pub struct TrackedBinding {
         pub locator: BindingLocator,
         pub evidence: BindingEvidence,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
@@ -930,7 +784,7 @@ impl TrackedBinding {
 
 closed_struct! {
     /// Merge quality metadata produced by `subscriptionMerge` (`policyVersion: 1`) for one node.
-    pub struct NodeMergeEvidence (RawNodeMergeEvidence) {
+    pub struct NodeMergeEvidence {
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
         pub previous_node_id: Option<String>,
         pub match_quality: MergeMatchQuality,
@@ -951,7 +805,7 @@ redacted_debug!(
 
 closed_struct! {
     /// Secret-free catalog node snapshot supplied to [`reconcile_routing_policy`].
-    pub struct ReconcileCatalogNode (RawReconcileCatalogNode) {
+    pub struct ReconcileCatalogNode {
         pub server: ServerRef,
         #[serde(default)]
         pub hidden: bool,
@@ -1006,7 +860,7 @@ impl ReconcileCatalogNode {
 
 closed_struct! {
     /// Explicit `(oldServerRef -> newServerRef)` ID mapping used during backup restore (Plan §3.4).
-    pub struct ServerIdRemap (RawServerIdRemap) {
+    pub struct ServerIdRemap {
         pub from: ServerRef,
         pub to: ServerRef,
     }
@@ -1014,11 +868,13 @@ closed_struct! {
 redacted_debug!(ServerIdRemap, "ServerIdRemap([REDACTED])");
 
 /// Explicit user or headless decision for a pending identity change (Plan §2.4, §3.8).
-#[derive(Clone, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(
+    remote = "Self",
     tag = "kind",
     rename_all = "camelCase",
-    rename_all_fields = "camelCase"
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
 )]
 pub enum ConfirmationDecision {
     AcceptCandidate,
@@ -1026,33 +882,7 @@ pub enum ConfirmationDecision {
     Block,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawConfirmationDecision {
-    kind: String,
-    #[serde(default, deserialize_with = "some_non_null")]
-    server: Option<ServerRef>,
-}
-
-impl<'de> Deserialize<'de> for ConfirmationDecision {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let r: RawConfirmationDecision = deserialize_object(deserializer)?;
-        match r.kind.as_str() {
-            "acceptCandidate" if r.server.is_none() => Ok(Self::AcceptCandidate),
-            "block" if r.server.is_none() => Ok(Self::Block),
-            "replaceWith" => Ok(Self::ReplaceWith {
-                server: r.server.ok_or_else(|| de::Error::missing_field("server"))?,
-            }),
-            "acceptCandidate" | "block" => Err(de::Error::custom(
-                "unexpected field for confirmation decision",
-            )),
-            other => Err(de::Error::unknown_variant(
-                other,
-                &["acceptCandidate", "replaceWith", "block"],
-            )),
-        }
-    }
-}
+closed_tagged!(ConfirmationDecision, Self::AcceptCandidate | Self::Block);
 
 impl fmt::Debug for ConfirmationDecision {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1066,7 +896,7 @@ impl fmt::Debug for ConfirmationDecision {
 
 closed_struct! {
     /// Revision-bound confirmation payload for UI and headless confirmation (Plan §2.4, §3.8).
-    pub struct IdentityConfirmation (RawIdentityConfirmation) {
+    pub struct IdentityConfirmation {
         pub locator: BindingLocator,
         pub expected_revision: u64,
         pub candidate_server: ServerRef,
@@ -1084,7 +914,7 @@ redacted_debug!(
 
 closed_struct! {
     /// One profile entry carried into and returned from [`reconcile_routing_policy`].
-    pub struct ReconcileProfileEntry (RawReconcileProfileEntry) {
+    pub struct ReconcileProfileEntry {
         pub id: String,
         pub policy: RoutingPolicy,
     }
@@ -1097,7 +927,7 @@ redacted_debug!(
 
 closed_struct! {
     /// Request payload for `reconcileRoutingPolicy` (Plan §2.4, §3.5, §3.8).
-    pub struct ReconcileRequest (RawReconcileRequest) {
+    pub struct ReconcileRequest {
         pub policy_version: u32,
         pub revision: u64,
         #[serde(default)]
@@ -1132,18 +962,18 @@ redacted_debug!(
 
 string_enum! {
     pub enum ReconcileAction {
-        Preserved => "preserved",
-        PreservedStableRotation => "preservedStableRotation",
-        ReboundExact => "reboundExact",
-        ReboundStableRotation => "reboundStableRotation",
-        RestoredFromUnavailable => "restoredFromUnavailable",
-        RemappedOnRestore => "remappedOnRestore",
-        MarkedIdentityChanged => "markedIdentityChanged",
-        MarkedMissing => "markedMissing",
-        MarkedUnsupportedChain => "markedUnsupportedChain",
-        ConfirmedAccepted => "confirmedAccepted",
-        ConfirmedReplaced => "confirmedReplaced",
-        ConfirmedBlocked => "confirmedBlocked",
+        Preserved,
+        PreservedStableRotation,
+        ReboundExact,
+        ReboundStableRotation,
+        RestoredFromUnavailable,
+        RemappedOnRestore,
+        MarkedIdentityChanged,
+        MarkedMissing,
+        MarkedUnsupportedChain,
+        ConfirmedAccepted,
+        ConfirmedReplaced,
+        ConfirmedBlocked,
     }
 }
 
@@ -2734,22 +2564,24 @@ const MAX_BACKUP_GROUP_OVERRIDES: usize = 256;
 
 string_enum! {
     pub enum BackupSharingStatus {
-        Eligible => "eligible",
-        SharingDisabled => "sharing_disabled",
-        SharingRefreshRequired => "sharing_refresh_required",
-        Unconfirmed => "unconfirmed",
+        Eligible,
+        #[serde(rename = "sharing_disabled")]
+        SharingDisabled,
+        #[serde(rename = "sharing_refresh_required")]
+        SharingRefreshRequired,
+        Unconfirmed,
     }
 }
 
 string_enum! {
     pub enum BackupNodeFormat {
-        XrayProfile => "xrayProfile",
-        Telegram => "telegram",
+        XrayProfile,
+        Telegram,
     }
 }
 
 closed_struct! {
-    pub struct BackupNodeV2 (RawBackupNodeV2) {
+    pub struct BackupNodeV2 {
         pub id: String,
         pub name: String,
         pub format: BackupNodeFormat,
@@ -2768,7 +2600,7 @@ closed_struct! {
 redacted_debug!(BackupNodeV2, "BackupNodeV2([REDACTED], {:?})", |s| s.format);
 
 closed_struct! {
-    pub struct BackupSubscriptionV2 (RawBackupSubscriptionV2) {
+    pub struct BackupSubscriptionV2 {
         pub id: String,
         pub name: String,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
@@ -2794,7 +2626,7 @@ redacted_debug!(
 );
 
 closed_struct! {
-    pub struct BackupRouteV2 (RawBackupRouteV2) {
+    pub struct BackupRouteV2 {
         pub id: String,
         #[serde(deserialize_with = "non_null_json_object")]
         pub profile: Value,
@@ -2818,7 +2650,7 @@ redacted_debug!(
 
 closed_struct! {
     /// Closed normalized backup v2 catalog graph matching Go `share.CatalogBackupV2`.
-    pub struct BackupCatalogV2 (RawBackupCatalogV2) {
+    pub struct BackupCatalogV2 {
         pub version: u32,
         #[serde(default)]
         pub subscriptions: Vec<BackupSubscriptionV2>,
@@ -2842,7 +2674,7 @@ redacted_debug!(
 );
 
 closed_struct! {
-    pub struct BackupExportNodeV2 (RawBackupExportNodeV2) {
+    pub struct BackupExportNodeV2 {
         pub id: String,
         pub name: String,
         pub format: BackupNodeFormat,
@@ -2868,7 +2700,7 @@ redacted_debug!(
 );
 
 closed_struct! {
-    pub struct BackupExportSubscriptionV2 (RawBackupExportSubscriptionV2) {
+    pub struct BackupExportSubscriptionV2 {
         pub id: String,
         pub name: String,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
@@ -2901,7 +2733,7 @@ redacted_debug!(
 );
 
 closed_struct! {
-    pub struct BackupExportRouteV2 (RawBackupExportRouteV2) {
+    pub struct BackupExportRouteV2 {
         pub id: String,
         #[serde(deserialize_with = "non_null_json_object")]
         pub profile: Value,
@@ -2928,7 +2760,7 @@ redacted_debug!(
 
 closed_struct! {
     /// Pre-sanitization catalog graph input carrying local source sharing/eligibility metadata.
-    pub struct BackupExportCatalogV2 (RawBackupExportCatalogV2) {
+    pub struct BackupExportCatalogV2 {
         pub version: u32,
         #[serde(default)]
         pub subscriptions: Vec<BackupExportSubscriptionV2>,

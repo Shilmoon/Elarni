@@ -16,8 +16,9 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 
 use regex::Regex;
-use serde::{Deserialize, Deserializer, Serialize, de};
+use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::closed::{Strict, closed_input, closed_object, closed_tagged, closed_text};
 use crate::geodata::{
     Addr, GEODATA, GeoEntries, GeoFileStatus, GeoIndex, GeoListInfo, GeodataFiles, ListKind,
     Network, format_network, in_network, last_address, merge_ranges, network_range, next_address,
@@ -32,14 +33,13 @@ use crate::policy::{
     MissingManagedListBehavior, NodeEligibility, PolicyCatalogContext, PolicyError,
     PolicyErrorCode, PolicyGroup, PolicyGroupStrategy, PolicySlotMap, PolicyTarget,
     ROUTING_POLICY_VERSION, ResolvedManagedSource, RouteModelV2Options, RoutingPolicy, ServerRef,
-    TargetSlotResolution, UnavailableReason, ValidationMode, deserialize_object,
-    deserialize_unique_map, ensure_limit, resolve_effective_route_model_v2, some_label,
-    some_non_null, some_string_enum,
+    UnavailableReason, ValidationMode, deserialize_unique_map, ensure_limit,
+    resolve_effective_route_model_v2, some_label, some_non_null,
 };
 use crate::policy_live::{GroupState, MemberState, RunningGroup, RunningStatus};
 use crate::routing::{
-    DnsType, DomainStrategy, HappRoutingProfile, ManagedDestination, RoutingError, RoutingImport,
-    decode_routing,
+    DnsType, DomainStrategy, HappRoutingProfile, ManagedDestination, ManagedSource, RoutingError,
+    RoutingImport, decode_routing,
 };
 
 /// A list rule's entries ("geosite:youtube", "geoip:ru") by kind and lowercase code; None when
@@ -2931,69 +2931,38 @@ impl From<RoutingError> for PolicyExplainError {
     }
 }
 
-/// Validation mode for policy-versioned explanations (defaults to `TrustedRepair` so
-/// repair-blocked targets and empty groups can still be explained).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum PolicyValidationMode {
-    UserEdit,
-    #[default]
-    TrustedRepair,
-}
-
-impl<'de> Deserialize<'de> for PolicyValidationMode {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match String::deserialize(deserializer)?.as_str() {
-            "userEdit" => Ok(Self::UserEdit),
-            "trustedRepair" => Ok(Self::TrustedRepair),
-            other => Err(de::Error::unknown_variant(
-                other,
-                &["userEdit", "trustedRepair"],
-            )),
-        }
-    }
-}
-
-impl From<PolicyValidationMode> for ValidationMode {
-    fn from(mode: PolicyValidationMode) -> Self {
-        match mode {
-            PolicyValidationMode::UserEdit => Self::UserEdit,
-            PolicyValidationMode::TrustedRepair => Self::TrustedRepair,
-        }
-    }
-}
+closed_object!(DefaultProxyMeta, ExplainServerMeta, ExplainCatalog);
+closed_input!(PolicyExplainRequest);
+closed_text!(DefaultProxyKind);
 
 /// Distinguishes Default Proxy routing through a single node vs a provider profile's own graph.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(remote = "Self", rename_all = "camelCase")]
 pub enum DefaultProxyKind {
     #[default]
     Node,
     ProviderProfile,
 }
 
-impl<'de> Deserialize<'de> for DefaultProxyKind {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match String::deserialize(deserializer)?.as_str() {
-            "node" => Ok(Self::Node),
-            "providerProfile" => Ok(Self::ProviderProfile),
-            other => Err(de::Error::unknown_variant(
-                other,
-                &["node", "providerProfile"],
-            )),
-        }
-    }
-}
-
 /// Safe metadata describing the selected Default Proxy (no server secrets).
-#[derive(Clone, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct DefaultProxyMeta {
+    #[serde(default)]
     pub kind: DefaultProxyKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some_label",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub label: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some_label",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub source_label: Option<String>,
+    #[serde(default = "default_true")]
     pub carries_udp: bool,
 }
 
@@ -3018,41 +2987,28 @@ impl fmt::Debug for DefaultProxyMeta {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawDefaultProxyMeta {
-    #[serde(default)]
-    kind: DefaultProxyKind,
-    #[serde(default, deserialize_with = "some_label")]
-    label: Option<String>,
-    #[serde(default, deserialize_with = "some_label")]
-    source_label: Option<String>,
-    #[serde(default = "default_true")]
-    carries_udp: bool,
-}
-
-impl<'de> Deserialize<'de> for DefaultProxyMeta {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawDefaultProxyMeta = deserialize_object(deserializer)?;
-        Ok(Self {
-            kind: raw.kind,
-            label: raw.label,
-            source_label: raw.source_label,
-            carries_udp: raw.carries_udp,
-        })
-    }
+fn server_label<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    some_label(deserializer).map(|label| label.unwrap_or_else(|| "Server".to_owned()))
 }
 
 /// Secret-free metadata for one catalog server node used in explanations.
-#[derive(Clone, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExplainServerMeta {
     pub server: ServerRef,
+    #[serde(deserialize_with = "server_label")]
     pub label: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some_label",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub source_label: Option<String>,
+    #[serde(default)]
     pub hidden: bool,
+    #[serde(default)]
     pub eligibility: NodeEligibility,
+    #[serde(default = "default_true")]
     pub carries_udp: bool,
 }
 
@@ -3066,103 +3022,52 @@ impl fmt::Debug for ExplainServerMeta {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawExplainServerMeta {
-    server: ServerRef,
-    #[serde(deserialize_with = "some_label")]
-    label: Option<String>,
-    #[serde(default, deserialize_with = "some_label")]
-    source_label: Option<String>,
-    #[serde(default)]
-    hidden: bool,
-    #[serde(default)]
-    eligibility: NodeEligibility,
-    #[serde(default = "default_true")]
-    carries_udp: bool,
-}
-
-impl<'de> Deserialize<'de> for ExplainServerMeta {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawExplainServerMeta = deserialize_object(deserializer)?;
-        Ok(Self {
-            server: raw.server,
-            label: raw.label.unwrap_or_else(|| "Server".to_owned()),
-            source_label: raw.source_label,
-            hidden: raw.hidden,
-            eligibility: raw.eligibility,
-            carries_udp: raw.carries_udp,
-        })
-    }
-}
-
 /// Secret-free catalog context for policy explanations (server metadata + shared PolicyGroups).
-#[derive(Clone, Default, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExplainCatalog {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub servers: Vec<ExplainServerMeta>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<PolicyGroup>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub server_slots: Vec<ServerRef>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub group_slots: Vec<String>,
 }
 
 impl fmt::Debug for ExplainCatalog {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "ExplainCatalog(servers={}, groups={}, server_slots={}, group_slots={})",
+            "ExplainCatalog(servers={}, groups={})",
             self.servers.len(),
-            self.groups.len(),
-            self.server_slots.len(),
-            self.group_slots.len()
+            self.groups.len()
         )
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawExplainCatalog {
-    #[serde(default)]
-    servers: Vec<ExplainServerMeta>,
-    #[serde(default)]
-    groups: Vec<PolicyGroup>,
-    #[serde(default)]
-    server_slots: Vec<ServerRef>,
-    #[serde(default)]
-    group_slots: Vec<String>,
-}
-
-impl<'de> Deserialize<'de> for ExplainCatalog {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawExplainCatalog = deserialize_object(deserializer)?;
-        Ok(Self {
-            servers: raw.servers,
-            groups: raw.groups,
-            server_slots: raw.server_slots,
-            group_slots: raw.group_slots,
-        })
-    }
-}
-
 /// Persisted managed domain list content and optional revision for explanation calls.
-#[derive(Clone, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(
+    remote = "Self",
     tag = "state",
     rename_all = "camelCase",
-    rename_all_fields = "camelCase"
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
 )]
 pub enum ManagedListInput {
     Ready {
         domains: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "some_non_null",
+            skip_serializing_if = "Option::is_none"
+        )]
         revision: Option<String>,
     },
     Missing {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "some_non_null",
+            skip_serializing_if = "Option::is_none"
+        )]
         revision: Option<String>,
     },
 }
@@ -3187,262 +3092,56 @@ impl fmt::Debug for ManagedListInput {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawManagedListInput {
-    state: String,
-    #[serde(default, deserialize_with = "some_non_null")]
-    domains: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    revision: Option<String>,
-}
+closed_tagged!(ManagedListInput);
 
-impl<'de> Deserialize<'de> for ManagedListInput {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawManagedListInput = deserialize_object(deserializer)?;
-        match raw.state.as_str() {
-            "ready" => Ok(Self::Ready {
-                domains: raw
-                    .domains
-                    .ok_or_else(|| de::Error::missing_field("domains"))?,
-                revision: raw.revision,
-            }),
-            "missing" if raw.domains.is_none() => Ok(Self::Missing {
-                revision: raw.revision,
-            }),
-            "missing" => Err(de::Error::custom("unexpected domains for missing list")),
-            other => Err(de::Error::unknown_variant(other, &["ready", "missing"])),
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawStrictGeoFiles {
-    #[serde(default, deserialize_with = "some_non_null")]
-    sites: Option<String>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    networks: Option<String>,
-}
-
-#[derive(Clone, Default)]
-struct StrictGeoFiles(GeoFiles);
-
-impl<'de> Deserialize<'de> for StrictGeoFiles {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawStrictGeoFiles = deserialize_object(deserializer)?;
-        Ok(Self(GeoFiles {
-            sites: raw.sites,
-            networks: raw.networks,
-        }))
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawStrictNetworkRoutes {
-    #[serde(default)]
-    included: Vec<String>,
-    #[serde(default)]
-    excluded: Vec<String>,
-    #[serde(default)]
-    include_all: bool,
-}
-
-#[derive(Clone)]
-struct StrictNetworkRoutes(NetworkRoutes);
-
-impl<'de> Deserialize<'de> for StrictNetworkRoutes {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawStrictNetworkRoutes = deserialize_object(deserializer)?;
-        Ok(Self(NetworkRoutes {
-            included: raw.included,
-            excluded: raw.excluded,
-            include_all: raw.include_all,
-        }))
-    }
-}
-
-/// Versioned policy-aware `routingOverview` request (`policyVersion: 1`, secret-free).
-#[derive(Clone)]
-pub struct PolicyOverviewRequest {
+/// Policy-aware `routingOverview` or `routingCheck` request (`policyVersion: 1`, secret-free).
+#[derive(Clone, Deserialize)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
+pub struct PolicyExplainRequest {
     pub policy_version: u32,
+    #[serde(default)]
     pub profile: Option<String>,
+    #[serde(default, deserialize_with = "some_non_null")]
     pub policy: Option<RoutingPolicy>,
-    pub routes_v2: Option<RouteModelV2>,
+    #[serde(default, deserialize_with = "some_non_null")]
     pub catalog: Option<ExplainCatalog>,
-    pub managed_lists: BTreeMap<String, ManagedListInput>,
-    pub files: GeoFiles,
-    pub default_proxy: Option<DefaultProxyMeta>,
-    pub server_carries_udp: bool,
-    pub system_dns_unavailable: bool,
-    pub validation_mode: PolicyValidationMode,
-    pub runtime_snapshot: Option<RunningStatus>,
-    pub draft_revision: Option<String>,
-    pub asset_revision: Option<String>,
-}
-
-impl fmt::Debug for PolicyOverviewRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "PolicyOverviewRequest(v{}, has_profile={}, has_policy={}, has_routes_v2={}, managed={}, has_snapshot={})",
-            self.policy_version,
-            self.profile.is_some(),
-            self.policy.is_some(),
-            self.routes_v2.is_some(),
-            self.managed_lists.len(),
-            self.runtime_snapshot.is_some()
-        )
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawPolicyOverviewRequest {
-    policy_version: u32,
-    #[serde(default, deserialize_with = "some_non_null")]
-    profile: Option<String>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    policy: Option<RoutingPolicy>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    routes_v2: Option<RouteModelV2>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    catalog: Option<ExplainCatalog>,
     #[serde(default, deserialize_with = "deserialize_unique_map")]
-    managed_lists: BTreeMap<String, ManagedListInput>,
-    #[serde(default)]
-    files: StrictGeoFiles,
-    #[serde(default, deserialize_with = "some_non_null")]
-    default_proxy: Option<DefaultProxyMeta>,
-    #[serde(default = "default_true")]
-    server_carries_udp: bool,
-    #[serde(default)]
-    system_dns_unavailable: bool,
-    #[serde(default, deserialize_with = "some_string_enum")]
-    validation_mode: Option<PolicyValidationMode>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    runtime_snapshot: Option<RunningStatus>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    draft_revision: Option<String>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    asset_revision: Option<String>,
-}
-
-impl<'de> Deserialize<'de> for PolicyOverviewRequest {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawPolicyOverviewRequest = deserialize_object(deserializer)?;
-        Ok(Self {
-            policy_version: raw.policy_version,
-            profile: raw.profile,
-            policy: raw.policy,
-            routes_v2: raw.routes_v2,
-            catalog: raw.catalog,
-            managed_lists: raw.managed_lists,
-            files: raw.files.0,
-            default_proxy: raw.default_proxy,
-            server_carries_udp: raw.server_carries_udp,
-            system_dns_unavailable: raw.system_dns_unavailable,
-            validation_mode: raw.validation_mode.unwrap_or_default(),
-            runtime_snapshot: raw.runtime_snapshot,
-            draft_revision: raw.draft_revision,
-            asset_revision: raw.asset_revision,
-        })
-    }
-}
-
-/// Versioned policy-aware `routingCheck` request (`policyVersion: 1`, secret-free).
-#[derive(Clone)]
-pub struct PolicyCheckRequest {
-    pub policy_version: u32,
-    pub profile: Option<String>,
-    pub policy: Option<RoutingPolicy>,
-    pub routes_v2: Option<RouteModelV2>,
-    pub catalog: Option<ExplainCatalog>,
     pub managed_lists: BTreeMap<String, ManagedListInput>,
-    pub files: GeoFiles,
-    pub target: String,
-    pub routes: Option<NetworkRoutes>,
+    #[serde(default)]
+    pub(crate) files: Strict<GeoFiles>,
+    /// The address or name a check is about; an overview has none.
+    #[serde(default, deserialize_with = "some_non_null")]
+    pub target: Option<String>,
+    /// The VPN's network routes, of a check only.
+    #[serde(default)]
+    pub(crate) routes: Option<Strict<NetworkRoutes>>,
+    #[serde(default, deserialize_with = "some_non_null")]
     pub default_proxy: Option<DefaultProxyMeta>,
+    #[serde(default = "default_true")]
     pub server_carries_udp: bool,
+    #[serde(default)]
     pub system_dns_unavailable: bool,
-    pub validation_mode: PolicyValidationMode,
+    #[serde(default, deserialize_with = "some_non_null")]
     pub runtime_snapshot: Option<RunningStatus>,
+    #[serde(default, deserialize_with = "some_non_null")]
     pub draft_revision: Option<String>,
+    #[serde(default, deserialize_with = "some_non_null")]
     pub asset_revision: Option<String>,
 }
 
-impl fmt::Debug for PolicyCheckRequest {
+impl fmt::Debug for PolicyExplainRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "PolicyCheckRequest(v{}, has_profile={}, has_policy={}, has_routes_v2={}, has_routes={}, has_snapshot={})",
+            "PolicyExplainRequest(v{}, has_profile={}, has_policy={}, managed={}, has_target={}, has_routes={}, has_snapshot={})",
             self.policy_version,
             self.profile.is_some(),
             self.policy.is_some(),
-            self.routes_v2.is_some(),
+            self.managed_lists.len(),
+            self.target.is_some(),
             self.routes.is_some(),
             self.runtime_snapshot.is_some()
         )
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawPolicyCheckRequest {
-    policy_version: u32,
-    #[serde(default)]
-    profile: Option<String>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    policy: Option<RoutingPolicy>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    routes_v2: Option<RouteModelV2>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    catalog: Option<ExplainCatalog>,
-    #[serde(default, deserialize_with = "deserialize_unique_map")]
-    managed_lists: BTreeMap<String, ManagedListInput>,
-    #[serde(default)]
-    files: StrictGeoFiles,
-    target: String,
-    #[serde(default)]
-    routes: Option<StrictNetworkRoutes>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    default_proxy: Option<DefaultProxyMeta>,
-    #[serde(default = "default_true")]
-    server_carries_udp: bool,
-    #[serde(default)]
-    system_dns_unavailable: bool,
-    #[serde(default, deserialize_with = "some_string_enum")]
-    validation_mode: Option<PolicyValidationMode>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    runtime_snapshot: Option<RunningStatus>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    draft_revision: Option<String>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    asset_revision: Option<String>,
-}
-
-impl<'de> Deserialize<'de> for PolicyCheckRequest {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawPolicyCheckRequest = deserialize_object(deserializer)?;
-        Ok(Self {
-            policy_version: raw.policy_version,
-            profile: raw.profile,
-            policy: raw.policy,
-            routes_v2: raw.routes_v2,
-            catalog: raw.catalog,
-            managed_lists: raw.managed_lists,
-            files: raw.files.0,
-            target: raw.target,
-            routes: raw.routes.map(|r| r.0),
-            default_proxy: raw.default_proxy,
-            server_carries_udp: raw.server_carries_udp,
-            system_dns_unavailable: raw.system_dns_unavailable,
-            validation_mode: raw.validation_mode.unwrap_or_default(),
-            runtime_snapshot: raw.runtime_snapshot,
-            draft_revision: raw.draft_revision,
-            asset_revision: raw.asset_revision,
-        })
     }
 }
 
@@ -4198,7 +3897,7 @@ impl ExplainByteBudget {
     }
 }
 
-struct PreparedPolicyResolver {
+pub(crate) struct PreparedPolicyResolver {
     kind: PolicyDnsType,
     transport: crate::compiler::DnsServerTransport,
     address: String,
@@ -4240,7 +3939,7 @@ struct EvaluatedGroupStatus {
     member_count: usize,
 }
 
-struct PreparedPolicyExplain {
+pub(crate) struct PreparedPolicyExplain {
     route_model: RouteModelV2,
     slots: PolicySlotMap,
     managed_sources: Vec<ResolvedManagedSource>,
@@ -4261,222 +3960,162 @@ struct PreparedPolicyExplain {
     system_dns_conflict: bool,
 }
 
+/// The servers and groups an explanation may name, without secrets.
+#[derive(Default)]
+pub(crate) struct ExplainedCatalog {
+    servers: BTreeMap<ServerRef, ExplainServerMeta>,
+    groups: BTreeMap<String, PolicyGroup>,
+}
+
+impl ExplainedCatalog {
+    /// [catalog] by its ids, and as the policy is resolved with it.
+    pub(crate) fn of(
+        catalog: &ExplainCatalog,
+    ) -> Result<(Self, PolicyCatalogContext), PolicyError> {
+        ensure_limit(
+            "catalog.servers",
+            catalog.servers.len(),
+            MAX_EXPLAIN_SERVERS,
+        )?;
+        ensure_limit("catalog.groups", catalog.groups.len(), MAX_POLICY_GROUPS)?;
+        let mut servers = BTreeMap::new();
+        let mut nodes = Vec::with_capacity(catalog.servers.len());
+        for meta in &catalog.servers {
+            meta.server.validate()?;
+            let node = CatalogNode {
+                hidden: meta.hidden,
+                eligibility: meta.eligibility,
+            };
+            nodes.push((meta.server.clone(), node));
+            if servers.insert(meta.server.clone(), meta.clone()).is_some() {
+                return Err(PolicyError::InvalidField("catalog.servers"));
+            }
+        }
+        let context = PolicyCatalogContext::from_nodes_and_groups(
+            nodes,
+            catalog.groups.clone(),
+            ValidationMode::TrustedRepair,
+        )?;
+        let groups = context.groups.clone();
+        Ok((Self { servers, groups }, context))
+    }
+}
+
+/// The rules and resolvers a request explains.
+pub(crate) struct ExplainedModel {
+    pub(crate) route_model: RouteModelV2,
+    pub(crate) slots: PolicySlotMap,
+    pub(crate) managed_sources: Vec<ResolvedManagedSource>,
+    pub(crate) managed_revisions: BTreeMap<String, String>,
+    pub(crate) resolvers: Vec<PreparedPolicyResolver>,
+}
+
 impl PreparedPolicyExplain {
-    #[allow(clippy::too_many_arguments)]
+    /// Explains the profile of [request], or without one all traffic through the server.
     fn build(
-        policy_version: u32,
-        profile_text: Option<&str>,
-        policy: Option<&RoutingPolicy>,
-        routes_v2: Option<&RouteModelV2>,
-        catalog: Option<&ExplainCatalog>,
-        managed_lists: &BTreeMap<String, ManagedListInput>,
-        default_proxy: Option<&DefaultProxyMeta>,
-        server_carries_udp: bool,
-        system_dns_unavailable: bool,
-        validation_mode: PolicyValidationMode,
-        runtime_snapshot: Option<&RunningStatus>,
-        draft_revision: Option<&str>,
-        asset_revision: Option<&str>,
+        request: &PolicyExplainRequest,
         allow_empty_profile: bool,
     ) -> Result<Self, PolicyExplainError> {
-        if policy_version != ROUTING_POLICY_VERSION {
+        let (profile_text, policy) = (request.profile.as_deref(), request.policy.as_ref());
+        if request.policy_version != ROUTING_POLICY_VERSION {
             return Err(PolicyError::UnsupportedVersion {
                 field: "policyVersion",
-                version: policy_version,
+                version: request.policy_version,
             }
             .into());
         }
-        if profile_text.is_some() && routes_v2.is_some() {
-            return Err(PolicyError::InvalidField("routesV2").into());
-        }
-        if policy.is_some() && routes_v2.is_some() {
-            return Err(PolicyError::InvalidField("policy").into());
-        }
-        if policy.is_some() && profile_text.is_none() {
+        if profile_text.is_none() && (policy.is_some() || !allow_empty_profile) {
             return Err(PolicyError::InvalidField("profile").into());
         }
-        if !allow_empty_profile && profile_text.is_none() && routes_v2.is_none() {
-            return Err(PolicyError::InvalidField("profile").into());
-        }
-        if let Some(rev) = draft_revision {
-            validate_safe_text(rev, MAX_EXPLAIN_REVISION_BYTES, false, "draftRevision")?;
-        }
-        if let Some(rev) = asset_revision {
-            validate_safe_text(rev, MAX_EXPLAIN_REVISION_BYTES, false, "assetRevision")?;
-        }
-        let default_proxy = match default_proxy {
-            Some(meta) => meta.clone(),
-            None => DefaultProxyMeta {
-                kind: DefaultProxyKind::Node,
-                label: None,
-                source_label: None,
-                carries_udp: server_carries_udp,
-            },
-        };
-
-        // Validate secret-free catalog metadata & build PolicyCatalogContext.
-        let mut servers_by_ref = BTreeMap::new();
-        let mut groups_by_id = BTreeMap::new();
-        let mut fixed_slots = None;
-        let policy_catalog = if let Some(cat) = catalog {
-            ensure_limit("catalog.servers", cat.servers.len(), MAX_EXPLAIN_SERVERS)?;
-            ensure_limit("catalog.groups", cat.groups.len(), MAX_POLICY_GROUPS)?;
-            let mut nodes = Vec::with_capacity(cat.servers.len());
-            for meta in &cat.servers {
-                meta.server.validate()?;
-                if servers_by_ref
-                    .insert(meta.server.clone(), meta.clone())
-                    .is_some()
-                {
-                    return Err(PolicyError::InvalidField("catalog.servers").into());
-                }
-                nodes.push((
-                    meta.server.clone(),
-                    CatalogNode {
-                        hidden: meta.hidden,
-                        eligibility: meta.eligibility,
-                    },
-                ));
+        for (revision, field) in [
+            (&request.draft_revision, "draftRevision"),
+            (&request.asset_revision, "assetRevision"),
+        ] {
+            if let Some(revision) = revision {
+                validate_safe_text(revision, MAX_EXPLAIN_REVISION_BYTES, false, field)?;
             }
-            let ctx = PolicyCatalogContext::from_nodes_and_groups(
-                nodes,
-                cat.groups.clone(),
-                validation_mode.into(),
-            )?;
-            groups_by_id = ctx.groups.clone();
-            if !cat.server_slots.is_empty() || !cat.group_slots.is_empty() {
-                fixed_slots = Some(PolicySlotMap::from_slots(
-                    cat.server_slots.clone(),
-                    cat.group_slots.clone(),
-                )?);
+        }
+        let (catalog, policy_catalog) = match &request.catalog {
+            Some(catalog) => {
+                let (catalog, context) = ExplainedCatalog::of(catalog)?;
+                (catalog, Some(context))
             }
-            Some(ctx)
-        } else {
-            None
+            None => (ExplainedCatalog::default(), None),
         };
 
         let mut managed_revisions = BTreeMap::new();
         let mut managed_states = BTreeMap::new();
-        for (id, input) in managed_lists {
-            match input {
+        for (id, input) in &request.managed_lists {
+            let (state, revision) = match input {
                 ManagedListInput::Ready { domains, revision } => {
-                    if let Some(rev) = revision {
-                        validate_safe_text(
-                            rev,
-                            MAX_EXPLAIN_REVISION_BYTES,
-                            false,
-                            "managedLists.revision",
-                        )?;
-                        managed_revisions.insert(id.clone(), rev.clone());
-                    }
-                    managed_states.insert(id.clone(), ManagedListState::Ready(domains.clone()));
+                    (ManagedListState::Ready(domains.clone()), revision)
                 }
-                ManagedListInput::Missing { revision } => {
-                    if let Some(rev) = revision {
-                        validate_safe_text(
-                            rev,
-                            MAX_EXPLAIN_REVISION_BYTES,
-                            false,
-                            "managedLists.revision",
-                        )?;
-                        managed_revisions.insert(id.clone(), rev.clone());
-                    }
-                    managed_states.insert(id.clone(), ManagedListState::Missing);
-                }
+                ManagedListInput::Missing { revision } => (ManagedListState::Missing, revision),
+            };
+            if let Some(rev) = revision {
+                let field = "managedLists.revision";
+                validate_safe_text(rev, MAX_EXPLAIN_REVISION_BYTES, false, field)?;
+                managed_revisions.insert(id.clone(), rev.clone());
             }
+            managed_states.insert(id.clone(), state);
         }
 
         // Resolve the single effective RouteModelV2 sequence (same entry point as compilation).
-        let mut has_explicit_routes = true;
-        let (route_model, slots, managed_sources, parsed_profile) = if let Some(text) = profile_text
-        {
+        let model = if let Some(text) = profile_text {
             let profile = match crate::routing::decode_routing_strict(text)? {
                 RoutingImport::Add { profile, .. } => profile,
                 RoutingImport::Off => return Err(RoutingError::InvalidJson.into()),
             };
-            let slot_resolution = match &fixed_slots {
-                Some(fixed) => TargetSlotResolution::Fixed(fixed),
-                None => TargetSlotResolution::Deterministic,
-            };
             let options = RouteModelV2Options {
-                validation_mode: validation_mode.into(),
+                validation_mode: ValidationMode::TrustedRepair,
                 catalog: policy_catalog.as_ref(),
                 missing_managed_lists: MissingManagedListBehavior::Record,
-                slot_resolution,
+                after: None,
             };
             let resolved =
                 resolve_effective_route_model_v2(&profile, policy, &managed_states, &options)?;
-            (
-                resolved.route_model,
-                resolved.slots,
-                resolved.managed_sources,
-                Some(profile),
-            )
-        } else if let Some(model) = routes_v2 {
-            if !managed_lists.is_empty() {
-                return Err(PolicyError::InvalidField("managedLists").into());
+            // The compiler's checks of resolvers and hosts, before any view is built of them.
+            crate::compiler::validate_policy_model_dns_syntax(&resolved.route_model)?;
+            ExplainedModel {
+                resolvers: build_resolvers_v2(&resolved.route_model, &profile.managed_sources)?,
+                route_model: resolved.route_model,
+                slots: resolved.slots,
+                managed_sources: resolved.managed_sources,
+                managed_revisions,
             }
-            model.validate()?;
-            let slots = fixed_slots.unwrap_or_default();
-            let mode: ValidationMode = validation_mode.into();
-            for rule in &model.rules {
-                match rule.target {
-                    EffectiveTarget::Block | EffectiveTarget::Direct | EffectiveTarget::Proxy => {}
-                    EffectiveTarget::Unavailable { reason } => {
-                        PolicyTarget::Unavailable { reason }.validate(mode)?;
-                    }
-                    EffectiveTarget::Server { slot } => {
-                        if let Some(cat) = policy_catalog.as_ref() {
-                            let server = slots
-                                .servers()
-                                .get(slot as usize)
-                                .ok_or(PolicyError::ReferenceMissing("server"))?;
-                            PolicyTarget::Server {
-                                server: server.clone(),
-                            }
-                            .validate_in_catalog(mode, cat)?;
-                        }
-                    }
-                    EffectiveTarget::Group { slot } => {
-                        if let Some(cat) = policy_catalog.as_ref() {
-                            let group_id = slots
-                                .groups()
-                                .get(slot as usize)
-                                .ok_or(PolicyError::ReferenceMissing("groupId"))?;
-                            PolicyTarget::Group {
-                                group_id: group_id.clone(),
-                            }
-                            .validate_in_catalog(mode, cat)?;
-                        }
-                    }
-                }
+        } else {
+            ExplainedModel {
+                resolvers: Vec::new(),
+                route_model: RouteModelV2::proxy_only(),
+                slots: PolicySlotMap::new(),
+                managed_sources: Vec::new(),
+                managed_revisions,
             }
-            (model.clone(), slots, Vec::new(), None)
-        } else {
-            has_explicit_routes = false;
-            (
-                RouteModelV2::proxy_only(),
-                PolicySlotMap::new(),
-                Vec::new(),
-                None,
-            )
         };
+        Ok(Self::of(request, catalog, model))
+    }
 
-        // Enforce compiler-identical strict DNS resolver & host syntax validation across ALL
-        // versioned paths (`profile` and `routesV2`) before constructing any explanation views
-        // (rejecting credentials, malformed URLs, invalid bootstrap IPs, and invalid hosts).
-        if has_explicit_routes {
-            crate::compiler::validate_policy_model_dns_syntax(&route_model)?;
-        }
+    /// [model] as [request] asks for it.
+    pub(crate) fn of(
+        request: &PolicyExplainRequest,
+        catalog: ExplainedCatalog,
+        model: ExplainedModel,
+    ) -> Self {
+        let ExplainedModel {
+            route_model,
+            slots,
+            managed_sources,
+            managed_revisions,
+            resolvers,
+        } = model;
+        let system_dns_unavailable = request.system_dns_unavailable;
+        let default_proxy = request.default_proxy.clone().unwrap_or(DefaultProxyMeta {
+            carries_udp: request.server_carries_udp,
+            ..DefaultProxyMeta::default()
+        });
+        let running =
+            (request.runtime_snapshot.as_ref()).map(|status| status.still_in(&catalog.groups));
 
-        let running = runtime_snapshot.map(|status| status.still_in(&groups_by_id));
-
-        // Build DNS resolver & host views directly from the resolved RouteModelV2.
-        let resolvers = if has_explicit_routes {
-            build_resolvers_v2(&route_model, parsed_profile.as_ref())?
-        } else {
-            Vec::new()
-        };
         let system_names = route_model
             .dns_policy
             .as_ref()
@@ -4513,18 +4152,18 @@ impl PreparedPolicyExplain {
                 ),
             };
 
-        Ok(Self {
+        Self {
             route_model,
             slots,
             managed_sources,
             managed_revisions,
-            servers_by_ref,
-            groups_by_id,
+            servers_by_ref: catalog.servers,
+            groups_by_id: catalog.groups,
             default_proxy,
             system_dns_unavailable,
             running,
-            draft_revision: draft_revision.map(str::to_owned),
-            asset_revision: asset_revision.map(str::to_owned),
+            draft_revision: request.draft_revision.clone(),
+            asset_revision: request.asset_revision.clone(),
             resolvers,
             system_names,
             hosts,
@@ -4532,7 +4171,7 @@ impl PreparedPolicyExplain {
             kept_system_names,
             system_suppressed,
             system_dns_conflict,
-        })
+        }
     }
 
     fn domain_strategy(&self) -> DomainStrategy {
@@ -5136,9 +4775,9 @@ fn classify_policy_resolver(
     Ok((PolicyDnsType::DoU, transport, address.to_owned()))
 }
 
-fn build_resolvers_v2(
+pub(crate) fn build_resolvers_v2(
     model: &RouteModelV2,
-    profile: Option<&HappRoutingProfile>,
+    managed_sources: &[ManagedSource],
 ) -> Result<Vec<PreparedPolicyResolver>, PolicyError> {
     let Some(policy) = model.dns_policy.as_ref() else {
         let scaffold = model.dns_scaffold();
@@ -5159,9 +4798,7 @@ fn build_resolvers_v2(
             })
             .collect();
     };
-    let dns_sources: Vec<_> = profile
-        .into_iter()
-        .flat_map(|p| p.managed_sources.iter())
+    let dns_sources: Vec<_> = (managed_sources.iter())
         .filter(|s| s.destination == ManagedDestination::Dns)
         .collect();
     let ordered = policy.ordered();
@@ -6339,26 +5976,10 @@ fn collect_overview_warnings(
 }
 
 /// Policy-aware `routingOverview` driven by the single effective `RouteModelV2` sequence.
-pub fn policy_overview_with_lists(
-    request: &PolicyOverviewRequest,
+pub(crate) fn policy_overview(
+    prepared: PreparedPolicyExplain,
     lists: &ProfileLists,
 ) -> Result<PolicyOverviewResponse, PolicyExplainError> {
-    let prepared = PreparedPolicyExplain::build(
-        request.policy_version,
-        request.profile.as_deref(),
-        request.policy.as_ref(),
-        request.routes_v2.as_ref(),
-        request.catalog.as_ref(),
-        &request.managed_lists,
-        request.default_proxy.as_ref(),
-        request.server_carries_udp,
-        request.system_dns_unavailable,
-        request.validation_mode,
-        request.runtime_snapshot.as_ref(),
-        request.draft_revision.as_deref(),
-        request.asset_revision.as_deref(),
-        false,
-    )?;
     let mut budget = ExplainByteBudget::new(crate::ffi::MAX_RESPONSE_BYTES);
     let lookup = |kind: ListKind, code: &str| lists.lookup(kind, code);
     let mut ordered_rules: Vec<(u32, PolicyRuleOverview)> =
@@ -6511,37 +6132,27 @@ pub fn policy_overview_with_lists(
 
 /// Policy-aware `routingOverview` reading geofiles through [`GEODATA`].
 pub fn routing_overview_policy(
-    request: &PolicyOverviewRequest,
+    request: &PolicyExplainRequest,
 ) -> Result<PolicyOverviewResponse, PolicyExplainError> {
-    let lists = ProfileLists::open(&GEODATA, &request.files);
-    policy_overview_with_lists(request, &lists)
+    if request.target.is_some() || request.routes.is_some() {
+        return Err(PolicyError::InvalidField("target").into());
+    }
+    let prepared = PreparedPolicyExplain::build(request, false)?;
+    policy_overview(prepared, &ProfileLists::open(&GEODATA, &request.files.0))
 }
 
 /// Policy-aware `routingCheck` driven by the single effective `RouteModelV2` sequence.
-pub fn policy_check_with_lists(
-    request: &PolicyCheckRequest,
+pub(crate) fn policy_check(
+    prepared: PreparedPolicyExplain,
+    request: &PolicyExplainRequest,
     lists: &ProfileLists,
 ) -> Result<PolicyCheckResponse, PolicyExplainError> {
-    let prepared = PreparedPolicyExplain::build(
-        request.policy_version,
-        request.profile.as_deref(),
-        request.policy.as_ref(),
-        request.routes_v2.as_ref(),
-        request.catalog.as_ref(),
-        &request.managed_lists,
-        request.default_proxy.as_ref(),
-        request.server_carries_udp,
-        request.system_dns_unavailable,
-        request.validation_mode,
-        request.runtime_snapshot.as_ref(),
-        request.draft_revision.as_deref(),
-        request.asset_revision.as_deref(),
-        true,
-    )?;
+    let routes = request.routes.as_ref().map(|routes| &routes.0);
+    let address = (request.target.as_deref()).ok_or(PolicyError::InvalidField("target"))?;
     let mut budget = ExplainByteBudget::new(crate::ffi::MAX_RESPONSE_BYTES);
     let assets = prepared.collect_assets(lists);
     budget.charge_json(&assets, 0)?;
-    let cache_key = prepared.compute_cache_key(&assets, lists, request.routes.as_ref());
+    let cache_key = prepared.compute_cache_key(&assets, lists, routes);
     let runtime = prepared.runtime_meta();
     let draft_revision = prepared.draft_revision.clone();
     let asset_revision = prepared.asset_revision.clone();
@@ -6565,10 +6176,10 @@ pub fn policy_check_with_lists(
         cache_key: cache_key.clone(),
     };
 
-    let Some(target) = check_target(&request.target) else {
+    let Some(target) = check_target(address) else {
         return Ok(empty(None, false));
     };
-    if let (Target::Address(address), Some(routes)) = (&target, request.routes.as_ref())
+    if let (Target::Address(address), Some(routes)) = (&target, routes)
         && outside_vpn(*address, routes)
     {
         return Ok(empty(Some(target), true));
@@ -6618,8 +6229,12 @@ pub fn policy_check_with_lists(
 
 /// Policy-aware `routingCheck` reading geofiles through [`GEODATA`].
 pub fn routing_check_policy(
-    request: &PolicyCheckRequest,
+    request: &PolicyExplainRequest,
 ) -> Result<PolicyCheckResponse, PolicyExplainError> {
-    let lists = ProfileLists::open(&GEODATA, &request.files);
-    policy_check_with_lists(request, &lists)
+    let prepared = PreparedPolicyExplain::build(request, true)?;
+    policy_check(
+        prepared,
+        request,
+        &ProfileLists::open(&GEODATA, &request.files.0),
+    )
 }

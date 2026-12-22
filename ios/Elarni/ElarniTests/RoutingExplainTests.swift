@@ -391,7 +391,7 @@ final class RoutingExplainTests: XCTestCase {
     let ovPayload: [String: Any] = [
       "policyVersion": 1, "profile": profileJSON, "policy": policy, "catalog": catalog,
       "managedLists": managedLists, "files": files.payload, "runtimeSnapshot": runtimeSnapshot,
-      "systemDnsUnavailable": false, "validationMode": "trustedRepair",
+      "systemDnsUnavailable": false,
     ]
     let overview = try await RoutingExplain.policyOverview(ovPayload)
     XCTAssertEqual(overview.policyVersion, 1)

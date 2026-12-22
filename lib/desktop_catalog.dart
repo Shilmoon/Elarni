@@ -2369,7 +2369,6 @@ final class DesktopCatalog {
       if (item['policy'] is Map) 'policy': item['policy'],
       'catalog': {'servers': explainServerMetadata(), 'groups': policyGroups},
       if (managedLists.isNotEmpty) 'managedLists': managedLists,
-      'validationMode': 'trustedRepair',
     };
   }
 

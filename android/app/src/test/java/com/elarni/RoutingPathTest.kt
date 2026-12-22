@@ -538,7 +538,6 @@ class RoutingPathTest {
 
         val ovReq = RoutingExplain.policyOverviewRequest(cat, route, obj("sites" to "/s.dat"), node, serverRouting = false, serverCarriesUdp = true, liveSnapshot = live)
         assertEquals(1, ovReq.getInt("policyVersion"))
-        assertEquals("trustedRepair", ovReq.getString("validationMode"))
         assertEquals("42", ovReq.getString("draftRevision"))
         assertEquals("assets-42", ovReq.getString("assetRevision"))
         assertEquals("ml-rev-3", ovReq.getJSONObject("managedLists").getJSONObject("list-1").getString("revision"))

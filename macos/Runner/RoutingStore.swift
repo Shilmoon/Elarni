@@ -2869,7 +2869,6 @@ enum RoutingDomainDecoder {
       "profile": profileJSON,
       "policy": try encodeJSONObject(policy),
       "catalog": catalog,
-      "validationMode": "trustedRepair",
     ]
     if !managedLists.isEmpty { payload["managedLists"] = managedLists }
     let response = try requestPolicy("routingOverview", payload: payload)

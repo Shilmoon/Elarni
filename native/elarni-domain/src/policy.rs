@@ -9,6 +9,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use serde::{Deserialize, Deserializer, Serialize, de};
 use thiserror::Error;
 
+use crate::closed::{closed_object, closed_tagged, closed_text};
 use crate::model::{
     EffectiveRouteOrigin, EffectiveRuleV2, EffectiveTarget, ROUTE_MODEL_V2_VERSION, RouteAction,
     RouteModelV2,
@@ -27,9 +28,23 @@ pub(crate) const MAX_POLICY_RULES: usize = 128;
 pub(crate) const MAX_POLICY_ID_BYTES: usize = 128;
 pub(crate) const MAX_POLICY_MATCHER_BYTES: usize = 512;
 
+closed_object!(
+    ServerRef,
+    PolicyGroupMember,
+    PolicyGroup,
+    RoutingPolicy,
+    CatalogNode
+);
+closed_text!(
+    PolicyErrorCode,
+    PolicyGroupStrategy,
+    UnavailableReason,
+    NodeEligibility
+);
+
 /// Stable machine-readable error codes defined in Plan §3.8.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(remote = "Self", rename_all = "snake_case")]
 pub enum PolicyErrorCode {
     PolicyInvalid,
     PolicyReferenceMissing,
@@ -49,55 +64,6 @@ pub enum PolicyErrorCode {
     PolicyRevisionConflict,
     PolicySessionChanged,
     RoutingExportNotRepresentable,
-}
-
-impl<'de> Deserialize<'de> for PolicyErrorCode {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        match text.as_str() {
-            "policy_invalid" => Ok(Self::PolicyInvalid),
-            "policy_reference_missing" => Ok(Self::PolicyReferenceMissing),
-            "policy_identity_changed" => Ok(Self::PolicyIdentityChanged),
-            "policy_target_chained" => Ok(Self::PolicyTargetChained),
-            "policy_target_ambiguous" => Ok(Self::PolicyTargetAmbiguous),
-            "policy_group_cycle" => Ok(Self::PolicyGroupCycle),
-            "policy_group_empty" => Ok(Self::PolicyGroupEmpty),
-            "policy_group_in_use" => Ok(Self::PolicyGroupInUse),
-            "policy_member_unavailable" => Ok(Self::PolicyMemberUnavailable),
-            "policy_strategy_unsupported" => Ok(Self::PolicyStrategyUnsupported),
-            "policy_budget_exceeded" => Ok(Self::PolicyBudgetExceeded),
-            "policy_assets_missing" => Ok(Self::PolicyAssetsMissing),
-            "policy_dns_conflict" => Ok(Self::PolicyDnsConflict),
-            "policy_runtime_unsupported" => Ok(Self::PolicyRuntimeUnsupported),
-            "connection_failed" => Ok(Self::ConnectionFailed),
-            "policy_revision_conflict" => Ok(Self::PolicyRevisionConflict),
-            "policy_session_changed" => Ok(Self::PolicySessionChanged),
-            "routing_export_not_representable" => Ok(Self::RoutingExportNotRepresentable),
-            other => Err(de::Error::unknown_variant(
-                other,
-                &[
-                    "policy_invalid",
-                    "policy_reference_missing",
-                    "policy_identity_changed",
-                    "policy_target_chained",
-                    "policy_target_ambiguous",
-                    "policy_group_cycle",
-                    "policy_group_empty",
-                    "policy_group_in_use",
-                    "policy_member_unavailable",
-                    "policy_strategy_unsupported",
-                    "policy_budget_exceeded",
-                    "policy_assets_missing",
-                    "policy_dns_conflict",
-                    "policy_runtime_unsupported",
-                    "connection_failed",
-                    "policy_revision_conflict",
-                    "policy_session_changed",
-                    "routing_export_not_representable",
-                ],
-            )),
-        }
-    }
 }
 
 impl PolicyErrorCode {
@@ -179,28 +145,11 @@ pub enum ValidationMode {
 }
 
 /// Closed catalog reference to a server node in a subscription or local source.
-#[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServerRef {
     pub subscription_id: String,
     pub node_id: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawServerRef {
-    subscription_id: String,
-    node_id: String,
-}
-
-impl<'de> Deserialize<'de> for ServerRef {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawServerRef = deserialize_object(deserializer)?;
-        Ok(Self {
-            subscription_id: raw.subscription_id,
-            node_id: raw.node_id,
-        })
-    }
 }
 
 impl fmt::Debug for ServerRef {
@@ -217,31 +166,17 @@ impl ServerRef {
 }
 
 /// Strategy of a shared local server group (Plan §3.1).
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(remote = "Self", rename_all = "kebab-case")]
 pub enum PolicyGroupStrategy {
     Select,
     Fallback,
     UrlTest,
 }
 
-impl<'de> Deserialize<'de> for PolicyGroupStrategy {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match String::deserialize(deserializer)?.as_str() {
-            "select" => Ok(Self::Select),
-            "fallback" => Ok(Self::Fallback),
-            "url-test" => Ok(Self::UrlTest),
-            other => Err(de::Error::unknown_variant(
-                other,
-                &["select", "fallback", "url-test"],
-            )),
-        }
-    }
-}
-
 /// Repair reason when a fixed target or manual group choice is unavailable (Plan §3.1, §8).
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(remote = "Self", rename_all = "camelCase")]
 pub enum UnavailableReason {
     Missing,
     IdentityChanged,
@@ -249,44 +184,12 @@ pub enum UnavailableReason {
     Excluded,
 }
 
-impl<'de> Deserialize<'de> for UnavailableReason {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match String::deserialize(deserializer)?.as_str() {
-            "missing" => Ok(Self::Missing),
-            "identityChanged" => Ok(Self::IdentityChanged),
-            "unsupportedChain" => Ok(Self::UnsupportedChain),
-            "excluded" => Ok(Self::Excluded),
-            other => Err(de::Error::unknown_variant(
-                other,
-                &["missing", "identityChanged", "unsupportedChain", "excluded"],
-            )),
-        }
-    }
-}
-
 /// One ordered server-only member inside a local [`PolicyGroup`] (Owner Decision #2).
-#[derive(Clone, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct PolicyGroupMember {
     pub id: String,
     pub server: ServerRef,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawPolicyGroupMember {
-    id: String,
-    server: ServerRef,
-}
-
-impl<'de> Deserialize<'de> for PolicyGroupMember {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawPolicyGroupMember = deserialize_object(deserializer)?;
-        Ok(Self {
-            id: raw.id,
-            server: raw.server,
-        })
-    }
 }
 
 impl fmt::Debug for PolicyGroupMember {
@@ -303,44 +206,25 @@ impl PolicyGroupMember {
 }
 
 /// Shared catalog-level server group referenced by one or more routing policies (Plan §3.1).
-#[derive(Clone, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct PolicyGroup {
     pub id: String,
     pub name: String,
     pub strategy: PolicyGroupStrategy,
     pub members: Vec<PolicyGroupMember>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some_non_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub selected_member_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some_non_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub blocked_reason: Option<UnavailableReason>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawPolicyGroup {
-    id: String,
-    name: String,
-    strategy: PolicyGroupStrategy,
-    members: Vec<PolicyGroupMember>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    selected_member_id: Option<String>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    blocked_reason: Option<UnavailableReason>,
-}
-
-impl<'de> Deserialize<'de> for PolicyGroup {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawPolicyGroup = deserialize_object(deserializer)?;
-        Ok(Self {
-            id: raw.id,
-            name: raw.name,
-            strategy: raw.strategy,
-            members: raw.members,
-            selected_member_id: raw.selected_member_id,
-            blocked_reason: raw.blocked_reason,
-        })
-    }
 }
 
 impl fmt::Debug for PolicyGroup {
@@ -420,11 +304,13 @@ impl PolicyGroup {
 }
 
 /// Destination of a custom or managed rule in a profile-local [`RoutingPolicy`] (Plan §3.1).
-#[derive(Clone, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(
+    remote = "Self",
     tag = "kind",
     rename_all = "camelCase",
-    rename_all_fields = "camelCase"
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
 )]
 pub enum PolicyTarget {
     Block,
@@ -435,47 +321,7 @@ pub enum PolicyTarget {
     Unavailable { reason: UnavailableReason },
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawPolicyTarget {
-    kind: String,
-    #[serde(default, deserialize_with = "some_non_null")]
-    server: Option<ServerRef>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    group_id: Option<String>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    reason: Option<UnavailableReason>,
-}
-
-impl<'de> Deserialize<'de> for PolicyTarget {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let r: RawPolicyTarget = deserialize_object(deserializer)?;
-        let bare = r.server.is_none() && r.group_id.is_none() && r.reason.is_none();
-        match r.kind.as_str() {
-            "block" if bare => Ok(Self::Block),
-            "direct" if bare => Ok(Self::Direct),
-            "proxy" if bare => Ok(Self::Proxy),
-            "server" if r.group_id.is_none() && r.reason.is_none() => Ok(Self::Server {
-                server: r.server.ok_or_else(|| de::Error::missing_field("server"))?,
-            }),
-            "group" if r.server.is_none() && r.reason.is_none() => Ok(Self::Group {
-                group_id: r
-                    .group_id
-                    .ok_or_else(|| de::Error::missing_field("groupId"))?,
-            }),
-            "unavailable" if r.server.is_none() && r.group_id.is_none() => Ok(Self::Unavailable {
-                reason: r.reason.ok_or_else(|| de::Error::missing_field("reason"))?,
-            }),
-            "block" | "direct" | "proxy" | "server" | "group" | "unavailable" => {
-                Err(de::Error::custom("unexpected field for policy target kind"))
-            }
-            other => Err(de::Error::unknown_variant(
-                other,
-                &["block", "direct", "proxy", "server", "group", "unavailable"],
-            )),
-        }
-    }
-}
+closed_tagged!(PolicyTarget, Self::Block | Self::Direct | Self::Proxy);
 
 impl fmt::Debug for PolicyTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -530,14 +376,17 @@ impl PolicyTarget {
 }
 
 /// One ordered rule entry inside a profile-local [`RoutingPolicy`] (Plan §3.1).
-#[derive(Clone, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(
+    remote = "Self",
     tag = "kind",
     rename_all = "camelCase",
-    rename_all_fields = "camelCase"
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
 )]
 pub enum PolicyRule {
     Builtin {
+        #[serde(deserialize_with = "deserialize_string_enum")]
         action: RouteAction,
     },
     Custom {
@@ -554,56 +403,7 @@ pub enum PolicyRule {
     },
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawPolicyRule {
-    kind: String,
-    #[serde(default, deserialize_with = "some_string_enum")]
-    action: Option<RouteAction>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    id: Option<String>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    domains: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    ips: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    source_id: Option<String>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    target: Option<PolicyTarget>,
-}
-
-impl<'de> Deserialize<'de> for PolicyRule {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let r: RawPolicyRule = deserialize_object(deserializer)?;
-        let no_custom = r.id.is_none() && r.domains.is_none() && r.ips.is_none();
-        match r.kind.as_str() {
-            "builtin" if no_custom && r.source_id.is_none() && r.target.is_none() => {
-                Ok(Self::Builtin {
-                    action: r.action.ok_or_else(|| de::Error::missing_field("action"))?,
-                })
-            }
-            "custom" if r.action.is_none() && r.source_id.is_none() => Ok(Self::Custom {
-                id: r.id.ok_or_else(|| de::Error::missing_field("id"))?,
-                domains: r.domains.unwrap_or_default(),
-                ips: r.ips.unwrap_or_default(),
-                target: r.target.ok_or_else(|| de::Error::missing_field("target"))?,
-            }),
-            "managed" if no_custom && r.action.is_none() => Ok(Self::Managed {
-                source_id: r
-                    .source_id
-                    .ok_or_else(|| de::Error::missing_field("sourceId"))?,
-                target: r.target.ok_or_else(|| de::Error::missing_field("target"))?,
-            }),
-            "builtin" | "custom" | "managed" => {
-                Err(de::Error::custom("unexpected field for policy rule kind"))
-            }
-            other => Err(de::Error::unknown_variant(
-                other,
-                &["builtin", "custom", "managed"],
-            )),
-        }
-    }
-}
+closed_tagged!(PolicyRule);
 
 impl fmt::Debug for PolicyRule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -657,28 +457,11 @@ impl PolicyRule {
 }
 
 /// Profile-local versioned routing policy stored beside the portable Happ profile (Plan §3.1).
-#[derive(Clone, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct RoutingPolicy {
     pub version: u32,
     pub rules: Vec<PolicyRule>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawRoutingPolicy {
-    version: u32,
-    rules: Vec<PolicyRule>,
-}
-
-impl<'de> Deserialize<'de> for RoutingPolicy {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawRoutingPolicy = deserialize_object(deserializer)?;
-        Ok(Self {
-            version: raw.version,
-            rules: raw.rules,
-        })
-    }
 }
 
 impl fmt::Debug for RoutingPolicy {
@@ -821,8 +604,8 @@ impl RoutingPolicy {
 }
 
 /// Eligibility of a catalog server node for local policy targeting (Plan §2.1, §2.2, §2.4).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(remote = "Self", rename_all = "camelCase")]
 pub enum NodeEligibility {
     #[default]
     Eligible,
@@ -833,55 +616,14 @@ pub enum NodeEligibility {
     IdentityChanged,
 }
 
-impl<'de> Deserialize<'de> for NodeEligibility {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match String::deserialize(deserializer)?.as_str() {
-            "eligible" => Ok(Self::Eligible),
-            "ineligible" => Ok(Self::Ineligible),
-            "chained" => Ok(Self::Chained),
-            "ambiguous" => Ok(Self::Ambiguous),
-            "groupCycle" => Ok(Self::GroupCycle),
-            "identityChanged" => Ok(Self::IdentityChanged),
-            other => Err(de::Error::unknown_variant(
-                other,
-                &[
-                    "eligible",
-                    "ineligible",
-                    "chained",
-                    "ambiguous",
-                    "groupCycle",
-                    "identityChanged",
-                ],
-            )),
-        }
-    }
-}
-
 /// Catalog metadata for one server node without carrying credentials or raw configs.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct CatalogNode {
+    #[serde(default)]
     pub hidden: bool,
+    #[serde(default)]
     pub eligibility: NodeEligibility,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawCatalogNode {
-    #[serde(default)]
-    hidden: bool,
-    #[serde(default)]
-    eligibility: NodeEligibility,
-}
-
-impl<'de> Deserialize<'de> for CatalogNode {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawCatalogNode = deserialize_object(deserializer)?;
-        Ok(Self {
-            hidden: raw.hidden,
-            eligibility: raw.eligibility,
-        })
-    }
 }
 
 /// Profile-scoped managed source sets separating routing lists from DNS lists.
@@ -1188,23 +930,6 @@ impl PolicySlotMap {
         Self::default()
     }
 
-    pub fn from_slots(servers: Vec<ServerRef>, groups: Vec<String>) -> Result<Self, PolicyError> {
-        let mut map = Self::new();
-        for s in servers {
-            if map.server_slots.contains_key(&s) {
-                return Err(PolicyError::InvalidField("servers"));
-            }
-            map.intern_server(&s)?;
-        }
-        for g in groups {
-            if map.group_slots.contains_key(&g) {
-                return Err(PolicyError::InvalidField("groups"));
-            }
-            map.intern_group(&g)?;
-        }
-        Ok(map)
-    }
-
     pub fn servers(&self) -> &[ServerRef] {
         &self.servers
     }
@@ -1264,23 +989,14 @@ fn intern_slot<K: Ord + Clone>(
     Ok(slot)
 }
 
-/// Strategy for mapping [`PolicyTarget::Server`] and [`PolicyTarget::Group`] to v2 slots.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum TargetSlotResolution<'a> {
-    #[default]
-    Deterministic,
-    /// New targets take the slots after those of another route of the same tunnel.
-    After(&'a PolicySlotMap),
-    Fixed(&'a PolicySlotMap),
-}
-
 /// Options controlling [`resolve_effective_route_model_v2`].
 #[derive(Clone, Copy, Debug)]
 pub struct RouteModelV2Options<'a> {
     pub validation_mode: ValidationMode,
     pub catalog: Option<&'a PolicyCatalogContext>,
     pub missing_managed_lists: MissingManagedListBehavior,
-    pub slot_resolution: TargetSlotResolution<'a>,
+    /// The slots of another route of the same tunnel: new targets take those after them.
+    pub after: Option<&'a PolicySlotMap>,
 }
 
 impl Default for RouteModelV2Options<'_> {
@@ -1289,7 +1005,7 @@ impl Default for RouteModelV2Options<'_> {
             validation_mode: ValidationMode::UserEdit,
             catalog: None,
             missing_managed_lists: MissingManagedListBehavior::Reject,
-            slot_resolution: TargetSlotResolution::Deterministic,
+            after: None,
         }
     }
 }
@@ -1447,10 +1163,7 @@ pub fn resolve_effective_route_model_v2(
     for rule in base_model.rules {
         builtin_rules[builtin_slot(rule.action)] = Some((rule.domains, rule.ips));
     }
-    let mut slots = match options.slot_resolution {
-        TargetSlotResolution::Deterministic => PolicySlotMap::new(),
-        TargetSlotResolution::After(slots) | TargetSlotResolution::Fixed(slots) => slots.clone(),
-    };
+    let mut slots = options.after.cloned().unwrap_or_default();
     let mut managed_rule_info: BTreeMap<&str, (u32, PolicyTarget)> = BTreeMap::new();
     let mut rules = Vec::with_capacity(active_policy.rules.len());
     for (idx, rule) in active_policy.rules.iter().enumerate() {
@@ -1476,12 +1189,7 @@ pub fn resolve_effective_route_model_v2(
                 ips,
                 target,
             } => {
-                let target = resolve_effective_target(
-                    target,
-                    &mut slots,
-                    options.catalog,
-                    options.slot_resolution,
-                )?;
+                let target = resolve_effective_target(target, &mut slots, options.catalog)?;
                 rules.push(EffectiveRuleV2 {
                     id: id.clone(),
                     target,
@@ -1495,12 +1203,7 @@ pub fn resolve_effective_route_model_v2(
                 if let Some(domains) = validated_routing_lists.get(source_id.as_str())
                     && !domains.is_empty()
                 {
-                    let target = resolve_effective_target(
-                        target,
-                        &mut slots,
-                        options.catalog,
-                        options.slot_resolution,
-                    )?;
+                    let target = resolve_effective_target(target, &mut slots, options.catalog)?;
                     rules.push(EffectiveRuleV2 {
                         id: format!("managed:{source_id}"),
                         target,
@@ -1681,7 +1384,6 @@ fn resolve_effective_target(
     target: &PolicyTarget,
     slots: &mut PolicySlotMap,
     catalog: Option<&PolicyCatalogContext>,
-    mode: TargetSlotResolution<'_>,
 ) -> Result<EffectiveTarget, PolicyError> {
     match target {
         PolicyTarget::Block => Ok(EffectiveTarget::Block),
@@ -1691,32 +1393,21 @@ fn resolve_effective_target(
             Ok(EffectiveTarget::Unavailable { reason: *reason })
         }
         PolicyTarget::Server { server } => Ok(EffectiveTarget::Server {
-            slot: match mode {
-                TargetSlotResolution::Fixed(fixed) => fixed
-                    .server_slot(server)
-                    .ok_or(PolicyError::ReferenceMissing("server"))?,
-                _ => slots.intern_server(server)?,
-            },
+            slot: slots.intern_server(server)?,
         }),
-        PolicyTarget::Group { group_id } => Ok(EffectiveTarget::Group {
-            slot: match mode {
-                TargetSlotResolution::Fixed(fixed) => fixed
-                    .group_slot(group_id)
-                    .ok_or(PolicyError::ReferenceMissing("groupId"))?,
-                _ => {
-                    if let Some(catalog) = catalog {
-                        let group = catalog
-                            .groups
-                            .get(group_id)
-                            .ok_or(PolicyError::ReferenceMissing("groupId"))?;
-                        for member in &group.members {
-                            slots.intern_server(&member.server)?;
-                        }
-                    }
-                    slots.intern_group(group_id)?
+        PolicyTarget::Group { group_id } => {
+            if let Some(catalog) = catalog {
+                let group = catalog
+                    .groups
+                    .get(group_id)
+                    .ok_or(PolicyError::ReferenceMissing("groupId"))?;
+                for member in &group.members {
+                    slots.intern_server(&member.server)?;
                 }
-            },
-        }),
+            }
+            let slot = slots.intern_group(group_id)?;
+            Ok(EffectiveTarget::Group { slot })
+        }
     }
 }
 
@@ -2010,7 +1701,7 @@ pub(crate) fn deserialize_object<'de, D: Deserializer<'de>, T: Deserialize<'de>>
     T::deserialize(MapOnlyDeserializer(deserializer))
 }
 
-struct MapOnlyDeserializer<D>(D);
+pub(crate) struct MapOnlyDeserializer<D>(pub(crate) D);
 
 impl<'de, D: Deserializer<'de>> Deserializer<'de> for MapOnlyDeserializer<D> {
     type Error = D::Error;

@@ -920,7 +920,7 @@ fn policy_explain_parity_fixture() -> Value {
     use crate::profile::compile_profile_v2;
     use crate::routing::{RoutingImport, decode_routing};
     use crate::routing_explain::{
-        PolicyCheckRequest, PolicyOverviewRequest, routing_check_policy, routing_overview_policy,
+        PolicyExplainRequest, routing_check_policy, routing_overview_policy,
     };
 
     let geosite_bytes = file(&[site(
@@ -1286,7 +1286,7 @@ fn policy_explain_parity_fixture() -> Value {
         if let Some(routes) = routes {
             req_json["routes"] = routes;
         }
-        let req: PolicyCheckRequest = serde_json::from_value(req_json).unwrap();
+        let req: PolicyExplainRequest = serde_json::from_value(req_json).unwrap();
         serde_json::to_value(routing_check_policy(&req).unwrap()).unwrap()
     };
 
@@ -1388,7 +1388,7 @@ fn policy_explain_parity_fixture() -> Value {
     );
     assert_eq!(outside["outsideVpn"], true);
     assert_eq!(outside["decision"], Value::Null);
-    let missing_managed_req: PolicyCheckRequest = serde_json::from_value(json!({
+    let missing_managed_req: PolicyExplainRequest = serde_json::from_value(json!({
         "policyVersion": 1,
         "profile": main_profile_str,
         "policy": main_policy_json,
@@ -1412,7 +1412,7 @@ fn policy_explain_parity_fixture() -> Value {
         "BlockSites": ["geosite:nonexistent"],
     })
     .to_string();
-    let missing_geo_ov_req: PolicyOverviewRequest = serde_json::from_value(json!({
+    let missing_geo_ov_req: PolicyExplainRequest = serde_json::from_value(json!({
         "policyVersion": 1,
         "profile": missing_geo_profile_str,
         "files": {"sites": sites_path, "networks": networks_path},
@@ -1526,7 +1526,7 @@ fn policy_explain_parity_fixture() -> Value {
         .as_str()
         .unwrap()
         .to_owned();
-    let ondemand_chk_req: PolicyCheckRequest = serde_json::from_value(json!({
+    let ondemand_chk_req: PolicyExplainRequest = serde_json::from_value(json!({
         "policyVersion": 1,
         "profile": ondemand_profile_str,
         "policy": ondemand_policy_json,
@@ -1539,7 +1539,7 @@ fn policy_explain_parity_fixture() -> Value {
     assert_eq!(ondemand_chk["note"], "addressFirst");
     assert_eq!(ondemand_chk["uncertain"], true);
     assert_eq!(ondemand_chk["dns"]["path"], "fixedHost");
-    let ondemand_remote_req: PolicyCheckRequest = serde_json::from_value(json!({
+    let ondemand_remote_req: PolicyExplainRequest = serde_json::from_value(json!({
         "policyVersion": 1,
         "profile": ondemand_profile_str,
         "policy": ondemand_policy_json,

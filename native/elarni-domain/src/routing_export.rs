@@ -12,14 +12,15 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 use url::Url;
 
+use crate::closed::{closed_struct, closed_tagged, redacted_debug, string_enum};
 use crate::dns_names::{DnsName, canonical_query_name, parse_dns_name};
 use crate::model::{RouteAction, RouteModel, RouteRule};
 use crate::policy::{
     MAX_POLICY_MATCHER_BYTES, MAX_POLICY_RULES, ManagedListState, ManagedSourcesContext,
     PolicyError, PolicyErrorCode, PolicyRule, PolicyTarget, ROUTING_POLICY_VERSION, RoutingPolicy,
-    ValidationMode, deserialize_object, deserialize_unique_map, ensure_limit,
+    UniqueJsonValue, ValidationMode, deserialize_unique_map, ensure_limit,
     materialize_routing_policy, normalize_domain_matcher, normalize_ip_matcher, some_non_null,
-    some_string_enum, validate_id, validate_managed_source_id,
+    validate_id, validate_managed_source_id,
 };
 use crate::routing::{
     DNS_LOOKUPS_VERSION, DnsLookups, DnsType, DomainStrategy, HappRoutingProfile, MAX_DNS_HOSTS,
@@ -35,122 +36,56 @@ const MAX_RESTRICTED_URLS: usize = 1_024;
 const MAX_PROFILE_NAME_BYTES: usize = 128;
 const ELARNI_ROUTING_ADD_PREFIX: &str = "elarni://routing/add/";
 
-macro_rules! string_enum {
-    ($(#[$meta:meta])* pub enum $name:ident { $($(#[$vmeta:meta])* $variant:ident => $wire:literal),+ $(,)? }) => {
-        $(#[$meta])*
-        #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-        #[serde(rename_all = "camelCase")]
-        pub enum $name { $($(#[$vmeta])* $variant),+ }
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                match String::deserialize(deserializer)?.as_str() {
-                    $($wire => Ok(Self::$variant),)+
-                    other => Err(de::Error::unknown_variant(other, &[$($wire),+])),
-                }
-            }
-        }
-    };
-}
-
-macro_rules! closed_struct {
-    ($(#[$meta:meta])* pub struct $name:ident ($raw:ident) { $($(#[$fmeta:meta])* pub $field:ident : $ty:ty),* $(,)? }) => {
-        $(#[$meta])*
-        #[derive(Clone, Eq, PartialEq, Serialize)]
-        #[serde(rename_all = "camelCase")]
-        pub struct $name { $($(#[$fmeta])* pub $field: $ty,)* }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        struct $raw { $($(#[$fmeta])* $field: $ty,)* }
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                let raw: $raw = deserialize_object(deserializer)?;
-                Ok(Self { $($field: raw.$field,)* })
-            }
-        }
-    };
-}
-
-macro_rules! redacted_debug {
-    ($ty:ty, $fmt:literal $(, |$self:ident| $($arg:expr),+ )?) => {
-        impl fmt::Debug for $ty {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                $(let $self = self;)?
-                write!(f, $fmt $(, $($arg),+)?)
-            }
-        }
-    };
-}
-
 string_enum! {
     /// Whether to preview exportability/loss or emit the portable Happ payload.
-    pub enum ExportMode { Preview => "preview", Export => "export" }
+    pub enum ExportMode { Preview, Export }
 }
 string_enum! {
     /// Wire encoding of the exported portable Happ profile.
     #[derive(Default)]
-    pub enum ExportFormat { #[default] Json => "json", Base64 => "base64" }
+    pub enum ExportFormat { #[default] Json, Base64 }
 }
 string_enum! {
     /// High-level outcome of [`export_routing_profile`].
     pub enum ExportStatus {
-        Preview => "preview",
-        Exported => "exported",
-        ConsentRequired => "consentRequired",
-        NotRepresentable => "notRepresentable",
+        Preview,
+        Exported,
+        ConsentRequired,
+        NotRepresentable,
     }
 }
 string_enum! {
     /// Secret-free refusal reason for non-representable or unconsented portable exports.
     pub enum ExportRefusalReason {
-        UnsafeRuleOrdering => "unsafeRuleOrdering",
-        ManagedSnapshotMissing => "managedSnapshotMissing",
-        ManagedSnapshotConsentRequired => "managedSnapshotConsentRequired",
-        LossConsentRequired => "lossConsentRequired",
-        UnknownManagedList => "unknownManagedList",
-        SensitiveUrl => "sensitiveUrl",
-        UnsafeProfileName => "unsafeProfileName",
-        UnsupportedSelector => "unsupportedSelector",
-        DnsOverlapUnsafe => "dnsOverlapUnsafe",
-        SizeLimitExceeded => "sizeLimitExceeded",
-        RoundTripMismatch => "roundTripMismatch",
+        UnsafeRuleOrdering,
+        ManagedSnapshotMissing,
+        ManagedSnapshotConsentRequired,
+        LossConsentRequired,
+        UnknownManagedList,
+        SensitiveUrl,
+        UnsafeProfileName,
+        UnsupportedSelector,
+        DnsOverlapUnsafe,
+        SizeLimitExceeded,
+        RoundTripMismatch,
     }
 }
 
 /// Closed wire representation of a managed list's materialized state (ready vs missing).
-#[derive(Clone, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(
+    remote = "Self",
     tag = "state",
     rename_all = "camelCase",
-    rename_all_fields = "camelCase"
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
 )]
 pub enum ExportManagedListState {
     Ready { domains: Vec<String> },
     Missing,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawExportManagedListState {
-    state: String,
-    #[serde(default, deserialize_with = "some_non_null")]
-    domains: Option<Vec<String>>,
-}
-
-impl<'de> Deserialize<'de> for ExportManagedListState {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawExportManagedListState = deserialize_object(deserializer)?;
-        match raw.state.as_str() {
-            "ready" => Ok(Self::Ready {
-                domains: raw
-                    .domains
-                    .ok_or_else(|| de::Error::missing_field("domains"))?,
-            }),
-            "missing" if raw.domains.is_none() => Ok(Self::Missing),
-            "missing" => Err(de::Error::custom("unexpected field for missing list state")),
-            other => Err(de::Error::unknown_variant(other, &["ready", "missing"])),
-        }
-    }
-}
+closed_tagged!(ExportManagedListState, Self::Missing);
 
 impl fmt::Debug for ExportManagedListState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -187,64 +122,6 @@ impl From<ExportManagedListState> for ManagedListState {
             ExportManagedListState::Ready { domains } => Self::Ready(domains),
             ExportManagedListState::Missing => Self::Missing,
         }
-    }
-}
-
-/// Recursive JSON value that rejects duplicate keys in any nested object.
-struct UniqueJsonValue(Value);
-
-impl<'de> Deserialize<'de> for UniqueJsonValue {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> de::Visitor<'de> for V {
-            type Value = UniqueJsonValue;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("valid JSON without duplicate keys")
-            }
-            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
-                Ok(UniqueJsonValue(Value::Bool(v)))
-            }
-            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
-                Ok(UniqueJsonValue(Value::Number(v.into())))
-            }
-            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
-                Ok(UniqueJsonValue(Value::Number(v.into())))
-            }
-            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
-                serde_json::Number::from_f64(v)
-                    .map(|n| UniqueJsonValue(Value::Number(n)))
-                    .ok_or_else(|| de::Error::custom("non-finite JSON number"))
-            }
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(UniqueJsonValue(Value::String(v.to_owned())))
-            }
-            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
-                Ok(UniqueJsonValue(Value::String(v)))
-            }
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(UniqueJsonValue(Value::Null))
-            }
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(UniqueJsonValue(Value::Null))
-            }
-            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut out = Vec::new();
-                while let Some(item) = seq.next_element::<UniqueJsonValue>()? {
-                    out.push(item.0);
-                }
-                Ok(UniqueJsonValue(Value::Array(out)))
-            }
-            fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-                let mut out = Map::new();
-                while let Some((k, v)) = map.next_entry::<String, UniqueJsonValue>()? {
-                    if out.insert(k, v.0).is_some() {
-                        return Err(de::Error::custom("duplicate object key"));
-                    }
-                }
-                Ok(UniqueJsonValue(Value::Object(out)))
-            }
-        }
-        deserializer.deserialize_any(V)
     }
 }
 
@@ -388,7 +265,7 @@ fn validate_profile_json_shapes(map: &Map<String, Value>) -> Result<(), &'static
 
 closed_struct! {
     /// Request payload for `exportRoutingProfile` (Plan §§3.3, 3.5, 3.8).
-    pub struct ExportRoutingRequest (RawExportRoutingRequest) {
+    pub struct ExportRoutingRequest {
         pub policy_version: u32,
         pub profile: ExportProfileInput,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
@@ -425,7 +302,7 @@ redacted_debug!(
 closed_struct! {
     /// Secret-free summary of projected losses and required consent gates.
     #[derive(Debug, Default)]
-    pub struct ExportLossSummary (RawExportLossSummary) {
+    pub struct ExportLossSummary {
         pub has_loss: bool,
         pub downgraded_server_rules: usize,
         pub downgraded_group_rules: usize,
@@ -443,7 +320,7 @@ closed_struct! {
 
 closed_struct! {
     /// Exported portable Happ payload emitted only after full proof, consent, and round-trip checks.
-    pub struct ExportedProfilePayload (RawExportedProfilePayload) {
+    pub struct ExportedProfilePayload {
         pub format: ExportFormat,
         pub content: String,
         pub byte_len: usize,
@@ -465,7 +342,7 @@ pub struct ExportRoutingResponse {
     pub status: ExportStatus,
     pub representable: bool,
     pub loss: ExportLossSummary,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub projected_route_order: Option<RouteOrder>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal_code: Option<PolicyErrorCode>,
@@ -475,43 +352,6 @@ pub struct ExportRoutingResponse {
     pub exported: Option<ExportedProfilePayload>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawExportRoutingResponse {
-    policy_version: u32,
-    mode: ExportMode,
-    status: ExportStatus,
-    representable: bool,
-    loss: ExportLossSummary,
-    #[serde(default, deserialize_with = "some_string_enum")]
-    projected_route_order: Option<RouteOrder>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    refusal_code: Option<PolicyErrorCode>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    refusal_reason: Option<ExportRefusalReason>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    exported: Option<ExportedProfilePayload>,
-}
-
-impl<'de> Deserialize<'de> for ExportRoutingResponse {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawExportRoutingResponse = deserialize_object(deserializer)?;
-        if raw.policy_version != ROUTING_POLICY_VERSION {
-            return Err(de::Error::custom("unsupported policyVersion"));
-        }
-        Ok(Self {
-            policy_version: raw.policy_version,
-            mode: raw.mode,
-            status: raw.status,
-            representable: raw.representable,
-            loss: raw.loss,
-            projected_route_order: raw.projected_route_order,
-            refusal_code: raw.refusal_code,
-            refusal_reason: raw.refusal_reason,
-            exported: raw.exported,
-        })
-    }
-}
 redacted_debug!(
     ExportRoutingResponse,
     "ExportRoutingResponse(v{}, mode={:?}, status={:?}, representable={}, order={:?}, refusal={:?}, exported={})",

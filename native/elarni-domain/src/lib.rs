@@ -1,6 +1,7 @@
 mod catalog;
 mod cidr;
 mod client_input;
+mod closed;
 mod compiler;
 mod direct_sources;
 mod dns_editor;

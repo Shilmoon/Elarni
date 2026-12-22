@@ -8,13 +8,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::catalog::sha256_hex;
+use crate::closed::closed_object;
 use crate::compiler::is_client_protocol;
-use crate::policy::{PolicyGroupStrategy, UniqueJsonValue, deserialize_object, some_non_null};
+use crate::policy::{PolicyGroupStrategy, UniqueJsonValue, some_non_null};
 
 /// Supported `PolicyManifest` contract version (matches Go `PolicyManifestVersion`).
 pub(crate) const POLICY_MANIFEST_VERSION: u32 = 1;
@@ -97,10 +98,19 @@ pub enum PolicyManifestError {
     OwnerMismatch,
 }
 
+closed_object!(
+    PolicyManifest,
+    PolicyGroupManifest,
+    PolicyMemberManifest,
+    PolicyRuleManifest,
+    PolicyOwnerManifest,
+    PolicyBudgetReport,
+);
+
 /// Closed v1 supplemental policy manifest pairing a compiled Xray configuration with
 /// its managed policy groups, rules, and logical owners (Plan §3.2, Go `xray.PolicyManifest`).
-#[derive(Clone, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct PolicyManifest {
     pub version: u32,
     pub revision: u64,
@@ -112,38 +122,6 @@ pub struct PolicyManifest {
     pub groups: Vec<PolicyGroupManifest>,
     pub rules: Vec<PolicyRuleManifest>,
     pub owners: Vec<PolicyOwnerManifest>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawPolicyManifest {
-    version: u32,
-    revision: u64,
-    config_digest: String,
-    block_tag: String,
-    requires_default_proxy: bool,
-    #[serde(default, deserialize_with = "some_non_null")]
-    required_rule_sets: Option<Vec<String>>,
-    groups: Vec<PolicyGroupManifest>,
-    rules: Vec<PolicyRuleManifest>,
-    owners: Vec<PolicyOwnerManifest>,
-}
-
-impl<'de> Deserialize<'de> for PolicyManifest {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawPolicyManifest = deserialize_object(deserializer)?;
-        Ok(Self {
-            version: raw.version,
-            revision: raw.revision,
-            config_digest: raw.config_digest,
-            block_tag: raw.block_tag,
-            requires_default_proxy: raw.requires_default_proxy,
-            required_rule_sets: raw.required_rule_sets.unwrap_or_default(),
-            groups: raw.groups,
-            rules: raw.rules,
-            owners: raw.owners,
-        })
-    }
 }
 
 impl fmt::Debug for PolicyManifest {
@@ -163,49 +141,31 @@ impl fmt::Debug for PolicyManifest {
 }
 
 /// One managed policy balancer and its ordered member slots (Go `xray.PolicyGroup`).
-#[derive(Clone, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct PolicyGroupManifest {
     pub slot: u32,
     pub balancer: String,
     pub strategy: PolicyGroupStrategy,
     pub members: Vec<PolicyMemberManifest>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some_non_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub selected: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some_non_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub interval_seconds: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some_non_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tolerance_ms: Option<u32>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawPolicyGroupManifest {
-    slot: u32,
-    balancer: String,
-    strategy: PolicyGroupStrategy,
-    members: Vec<PolicyMemberManifest>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    selected: Option<u32>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    interval_seconds: Option<u32>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    tolerance_ms: Option<u32>,
-}
-
-impl<'de> Deserialize<'de> for PolicyGroupManifest {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawPolicyGroupManifest = deserialize_object(deserializer)?;
-        Ok(Self {
-            slot: raw.slot,
-            balancer: raw.balancer,
-            strategy: raw.strategy,
-            members: raw.members,
-            selected: raw.selected,
-            interval_seconds: raw.interval_seconds,
-            tolerance_ms: raw.tolerance_ms,
-        })
-    }
 }
 
 impl fmt::Debug for PolicyGroupManifest {
@@ -224,31 +184,12 @@ impl fmt::Debug for PolicyGroupManifest {
 }
 
 /// One ordered member slot inside a [`PolicyGroupManifest`] (Go `xray.PolicyMember`).
-#[derive(Clone, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct PolicyMemberManifest {
     pub slot: u32,
     pub tag: String,
     pub prepared: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawPolicyMemberManifest {
-    slot: u32,
-    tag: String,
-    prepared: bool,
-}
-
-impl<'de> Deserialize<'de> for PolicyMemberManifest {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawPolicyMemberManifest = deserialize_object(deserializer)?;
-        Ok(Self {
-            slot: raw.slot,
-            tag: raw.tag,
-            prepared: raw.prepared,
-        })
-    }
 }
 
 impl fmt::Debug for PolicyMemberManifest {
@@ -263,31 +204,12 @@ impl fmt::Debug for PolicyMemberManifest {
 
 /// Maps one logical policy-group rule slot and its compiled Xray `ruleTag`s to a group slot
 /// (Go `xray.PolicyRule`).
-#[derive(Clone, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct PolicyRuleManifest {
     pub slot: u32,
     pub tags: Vec<String>,
     pub group: u32,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawPolicyRuleManifest {
-    slot: u32,
-    tags: Vec<String>,
-    group: u32,
-}
-
-impl<'de> Deserialize<'de> for PolicyRuleManifest {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawPolicyRuleManifest = deserialize_object(deserializer)?;
-        Ok(Self {
-            slot: raw.slot,
-            tags: raw.tags,
-            group: raw.group,
-        })
-    }
 }
 
 impl fmt::Debug for PolicyRuleManifest {
@@ -304,31 +226,12 @@ impl fmt::Debug for PolicyRuleManifest {
 
 /// Maps a placed policy group-member outbound tag back to one owning `(group, member)` slot pair
 /// (Go `xray.PolicyOwner`).
-#[derive(Clone, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct PolicyOwnerManifest {
     pub tag: String,
     pub group: u32,
     pub member: u32,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawPolicyOwnerManifest {
-    tag: String,
-    group: u32,
-    member: u32,
-}
-
-impl<'de> Deserialize<'de> for PolicyOwnerManifest {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawPolicyOwnerManifest = deserialize_object(deserializer)?;
-        Ok(Self {
-            tag: raw.tag,
-            group: raw.group,
-            member: raw.member,
-        })
-    }
 }
 
 impl fmt::Debug for PolicyOwnerManifest {
@@ -342,8 +245,8 @@ impl fmt::Debug for PolicyOwnerManifest {
 }
 
 /// Compact resource summary returned beside `policyManifest` in FFI compile responses (Plan §3.2).
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct PolicyBudgetReport {
     pub config_bytes: u64,
     pub outbounds: u64,
@@ -400,27 +303,6 @@ pub(crate) fn policy_marker_block_tag(config: &Value) -> Option<&str> {
     folded_entry(marker, "blocktag")
         .and_then(Value::as_str)
         .filter(|tag| !tag.is_empty())
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawPolicyBudgetReport {
-    config_bytes: u64,
-    outbounds: u64,
-    policy_servers: u64,
-    policy_groups: u64,
-}
-
-impl<'de> Deserialize<'de> for PolicyBudgetReport {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawPolicyBudgetReport = deserialize_object(deserializer)?;
-        Ok(Self {
-            config_bytes: raw.config_bytes,
-            outbounds: raw.outbounds,
-            policy_servers: raw.policy_servers,
-            policy_groups: raw.policy_groups,
-        })
-    }
 }
 
 /// Pre-serialization manifest draft carried through compilation until final config bytes

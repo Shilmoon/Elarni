@@ -9,8 +9,7 @@ use crate::model::{PolicyGroupRuntime, RouteModelV2};
 use crate::policy::{
     ManagedListState, MissingManagedListBehavior, PolicyCatalogContext, PolicyError, PolicyGroup,
     PolicySlotMap, ROUTING_POLICY_VERSION, ResolvedRouteModelV2, RouteModelV2Options,
-    RoutingPolicy, ServerRef, TargetSlotResolution, ValidationMode,
-    resolve_effective_route_model_v2,
+    RoutingPolicy, ServerRef, ValidationMode, resolve_effective_route_model_v2,
 };
 use crate::routing::HappRoutingProfile;
 
@@ -62,7 +61,7 @@ impl PlanRoute {
             validation_mode: ValidationMode::TrustedRepair,
             catalog: Some(catalog),
             missing_managed_lists: MissingManagedListBehavior::Record,
-            slot_resolution: TargetSlotResolution::After(slots),
+            after: Some(slots),
         };
         resolve_effective_route_model_v2(profile, self.policy.as_ref(), &self.lists, &options)
     }

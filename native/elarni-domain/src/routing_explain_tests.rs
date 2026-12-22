@@ -2,7 +2,7 @@
 //! route and describe cases of test/routing_overview_test.dart and
 //! test/routing_rules_editor_test.dart.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -13,15 +13,19 @@ use crate::ffi::{
     ELARNI_STATUS_RESPONSE_TOO_LARGE, ELARNI_STATUS_UNSUPPORTED_VERSION, ElarniStatus,
 };
 use crate::geodata::{
-    Addr, GeoEntries, GeoIndex, GeoListInfo, ListKind, Network, SiteEntry, SiteMatch,
+    Addr, GEODATA, GeoEntries, GeoIndex, GeoListInfo, ListKind, Network, SiteEntry, SiteMatch,
 };
 use crate::geodata_tests::{TempDir, cidr, domain, file, ip, networks_file, site, sites_file};
+use crate::model::RouteModelV2;
+use crate::policy::{PolicyError, PolicySlotMap, ServerRef};
 use crate::routing::DomainStrategy;
 use crate::routing_explain::{
-    CheckNote, ListState, NetworkRoutes, Overlap, ProfileLists, ResolverAnswers, RoutingRules,
-    RuleAction, RuleField, RuleGroup, RuleHit, RuleLabel, RuleMeaning, Target, check, check_route,
-    check_target, describe_rule, find_overlaps, is_inverted_rule, is_plain_rule, list_items,
-    overview, rule_label,
+    CheckNote, ExplainedCatalog, ExplainedModel, ListState, NetworkRoutes, Overlap,
+    PolicyExplainError, PolicyExplainRequest, PreparedPolicyExplain, ProfileLists, ResolverAnswers,
+    RoutingRules, RuleAction, RuleField, RuleGroup, RuleHit, RuleLabel, RuleMeaning, Target,
+    build_resolvers_v2, check, check_route, check_target, describe_rule, find_overlaps,
+    is_inverted_rule, is_plain_rule, list_items, overview, policy_check, policy_overview,
+    rule_label,
 };
 use crate::test_support::{WorkClock, assert_golden, ffi, ffi_json, ffi_raw, fixture_text};
 
@@ -1755,6 +1759,59 @@ impl Handle {
     }
 }
 
+/// [operation] of the rules and resolvers in "routesV2" of [payload], given as the compiler reads them:
+/// what no profile names exactly so. "serverSlots" and "groupSlots" of the catalog are what their slots
+/// stand for.
+fn explain_model(operation: &str, mut payload: Value) -> (ElarniStatus, Value) {
+    let model = payload.as_object_mut().unwrap().remove("routesV2").unwrap();
+    let mut slots = PolicySlotMap::new();
+    if let Some(catalog) = payload["catalog"].as_object_mut() {
+        let mut named = |key: &str| catalog.remove(key).unwrap_or(json!([]));
+        let servers: Vec<ServerRef> = serde_json::from_value(named("serverSlots")).unwrap();
+        let groups: Vec<String> = serde_json::from_value(named("groupSlots")).unwrap();
+        servers.iter().for_each(|server| {
+            slots.intern_server(server).unwrap();
+        });
+        groups.iter().for_each(|group| {
+            slots.intern_group(group).unwrap();
+        });
+    } else {
+        payload.as_object_mut().unwrap().remove("catalog");
+    }
+    let request: PolicyExplainRequest = serde_json::from_value(payload).unwrap();
+    let explain = || -> Result<Value, PolicyExplainError> {
+        let route_model: RouteModelV2 =
+            serde_json::from_value(model).map_err(|_| PolicyError::InvalidField("routesV2"))?;
+        route_model.validate()?;
+        crate::compiler::validate_policy_model_dns_syntax(&route_model)?;
+        let catalog = match &request.catalog {
+            Some(catalog) => ExplainedCatalog::of(catalog)?.0,
+            None => ExplainedCatalog::default(),
+        };
+        let model = ExplainedModel {
+            resolvers: build_resolvers_v2(&route_model, &[])?,
+            route_model,
+            slots,
+            managed_sources: Vec::new(),
+            managed_revisions: BTreeMap::new(),
+        };
+        let prepared = PreparedPolicyExplain::of(&request, catalog, model);
+        let lists = ProfileLists::open(&GEODATA, &request.files.0);
+        Ok(match operation {
+            "routingOverview" => json!(policy_overview(prepared, &lists)?),
+            _ => json!(policy_check(prepared, &request, &lists)?),
+        })
+    };
+    match explain() {
+        Ok(reply) => (ELARNI_STATUS_OK, reply),
+        Err(PolicyExplainError::Policy(error)) => {
+            let refusal = json!({"code": error.code_str(), "error": error.to_string()});
+            (ELARNI_STATUS_INVALID_ARGUMENT, refusal)
+        }
+        Err(error) => panic!("{error:?}"),
+    }
+}
+
 /// What `policyLiveStatus` replies for [live], the core's rows of groups of [catalog] with their ids in `id`, on revision 9.
 fn running(catalog: &Value, mut live: Value) -> Value {
     let mut groups = Vec::new();
@@ -3022,7 +3079,6 @@ fn ffi_policy_explain_version_negotiation_and_secret_rejection() {
         json!({"policyVersion": 0, "profile": base, "target": "mail.ru"}),
         json!({"policyVersion": 2, "profile": base, "target": "mail.ru"}),
         json!({"policyVersion": 1, "profile": base, "policy": {"version": 2, "rules": []}, "target": "mail.ru"}),
-        json!({"policyVersion": 1, "routesV2": {"version": 9, "rules": []}, "target": "mail.ru"}),
     ] {
         let (status, resp) = handle.call("routingCheck", bad);
         assert_eq!(status, ELARNI_STATUS_UNSUPPORTED_VERSION, "{resp}");
@@ -3056,7 +3112,7 @@ fn ffi_policy_explain_version_negotiation_and_secret_rejection() {
     );
     assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT);
 
-    // validationMode: userEdit rejects repair-only unavailable target; trustedRepair explains it.
+    // An unavailable target, which only a repair leaves, is explained.
     let repair_policy = json!({
         "version": 1,
         "rules": [
@@ -3066,11 +3122,6 @@ fn ffi_policy_explain_version_negotiation_and_secret_rejection() {
             {"kind": "builtin", "action": "direct"},
         ],
     });
-    let (status, _) = handle.call(
-        "routingOverview",
-        json!({"policyVersion": 1, "profile": base, "policy": repair_policy, "validationMode": "userEdit"}),
-    );
-    assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT);
     let (status, ok_resp) = handle.call(
         "routingOverview",
         json!({"policyVersion": 1, "profile": base, "policy": repair_policy}),
@@ -3080,6 +3131,12 @@ fn ffi_policy_explain_version_negotiation_and_secret_rejection() {
     assert_eq!(ok_resp["policyVersion"], 1);
     assert_eq!(ok_resp["rules"][0]["target"]["kind"], "unavailable");
     assert_eq!(ok_resp["rules"][0]["target"]["blocked"], true);
+    let (status, checked) = handle.call(
+        "routingCheck",
+        json!({"policyVersion": 1, "profile": base, "policy": repair_policy, "target": "dead.test"}),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{checked}");
+    assert_eq!(checked["decision"]["blocked"], true);
 }
 
 #[test]
@@ -3532,7 +3589,7 @@ fn policy_explain_dns_system_suppression_strict_f6_and_routes_v2_parity() {
     let mut cat_with_slots = catalog.clone();
     cat_with_slots["serverSlots"] = serde_json::to_value(resolved.slots.servers()).unwrap();
     cat_with_slots["groupSlots"] = serde_json::to_value(resolved.slots.groups()).unwrap();
-    let (status, v2_chk) = handle.call(
+    let (status, v2_chk) = explain_model(
         "routingCheck",
         json!({
             "policyVersion": 1,
@@ -3732,7 +3789,7 @@ fn policy_explain_rejects_and_never_echoes_dns_credentials_and_malformed_resolve
             if op == "routingCheck" {
                 payload["target"] = json!("example.test");
             }
-            let (status, resp) = handle.call(op, payload);
+            let (status, resp) = explain_model(op, payload);
             assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{op}: {resp}");
             assert_eq!(resp["code"], "policy_invalid", "{op}: {resp}");
             assert!(
@@ -3836,95 +3893,7 @@ fn a_running_group_that_the_catalog_changed_since_is_left_out() {
 }
 
 #[test]
-fn policy_explain_routes_v2_enforces_user_edit_and_catalog_eligibility() {
-    let handle = Handle::new();
-    let srv = json!({"subscriptionId": "sub-1", "nodeId": "n-1"});
-    let routes_fixed = json!({
-        "version": 2,
-        "rules": [{
-            "id": "r-fixed",
-            "target": {"kind": "server", "slot": 0},
-            "domains": ["domain:hidden.test"],
-            "ips": [],
-            "origin": {"kind": "custom", "index": 0},
-        }],
-    });
-
-    // Hidden fixed server in routesV2 must be rejected under userEdit (never available: true).
-    let (status, resp) = handle.call(
-        "routingCheck",
-        json!({
-            "policyVersion": 1,
-            "routesV2": routes_fixed,
-            "validationMode": "userEdit",
-            "catalog": {
-                "servers": [{"server": srv, "label": "Hidden", "hidden": true}],
-                "serverSlots": [srv],
-            },
-            "target": "hidden.test",
-        }),
-    );
-    assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{resp}");
-    assert_eq!(resp["code"], "policy_reference_missing");
-
-    // Ineligible / chained / ambiguous / identityChanged fixed servers also rejected identically to policy.rs.
-    for (elig, expected_code) in [
-        ("ineligible", "policy_member_unavailable"),
-        ("chained", "policy_target_chained"),
-        ("ambiguous", "policy_target_ambiguous"),
-        ("identityChanged", "policy_identity_changed"),
-    ] {
-        let (status, resp) = handle.call(
-            "routingOverview",
-            json!({
-                "policyVersion": 1,
-                "routesV2": routes_fixed,
-                "validationMode": "userEdit",
-                "catalog": {
-                    "servers": [{"server": srv, "label": "Bad", "eligibility": elig}],
-                    "serverSlots": [srv],
-                },
-            }),
-        );
-        assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{elig}: {resp}");
-        assert_eq!(resp["code"], expected_code, "{elig}: {resp}");
-    }
-
-    // Unavailable target in routesV2 under userEdit MUST be rejected even WITHOUT a catalog.
-    let routes_unavail = json!({
-        "version": 2,
-        "rules": [{
-            "id": "r-unavail",
-            "target": {"kind": "unavailable", "reason": "missing"},
-            "domains": ["domain:gone.test"],
-            "ips": [],
-            "origin": {"kind": "custom", "index": 0},
-        }],
-    });
-    let (status, resp) = handle.call(
-        "routingOverview",
-        json!({"policyVersion": 1, "routesV2": routes_unavail, "validationMode": "userEdit"}),
-    );
-    assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{resp}");
-    assert_eq!(resp["code"], "policy_invalid");
-
-    // Under trustedRepair (without catalog), the repair-only unavailable target is explained cleanly.
-    let (status, repair_ok) = handle.call(
-        "routingCheck",
-        json!({
-            "policyVersion": 1,
-            "routesV2": routes_unavail,
-            "validationMode": "trustedRepair",
-            "target": "gone.test",
-        }),
-    );
-    assert_eq!(status, ELARNI_STATUS_OK, "{repair_ok}");
-    assert_eq!(repair_ok["decision"]["blocked"], true);
-}
-
-#[test]
 fn policy_explain_dns_protected_resolver_routing_and_preliminary_skips_system_dns() {
-    let handle = Handle::new();
     // Scenario (a): Two general DoU resolvers + IP-literal general DoH + general TCP + scoped IP DoU,
     // all inside Direct CIDR 192.0.2.0/24 under IPIfNonMatch.
     let routes_v2 = json!({
@@ -3950,7 +3919,7 @@ fn policy_explain_dns_protected_resolver_routing_and_preliminary_skips_system_dn
             "systemDomains": ["sys.test"],
         },
     });
-    let (status, ov) = handle.call(
+    let (status, ov) = explain_model(
         "routingOverview",
         json!({"policyVersion": 1, "routesV2": routes_v2}),
     );
@@ -3974,7 +3943,7 @@ fn policy_explain_dns_protected_resolver_routing_and_preliminary_skips_system_dn
 
     // Scenario (b): Hostname in SystemDomains with no matching domain rule under IPIfNonMatch
     // requires a preliminary lookup, so Xray skips System DNS (router.go:419).
-    let (status, chk) = handle.call(
+    let (status, chk) = explain_model(
         "routingCheck",
         json!({"policyVersion": 1, "routesV2": routes_v2, "target": "sys.test"}),
     );
@@ -3998,7 +3967,7 @@ fn policy_explain_dns_protected_resolver_routing_and_preliminary_skips_system_dn
             "systemDomains": ["sys.test"],
         },
     });
-    let (status, chk_od) = handle.call(
+    let (status, chk_od) = explain_model(
         "routingCheck",
         json!({"policyVersion": 1, "routesV2": routes_ondemand, "target": "sys.test"}),
     );
@@ -4010,7 +3979,6 @@ fn policy_explain_dns_protected_resolver_routing_and_preliminary_skips_system_dn
 
 #[test]
 fn policy_explain_dns_transport_compatibility_matches_compilation() {
-    let handle = Handle::new();
     let srv_http = json!({"subscriptionId": "sub-1", "nodeId": "n-http"});
     let catalog = json!({
         "servers": [
@@ -4035,7 +4003,7 @@ fn policy_explain_dns_transport_compatibility_matches_compilation() {
         "fallbackAction": "proxy",
         "domainStrategy": "AsIs",
     });
-    let (status, ov_tcp) = handle.call(
+    let (status, ov_tcp) = explain_model(
         "routingOverview",
         json!({"policyVersion": 1, "routesV2": routes_tcp, "catalog": catalog}),
     );
@@ -4052,7 +4020,7 @@ fn policy_explain_dns_transport_compatibility_matches_compilation() {
             .any(|w| w["code"] == "policy_dns_conflict"),
         "tcp:// must not trigger policy_dns_conflict: {ov_tcp}"
     );
-    let (status, chk_tcp) = handle.call(
+    let (status, chk_tcp) = explain_model(
         "routingCheck",
         json!({"policyVersion": 1, "routesV2": routes_tcp, "catalog": catalog, "target": "http-only.test"}),
     );
@@ -4068,7 +4036,7 @@ fn policy_explain_dns_transport_compatibility_matches_compilation() {
         "fallbackAction": "proxy",
         "domainStrategy": "AsIs",
     });
-    let (status, ov_mixed) = handle.call(
+    let (status, ov_mixed) = explain_model(
         "routingOverview",
         json!({"policyVersion": 1, "routesV2": routes_mixed, "catalog": catalog}),
     );
@@ -4081,7 +4049,7 @@ fn policy_explain_dns_transport_compatibility_matches_compilation() {
             .any(|w| w["code"] == "policy_dns_conflict"),
         "UDP + DoH general resolvers must conflict with HTTP proxy: {ov_mixed}"
     );
-    let (status, chk_mixed) = handle.call(
+    let (status, chk_mixed) = explain_model(
         "routingCheck",
         json!({"policyVersion": 1, "routesV2": routes_mixed, "catalog": catalog, "target": "http-only.test"}),
     );
@@ -4111,7 +4079,7 @@ fn policy_explain_dns_transport_compatibility_matches_compilation() {
             ],
         },
     });
-    let (status, ov_scoped) = handle.call(
+    let (status, ov_scoped) = explain_model(
         "routingOverview",
         json!({"policyVersion": 1, "routesV2": routes_scoped_doh, "catalog": catalog}),
     );
@@ -4132,7 +4100,7 @@ fn policy_explain_dns_transport_compatibility_matches_compilation() {
         "rules": [],
         "fallbackAction": "proxy",
     });
-    let (status, ov_default_http) = handle.call(
+    let (status, ov_default_http) = explain_model(
         "routingOverview",
         json!({
             "policyVersion": 1,
@@ -4173,13 +4141,16 @@ fn policy_explain_compact_overlaps_and_incremental_byte_budget() {
         .collect();
     let payload = json!({
         "policyVersion": 1,
-        "routesV2": {
-            "version": 2,
+        "profile": json!({"RouteOrder": "block-proxy-direct"}).to_string(),
+        "policy": {
+            "version": 1,
             "rules": [
-                {"id": "r1", "target": {"kind": "group", "slot": 0}, "domains": matchers, "ips": [], "origin": {"kind": "custom", "index": 0}},
-                {"id": "r2", "target": {"kind": "group", "slot": 1}, "domains": matchers, "ips": [], "origin": {"kind": "custom", "index": 1}},
+                {"kind": "custom", "id": "r1", "domains": matchers, "ips": [], "target": {"kind": "group", "groupId": "g1"}},
+                {"kind": "custom", "id": "r2", "domains": matchers, "ips": [], "target": {"kind": "group", "groupId": "g2"}},
+                {"kind": "builtin", "action": "block"},
+                {"kind": "builtin", "action": "proxy"},
+                {"kind": "builtin", "action": "direct"},
             ],
-            "fallbackAction": "proxy",
         },
         "catalog": {
             "servers": servers,
@@ -4187,7 +4158,6 @@ fn policy_explain_compact_overlaps_and_incremental_byte_budget() {
                 {"id": "g1", "name": "Group 1", "strategy": "url-test", "members": members},
                 {"id": "g2", "name": "Group 2", "strategy": "fallback", "members": members},
             ],
-            "groupSlots": ["g1", "g2"],
         },
     });
     let (status, text) = call_text(payload);
@@ -4220,13 +4190,16 @@ fn policy_explain_compact_overlaps_and_incremental_byte_budget() {
         .collect();
     let huge_payload = json!({
         "policyVersion": 1,
-        "routesV2": {
-            "version": 2,
+        "profile": json!({"RouteOrder": "block-proxy-direct"}).to_string(),
+        "policy": {
+            "version": 1,
             "rules": [
-                {"id": "r1", "target": {"kind": "direct"}, "domains": huge_matchers, "ips": [], "origin": {"kind": "custom", "index": 0}},
-                {"id": "r2", "target": {"kind": "block"}, "domains": huge_matchers, "ips": [], "origin": {"kind": "custom", "index": 1}},
+                {"kind": "custom", "id": "r1", "domains": huge_matchers, "ips": [], "target": {"kind": "direct"}},
+                {"kind": "custom", "id": "r2", "domains": huge_matchers, "ips": [], "target": {"kind": "block"}},
+                {"kind": "builtin", "action": "block"},
+                {"kind": "builtin", "action": "proxy"},
+                {"kind": "builtin", "action": "direct"},
             ],
-            "fallbackAction": "proxy",
         },
     });
     let (status, text) = call_text(huge_payload);
@@ -4236,7 +4209,6 @@ fn policy_explain_compact_overlaps_and_incremental_byte_budget() {
 
 #[test]
 fn policy_explain_inverted_cidr_overlaps_match_xray_set_semantics() {
-    let handle = Handle::new();
     // Exact scenario: (1) Direct [!192.0.2.0/24, !198.51.100.0/24] -> (2) Block [!192.0.2.0/24].
     // Rule 2 IS reachable for 198.51.100.1, so Overview must report never == false.
     let routes_partial = json!({
@@ -4247,7 +4219,7 @@ fn policy_explain_inverted_cidr_overlaps_match_xray_set_semantics() {
         ],
         "fallbackAction": "proxy",
     });
-    let (status, ov) = handle.call(
+    let (status, ov) = explain_model(
         "routingOverview",
         json!({"policyVersion": 1, "routesV2": routes_partial}),
     );
@@ -4263,7 +4235,7 @@ fn policy_explain_inverted_cidr_overlaps_match_xray_set_semantics() {
     assert_eq!(ov_r2["complete"], true);
     assert_eq!(ov_r2["never"], false, "rule 2 is still reachable: {ov_r2}");
 
-    let (status, chk) = handle.call(
+    let (status, chk) = explain_model(
         "routingCheck",
         json!({"policyVersion": 1, "routesV2": routes_partial, "target": "198.51.100.1"}),
     );
@@ -4280,7 +4252,7 @@ fn policy_explain_inverted_cidr_overlaps_match_xray_set_semantics() {
         ],
         "fallbackAction": "proxy",
     });
-    let (_, ov_full) = handle.call(
+    let (_, ov_full) = explain_model(
         "routingOverview",
         json!({"policyVersion": 1, "routesV2": routes_full}),
     );
@@ -4296,7 +4268,7 @@ fn policy_explain_inverted_cidr_overlaps_match_xray_set_semantics() {
         ],
         "fallbackAction": "proxy",
     });
-    let (_, ov_sup) = handle.call(
+    let (_, ov_sup) = explain_model(
         "routingOverview",
         json!({"policyVersion": 1, "routesV2": routes_superset}),
     );
@@ -4312,7 +4284,7 @@ fn policy_explain_inverted_cidr_overlaps_match_xray_set_semantics() {
         ],
         "fallbackAction": "proxy",
     });
-    let (_, ov_unread) = handle.call(
+    let (_, ov_unread) = explain_model(
         "routingOverview",
         json!({"policyVersion": 1, "routesV2": routes_unread_geo}),
     );
@@ -4467,7 +4439,7 @@ fn policy_explain_strict_embedded_profile_and_routes_v2_defaults_match_compiler(
             "origin": {"kind": "custom", "index": 0},
         }],
     });
-    let (status, ov) = handle.call(
+    let (status, ov) = explain_model(
         "routingOverview",
         json!({"policyVersion": 1, "routesV2": routes_v2}),
     );
@@ -4480,7 +4452,7 @@ fn policy_explain_strict_embedded_profile_and_routes_v2_defaults_match_compiler(
     assert_eq!(ov["dns"]["resolvers"][0]["address"], "1.1.1.1");
     assert_eq!(ov["dns"]["resolvers"][0]["forced"], true);
 
-    let (status, chk) = handle.call(
+    let (status, chk) = explain_model(
         "routingCheck",
         json!({"policyVersion": 1, "routesV2": routes_v2, "target": "example.test"}),
     );
@@ -4570,7 +4542,7 @@ fn policy_explain_round2_regressions_dns_creds_snapshot_order_scoped_dns_geoip_a
             ],
         },
     });
-    let (ov_st, ov) = handle.call(
+    let (ov_st, ov) = explain_model(
         "routingOverview",
         json!({"policyVersion": 1, "routesV2": scoped_routes}),
     );
@@ -4618,7 +4590,7 @@ fn policy_explain_round2_regressions_dns_creds_snapshot_order_scoped_dns_geoip_a
         "scoped resolver pin ({pin_pos}) must precede Direct CIDR ({direct_pos})"
     );
     // HTTP-only default proxy (no UDP) forces plain-IP DoU to block (matching compiler.rs:5096).
-    let (ov_http_st, ov_http) = handle.call(
+    let (ov_http_st, ov_http) = explain_model(
         "routingOverview",
         json!({
             "policyVersion": 1,
@@ -4652,7 +4624,7 @@ fn policy_explain_round2_regressions_dns_creds_snapshot_order_scoped_dns_geoip_a
         ],
         "fallbackAction": "proxy",
     });
-    let (g_st, g_ov) = handle.call(
+    let (g_st, g_ov) = explain_model(
         "routingOverview",
         json!({"policyVersion": 1, "routesV2": geoip_rules}),
     );
@@ -4687,7 +4659,7 @@ fn policy_explain_round2_regressions_dns_creds_snapshot_order_scoped_dns_geoip_a
         ],
         "fallbackAction": "proxy",
     });
-    let (sg_st, sg_ov) = handle.call(
+    let (sg_st, sg_ov) = explain_model(
         "routingOverview",
         json!({"policyVersion": 1, "routesV2": same_geoip_rules}),
     );
@@ -4705,7 +4677,7 @@ fn policy_explain_round2_regressions_dns_creds_snapshot_order_scoped_dns_geoip_a
             ip("PRIVATE", &[cidr("fc00::", 7)], false),
         ]),
     );
-    let (gl_st, gl_ov) = handle.call(
+    let (gl_st, gl_ov) = explain_model(
         "routingOverview",
         json!({
             "policyVersion": 1,
@@ -4717,7 +4689,7 @@ fn policy_explain_round2_regressions_dns_creds_snapshot_order_scoped_dns_geoip_a
     for o in gl_ov["overlaps"].as_array().unwrap() {
         assert_eq!(o["never"], false, "IPv6 2001:db8::1 must reach Block: {o}");
     }
-    let (gl_chk_st, gl_chk) = handle.call(
+    let (gl_chk_st, gl_chk) = explain_model(
         "routingCheck",
         json!({
             "policyVersion": 1,
@@ -4763,7 +4735,7 @@ fn policy_explain_round2_regressions_dns_creds_snapshot_order_scoped_dns_geoip_a
         "fallbackAction": "proxy",
     });
     let started = WorkClock::start();
-    let (p_st, p_ov) = handle.call(
+    let (p_st, p_ov) = explain_model(
         "routingOverview",
         json!({"policyVersion": 1, "routesV2": perf_routes}),
     );

@@ -1,14 +1,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use serde::{Deserialize, Deserializer, Serialize, de};
+use serde::{Deserialize, Serialize};
 
+use crate::closed::{closed_object, closed_tagged, closed_text, some_strict};
 use crate::policy::{
-    MAX_POLICY_RULES, PolicyError, PolicyGroupStrategy, UnavailableReason, UniqueJsonValue,
-    deserialize_object, deserialize_string_enum, deserialize_unique_map, ensure_limit,
-    non_null_json_object, some_non_null, some_non_null_json_object, some_string_enum,
+    MAX_POLICY_RULES, PolicyError, PolicyGroupStrategy, UnavailableReason, deserialize_string_enum,
+    deserialize_unique_map, ensure_limit, non_null_json_object, some_non_null, some_string_enum,
     validate_effective_rule_id, validate_managed_source_id, validate_rule_matchers,
 };
+
+closed_object!(
+    PolicyServerTarget,
+    PolicyGroupRuntime,
+    PolicyRoutingRuntime,
+    EffectiveRuleV2,
+    RouteModelV2,
+);
+closed_text!(DeviceClass);
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -275,43 +284,24 @@ impl Default for RuntimeOptions {
 
 /// One validated standalone policy server target supplied in [`PolicyRoutingRuntime::servers`]
 /// (Plan §3.2). Carries credentials and private host mappings; `Debug` is redacted.
-#[derive(Clone, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct PolicyServerTarget {
     pub slot: u32,
+    #[serde(deserialize_with = "non_null_json_object")]
     pub server: serde_json::Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some_string_enum",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub preferred_ip: Option<PreferredIp>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_unique_map",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub dns_hosts: BTreeMap<String, Vec<String>>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawPolicyServerTarget {
-    slot: u32,
-    server: UniqueJsonValue,
-    #[serde(default, deserialize_with = "some_string_enum")]
-    preferred_ip: Option<PreferredIp>,
-    #[serde(default, deserialize_with = "deserialize_unique_map")]
-    dns_hosts: BTreeMap<String, Vec<String>>,
-}
-
-impl<'de> Deserialize<'de> for PolicyServerTarget {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawPolicyServerTarget = deserialize_object(deserializer)?;
-        if !raw.server.0.is_object() {
-            return Err(de::Error::custom(
-                "policy target server must be a JSON object",
-            ));
-        }
-        Ok(Self {
-            slot: raw.slot,
-            server: raw.server.0,
-            preferred_ip: raw.preferred_ip,
-            dns_hosts: raw.dns_hosts,
-        })
-    }
 }
 
 impl fmt::Debug for PolicyServerTarget {
@@ -327,78 +317,38 @@ impl fmt::Debug for PolicyServerTarget {
 }
 
 /// Reachable policy server-group runtime entry in [`PolicyRoutingRuntime::groups`] (Plan §3.2).
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct PolicyGroupRuntime {
     pub slot: u32,
     pub strategy: PolicyGroupStrategy,
     pub members: Vec<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some_non_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub selected: Option<u32>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawPolicyGroupRuntime {
-    slot: u32,
-    strategy: PolicyGroupStrategy,
-    members: Vec<u32>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    selected: Option<u32>,
-}
-
-impl<'de> Deserialize<'de> for PolicyGroupRuntime {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawPolicyGroupRuntime = deserialize_object(deserializer)?;
-        Ok(Self {
-            slot: raw.slot,
-            strategy: raw.strategy,
-            members: raw.members,
-            selected: raw.selected,
-        })
-    }
 }
 
 /// Versioned policy routing runtime closure passed via `RuntimeOptions::policy_routing` (Plan §3.2).
 /// Closed JSON object rejecting unknown fields, duplicate keys, positional arrays, and explicit
 /// `null`s; `Debug` is redacted.
-#[derive(Clone, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct PolicyRoutingRuntime {
     pub version: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some_non_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub revision: Option<u64>,
     pub budget_class: DeviceClass,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub servers: Vec<PolicyServerTarget>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<PolicyGroupRuntime>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawPolicyRoutingRuntime {
-    version: u32,
-    #[serde(default, deserialize_with = "some_non_null")]
-    revision: Option<u64>,
-    budget_class: DeviceClass,
-    #[serde(default)]
-    servers: Vec<PolicyServerTarget>,
-    #[serde(default)]
-    groups: Vec<PolicyGroupRuntime>,
-}
-
-impl<'de> Deserialize<'de> for PolicyRoutingRuntime {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawPolicyRoutingRuntime = deserialize_object(deserializer)?;
-        Ok(Self {
-            version: raw.version,
-            revision: raw.revision,
-            budget_class: raw.budget_class,
-            servers: raw.servers,
-            groups: raw.groups,
-        })
-    }
 }
 
 impl fmt::Debug for PolicyRoutingRuntime {
@@ -548,28 +498,13 @@ impl FailoverBudget {
 
 /// Trusted platform device class controlling hard policy admission limits (Plan §2.2).
 /// Desktop and CLI share the Desktop/CLI limits; iOS enforces narrower extension budgets.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(remote = "Self", rename_all = "lowercase")]
 pub enum DeviceClass {
     Ios,
     Android,
     Desktop,
     Cli,
-}
-
-impl<'de> Deserialize<'de> for DeviceClass {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match String::deserialize(deserializer)?.as_str() {
-            "ios" => Ok(Self::Ios),
-            "android" => Ok(Self::Android),
-            "desktop" => Ok(Self::Desktop),
-            "cli" => Ok(Self::Cli),
-            other => Err(de::Error::unknown_variant(
-                other,
-                &["ios", "android", "desktop", "cli"],
-            )),
-        }
-    }
 }
 
 impl DeviceClass {
@@ -766,11 +701,13 @@ fn is_false(value: &bool) -> bool {
 pub(crate) const ROUTE_MODEL_V2_VERSION: u32 = 2;
 
 /// Typed destination of an effective v2 routing rule (Plan §3.2).
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(
+    remote = "Self",
     tag = "kind",
     rename_all = "camelCase",
-    rename_all_fields = "camelCase"
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
 )]
 pub enum EffectiveTarget {
     Block,
@@ -791,56 +728,30 @@ impl From<RouteAction> for EffectiveTarget {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawEffectiveTarget {
-    kind: String,
-    #[serde(default, deserialize_with = "some_non_null")]
-    slot: Option<u32>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    reason: Option<UnavailableReason>,
-}
-
-impl<'de> Deserialize<'de> for EffectiveTarget {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawEffectiveTarget = deserialize_object(deserializer)?;
-        match raw.kind.as_str() {
-            "block" if raw.slot.is_none() && raw.reason.is_none() => Ok(Self::Block),
-            "direct" if raw.slot.is_none() && raw.reason.is_none() => Ok(Self::Direct),
-            "proxy" if raw.slot.is_none() && raw.reason.is_none() => Ok(Self::Proxy),
-            "server" if raw.reason.is_none() => Ok(Self::Server {
-                slot: raw.slot.ok_or_else(|| de::Error::missing_field("slot"))?,
-            }),
-            "group" if raw.reason.is_none() => Ok(Self::Group {
-                slot: raw.slot.ok_or_else(|| de::Error::missing_field("slot"))?,
-            }),
-            "unavailable" if raw.slot.is_none() => Ok(Self::Unavailable {
-                reason: raw
-                    .reason
-                    .ok_or_else(|| de::Error::missing_field("reason"))?,
-            }),
-            "block" | "direct" | "proxy" | "server" | "group" | "unavailable" => Err(
-                de::Error::custom("unexpected field for effective target kind"),
-            ),
-            other => Err(de::Error::unknown_variant(
-                other,
-                &["block", "direct", "proxy", "server", "group", "unavailable"],
-            )),
-        }
-    }
-}
+closed_tagged!(EffectiveTarget, Self::Block | Self::Direct | Self::Proxy);
 
 /// Origin of an effective v2 rule in the logical policy or legacy profile sequence.
-#[derive(Clone, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(
+    remote = "Self",
     tag = "kind",
     rename_all = "camelCase",
-    rename_all_fields = "camelCase"
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
 )]
 pub enum EffectiveRouteOrigin {
-    Builtin { action: RouteAction, index: u32 },
-    Custom { index: u32 },
-    Managed { source_id: String, index: u32 },
+    Builtin {
+        #[serde(deserialize_with = "deserialize_string_enum")]
+        action: RouteAction,
+        index: u32,
+    },
+    Custom {
+        index: u32,
+    },
+    Managed {
+        source_id: String,
+        index: u32,
+    },
 }
 
 impl EffectiveRouteOrigin {
@@ -853,46 +764,7 @@ impl EffectiveRouteOrigin {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawEffectiveRouteOrigin {
-    kind: String,
-    #[serde(default, deserialize_with = "some_string_enum")]
-    action: Option<RouteAction>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    source_id: Option<String>,
-    index: u32,
-}
-
-impl<'de> Deserialize<'de> for EffectiveRouteOrigin {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawEffectiveRouteOrigin = deserialize_object(deserializer)?;
-        match raw.kind.as_str() {
-            "builtin" if raw.source_id.is_none() => Ok(Self::Builtin {
-                action: raw
-                    .action
-                    .ok_or_else(|| de::Error::missing_field("action"))?,
-                index: raw.index,
-            }),
-            "custom" if raw.action.is_none() && raw.source_id.is_none() => {
-                Ok(Self::Custom { index: raw.index })
-            }
-            "managed" if raw.action.is_none() => Ok(Self::Managed {
-                source_id: raw
-                    .source_id
-                    .ok_or_else(|| de::Error::missing_field("sourceId"))?,
-                index: raw.index,
-            }),
-            "builtin" | "custom" | "managed" => {
-                Err(de::Error::custom("unexpected field for route origin kind"))
-            }
-            other => Err(de::Error::unknown_variant(
-                other,
-                &["builtin", "custom", "managed"],
-            )),
-        }
-    }
-}
+closed_tagged!(EffectiveRouteOrigin);
 
 // A managed source ID is local catalog metadata and stays redacted in debug logs.
 impl fmt::Debug for EffectiveRouteOrigin {
@@ -906,39 +778,16 @@ impl fmt::Debug for EffectiveRouteOrigin {
 }
 
 /// One resolved v2 routing rule carrying its typed target, matchers, and logical origin.
-#[derive(Clone, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct EffectiveRuleV2 {
     pub id: String,
     pub target: EffectiveTarget,
+    #[serde(default)]
     pub domains: Vec<String>,
+    #[serde(default)]
     pub ips: Vec<String>,
     pub origin: EffectiveRouteOrigin,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawEffectiveRuleV2 {
-    id: String,
-    target: EffectiveTarget,
-    #[serde(default)]
-    domains: Vec<String>,
-    #[serde(default)]
-    ips: Vec<String>,
-    origin: EffectiveRouteOrigin,
-}
-
-impl<'de> Deserialize<'de> for EffectiveRuleV2 {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawEffectiveRuleV2 = deserialize_object(deserializer)?;
-        Ok(Self {
-            id: raw.id,
-            target: raw.target,
-            domains: raw.domains,
-            ips: raw.ips,
-            origin: raw.origin,
-        })
-    }
 }
 
 // Rules carry user domains, IPs and local rule IDs; redact them in debug formatting.
@@ -956,58 +805,39 @@ impl fmt::Debug for EffectiveRuleV2 {
 }
 
 /// Internal v2 effective route model (Plan §3.2); leaves v1 [`RouteModel`] untouched.
-#[derive(Clone, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct RouteModelV2 {
     pub version: u32,
     pub rules: Vec<EffectiveRuleV2>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dns_servers: Vec<String>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_unique_map",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub static_hosts: BTreeMap<String, Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some_string_enum",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub fallback_action: Option<RouteAction>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some_string_enum",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub domain_strategy: Option<RouteDomainStrategy>,
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub fake_dns: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some_strict",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub dns_policy: Option<DnsPolicy>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawRouteModelV2 {
-    version: u32,
-    rules: Vec<EffectiveRuleV2>,
-    #[serde(default)]
-    dns_servers: Vec<String>,
-    #[serde(default, deserialize_with = "deserialize_unique_map")]
-    static_hosts: BTreeMap<String, Vec<String>>,
-    #[serde(default, deserialize_with = "some_string_enum")]
-    fallback_action: Option<RouteAction>,
-    #[serde(default, deserialize_with = "some_string_enum")]
-    domain_strategy: Option<RouteDomainStrategy>,
-    #[serde(default)]
-    fake_dns: bool,
-    #[serde(default, deserialize_with = "some_non_null")]
-    dns_policy: Option<StrictDnsPolicy>,
-}
-
-impl<'de> Deserialize<'de> for RouteModelV2 {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawRouteModelV2 = deserialize_object(deserializer)?;
-        Ok(Self {
-            version: raw.version,
-            rules: raw.rules,
-            dns_servers: raw.dns_servers,
-            static_hosts: raw.static_hosts,
-            fallback_action: raw.fallback_action,
-            domain_strategy: raw.domain_strategy,
-            fake_dns: raw.fake_dns,
-            dns_policy: raw.dns_policy.map(StrictDnsPolicy::into_inner),
-        })
-    }
 }
 
 // Preserves DNS and route settings without exposing user domains, hosts or resolver URLs in logs.
@@ -1176,361 +1006,5 @@ impl RouteModelV2 {
             fake_dns: self.fake_dns,
             dns_policy: self.dns_policy.clone(),
         }
-    }
-}
-
-// Strict closed-JSON deserializers used exclusively by the versioned policy compilation path
-// (leaving v1 `Deserialize` impls untouched for 100% v1 backward compatibility).
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawStrictSecretRef {
-    id: String,
-}
-
-pub(crate) struct StrictSecretRef(pub(crate) SecretRef);
-
-impl<'de> Deserialize<'de> for StrictSecretRef {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawStrictSecretRef = deserialize_object(deserializer)?;
-        Ok(Self(SecretRef { id: raw.id }))
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawStrictInboundAuth {
-    username: String,
-    password: String,
-}
-
-pub(crate) struct StrictInboundAuth(InboundAuth);
-
-impl<'de> Deserialize<'de> for StrictInboundAuth {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawStrictInboundAuth = deserialize_object(deserializer)?;
-        Ok(Self(InboundAuth {
-            username: raw.username,
-            password: raw.password,
-        }))
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawStrictFailoverBudget {
-    config_bytes: usize,
-    outbounds: usize,
-    #[serde(default, deserialize_with = "some_non_null")]
-    rule_set_bytes: Option<usize>,
-}
-
-pub(crate) struct StrictFailoverBudget(FailoverBudget);
-
-impl<'de> Deserialize<'de> for StrictFailoverBudget {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawStrictFailoverBudget = deserialize_object(deserializer)?;
-        Ok(Self(FailoverBudget {
-            config_bytes: raw.config_bytes,
-            outbounds: raw.outbounds,
-            rule_set_bytes: raw.rule_set_bytes,
-        }))
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawStrictPerAppTarget {
-    process: String,
-    target: String,
-    #[serde(default, deserialize_with = "some_non_null_json_object")]
-    server: Option<serde_json::Value>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    proxy: Option<String>,
-}
-
-pub(crate) struct StrictPerAppTarget(PerAppTarget);
-
-impl<'de> Deserialize<'de> for StrictPerAppTarget {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawStrictPerAppTarget = deserialize_object(deserializer)?;
-        Ok(Self(PerAppTarget {
-            process: raw.process,
-            target: raw.target,
-            server: raw.server,
-            proxy: raw.proxy,
-        }))
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawStrictDnsResolver {
-    address: String,
-    #[serde(default)]
-    bootstrap_ips: Vec<String>,
-}
-
-pub(crate) struct StrictDnsResolver(DnsResolver);
-
-impl<'de> Deserialize<'de> for StrictDnsResolver {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawStrictDnsResolver = deserialize_object(deserializer)?;
-        Ok(Self(DnsResolver {
-            address: raw.address,
-            bootstrap_ips: raw.bootstrap_ips,
-        }))
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawStrictDnsLookup {
-    address: String,
-    #[serde(default)]
-    bootstrap_ips: Vec<String>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    domains: Option<Vec<String>>,
-    #[serde(default)]
-    lists: Vec<String>,
-}
-
-pub(crate) struct StrictDnsLookup(DnsLookup);
-
-impl<'de> Deserialize<'de> for StrictDnsLookup {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawStrictDnsLookup = deserialize_object(deserializer)?;
-        Ok(Self(DnsLookup {
-            address: raw.address,
-            bootstrap_ips: raw.bootstrap_ips,
-            domains: raw.domains,
-            lists: raw.lists,
-        }))
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawStrictDnsPolicy {
-    remote: StrictDnsResolver,
-    domestic: StrictDnsResolver,
-    #[serde(default, deserialize_with = "some_non_null")]
-    domestic_domains: Option<Vec<String>>,
-    #[serde(default)]
-    lookups: Vec<StrictDnsLookup>,
-    #[serde(default)]
-    system_domains: Vec<String>,
-}
-
-pub(crate) struct StrictDnsPolicy(DnsPolicy);
-
-impl StrictDnsPolicy {
-    pub(crate) fn into_inner(self) -> DnsPolicy {
-        self.0
-    }
-}
-
-impl<'de> Deserialize<'de> for StrictDnsPolicy {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawStrictDnsPolicy = deserialize_object(deserializer)?;
-        Ok(Self(DnsPolicy {
-            remote: raw.remote.0,
-            domestic: raw.domestic.0,
-            domestic_domains: raw.domestic_domains,
-            lookups: raw.lookups.into_iter().map(|l| l.0).collect(),
-            system_domains: raw.system_domains,
-        }))
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawStrictRouteRule {
-    #[serde(deserialize_with = "deserialize_string_enum")]
-    action: RouteAction,
-    domains: Vec<String>,
-    ips: Vec<String>,
-}
-
-pub(crate) struct StrictRouteRule(RouteRule);
-
-impl<'de> Deserialize<'de> for StrictRouteRule {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawStrictRouteRule = deserialize_object(deserializer)?;
-        Ok(Self(RouteRule {
-            action: raw.action,
-            domains: raw.domains,
-            ips: raw.ips,
-        }))
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawStrictRouteModel {
-    rules: Vec<StrictRouteRule>,
-    dns_servers: Vec<String>,
-    #[serde(default, deserialize_with = "deserialize_unique_map")]
-    static_hosts: BTreeMap<String, Vec<String>>,
-    #[serde(default, deserialize_with = "some_string_enum")]
-    fallback_action: Option<RouteAction>,
-    #[serde(default, deserialize_with = "some_string_enum")]
-    domain_strategy: Option<RouteDomainStrategy>,
-    #[serde(default)]
-    fake_dns: bool,
-    #[serde(default, deserialize_with = "some_non_null")]
-    dns_policy: Option<StrictDnsPolicy>,
-}
-
-pub(crate) struct StrictRouteModel(pub(crate) RouteModel);
-
-impl<'de> Deserialize<'de> for StrictRouteModel {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawStrictRouteModel = deserialize_object(deserializer)?;
-        Ok(Self(RouteModel {
-            rules: raw.rules.into_iter().map(|r| r.0).collect(),
-            dns_servers: raw.dns_servers,
-            static_hosts: raw.static_hosts,
-            fallback_action: raw.fallback_action,
-            domain_strategy: raw.domain_strategy,
-            fake_dns: raw.fake_dns,
-            dns_policy: raw.dns_policy.map(StrictDnsPolicy::into_inner),
-        }))
-    }
-}
-
-pub(crate) struct StrictFailoverServer(FailoverServer);
-
-impl<'de> Deserialize<'de> for StrictFailoverServer {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Ok(Self(FailoverServer(non_null_json_object(deserializer)?)))
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawStrictFailoverCandidate {
-    #[serde(deserialize_with = "non_null_json_object")]
-    server: serde_json::Value,
-    #[serde(default, deserialize_with = "some_non_null")]
-    routes: Option<StrictRouteModel>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    routes_v2: Option<RouteModelV2>,
-    #[serde(default)]
-    same_routes: bool,
-    #[serde(default, deserialize_with = "some_string_enum")]
-    preferred_ip: Option<PreferredIp>,
-    #[serde(default)]
-    same_geofiles: bool,
-}
-
-pub(crate) struct StrictFailoverCandidate(FailoverCandidate);
-
-impl<'de> Deserialize<'de> for StrictFailoverCandidate {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawStrictFailoverCandidate = deserialize_object(deserializer)?;
-        Ok(Self(FailoverCandidate {
-            server: raw.server,
-            routes: raw.routes.map(|r| r.0),
-            routes_v2: raw.routes_v2,
-            same_routes: raw.same_routes,
-            preferred_ip: raw.preferred_ip,
-            same_geofiles: raw.same_geofiles,
-        }))
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawStrictRuntimeOptions {
-    #[serde(default, deserialize_with = "deserialize_string_enum")]
-    per_app_mode: PerAppMode,
-    #[serde(default)]
-    per_app_processes: Vec<String>,
-    #[serde(default)]
-    per_app_targets: Vec<StrictPerAppTarget>,
-    #[serde(default)]
-    fragmentation_enabled: bool,
-    #[serde(default = "default_fragment_packets")]
-    fragment_packets: String,
-    #[serde(default = "default_fragment_length")]
-    fragment_length: String,
-    #[serde(default = "default_fragment_interval")]
-    fragment_interval: String,
-    #[serde(default)]
-    mux_enabled: bool,
-    #[serde(default, deserialize_with = "deserialize_string_enum")]
-    tls_fingerprint: TlsFingerprint,
-    #[serde(
-        default = "default_preferred_ip",
-        deserialize_with = "deserialize_string_enum"
-    )]
-    preferred_ip: PreferredIp,
-    #[serde(default = "default_connection_idle")]
-    connection_idle_seconds: u32,
-    #[serde(default = "default_true")]
-    sniffing_enabled: bool,
-    #[serde(default)]
-    http_inbound_enabled: bool,
-    #[serde(default, deserialize_with = "some_non_null")]
-    http_port: Option<u16>,
-    #[serde(default)]
-    allow_lan: bool,
-    #[serde(default, deserialize_with = "some_non_null")]
-    inbound_auth: Option<StrictInboundAuth>,
-    #[serde(default = "default_true")]
-    use_dns_from_json: bool,
-    #[serde(default, deserialize_with = "deserialize_string_enum")]
-    profile_dns_mode: ProfileDnsMode,
-    #[serde(default, deserialize_with = "some_non_null_json_object")]
-    custom_dns: Option<serde_json::Value>,
-    #[serde(default)]
-    udp_socket_flows: bool,
-    #[serde(default)]
-    failover_servers: Vec<StrictFailoverServer>,
-    #[serde(default)]
-    failover_candidates: Vec<StrictFailoverCandidate>,
-    #[serde(default, deserialize_with = "some_non_null")]
-    failover_budget: Option<StrictFailoverBudget>,
-    #[serde(default)]
-    system_dns_unavailable: bool,
-    #[serde(default, deserialize_with = "some_non_null")]
-    policy_routing: Option<PolicyRoutingRuntime>,
-}
-
-#[derive(Default)]
-pub(crate) struct StrictRuntimeOptions(pub(crate) RuntimeOptions);
-
-impl<'de> Deserialize<'de> for StrictRuntimeOptions {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawStrictRuntimeOptions = deserialize_object(deserializer)?;
-        Ok(Self(RuntimeOptions {
-            per_app_mode: raw.per_app_mode,
-            per_app_processes: raw.per_app_processes,
-            per_app_targets: raw.per_app_targets.into_iter().map(|t| t.0).collect(),
-            fragmentation_enabled: raw.fragmentation_enabled,
-            fragment_packets: raw.fragment_packets,
-            fragment_length: raw.fragment_length,
-            fragment_interval: raw.fragment_interval,
-            mux_enabled: raw.mux_enabled,
-            tls_fingerprint: raw.tls_fingerprint,
-            preferred_ip: raw.preferred_ip,
-            connection_idle_seconds: raw.connection_idle_seconds,
-            sniffing_enabled: raw.sniffing_enabled,
-            http_inbound_enabled: raw.http_inbound_enabled,
-            http_port: raw.http_port,
-            allow_lan: raw.allow_lan,
-            inbound_auth: raw.inbound_auth.map(|a| a.0),
-            use_dns_from_json: raw.use_dns_from_json,
-            profile_dns_mode: raw.profile_dns_mode,
-            custom_dns: raw.custom_dns,
-            udp_socket_flows: raw.udp_socket_flows,
-            failover_servers: raw.failover_servers.into_iter().map(|s| s.0).collect(),
-            failover_candidates: raw.failover_candidates.into_iter().map(|c| c.0).collect(),
-            failover_budget: raw.failover_budget.map(|b| b.0),
-            system_dns_unavailable: raw.system_dns_unavailable,
-            policy_routing: raw.policy_routing,
-            policy_group_import_version: crate::profile::POLICY_GROUP_IMPORT_DISABLED,
-        }))
     }
 }

@@ -774,63 +774,43 @@ fn rejects_non_string_wire_enums_and_non_object_catalog_nodes() {
 
 #[test]
 fn direct_type_deserialize_enforces_object_and_string_contracts() {
-    // Direct Type::deserialize calls must resolve to serde::Deserialize (no shadowing inherent
-    // `deserialize` method from #[serde(remote = "Self")]).
-    let mut de = serde_json::Deserializer::from_str(r#"["s1","n1"]"#);
-    assert!(ServerRef::deserialize(&mut de).is_err());
-    let mut de = serde_json::Deserializer::from_str(r#"{"subscriptionId":"s1","nodeId":"n1"}"#);
-    assert_eq!(ServerRef::deserialize(&mut de).unwrap(), srv("s1", "n1"));
-
-    let mut de =
-        serde_json::Deserializer::from_str(r#"["m1",{"subscriptionId":"s1","nodeId":"n1"}]"#);
-    assert!(PolicyGroupMember::deserialize(&mut de).is_err());
-
-    let mut de = serde_json::Deserializer::from_str(r#"["g1","A","fallback",[]]"#);
-    assert!(PolicyGroup::deserialize(&mut de).is_err());
-
-    let mut de = serde_json::Deserializer::from_str(r#"[1,[]]"#);
-    assert!(RoutingPolicy::deserialize(&mut de).is_err());
-
-    let mut de = serde_json::Deserializer::from_str(r#"[false,"eligible"]"#);
-    assert!(CatalogNode::deserialize(&mut de).is_err());
-
-    let mut de = serde_json::Deserializer::from_str(
-        r#"["r1",{"kind":"block"},["a.com"],[],{"kind":"custom","index":0}]"#,
-    );
-    assert!(EffectiveRuleV2::deserialize(&mut de).is_err());
-
-    let mut de = serde_json::Deserializer::from_str(r#"[2,[]]"#);
-    assert!(RouteModelV2::deserialize(&mut de).is_err());
-
-    let mut de = serde_json::Deserializer::from_str(r#"{"fallback":null}"#);
-    assert!(PolicyGroupStrategy::deserialize(&mut de).is_err());
-    let mut de = serde_json::Deserializer::from_str(r#""url-test""#);
+    fn read<T: serde::de::DeserializeOwned>(text: &str) -> serde_json::Result<T> {
+        serde_json::from_str(text)
+    }
+    assert!(read::<ServerRef>(r#"["s1","n1"]"#).is_err());
     assert_eq!(
-        PolicyGroupStrategy::deserialize(&mut de).unwrap(),
+        read::<ServerRef>(r#"{"subscriptionId":"s1","nodeId":"n1"}"#).unwrap(),
+        srv("s1", "n1")
+    );
+    assert!(read::<PolicyGroupMember>(r#"["m1",{"subscriptionId":"s1","nodeId":"n1"}]"#).is_err());
+    assert!(read::<PolicyGroup>(r#"["g1","A","fallback",[]]"#).is_err());
+    assert!(read::<RoutingPolicy>(r#"[1,[]]"#).is_err());
+    assert!(read::<CatalogNode>(r#"[false,"eligible"]"#).is_err());
+    assert!(
+        read::<EffectiveRuleV2>(
+            r#"["r1",{"kind":"block"},["a.com"],[],{"kind":"custom","index":0}]"#
+        )
+        .is_err()
+    );
+    assert!(read::<RouteModelV2>(r#"[2,[]]"#).is_err());
+    assert!(read::<PolicyGroupStrategy>(r#"{"fallback":null}"#).is_err());
+    assert_eq!(
+        read::<PolicyGroupStrategy>(r#""url-test""#).unwrap(),
         PolicyGroupStrategy::UrlTest
     );
-
-    let mut de = serde_json::Deserializer::from_str(r#"{"missing":null}"#);
-    assert!(UnavailableReason::deserialize(&mut de).is_err());
-    let mut de = serde_json::Deserializer::from_str(r#""missing""#);
+    assert!(read::<UnavailableReason>(r#"{"missing":null}"#).is_err());
     assert_eq!(
-        UnavailableReason::deserialize(&mut de).unwrap(),
+        read::<UnavailableReason>(r#""missing""#).unwrap(),
         UnavailableReason::Missing
     );
-
-    let mut de = serde_json::Deserializer::from_str(r#"{"policy_invalid":null}"#);
-    assert!(PolicyErrorCode::deserialize(&mut de).is_err());
-    let mut de = serde_json::Deserializer::from_str(r#""policy_invalid""#);
+    assert!(read::<PolicyErrorCode>(r#"{"policy_invalid":null}"#).is_err());
     assert_eq!(
-        PolicyErrorCode::deserialize(&mut de).unwrap(),
+        read::<PolicyErrorCode>(r#""policy_invalid""#).unwrap(),
         PolicyErrorCode::PolicyInvalid
     );
-
-    let mut de = serde_json::Deserializer::from_str(r#"{"eligible":null}"#);
-    assert!(NodeEligibility::deserialize(&mut de).is_err());
-    let mut de = serde_json::Deserializer::from_str(r#""chained""#);
+    assert!(read::<NodeEligibility>(r#"{"eligible":null}"#).is_err());
     assert_eq!(
-        NodeEligibility::deserialize(&mut de).unwrap(),
+        read::<NodeEligibility>(r#""chained""#).unwrap(),
         NodeEligibility::Chained
     );
 }
@@ -1399,40 +1379,6 @@ fn local_policy_normalizes_matchers_preserves_cross_rule_duplicates_and_assigns_
         ]
     );
 
-    // Fixed slot map resolution + unmapped rejection.
-    let fixed_map = PolicySlotMap::from_slots(
-        vec![srv("s1", "n2")],
-        vec!["g-office".into(), "g-media".into()],
-    )
-    .unwrap();
-    let fixed_opts = RouteModelV2Options {
-        slot_resolution: TargetSlotResolution::Fixed(&fixed_map),
-        ..opts
-    };
-    let fixed =
-        resolve_effective_route_model_v2(&profile, Some(&policy), &lists, &fixed_opts).unwrap();
-    assert_eq!(
-        (
-            fixed.route_model.rules[1].target,
-            fixed.route_model.rules[2].target,
-            fixed.route_model.rules[4].target
-        ),
-        (
-            EffectiveTarget::Group { slot: 1 },
-            EffectiveTarget::Server { slot: 0 },
-            EffectiveTarget::Group { slot: 0 }
-        )
-    );
-    let incomplete = PolicySlotMap::from_slots(vec![], vec!["g-media".into()]).unwrap();
-    let bad_opts = RouteModelV2Options {
-        slot_resolution: TargetSlotResolution::Fixed(&incomplete),
-        ..opts
-    };
-    assert_eq!(
-        resolve_effective_route_model_v2(&profile, Some(&policy), &lists, &bad_opts).unwrap_err(),
-        PolicyError::ReferenceMissing("server")
-    );
-
     policy.normalize().unwrap();
     if let PolicyRule::Custom { domains, ips, .. } = &policy.rules[1] {
         assert_eq!((domains, ips), (&rules[1].domains, &rules[1].ips));
@@ -1641,11 +1587,11 @@ fn v2_compiler_expands_mixed_arms_handles_unavailable_rejects_server_group_and_r
     }
 
     let state = ready(&["domain:secret-managed.invalid"]);
-    let slot_map = PolicySlotMap::from_slots(
-        vec![srv("SECRET_SUB", "SECRET_NODE")],
-        vec!["SECRET_GRP".into()],
-    )
-    .unwrap();
+    let mut slot_map = PolicySlotMap::new();
+    slot_map
+        .intern_server(&srv("SECRET_SUB", "SECRET_NODE"))
+        .unwrap();
+    slot_map.intern_group("SECRET_GRP").unwrap();
     let dbg = format!(
         "{state:?} {slot_map:?} {resolved:?} {:?} {compiled:?}",
         compiled.arms[0]
@@ -6749,22 +6695,9 @@ mod portable_export_tests {
 
     #[test]
     fn versioned_export_dtos_reject_unsupported_versions() {
-        let valid =
+        let reply =
             export_routing_profile(&req(base_profile(), None, ExportMode::Preview)).unwrap();
-        let mut wire = serde_json::to_value(&valid).unwrap();
-        assert_eq!(wire["policyVersion"], 1);
-        assert_eq!(
-            serde_json::from_value::<ExportRoutingResponse>(wire.clone()).unwrap(),
-            valid
-        );
-
-        for bad_ver in [json!(0), json!(2), json!(99), json!("1"), json!(null)] {
-            wire["policyVersion"] = bad_ver.clone();
-            assert!(
-                serde_json::from_value::<ExportRoutingResponse>(wire.clone()).is_err(),
-                "ExportRoutingResponse must reject policyVersion={bad_ver}"
-            );
-        }
+        assert_eq!(serde_json::to_value(&reply).unwrap()["policyVersion"], 1);
 
         // Sibling versioned DTO: DnsLookups.Version != 1 must be rejected on deserialization/FFI.
         for bad_dns_ver in [0, 2] {

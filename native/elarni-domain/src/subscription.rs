@@ -4,13 +4,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 
-use serde::{Deserialize, Deserializer, Serialize, de};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use crate::catalog::{
     PolicyNodeFacts, identity, keep_short_ids, node_identity, policy_node_facts,
     stable_node_identity,
 };
+use crate::closed::{closed_input, closed_object, closed_text};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum SubscriptionError {
@@ -227,59 +228,35 @@ fn next_refresh(state: &ScheduleState, interval: f64, now: f64) -> f64 {
     state.next_refresh_at.unwrap_or(now)
 }
 
+closed_input!(PreviousNode, ImportedNode, Automation, MergeRequest);
+closed_object!(Skipped);
+closed_text!(MergeMatchQuality);
+
 fn deserialize_unique_json_value<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Value, D::Error> {
     crate::policy::UniqueJsonValue::deserialize(deserializer).map(|value| value.0)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Deserialize)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct PreviousNode {
     pub id: String,
+    #[serde(default)]
     pub format: String,
+    #[serde(deserialize_with = "deserialize_unique_json_value")]
     pub config: Value,
     /// The provider's name, not the user's rename.
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub hidden: bool,
+    #[serde(default)]
     pub feed_index: Option<i64>,
+    #[serde(default)]
     pub last_success_at: Option<f64>,
-    pub group_overrides: BTreeMap<String, String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawPreviousNode {
-    id: String,
-    #[serde(default)]
-    format: String,
-    #[serde(deserialize_with = "deserialize_unique_json_value")]
-    config: Value,
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    hidden: bool,
-    #[serde(default)]
-    feed_index: Option<i64>,
-    #[serde(default)]
-    last_success_at: Option<f64>,
     #[serde(default, deserialize_with = "crate::policy::deserialize_unique_map")]
-    group_overrides: BTreeMap<String, String>,
-}
-
-impl<'de> Deserialize<'de> for PreviousNode {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawPreviousNode = crate::policy::deserialize_object(deserializer)?;
-        Ok(Self {
-            id: raw.id,
-            format: raw.format,
-            config: raw.config,
-            name: raw.name,
-            hidden: raw.hidden,
-            feed_index: raw.feed_index,
-            last_success_at: raw.last_success_at,
-            group_overrides: raw.group_overrides,
-        })
-    }
+    pub group_overrides: BTreeMap<String, String>,
 }
 
 impl fmt::Debug for PreviousNode {
@@ -294,37 +271,17 @@ impl fmt::Debug for PreviousNode {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Deserialize)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImportedNode {
     pub format: String,
+    #[serde(deserialize_with = "deserialize_unique_json_value")]
     pub config: Value,
+    #[serde(default)]
     pub name: String,
     /// The app's compiler refused it with the current settings.
+    #[serde(default)]
     pub refused: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawImportedNode {
-    format: String,
-    #[serde(deserialize_with = "deserialize_unique_json_value")]
-    config: Value,
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    refused: bool,
-}
-
-impl<'de> Deserialize<'de> for ImportedNode {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawImportedNode = crate::policy::deserialize_object(deserializer)?;
-        Ok(Self {
-            format: raw.format,
-            config: raw.config,
-            name: raw.name,
-            refused: raw.refused,
-        })
-    }
 }
 
 impl fmt::Debug for ImportedNode {
@@ -333,37 +290,25 @@ impl fmt::Debug for ImportedNode {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq, Deserialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct Skipped {
+    #[serde(default)]
     pub count: u64,
+    #[serde(default)]
     pub kinds: Vec<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawSkipped {
-    #[serde(default)]
-    count: u64,
-    #[serde(default)]
-    kinds: Vec<String>,
-}
-
-impl<'de> Deserialize<'de> for Skipped {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawSkipped = crate::policy::deserialize_object(deserializer)?;
-        Ok(Self {
-            count: raw.count,
-            kinds: raw.kinds,
-        })
-    }
-}
-
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Deserialize)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct Automation {
+    #[serde(default)]
     pub enabled: bool,
     /// The recovery list, in its order.
+    #[serde(rename = "nodeIDs", default)]
     pub node_ids: Vec<String>,
     /// The listed servers of other subscriptions that recovery may use now.
+    #[serde(default)]
     pub eligible_elsewhere: Vec<String>,
 }
 
@@ -375,28 +320,6 @@ pub struct Automation {
 pub struct ReserveGroup {
     pub primary: Vec<usize>,
     pub reserve: Vec<usize>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawAutomation {
-    #[serde(default)]
-    enabled: bool,
-    #[serde(default, rename = "nodeIDs")]
-    node_ids: Vec<String>,
-    #[serde(default)]
-    eligible_elsewhere: Vec<String>,
-}
-
-impl<'de> Deserialize<'de> for Automation {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawAutomation = crate::policy::deserialize_object(deserializer)?;
-        Ok(Self {
-            enabled: raw.enabled,
-            node_ids: raw.node_ids,
-            eligible_elsewhere: raw.eligible_elsewhere,
-        })
-    }
 }
 
 impl fmt::Debug for Automation {
@@ -412,8 +335,8 @@ impl fmt::Debug for Automation {
 }
 
 /// Match quality reported per accepted node when `policyVersion: 1` is requested (Plan §2.4).
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(remote = "Self", rename_all = "camelCase")]
 pub enum MergeMatchQuality {
     Exact,
     StableIdentity,
@@ -422,91 +345,35 @@ pub enum MergeMatchQuality {
     New,
 }
 
-impl<'de> Deserialize<'de> for MergeMatchQuality {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match String::deserialize(deserializer)?.as_str() {
-            "exact" => Ok(Self::Exact),
-            "stableIdentity" => Ok(Self::StableIdentity),
-            "uniqueTransportAndName" => Ok(Self::UniqueTransportAndName),
-            "uniqueName" => Ok(Self::UniqueName),
-            "new" => Ok(Self::New),
-            other => Err(de::Error::unknown_variant(
-                other,
-                &[
-                    "exact",
-                    "stableIdentity",
-                    "uniqueTransportAndName",
-                    "uniqueName",
-                    "new",
-                ],
-            )),
-        }
-    }
-}
-
-#[derive(Clone)]
+#[derive(Clone, Deserialize)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct MergeRequest {
+    #[serde(default)]
     pub previous: Vec<PreviousNode>,
     pub imported: Vec<ImportedNode>,
+    #[serde(default)]
     pub import_skipped: Skipped,
+    #[serde(default)]
     pub selected: Option<String>,
+    #[serde(default)]
     pub automation: Automation,
+    #[serde(default)]
     pub explicit_import: bool,
     pub now: f64,
     /// The feed's reserve policy, as the provider reply resolved it.
+    #[serde(default)]
     pub reserve: Option<ReserveGroup>,
     /// The stored ID of the automatic entry of this subscription's last policy.
+    #[serde(default)]
     pub previous_anchor: Option<String>,
     /// Opt-in policy version (`1`) to include match quality, ambiguity, and identity digests
     /// while preserving v1 response shape when absent (Plan §2.4, §3.5).
+    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
     pub policy_version: Option<u32>,
     /// Trusted F7 capability version for raw `elarniGroups` admission (`0` = select-only default;
     /// `1` = allow validated `fallback`/`url-test` DTOs). Never read from provider configs.
+    #[serde(default)]
     pub policy_group_import_version: u32,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawMergeRequest {
-    #[serde(default)]
-    previous: Vec<PreviousNode>,
-    imported: Vec<ImportedNode>,
-    #[serde(default)]
-    import_skipped: Skipped,
-    #[serde(default)]
-    selected: Option<String>,
-    #[serde(default)]
-    automation: Automation,
-    #[serde(default)]
-    explicit_import: bool,
-    now: f64,
-    #[serde(default)]
-    reserve: Option<ReserveGroup>,
-    #[serde(default)]
-    previous_anchor: Option<String>,
-    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
-    policy_version: Option<u32>,
-    #[serde(default)]
-    policy_group_import_version: u32,
-}
-
-impl<'de> Deserialize<'de> for MergeRequest {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawMergeRequest = crate::policy::deserialize_object(deserializer)?;
-        Ok(Self {
-            previous: raw.previous,
-            imported: raw.imported,
-            import_skipped: raw.import_skipped,
-            selected: raw.selected,
-            automation: raw.automation,
-            explicit_import: raw.explicit_import,
-            now: raw.now,
-            reserve: raw.reserve,
-            previous_anchor: raw.previous_anchor,
-            policy_version: raw.policy_version,
-            policy_group_import_version: raw.policy_group_import_version,
-        })
-    }
 }
 
 impl fmt::Debug for MergeRequest {
@@ -523,145 +390,6 @@ impl fmt::Debug for MergeRequest {
             self.policy_version,
             self.policy_group_import_version
         )
-    }
-}
-
-/// Strict closed-JSON decoder for opt-in `policyVersion` `subscriptionMerge` payloads:
-/// rejects positional arrays on every struct/map, rejects explicit `null` on optional fields,
-/// and rejects duplicate keys anywhere inside `config` or `groupOverrides`.
-pub(crate) struct StrictMergeRequest(pub(crate) MergeRequest);
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawStrictPreviousNode {
-    id: String,
-    #[serde(default)]
-    format: String,
-    config: crate::policy::UniqueJsonValue,
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    hidden: bool,
-    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
-    feed_index: Option<i64>,
-    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
-    last_success_at: Option<f64>,
-    #[serde(default, deserialize_with = "crate::policy::deserialize_unique_map")]
-    group_overrides: BTreeMap<String, String>,
-}
-
-struct StrictPreviousNode(PreviousNode);
-
-impl<'de> Deserialize<'de> for StrictPreviousNode {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawStrictPreviousNode = crate::policy::deserialize_object(deserializer)?;
-        Ok(Self(PreviousNode {
-            id: raw.id,
-            format: raw.format,
-            config: raw.config.0,
-            name: raw.name,
-            hidden: raw.hidden,
-            feed_index: raw.feed_index,
-            last_success_at: raw.last_success_at,
-            group_overrides: raw.group_overrides,
-        }))
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawStrictImportedNode {
-    format: String,
-    config: crate::policy::UniqueJsonValue,
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    refused: bool,
-}
-
-struct StrictImportedNode(ImportedNode);
-
-impl<'de> Deserialize<'de> for StrictImportedNode {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawStrictImportedNode = crate::policy::deserialize_object(deserializer)?;
-        Ok(Self(ImportedNode {
-            format: raw.format,
-            config: raw.config.0,
-            name: raw.name,
-            refused: raw.refused,
-        }))
-    }
-}
-
-#[derive(Default)]
-struct StrictMergeSkipped(Skipped);
-
-impl<'de> Deserialize<'de> for StrictMergeSkipped {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Ok(Self(crate::policy::deserialize_object(deserializer)?))
-    }
-}
-
-#[derive(Default)]
-struct StrictAutomation(Automation);
-
-impl<'de> Deserialize<'de> for StrictAutomation {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Ok(Self(crate::policy::deserialize_object(deserializer)?))
-    }
-}
-
-struct StrictReserveGroup(ReserveGroup);
-
-impl<'de> Deserialize<'de> for StrictReserveGroup {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Ok(Self(crate::policy::deserialize_object(deserializer)?))
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawStrictMergeRequest {
-    #[serde(default)]
-    previous: Vec<StrictPreviousNode>,
-    imported: Vec<StrictImportedNode>,
-    #[serde(default)]
-    import_skipped: StrictMergeSkipped,
-    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
-    selected: Option<String>,
-    #[serde(default)]
-    automation: StrictAutomation,
-    #[serde(default)]
-    explicit_import: bool,
-    now: f64,
-    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
-    reserve: Option<StrictReserveGroup>,
-    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
-    previous_anchor: Option<String>,
-    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
-    policy_version: Option<u32>,
-    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
-    policy_group_import_version: Option<u32>,
-}
-
-impl<'de> Deserialize<'de> for StrictMergeRequest {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw: RawStrictMergeRequest = crate::policy::deserialize_object(deserializer)?;
-        Ok(Self(MergeRequest {
-            previous: raw.previous.into_iter().map(|n| n.0).collect(),
-            imported: raw.imported.into_iter().map(|n| n.0).collect(),
-            import_skipped: raw.import_skipped.0,
-            selected: raw.selected,
-            automation: raw.automation.0,
-            explicit_import: raw.explicit_import,
-            now: raw.now,
-            reserve: raw.reserve.map(|r| r.0),
-            previous_anchor: raw.previous_anchor,
-            policy_version: raw.policy_version,
-            policy_group_import_version: raw
-                .policy_group_import_version
-                .unwrap_or(crate::profile::POLICY_GROUP_IMPORT_DISABLED),
-        }))
     }
 }
 

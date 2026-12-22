@@ -3125,7 +3125,6 @@ final class IOSAppModel {
       "defaultProxy": buildDefaultProxyMeta(),
       "serverCarriesUdp": selected?.protocolName.uppercased() != "HTTP",
       "systemDnsUnavailable": settings.includeAllNetworks,
-      "validationMode": "trustedRepair",
     ]
     if let policy = store?.routing.profilePolicy(id: profile.id),
        let encodedPolicy = try? RoutingDomainDecoder.encodeJSONObject(policy) {
@@ -3153,7 +3152,6 @@ final class IOSAppModel {
       "defaultProxy": buildDefaultProxyMeta(),
       "serverCarriesUdp": selected?.protocolName.uppercased() != "HTTP",
       "systemDnsUnavailable": settings.includeAllNetworks,
-      "validationMode": "trustedRepair",
     ]
     if let routes { payload["routes"] = routes.payload }
     if let profile {
