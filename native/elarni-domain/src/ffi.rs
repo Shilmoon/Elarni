@@ -942,6 +942,13 @@ fn reply(operation: &str, payload: Value, raw: &[u8]) -> Result<ExecuteBody, Ref
             let request = decode(Value::Object(payload), policy_invalid(refused).1)?;
             json!(crate::policy_plan::policy_plan(request).map_err(policy_refused)?)
         }
+        "policyLiveStatus" => {
+            let refused = "invalid live policy status payload";
+            let mut payload = policy_payload(raw, refused, "live status")?;
+            payload.remove("policyVersion");
+            let request = decode(Value::Object(payload), policy_invalid(refused).1)?;
+            json!(crate::policy_live::policy_live_status(request).map_err(policy_refused)?)
+        }
         "exportRoutingProfile" => {
             use crate::routing_export::ExportRoutingError;
             let request = strict(raw, policy_invalid("invalid routing export payload"))?;

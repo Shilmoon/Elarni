@@ -8,7 +8,7 @@ use crate::ffi::{
 use crate::model::RouteAction;
 use crate::routing::{HappRoutingProfile, ManagedDestination, merge_managed_routing};
 
-fn request(operation: &str, payload: Value) -> Result<Value, Value> {
+pub(crate) fn request(operation: &str, payload: Value) -> Result<Value, Value> {
     let raw = json!({"schemaVersion": 1, "operation": operation, "payload": payload}).to_string();
     let handle = elarni_handle_new();
     let mut out = ElarniBuffer::default();
