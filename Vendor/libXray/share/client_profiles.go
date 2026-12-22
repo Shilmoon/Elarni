@@ -407,16 +407,19 @@ func needsPolicyGroupImport(text string, err error) bool {
 	if errors.Is(err, ErrInvalidElarniGroups) {
 		return true
 	}
-	var value any
-	if json.Unmarshal([]byte(text), &value) == nil { // YAML reads JSON, but for the escaped surrogate pairs of an emoji
-		plain, _ := json.Marshal(value)
-		text = string(plain)
-	}
 	var doc yaml.Node
-	if yaml.Unmarshal([]byte(text), &doc) != nil || validateClashYAMLTree(&doc) != nil || validateClashRootMapping(&doc) != nil {
+	if json.Valid([]byte(text)) { // which YAML does not read whole: the surrogate pairs of an emoji, for one
+		decoder := json.NewDecoder(strings.NewReader(text))
+		decoder.UseNumber()
+		doc = yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{jsonNode(decoder)}}
+	} else if yaml.Unmarshal([]byte(text), &doc) != nil || len(doc.Content) != 1 {
 		return false
 	}
-	fields := derefClashYAMLNode(doc.Content[0]).Content
+	root := derefClashYAMLNode(doc.Content[0])
+	if validateClashYAMLTree(&doc) != nil || root == nil || root.Kind != yaml.MappingNode {
+		return false
+	}
+	fields := root.Content
 	for i := 0; i+1 < len(fields); i += 2 {
 		key := jsonKey(fields[i].Value)
 		if isInternalPolicyKey(key) {
@@ -437,6 +440,30 @@ func needsPolicyGroupImport(text string, err error) bool {
 		}
 	}
 	return false
+}
+
+// jsonNode is the next value of valid JSON as YAML would have read it, with nothing in it refused or converted.
+func jsonNode(decoder *json.Decoder) *yaml.Node {
+	node := &yaml.Node{Kind: yaml.ScalarNode}
+	token, _ := decoder.Token()
+	switch token := token.(type) {
+	case json.Delim:
+		node.Kind = yaml.SequenceNode
+		if token == '{' {
+			node.Kind = yaml.MappingNode
+		}
+		for decoder.More() {
+			node.Content = append(node.Content, jsonNode(decoder))
+		}
+		_, _ = decoder.Token() // the closing bracket
+	case string:
+		node.SetString(token)
+	case nil:
+		node.Tag = "!!null"
+	default:
+		node.Value = fmt.Sprint(token)
+	}
+	return node
 }
 
 const maxNotices = 5

@@ -1635,6 +1635,10 @@ func TestImportNamesDisabledPolicyGroups(t *testing.T) {
 		"group beside an escaped emoji":                `{"proxies":[{"name":"\ud83c\udf0d","type":"socks5","server":"127.0.0.1","port":1080}],"proxy-groups":[{"name":"Auto","type":"url-test","proxies":["\ud83c\udf0d"]}]}`,
 		"providers beside an escaped emoji":            `{"proxies":[{"name":"\ud83c\udf0d","type":"socks5","server":"127.0.0.1","port":1080}],"proxy-providers":{}}`,
 		"manifest beside an escaped emoji":             `{"remarks":"\ud83c\udf0d",` + outbounds + `,"policyManifest":{}}`,
+		"providers beside a large number":              `{"proxy-providers":{},"note":"\ud83c\udf0d","n":1e400}`,
+		"providers beside a control character":         `{"proxy-providers":{},"note":"\u007f"}`,
+		"providers beside half an emoji":               `{"proxy-providers":{},"note":"\ud83c"}`,
+		"providers beside a repeated key":              `{"n":null,"n":[true,{}],"proxy-providers":{}}`,
 	}
 	ordinary := map[string]string{
 		"broken manual group":  proxies + "proxy-groups:\n  - {name: M, type: select, proxies: [Missing]}\n",
@@ -1643,6 +1647,8 @@ func TestImportNamesDisabledPolicyGroups(t *testing.T) {
 		"broken Xray":          `{"outbounds":[{"protocol":"unknown"}]}`,
 		"name in a comment":    "# policyGroupImportVersion: 1\nvless://broken",
 		"broken Clash in JSON": `{"proxies":[],"name":"\ud83c\udf0d"}`,
+		"group without a type": `{"proxies":[],"proxy-groups":[{"name":"M","type":null},{"name":"N","type":"select"}]}`,
+		"list in JSON":         `["proxy-providers",{"proxy-providers":{}}]`,
 	}
 	for want, inputs := range map[bool]map[string]string{true: disabled, false: ordinary} {
 		for name, input := range inputs {
