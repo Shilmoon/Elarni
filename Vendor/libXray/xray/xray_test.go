@@ -378,8 +378,8 @@ func TestPolicyManifestRejectionsAndValidation(t *testing.T) {
 		"unknown version 2":         {[]byte(`{"version":2,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyManifestVersion},
 		"unknown version 0":         {[]byte(`{"version":0,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyManifestVersion},
 		"missing version":           {[]byte(`{"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyInvalid},
-		"null version":              {[]byte(`{"version":null}`), ErrPolicyInvalid},
-		"negative version":          {[]byte(`{"version":-1}`), ErrPolicyInvalid},
+		"null version":              {[]byte(`{"version":null,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyInvalid},
+		"negative version":          {[]byte(`{"version":-1,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyInvalid},
 		"two versions":              {[]byte(`{"version":1,"version":2}`), ErrPolicyInvalid},
 		"other-case version":        {[]byte(`{"Version":2}`), ErrPolicyInvalid},
 		"null manifest":             {[]byte(`null`), ErrPolicyInvalid},
@@ -408,6 +408,10 @@ func TestPolicyManifestRejectionsAndValidation(t *testing.T) {
 	cfg0Raw := string(marshal(cfg0))
 	for name, tc := range rawBadManifests {
 		t.Run("raw_"+name, func(t *testing.T) {
+			// Not only for the digest, which fits none of them.
+			if _, err := DecodePolicyManifest(tc.raw); !errors.Is(err, tc.want) {
+				t.Fatalf("DecodePolicyManifest = %v, want %v", err, tc.want)
+			}
 			err := RunXrayFromJSONWithPolicy(cfg0Raw, tc.raw)
 			if err == nil || !errors.Is(err, tc.want) {
 				t.Fatalf("got err=%v, want errors.Is(..., %v)", err, tc.want)
