@@ -1104,7 +1104,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         }
         // A blocked or fixed endpoint cannot recover through another DNS lookup.
         val excluded = entries.map { it.second }.filter { it.selected == null && (it.fixed || it.path in failedMappings) }.map { it.tag }.toSet()
-        val pinHosts = JSONArray(endpoints.filter { it.getString("addressPath") in mappings }.map { it.getString("host") }.distinct())
+        val pinHosts = JSONArray(mappings.keys.sorted())
         val reserveFailover = Automation.preparedFailover(failover, catalog.coreConfig()?.strings("reserveNodeIDs").orEmpty().toSet())
         val prepareReply = try {
             val req = buildPrepareConfigRequest(compiled, resolved, unavailable, pin, pinHosts, reserveFailover)

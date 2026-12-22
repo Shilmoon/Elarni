@@ -878,10 +878,10 @@ struct LiveTunnelChecks {
       return (((server?["settings"] as? [String: Any])?["vnext"] as? [[String: Any]])?.first)?["address"] as? String
     }
     let hosts = (config["dns"] as? [String: Any])?["hosts"] as? [String: Any] ?? [:]
-    // The backup is reached by the address its own hosts give; the plan's own server by the lookup, not by that
-    // answer, which the DNS section of its endpoint does not have.
+    // The backup is reached by the address its own hosts give. The plan's own server of that name is looked up, and
+    // keeps its name as it would without the backup: only the endpoint with the answer is pinned.
     try require(address(failover.members[1]) == "127.0.0.9", "the backup's address: \(String(describing: address(failover.members[1])))")
-    try require(address(failover.members[0]) == "127.0.0.1" && asked.all == ["bank.example"],
+    try require(address(failover.members[0]) == "bank.example" && asked.all == ["bank.example"],
       "the plan's own server: \(String(describing: address(failover.members[0]))), names looked up \(asked.all)")
     try require(!hosts.keys.contains { $0.lowercased().hasSuffix("bank.example") } && config["elarniFailoverHosts"] == nil,
       "the backup's own hosts reached the core: \(hosts.keys.sorted())")

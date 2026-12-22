@@ -11962,7 +11962,9 @@ mod endpoint_ownership_readiness_tests {
             ],
             "dns": {
                 "servers": ["192.0.2.53"],
-                "hosts": {"a.test": "192.0.2.1", "c.test": "192.0.2.9"},
+                "hosts": {
+                    "a.test": "192.0.2.1", "c.test": "192.0.2.9", "domain:test": "#3"
+                },
             },
             "elarniFailoverHosts": {
                 "elarni-failover-1111111111111111": {"a.test": ["192.0.2.8"], "b.test": ["192.0.2.2"]},
@@ -12001,24 +12003,33 @@ mod endpoint_ownership_readiness_tests {
             endpoints,
             [
                 named("a.test", "192.0.2.1", 0),
-                named("b.test", "192.0.2.2", 1),
-                named("c.test", "192.0.2.3", 2),
-                named("d.test", "192.0.2.4", 3),
+                named("b.test", "192.0.2.2", 0),
+                named("c.test", "192.0.2.3", 1),
+                named("d.test", "192.0.2.4", 2),
                 ("e.test".to_owned(), vec![], None),
             ]
         );
-        // The tunnel's own hosts stand before a backup's and after a policy server's.
+        // A policy server's own answer stands alone: no rule of the tunnel's hosts, whichever way
+        // it is written, comes before it. A backup's own waits for what the tunnel's hosts say.
         assert_eq!(
             sections,
             [
-                json!({"dns": {"hosts": {"a.test": "192.0.2.1", "c.test": "192.0.2.9"}}}),
                 json!({"dns": {"hosts": {
-                    "a.test": "192.0.2.1", "b.test": ["192.0.2.2"], "c.test": "192.0.2.9"
+                    "a.test": "192.0.2.1", "c.test": "192.0.2.9", "domain:test": "#3"
                 }}}),
-                json!({"dns": {"hosts": {"a.test": "192.0.2.1", "c.test": ["192.0.2.3"]}}}),
+                json!({"dns": {"hosts": {"c.test": ["192.0.2.3"]}}}),
                 json!({"dns": {"hosts": {"d.test": "192.0.2.4"}}}),
             ]
         );
+        // The server's own denial is an answer too, and the tunnel's own name stands before a
+        // backup's.
+        let mut denied = config.clone();
+        denied["elarniPolicyHosts"]["elarni-policy-fixed-2222222222222222"]["c.test"] = json!([]);
+        denied["dns"]["hosts"]["b.test"] = json!("192.0.2.7");
+        let (endpoints, sections) = read(&denied);
+        assert_eq!(endpoints[1], named("b.test", "192.0.2.7", 0));
+        assert_eq!(endpoints[2], ("c.test".to_owned(), vec![], Some(1)));
+        assert_eq!(sections[1], json!({"dns": {"hosts": {"c.test": []}}}));
         // Without hosts there is nothing to ask the core for.
         for key in [
             "dns",
@@ -12031,6 +12042,67 @@ mod endpoint_ownership_readiness_tests {
         let (endpoints, sections) = read(&config);
         assert!(endpoints.iter().all(|(_, _, section)| section.is_none()));
         assert_eq!(sections, [] as [Value; 0]);
+    }
+
+    // The tunnel's hosts may be megabytes, and the reply to an app has a limit.
+    #[test]
+    fn servers_with_their_own_addresses_do_not_repeat_the_tunnels_hosts() {
+        let id = "00000000-0000-4000-8000-000000000001";
+        let mut config = json!({"outbounds": [vless("proxy", "a.test", id)]});
+        let hosts = (0..5000)
+            .map(|n| (format!("name-{n}.example"), json!("192.0.2.1")))
+            .collect::<serde_json::Map<_, _>>();
+        let size = serde_json::to_string(&hosts).unwrap().len();
+        config["dns"]["hosts"] = Value::Object(hosts);
+        for n in 0..32 {
+            let (fixed, backup) = (
+                format!("elarni-policy-fixed-{n:016x}"),
+                format!("elarni-failover-{n:016x}"),
+            );
+            let (host, spare) = (format!("fixed-{n}.test"), format!("backup-{n}.test"));
+            let outbounds = config["outbounds"].as_array_mut().unwrap();
+            outbounds.push(vless(&fixed, &host, id));
+            outbounds.push(vless(&backup, &spare, id));
+            config["elarniPolicyHosts"][&fixed] = json!({host: ["192.0.2.2"]});
+            config["elarniFailoverHosts"][&backup] = json!({spare: ["192.0.2.3"]});
+        }
+        let found = profile_endpoints_with_context(&config, &EndpointContext::default())
+            .expect("endpoints");
+        assert!(
+            found.endpoints[1..]
+                .iter()
+                .all(|ep| ep.addresses.len() == 1)
+        );
+        assert_eq!(found.dns_sections.len(), 33);
+        assert!(found.dns_sections.iter().map(String::len).sum::<usize>() < size + 4096);
+    }
+
+    // A provider's hop may bear a name a policy's servers have. Without a policy it is still a part
+    // of the main server, which does not start without it.
+    #[test]
+    fn a_providers_outbound_named_as_a_policys_is_a_policys_only_with_one() {
+        let id = "00000000-0000-4000-8000-000000000001";
+        for tag in [
+            "elarni-policy-fixed-1234",
+            "elarni-policy-group-1234",
+            "elarni-policy-provider-1234",
+        ] {
+            let mut config = json!({"outbounds": [
+                vless("proxy", "main.test", id),
+                vless(tag, "hop.test", id),
+            ]});
+            config["outbounds"][0]["streamSettings"]["sockopt"] = json!({"dialerProxy": tag});
+            let hop = |config: &Value| profile_endpoints(config).expect("endpoints").remove(1);
+            let plain = hop(&config);
+            assert_eq!(plain.owner_kind, EndpointOwnerKind::Provider, "{tag}");
+            assert!(!plain.optional, "{tag}");
+            config["elarniPolicy"] = json!({});
+            assert_ne!(
+                hop(&config).owner_kind,
+                EndpointOwnerKind::Provider,
+                "{tag}"
+            );
+        }
     }
 
     #[test]

@@ -364,11 +364,7 @@ extension _ProxyAutomation on DesktopProxy {
         'resolved': nextResolved,
         'unavailable': stillUnavailable,
         'pin': catalog.settings.resolveServer,
-        'pinHosts': {
-          for (final entry in repair.endpointMeta.entries)
-            if (repair.endpointMappings.containsKey(entry.key))
-              entry.value['host'],
-        }.toList(),
+        'pinHosts': repair.endpointMappings.keys.toList(),
       });
       if (isObsolete()) return;
       if (prepared['readiness'] case final Map readiness

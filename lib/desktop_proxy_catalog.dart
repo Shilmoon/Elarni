@@ -337,10 +337,7 @@ extension _ProxyCatalog on DesktopProxy {
         'resolved': resolved,
         'unavailable': unavailable,
         'pin': catalog.settings.resolveServer,
-        'pinHosts': {
-          for (final endpoint in physical)
-            if (mappings.containsKey(endpoint['addressPath'])) endpoint['host'],
-        }.toList(),
+        'pinHosts': mappings.keys.toList(),
       });
     } on PlatformException catch (error) {
       // Without the servers that did not resolve, nothing is left to connect

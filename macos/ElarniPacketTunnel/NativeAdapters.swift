@@ -49,6 +49,9 @@ struct CompiledEndpoint: Sendable {
         failed.formUnion(its.map(\.addressPath))
       }
     }
+    // A backup's own addresses count where the hosts say nothing of it.
+    for endpoint in physical where found[endpoint.addressPath] == nil && !failed.contains(endpoint.addressPath) &&
+      !endpoint.addresses.isEmpty && !endpoint.isAddress { found[endpoint.addressPath] = ["addresses": endpoint.addresses] }
     var backupPreferences: [String: String] = [:]
     let named = try failover.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["members"] as? [[String: Any]]
     for member in named ?? [] {
@@ -57,10 +60,12 @@ struct CompiledEndpoint: Sendable {
       let its = backups.members.flatMap { $0.indices.contains(place) ? $0[place].preferredIP : nil }
       backupPreferences[tag] = its ?? "automatic"
     }
+    let forced = ["forceipv4": "ipv4", "forceipv6": "ipv6"]
     var preferences: [String: String] = [:]
     for endpoint in physical {
       let isPolicy = endpoint.ownerKind == "policyFixed" || endpoint.ownerKind == "policyGroup"
-      preferences[endpoint.addressPath] = isPolicy ? "automatic" : endpoint.outboundTag.flatMap { backupPreferences[$0] }
+      preferences[endpoint.addressPath] = isPolicy ? forced[endpoint.domainStrategy.lowercased()] ?? "automatic"
+        : endpoint.outboundTag.flatMap { backupPreferences[$0] }
     }
     return (found, preferences, failed)
   }
@@ -273,6 +278,12 @@ struct NativeProfileEndpoint: Decodable, Sendable {
   let dnsSection: Int?
 
   var isOptional: Bool { optional == true }
+
+  /// Its host is an address, not a name.
+  var isAddress: Bool {
+    var address = in6_addr()
+    return inet_pton(AF_INET, host, &address) == 1 || inet_pton(AF_INET6, host, &address) == 1
+  }
 }
 
 private enum ElarniDomainCompiler {
@@ -1067,7 +1078,7 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
       }
       let pref = preference(endpoint)
       if let staticAddresses = mapping?["addresses"] as? [String] {
-        pinHosts.insert(endpoint.host)
+        pinHosts.insert(endpoint.addressPath)
         let candidates = TunnelSettingsFactory.endpointAddresses(staticAddresses, strategy: endpoint.domainStrategy, preferredIP: pref)
         guard let first = candidates.first else {
           // Deterministic static host vs IP-family mismatch will not change on network retry.
@@ -1091,7 +1102,7 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
       var known: [String] = []
       if let answer = found[key] {
         known = answer
-        if mapping != nil { pinHosts.insert(endpoint.host) }
+        if mapping != nil { pinHosts.insert(endpoint.addressPath) }
       }
       let candidates = TunnelSettingsFactory.endpointAddresses(known, strategy: endpoint.domainStrategy, preferredIP: pref)
       guard let first = candidates.first else {

@@ -4676,6 +4676,11 @@ impl OutboundOwnershipMap {
             .map(|m| m.block_tag.clone())
             .or_else(|| crate::policy_manifest::policy_marker_block_tag(config).map(str::to_owned));
         let routing_sections = all_routing_sections(config);
+        let has_marker = config
+            .get(crate::policy_manifest::POLICY_MARKER_KEY)
+            .is_some();
+        // A provider may name its outbounds as the policy's are named; only a policy has such.
+        let has_policy = policy_manifest.is_some() || has_marker;
 
         let mut managed_policy_balancers = BTreeSet::new();
         let mut provider_policy_group_members: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -4713,9 +4718,6 @@ impl OutboundOwnershipMap {
                 .filter(|ob| ob["protocol"] == "blackhole")
                 .filter_map(|ob| ob["tag"].as_str())
                 .collect();
-            let has_marker = config
-                .get(crate::policy_manifest::POLICY_MARKER_KEY)
-                .is_some();
             for section in &routing_sections {
                 for bal in json_array(&section["balancers"]) {
                     let Some(tag) = nonempty_tag(bal.get("tag"))
@@ -4808,6 +4810,10 @@ impl OutboundOwnershipMap {
                 }
             }
         }
+        if !has_policy {
+            fixed_rules.clear();
+            group_rules.clear();
+        }
 
         // Authoritative Recovery membership only: when `failover` is supplied, ONLY tags listed
         // in `failover.members` (excluding `outbounds[0]`) may be Recovery; otherwise derive
@@ -4868,6 +4874,8 @@ impl OutboundOwnershipMap {
             }
         }
 
+        let is_policy_tag =
+            |tag: &str, role_segment: &str| has_policy && is_elarni_role_tag(tag, role_segment);
         let mut by_index = Vec::with_capacity(outbounds.len());
         let mut by_tag = BTreeMap::new();
         for (index, outbound) in outbounds.iter().enumerate() {
@@ -4882,17 +4890,17 @@ impl OutboundOwnershipMap {
                 && (group_sets.contains_key(tag)
                     || (policy_manifest.is_none()
                         && non_block
-                        && (is_elarni_role_tag(
+                        && (is_policy_tag(
                             tag,
                             crate::outbound_registry::POLICY_GROUP_ROLE_SEGMENT,
-                        ) || is_elarni_role_tag(
+                        ) || is_policy_tag(
                             tag,
                             crate::outbound_registry::POLICY_PROVIDER_GROUP_ROLE_SEGMENT,
                         ) || (group_rules.contains(tag) && is_client))))
             {
                 EndpointOwnerKind::PolicyGroup
             } else if non_block
-                && (is_elarni_role_tag(tag, crate::outbound_registry::POLICY_FIXED_ROLE_SEGMENT)
+                && (is_policy_tag(tag, crate::outbound_registry::POLICY_FIXED_ROLE_SEGMENT)
                     || (fixed_rules.contains(tag) && (is_client || !is_elarni_helper_name(tag))))
             {
                 EndpointOwnerKind::PolicyFixed
@@ -4954,15 +4962,18 @@ impl OutboundOwnershipMap {
 }
 
 /// The hosts each server of a compiled config is found by: those of its rule set's DNS for a server
-/// that stands in under one, as its own tunnel would find it, and the tunnel's for the others,
-/// with a policy server's own before them (`POLICY_HOSTS_KEY`) and a backup's own after them
-/// (`FAILOVER_HOSTS_KEY`). Neither joins `config["dns"]`, which apps ask.
+/// that stands in under one, as its own tunnel would find it, and the tunnel's for the others. A
+/// policy server's own answer (`POLICY_HOSTS_KEY`) stands alone before them, and a backup's own
+/// (`FAILOVER_HOSTS_KEY`) counts where they have none. Neither joins `config["dns"]`, which apps ask.
 struct EndpointHosts<'a> {
     config: &'a Value,
     sections: Vec<String>,
-    /// By the outbound's tag; the tunnel's own under "".
-    found: BTreeMap<&'a str, (BTreeMap<String, Value>, Option<usize>)>,
+    /// By the place of the rule set; the tunnel's own under none.
+    found: BTreeMap<Option<usize>, FoundHosts>,
 }
+
+/// Hosts by name, and the place of their section.
+type FoundHosts = (BTreeMap<String, Value>, Option<usize>);
 
 impl<'a> EndpointHosts<'a> {
     fn new(config: &'a Value) -> Self {
@@ -4973,35 +4984,36 @@ impl<'a> EndpointHosts<'a> {
         }
     }
 
-    /// The hosts by name, and their place in `sections`.
-    fn of(&mut self, tag: &str) -> (&BTreeMap<String, Value>, Option<usize>) {
+    /// The addresses the hosts give the `host` of the server `tag`, and their place in `sections`.
+    fn of(&mut self, tag: &str, host: &str) -> (Vec<String>, Option<usize>) {
         let config = self.config;
+        let sets = json_array(&config[crate::rule_sets::RULE_SETS_KEY]["sets"]);
+        let set = sets.iter().position(|set| {
+            json_array(&set["members"])
+                .iter()
+                .any(|member| member == tag)
+        });
         let own = |key: &str| {
-            config[key]
-                .as_object()
-                .and_then(|own| own.get_key_value(tag))
+            let own = config[key]
+                .get(tag)
+                .filter(|_| set.is_none())?
+                .as_object()?;
+            let (_, value) = own
+                .iter()
+                .find(|(name, _)| host_key(name) == host_key(host))?;
+            Some(BTreeMap::from([(host_key(host), value)]))
         };
-        let set = json_array(&config[crate::rule_sets::RULE_SETS_KEY]["sets"])
-            .iter()
-            .find_map(|set| {
-                let member = json_array(&set["members"])
-                    .iter()
-                    .find_map(|member| member.as_str().filter(|member| *member == tag))?;
-                Some((member, set))
-            });
-        let (key, dns, first, last) = if let Some((member, set)) = set {
-            (member, &set["dns"], None, None)
-        } else if let Some((tag, own)) = own(POLICY_HOSTS_KEY) {
-            (tag.as_str(), &config["dns"], own.as_object(), None)
-        } else if let Some((tag, own)) = own(FAILOVER_HOSTS_KEY) {
-            (tag.as_str(), &config["dns"], None, own.as_object())
-        } else {
-            ("", &config["dns"], None, None)
-        };
+        let addresses =
+            |own: &BTreeMap<String, &Value>| bootstrap_addresses(own, host, &mut BTreeSet::new());
+        if let Some(own) = own(POLICY_HOSTS_KEY) {
+            let section = place_section(&mut self.sections, json!({"dns": {"hosts": own}}));
+            return (addresses(&own), Some(section));
+        }
         let sections = &mut self.sections;
-        let (hosts, section) = self.found.entry(key).or_insert_with(|| {
+        let (hosts, section) = self.found.entry(set).or_insert_with(|| {
+            let dns = set.map_or(&config["dns"], |set| &sets[set]["dns"]);
             // The core reads "hosts" in any case.
-            let mut named: serde_json::Map<String, Value> = dns
+            let named: serde_json::Map<String, Value> = dns
                 .as_object()
                 .into_iter()
                 .flatten()
@@ -5010,29 +5022,6 @@ impl<'a> EndpointHosts<'a> {
                 })
                 .map(|(key, hosts)| (key.clone(), hosts.clone()))
                 .collect();
-            if let Some(own) = first.or(last)
-                && let Some(hosts) = named
-                    .entry("hosts")
-                    .or_insert_with(|| json!({}))
-                    .as_object_mut()
-            {
-                let names = |hosts: &serde_json::Map<String, Value>| {
-                    hosts
-                        .keys()
-                        .map(|key| host_key(key))
-                        .collect::<BTreeSet<_>>()
-                };
-                if first.is_some() {
-                    let own = names(own);
-                    hosts.retain(|key, _| !own.contains(&host_key(key)));
-                }
-                let taken = names(hosts);
-                hosts.extend(
-                    own.iter()
-                        .filter(|(key, _)| !taken.contains(&host_key(key)))
-                        .map(|(key, addresses)| (key.clone(), addresses.clone())),
-                );
-            }
             // First matching key wins, as in a linear search.
             let mut by_name = BTreeMap::new();
             for (key, value) in named
@@ -5046,18 +5035,25 @@ impl<'a> EndpointHosts<'a> {
                     .or_insert_with(|| value.clone());
             }
             let empty = |hosts: &Value| hosts.as_object().is_some_and(|hosts| hosts.is_empty());
-            let section = (!named.values().all(empty)).then(|| {
-                let section = json!({"dns": named}).to_string();
-                let known = sections.iter().position(|known| *known == section);
-                known.unwrap_or_else(|| {
-                    sections.push(section);
-                    sections.len() - 1
-                })
-            });
+            let section = (!named.values().all(empty))
+                .then(|| place_section(sections, json!({"dns": named})));
             (by_name, section)
         });
-        (hosts, *section)
+        let found = match own(FAILOVER_HOSTS_KEY) {
+            Some(own) if !hosts.contains_key(&host_key(host)) => addresses(&own),
+            _ => bootstrap_addresses(hosts, host, &mut BTreeSet::new()),
+        };
+        (found, *section)
     }
+}
+
+fn place_section(sections: &mut Vec<String>, section: Value) -> usize {
+    let section = section.to_string();
+    let known = sections.iter().position(|known| *known == section);
+    known.unwrap_or_else(|| {
+        sections.push(section);
+        sections.len() - 1
+    })
 }
 
 fn profile_endpoints_internal(
@@ -5289,9 +5285,7 @@ fn profile_endpoints_internal(
         if endpoint.role.is_some() {
             continue;
         }
-        let (hosts, section) = found_by.of(outbound_tag);
-        endpoint.addresses = bootstrap_addresses(hosts, &endpoint.host, &mut BTreeSet::new());
-        endpoint.dns_section = section;
+        (endpoint.addresses, endpoint.dns_section) = found_by.of(outbound_tag, &endpoint.host);
         let stream = endpoint
             .stream_path
             .as_ref()
