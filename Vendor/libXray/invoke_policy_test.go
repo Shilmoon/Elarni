@@ -315,6 +315,8 @@ func TestInvokePolicyCapabilitiesReadSelectAndReload(t *testing.T) {
 	badReloads := map[string]string{
 		"null payload":      `{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":null}`,
 		"null manifest":     fmt.Sprintf(`{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":{"configJSON":%q,"policyManifest":null,"session":%q,"expectedRevision":11}}`, cfg11, snap.Session),
+		"null, old session": fmt.Sprintf(`{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":{"configJSON":%q,"policyManifest":null,"session":"gone","expectedRevision":11}}`, cfg11),
+		"list, old session": fmt.Sprintf(`{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":{"configJSON":%q,"policyManifest":[],"session":"gone","expectedRevision":11}}`, cfg11),
 		"unknown field":     fmt.Sprintf(`{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":{"configJSON":%q,"policyManifest":%s,"session":%q,"expectedRevision":11,"extra":1}}`, cfg11, manifest11, snap.Session),
 		"duplicate field":   fmt.Sprintf(`{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":{"configJSON":%q,"policyManifest":%s,"session":%q,"session":%q,"expectedRevision":11}}`, cfg11, manifest11, snap.Session, snap.Session),
 		"folded field":      fmt.Sprintf(`{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":{"configJSON":%q,"PolicyManifest":%s,"session":%q,"expectedRevision":11}}`, cfg11, manifest11, snap.Session),
@@ -478,6 +480,10 @@ func TestInvokePublicBoundaryOversizedManifestAndStrictOuterEnvelope(t *testing.
 		"runXray policy omitted apiVersion":     `{"method":"runXrayFromJson","payload":` + runPolicyPayload + `}`,
 		"runXray policy zero apiVersion":        `{"apiVersion":0,"method":"runXrayFromJson","payload":` + runPolicyPayload + `}`,
 		"runXray policy unknown outer key":      `{"apiVersion":1,"method":"runXrayFromJson","extra":1,"payload":` + runPolicyPayload + `}`,
+		"runXray policy replaced payload":       `{"apiVersion":1,"method":"runXrayFromJson","payload":` + runPolicyPayload + `,"payload":{"configJSON":"{}"}}`,
+		"runXray policy folded Payload":         `{"apiVersion":1,"method":"runXrayFromJson","Payload":` + runPolicyPayload + `}`,
+		"policyCapabilities replaced method":    `{"apiVersion":1,"method":"policyCapabilities","method":"getXrayState"}`,
+		"importClientProfiles unknown key":      `{"apiVersion":1,"method":"importClientProfiles","extra":1,"payload":{"text":""}}`,
 		"runXray policy duplicate payload":      `{"apiVersion":1,"method":"runXrayFromJson","payload":{},"payload":` + runPolicyPayload + `}`,
 	}
 	for name, raw := range badOuter {
@@ -512,11 +518,22 @@ func TestInvokePublicBoundaryOversizedManifestAndStrictOuterEnvelope(t *testing.
 	if resp, _ := invokePolicyCallRaw(t, `{"method":"xrayVersion"}`); !resp.Success {
 		t.Fatalf("legacy xrayVersion with omitted apiVersion failed: %+v", resp)
 	}
-	if err := xray.StopXray(); err != nil {
-		t.Fatal(err)
+	for _, raw := range []string{
+		`{"apiVersion":1,"method":"getXrayState","extra":true}`,
+		`{"apiVersion":1,"Method":"getXrayState","payload":{"a":1,"a":2}}`,
+	} {
+		if resp, _ := invokePolicyCallRaw(t, raw); !resp.Success {
+			t.Fatalf("legacy %s failed: %+v", raw, resp)
+		}
 	}
-	if resp, _ := invokePolicyCallRaw(t, `{"method":"runXrayFromJson","payload":{"configJSON":"{\"log\":{\"loglevel\":\"none\"},\"outbounds\":[{\"tag\":\"direct\",\"protocol\":\"freedom\"}]}"}}`); !resp.Success {
-		t.Fatalf("legacy runXrayFromJson with omitted apiVersion failed: %+v", resp)
+	const legacyRun = `{"method":"runXrayFromJson","payload":{"configJSON":"{\"log\":{\"loglevel\":\"none\"},\"outbounds\":[{\"tag\":\"direct\",\"protocol\":\"freedom\"}]}"`
+	for _, rest := range []string{`}}`, `},"extra":true}`, `,"failover":null}}`, `,"failover":{"balancer":"elarni-failover","members":[],"targets":[],"extra":null}}}`} {
+		if err := xray.StopXray(); err != nil {
+			t.Fatal(err)
+		}
+		if resp, _ := invokePolicyCallRaw(t, legacyRun+rest); !resp.Success {
+			t.Fatalf("legacy runXrayFromJson ending in %s failed: %+v", rest, resp)
+		}
 	}
 }
 

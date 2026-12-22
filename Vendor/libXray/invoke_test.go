@@ -1459,8 +1459,8 @@ func TestInvokeRunXrayFromJSONActivatesPolicyFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 2. The group is checked beside a tunnel that changes servers by itself.
-	besideResp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
+	// 2. Failover-derived targets activate ordered fallback automatically when policyFallback is omitted.
+	derivedResp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
 		"configJSON":     cfg,
 		"policyManifest": manifest,
 		"failover": map[string]any{
@@ -1468,10 +1468,9 @@ func TestInvokeRunXrayFromJSONActivatesPolicyFallback(t *testing.T) {
 			"members":  []string{"primary-fo", "backup-fo"},
 			"targets":  []any{map[string]any{"url": "http://probe.test/generate_204"}},
 		},
-		"policyFallback": map[string]any{"targets": []any{map[string]any{"url": "http://probe.test/generate_204"}}},
 	})
-	if !besideResp.Success {
-		t.Fatalf("runXrayFromJson with failover and policyFallback failed: %+v", besideResp)
+	if !derivedResp.Success {
+		t.Fatalf("runXrayFromJson with failover-derived fallback failed: %+v", derivedResp)
 	}
 	waitInvokePolicyGroupReady(t, 0, 0)
 	if err := xray.StopXray(); err != nil {
@@ -1480,11 +1479,13 @@ func TestInvokeRunXrayFromJSONActivatesPolicyFallback(t *testing.T) {
 
 	// 3. Invalid explicit policyFallback specs fail cleanly before starting the core (zero leaked core).
 	badPayloads := map[string]string{
-		"empty targets": fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyFallback":{"targets":[]}}}`, cfg, manifest),
-		"bad url":       fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyFallback":{"targets":[{"url":"ftp://bad.test"}]}}}`, cfg, manifest),
-		"unknown field": fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyFallback":{"targets":[{"url":"http://probe.test/204"}],"extra":1}}}`, cfg, manifest),
-		"explicit null": fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyFallback":null}}`, cfg, manifest),
-		"no manifest":   fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyFallback":{"targets":[{"url":"http://probe.test/204"}]}}}`, `{"log":{"loglevel":"none"},"outbounds":[{"protocol":"freedom"}]}`),
+		"empty targets":          fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyFallback":{"targets":[]}}}`, cfg, manifest),
+		"bad url":                fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyFallback":{"targets":[{"url":"ftp://bad.test"}]}}}`, cfg, manifest),
+		"target with a status":   fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyFallback":{"targets":[{"url":"http://probe.test/204","expectedStatus":204}]}}}`, cfg, manifest),
+		"transfer with a status": fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyFallback":{"targets":[{"url":"http://probe.test/204"}],"transfers":[{"url":"http://probe.test/big","expectedStatus":200}]}}}`, cfg, manifest),
+		"unknown field":          fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyFallback":{"targets":[{"url":"http://probe.test/204"}],"extra":1}}}`, cfg, manifest),
+		"explicit null":          fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyFallback":null}}`, cfg, manifest),
+		"no manifest":            fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyFallback":{"targets":[{"url":"http://probe.test/204"}]}}}`, `{"log":{"loglevel":"none"},"outbounds":[{"protocol":"freedom"}]}`),
 	}
 	for name, raw := range badPayloads {
 		resp, _ := invokePolicyCallRaw(t, raw)
@@ -1620,8 +1621,24 @@ func TestInvokeRunXrayFromJSONActivatesPolicyLatency(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 2. The group is checked beside a tunnel that changes servers by itself.
-	besideResp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
+	// 2. PolicyFallback-derived targets activate url-test automatically when policyLatency is omitted.
+	fbDerivedResp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
+		"configJSON":     cfg,
+		"policyManifest": manifest,
+		"policyFallback": map[string]any{
+			"targets": []any{map[string]any{"url": "http://probe.test/generate_204"}},
+		},
+	})
+	if !fbDerivedResp.Success {
+		t.Fatalf("runXrayFromJson with policyFallback-derived latency failed: %+v", fbDerivedResp)
+	}
+	waitInvokePolicyGroupReady(t, 0, 1)
+	if err := xray.StopXray(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Failover-derived targets activate url-test automatically when both policyLatency and policyFallback are omitted.
+	foDerivedResp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
 		"configJSON":     cfg,
 		"policyManifest": manifest,
 		"failover": map[string]any{
@@ -1629,17 +1646,16 @@ func TestInvokeRunXrayFromJSONActivatesPolicyLatency(t *testing.T) {
 			"members":  []string{"primary-fo", "backup-fo"},
 			"targets":  []any{map[string]any{"url": "http://probe.test/generate_204"}},
 		},
-		"policyLatency": map[string]any{"targets": []any{map[string]any{"url": "http://probe.test/generate_204"}}},
 	})
-	if !besideResp.Success {
-		t.Fatalf("runXrayFromJson with failover and policyLatency failed: %+v", besideResp)
+	if !foDerivedResp.Success {
+		t.Fatalf("runXrayFromJson with failover-derived latency failed: %+v", foDerivedResp)
 	}
 	waitInvokePolicyGroupReady(t, 0, 1)
 	if err := xray.StopXray(); err != nil {
 		t.Fatal(err)
 	}
 
-	// 3. Without probe targets, url-test stays safely blocked on blackhole (PR 13/14 invariant).
+	// 4. Without probe targets, url-test stays safely blocked on blackhole (PR 13/14 invariant).
 	noProbeResp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
 		"configJSON":     cfg,
 		"policyManifest": manifest,
@@ -1659,13 +1675,15 @@ func TestInvokeRunXrayFromJSONActivatesPolicyLatency(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 4. Invalid explicit policyLatency specs fail cleanly before starting the core (zero leaked core).
+	// 5. Invalid explicit policyLatency specs fail cleanly before starting the core (zero leaked core).
 	badPayloads := map[string]string{
-		"empty targets": fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyLatency":{"targets":[]}}}`, cfg, manifest),
-		"bad url":       fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyLatency":{"targets":[{"url":"ftp://bad.test"}]}}}`, cfg, manifest),
-		"unknown field": fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyLatency":{"targets":[{"url":"http://probe.test/204"}],"extra":1}}}`, cfg, manifest),
-		"explicit null": fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyLatency":null}}`, cfg, manifest),
-		"no manifest":   fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyLatency":{"targets":[{"url":"http://probe.test/204"}]}}}`, `{"log":{"loglevel":"none"},"outbounds":[{"protocol":"freedom"}]}`),
+		"empty targets":          fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyLatency":{"targets":[]}}}`, cfg, manifest),
+		"bad url":                fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyLatency":{"targets":[{"url":"ftp://bad.test"}]}}}`, cfg, manifest),
+		"target with a status":   fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyLatency":{"targets":[{"url":"http://probe.test/204","expectedStatus":204}]}}}`, cfg, manifest),
+		"transfer with a status": fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyLatency":{"targets":[{"url":"http://probe.test/204"}],"transfers":[{"url":"http://probe.test/big","expectedStatus":200}]}}}`, cfg, manifest),
+		"unknown field":          fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyLatency":{"targets":[{"url":"http://probe.test/204"}],"extra":1}}}`, cfg, manifest),
+		"explicit null":          fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyLatency":null}}`, cfg, manifest),
+		"no manifest":            fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyLatency":{"targets":[{"url":"http://probe.test/204"}]}}}`, `{"log":{"loglevel":"none"},"outbounds":[{"protocol":"freedom"}]}`),
 	}
 	for name, raw := range badPayloads {
 		resp, _ := invokePolicyCallRaw(t, raw)

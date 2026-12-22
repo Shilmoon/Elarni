@@ -377,6 +377,11 @@ func TestPolicyManifestRejectionsAndValidation(t *testing.T) {
 		"oversized":                 {oversized, ErrPolicyManifestOversized},
 		"unknown version 2":         {[]byte(`{"version":2,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyManifestVersion},
 		"unknown version 0":         {[]byte(`{"version":0,"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyManifestVersion},
+		"missing version":           {[]byte(`{"revision":1,"configDigest":"` + validDigest + `","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyInvalid},
+		"null version":              {[]byte(`{"version":null}`), ErrPolicyInvalid},
+		"negative version":          {[]byte(`{"version":-1}`), ErrPolicyInvalid},
+		"two versions":              {[]byte(`{"version":1,"version":2}`), ErrPolicyInvalid},
+		"other-case version":        {[]byte(`{"Version":2}`), ErrPolicyInvalid},
 		"null manifest":             {[]byte(`null`), ErrPolicyInvalid},
 		"missing configDigest":      {[]byte(`{"version":1,"revision":1,"blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyInvalid},
 		"null configDigest":         {[]byte(`{"version":1,"revision":1,"configDigest":null,"blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}`), ErrPolicyInvalid},
@@ -406,6 +411,10 @@ func TestPolicyManifestRejectionsAndValidation(t *testing.T) {
 			err := RunXrayFromJSONWithPolicy(cfg0Raw, tc.raw)
 			if err == nil || !errors.Is(err, tc.want) {
 				t.Fatalf("got err=%v, want errors.Is(..., %v)", err, tc.want)
+			}
+			// The apps read it as a core too old for this app.
+			if errors.Is(err, ErrPolicyManifestVersion) != (tc.want == ErrPolicyManifestVersion) {
+				t.Fatalf("got err=%v, only another version is unsupported", err)
 			}
 			if GetXrayState() || ActivePolicySession() != nil {
 				t.Fatal("failed start left active core or policy state")

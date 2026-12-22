@@ -1361,7 +1361,7 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 		}
 		return fail("core", nil)
 	}
-	if err := xray.StartPolicyControllers(request.PolicyFallback, request.PolicyLatency); err != nil {
+	if err := xray.StartPolicyControllers(request.PolicyFallback, request.PolicyLatency, request.Failover); err != nil {
 		writeFrame(pipe, map[string]any{"ready": false, "error": policyErrorCode(err)})
 		return 1, false, false
 	}

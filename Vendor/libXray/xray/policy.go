@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"maps"
@@ -257,7 +258,7 @@ type PolicyManifest struct {
 	ConfigDigest         string        `json:"configDigest,omitempty"`
 	BlockTag             string        `json:"blockTag"`
 	RequiresDefaultProxy bool          `json:"requiresDefaultProxy"`
-	RequiredRuleSets     []string      `json:"requiredRuleSets,omitempty"`
+	RequiredRuleSets     []string      `json:"requiredRuleSets,omitzero"`
 	Groups               []PolicyGroup `json:"groups"`
 	Rules                []PolicyRule  `json:"rules"`
 	Owners               []PolicyOwner `json:"owners"`
@@ -732,10 +733,10 @@ func DecodePolicyManifest(raw json.RawMessage) (*PolicyManifest, error) {
 		return nil, fmt.Errorf("%w: %w: manifest exceeds %d bytes", ErrPolicyInvalid, ErrPolicyManifestOversized, MaxPolicyManifestBytes)
 	}
 	var head struct {
-		Version int `json:"version"`
+		Version *uint `json:"version"`
 	}
-	if json.Unmarshal(raw, &head) == nil && head.Version != PolicyManifestVersion {
-		return nil, fmt.Errorf("%w: %w: unsupported version %d", ErrPolicyInvalid, ErrPolicyManifestVersion, head.Version)
+	if jsonv2.Unmarshal(raw, &head) == nil && head.Version != nil && *head.Version != PolicyManifestVersion {
+		return nil, fmt.Errorf("%w: %w: unsupported version %d", ErrPolicyInvalid, ErrPolicyManifestVersion, *head.Version)
 	}
 	var manifest PolicyManifest
 	if err := decodeClosed(raw, MaxPolicyManifestBytes, "policyManifest", &manifest); err != nil {
