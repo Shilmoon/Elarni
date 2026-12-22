@@ -2387,8 +2387,6 @@ final class DesktopCatalog {
       return {
         'policyVersion': routingPolicyVersion,
         'revision': revision,
-        'outcomes': const <Object?>[],
-        'cacheInvalidated': false,
         'pendingIdentityChanges': 0,
       };
     }

@@ -2298,7 +2298,6 @@ mod policy_references_tests {
             profiles,
             policy_groups,
             bindings,
-            restore_remaps: vec![],
             confirmations: vec![],
             edit: None,
         }
@@ -2794,12 +2793,8 @@ mod policy_references_tests {
         .unwrap();
 
         assert_eq!(
-            (
-                reply.policy_version,
-                reply.cache_invalidated,
-                reply.pending_identity_changes
-            ),
-            (1, true, 0)
+            (reply.policy_version, reply.pending_identity_changes),
+            (1, 0)
         );
         let rules = &reply.profiles[0].policy.rules;
         assert_eq!(rules[3].target(), Some(&srv_t("s1", "n1")));
@@ -2812,21 +2807,12 @@ mod policy_references_tests {
             })
         );
 
-        let out = |loc: BindingLocator| reply.outcomes.iter().find(|o| o.locator == loc).unwrap();
-        let o_ren = out(cust_loc("p1", "r-ren"));
         assert_eq!(
-            (o_ren.action, o_ren.label_updated, o_ren.cache_invalidated),
-            (ReconcileAction::Preserved, true, false)
-        );
-        let o_reb = out(cust_loc("p1", "r-reb"));
-        assert_eq!(
-            (o_reb.action, o_reb.cache_invalidated),
-            (ReconcileAction::ReboundExact, false)
-        );
-        let o_rot = out(mng_loc("p1", "m-rot"));
-        assert_eq!(
-            (o_rot.action, o_rot.cache_invalidated),
-            (ReconcileAction::PreservedStableRotation, true)
+            find_b(&reply, &cust_loc("p1", "r-ren"))
+                .evidence
+                .label
+                .as_deref(),
+            Some("New Label")
         );
         assert_eq!(
             find_b(&reply, &mng_loc("p1", "m-rot"))
@@ -3261,10 +3247,7 @@ mod policy_references_tests {
             ],
         )
         .unwrap();
-        assert_eq!(
-            (ok.pending_identity_changes, ok.cache_invalidated),
-            (0, true)
-        );
+        assert_eq!(ok.pending_identity_changes, 0);
         assert_eq!(
             ok.profiles[0].policy.rules[3].target(),
             Some(&srv_t("s1", "n1"))
@@ -3537,79 +3520,43 @@ mod policy_references_tests {
 
     #[test]
     fn reconcile_restore_with_new_ids_never_matches_by_name() {
-        let (c1, c_local) = (
-            vless("r1.example", "u-r1", "aa", "r1.example"),
-            vless("local.example", "u-loc", "bb", "local.example"),
-        );
-        let mut req = rec_req(
+        let c_local = vless("local.example", "u-loc", "bb", "local.example");
+        let req = rec_req(
             1,
-            vec![
-                node(
-                    "new-s",
-                    "new-n1",
-                    &c1,
-                    Some("Office"),
-                    false,
-                    NodeEligibility::Eligible,
-                    None,
-                ),
-                node(
-                    "new-s",
-                    "new-n2",
-                    &c_local,
-                    Some("LostServer"),
-                    false,
-                    NodeEligibility::Eligible,
-                    None,
-                ),
-            ],
+            vec![node(
+                "new-s",
+                "new-n2",
+                &c_local,
+                Some("LostServer"),
+                false,
+                NodeEligibility::Eligible,
+                None,
+            )],
             vec![ReconcileProfileEntry {
                 id: "p1".into(),
-                policy: policy_with([
-                    custom(
-                        "r-map",
-                        &["domain:a.example"],
-                        &[],
-                        srv_t("old-s", "old-n1"),
-                    ),
-                    custom(
-                        "r-lost",
-                        &["domain:b.example"],
-                        &[],
-                        srv_t("old-s", "old-n2"),
-                    ),
-                ]),
+                policy: policy_with([custom(
+                    "r-lost",
+                    &["domain:b.example"],
+                    &[],
+                    srv_t("old-s", "old-n2"),
+                )]),
             }],
             vec![sel_grp(
                 "g1",
                 "Restored",
-                vec![mem("m1", "old-s", "old-n1"), mem("m2", "old-s", "old-n2")],
+                vec![mem("m2", "old-s", "old-n2")],
                 "m2",
             )],
             vec![],
         );
-        req.restore_remaps = vec![ServerIdRemap {
-            from: srv("old-s", "old-n1"),
-            to: srv("new-s", "new-n1"),
-        }];
         let rep = reconcile_routing_policy(&req).unwrap();
         assert_eq!(
             rep.profiles[0].policy.rules[3].target(),
-            Some(&srv_t("new-s", "new-n1"))
-        );
-        assert_eq!(
-            rep.profiles[0].policy.rules[4].target(),
             Some(&PolicyTarget::Unavailable {
                 reason: UnavailableReason::Missing
             })
         );
-        assert_eq!(
-            (
-                rep.policy_groups[0].members.len(),
-                &rep.policy_groups[0].members[0].server
-            ),
-            (1, &srv("new-s", "new-n1"))
-        );
+        assert!(rep.policy_groups[0].members.is_empty());
         assert_eq!(
             (
                 rep.policy_groups[0].selected_member_id.as_deref(),
@@ -4785,7 +4732,7 @@ mod policy_references_tests {
     }
 
     #[test]
-    fn pending_candidate_stays_source_scoped_after_restore_and_rejects_missing_remap_accept() {
+    fn pending_candidate_stays_source_scoped_and_is_replaceable_while_missing() {
         let orig_a = vless(
             "orig-a.example.invalid",
             "u-orig-a",
@@ -4814,36 +4761,27 @@ mod policy_references_tests {
         let loc = cust_loc("p1", "r1");
         let profiles = vec![ReconcileProfileEntry {
             id: "p1".into(),
-            policy: policy_with([custom("r1", &["domain:o.example"], &[], srv_t("s1", "a"))]),
+            policy: policy_with([custom(
+                "r1",
+                &["domain:o.example"],
+                &[],
+                PolicyTarget::Unavailable {
+                    reason: UnavailableReason::IdentityChanged,
+                },
+            )]),
         }];
-        let init_bindings = vec![r_bind(loc.clone(), "s1", "a", &orig_a, Some("Orig A"))];
 
-        // 1. Restore remaps s1/a -> s2/b with changed identity -> pending candidate is in s2.
-        let mut r1_req = rec_req(
-            1,
-            vec![node(
-                "s2",
-                "b",
-                &cand_b,
-                Some("Cand B"),
-                false,
-                NodeEligibility::Eligible,
-                None,
-            )],
-            profiles,
-            vec![],
-            init_bindings,
-        );
-        r1_req.restore_remaps = vec![ServerIdRemap {
-            from: srv("s1", "a"),
-            to: srv("s2", "b"),
-        }];
-        let r1 = reconcile_routing_policy(&r1_req).unwrap();
-        assert_eq!(r1.pending_identity_changes, 1);
-        assert_eq!(
-            find_b(&r1, &loc).pending.as_ref().unwrap().candidate_server,
-            srv("s2", "b")
-        );
+        // 1. A binding of s1/a waits for the user to accept a candidate of another subscription.
+        let candidate = ev("s2", "b", &cand_b, Some("Cand B"));
+        let mut binding = r_bind(loc.clone(), "s1", "a", &orig_a, Some("Orig A"));
+        binding.pending = Some(PendingIdentityChange {
+            candidate_server: candidate.server,
+            candidate_identity_digest: candidate.identity_digest,
+            candidate_stable_identity_digest: candidate.stable_identity_digest,
+            reason: IdentityChangeReason::IdentityMismatch,
+            detected_revision: 1,
+            candidate_label: candidate.label,
+        });
 
         // 2. Next refresh has s2/c carrying s2/b's exact identity PLUS an unrelated node reusing
         // s1/a -> MUST stay in s2 on s2/c and NEVER cross back to s1/a.
@@ -4869,9 +4807,9 @@ mod policy_references_tests {
                     None,
                 ),
             ],
-            r1.profiles.clone(),
+            profiles,
             vec![],
-            r1.bindings.clone(),
+            vec![binding],
         ))
         .unwrap();
         let b2 = find_b(&r2, &loc);
@@ -4881,7 +4819,7 @@ mod policy_references_tests {
         assert_eq!(p2.candidate_identity_digest, node_identity_digest(&cand_b));
 
         // 3. Even if s2/c disappears while s1/a reappears with the original identity, pending MUST
-        // stay in s2 (MarkedMissing) and NEVER cross back into s1.
+        // stay in s2 (Missing) and NEVER cross back into s1.
         let r3 = reconcile_routing_policy(&rec_req(
             3,
             vec![node(
@@ -4915,86 +4853,14 @@ mod policy_references_tests {
             )
         );
 
-        // 4a. Explicit restoreRemap maps pending candidate s2/c -> missing s3/missing while old
-        // pre-remap s2/c still sits in catalogNodes -> AcceptCandidate MUST fail closed with
-        // policy_reference_missing instead of binding pre-remap s2/c.
-        let mut r4a_req = rec_req(
-            4,
-            vec![
-                node(
-                    "s2",
-                    "c",
-                    &cand_b,
-                    Some("Stale Pre-Remap C"),
-                    false,
-                    NodeEligibility::Eligible,
-                    None,
-                ),
-                node(
-                    "s3",
-                    "other",
-                    &replacement_c,
-                    Some("Replacement"),
-                    false,
-                    NodeEligibility::Eligible,
-                    None,
-                ),
-            ],
-            r2.profiles.clone(),
-            vec![],
-            r2.bindings.clone(),
-        );
-        r4a_req.restore_remaps = vec![ServerIdRemap {
-            from: srv("s2", "c"),
-            to: srv("s3", "missing"),
-        }];
-        r4a_req.confirmations = vec![confirm(
-            loc.clone(),
-            4,
-            srv("s2", "c"),
-            &cand_b,
-            ConfirmationDecision::AcceptCandidate,
-        )];
-        let err4a = reconcile_routing_policy(&r4a_req).unwrap_err();
-        assert_eq!(err4a.code(), PolicyErrorCode::PolicyReferenceMissing);
-
-        // 4b. Subscription-scoped remap (s2/other -> s3/other, omitting s2/c) while pre-remap s2/c
-        // is still in catalogNodes -> AcceptCandidate MUST also fail with policy_reference_missing.
-        let mut r4b_req = r4a_req.clone();
-        r4b_req.restore_remaps = vec![ServerIdRemap {
-            from: srv("s2", "other"),
-            to: srv("s3", "other"),
-        }];
-        let err4b = reconcile_routing_policy(&r4b_req).unwrap_err();
-        assert_eq!(err4b.code(), PolicyErrorCode::PolicyReferenceMissing);
-
-        // 4c. ReplaceWith an eligible replacement server still succeeds when candidate remap is missing.
-        let mut r4c_req = r4a_req;
-        r4c_req.confirmations = vec![confirm(
-            loc.clone(),
-            4,
-            srv("s2", "c"),
-            &cand_b,
-            ConfirmationDecision::ReplaceWith {
-                server: srv("s3", "other"),
-            },
-        )];
-        let r4c = reconcile_routing_policy(&r4c_req).unwrap();
-        assert_eq!(r4c.pending_identity_changes, 0);
-        assert_eq!(
-            r4c.profiles[0].policy.rules[3],
-            custom("r1", &["domain:o.example"], &[], srv_t("s3", "other"))
-        );
-
-        // 4d. Same-subscription restore remap s2/c -> s2/d where s2/d exists -> AcceptCandidate on
-        // s2/d succeeds cleanly.
-        let mut r4d_req = rec_req(
+        // 4. A candidate that is missing cannot be accepted, but an eligible server can replace it.
+        let mut r4_req = rec_req(
             4,
             vec![node(
-                "s2",
-                "d",
-                &cand_b,
-                Some("Remapped D"),
+                "s3",
+                "other",
+                &replacement_c,
+                Some("Replacement"),
                 false,
                 NodeEligibility::Eligible,
                 None,
@@ -5003,22 +4869,31 @@ mod policy_references_tests {
             vec![],
             r2.bindings,
         );
-        r4d_req.restore_remaps = vec![ServerIdRemap {
-            from: srv("s2", "c"),
-            to: srv("s2", "d"),
-        }];
-        r4d_req.confirmations = vec![confirm(
+        r4_req.confirmations = vec![confirm(
             loc.clone(),
             4,
-            srv("s2", "d"),
+            srv("s2", "c"),
             &cand_b,
             ConfirmationDecision::AcceptCandidate,
         )];
-        let r4d = reconcile_routing_policy(&r4d_req).unwrap();
-        assert_eq!(r4d.pending_identity_changes, 0);
         assert_eq!(
-            r4d.profiles[0].policy.rules[3],
-            custom("r1", &["domain:o.example"], &[], srv_t("s2", "d"))
+            reconcile_routing_policy(&r4_req).unwrap_err().code(),
+            PolicyErrorCode::PolicyReferenceMissing
+        );
+        r4_req.confirmations = vec![confirm(
+            loc.clone(),
+            4,
+            srv("s2", "c"),
+            &cand_b,
+            ConfirmationDecision::ReplaceWith {
+                server: srv("s3", "other"),
+            },
+        )];
+        let r4 = reconcile_routing_policy(&r4_req).unwrap();
+        assert_eq!(r4.pending_identity_changes, 0);
+        assert_eq!(
+            r4.profiles[0].policy.rules[3],
+            custom("r1", &["domain:o.example"], &[], srv_t("s3", "other"))
         );
     }
 

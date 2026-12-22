@@ -135,7 +135,13 @@ pub struct ExportProfileInput {
     pub(crate) stripped_unknown_fields: usize,
 }
 
-redacted_debug!(ExportProfileInput, "ExportProfileInput([REDACTED])");
+redacted_debug!(
+    ExportProfileInput,
+    ExportRoutingRequest,
+    ExportedProfilePayload,
+    ExportRoutingResponse,
+    PortableHappProfile,
+);
 
 impl From<HappRoutingProfile> for ExportProfileInput {
     fn from(profile: HappRoutingProfile) -> Self {
@@ -285,19 +291,6 @@ closed_struct! {
         pub restricted_urls: Vec<String>,
     }
 }
-redacted_debug!(
-    ExportRoutingRequest,
-    "ExportRoutingRequest(v{}, mode={:?}, format={:?}, has_policy={}, managed_lists={}, accept_loss={}, allow_snapshot={}, hide_url={}, restricted_urls={})",
-    |s| s.policy_version,
-    s.mode,
-    s.format,
-    s.policy.is_some(),
-    s.managed_lists.len(),
-    s.accept_loss,
-    s.allow_managed_snapshot,
-    s.hide_url,
-    s.restricted_urls.len()
-);
 
 closed_struct! {
     /// Secret-free summary of projected losses and required consent gates.
@@ -326,12 +319,6 @@ closed_struct! {
         pub byte_len: usize,
     }
 }
-redacted_debug!(
-    ExportedProfilePayload,
-    "ExportedProfilePayload(format={:?}, bytes={})",
-    |s| s.format,
-    s.byte_len
-);
 
 /// Response payload for `exportRoutingProfile`.
 #[derive(Clone, Eq, PartialEq, Serialize)]
@@ -351,18 +338,6 @@ pub struct ExportRoutingResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exported: Option<ExportedProfilePayload>,
 }
-
-redacted_debug!(
-    ExportRoutingResponse,
-    "ExportRoutingResponse(v{}, mode={:?}, status={:?}, representable={}, order={:?}, refusal={:?}, exported={})",
-    |s| s.policy_version,
-    s.mode,
-    s.status,
-    s.representable,
-    s.projected_route_order,
-    s.refusal_reason,
-    s.exported.is_some()
-);
 
 /// Strict allowlisted Happ profile serialized for portable export.
 #[derive(Clone, Eq, PartialEq, Serialize)]
@@ -416,13 +391,6 @@ pub struct PortableHappProfile {
     #[serde(rename = "ManagedSources", skip_serializing_if = "Vec::is_empty")]
     pub managed_sources: Vec<ManagedSource>,
 }
-redacted_debug!(
-    PortableHappProfile,
-    "PortableHappProfile(order={:?}, global_proxy={}, managed_sources={})",
-    |s| s.route_order,
-    s.global_proxy,
-    s.managed_sources.len()
-);
 
 /// Error returned by [`export_routing_profile`].
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]

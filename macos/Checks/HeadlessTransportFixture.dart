@@ -208,7 +208,7 @@ Future<void> main(List<String> args) async {
         revision++;
         diverged = false;
         pendingRepairs = 0;
-        return {'revision': revision, 'pendingIdentityChanges': 0, 'outcomes': [{'status': 'confirmed'}]};
+        return {'revision': revision, 'pendingIdentityChanges': 0};
       case 'exportRoutingProfile':
         if (callArgs['acceptLoss'] == true) {
           return {
