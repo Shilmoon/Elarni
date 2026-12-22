@@ -422,7 +422,7 @@ extension TunnelMethodChannel {
         runtime["failoverCandidates"] = policy.backups.map(\.candidate)
         payload["runtime"] = runtime
       }
-      if !policyRepairStatus.runningSnapshotDiverged { payload["liveState"] = policy.liveState(lastLivePolicySnapshot) }
+      if !policyRepairStatus.runningSnapshotDiverged { payload["liveState"] = policy.liveState(livePolicy.snapshot) }
     }
     payload["files"] = store.routing.geoFiles(subscriptionID: subscription)
     return payload

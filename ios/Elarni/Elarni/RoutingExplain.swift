@@ -1052,7 +1052,7 @@ struct PolicyDnsOverview: Decodable, Equatable, Sendable {
 }
 
 struct PolicyRuntimeOverviewMeta: Decodable, Equatable, Sendable {
-  let revision: UInt64?; let policySequence: UInt64?; let routeGeneration: UInt64?; let usingPreviousConfig: Bool
+  let revision: UInt64?; let policySequence: UInt64?; let usingPreviousConfig: Bool
 }
 
 struct PolicyOverviewData: Decodable, Equatable, Sendable {

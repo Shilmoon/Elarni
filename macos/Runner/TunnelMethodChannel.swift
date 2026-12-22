@@ -36,12 +36,9 @@ final class TunnelMethodChannel {
   var directSourcesDomain: ([String: Any]) async -> [String: Any]? = {
     try? await RoutingDomainDecoder.explain("directSources", payload: $0)
   }
-  /// Session-scoped bounded logical-input replay cache for live `selectPolicyMember`.
-  var policyReplay = PolicySelectionReplayCache()
   /// Bounded immutable revision history for dispatch-time `readConnections` slot label resolution.
   var policyRevisionHistory = PolicyRevisionHistory()
-  /// Most recent strictly validated live policy snapshot from the running provider.
-  var lastLivePolicySnapshot: PolicyLiveSnapshot?
+  var livePolicy = LivePolicyState()
   /// Protected repair publication state when a connected update keeps the previous live tunnel config.
   var policyRepairStatus = PolicyRepairStatus()
   /// Serialized v2 plan currently active on the provider (used for topology matching across live `selectPolicyMember`).
@@ -1518,23 +1515,16 @@ final class TunnelMethodChannel {
 
   // The running extension's recent connections; none without a tunnel.
   func readConnections(epoch: Int64, after: Int64) async throws -> [String: Any] {
-    guard let selected = try? await loadManager(), let session = selected.connection as? NETunnelProviderSession,
-          [.connected, .reasserting].contains(selected.connection.status) else {
-      return ["epoch": 0, "seq": 0, "connections": [Any]()]
-    }
-    let request = try JSONSerialization.data(withJSONObject: ["operation": "connections", "epoch": epoch, "after": max(after, 0)])
-    guard let response = try await sendProviderMessage(request, session: session),
-          let object = try JSONSerialization.jsonObject(with: response) as? [String: Any] else {
-      throw RunnerTunnelError.invalidState
-    }
-    return policyRevisionHistory.enrichConnections(object)
+    _ = try? await loadManager()
+    guard tunnelConnected else { return ["epoch": 0, "seq": 0, "connections": [Any]()] }
+    return policyRevisionHistory.enrichConnections(
+      try await sendToTunnel(["operation": "connections", "epoch": epoch, "after": max(after, 0)], timeout: 15))
   }
 
   @MainActor
   func clearLivePolicySessionState() {
     invalidateNegotiatedExtensionCapabilities()
-    policyReplay.clear()
-    lastLivePolicySnapshot = nil
+    livePolicy.clear()
     runningPolicyPlanData = nil
     policyRepairStatus.usingPreviousConfig = false
     policyRepairStatus.runningSnapshotDiverged = false
@@ -1548,13 +1538,13 @@ final class TunnelMethodChannel {
     if reportedDigest == Self.planDigest(plan) { return true }
     if let running = runningPolicyPlanData,
        reportedDigest == Self.planDigest(running),
-       PolicyPlanTopology.sameTopologyForLiveSelect(running, plan) {
+       TunnelPlan.sameTopologyForLiveSelect(running, plan) {
       return true
     }
     if let saved = (manager?.protocolConfiguration as? NETunnelProviderProtocol)?
       .providerConfiguration?["planPayload"] as? Data,
        reportedDigest == Self.planDigest(saved),
-       PolicyPlanTopology.sameTopologyForLiveSelect(saved, plan) {
+       TunnelPlan.sameTopologyForLiveSelect(saved, plan) {
       return true
     }
     return false
@@ -1568,20 +1558,16 @@ final class TunnelMethodChannel {
     let groupsEnabled = store?.trustedPolicyGroupsEnabled ?? ApplePolicyCapabilities.releasePolicyGroupsEnabled
     let capEpoch = negotiatedExtensionCapabilityEpoch
     var extCaps: [String: Any]?
-    var extConnected = false
-    if let selected = try? await loadManager(),
-       [.connected, .reasserting].contains(selected.connection.status),
-       let session = selected.connection as? NETunnelProviderSession {
-      extConnected = true
-      let request = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "operation": "policyCapabilities"])
-      if let data = try? await sendProviderMessage(request, session: session, timeout: 5),
-         let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+    _ = try? await loadManager()
+    let extConnected = tunnelConnected
+    if extConnected {
+      if let object = try? await sendToTunnel(["schemaVersion": 1, "operation": "policyCapabilities"], timeout: 5),
          object["code"] as? String == "ok",
          let caps = object["capabilities"] as? [String: Any] {
         extCaps = caps
       }
     }
-    let stillConnected = manager.map { [.connected, .reasserting].contains($0.connection.status) } ?? false
+    let stillConnected = tunnelConnected
     let extClashCap: Int
     if extConnected, stillConnected, capEpoch == negotiatedExtensionCapabilityEpoch,
        let extCaps, (extCaps["manifest"] as? Int) == 1 {
@@ -1636,91 +1622,23 @@ final class TunnelMethodChannel {
   }
 
   @MainActor
-  private func queryLivePolicySnapshot(session: NETunnelProviderSession) async throws -> PolicyLiveSnapshotDecodeResult {
-    let request = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "operation": "readPolicyGroups"])
-    guard let responseData = try await sendProviderMessage(request, session: session, timeout: 5),
-          let object = try? JSONSerialization.jsonObject(with: responseData) as? [String: Any] else {
-      return .unknown(errorCode: "policy_invalid")
-    }
-    return PolicyLiveSnapshot.decodeEnvelope(object)
-  }
-
-  @MainActor
   func readPolicyGroupsStatus() async throws -> [String: Any] {
-    let catalogRev = subscriptions?.coordinatedRevision
-    let selected: NETunnelProviderManager
-    do { selected = try await loadManager() }
-    catch RunnerTunnelError.notPrepared {
-      var inactive: [String: Any] = [
-        "active": false, "unknown": false, "stale": false,
-        "usingPreviousConfig": false, "runningSnapshotDiverged": false,
-        "groups": [Any](),
-      ]
-      if let catalogRev { inactive["catalogRevision"] = catalogRev }
-      return inactive
-    }
-    guard [.connected, .reasserting].contains(selected.connection.status),
-          let session = selected.connection as? NETunnelProviderSession else {
-      var inactive: [String: Any] = [
-        "active": false, "unknown": false, "stale": false,
-        "usingPreviousConfig": false, "runningSnapshotDiverged": false,
-        "groups": [Any](),
-      ]
-      if let catalogRev { inactive["catalogRevision"] = catalogRev }
-      return inactive
-    }
-    let decoded: PolicyLiveSnapshotDecodeResult
-    do {
-      decoded = try await queryLivePolicySnapshot(session: session)
-    } catch {
-      lastLivePolicySnapshot = nil
-      return [
-        "active": true, "unknown": true, "stale": false,
-        "usingPreviousConfig": policyRepairStatus.usingPreviousConfig,
-        "runningSnapshotDiverged": policyRepairStatus.runningSnapshotDiverged,
-        "error": "policy_session_changed", "groups": [Any](),
-      ]
-    }
-    switch decoded {
-    case .valid(let snapshot):
-      policyReplay.syncSession(snapshot.session)
-      lastLivePolicySnapshot = snapshot
-      policyRepairStatus.installedPolicyRevision = snapshot.revision
-      let mapping = policyRevisionHistory.mapping(for: snapshot.revision)
-      return enrichLivePolicyStatusMap(snapshot.translatedMap(using: mapping), catalogRevision: catalogRev)
-    case .unknown(let errorCode):
-      lastLivePolicySnapshot = nil
-      return [
-        "active": true, "unknown": true, "stale": false,
-        "usingPreviousConfig": policyRepairStatus.usingPreviousConfig,
-        "runningSnapshotDiverged": policyRepairStatus.runningSnapshotDiverged,
-        "error": errorCode, "groups": [Any](),
-      ]
-    }
+    do { _ = try await loadManager() } catch RunnerTunnelError.notPrepared {}
+    if tunnelConnected { await readLivePolicy() }
+    return livePolicyStatus()
   }
 
   @MainActor
-  private func enrichLivePolicyStatusMap(_ raw: [String: Any], catalogRevision: UInt64?) -> [String: Any] {
-    var out = raw
-    if let groups = out["groups"] as? [[String: Any]] {
-      out["groups"] = groups.map { row -> [String: Any] in
-        var g = row
-        if g["id"] == nil, let gid = g["groupId"] { g["id"] = gid }
-        if let members = g["members"] as? [[String: Any]] {
-          g["members"] = members.map { mRow -> [String: Any] in
-            var m = mRow
-            if m["id"] == nil, let mid = m["memberId"] { m["id"] = mid }
-            return m
-          }
-        }
-        return g
-      }
-    }
-    out["stale"] = policyRepairStatus.runningSnapshotDiverged
-    out["usingPreviousConfig"] = policyRepairStatus.usingPreviousConfig
-    out["runningSnapshotDiverged"] = policyRepairStatus.runningSnapshotDiverged
-    if let catalogRevision { out["catalogRevision"] = catalogRevision }
-    return out
+  private func livePolicyStatus() -> [String: Any] {
+    var status = livePolicyMap ?? ["groups": [Any]()]
+    status["active"] = tunnelConnected
+    status["unknown"] = tunnelConnected && livePolicy.snapshot == nil
+    if tunnelConnected && livePolicy.snapshot == nil { status["error"] = livePolicy.error ?? "policy_session_changed" }
+    status["stale"] = policyRepairStatus.runningSnapshotDiverged
+    status["usingPreviousConfig"] = policyRepairStatus.usingPreviousConfig
+    status["runningSnapshotDiverged"] = policyRepairStatus.runningSnapshotDiverged
+    if let subscriptions { status["catalogRevision"] = subscriptions.coordinatedRevision }
+    return status
   }
 
   @MainActor
@@ -1730,10 +1648,7 @@ final class TunnelMethodChannel {
       throw PolicyLiveControlError.code("policy_runtime_unsupported")
     }
     let selected = try? await loadManager()
-    let connectedSession = (selected.map { [.connected, .reasserting].contains($0.connection.status) } == true)
-      ? (selected?.connection as? NETunnelProviderSession)
-      : nil
-    let activePolicyPlan = connectedSession != nil && (savedPlanPolicyRevision(from: selected) != nil || lastLivePolicySnapshot != nil)
+    let activePolicyPlan = tunnelConnected && (savedPlanPolicyRevision(from: selected) != nil || livePolicy.snapshot != nil)
     var normalizedArgs = arguments
     let isHeadlessSelect = normalizedArgs.removeValue(forKey: "headless") as? Bool == true
     if isHeadlessSelect {
@@ -1762,7 +1677,7 @@ final class TunnelMethodChannel {
       (normalizedArgs["expectedGroupGeneration"] != nil && !(normalizedArgs["expectedGroupGeneration"] is NSNull)) ||
       (normalizedArgs["requestId"] != nil && !(normalizedArgs["requestId"] is NSNull))
     let targetGroupID = (normalizedArgs["id"] as? String) ?? (normalizedArgs["groupId"] as? String)
-    let installedMapping = (lastLivePolicySnapshot?.revision ?? savedPlanPolicyRevision(from: selected))
+    let installedMapping = (livePolicy.snapshot?.revision ?? savedPlanPolicyRevision(from: selected))
       .flatMap { policyRevisionHistory.mapping(for: $0) }
     let groupInstalledLive = activePolicyPlan && (
       hasLiveGuardsInArgs ||
@@ -1771,264 +1686,40 @@ final class TunnelMethodChannel {
     )
     let parsed = try LivePolicyGuardValidator.parseSelect(normalizedArgs, liveSessionActive: groupInstalledLive)
 
-    if !groupInstalledLive {
-      let updated = try store.selectPolicyMember(
-        groupID: parsed.groupID,
-        memberID: parsed.memberID,
-        expectedRevision: separateCatalogRevision ?? parsed.expectedRevision
-      )
-      let encodedGroup = try RoutingDomainDecoder.encodeJSONObject(updated.group)
-      let encodedGroups = try RoutingDomainDecoder.encodeJSONArray(updated.groups)
-      return [
-        "revision": updated.revision,
-        "group": encodedGroup,
-        "groups": encodedGroups,
-        "policyGroups": encodedGroups,
-        "replayed": false,
-      ]
+    func save(_ expectedRevision: UInt64?) throws -> (revision: UInt64, group: PolicyGroup, groups: [PolicyGroup]) {
+      try store.selectPolicyMember(groupID: parsed.groupID, memberID: parsed.memberID, expectedRevision: expectedRevision)
     }
-    if let separateCatalogRevision, separateCatalogRevision != store.coordinatedRevision {
-      throw PolicyLiveControlError.code("policy_revision_conflict")
-    }
-
-    guard let providerSession = connectedSession,
-          let policySession = parsed.session,
-          let expectedRevision = parsed.expectedRevision,
-          let expectedGroupGeneration = parsed.expectedGroupGeneration,
-          let requestID = parsed.requestID else {
-      throw PolicyLiveControlError.code("policy_session_changed")
-    }
-
-    // 1. Bounded logical-input replay lookup BEFORE slot resolution.
-    let logicalKey = PolicySelectionReplayCache.LogicalKey(
-      session: policySession,
-      expectedRevision: expectedRevision,
-      expectedGroupGeneration: expectedGroupGeneration,
-      groupID: parsed.groupID,
-      memberID: parsed.memberID
-    )
-    switch policyReplay.lookup(requestID: requestID, key: logicalKey) {
-    case .conflict:
-      throw PolicyLiveControlError.code("policy_invalid")
-    case .compensated:
-      throw PolicyLiveControlError.code("policy_revision_conflict")
-    case .hit(let cachedJSON):
-      guard var cached = try? JSONSerialization.jsonObject(with: cachedJSON) as? [String: Any] else {
-        throw PolicyLiveControlError.code("policy_invalid")
-      }
-      cached["replayed"] = true
-      return cached
-    case .miss:
-      break
-    }
-
-    // 2. Resolve numeric slots strictly against the exact installed policy revision mapping.
-    guard let mapping = policyRevisionHistory.mapping(for: expectedRevision) else {
-      throw PolicyLiveControlError.code("policy_revision_conflict")
-    }
-    guard let groupSlot = mapping.groupSlot(for: parsed.groupID),
-          let groupMeta = mapping.groupsBySlot[groupSlot] else {
-      throw PolicyLiveControlError.code("policy_invalid")
-    }
-    guard groupMeta.strategy == "select" else {
-      throw PolicyLiveControlError.code("policy_strategy_unsupported")
-    }
-    guard let memberSlot = mapping.memberSlot(groupSlot: groupSlot, memberID: parsed.memberID) else {
-      throw PolicyLiveControlError.code("policy_member_unavailable")
-    }
-
-    let previousSelectedID = store.routing.policyGroupsSnapshot()
-      .first(where: { $0.id == parsed.groupID })?.selectedMemberId
-
-    // 3. Dispatch live balancer selection directly to the running provider (zero restart / bridge / settings).
-    let providerRequest = try JSONSerialization.data(withJSONObject: [
-      "schemaVersion": 1,
-      "operation": "selectPolicyMember",
-      "session": policySession,
-      "revision": expectedRevision,
-      "expectedGroupGeneration": expectedGroupGeneration,
-      "requestId": requestID,
-      "group": groupSlot,
-      "member": memberSlot,
-    ])
-    let committedSnapshot: PolicyLiveSnapshot
-    do {
-      guard let replyData = try await sendProviderMessage(providerRequest, session: providerSession, timeout: 10),
-            let replyObj = try? JSONSerialization.jsonObject(with: replyData) as? [String: Any] else {
-        throw PolicyLiveControlError.code("policy_lost_reply")
-      }
-      switch PolicyLiveSnapshot.decodeEnvelope(replyObj) {
-      case .valid(let snap):
-        committedSnapshot = snap
-      case .unknown(let code):
-        throw PolicyLiveControlError.code(code)
-      }
-    } catch let error as PolicyLiveControlError where error.errorCode != "policy_lost_reply" {
-      throw error
-    } catch {
-      // Lost reply recovery: re-read fresh provider state to verify whether the switch actually landed.
-      guard case .valid(let fresh) = try await queryLivePolicySnapshot(session: providerSession),
-            fresh.session == policySession,
-            fresh.revision == expectedRevision,
-            let freshGroup = fresh.groups.first(where: { $0.slot == groupSlot }),
-            freshGroup.active == memberSlot,
-            (freshGroup.generation > expectedGroupGeneration
-              || (previousSelectedID == parsed.memberID && freshGroup.generation == expectedGroupGeneration)) else {
-        throw PolicyLiveControlError.code("policy_session_changed")
-      }
-      committedSnapshot = fresh
-    }
-
-    // Guard against stale replayed snapshots (for example from Go's native requestId cache after
-    // a prior compensation) BEFORE persisting the selection to the catalog.
-    let verifiedSnapshot: PolicyLiveSnapshot
-    switch PolicyLiveSnapshot.verifySelectResult(
-      committedSnapshot,
-      expectedSession: policySession,
-      expectedRevision: expectedRevision,
-      expectedGroupGeneration: expectedGroupGeneration,
-      groupSlot: groupSlot,
-      memberSlot: memberSlot,
-      previousSnapshot: lastLivePolicySnapshot
-    ) {
-    case .verified:
-      verifiedSnapshot = committedSnapshot
-    case .stale:
-      throw PolicyLiveControlError.code("policy_revision_conflict")
-    case .needsFreshRead:
-      guard case .valid(let fresh) = try await queryLivePolicySnapshot(session: providerSession) else {
+    let updated: (revision: UInt64, group: PolicyGroup, groups: [PolicyGroup])
+    if groupInstalledLive {
+      if let separateCatalogRevision, separateCatalogRevision != store.coordinatedRevision {
         throw PolicyLiveControlError.code("policy_revision_conflict")
       }
-      guard PolicyLiveSnapshot.confirmFreshSelect(
-        fresh: fresh,
-        committed: committedSnapshot,
-        groupSlot: groupSlot,
-        memberSlot: memberSlot
-      ) else {
-        lastLivePolicySnapshot = fresh
-        throw PolicyLiveControlError.code("policy_revision_conflict")
+      let previous = store.routing.policyGroupsSnapshot().first { $0.id == parsed.groupID }?.selectedMemberId
+      updated = try await selectLivePolicyMember(parsed, previous: previous) {
+        try liveSelectPersistenceFailure?()
+        return try save(separateCatalogRevision)
       }
-      verifiedSnapshot = fresh
+    } else {
+      updated = try save(separateCatalogRevision ?? parsed.expectedRevision)
     }
-
-    // 4. Persist manual choice to catalog; on failure, record compensated tombstone and run generation-guarded compensation.
-    let updatedGroup: PolicyGroup
-    let updatedGroups: [PolicyGroup]
-    do {
-      if let injectFailure = liveSelectPersistenceFailure { try injectFailure() }
-      let persisted = try store.selectPolicyMember(
-        groupID: parsed.groupID,
-        memberID: parsed.memberID,
-        expectedRevision: nil
-      )
-      updatedGroup = persisted.group
-      updatedGroups = persisted.groups
-    } catch {
-      policyReplay.invalidate(requestID: requestID, key: logicalKey)
-      let prevSlot = previousSelectedID.flatMap { mapping.memberSlot(groupSlot: groupSlot, memberID: $0) }
-        ?? lastLivePolicySnapshot?.groups.first(where: { $0.slot == groupSlot })?.active
-      if let prevSlot, prevSlot != memberSlot,
-         let committedGroup = verifiedSnapshot.groups.first(where: { $0.slot == groupSlot }) {
-        let compensateReq = try? JSONSerialization.data(withJSONObject: [
-          "schemaVersion": 1,
-          "operation": "selectPolicyMember",
-          "session": verifiedSnapshot.session,
-          "revision": verifiedSnapshot.revision,
-          "expectedGroupGeneration": committedGroup.generation,
-          "requestId": "compensate-\(UUID().uuidString.lowercased())",
-          "group": groupSlot,
-          "member": prevSlot,
-        ])
-        if let compensateReq,
-           let compReply = try? await sendProviderMessage(compensateReq, session: providerSession, timeout: 5),
-           let compObj = try? JSONSerialization.jsonObject(with: compReply) as? [String: Any],
-           case .valid(let compSnap) = PolicyLiveSnapshot.decodeEnvelope(compObj) {
-          lastLivePolicySnapshot = compSnap
-        } else {
-          lastLivePolicySnapshot = nil
-        }
-      }
-      throw error
-    }
-
-    lastLivePolicySnapshot = verifiedSnapshot
-    policyRepairStatus.installedPolicyRevision = verifiedSnapshot.revision
-    let encodedGroup = try RoutingDomainDecoder.encodeJSONObject(updatedGroup)
-    let encodedGroups = try RoutingDomainDecoder.encodeJSONArray(updatedGroups)
-    let liveMap = enrichLivePolicyStatusMap(verifiedSnapshot.translatedMap(using: mapping), catalogRevision: store.coordinatedRevision)
-    let response: [String: Any] = [
-      "revision": store.coordinatedRevision,
-      "installedRevision": verifiedSnapshot.revision,
-      "session": verifiedSnapshot.session,
-      "policySequence": verifiedSnapshot.policySequence,
-      "group": encodedGroup,
+    let encodedGroups = try RoutingDomainDecoder.encodeJSONArray(updated.groups)
+    var reply: [String: Any] = [
+      "revision": updated.revision,
+      "group": try RoutingDomainDecoder.encodeJSONObject(updated.group),
       "groups": encodedGroups,
       "policyGroups": encodedGroups,
-      "live": liveMap,
-      "liveStatus": liveMap,
-      "replayed": false,
     ]
-    if let responseData = try? JSONSerialization.data(withJSONObject: response, options: [.sortedKeys]) {
-      policyReplay.record(requestID: requestID, key: logicalKey, responseJSON: responseData)
-    }
-    return response
+    if groupInstalledLive { reply["live"] = livePolicyStatus() }
+    return reply
   }
 
   @MainActor
   func checkPolicyGroup(_ arguments: [String: Any]) async throws -> [String: Any] {
     // Rejects caller-supplied `url`, `target`, or any extra keys strictly.
     let parsed = try LivePolicyGuardValidator.parseCheck(arguments)
-    let selected: NETunnelProviderManager
-    do { selected = try await loadManager() }
-    catch RunnerTunnelError.notPrepared { throw PolicyLiveControlError.code("policy_session_changed") }
-    guard [.connected, .reasserting].contains(selected.connection.status),
-          let providerSession = selected.connection as? NETunnelProviderSession else {
-      throw PolicyLiveControlError.code("policy_session_changed")
-    }
-    // Unconditionally verify guards against a fresh native `readPolicyGroups()` snapshot (never cached).
-    let freshResult = try await queryLivePolicySnapshot(session: providerSession)
-    guard case .valid(let fresh) = freshResult else {
-      if case .unknown(let code) = freshResult { throw PolicyLiveControlError.code(code) }
-      throw PolicyLiveControlError.code("policy_invalid")
-    }
-    guard fresh.session == parsed.session else {
-      throw PolicyLiveControlError.code("policy_session_changed")
-    }
-    guard fresh.revision == parsed.expectedRevision else {
-      throw PolicyLiveControlError.code("policy_revision_conflict")
-    }
-    guard let mapping = policyRevisionHistory.mapping(for: fresh.revision),
-          let groupSlot = mapping.groupSlot(for: parsed.groupID),
-          let freshGroup = fresh.groups.first(where: { $0.slot == groupSlot }) else {
-      throw PolicyLiveControlError.code("policy_invalid")
-    }
-    guard freshGroup.strategy == "fallback" || freshGroup.strategy == "url-test" else {
-      throw PolicyLiveControlError.code("policy_strategy_unsupported")
-    }
-    guard freshGroup.generation == parsed.expectedGroupGeneration else {
-      throw PolicyLiveControlError.code("policy_revision_conflict")
-    }
-
-    let request = try JSONSerialization.data(withJSONObject: [
-      "schemaVersion": 1,
-      "operation": "checkPolicyGroup",
-      "session": parsed.session,
-      "revision": parsed.expectedRevision,
-      "expectedGroupGeneration": parsed.expectedGroupGeneration,
-      "group": groupSlot,
-    ])
-    guard let replyData = try await sendProviderMessage(request, session: providerSession, timeout: 15),
-          let replyObj = try? JSONSerialization.jsonObject(with: replyData) as? [String: Any] else {
-      throw PolicyLiveControlError.code("policy_runtime_unsupported")
-    }
-    switch PolicyLiveSnapshot.decodeEnvelope(replyObj) {
-    case .valid(let updated):
-      lastLivePolicySnapshot = updated
-      policyRepairStatus.installedPolicyRevision = updated.revision
-      return enrichLivePolicyStatusMap(updated.translatedMap(using: mapping), catalogRevision: subscriptions?.coordinatedRevision)
-    case .unknown(let code):
-      throw PolicyLiveControlError.code(code)
-    }
+    _ = try? await loadManager()
+    try await checkLivePolicyGroup(parsed)
+    return livePolicyStatus()
   }
 
   @MainActor
@@ -2822,40 +2513,11 @@ final class TunnelMethodChannel {
       payload["policy"] = try RoutingDomainDecoder.encodeJSONObject(policy)
     }
     if !managed.isEmpty { payload["managedLists"] = managed }
-    if let snap = lastLivePolicySnapshot,
+    if let live = livePolicyMap,
        let selNode = store.selectedNodeID(),
        let selSub = try? store.subscriptionID(nodeID: selNode),
        (routingSnap["assignments"] as? [String: String])?[selSub] == profileID {
-      let mapping = policyRevisionHistory.mapping(for: snap.revision)
-      let groupSnapshots: [[String: Any]] = snap.groups.map { g in
-        let mapped = mapping?.groupsBySlot[g.slot]
-        let memberSnapshots: [[String: Any]] = g.members.map { m in
-          var row: [String: Any] = ["slot": m.slot, "state": m.state]
-          if let mid = mapped?.membersBySlot[m.slot]?.memberID { row["memberId"] = mid }
-          if let reason = m.reason { row["reason"] = reason }
-          if let lat = m.latencyMs { row["latencyMs"] = lat }
-          if let age = m.sampleAgeMs { row["sampleAgeMs"] = age }
-          return row
-        }
-        var row: [String: Any] = [
-          "slot": g.slot, "generation": g.generation,
-          "state": g.state, "members": memberSnapshots,
-        ]
-        if let gid = mapped?.groupID { row["groupId"] = gid }
-        if let active = g.active {
-          row["activeSlot"] = active
-          if let aid = mapped?.membersBySlot[active]?.memberID { row["activeMemberId"] = aid }
-        }
-        if let reason = g.reason { row["reason"] = reason }
-        return row
-      }
-      payload["runtimeSnapshot"] = [
-        "version": 1,
-        "revision": snap.revision,
-        "policySequence": snap.policySequence,
-        "usingPreviousConfig": policyRepairStatus.usingPreviousConfig,
-        "groups": groupSnapshots,
-      ]
+      payload["runtimeSnapshot"] = live
     }
     if operation == "routingCheck" {
       guard let target, !target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -3390,7 +3052,7 @@ final class TunnelMethodChannel {
           runningSnapshotDiverged: true,
           runningCatalogRevision: runningCatalogRevBefore,
           pendingCatalogRevision: store.coordinatedRevision,
-          installedPolicyRevision: lastLivePolicySnapshot?.revision ?? savedPlanPolicyRevision(from: selected),
+          installedPolicyRevision: livePolicy.snapshot?.revision ?? savedPlanPolicyRevision(from: selected),
           pendingIdentityChanges: repairsAfter.pendingIdentityChanges,
           unavailableRules: repairsAfter.unavailableRules,
           blockedGroups: repairsAfter.blockedGroups,
@@ -3403,7 +3065,7 @@ final class TunnelMethodChannel {
           runningSnapshotDiverged: false,
           runningCatalogRevision: store.coordinatedRevision,
           pendingCatalogRevision: store.coordinatedRevision,
-          installedPolicyRevision: lastLivePolicySnapshot?.revision ?? savedPlanPolicyRevision(from: selected)
+          installedPolicyRevision: livePolicy.snapshot?.revision ?? savedPlanPolicyRevision(from: selected)
         )
       } else {
         policyRepairStatus.pendingCatalogRevision = store.coordinatedRevision
@@ -3919,4 +3581,24 @@ enum RunnerTunnelError: Error {
   case disconnectToTest
   case icmpFailedRestored
   case icmpRestoreFailed
+}
+
+extension TunnelMethodChannel: LivePolicyHost {
+  var tunnelConnected: Bool {
+    manager.map { [.connected, .reasserting].contains($0.connection.status) } ?? false
+  }
+
+  func sendToTunnel(_ request: [String: Any], timeout: Double) async throws -> [String: Any] {
+    guard tunnelConnected, let session = manager?.connection as? NETunnelProviderSession,
+          let data = try await sendProviderMessage(
+            JSONSerialization.data(withJSONObject: request), session: session, timeout: timeout),
+          let reply = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      throw RunnerTunnelError.invalidState
+    }
+    return reply
+  }
+
+  func livePolicyAccepted() {
+    policyRepairStatus.installedPolicyRevision = livePolicy.snapshot?.revision
+  }
 }

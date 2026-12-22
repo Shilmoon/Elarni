@@ -1084,7 +1084,7 @@ struct CoreChecks {
     passed += 1
     try await checkIncrementalInputBudgetLoading()
     passed += 1
-    try await checkLivePolicyControlAndStrictDecode()
+    try await checkLivePolicyControl()
     passed += 1
     try await checkV2AdoptionAndPathRetryFencing()
     passed += 1
@@ -3386,77 +3386,14 @@ struct CoreChecks {
     print("PASS incremental combined input loader enforces 768 KiB cap before reading remaining secrets")
   }
 
-  static func checkLivePolicyControlAndStrictDecode() async throws {
-    // 1. Strict snapshot decode: valid ready/degraded/blocked + unknown version + malformed rejection.
-    let validObj: [String: Any] = [
-      "session": "sess-1",
-      "revision": 42,
-      "policySequence": 7,
-      "groups": [
-        [
-          "slot": 0, "generation": 3, "strategy": "select", "state": "ready", "active": 1,
-          "members": [
-            ["slot": 0, "state": "available", "latencyMs": 45, "sampleAgeMs": 1200],
-            ["slot": 1, "state": "active", "latencyMs": 18, "sampleAgeMs": 500],
-          ],
-        ],
-        [
-          "slot": 1, "generation": 1, "strategy": "fallback", "state": "blocked", "reason": "no_available_member",
-          "members": [["slot": 0, "state": "unavailable", "reason": "unresolved"]],
-        ],
-      ],
-    ]
-    let parsedProvider = try ProviderPolicySnapshot.parseStrict(validObj)
-    try expect(parsedProvider.session == "sess-1" && parsedProvider.revision == 42 && parsedProvider.groups.count == 2
-               && parsedProvider.groups[0].active == 1 && parsedProvider.groups[1].active == nil,
-               "valid strict policy snapshot failed to parse")
-    guard case .valid(let parsedHost) = PolicyLiveSnapshot.decode(validObj),
-          parsedHost.session == "sess-1", parsedHost.groups[0].active == 1 else {
-      throw Failure(message: "host strict decoder rejected valid live policy snapshot")
-    }
-    var unknownVersion = validObj; unknownVersion["version"] = 2
-    do {
-      _ = try ProviderPolicySnapshot.parseStrict(unknownVersion)
-      throw Failure(message: "unknown snapshot version was accepted")
-    } catch ProviderPolicyError.code("policy_runtime_unsupported") {}
-    if case .unknown(let code) = PolicyLiveSnapshot.decodeEnvelope(["schemaVersion": 2, "code": "ok", "snapshot": validObj]) {
-      try expect(code == "policy_runtime_unsupported", "unexpected unknown-version code: \(code)")
-    } else {
-      throw Failure(message: "host envelope decoder accepted schemaVersion 2")
-    }
-    let badSnapshots: [[String: Any]] = [
-      // Ready group whose chosen member is not "active"
-      ["session": "s", "revision": 1, "policySequence": 1, "groups": [
-        ["slot": 0, "generation": 1, "strategy": "select", "state": "ready", "active": 0,
-         "members": [["slot": 0, "state": "available"]]],
-      ]],
-      // Blocked group with an active member
-      ["session": "s", "revision": 1, "policySequence": 1, "groups": [
-        ["slot": 0, "generation": 1, "strategy": "select", "state": "blocked", "active": 0,
-         "members": [["slot": 0, "state": "active"]]],
-      ]],
-      // Out-of-bounds active member slot
-      ["session": "s", "revision": 1, "policySequence": 1, "groups": [
-        ["slot": 0, "generation": 1, "strategy": "select", "state": "ready", "active": 2,
-         "members": [["slot": 0, "state": "active"]]],
-      ]],
-      // Unknown extra key
-      ["session": "s", "revision": 1, "policySequence": 1, "groups": [], "extra": true],
-    ]
-    for bad in badSnapshots {
-      try rejects { _ = try ProviderPolicySnapshot.parseStrict(bad) }
-      guard case .unknown = PolicyLiveSnapshot.decode(bad) else {
-        throw Failure(message: "host decoder accepted malformed snapshot: \(bad)")
-      }
-    }
-
-    // 2. ProviderLivePolicyController: zero restart/bridge/settings, rejects url/target on checkPolicyGroup,
-    //    and rejects stale Go requestId replays after compensation before mutating the provider's running plan.
+  /// The extension's side of the live policy commands: it hands them to the core whole, follows a confirmed choice in
+  /// its running plan, and neither restarts the core nor remembers anything itself.
+  static func checkLivePolicyControl() async throws {
     final class MockPolicyCore: XrayCore, @unchecked Sendable {
-      let state: Locked<(starts: Int, stops: Int, checks: Int, selects: Int, snap: ProviderPolicySnapshot, replayCache: [String: ProviderPolicySnapshot])>
-      init(initial: ProviderPolicySnapshot) {
-        self.state = Locked((0, 0, 0, 0, initial, [:]))
-      }
+      let state = Locked((starts: 0, stops: 0))
+      let groups = RunningGroupsFake(session: "sess-1", revision: 42, groups: [
+        .init(active: 1, generation: 3), .init(strategy: "fallback", members: 1, active: nil),
+      ])
       func prepare(plan: TunnelPlan, endpoint: inout SecretValue, servers: [String: SecretValue],
                    inboundCredentials: InboundCredentials?, attempt: ProviderBoundaryAttempt) async throws -> PreparedXray {
         PreparedXray(config: "", addresses: [], memoryLimitBytes: 0)
@@ -3476,228 +3413,85 @@ struct CoreChecks {
       func policyCapabilities() async throws -> ProviderPolicyCapabilities {
         ProviderPolicyCapabilities(manifest: 1, selection: 1, reload: 1, dns: 1, clashGroupImport: 0)
       }
-      func readPolicyGroups() async throws -> ProviderPolicySnapshot { state.snapshot.snap }
-      func selectPolicyMember(session: String, revision: UInt64, expectedGroupGeneration: UInt64,
-                              requestID: String, groupSlot: Int, memberSlot: Int) async throws -> ProviderPolicySnapshot {
-        state.withValue { s in
-          // Mirror Go policy.go:1845: return cached replay BEFORE checking expectedGroupGeneration.
-          if let cached = s.replayCache[requestID] {
-            return cached
-          }
-          s.selects += 1
-          let updatedGroup = ProviderPolicyGroupSnapshot(
-            slot: 0, generation: expectedGroupGeneration + 1, strategy: "select", state: "ready",
-            active: memberSlot, reason: nil,
-            members: [
-              ProviderPolicyMemberSnapshot(slot: 0, state: memberSlot == 0 ? "active" : "available", reason: nil, latencyMs: 12, sampleAgeMs: 100),
-              ProviderPolicyMemberSnapshot(slot: 1, state: memberSlot == 1 ? "active" : "available", reason: nil, latencyMs: 18, sampleAgeMs: 100),
-            ]
-          )
-          s.snap = ProviderPolicySnapshot(session: session, revision: revision, policySequence: s.snap.policySequence + 1,
-                                          groups: [updatedGroup, s.snap.groups[1]])
-          s.replayCache[requestID] = s.snap
-          return s.snap
-        }
-      }
-      func checkPolicyGroup(session: String, revision: UInt64, expectedGroupGeneration: UInt64, groupSlot: Int) async throws -> ProviderPolicySnapshot {
-        state.withValue { $0.checks += 1; return $0.snap }
-      }
-      func readConnections(epoch: Int64, after: UInt64) async throws -> Data {
-        try JSONSerialization.data(withJSONObject: ["epoch": 1, "seq": 1, "connections": [["seq": 1, "policyRevision": 42, "policyGroupSlot": 0, "policyMemberSlot": 1, "policyRuleSlot": 0]]])
+      func runPolicyCommand(_ method: String, payload: Data) async throws -> ProviderPolicySnapshot {
+        var request = try JSONSerialization.jsonObject(with: payload) as? [String: Any] ?? [:]
+        request["operation"] = method
+        let reply = groups.reply(request) ?? [:]
+        if let refusal = reply["error"] as? String { throw ProviderPolicyError.code(refusal) }
+        return try JSONDecoder().decode(ProviderPolicySnapshot.self, from: JSONSerialization.data(withJSONObject: reply["snapshot"] ?? [:]))
       }
     }
-    let mockCore = MockPolicyCore(initial: parsedProvider)
-    let selectedCallback = Locked<(group: Int, member: Int, calls: Int)>((-1, -1, 0))
-    let runningFlag = Locked(true)
+    let core = MockPolicyCore()
+    let selected = Locked<(group: Int, member: Int, calls: Int)>((-1, -1, 0))
+    let running = Locked(true)
     let controller = ProviderLivePolicyController(
-      xray: mockCore,
-      isRunning: { runningFlag.snapshot },
-      onSelected: { g, m, _ in selectedCallback.withValue { $0 = (g, m, $0.calls + 1) } }
+      xray: core,
+      isRunning: { running.snapshot },
+      onSelected: { group, member in selected.withValue { $0 = (group, member, $0.calls + 1) } }
     )
-    func call(_ payload: [String: Any]) async throws -> [String: Any] {
-      let data = try JSONSerialization.data(withJSONObject: payload)
-      guard let reply = await controller.tryHandle(data),
-            let obj = try JSONSerialization.jsonObject(with: reply) as? [String: Any] else {
-        throw Failure(message: "controller did not handle \(payload)")
+    func call(_ operation: String, _ fields: [String: Any] = [:]) async throws -> [String: Any] {
+      let request = ["schemaVersion": 1, "operation": operation].merging(fields) { $1 }
+      guard let reply = await controller.reply(to: try JSONSerialization.data(withJSONObject: request)),
+            let object = try JSONSerialization.jsonObject(with: reply) as? [String: Any] else {
+        throw Failure(message: "controller did not handle \(request)")
       }
-      return obj
+      return object
     }
-    let capsReply = try await call(["schemaVersion": 1, "operation": "policyCapabilities"])
-    try expect(capsReply["code"] as? String == "ok" && (capsReply["capabilities"] as? [String: Any])?["clashGroupImport"] as? Int == 0,
-               "unexpected policyCapabilities reply: \(capsReply)")
-    let selectReply = try await call([
-      "schemaVersion": 1, "operation": "selectPolicyMember", "session": "sess-1", "revision": 42,
-      "expectedGroupGeneration": 3, "requestId": "req-1", "group": 0, "member": 0,
-    ])
-    try expect(selectReply["code"] as? String == "ok" && selectedCallback.snapshot.group == 0 && selectedCallback.snapshot.member == 0 && selectedCallback.snapshot.calls == 1,
-               "live select failed")
-    try expect(mockCore.state.snapshot.starts == 0 && mockCore.state.snapshot.stops == 0 && mockCore.state.snapshot.selects == 1,
-               "live select restarted core")
-    // R2 Finding 2: A -> B ("req-comp", gen 4 -> 5), then compensation B -> A ("req-undo", gen 5 -> 6),
-    // then replaying "req-comp" (simulating host replay-cache clearing) hits Go's stale cached B snapshot.
-    // ProviderLivePolicyController MUST verify fresh native state, reject with policy_revision_conflict,
-    // and NEVER invoke onSelected to overwrite the running plan with B.
-    let compApply = try await call([
-      "schemaVersion": 1, "operation": "selectPolicyMember", "session": "sess-1", "revision": 42,
-      "expectedGroupGeneration": 4, "requestId": "req-comp", "group": 0, "member": 1,
-    ])
-    try expect(compApply["code"] as? String == "ok" && selectedCallback.snapshot.member == 1 && selectedCallback.snapshot.calls == 2,
-               "A -> B before compensation failed")
-    let compUndo = try await call([
-      "schemaVersion": 1, "operation": "selectPolicyMember", "session": "sess-1", "revision": 42,
-      "expectedGroupGeneration": 5, "requestId": "req-undo", "group": 0, "member": 0,
-    ])
-    try expect(compUndo["code"] as? String == "ok" && selectedCallback.snapshot.member == 0 && selectedCallback.snapshot.calls == 3,
-               "compensation B -> A failed")
-    let staleReplay = try await call([
-      "schemaVersion": 1, "operation": "selectPolicyMember", "session": "sess-1", "revision": 42,
-      "expectedGroupGeneration": 4, "requestId": "req-comp", "group": 0, "member": 1,
-    ])
-    try expect(staleReplay["code"] as? String == "error" && staleReplay["error"] as? String == "policy_revision_conflict",
-               "stale compensated Go replay was not rejected by ProviderLivePolicyController: \(staleReplay)")
-    try expect(selectedCallback.snapshot.member == 0 && selectedCallback.snapshot.calls == 3,
-               "stale compensated Go replay mutated provider running plan via onSelected")
-    // Current idempotent replay ("req-undo" still matching live A at gen 6) continues to succeed.
-    let validReplay = try await call([
-      "schemaVersion": 1, "operation": "selectPolicyMember", "session": "sess-1", "revision": 42,
-      "expectedGroupGeneration": 5, "requestId": "req-undo", "group": 0, "member": 0,
-    ])
-    try expect(validReplay["code"] as? String == "ok" && selectedCallback.snapshot.member == 0,
-               "valid current idempotent replay failed: \(validReplay)")
-    for forbidden in ["url", "target"] {
-      let badCheck = try await call([
-        "schemaVersion": 1, "operation": "checkPolicyGroup", "session": "sess-1", "revision": 42,
-        "expectedGroupGeneration": 1, "group": 1, forbidden: "https://evil.invalid/",
+    func select(_ member: Int, generation: Int, request: String) async throws -> [String: Any] {
+      try await call("selectPolicyMember", [
+        "session": "sess-1", "revision": 42, "expectedGroupGeneration": generation, "requestId": request,
+        "group": 0, "member": member,
       ])
-      try expect(badCheck["code"] as? String == "error" && badCheck["error"] as? String == "policy_invalid",
-                 "checkPolicyGroup accepted caller-supplied \(forbidden): \(badCheck)")
     }
-    try expect(mockCore.state.snapshot.checks == 0, "rejected checkPolicyGroup reached core")
-    let okCheck = try await call([
-      "schemaVersion": 1, "operation": "checkPolicyGroup", "session": "sess-1", "revision": 42,
-      "expectedGroupGeneration": 1, "group": 1,
-    ])
-    try expect(okCheck["code"] as? String == "ok" && mockCore.state.snapshot.checks == 1, "valid checkPolicyGroup failed")
-    runningFlag.withValue { $0 = false }
-    let stoppedRead = try await call(["schemaVersion": 1, "operation": "readPolicyGroups"])
-    try expect(stoppedRead["error"] as? String == "policy_session_changed", "stopped read did not report policy_session_changed")
 
-    // 3. PolicySelectionReplayCache: logical-input keying, conflict, session isolation, compensated tombstones, 256 FIFO bound.
-    var replay = PolicySelectionReplayCache()
-    let k1 = PolicySelectionReplayCache.LogicalKey(session: "s1", expectedRevision: 10, expectedGroupGeneration: 1, groupID: "g1", memberID: "m1")
-    let k2 = PolicySelectionReplayCache.LogicalKey(session: "s1", expectedRevision: 10, expectedGroupGeneration: 1, groupID: "g1", memberID: "m2")
-    let kOtherSession = PolicySelectionReplayCache.LogicalKey(session: "s2", expectedRevision: 10, expectedGroupGeneration: 1, groupID: "g1", memberID: "m2")
-    replay.record(requestID: "req-a", key: k1, responseJSON: Data("{\"ok\":1}".utf8))
-    try expect(replay.lookup(requestID: "req-a", key: k1) == .hit(Data("{\"ok\":1}".utf8)), "replay hit failed")
-    try expect(replay.lookup(requestID: "req-a", key: k2) == .conflict, "replay conflict failed")
-    try expect(replay.lookup(requestID: "req-a", key: kOtherSession) == .miss, "different session falsely conflicted with old session")
-    replay.invalidate(requestID: "req-a", key: k1)
-    try expect(replay.lookup(requestID: "req-a", key: k1) == .compensated, "compensated tombstone did not fail closed")
-    try expect(replay.lookup(requestID: "req-a", key: k2) == .conflict, "compensated tombstone did not detect key mismatch")
-    try expect(replay.lookup(requestID: "req-a", key: kOtherSession) == .miss, "compensated tombstone leaked across sessions")
-    // Recording over a compensated tombstone in the same session must not revive it.
-    replay.record(requestID: "req-a", key: k1, responseJSON: Data("{\"ok\":2}".utf8))
-    try expect(replay.lookup(requestID: "req-a", key: k1) == .compensated, "record overwrote compensated tombstone")
-    for idx in 0..<260 {
-      let key = PolicySelectionReplayCache.LogicalKey(session: "s1", expectedRevision: 10, expectedGroupGeneration: UInt64(idx), groupID: "g1", memberID: "m1")
-      replay.record(requestID: "r-\(idx)", key: key, responseJSON: Data("\(idx)".utf8))
+    let capabilities = try await call("policyCapabilities")
+    try expect(capabilities["code"] as? String == "ok"
+               && (capabilities["capabilities"] as? [String: Any])?["clashGroupImport"] as? Int == 0,
+               "unexpected policyCapabilities reply: \(capabilities)")
+    let read = try await call("readPolicyGroups")
+    let snapshot = read["snapshot"] as? [String: Any]
+    let groups = snapshot?["groups"] as? [[String: Any]] ?? []
+    let members = groups.first?["members"] as? [[String: Any]] ?? []
+    let blocked = (groups.last?["members"] as? [[String: Any]])?.first ?? [:]
+    try expect(snapshot?["session"] as? String == "sess-1" && snapshot?["revision"] as? Int == 42
+               && snapshot?["policySequence"] as? Int == 1 && groups.count == 2 && members.count == 2
+               && groups[0]["active"] as? Int == 1 && members[0]["latencyMs"] as? Int == 12
+               && members[0]["sampleAgeMs"] as? Int == 1200 && blocked["latencyMs"] == nil && blocked["reason"] as? String == "unprepared"
+               && groups[1]["active"] == nil && groups[1]["reason"] as? String == "no_available_member",
+               "a live status did not reach the app whole: \(read)")
+    let newer = try await call("readPolicyGroups", ["schemaVersion": 2])
+    try expect(newer["error"] as? String == "policy_runtime_unsupported", "schemaVersion 2 was accepted: \(newer)")
+
+    // A choice, its compensation, and the first request again: the core refuses the last, and the plan keeps the server.
+    let first = try await select(0, generation: 3, request: "req-1")
+    try expect(first["code"] as? String == "ok" && selected.snapshot == (0, 0, 1), "live select failed: \(first)")
+    try expect(core.state.snapshot == (0, 0) && core.groups.count["select"] == 1,
+               "live select restarted core")
+    let applied = try await select(1, generation: 4, request: "req-comp")
+    try expect(applied["code"] as? String == "ok" && selected.snapshot == (0, 1, 2), "A -> B before compensation failed")
+    let undone = try await select(0, generation: 5, request: "req-undo")
+    try expect(undone["code"] as? String == "ok" && selected.snapshot == (0, 0, 3), "compensation B -> A failed")
+    let stale = try await select(1, generation: 4, request: "req-comp")
+    try expect(stale["code"] as? String == "error" && stale["error"] as? String == "policy_revision_conflict",
+               "a compensated request was confirmed: \(stale)")
+    try expect(selected.snapshot == (0, 0, 3), "a refused request changed the running plan")
+    let repeated = try await select(0, generation: 5, request: "req-undo")
+    try expect(repeated["code"] as? String == "ok" && selected.snapshot.member == 0 && core.groups.count["select"] == 3,
+               "a repeated request that still holds failed: \(repeated)")
+
+    let check: [String: Any] = ["session": "sess-1", "revision": 42, "expectedGroupGeneration": 1, "group": 1]
+    for forbidden in ["url", "target"] {
+      let refused = try await call("checkPolicyGroup", check.merging([forbidden: "https://evil.invalid/"]) { $1 })
+      try expect(refused["code"] as? String == "error" && refused["error"] as? String == "policy_invalid",
+                 "checkPolicyGroup accepted caller-supplied \(forbidden): \(refused)")
     }
-    let firstKey = PolicySelectionReplayCache.LogicalKey(session: "s1", expectedRevision: 10, expectedGroupGeneration: 0, groupID: "g1", memberID: "m1")
-    let lastKey = PolicySelectionReplayCache.LogicalKey(session: "s1", expectedRevision: 10, expectedGroupGeneration: 259, groupID: "g1", memberID: "m1")
-    try expect(replay.lookup(requestID: "r-0", key: firstKey) == .miss && replay.lookup(requestID: "r-259", key: lastKey) == .hit(Data("259".utf8)),
-               "replay cache did not enforce 256 FIFO bound")
-    // Normal replay entries must not evict compensated tombstones.
-    try expect(replay.lookup(requestID: "req-a", key: k1) == .compensated, "normal replay traffic evicted compensated tombstone")
-    replay.syncSession("s2")
-    try expect(replay.lookup(requestID: "req-a", key: kOtherSession) == .miss, "session change did not reset tombstones")
-
-    // 3b. Stale replay snapshot guard: detects sequence/generation regression and requires fresh read without baseline.
-    let snapSeq11Gen2 = PolicyLiveSnapshot(
-      session: "s1", revision: 10, policySequence: 11,
-      groups: [PolicyLiveGroupStatus(slot: 0, generation: 2, strategy: "select", state: "ready", active: 1, reason: nil, members: [])]
-    )
-    let snapSeq12Gen3 = PolicyLiveSnapshot(
-      session: "s1", revision: 10, policySequence: 12,
-      groups: [PolicyLiveGroupStatus(slot: 0, generation: 3, strategy: "select", state: "ready", active: 0, reason: nil, members: [])]
-    )
-    let snapSeq10Gen1 = PolicyLiveSnapshot(
-      session: "s1", revision: 10, policySequence: 10,
-      groups: [PolicyLiveGroupStatus(slot: 0, generation: 1, strategy: "select", state: "ready", active: 0, reason: nil, members: [])]
-    )
-    try expect(PolicyLiveSnapshot.verifySelectResult(
-      snapSeq11Gen2, expectedSession: "s1", expectedRevision: 10, expectedGroupGeneration: 1,
-      groupSlot: 0, memberSlot: 1, previousSnapshot: snapSeq10Gen1
-    ) == .verified, "normal advancing select did not verify")
-    try expect(PolicyLiveSnapshot.verifySelectResult(
-      snapSeq11Gen2, expectedSession: "s1", expectedRevision: 10, expectedGroupGeneration: 1,
-      groupSlot: 0, memberSlot: 1, previousSnapshot: snapSeq12Gen3
-    ) == .stale, "regressed policySequence replay was not rejected as stale")
-    try expect(PolicyLiveSnapshot.verifySelectResult(
-      snapSeq11Gen2, expectedSession: "s1", expectedRevision: 10, expectedGroupGeneration: 1,
-      groupSlot: 0, memberSlot: 1, previousSnapshot: nil
-    ) == .needsFreshRead, "select without prior baseline did not demand fresh readPolicyGroups")
-    try expect(!PolicyLiveSnapshot.confirmFreshSelect(
-      fresh: snapSeq12Gen3, committed: snapSeq11Gen2, groupSlot: 0, memberSlot: 1
-    ), "fresh readPolicyGroups disagreement did not fail closed")
-    try expect(PolicyLiveSnapshot.confirmFreshSelect(
-      fresh: snapSeq11Gen2, committed: snapSeq11Gen2, groupSlot: 0, memberSlot: 1
-    ), "matching fresh readPolicyGroups did not confirm")
-
-    // 4. PolicyRevisionHistory: immutable dispatch-time labels, never falls back to newer revision, 64 FIFO eviction.
-    var history = PolicyRevisionHistory()
-    let rev1 = PolicyRevisionMapping(
-      policyRevision: 1,
-      groupsBySlot: [0: PolicyRevisionMapping.GroupMapping(
-        slot: 0, groupID: "g1", name: "Old Group", strategy: "select",
-        membersBySlot: [0: PolicyRevisionMapping.MemberMapping(slot: 0, memberID: "m1", subscriptionID: "s1", nodeID: "n1", serverLabel: "Old Exit")]
-      )],
-      serversBySlot: [:],
-      rulesBySlot: [0: PolicyRevisionMapping.RuleMapping(slot: 0, ruleID: "rule-old", label: "Old Rule")]
-    )
-    let rev1Overwrite = PolicyRevisionMapping(
-      policyRevision: 1,
-      groupsBySlot: [0: PolicyRevisionMapping.GroupMapping(
-        slot: 0, groupID: "g1", name: "Mutated Group", strategy: "select",
-        membersBySlot: [0: PolicyRevisionMapping.MemberMapping(slot: 0, memberID: "m1", subscriptionID: "s1", nodeID: "n1", serverLabel: "Mutated Exit")]
-      )],
-      serversBySlot: [:],
-      rulesBySlot: [0: PolicyRevisionMapping.RuleMapping(slot: 0, ruleID: "rule-mutated", label: "Mutated Rule")]
-    )
-    let rev2 = PolicyRevisionMapping(
-      policyRevision: 2,
-      groupsBySlot: [0: PolicyRevisionMapping.GroupMapping(
-        slot: 0, groupID: "g1", name: "New Group", strategy: "select",
-        membersBySlot: [0: PolicyRevisionMapping.MemberMapping(slot: 0, memberID: "m1", subscriptionID: "s1", nodeID: "n1", serverLabel: "New Exit")]
-      )],
-      serversBySlot: [:],
-      rulesBySlot: [0: PolicyRevisionMapping.RuleMapping(slot: 0, ruleID: "rule-new", label: "New Rule")]
-    )
-    history.record(rev1)
-    history.record(rev1Overwrite) // Must NOT overwrite immutable revision 1.
-    history.record(rev2)
-    let enriched = history.enrichConnections([
-      "epoch": 1, "seq": 2,
-      "connections": [
-        ["seq": 1, "policyRevision": 1, "policyGroupSlot": 0, "policyMemberSlot": 0, "policyRuleSlot": 0],
-        ["seq": 2, "policyRevision": 999, "policyGroupSlot": 0, "policyMemberSlot": 0, "policyRuleSlot": 0],
-      ],
-    ])
-    let entries = enriched["connections"] as? [[String: Any]] ?? []
-    try expect(entries.count == 2
-               && entries[0]["policyGroupName"] as? String == "Old Group"
-               && entries[0]["policyMemberLabel"] as? String == "Old Exit"
-               && entries[0]["policyRuleId"] as? String == "rule-old"
-               && entries[0]["policyLabelUnavailable"] == nil,
-               "historical revision 1 label was overwritten or lost: \(entries)")
-    try expect(entries[1]["policyLabelUnavailable"] as? Bool == true
-               && entries[1]["policyGroupName"] == nil,
-               "unknown revision fell back to newer catalog instead of marking unavailable: \(entries)")
-    for r in UInt64(3)...UInt64(70) {
-      history.record(PolicyRevisionMapping(policyRevision: r, groupsBySlot: [:], serversBySlot: [:], rulesBySlot: [:]))
-    }
-    try expect(history.mapping(for: 1) == nil && history.mapping(for: 70) != nil,
-               "revision history did not enforce 64 FIFO bound")
-    print("PASS live policy strict decode, provider control guards, replay cache, and immutable revision history")
+    try expect(core.groups.count["check"] == nil, "a refused checkPolicyGroup checked servers")
+    let checked = try await call("checkPolicyGroup", check)
+    try expect(checked["code"] as? String == "ok" && core.groups.count["check"] == 1, "valid checkPolicyGroup failed")
+    running.withValue { $0 = false }
+    let stopped = try await call("readPolicyGroups")
+    try expect(stopped["error"] as? String == "policy_session_changed", "stopped read did not report policy_session_changed")
+    print("PASS live policy commands reach the core whole and restart nothing")
   }
 
   static func checkV2AdoptionAndPathRetryFencing() async throws {
@@ -3912,7 +3706,7 @@ struct CoreChecks {
       func failover() async -> ProviderFailoverStatus? { nil }
       func socketPathChanged() async -> Bool { false }
       func moveOpenedConnections(shouldRun: @escaping @Sendable () -> Bool) async {}
-      func readPolicyGroups() async throws -> ProviderPolicySnapshot {
+      func runPolicyCommand(_ method: String, payload: Data) async throws -> ProviderPolicySnapshot {
         let rev = state.snapshot.revision
         return ProviderPolicySnapshot(session: "sess-atomic", revision: rev, policySequence: rev, groups: [])
       }

@@ -370,18 +370,20 @@ final class RoutingExplainTests: XCTestCase {
       "ml-missing": ["state": "missing"],
     ]
     let runtimeSnapshot: [String: Any] = [
-      "version": 1, "revision": 7, "policySequence": 3, "usingPreviousConfig": false,
+      "policyVersion": 1, "session": "s", "revision": 7, "policySequence": 3, "usingPreviousConfig": false,
       "groups": [
         [
           "groupId": "g-media", "generation": 2, "state": "ready", "activeMemberId": "m-b",
           "members": [
-            ["memberId": "m-a", "state": "available", "latencyMs": 95],
-            ["memberId": "m-b", "state": "active", "latencyMs": 21],
+            ["memberId": "m-a", "server": ["subscriptionId": "s1", "nodeId": "n-a"], "state": "available", "latencyMs": 95],
+            ["memberId": "m-b", "server": ["subscriptionId": "s1", "nodeId": "n-b"], "state": "active", "latencyMs": 21],
           ],
         ],
         [
           "groupId": "g-auto", "generation": 1, "state": "blocked",
-          "members": [["memberId": "f-1", "state": "unavailable", "reason": "timeout"]],
+          "members": [
+            ["memberId": "f-1", "server": ["subscriptionId": "s1", "nodeId": "n-a"], "state": "unavailable", "reason": "timeout"],
+          ],
         ],
       ],
     ]

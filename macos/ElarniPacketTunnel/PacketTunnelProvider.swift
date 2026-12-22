@@ -232,7 +232,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         if case .running = self.lifecycle.state { return true }
         return false
       },
-      onSelected: { [weak self] groupSlot, memberSlot, _ in
+      onSelected: { [weak self] groupSlot, memberSlot in
         guard let self else { return }
         self.backendLock.withLock {
           guard let (currentPlan, prepared) = self.activeConfiguration else { return }
@@ -406,15 +406,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         completionHandler?(try? JSONSerialization.data(withJSONObject: lines ?? [:]))
         return
       }
-      if messageData.count <= 16 * 1024,
-         let request = try? JSONSerialization.jsonObject(with: messageData) as? [String: Any],
-         let operation = request["operation"] as? String,
-         ["policyCapabilities", "readPolicyGroups", "policyGroups",
-          "selectPolicyMember", "checkPolicyGroup", "connections"].contains(operation) {
+      if ProviderLivePolicyController.request(messageData) != nil {
         let controller = self.livePolicy!
         Task {
-          let reply = await controller.tryHandle(messageData)
-          completionHandler?(reply ?? Data("{}".utf8))
+          completionHandler?(await controller.reply(to: messageData) ?? Data("{}".utf8))
         }
         return
       }

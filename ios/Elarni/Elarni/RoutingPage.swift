@@ -77,7 +77,7 @@ struct RoutingView: View {
     return cache.policyOverview(overviewKey) ?? .loading
   }
   private var rules: PolicyOverviewData? { overviewState?.data }
-  private var liveGroups: [IOSAppModel.LivePolicyGroupView] {
+  private var liveGroups: [PolicyLiveSnapshot.Group] {
     guard model.vpn.connected, !viewing else { return [] }
     return model.activeLivePolicyGroups(forProfileID: active?.id)
   }
@@ -549,7 +549,7 @@ struct RoutingView: View {
     VStack(alignment: .leading, spacing: 6) {
       Label(String(localized: "Live server group status unknown"), systemImage: "questionmark.circle.fill")
         .font(.subheadline.weight(.semibold))
-      Text(model.livePolicyError == "policy_runtime_unsupported"
+      Text(model.livePolicy.error == "policy_runtime_unsupported"
            ? String(localized: "The running tunnel returned an unsupported status version. Live group controls are disabled.")
            : String(localized: "Live server group status could not be verified. Live selection and check controls are disabled."))
         .font(.footnote).fixedSize(horizontal: false, vertical: true)
@@ -593,10 +593,10 @@ struct RoutingView: View {
           controlsEnabled: controlsEnabled,
           busy: model.busy,
           onSelectMember: { memberID in
-            model.launch { try await model.selectPolicyMemberFromUI(groupID: group.groupID, memberID: memberID) }
+            model.launch { try await model.selectPolicyMemberFromUI(groupID: group.groupId, memberID: memberID) }
           },
           onCheckNow: {
-            model.launch { try await model.checkPolicyGroupFromUI(groupID: group.groupID) }
+            model.launch { try await model.checkPolicyGroupFromUI(groupID: group.groupId) }
           }
         )
       }

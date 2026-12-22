@@ -377,7 +377,7 @@ struct PolicyRuleLane: View {
 
 /// Live runtime status & controls card for one active policy group on the Routing tab.
 struct LivePolicyGroupCard: View {
-  let group: IOSAppModel.LivePolicyGroupView
+  let group: PolicyLiveSnapshot.Group
   let controlsEnabled: Bool
   let busy: Bool
   let onSelectMember: (String) -> Void
@@ -411,12 +411,12 @@ struct LivePolicyGroupCard: View {
                                         groupName: group.name))
           .font(.caption).foregroundStyle(AppPalette.danger)
           .fixedSize(horizontal: false, vertical: true)
-          .accessibilityIdentifier("routing.liveGroup.\(group.groupID).blocked")
+          .accessibilityIdentifier("routing.liveGroup.\(group.groupId).blocked")
       } else if group.state == "degraded", let reason = group.reason {
         Text(RoutingWords.degradedReason(reason))
           .font(.caption).foregroundStyle(AppPalette.warning)
           .fixedSize(horizontal: false, vertical: true)
-          .accessibilityIdentifier("routing.liveGroup.\(group.groupID).degraded")
+          .accessibilityIdentifier("routing.liveGroup.\(group.groupId).degraded")
       }
       VStack(spacing: 6) {
         ForEach(group.members) { member in
@@ -428,7 +428,7 @@ struct LivePolicyGroupCard: View {
     .frame(maxWidth: .infinity, alignment: .leading)
     .background(AppPalette.surface, in: RoundedRectangle(cornerRadius: 12))
     .accessibilityElement(children: .contain)
-    .accessibilityIdentifier("routing.liveGroup.\(group.groupID)")
+    .accessibilityIdentifier("routing.liveGroup.\(group.groupId)")
   }
 
   private var titleBlock: some View {
@@ -441,20 +441,20 @@ struct LivePolicyGroupCard: View {
   private var stateAndCheck: some View {
     HStack(spacing: 8) {
       RoutingPill(text: RoutingWords.groupState(group.state), colors: stateColors)
-        .accessibilityIdentifier("routing.liveGroup.\(group.groupID).state")
+        .accessibilityIdentifier("routing.liveGroup.\(group.groupId).state")
       if group.strategy == "fallback" || group.strategy == "url-test" {
         Button("Check now", action: onCheckNow)
           .font(.caption.weight(.semibold))
           .buttonStyle(.bordered).controlSize(.small)
           .disabled(!controlsEnabled || busy)
           .accessibilityHint(String(localized: "Checks server availability for this group"))
-          .accessibilityIdentifier("routing.liveGroup.\(group.groupID).check")
+          .accessibilityIdentifier("routing.liveGroup.\(group.groupId).check")
       }
     }
   }
 
-  @ViewBuilder private func memberRow(_ member: IOSAppModel.LivePolicyMemberView) -> some View {
-    let isActive = member.state == "active" || member.slot == group.activeSlot
+  @ViewBuilder private func memberRow(_ member: PolicyLiveSnapshot.Member) -> some View {
+    let isActive = member.state == "active" || member.slot == group.active
     let isUnavailable = member.state == "unavailable"
     let selectable = group.strategy == "select" && controlsEnabled && !busy && !isUnavailable
     let rowContent = HStack(spacing: 8) {
@@ -489,7 +489,7 @@ struct LivePolicyGroupCard: View {
     .background(AppPalette.inset, in: RoundedRectangle(cornerRadius: 8))
 
     if group.strategy == "select" {
-      Button { onSelectMember(member.memberID) } label: { rowContent }
+      Button { onSelectMember(member.memberId) } label: { rowContent }
         .buttonStyle(.plain)
         .disabled(!selectable)
         .accessibilityElement(children: .ignore)
@@ -497,11 +497,11 @@ struct LivePolicyGroupCard: View {
         .accessibilityValue([RoutingWords.memberState(member.state), member.latencyMs.map { "\($0) ms" }].compactMap { $0 }.joined(separator: ", "))
         .accessibilityHint(selectable ? String(localized: "Switches active server for \(group.name)") : "")
         .accessibilityAddTraits(isActive ? .isSelected : [])
-        .accessibilityIdentifier("routing.liveGroup.\(group.groupID).member.\(member.memberID)")
+        .accessibilityIdentifier("routing.liveGroup.\(group.groupId).member.\(member.memberId)")
     } else {
       rowContent
         .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("routing.liveGroup.\(group.groupID).member.\(member.memberID)")
+        .accessibilityIdentifier("routing.liveGroup.\(group.groupId).member.\(member.memberId)")
     }
   }
 }

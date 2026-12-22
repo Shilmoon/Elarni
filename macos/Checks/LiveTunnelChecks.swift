@@ -1259,7 +1259,7 @@ struct LiveTunnelChecks {
       let controller = ProviderLivePolicyController(
         xray: core,
         isRunning: { true },
-        onSelected: { groupSlot, memberSlot, _ in
+        onSelected: { groupSlot, memberSlot in
           runningPlan.lock.lock()
           defer { runningPlan.lock.unlock() }
           _ = runningPlan.plan.applyLiveSelection(groupSlot: groupSlot, memberSlot: memberSlot)
@@ -1267,7 +1267,7 @@ struct LiveTunnelChecks {
       )
       func control(_ payload: [String: Any]) async throws -> [String: Any] {
         let data = try JSONSerialization.data(withJSONObject: payload)
-        guard let raw = await controller.tryHandle(data),
+        guard let raw = await controller.reply(to: data),
               let obj = try JSONSerialization.jsonObject(with: raw) as? [String: Any] else {
           throw Failure(message: "live policy controller returned nil for \(payload)")
         }
@@ -1289,7 +1289,8 @@ struct LiveTunnelChecks {
         "requestId": "live-g1-to-b", "group": 0, "member": 1,
       ])
       try require(switchReply["code"] as? String == "ok", "live selectPolicyMember failed: \(switchReply)")
-      let afterSnap = try ProviderPolicySnapshot.parseStrict(switchReply["snapshot"] as? [String: Any] ?? [:])
+      let afterSnap = try JSONDecoder().decode(
+        ProviderPolicySnapshot.self, from: JSONSerialization.data(withJSONObject: switchReply["snapshot"] ?? [:]))
       try require(afterSnap.session == initialSnap.session && afterSnap.groups[0].active == 1
                   && afterSnap.groups[0].generation > g1Gen,
                   "G1 live select did not advance cleanly: \(afterSnap)")
@@ -1346,7 +1347,7 @@ struct LiveTunnelChecks {
       try require(staleGenReply["error"] as? String == "policy_revision_conflict",
                   "stale expectedGroupGeneration was not rejected: \(staleGenReply)")
 
-      // 6. checkPolicyGroup rejects url/target, rejects select strategy, enforces fresh generation, fails closed when unsupported.
+      // 6. checkPolicyGroup rejects url/target, rejects select strategy, enforces fresh generation, runs for a fallback group.
       let g3Snap = try await core.readPolicyGroups()
       let g3Gen = g3Snap.groups[2].generation
       let urlCheck = try await control([
@@ -1369,13 +1370,14 @@ struct LiveTunnelChecks {
       ])
       try require(staleCheck["error"] as? String == "policy_revision_conflict",
                   "checkPolicyGroup with stale generation did not reject: \(staleCheck)")
-      let unsupportedCheck = try await control([
+      let groupCheck = try await control([
         "schemaVersion": 1, "operation": "checkPolicyGroup",
         "session": g3Snap.session, "revision": 42, "expectedGroupGeneration": g3Gen,
         "group": 2,
       ])
-      try require(unsupportedCheck["error"] as? String == "policy_runtime_unsupported",
-                  "checkPolicyGroup without Go handler did not fail closed with policy_runtime_unsupported: \(unsupportedCheck)")
+      try require(groupCheck["code"] as? String == "ok"
+                  && (groupCheck["snapshot"] as? [String: Any])?["session"] as? String == g3Snap.session,
+                  "checkPolicyGroup of a fallback group failed: \(groupCheck)")
 
       // 7. readConnections preserves dispatch-time policyRevision and group/member slots.
       let connRaw = try await core.readConnections(epoch: 0, after: 0)

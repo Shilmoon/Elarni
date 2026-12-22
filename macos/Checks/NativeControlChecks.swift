@@ -690,6 +690,7 @@ struct NativeControlChecks {
     await record("retiredSecretDeletionCheck") { try await retiredSecretDeletionCheck(defaults: defaults) }
     await record("failedDeletionCheck") { try await failedDeletionCheck(defaults: defaults) }
     await record("malformedDeleteRevisionCheck") { try await malformedDeleteRevisionCheck(defaults: defaults) }
+    await record("policyRevisionHistoryCheck") { try policyRevisionHistoryCheck() }
     await record("livePolicyControlAndConnectionsCheck") { try await livePolicyControlAndConnectionsCheck(defaults: defaults) }
     await record("livePolicyRecoveryAdoptionAndDirectSourcesCheck") { try await livePolicyRecoveryAdoptionAndDirectSourcesCheck(defaults: defaults) }
     await record("protectedPolicyRepairPublicationCheck") { try await protectedPolicyRepairPublicationCheck(defaults: defaults) }
@@ -8654,10 +8655,69 @@ struct NativeControlChecks {
     print("PASS deleteNode, deleteNodes, and deleteSubscription reject non-null malformed expectedRevision with policy_invalid")
   }
 
+  /// A connection keeps the names its revision had: a later revision neither renames it nor stands in for one that is gone.
+  static func policyRevisionHistoryCheck() throws {
+    func expect(_ holds: Bool, _ message: String) throws { if !holds { throw Failure(message: message) } }
+    var history = PolicyRevisionHistory()
+    let rev1 = PolicyRevisionMapping(
+      policyRevision: 1,
+      groupsBySlot: [0: PolicyRevisionMapping.GroupMapping(
+        slot: 0, groupID: "g1", name: "Old Group", strategy: "select",
+        membersBySlot: [0: PolicyRevisionMapping.MemberMapping(slot: 0, memberID: "m1", subscriptionID: "s1", nodeID: "n1", serverLabel: "Old Exit")]
+      )],
+      serversBySlot: [:],
+      rulesBySlot: [0: PolicyRevisionMapping.RuleMapping(slot: 0, ruleID: "rule-old", label: "Old Rule")]
+    )
+    let rev1Overwrite = PolicyRevisionMapping(
+      policyRevision: 1,
+      groupsBySlot: [0: PolicyRevisionMapping.GroupMapping(
+        slot: 0, groupID: "g1", name: "Mutated Group", strategy: "select",
+        membersBySlot: [0: PolicyRevisionMapping.MemberMapping(slot: 0, memberID: "m1", subscriptionID: "s1", nodeID: "n1", serverLabel: "Mutated Exit")]
+      )],
+      serversBySlot: [:],
+      rulesBySlot: [0: PolicyRevisionMapping.RuleMapping(slot: 0, ruleID: "rule-mutated", label: "Mutated Rule")]
+    )
+    let rev2 = PolicyRevisionMapping(
+      policyRevision: 2,
+      groupsBySlot: [0: PolicyRevisionMapping.GroupMapping(
+        slot: 0, groupID: "g1", name: "New Group", strategy: "select",
+        membersBySlot: [0: PolicyRevisionMapping.MemberMapping(slot: 0, memberID: "m1", subscriptionID: "s1", nodeID: "n1", serverLabel: "New Exit")]
+      )],
+      serversBySlot: [:],
+      rulesBySlot: [0: PolicyRevisionMapping.RuleMapping(slot: 0, ruleID: "rule-new", label: "New Rule")]
+    )
+    history.record(rev1)
+    history.record(rev1Overwrite) // Must NOT overwrite immutable revision 1.
+    history.record(rev2)
+    let enriched = history.enrichConnections([
+      "epoch": 1, "seq": 2,
+      "connections": [
+        ["seq": 1, "policyRevision": 1, "policyGroupSlot": 0, "policyMemberSlot": 0, "policyRuleSlot": 0],
+        ["seq": 2, "policyRevision": 999, "policyGroupSlot": 0, "policyMemberSlot": 0, "policyRuleSlot": 0],
+      ],
+    ])
+    let entries = enriched["connections"] as? [[String: Any]] ?? []
+    try expect(entries.count == 2
+               && entries[0]["policyGroupName"] as? String == "Old Group"
+               && entries[0]["policyMemberLabel"] as? String == "Old Exit"
+               && entries[0]["policyRuleId"] as? String == "rule-old"
+               && entries[0]["policyLabelUnavailable"] == nil,
+               "historical revision 1 label was overwritten or lost: \(entries)")
+    try expect(entries[1]["policyLabelUnavailable"] as? Bool == true
+               && entries[1]["policyGroupName"] == nil,
+               "unknown revision fell back to newer catalog instead of marking unavailable: \(entries)")
+    for r in UInt64(3)...UInt64(70) {
+      history.record(PolicyRevisionMapping(policyRevision: r, groupsBySlot: [:], serversBySlot: [:], rulesBySlot: [:]))
+    }
+    try expect(history.mapping(for: 1) == nil && history.mapping(for: 70) != nil,
+               "revision history did not enforce 64 FIFO bound")
+    print("PASS connections keep the names of the revision they were opened under")
+  }
+
   /// Live macOS host policy control over BOTH `nativeTun2Proxy` and `xrayTun`:
   /// `policyCapabilities`, `policyGroups`, `readPolicyGroups`/`policyGroupStatus` (strict + malformed/unknown-version),
-  /// `selectPolicyMember` (zero bridge/settings/provider replacement, replay, lost reply, persistence rollback compensation),
-  /// `checkPolicyGroup` (rejects url/target, unconditional fresh read), and `readConnections` immutable dispatch-time labels.
+  /// `selectPolicyMember` (zero bridge/settings/provider replacement, repeated request, lost reply, persistence rollback),
+  /// `checkPolicyGroup` (rejects url/target and a changed group), and `readConnections` immutable dispatch-time labels.
   static func livePolicyControlAndConnectionsCheck(defaults: UserDefaults) async throws {
     guard ApplePolicyCapabilities.releasePolicyGroupImportVersion == 0,
           ApplePolicyCapabilities.releasePolicyGroupsEnabled == false else {
@@ -8734,113 +8794,33 @@ struct NativeControlChecks {
       controller.runningPolicyPlanData = plan
       session.runningPlan = plan
 
-      var g1Active = 0
-      var g1Gen: UInt64 = 1
-      var g2Gen: UInt64 = 1
-      var policySeq: UInt64 = 1
-      var providerSelectCalls = 0
-      var providerReadCalls = 0
-      var providerCheckCalls = 0
-      var dropNextSelectReply = false
-      var forceMalformedRead = false
-      var forceUnknownVersionRead = false
       let sessionToken = xrayTun ? "sess-xraytun" : "sess-packet"
-      // Faithfully model Go's native `corePolicy.replay` cache (`Vendor/libXray/xray/policy.go:1845`):
-      // checked BEFORE `expectedGroupGeneration` validation so a compensated requestId would replay
-      // its old cached `B` snapshot if the host did not guard against it!
-      struct GoReplayKey: Equatable {
-        let revision: UInt64
-        let expectedGen: UInt64
-        let group: Int
-        let member: Int
+      let core = RunningGroupsFake(session: sessionToken, revision: installedRev, groups: [
+        .init(), .init(strategy: "fallback", members: 1),
+      ])
+      core.connections = [
+        ["seq": 1, "policyRevision": installedRev, "policyGroupSlot": 0, "policyMemberSlot": 1, "policyRuleSlot": 0],
+        ["seq": 2, "policyRevision": installedRev, "policyGroupSlot": 1, "policyMemberSlot": 0, "policyRuleSlot": 1],
+        ["seq": 3, "policyRevision": 99999, "policyGroupSlot": 0, "policyMemberSlot": 0, "policyRuleSlot": 0],
+      ]
+      session.livePolicyHandler = { core.reply($0) }
+      func saved() -> String? {
+        store.routing.policyGroupsSnapshot().first(where: { $0.id == "grp-g1" })?.selectedMemberId
       }
-      var nativeReplayCache: [String: (key: GoReplayKey, snapshot: [String: Any])] = [:]
-
-      func makeSnapshot() -> [String: Any] {
-        [
-          "session": sessionToken,
-          "revision": installedRev,
-          "policySequence": policySeq,
-          "groups": [
-            [
-              "slot": 0, "generation": g1Gen, "strategy": "select", "state": "ready", "active": g1Active,
-              "members": [
-                ["slot": 0, "state": g1Active == 0 ? "active" : "available", "latencyMs": 12],
-                ["slot": 1, "state": g1Active == 1 ? "active" : "available", "latencyMs": 24],
-              ],
-            ],
-            [
-              "slot": 1, "generation": g2Gen, "strategy": "fallback", "state": "ready", "active": 0,
-              "members": [["slot": 0, "state": "active", "latencyMs": 33]],
-            ],
-          ],
-        ]
+      func select(_ member: String, generation: UInt64, request: String) async throws -> [String: Any] {
+        try await messenger.call("selectPolicyMember", arguments: [
+          "id": "grp-g1", "memberId": member, "session": sessionToken,
+          "expectedRevision": installedRev, "expectedGroupGeneration": generation, "requestId": request,
+        ])
       }
-
-      session.livePolicyHandler = { req in
-        switch req["operation"] as? String {
-        case "policyCapabilities":
-          return ["schemaVersion": 1, "code": "ok", "capabilities": [
-            "manifest": 1, "selection": 1, "reload": 1, "dns": 1, "clashGroupImport": 0,
-          ]]
-        case "readPolicyGroups", "policyGroups":
-          providerReadCalls += 1
-          if forceUnknownVersionRead {
-            return ["schemaVersion": 2, "code": "ok", "snapshot": makeSnapshot()]
+      func refused(_ code: String, _ what: String, _ call: () async throws -> [String: Any]) async throws {
+        do { _ = try await call() } catch {
+          guard messenger.lastError?.code == code else {
+            throw Failure(message: "\(what) gave \(messenger.lastError?.code ?? "nil"), not \(code)")
           }
-          if forceMalformedRead {
-            return ["schemaVersion": 1, "code": "ok", "snapshot": [
-              "session": sessionToken, "revision": installedRev, "policySequence": policySeq,
-              "groups": [["slot": 0, "generation": g1Gen, "strategy": "select", "state": "ready", "active": 0,
-                          "members": [["slot": 0, "state": "available"]]]],
-            ]]
-          }
-          return ["schemaVersion": 1, "code": "ok", "snapshot": makeSnapshot()]
-        case "selectPolicyMember":
-          providerSelectCalls += 1
-          let reqRev = (req["revision"] as? NSNumber)?.uint64Value ?? 0
-          let expected = (req["expectedGroupGeneration"] as? NSNumber)?.uint64Value ?? 0
-          let reqGroup = (req["group"] as? NSNumber)?.intValue ?? -1
-          let reqMember = (req["member"] as? NSNumber)?.intValue ?? 0
-          let reqID = req["requestId"] as? String ?? ""
-          let replayKey = GoReplayKey(revision: reqRev, expectedGen: expected, group: reqGroup, member: reqMember)
-          if let cached = nativeReplayCache[reqID] {
-            if cached.key != replayKey {
-              return ["schemaVersion": 1, "code": "error", "error": "policy_invalid"]
-            }
-            return ["schemaVersion": 1, "code": "ok", "snapshot": cached.snapshot]
-          }
-          guard expected == g1Gen else { return ["schemaVersion": 1, "code": "error", "error": "policy_revision_conflict"] }
-          g1Active = reqMember
-          g1Gen += 1
-          policySeq += 1
-          let snap = makeSnapshot()
-          nativeReplayCache[reqID] = (replayKey, snap)
-          if dropNextSelectReply {
-            dropNextSelectReply = false
-            return nil
-          }
-          return ["schemaVersion": 1, "code": "ok", "snapshot": snap]
-        case "checkPolicyGroup":
-          providerCheckCalls += 1
-          guard req["url"] == nil, req["target"] == nil else {
-            return ["schemaVersion": 1, "code": "error", "error": "policy_invalid"]
-          }
-          g2Gen += 1
-          policySeq += 1
-          return ["schemaVersion": 1, "code": "ok", "snapshot": makeSnapshot()]
-        case "connections":
-          return [
-            "epoch": 1, "seq": 3,
-            "connections": [
-              ["seq": 1, "policyRevision": installedRev, "policyGroupSlot": 0, "policyMemberSlot": 1, "policyRuleSlot": 0],
-              ["seq": 2, "policyRevision": installedRev, "policyGroupSlot": 1, "policyMemberSlot": 0, "policyRuleSlot": 1],
-              ["seq": 3, "policyRevision": 99999, "policyGroupSlot": 0, "policyMemberSlot": 0, "policyRuleSlot": 0],
-            ],
-          ]
-        default:
-          return nil
+          return
         }
+        throw Failure(message: "\(what) was accepted")
       }
 
       // 1. policyGroups returns both "groups" and "policyGroups"; policyCapabilities keeps clashGroupImport == 0.
@@ -8854,7 +8834,7 @@ struct NativeControlChecks {
         throw Failure(message: "unexpected policyCapabilities: \(caps)")
       }
 
-      // 2. readPolicyGroups valid translation + malformed/unknown-version explicit unknown handling.
+      // 2. A status names the installed groups; one that does not fit them, or of another version, is shown as unknown.
       let live = try await messenger.call("readPolicyGroups")
       let liveGroups = live["groups"] as? [[String: Any]] ?? []
       guard live["unknown"] as? Bool == false, live["session"] as? String == sessionToken,
@@ -8862,146 +8842,98 @@ struct NativeControlChecks {
             liveGroups[0]["activeMemberId"] as? String == "m-a" else {
         throw Failure(message: "readPolicyGroups translation mismatch: \(live)")
       }
-      forceMalformedRead = true
-      let malformed = try await messenger.call("policyGroupStatus")
-      forceMalformedRead = false
-      guard malformed["unknown"] as? Bool == true, malformed["error"] as? String == "policy_invalid" else {
-        throw Failure(message: "malformed snapshot did not surface explicit unknown: \(malformed)")
-      }
-      forceUnknownVersionRead = true
-      let unknownVer = try await messenger.call("readPolicyGroups")
-      forceUnknownVersionRead = false
-      guard unknownVer["unknown"] as? Bool == true, unknownVer["error"] as? String == "policy_runtime_unsupported" else {
-        throw Failure(message: "unknown version snapshot did not surface policy_runtime_unsupported: \(unknownVer)")
-      }
-
-      // 3. Live selectPolicyMember (A -> B): zero switches/starts/stops, replay hit, conflict rejection.
-      let selArgs: [String: Any] = [
-        "id": "grp-g1", "memberId": "m-b", "session": sessionToken,
-        "expectedRevision": installedRev, "expectedGroupGeneration": g1Gen, "requestId": "req-live-1",
-      ]
-      let selReply = try await messenger.call("selectPolicyMember", arguments: selArgs)
-      guard selReply["replayed"] as? Bool == false,
-            (selReply["group"] as? [String: Any])?["selectedMemberId"] as? String == "m-b",
-            session.switches == 0, session.starts == 0, session.stops == 0, providerSelectCalls == 1 else {
-        throw Failure(message: "live selectPolicyMember failed or restarted provider (xrayTun=\(xrayTun))")
-      }
-      let replayReply = try await messenger.call("selectPolicyMember", arguments: selArgs)
-      guard replayReply["replayed"] as? Bool == true, providerSelectCalls == 1 else {
-        throw Failure(message: "idempotent replay did not return cached response before provider dispatch")
-      }
-      do {
-        var conflicting = selArgs; conflicting["memberId"] = "m-a"
-        _ = try await messenger.call("selectPolicyMember", arguments: conflicting)
-        throw Failure(message: "conflicting requestId reuse was accepted")
-      } catch {
-        guard messenger.lastError?.code == "policy_invalid" else {
-          throw Failure(message: "conflicting requestId error = \(messenger.lastError?.code ?? "nil")")
+      for (method, error, change) in [
+        ("policyGroupStatus", "policy_invalid", { (reply: inout [String: Any]) in
+          var snapshot = core.snapshot
+          snapshot["groups"] = Array((snapshot["groups"] as! [[String: Any]]).prefix(1))
+          reply["snapshot"] = snapshot
+        }),
+        ("readPolicyGroups", "policy_runtime_unsupported", { (reply: inout [String: Any]) in reply["schemaVersion"] = 2 }),
+      ] {
+        session.livePolicyHandler = { request in
+          var reply = core.reply(request)!
+          change(&reply)
+          return reply
+        }
+        let unknown = try await messenger.call(method)
+        guard unknown["unknown"] as? Bool == true, unknown["error"] as? String == error else {
+          throw Failure(message: "a status that does not fit was not shown as unknown (\(error)): \(unknown)")
         }
       }
+      session.livePolicyHandler = { core.reply($0) }
 
-      // 4. Lost reply survival (B -> A): provider applies then drops reply; host reconciles via fresh readPolicyGroups.
-      dropNextSelectReply = true
-      let lostArgs: [String: Any] = [
-        "id": "grp-g1", "memberId": "m-a", "session": sessionToken,
-        "expectedRevision": installedRev, "expectedGroupGeneration": g1Gen, "requestId": "req-lost-1",
-      ]
-      let lostReply = try await messenger.call("selectPolicyMember", arguments: lostArgs)
-      guard (lostReply["group"] as? [String: Any])?["selectedMemberId"] as? String == "m-a", g1Active == 0 else {
-        throw Failure(message: "lost-reply recovery failed: \(lostReply)")
+      // 3. Live selectPolicyMember (A -> B): no switch, start or stop; the same request again confirms it, and its ID
+      // names no other choice.
+      let first = core.groups[0].generation
+      let selected = try await select("m-b", generation: first, request: "req-live-1")
+      let shown = (selected["live"] as? [String: Any])?["groups"] as? [[String: Any]]
+      guard (selected["group"] as? [String: Any])?["selectedMemberId"] as? String == "m-b", saved() == "m-b",
+            shown?.first?["activeMemberId"] as? String == "m-b", core.groups[0].active == 1,
+            session.switches == 0, session.starts == 0, session.stops == 0 else {
+        throw Failure(message: "live selectPolicyMember failed or restarted provider (xrayTun=\(xrayTun)): \(selected)")
+      }
+      _ = try await select("m-b", generation: first, request: "req-live-1")
+      guard core.count["select"] == 1, core.groups[0].generation == first + 1, saved() == "m-b" else {
+        throw Failure(message: "a repeated request switched the group again")
+      }
+      try await refused("policy_invalid", "a requestId of another choice") {
+        try await select("m-a", generation: first, request: "req-live-1")
       }
 
-      // 5. Persistence rollback: invalidates replay AND runs generation-guarded compensation reverting provider to A.
+      // 4. A lost answer (B -> A): the request is sent again and confirmed. Lost twice, nothing is known or saved.
+      core.lostSelections = 1
+      _ = try await select("m-a", generation: core.groups[0].generation, request: "req-lost-1")
+      guard saved() == "m-a", core.groups[0].active == 0, core.count["select"] == 2 else {
+        throw Failure(message: "a selection with a lost answer failed")
+      }
+      core.lostSelections = 2
+      try await refused("policy_session_changed", "a selection without an answer") {
+        try await select("m-b", generation: core.groups[0].generation, request: "req-lost-2")
+      }
+      guard saved() == "m-a", controller.livePolicy.error == "policy_session_changed" else {
+        throw Failure(message: "a selection without an answer was saved or its groups stayed known")
+      }
+      _ = try await select("m-a", generation: core.groups[0].generation, request: "req-lost-3")
+
+      // 5. A choice that cannot be saved goes back to the server before it, and its request is not confirmed later.
       controller.liveSelectPersistenceFailure = { throw SubscriptionError.invalidState }
-      let failGen = g1Gen
-      let failArgs: [String: Any] = [
-        "id": "grp-g1", "memberId": "m-b", "session": sessionToken,
-        "expectedRevision": installedRev, "expectedGroupGeneration": failGen, "requestId": "req-rollback-1",
-      ]
-      do {
-        _ = try await messenger.call("selectPolicyMember", arguments: failArgs)
-        throw Failure(message: "persistence failure did not fail selectPolicyMember")
-      } catch {}
+      let failed = core.groups[0].generation
+      try await refused("operation_failed", "a selection that cannot be saved") {
+        try await select("m-b", generation: failed, request: "req-rollback-1")
+      }
       controller.liveSelectPersistenceFailure = nil
-      guard g1Active == 0, g1Gen == failGen + 2,
-            store.routing.policyGroupsSnapshot().first(where: { $0.id == "grp-g1" })?.selectedMemberId == "m-a" else {
-        throw Failure(message: "persistence rollback did not compensate provider back to A (active=\(g1Active), gen=\(g1Gen))")
+      guard core.groups[0].active == 0, core.groups[0].generation == failed + 2, saved() == "m-a" else {
+        throw Failure(message: "a selection that was not saved stayed in the tunnel: \(core.groups[0])")
       }
-      // Finding 2 pinning: Retrying req-rollback-1 MUST fail closed via the compensated tombstone
-      // BEFORE reaching Go's native replay cache (which still holds cached B for req-rollback-1!).
-      let selectCallsBeforeRetry = providerSelectCalls
-      do {
-        _ = try await messenger.call("selectPolicyMember", arguments: failArgs)
-        throw Failure(message: "invalidated requestId replayed after rollback")
-      } catch {
-        guard messenger.lastError?.code == "policy_revision_conflict",
-              providerSelectCalls == selectCallsBeforeRetry,
-              store.routing.policyGroupsSnapshot().first(where: { $0.id == "grp-g1" })?.selectedMemberId == "m-a" else {
-          throw Failure(message: "post-rollback retry gave \(messenger.lastError?.code ?? "nil") calls=\(providerSelectCalls - selectCallsBeforeRetry)")
+      for known in [true, false] {
+        if !known { controller.livePolicy.clear() }
+        try await refused("policy_revision_conflict", "a request taken back (status known: \(known))") {
+          try await select("m-b", generation: failed, request: "req-rollback-1")
         }
-      }
-      // Finding 2 defense-in-depth: even if host replay cache is cleared (e.g. app restart) while
-      // Go's native replay cache still serves stale cached B for req-rollback-1, host rejects both
-      // via policySequence regression AND via fresh readPolicyGroups() disagreement without persisting B!
-      controller.policyReplay.clear()
-      do {
-        _ = try await messenger.call("selectPolicyMember", arguments: failArgs)
-        throw Failure(message: "stale Go replay succeeded despite policySequence regression")
-      } catch {
-        guard messenger.lastError?.code == "policy_revision_conflict",
-              store.routing.policyGroupsSnapshot().first(where: { $0.id == "grp-g1" })?.selectedMemberId == "m-a" else {
-          throw Failure(message: "stale sequence replay guard failed: \(messenger.lastError?.code ?? "nil")")
-        }
-      }
-      controller.policyReplay.clear()
-      controller.lastLivePolicySnapshot = nil
-      do {
-        _ = try await messenger.call("selectPolicyMember", arguments: failArgs)
-        throw Failure(message: "stale Go replay succeeded without baseline instead of confirming via fresh readPolicyGroups")
-      } catch {
-        guard messenger.lastError?.code == "policy_revision_conflict",
-              g1Active == 0,
-              store.routing.policyGroupsSnapshot().first(where: { $0.id == "grp-g1" })?.selectedMemberId == "m-a" else {
-          throw Failure(message: "fresh readPolicyGroups stale replay guard failed: \(messenger.lastError?.code ?? "nil")")
+        guard core.groups[0].active == 0, saved() == "m-a" else {
+          throw Failure(message: "a request taken back changed the choice")
         }
       }
 
-      // 6. checkPolicyGroup: rejects url/target, unconditionally refreshes readPolicyGroups before checking.
+      // 6. checkPolicyGroup takes no address to check, and the core refuses a check of a group that changed.
+      func check(_ more: [String: Any] = [:]) async throws -> [String: Any] {
+        try await messenger.call("checkPolicyGroup", arguments: [
+          "id": "grp-g2", "session": sessionToken, "expectedRevision": installedRev, "expectedGroupGeneration": 1,
+        ].merging(more) { $1 })
+      }
+      let messages = core.count["message"]
       for forbidden in ["url", "target"] {
-        do {
-          _ = try await messenger.call("checkPolicyGroup", arguments: [
-            "id": "grp-g2", "session": sessionToken, "expectedRevision": installedRev,
-            "expectedGroupGeneration": g2Gen, forbidden: "https://evil.invalid/",
-          ])
-          throw Failure(message: "checkPolicyGroup accepted \(forbidden)")
-        } catch {
-          guard messenger.lastError?.code == "policy_invalid" else {
-            throw Failure(message: "checkPolicyGroup \(forbidden) gave \(messenger.lastError?.code ?? "nil")")
-          }
+        try await refused("policy_invalid", "checkPolicyGroup with \(forbidden)") {
+          try await check([forbidden: "https://evil.invalid/"])
         }
       }
-      // Advance live generation on provider while host's cached lastLivePolicySnapshot still has the old generation.
-      let cachedGen = g2Gen
-      g2Gen += 1
-      let readsBefore = providerReadCalls
-      do {
-        _ = try await messenger.call("checkPolicyGroup", arguments: [
-          "id": "grp-g2", "session": sessionToken, "expectedRevision": installedRev,
-          "expectedGroupGeneration": cachedGen,
-        ])
-        throw Failure(message: "checkPolicyGroup trusted stale cached snapshot instead of fresh readPolicyGroups")
-      } catch {
-        guard messenger.lastError?.code == "policy_revision_conflict",
-              providerReadCalls == readsBefore + 1, providerCheckCalls == 0 else {
-          throw Failure(message: "checkPolicyGroup stale guard failed: err=\(messenger.lastError?.code ?? "nil"), reads=\(providerReadCalls - readsBefore), checks=\(providerCheckCalls)")
-        }
-      }
-      let checkOk = try await messenger.call("checkPolicyGroup", arguments: [
-        "id": "grp-g2", "session": sessionToken, "expectedRevision": installedRev,
-        "expectedGroupGeneration": g2Gen,
-      ])
-      guard providerCheckCalls == 1, checkOk["session"] as? String == sessionToken else {
-        throw Failure(message: "valid checkPolicyGroup failed: \(checkOk)")
+      guard core.count["message"] == messages else { throw Failure(message: "a check with an address reached the core") }
+      core.groups[1].generation = 2
+      try await refused("policy_revision_conflict", "a check of a group that changed") { try await check() }
+      guard core.count["check"] == nil else { throw Failure(message: "a refused check checked servers") }
+      let checked = try await check(["expectedGroupGeneration": 2])
+      guard core.count["check"] == 1, checked["session"] as? String == sessionToken else {
+        throw Failure(message: "valid checkPolicyGroup failed: \(checked)")
       }
 
       // 7. readConnections preserves immutable dispatch-time revision labels even after a newer catalog rename.
@@ -9028,7 +8960,7 @@ struct NativeControlChecks {
         _ = try store.savePolicyGroup(restored, expectedRevision: store.coordinatedRevision)
       }
     }
-    print("PASS macOS live policy control (nativeTun2Proxy & xrayTun), replay/compensation, fresh checkPolicyGroup, and immutable readConnections labels")
+    print("PASS macOS live policy control (nativeTun2Proxy & xrayTun), repeated and lost selections, guarded checkPolicyGroup, and immutable readConnections labels")
   }
 
   /// Independent Recovery adoption (`followCore`, lost reply, Standard & Strict kill switch, On Demand)

@@ -391,69 +391,8 @@ final class IOSVPNController {
     onProviderRefreshed?()
   }
 
-  /// The running extension's log after a line number; it also applies the level the app last chose.
-  func logs(after: Int64) async throws -> [String: Any] {
-    try await message(try JSONSerialization.data(withJSONObject: ["operation": "logs", "after": after]), timeout: 5)
-  }
-
-  /// Recent routing decisions with dispatch-time policy revision and slot indices.
-  func connections(epoch: Int64, after: UInt64) async throws -> [String: Any] {
-    try await message(try JSONSerialization.data(withJSONObject: [
-      "operation": "connections", "epoch": epoch, "after": after,
-    ]), timeout: 5)
-  }
-
-  /// Live policy capability vector supported by the running extension core.
-  func policyCapabilities() async throws -> [String: Any] {
-    try await message(try JSONSerialization.data(withJSONObject: [
-      "schemaVersion": 1, "operation": "policyCapabilities",
-    ]), timeout: 5)
-  }
-
-  /// Live runtime status of installed policy groups for the active provider session.
-  func readPolicyGroups() async throws -> [String: Any] {
-    try await message(try JSONSerialization.data(withJSONObject: [
-      "schemaVersion": 1, "operation": "readPolicyGroups",
-    ]), timeout: 5)
-  }
-
-  /// Switches a `select` policy group's active member in place without restarting Xray, bridge, or settings.
-  func selectPolicyMember(
-    session: String,
-    revision: UInt64,
-    expectedGroupGeneration: UInt64,
-    requestID: String,
-    groupSlot: Int,
-    memberSlot: Int
-  ) async throws -> [String: Any] {
-    try await message(try JSONSerialization.data(withJSONObject: [
-      "schemaVersion": 1,
-      "operation": "selectPolicyMember",
-      "session": session,
-      "revision": revision,
-      "expectedGroupGeneration": expectedGroupGeneration,
-      "requestId": requestID,
-      "group": groupSlot,
-      "member": memberSlot,
-    ]), timeout: 10)
-  }
-
-  /// Requests an on-demand check of an automatic policy group (`fallback`/`url-test`). Strictly sends
-  /// closed session/revision/generation/group fields (never `url` or `target`).
-  func checkPolicyGroup(
-    session: String,
-    revision: UInt64,
-    expectedGroupGeneration: UInt64,
-    groupSlot: Int
-  ) async throws -> [String: Any] {
-    try await message(try JSONSerialization.data(withJSONObject: [
-      "schemaVersion": 1,
-      "operation": "checkPolicyGroup",
-      "session": session,
-      "revision": revision,
-      "expectedGroupGeneration": expectedGroupGeneration,
-      "group": groupSlot,
-    ]), timeout: 15)
+  func send(_ request: [String: Any], timeout: Double) async throws -> [String: Any] {
+    try await message(JSONSerialization.data(withJSONObject: request), timeout: timeout)
   }
 
   /// Marks or flushes the running provider's recording; false when it records nothing.
