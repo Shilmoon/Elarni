@@ -2164,7 +2164,7 @@ mod policy_composition_tests {
         })
     }
 
-    fn shadowquic(tag: &str, host: &str, password: &str) -> Value {
+    fn shadowquic(tag: &str, host: &str) -> Value {
         json!({
             "tag": tag,
             "protocol": "shadowquic",
@@ -2172,7 +2172,7 @@ mod policy_composition_tests {
                 "address": host,
                 "port": 443,
                 "username": "user",
-                "password": password,
+                "password": format!("secret-{tag}"),
                 "serverName": host,
                 "alpn": ["h3"]
             }
@@ -2893,7 +2893,7 @@ mod policy_composition_tests {
     fn fixed_only_primary_composes_distinct_routes_v2_and_merges_hosts_and_strategies() {
         let primary = json!({"outbounds": [vless("proxy", "a.fx.test", "00000000-0000-4000-8000-000000000001")]});
         let s0 = vless("s0", "s0.fx.test", "00000000-0000-4000-8000-000000000010");
-        let s1 = shadowquic("s1", "s1.fx.test", "secret-s1");
+        let s1 = shadowquic("s1", "s1.fx.test");
 
         let primary_routes = v2_routes(
             vec![custom_rule(
@@ -3195,7 +3195,7 @@ mod policy_composition_tests {
             .collect();
         servers.push(server_target(
             8,
-            shadowquic("s8", "s8.bgt.test", "secret-s8"),
+            shadowquic("s8", "s8.bgt.test"),
             Some(PreferredIp::Ipv6),
             BTreeMap::from([("s8.bgt.test".into(), vec!["2001:db8::88".into()])]),
         ));

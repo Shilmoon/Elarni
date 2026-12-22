@@ -578,7 +578,7 @@ fn sanitized_hash_excludes_all_credentials_headers_local_ids_labels_and_slots() 
     ] {
         assert!(
             !text.contains(forbidden),
-            "sanitized JSON leaked {forbidden:?}: {text}"
+            "sanitized JSON leaked {forbidden:?}"
         );
     }
     assert_eq!(
@@ -1440,8 +1440,8 @@ fn debug_output_redacts_secrets_hosts_ips_processes_and_rule_ids() {
         format!("{:?}", reg.owners_of(secret_provider_tag)),
     ];
 
-    for dump in &dumps {
-        for forbidden in [
+    for (index, dump) in dumps.iter().enumerate() {
+        for (field, forbidden) in [
             secret_uuid,
             secret_host,
             secret_ip,
@@ -1451,10 +1451,13 @@ fn debug_output_redacts_secrets_hosts_ips_processes_and_rule_ids() {
             "reality-pub-key-1",
             "0123abcd",
             "secret-wildcard-prefix",
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert!(
                 !dump.contains(forbidden),
-                "Debug output leaked {forbidden:?}: {dump}"
+                "Debug output {index} leaked field {field}"
             );
         }
     }
@@ -1743,10 +1746,10 @@ fn sanitized_hash_scrubs_credential_headers_and_ech_server_keys_without_touching
     );
 
     let sanitized_str = sanitized_outbound_name_settings(&base).to_string();
-    for secret in ["tok-1", "sess-1", "sig-1", "ech-priv-1"] {
+    for hidden in ["tok-1", "sess-1", "sig-1", "ech-priv-1"] {
         assert!(
-            !sanitized_str.contains(secret),
-            "secret {secret:?} leaked into sanitized JSON: {sanitized_str}"
+            !sanitized_str.contains(hidden),
+            "{hidden:?} leaked into sanitized JSON"
         );
     }
     assert!(sanitized_str.contains("elarni/1.0"));

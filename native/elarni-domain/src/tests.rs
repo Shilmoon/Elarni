@@ -3034,11 +3034,8 @@ fn ffi_policy_fixed_server_roundtrip_v1_compat_and_closed_json_validation() {
     let dbg_target = format!("{secret_target:?}");
     let dbg_rt = format!("{secret_rt:?}");
     for leaked in ["SECRET-UUID-9999", "secret-host.internal", "198.51.100.77"] {
-        assert!(
-            !dbg_target.contains(leaked),
-            "leaked {leaked} in {dbg_target}"
-        );
-        assert!(!dbg_rt.contains(leaked), "leaked {leaked} in {dbg_rt}");
+        assert!(!dbg_target.contains(leaked), "the target leaked {leaked}");
+        assert!(!dbg_rt.contains(leaked), "the runtime leaked {leaked}");
     }
 }
 
