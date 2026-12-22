@@ -29,6 +29,7 @@ jobs:
     name: changed files
     runs-on: ubuntu-24.04
     permissions:
+      actions: read
       contents: read
       pull-requests: read
     outputs:
@@ -37,6 +38,7 @@ jobs:
       server_cores: ${{ steps.files.outputs.server_cores }}
       ios_ui: ${{ steps.files.outputs.ios_ui }}
       linux_runner: ${{ steps.files.outputs.linux_runner }}
+      linux_release_runner: ${{ steps.files.outputs.linux_release_runner }}
       pc_emulators: ${{ steps.files.outputs.pc_emulators }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -105,11 +107,13 @@ jobs:
           # labelled elarni-linux frees first; the Linux release part needs the server's Docker and KVM
           # (elarni-linux-docker). Forks and ELARNI_HOSTED runs read no runner list and use none of them.
           # The Windows build and non-admin checks go to the VM (elarni-windows), except on PRs while the native
-          # Windows runner on the LAN PC (elarni-windows-pc, a limited account of its own) is online, busy or not, the
-          # runner in WSL on that PC is idle, and the VM, in any state, shares the pool label elarni-windows-pr with
-          # the PC: then the first of the two to free takes them. The PC's Windows jobs and the API 36 emulators WSL
-          # runs on it are kept apart: a busy WSL keeps pull requests on the VM, and a busy PC leaves the emulators of
-          # main and manual runs to the server.
+          # Windows runner on the LAN PC (elarni-windows-pc, a limited account of its own) is online, busy or not, no
+          # run has the API 36 emulators on that PC, and the VM, in any state, shares the pool label elarni-windows-pr
+          # with the PC: then the first of the two to free takes them. The emulators and the PC's Windows jobs are
+          # kept apart, so a busy PC also leaves the emulators of main and manual runs to the server; the Linux checks
+          # in WSL run beside its Windows jobs.
+          # A pull request's job goes to a GitHub-hosted runner instead when so many jobs already wait for its
+          # self-hosted one that the hosted one, slower but free at once, ends sooner (the limits are below).
           # The list is a snapshot: runners are not reserved, and a job waits for the runner chosen here even when
           # another frees first; runs that start together can all pick the PC. A job queued for a runner that went
           # offline stays queued until the runner is back; to move it, cancel the run and re-run all its jobs (this
@@ -129,12 +133,52 @@ jobs:
           else
             echo '::warning::Could not list the self-hosted runners; every job takes its fallback runner'
           fi
-          linux_runner='["self-hosted","elarni-linux"]'
-          if printf '%s\n' "$idle" | grep -qx elarni-linux-native; then linux_runner='["self-hosted","elarni-linux-native"]'; fi
+          # What the other unfinished runs still have to do: "<status>\t<labels>" per unfinished job, and
+          # "planning\t<run>" for a run that has not chosen its runners yet. Unknown when GitHub does not answer.
+          queue='' queue_known=false
+          if [ -n "$runners" ]; then
+            if runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/checks.yml/runs?per_page=50" \
+                 --jq ".workflow_runs[] | select(.status != \"completed\" and .id != $GITHUB_RUN_ID) | .id") &&
+               queue=$([ -z "$runs" ] || printf '%s\n' "$runs" | xargs -P 8 -I RUN \
+                 gh api "repos/$GITHUB_REPOSITORY/actions/runs/RUN/jobs?per_page=100" --jq '.jobs
+                   | if any(.[]; .name == "changed files" and .status != "completed") then "planning\t\(.[0].run_id)"
+                     else .[] | select(.status != "completed") | "\(.status)\t\(.labels | join(","))" end'); then
+              queue_known=true
+              echo 'Unfinished jobs of other runs:'
+              printf '%s\n' "$queue" | sort | uniq -c
+            else
+              queue=''
+              echo '::warning::Could not read the queue; no job moves to a hosted runner because of it'
+            fi
+          fi
+          # Whether a pull request's job would find at least $1 jobs waiting for the runners with any label that
+          # follows. An idle runner is about to take one of them; an older run that is still planning will add one.
+          crowded() {
+            [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$queue_known" = true ] &&
+              printf '%s\n' "$runners" "$queue" | awk -F '\t' -v limit="$1" -v want="${*:2}" -v run="$GITHUB_RUN_ID" '
+                BEGIN { n = split(want, label, " ") }
+                { hit = 0; for (i = 1; i <= n; i++) if (index("," $2 ",", "," label[i] ",")) hit = 1 }
+                $1 == "queued" && hit || $1 == "planning" && $2 + 0 < run + 0 { waiting++ }
+                $1 == "idle" && hit { waiting-- }
+                END { exit !(waiting >= limit) }'
+          }
+          # The limits come from the job times of December 2026, in minutes, self-hosted against hosted: Linux checks
+          # 5-7, Linux release 3 against 20, macOS release 2 against 13, Swift and iPhone 6 against 32, Windows 13 on
+          # the VM and 6 on the PC.
+          linux_runner='["self-hosted","elarni-linux"]' linux_release_runner='["self-hosted","elarni-linux-docker"]'
+          if printf '%s\n' "$idle" | grep -qx elarni-linux-native; then linux_runner='["self-hosted","elarni-linux-native"]'
+          elif crowded 4 elarni-linux elarni-linux-docker; then linux_runner='"ubuntu-24.04"'; fi
+          if crowded 4 elarni-linux elarni-linux-docker; then linux_release_runner='"ubuntu-24.04"'; fi
           mac=
           if printf '%s\n' "$idle" | grep -qx elarni-mac; then mac=idle
           elif printf '%s\n' "$online" | grep -qx elarni-mac; then mac=busy; fi
           echo "elarni-mac: ${mac:-offline, unregistered or not listed}"
+          # GitHub runs five hosted macOS jobs at a time: with some already waiting there, the Mac's queue is shorter.
+          mac_release=$mac mac_apple=$mac
+          if ! crowded 2 macos-15 macos-26; then
+            if crowded 4 elarni-mac; then mac_release=''; fi
+            if crowded 7 elarni-mac; then mac_apple=''; fi
+          fi
           # How the listed runners with every label given stand: idle when one is, else busy when one is online, else
           # offline when one is listed; nothing when none is.
           standing() {
@@ -148,12 +192,16 @@ jobs:
           desktop_runner=null
           windows_runner='["self-hosted","elarni-windows"]'
           if [ "$GITHUB_EVENT_NAME" = pull_request ] && { [ "$pc_pool" = idle ] || [ "$pc_pool" = busy ]; } &&
-             [ -n "$vm_pool" ] && [ "$(standing elarni-linux-native)" = idle ]; then
+             [ -n "$vm_pool" ] && { [ "$(standing elarni-linux-native)" = idle ] || [ "$queue_known" = true ]; } &&
+             ! printf '%s\n' "$queue" | grep -q elarni-android-windows-host; then
             # check-tests go and check-windows both run elarni-core's admin-only Windows tests.
             # Keep those on the VM, or a hosted Windows worker if the VM is offline.
             desktop_runner=$windows_runner
-            if [ "$vm_pool" = offline ]; then desktop_runner='"windows-2022"'; fi
+            if [ "$vm_pool" = offline ] || crowded 1 elarni-windows; then desktop_runner='"windows-2022"'; fi
             windows_runner='["self-hosted","elarni-windows-pr"]'
+            if crowded 2 elarni-windows-pr; then windows_runner='"windows-2022"'; fi
+          elif crowded 1 elarni-windows elarni-windows-pr; then
+            windows_runner='"windows-2022"'
           fi
           echo "elarni-windows-pc: ${pc:-unregistered or not listed}; Windows build: $windows_runner, separate Go and desktop: $desktop_runner"
           # The Android emulators of main and manual runs are shared with the PC when its runner is idle: it has the
@@ -166,12 +214,13 @@ jobs:
           {
             echo "linux=$linux"
             echo "linux_runner=$linux_runner"
+            echo "linux_release_runner=$linux_release_runner"
             echo "pc_emulators=$pc_emulators"
             echo "matrix=$(jq -c --arg jobs "$jobs" --argjson external "$( [ "$FORK" = true ] || [ "$HOSTED" = true ] && echo true || echo false)" \
-              --arg mac "$mac" --argjson windows "$windows_runner" --argjson desktop "$desktop_runner" \
+              --arg mac "$mac" --arg mac_release "$mac_release" --arg mac_apple "$mac_apple" --argjson windows "$windows_runner" --argjson desktop "$desktop_runner" \
               '[.[] | select(.job as $job | $jobs | split(" ") | index($job))
                 | .runner = (if .job == "windows" and ($external | not) then $windows
-                             elif (.job == "apple" or .job == "macos-release") and $mac != "" then ["self-hosted", "elarni-mac"]
+                             elif .job == "apple" and $mac_apple != "" or .job == "macos-release" and $mac_release != "" then ["self-hosted", "elarni-mac"]
                              elif .job == "macos" and $mac == "idle" then ["self-hosted", "elarni-mac"]
                              else .os end)
                 | if .job == "windows" and $desktop != null and ($external | not) then
@@ -228,12 +277,13 @@ jobs:
 
   linux-release:
     # The Linux release candidate, the Android release build and, on main and manual runs, the Android emulators:
-    # these need the server's Docker container and KVM, so only its runner (elarni-linux-docker) takes them. With the
-    # runner in WSL online they run beside the Linux checks.
+    # these need the server's Docker container and KVM, so its runner (elarni-linux-docker) takes them; a pull request,
+    # which runs no emulators, leaves a long queue there for a GitHub-hosted runner. With the runner in WSL online they
+    # run beside the Linux checks.
     name: linux release
     needs: changes
     if: needs.changes.outputs.linux == 'true'
-    runs-on: ${{ ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) || inputs.hosted || vars.ELARNI_HOSTED == 'true') && 'ubuntu-24.04' || fromJSON('["self-hosted", "elarni-linux-docker"]') }}
+    runs-on: ${{ ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) || inputs.hosted || vars.ELARNI_HOSTED == 'true') && 'ubuntu-24.04' || fromJSON(needs.changes.outputs.linux_release_runner) }}
     timeout-minutes: 90
     steps:
       - name: Free disk space for the container's toolchains

@@ -23,8 +23,15 @@ WINDOWS = ['self-hosted', 'elarni-windows']
 POOL = ['self-hosted', 'elarni-windows-pr']
 HOSTED_APPLE = {'macos': 'macos-15', 'macos-release': 'macos-15', 'apple': 'macos-26'}
 CODE = ('lib/app.dart',)
-# The runner list in place of the runners, for a reply GitHub refused.
+# In place of the runner list or of the queue, for a reply GitHub refused.
 REFUSED = None
+RUN = 1000
+# The queue: other runs of checks.yml as {run: [(status, labels)]}; PLANNING is a run that has not chosen its runners yet.
+PLANNING = [('in_progress', ['ubuntu-24.04'])]
+
+
+def queued(count, *labels):
+    return {RUN - 1: [('queued', list(labels))] * count}
 
 
 def indent(line):
@@ -107,6 +114,19 @@ if path.startswith(repo + 'pulls/'):
     reply = [{'filename': name} for name in state['files']]
 elif path.startswith(repo + 'compare/'):
     reply = {'files': [{'filename': name} for name in state['files']]}
+elif path == repo + 'actions/workflows/checks.yml/runs':
+    if state['queue'] is None:
+        sys.exit('HTTP 502: Bad Gateway')
+    reply = {'workflow_runs': [{'id': int(run), 'status': 'queued'} for run in state['queue']]
+                              + [{'id': int(os.environ['GITHUB_RUN_ID']), 'status': 'in_progress'}, {'id': 1, 'status': 'completed'}]}
+elif path.startswith(repo + 'actions/runs/') and path.endswith('/jobs'):
+    run = path.split('/')[-2]
+    jobs = state['queue'][run]
+    planning = jobs == state['planning']
+    reply = {'jobs': [{'run_id': int(run), 'name': 'changed files', 'labels': ['ubuntu-24.04'],
+                       'status': 'in_progress' if planning else 'completed'}]
+                     + [{'run_id': int(run), 'name': 'a job', 'status': status, 'labels': labels}
+                        for status, labels in jobs if not planning]}
 elif path == repo + 'actions/runners':
     if state['runners'] is None:
         sys.exit('HTTP 403: Resource not accessible by personal access token')
@@ -124,7 +144,7 @@ else:
 @unittest.skipIf(sys.platform == 'win32', 'these steps run on ubuntu-24.04 runners')
 @unittest.skipUnless(shutil.which('bash') and shutil.which('jq'), 'needs bash and jq, as on the GitHub-hosted runner')
 class WorkflowStep(unittest.TestCase):
-    def run_step(self, workflow, first_line, env, files=(), runners=None, checkout=()):
+    def run_step(self, workflow, first_line, env, files=(), runners=None, checkout=(), queue=()):
         """Run the step's script with bash -e, as GitHub does for a run step without a shell; return the result,
         its outputs and the gh calls."""
         defaults, script = step(workflow, first_line)
@@ -141,14 +161,15 @@ class WorkflowStep(unittest.TestCase):
             gh = tools / 'gh'
             gh.write_text(f'#!{sys.executable}\n{FAKE_GH}')
             gh.chmod(gh.stat().st_mode | stat.S_IXUSR)
-            (directory / 'state.json').write_text(json.dumps({'files': list(files), 'runners': runners}))
+            (directory / 'state.json').write_text(json.dumps(
+                {'files': list(files), 'runners': runners, 'queue': dict(queue) if queue is not None else None, 'planning': PLANNING}))
             (directory / 'step.sh').write_text(script)
             (directory / 'output').touch()
             # This environment (HOME and the like, which tool shims such as mise's need) without the GitHub and gh
             # variables of a CI job running these tests; the step gets its own.
             inherited = {name: value for name, value in os.environ.items() if not name.startswith(('GITHUB_', 'GH_'))}
             environment = {**inherited, 'PATH': f'{tools}{os.pathsep}{os.environ["PATH"]}',
-                           'GITHUB_REPOSITORY': REPO, 'GITHUB_SHA': 'c' * 40, 'GITHUB_OUTPUT': str(directory / 'output'),
+                           'GITHUB_REPOSITORY': REPO, 'GITHUB_RUN_ID': str(RUN), 'GITHUB_SHA': 'c' * 40, 'GITHUB_OUTPUT': str(directory / 'output'),
                            'FAKE_GH_LOG': str(directory / 'gh.log'), 'FAKE_GH_STATE': str(directory / 'state.json'),
                            **defaults, **env}
             result = subprocess.run(['bash', '-e', str(directory / 'step.sh')], cwd=work, env=environment,
@@ -162,7 +183,7 @@ class WorkflowStep(unittest.TestCase):
 class ChangedFilesRouting(WorkflowStep):
     """checks.yml's "changed files" step picks the jobs and, from one runner list, the runner of each."""
 
-    def changes(self, files=CODE, runners=(), event='pull_request', fork=False, hosted=False, token=RUNNERS_TOKEN):
+    def changes(self, files=CODE, runners=(), event='pull_request', fork=False, hosted=False, token=RUNNERS_TOKEN, queue=()):
         """The step's outputs, its matrix as {job: runner}, its runner-list calls and log. runners=() means fleet()."""
         ref = {'pull_request': 'refs/pull/7/merge', 'push': 'refs/heads/main', 'workflow_dispatch': 'refs/heads/feature'}[event]
         env = {'GITHUB_EVENT_NAME': event, 'GITHUB_REF': ref, 'GH_TOKEN': GITHUB_TOKEN,
@@ -170,7 +191,7 @@ class ChangedFilesRouting(WorkflowStep):
                'FORK': str(fork).lower(), 'HOSTED': str(hosted).lower(), 'RUNNERS_TOKEN': token}
         result, outputs, calls = self.run_step('checks.yml', 'id: files', env, files=files,
                                                runners=fleet() if runners == () else runners,
-                                               checkout=('scripts/check-changed',))
+                                               checkout=('scripts/check-changed',), queue=queue)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         for value in (RUNNERS_TOKEN, GITHUB_TOKEN):
             self.assertNotIn(value, result.stdout + result.stderr)
@@ -211,6 +232,7 @@ class ChangedFilesRouting(WorkflowStep):
             with self.subTest(case):
                 self.assertEqual(outputs.routes, {'windows': 'windows-2022', **HOSTED_APPLE})
                 self.assertEqual(outputs.runner_calls, [])
+                self.assertNotIn('Unfinished jobs', outputs.log)
                 self.assertEqual(outputs.pc_emulators, 'false')
                 self.assertNotIn('self-hosted', outputs.matrix + outputs.server_cores)
 
@@ -251,9 +273,11 @@ class ChangedFilesRouting(WorkflowStep):
             with self.subTest(files[0]):
                 self.assertEqual(self.changes(files=files, runners=busy).routes, expected)
 
-    def test_a_pull_request_shares_the_windows_pool_while_the_pc_is_online_and_wsl_idle(self):
+    def test_a_pull_request_shares_the_windows_pool_while_the_pc_is_online(self):
         # A busy worker stays in the pool: the job takes whichever frees first. The VM needs only the pool label.
+        # WSL on the PC may be busy with Linux checks, offline or gone.
         for runners in (fleet(), fleet(busy={'elarni-windows-pc'}), fleet(busy={'elarni-windows-vm'}),
+                        fleet(busy={'elarni-linux-wsl'}), fleet(wsl='offline'), fleet(wsl='absent'),
                         fleet(busy={'elarni-windows-pc', 'elarni-windows-vm', 'elarni-mac'}), fleet(windows='offline')):
             with self.subTest(runners=[(r['name'], r['status'], r['busy']) for r in runners]):
                 outputs = self.changes(runners=runners)
@@ -279,9 +303,63 @@ class ChangedFilesRouting(WorkflowStep):
         self.assertEqual(steps['Go checks']['if'], 'matrix.go')
         self.assertEqual(steps['Shared desktop integration']['if'], "matrix.go && runner.os != 'macOS'")
 
+    def test_the_pc_takes_no_windows_job_beside_its_emulators(self):
+        emulators = ['self-hosted', 'elarni-android-windows-host']
+        for status in ('queued', 'in_progress'):
+            with self.subTest(status):
+                outputs = self.changes(runners=fleet(busy={'elarni-linux-wsl'}), queue={RUN - 1: [(status, emulators)]})
+                self.assertEqual(outputs.routes['windows'], WINDOWS)
+        # An unread queue cannot rule the emulators out: only an idle WSL does.
+        for runners, expected in ((fleet(busy={'elarni-linux-wsl'}), WINDOWS), (fleet(wsl='offline'), WINDOWS), (fleet(), POOL)):
+            with self.subTest('unread queue', expected=expected):
+                outputs = self.changes(runners=runners, queue=REFUSED)
+                self.assertEqual(outputs.routes['windows'], expected)
+                self.assertIn('::warning::Could not read the queue', outputs.log)
+
+    def where(self, job, **options):
+        outputs = self.changes(**options)
+        return {**outputs.routes, 'linux': json.loads(outputs.linux_runner), 'linux-release': json.loads(outputs.linux_release_runner)}[job]
+
+    def test_a_pull_request_leaves_a_long_queue_for_a_hosted_runner(self):
+        everyone = fleet(busy={'elarni-linux-server', 'elarni-linux-wsl', 'elarni-windows-vm', 'elarni-windows-pc', 'elarni-mac'})
+        linux, docker = ['self-hosted', 'elarni-linux'], ['self-hosted', 'elarni-linux-docker']
+        for job, label, limit, kept, hosted in (
+                ('linux', 'elarni-linux', 4, linux, 'ubuntu-24.04'), ('linux', 'elarni-linux-docker', 4, linux, 'ubuntu-24.04'),
+                ('linux-release', 'elarni-linux', 4, docker, 'ubuntu-24.04'),
+                ('macos-release', 'elarni-mac', 4, MAC, 'macos-15'), ('apple', 'elarni-mac', 7, MAC, 'macos-26'),
+                ('windows', 'elarni-windows-pr', 2, POOL, 'windows-2022'),
+                ('windows-desktop', 'elarni-windows', 1, WINDOWS, 'windows-2022')):
+            with self.subTest(job=job, label=label):
+                self.assertEqual(self.where(job, runners=everyone, queue=queued(limit - 1, 'self-hosted', label)), kept)
+                self.assertEqual(self.where(job, runners=everyone, queue=queued(limit, 'self-hosted', label)), hosted)
+                for event in ('push', 'workflow_dispatch'):
+                    if job != 'windows-desktop':
+                        self.assertEqual(self.where(job, runners=everyone, queue=queued(9, 'self-hosted', label), event=event),
+                                         WINDOWS if job == 'windows' else kept)
+        without_pc = fleet(pc='offline', busy={'elarni-windows-vm'})
+        self.assertEqual(self.where('windows', runners=without_pc), WINDOWS)
+        self.assertEqual(self.where('windows', runners=without_pc, queue=queued(1, *WINDOWS)), 'windows-2022')
+
+    def test_the_queue_counts_older_planning_runs_and_the_idle_runners_that_will_take_from_it(self):
+        busy = fleet(busy={'elarni-windows-vm'})
+        for case, runners, queue, expected in (
+                ('running jobs do not wait', busy, {RUN - 1: [('in_progress', WINDOWS)] * 3}, WINDOWS),
+                ('an older run will queue', busy, {RUN - 1: PLANNING}, 'windows-2022'),
+                ('a newer run queues behind this one', busy, {RUN + 1: PLANNING}, WINDOWS),
+                ('an idle runner takes the waiting job', fleet(), queued(1, *WINDOWS), WINDOWS),
+                ('and only one', fleet(), queued(2, *WINDOWS), 'windows-2022')):
+            with self.subTest(case):
+                self.assertEqual(self.where('windows-desktop', runners=runners, queue=queue), expected)
+
+    def test_a_queue_for_hosted_macs_keeps_the_apple_parts_on_the_mac(self):
+        waiting = [('queued', MAC)] * 9
+        for hosted, expected in ((1, 'macos-15'), (2, MAC)):
+            with self.subTest(hosted=hosted):
+                queue = {RUN - 1: waiting + [('queued', ['macos-15'])] * hosted}
+                self.assertEqual(self.where('macos-release', runners=fleet(busy={'elarni-mac'}), queue=queue), expected)
+
     def test_otherwise_windows_keeps_the_vm(self):
-        for case, runners in (('busy WSL', fleet(busy={'elarni-linux-wsl'})), ('offline WSL', fleet(wsl='offline')),
-                              ('unregistered WSL', fleet(wsl='absent')), ('offline PC', fleet(pc='offline')),
+        for case, runners in (('offline PC', fleet(pc='offline')),
                               ('unregistered PC', fleet(pc='absent')), ('PC outside the pool', fleet(unpooled={'elarni-windows-pc'})),
                               ('VM outside the pool', fleet(unpooled={'elarni-windows-vm'})), ('unregistered VM', fleet(windows='absent')),
                               ('no runner list', REFUSED)):
