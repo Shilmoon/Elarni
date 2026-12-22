@@ -1500,6 +1500,8 @@ void main() {
     final hanging = Completer<void>();
     var checks = 0;
     final fixture = await connectedProxy(
+      // A pass speaks only for a server known to name no resolver.
+      domainSync: (op, payload) => op == 'profileEndpoints' ? {'probeLanes': const <String>[], 'endpoints': const <Object>[]} : liveDomain(op, payload),
       livenessTargets: [{'id': 'live', 'url': 'https://liveness.test/', 'expectedStatus': 204, 'expectedBody': ''}],
       transferTargets: [{'id': 'tx', 'url': 'https://transfer.test/'}],
       transferDelay: const Duration(milliseconds: 50),

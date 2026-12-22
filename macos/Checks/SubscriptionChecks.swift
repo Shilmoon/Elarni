@@ -3541,9 +3541,18 @@ struct SubscriptionChecks {
       _ = try store.beginPublication(candidate)
       try store.finishPublication(candidate)
     }
-    var compiled = 0
+    let compiles = CompileLog()
+    var beforeCompile: (() throws -> Void)?, port = 1080
     store.previewContext = { "settings/1" }
-    store.compilePreview = { config, _, _ in compiled += 1; return config }
+    store.compileContext = { "port \(port)" }
+    store.compilePreview = {
+      let settings = port
+      return { config, _, _ in
+        try beforeCompile?()
+        let request = CompileRequest(operation: "", payload: config)
+        return { compiles.add(settings); return request.payload }
+      }
+    }
     let first = try await store.registerProfiles(profile), second = try await store.registerProfiles("#hide-url: yes\n" + profile)
     _ = try await store.refresh(id: first)
     _ = try await store.refresh(id: second)
@@ -3572,25 +3581,86 @@ struct SubscriptionChecks {
       "a server with routes has another revision than earlier builds gave it")
     try expect(revision(first) != firstBefore && revision(second) == secondBefore,
       "a route did not change the revisions of its subscription's servers alone")
+    let routeID = (store.routing.snapshot()["assignments"] as! [String: String])[first]!
     let routed = nodes().map(\.revision)
     store.previewContext = { "settings/2" }
     try expect(current() && Set(nodes().map(\.revision)).isDisjoint(with: routed), "a settings change kept a server's revision")
     print("PASS a server's revision is the digest earlier builds computed and follows its routes and the settings")
 
     let servers = nodes().count, routedServers = nodes().filter { $0.source == first }.count
-    compiled = 0
-    try store.validateNodes()
-    try expect(compiled == servers, "validation did not compile every server after a settings change")
-    try store.validateNodes()
-    try expect(compiled == servers, "an unchanged catalog compiled its servers again")
+    func expectCompiles(_ expected: Int, _ message: String) async throws {
+      let before = compiles.count
+      try await store.validate(store.uncheckedServers())
+      try expect(compiles.count - before == expected, "\(message): \(compiles.count - before) compiles, not \(expected)")
+    }
+    try await expectCompiles(servers, "validation did not compile every server after a settings change")
+    try await expectCompiles(0, "an unchanged catalog compiled its servers again")
     try store.routing.importProvider(route.replacingOccurrences(of: "example.com", with: "example.org"), subscriptionID: first)
-    try store.validateNodes()
-    try expect(compiled == servers + routedServers, "a changed route did not compile its subscription's servers, or compiled the others")
-    store.compileContext = { "port 1081" }
-    try store.validateNodes()
-    try expect(compiled == 2 * servers + routedServers, "a setting that only the compile reads did not compile every server again")
-    print("PASS validation compiles a server again only after its secret, its routes or the settings change")
-    return 2
+    try await expectCompiles(routedServers, "a changed route did not compile its subscription's servers, or compiled the others")
+    port = 1081
+    try await expectCompiles(servers, "a setting that only the compile reads did not compile every server again")
+    port = 1082
+    beforeCompile = { beforeCompile = { beforeCompile = nil; port = 1082 }; port = 1083 }
+    try await expectCompiles(servers, "a changed setting did not compile every server again")
+    try expect(compiles.settings.suffix(servers).allSatisfy { $0 == 1082 },
+      "a setting saved during the compiles reached some of them: \(compiles.settings.suffix(servers))")
+    try await expectCompiles(0, "a server compiled under the settings it was checked for does not count")
+    port = 1083
+    try await expectCompiles(servers, "a setting saved during the compiles was never checked")
+    try expect(!compiles.usedMainThread, "a server compiled on the main thread")
+    print("PASS validation compiles a server off the main thread, again only after its secret, its routes or the settings change")
+
+    // An edit saved while the servers compile stays, and the servers compile with it.
+    let saved = try store.routing.checkpoint()
+    var runs = 0
+    beforeCompile = { beforeCompile = nil; _ = try store.routing.duplicate(id: routeID) }
+    let proposed = try await store.validatedRouting {
+      runs += 1
+      _ = try store.routing.setEnabled(id: routeID, enabled: false)
+    }
+    func profiles() -> [[String: Any]] { store.routing.snapshot()["profiles"] as! [[String: Any]] }
+    func enabled() -> Bool { profiles().first { $0["id"] as? String == routeID }?["enabled"] as? Bool == true }
+    try expect(runs == 2 && profiles().count == 2 && enabled(), "a validated edit reached the routing before it was restored")
+    try store.routing.restore(proposed)
+    try expect(profiles().count == 2 && !enabled(), "an edit saved during the validation was lost")
+    try store.routing.restore(saved)
+    let kept = try store.routing.checkpoint()
+    do {
+      _ = try await store.validatedRouting {
+        _ = try store.routing.setEnabled(id: routeID, enabled: false)
+        port = 1084
+        beforeCompile = { throw SubscriptionError.invalidFeed }
+      }
+      throw Failure(message: "a server that does not compile passed the validation")
+    } catch SubscriptionError.invalidFeed { beforeCompile = nil }
+    try expect(try store.routing.checkpoint() == kept, "a refused edit changed the routing")
+    print("PASS a routing edit is validated beside the saved routing and keeps edits saved meanwhile")
+
+    // The first refresh after a launch pairs the old servers by their secrets and compiles every server, each with the
+    // inbound credentials: one Keychain query for each secret.
+    let reopened = try memoryStore(directory, secrets)
+    reopened.publishRefresh = { candidate in
+      _ = try reopened.beginPublication(candidate)
+      try reopened.finishPublication(candidate)
+    }
+    let inbound = try reopened.storeInboundCredentials(username: "user", password: "password")
+    let before = compiles.count
+    reopened.compilePreview = { [unowned reopened] in
+      let credentials = reopened.rememberedInboundCredentials()
+      return { config, _, _ in
+        _ = try credentials(inbound)
+        let request = CompileRequest(operation: "", payload: config)
+        return { compiles.add(0); return request.payload }
+      }
+    }
+    let old = try nodes().map { try store.outboundRef(nodeID: $0.id) }
+    secrets.queries = [:]
+    _ = try await reopened.refresh(id: first)
+    try expect(compiles.count - before == servers, "the first refresh compiled \(compiles.count - before) servers, not \(servers)")
+    try expect((old + [inbound]).allSatisfy { secrets.queries[$0] == 1 },
+      "a refresh queried a secret more than once: \((old + [inbound]).map { secrets.queries[$0] ?? 0 })")
+    print("PASS a refresh reads each server's secret and the inbound credentials with one Keychain query")
+    return 4
   }
 
   static func reclamationChecks(directory: URL) throws -> Int {
@@ -3727,8 +3797,19 @@ struct SubscriptionChecks {
     return 1
   }
 
+  /// Counts compiles, which run on any thread.
+  final class CompileLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var ports: [Int] = [], main = false
+    var count: Int { settings.count }
+    var settings: [Int] { lock.withLock { ports } }
+    var usedMainThread: Bool { lock.withLock { main } }
+    func add(_ port: Int) { lock.withLock { ports.append(port); main = main || Thread.isMainThread } }
+  }
+
   final class MemorySecrets {
     var values: [String: Data] = [:]
+    var queries: [String: Int] = [:]
     var failApprovalWrites = false
     var reads = 0
     func key(_ query: CFDictionary) -> String {
@@ -3745,6 +3826,7 @@ struct SubscriptionChecks {
         return errSecSuccess
       }, copy: { query, output in
         self.reads += 1
+        self.queries[(query as NSDictionary)[kSecAttrAccount] as! String, default: 0] += 1
         guard let value = self.values[self.key(query)] else { return errSecItemNotFound }
         output?.pointee = value as CFData
         return errSecSuccess

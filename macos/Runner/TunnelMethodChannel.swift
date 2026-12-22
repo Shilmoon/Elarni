@@ -1414,21 +1414,10 @@ final class TunnelMethodChannel {
     checkpoint savedCheckpoint: Data? = nil,
     mutation: () async throws -> [String: Any]
   ) async throws -> [String: Any] {
-    let checkpoint = try savedCheckpoint ?? store.routing.checkpoint()
-    if savedCheckpoint == nil {
+    guard let checkpoint = savedCheckpoint else {
       // Compiling every server validates the edit before it reaches the tunnel.
-      let stage = try store.routing.beginStaging()
-      let proposed: Data
-      do {
-        _ = try await mutation()
-        try store.validateNodes()
-        proposed = try store.routing.checkpoint()
-        try store.routing.endStaging(stage)
-      } catch {
-        try store.routing.endStaging(stage)
-        throw error
-      }
-      return try await performRoutingMutation(store, checkpoint: checkpoint) {
+      let proposed = try await store.validatedRouting { _ = try await mutation() }
+      return try await performRoutingMutation(store, checkpoint: store.routing.checkpoint()) {
         try store.routing.restore(proposed)
         return store.routing.snapshot()
       }
@@ -1627,12 +1616,19 @@ final class TunnelMethodChannel {
       let settings = self.settingsStore.current
       return "\(settings.socksPort) \(settings.inboundAuthEnabled) \(settings.inboundCredentialRef ?? "")"
     }
-    store.compilePreview = { [weak self, weak store] outbound, routes, preference in
+    store.compilePreview = { [weak self, weak store] in
       guard let self, let store else { throw CancellationError() }
-      let request = try self.tunnelCompilePayload(outbound: outbound, routes: routes, preference: preference, store: store)
-      let text = try Self.compiledConfig(request.operation, request.payload)
-      guard let config = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else { throw SubscriptionError.invalidFeed }
-      return config
+      let settings = self.settingsStore.current, credentials = store.rememberedInboundCredentials()
+      return { outbound, routes, preference in
+        let prepared = try Self.tunnelCompilePayload(outbound: outbound, routes: routes, preference: preference,
+          settings: settings, credentials: credentials)
+        let request = CompileRequest(operation: prepared.operation, payload: prepared.payload)
+        return {
+          let text = try Self.compiledConfig(request.operation, request.payload)
+          guard let config = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else { throw SubscriptionError.invalidFeed }
+          return config
+        }
+      }
     }
     subscriptions = store
     // Other local apps must not reach a fresh install's listeners without a login (v2rayNG #5457).
