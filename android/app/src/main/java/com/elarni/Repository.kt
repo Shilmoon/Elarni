@@ -162,12 +162,8 @@ class Repository(private val app: ElarniApplication) {
         val command: String = "", val args: JSONObject = JSONObject(), val added: Boolean = false, val explicitImport: Boolean = false)
     /** Paused state when a combined routing refresh hits a [ResourceReview]; [resumeArgs] carries progress across approval. */
     internal data class RoutingRefreshPause(val review: ResourceReview, val resumeArgs: JSONObject)
-    internal data class LivePolicySelectionGuards(
-        val session: String,
-        val expectedRevision: Long,
-        val expectedGroupGeneration: Long,
-    )
-    internal data class LivePolicyCheckGuards(
+    /** What a live command to a server group was made for: the core refuses it once any of it has changed. */
+    internal data class LivePolicyGuards(
         val session: String,
         val expectedRevision: Long,
         val expectedGroupGeneration: Long,
@@ -405,33 +401,31 @@ class Repository(private val app: ElarniApplication) {
         }
         internal data class LivePolicySelectionOutcome(
             val response: JSONObject,
-            val nextCatalog: Catalog?,
-            val publishedSnapshot: JSONObject?,
+            val nextCatalog: Catalog,
+            val publishedSnapshot: JSONObject,
         )
         /**
          * Production live `selectPolicyMember` driver used by [Repository.command].
-         * Distinguishes fresh mutations from idempotent `requestId` replays so replaying an older
-         * acknowledged `requestId` never overwrites a newer persisted choice or live UI snapshot,
-         * and invalidates the `requestId` replay entry when catalog persistence fails and compensates.
+         * The core refuses a repeated `requestId` once anything changed the group since, so an older one never
+         * overwrites a newer choice; a choice that could not be saved is taken back in the core.
          */
         internal fun applyLivePolicySelection(
             currentCatalog: Catalog,
             groupId: String,
             memberId: String,
             requestId: String,
-            expectedSession: String?,
-            expectedRevision: Long?,
-            expectedGroupGeneration: Long?,
+            expectedSession: String,
+            expectedRevision: Long,
+            expectedGroupGeneration: Long,
             previousSnapshot: JSONObject?,
             selectLive: (
                 groupId: String,
                 memberId: String,
                 requestId: String,
-                expectedSession: String?,
-                expectedRevision: Long?,
-                expectedGroupGeneration: Long?,
-            ) -> Engine.PolicySelectionResult,
-            invalidateReplay: (requestId: String, failureCode: String) -> Unit,
+                expectedSession: String,
+                expectedRevision: Long,
+                expectedGroupGeneration: Long,
+            ) -> JSONObject,
             persistCatalog: (Catalog) -> Unit,
             validateCatalog: (Catalog) -> Unit = { it.validate() },
             newCompensationRequestId: () -> String = ::newId,
@@ -440,15 +434,7 @@ class Repository(private val app: ElarniApplication) {
             val previousMemberId = existingGroup.string("selectedMemberId").ifEmpty {
                 previousSnapshot?.objects("groups")?.firstOrNull { it.string("groupId") == groupId }?.string("activeMemberId").orEmpty()
             }
-            val result = selectLive(groupId, memberId, requestId, expectedSession, expectedRevision, expectedGroupGeneration)
-            if (result.replayed) {
-                return LivePolicySelectionOutcome(
-                    response = obj("snapshot" to result.snapshot, "persisted" to true, "replayed" to true),
-                    nextCatalog = null,
-                    publishedSnapshot = null,
-                )
-            }
-            val snap = result.snapshot
+            val snap = selectLive(groupId, memberId, requestId, expectedSession, expectedRevision, expectedGroupGeneration)
             val nextCatalog = currentCatalog.copy()
             nextCatalog.ensureV2()
             nextCatalog.policyGroup(groupId).put("selectedMemberId", memberId).remove("blockedReason")
@@ -457,13 +443,9 @@ class Repository(private val app: ElarniApplication) {
             try {
                 persistCatalog(nextCatalog)
             } catch (persistErr: Exception) {
-                val failureCode = (persistErr as? AppFailure)?.code ?: "storage_unavailable"
-                invalidateReplay(requestId, failureCode)
-                if (previousMemberId.isNotEmpty() && previousMemberId != memberId) {
-                    val newGen = snap.objects("groups").firstOrNull { it.string("groupId") == groupId }?.optLong("generation", -1L)?.takeIf { it >= 0L }
-                    runCatching {
-                        selectLive(groupId, previousMemberId, newCompensationRequestId(), snap.string("session"), snap.optLong("revision"), newGen)
-                    }
+                val generation = snap.objects("groups").firstOrNull { it.string("groupId") == groupId }?.getLong("generation")
+                if (previousMemberId.isNotEmpty() && previousMemberId != memberId && generation != null) runCatching {
+                    selectLive(groupId, previousMemberId, newCompensationRequestId(), snap.getString("session"), snap.getLong("revision"), generation)
                 }
                 throw persistErr
             }
@@ -887,34 +869,20 @@ class Repository(private val app: ElarniApplication) {
             installedPolicyRevision, isPolicySession, policySnapshotError,
         ).joinToString("\u0000")
 
-        /** Requires ALL concurrency guard identifiers for a live VPN `selectPolicyMember` command. */
-        internal fun requireLivePolicySelectionGuards(args: JSONObject): LivePolicySelectionGuards {
+        /** Requires ALL concurrency guard identifiers for a live VPN `selectPolicyMember` or `checkPolicyGroup` command. */
+        internal fun requireLivePolicyGuards(args: JSONObject): LivePolicyGuards {
             val session = (args.opt("session") as? String)?.takeIf { it.isNotEmpty() && it.none(Char::isISOControl) }
                 ?: throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
             val expectedRev = RoutingExplain.strictNonNegativeLong(args, "expectedRevision")
                 ?: throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
             val expectedGen = RoutingExplain.strictNonNegativeLong(args, "expectedGroupGeneration")
                 ?: throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
-            return LivePolicySelectionGuards(session, expectedRev, expectedGen)
-        }
-
-        /** Requires ALL concurrency guard identifiers for a live VPN `checkPolicyGroup` command. */
-        internal fun requireLivePolicyCheckGuards(args: JSONObject): LivePolicyCheckGuards {
-            val session = (args.opt("session") as? String)?.takeIf { it.isNotEmpty() && it.none(Char::isISOControl) }
-                ?: throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
-            val expectedRev = RoutingExplain.strictNonNegativeLong(args, "expectedRevision")
-                ?: throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
-            val expectedGen = RoutingExplain.strictNonNegativeLong(args, "expectedGroupGeneration")
-                ?: throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
-            return LivePolicyCheckGuards(session, expectedRev, expectedGen)
+            return LivePolicyGuards(session, expectedRev, expectedGen)
         }
 
         /**
-         * Executes the `checkPolicyGroup` repository command against [policy]: rejects caller URLs,
-         * enforces complete live concurrency guards, unconditionally reads a fresh native snapshot
-         * via [Engine.PolicySessionController.readPolicyGroups] (never relying on the cached
-         * [Engine.PolicySessionController.latestSnapshot]), verifies `expectedGroupGeneration`, and
-         * only then dispatches [Engine.PolicySessionController.checkPolicyGroup].
+         * Executes the `checkPolicyGroup` repository command against [policy]: rejects caller URLs and
+         * requires the complete live concurrency guards, which the core compares.
          */
         internal fun executeCheckPolicyGroup(
             args: JSONObject,
@@ -924,44 +892,8 @@ class Repository(private val app: ElarniApplication) {
             if (args.has("url") || args.has("target")) throw AppFailure("invalid_input")
             val groupId = args.string("groupId").ifEmpty { fallbackId }
             if (groupId.isEmpty()) throw AppFailure("invalid_input")
-            val guards = requireLivePolicyCheckGuards(args)
-            verifyFreshLivePolicyCheckGeneration(groupId, guards) { policy.readPolicyGroups() }
-            return policy.checkPolicyGroup(groupId, guards.session, guards.expectedRevision)
-        }
-
-        /**
-         * Reads the authoritative live snapshot from [readFresh] (never relying on an asynchronously
-         * cached snapshot) and verifies Android-side `expectedGroupGeneration` plus session and revision.
-         */
-        internal fun verifyFreshLivePolicyCheckGeneration(
-            groupId: String,
-            guards: LivePolicyCheckGuards,
-            readFresh: () -> JSONObject,
-        ): JSONObject {
-            val freshSnap = readFresh()
-            verifyLivePolicyCheckGeneration(freshSnap, groupId, guards)
-            return freshSnap
-        }
-        internal fun verifyLivePolicyCheckGeneration(
-            liveSnapshotRaw: JSONObject?,
-            groupId: String,
-            guards: LivePolicyCheckGuards,
-        ) {
-            val parsed = PolicyLiveSnapshot.parse(
-                raw = liveSnapshotRaw,
-                connected = true,
-                expectPolicySession = true,
-                installedPolicyRevision = guards.expectedRevision,
-                expectedSession = guards.session,
-            )
-            if (parsed == null || parsed.unknown || parsed.stale) {
-                throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
-            }
-            val group = parsed.group(groupId)
-                ?: throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
-            if (group.generation != guards.expectedGroupGeneration) {
-                throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
-            }
+            val guards = requireLivePolicyGuards(args)
+            return policy.checkPolicyGroup(groupId, guards.session, guards.expectedRevision, guards.expectedGroupGeneration)
         }
 
         /**
@@ -2076,7 +2008,7 @@ class Repository(private val app: ElarniApplication) {
                 if (existingGroup.objects("members").none { it.string("id") == memberId }) throw AppFailure(PolicyRouting.ERR_REFERENCE_MISSING)
                 if (engine.running && engine.isPolicySession) {
                     val requestId = args.string("requestId").ifEmpty { newId() }
-                    val guards = requireLivePolicySelectionGuards(args)
+                    val guards = requireLivePolicyGuards(args)
                     captureRevisionLabels(catalog, engine.policyGroupsSnapshot?.optLong("revision", 0L) ?: 0L, exactInstall = false)
                     // Live selection switches the core's balancer directly without recreating VPN TUN or restarting Xray.
                     val outcome = try {
@@ -2089,8 +2021,7 @@ class Repository(private val app: ElarniApplication) {
                             expectedRevision = guards.expectedRevision,
                             expectedGroupGeneration = guards.expectedGroupGeneration,
                             previousSnapshot = engine.policyGroupsSnapshot,
-                            selectLive = engine::selectPolicyMemberWithReplay,
-                            invalidateReplay = engine::invalidatePolicySelectionReplay,
+                            selectLive = engine::selectPolicyMember,
                             persistCatalog = ::persist,
                         )
                     } catch (persistErr: Exception) {
@@ -2098,22 +2029,21 @@ class Repository(private val app: ElarniApplication) {
                         publish()
                         throw persistErr
                     }
-                    outcome.nextCatalog?.let { nextCatalog ->
-                        catalog = nextCatalog; revision++
-                        val snapRev = outcome.publishedSnapshot?.optLong("revision", 0L) ?: 0L
-                        captureRevisionLabels(nextCatalog, manifestRevision = 0L, exactInstall = false)
-                        val health = PolicyRouting.summarizePolicyHealth(nextCatalog)
-                        mutable.update { it.copy(
-                            isPolicySession = engine.isPolicySession,
-                            installedPolicyRevision = if (snapRev > 0L) snapRev else it.installedPolicyRevision,
-                            policyGroupsSnapshot = outcome.publishedSnapshot,
-                            policySnapshotError = null,
-                            policyRepairSummary = health.takeIf { h -> h.hasIssues }?.toJson(),
-                            runningCatalogRevision = if (it.usingPreviousConfig) it.runningCatalogRevision else nextCatalog.revision,
-                            pendingCatalogRevision = nextCatalog.revision,
-                        ) }
-                        publish()
-                    }
+                    val nextCatalog = outcome.nextCatalog
+                    catalog = nextCatalog; revision++
+                    val snapRev = outcome.publishedSnapshot.optLong("revision", 0L)
+                    captureRevisionLabels(nextCatalog, manifestRevision = 0L, exactInstall = false)
+                    val health = PolicyRouting.summarizePolicyHealth(nextCatalog)
+                    mutable.update { it.copy(
+                        isPolicySession = engine.isPolicySession,
+                        installedPolicyRevision = if (snapRev > 0L) snapRev else it.installedPolicyRevision,
+                        policyGroupsSnapshot = outcome.publishedSnapshot,
+                        policySnapshotError = null,
+                        policyRepairSummary = health.takeIf { h -> h.hasIssues }?.toJson(),
+                        runningCatalogRevision = if (it.usingPreviousConfig) it.runningCatalogRevision else nextCatalog.revision,
+                        pendingCatalogRevision = nextCatalog.revision,
+                    ) }
+                    publish()
                     return outcome.response
                 }
                 val candidate = catalog.copy()
@@ -2561,10 +2491,9 @@ class Repository(private val app: ElarniApplication) {
         val (request, policyActive, slotMap) = built
         request.put("profile", node.getJSONObject("config"))
         route?.let { assets.originals(it) }?.takeIf { it.length() > 0 }?.let { request.put("files", it) }
-        val revLabels = revisionLabelsSnapshot()
         if (policyActive) {
             if (strictKillSwitch) request.put("strictKillSwitch", true)
-            RoutingExplain.directSourcesLiveState(live, slotMap, revLabels)?.let { request.put("liveState", it) }
+            RoutingExplain.directSourcesLiveState(live, slotMap)?.let { request.put("liveState", it) }
         }
         val cacheKey = RoutingExplain.directSourcesCacheKey(
             catalog = publishedCatalog,
@@ -2607,10 +2536,9 @@ class Repository(private val app: ElarniApplication) {
         )
         request.put("profile", node.getJSONObject("config"))
         route?.let { assets.originals(it) }?.takeIf { it.length() > 0 }?.let { request.put("files", it) }
-        val revLabels = revisionLabelsSnapshot()
         if (policyActive) {
             if (strictKillSwitch) request.put("strictKillSwitch", true)
-            RoutingExplain.directSourcesLiveState(live, slotMap, revLabels)?.let { request.put("liveState", it) }
+            RoutingExplain.directSourcesLiveState(live, slotMap)?.let { request.put("liveState", it) }
         }
         val reply = Native.domain("directSources", request)
         // Strict validation before returning to caller.

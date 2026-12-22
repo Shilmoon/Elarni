@@ -98,11 +98,6 @@ object RoutingExplain {
         return strictLong(obj.opt(key))?.takeIf { it >= 0L }
     }
 
-    internal fun strictNonNegativeInt(obj: JSONObject, key: String): Int? {
-        val value = strictNonNegativeLong(obj, key) ?: return null
-        return if (value <= Int.MAX_VALUE.toLong()) value.toInt() else null
-    }
-
     private fun requireSupportedSchema(response: JSONObject) {
         if (response.has("schemaVersion")) {
             val ver = strictLong(response.opt("schemaVersion"))
@@ -440,7 +435,6 @@ object RoutingExplain {
         PolicyRuntimeMeta(
             revision = parseLongOpt(it, "revision"),
             policySequence = parseLongOpt(it, "policySequence"),
-            routeGeneration = parseLongOpt(it, "routeGeneration"),
             usingPreviousConfig = it.optBoolean("usingPreviousConfig", false),
         )
     }
@@ -719,76 +713,6 @@ object RoutingExplain {
             }
         }
 
-    /**
-     * Converts a parsed live [PolicyLiveSnapshot] into a strict Rust `RuntimeExplainSnapshot` v1, filtering to catalog-known IDs.
-     * Refuses to attach live runtime state against a diverged pending [catalog] when server bindings changed or lack installed-revision proof,
-     * preventing a newer pending catalog server from masquerading as the running live exit.
-     */
-    fun buildRuntimeExplainSnapshot(
-        snapshot: PolicyLiveSnapshot?,
-        catalog: Catalog,
-        usingPreviousConfig: Boolean,
-        revisionLabels: Map<Long, PolicyRevisionLabels> = emptyMap(),
-    ): JSONObject? {
-        if (snapshot == null || snapshot.unknown || snapshot.stale || usingPreviousConfig) return null
-        val catalogGroups = catalog.policyGroups.associateBy { it.string("id") }
-        val installedLabels = revisionLabels[snapshot.revision]
-        val revisionDiffers = catalog.revision > 0L && snapshot.revision != catalog.revision
-        val groups = JSONArray()
-        for (g in snapshot.groups) {
-            val gid = g.groupId ?: continue
-            val catGroup = catalogGroups[gid] ?: return null
-            val catMembersById = LinkedHashMap<String, Pair<String, String>>()
-            catGroup.objects("members").forEach { m ->
-                val mid = m.string("id")
-                val s = m.optJSONObject("server")
-                val ref = s?.let { it.string("subscriptionId") to it.string("nodeId") }
-                if (mid.isNotEmpty() && ref != null && ref.first.isNotEmpty() && ref.second.isNotEmpty()) {
-                    catMembersById[mid] = ref
-                }
-            }
-            val rustState = when (g.state) {
-                "probing" -> "checking"
-                in validGroupStates -> g.state
-                else -> continue
-            }
-            val members = JSONArray()
-            for (m in g.members) {
-                val mid = m.memberId ?: continue
-                val catServer = catMembersById[mid] ?: return null
-                // Verify the running member's server binding matches the catalog before joining runtime IDs to catalog metadata.
-                val runningServer = m.server ?: installedLabels?.memberServers?.get(gid to mid)
-                if (runningServer != null && runningServer != catServer) return null
-                if (revisionDiffers && runningServer == null) return null
-                val rustMemberState = when (m.state) {
-                    "active", "available", "unavailable" -> m.state
-                    "probing" -> "available"
-                    "blocked" -> "unavailable"
-                    else -> continue
-                }
-                val entry = obj("memberId" to mid, "state" to rustMemberState)
-                m.reason?.filterNot(Char::isISOControl)?.trim()?.takeIf { it.isNotEmpty() && it.toByteArray(Charsets.UTF_8).size <= 128 }?.let { entry.put("reason", it) }
-                m.latencyMs?.let { entry.put("latencyMs", it) }
-                m.sampleAgeMs?.let { entry.put("sampleAgeMs", it) }
-                members.put(entry)
-            }
-            val entry = obj("groupId" to gid, "generation" to g.generation, "state" to rustState)
-            if (rustState in setOf("ready", "degraded") && g.activeMemberId != null && g.activeMemberId in catMembersById) {
-                entry.put("activeMemberId", g.activeMemberId)
-            }
-            g.reason?.filterNot(Char::isISOControl)?.trim()?.takeIf { it.isNotEmpty() && it.toByteArray(Charsets.UTF_8).size <= 128 }?.let { entry.put("reason", it) }
-            if (members.length() > 0) entry.put("members", members)
-            groups.put(entry)
-        }
-        return obj(
-            "version" to PolicyRouting.ROUTING_POLICY_VERSION,
-            "revision" to snapshot.revision,
-            "policySequence" to snapshot.policySequence,
-            "usingPreviousConfig" to false,
-            "groups" to groups,
-        )
-    }
-
     /** Builds a v2 `routingOverview` request (`policyVersion: 1`, secret-free). Never carries live runtime state for non-active previews. */
     fun policyOverviewRequest(
         catalog: Catalog,
@@ -799,9 +723,7 @@ object RoutingExplain {
         serverCarriesUdp: Boolean,
         systemDnsUnavailable: Boolean = false,
         liveSnapshot: PolicyLiveSnapshot? = null,
-        usingPreviousConfig: Boolean = false,
         includeRuntime: Boolean = true,
-        revisionLabels: Map<Long, PolicyRevisionLabels> = emptyMap(),
     ): JSONObject {
         val payload = obj(
             "policyVersion" to PolicyRouting.ROUTING_POLICY_VERSION,
@@ -819,9 +741,7 @@ object RoutingExplain {
         if (explainCatalog.length() > 0) payload.put("catalog", explainCatalog)
         val managed = buildManagedLists(route)
         if (managed.length() > 0) payload.put("managedLists", managed)
-        if (includeRuntime) {
-            buildRuntimeExplainSnapshot(liveSnapshot, catalog, usingPreviousConfig, revisionLabels)?.let { payload.put("runtimeSnapshot", it) }
-        }
+        if (includeRuntime) liveSnapshot?.explained()?.let { payload.put("runtimeSnapshot", it) }
         if (catalog.revision > 0L) payload.put("draftRevision", catalog.revision.toString())
         route.string("assetRevision").ifEmpty { route.string("originalAssetRevision") }.takeIf(String::isNotEmpty)?.let {
             payload.put("assetRevision", it)
@@ -841,9 +761,7 @@ object RoutingExplain {
         serverCarriesUdp: Boolean,
         systemDnsUnavailable: Boolean = false,
         liveSnapshot: PolicyLiveSnapshot? = null,
-        usingPreviousConfig: Boolean = false,
         includeRuntime: Boolean = true,
-        revisionLabels: Map<Long, PolicyRevisionLabels> = emptyMap(),
     ): JSONObject {
         val payload = obj(
             "policyVersion" to PolicyRouting.ROUTING_POLICY_VERSION,
@@ -868,9 +786,7 @@ object RoutingExplain {
         if (routes != null) payload.put("routes", routes)
         val explainCatalog = buildExplainCatalog(catalog)
         if (explainCatalog.length() > 0) payload.put("catalog", explainCatalog)
-        if (includeRuntime) {
-            buildRuntimeExplainSnapshot(liveSnapshot, catalog, usingPreviousConfig, revisionLabels)?.let { payload.put("runtimeSnapshot", it) }
-        }
+        if (includeRuntime) liveSnapshot?.explained()?.let { payload.put("runtimeSnapshot", it) }
         if (catalog.revision > 0L) payload.put("draftRevision", catalog.revision.toString())
         return payload
     }
@@ -882,40 +798,19 @@ object RoutingExplain {
     fun directSourcesLiveState(
         liveSnapshot: PolicyLiveSnapshot?,
         slotMap: PolicyRouting.PolicySlotMap?,
-        revisionLabels: Map<Long, PolicyRevisionLabels> = emptyMap(),
     ): JSONObject? {
         if (liveSnapshot == null || slotMap == null || slotMap.groupIds.isEmpty()) return null
-        val installedLabels = revisionLabels[liveSnapshot.revision]
-        val revisionDiffers = slotMap.revision > 0L && slotMap.revision != liveSnapshot.revision
-        val groups = JSONArray()
-        slotMap.groupIds.forEachIndexed { gSlot, gid ->
-            if (liveSnapshot.unknown || liveSnapshot.stale) {
-                groups.put(obj("slot" to gSlot, "state" to "unknown"))
-            } else {
-                val live = liveSnapshot.group(gid)
-                when {
-                    live == null -> groups.put(obj("slot" to gSlot, "state" to "unknown"))
-                    live.state == "blocked" -> groups.put(obj("slot" to gSlot, "state" to "blocked"))
-                    live.state in setOf("ready", "degraded") -> {
-                        val mSlot = live.activeMemberId?.let { slotMap.memberSlot(gSlot, it) }?.takeIf { it >= 0 } ?: live.activeSlot
-                        val slotServer = mSlot?.let { slotMap.serverFor(gSlot, it) }
-                        val liveMember = live.members.firstOrNull { (live.activeMemberId != null && it.memberId == live.activeMemberId) || it.slot == live.activeSlot }
-                        val runningServer = liveMember?.server ?: live.activeMemberId?.let { installedLabels?.memberServers?.get(gid to it) }
-                        val bindingMatches = slotServer != null && (
-                            (runningServer != null && runningServer == slotServer) ||
-                                (!revisionDiffers && runningServer == null)
-                            )
-                        if (mSlot != null && mSlot >= 0 && bindingMatches) {
-                            groups.put(obj("slot" to gSlot, "state" to "active", "activeMember" to mSlot))
-                        } else {
-                            groups.put(obj("slot" to gSlot, "state" to "unknown"))
-                        }
-                    }
-                    else -> groups.put(obj("slot" to gSlot, "state" to "unknown"))
-                }
+        return obj("groups" to JSONArray(slotMap.groupIds.mapIndexed { slot, groupId ->
+            val live = liveSnapshot.takeUnless { it.stale }?.group(groupId)
+            val running = live?.active
+            val memberSlot = running?.let { slotMap.memberSlot(slot, it.memberId) } ?: -1
+            when {
+                live?.state == "blocked" -> obj("slot" to slot, "state" to "blocked")
+                running != null && slotMap.serverFor(slot, memberSlot) == running.server ->
+                    obj("slot" to slot, "state" to "active", "activeMember" to memberSlot)
+                else -> obj("slot" to slot, "state" to "unknown")
             }
-        }
-        return obj("groups" to groups)
+        }))
     }
 
     /**
@@ -1443,7 +1338,6 @@ data class PolicyExplainWarning(
 data class PolicyRuntimeMeta(
     val revision: Long?,
     val policySequence: Long?,
-    val routeGeneration: Long?,
     val usingPreviousConfig: Boolean,
 )
 
@@ -1576,8 +1470,8 @@ data class PolicyPathFound(
 /** Parsed live runtime status of one member in an installed policy group. */
 data class PolicyLiveMemberStatus(
     val slot: Int,
-    val memberId: String?,
-    val server: Pair<String, String>?,
+    val memberId: String,
+    val server: Pair<String, String>,
     val state: String,
     val reason: String?,
     val latencyMs: Long?,
@@ -1587,20 +1481,21 @@ data class PolicyLiveMemberStatus(
 /** Parsed live runtime status of one installed policy group. */
 data class PolicyLiveGroupStatus(
     val slot: Int,
-    val groupId: String?,
+    val groupId: String,
     val generation: Long,
     val strategy: String,
     val state: String,
-    val activeSlot: Int?,
     val activeMemberId: String?,
     val reason: String?,
     val members: List<PolicyLiveMemberStatus>,
-)
+) {
+    /** The member the group uses now: a ready or degraded group has one, no other group has. */
+    val active: PolicyLiveMemberStatus? get() = members.firstOrNull { it.memberId == activeMemberId }
+}
 
 /**
- * Strictly parsed live policy group snapshot from Go `readPolicyGroups` / `PolicyListener`.
- * Missing, unreadable, corrupt, or unsupported live payloads produce explicit [unknown] == true
- * and NEVER coerce to Direct/Proxy or crash.
+ * The live status of the server groups as [Engine.PolicySessionController] keeps it, for the catalog of today.
+ * A missing, unreadable or refused status is explicitly [unknown] and NEVER coerces to Direct/Proxy.
  */
 data class PolicyLiveSnapshot(
     val session: String,
@@ -1610,7 +1505,11 @@ data class PolicyLiveSnapshot(
     val stale: Boolean,
     val unknown: Boolean,
     val errorCode: String? = null,
+    private val reply: JSONObject? = null,
 ) {
+    /** What an explanation of the routing takes as `runtimeSnapshot`: the status as it came, null unless it is known and current. */
+    fun explained(): JSONObject? = reply?.takeUnless { unknown || stale }?.copy()?.put("usingPreviousConfig", false)
+
     fun group(groupId: String): PolicyLiveGroupStatus? = groups.firstOrNull { it.groupId == groupId }
 
     fun selectArgs(groupId: String, memberId: String, requestId: String = newId()): JSONObject? {
@@ -1638,9 +1537,6 @@ data class PolicyLiveSnapshot(
     }
 
     companion object {
-        private val validStates = setOf("inactive", "checking", "probing", "ready", "degraded", "blocked")
-        private val validMemberStates = setOf("available", "active", "probing", "unavailable", "blocked")
-
         fun unknown(stale: Boolean = false, errorCode: String? = null) = PolicyLiveSnapshot(
             session = "",
             revision = 0L,
@@ -1654,7 +1550,7 @@ data class PolicyLiveSnapshot(
         /**
          * Parses [raw] into a [PolicyLiveSnapshot].
          * Returns `null` when disconnected (no live session); returns explicit [unknown] if connected
-         * to a policy session with missing/unreadable/corrupt/unsupported data.
+         * to a policy session without a status that fits its groups.
          */
         fun parse(
             raw: JSONObject?,
@@ -1664,146 +1560,34 @@ data class PolicyLiveSnapshot(
             runningCatalogRevision: Long = 0L,
             installedPolicyRevision: Long = 0L,
             usingPreviousConfig: Boolean = false,
-            expectedSession: String? = null,
             snapshotError: String? = null,
         ): PolicyLiveSnapshot? {
             if (!connected) return null
             val revisionDiverged = usingPreviousConfig || (runningCatalogRevision > 0L && catalogRevision > 0L && runningCatalogRevision != catalogRevision)
             if (snapshotError != null) return unknown(stale = revisionDiverged, errorCode = snapshotError)
             if (raw == null) return if (expectPolicySession) unknown(stale = revisionDiverged) else null
-            if (raw.has("version")) {
-                val ver = RoutingExplain.strictLong(raw.opt("version"))
-                if (ver != PolicyRouting.ROUTING_POLICY_VERSION.toLong()) {
-                    return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
-                }
-            }
-            val session = (raw.opt("session") as? String)?.takeIf { it.isNotEmpty() && it.none(Char::isISOControl) }
-                ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-            val groupsArray = raw.optJSONArray("groups")
-                ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-            val rev = RoutingExplain.strictNonNegativeLong(raw, "revision")
-                ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-            val seq = RoutingExplain.strictNonNegativeLong(raw, "policySequence")
-                ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-            val parsedGroups = ArrayList<PolicyLiveGroupStatus>(groupsArray.length())
-            val seenGroupSlots = HashSet<Int>()
-            val seenGroupIds = HashSet<String>()
-            for (i in 0 until groupsArray.length()) {
-                val g = groupsArray.optJSONObject(i) ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-                val gSlot = RoutingExplain.strictNonNegativeInt(g, "slot")
-                    ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-                if (gSlot >= groupsArray.length() || !seenGroupSlots.add(gSlot)) {
-                    return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-                }
-                val groupId = if (g.has("groupId") && !g.isNull("groupId")) {
-                    (g.opt("groupId") as? String)?.takeIf(String::isNotEmpty)
-                        ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-                } else null
-                if (groupId != null && !seenGroupIds.add(groupId)) {
-                    return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-                }
-                val generation = RoutingExplain.strictNonNegativeLong(g, "generation")
-                    ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-                val strategy = (g.opt("strategy") as? String).orEmpty()
-                val state = (g.opt("state") as? String).orEmpty()
-                if (strategy !in PolicyRouting.VALID_STRATEGIES || state !in validStates) {
-                    return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
-                }
-                val mArr = g.optJSONArray("members") ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-                val parsedMembers = ArrayList<PolicyLiveMemberStatus>(mArr.length())
-                val memberBySlot = HashMap<Int, PolicyLiveMemberStatus>(mArr.length())
-                val seenMemberIds = HashSet<String>()
-                var activeMemberCount = 0
-                var activeStateMember: PolicyLiveMemberStatus? = null
-                for (j in 0 until mArr.length()) {
-                    val m = mArr.optJSONObject(j) ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-                    val mSlot = RoutingExplain.strictNonNegativeInt(m, "slot")
-                        ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-                    if (mSlot >= mArr.length() || memberBySlot.containsKey(mSlot)) {
-                        return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-                    }
-                    val mId = if (m.has("memberId") && !m.isNull("memberId")) {
-                        (m.opt("memberId") as? String)?.takeIf(String::isNotEmpty)
-                            ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-                    } else null
-                    if (mId != null && !seenMemberIds.add(mId)) {
-                        return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-                    }
-                    val mState = (m.opt("state") as? String).orEmpty()
-                    if (mState !in validMemberStates) {
-                        return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
-                    }
-                    val latencyMs = if (m.has("latencyMs") && !m.isNull("latencyMs")) {
-                        RoutingExplain.strictNonNegativeLong(m, "latencyMs")
-                            ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-                    } else null
-                    val sampleAgeMs = if (m.has("sampleAgeMs") && !m.isNull("sampleAgeMs")) {
-                        RoutingExplain.strictNonNegativeLong(m, "sampleAgeMs")
-                            ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-                    } else null
-                    val srv = m.optJSONObject("server")?.let { s ->
-                        val sid = s.string("subscriptionId"); val nid = s.string("nodeId")
-                        if (sid.isNotEmpty() && nid.isNotEmpty()) sid to nid else null
-                    }
-                    val parsedMember = PolicyLiveMemberStatus(
-                        slot = mSlot,
-                        memberId = mId,
-                        server = srv,
-                        state = mState,
-                        reason = m.string("reason").takeIf(String::isNotEmpty),
-                        latencyMs = latencyMs,
-                        sampleAgeMs = sampleAgeMs,
-                    )
-                    memberBySlot[mSlot] = parsedMember
-                    parsedMembers += parsedMember
-                    if (mState == "active") {
-                        activeMemberCount++
-                        activeStateMember = parsedMember
-                    }
-                }
-                if (activeMemberCount > 1) return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-                val activeSlot = if (g.has("active") && !g.isNull("active")) {
-                    val slot = RoutingExplain.strictNonNegativeInt(g, "active")
-                        ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-                    if (!memberBySlot.containsKey(slot)) {
-                        return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-                    }
-                    slot
-                } else null
-                val activeMemberId = if (g.has("activeMemberId") && !g.isNull("activeMemberId")) {
-                    (g.opt("activeMemberId") as? String)?.takeIf(String::isNotEmpty)
-                        ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-                } else null
-                if (state in setOf("ready", "degraded")) {
-                    val chosen = when {
-                        activeSlot != null -> memberBySlot[activeSlot]
-                        activeMemberId != null -> parsedMembers.firstOrNull { it.memberId == activeMemberId }
-                        else -> null
-                    } ?: return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-                    if (chosen.state != "active") {
-                        return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-                    }
-                    if (activeMemberId != null && chosen.memberId != null && chosen.memberId != activeMemberId) {
-                        return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-                    }
-                    if (activeStateMember != null && activeStateMember.slot != chosen.slot) {
-                        return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-                    }
-                } else {
-                    if (activeSlot != null || activeMemberId != null || activeMemberCount > 0) {
-                        return unknown(stale = revisionDiverged, errorCode = PolicyRouting.ERR_POLICY_INVALID)
-                    }
-                }
-                parsedGroups += PolicyLiveGroupStatus(
-                    slot = gSlot,
-                    groupId = groupId,
-                    generation = generation,
-                    strategy = strategy,
-                    state = state,
-                    activeSlot = activeSlot,
-                    activeMemberId = activeMemberId ?: activeSlot?.let { memberBySlot[it]?.memberId },
+            if (raw.optBoolean("unknown")) return unknown(stale = revisionDiverged, errorCode = raw.string("error"))
+            val rev = raw.getLong("revision")
+            val groups = raw.objects("groups").map { g ->
+                PolicyLiveGroupStatus(
+                    slot = g.getInt("slot"),
+                    groupId = g.getString("groupId"),
+                    generation = g.getLong("generation"),
+                    strategy = g.getString("strategy"),
+                    state = g.getString("state"),
+                    activeMemberId = g.string("activeMemberId").takeIf(String::isNotEmpty),
                     reason = g.string("reason").takeIf(String::isNotEmpty),
-                    members = parsedMembers,
+                    members = g.objects("members").map { m ->
+                        PolicyLiveMemberStatus(
+                            slot = m.getInt("slot"),
+                            memberId = m.getString("memberId"),
+                            server = m.getJSONObject("server").let { it.getString("subscriptionId") to it.getString("nodeId") },
+                            state = m.getString("state"),
+                            reason = m.string("reason").takeIf(String::isNotEmpty),
+                            latencyMs = RoutingExplain.strictNonNegativeLong(m, "latencyMs"),
+                            sampleAgeMs = RoutingExplain.strictNonNegativeLong(m, "sampleAgeMs"),
+                        )
+                    },
                 )
             }
             val expectedRev = when {
@@ -1812,9 +1596,8 @@ data class PolicyLiveSnapshot(
                 catalogRevision > 0L -> catalogRevision
                 else -> 0L
             }
-            val sessionChanged = !expectedSession.isNullOrEmpty() && session != expectedSession
-            val stale = revisionDiverged || sessionChanged || (expectedRev > 0L && rev != expectedRev)
-            return PolicyLiveSnapshot(session, rev, seq, parsedGroups, stale = stale, unknown = false)
+            val stale = revisionDiverged || (expectedRev > 0L && rev != expectedRev)
+            return PolicyLiveSnapshot(raw.getString("session"), rev, raw.getLong("policySequence"), groups, stale = stale, unknown = false, reply = raw)
         }
     }
 }
@@ -1825,14 +1608,12 @@ data class PolicyRevisionLabels(
     val groups: Map<String, String>,
     val servers: Map<Pair<String, String>, String>,
     val members: Map<Pair<String, String>, String>,
-    val memberServers: Map<Pair<String, String>, Pair<String, String>> = emptyMap(),
 ) {
     companion object {
         fun capture(catalog: Catalog, revision: Long = catalog.revision): PolicyRevisionLabels {
             val servers = PolicyPickerHelper.serverCandidates(catalog, includeHidden = true).associate { it.ref to it.displayLabel }
             val groups = LinkedHashMap<String, String>()
             val members = LinkedHashMap<Pair<String, String>, String>()
-            val memberServers = LinkedHashMap<Pair<String, String>, Pair<String, String>>()
             catalog.policyGroups.forEach { g ->
                 val gid = g.string("id"); val gname = g.string("name")
                 if (gid.isNotEmpty() && gname.isNotEmpty()) groups[gid] = gname
@@ -1840,13 +1621,10 @@ data class PolicyRevisionLabels(
                     val mid = m.string("id")
                     val s = m.optJSONObject("server") ?: return@forEach
                     val ref = s.string("subscriptionId") to s.string("nodeId")
-                    if (gid.isNotEmpty() && mid.isNotEmpty() && ref.first.isNotEmpty() && ref.second.isNotEmpty()) {
-                        memberServers[gid to mid] = ref
-                        servers[ref]?.let { members[gid to mid] = it }
-                    }
+                    if (gid.isNotEmpty() && mid.isNotEmpty()) servers[ref]?.let { members[gid to mid] = it }
                 }
             }
-            return PolicyRevisionLabels(revision, groups, servers, members, memberServers)
+            return PolicyRevisionLabels(revision, groups, servers, members)
         }
     }
 }
@@ -1889,28 +1667,20 @@ object PolicyLiveDisplayResolver {
         }
         val live = liveSnapshot.group(gid) ?: return PolicyLiveExitDisplay("unknown", null, unknown = true)
         if (live.state == "blocked") return PolicyLiveExitDisplay("blocked", null, unknown = false)
-        if (live.state !in setOf("ready", "degraded")) return PolicyLiveExitDisplay(live.state, null, unknown = false)
+        val active = live.active ?: return PolicyLiveExitDisplay(live.state, null, unknown = false)
 
-        val activeMid = live.activeMemberId
-        val activeLiveMember = live.members.firstOrNull { (activeMid != null && it.memberId == activeMid) || it.slot == live.activeSlot }
         val installedLabels = revisionLabels[liveSnapshot.revision]
         // 1. Always prefer labels captured for the exact installed policy revision.
-        val fromInstalled = activeLiveMember?.server?.let { installedLabels?.servers?.get(it) }
-            ?: activeMid?.let { installedLabels?.members?.get(gid to it) }
+        val fromInstalled = installedLabels?.servers?.get(active.server) ?: installedLabels?.members?.get(gid to active.memberId)
         if (fromInstalled != null) {
             return PolicyLiveExitDisplay(live.state, fromInstalled, unknown = false)
         }
-        // 2. Only fall back to current catalog when not diverged AND (same revision or exact server ref matches).
+        // 2. Only fall back to current catalog when not diverged AND the server is the same.
         val revisionDiverged = liveSnapshot.stale || usingPreviousConfig || (catalog.revision > 0L && liveSnapshot.revision != catalog.revision)
-        val catMemberRef = activeMid?.let { mid ->
-            members.firstOrNull { it.string("id") == mid }?.optJSONObject("server")?.let { s ->
-                val sid = s.string("subscriptionId"); val nid = s.string("nodeId")
-                if (sid.isNotEmpty() && nid.isNotEmpty()) sid to nid else null
-            }
-        }
-        val liveServer = activeLiveMember?.server
-        if (!revisionDiverged && (liveServer == null || liveServer == catMemberRef)) {
-            val label = (liveServer ?: catMemberRef)?.let(catalogServerLabels::get)
+        val catMemberRef = members.firstOrNull { it.string("id") == active.memberId }?.optJSONObject("server")
+            ?.let { it.string("subscriptionId") to it.string("nodeId") }
+        if (!revisionDiverged && active.server == catMemberRef) {
+            val label = catalogServerLabels[active.server]
             if (label != null) return PolicyLiveExitDisplay(live.state, label, unknown = false)
         }
         // Installed revision diverged from pending catalog and installed labels are unavailable: fail closed to unknown.
@@ -1932,12 +1702,11 @@ object PolicyLiveDisplayResolver {
         if (connected && liveSnapshot != null && !liveSnapshot.unknown) {
             val installedLabels = revisionLabels[liveSnapshot.revision]
             installedLabels?.let { labels ->
-                liveMember?.server?.let { labels.servers[it] }?.let { return it }
+                liveMember?.let { labels.servers[it.server] }?.let { return it }
                 labels.members[groupId to memberId]?.let { return it }
             }
             val revisionDiverged = liveSnapshot.stale || usingPreviousConfig || (catalogRevision > 0L && liveSnapshot.revision != catalogRevision)
-            val liveServer = liveMember?.server
-            if (revisionDiverged || (liveServer != null && liveServer != catalogServerRef)) {
+            if (revisionDiverged || (liveMember != null && liveMember.server != catalogServerRef)) {
                 return null
             }
         }

@@ -124,7 +124,7 @@ class PolicyRoutingTest {
         assertEquals(listOf(0, 1), policyRouting.objects("groups").single().getJSONArray("members").let { m -> List(m.length(), m::getInt) })
         assertEquals(0, policyRouting.objects("groups").single().getInt("selected"))
         assertEquals(listOf("g-media"), slots.groupIds)
-        assertEquals(listOf(listOf("sub-a" to "n1", "sub-b" to "b1")), slots.groupMemberServers)
+        assertEquals(listOf("sub-a" to "n1", "sub-b" to "b1", null), List(3) { slots.serverFor(0, it) })
     }
 
     @Test fun closedValidationRejectsHiddenChainedCyclicEmptyAndUnknownFieldTargets() {

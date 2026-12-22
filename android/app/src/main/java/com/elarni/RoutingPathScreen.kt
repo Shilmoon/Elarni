@@ -472,9 +472,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
                     serverCarriesUdp = udp,
                     systemDnsUnavailable = false,
                     liveSnapshot = if (!state.viewing) liveSnapshot else null,
-                    usingPreviousConfig = appState.usingPreviousConfig,
                     includeRuntime = !state.viewing,
-                    revisionLabels = revLabels,
                 )
                 RoutingExplain.policyOverviewResult(req) { Native.domain("routingOverview", it) }
             }
@@ -566,9 +564,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
                     serverCarriesUdp = udp,
                     systemDnsUnavailable = false,
                     liveSnapshot = if (!state.viewing) liveSnapshot else null,
-                    usingPreviousConfig = appState.usingPreviousConfig,
                     includeRuntime = !state.viewing,
-                    revisionLabels = revLabels,
                 )
                 RoutingExplain.policyCheckResult(req) { Native.domain("routingCheck", it) }
             }
@@ -621,7 +617,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
     val tunOff = !apps.tun
     val activeGroupsForCard = remember(policyOverview, catalog.policyGroups, liveSnapshot, state.viewing) {
         val referencedIds = policyOverview?.referencedGroups()?.mapNotNull { it.groupId }?.toSet().orEmpty()
-        val liveIds = if (!state.viewing) liveSnapshot?.groups?.mapNotNull { it.groupId }?.toSet().orEmpty() else emptySet()
+        val liveIds = if (!state.viewing) liveSnapshot?.groups?.map { it.groupId }?.toSet().orEmpty() else emptySet()
         val ids = (referencedIds + liveIds)
         catalog.policyGroups.filter { it.string("id") in ids }.ifEmpty {
             if (!state.viewing && liveSnapshot != null) catalog.policyGroups else emptyList()
@@ -1436,8 +1432,7 @@ internal fun explainTargetLabel(target: PolicyExplainTarget): String = when (tar
             )
             val stateStr = exitDisplay.state
             val activeServerLabel = exitDisplay.serverLabel
-            val activeMid = live?.activeMemberId
-            val activeLiveMember = live?.members?.firstOrNull { (activeMid != null && it.memberId == activeMid) || it.slot == live.activeSlot }
+            val activeLiveMember = live?.active
             val blocked = stateStr == "blocked"
             val metaLine = listOfNotNull(
                 policyStrategyName(strategy),
@@ -1533,14 +1528,14 @@ internal fun explainTargetLabel(target: PolicyExplainTarget): String = when (tar
             if (activeConnected && (liveSnapshot == null || liveSnapshot.unknown)) {
                 Text(tr(R.string.policy_live_unknown_detail), style = MaterialTheme.typography.bodySmall, color = Palette.warning.current)
             }
-            members.forEachIndexed { index, m ->
+            members.forEach { m ->
                 val mid = m.string("id")
                 val srv = m.optJSONObject("server")
                 val ref = srv?.let { s ->
                     val sid = s.string("subscriptionId"); val nid = s.string("nodeId")
                     if (sid.isNotEmpty() && nid.isNotEmpty()) sid to nid else null
                 }
-                val liveMember = live?.members?.firstOrNull { (it.memberId != null && it.memberId == mid) || (it.memberId == null && it.slot == index) }
+                val liveMember = live?.members?.firstOrNull { it.memberId == mid }
                 val label = PolicyLiveDisplayResolver.resolveMemberLabel(
                     groupId = gid,
                     memberId = mid,

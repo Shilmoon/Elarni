@@ -1028,19 +1028,18 @@ object PolicyRouting {
         }
     }
 
-    data class PolicySlotMap(
-        val revision: Long,
-        val groupIds: List<String>,
-        val groupMemberIds: List<List<String>>,
-        val groupMemberServers: List<List<Pair<String, String>>>,
-    ) {
+    /** The [groups] a tunnel of [revision] has, by slot: their catalog rows as they were then. */
+    data class PolicySlotMap(val revision: Long, val groups: List<JSONObject>) {
+        val groupIds: List<String> = groups.map { it.getString("id") }
+        private val members = groups.map { it.objects("members") }
         fun groupSlot(groupId: String): Int = groupIds.indexOf(groupId)
         fun memberSlot(groupSlot: Int, memberId: String): Int =
-            groupMemberIds.getOrNull(groupSlot)?.indexOf(memberId) ?: -1
+            members.getOrNull(groupSlot)?.indexOfFirst { it.getString("id") == memberId } ?: -1
         fun memberId(groupSlot: Int, memberSlot: Int): String? =
-            groupMemberIds.getOrNull(groupSlot)?.getOrNull(memberSlot)
+            members.getOrNull(groupSlot)?.getOrNull(memberSlot)?.getString("id")
         fun serverFor(groupSlot: Int, memberSlot: Int): Pair<String, String>? =
-            groupMemberServers.getOrNull(groupSlot)?.getOrNull(memberSlot)
+            members.getOrNull(groupSlot)?.getOrNull(memberSlot)?.getJSONObject("server")
+                ?.let { it.getString("subscriptionId") to it.getString("nodeId") }
     }
 
     /** Whether a managed list that the policy of [route] has a rule for was never downloaded: a start under it is refused. */
@@ -1073,10 +1072,8 @@ object PolicyRouting {
                 .firstOrNull { it in setOf("automatic", "ipv4", "ipv6") } ?: "automatic"
             obj("slot" to slot, "server" to node.getJSONObject("config"), "preferredIp" to preference)
         }
-        val groupIds = plan.strings("groupIds"); val groups = catalog.policyGroups.associateBy { it.string("id") }
-        val members = groupIds.map { groups.getValue(it).objects("members") }
-        val slots = PolicySlotMap(revision, groupIds, members.map { list -> list.map { it.string("id") } },
-            members.map { list -> list.map { m -> m.getJSONObject("server").let { it.getString("subscriptionId") to it.getString("nodeId") } } })
+        val groups = catalog.policyGroups.associateBy { it.string("id") }
+        val slots = PolicySlotMap(revision, plan.strings("groupIds").map { groups.getValue(it).copy() })
         return obj("version" to ROUTING_POLICY_VERSION, "revision" to revision, "budgetClass" to DEVICE_CLASS,
             "servers" to JSONArray(runtimeServers), "groups" to plan.getJSONArray("groups")) to slots
     }

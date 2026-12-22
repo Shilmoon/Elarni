@@ -257,7 +257,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         fun reloadRoutingWithPolicy(configUtf8: String, manifest: JSONObject, session: String, expectedRevision: Long): JSONObject
         fun readPolicyGroups(): JSONObject
         fun selectPolicyMember(request: JSONObject): JSONObject
-        fun checkPolicyGroup(session: String, expectedRevision: Long, groupSlot: Int): JSONObject
+        fun checkPolicyGroup(request: JSONObject): JSONObject
         fun readConnections(epoch: Long, after: Long): JSONObject
         fun readFailover(): JSONObject
         fun activeCoreSessionId(): String
@@ -275,8 +275,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             Native.reloadRoutingWithPolicy(configUtf8, manifest, session, expectedRevision)
         override fun readPolicyGroups(): JSONObject = Native.readPolicyGroups()
         override fun selectPolicyMember(request: JSONObject): JSONObject = Native.selectPolicyMember(request)
-        override fun checkPolicyGroup(session: String, expectedRevision: Long, groupSlot: Int): JSONObject =
-            Native.checkPolicyGroup(session, expectedRevision, groupSlot)
+        override fun checkPolicyGroup(request: JSONObject): JSONObject = Native.checkPolicyGroup(request)
         override fun readConnections(epoch: Long, after: Long): JSONObject =
             Native.call("readConnections", obj("epoch" to epoch, "after" to after))
         override fun readFailover(): JSONObject = Native.call("readFailover")
@@ -287,15 +286,9 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
 
     internal enum class RecoveryOutcome { STALE, STILL_FAILED, RECOVERED }
 
-    internal data class PolicySelectionResult(
-        val snapshot: JSONObject,
-        val replayed: Boolean,
-    )
-
     /**
-     * Owns live policy session state, capability intersection, bounded `requestId` deduplication,
-     * revision slot-map history (for immutable dispatch-time `readConnections`), atomic `ReloadRouting`,
-     * probe permits, and F3 background endpoint recovery under [runtimeLock].
+     * Owns live policy session state, capability intersection, revision slot-map history (for immutable dispatch-time
+     * `readConnections`), atomic `ReloadRouting`, probe permits, and F3 background endpoint recovery under [runtimeLock].
      */
     internal class PolicySessionController(
         private val bridge: PolicyRuntimeBridge = NativePolicyRuntimeBridge,
@@ -306,7 +299,6 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         private val effectiveCheckpoint: PolicyRouting.PolicyReleaseCheckpoint
             get() = releaseCheckpoint ?: PolicyRouting.RELEASE_CHECKPOINT
         companion object {
-            const val MAX_REPLAY_ENTRIES = 256
             const val MAX_REVISION_HISTORY = 64
         }
 
@@ -325,27 +317,9 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         @Volatile var latestSnapshot: JSONObject? = null
             private set
 
-        private data class ReplayRequestKey(
-            val expectedSession: String?,
-            val expectedRevision: Long?,
-            val expectedGroupGeneration: Long?,
-            val groupId: String,
-            val memberId: String,
-        )
-
-        private data class ReplayEntry(
-            val payloadKey: ReplayRequestKey,
-            val ack: JSONObject,
-            val compensated: Boolean = false,
-            val failureCode: String? = null,
-        )
-
         private var activeManifest: JSONObject? = null
         private val revisionSlotMaps = object : LinkedHashMap<Long, PolicyRouting.PolicySlotMap>(16, 0.75f, false) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, PolicyRouting.PolicySlotMap>) = size > MAX_REVISION_HISTORY
-        }
-        private val replayCache = object : LinkedHashMap<String, ReplayEntry>(32, 0.75f, false) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ReplayEntry>) = size > MAX_REPLAY_ENTRIES
         }
         private val liveManualSelections = LinkedHashMap<String, String>()
 
@@ -445,11 +419,9 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             activeRevision = rev
             activeManifest = policyManifest.copy()
             slotMap?.let { revisionSlotMaps[rev] = it.copy(revision = rev) }
-            val annotated = annotateSnapshotLocked(rawSnap)
-            latestSnapshot = annotated
-            syncManualSelectionsLocked(annotated)
+            val status = takeStatusLocked(rawSnap)
             endpointRecovery.arm(session, networkGeneration, failedTargets, now, online, doze)
-            annotated
+            status
         }
 
         /**
@@ -481,124 +453,53 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             activeRevision = nextRev
             activeManifest = policyManifest.copy()
             slotMap?.let { revisionSlotMaps[nextRev] = it.copy(revision = nextRev) }
-            val annotated = annotateSnapshotLocked(rawSnap)
-            latestSnapshot = annotated
-            syncManualSelectionsLocked(annotated)
+            val status = takeStatusLocked(rawSnap)
             endpointRecovery.updateMembership(session, activeMemberKeys, failedTargets, now, online)
-            annotated
+            status
         }
 
         fun readPolicyGroups(): JSONObject = synchronized(runtimeLock) {
             if (!policyManaged) throw AppFailure(PolicyRouting.ERR_SESSION_CHANGED)
-            val rawSnap = bridge.readPolicyGroups()
-            val annotated = annotateSnapshotLocked(rawSnap)
-            latestSnapshot = annotated
-            syncManualSelectionsLocked(annotated)
-            annotated
+            takeStatusLocked(bridge.readPolicyGroups())
         }
 
         /**
          * Live manual policy group member selection without recreating VPN TUN interface or restarting Xray.
-         * Enforces bounded per-session `requestId` deduplication BEFORE stale-generation rejection,
-         * distinguishes fresh execution from idempotent replay, and fails closed on mismatched payload reuse.
+         * The core compares the caller's session, revision and generation and answers a repeated [requestId].
          */
-        fun selectPolicyMemberWithReplay(
-            groupId: String,
-            memberId: String,
-            requestId: String,
-            expectedSession: String? = null,
-            expectedRevision: Long? = null,
-            expectedGroupGeneration: Long? = null,
-        ): PolicySelectionResult = synchronized(runtimeLock) {
-            PolicyRouting.enforceCheckpointForGroupSelection(effectiveCheckpoint)
-            if (!policyManaged || activeSessionId.isEmpty()) throw AppFailure(PolicyRouting.ERR_SESSION_CHANGED)
-            if (requestId.isEmpty() || requestId.toByteArray(Charsets.UTF_8).size > 128 || requestId.any(Char::isISOControl)) {
-                throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
-            }
-            if (expectedSession != null && expectedSession != activeSessionId) {
-                throw AppFailure(PolicyRouting.ERR_SESSION_CHANGED)
-            }
-            // Key replay identity strictly on stable logical caller inputs BEFORE resolving current
-            // revision slot indices or defaulting omitted expectedRevision/expectedGroupGeneration,
-            // so replays survive later selections and same-session member reorderings safely.
-            val payloadKey = ReplayRequestKey(
-                expectedSession = expectedSession,
-                expectedRevision = expectedRevision,
-                expectedGroupGeneration = expectedGroupGeneration,
-                groupId = groupId,
-                memberId = memberId,
-            )
-            replayCache[requestId]?.let { entry ->
-                if (entry.payloadKey != payloadKey) throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
-                if (entry.compensated) throw AppFailure(entry.failureCode ?: "storage_unavailable")
-                return@synchronized PolicySelectionResult(entry.ack.copy(), replayed = true)
-            }
-            val slots = revisionSlotMaps[activeRevision] ?: throw AppFailure(PolicyRouting.ERR_SESSION_CHANGED)
-            val groupSlot = slots.groupSlot(groupId)
-            if (groupSlot < 0) throw AppFailure(PolicyRouting.ERR_REFERENCE_MISSING)
-            val memberSlot = slots.memberSlot(groupSlot, memberId)
-            if (memberSlot < 0) throw AppFailure(PolicyRouting.ERR_REFERENCE_MISSING)
-            val reqRev = expectedRevision ?: activeRevision
-            val currentGen = currentGroupGenerationLocked(groupSlot)
-            val reqGen = expectedGroupGeneration ?: currentGen
-            if (reqRev != activeRevision) throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
-            if (expectedGroupGeneration != null && currentGen >= 0L && expectedGroupGeneration != currentGen) {
-                throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
-            }
-
-            val rawSnap = bridge.selectPolicyMember(obj(
-                "session" to activeSessionId,
-                "revision" to reqRev,
-                "expectedGroupGeneration" to reqGen,
-                "requestId" to requestId,
-                "group" to groupSlot,
-                "member" to memberSlot,
-            ))
-            val annotated = annotateSnapshotLocked(rawSnap)
-            latestSnapshot = annotated
-            syncManualSelectionsLocked(annotated)
-            replayCache[requestId] = ReplayEntry(payloadKey, annotated.copy())
-            PolicySelectionResult(annotated, replayed = false)
-        }
-
         fun selectPolicyMember(
             groupId: String,
             memberId: String,
             requestId: String,
-            expectedSession: String? = null,
-            expectedRevision: Long? = null,
-            expectedGroupGeneration: Long? = null,
-        ): JSONObject = selectPolicyMemberWithReplay(
-            groupId, memberId, requestId, expectedSession, expectedRevision, expectedGroupGeneration,
-        ).snapshot
-
-        /** Marks a rolled-back / compensated [requestId] so replaying it never returns an applied ack. */
-        fun invalidatePolicySelectionReplay(requestId: String, failureCode: String = "storage_unavailable") = synchronized(runtimeLock) {
-            replayCache[requestId]?.let { existing ->
-                replayCache[requestId] = existing.copy(compensated = true, failureCode = failureCode)
-            }
+            expectedSession: String,
+            expectedRevision: Long,
+            expectedGroupGeneration: Long,
+        ): JSONObject = synchronized(runtimeLock) {
+            val (slots, request) = groupRequestLocked(groupId, expectedSession, expectedRevision, expectedGroupGeneration)
+            val memberSlot = slots.memberSlot(request.getInt("group"), memberId)
+            if (memberSlot < 0) throw AppFailure(PolicyRouting.ERR_REFERENCE_MISSING)
+            takeStatusLocked(bridge.selectPolicyMember(request.put("requestId", requestId).put("member", memberSlot)))
         }
 
         /** Triggers a coalesced live probe check for an installed fallback or url-test group (no caller URL). */
         fun checkPolicyGroup(
             groupId: String,
-            expectedSession: String? = null,
-            expectedRevision: Long? = null,
+            expectedSession: String,
+            expectedRevision: Long,
+            expectedGroupGeneration: Long,
         ): JSONObject = synchronized(runtimeLock) {
+            val (_, request) = groupRequestLocked(groupId, expectedSession, expectedRevision, expectedGroupGeneration)
+            takeStatusLocked(bridge.checkPolicyGroup(request))
+        }
+
+        /** The slots of [revision], and a command to its group [groupId] with the caller's own guards. */
+        private fun groupRequestLocked(groupId: String, session: String, revision: Long, generation: Long): Pair<PolicyRouting.PolicySlotMap, JSONObject> {
             PolicyRouting.enforceCheckpointForGroupSelection(effectiveCheckpoint)
-            if (!policyManaged || activeSessionId.isEmpty()) throw AppFailure(PolicyRouting.ERR_SESSION_CHANGED)
-            if (expectedSession != null && expectedSession != activeSessionId) {
-                throw AppFailure(PolicyRouting.ERR_SESSION_CHANGED)
-            }
-            val slots = revisionSlotMaps[activeRevision] ?: throw AppFailure(PolicyRouting.ERR_SESSION_CHANGED)
+            if (!policyManaged) throw AppFailure(PolicyRouting.ERR_SESSION_CHANGED)
+            val slots = revisionSlotMaps[revision] ?: throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
             val groupSlot = slots.groupSlot(groupId)
             if (groupSlot < 0) throw AppFailure(PolicyRouting.ERR_REFERENCE_MISSING)
-            val reqRev = expectedRevision ?: activeRevision
-            val rawSnap = bridge.checkPolicyGroup(activeSessionId, reqRev, groupSlot)
-            val annotated = annotateSnapshotLocked(rawSnap)
-            latestSnapshot = annotated
-            syncManualSelectionsLocked(annotated)
-            annotated
+            return slots to obj("session" to session, "revision" to revision, "expectedGroupGeneration" to generation, "group" to groupSlot)
         }
 
         /** Reads connections and resolves immutable dispatch-time policy slots from bounded revision history. */
@@ -629,9 +530,9 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             val slots = revisionSlotMaps[activeRevision] ?: return@synchronized null
             val snap = latestSnapshot
             val groups = snap?.objects("groups").orEmpty()
-            slots.groupMemberServers.forEachIndexed { gSlot, members ->
-                val mSlot = members.indexOf(serverRef)
-                if (mSlot >= 0) {
+            slots.groups.forEachIndexed { gSlot, group ->
+                val mSlot = group.objects("members").indices.firstOrNull { slots.serverFor(gSlot, it) == serverRef }
+                if (mSlot != null) {
                     val state = groups.getOrNull(gSlot)?.objects("members")?.getOrNull(mSlot)?.string("state")
                     if (state != "unavailable") return@synchronized gSlot to mSlot
                 }
@@ -697,9 +598,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
                         activeRevision = committedRev
                         activeManifest = reprepared.policyManifest.copy()
                         reprepared.slotMap?.let { revisionSlotMaps[committedRev] = it.copy(revision = committedRev) }
-                        val annotated = annotateSnapshotLocked(rawSnap)
-                        latestSnapshot = annotated
-                        syncManualSelectionsLocked(annotated)
+                        takeStatusLocked(rawSnap)
                     } else {
                         if (!endpointRecovery.isCurrent(attempt) || !networkCurrent()) {
                             endpointRecovery.abort(attempt)
@@ -748,38 +647,26 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             activeManifest = null
             latestSnapshot = null
             revisionSlotMaps.clear()
-            replayCache.clear()
             liveManualSelections.clear()
             endpointRecovery.clear()
         }
 
-        private fun currentGroupGenerationLocked(groupSlot: Int): Long =
-            latestSnapshot?.objects("groups")?.firstOrNull { it.optInt("slot", -1) == groupSlot }?.optLong("generation", -1L) ?: -1L
-
-        private fun annotateSnapshotLocked(raw: JSONObject): JSONObject {
-            val out = raw.copy()
-            val rev = out.optLong("revision", activeRevision)
-            val slots = revisionSlotMaps[rev] ?: revisionSlotMaps[activeRevision]
-            val groups = out.optJSONArray("groups") ?: return out
-            for (i in 0 until groups.length()) {
-                val g = groups.optJSONObject(i) ?: continue
-                val gSlot = g.optInt("slot", i)
-                slots?.groupIds?.getOrNull(gSlot)?.let { g.put("groupId", it) }
-                val activeSlot = if (g.has("active") && !g.isNull("active")) g.optInt("active", -1) else -1
-                if (activeSlot >= 0) {
-                    slots?.memberId(gSlot, activeSlot)?.let { g.put("activeMemberId", it) }
-                }
-                val members = g.optJSONArray("members") ?: continue
-                for (j in 0 until members.length()) {
-                    val m = members.optJSONObject(j) ?: continue
-                    val mSlot = m.optInt("slot", j)
-                    slots?.memberId(gSlot, mSlot)?.let { m.put("memberId", it) }
-                    slots?.serverFor(gSlot, mSlot)?.let { (sub, node) ->
-                        m.put("server", obj("subscriptionId" to sub, "nodeId" to node))
-                    }
-                }
+        /**
+         * Keeps and returns the core's status [raw] with the names of its groups. A status that does not fit them is kept as
+         * unknown, with the code: the core runs on, and its manual selections stay as they were last known.
+         */
+        private fun takeStatusLocked(raw: JSONObject): JSONObject {
+            val status = try {
+                val slots = revisionSlotMaps[raw.optLong("revision", -1L)] ?: throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
+                Native.domain("policyLiveStatus", obj(
+                    "policyVersion" to PolicyRouting.ROUTING_POLICY_VERSION, "status" to raw, "groups" to JSONArray(slots.groups),
+                )).also(::syncManualSelectionsLocked)
+            } catch (error: AppFailure) {
+                obj("session" to raw.opt("session"), "revision" to raw.opt("revision"), "policySequence" to raw.opt("policySequence"),
+                    "unknown" to true, "error" to error.code)
             }
-            return out
+            latestSnapshot = status
+            return status
         }
 
         private fun syncManualSelectionsLocked(snapshot: JSONObject) {
@@ -1275,26 +1162,16 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         snap
     }
     fun readPolicyGroups(): JSONObject = policy.readPolicyGroups()
-    internal fun selectPolicyMemberWithReplay(
-        groupId: String,
-        memberId: String,
-        requestId: String,
-        expectedSession: String? = null,
-        expectedRevision: Long? = null,
-        expectedGroupGeneration: Long? = null,
-    ): PolicySelectionResult = policy.selectPolicyMemberWithReplay(groupId, memberId, requestId, expectedSession, expectedRevision, expectedGroupGeneration)
     fun selectPolicyMember(
         groupId: String,
         memberId: String,
         requestId: String,
-        expectedSession: String? = null,
-        expectedRevision: Long? = null,
-        expectedGroupGeneration: Long? = null,
+        expectedSession: String,
+        expectedRevision: Long,
+        expectedGroupGeneration: Long,
     ): JSONObject = policy.selectPolicyMember(groupId, memberId, requestId, expectedSession, expectedRevision, expectedGroupGeneration)
-    internal fun invalidatePolicySelectionReplay(requestId: String, failureCode: String = "storage_unavailable") =
-        policy.invalidatePolicySelectionReplay(requestId, failureCode)
-    fun checkPolicyGroup(groupId: String, expectedSession: String? = null, expectedRevision: Long? = null): JSONObject =
-        policy.checkPolicyGroup(groupId, expectedSession, expectedRevision)
+    fun checkPolicyGroup(groupId: String, expectedSession: String, expectedRevision: Long, expectedGroupGeneration: Long): JSONObject =
+        policy.checkPolicyGroup(groupId, expectedSession, expectedRevision, expectedGroupGeneration)
     fun readConnections(epoch: Long = 0L, after: Long = 0L): JSONObject = policy.readConnections(epoch, after)
     fun nextEndpointRecoveryAt(): Double? = if (running) policy.endpointRecovery.nextRetryAt else null
     fun onEndpointRecoveryNetworkChanged(networkGen: Long, now: Double, online: Boolean) = synchronized(Native.runtimeLock) {

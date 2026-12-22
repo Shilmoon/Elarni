@@ -180,11 +180,7 @@ object Native {
             "expectedRevision" to expectedRevision,
         ))
 
-    fun checkPolicyGroup(session: String, expectedRevision: Long, groupSlot: Int): JSONObject = try {
-        JSONObject(LibXray.checkPolicyGroup(session, expectedRevision, groupSlot.toLong()))
-    } catch (error: Exception) {
-        throw mapNativeFailure("checkPolicyGroup", error.message.orEmpty())
-    }
+    fun checkPolicyGroup(request: JSONObject): JSONObject = call("checkPolicyGroup", request)
 
     fun reserveProbeStart(request: JSONObject): JSONObject = call("reserveProbeStart", request)
 

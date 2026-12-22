@@ -90,13 +90,15 @@ class PolicyQualificationTest {
         )
         override fun selectPolicyMember(request: JSONObject): JSONObject {
             selectCalls++
+            if (request.string("session") != "sess-qual") throw AppFailure("policy_session_changed")
+            if (request.getLong("revision") != 1L || request.getLong("expectedGroupGeneration") != 1L) throw AppFailure("policy_revision_conflict")
             val active = request.getInt("member")
             return obj("session" to "sess-qual", "revision" to 1L, "policySequence" to 2L,
                 "groups" to JSONArray(listOf(obj("slot" to 0, "generation" to 2L, "strategy" to "select", "state" to "ready", "active" to active,
                     "members" to JSONArray(listOf(obj("slot" to 0, "state" to if (active == 0) "active" else "available"),
                         obj("slot" to 1, "state" to if (active == 1) "active" else "available")))))))
         }
-        override fun checkPolicyGroup(session: String, expectedRevision: Long, groupSlot: Int): JSONObject { checkCalls++; return readPolicyGroups() }
+        override fun checkPolicyGroup(request: JSONObject): JSONObject { checkCalls++; return readPolicyGroups() }
         override fun reloadRouting(configUtf8: String) {}
         override fun reloadRoutingWithPolicy(configUtf8: String, manifest: JSONObject, session: String, expectedRevision: Long): JSONObject = readPolicyGroups()
         override fun readConnections(epoch: Long, after: Long): JSONObject = obj("epoch" to epoch, "connections" to JSONArray())
@@ -306,7 +308,7 @@ class PolicyQualificationTest {
             fixedController.selectPolicyMember("g1", "mB", "req-denied", "sess-qual", 1L, 1L)
         }
         expectCode(PolicyRouting.ERR_RUNTIME_UNSUPPORTED) {
-            fixedController.checkPolicyGroup("g1", "sess-qual", 1L)
+            fixedController.checkPolicyGroup("g1", "sess-qual", 1L, 1L)
         }
         assertEquals(0, bridge.selectCalls)
         assertEquals(0, bridge.checkCalls)
@@ -314,12 +316,7 @@ class PolicyQualificationTest {
         // GROUPS runtime controller enables live select when library supports selection.
         val grpBridge = FakeRuntimeBridge(obj("manifest" to 1, "selection" to 1, "reload" to 1, "dns" to 1, "clashGroupImport" to 1))
         val grpController = Engine.PolicySessionController(bridge = grpBridge, runtimeLock = Any(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
-        val slotMap = PolicyRouting.PolicySlotMap(
-            revision = 1L,
-            groupIds = listOf("g1"),
-            groupMemberIds = listOf(listOf("mA", "mB")),
-            groupMemberServers = listOf(listOf("s1" to "n1", "s1" to "n2")),
-        )
+        val slotMap = PolicyRouting.PolicySlotMap(revision = 1L, groups = listOf(selectGroup()))
         grpController.startCore("{}", groupManifest, slotMap, null, emptyList(), emptyList(), emptyList(), 1L, 0.0, true, false)
         val switched = grpController.selectPolicyMember("g1", "mB", "req-ok-1", "sess-qual", 1L, 1L)
         assertEquals("mB", switched.objects("groups").single().string("activeMemberId"))

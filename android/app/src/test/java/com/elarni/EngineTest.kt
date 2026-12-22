@@ -151,7 +151,11 @@ class EngineTest {
         var legacyReloadCount = 0
         var policyReloadCount = 0
         var reloadAttempts = 0
-        var checkGroupCalls = mutableListOf<Triple<String, Long, Int>>()
+        val selectRequests = mutableListOf<JSONObject>()
+        val checkRequests = mutableListOf<JSONObject>()
+        /** Changes the status on its way out, as a core that contradicts itself. */
+        var spoilStatus: (JSONObject) -> Unit = {}
+        private val replays = mutableMapOf<String, Pair<List<Any>, Long>>()
         var lastStartPayload: JSONObject? = null
         var lastReloadConfig: String? = null
         var lastReloadManifest: JSONObject? = null
@@ -176,6 +180,7 @@ class EngineTest {
             running = true
             sessionSeq++
             sessionId = "sess-$sessionSeq"
+            replays.clear()
             val manifest = payload.optJSONObject("policyManifest")
             if (manifest != null) {
                 val cfgUtf8 = payload.getString("configJSON")
@@ -229,24 +234,39 @@ class EngineTest {
             return buildSnapshot()
         }
 
-        override fun selectPolicyMember(request: JSONObject): JSONObject {
+        /** The generation of the group of [request], whose session and revision must be the running ones. */
+        private fun checkGuards(request: JSONObject): Long {
             if (!running || request.string("session") != sessionId) throw AppFailure("policy_session_changed")
-            if (request.optLong("revision") != revision) throw AppFailure("policy_revision_conflict")
+            if (request.getLong("revision") != revision) throw AppFailure("policy_revision_conflict")
+            return groupGenerations[request.getInt("group")] ?: 1L
+        }
+
+        override fun selectPolicyMember(request: JSONObject): JSONObject {
+            selectRequests.add(request.copy())
+            val requestId = request.string("requestId")
+            if (requestId.isBlank()) throw AppFailure("policy_invalid")
+            val curGen = checkGuards(request)
             val g = request.getInt("group")
-            val m = request.getInt("member")
-            val curGen = groupGenerations[g] ?: 1L
-            if (request.optLong("expectedGroupGeneration") != curGen) throw AppFailure("policy_revision_conflict")
-            activeMemberByGroup[g] = m
+            if (g != 0) throw AppFailure("policy_strategy_unsupported")
+            val key = listOf<Any>(revision, request.getLong("expectedGroupGeneration"), g, request.getInt("member"))
+            replays[requestId]?.let { (doneKey, doneGen) ->
+                if (doneKey != key) throw AppFailure("policy_invalid")
+                if (doneGen != curGen) throw AppFailure("policy_revision_conflict")
+                return buildSnapshot()
+            }
+            if (request.getLong("expectedGroupGeneration") != curGen) throw AppFailure("policy_revision_conflict")
+            activeMemberByGroup[g] = request.getInt("member")
             groupGenerations[g] = curGen + 1L
+            replays[requestId] = key to curGen + 1L
             policySequence++
             return buildSnapshot()
         }
 
-        override fun checkPolicyGroup(session: String, expectedRevision: Long, groupSlot: Int): JSONObject {
-            if (!running || session != sessionId) throw AppFailure("policy_session_changed")
-            if (expectedRevision != revision) throw AppFailure("policy_revision_conflict")
-            if (groupSlot == 0) throw AppFailure("policy_strategy_unsupported")
-            checkGroupCalls.add(Triple(session, expectedRevision, groupSlot))
+        override fun checkPolicyGroup(request: JSONObject): JSONObject {
+            checkRequests.add(request.copy())
+            val curGen = checkGuards(request)
+            if (request.getInt("group") == 0) throw AppFailure("policy_strategy_unsupported")
+            if (request.getLong("expectedGroupGeneration") != curGen) throw AppFailure("policy_revision_conflict")
             policySequence++
             return buildSnapshot()
         }
@@ -295,19 +315,19 @@ class EngineTest {
                         )),
                     ),
                 )),
-            )
+            ).also(spoilStatus)
         }
     }
 
-    private fun sampleSlotMap(rev: Long = 1L) = PolicyRouting.PolicySlotMap(
-        revision = rev,
-        groupIds = listOf("g-select", "g-fallback"),
-        groupMemberIds = listOf(listOf("m-a", "m-b"), listOf("m-f0", "m-f1")),
-        groupMemberServers = listOf(
-            listOf("sub-1" to "n1", "sub-1" to "n2"),
-            listOf("sub-1" to "n1", "sub-1" to "n2"),
-        ),
-    )
+    private fun sampleSlotMap(rev: Long = 1L, selectMembers: List<Pair<String, String>> = listOf("m-a" to "n1", "m-b" to "n2")) =
+        PolicyRouting.PolicySlotMap(rev, listOf(
+            obj("id" to "g-select", "name" to "Select", "strategy" to "select", "members" to slotMembers(selectMembers)),
+            obj("id" to "g-fallback", "name" to "Fallback", "strategy" to "fallback", "members" to slotMembers(listOf("m-f0" to "n1", "m-f1" to "n2"))),
+        ))
+
+    private fun slotMembers(members: List<Pair<String, String>>) = JSONArray(members.map { (id, node) ->
+        obj("id" to id, "server" to obj("subscriptionId" to "sub-1", "nodeId" to node))
+    })
 
     private fun sampleCompiledManifest(rev: Long = 1L, cfgUtf8: String = """{"elarniPolicy":{"version":1,"revision":$rev},"outbounds":[{"tag":"proxy","protocol":"socks"}]}"""): Pair<String, JSONObject> {
         val manifest = obj(
@@ -464,7 +484,7 @@ class EngineTest {
         assertEquals("https://probe.example/big", sentFallback.objects("transfers").single().getString("url"))
     }
 
-    @Test fun selectPolicyMemberNoTunRecreationRequestIdDedupAndStaleRejection() {
+    @Test fun selectPolicyMemberNoTunRecreationReplayAndStaleRejection() {
         val bridge = FakePolicyBridge()
         val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
         val (cfgUtf8, manifest) = sampleCompiledManifest(1L)
@@ -484,12 +504,18 @@ class EngineTest {
         assertEquals("Xray must NOT be restarted", 1, bridge.startCount)
         assertEquals(0, bridge.stopCount)
 
-        // Advance group generation to 3 via a second request, then replay req-1: MUST return recorded ack BEFORE stale-generation check!
+        // A lost answer: the same request again gives the present status, without another switch.
+        val replay = controller.selectPolicyMember("g-select", "m-b", "req-1", "sess-1", 1L, 1L)
+        assertEquals(2L, replay.objects("groups")[0].getLong("generation"))
+        assertEquals("m-b", replay.objects("groups")[0].string("activeMemberId"))
+
+        // Once another request changed the group, the core's refusal of the first one reaches the caller.
         val ack2 = controller.selectPolicyMember("g-select", "m-a", "req-2", "sess-1", 1L, 2L)
         assertEquals(3L, ack2.objects("groups")[0].getLong("generation"))
-        val replay = controller.selectPolicyMember("g-select", "m-b", "req-1", "sess-1", 1L, 1L)
-        assertEquals("Replay must return recorded ack before stale-generation check", 2L, replay.objects("groups")[0].getLong("generation"))
-        assertEquals("m-b", replay.objects("groups")[0].string("activeMemberId"))
+        expectFailureCode(PolicyRouting.ERR_REVISION_CONFLICT) {
+            controller.selectPolicyMember("g-select", "m-b", "req-1", "sess-1", 1L, 1L)
+        }
+        assertEquals("m-a", controller.latestSnapshot!!.objects("groups")[0].string("activeMemberId"))
 
         // Reusing req-1 with a mismatched payload fails closed with policy_invalid.
         expectFailureCode(PolicyRouting.ERR_POLICY_INVALID) {
@@ -505,6 +531,59 @@ class EngineTest {
         expectFailureCode(PolicyRouting.ERR_SESSION_CHANGED) {
             controller.selectPolicyMember("g-select", "m-b", "req-stale-sess", "sess-other", 1L, 3L)
         }
+        // The core knows slots only, so an unknown group or member is refused before it.
+        val sent = bridge.selectRequests.size
+        expectFailureCode(PolicyRouting.ERR_REFERENCE_MISSING) {
+            controller.selectPolicyMember("g-gone", "m-b", "req-no-group", "sess-1", 1L, 3L)
+        }
+        expectFailureCode(PolicyRouting.ERR_REFERENCE_MISSING) {
+            controller.selectPolicyMember("g-select", "m-gone", "req-no-member", "sess-1", 1L, 3L)
+        }
+        assertEquals(sent, bridge.selectRequests.size)
+    }
+
+    @Test fun aStatusThatDoesNotFitItsGroupsIsUnknownWhileTheCoreRunsOn() {
+        val bridge = FakePolicyBridge()
+        val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
+        val (cfgUtf8, manifest) = sampleCompiledManifest(1L)
+        controller.startCore(cfgUtf8, manifest, sampleSlotMap(), null, emptyList(), emptyList(), emptyList(), 1L, 0.0, online = true, doze = false)
+        controller.selectPolicyMember("g-select", "m-b", "req-1", "sess-1", 1L, 1L)
+        val chosen = controller.manualSelectionsSnapshot()
+        assertEquals("m-b", chosen["g-select"])
+
+        fun JSONObject.group() = objects("groups")[0]
+        fun assertUnknown(status: JSONObject, code: String) {
+            assertEquals(Catalog.canonical(obj("session" to "sess-1", "revision" to bridge.revision, "policySequence" to status.opt("policySequence"),
+                "unknown" to true, "error" to code)), Catalog.canonical(status))
+            assertSame(status, controller.latestSnapshot)
+            assertEquals(chosen, controller.manualSelectionsSnapshot())
+            assertTrue(controller.policyManaged)
+            assertTrue(bridge.running)
+            assertEquals(0, bridge.stopCount)
+            val live = PolicyLiveSnapshot.parse(status, connected = true, expectPolicySession = true)!!
+            assertTrue(live.unknown)
+            assertEquals(code, live.errorCode)
+            assertFalse(PolicyLiveSelectionGuard.canSelect(true, false, live, "g-select"))
+            assertNull(live.selectArgs("g-select", "m-a"))
+            assertNull(live.explained())
+        }
+        listOf<(JSONObject) -> Unit>(
+            { it.remove("policySequence") },
+            { it.group().remove("generation") },
+            { it.group().put("active", 19) },
+            { it.group().objects("members")[0].put("state", "mystery") },
+            { it.getJSONArray("groups").remove(1) },
+        ).forEach { spoil ->
+            bridge.spoilStatus = spoil
+            assertUnknown(controller.readPolicyGroups(), PolicyRouting.ERR_POLICY_INVALID)
+        }
+        bridge.spoilStatus = {}
+        assertEquals("m-b", controller.readPolicyGroups().objects("groups")[0].string("activeMemberId"))
+
+        // A revision whose groups are not known here has no names either.
+        val (cfg2, m2) = sampleCompiledManifest(2L)
+        assertUnknown(controller.reloadRouting(cfg2, m2, null, emptyList(), emptySet(), 10.0, online = true)!!, PolicyRouting.ERR_REVISION_CONFLICT)
+        assertEquals(2L, controller.activeRevision)
     }
 
     @Test fun atomicReloadRoutingPreservesLiveChoicesRollsBackOnFailureAndKeepsLegacyValid() {
@@ -700,7 +779,7 @@ class EngineTest {
         val (cfg1, m1) = sampleCompiledManifest(1L)
         controller.startCore(cfg1, m1, sampleSlotMap(1L), null, emptyList(), emptyList(), emptyList(), 1L, 0.0, online = true, doze = false)
         // Reload to revision 2 with a renamed member slot to prove rev-1 connections resolve against rev-1 slots.
-        val slots2 = sampleSlotMap(2L).copy(groupMemberIds = listOf(listOf("m-a-v2", "m-b-v2"), listOf("m-f0", "m-f1")))
+        val slots2 = sampleSlotMap(2L, listOf("m-a-v2" to "n1", "m-b-v2" to "n2"))
         val (cfg2, m2) = sampleCompiledManifest(2L)
         controller.reloadRouting(cfg2, m2, slots2, emptyList(), emptySet(), 10.0, online = true)
 
@@ -715,12 +794,13 @@ class EngineTest {
 
         // Selecting a policy member and checking a fallback group leaves readFailover completely independent.
         controller.selectPolicyMember("g-select", "m-b-v2", "req-indep", "sess-1", 2L, 1L)
-        controller.checkPolicyGroup("g-fallback", "sess-1", 2L)
+        controller.checkPolicyGroup("g-fallback", "sess-1", 2L, 1L)
         assertEquals("proxy", controller.readFailover().getJSONObject("status").getString("active"))
-        assertEquals(listOf(Triple("sess-1", 2L, 1)), bridge.checkGroupCalls)
+        assertEquals(Catalog.canonical(obj("session" to "sess-1", "revision" to 2L, "expectedGroupGeneration" to 1L, "group" to 1)),
+            Catalog.canonical(bridge.checkRequests.single()))
         // Checking a manual select group fails closed with policy_strategy_unsupported.
         expectFailureCode(PolicyRouting.ERR_STRATEGY_UNSUPPORTED) {
-            controller.checkPolicyGroup("g-select", "sess-1", 2L)
+            controller.checkPolicyGroup("g-select", "sess-1", 2L, 2L)
         }
     }
 
@@ -985,7 +1065,7 @@ class EngineTest {
         assertEquals(1, failedCount)
     }
 
-    @Test fun finding3_selectPolicyMemberReplayPreservesNewerChoiceAndBlocksCompensatedReplay() {
+    @Test fun finding3_aRefusedReplayPreservesTheNewerChoiceAndACompensatedOneIsRefused() {
         val bridge = FakePolicyBridge()
         val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
         val (cfg, manifest) = sampleCompiledManifest(1L)
@@ -1030,8 +1110,7 @@ class EngineTest {
                 expectedRevision = 1L,
                 expectedGroupGeneration = expectedGen,
                 previousSnapshot = publishedSnapshot,
-                selectLive = controller::selectPolicyMemberWithReplay,
-                invalidateReplay = controller::invalidatePolicySelectionReplay,
+                selectLive = controller::selectPolicyMember,
                 persistCatalog = { next ->
                     if (failNextPersist) throw AppFailure("storage_unavailable")
                     persistedCount++
@@ -1039,29 +1118,25 @@ class EngineTest {
                 },
                 validateCatalog = { PolicyRouting.validateCatalogV2(it) },
             )
-            outcome.publishedSnapshot?.let { publishedSnapshot = it }
+            publishedSnapshot = outcome.publishedSnapshot
             return outcome.response
         }
 
         // Step 1: req-1 selects m-b (gen 1 -> 2).
         val r1 = runSelect("m-b", "req-1", 1L)
-        assertFalse(r1.optBoolean("replayed"))
+        assertTrue(r1.getBoolean("persisted"))
         assertEquals("m-b", catalog.policyGroup("g-select").getString("selectedMemberId"))
         assertEquals("m-b", publishedSnapshot.objects("groups")[0].getString("activeMemberId"))
         assertEquals(1, persistedCount)
 
         // Step 2: req-2 selects m-a (gen 2 -> 3).
-        val r2 = runSelect("m-a", "req-2", 2L)
-        assertFalse(r2.optBoolean("replayed"))
+        runSelect("m-a", "req-2", 2L)
         assertEquals("m-a", catalog.policyGroup("g-select").getString("selectedMemberId"))
         assertEquals("m-a", publishedSnapshot.objects("groups")[0].getString("activeMemberId"))
         assertEquals(2, persistedCount)
 
-        // Step 3: replaying req-1 returns the recorded ack WITHOUT overwriting newer catalog/UI/core choice m-a.
-        val replay = runSelect("m-b", "req-1", 1L)
-        assertTrue("Replay must be marked replayed", replay.optBoolean("replayed"))
-        assertEquals("m-b", replay.getJSONObject("snapshot").objects("groups")[0].getString("activeMemberId"))
-        assertEquals(2L, replay.getJSONObject("snapshot").objects("groups")[0].getLong("generation"))
+        // Step 3: replaying req-1 is refused WITHOUT overwriting newer catalog/UI/core choice m-a.
+        expectFailureCode(PolicyRouting.ERR_REVISION_CONFLICT) { runSelect("m-b", "req-1", 1L) }
         assertEquals("Catalog choice must remain m-a on replay", "m-a", catalog.policyGroup("g-select").getString("selectedMemberId"))
         assertEquals("Published snapshot must remain m-a on replay", "m-a", publishedSnapshot.objects("groups")[0].getString("activeMemberId"))
         assertEquals("Live core must remain m-a on replay", 0, bridge.activeMemberByGroup[0])
@@ -1074,7 +1149,7 @@ class EngineTest {
         assertEquals("Catalog must stay m-a", "m-a", catalog.policyGroup("g-select").getString("selectedMemberId"))
 
         failNextPersist = false
-        expectFailureCode("storage_unavailable") { runSelect("m-b", "req-3", 3L) }
+        expectFailureCode(PolicyRouting.ERR_REVISION_CONFLICT) { runSelect("m-b", "req-3", 3L) }
         assertEquals("Compensated replay must never persist", 2, persistedCount)
         assertEquals("Compensated replay must never mutate core", 0, bridge.activeMemberByGroup[0])
         expectFailureCode(PolicyRouting.ERR_POLICY_INVALID) { runSelect("m-a", "req-3", 3L) }
@@ -1525,95 +1600,29 @@ class EngineTest {
     }
 
     @Test
-    fun r2Finding3_replayIdentityUsesLogicalRequestFieldsAcrossOmittedGenerationAndMemberReorder() {
+    fun r2Finding3_theCallersRequestIdAndGuardsReachTheCoreUnchangedAcrossAMemberReorder() {
         val bridge = FakePolicyBridge()
         val controller = Engine.PolicySessionController(bridge, Any(), releaseCheckpoint = PolicyRouting.PolicyReleaseCheckpoint.GROUPS)
         val (cfg1, manifestV1) = sampleCompiledManifest(1L)
-        controller.startCore(
-            configUtf8 = cfg1,
-            policyManifest = manifestV1,
-            slotMap = sampleSlotMap(1L),
-            failoverSpec = null,
-            probeTargets = emptyList(),
-            transferTargets = emptyList(),
-            failedTargets = emptyList(),
-            networkGeneration = 1L,
-            now = 0.0,
-            online = true,
-            doze = false,
+        controller.startCore(cfg1, manifestV1, sampleSlotMap(1L), null, emptyList(), emptyList(), emptyList(), 1L, 0.0, online = true, doze = false)
+
+        fun assertSent(revision: Long, generation: Long, member: Int) = assertEquals(
+            Catalog.canonical(obj("session" to "sess-1", "revision" to revision, "expectedGroupGeneration" to generation,
+                "requestId" to "req-exact", "group" to 0, "member" to member)),
+            Catalog.canonical(bridge.selectRequests.last()),
         )
+        controller.selectPolicyMember("g-select", "m-b", "req-exact", "sess-1", 1L, 1L)
+        assertSent(revision = 1L, generation = 1L, member = 1)
 
-        // Case A: Omitted expectedGroupGeneration -> select m-b (req-omit), select m-a (req-next), replay req-omit.
-        val first = controller.selectPolicyMemberWithReplay("g-select", "m-b", "req-omit", expectedGroupGeneration = null)
-        assertFalse(first.replayed)
-        assertEquals("m-b", first.snapshot.objects("groups").first().string("activeMemberId"))
-
-        val second = controller.selectPolicyMemberWithReplay("g-select", "m-a", "req-next", expectedGroupGeneration = null)
-        assertFalse(second.replayed)
-        assertEquals("m-a", second.snapshot.objects("groups").first().string("activeMemberId"))
-
-        val replayedOmit = controller.selectPolicyMemberWithReplay("g-select", "m-b", "req-omit", expectedGroupGeneration = null)
-        assertTrue("replaying req-omit with omitted expectedGroupGeneration must return recorded ack", replayedOmit.replayed)
-        assertEquals("m-b", replayedOmit.snapshot.objects("groups").first().string("activeMemberId"))
-
-        // Case B: Fully specified request -> same-session reload reorders members [m-b, m-a] ->
-        // original replay succeeds, while reusing same requestId for m-a (now in m-b's old slot) fails with policy_invalid.
-        val currentGen = second.snapshot.objects("groups").first().getLong("generation")
-        val exact = controller.selectPolicyMemberWithReplay(
-            groupId = "g-select",
-            memberId = "m-b",
-            requestId = "req-exact",
-            expectedSession = controller.activeSessionId,
-            expectedRevision = 1L,
-            expectedGroupGeneration = currentGen,
-        )
-        assertFalse(exact.replayed)
-
-        val reorderedSlots = PolicyRouting.PolicySlotMap(
-            revision = 2L,
-            groupIds = listOf("g-select", "g-fallback"),
-            groupMemberIds = listOf(listOf("m-b", "m-a"), listOf("m-f0", "m-f1")),
-            groupMemberServers = listOf(
-                listOf("sub-1" to "n2", "sub-1" to "n1"),
-                listOf("sub-1" to "n1", "sub-1" to "n2"),
-            ),
-        )
+        // A same-session reload reorders the members: the slots are those of the revision the caller saw, and the core refuses it.
         val (cfg2, manifestV2) = sampleCompiledManifest(2L)
-        controller.reloadRouting(
-            configUtf8 = cfg2,
-            policyManifest = manifestV2,
-            slotMap = reorderedSlots,
-            failedTargets = emptyList(),
-            activeMemberKeys = emptySet(),
-            now = 5.0,
-            online = true,
-        )
+        controller.reloadRouting(cfg2, manifestV2, sampleSlotMap(2L, listOf("m-b" to "n2", "m-a" to "n1")), emptyList(), emptySet(), 5.0, online = true)
+        expectFailureCode(PolicyRouting.ERR_REVISION_CONFLICT) { controller.selectPolicyMember("g-select", "m-b", "req-exact", "sess-1", 1L, 1L) }
+        assertSent(revision = 1L, generation = 1L, member = 1)
 
-        val replayedExact = controller.selectPolicyMemberWithReplay(
-            groupId = "g-select",
-            memberId = "m-b",
-            requestId = "req-exact",
-            expectedSession = controller.activeSessionId,
-            expectedRevision = 1L,
-            expectedGroupGeneration = currentGen,
-        )
-        assertTrue("replaying exact logical request after member reorder must return recorded ack", replayedExact.replayed)
-        assertEquals("m-b", replayedExact.snapshot.objects("groups").first().string("activeMemberId"))
-
-        val conflict = try {
-            controller.selectPolicyMemberWithReplay(
-                groupId = "g-select",
-                memberId = "m-a",
-                requestId = "req-exact",
-                expectedSession = controller.activeSessionId,
-                expectedRevision = 1L,
-                expectedGroupGeneration = currentGen,
-            )
-            null
-        } catch (err: AppFailure) {
-            err.code
-        }
-        assertEquals(PolicyRouting.ERR_POLICY_INVALID, conflict)
+        // The same requestId for another member is refused by the core, with its own code.
+        expectFailureCode(PolicyRouting.ERR_POLICY_INVALID) { controller.selectPolicyMember("g-select", "m-a", "req-exact", "sess-1", 2L, 2L) }
+        assertSent(revision = 2L, generation = 2L, member = 1)
     }
 
     @Test
