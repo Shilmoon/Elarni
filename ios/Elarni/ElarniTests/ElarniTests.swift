@@ -8493,10 +8493,9 @@ final class ElarniTests: XCTestCase {
       extraPolicyServers: [],
       backupModels: [("rm1", 500_000, sharesStorageWithPrimary: false)]
     ))
-    try ios.validateFinalConfig(configBytes: 1_048_576, outboundsCount: 32, additionalPhysicalEndpoints: 24)
-    XCTAssertThrowsError(try ios.validateFinalConfig(configBytes: 1_048_577, outboundsCount: 32, additionalPhysicalEndpoints: 24))
-    XCTAssertThrowsError(try ios.validateFinalConfig(configBytes: 1_048_576, outboundsCount: 33, additionalPhysicalEndpoints: 24))
-    XCTAssertThrowsError(try ios.validateFinalConfig(configBytes: 1_048_576, outboundsCount: 32, additionalPhysicalEndpoints: 25))
+    try ios.validateFinalConfig(configBytes: 1_048_576, outboundsCount: 32)
+    XCTAssertThrowsError(try ios.validateFinalConfig(configBytes: 1_048_577, outboundsCount: 32))
+    XCTAssertThrowsError(try ios.validateFinalConfig(configBytes: 1_048_576, outboundsCount: 33))
 
     // 4. Stale Keychain secret digest rejection inside NativeXrayCore.prepare.
     let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("pr30-stale-\(UUID().uuidString)")
@@ -8772,18 +8771,20 @@ final class ElarniTests: XCTestCase {
     let askedByHost = recorder.snapshot()
     // Primary resolved IPv4; primary policyFixed, backup elarniRuleSets policyFixed, backup candidate,
     // and IPv6 group member ALL resolved IPv6; automatic group member did NOT inherit primary's IPv4!
+    // The configuration of a policy's server names its address family, so its lookup asks for both.
     let debugInfo = "asked=\(askedByHost) outcomes=\(prepared.pathOutcomes.map { "\($0.host):\($0.ownerKind):\($0.status):\($0.resolvedAddress ?? "nil"):ds=\($0.domainStrategy)" })"
     XCTAssertEqual(askedByHost["primary.example.invalid"], ["ipv4"], debugInfo)
-    XCTAssertEqual(askedByHost["fixed-primary.example.invalid"], ["ipv6"], debugInfo)
-    XCTAssertEqual(askedByHost["fixed-backup.example.invalid"], ["ipv6"], debugInfo)
+    XCTAssertEqual(askedByHost["fixed-primary.example.invalid"], ["automatic"], debugInfo)
+    XCTAssertEqual(askedByHost["fixed-backup.example.invalid"], ["automatic"], debugInfo)
     XCTAssertEqual(askedByHost["backup.example.invalid"], ["ipv6"], debugInfo)
-    XCTAssertEqual(askedByHost["group-v6.example.invalid"], ["ipv6"], debugInfo)
+    XCTAssertEqual(askedByHost["group-v6.example.invalid"], ["automatic"], debugInfo)
     XCTAssertEqual(askedByHost["group-auto.example.invalid"], ["automatic"], debugInfo)
 
     let outcomeByHost = Dictionary(uniqueKeysWithValues: prepared.pathOutcomes.map { ($0.host, $0) })
     XCTAssertEqual(outcomeByHost["primary.example.invalid"]?.resolvedAddress, "198.51.100.10", debugInfo)
     XCTAssertEqual(outcomeByHost["fixed-primary.example.invalid"]?.resolvedAddress, "2001:db8::20", debugInfo)
     XCTAssertEqual(outcomeByHost["fixed-backup.example.invalid"]?.resolvedAddress, "2001:db8::21", debugInfo)
+    XCTAssertEqual(outcomeByHost["backup.example.invalid"]?.resolvedAddress, "2001:db8::11", debugInfo)
     XCTAssertEqual(outcomeByHost["group-v6.example.invalid"]?.resolvedAddress, "2001:db8::30", debugInfo)
     XCTAssertEqual(outcomeByHost["group-auto.example.invalid"]?.resolvedAddress, "2001:db8::31", debugInfo)
   }
@@ -9043,7 +9044,6 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(desktop.maxAdditionalPolicyServers, 64)
     XCTAssertEqual(desktop.maxReachableGroups, 24)
     XCTAssertEqual(desktop.maxMembersPerGroup, 16)
-    XCTAssertEqual(desktop.maxAdditionalPhysicalEndpoints, 256)
     let servers64 = (0..<64).map { TunnelPolicyRouting.Server(slot: UInt32($0), secretRef: "d.\($0)") }
     let groups24 = (0..<24).map { TunnelPolicyRouting.Group(slot: UInt32($0), strategy: "fallback", members: Array(0..<16).map(UInt32.init)) }
     let dig64 = try TunnelPolicyRouting.canonicalCatalogDigest(

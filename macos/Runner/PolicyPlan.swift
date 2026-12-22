@@ -169,25 +169,19 @@ struct PolicyPlan {
   /// Compiles the tunnel as the extension will and holds it to the budget. `assets`: the geofiles the extension adds.
   func check(_ operation: String, _ request: [String: Any], assets: URL? = nil) throws {
     let reply = try RoutingDomainDecoder.requestPolicy(operation, payload: request, unnamed: RoutingStoreError.invalidImport)
-    guard let config = reply["configUtf8"] as? String, let manifest = reply["policyManifest"],
+    guard let config = reply["configUtf8"] as? String,
           var compiled = try JSONSerialization.jsonObject(with: Data(config.utf8)) as? [String: Any] else {
       throw RoutingStoreError.invalidImport
     }
 #if os(iOS)
     guard !TunnelPlan.containsProcessRules(in: compiled) else { throw IOSAppError.unsupportedProcessRouting }
 #endif
-    let answer = try RoutingDomainDecoder.request("profileEndpoints", payload: ["configUtf8": config, "policyManifest": manifest])
-    let policyEndpoints = (answer["endpoints"] as? [[String: Any]] ?? []).filter { endpoint in
-      endpoint["physical"] as? Bool == true && (["policyFixed", "policyGroup"].contains(endpoint["ownerKind"] as? String)
-        || (endpoint["outboundTag"] as? String)?.hasPrefix("elarni-policy-") == true)
-    }
     var bytes = config.utf8.count
     if let assets {
       compiled["env"] = ["xray.location.asset": assets.path]
       bytes = try Self.canonical(compiled).count
     }
-    try budget.validateFinalConfig(configBytes: bytes, outboundsCount: (compiled["outbounds"] as? [Any])?.count ?? 0,
-                                   additionalPhysicalEndpoints: Set(policyEndpoints.compactMap { $0["addressPath"] as? String }).count)
+    try budget.validateFinalConfig(configBytes: bytes, outboundsCount: (compiled["outbounds"] as? [Any])?.count ?? 0)
   }
 
   /// Keeps the route models where the extension reads them.

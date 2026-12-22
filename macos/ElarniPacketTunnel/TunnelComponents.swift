@@ -716,10 +716,6 @@ struct EndpointPreparationOutcome: Codable, Equatable, Sendable {
     domainStrategy = try c.decode(String.self, forKey: .domainStrategy)
     staticAddresses = try c.decodeIfPresent([String].self, forKey: .staticAddresses)
   }
-
-  var isOptionalPolicyOrBackup: Bool {
-    ["policyFixed", "policyGroup", "recovery", "perApp"].contains(ownerKind)
-  }
 }
 
 /// F2 responsibility-based readiness summary emitted by `prepareConfig`.
@@ -929,48 +925,6 @@ struct PreparedXray: Sendable {
       return lhsSource == rhsSource
     }
     return source == other.source && config == other.config
-  }
-
-  private static let perAppOutboundTag = try! NSRegularExpression(pattern: "\\Aelarni[0-9]*-app-[0-9a-f]+(-[0-9]+)?\\z")
-
-  /// Outbound tags of servers or proxies that only per-app routing uses (`lib/desktop_catalog.dart`).
-  static func perAppOnlyOutboundTags(config: [String: Any]) -> Set<String> {
-    guard let rules = (config["routing"] as? [String: Any])?["rules"] as? [Any] else { return [] }
-    var tags: Set<String> = []
-    for entry in rules {
-      guard let rule = entry as? [String: Any],
-            let ruleTag = rule["ruleTag"] as? String,
-            ruleTag.hasPrefix("elarni-per-app-listed-"),
-            let tag = rule["outboundTag"] as? String,
-            perAppOutboundTag.firstMatch(in: tag, range: NSRange(tag.startIndex..., in: tag)) != nil
-      else { continue }
-      tags.insert(tag)
-    }
-    return tags
-  }
-
-  /// Whether one of `unavailablePaths` ("/outbounds/<index>/…") of a compiled `config` belongs to
-  /// a server or proxy that only per-app routing uses (`lib/desktop_catalog.dart`).
-  static func perAppOnlyEndpoint(config: [String: Any], unavailablePaths: [String]) -> Bool {
-    guard !unavailablePaths.isEmpty, let outbounds = config["outbounds"] as? [Any] else { return false }
-    let tags = perAppOnlyOutboundTags(config: config)
-    guard !tags.isEmpty else { return false }
-    return unavailablePaths.contains { path in
-      let parts = path.split(separator: "/", omittingEmptySubsequences: false)
-      guard parts.count > 2, parts[0].isEmpty, parts[1] == "outbounds",
-            let index = Int(parts[2]), outbounds.indices.contains(index),
-            let tag = (outbounds[index] as? [String: Any])?["tag"] as? String
-      else { return false }
-      return tags.contains(tag)
-    }
-  }
-
-  static func perAppOnlyEndpoint(configJSON: String, unavailablePaths: [String]) -> Bool {
-    guard !unavailablePaths.isEmpty,
-          let data = configJSON.data(using: .utf8),
-          let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-    else { return false }
-    return perAppOnlyEndpoint(config: object, unavailablePaths: unavailablePaths)
   }
 }
 

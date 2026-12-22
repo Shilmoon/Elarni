@@ -19,6 +19,8 @@ enum NativeAdapterError: Error {
 struct CompiledEndpoint: Sendable {
   let config: String
   let endpoints: [NativeProfileEndpoint]
+  /// What the endpoints are found under (`NativeProfileEndpoint.dnsSection`): a configuration of only the DNS hosts.
+  var dnsSections: [String] = []
   /// The compile's "failover" (the balancer and the outbounds of the servers that stand in for the
   /// plan's own) as JSON, and the keychain entries of the servers it was given, in their order.
   var failover: Data? = nil
@@ -29,322 +31,38 @@ struct CompiledEndpoint: Sendable {
   var policyManifest: Data? = nil
   /// Asset directory to inject into `env["xray.location.asset"]` AFTER `prepareConfig`.
   var assetDirectory: String? = nil
-  /// Primary `RouteModelV2` bytes for resolving hash-tagged `elarni-policy-fixed-<hash>` rule owners.
-  var primaryRouteModelV2: Data? = nil
-  /// Distinct backup `RouteModelV2` bytes keyed by candidate index in `candidates`.
-  var backupRouteModelsV2: [Int: Data] = [:]
-
-  /// Endpoint `addressPath`s owned by optional policy/per-app/backup outbounds: DNS failure on
-  /// these paths closes only the affected outbound/member rather than blocking default startup.
-  var optionalAddressPaths: Set<String> {
-    autoreleasepool {
-      var paths = Set<String>()
-      for endpoint in endpoints where endpoint.physical {
-        if let owner = endpoint.ownerKind,
-           ["policyFixed", "policyGroup", "perApp", "recovery"].contains(owner) {
-          paths.insert(endpoint.addressPath)
-        } else if let tag = endpoint.outboundTag, tag.hasPrefix("elarni-policy-") {
-          paths.insert(endpoint.addressPath)
-        }
-      }
-      guard let data = config.data(using: .utf8),
-            let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let outbounds = object["outbounds"] as? [[String: Any]]
-      else { return paths }
-      var optionalTags = PreparedXray.perAppOnlyOutboundTags(config: object)
-      if let failover,
-         let named = (try? JSONSerialization.jsonObject(with: failover) as? [String: Any])?["members"] as? [[String: Any]] {
-        optionalTags.formUnion(named.dropFirst().compactMap { $0["tag"] as? String })
-      }
-      for set in (object["elarniRuleSets"] as? [String: Any])?["sets"] as? [[String: Any]] ?? [] {
-        optionalTags.formUnion(set["members"] as? [String] ?? [])
-      }
-      for endpoint in endpoints where endpoint.physical {
-        let index = endpoint.addressPath.split(separator: "/").dropFirst().first.flatMap { Int($0) }
-        let tag = endpoint.outboundTag ?? index.flatMap { outbounds.indices.contains($0) ? outbounds[$0]["tag"] as? String : nil }
-        if let tag, optionalTags.contains(tag) || tag.hasPrefix("elarni-policy-") {
-          paths.insert(endpoint.addressPath)
-        }
-      }
-      return paths
-    }
-  }
-
-  /// The names only servers that stand in for the plan's own, policy exits, or per-app routing use:
-  /// the tunnel starts without one of them, as a closed outbound.
-  var standInHosts: Set<String> {
-    let optional = optionalAddressPaths
-    guard !optional.isEmpty else { return [] }
-    var hosts: Set<String> = [], needed: Set<String> = []
-    for endpoint in endpoints where endpoint.physical {
-      if optional.contains(endpoint.addressPath) { hosts.insert(endpoint.host) }
-      else { needed.insert(endpoint.host) }
-    }
-    return hosts.subtracting(needed)
-  }
-
-  /// The outbound an endpoint's address is in ("/outbounds/<index>/…"), by the endpoint's address path.
-  private func outboundTags(_ object: [String: Any]) -> [String: String] {
-    let outbounds = object["outbounds"] as? [[String: Any]] ?? []
-    var tags: [String: String] = [:]
-    for endpoint in endpoints {
-      if let tag = endpoint.outboundTag, !tag.isEmpty {
-        tags[endpoint.addressPath] = tag
-        continue
-      }
-      let parts = endpoint.addressPath.split(separator: "/")
-      guard parts.first == "outbounds", let index = parts.dropFirst().first.flatMap({ Int($0) }), outbounds.indices.contains(index),
-            let tag = outbounds[index]["tag"] as? String, !tag.isEmpty else { continue }
-      tags[endpoint.addressPath] = tag
-    }
-    return tags
-  }
-
-  /// The tunnel's DNS with a backup's own addresses of its server's names that the tunnel's hosts do not name (a key
-  /// equal to the name in any case, with or without "full:"). A backup's own hosts give only its own address and never
-  /// join the DNS the apps ask: this section only finds that backup's endpoints.
-  private static func joined(_ dns: Any, backup: [String: Any]) -> Any {
-    var dns = dns as? [String: Any] ?? [:]
-    if dns["hosts"] == nil || dns["hosts"] is NSNull { dns["hosts"] = [String: Any]() }
-    guard var hosts = dns["hosts"] as? [String: Any] else { return dns }
-    func name(_ key: String) -> String { (key.hasPrefix("full:") ? String(key.dropFirst(5)) : key).lowercased() }
-    let named = Set(hosts.keys.map(name))
-    for (key, addresses) in backup where !named.contains(name(key)) { hosts[key] = addresses }
-    dns["hosts"] = hosts
-    return dns
-  }
-
-  /// Overlays target-scoped `elarniPolicyHosts` over tunnel `dns.hosts` (policy host wins on conflict,
-  /// matching `native/elarni-domain/src/profile.rs`).
-  private static func joined(_ dns: Any, overriding policyHosts: [String: Any]) -> Any {
-    var dns = dns as? [String: Any] ?? [:]
-    if dns["hosts"] == nil || dns["hosts"] is NSNull { dns["hosts"] = [String: Any]() }
-    guard var hosts = dns["hosts"] as? [String: Any] else { return dns }
-    func name(_ key: String) -> String { (key.hasPrefix("full:") ? String(key.dropFirst(5)) : key).lowercased() }
-    let overrideKeys = Set(policyHosts.keys.map(name))
-    hosts = hosts.filter { !overrideKeys.contains(name($0.key)) }
-    for (key, addresses) in policyHosts { hosts[key] = addresses }
-    dns["hosts"] = hosts
-    return dns
-  }
-
-  private static func strategyToPreferredIP(_ strategy: String?) -> String? {
-    guard let lower = strategy?.lowercased() else { return nil }
-    switch lower {
-    case "forceipv6", "useipv6": return "ipv6"
-    case "forceipv4", "useipv4": return "ipv4"
-    default: return nil
-    }
-  }
-
-  /// Extracts `<idx>` from `elarni-policy-fixed-rule-<idx>-*`, ignoring UDP drop companion rules.
-  private static func parsePolicyFixedRuleIndex(_ ruleTag: String) -> Int? {
-    let prefix = "elarni-policy-fixed-rule-"
-    guard ruleTag.hasPrefix(prefix), !ruleTag.hasSuffix("-udp-drop") else { return nil }
-    let rest = ruleTag.dropFirst(prefix.count)
-    guard let dash = rest.firstIndex(of: "-") else { return nil }
-    return Int(rest[..<dash])
-  }
-
-  /// Maps logical rule `origin.index` -> policy `server.slot` for every `target.kind == "server"` rule in a `RouteModelV2`.
-  private static func fixedServerSlotsByOriginIndex(from routeModelV2: [String: Any]?) -> [Int: UInt32] {
-    guard let rules = routeModelV2?["rules"] as? [[String: Any]] else { return [:] }
-    var result: [Int: UInt32] = [:]
-    for (arrayIndex, rule) in rules.enumerated() {
-      guard let target = rule["target"] as? [String: Any],
-            target["kind"] as? String == "server",
-            let slotNumber = target["slot"] as? NSNumber else { continue }
-      let originIndex = ((rule["origin"] as? [String: Any])?["index"] as? NSNumber)?.intValue ?? arrayIndex
-      result[originIndex] = slotNumber.uint32Value
-    }
-    return result
-  }
-
-  /// Resolves per-endpoint IP preference (`addressPath -> preferredIP`) so every `policyFixed`,
-  /// `policyGroup` member, and Recovery backup resolves from its OWN server's `ipPreference`,
-  /// NEVER inheriting the primary server's `ipPreference`.
-  /// Resolves hash-tagged `elarni-policy-fixed-<hash>` outbounds from `elarni-policy-fixed-rule-<idx>-*`
-  /// rules in BOTH primary `config.routing.rules` AND backup `config.elarniRuleSets.sets[i].routing.rules`
-  /// (linked via `failover.members` `candidate` / `set` / `tag`).
-  static func resolveEndpointIPPreferences(
-    configObject: [String: Any],
-    endpoints: [NativeProfileEndpoint],
-    tags: [String: String],
-    plan: TunnelPlan,
-    policyManifestObject: [String: Any]?,
-    failoverObject: [String: Any]?,
-    candidates: [String],
-    primaryRouteModelV2: [String: Any]?,
-    backupRouteModelsV2: [Int: [String: Any]]
-  ) -> [String: String] {
-    var byTag: [String: String] = [:]
-    var candidateBySetName: [String: Int] = [:]
-    var candidateByMemberTag: [String: Int] = [:]
-    let policyStrategies = configObject["elarniPolicyStrategies"] as? [String: String] ?? [:]
-
-    // 1. Recovery backup candidates (`failover.members`).
-    if let failoverMembers = failoverObject?["members"] as? [[String: Any]] {
-      let planMembers = plan.failover?.members
-      let planServers = plan.failover?.servers
-      for member in failoverMembers.dropFirst() {
-        guard let tag = member["tag"] as? String else { continue }
-        if let candidate = (member["candidate"] as? NSNumber)?.intValue {
-          candidateByMemberTag[tag] = candidate
-          if let setName = member["set"] as? String, !setName.isEmpty {
-            candidateBySetName[setName] = candidate
-          }
-          if let planMembers, let planServers, candidates.indices.contains(candidate),
-             let place = planServers.firstIndex(of: candidates[candidate]), planMembers.indices.contains(place) {
-            byTag[tag] = planMembers[place].preferredIP ?? "automatic"
-          } else {
-            byTag[tag] = "automatic"
-          }
-        }
-      }
-    }
-
-    if let policy = plan.policy {
-      // 2. `policyGroup` members from `policyManifest.owners` (tag -> (group, member) -> serverSlot -> server.preferredIP).
-      if let owners = policyManifestObject?["owners"] as? [[String: Any]] {
-        for owner in owners {
-          guard let tag = owner["tag"] as? String,
-                let groupNum = owner["group"] as? NSNumber,
-                let memberNum = owner["member"] as? NSNumber,
-                let group = policy.group(forSlot: groupNum.uint32Value),
-                group.members.indices.contains(memberNum.intValue),
-                let server = policy.server(forSlot: group.members[memberNum.intValue]) else { continue }
-          byTag[tag] = server.preferredIP ?? strategyToPreferredIP(policyStrategies[tag]) ?? "automatic"
-        }
-      }
-
-      // 3a. Hash-tagged `elarni-policy-fixed-<hash>` outbounds in primary `config.routing.rules`.
-      let primaryFixedSlots = fixedServerSlotsByOriginIndex(from: primaryRouteModelV2)
-      let primaryRules = (configObject["routing"] as? [String: Any])?["rules"] as? [[String: Any]] ?? []
-      for rule in primaryRules {
-        guard let ruleTag = rule["ruleTag"] as? String,
-              let originIndex = parsePolicyFixedRuleIndex(ruleTag),
-              let outboundTag = rule["outboundTag"] as? String,
-              outboundTag.hasPrefix("elarni-policy-fixed-"),
-              let serverSlot = primaryFixedSlots[originIndex],
-              let server = policy.server(forSlot: serverSlot) else { continue }
-        byTag[outboundTag] = server.preferredIP ?? strategyToPreferredIP(policyStrategies[outboundTag]) ?? "automatic"
-      }
-
-      // 3b. Hash-tagged `elarni-policy-fixed-<hash>` outbounds in backup `config.elarniRuleSets.sets[i].routing.rules`,
-      // linked back to each backup candidate's `RouteModelV2` via `failover.members` (`candidate` / `set` / `tag`).
-      let ruleSets = (configObject["elarniRuleSets"] as? [String: Any])?["sets"] as? [[String: Any]] ?? []
-      for set in ruleSets {
-        let setName = set["name"] as? String
-        let setMembers = set["members"] as? [String] ?? []
-        let linkedCandidate = setName.flatMap { candidateBySetName[$0] }
-          ?? setMembers.compactMap { candidateByMemberTag[$0] }.first
-        let setRouteModelV2 = linkedCandidate.flatMap { backupRouteModelsV2[$0] } ?? primaryRouteModelV2
-        let setFixedSlots = fixedServerSlotsByOriginIndex(from: setRouteModelV2)
-        let setRules = (set["routing"] as? [String: Any])?["rules"] as? [[String: Any]] ?? []
-        for rule in setRules {
-          guard let ruleTag = rule["ruleTag"] as? String,
-                let originIndex = parsePolicyFixedRuleIndex(ruleTag),
-                let outboundTag = rule["outboundTag"] as? String,
-                outboundTag.hasPrefix("elarni-policy-fixed-"),
-                let serverSlot = setFixedSlots[originIndex],
-                let server = policy.server(forSlot: serverSlot) else { continue }
-          byTag[outboundTag] = server.preferredIP ?? strategyToPreferredIP(policyStrategies[outboundTag]) ?? "automatic"
-        }
-      }
-    }
-
-    var preferences: [String: String] = [:]
-    for endpoint in endpoints {
-      let tag = tags[endpoint.addressPath]
-      if let tag, let resolved = byTag[tag] {
-        preferences[endpoint.addressPath] = resolved
-        continue
-      }
-      // Also resolve from endpoint `memberSlots` directly when present.
-      if let policy = plan.policy, let slot = endpoint.memberSlots?.first,
-         let group = policy.group(forSlot: slot.group),
-         group.members.indices.contains(Int(slot.member)),
-         let server = policy.server(forSlot: group.members[Int(slot.member)]) {
-        preferences[endpoint.addressPath] = server.preferredIP
-          ?? strategyToPreferredIP(endpoint.domainStrategy)
-          ?? tag.flatMap { strategyToPreferredIP(policyStrategies[$0]) }
-          ?? "automatic"
-        continue
-      }
-      // Policy and backup endpoints NEVER inherit the primary server's `ipPreference`.
-      let isPolicyOrBackup = endpoint.ownerKind.map { ["policyFixed", "policyGroup", "recovery"].contains($0) } == true
-        || (tag?.hasPrefix("elarni-policy-") == true)
-      if isPolicyOrBackup {
-        preferences[endpoint.addressPath] = strategyToPreferredIP(endpoint.domainStrategy)
-          ?? tag.flatMap { strategyToPreferredIP(policyStrategies[$0]) }
-          ?? "automatic"
-      }
-    }
-    return preferences
-  }
 
   /// How the physical endpoints are found, by address path: what the hosts of the DNS each is found under say of its
-  /// name, and the IP preference of the backup or policy server it belongs to.
+  /// name, and the IP preference of the backup it belongs to. A policy server's own is in its configuration.
   func lookups(plan: TunnelPlan, mappings: (_ section: String, _ hosts: [String]) throws -> [String: Any])
     throws -> (mappings: [String: [String: Any]], preferences: [String: String], failed: Set<String>) {
-    try autoreleasepool {
-      guard let data = config.data(using: .utf8), let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-      else { throw NativeAdapterError.invalidResponse }
-      let tags = outboundTags(object)
-      let sets = (object["elarniRuleSets"] as? [String: Any])?["sets"] as? [[String: Any]] ?? []
-      let backups = object["elarniFailoverHosts"] as? [String: Any] ?? [:]
-      let policyHosts = object["elarniPolicyHosts"] as? [String: Any] ?? [:]
-      let optionalPaths = optionalAddressPaths
-      var sections: [String: [NativeProfileEndpoint]] = [:]
-      for endpoint in endpoints where endpoint.physical {
-        let tag = tags[endpoint.addressPath]
-        let own = sets.last { set in
-          guard let tag else { return false }
-          return (set["members"] as? [String] ?? []).contains(tag)
-        }
-        var dns = own?["dns"] ?? object["dns"] ?? NSNull()
-        if let tag, let hosts = policyHosts[tag] as? [String: Any] {
-          dns = Self.joined(dns, overriding: hosts)
-        } else if own == nil, let tag, let hosts = backups[tag] as? [String: Any] {
-          dns = Self.joined(dns, backup: hosts)
-        }
-        let section = try JSONSerialization.data(withJSONObject: ["dns": dns], options: [.sortedKeys])
-        sections[String(decoding: section, as: UTF8.self), default: []].append(endpoint)
+    let physical = endpoints.filter(\.physical)
+    var found: [String: [String: Any]] = [:]
+    var failed: Set<String> = []
+    for (index, section) in dnsSections.enumerated() {
+      let its = physical.filter { $0.dnsSection == index }
+      do {
+        let answered = try mappings(section, Set(its.map(\.host)).sorted())
+        for endpoint in its { found[endpoint.addressPath] = answered[endpoint.host] as? [String: Any] }
+      } catch {
+        guard its.allSatisfy(\.isOptional) else { throw error }
+        failed.formUnion(its.map(\.addressPath))
       }
-      var found: [String: [String: Any]] = [:]
-      var failed: Set<String> = []
-      for (section, its) in sections {
-        let allOptional = its.allSatisfy { optionalPaths.contains($0.addressPath) }
-        do {
-          let answered = try mappings(section, Set(its.map(\.host)).sorted())
-          for endpoint in its { if let mapping = answered[endpoint.host] as? [String: Any] { found[endpoint.addressPath] = mapping } }
-        } catch {
-          if !allOptional { throw error }
-          for endpoint in its { failed.insert(endpoint.addressPath) }
-        }
-      }
-      let manifestObj = policyManifest.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-      let failoverObj = failover.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-      let primaryV2 = primaryRouteModelV2.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-      var backupV2: [Int: [String: Any]] = [:]
-      for (idx, raw) in backupRouteModelsV2 {
-        if let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] {
-          backupV2[idx] = obj
-        }
-      }
-      let preferences = Self.resolveEndpointIPPreferences(
-        configObject: object,
-        endpoints: endpoints,
-        tags: tags,
-        plan: plan,
-        policyManifestObject: manifestObj,
-        failoverObject: failoverObj,
-        candidates: candidates,
-        primaryRouteModelV2: primaryV2,
-        backupRouteModelsV2: backupV2
-      )
-      return (found, preferences, failed)
     }
+    var backupPreferences: [String: String] = [:]
+    let named = try failover.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["members"] as? [[String: Any]]
+    for member in named ?? [] {
+      guard let tag = member["tag"] as? String, let candidate = member["candidate"] as? Int, candidates.indices.contains(candidate),
+            let backups = plan.failover, let place = backups.servers.firstIndex(of: candidates[candidate]) else { continue }
+      let its = backups.members.flatMap { $0.indices.contains(place) ? $0[place].preferredIP : nil }
+      backupPreferences[tag] = its ?? "automatic"
+    }
+    var preferences: [String: String] = [:]
+    for endpoint in physical {
+      let isPolicy = endpoint.ownerKind == "policyFixed" || endpoint.ownerKind == "policyGroup"
+      preferences[endpoint.addressPath] = isPolicy ? "automatic" : endpoint.outboundTag.flatMap { backupPreferences[$0] }
+    }
+    return (found, preferences, failed)
   }
 
   struct PreparedResult: Sendable {
@@ -476,17 +194,13 @@ struct CompiledEndpoint: Sendable {
         throw TunnelPlanError.invalidBounds
       }
       if plan.isPolicyV2 {
-        let finalBytes = finalConfigText.utf8.count
-        let outboundsCount = (finalConfigObject["outbounds"] as? [Any])?.count ?? 0
-        let additionalPhysical = Self.countAdditionalPolicyPhysicalEndpoints(endpoints: endpoints)
         try budget.validateFinalConfig(
-          configBytes: finalBytes,
-          outboundsCount: outboundsCount,
-          additionalPhysicalEndpoints: additionalPhysical
+          configBytes: finalConfigText.utf8.count,
+          outboundsCount: (finalConfigObject["outbounds"] as? [Any])?.count ?? 0
         )
       }
 
-      let tags = outboundTags(object)
+      let tags = Dictionary(endpoints.compactMap { endpoint in endpoint.outboundTag.map { (endpoint.addressPath, $0) } }) { first, _ in first }
       var addressesByTag: [String: Set<String>] = [:]
       for (path, candidates) in candidatesByPath {
         if let tag = tags[path] { addressesByTag[tag, default: []].formUnion(candidates) }
@@ -520,45 +234,26 @@ struct CompiledEndpoint: Sendable {
       if isReserve, let members = compiled?["members"] as? [[String: Any]] {
         standbyTags = Set(members.dropFirst().compactMap { $0["tag"] as? String })
       }
-      let optionalPaths = optionalAddressPaths
       // Reserve-group missing members are restored in place by `restoreMissing`; never arm F3 restart retries for them.
       let reserveMissingTags = Set(selector?.missing ?? [])
-      var retryable = Set<String>()
-      for outcome in pathOutcomes where outcome.physical && outcome.isOptionalPolicyOrBackup
-        && outcome.status == "failed" && !nonRetryableUnavailable.contains(outcome.addressPath) {
-        let tag = outcome.outboundTag.isEmpty ? tags[outcome.addressPath] : outcome.outboundTag
-        if let tag, reserveMissingTags.contains(tag) { continue }
-        retryable.insert(outcome.addressPath)
-      }
-      for path in unavailable where optionalPaths.contains(path) && !nonRetryableUnavailable.contains(path) {
-        if let tag = tags[path], reserveMissingTags.contains(tag) { continue }
-        retryable.insert(path)
+      let failedPaths = Set(unavailable + pathOutcomes.filter { $0.physical && $0.status == "failed" }.map(\.addressPath))
+        .subtracting(nonRetryableUnavailable)
+      let retryable = endpoints.filter {
+        $0.isOptional && failedPaths.contains($0.addressPath) && !reserveMissingTags.contains($0.outboundTag ?? "")
       }
       return PreparedResult(
         config: finalConfigText,
         failover: selector,
-        perAppTargetUnresolved: PreparedXray.perAppOnlyEndpoint(config: object, unavailablePaths: unavailable),
+        perAppTargetUnresolved: endpoints.contains { $0.ownerKind == "perApp" && unavailable.contains($0.addressPath) },
         addressesByTag: addressesByTag,
         standbyTags: standbyTags,
         policyManifest: finalManifestData,
         preparationDigest: preparationDigest,
         readiness: readiness,
         pathOutcomes: pathOutcomes,
-        retryableOptionalPaths: retryable.sorted()
+        retryableOptionalPaths: retryable.map(\.addressPath).sorted()
       )
     }
-  }
-
-  static func countAdditionalPolicyPhysicalEndpoints(endpoints: [NativeProfileEndpoint]) -> Int {
-    var unique = Set<String>()
-    for endpoint in endpoints where endpoint.physical {
-      let isPolicy = endpoint.ownerKind == "policyFixed" || endpoint.ownerKind == "policyGroup"
-        || (endpoint.outboundTag?.hasPrefix("elarni-policy-") == true)
-      if isPolicy {
-        unique.insert(endpoint.addressPath)
-      }
-    }
-    return unique.count
   }
 }
 
@@ -572,8 +267,12 @@ struct NativeProfileEndpoint: Decodable, Sendable {
   let supportsTcpProbe: Bool?
   let outboundTag: String?
   let ownerKind: String?
-  let groupSlots: [UInt32]?
-  let memberSlots: [EndpointPreparationOutcome.MemberSlot]?
+  /// Present when the tunnel starts without this endpoint: only its own outbound is closed.
+  let optional: Bool?
+  /// Its place in `CompiledEndpoint.dnsSections`; none: no DNS hosts are asked about it.
+  let dnsSection: Int?
+
+  var isOptional: Bool { optional == true }
 }
 
 private enum ElarniDomainCompiler {
@@ -689,9 +388,7 @@ private enum ElarniDomainCompiler {
       return budget.budgetClass == "ios"
 #endif
     }()
-    var primaryRouteModelV2Data: Data?
     var primaryRouteModelV2Object: [String: Any]?
-    var backupRouteModelsV2: [Int: Data] = [:]
     var requiredInputBytes = endpoint.bytes.count
     var chargedSecretRefs: Set<String> = [plan.secretRef]
 
@@ -718,7 +415,6 @@ private enum ElarniDomainCompiler {
       guard (loadedV2.object["version"] as? NSNumber)?.intValue == 2 else {
         throw TunnelPlanError.invalidRoutingRevision
       }
-      primaryRouteModelV2Data = loadedV2.data
       primaryRouteModelV2Object = loadedV2.object
       routes = loadedV2.object
 
@@ -832,8 +528,6 @@ private enum ElarniDomainCompiler {
             chargedSecretRefs.insert(ref)
             var candidate: [String: Any] = ["server": server, "sameRoutes": true, "sameGeofiles": true]
             if let preference = plan.runtimeSettings.profilePreferredIP { candidate["preferredIp"] = preference }
-            let candidateIndex = candidates.count
-            if let primaryRouteModelV2Data { backupRouteModelsV2[candidateIndex] = primaryRouteModelV2Data }
             ruled.append(ref)
             candidates.append(candidate)
           } else if let member {
@@ -844,7 +538,6 @@ private enum ElarniDomainCompiler {
             }
             guard secretCharge + modelCharge <= remaining else { continue }
             var candidate: [String: Any] = ["server": server, "sameGeofiles": member.sameGeofiles]
-            var candidateV2Data: Data?
             if let revision = member.routingRevision, let digest = member.routingDigest {
               guard let routing,
                     let loaded = try? loadVerifiedRouteModel(
@@ -855,7 +548,6 @@ private enum ElarniDomainCompiler {
                     ) else { continue }
               if member.routingVersion == 2 || (loaded.object["version"] as? NSNumber)?.intValue == 2 {
                 candidate["routesV2"] = loaded.object
-                candidateV2Data = loaded.data
               } else {
                 candidate["routes"] = loaded.object
               }
@@ -865,8 +557,6 @@ private enum ElarniDomainCompiler {
             if let preference = member.preferredIP { candidate["preferredIp"] = preference }
             remaining -= (secretCharge + modelCharge)
             chargedSecretRefs.insert(ref)
-            let candidateIndex = candidates.count
-            if let candidateV2Data { backupRouteModelsV2[candidateIndex] = candidateV2Data }
             ruled.append(ref)
             candidates.append(candidate)
           }
@@ -979,37 +669,24 @@ private enum ElarniDomainCompiler {
     let failoverObj = response["failover"] as? [String: Any]
     let failoverData = try failoverObj.map { try JSONSerialization.data(withJSONObject: $0) }
 
-    var endpointsPayload: [String: Any]
-    if let policyManifestObj {
-      endpointsPayload = ["configUtf8": compiledConfig, "policyManifest": policyManifestObj]
-      if let failoverObj { endpointsPayload["failover"] = failoverObj }
-    } else {
-      endpointsPayload = ["config": configObject]
-    }
+    var endpointsPayload: [String: Any] = policyManifestObj.map { ["configUtf8": compiledConfig, "policyManifest": $0] }
+      ?? ["config": configObject]
+    if let failoverObj { endpointsPayload["failover"] = failoverObj }
     let manifest = try request("profileEndpoints", payload: endpointsPayload)
     let endpoints = try JSONDecoder().decode([NativeProfileEndpoint].self,
       from: JSONSerialization.data(withJSONObject: manifest["endpoints"] ?? []))
     let assetDirectory = try plan.assetDirectory(containerURL: { routing })
-    if isPolicyV2 {
-      let additionalPhysical = CompiledEndpoint.countAdditionalPolicyPhysicalEndpoints(endpoints: endpoints)
-      try budget.validatePolicyTopology(
-        primarySecretRef: plan.secretRef,
-        policy: plan.policy!,
-        additionalPhysicalEndpoints: additionalPhysical
-      )
-    }
     // Keep `config` unmutated here so `policyManifest.configDigest` remains valid for `prepareConfig`;
     // `env` (`xray.location.asset` / `xray.tun.fd`) is injected AFTER `prepareConfig` and re-digested.
     return CompiledEndpoint(
       config: compiledConfig,
       endpoints: endpoints,
+      dnsSections: manifest["dnsSections"] as? [String] ?? [],
       failover: failoverData,
       backups: backups,
       candidates: ruled,
       policyManifest: policyManifestData,
-      assetDirectory: assetDirectory,
-      primaryRouteModelV2: primaryRouteModelV2Data,
-      backupRouteModelsV2: backupRouteModelsV2
+      assetDirectory: assetDirectory
     )
   }
 
@@ -1226,8 +903,8 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
   private var running = false
   // The compile's endpoints and host mappings, keyed by its inputs: small, and all a restart needs
   // to resolve again. The compiled configuration itself is not kept.
-  private var manifest: (inputs: Data, endpoints: [NativeProfileEndpoint], mappings: [String: [String: Any]], standInHosts: Set<String>,
-                         optionalPaths: Set<String>, preferences: [String: String], failed: Set<String>)?
+  private var manifest: (inputs: Data, endpoints: [NativeProfileEndpoint], mappings: [String: [String: Any]],
+                         preferences: [String: String], failed: Set<String>)?
   // The configuration the core runs. A restart with the same inputs and the same resolved addresses
   // gets it back without compiling while the old core still holds its memory.
   private var started: PreparedXray?
@@ -1285,10 +962,10 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
       try Self.inputDigest(plan: plan, endpoint: endpoint, servers: servers, credentials: inboundCredentials,
                            systemDNSUnavailable: systemDNSUnavailable)
     var compiled: CompiledEndpoint?
-    let manifest: (endpoints: [NativeProfileEndpoint], mappings: [String: [String: Any]], standInHosts: Set<String>,
-                   optionalPaths: Set<String>, preferences: [String: String], failed: Set<String>)
+    let manifest: (endpoints: [NativeProfileEndpoint], mappings: [String: [String: Any]],
+                   preferences: [String: String], failed: Set<String>)
     if let inputs, let saved = lock.withLock({ self.manifest?.inputs == inputs ? self.manifest : nil }) {
-      manifest = (saved.endpoints, saved.mappings, saved.standInHosts, saved.optionalPaths, saved.preferences, saved.failed)
+      manifest = (saved.endpoints, saved.mappings, saved.preferences, saved.failed)
     } else {
       let fresh = try await compile()
       compiled = fresh
@@ -1301,16 +978,8 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
           "assetDirectory": assetDirectory ?? "",
         ])
       }
-      let optionalPaths = fresh.optionalAddressPaths
-      manifest = (endpoints, found.mappings, fresh.standInHosts, optionalPaths, found.preferences, found.failed)
-      if let inputs {
-        lock.withLock {
-          self.manifest = (inputs, manifest.endpoints, manifest.mappings, manifest.standInHosts,
-                           manifest.optionalPaths, manifest.preferences, manifest.failed)
-        }
-      } else {
-        lock.withLock { self.manifest = nil }
-      }
+      manifest = (endpoints, found.mappings, found.preferences, found.failed)
+      lock.withLock { self.manifest = inputs.map { ($0, manifest.endpoints, manifest.mappings, manifest.preferences, manifest.failed) } }
     }
     var addresses = Set<String>()
     var resolved: [String: String] = [:]
@@ -1335,7 +1004,7 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
       let name = mapping?["alias"] as? String ?? endpoint.host
       let pref = preference(endpoint)
       let key = asked(name, pref)
-      let required = !manifest.optionalPaths.contains(endpoint.addressPath) && !manifest.standInHosts.contains(endpoint.host)
+      let required = !endpoint.isOptional
       if let existing = queuedIndex[key] {
         if required { lookups[existing].required = true }
       } else {

@@ -945,7 +945,6 @@ struct TunnelPolicyBudget: Equatable, Sendable {
   let maxAdditionalPolicyServers: Int
   let maxReachableGroups: Int
   let maxMembersPerGroup: Int
-  let maxAdditionalPhysicalEndpoints: Int
 
   static let ios = TunnelPolicyBudget(
     budgetClass: "ios",
@@ -955,8 +954,7 @@ struct TunnelPolicyBudget: Equatable, Sendable {
     maxEffectiveRouteModelBytes: 2 * 1024 * 1024, // 2_097_152 bytes
     maxAdditionalPolicyServers: 8,
     maxReachableGroups: 4,
-    maxMembersPerGroup: 4,
-    maxAdditionalPhysicalEndpoints: 24
+    maxMembersPerGroup: 4
   )
 
   static let desktop = TunnelPolicyBudget(
@@ -967,8 +965,7 @@ struct TunnelPolicyBudget: Equatable, Sendable {
     maxEffectiveRouteModelBytes: 8 * 1024 * 1024,
     maxAdditionalPolicyServers: 64,
     maxReachableGroups: 24,
-    maxMembersPerGroup: 16,
-    maxAdditionalPhysicalEndpoints: 256
+    maxMembersPerGroup: 16
   )
 
   static var current: TunnelPolicyBudget {
@@ -979,11 +976,7 @@ struct TunnelPolicyBudget: Equatable, Sendable {
 #endif
   }
 
-  func validatePolicyTopology(
-    primarySecretRef: String,
-    policy: TunnelPolicyRouting,
-    additionalPhysicalEndpoints: Int? = nil
-  ) throws {
+  func validatePolicyTopology(primarySecretRef: String, policy: TunnelPolicyRouting) throws {
     if policy.additionalUniqueServerCount(primarySecretRef: primarySecretRef) > maxAdditionalPolicyServers {
       throw TunnelPlanError.budgetExceeded("policyServers")
     }
@@ -992,9 +985,6 @@ struct TunnelPolicyBudget: Equatable, Sendable {
     }
     if policy.groups.contains(where: { $0.members.count > maxMembersPerGroup }) {
       throw TunnelPlanError.budgetExceeded("membersPerGroup")
-    }
-    if let additionalPhysicalEndpoints, additionalPhysicalEndpoints > maxAdditionalPhysicalEndpoints {
-      throw TunnelPlanError.budgetExceeded("additionalPhysicalEndpoints")
     }
   }
 
@@ -1047,21 +1037,14 @@ struct TunnelPolicyBudget: Equatable, Sendable {
     return total
   }
 
-  /// Rechecks final Xray JSON size, outbound count, and optional physical endpoint count AFTER inserting helpers.
-  func validateFinalConfig(
-    configBytes: Int,
-    outboundsCount: Int,
-    additionalPhysicalEndpoints: Int? = nil
-  ) throws {
+  /// Rechecks final Xray JSON size and outbound count AFTER inserting helpers.
+  func validateFinalConfig(configBytes: Int, outboundsCount: Int) throws {
     guard configBytes >= 0, outboundsCount >= 0 else { throw TunnelPlanError.invalidBounds }
     guard configBytes <= maxFinalConfigBytes else {
       throw TunnelPlanError.budgetExceeded("finalConfigBytes")
     }
     guard outboundsCount <= maxFinalOutbounds else {
       throw TunnelPlanError.budgetExceeded("finalOutbounds")
-    }
-    if let additionalPhysicalEndpoints, additionalPhysicalEndpoints > maxAdditionalPhysicalEndpoints {
-      throw TunnelPlanError.budgetExceeded("additionalPhysicalEndpoints")
     }
   }
 }
