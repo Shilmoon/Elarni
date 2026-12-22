@@ -99,7 +99,11 @@ final class _Requests implements IOSink {
   final Future<void>? Function()? _flushing;
   bool _bound = false;
   @override
-  void writeln([Object? object = '']) => _line('$object');
+  void writeln([Object? object = '']) {
+    if (_bound) throw StateError('StreamSink is bound to a stream');
+    _line('$object');
+  }
+
   @override
   Future<void> flush() async {
     final flushing = _flushing?.call();
@@ -109,7 +113,7 @@ final class _Requests implements IOSink {
     _bound = false;
   }
 
-  // Throws at once, as dart:io's sink does while it is flushed.
+  // Throws at once, as dart:io's sink and its writeln do while it is flushed.
   @override
   Future<void> close() {
     if (_bound) throw StateError('StreamSink is bound to a stream');
@@ -161,7 +165,8 @@ final class _ReserveGroup {
   String? session;
   final reserved = <CatalogMap>[], released = <CatalogMap>[];
   // What the answer to a permit waits for, and each request's flush.
-  Future<void>? permitReply, flushing;
+  Future<void>? permitReply;
+  Future<void>? Function()? flushing;
   Duration exitGrace = const Duration(milliseconds: 50);
   // The server each switch was prepared for, and what each validation waits
   // for.
@@ -500,7 +505,7 @@ final class _ReserveGroup {
             });
           },
           oneAtATime: tun,
-          flushing: () => flushing,
+          flushing: () => flushing?.call(),
           closeAfter: (request) => !{
             'runVPN',
             'reloadVPN',
@@ -3124,7 +3129,7 @@ void main() {
     await group.open();
     await group.proxy.request('connect');
     final written = Completer<void>();
-    group.flushing = written.future;
+    group.flushing = () => written.future;
     int asked() => group.methods.where((m) => m == 'reserveProbeStart').length;
     final before = asked();
     final check = group.proxy.control
@@ -3284,7 +3289,15 @@ void main() {
           exitGrace: const Duration(seconds: 20),
           setup: (group) => group
             ..session = 'core-1'
-            ..permitReply = permit.future,
+            ..permitReply = permit.future
+            // As on Windows, the flush ends after the answer.
+            ..flushing = () => group.methods.last == 'reserveProbeStart'
+                ? permit.future.then(
+                    (_) => Future<void>.delayed(
+                      const Duration(milliseconds: 20),
+                    ),
+                  )
+                : null,
         );
         var exited = false;
         unawaited(group.core!.exitCode.then((_) => exited = true));

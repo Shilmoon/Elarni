@@ -1130,8 +1130,7 @@ extension _ProxyRuntime on DesktopProxy {
     );
     var wrote = false;
     final write = Future<void>(() async {
-      process.stdin.writeln(encoded);
-      await process.stdin.flush();
+      await _writeLine(process, encoded);
       wrote = true;
     });
     final CatalogMap reply;
@@ -1684,10 +1683,7 @@ extension _ProxyRuntime on DesktopProxy {
             },
           ),
         );
-      final write = Future<void>(() async {
-        process.stdin.writeln(request);
-        await process.stdin.flush();
-      });
+      final write = Future<void>(() => _writeLine(process, request));
       final values = await Future.wait<Object?>([
         response,
         write,
@@ -1951,20 +1947,12 @@ extension _ProxyRuntime on DesktopProxy {
     } on Object {
       return;
     }
-    var ended = false;
-    unawaited(() async {
-      // Input that a live command still flushes cannot be closed yet.
-      while (!ended) {
-        try {
-          await process.stdin.close();
-          return;
-        } on StateError {
-          await Future<void>.delayed(const Duration(milliseconds: 10));
-        } on Object {
-          return;
-        }
-      }
-    }());
+    unawaited(
+      (_writes[process] ?? Future<void>.value())
+          .catchError((Object _) {})
+          .then<void>((_) => process.stdin.close())
+          .catchError((Object _) {}),
+    );
     try {
       // The VPN broker waits for its elevated child and owned network cleanup.
       await process.exitCode.timeout(grace ?? _helperExitGrace);
@@ -1977,9 +1965,21 @@ extension _ProxyRuntime on DesktopProxy {
       } on TimeoutException {
         // Shutdown and later stops must still complete.
       }
-    } finally {
-      ended = true;
     }
+  }
+
+  // Input that is still flushed takes no other write and cannot be closed. On
+  // Windows a flush can end after the answer to what it wrote.
+  Future<void> _writeLine(Process process, String line) {
+    Future<void> write() async {
+      process.stdin.writeln(line);
+      await process.stdin.flush();
+    }
+
+    return _writes[process] = switch (_writes[process]) {
+      final last? => last.then((_) => write(), onError: (Object _) => write()),
+      null => write(),
+    };
   }
 
   static Duration _remainingBudget(DateTime? deadline, Duration fallback) {

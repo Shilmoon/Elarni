@@ -820,7 +820,8 @@ extension _ProxyAutomation on DesktopProxy {
       } else {
         final process = await launch;
         if (!current()) throw desktopError('cancelled');
-        process.stdin.writeln(
+        await _writeLine(
+          process,
           jsonEncode({
             'apiVersion': 1,
             'method': 'restoreFailover',
@@ -830,7 +831,6 @@ extension _ProxyAutomation on DesktopProxy {
             },
           }),
         );
-        await process.stdin.flush();
       }
       // What the core runs now, for the next restore to start from.
       if (!current()) throw desktopError('cancelled');

@@ -346,6 +346,8 @@ final class DesktopProxy {
   final List<_PendingControlReply> _proxyPendingReplies = [];
   Process? _proxyReplyProcess;
   final List<_PendingControlReply> _vpnPendingReplies = [];
+  // The last write to each process (_writeLine).
+  final _writes = Expando<Future<void>>();
   int _controlReplySeq = 0;
   final List<String> _timedOutControlIds = [];
   final List<_ControlEntry> _controlQueue = [];
