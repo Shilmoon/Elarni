@@ -302,10 +302,7 @@ extension _ProxyAutomation on DesktopProxy {
     try {
       final newlyResolved = <String, String>{};
       final paths = repair.unresolvedPaths.toList();
-      final fallbackNode = catalog.findNodeById(repair.server) != null
-          ? catalog.node(repair.server)
-          : null;
-      if (fallbackNode == null) {
+      if (catalog.findNodeById(repair.server) == null) {
         if (_policyRepair == repair) _policyRepair = null;
         return;
       }
@@ -314,17 +311,10 @@ extension _ProxyAutomation on DesktopProxy {
           () async {
             final endpoint = repair.endpointMeta[path];
             if (endpoint == null) return;
-            final nodeId = repair.endpointNodeIds[path];
-            final targetSettings = _ProxyCatalog._resolveEndpointSettings(
-              catalog,
-              fallbackNode,
-              endpoint,
-              nodeId,
-            );
             try {
               final addrs = await _endpointAddresses(
                 endpoint,
-                targetSettings,
+                DesktopProxy._preferring(catalog.settings, 'automatic'),
                 mapping: repair.endpointMappings[path],
                 optional: true,
               );
@@ -463,7 +453,6 @@ extension _ProxyAutomation on DesktopProxy {
           policyFallback: policySpecs.fallback,
           policyLatency: policySpecs.latency,
           policySlotMap: repair.slotMap,
-          policyServerNodes: repair.serverNodes,
           primaryTag: _corePrimaryOutboundTag,
           neutralTag: _coreNeutralOutboundTag,
           repairSeed: null,
@@ -552,9 +541,7 @@ extension _ProxyAutomation on DesktopProxy {
                 whole: repair.whole,
                 endpointMeta: repair.endpointMeta,
                 endpointMappings: repair.endpointMappings,
-                endpointNodeIds: repair.endpointNodeIds,
                 slotMap: repair.slotMap,
-                serverNodes: repair.serverNodes,
                 preparedDigest: nextDigest,
                 nextRetryAt:
                     _now + _policyRepairBaseBackoff.inMilliseconds / 1000,
@@ -880,7 +867,6 @@ extension _ProxyAutomation on DesktopProxy {
         policyFallback: ready.policyFallback,
         policyLatency: ready.policyLatency,
         policySlotMap: ready.policySlotMap,
-        policyServerNodes: ready.policyServerNodes,
         primaryTag: ready.primaryTag,
         neutralTag: ready.neutralTag,
         repairSeed: ready.repairSeed,

@@ -622,6 +622,7 @@ void main() {
           'endpoints': endpointsFor != null
               ? endpointsFor((payload['config'] as Map?)?['elarniTestNode'] as String?)
               : endpoints,
+          'dnsSections': [if (dns != null) jsonEncode({'dns': dns})],
         },
         'digests' => {for (final id in (payload['nodeIds'] as List).cast<String>()) id: '$id-off'},
         'prepareConfig' => {'config': payload['config']},
@@ -916,7 +917,7 @@ void main() {
         transferTargets: [{'id': 'tx', 'url': 'https://transfer.test/'}],
         transferDelay: const Duration(milliseconds: 300),
         endpointsFor: (nodeId) => nodeId == 'node-b'
-            ? [{'physical': true, 'host': 'probe.example.test', 'port': 443, 'addressPath': '/outbounds/0/settings/servers/0/address'}]
+            ? [{'physical': true, 'host': 'probe.example.test', 'port': 443, 'addressPath': '/outbounds/0/settings/servers/0/address', if (stalledMethod == 'profileHostMappings') 'dnsSection': 0}]
             : const [],
         onCore: (request, proc) async {
           final method = request['method'] as String;

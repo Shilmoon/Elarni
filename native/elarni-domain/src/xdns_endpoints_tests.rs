@@ -127,7 +127,7 @@ fn an_ordinary_endpoint_has_no_role_key() {
     assert_eq!(
         ffi_endpoints(&ordinary),
         concat!(
-            r#"{"endpoints":[{"addressPath":"/outbounds/0/settings/address","addresses":[],"#,
+            r#"{"dnsSections":[],"endpoints":[{"addressPath":"/outbounds/0/settings/address","addresses":[],"#,
             r#""domainStrategy":"AsIs","endpointString":false,"host":"a.example.com","#,
             r#""outboundTag":"proxy","ownerKind":"defaultPrimary","physical":true,"port":443,"#,
             r#""streamPath":"/outbounds/0/streamSettings","supportsTcpProbe":true}],"#,

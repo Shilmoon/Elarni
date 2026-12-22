@@ -596,18 +596,18 @@ extension _ProxyProbes on DesktopProxy {
     final target = () async {
       final compiled = await _compileFull(catalog, node);
       final config = compiled.raw;
-      final endpoint = catalogList(
-        (await _domainOffCall('profileEndpoints', {
-          if (compiled.policyManifest != null) ...{
-            'configUtf8': config,
-            'policyManifest': compiled.policyManifest,
-          } else
-            'config': jsonDecode(config),
-        }))['endpoints'],
-      ).where((e) => e['physical'] == true).firstOrNull;
+      final reply = await _domainOffCall('profileEndpoints', {
+        if (compiled.policyManifest != null) ...{
+          'configUtf8': config,
+          'policyManifest': compiled.policyManifest,
+        } else
+          'config': jsonDecode(config),
+      });
+      final endpoint = _ProxyCatalog._physicalEndpoints(reply).firstOrNull;
       if (endpoint == null) throw desktopError('invalid_profile');
       final mapping = _hostMappings(
-        config,
+        reply,
+        endpoint['dnsSection'],
         [endpoint],
         assets: DesktopProxy._runtimeAssets(catalog, nodeId: id),
         manualProbe: manualProbe,
@@ -740,60 +740,29 @@ extension _ProxyProbes on DesktopProxy {
         node,
         _coreBackups(catalog),
       );
-      final config = catalogMap(jsonDecode(compiled.raw));
-      final endpoints = catalogList(
-        (await _domainOffCall('profileEndpoints', {
-          if (compiled.policyManifest != null) ...{
-            'configUtf8': compiled.raw,
-            'policyManifest': compiled.policyManifest,
-            if (compiled.failover != null) 'failover': compiled.failover,
-          } else
-            'config': config,
-        }))['endpoints'],
-      ).where((e) => e['physical'] == true).toList();
+      final reply = await _domainOffCall('profileEndpoints', {
+        if (compiled.policyManifest != null) ...{
+          'configUtf8': compiled.raw,
+          'policyManifest': compiled.policyManifest,
+        } else
+          'config': jsonDecode(compiled.raw),
+        if (compiled.failover != null) 'failover': compiled.failover,
+      });
       final (:mappings, :failed) = await _endpointMappings(
-        config,
-        endpoints,
+        reply,
         assets: DesktopProxy._runtimeAssets(catalog),
-        optional: (_) => true,
+        allOptional: true,
       );
-      final fixedNodeByTag = _ProxyCatalog._policyFixedNodeByTag(
-        catalog,
-        node,
-        config,
+      final standby = DesktopAutomation.coreServers(
+        compiled.failover,
+        _coreBackups(catalog),
       );
-      final slotByNumber = {
-        for (final info in compiled.policySlotMap.values) info.slot: info,
-      };
-      String? ownerForEndpoint(CatalogMap endpoint) {
-        if (endpoint['memberSlots'] case final List members
-            when members.isNotEmpty) {
-          for (final item in members) {
-            if (item is Map) {
-              final gSlot = (item['group'] as num?)?.toInt();
-              final mSlot = (item['member'] as num?)?.toInt();
-              final found = gSlot == null || mSlot == null
-                  ? null
-                  : slotByNumber[gSlot]?.memberNodes[mSlot];
-              if (found != null) return found;
-            }
-          }
-        }
-        final tag = endpoint['outboundTag'] as String?;
-        return tag == null ? null : fixedNodeByTag[tag];
-      }
-
       await Future.wait([
-        for (final endpoint in endpoints)
+        for (final endpoint in _ProxyCatalog._physicalEndpoints(reply))
           if (!failed.contains(endpoint['addressPath']))
             _endpointAddresses(
               endpoint,
-              _ProxyCatalog._resolveEndpointSettings(
-                catalog,
-                node,
-                endpoint,
-                ownerForEndpoint(endpoint),
-              ),
+              _ProxyCatalog._endpointSettings(catalog, node, endpoint, standby),
               mapping: mappings[endpoint['addressPath']],
               optional: true,
             ).then<void>((_) {}, onError: (Object _) {}),
@@ -804,60 +773,29 @@ extension _ProxyProbes on DesktopProxy {
     }
   }
 
-  // The tag of the outbound an endpoint of a config with [outbounds] is of.
-  static Object? _endpointOutbound(List outbounds, CatalogMap endpoint) {
-    final index = int.tryParse(
-      (endpoint['addressPath']! as String).split('/').elementAtOrNull(2) ?? '',
-    );
-    return index != null &&
-            index >= 0 &&
-            index < outbounds.length &&
-            outbounds[index] is Map
-        ? (outbounds[index] as Map)['tag']
-        : null;
-  }
-
-  // What the hosts of the DNS each of a tunnel's [endpoints] is found under
-  // say of its name, by the endpoint's address path. A server that stands in
-  // under a rule set (the "elarniRuleSets" of [config]) is found as its own
-  // tunnel finds it: by that rule set's DNS, whose hosts may give its name
-  // another address than the tunnel's own give the same name. A section whose
-  // endpoints are all [optional] (backups) is isolated: a matcher error (such
-  // as a missing geosite list) marks only those endpoints failed rather than
-  // aborting the primary's startup.
+  // What the hosts of the DNS each physical endpoint of a profileEndpoints
+  // [reply] is found under say of its name, by the endpoint's address path. A
+  // section whose endpoints are all optional (backups) is isolated: a matcher
+  // error (such as a missing geosite list) marks only those endpoints failed
+  // rather than aborting the primary's startup.
   Future<({Map<String, Map> mappings, Set<String> failed})> _endpointMappings(
-    CatalogMap config,
-    List<CatalogMap> endpoints, {
+    CatalogMap reply, {
     CatalogMap assets = const {},
-    bool Function(CatalogMap endpoint)? optional,
+    bool allOptional = false,
     int? manualProbe,
   }) async {
-    final outbounds = config['outbounds'] as List? ?? const [];
-    final sets = switch (config['elarniRuleSets']) {
-      {'sets': final List sets} => sets,
-      _ => const [],
-    };
-    // The endpoints under each DNS section.
-    final sections = <String, List<CatalogMap>>{};
-    for (final endpoint in endpoints) {
-      final tag = _endpointOutbound(outbounds, endpoint);
-      var dns = config['dns'];
-      for (final set in sets) {
-        if (set case {
-          'members': final List members,
-        } when tag != null && members.contains(tag))
-          dns = set['dns'];
-      }
-      (sections[jsonEncode({'dns': dns})] ??= []).add(endpoint);
+    final sections = <Object?, List<CatalogMap>>{};
+    for (final endpoint in _ProxyCatalog._physicalEndpoints(reply)) {
+      (sections[endpoint['dnsSection']] ??= []).add(endpoint);
     }
     final found = <String, Map>{};
     final failed = <String>{};
     await Future.wait([
       for (final MapEntry(key: section, value: its) in sections.entries)
         () async {
-          final allOptional = optional != null && its.every(optional);
           try {
             final mappings = await _hostMappings(
+              reply,
               section,
               its,
               assets: assets,
@@ -868,7 +806,7 @@ extension _ProxyProbes on DesktopProxy {
                 found[endpoint['addressPath']! as String] = mapping;
             }
           } on Object {
-            if (!allOptional ||
+            if (!allOptional && !its.every((e) => e['optional'] == true) ||
                 (manualProbe != null && _manualProbeGeneration != manualProbe))
               rethrow;
             for (final endpoint in its) {
@@ -881,7 +819,8 @@ extension _ProxyProbes on DesktopProxy {
   }
 
   Future<CatalogMap> _hostMappings(
-    String config,
+    CatalogMap reply,
+    Object? section,
     List<CatalogMap> endpoints, {
     CatalogMap assets = const {},
     int? manualProbe,
@@ -891,38 +830,13 @@ extension _ProxyProbes on DesktopProxy {
         .where((host) => InternetAddress.tryParse(host) == null)
         .toSet()
         .toList();
-    return hosts.isEmpty || !_mayMapHosts(config)
+    return hosts.isEmpty || section == null
         ? Future.value({})
         : _native('profileHostMappings', {
-            'configJSON': config,
+            'configJSON': (reply['dnsSections']! as List)[section as int],
             'hosts': hosts,
             ...assets,
           }, manualProbe: manualProbe);
-  }
-
-  // Skips a core launch only where the core would return no mappings: null or
-  // empty dns.hosts. Go matches keys case-insensitively, folding some non-ASCII.
-  static bool _mayMapHosts(String config) {
-    bool named(Object? key, String name) {
-      final text = key.toString();
-      return text.toLowerCase() == name || text.codeUnits.any((c) => c > 127);
-    }
-
-    bool empty(Object? value) => value == null || value is Map && value.isEmpty;
-    final Object? root;
-    try {
-      root = jsonDecode(config);
-    } on FormatException {
-      return true;
-    }
-    if (root is! Map) return true;
-    for (final MapEntry(:key, :value) in root.entries) {
-      if (!named(key, 'dns') || value == null) continue;
-      if (value is! Map ||
-          value.entries.any((e) => named(e.key, 'hosts') && !empty(e.value)))
-        return true;
-    }
-    return false;
   }
 
   // Callers validate this revision after awaiting cleanup so a newer Stop wins.

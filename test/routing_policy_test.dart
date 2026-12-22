@@ -678,7 +678,6 @@ void main() {
         ]);
         final servers = catalogList(catalogMap(catalogMap(request['runtime'])['policyRouting'])['servers']);
         expect(servers.single['server'], _vlessNode('b', host: 'b.example')['config']);
-        expect(catalogMap(request['reply'])['policyServerSlots'], [to('b')['server']]);
         // A hidden server is none.
         expect(
           () => asked(catalogOf([route('r', [custom('x', to('b'))])], {'a': 'r'}, hidden: ['b'])),

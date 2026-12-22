@@ -180,83 +180,13 @@ extension _ProxyCatalog on DesktopProxy {
       if (compiledManifest != null) ...{
         'configUtf8': raw,
         'policyManifest': compiledManifest,
-        if (compiled.failover != null) 'failover': compiled.failover,
       } else
         'config': config,
+      if (compiled.failover != null) 'failover': compiled.failover,
     });
-    final endpoints = catalogList(endpointsReply['endpoints']);
+    final physical = _physicalEndpoints(endpointsReply);
     // The outbounds of the backups, and the server each is of.
     final standby = DesktopAutomation.coreServers(compiled.failover, backups);
-    final outbounds = config['outbounds'] as List? ?? const [];
-    final ruleSetOwners = <Object?, String>{};
-    if (config['elarniRuleSets'] case {'sets': final List sets}) {
-      for (final set in sets) {
-        if (set case {'members': final List members}) {
-          final owner = members.map((m) => standby[m]).nonNulls.firstOrNull;
-          if (owner != null) {
-            for (final member in members) {
-              ruleSetOwners[member] = owner;
-            }
-          }
-        }
-      }
-    }
-    // The backup an endpoint is of; null for the server's own.
-    String? backup(CatalogMap endpoint) {
-      final tag = _ProxyProbes._endpointOutbound(outbounds, endpoint);
-      return standby[tag] ?? ruleSetOwners[tag];
-    }
-
-    final slotByNumber = {
-      for (final info in compiled.policySlotMap.values) info.slot: info,
-    };
-    final fixedNodeByTag = _ProxyCatalog._policyFixedNodeByTag(
-      catalog,
-      node,
-      config,
-    );
-    final policyServerTagRe = RegExp(r'^elarni\d*-policy-s(\d+)$');
-    String? policyNodeIdForEndpoint(CatalogMap endpoint) {
-      if (endpoint['memberSlots'] case final List members
-          when members.isNotEmpty) {
-        for (final item in members) {
-          if (item is Map) {
-            final gSlot = (item['group'] as num?)?.toInt();
-            final mSlot = (item['member'] as num?)?.toInt();
-            final found = gSlot == null || mSlot == null
-                ? null
-                : slotByNumber[gSlot]?.memberNodes[mSlot];
-            if (found != null) return found;
-          }
-        }
-      }
-      final tag =
-          endpoint['outboundTag'] as String? ??
-          _ProxyProbes._endpointOutbound(outbounds, endpoint) as String?;
-      if (tag != null) {
-        if (fixedNodeByTag[tag] case final fixedNodeId?) return fixedNodeId;
-        if (policyServerTagRe.firstMatch(tag) case final match?) {
-          final slot = int.tryParse(match.group(1)!);
-          if (slot != null) return compiled.policyServerNodes[slot];
-        }
-      }
-      return null;
-    }
-
-    bool isPolicyEndpoint(CatalogMap endpoint) {
-      final kind = endpoint['ownerKind'] as String?;
-      return kind == 'policyFixed' || kind == 'policyGroup';
-    }
-
-    bool isOptionalEndpoint(CatalogMap endpoint) {
-      if (backup(endpoint) != null) return true;
-      final kind = endpoint['ownerKind'] as String?;
-      return kind == 'policyFixed' ||
-          kind == 'policyGroup' ||
-          kind == 'recovery' ||
-          kind == 'perApp';
-    }
-
     final resolved = <String, Object?>{}, unavailable = <String>[];
     // The servers with an endpoint that cannot have an address on any
     // network: its name blocked by the hosts it is found under, those hosts
@@ -281,36 +211,25 @@ extension _ProxyCatalog on DesktopProxy {
     final staticUnavailable = <String>{};
     final nonPolicyUnavailable = <String>{};
     final endpointMeta = <String, CatalogMap>{};
-    final endpointNodeIds = <String, String?>{};
     // A start begins anew: only what this tunnel resolved may be given to its
     // reloads, never an address an earlier tunnel had for the host.
     final addresses = <String, String>{if (reload) ..._tunnelAddresses};
-    final physical = endpoints.where((e) => e['physical'] == true).toList();
     // Each endpoint's name as the hosts of the DNS it is found under give it:
     // a backup under a rule set has that rule set's.
     final (:mappings, failed: failedMappings) = await _endpointMappings(
-      config,
-      physical,
+      endpointsReply,
       assets: DesktopProxy._runtimeAssets(
         catalog,
         nodeId: node['id'] as String?,
       ),
-      optional: isOptionalEndpoint,
       manualProbe: manualProbe,
     );
-    // A backup's or policy target's endpoint is optional, and reached as that
-    // server's own settings say: the address family chosen for the primary
-    // server says nothing of this one.
     Future<void> resolve(CatalogMap endpoint) async {
-      final ownerBackup = backup(endpoint);
-      final policyEp = isPolicyEndpoint(endpoint);
-      final ownerPolicy = policyEp ? policyNodeIdForEndpoint(endpoint) : null;
-      final optional = isOptionalEndpoint(endpoint);
+      final policyEp = _isPolicyEndpoint(endpoint);
+      final optional = endpoint['optional'] == true;
       final path = endpoint['addressPath']! as String;
-      final server = ownerBackup ?? node['id']! as String;
+      final server = standby[endpoint['outboundTag']] ?? node['id']! as String;
       endpointMeta[path] = endpoint;
-      final ownerNodeId = ownerBackup ?? ownerPolicy;
-      endpointNodeIds[path] = ownerNodeId;
       if (failedMappings.contains(path)) {
         unavailable.add(path);
         if (!policyEp) {
@@ -334,21 +253,15 @@ extension _ProxyCatalog on DesktopProxy {
       // The endpoint as a whole, not only its host: its own address hints
       // and mapping choose among the host's addresses.
       final key = jsonEncode([
-        {...endpoint}..remove('addressPath'),
+        {...endpoint}..remove('addressPath')..remove('dnsSection'),
         mappings[path],
       ]);
-      final targetSettings = _ProxyCatalog._resolveEndpointSettings(
-        catalog,
-        node,
-        endpoint,
-        ownerNodeId,
-      );
       try {
         addresses[key] = resolved[path] =
             (reload ? addresses[key] : null) ??
             (await _endpointAddresses(
               endpoint,
-              targetSettings,
+              _endpointSettings(catalog, node, endpoint, standby),
               mapping: mappings[path],
               optional: optional || keepGuard,
               manualProbe: manualProbe,
@@ -387,10 +300,10 @@ extension _ProxyCatalog on DesktopProxy {
     // startup.
     final beside = Future.wait([
       for (final endpoint in physical)
-        if (isOptionalEndpoint(endpoint)) resolve(endpoint),
+        if (endpoint['optional'] == true) resolve(endpoint),
     ]);
     try {
-      for (final endpoint in physical.where((e) => !isOptionalEndpoint(e))) {
+      for (final endpoint in physical.where((e) => e['optional'] != true)) {
         await resolve(endpoint);
       }
     } finally {
@@ -456,7 +369,11 @@ extension _ProxyCatalog on DesktopProxy {
     }
     // The tunnel closes a server an app is routed through that did not
     // resolve: that app has no network, the others connect as before.
-    if (perAppOnlyEndpoint(config, unavailable))
+    if (physical.any(
+      (endpoint) =>
+          endpoint['ownerKind'] == 'perApp' &&
+          unavailable.contains(endpoint['addressPath']),
+    ))
       _listener?.call('per_app_target_unresolved');
     final plan = backups.isEmpty
         ? null
@@ -547,9 +464,7 @@ extension _ProxyCatalog on DesktopProxy {
             whole: whole,
             endpointMeta: endpointMeta,
             endpointMappings: mappings,
-            endpointNodeIds: endpointNodeIds,
             slotMap: compiled.policySlotMap,
-            serverNodes: compiled.policyServerNodes,
             preparedDigest: prepared['preparationDigest'] as String? ?? '',
           )
         : null;
@@ -562,7 +477,6 @@ extension _ProxyCatalog on DesktopProxy {
       policyFallback: policyFallback,
       policyLatency: policyLatency,
       policySlotMap: compiled.policySlotMap,
-      policyServerNodes: compiled.policyServerNodes,
       primaryTag: primaryTag,
       neutralTag: neutralTag,
       repairSeed: repairSeed,
@@ -1872,88 +1786,30 @@ extension _ProxyCatalog on DesktopProxy {
     return next;
   }
 
-  static final _policyFixedRuleTagRe = RegExp(
-    r'^elarni-policy-fixed-rule-(\d+)-',
-  );
+  static List<CatalogMap> _physicalEndpoints(CatalogMap reply) => [
+    for (final endpoint in catalogList(reply['endpoints']))
+      if (endpoint['physical'] == true) endpoint,
+  ];
 
-  // Maps compiled fixed-server outbound tags (e.g. `elarni-policy-fixed-<hash>`)
-  // back to their catalog node IDs using the compiler's `elarni-policy-fixed-rule-<idx>-*`
-  // rule tags and the assigned routing profile's logical policy rules.
-  static Map<String, String> _policyFixedNodeByTag(
-    DesktopCatalog catalog,
-    CatalogMap primaryNode,
-    CatalogMap config,
-  ) {
-    final found = catalog.findNodeById(primaryNode['id']! as String);
-    final routeId = found == null
-        ? null
-        : catalog.assignments[found.subscriptionId] as String?;
-    final route = routeId == null
-        ? null
-        : catalog.routes.where((r) => r['id'] == routeId).firstOrNull;
-    if (route == null || route['enabled'] != true || route['policy'] is! Map) {
-      return const {};
-    }
-    final policy = RoutingPolicy.fromMap(catalogMap(route['policy']));
-    final routing = config['routing'];
-    final rules = routing is Map ? routing['rules'] : null;
-    if (rules is! List) return const {};
-    final map = <String, String>{};
-    for (final item in rules) {
-      if (item is! Map) continue;
-      final ruleTag = item['ruleTag'];
-      final outboundTag = item['outboundTag'];
-      if (ruleTag is! String || outboundTag is! String || outboundTag.isEmpty) {
-        continue;
-      }
-      final match = _policyFixedRuleTagRe.firstMatch(ruleTag);
-      if (match == null) continue;
-      final idx = int.tryParse(match.group(1)!);
-      if (idx == null || idx < 0 || idx >= policy.rules.length) continue;
-      final target = policy.rules[idx].target;
-      if (target != null && target.kind == 'server' && target.server != null) {
-        map[outboundTag] = target.server!.nodeId;
-      }
-    }
-    return map;
-  }
+  static bool _isPolicyEndpoint(CatalogMap endpoint) =>
+      const {'policyFixed', 'policyGroup'}.contains(endpoint['ownerKind']);
 
-  // Resolves the effective IP-preference settings for one physical endpoint
-  // without letting a fixed policy target or policy group member inherit the
-  // primary server's per-profile IP family override.
-  static TunnelSettings _resolveEndpointSettings(
+  // The settings an endpoint of [node]'s tunnel is reached by: those of the
+  // backup whose outbound it is of ([standby]). The address family of a
+  // policy's server stands in its config.
+  static TunnelSettings _endpointSettings(
     DesktopCatalog catalog,
-    CatalogMap primaryNode,
+    CatalogMap node,
     CatalogMap endpoint,
-    String? ownerNodeId,
+    Map<String, String> standby,
   ) {
-    final ownerKind = endpoint['ownerKind'] as String?;
-    final isPolicy = ownerKind == 'policyFixed' || ownerKind == 'policyGroup';
-    if (ownerNodeId != null && catalog.findNodeById(ownerNodeId) != null) {
-      final targetNode = catalog.node(ownerNodeId);
-      if (targetNode['ipPreference'] is String || !isPolicy) {
-        return DesktopProxy._nodeSettings(catalog, targetNode);
-      }
-      final strategy = (endpoint['domainStrategy'] as String? ?? '').trim();
-      if (strategy.isNotEmpty) {
-        return catalog.settings.copyWith(
-          preferredIP: 'automatic',
-          profilePreferredIP: 'automatic',
-        );
-      }
-      return DesktopProxy._nodeSettings(catalog, targetNode);
-    }
-    if (isPolicy) {
-      final strategy = (endpoint['domainStrategy'] as String? ?? '').trim();
-      if (strategy.isNotEmpty) {
-        return catalog.settings.copyWith(
-          preferredIP: 'automatic',
-          profilePreferredIP: 'automatic',
-        );
-      }
-      return catalog.settings.copyWith(profilePreferredIP: 'inherit');
-    }
-    return DesktopProxy._nodeSettings(catalog, primaryNode);
+    if (_isPolicyEndpoint(endpoint))
+      return DesktopProxy._preferring(catalog.settings, 'automatic');
+    final backup = standby[endpoint['outboundTag']];
+    return DesktopProxy._nodeSettings(
+      catalog,
+      backup == null ? node : catalog.node(backup),
+    );
   }
 
   static bool _nodeHasActivePolicy(DesktopCatalog catalog, CatalogMap node) {
@@ -2031,22 +1887,14 @@ extension _ProxyCatalog on DesktopProxy {
     return true;
   }
 
-  static ({
-    Map<String, _PolicyGroupSlotInfo> slotMap,
-    Map<int, String> serverNodes,
-  })
-  _extractPolicySlotMap(DesktopCatalog catalog, CatalogMap reply) {
-    final manifest = reply['policyManifest'];
-    if (manifest is! Map) {
-      return (slotMap: const {}, serverNodes: const {});
-    }
+  static Map<String, _PolicyGroupSlotInfo> _extractPolicySlotMap(
+    DesktopCatalog catalog,
+    CatalogMap reply,
+  ) {
+    if (reply['policyManifest'] is! Map) return const {};
     final groupSlots = List<String>.from(
       reply['policyGroupSlots'] as List? ?? const [],
     );
-    final serverSlots = [
-      for (final item in catalogList(reply['policyServerSlots']))
-        ServerRef.fromMap(item),
-    ];
     final groupById = {
       for (final g in catalog.policyGroups)
         g['id']! as String: PolicyGroup.fromMap(g),
@@ -2074,10 +1922,7 @@ extension _ProxyCatalog on DesktopProxy {
         memberNodes: memberNodes,
       );
     }
-    final serverNodes = <int, String>{
-      for (var s = 0; s < serverSlots.length; s++) s: serverSlots[s].nodeId,
-    };
-    return (slotMap: slotMap, serverNodes: serverNodes);
+    return slotMap;
   }
 
   Future<String> _compile(DesktopCatalog catalog, CatalogMap node) async =>
@@ -2106,15 +1951,13 @@ extension _ProxyCatalog on DesktopProxy {
         releaseCheckpoint: catalog.releaseCheckpoint,
       );
     }
-    final slots = _extractPolicySlotMap(catalog, reply);
     return (
       raw: reply['configUtf8']! as String,
       failover: reply['failover'],
       policyManifest: reply['policyManifest'] is Map
           ? catalogMap(reply['policyManifest'])
           : null,
-      policySlotMap: slots.slotMap,
-      policyServerNodes: slots.serverNodes,
+      policySlotMap: _extractPolicySlotMap(catalog, reply),
     );
   }
 
@@ -2144,15 +1987,13 @@ extension _ProxyCatalog on DesktopProxy {
     if (_domainIO != null && _nodeHasActivePolicy(catalog, node)) {
       assertPolicyVersion(reply);
     }
-    final slots = _extractPolicySlotMap(catalog, reply);
     return (
       raw: reply['configUtf8']! as String,
       failover: reply['failover'],
       policyManifest: reply['policyManifest'] is Map
           ? catalogMap(reply['policyManifest'])
           : null,
-      policySlotMap: slots.slotMap,
-      policyServerNodes: slots.serverNodes,
+      policySlotMap: _extractPolicySlotMap(catalog, reply),
     );
   }
 }

@@ -36,6 +36,14 @@ pub enum EndpointOwnerKind {
 }
 
 impl EndpointOwnerKind {
+    /// Whether the tunnel starts without this server: only one app, rule or failure needs it.
+    pub(crate) const fn is_optional(self) -> bool {
+        matches!(
+            self,
+            Self::Recovery | Self::PerApp | Self::PolicyFixed | Self::PolicyGroup
+        )
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::DefaultPrimary => "defaultPrimary",
@@ -82,6 +90,21 @@ pub struct ProfileEndpoint {
     pub group_slots: Vec<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub member_slots: Vec<PolicyGroupMemberRef>,
+    /// The tunnel starts without this server ([`EndpointOwnerKind::is_optional`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
+    /// Which of [`ProfileEndpoints::dns_sections`] names the host; none when no hosts do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_section: Option<usize>,
+}
+
+/// What `profileEndpoints` answers.
+pub struct ProfileEndpoints {
+    pub endpoints: Vec<ProfileEndpoint>,
+    pub probe_lanes: Vec<String>,
+    /// The hosts the endpoints are found by, each as the config the core's `profileHostMappings`
+    /// takes: `{"dns": {"hosts": …}}`.
+    pub dns_sections: Vec<String>,
 }
 
 /// Optional authoritative ownership context supplied to [`profile_endpoints_with_context`].
@@ -1285,7 +1308,7 @@ fn compile_profile_internal(
         }
         None => (None, None),
     };
-    let (endpoints, _) = profile_endpoints_internal(
+    let ProfileEndpoints { endpoints, .. } = profile_endpoints_internal(
         &config,
         false,
         &EndpointContext {
@@ -4508,13 +4531,14 @@ fn is_physical_dependency(
 
 pub fn profile_endpoints(config: &Value) -> Result<Vec<ProfileEndpoint>, CompileError> {
     profile_endpoints_internal(config, false, &EndpointContext::default(), false)
-        .map(|(endpoints, _)| endpoints)
+        .map(|found| found.endpoints)
 }
 
 pub fn profile_endpoints_with_lanes(
     config: &Value,
 ) -> Result<(Vec<ProfileEndpoint>, Vec<String>), CompileError> {
     profile_endpoints_internal(config, true, &EndpointContext::default(), false)
+        .map(|found| (found.endpoints, found.probe_lanes))
 }
 
 /// Enumerates profile endpoints and probe lanes enriched with authoritative ownership metadata
@@ -4523,7 +4547,7 @@ pub fn profile_endpoints_with_lanes(
 pub fn profile_endpoints_with_context(
     config: &Value,
     context: &EndpointContext<'_>,
-) -> Result<(Vec<ProfileEndpoint>, Vec<String>), CompileError> {
+) -> Result<ProfileEndpoints, CompileError> {
     profile_endpoints_internal(config, true, context, true)
 }
 
@@ -4873,8 +4897,9 @@ impl OutboundOwnershipMap {
             {
                 EndpointOwnerKind::PolicyFixed
             } else if non_block
+                && per_app_rules.contains(tag)
                 && (is_elarni_role_tag(tag, crate::outbound_registry::PER_APP_ROLE_SEGMENT)
-                    || (per_app_rules.contains(tag) && is_client && !is_elarni_helper_name(tag)))
+                    || (is_client && !is_elarni_helper_name(tag)))
             {
                 EndpointOwnerKind::PerApp
             } else if non_block && recovery_tags.contains(tag) {
@@ -4928,12 +4953,119 @@ impl OutboundOwnershipMap {
     }
 }
 
-fn profile_endpoints_internal<'a>(
+/// The hosts each server of a compiled config is found by: those of its rule set's DNS for a server
+/// that stands in under one, as its own tunnel would find it, and the tunnel's for the others,
+/// with a policy server's own before them (`POLICY_HOSTS_KEY`) and a backup's own after them
+/// (`FAILOVER_HOSTS_KEY`). Neither joins `config["dns"]`, which apps ask.
+struct EndpointHosts<'a> {
     config: &'a Value,
+    sections: Vec<String>,
+    /// By the outbound's tag; the tunnel's own under "".
+    found: BTreeMap<&'a str, (BTreeMap<String, Value>, Option<usize>)>,
+}
+
+impl<'a> EndpointHosts<'a> {
+    fn new(config: &'a Value) -> Self {
+        Self {
+            config,
+            sections: Vec::new(),
+            found: BTreeMap::new(),
+        }
+    }
+
+    /// The hosts by name, and their place in `sections`.
+    fn of(&mut self, tag: &str) -> (&BTreeMap<String, Value>, Option<usize>) {
+        let config = self.config;
+        let own = |key: &str| {
+            config[key]
+                .as_object()
+                .and_then(|own| own.get_key_value(tag))
+        };
+        let set = json_array(&config[crate::rule_sets::RULE_SETS_KEY]["sets"])
+            .iter()
+            .find_map(|set| {
+                let member = json_array(&set["members"])
+                    .iter()
+                    .find_map(|member| member.as_str().filter(|member| *member == tag))?;
+                Some((member, set))
+            });
+        let (key, dns, first, last) = if let Some((member, set)) = set {
+            (member, &set["dns"], None, None)
+        } else if let Some((tag, own)) = own(POLICY_HOSTS_KEY) {
+            (tag.as_str(), &config["dns"], own.as_object(), None)
+        } else if let Some((tag, own)) = own(FAILOVER_HOSTS_KEY) {
+            (tag.as_str(), &config["dns"], None, own.as_object())
+        } else {
+            ("", &config["dns"], None, None)
+        };
+        let sections = &mut self.sections;
+        let (hosts, section) = self.found.entry(key).or_insert_with(|| {
+            // The core reads "hosts" in any case.
+            let mut named: serde_json::Map<String, Value> = dns
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(key, hosts)| {
+                    (key.eq_ignore_ascii_case("hosts") || !key.is_ascii()) && !hosts.is_null()
+                })
+                .map(|(key, hosts)| (key.clone(), hosts.clone()))
+                .collect();
+            if let Some(own) = first.or(last)
+                && let Some(hosts) = named
+                    .entry("hosts")
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+            {
+                let names = |hosts: &serde_json::Map<String, Value>| {
+                    hosts
+                        .keys()
+                        .map(|key| host_key(key))
+                        .collect::<BTreeSet<_>>()
+                };
+                if first.is_some() {
+                    let own = names(own);
+                    hosts.retain(|key, _| !own.contains(&host_key(key)));
+                }
+                let taken = names(hosts);
+                hosts.extend(
+                    own.iter()
+                        .filter(|(key, _)| !taken.contains(&host_key(key)))
+                        .map(|(key, addresses)| (key.clone(), addresses.clone())),
+                );
+            }
+            // First matching key wins, as in a linear search.
+            let mut by_name = BTreeMap::new();
+            for (key, value) in named
+                .get("hosts")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+            {
+                by_name
+                    .entry(host_key(key))
+                    .or_insert_with(|| value.clone());
+            }
+            let empty = |hosts: &Value| hosts.as_object().is_some_and(|hosts| hosts.is_empty());
+            let section = (!named.values().all(empty)).then(|| {
+                let section = json!({"dns": named}).to_string();
+                let known = sections.iter().position(|known| *known == section);
+                known.unwrap_or_else(|| {
+                    sections.push(section);
+                    sections.len() - 1
+                })
+            });
+            (by_name, section)
+        });
+        (hosts, *section)
+    }
+}
+
+fn profile_endpoints_internal(
+    config: &Value,
     include_lanes: bool,
     context: &EndpointContext<'_>,
     validate_manifest: bool,
-) -> Result<(Vec<ProfileEndpoint>, Vec<String>), CompileError> {
+) -> Result<ProfileEndpoints, CompileError> {
     if validate_manifest && let Some(manifest) = context.policy_manifest {
         validate_context_manifest(config, manifest, context.raw_config_bytes)?;
     }
@@ -4944,10 +5076,7 @@ fn profile_endpoints_internal<'a>(
         context.reserve_failover,
     );
     // The migration rewrites outbounds only, so the routing rules are not copied.
-    let dns_hosts = &config["dns"]["hosts"];
-    let rule_sets = &config[crate::rule_sets::RULE_SETS_KEY]["sets"];
-    let failover_hosts = &config[FAILOVER_HOSTS_KEY];
-    let policy_hosts_raw = &config[POLICY_HOSTS_KEY];
+    let mut found_by = EndpointHosts::new(config);
     let policy_strategies = &config[POLICY_STRATEGIES_KEY];
     let mut migrated = json!({"outbounds": config["outbounds"]});
     migrate_removed_keys(&mut migrated)?;
@@ -4997,6 +5126,8 @@ fn profile_endpoints_internal<'a>(
                     owner_kind: EndpointOwnerKind::DefaultPrimary,
                     group_slots: Vec::new(),
                     member_slots: Vec::new(),
+                    optional: false,
+                    dns_section: None,
                 });
             }
             continue;
@@ -5037,6 +5168,8 @@ fn profile_endpoints_internal<'a>(
                 owner_kind: EndpointOwnerKind::DefaultPrimary,
                 group_slots: Vec::new(),
                 member_slots: Vec::new(),
+                optional: false,
+                dns_section: None,
             });
         } else if matches!(
             outbound["protocol"].as_str(),
@@ -5085,6 +5218,8 @@ fn profile_endpoints_internal<'a>(
                     owner_kind: EndpointOwnerKind::DefaultPrimary,
                     group_slots: Vec::new(),
                     member_slots: Vec::new(),
+                    optional: false,
+                    dns_section: None,
                 });
             }
         } else {
@@ -5133,51 +5268,6 @@ fn profile_endpoints_internal<'a>(
             append_endpoint(&mut endpoints, download, path.clone(), Some(path), physical)?;
         }
     }
-    // First matching key wins, as in a linear search; built once for all endpoints.
-    let by_name = |dns_hosts: &'a Value| {
-        let mut hosts = BTreeMap::new();
-        for (key, value) in dns_hosts.as_object().into_iter().flatten() {
-            hosts.entry(host_key(key)).or_insert(value);
-        }
-        hosts
-    };
-    let hosts = by_name(dns_hosts);
-    // A server that stands in under a rule set of its own is resolved as its own tunnel would
-    // resolve it: by the hosts of that rule set's DNS, not the tunnel's.
-    let set_hosts: Vec<(&Value, BTreeMap<String, &Value>)> = rule_sets
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|set| (&set["members"], by_name(&set["dns"]["hosts"])))
-        .collect();
-    // A policy target's own scoped hosts override tunnel dns.hosts strictly for that target's
-    // endpoints (`POLICY_HOSTS_KEY`), without polluting `config["dns"]["hosts"]`.
-    let policy_hosts: BTreeMap<&str, BTreeMap<String, &Value>> = policy_hosts_raw
-        .as_object()
-        .into_iter()
-        .flatten()
-        .map(|(tag, own)| {
-            let mut joined = hosts.clone();
-            for (name, addresses) in by_name(own) {
-                joined.insert(name, addresses);
-            }
-            (tag.as_str(), joined)
-        })
-        .collect();
-    // A backup of the tunnel's own rules is resolved by the tunnel's hosts, and by its own for
-    // its server's names those do not give (`FAILOVER_HOSTS_KEY`).
-    let failover_hosts: BTreeMap<&str, BTreeMap<String, &Value>> = failover_hosts
-        .as_object()
-        .into_iter()
-        .flatten()
-        .map(|(tag, own)| {
-            let mut joined = hosts.clone();
-            for (name, addresses) in by_name(own) {
-                joined.entry(name).or_insert(addresses);
-            }
-            (tag.as_str(), joined)
-        })
-        .collect();
     for endpoint in &mut endpoints {
         let index = endpoint
             .address_path
@@ -5189,6 +5279,7 @@ fn profile_endpoints_internal<'a>(
         let outbound_tag = outbound["tag"].as_str().unwrap_or("");
         endpoint.outbound_tag = outbound_tag.to_owned();
         endpoint.owner_kind = ownership.kind_at(index);
+        endpoint.optional = endpoint.owner_kind.is_optional();
         if !outbound_tag.is_empty() {
             let (group_slots, member_slots) = ownership.group_refs(outbound_tag);
             endpoint.group_slots = group_slots;
@@ -5198,26 +5289,9 @@ fn profile_endpoints_internal<'a>(
         if endpoint.role.is_some() {
             continue;
         }
-        let hosts = set_hosts
-            .iter()
-            .find(|(members, _)| {
-                members
-                    .as_array()
-                    .is_some_and(|members| members.contains(&outbound["tag"]))
-            })
-            .map(|(_, hosts)| hosts)
-            .or_else(|| {
-                outbound["tag"]
-                    .as_str()
-                    .and_then(|tag| policy_hosts.get(tag))
-            })
-            .or_else(|| {
-                outbound["tag"]
-                    .as_str()
-                    .and_then(|tag| failover_hosts.get(tag))
-            })
-            .unwrap_or(&hosts);
+        let (hosts, section) = found_by.of(outbound_tag);
         endpoint.addresses = bootstrap_addresses(hosts, &endpoint.host, &mut BTreeSet::new());
+        endpoint.dns_section = section;
         let stream = endpoint
             .stream_path
             .as_ref()
@@ -5289,7 +5363,11 @@ fn profile_endpoints_internal<'a>(
     } else {
         Vec::new()
     };
-    Ok((endpoints, lanes))
+    Ok(ProfileEndpoints {
+        endpoints,
+        probe_lanes: lanes,
+        dns_sections: found_by.sections,
+    })
 }
 
 fn normalize_probe_lane(value: &str) -> Option<String> {
@@ -5430,8 +5508,8 @@ pub(crate) fn resolve_dns_host_addresses(dns_hosts: &Value, host: &str) -> Vec<S
     bootstrap_addresses(&hosts, host, &mut BTreeSet::new())
 }
 
-fn bootstrap_addresses(
-    hosts: &BTreeMap<String, &Value>,
+fn bootstrap_addresses<V: std::borrow::Borrow<Value>>(
+    hosts: &BTreeMap<String, V>,
     host: &str,
     seen: &mut BTreeSet<String>,
 ) -> Vec<String> {
@@ -5445,7 +5523,7 @@ fn bootstrap_addresses(
     let Some(value) = hosts.get(&host) else {
         return Vec::new();
     };
-    let values: Vec<&str> = match value {
+    let values: Vec<&str> = match value.borrow() {
         Value::String(value) => vec![value],
         Value::Array(values) => values.iter().filter_map(Value::as_str).collect(),
         _ => Vec::new(),
@@ -6454,7 +6532,7 @@ pub(crate) fn evaluate_prepare_config_with_reserve(
         validate_context_manifest(&config, manifest, options.raw_config_bytes)?;
     }
     migrate_removed_keys(&mut config)?;
-    let (endpoints, _) = profile_endpoints_internal(
+    let ProfileEndpoints { endpoints, .. } = profile_endpoints_internal(
         &config,
         false,
         &EndpointContext {
@@ -6891,6 +6969,8 @@ fn append_endpoint(
         owner_kind: EndpointOwnerKind::DefaultPrimary,
         group_slots: Vec::new(),
         member_slots: Vec::new(),
+        optional: false,
+        dns_section: None,
     });
     Ok(())
 }

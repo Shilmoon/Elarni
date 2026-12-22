@@ -1380,13 +1380,13 @@ fn endpoint_operation(raw: &[u8], operation: &str, payload: Value) -> Result<Val
             reserve_failover: reserve,
             raw_config_bytes: config_bytes.as_deref(),
         };
-        let (endpoints, probe_lanes) =
-            crate::profile::profile_endpoints_with_context(&config, &context)
-                .map_err(compile_refused)?;
+        let found = crate::profile::profile_endpoints_with_context(&config, &context)
+            .map_err(compile_refused)?;
         return Ok(json!({
             "schemaVersion": 1,
-            "endpoints": endpoints,
-            "probeLanes": probe_lanes,
+            "endpoints": found.endpoints,
+            "probeLanes": found.probe_lanes,
+            "dnsSections": found.dns_sections,
         }));
     }
 

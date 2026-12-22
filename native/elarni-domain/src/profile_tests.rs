@@ -11781,7 +11781,7 @@ mod endpoint_ownership_readiness_tests {
         let manifest = compiled.policy_manifest.as_ref().unwrap();
         let cfg: Value = serde_json::from_slice(&compiled.config).unwrap();
 
-        let (ctx_endpoints, _) = profile_endpoints_with_context(
+        let ctx_endpoints = profile_endpoints_with_context(
             &cfg,
             &EndpointContext {
                 policy_manifest: Some(manifest),
@@ -11790,7 +11790,8 @@ mod endpoint_ownership_readiness_tests {
                 raw_config_bytes: Some(&compiled.config),
             },
         )
-        .expect("profile_endpoints_with_context");
+        .expect("profile_endpoints_with_context")
+        .endpoints;
         assert_eq!(ctx_endpoints, compiled.endpoints);
 
         let find = |host: &str| {
@@ -11812,6 +11813,17 @@ mod endpoint_ownership_readiness_tests {
             find("fixed.own.test").owner_kind,
             EndpointOwnerKind::PolicyFixed
         );
+
+        // A tunnel runs without any of these.
+        for (host, optional) in [
+            ("a.own.test", false),
+            ("rec.own.test", true),
+            ("app.own.test", true),
+            ("fixed.own.test", true),
+            ("m0.own.test", true),
+        ] {
+            assert_eq!(find(host).optional, optional, "{host}");
+        }
 
         let m0 = find("m0.own.test");
         assert_eq!(m0.owner_kind, EndpointOwnerKind::PolicyGroup);
@@ -11880,6 +11892,145 @@ mod endpoint_ownership_readiness_tests {
             )
             .is_err()
         );
+    }
+
+    // A per-app server whose name does not resolve is closed in the tunnel, and the app that uses
+    // it has no network. The profile's own outbounds are not such servers, whatever their tags.
+    #[test]
+    fn an_endpoint_only_listed_apps_use_is_told_by_their_rules() {
+        let config = json!({
+            "outbounds": [
+                vless("proxy", "main.test", "00000000-0000-4000-8000-000000000001"),
+                vless("elarni-app-0", "provider.test", "00000000-0000-4000-8000-000000000001"),
+                {"tag": "elarni1-direct", "protocol": "freedom"},
+                vless("elarni1-app-0", "listed.test", "00000000-0000-4000-8000-000000000001"),
+                vless("elarni1-app-1", "unused.test", "00000000-0000-4000-8000-000000000001"),
+                vless(
+                    "elarni2-app-9f86d081884c7d65-1",
+                    "hashed.test",
+                    "00000000-0000-4000-8000-000000000001"
+                ),
+                {
+                    "tag": "elarni-apps-0",
+                    "protocol": "loopback",
+                    "settings": {"inboundTag": "elarni-apps-0"}
+                },
+            ],
+            "routing": {"rules": [
+                {"ruleTag": "elarni-per-app-dns", "outboundTag": "elarni-apps-0"},
+                {"ruleTag": "elarni-per-app-listed-0", "outboundTag": "elarni1-app-0"},
+                {"ruleTag": "elarni-per-app-listed-1", "outboundTag": "elarni1-direct"},
+                {
+                    "ruleTag": "elarni-per-app-listed-2",
+                    "outboundTag": "elarni2-app-9f86d081884c7d65-1"
+                },
+                {"ruleTag": "elarni-per-app-other", "outboundTag": "elarni-apps-0"},
+                {"ruleTag": "provider-rule", "outboundTag": "elarni-app-0"},
+                {"outboundTag": "proxy"},
+            ]},
+        });
+        let per_app = |config: &Value| {
+            profile_endpoints(config)
+                .expect("endpoints")
+                .into_iter()
+                .filter(|ep| ep.owner_kind == EndpointOwnerKind::PerApp)
+                .map(|ep| (ep.host, ep.optional))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            per_app(&config),
+            [("listed.test".into(), true), ("hashed.test".into(), true)]
+        );
+        // Without per-app routing there is no such rule.
+        let mut plain = config;
+        plain["routing"]["rules"] = json!([]);
+        assert_eq!(per_app(&plain), []);
+    }
+
+    // The apps ask the core for the addresses of each section once, and an endpoint names the
+    // section that has its server's hosts.
+    #[test]
+    fn an_endpoint_names_the_dns_section_its_server_is_found_by() {
+        let id = "00000000-0000-4000-8000-000000000001";
+        let mut config = json!({
+            "outbounds": [
+                vless("proxy", "a.test", id),
+                vless("elarni-failover-1111111111111111", "b.test", id),
+                vless("elarni-policy-fixed-2222222222222222", "c.test", id),
+                vless("elarni-failover-3333333333333333", "d.test", id),
+                vless("elarni-failover-4444444444444444", "e.test", id),
+            ],
+            "dns": {
+                "servers": ["192.0.2.53"],
+                "hosts": {"a.test": "192.0.2.1", "c.test": "192.0.2.9"},
+            },
+            "elarniFailoverHosts": {
+                "elarni-failover-1111111111111111": {"a.test": ["192.0.2.8"], "b.test": ["192.0.2.2"]},
+            },
+            "elarniPolicyHosts": {
+                "elarni-policy-fixed-2222222222222222": {"c.test": ["192.0.2.3"]},
+            },
+            "elarniRuleSets": {"sets": [
+                {
+                    "members": ["elarni-failover-3333333333333333"],
+                    "dns": {"servers": ["192.0.2.54"], "hosts": {"d.test": "192.0.2.4"}},
+                },
+                {"members": ["elarni-failover-4444444444444444"], "dns": {}},
+            ]},
+        });
+        let read = |config: &Value| {
+            let found = profile_endpoints_with_context(config, &EndpointContext::default())
+                .expect("endpoints");
+            let sections = found
+                .dns_sections
+                .iter()
+                .map(|section| serde_json::from_str::<Value>(section).unwrap())
+                .collect::<Vec<_>>();
+            let endpoints = found
+                .endpoints
+                .into_iter()
+                .map(|ep| (ep.host, ep.addresses, ep.dns_section))
+                .collect::<Vec<_>>();
+            (endpoints, sections)
+        };
+        let (endpoints, sections) = read(&config);
+        let named = |host: &str, address: &str, section: usize| {
+            (host.to_owned(), vec![address.to_owned()], Some(section))
+        };
+        assert_eq!(
+            endpoints,
+            [
+                named("a.test", "192.0.2.1", 0),
+                named("b.test", "192.0.2.2", 1),
+                named("c.test", "192.0.2.3", 2),
+                named("d.test", "192.0.2.4", 3),
+                ("e.test".to_owned(), vec![], None),
+            ]
+        );
+        // The tunnel's own hosts stand before a backup's and after a policy server's.
+        assert_eq!(
+            sections,
+            [
+                json!({"dns": {"hosts": {"a.test": "192.0.2.1", "c.test": "192.0.2.9"}}}),
+                json!({"dns": {"hosts": {
+                    "a.test": "192.0.2.1", "b.test": ["192.0.2.2"], "c.test": "192.0.2.9"
+                }}}),
+                json!({"dns": {"hosts": {"a.test": "192.0.2.1", "c.test": ["192.0.2.3"]}}}),
+                json!({"dns": {"hosts": {"d.test": "192.0.2.4"}}}),
+            ]
+        );
+        // Without hosts there is nothing to ask the core for.
+        for key in [
+            "dns",
+            "elarniFailoverHosts",
+            "elarniPolicyHosts",
+            "elarniRuleSets",
+        ] {
+            config.as_object_mut().unwrap().remove(key);
+        }
+        let (endpoints, sections) = read(&config);
+        assert!(endpoints.iter().all(|(_, _, section)| section.is_none()));
+        assert_eq!(sections, [] as [Value; 0]);
     }
 
     #[test]

@@ -1195,9 +1195,6 @@ void main() {
         'policyVersion': 1,
         'configUtf8': raw,
         'policyGroupSlots': [for (final grp in groups) grp['id']],
-        'policyServerSlots': [
-          for (final m in members) m['server'],
-        ],
         'policyManifest': {
           'version': 1,
           'revision': rev,
@@ -1276,6 +1273,7 @@ void main() {
                     : isPolicyFixed
                     ? 'policyFixed'
                     : 'defaultPrimary',
+                if (isPolicyGroup || isPolicyFixed) 'optional': true,
                 if (slot != null)
                   'memberSlots': [
                     {'group': 0, 'member': slot},
@@ -3936,6 +3934,8 @@ void main() {
                     : isFailover
                     ? 'recovery'
                     : 'defaultPrimary',
+                if (isPolicyGroup || isFailover) 'optional': true,
+                if (cfg['dns'] != null) 'dnsSection': 0,
                 if (slot != null)
                   'memberSlots': [
                     {'group': 0, 'member': slot},
@@ -3943,7 +3943,14 @@ void main() {
               });
               lanes.add(host);
             }
-            return {'schemaVersion': 1, 'endpoints': eps, 'probeLanes': lanes};
+            return {
+              'schemaVersion': 1,
+              'endpoints': eps,
+              'probeLanes': lanes,
+              'dnsSections': [
+                if (cfg['dns'] != null) jsonEncode({'dns': cfg['dns']}),
+              ],
+            };
           case 'prepareConfig':
             preparePayloads.add(copyCatalog(payload));
             final rawText = payload['configUtf8']! as String;

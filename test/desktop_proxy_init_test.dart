@@ -225,7 +225,7 @@ final class _ReserveGroup {
         if (perApp)
           {
             ...(server('app.example', 1082)['outbounds']! as List).single as Map,
-            'tag': 'app-only',
+            'tag': 'elarni-app-0',
           },
       ],
       // Hosts that may name a server: its name is mapped first.
@@ -239,6 +239,13 @@ final class _ReserveGroup {
             'selector': ['elarni-exact:proxy'],
           },
         ],
+        if (perApp)
+          'rules': [
+            {
+              'ruleTag': 'elarni-per-app-listed-0',
+              'outboundTag': 'elarni-app-0',
+            },
+          ],
       },
     };
     String ok(Object? data) => jsonEncode({'success': true, 'data': data});
@@ -293,27 +300,7 @@ final class _ReserveGroup {
               },
             };
           case 'profileEndpoints':
-            return {
-              'endpoints': [
-                {
-                  'addressPath': entryPath,
-                  'host': 'edge-a.example',
-                  'port': 1080,
-                  'physical': true,
-                  'addresses': <String>[],
-                  'domainStrategy': 'AsIs',
-                },
-                if (perApp)
-                  {
-                    'addressPath': '/outbounds/2/settings/servers/0/address',
-                    'host': 'app.example',
-                    'port': 1082,
-                    'physical': true,
-                    'addresses': <String>[],
-                    'domainStrategy': 'AsIs',
-                  },
-              ],
-            };
+            return liveDomain(operation, payload);
           case 'digests':
             return {
               for (final id in (payload['nodeIds'] as List).cast<String>())
@@ -563,18 +550,7 @@ final class _Failover {
           };
         }
         if (operation == 'profileEndpoints') {
-          return {
-            'endpoints': [
-              {
-                'addressPath': '/outbounds/0/settings/servers/0/address',
-                'host': 'edge-a.example',
-                'port': 1080,
-                'physical': true,
-                'addresses': <String>[],
-                'domainStrategy': 'AsIs',
-              },
-            ],
-          };
+          return liveDomain(operation, payload);
         }
         if (operation == 'digests') {
           final ids = (payload['nodeIds'] as List).cast<String>();
@@ -1890,6 +1866,7 @@ void main() {
       expect(reload['restoreToken'], 'token-2');
       expect(group.prepared.last['resolved'], {
         _ReserveGroup.entryPath: '192.0.2.20',
+        '/outbounds/1/settings/servers/0/address': '127.0.0.1',
       });
     },
   );

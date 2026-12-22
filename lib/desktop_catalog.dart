@@ -164,39 +164,6 @@ PlatformException desktopError(
   },
 );
 
-/// Whether one of the endpoints at [paths] ("/outbounds/<index>/...", as
-/// profileEndpoints names them) of a compiled [config] belongs to a server or
-/// proxy that only per-app routing uses. The compiler adds those outbounds as
-/// "elarni-app-N", or as "elarni-app-<16 hex digits>" with "-N" after a name
-/// that would repeat; "elarniN-" replaces "elarni-" beside a profile's own
-/// "elarni-" tags. Only its rules for listed apps, "elarni-per-app-listed-N",
-/// send to them.
-bool perAppOnlyEndpoint(CatalogMap config, Iterable<String> paths) {
-  final routing = config['routing'], outbounds = config['outbounds'];
-  final rules = routing is Map ? routing['rules'] : null;
-  if (rules is! List || outbounds is! List) return false;
-  final appTag = RegExp(r'^elarni\d*-app-[0-9a-f]+(-\d+)?$');
-  final tags = {
-    for (final rule in rules)
-      if (rule
-          case {
-            'ruleTag': final String ruleTag,
-            'outboundTag': final String tag,
-          }
-          when ruleTag.startsWith('elarni-per-app-listed-') &&
-              appTag.hasMatch(tag))
-        tag,
-  };
-  return paths.any((path) {
-    final index = int.tryParse(path.split('/').elementAtOrNull(2) ?? '');
-    return index != null &&
-        index >= 0 &&
-        index < outbounds.length &&
-        outbounds[index] is Map &&
-        tags.contains((outbounds[index] as Map)['tag']);
-  });
-}
-
 // The encrypted catalog is a value: edit a copy, validate it, then publish it.
 // Runtime and storage ownership remain in DesktopProxy.
 final class DesktopCatalog {

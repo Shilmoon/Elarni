@@ -369,9 +369,7 @@ extension _ProxyRuntime on DesktopProxy {
       whole: seed.whole,
       endpointMeta: Map<String, CatalogMap>.from(seed.endpointMeta),
       endpointMappings: Map<String, Map>.from(seed.endpointMappings),
-      endpointNodeIds: Map<String, String?>.from(seed.endpointNodeIds),
       slotMap: Map<String, _PolicyGroupSlotInfo>.from(seed.slotMap),
-      serverNodes: Map<int, String>.from(seed.serverNodes),
       preparedDigest: seed.preparedDigest,
       nextRetryAt: _now + _policyRepairBaseBackoff.inMilliseconds / 1000,
     );

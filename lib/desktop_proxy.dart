@@ -1248,10 +1248,7 @@ final class DesktopProxy {
     );
     return {
       ..._compileReply(request, built.context, node),
-      if (built.plan case final plan?) ...{
-        'policyGroupSlots': plan['groupIds'],
-        'policyServerSlots': plan['servers'],
-      },
+      if (built.plan case final plan?) 'policyGroupSlots': plan['groupIds'],
     };
   }
 
@@ -1853,7 +1850,6 @@ typedef _CompiledTunnel = ({
   Object? failover,
   CatalogMap? policyManifest,
   Map<String, _PolicyGroupSlotInfo> policySlotMap,
-  Map<int, String> policyServerNodes,
 });
 
 typedef _PolicyRepairSeed = ({
@@ -1868,9 +1864,7 @@ typedef _PolicyRepairSeed = ({
   bool whole,
   Map<String, CatalogMap> endpointMeta,
   Map<String, Map> endpointMappings,
-  Map<String, String?> endpointNodeIds,
   Map<String, _PolicyGroupSlotInfo> slotMap,
-  Map<int, String> serverNodes,
   String preparedDigest,
 });
 
@@ -1893,9 +1887,7 @@ final class _PolicyRepairState {
     required this.whole,
     required this.endpointMeta,
     required this.endpointMappings,
-    required this.endpointNodeIds,
     required this.slotMap,
-    required this.serverNodes,
     required this.preparedDigest,
     required this.nextRetryAt,
   });
@@ -1917,9 +1909,7 @@ final class _PolicyRepairState {
   final bool whole;
   final Map<String, CatalogMap> endpointMeta;
   final Map<String, Map> endpointMappings;
-  final Map<String, String?> endpointNodeIds;
   final Map<String, _PolicyGroupSlotInfo> slotMap;
-  final Map<int, String> serverNodes;
   String preparedDigest;
   double nextRetryAt;
   int failures = 0;
@@ -1950,7 +1940,6 @@ typedef _Prepared = ({
   CatalogMap? policyFallback,
   CatalogMap? policyLatency,
   Map<String, _PolicyGroupSlotInfo> policySlotMap,
-  Map<int, String> policyServerNodes,
   String? primaryTag,
   String? neutralTag,
   _PolicyRepairSeed? repairSeed,
