@@ -673,14 +673,18 @@ func h2Transport(dial func(context.Context) (net.Conn, error), keepAlivePeriod t
 	return transport
 }
 
-// Go's 4 MiB default per stream stayed full for each download the app stopped reading.
-// 2 MiB still carries 130 Mbit/s per stream at 120 ms, like the WireGuard tunnel's cap;
-// iOS kills the packet tunnel above about 50 MB, so there it is 1 MiB, as in the tunnel.
+// A download that the app stopped reading keeps its stream's window full, so phones get less than Go's 4 MiB default.
+// 2 MiB still carries 130 Mbit/s per stream at 120 ms, like the WireGuard tunnel's cap; iOS kills the packet tunnel
+// above about 50 MB, so there it is 1 MiB, as in the tunnel. A computer has the memory: at 100 ms one stream reached
+// 184 Mbit/s with 4 MiB against 138 with 2, and no more with 8.
 func h2StreamWindow(goos string) int {
-	if goos == "ios" {
+	switch goos {
+	case "ios":
 		return 1 << 20
+	case "android":
+		return 2 << 20
 	}
-	return 2 << 20
+	return 4 << 20
 }
 
 // maxFrameClamp shows the HTTP/2 client every SETTINGS_MAX_FRAME_SIZE as the spec minimum,
