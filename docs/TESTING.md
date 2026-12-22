@@ -193,13 +193,16 @@ hand, with a second VPN (Tailscale, WireGuard, OpenVPN) started before and after
 Windows and a Linux test machine. Repeat those cases when the DNS guard, the routes or the name
 rules of either platform change.
 
-- Linux: `scripts/check-headless`, `check-linux-vpn` (includes `--case policy-fixed` and `--case policy-ipc`), `check-linux-elevation`
+- Linux: `scripts/check-headless`, `check-linux-vpn`, `check-linux-elevation`
   (as root), `check-linux-storage` and `check-linux-desktop` (as a normal user).
   `check-linux-elevation` also runs the VPN service case: with polkit answering no, a root
   acceptor on `/run/elarni-vpn.sock` stands in for systemd's socket and a unit in a private
   mount over `/etc/systemd/system` lists the user, so Connect needs no prompt and reuses
   its root supervisor; without the user in the unit it ends in `elevation_denied`.
-- Windows: `python scripts/check-windows-vpn` (includes `--case policy-fixed` and `--case policy-ipc`) from an elevated terminal.
+- Windows: `python scripts/check-windows-vpn` from an elevated terminal.
+- Linux and Windows, per-rule servers and groups: `--case policy-fixed` with a core built with
+  `ELARNI_POLICY_RELEASE=fixed`, `--case policy-ipc` with one built with `groups`. Ordinary builds have both off,
+  so these cases run only when named; `vpn-acceptance.yml` builds the two cores for them.
 - macOS: `python3 scripts/check-extension --disposable-machine --fixture <file>` on a disposable Mac
   account, with `macos/Checks/AcceptanceResponder.py` serving the network
   fixture (`--list` shows the cases including `policy-routing`, `--build-only` / `--compile-only` only compiles).

@@ -42,6 +42,8 @@ from shadowquic_fixture import shadowquic_outbound, shadowquic_peer
 from tuic_fixture import android_tuic_peer
 record_check(Path(__file__).resolve().parent.parent)
 modes = ('graceful', 'reconnect', 'startup-cancel', 'helper-death', 'broker-death', 'block-broker-death', 'app-owner-death', 'route-enforcement', 'session-limits', 'adapter-loss', 'per-app-reload', 'switch', 'policy-fixed', 'policy-ipc', 'per-app')
+# A policy case needs a core built for it (docs/TESTING.md), so it runs only when named.
+ordinary = [mode for mode in modes if not mode.startswith('policy-')]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--deny-elevation', action='store_true')
 parser.add_argument('--case', choices=modes, action='append')
@@ -454,7 +456,7 @@ try:
     print('Tunnel protocol: ' + arguments.protocol, flush=True)
     dns_probe(True)
     http_target('198.18.0.1', http_server.server_port, False)
-    for mode in arguments.case or modes:
+    for mode in arguments.case or ordinary:
         if mode == 'per-app':
             # The Dart suite drives the app's controller against the release bundle with its own peers.
             flutter = root / '.toolchains/flutter/bin/flutter.bat'
@@ -994,7 +996,7 @@ try:
             with physical_connection():
                 pass
         print(mode + ': IPv4/IPv6 traffic and resource cleanup passed', flush=True)
-    print('Windows VPN acceptance passed: ' + ', '.join(arguments.case or modes), flush=True)
+    print('Windows VPN acceptance passed: ' + ', '.join(arguments.case or ordinary), flush=True)
 finally:
     give_up = math.inf
     fixtures.close()

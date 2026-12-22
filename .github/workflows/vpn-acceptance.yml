@@ -94,6 +94,17 @@ jobs:
           for protocol in tuic-native tuic-quic shadowquic; do
             sudo python3 scripts/check-linux-vpn --core "$BUNDLE/elarni-core" --protocol "$protocol"
           done
+      # Ordinary builds have per-rule servers off, so these cases bring cores of their own.
+      - name: Per-rule servers and groups
+        if: ${{ !cancelled() && !inputs.packaged }}
+        run: |
+          for stage in fixed:policy-fixed groups:policy-ipc; do
+            core="$PWD/.build/acceptance/${stage%:*}/elarni-core"
+            mkdir -p "$(dirname "$core")"
+            cmake -DGO=go -DROOT="$PWD" -DCLIENT="$PWD/$BUNDLE/elarni-shadowquic" -DOUTPUT="$core" \
+              -DELARNI_POLICY_RELEASE="${stage%:*}" -P scripts/build-core.cmake
+            sudo python3 scripts/check-linux-vpn --core "$core" --case "${stage#*:}"
+          done
       - name: Approval through polkit and the VPN service
         if: ${{ !cancelled() }}
         # The runner image lets everyone write to /opt; Elarni starts its root helper only from a folder root alone can change.
@@ -179,6 +190,19 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 20
         run: python scripts/check-windows-vpn --case per-app
+      # Ordinary builds have per-rule servers off, so these cases bring cores of their own.
+      - name: Per-rule servers and groups
+        if: ${{ !cancelled() && !inputs.packaged }}
+        timeout-minutes: 15
+        run: |
+          root="$(cygpath -m "$PWD")"
+          for stage in fixed:policy-fixed groups:policy-ipc; do
+            core="$root/.build/acceptance/${stage%:*}/elarni-core.exe"
+            mkdir -p "$(dirname "$core")"
+            cmake -DGO="$(cygpath -m "$(go env GOROOT)")/bin/go.exe" -DROOT="$root" -DCLIENT="$root/$BUNDLE/elarni-shadowquic.exe" \
+              -DOUTPUT="$core" -DELARNI_POLICY_RELEASE="${stage%:*}" -P scripts/build-core.cmake
+            ELARNI_TEST_CORE="$core" python scripts/check-windows-vpn --time-limit 300 --case "${stage#*:}"
+          done
       - name: The same tunnel over TUIC and ShadowQUIC
         if: ${{ !cancelled() }}
         timeout-minutes: 15

@@ -986,6 +986,8 @@ if __name__ == '__main__':
     from check_report import record_check
     record_check(ROOT)
     cases=['graceful','reconnect','dns-kept-socket','startup-cancel','include-all','enforcement','exclusions','per-app-path','per-app-name','per-app-folder','per-app-case','per-app-only-selected','per-app-only-other','per-app-only-kept','per-app-reload','switch','policy-fixed','policy-ipc','session-limits','physical-probes','worker-death','supervisor-death','launcher-death','block-worker-death','block-launcher-death']
+    # A policy case needs a core built for it (docs/TESTING.md), so it runs only when named.
+    ordinary=[case for case in cases if not case.startswith('policy-')]
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--core',type=Path,default=ROOT/'build/linux/x64/release/bundle/elarni-core')
     parser.add_argument('--case',choices=cases,action='append')
@@ -996,7 +998,7 @@ if __name__ == '__main__':
     args=parser.parse_args()
     if args.trace: os.environ['ELARNI_TRACE']='1'
     if args.peer: peer_main(args.core,args.protocol)
-    elif args.isolated: isolated_main(args.core,args.case or cases,args.protocol)
+    elif args.isolated: isolated_main(args.core,args.case or ordinary,args.protocol)
     else:
         if sys.platform!='linux' or os.geteuid()!=0: raise SystemExit('Run with sudo on the disposable Linux test machine.')
         if not args.core.is_file(): raise SystemExit('Build the Linux core first.')
