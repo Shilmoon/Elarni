@@ -3660,6 +3660,22 @@ final class RoutingProfile {
   final RoutingPolicy? policy;
 }
 
+/// The servers a routing overview explains, by the picker's word on each.
+List<ExplainServerMeta> policyExplainServersFromSnapshot(
+  SubscriptionSnapshot snapshot,
+) => [
+  for (final server in policyServerOptionsFromSnapshot(snapshot))
+    if (!server.hidden)
+      ExplainServerMeta(
+        subscriptionId: server.ref.subscriptionId,
+        nodeId: server.ref.nodeId,
+        label: server.name,
+        sourceLabel: server.subscriptionName,
+        eligibility: server.eligibility,
+        carriesUdp: server.protocol != 'HTTP',
+      ),
+];
+
 /// Derives searchable [PolicyServerOption] entries from [snapshot], preserving
 /// subscription disambiguation and including hidden nodes as disabled choices.
 List<PolicyServerOption> policyServerOptionsFromSnapshot(

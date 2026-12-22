@@ -127,6 +127,18 @@ class PolicyRoutingTest {
         assertEquals(listOf("sub-a" to "n1", "sub-b" to "b1", null), List(3) { slots.serverFor(0, it) })
     }
 
+    @Test fun aSavedGroupWithAChainedServerOpensButTakesNoRuleAndEachIsRepairedByItself() {
+        val cat = sampleCatalog(version = 2, revision = 1L)
+        cat.data.put("policyGroups", JSONArray(listOf("g-one", "g-two").map { selectGroup(it, listOf(Triple("m1", "sub-b", "c1"))) }))
+        PolicyRouting.validateCatalogV2(cat)
+        assertEquals(PolicyRouting.ERR_TARGET_CHAINED, assertThrows(AppFailure::class.java) {
+            cat.updateRoutingPolicy("r1", groupPolicy("g-one"), domain = ::strictPolicyDomain)
+        }.code)
+        cat.upsertPolicyGroup(selectGroup("g-one", listOf(Triple("m1", "sub-a", "n1"))), domain = ::strictPolicyDomain)
+        cat.updateRoutingPolicy("r1", groupPolicy("g-one"), domain = ::strictPolicyDomain)
+        PolicyRouting.validateCatalogV2(cat)
+    }
+
     @Test fun closedValidationRejectsHiddenChainedCyclicEmptyAndUnknownFieldTargets() {
         val cat = sampleCatalog(version = 2, revision = 1L)
         // Hidden node cannot be targeted.

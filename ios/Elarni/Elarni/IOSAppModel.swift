@@ -71,6 +71,7 @@ final class IOSAppModel {
   @ObservationIgnored private(set) var store: SubscriptionStore?
   @ObservationIgnored private var startup: Task<Void, Never>?
   @ObservationIgnored private let storageDirectory: URL?
+  @ObservationIgnored private let secretAccess: SubscriptionSecretAccess
   @ObservationIgnored private(set) var directory: URL?
   @ObservationIgnored private var pathMonitorStarted = false
   @ObservationIgnored private var commands: TunnelCommandCoordinator
@@ -293,8 +294,9 @@ final class IOSAppModel {
   /// `watchesNetworkPath: false` leaves the system path monitors off, so a test feeds `applyPhysicalPath` alone.
   init(storageDirectory: URL? = nil, userDefaults: UserDefaults? = nil, watchesNetworkPath: Bool = true,
        policyGroupsEnabled: Bool = ApplePolicyCapabilities.releasePolicyGroupsEnabled,
-       releaseCheckpoint: ApplePolicyReleaseCheckpoint? = nil) {
+       releaseCheckpoint: ApplePolicyReleaseCheckpoint? = nil, secretAccess: SubscriptionSecretAccess? = nil) {
     self.storageDirectory = storageDirectory
+    self.secretAccess = secretAccess ?? Self.defaultSecretAccess()
     self.releaseCheckpoint = releaseCheckpoint
     self.policyGroupsEnabled = releaseCheckpoint?.policyGroupsEnabled ?? policyGroupsEnabled
     pathMonitorStarted = !watchesNetworkPath
@@ -424,7 +426,7 @@ final class IOSAppModel {
       let catalog = try SubscriptionStore(
         directory: root,
         routing: routing,
-        secretAccess: Self.defaultSecretAccess(),
+        secretAccess: secretAccess,
         policyGroupsEnabled: policyGroupsEnabled,
         releaseCheckpoint: releaseCheckpoint
       )
@@ -539,7 +541,7 @@ final class IOSAppModel {
       _ = try read(AutomationPolicy.Episode.self, name: "ios-recovery.json")
       _ = try loadValidatedSettings()
       let routing = try RoutingStore(directory: root.appendingPathComponent("Routing", isDirectory: true))
-      _ = try SubscriptionStore(directory: root, routing: routing, secretAccess: Self.defaultSecretAccess())
+      _ = try SubscriptionStore(directory: root, routing: routing, secretAccess: secretAccess)
       return nil
     } catch {
       return StorageFailure.classify(error)
@@ -595,7 +597,7 @@ final class IOSAppModel {
         }
         _ = try storage.reset {
           let routing = try RoutingStore(directory: storage.routingDirectory)
-          _ = try SubscriptionStore(directory: storage.directory, routing: routing, secretAccess: Self.defaultSecretAccess())
+          _ = try SubscriptionStore(directory: storage.directory, routing: routing, secretAccess: self.secretAccess)
         }
         if var prefs = try self.read(IOSPreferences.self, name: "ios-preferences.json"), prefs.automation != AutomationConfiguration() {
           prefs.automation = AutomationConfiguration()
@@ -3076,7 +3078,7 @@ final class IOSAppModel {
   // MARK: - Unified v2 Rust Explain Payloads (`policyVersion: 1`, secret-free)
 
   /// The explain server catalog, built once per `(catalogRevision, coordinatedRevision)`.
-  private func cachedExplainServersPayload() -> [[String: Any]] {
+  private func cachedExplainServersPayload() throws -> [[String: Any]] {
     let coordRev = store?.coordinatedRevision ?? policyCatalogRevision
     if let cached = cachedExplainCatalog,
        cached.catalogRevision == catalogRevision,
@@ -3084,7 +3086,7 @@ final class IOSAppModel {
       return cached.serversPayload
     }
     explainCatalogBuildCount += 1
-    let serversPayload = (try? store?.explainServers()) ?? []
+    let serversPayload = try store?.explainServers() ?? []
     cachedExplainCatalog = CachedExplainCatalog(
       catalogRevision: catalogRevision,
       coordinatedRevision: coordRev,
@@ -3093,8 +3095,8 @@ final class IOSAppModel {
     return serversPayload
   }
 
-  private func explainCatalog() -> [String: Any] {
-    let servers = cachedExplainServersPayload()
+  private func explainCatalog() throws -> [String: Any] {
+    let servers = try cachedExplainServersPayload()
     let groups = (try? RoutingDomainDecoder.encodeJSONArray(store?.routing.policyGroupsSnapshot() ?? policyGroupsList)) ?? []
     var catalog: [String: Any] = [:]
     if !servers.isEmpty { catalog["servers"] = servers }
@@ -3116,8 +3118,8 @@ final class IOSAppModel {
     return meta
   }
 
-  func policyOverviewPayload(profile: RoutingProfile, isViewedOnly: Bool) -> [String: Any] {
-    let catalog = explainCatalog()
+  func policyOverviewPayload(profile: RoutingProfile, isViewedOnly: Bool) throws -> [String: Any] {
+    let catalog = try explainCatalog()
     var payload: [String: Any] = [
       "policyVersion": 1,
       "profile": profile.json,
@@ -3143,8 +3145,8 @@ final class IOSAppModel {
     isViewedOnly: Bool,
     target: String,
     routes: RoutingNetworkRoutes?
-  ) -> [String: Any] {
-    let catalog = explainCatalog()
+  ) throws -> [String: Any] {
+    let catalog = try explainCatalog()
     var payload: [String: Any] = [
       "policyVersion": 1,
       "files": (profile?.explainFiles ?? RoutingFiles()).payload,

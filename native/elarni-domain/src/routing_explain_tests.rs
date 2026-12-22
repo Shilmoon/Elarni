@@ -3915,6 +3915,59 @@ fn a_running_group_that_the_catalog_changed_since_is_left_out() {
     }
 }
 
+/// The overview of a saved policy shows a server that a connect would refuse as blocking its rule, or its whole
+/// group.
+#[test]
+fn policy_explain_shows_a_server_a_connect_refuses_as_blocking() {
+    let handle = Handle::new();
+    let good = json!({"subscriptionId": "sub-1", "nodeId": "good"});
+    let bad = json!({"subscriptionId": "sub-1", "nodeId": "bad"});
+    for (eligibility, reason) in [
+        ("chained", "unsupportedChain"),
+        ("identityChanged", "identityChanged"),
+        ("ineligible", "unavailable"),
+        ("ambiguous", "unavailable"),
+    ] {
+        let mut request = json!({
+            "policyVersion": 1,
+            "profile": r#"{"Name":"T","GlobalProxy":"true","RouteOrder":"block-direct-proxy"}"#,
+            "policy": {"version": 1, "rules": [
+                {"kind": "custom", "id": "r-server", "domains": ["domain:one.test"],
+                 "target": {"kind": "server", "server": bad}},
+                {"kind": "custom", "id": "r-group", "domains": ["domain:two.test"],
+                 "target": {"kind": "group", "groupId": "g"}},
+                {"kind": "builtin", "action": "block"},
+                {"kind": "builtin", "action": "direct"},
+                {"kind": "builtin", "action": "proxy"},
+            ]},
+            "catalog": {
+                "servers": [{"server": good, "label": "Good"},
+                            {"server": bad, "label": "Bad", "eligibility": eligibility}],
+                "groups": [{"id": "g", "name": "G", "strategy": "fallback", "members": [
+                    {"id": "m-good", "server": good}, {"id": "m-bad", "server": bad}]}],
+            },
+        });
+        let (status, overview) = handle.call("routingOverview", request.clone());
+        assert_eq!(status, ELARNI_STATUS_OK, "{overview}");
+        let server = &overview["rules"][0]["target"];
+        assert_eq!(server["available"], false, "{server}");
+        assert_eq!(server["blocked"], true, "{server}");
+        assert_eq!(server["reason"], reason, "{server}");
+        let group = &overview["rules"][1]["target"];
+        assert_eq!(group["state"], "blocked", "{group}");
+        assert_eq!(group["reason"], reason, "{group}");
+
+        request["target"] = json!("two.test");
+        let (status, check) = handle.call("routingCheck", request);
+        assert_eq!(status, ELARNI_STATUS_OK, "{check}");
+        assert_eq!(check["decision"]["blocked"], true, "{check}");
+        let members = &check["decision"]["target"]["members"];
+        assert_eq!(members[0].get("reason"), None, "{members}");
+        assert_eq!(members[1]["state"], "unavailable", "{members}");
+        assert_eq!(members[1]["reason"], reason, "{members}");
+    }
+}
+
 #[test]
 fn policy_explain_dns_protected_resolver_routing_and_preliminary_skips_system_dns() {
     // Scenario (a): Two general DoU resolvers + IP-literal general DoH + general TCP + scoped IP DoU,

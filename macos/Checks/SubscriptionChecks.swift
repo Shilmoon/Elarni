@@ -3707,6 +3707,44 @@ struct SubscriptionChecks {
       try expect(resetEntry?["name"] as? String == "ProviderRouteUpdated", "reset did not restore updated provider original")
     }
 
+    try await record("the snapshot names an unusable server, and one whose secret is gone takes no rule") {
+      let secrets = MemorySecrets()
+      let store = try openStore(at: directory.appendingPathComponent("unusable-servers"), secrets: secrets, policyGroupsEnabled: true)
+      let chained = #"{"remarks":"Chained","outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.21","port":443,"users":[{"id":"11111111-1111-4000-8000-000000000021","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"chained.example.invalid"},"sockopt":{"dialerProxy":"hop"}}},{"tag":"hop","protocol":"trojan","settings":{"servers":[{"address":"198.51.100.22","port":443,"password":"hop"}]},"streamSettings":{"network":"tcp","security":"tls"}}]}"#
+      var refs: [PolicyServerRef] = []
+      for link in [vlessA, chained] {
+        let id = try await store.registerProfiles(link)
+        _ = try await store.refresh(id: id)
+        refs.append(PolicyServerRef(subscriptionId: id, nodeId: try expectNonNil(nodeIDs(in: store, subID: id).first, "no server in \(link.prefix(20))")))
+      }
+      @MainActor func shown(_ store: SubscriptionStore) -> [String?] {
+        (store.snapshot()["subscriptions"] as? [[String: Any]] ?? []).flatMap { $0["nodes"] as? [[String: Any]] ?? [] }.map { $0["eligibility"] as? String }
+      }
+      try expect(shown(store) == ["eligible", "chained"], "the snapshot does not say which server is unusable: \(shown(store))")
+      let profile = try store.routing.create(profileV1JSON)
+      @MainActor func save(_ ref: PolicyServerRef) throws {
+        _ = try store.updateRoutingPolicy(profileID: profile, policy: RoutingPolicyDocument(rules: [
+          .builtin(action: "block"),
+          .custom(id: "r-app", domains: ["domain:office.example.invalid"], ips: [], target: .server(ref)),
+          .builtin(action: "proxy"), .builtin(action: "direct"),
+        ]), expectedRevision: store.coordinatedRevision)
+      }
+      try save(refs[0])
+      // As after the device's backup was restored on another one: the catalog is there, the Keychain items are not.
+      secrets.values.removeAll()
+      let restored = try openStore(at: directory.appendingPathComponent("unusable-servers"), secrets: secrets, policyGroupsEnabled: true)
+      try expect(shown(restored) == ["ineligible", "chained"], "the first snapshot offers a rule's server without its secret: \(shown(restored))")
+      try expect(store.policyEligibility()[refs[0]] == "ineligible", "a server without its secret is offered")
+      try expect(try store.explainServers().map { $0["eligibility"] as? String } == ["ineligible", "ineligible"],
+        "the overview shows a server without its secret as usable")
+      try expect(shown(store) == ["ineligible", "ineligible"], "the snapshot forgot which secrets are gone: \(shown(store))")
+      do { try save(refs[0]); throw Failure(message: "a rule was saved with a server that has no secret") }
+      catch RoutingStoreError.policy { }
+      secrets.locked = true
+      do { _ = try store.explainServers(); throw Failure(message: "a locked Keychain counted as a lost secret") }
+      catch SubscriptionError.keychainFailure { }
+    }
+
     // 3. Changed secretRef under same ID, cross-source digest, identity confirmation, impact & Keychain lock
     try await record("changed secretRef invalidates cross-source digest, requires revision-bound approval, and fails closed on locked Keychain") {
       let dir = directory.appendingPathComponent("cross-source")

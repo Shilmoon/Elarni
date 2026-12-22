@@ -17,7 +17,6 @@ import 'routing_explain.dart'
         DirectCertainty,
         DirectSource,
         DirectSourceId,
-        ExplainServerMeta,
         GeoFilePaths,
         RoutingExplainClient,
         RoutingPresetsData,
@@ -1152,17 +1151,6 @@ class _ElarniHomeState extends State<ElarniHome> {
         .where((profile) => profile.id == _viewedRoutingProfile)
         .firstOrNull;
     final shownProfile = viewedProfile ?? assignedProfile;
-    final policyExplainServers = [
-      for (final group in _subscriptions.subscriptions)
-        for (final node in group.nodes)
-          ExplainServerMeta(
-            subscriptionId: group.id,
-            nodeId: node.id,
-            label: node.name,
-            sourceLabel: group.name,
-            carriesUdp: node.protocol != 'HTTP',
-          ),
-    ];
     Widget routingOverview() => RoutingOverview(
       key: const Key('routing-overview'),
       notice: _strictDirectWarning(),
@@ -1190,7 +1178,7 @@ class _ElarniHomeState extends State<ElarniHome> {
       enabled: !_busy,
       connected: _state == TunnelState.connected,
       policyGroups: _effectivePolicyGroups,
-      policyServers: policyExplainServers,
+      policyServers: policyExplainServersFromSnapshot(_subscriptions),
       policyRevision: _effectivePolicyRevision,
       livePolicyGroups: _livePolicyGroups,
       runningSnapshotDiverged: _policyRepair['runningSnapshotDiverged'] == true,

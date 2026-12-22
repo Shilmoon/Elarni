@@ -989,6 +989,14 @@ void main() {
         expect(optById['n-select-chain']!.eligibility, 'chained');
         expect(optById['n-cycle']!.isEligible, isFalse);
         expect(optById['n-cycle']!.eligibility, 'groupCycle');
+        // The routing overview gets the same word on each server.
+        expect(
+          {
+            for (final server in policyExplainServersFromSnapshot(subSnap))
+              server.nodeId: server.eligibility,
+          },
+          {for (final o in options) o.ref.nodeId: o.eligibility},
+        );
 
         PolicyServerOption? picked;
         await tester.pumpWidget(
