@@ -253,8 +253,14 @@ jobs:
         run: python3 scripts/release_draft.py dist --repo "$GH_REPO" --tag "$TAG" --commit "$COMMIT" --update-go Vendor/libXray/update/update.go
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Sign SHA256SUMS
-        # Keyless: the signature names this workflow; check it with cosign verify-blob (docs/RELEASING.md).
-        run: cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
+        # Keyless: the signature names this workflow. The check is the one docs/RELEASING.md gives users
+        # (scripts/release_gate_test.py keeps the two the same), so a release never ships one that fails.
+        run: |
+          cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
+          cd dist
+          cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
+            --certificate-identity-regexp '^https://github\.com/Shilmoon/Elarni/\.github/workflows/release\.yml@refs/heads/main$' \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
       - name: Publish
         # Immutable releases lock the tag and the files once the draft is published.
         run: |
