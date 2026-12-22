@@ -448,12 +448,23 @@ func jsonNode(decoder *json.Decoder) *yaml.Node {
 	token, _ := decoder.Token()
 	switch token := token.(type) {
 	case json.Delim:
-		node.Kind = yaml.SequenceNode
-		if token == '{' {
+		if token == '[' {
+			node.Kind = yaml.SequenceNode
+			for decoder.More() {
+				node.Content = append(node.Content, jsonNode(decoder))
+			}
+		} else {
 			node.Kind = yaml.MappingNode
-		}
-		for decoder.More() {
-			node.Content = append(node.Content, jsonNode(decoder))
+			values := map[string]int{} // a repeated key has its last value, as wherever JSON is read
+			for decoder.More() {
+				key, value := jsonNode(decoder), jsonNode(decoder)
+				if at, repeated := values[key.Value]; repeated {
+					node.Content[at] = value
+					continue
+				}
+				values[key.Value] = len(node.Content) + 1
+				node.Content = append(node.Content, key, value)
+			}
 		}
 		_, _ = decoder.Token() // the closing bracket
 	case string:
