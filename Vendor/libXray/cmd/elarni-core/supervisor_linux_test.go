@@ -806,6 +806,109 @@ func TestLinuxSupervisorKeepsHealthyNewKillSwitchWhenPreviousCleanupFails(t *tes
 	}
 }
 
+// XDNS stays unavailable on Linux: a root supervisor that gets an XDNS tunnel anyway (from a
+// broker of another build) refuses it before it reserves a network or starts a worker, and leaves a
+// kill switch a lost tunnel kept as it is, for the next supervisor to take over. A running tunnel
+// refuses an XDNS reload itself, which its worker never sees, and runs on.
+func TestLinuxSupervisorRefusesXDNSBeforeItTouchesTheHost(t *testing.T) {
+	block := &share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0"}, BlockWithoutVPN: true}
+	plain := vpnRequest{Config: linuxConfigFixture, RoutePolicy: block}
+	xdns := vpnRequest{Config: linuxTunnelWith(t, linuxXDNSCandidates(t)["accept: example A"]), RoutePolicy: block}
+	for _, lost := range []bool{false, true} {
+		t.Run(fmt.Sprint("lostTunnel=", lost), func(t *testing.T) {
+			lock := filepath.Join(t.TempDir(), "vpn.lock")
+			var mu sync.Mutex
+			var calls []string
+			call := func(text string) { mu.Lock(); calls = append(calls, text); mu.Unlock() }
+			took := func() []string { mu.Lock(); defer mu.Unlock(); taken := calls; calls = nil; return taken }
+			workers := make(chan *linuxChild, 1)
+			host := linuxTunnelHost{
+				lock: func() (*os.File, error) { return acquireLinuxVPNLock(lock) },
+				reserve: func() (linuxNetwork, error) {
+					call("reserve")
+					return linuxNetwork{Name: "rv000000000001", Table: 12001, Priority: 12001, Mark: 0x52560000 | 12001, DNSPort: 5353}, nil
+				},
+				cleanup: func(network linuxNetwork) error { call("cleanup " + network.Name); return nil },
+				forget:  func(network linuxNetwork) { call("forget " + network.Name) },
+				worker: func(events func(linuxReply)) (*linuxChild, error) {
+					call("worker")
+					child, err := startLinuxChild(linuxWorkerFixture("run"), events)
+					workers <- child
+					return child, err
+				},
+			}
+			commands, closed, replies := make(chan linuxCommand), make(chan struct{}), make(chan linuxReply, 4)
+			defer close(closed)
+			done := make(chan int, 1)
+			go func() {
+				done <- superviseLinuxTunnels(context.Background(), commands, closed, func(reply linuxReply) error { replies <- reply; return nil }, os.Getuid(), host)
+			}()
+			reply := func(stage string) linuxReply {
+				t.Helper()
+				select {
+				case reply := <-replies:
+					return reply
+				case <-time.After(10 * time.Second):
+					t.Fatalf("%s: the supervisor did not answer", stage)
+				}
+				return linuxReply{}
+			}
+			ask := func(stage string, command linuxCommand) linuxReply {
+				t.Helper()
+				select {
+				case commands <- command:
+				case code := <-done:
+					t.Fatalf("%s: the supervisor exited with %d", stage, code)
+				}
+				return reply(stage)
+			}
+			if got := ask("start", linuxCommand{Action: "start", Request: plain}); !got.Ready || got.Adapter != "rv000000000001" {
+				t.Fatalf("start answered %+v", got)
+			}
+			worker := <-workers
+			took()
+			if got := ask("XDNS reload", linuxCommand{Action: "reload", Request: xdns}); !got.Ready || got.Adapter != "rv000000000001" || got.Error != "vpn_reload_failed" {
+				t.Fatalf("an XDNS reload answered %+v", got)
+			}
+			if got := ask("reload", linuxCommand{Action: "reload", Request: plain}); !got.Ready || got.Error != "" {
+				t.Fatalf("the reload after it answered %+v", got)
+			}
+			if got := took(); len(got) != 0 {
+				t.Fatalf("the reloads touched the host: %v", got)
+			}
+			if lost {
+				// Under Block traffic without VPN the lost tunnel's network stays as the kill switch.
+				_ = worker.command.Process.Kill()
+				if got := reply("lost tunnel"); !got.Lost {
+					t.Fatalf("a lost tunnel was reported as %+v", got)
+				}
+			} else if got := ask("stop", linuxCommand{Action: "stop"}); !got.Ready {
+				t.Fatalf("stop answered %+v", got)
+			}
+			took()
+			select {
+			case commands <- linuxCommand{Action: "start", Request: xdns}:
+			case code := <-done:
+				t.Fatalf("the supervisor exited with %d before the XDNS start", code)
+			}
+			if got := reply("XDNS start"); got.Ready || got.Error != "invalid_vpn_request" {
+				t.Fatalf("an XDNS start answered %+v", got)
+			}
+			select {
+			case code := <-done:
+				if code != 1 {
+					t.Fatalf("the supervisor exited with %d after a request it refuses", code)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the supervisor went on after a request it refuses")
+			}
+			if got := took(); len(got) != 0 {
+				t.Fatalf("the XDNS start touched the host: %v", got)
+			}
+		})
+	}
+}
+
 // A reload that restores missing servers carries the failover status's restoreToken from the
 // broker's request to the worker's tunnel, which takes it as the same session.
 func TestLinuxReloadCarriesTheRestoreToken(t *testing.T) {

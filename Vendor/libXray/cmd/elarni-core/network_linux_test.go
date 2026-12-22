@@ -22,6 +22,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -29,6 +31,8 @@ import (
 	"github.com/xtls/libxray/share"
 	"github.com/xtls/libxray/xray"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/infra/conf"
+	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/sys/unix"
 )
 
@@ -2476,6 +2480,380 @@ func TestLinuxResetProbeAgreesWithAReset(t *testing.T) {
 		t.Fatalf("the probe left %d descriptors open", left)
 	}
 	t.Logf("connections can be reset here: %t", resets)
+}
+
+// linuxXDNSCandidates are the outbounds of every profile the shared XDNS grammar accepts
+// (share/testdata/xdns_cases.json): what a provider would send once Elarni admits XDNS.
+func linuxXDNSCandidates(t *testing.T) map[string][]any {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "..", "share", "testdata", "xdns_cases.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var corpus struct {
+		Cases []struct {
+			Name   string `json:"name"`
+			Raw    string `json:"raw"`
+			Accept bool   `json:"accept"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &corpus); err != nil {
+		t.Fatal(err)
+	}
+	candidates := map[string][]any{}
+	for _, c := range corpus.Cases {
+		var profile map[string]any
+		if !c.Accept {
+			continue
+		} else if err := json.Unmarshal([]byte(c.Raw), &profile); err != nil {
+			t.Fatal(c.Name, err)
+		}
+		outbounds, _ := profile["outbounds"].([]any)
+		if _, bare := profile["protocol"]; bare {
+			outbounds = []any{profile}
+		}
+		if len(outbounds) == 0 {
+			t.Fatalf("%s: no outbounds", c.Name)
+		}
+		candidates[c.Name] = outbounds
+	}
+	if len(candidates) < 10 {
+		t.Fatalf("the corpus accepts %d XDNS profiles", len(candidates))
+	}
+	return candidates
+}
+
+// withoutFinalMask is a copy of value without its finalmask: the same server as plain mKCP.
+func withoutFinalMask(value any) any {
+	switch item := value.(type) {
+	case map[string]any:
+		kept := map[string]any{}
+		for key, child := range item {
+			if !strings.EqualFold(key, "finalmask") {
+				kept[key] = withoutFinalMask(child)
+			}
+		}
+		return kept
+	case []any:
+		kept := make([]any, len(item))
+		for i, child := range item {
+			kept[i] = withoutFinalMask(child)
+		}
+		return kept
+	}
+	return value
+}
+
+func linuxTunnelWith(t *testing.T, outbounds []any) string {
+	t.Helper()
+	var config map[string]any
+	if err := json.Unmarshal([]byte(linuxConfigFixture), &config); err != nil {
+		t.Fatal(err)
+	}
+	config["outbounds"] = outbounds
+	encoded, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(encoded)
+}
+
+// XDNS stays closed at the Linux helper whatever an import lets through: every profile the XDNS
+// grammar accepts is refused by the request check that the broker and the root supervisor make,
+// and by the worker's build of the tunnel config for its network. The same servers as plain mKCP
+// are admitted, so the refusal is XDNS's.
+func TestLinuxHelperRefusesEveryXDNSCandidate(t *testing.T) {
+	network := linuxNetwork{Name: "rv0123456789ab", Table: 12001, Priority: 12001, Mark: 0x52562ee1, DNSPort: 35123}
+	policies := []*share.WindowsRoutePolicy{nil, {IncludedRoutes: []string{"0.0.0.0/0", "::/0"}, BlockWithoutVPN: true}}
+	for name, outbounds := range linuxXDNSCandidates(t) {
+		plain, masked := linuxTunnelWith(t, withoutFinalMask(outbounds).([]any)), linuxTunnelWith(t, outbounds)
+		for _, policy := range policies {
+			if _, err := linuxTunnelConfig([]byte(plain), network, policy); err != nil {
+				t.Errorf("%s as plain mKCP (policy %+v): refused: %v", name, policy, err)
+			}
+			if err := validLinuxRequest(vpnRequest{Config: masked, RoutePolicy: policy}); err == nil {
+				t.Errorf("%s (policy %+v): the request check admitted it", name, policy)
+			}
+			if _, err := linuxTunnelConfig([]byte(masked), network, policy); err == nil {
+				t.Errorf("%s (policy %+v): the worker built a tunnel config for it", name, policy)
+			}
+		}
+	}
+}
+
+type linuxMarkedSocket struct {
+	address string
+	mark    int
+	err     error
+}
+
+// recordLinuxMarks makes the worker's required socket control, with mark, the core's, and records
+// for each socket it controls the destination, the mark it then carries and the control's error.
+func recordLinuxMarks(t *testing.T, mark uint32) func() []linuxMarkedSocket {
+	t.Helper()
+	var access sync.Mutex
+	var sockets []linuxMarkedSocket
+	previous, control := internet.RequiredSocketController, linuxMarkControl(mark)
+	internet.RequiredSocketController = func(network, address string, raw syscall.RawConn) error {
+		err := control(network, address, raw)
+		carried := -1
+		_ = raw.Control(func(fd uintptr) { carried, _ = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK) })
+		access.Lock()
+		sockets = append(sockets, linuxMarkedSocket{address, carried, err})
+		access.Unlock()
+		return err
+	}
+	t.Cleanup(func() { internet.RequiredSocketController = previous })
+	return func() []linuxMarkedSocket {
+		access.Lock()
+		defer access.Unlock()
+		return slices.Clone(sockets)
+	}
+}
+
+// linuxXDNSDial dials an XDNS server at a logical address through a mask built as the core builds
+// it, asking resolver, whose profile also names a socket mark of its own.
+func linuxXDNSDial(t *testing.T, resolver string) func() (net.Conn, error) {
+	t.Helper()
+	var stream conf.StreamConfig
+	if err := json.Unmarshal([]byte(`{"network":"kcp","sockopt":{"mark":4660},"finalmask":{"udp":[{"type":"xdns","settings":{
+		"domains":[{"names":["t.example.com"],"types":[16],"edns0":1232}],"resolvers":[{"addrs":["udp://`+resolver+`"]}]}}]}}`), &stream); err != nil {
+		t.Fatal(err)
+	}
+	built, err := stream.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings, err := internet.ToMemoryStreamConfig(built)
+	if err != nil || settings.FinalMask == nil {
+		t.Fatal("no XDNS mask: ", err)
+	}
+	return func() (net.Conn, error) {
+		return settings.FinalMask.DialUDP(context.Background(), xnet.UDPDestination(xnet.ParseAddress("192.0.2.10"), 53))
+	}
+}
+
+// The XDNS mask opens its own UDP sockets, one to each resolver. Each takes the worker's mark, not
+// the one the profile names, toward its resolver; none goes toward the server's logical address.
+// Where the mark cannot be set (no CAP_NET_ADMIN here) the dial fails and nothing is sent: no
+// unmarked lookup, which the DNS redirect would take into the tunnel the mask carries.
+func TestLinuxXDNSResolverSocketsCarryTheWorkersMark(t *testing.T) {
+	const mark = 0x52562ee1
+	resolver, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resolver.Close()
+	raw, err := resolver.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Whether this process may mark sockets (CAP_NET_ADMIN): tried on the resolver's socket, then put back.
+	var current int
+	_ = raw.Control(func(fd uintptr) { current, _ = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK) })
+	marks := linuxMarkControl(mark)("udp4", "", raw) == nil && linuxMarkControl(uint32(current))("udp4", "", raw) == nil
+	sockets := recordLinuxMarks(t, mark)
+	conn, err := linuxXDNSDial(t, resolver.LocalAddr().String())()
+	if conn != nil {
+		defer conn.Close()
+	}
+	opened := sockets()
+	if len(opened) == 0 {
+		t.Fatal("the XDNS dial opened no socket through the required control")
+	}
+	for _, socket := range opened {
+		if socket.address != resolver.LocalAddr().String() {
+			t.Errorf("a socket toward %s, want only the resolver %s", socket.address, resolver.LocalAddr())
+		}
+		if marks && (socket.err != nil || socket.mark != mark) {
+			t.Errorf("a resolver socket carries mark %#x (control error %v), want %#x", socket.mark, socket.err, mark)
+		}
+		if !marks && socket.err == nil {
+			t.Errorf("a resolver socket kept going without the mark (it carries %#x)", socket.mark)
+		}
+	}
+	question := make([]byte, 2048)
+	if !marks {
+		if err == nil {
+			t.Fatal("the XDNS dial went on without the mark")
+		}
+		_ = resolver.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		if n, _, err := resolver.ReadFromUDP(question); err == nil {
+			t.Fatalf("the resolver got %d bytes from a socket without the mark", n)
+		}
+		t.Log("no CAP_NET_ADMIN: checked that the dial fails closed")
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write([]byte("application data")); err != nil {
+		t.Fatal(err)
+	}
+	_ = resolver.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, _, err := resolver.ReadFromUDP(question); err != nil {
+		t.Fatal("the resolver got no query: ", err)
+	}
+}
+
+// Under the tunnel's rules the XDNS mask's queries, which carry the worker's mark, leave through the
+// physical link to their resolver, while an application's lookup to the same resolver is the
+// tunnel's. Withdraw and restore the uplink, then the firewall, with and without the kill switch.
+// The mask's socket opens before the firewall, as the core starts first.
+func TestLinuxXDNSQueriesLeavePhysicallyBesideCapturedDNSInANamespace(t *testing.T) {
+	runtime.LockOSThread()
+	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
+		t.Skip("a private network namespace needs root:", err)
+	}
+	lo, err := netlink.LinkByName("lo")
+	if err != nil || netlink.LinkSetUp(lo) != nil {
+		t.Fatal("loopback:", err)
+	}
+	network, err := reserveLinuxNetwork()
+	if errors.Is(err, errLinuxFirewallUnavailable) {
+		t.Skip("nftables is not installed")
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	// The namespace goes away on thread exit. Only clean up between installs, after deleting
+	// the table ourselves so cleanup cannot request a cache flush from the host's resolved.
+	// The uplink, with the default route, and the tunnel's device: dummies that carry nothing.
+	for _, name := range []string{"eth9", network.Name} {
+		attrs := netlink.NewLinkAttrs()
+		attrs.Name = name
+		if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: attrs}); err != nil {
+			t.Fatal(err)
+		}
+		if err := netlink.LinkSetUp(&netlink.Dummy{LinkAttrs: attrs}); err != nil {
+			t.Fatal(name, err)
+		}
+	}
+	eth9, err := netlink.LinkByName("eth9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address, _ := netlink.ParseAddr("192.0.2.1/24")
+	if err := netlink.AddrAdd(eth9, address); err != nil {
+		t.Fatal(err)
+	}
+	uplink := &netlink.Route{LinkIndex: eth9.Attrs().Index, Gw: net.ParseIP("192.0.2.254")}
+	if err := netlink.RouteAdd(uplink); err != nil {
+		t.Fatal(err)
+	}
+	if err := nft("add table inet fixture\nadd counter inet fixture eth9\nadd counter inet fixture tunnel\n" +
+		"add chain inet fixture post { type filter hook postrouting priority 100; policy accept; }\n" +
+		"add rule inet fixture post oifname \"" + network.Name + "\" udp dport 53 counter name \"tunnel\"\n" +
+		"add rule inet fixture post oifname \"eth9\" udp dport 53 counter name \"eth9\"\n"); err != nil {
+		t.Fatal(err)
+	}
+	defer nft("delete table inet fixture\n")
+	left := func(counter string) int {
+		t.Helper()
+		output, err := exec.Command(linuxTool("nft"), "list", "counter", "inet", "fixture", counter).Output()
+		at := strings.Index(string(output), "packets")
+		if err != nil || at < 0 {
+			t.Fatal("counter: ", err)
+		}
+		count, err := strconv.Atoi(strings.Fields(string(output[at:]))[1])
+		if err != nil {
+			t.Fatal(string(output))
+		}
+		return count
+	}
+	elarni, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: network.DNSPort})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer elarni.Close()
+	sockets := recordLinuxMarks(t, network.Mark)
+	conn, err := linuxXDNSDial(t, "203.0.113.53:53")()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	check := func(stage string, routed bool) {
+		t.Helper()
+		before := left("eth9")
+		if _, err := conn.Write([]byte(stage)); err != nil {
+			t.Fatal(stage, err)
+		}
+		for deadline := time.Now().Add(3 * time.Second); routed && left("eth9") == before; time.Sleep(20 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: no XDNS query left through the uplink", stage)
+			}
+		}
+		application, err := net.ListenUDP("udp4", &net.UDPAddr{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer application.Close()
+		lookup := []byte("application lookup " + stage)
+		if _, err := application.WriteToUDP(lookup, &net.UDPAddr{IP: net.ParseIP("203.0.113.53"), Port: 53}); err != nil {
+			t.Fatal(stage, err)
+		}
+		for got := make([]byte, 2048); ; {
+			_ = elarni.SetReadDeadline(time.Now().Add(2 * time.Second))
+			n, _, err := elarni.ReadFromUDP(got)
+			if err != nil {
+				t.Fatalf("%s: the tunnel's DNS did not get the application's lookup: %v", stage, err)
+			}
+			if bytes.Equal(got[:n], lookup) {
+				break
+			}
+			t.Errorf("%s: the tunnel's DNS got %d bytes that are not the application's lookup", stage, n)
+		}
+		if !routed && left("eth9") != before {
+			t.Errorf("%s: a query still left through the lost uplink", stage)
+		}
+		if left("tunnel") != 0 {
+			t.Errorf("%s: a DNS packet went to the tunnel device", stage)
+		}
+	}
+	block := &share.WindowsRoutePolicy{IncludedRoutes: []string{"0.0.0.0/0"}, BlockWithoutVPN: true}
+	if guarded, err := linuxGuardedRoutes(network, block); err != nil || !slices.ContainsFunc(guarded, func(prefix netip.Prefix) bool {
+		return prefix.Contains(netip.MustParseAddr("203.0.113.53"))
+	}) {
+		t.Fatalf("the kill switch's guard does not cover the resolver: %v %v", guarded, err)
+	}
+	for i, policy := range []*share.WindowsRoutePolicy{nil, block} {
+		stage := fmt.Sprintf("policy %d", i)
+		// The next tunnel of this network: its empty table goes in again, as reserveLinuxNetwork puts it.
+		if i > 0 {
+			if err := nft("delete table inet " + network.Name + "\n"); err != nil {
+				t.Fatal(stage, err)
+			}
+			if err := network.cleanup(); err != nil {
+				t.Fatal(stage, err)
+			}
+			if err := nft("create table inet " + network.Name + "\n"); err != nil {
+				t.Fatal(stage, err)
+			}
+		}
+		if err := network.install(policy, linuxDNS{}); err != nil {
+			t.Fatal(stage, err)
+		}
+		check(stage, true)
+		if err := netlink.RouteDel(uplink); err != nil {
+			t.Fatal(stage, err)
+		}
+		check(stage+" without an uplink", false)
+		if err := netlink.RouteAdd(uplink); err != nil {
+			t.Fatal(stage, err)
+		}
+		check(stage+" after the uplink returned", true)
+		if err := nft("delete table inet " + network.Name + "\n"); err != nil {
+			t.Fatal(err)
+		}
+		if err := network.restoreFirewall(policy, linuxDNS{}); err != nil {
+			t.Fatal(stage, err)
+		}
+		check(stage+" after the table was put back", true)
+	}
+	for _, socket := range sockets() {
+		if socket.address != "203.0.113.53:53" || socket.mark != int(network.Mark) || socket.err != nil {
+			t.Errorf("a socket of the mask: %+v, want one toward 203.0.113.53:53 with mark %#x", socket, network.Mark)
+		}
+	}
 }
 
 func TestLinuxCommandAndReplyWireMatchesSynthetic(t *testing.T) {

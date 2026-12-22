@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/netip"
@@ -14,6 +15,9 @@ import (
 	"testing"
 	"time"
 
+	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/infra/conf"
+	"github.com/xtls/xray-core/transport/internet"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 )
 
@@ -669,5 +673,154 @@ func TestIsTunnelInterfaceExcludesActiveLUIDAndElarniPrefix(t *testing.T) {
 	}
 	if isTunnelInterface(99, "Ethernet") {
 		t.Fatal("with a registered LUID, an unrelated physical adapter must not be excluded")
+	}
+}
+
+// xdnsBind is one call of the required socket controller during an XDNS dial: the address it was
+// given, the interface the socket is bound to afterwards and the socket itself.
+type xdnsBind struct {
+	address string
+	index   uint32
+	err     error
+	raw     syscall.RawConn
+}
+
+// recordXDNSBinds wraps the fixture's binder so that each socket's bind is recorded.
+func recordXDNSBinds(f *moveFixture) func() []xdnsBind {
+	var mu sync.Mutex
+	var binds []xdnsBind
+	internet.RequiredSocketController = func(network, address string, raw syscall.RawConn) error {
+		err := f.cache.bind(network, address, raw)
+		bind := xdnsBind{address: address, err: err, raw: raw}
+		if err == nil {
+			if target, parseErr := netip.ParseAddrPort(address); parseErr == nil {
+				bind.index, _ = boundInterface(raw, target.Addr().Unmap().Is6())
+			}
+		}
+		mu.Lock()
+		binds = append(binds, bind)
+		mu.Unlock()
+		return err
+	}
+	return func() []xdnsBind {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]xdnsBind(nil), binds...)
+	}
+}
+
+// dialXDNS dials an XDNS carrier through its stream settings as Xray builds them for an mKCP
+// outbound, which dials its server through the FinalMask the same way. The server's address is
+// a name that does not resolve: XDNS opens sockets to its resolver only.
+func dialXDNS(t *testing.T, resolver string) (net.Conn, error) {
+	t.Helper()
+	var stream conf.StreamConfig
+	raw := `{"network":"kcp","finalmask":{"udp":[{"type":"xdns","settings":{"domains":[{"names":["t.example.com"],"types":[16],"edns0":1232}],` +
+		`"resolvers":[{"addrs":["udp://` + resolver + `"],"worker":1}]}}]}}`
+	if err := json.Unmarshal([]byte(raw), &stream); err != nil {
+		t.Fatal(err)
+	}
+	built, err := stream.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings, err := internet.ToMemoryStreamConfig(built)
+	if err != nil || settings.FinalMask == nil {
+		t.Fatalf("stream settings without their FinalMask: %v", err)
+	}
+	return settings.FinalMask.DialUDP(context.Background(), xnet.UDPDestination(xnet.DomainAddress("vpn.invalid"), 53))
+}
+
+var xdnsFamilies = []struct {
+	name, resolver, anywhere, other string
+	ipv6                            bool
+}{
+	{"IPv4", "192.0.2.53:53", "0.0.0.0/0", "::/0", false},
+	{"IPv6", "[2001:db8::53]:53", "::/0", "0.0.0.0/0", true},
+}
+
+// The helper binds every socket of its core to the physical route of its destination, which keeps
+// them out of the tunnel. XDNS opens its sockets through a FinalMask dialer of its own: each one to a
+// resolver gets that bind, in both families, and none is opened toward the server's address.
+func TestXDNSResolverSocketsBindToThePhysicalRoute(t *testing.T) {
+	for _, family := range xdnsFamilies {
+		t.Run(family.name, func(t *testing.T) {
+			_, other := testAdapters(t, family.ipv6)
+			binds := recordXDNSBinds(newMoveFixture(t, other.route(family.anywhere, 10)))
+			conn, err := dialXDNS(t, family.resolver)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			got := binds()
+			if len(got) != 1 || got[0].address != family.resolver || got[0].err != nil || got[0].index != other.index {
+				t.Fatalf("binds %+v, want one of %s to interface %d", got, family.resolver, other.index)
+			}
+		})
+	}
+}
+
+// Without a route for a resolver's family the bind fails and the dial with it: no socket is
+// opened unbound, where Windows would send it into the tunnel or wherever its routes lead.
+func TestXDNSResolverWithoutARouteFailsClosed(t *testing.T) {
+	for _, family := range xdnsFamilies {
+		t.Run(family.name, func(t *testing.T) {
+			_, other := testAdapters(t, false)
+			binds := recordXDNSBinds(newMoveFixture(t, other.route(family.other, 10)))
+			conn, err := dialXDNS(t, family.resolver)
+			if err == nil {
+				conn.Close()
+				t.Fatal("an XDNS dial succeeded without a route to its resolver")
+			}
+			if !errors.Is(err, internet.ErrRouteUnavailable) {
+				t.Errorf("dial error %v, want route_unavailable", err)
+			}
+			if got := binds(); len(got) != 1 || got[0].address != family.resolver || !errors.Is(got[0].err, internet.ErrRouteUnavailable) {
+				t.Errorf("binds %+v, want one refused for %s", got, family.resolver)
+			}
+		})
+	}
+}
+
+// After the adapter a resolver socket was bound to loses its routes, that socket is closed rather
+// than left sending into the lost adapter (KCP asks for no movable socket), and the socket XDNS
+// opens in its place for its next question is bound where the resolver is routed now. The new
+// route is the loopback interface's, so the question sent on the new socket stays on this machine.
+func TestXDNSResolverSocketIsReplacedOnTheAdapterThatRoutesNow(t *testing.T) {
+	for _, family := range xdnsFamilies {
+		t.Run(family.name, func(t *testing.T) {
+			loopback, other := testAdapters(t, family.ipv6)
+			f := newMoveFixture(t, other.route(family.anywhere, 10))
+			binds := recordXDNSBinds(f)
+			conn, err := dialXDNS(t, family.resolver)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			first := binds()
+			if len(first) != 1 || first[0].index != other.index {
+				t.Fatalf("binds %+v, want one to interface %d", first, other.index)
+			}
+			f.set(loopback.route(family.anywhere, 10)) // the first adapter lost its routes
+			internet.SocketPathChanged()
+			if first[0].raw.Control(func(uintptr) {}) == nil {
+				t.Fatal("the resolver socket on the lost adapter was left open")
+			}
+			// The next question finds its socket closed once XDNS has seen it close; each write is one question.
+			deadline := time.Now().Add(5 * time.Second)
+			for len(binds()) < 2 && time.Now().Before(deadline) {
+				if _, err := conn.Write([]byte{1}); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			got := binds()
+			if len(got) != 2 {
+				t.Fatalf("binds %+v, want the replacement socket's", got)
+			}
+			if got[1].address != family.resolver || got[1].err != nil || got[1].index != loopback.index {
+				t.Fatalf("replacement bind %+v, want %s on interface %d", got[1], family.resolver, loopback.index)
+			}
+		})
 	}
 }

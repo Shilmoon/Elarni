@@ -1005,3 +1005,132 @@ func TestWindowsTunnelOwnsTheRuleSetsItCarries(t *testing.T) {
 		}
 	}
 }
+
+// The elevated helper is an admission boundary of its own: a tunnel request that carries the
+// XDNS mask is refused there, under every spelling Xray reads, before an adapter, a route or a
+// socket exists, whatever the provider grammar accepts. The same request without the mask
+// starts, so the mask alone is refused. A helper built before XDNS refuses it the same way:
+// this check predates the mask.
+func TestWindowsElevationRefusesAnXDNSCarrier(t *testing.T) {
+	// request is a case's profile as the app hands it to the helper: the tunnel's two inbounds
+	// beside the profile's outbounds, routing and DNS.
+	request := func(t *testing.T, raw string) map[string]any {
+		t.Helper()
+		var profile map[string]any
+		if err := json.Unmarshal(xdnsCaseProfile(raw), &profile); err != nil {
+			t.Fatal(err)
+		}
+		config := map[string]any{
+			"inbounds": []any{map[string]any{"protocol": "tun"},
+				map[string]any{"protocol": "socks", "listen": "127.0.0.1", "port": float64(10890)}},
+			"outbounds": profile["outbounds"],
+		}
+		for _, key := range []string{"routing", "dns"} {
+			if section, ok := profile[key]; ok {
+				config[key] = section
+			}
+		}
+		return config
+	}
+	stream := func(outbound any) map[string]any {
+		return outbound.(map[string]any)["streamSettings"].(map[string]any)
+	}
+	// strip takes the XDNS mask out of every outbound and returns the first one's.
+	strip := func(config map[string]any) (mask any) {
+		for _, outbound := range config["outbounds"].([]any) {
+			if settings, ok := outbound.(map[string]any)["streamSettings"].(map[string]any); ok {
+				if found, ok := settings["finalmask"]; ok && mask == nil {
+					mask = found
+				}
+				delete(settings, "finalmask")
+			}
+		}
+		return mask
+	}
+	encode := func(t *testing.T, config map[string]any) []byte {
+		t.Helper()
+		raw, err := json.Marshal(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	accepted := 0
+	for _, c := range xdnsCases(t) {
+		if !c.Accept {
+			continue
+		}
+		accepted++
+		t.Run(c.Name, func(t *testing.T) {
+			if _, err := WindowsTunnelConfig(encode(t, request(t, c.Raw)), "elarni-fixture"); err == nil || err.Error() != "invalid_vpn_config" {
+				t.Errorf("a request the grammar accepts: %v, want invalid_vpn_config", err)
+			}
+			plain := request(t, c.Raw)
+			if strip(plain) == nil {
+				t.Fatal("the case has no XDNS mask to take out")
+			}
+			if _, err := WindowsTunnelConfig(encode(t, plain), "elarni-fixture"); err != nil {
+				t.Errorf("the same request without the mask: %v", err)
+			}
+		})
+	}
+	if accepted == 0 {
+		t.Fatal("the corpus has no accepted case")
+	}
+
+	var exampleA string
+	for _, c := range xdnsCases(t) {
+		if c.Name == "accept: example A" {
+			exampleA = c.Raw
+		}
+	}
+	if exampleA == "" {
+		t.Fatal("example A is not in the corpus")
+	}
+	// Each form puts example A's mask back somewhere Xray reads it.
+	for name, place := range map[string]func(config map[string]any, mask map[string]any){
+		"a capitalized key": func(c map[string]any, mask map[string]any) { stream(c["outbounds"].([]any)[0])["FinalMask"] = mask },
+		// encoding/json also folds U+017F (long s) to s.
+		"a unicode-folded key": func(c map[string]any, mask map[string]any) { stream(c["outbounds"].([]any)[0])["finalmaſk"] = mask },
+		"the type in upper case": func(c map[string]any, mask map[string]any) {
+			mask["udp"].([]any)[0].(map[string]any)["type"] = "XDNS"
+			stream(c["outbounds"].([]any)[0])["finalmask"] = mask
+		},
+		"a capitalized type key": func(c map[string]any, mask map[string]any) {
+			entry := mask["udp"].([]any)[0].(map[string]any)
+			entry["Type"] = entry["type"]
+			delete(entry, "type")
+			stream(c["outbounds"].([]any)[0])["finalmask"] = mask
+		},
+		"after another UDP mask": func(c map[string]any, mask map[string]any) {
+			mask["udp"] = append([]any{map[string]any{"type": "noise", "settings": map[string]any{}}}, mask["udp"].([]any)...)
+			stream(c["outbounds"].([]any)[0])["finalmask"] = mask
+		},
+		"on a second outbound": func(c map[string]any, mask map[string]any) {
+			backup := map[string]any{"tag": "backup", "protocol": "vless", "settings": map[string]any{},
+				"streamSettings": map[string]any{"network": "kcp", "finalmask": mask}}
+			c["outbounds"] = append(c["outbounds"].([]any), backup)
+		},
+		"on the hop a dialer proxy takes": func(c map[string]any, mask map[string]any) {
+			hop := map[string]any{"tag": "hop", "protocol": "vless", "settings": map[string]any{},
+				"streamSettings": map[string]any{"network": "kcp", "finalmask": mask}}
+			stream(c["outbounds"].([]any)[0])["sockopt"] = map[string]any{"dialerProxy": "hop"}
+			c["outbounds"] = append(c["outbounds"].([]any), hop)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			config := request(t, exampleA)
+			mask, _ := strip(config).(map[string]any)
+			if mask == nil {
+				t.Fatal("example A has no XDNS mask")
+			}
+			if _, err := WindowsTunnelConfig(encode(t, config), "elarni-fixture"); err != nil {
+				t.Fatalf("the request without the mask: %v", err)
+			}
+			place(config, mask)
+			if _, err := WindowsTunnelConfig(encode(t, config), "elarni-fixture"); err == nil || err.Error() != "invalid_vpn_config" {
+				t.Errorf("%v, want invalid_vpn_config", err)
+			}
+		})
+	}
+}

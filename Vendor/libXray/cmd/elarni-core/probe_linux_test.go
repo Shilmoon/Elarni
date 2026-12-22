@@ -420,3 +420,44 @@ func TestLinuxProbeConfigForcesTrafficToPrimaryOutboundAndBlocksFreedomRouting(t
 			goodResp.Success, goodResp.Error, proxyHits.Load(), directHits.Load(), goodResp.Data)
 	}
 }
+
+// A same-user probe runs as root with the tunnel's mark: an XDNS server is refused there too, as
+// the probe's server and as the hop its dialer goes through, while the same server as plain mKCP is
+// probed.
+func TestLinuxProbeRefusesXDNSServers(t *testing.T) {
+	inbounds := []any{map[string]any{"protocol": "socks", "listen": "127.0.0.1", "port": 10890}}
+	for name, outbounds := range linuxXDNSCandidates(t) {
+		var server map[string]any
+		for _, outbound := range outbounds {
+			if candidate := outbound.(map[string]any); candidate["protocol"] == "vless" && server == nil {
+				server = candidate
+			}
+		}
+		hop := map[string]any{"tag": "xdns-hop"}
+		for key, value := range server {
+			if key != "tag" {
+				hop[key] = value
+			}
+		}
+		front := map[string]any{"tag": "front", "protocol": "vless", "settings": server["settings"],
+			"streamSettings": map[string]any{"sockopt": map[string]any{"dialerProxy": "xdns-hop"}}}
+		for shape, graph := range map[string][]any{"server": {server}, "dialer hop": {front, hop}} {
+			for _, masked := range []bool{false, true} {
+				probed := graph
+				if !masked {
+					probed = withoutFinalMask(graph).([]any)
+				}
+				raw, err := json.Marshal(map[string]any{"inbounds": inbounds, "outbounds": probed})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _, err = linuxProbeConfig(string(raw), "socks5://127.0.0.1:10890")
+				if masked && err == nil {
+					t.Errorf("%s as the probe's %s: admitted", name, shape)
+				} else if !masked && err != nil {
+					t.Errorf("%s as the probe's %s, as plain mKCP: refused: %v", name, shape, err)
+				}
+			}
+		}
+	}
+}
