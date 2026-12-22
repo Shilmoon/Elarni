@@ -1,20 +1,19 @@
 """The release gate in release.yml names jobs of checks.yml: a renamed or split job must be renamed there too."""
-import json
 from pathlib import Path
 import re
 import unittest
+
+import ci_plan
 
 WORKFLOWS = Path(__file__).resolve().parent.parent / '.github' / 'workflows'
 
 
 def check_job_names():
-    """Every job name checks.yml can give: the plain ones, and each matrix entry's under its name template."""
+    """Every job name checks.yml can give: the plain ones, and each entry of ci_plan.py's matrices under its name template."""
     text = (WORKFLOWS / 'checks.yml').read_text()
     names = set(re.findall(r'^    name: ([^$\n]+)$', text, re.M))
-    matrices = {key: json.loads(' '.join(re.search(rf'^ +{key}: >-\n((?: +[^\n]*\n)+?) +[#A-Za-z_]', text, re.M).group(1).split()))
-                for key in ('MATRIX', 'SERVER_CORES_MATRIX')}
-    names |= {f"{entry['os']} {entry['part']}" for entry in matrices['MATRIX']}
-    names |= {f"{entry['os']} server cores" for entry in matrices['SERVER_CORES_MATRIX']}
+    names |= {f"{entry['os']} {entry['part']}" for entry in ci_plan.CHECKS}
+    names |= {f"{entry['os']} server cores" for entry in ci_plan.SERVER_CORES}
     return names
 
 

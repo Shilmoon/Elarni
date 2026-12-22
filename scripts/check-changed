@@ -246,7 +246,7 @@ def main():
         print('UNCHECKED: only CI covers these changes' if unmapped or left_out else 'Nothing to check.')
         return 1 if unmapped or left_out else 0
     # One slot for the whole run: the checks below run side by side inside it. Imported here: CI picks its jobs
-    # with --ci-jobs from a checkout that holds only this file.
+    # with --ci-jobs from a checkout that holds only this file and scripts/ci_plan.py.
     import check_slots
     with check_slots.held('check-changed ' + ' '.join(selected)):
         return run(selected, unmapped)
