@@ -1319,17 +1319,13 @@ extension _ProxyCommands on DesktopProxy {
               };
               refused = unchecked.isEmpty
                   ? const {}
-                  : await _refusedNodes(candidate, unchecked);
+                  : await _refusedNodes(candidate, unchecked, of: nodes.length);
             } on PlatformException catch (error) {
               if (!compilerRefused(error)) rethrow;
               refused = await _refusedNodes(candidate, {
                 for (final node in nodes) node['id']! as String,
-              });
-              // A policy that fails every server is what is wrong.
-              if (refused.isEmpty ||
-                  error.code != 'unsupported_profile' &&
-                      refused.length == nodes.length)
-                rethrow;
+              }, of: nodes.length);
+              if (refused.isEmpty) rethrow;
             }
             if (refused.isNotEmpty) {
               candidate.data
@@ -1450,7 +1446,11 @@ extension _ProxyCommands on DesktopProxy {
                     id,
               };
               if (unchecked.isNotEmpty) {
-                final refused = await _refusedNodes(candidate, unchecked);
+                final refused = await _refusedNodes(
+                  candidate,
+                  unchecked,
+                  of: added.length,
+                );
                 if (refused.isNotEmpty &&
                     !candidate.dropRefused(local.id, refused, added: added))
                   throw desktopError('unsupported_profile');
@@ -1460,7 +1460,11 @@ extension _ProxyCommands on DesktopProxy {
               // only those this import brought may go, and with none of them
               // left the import fails.
               if (!compilerRefused(error)) rethrow;
-              final refused = await _refusedNodes(candidate, added);
+              final refused = await _refusedNodes(
+                candidate,
+                added,
+                of: added.length,
+              );
               if (!candidate.dropRefused(local.id, refused, added: added))
                 rethrow;
               await _semantics(candidate);
@@ -2060,10 +2064,13 @@ extension _ProxyCommands on DesktopProxy {
     }
   }
 
+  // The servers among [nodeIds] that the compiler refuses. A policy that fails
+  // one while every server that came ([of] them) is refused is what is wrong.
   Future<Set<String>> _refusedNodes(
     DesktopCatalog candidate,
-    Set<String> nodeIds,
-  ) async {
+    Set<String> nodeIds, {
+    required int of,
+  }) async {
     if (_domainIO case final io?) {
       final reply = await io('refused', {
         'catalog': candidate.data,
@@ -2071,7 +2078,7 @@ extension _ProxyCommands on DesktopProxy {
       });
       return Set<String>.from(reply['nodeIds'] as List? ?? const []);
     }
-    return DesktopProxy._refusedOff(
+    final refused = await DesktopProxy._refusedOff(
       domainPath,
       candidate.data,
       nodeIds,
@@ -2079,6 +2086,9 @@ extension _ProxyCommands on DesktopProxy {
       policyGroupImportVersion: candidate.policyGroupImportVersion,
       releaseCheckpoint: candidate.releaseCheckpoint,
     );
+    final policy = refused.values.where(policyErrorCodes.contains).firstOrNull;
+    if (policy != null && refused.length == of) throw desktopError(policy);
+    return refused.keys.toSet();
   }
 
   CatalogMap _runtimeMetrics() => {

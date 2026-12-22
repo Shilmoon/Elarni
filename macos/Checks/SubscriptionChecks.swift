@@ -3032,7 +3032,27 @@ struct SubscriptionChecks {
     do {
       _ = try RoutingDomainDecoder.validateCatalogBackupV2(catalog: ["version": 2, "unknown": true], policyGroupImportVersion: 0, remapIds: true)
       throw Failure(message: "a malformed v2 backup was accepted")
-    } catch SubscriptionError.invalidFeed {}
+    } catch SubscriptionError.fetchClass("invalid_backup") {}
+
+    // A compile says what is wrong with the policy: this server's HTTP carries no UDP, the profile's only DNS.
+    var compile: [String: Any] = [
+      "policyVersion": 1, "socksPort": 1080,
+      "outbound": ["tag": "proxy", "protocol": "http", "settings": ["address": "192.0.2.1", "port": 8080]],
+      "routesV2": ["version": 2, "rules": [[String: Any]](), "dnsServers": ["1.1.1.1"], "staticHosts": [String: String](),
+                   "fallbackAction": "proxy"] as [String: Any],
+    ]
+    do {
+      _ = try RoutingDomainDecoder.request("compileOutbound", payload: compile)
+      throw Failure(message: "a policy whose DNS its server cannot carry was compiled")
+    } catch RoutingStoreError.policy(let refusal) {
+      try expect(refusal.code == "policy_dns_conflict", "a DNS conflict was reported as \(refusal.code)")
+    }
+    // A server at fault is no policy's refusal.
+    compile["outbound"] = [Any]()
+    do {
+      _ = try RoutingDomainDecoder.request("compileOutbound", payload: compile)
+      throw Failure(message: "a list was compiled as a server")
+    } catch RoutingStoreError.invalidImport {}
 
     // A helper that cannot answer fails a join, a restore and a refresh before anything changes.
     store.invokeCore = { requests in

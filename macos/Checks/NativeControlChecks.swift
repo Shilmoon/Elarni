@@ -2291,6 +2291,8 @@ struct NativeControlChecks {
       ("routingOverview", ["profile": "{bad"] as [String: Any], "invalid_routing"),
       ("routingCheck", ["profile": "{bad", "target": "example.com"] as [String: Any], "invalid_routing"),
       ("routingEntries", ["rule": "domain:ru"] as [String: Any], "not_a_list_rule"),
+      ("routingOverview", ["policyVersion": 2] as [String: Any], "policy_runtime_unsupported"),
+      ("routingCheck", ["policyVersion": 2] as [String: Any], "policy_runtime_unsupported"),
       ("routingOverview", ["unknownField": 1] as [String: Any], "native_unavailable"),
       ("routingLists", ["unknownField": 1] as [String: Any], "native_unavailable"),
       ("routePlan", ["unknownField": 1] as [String: Any], "native_unavailable"),
@@ -5488,6 +5490,10 @@ struct NativeControlChecks {
     _ = try await update([apps[0]: "node:\(selected.node)"])
     let password = "per-app-target-check"
     let backup = try await messenger.call("exportCatalogBackup", arguments: ["password": password, "headless": true])["text"] as! String
+    do {
+      _ = try await messenger.call("restoreCatalogBackup", arguments: ["password": "another-password", "headless": true, "content": backup])
+      throw Failure(message: "a backup opened with a wrong password")
+    } catch let failure as Failure where failure.message == "restoreCatalogBackup: invalid_backup" {}
     _ = try await messenger.call("restoreCatalogBackup", arguments: ["password": password, "headless": true, "content": backup])
     guard let restored = store.selectedNodeID(), restored != selected.node,
           try await messenger.call("tunnelSettings")["perAppTargets"] as? [String: String] == [apps[0]: "node:\(restored)"] else {

@@ -4988,6 +4988,161 @@ void main() {
       expect(allNames, isNot(contains('Imported Bad')));
     });
 
+    // Without its own server an app's rule keeps every server from being compiled first.
+    for (final gone in [false, true])
+    test('a refresh and an import leave out only the server its routing policy cannot carry${gone ? ', with a per-app server gone' : ''}', () async {
+      final ports = await allocPorts();
+      final catalog = buildPolicyCatalog(
+        socksPort: ports.socks,
+        httpPort: ports.http,
+        tun: gone,
+      );
+      final subs = catalogList(catalog['subscriptions']);
+      subs.first['url'] = 'https://sub.example/feed';
+      subs.first['format'] = 'source';
+      subs.add({
+        'id': 'local',
+        'name': 'Local',
+        'status': 'ready',
+        'nodes': const <Object?>[],
+        'hiddenNodes': const <Object?>[],
+      });
+      catalog['subscriptions'] = subs;
+      catalog['assignments'] = {'sub1': 'route1', 'local': 'route1'};
+      catalog['policyGroups'] = const <Object?>[];
+      if (gone) {
+        catalog['settings'] = {
+          ...catalogMap(catalog['settings']),
+          'perAppMode': 'bypass',
+          'perAppProcesses': ['app.exe'],
+          'perAppTargets': {'app.exe': 'node:gone'},
+        };
+      }
+      // Its only resolvers use UDP, which an HTTP proxy does not carry.
+      final decoded = catalogMap(
+        liveDomain('decodeRouting', {
+          'content': jsonEncode({
+            'Name': 'Policy Route',
+            'RouteOrder': 'block-direct-proxy',
+            'RemoteDNSType': 'DoU',
+            'RemoteDNSIP': '1.1.1.1',
+            'DomesticDNSType': 'DoU',
+            'DomesticDNSIP': '1.1.1.1',
+          }),
+        })['import'],
+      );
+      final profs = catalogList(catalog['profiles']);
+      profs.first['profile'] = decoded['profile'];
+      profs.first['routeModel'] = decoded['routeModel'];
+      profs.first['policy'] = {
+        'version': 1,
+        'rules': [
+          for (final action in ['block', 'direct', 'proxy'])
+            {'kind': 'builtin', 'action': action},
+        ],
+      };
+      catalog['profiles'] = profs;
+      CatalogMap stored = {'version': 1, 'committed': copyCatalog(catalog)};
+      var revision = 1;
+
+      final vless = catalogList(subs.first['nodes']).first['config'];
+      const http = {
+        'outbounds': [
+          {
+            'tag': 'proxy',
+            'protocol': 'http',
+            'settings': {
+              'servers': [
+                {'address': '192.0.2.2', 'port': 8080},
+              ],
+            },
+          },
+        ],
+      };
+      final feed = {'VLESS': vless, 'HTTP': http};
+      final proxy = DesktopProxy(
+        corePath: '/fake/core',
+        domainPath: File(liveDomainPath).absolute.path,
+        policyGroupsEnabled: true,
+        livenessTargets: const [],
+        transferTargets: const [],
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'revision': '$revision', 'catalog': copyCatalog(stored)};
+          }
+          if (method == 'saveCatalog') {
+            stored = copyCatalog(catalogMap(payload['catalog']));
+            return {'revision': '${++revision}'};
+          }
+          return {'stale': false};
+        },
+        platformIO: (_, _) async => const {},
+        domainSync: liveDomain,
+        startProcess: (_) async => _RuntimeFakeCore(
+          (method, payload) async => switch (method) {
+            'policyCapabilities' => {
+              'manifest': 1,
+              'selection': 1,
+              'reload': 1,
+              'dns': 1,
+              'clashGroupImport': 0,
+            },
+            'fetchSubscription' => {'url': payload['url'], 'body': 'feed'},
+            'normalizeClientInput' => {
+              'kind': 'nodes',
+              'text': payload['text'],
+            },
+            'importClientProfiles' => {
+              'profiles': [
+                for (final MapEntry(:key, :value) in feed.entries)
+                  {
+                    'name': '${payload['text']} $key',
+                    'protocol': key,
+                    'transport': 'tcp',
+                    'security': 'none',
+                    'format': 'xrayProfile',
+                    'config': value,
+                  },
+              ],
+            },
+            _ => {},
+          },
+        ),
+      );
+      addTearDown(proxy.dispose);
+
+      await proxy.request('refreshSubscription', {'id': 'sub1'});
+      await proxy.request('importClientProfiles', {
+        'source': 'text',
+        'content': 'pasted',
+      });
+      expect([
+        for (final source in catalogList(
+          catalogMap(stored['committed'])['subscriptions'],
+        ))
+          for (final node in catalogList(source['nodes'])) node['name'],
+      ], ['feed VLESS', 'pasted VLESS']);
+
+      // With none the policy can carry it is the policy that is wrong.
+      feed.remove('VLESS');
+      for (final (method, args) in [
+        ('refreshSubscription', {'id': 'sub1'}),
+        ('importClientProfiles', {'source': 'text', 'content': 'pasted'}),
+      ]) {
+        await expectLater(
+          proxy.request(method, args),
+          throwsA(
+            isA<PlatformException>().having(
+              (error) => error.code,
+              'code',
+              'policy_dns_conflict',
+            ),
+          ),
+          reason: method,
+        );
+      }
+    });
+
     test('Defect #7: idempotent selectPolicyMember with groupId alias and expectedGroupGeneration succeeds cleanly', () async {
       final ports = await allocPorts();
       CatalogMap stored = {

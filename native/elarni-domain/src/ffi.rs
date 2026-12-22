@@ -1528,6 +1528,15 @@ fn policy_compile_payload(raw: &[u8]) -> Result<serde_json::Map<String, Value>, 
     for routes in std::iter::once(payload.get("routesV2")).chain(candidate_routes) {
         check_version(routes, "routesV2", crate::model::ROUTE_MODEL_V2_VERSION)?;
     }
+    // A missing server is not the policy's fault: no policy code.
+    for server in ["outbound", "profile"] {
+        if payload
+            .get(server)
+            .is_some_and(|server| !server.is_object())
+        {
+            return Err(invalid_error(format!("{server} must be a JSON object")));
+        }
+    }
     Ok(payload)
 }
 
@@ -1615,13 +1624,7 @@ impl CompileUriRequest {
         }
         check_routes(self.routes.as_ref(), self.routes_v2.as_ref(), &self.runtime)?;
         let parsed = parse_hy2_uri(&self.uri, self.authentication_ref, self.obfuscation_ref)
-            .map_err(|error| {
-                let (_, body) = match policy_version {
-                    Some(_) => policy_invalid(error),
-                    None => invalid_error(error),
-                };
-                (ELARNI_STATUS_PARSE_ERROR, body)
-            })?;
+            .map_err(|error| (ELARNI_STATUS_PARSE_ERROR, invalid_error(error).1))?;
         let endpoint_host = parsed.endpoint.host.clone();
         let authentication = SecretMaterial {
             secret_ref: parsed.endpoint.secret_ref.clone(),

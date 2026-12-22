@@ -368,7 +368,10 @@ final class ElarniTests: XCTestCase {
     do {
       _ = try await NativeAPI.perform("openCatalogBackup", ["text": text, "password": "wrong-password"])
       XCTFail("A wrong password must not open the catalog")
-    } catch { XCTAssertEqual(store.selectedNodeID(), node) }
+    } catch {
+      XCTAssertEqual(error as? SubscriptionError, .fetchClass("invalid_backup"))
+      XCTAssertEqual(store.selectedNodeID(), node)
+    }
     let opened = try await NativeAPI.perform("openCatalogBackup", ["text": text, "password": password])
     _ = try await store.beginBackupRestore(XCTUnwrap(opened["catalog"] as? [String: Any]))
     try store.finishBackupRestore()

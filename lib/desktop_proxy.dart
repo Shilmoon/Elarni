@@ -917,8 +917,8 @@ final class DesktopProxy {
   // has neither; `error` is a per-app server that is gone, which fails the
   // connect, not every catalog change. [checking]: the inputs that tell
   // whether the compiler refuses a server (N-7): hidden servers too, and
-  // where a per-app server is gone, the context without per-app routing,
-  // which still refuses a server's own config.
+  // where a per-app server is gone or the policy cannot be resolved, the
+  // context without it, which still refuses a server's own config.
   static Iterable<
     ({
       CatalogMap node,
@@ -962,7 +962,6 @@ final class DesktopProxy {
                     routing,
                     settings,
                     nodeIpPreference: preference,
-                    checking: checking,
                   );
                   final chained = DesktopCatalog.chainedPerAppTargets(
                     catalogList(
@@ -990,7 +989,6 @@ final class DesktopProxy {
                         isPolicy ? null : routing,
                         settings.copyWith(perAppMode: 'off'),
                         nodeIpPreference: preference,
-                        checking: true,
                       ),
                       error: null,
                     );
@@ -1058,9 +1056,10 @@ final class DesktopProxy {
     ),
   );
 
-  // The servers among [nodeIds] that the compiler refuses, hidden ones and
-  // those whose per-app server is gone included (see _compileInputs).
-  static Future<Set<String>> _refusedOff(
+  // The servers among [nodeIds] that the compiler refuses, each with its code,
+  // hidden ones and those whose per-app server is gone included (see
+  // _compileInputs).
+  static Future<Map<String, String>> _refusedOff(
     String path,
     CatalogMap data,
     Set<String> nodeIds, {
@@ -1069,7 +1068,7 @@ final class DesktopProxy {
     PolicyReleaseCheckpoint releaseCheckpoint = hostPolicyReleaseCheckpoint,
   }) => Isolate.run(
     () => _withDomain(path, (request) {
-      final refused = <String>{};
+      final refused = <String, String>{};
       for (final input in _compileInputs(
         _workerCatalog(
           data,
@@ -1086,7 +1085,7 @@ final class DesktopProxy {
           _compileIn(request, input.context!, input.node);
         } on PlatformException catch (error) {
           if (!compilerRefused(error)) rethrow;
-          refused.add(input.node['id']! as String);
+          refused[input.node['id']! as String] = error.code;
         }
       }
       return refused;
@@ -1354,14 +1353,12 @@ final class DesktopProxy {
     TunnelSettings nodeSettings, {
     String? nodeIpPreference,
     String? platform,
-    bool checking = false,
   }) => _compileContextWithSlots(
     catalog,
     routing,
     nodeSettings,
     nodeIpPreference: nodeIpPreference,
     platform: platform,
-    checking: checking,
   ).context;
 
   // With the plan of its policies (RoutingPolicyBridge.policyPlan), if it or
@@ -1373,7 +1370,6 @@ final class DesktopProxy {
     String? nodeIpPreference,
     String? platform,
     List<String> backups = const [],
-    bool checking = false,
   }) {
     final settings = nodeSettings.listeners;
     final plan = settingsPlanRequest(catalog.domain, {
@@ -1388,7 +1384,7 @@ final class DesktopProxy {
       for (final route in DesktopAutomation.backupPolicies(catalog, backups))
         if (route['id'] != own?['id']) route,
     ];
-    final policies = checking || planned.length == 1 && own?['policy'] is! Map
+    final policies = planned.length == 1 && own?['policy'] is! Map
         ? null
         : RoutingPolicyBridge.policyPlan(
             catalog.domain,

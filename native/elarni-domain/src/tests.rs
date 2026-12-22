@@ -3594,6 +3594,41 @@ fn ffi_policy_group_manifest_roundtrip_budget_caps_and_v1_compat() {
         assert_eq!(rep["error"], "selected outbound is invalid");
         assert!(rep.get("code").is_none(), "{rep}");
     }
+    // Nor is it for a server the request does not carry at all.
+    for (operation, server, status) in [
+        (
+            "compileHy2Uri",
+            json!({"uri": "hy2://", "authenticationRef": {"id": "profile.auth"}}),
+            ELARNI_STATUS_PARSE_ERROR,
+        ),
+        (
+            "compileOutbound",
+            json!({"outbound": []}),
+            ELARNI_STATUS_INVALID_ARGUMENT,
+        ),
+        (
+            "compileProfile",
+            json!({"profile": []}),
+            ELARNI_STATUS_INVALID_ARGUMENT,
+        ),
+        (
+            "directSources",
+            json!({"outbound": []}),
+            ELARNI_STATUS_INVALID_ARGUMENT,
+        ),
+    ] {
+        let mut payload = json!({"policyVersion": 1, "routesV2": v2_proxy_only, "socksPort": 1080});
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(server.as_object().unwrap().clone());
+        let request = json!({"schemaVersion": 1, "operation": operation, "payload": payload});
+        let (st, rep) = ffi_json(request.to_string().as_bytes());
+        let rep = rep.unwrap();
+        assert_eq!(st, status, "{operation}: {rep}");
+        assert!(rep["error"].is_string(), "{operation}: {rep}");
+        assert!(rep.get("code").is_none(), "{operation}: {rep}");
+    }
 }
 
 #[test]

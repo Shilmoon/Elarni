@@ -10697,6 +10697,16 @@
         }
       }
     },
+    "The backup or password is invalid. Use an unmodified Elarni backup and a password of at least 12 characters." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Копия или пароль недействительны. Используйте неизменённую копию Elarni и пароль не короче 12 символов."
+          }
+        }
+      }
+    },
     "The camera is unavailable. Import a QR image instead." : {
       "localizations" : {
         "ru" : {
