@@ -3638,7 +3638,9 @@ void main() {
         expect(
           find.descendant(
             of: changesPanel,
-            matching: find.textContaining(l10n.policyChangeRuleOrder),
+            matching: find.textContaining(
+              l10n.changeOrder('Direct → Block → Proxy'),
+            ),
           ),
           findsOneWidget,
         );

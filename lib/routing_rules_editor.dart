@@ -2330,12 +2330,9 @@ class _RuleCheckPanelState extends State<RuleCheckPanel> {
 /// A change Save makes: '+' added, '−' removed, '→' moved, '~' changed;
 /// [id] names the change for Rust `routingDraft` `op: "undo"`.
 final class ChangeLine {
-  const ChangeLine(this.sign, this.text, {this.id = '', this.onRevert});
+  const ChangeLine(this.sign, this.text, {this.id = ''});
 
   final String id, sign, text;
-
-  /// Optional policy-aware undo callback used instead of [revert] when present.
-  final VoidCallback? onRevert;
 
   @override
   String toString() => '$sign $text';
@@ -2370,7 +2367,17 @@ String _rawRuleName(String rule, {bool network = false}) => rule;
 ChangeLine formatRoutingDraftChange(
   RoutingDraftChange change, [
   String Function(String rule, {bool network}) nameOf = _rawRuleName,
+  String Function(PolicyTarget target) targetName = policyTargetLabel,
 ]) {
+  String from() => change.fromTarget == null
+      ? _destinationLabel(change.from!)
+      : targetName(change.fromTarget!);
+  String to() => change.toTarget == null
+      ? _destinationLabel(change.to!)
+      : targetName(change.toTarget!);
+  String custom() => change.matchers.isEmpty
+      ? l10n.policyCustomRuleTitle
+      : change.matchers.take(2).join(', ');
   final text = switch (change.kind) {
     RoutingDraftChangeKind.ruleAdded => l10n.changeAdded(
       nameOf(change.rule!, network: change.network!),
@@ -2385,21 +2392,29 @@ ChangeLine formatRoutingDraftChange(
       nameOf(change.rule!, network: change.network!),
       actionName(RuleAction.values.byName(change.from!)),
     ),
-    RoutingDraftChangeKind.sourceAdded => l10n.changeAdded(
-      change.host!,
-      _destinationLabel(change.to!),
-    ),
+    RoutingDraftChangeKind.sourceAdded => l10n.changeAdded(change.host!, to()),
     RoutingDraftChangeKind.sourceMoved => l10n.changeMoved(
       change.host!,
-      _destinationLabel(change.from!),
-      _destinationLabel(change.to!),
+      from(),
+      to(),
     ),
     RoutingDraftChangeKind.sourceEdited => l10n.changeSetting(change.host!),
     RoutingDraftChangeKind.sourceRemoved => l10n.changeRemoved(
       change.host!,
-      _destinationLabel(change.from!),
+      from(),
     ),
     RoutingDraftChangeKind.managedSourcesOrder => l10n.changeManagedOrder,
+    RoutingDraftChangeKind.customAdded => l10n.policyChangeCustomAdded(to()),
+    RoutingDraftChangeKind.customMoved => l10n.policyChangeTargetChanged(
+      custom(),
+      from(),
+      to(),
+    ),
+    RoutingDraftChangeKind.customEdited => l10n.changeSetting(custom()),
+    RoutingDraftChangeKind.customRemoved => l10n.policyChangeCustomRemoved(
+      from(),
+    ),
+    RoutingDraftChangeKind.ruleOrder => l10n.policyChangeRuleOrder,
     RoutingDraftChangeKind.order => l10n.changeOrder(
       change.order.map(actionName).join(' → '),
     ),
@@ -2419,8 +2434,10 @@ ChangeLine formatRoutingDraftChange(
 List<ChangeLine> formatRoutingDraftChanges(
   List<RoutingDraftChange> changes, [
   String Function(String rule, {bool network}) nameOf = _rawRuleName,
+  String Function(PolicyTarget target) targetName = policyTargetLabel,
 ]) => [
-  for (final change in changes) formatRoutingDraftChange(change, nameOf),
+  for (final change in changes)
+    formatRoutingDraftChange(change, nameOf, targetName),
 ];
 
 /// What Save will change, each with a button that undoes it.

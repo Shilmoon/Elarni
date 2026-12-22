@@ -6,6 +6,7 @@ import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/domain_ffi.dart';
 import 'package:elarni/routing_explain.dart';
 import 'package:elarni/routing_overview.dart';
+import 'package:elarni/routing_policy.dart';
 import 'package:elarni/routing_rules_editor.dart';
 import 'package:elarni/strings.dart';
 import 'package:elarni/tunnel_channel.dart';
@@ -50,6 +51,30 @@ String _settingLabelForId(String settingId) => switch (settingId) {
   _ => settingId,
 };
 
+RoutingDraftState _state(Map<String, Object?> payload, String side) => (
+  profile: _asMap(payload[side]),
+  policy: _policyOf(payload['${side}Policy']),
+);
+
+RoutingPolicy? _policyOf(Object? value) => value == null
+    ? null
+    : RoutingPolicy.fromMap(Map<String, dynamic>.from(value as Map));
+
+/// The server or group a change names, or what the profile itself can say.
+String _end(Map<String, Object?> change, String side) =>
+    switch (change['${side}Target']) {
+      null => _destinationLabel(change[side]! as String),
+      final Object target => _targetName(
+        PolicyTarget.fromMap(Map<String, dynamic>.from(target as Map)),
+      ),
+    };
+
+String _targetName(PolicyTarget target) =>
+    'target:${target.groupId ?? target.server?.nodeId ?? target.kind}';
+
+String _customName(Map<String, Object?> change) =>
+    (change['matchers']! as List).take(2).join(', ');
+
 String _formatExpectedChange(
   Map<String, Object?> change, {
   required String Function(String rule, {bool network}) nameOf,
@@ -71,19 +96,28 @@ String _formatExpectedChange(
     ),
     'sourceAdded' => l10n.changeAdded(
       change['host']! as String,
-      _destinationLabel(change['to']! as String),
+      _end(change, 'to'),
     ),
     'sourceMoved' => l10n.changeMoved(
       change['host']! as String,
-      _destinationLabel(change['from']! as String),
-      _destinationLabel(change['to']! as String),
+      _end(change, 'from'),
+      _end(change, 'to'),
     ),
     'sourceEdited' => l10n.changeSetting(change['host']! as String),
     'sourceRemoved' => l10n.changeRemoved(
       change['host']! as String,
-      _destinationLabel(change['from']! as String),
+      _end(change, 'from'),
     ),
     'managedSourcesOrder' => l10n.changeManagedOrder,
+    'customAdded' => l10n.policyChangeCustomAdded(_end(change, 'to')),
+    'customMoved' => l10n.policyChangeTargetChanged(
+      _customName(change),
+      _end(change, 'from'),
+      _end(change, 'to'),
+    ),
+    'customEdited' => l10n.changeSetting(_customName(change)),
+    'customRemoved' => l10n.policyChangeCustomRemoved(_end(change, 'from')),
+    'ruleOrder' => l10n.policyChangeRuleOrder,
     'order' => l10n.changeOrder(
       (change['order']! as List)
           .cast<String>()
@@ -125,8 +159,8 @@ void main() {
       .where((c) => _asMap(c['payload'])['op'] == 'matchPending')
       .toList(growable: false);
 
-  test('routing_changes.json covers all 34 cases across all four sub-operations', () {
-    expect(cases.length, 34);
+  test('routing_changes.json covers all 38 cases across all four sub-operations', () {
+    expect(cases.length, 38);
     expect(normalizeCases, isNotEmpty);
     expect(describeCases, isNotEmpty);
     expect(undoCases, isNotEmpty);
@@ -164,8 +198,8 @@ void main() {
       final name = entry['name']! as String;
       test(name, () async {
         final payload = _asMap(entry['payload']);
-        final before = _asMap(payload['before']);
-        final after = _asMap(payload['after']);
+        final before = _state(payload, 'before');
+        final after = _state(payload, 'after');
         final response = _asMap(entry['response']);
         final client = RoutingExplainClient(FakeTunnelControl());
 
@@ -173,9 +207,11 @@ void main() {
           before: before,
           after: after,
         );
-        final actual = formatRoutingDraftChanges(described.changes, taggedRuleName)
-            .map((line) => '$line')
-            .toList();
+        final actual = formatRoutingDraftChanges(
+          described.changes,
+          taggedRuleName,
+          _targetName,
+        ).map((line) => '$line').toList();
         final expected = (response['changes']! as List<Object?>)
             .map((c) => _formatExpectedChange(_asMap(c), nameOf: taggedRuleName))
             .toList();
@@ -194,8 +230,8 @@ void main() {
       final name = entry['name']! as String;
       test(name, () async {
         final payload = _asMap(entry['payload']);
-        final before = _asMap(payload['before']);
-        final after = _asMap(payload['after']);
+        final before = _state(payload, 'before');
+        final after = _state(payload, 'after');
         final changeId = payload['changeId']! as String;
         final expectedProfile = _asMap(_asMap(entry['response'])['profile']);
         final client = RoutingExplainClient(FakeTunnelControl());
@@ -208,6 +244,14 @@ void main() {
         expect(
           jsonEncode(_canonicalJson(undone.profile)),
           jsonEncode(_canonicalJson(expectedProfile)),
+        );
+        expect(
+          jsonEncode(_canonicalJson(undone.policy?.toMap())),
+          jsonEncode(
+            _canonicalJson(
+              _policyOf(_asMap(entry['response'])['policy'])?.toMap(),
+            ),
+          ),
         );
         // Cloning prevents mutating cached undo results.
         final copy = undone.cloneProfile()..['__mutated__'] = true;
@@ -408,8 +452,8 @@ void main() {
       },
     );
     final described = await control.routingDraftDescribe(
-      before: const {'DirectSites': <String>[]},
-      after: const {'DirectSites': ['a.example', 'b.example', 'c.example']},
+      before: (profile: const {'DirectSites': <String>[]}, policy: null),
+      after: (profile: const {'DirectSites': ['a.example', 'b.example', 'c.example']}, policy: null),
     );
     expect(described.changes.map((c) => c.rule).toList(), [
       'a.example',
@@ -477,8 +521,8 @@ void main() {
     );
     addTearDown(proxy.dispose);
     final described = await proxy.control.routingDraftDescribe(
-      before: const {'DirectSites': <String>[]},
-      after: const {'DirectSites': ['a.example', 'b.example']},
+      before: (profile: const {'DirectSites': <String>[]}, policy: null),
+      after: (profile: const {'DirectSites': ['a.example', 'b.example']}, policy: null),
     );
     expect(described.changes.map((c) => c.rule).toList(), ['a.example', 'b.example']);
     expect(calls.first.containsKey('limit'), isFalse);

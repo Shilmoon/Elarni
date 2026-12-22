@@ -1110,8 +1110,8 @@ final class NativeTunnelControl
 
   @override
   Future<RoutingDraftDescribeData> routingDraftDescribe({
-    required Map<String, Object?> before,
-    required Map<String, Object?> after,
+    required RoutingDraftState before,
+    required RoutingDraftState after,
   }) async {
     try {
       return RoutingDraftDescribeData.fromMap(
@@ -1127,8 +1127,8 @@ final class NativeTunnelControl
   }
 
   Future<RoutingDraftDescribeData> _routingDraftDescribePaged({
-    required Map<String, Object?> before,
-    required Map<String, Object?> after,
+    required RoutingDraftState before,
+    required RoutingDraftState after,
   }) async {
     final changes = <RoutingDraftChange>[];
     var offset = 0;
@@ -1166,8 +1166,8 @@ final class NativeTunnelControl
 
   @override
   Future<RoutingDraftUndoData> routingDraftUndo({
-    required Map<String, Object?> before,
-    required Map<String, Object?> after,
+    required RoutingDraftState before,
+    required RoutingDraftState after,
     required String changeId,
   }) async => RoutingDraftUndoData.fromMap(
     await _mapResult(

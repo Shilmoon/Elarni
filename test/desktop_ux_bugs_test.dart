@@ -400,14 +400,14 @@ void main() {
         reordered['ManagedSources'] = [list[1], list[0]];
 
         final changes = formatRoutingDraftChanges(
-          (await client.routingDraftDescribe(before: before, after: reordered))
+          (await client.routingDraftDescribe(before: (profile: before, policy: null), after: (profile: reordered, policy: null)))
               .changes,
         );
         expect(changes, hasLength(1));
         expect(changes.single.toString(), '~ Downloaded lists order changed');
         final reverted = (await client.routingDraftUndo(
-          before: before,
-          after: reordered,
+          before: (profile: before, policy: null),
+          after: (profile: reordered, policy: null),
           changeId: changes.single.id,
         )).profile;
         expect(reverted, equals(before));
@@ -426,14 +426,14 @@ void main() {
           ];
         final addChanges = formatRoutingDraftChanges(
           (await client.routingDraftDescribe(
-            before: withoutKey,
-            after: withOne,
+            before: (profile: withoutKey, policy: null),
+            after: (profile: withOne, policy: null),
           )).changes,
         );
         expect(addChanges, hasLength(1));
         final afterUndo = (await client.routingDraftUndo(
-          before: withoutKey,
-          after: withOne,
+          before: (profile: withoutKey, policy: null),
+          after: (profile: withOne, policy: null),
           changeId: addChanges.single.id,
         )).profile;
         expect(afterUndo.containsKey('ManagedSources'), isFalse);

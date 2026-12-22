@@ -142,16 +142,16 @@ mixin FakeRoutingExplain implements RoutingExplain {
 
   @override
   Future<RoutingDraftDescribeData> routingDraftDescribe({
-    required Map<String, Object?> before,
-    required Map<String, Object?> after,
+    required RoutingDraftState before,
+    required RoutingDraftState after,
   }) async => RoutingDraftDescribeData.fromMap(
     await _explain('routingDraft', routingDraftDescribePayload(before: before, after: after)),
   );
 
   @override
   Future<RoutingDraftUndoData> routingDraftUndo({
-    required Map<String, Object?> before,
-    required Map<String, Object?> after,
+    required RoutingDraftState before,
+    required RoutingDraftState after,
     required String changeId,
   }) async => RoutingDraftUndoData.fromMap(
     await _explain(

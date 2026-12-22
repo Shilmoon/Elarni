@@ -3,6 +3,7 @@ import 'dart:collection';
 import 'dart:convert';
 
 import 'platform_services.dart' show PlatformException;
+import 'routing_policy.dart' show PolicyTarget, RoutingPolicy;
 import 'tunnel_channel.dart' show RoutingProfile;
 
 /// The most resolvers a profile lists (`MAX_DNS_LOOKUPS` in
@@ -67,12 +68,12 @@ abstract interface class RoutingExplain {
     Map<String, Object?> profile,
   );
   Future<RoutingDraftDescribeData> routingDraftDescribe({
-    required Map<String, Object?> before,
-    required Map<String, Object?> after,
+    required RoutingDraftState before,
+    required RoutingDraftState after,
   });
   Future<RoutingDraftUndoData> routingDraftUndo({
-    required Map<String, Object?> before,
-    required Map<String, Object?> after,
+    required RoutingDraftState before,
+    required RoutingDraftState after,
     required String changeId,
   });
   Future<RoutingDraftMatchPendingData> routingDraftMatchPending({
@@ -147,24 +148,40 @@ Map<String, Object?> dnsDraftPayload({
 Map<String, Object?> routingDraftNormalizePayload(Map<String, Object?> profile) =>
     {'op': 'normalize', 'profile': profile};
 
+/// What the routing editor compares: a profile and, once it has one, its policy.
+typedef RoutingDraftState = ({
+  Map<String, Object?> profile,
+  RoutingPolicy? policy,
+});
+
+Map<String, Object?> _draftPairPayload(
+  String op,
+  RoutingDraftState before,
+  RoutingDraftState after,
+) => {
+  'op': op,
+  'before': before.profile,
+  'after': after.profile,
+  if (before.policy case final policy?) 'beforePolicy': policy.toMap(),
+  if (after.policy case final policy?) 'afterPolicy': policy.toMap(),
+};
+
 Map<String, Object?> routingDraftDescribePayload({
-  required Map<String, Object?> before,
-  required Map<String, Object?> after,
+  required RoutingDraftState before,
+  required RoutingDraftState after,
   int? offset,
   int? limit,
 }) => {
-  'op': 'describe',
-  'before': before,
-  'after': after,
+  ..._draftPairPayload('describe', before, after),
   if (limit != null) 'limit': limit,
   if (limit != null && offset != null) 'offset': offset,
 };
 
 Map<String, Object?> routingDraftUndoPayload({
-  required Map<String, Object?> before,
-  required Map<String, Object?> after,
+  required RoutingDraftState before,
+  required RoutingDraftState after,
   required String changeId,
-}) => {'op': 'undo', 'before': before, 'after': after, 'changeId': changeId};
+}) => {..._draftPairPayload('undo', before, after), 'changeId': changeId};
 
 Map<String, Object?> routingDraftMatchPendingPayload({
   required List<PendingResolverRow> previous,
@@ -1022,6 +1039,11 @@ enum RoutingDraftChangeKind {
   sourceEdited,
   sourceRemoved,
   managedSourcesOrder,
+  customAdded,
+  customMoved,
+  customEdited,
+  customRemoved,
+  ruleOrder,
   order,
   fallback,
   setting,
@@ -1072,6 +1094,9 @@ final class RoutingDraftChange extends _Value {
     this.host,
     this.from,
     this.to,
+    this.fromTarget,
+    this.toTarget,
+    this.matchers = const [],
     this.orderHosts = const [],
     this.order = const [],
     this.proxy,
@@ -1116,6 +1141,7 @@ final class RoutingDraftChange extends _Value {
         sourceId: m.str('sourceId'),
         host: m.str('host'),
         to: _sourceDest(m, 'to'),
+        toTarget: _localTarget(m, 'toTarget'),
       ),
       RoutingDraftChangeKind.sourceMoved => RoutingDraftChange(
         id: id,
@@ -1125,6 +1151,8 @@ final class RoutingDraftChange extends _Value {
         host: m.str('host'),
         from: _sourceDest(m, 'from'),
         to: _sourceDest(m, 'to'),
+        fromTarget: _localTarget(m, 'fromTarget'),
+        toTarget: _localTarget(m, 'toTarget'),
       ),
       RoutingDraftChangeKind.sourceEdited => RoutingDraftChange(
         id: id,
@@ -1140,12 +1168,31 @@ final class RoutingDraftChange extends _Value {
         sourceId: m.str('sourceId'),
         host: m.str('host'),
         from: _sourceDest(m, 'from'),
+        fromTarget: _localTarget(m, 'fromTarget'),
       ),
       RoutingDraftChangeKind.managedSourcesOrder => RoutingDraftChange(
         id: id,
         sign: sign,
         kind: kind,
         orderHosts: m.strs('orderHosts'),
+      ),
+      RoutingDraftChangeKind.customAdded ||
+      RoutingDraftChangeKind.customMoved ||
+      RoutingDraftChangeKind.customEdited ||
+      RoutingDraftChangeKind.customRemoved => RoutingDraftChange(
+        id: id,
+        sign: sign,
+        kind: kind,
+        matchers: m.strs('matchers'),
+        from: m['from'] == null ? null : m.en('from', RuleAction.values).name,
+        to: m['to'] == null ? null : m.en('to', RuleAction.values).name,
+        fromTarget: _localTarget(m, 'fromTarget'),
+        toTarget: _localTarget(m, 'toTarget'),
+      ),
+      RoutingDraftChangeKind.ruleOrder => RoutingDraftChange(
+        id: id,
+        sign: sign,
+        kind: kind,
       ),
       RoutingDraftChangeKind.order => RoutingDraftChange(
         id: id,
@@ -1173,6 +1220,12 @@ final class RoutingDraftChange extends _Value {
   final RoutingDraftChangeKind kind;
   final String? rule, sourceId, host, from, to, settingId;
   final bool? network, proxy;
+
+  /// The server or group behind [from] or [to], which name what the profile itself can say.
+  final PolicyTarget? fromTarget, toTarget;
+
+  /// The domains and addresses a custom rule goes by.
+  final List<String> matchers;
   final List<String> orderHosts;
   final List<RuleAction> order;
   final bool rawKey;
@@ -1180,7 +1233,7 @@ final class RoutingDraftChange extends _Value {
   @override
   List<Object?> get _props => [
     id, sign, kind, rule, network, sourceId, host, from, to,
-    orderHosts, order, proxy, settingId, rawKey,
+    fromTarget, toTarget, matchers, orderHosts, order, proxy, settingId, rawKey,
   ];
 }
 
@@ -1232,22 +1285,30 @@ final class RoutingDraftDescribePage extends _Value {
 
 /// `routingDraft` `op: "undo"` response (`UndoResponse`).
 final class RoutingDraftUndoData extends _Value {
-  const RoutingDraftUndoData({required this.profile});
+  const RoutingDraftUndoData({required this.profile, this.policy});
 
   factory RoutingDraftUndoData.fromMap(Map<String, Object?> m) {
     m.checkSchema('RoutingDraftUndoData');
-    return RoutingDraftUndoData(profile: _deepMap(m.obj('profile'), 'profile'));
+    return RoutingDraftUndoData(
+      profile: _deepMap(m.obj('profile'), 'profile'),
+      policy: m['policy'] == null
+          ? null
+          : RoutingPolicy.fromMap(_deepMap(m.obj('policy'), 'policy')),
+    );
   }
 
   final Map<String, Object?> profile;
+  final RoutingPolicy? policy;
 
   Map<String, dynamic> cloneProfile() => _deepMap(profile, 'profile');
 
-  RoutingDraftUndoData _clone() =>
-      RoutingDraftUndoData(profile: _deepMap(profile, 'profile'));
+  RoutingDraftUndoData _clone() => RoutingDraftUndoData(
+    profile: _deepMap(profile, 'profile'),
+    policy: policy,
+  );
 
   @override
-  List<Object?> get _props => [profile];
+  List<Object?> get _props => [profile, policy?.toMap()];
 }
 
 /// Resolver row descriptor passed to `routingDraft` `op: "matchPending"`
@@ -1420,16 +1481,16 @@ final class RoutingExplainClient implements RoutingExplain {
       _peek<RoutingDraftNormalizeData>('routingDraft', routingDraftNormalizePayload(profile))?._clone();
 
   RoutingDraftDescribeData? peekDraftDescribe({
-    required Map<String, Object?> before,
-    required Map<String, Object?> after,
+    required RoutingDraftState before,
+    required RoutingDraftState after,
   }) => _peek<RoutingDraftDescribeData>(
     'routingDraft',
     routingDraftDescribePayload(before: before, after: after),
   );
 
   RoutingDraftUndoData? peekDraftUndo({
-    required Map<String, Object?> before,
-    required Map<String, Object?> after,
+    required RoutingDraftState before,
+    required RoutingDraftState after,
     required String changeId,
   }) => _peek<RoutingDraftUndoData>(
     'routingDraft',
@@ -1584,8 +1645,8 @@ final class RoutingExplainClient implements RoutingExplain {
 
   @override
   Future<RoutingDraftDescribeData> routingDraftDescribe({
-    required Map<String, Object?> before,
-    required Map<String, Object?> after,
+    required RoutingDraftState before,
+    required RoutingDraftState after,
   }) => _request(
     'routingDraft',
     routingDraftDescribePayload(before: before, after: after),
@@ -1594,8 +1655,8 @@ final class RoutingExplainClient implements RoutingExplain {
 
   @override
   Future<RoutingDraftUndoData> routingDraftUndo({
-    required Map<String, Object?> before,
-    required Map<String, Object?> after,
+    required RoutingDraftState before,
+    required RoutingDraftState after,
     required String changeId,
   }) => _request(
     'routingDraft',
@@ -1755,6 +1816,9 @@ List<RuleAction> _routeOrderList(Map<String, Object?> m, String key) {
   }
   return List<RuleAction>.unmodifiable(items);
 }
+
+PolicyTarget? _localTarget(Map<String, Object?> m, String key) =>
+    m[key] == null ? null : PolicyTarget.fromMap(_deepMap(m.obj(key), key));
 
 String _sourceDest(Map<String, Object?> m, String key) {
   final value = m.str(key);

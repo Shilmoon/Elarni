@@ -141,6 +141,8 @@ Future<void> _save(WidgetTester tester) async {
   await tester.pumpAndSettle();
 }
 
+RoutingDraftState draft(Map<String, Object?> profile) => (profile: profile, policy: null);
+
 void main() {
   test('formatRoutingDraftChanges formats all Rust change kinds and disambiguates site vs IP rules', () {
     String nameOf(String rule, {bool network = false}) =>
@@ -219,6 +221,36 @@ void main() {
         'orderHosts': ['b.example', 'a.example'],
       }),
       RoutingDraftChange.fromMap({
+        'id': 'source:move:c',
+        'sign': '→',
+        'kind': 'sourceMoved',
+        'sourceId': 'c',
+        'host': 'third.example',
+        'from': 'block',
+        'fromTarget': {'kind': 'group', 'groupId': 'work'},
+        'to': 'direct',
+      }),
+      RoutingDraftChange.fromMap({
+        'id': 'custom:move:office',
+        'sign': '→',
+        'kind': 'customMoved',
+        'matchers': ['full:a.example', '192.0.2.0/24', 'full:b.example'],
+        'from': 'proxy',
+        'to': 'block',
+        'toTarget': {'kind': 'group', 'groupId': 'work'},
+      }),
+      RoutingDraftChange.fromMap({
+        'id': 'custom:edit:office',
+        'sign': '~',
+        'kind': 'customEdited',
+        'matchers': <String>[],
+      }),
+      RoutingDraftChange.fromMap({
+        'id': 'order',
+        'sign': '~',
+        'kind': 'ruleOrder',
+      }),
+      RoutingDraftChange.fromMap({
         'id': 'order',
         'sign': '~',
         'kind': 'order',
@@ -244,7 +276,11 @@ void main() {
         'rawKey': true,
       }),
     ];
-    final formatted = formatRoutingDraftChanges(changes, nameOf);
+    final formatted = formatRoutingDraftChanges(
+      changes,
+      nameOf,
+      (target) => 'group ${target.groupId}',
+    );
     expect(formatted.map((c) => '$c'), [
       '+ site:geosite:whitelist, in Block',
       '→ site:192.0.2.1: Direct to Block',
@@ -255,6 +291,10 @@ void main() {
       '~ first.example changed',
       '− fifth.example, from Block',
       '~ Downloaded lists order changed',
+      '→ third.example: group work to Direct',
+      '→ full:a.example, 192.0.2.0/24: Proxy → group work',
+      '~ Custom rule changed',
+      '~ Rule order changed',
       '~ Order: Direct → Block → Proxy',
       '~ Everything else: Connect directly',
       '~ Profile name changed',
@@ -646,23 +686,23 @@ void main() {
       'RemoteDNSType': 'DoH',
       'DnsHosts': {'a.example': '192.0.2.1'},
     };
-    final described = await client.routingDraftDescribe(before: before, after: after);
+    final described = await client.routingDraftDescribe(before: draft(before), after: draft(after));
     final changes = formatRoutingDraftChanges(described.changes);
     expect(changes.map((change) => '$change'), [
       '~ Profile name changed',
       '~ Remote DNS changed',
     ]);
     expect(
-      (await client.routingDraftDescribe(before: before, after: before)).changes,
+      (await client.routingDraftDescribe(before: draft(before), after: draft(before))).changes,
       isEmpty,
     );
     // Each undoes alone, every key its name covers.
     expect(
-      (await client.routingDraftUndo(before: before, after: after, changeId: changes[0].id)).profile,
+      (await client.routingDraftUndo(before: draft(before), after: draft(after), changeId: changes[0].id)).profile,
       {...after, 'Name': 'A'},
     );
     expect(
-      (await client.routingDraftUndo(before: before, after: after, changeId: changes[1].id)).profile,
+      (await client.routingDraftUndo(before: draft(before), after: draft(after), changeId: changes[1].id)).profile,
       {...after, 'RemoteDNSIP': '1.1.1.1', 'RemoteDNSType': 'DoU'},
     );
   });
@@ -798,21 +838,21 @@ void main() {
     String nameOf(String rule, {bool network = false}) =>
         rule == 'geosite:whitelist' ? 'whitelist · sites' : rule;
     final changes = formatRoutingDraftChanges(
-      (await client.routingDraftDescribe(before: before, after: after)).changes,
+      (await client.routingDraftDescribe(before: draft(before), after: draft(after))).changes,
       nameOf,
     );
     expect(changes.map((change) => '$change'), ['+ whitelist · sites, in Block']);
     expect(
-      (await client.routingDraftUndo(before: before, after: after, changeId: changes.single.id)).profile,
+      (await client.routingDraftUndo(before: draft(before), after: draft(after), changeId: changes.single.id)).profile,
       before,
     );
     final back = formatRoutingDraftChanges(
-      (await client.routingDraftDescribe(before: after, after: before)).changes,
+      (await client.routingDraftDescribe(before: draft(after), after: draft(before))).changes,
       nameOf,
     );
     expect(back.map((change) => '$change'), ['− whitelist · sites, from Block']);
     expect(
-      (await client.routingDraftUndo(before: after, after: before, changeId: back.single.id)).profile,
+      (await client.routingDraftUndo(before: draft(after), after: draft(before), changeId: back.single.id)).profile,
       after,
     );
   });
