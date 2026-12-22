@@ -123,6 +123,34 @@ struct LivePolicyState {
   }
 }
 
+extension ConnectionSupportSnapshot {
+  /// The server groups of the tunnel by their counts and known words only: no name, ID or tag of one.
+  static func policy(_ live: LivePolicyState, connected: Bool, repair: PolicyRepairStatus) -> [String: Any] {
+    let groups = (live.snapshot?.groups ?? []).map { group in
+      var row: [String: Any] = [
+        "strategy": ["select", "fallback", "url-test"].contains(group.strategy) ? group.strategy : "unknown",
+        "state": ["inactive", "checking", "ready", "degraded", "blocked"].contains(group.state) ? group.state : "unknown",
+        "memberCount": group.members.count,
+        "availableMemberCount": group.members.filter { $0.state == "active" || $0.state == "available" }.count,
+      ]
+      if let reason = group.reason, DiagnosticsAllowlists.policyReasonCodes.contains(reason) { row["reason"] = reason }
+      return row
+    }
+    var summary: [String: Any] = [
+      "usingPreviousConfig": repair.usingPreviousConfig, "runningSnapshotDiverged": repair.runningSnapshotDiverged,
+      "liveUnknown": connected && live.error != nil,
+      "repairCounts": ["pendingIdentityChanges": repair.pendingIdentityChanges, "unavailableRules": repair.unavailableRules,
+        "blockedGroups": repair.blockedGroups, "emptyGroups": repair.emptyGroups],
+      "activeGroupCount": groups.count, "activeGroups": groups,
+    ]
+    if let code = live.error {
+      summary["liveErrorCode"] = code.hasPrefix("policy_") && DiagnosticsAllowlists.commonIssueCodes.contains(code)
+        ? code : "policy_invalid"
+    }
+    return summary
+  }
+}
+
 /// Reads, selects and checks the server groups of the running tunnel, for the macOS and the iPhone app.
 @MainActor
 protocol LivePolicyHost: AnyObject {

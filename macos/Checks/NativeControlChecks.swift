@@ -691,6 +691,7 @@ struct NativeControlChecks {
     await record("failedDeletionCheck") { try await failedDeletionCheck(defaults: defaults) }
     await record("malformedDeleteRevisionCheck") { try await malformedDeleteRevisionCheck(defaults: defaults) }
     await record("policyRevisionHistoryCheck") { try policyRevisionHistoryCheck() }
+    await record("policyDiagnosticsCheck") { try policyDiagnosticsCheck() }
     await record("livePolicyControlAndConnectionsCheck") { try await livePolicyControlAndConnectionsCheck(defaults: defaults) }
     await record("livePolicyRecoveryAdoptionAndDirectSourcesCheck") { try await livePolicyRecoveryAdoptionAndDirectSourcesCheck(defaults: defaults) }
     await record("protectedPolicyRepairPublicationCheck") { try await protectedPolicyRepairPublicationCheck(defaults: defaults) }
@@ -8746,6 +8747,39 @@ struct NativeControlChecks {
   /// `policyCapabilities`, `policyGroups`, `readPolicyGroups`/`policyGroupStatus` (strict + malformed/unknown-version),
   /// `selectPolicyMember` (zero bridge/settings/provider replacement, repeated request, lost reply, persistence rollback),
   /// `checkPolicyGroup` (rejects url/target and a changed group), and `readConnections` immutable dispatch-time labels.
+  static func policyDiagnosticsCheck() throws {
+    let secret = "synthetic-private-secret"
+    func group(_ reason: String) -> PolicyLiveSnapshot.Group {
+      .init(slot: 0, groupId: secret, name: secret, generation: 1, strategy: "fallback", state: "blocked", active: nil,
+            activeMemberId: secret, activeMemberLabel: secret, reason: reason, members: [])
+    }
+    var repair = PolicyRepairStatus()
+    repair.usingPreviousConfig = true
+    repair.blockedGroups = 2
+    var live = LivePolicyState()
+    live.accept(PolicyLiveSnapshot(policyVersion: 1, session: secret, revision: 1, policySequence: 1,
+                                   groups: [group("no_available_members"), group(secret)]))
+    let known = ConnectionSupportSnapshot.policy(live, connected: true, repair: repair)
+    let groups = known["activeGroups"] as? [[String: Any]] ?? []
+    guard groups.count == 2, groups[0]["state"] as? String == "blocked", known["liveUnknown"] as? Bool == false,
+          groups[0]["reason"] as? String == "no_available_members", groups[1]["reason"] == nil else {
+      throw Failure(message: "diagnostics do not say why a server group is blocked: \(known)")
+    }
+    guard known["usingPreviousConfig"] as? Bool == true,
+          (known["repairCounts"] as? [String: Any])?["blockedGroups"] as? Int == 2 else {
+      throw Failure(message: "diagnostics lost the repair state: \(known)")
+    }
+    live.fail(secret)
+    let unknown = ConnectionSupportSnapshot.policy(live, connected: true, repair: repair)
+    guard unknown["liveErrorCode"] as? String == "policy_invalid", unknown["liveUnknown"] as? Bool == true else {
+      throw Failure(message: "an unknown error code was not replaced: \(unknown)")
+    }
+    for summary in [known, unknown] where String(decoding: try JSONSerialization.data(withJSONObject: summary), as: UTF8.self).contains(secret) {
+      throw Failure(message: "the policy summary of diagnostics exposed a secret")
+    }
+    print("PASS diagnostics name why a server group is blocked, without its names")
+  }
+
   static func livePolicyControlAndConnectionsCheck(defaults: UserDefaults) async throws {
     guard ApplePolicyCapabilities.releasePolicyGroupImportVersion == 0,
           ApplePolicyCapabilities.releasePolicyGroupsEnabled == false else {
