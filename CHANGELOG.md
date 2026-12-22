@@ -11,11 +11,13 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Windows Android acceptance tests use the host GPU with a software fallback and balance work across three emulators.
   The runner checks guest readiness, records stage timings and failure diagnostics, rejects duplicate devices and
   reports a failure if it cannot stop an emulator it started.
+- Routing on Mac and iPhone: a new routing profile from your provider turns on only when the provider's link asks for it, as on Android, Windows and Linux. A profile you already use stays on.
 
 ### Fixed
 
 - Routing on Android: when a provider changes the address of a downloaded list, its rules keep working until the new list arrives. They were dropped at once.
 - Routing on Mac and iPhone: importing a routing profile again leaves it off if you had turned it off.
+- Routing on Mac and iPhone: when a provider turns its routing off and later on again, the profile turns on again. It stayed off.
 
 ## 0.7.1 - 2026-12-16
 

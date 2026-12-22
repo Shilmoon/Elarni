@@ -591,7 +591,7 @@ final class RoutingDraftTests: XCTestCase {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("routing-dup-draft-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: directory) }
     let routing = try RoutingStore(directory: directory)
-    try routing.importProvider(#"{"Name":"Provider rules","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#,
+    try routing.importProviderOn(#"{"Name":"Provider rules","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8"}"#,
       subscriptionID: "fixture")
     let id = try XCTUnwrap((routing.snapshot()["assignments"] as? [String: String])?["fixture"])
     let duplicated = try routing.duplicate(id: id)

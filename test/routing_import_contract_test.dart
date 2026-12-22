@@ -38,4 +38,25 @@ void main() {
       });
     });
   }
+  for (final entry in catalogList(fixture['assignments'])) {
+    test("a provider's routing: ${entry['name']}", () {
+      final catalog = DesktopCatalog(DesktopCatalog.empty(), (_, _) async => {}, liveDomain);
+      catalog.putSource({'id': 'sub-1', 'name': 'Feed', 'nodes': <Object?>[]});
+      final json = jsonEncode(fixture['profile']);
+      final encoded = base64Encode(utf8.encode(json));
+      for (final step in entry['steps']! as List) {
+        if (step == 'clear') {
+          catalog.assignRouting('sub-1', null);
+          continue;
+        }
+        catalog.importRouting(switch (step) {
+          'json' => json,
+          'off' => 'happ://routing/off',
+          _ => 'happ://routing/$step/$encoded',
+        }, provider: 'sub-1');
+      }
+      final own = catalog.routes.singleWhere((route) => route['providerSubscriptionId'] == 'sub-1');
+      expect(catalog.assignments['sub-1'], entry['assigned']! as bool ? own['id'] : null);
+    });
+  }
 }
