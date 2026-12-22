@@ -304,6 +304,87 @@ struct SubscriptionChecks {
       )
     }
 
+    try check("a direct test dials a server's first endpoint, never an XDNS server's resolvers") {
+      let xdns: [String: Any] = ["tag": "proxy", "protocol": "vless",
+        "settings": ["vnext": [["address": "192.0.2.10", "port": 53,
+                                "users": [["id": "00000000-0000-4000-8000-000000000001", "encryption": "none"]]]]],
+        "streamSettings": ["network": "kcp", "security": "tls", "tlsSettings": ["serverName": "vpn.example.com"],
+          "finalmask": ["udp": [["type": "xdns", "settings": [
+            "domains": [["names": ["t.example.com"], "types": [16]]],
+            "resolvers": [["addrs": ["udp://192.0.2.53:53"]]]]]]]]]
+      let plain: [String: Any] = ["protocol": "vless", "settings": ["address": "192.0.2.3", "port": 443]]
+      let quic: [String: Any] = ["protocol": "hysteria", "settings": ["version": 2, "address": "192.0.2.4", "port": 443],
+        "streamSettings": ["network": "hysteria", "security": "tls"]]
+      // The resolver's answer says nothing of the server behind it, and its address is no server's.
+      for root in [xdns, ["outbounds": [xdns]]] as [[String: Any]] {
+        for tcp in [true, false] {
+          try expect(directProbeTarget(outbound: root, tcp: tcp) == .unsupported, "an XDNS server was tested directly (tcp \(tcp))")
+        }
+        try expect(carriesXDNS(outbound: root), "an XDNS server was not told apart")
+      }
+      try expect(directProbeTarget(outbound: plain, tcp: true) == .endpoint(host: "192.0.2.3", port: 443) && !carriesXDNS(outbound: plain),
+        "an ordinary server's direct test changed")
+      try expect(directProbeTarget(outbound: quic, tcp: true) == .unsupported &&
+        directProbeTarget(outbound: quic, tcp: false) == .endpoint(host: "192.0.2.4", port: 443),
+        "a UDP-only server's direct tests changed")
+      try expect(directProbeTarget(outbound: ["url": "tg://proxy?server=1"], tcp: false) == .invalid, "a rejected profile had a target")
+    }
+
+    try check("only a server whose own outbound reaches it through XDNS resolvers is stored as a DNS tunnel") {
+      let mask: [String: Any] = ["udp": [["type": "xdns", "settings": [
+        "domains": [["names": ["t.example.com"], "types": [16]]], "resolvers": [["addrs": ["udp://192.0.2.53:53"]]]]]]]
+      func server(_ tag: String, _ address: String, mask: [String: Any]?) -> [String: Any] {
+        var stream: [String: Any] = ["network": "kcp", "security": "tls", "tlsSettings": ["serverName": "vpn.example.com"]]
+        stream["finalmask"] = mask
+        return ["tag": tag, "protocol": "vless", "streamSettings": stream,
+          "settings": ["vnext": [["address": address, "port": 443,
+                                  "users": [["id": "00000000-0000-4000-8000-000000000001", "encryption": "none"]]]]]]
+      }
+      let xdns = server("proxy", "192.0.2.10", mask: mask)
+      let kcp = server("proxy", "192.0.2.11", mask: nil)
+      let cases: [(String, [String: Any], Bool)] = [
+        ("a bare XDNS outbound", xdns, true),
+        ("a profile whose first outbound is XDNS", ["outbounds": [xdns, ["tag": "direct", "protocol": "freedom"]]], true),
+        ("ordinary mKCP", kcp, false),
+        ("a profile whose XDNS outbound is a backup", ["outbounds": [kcp, server("backup", "192.0.2.12", mask: mask)]], false),
+        ("a profile the domain rejects", ["url": "tg://proxy?server=1"], false),
+      ]
+      for (name, root, expected) in cases {
+        let data = try JSONSerialization.data(withJSONObject: root)
+        let facts = storedEndpointFacts(outbound: data)
+        try expect(facts.xdns == expected, "\(name) was \(expected ? "not " : "")stored as a DNS tunnel")
+        // The same reply gives the probe lanes a stored server always had.
+        try expect(facts.probeKeys == probeKeys(outbound: root), "\(name) changed its probe lanes")
+      }
+      try expect(storedEndpointFacts(outbound: Data("not json".utf8)) == ([], false), "unreadable bytes were a DNS tunnel")
+    }
+
+    try check("a snapshot names a stored DNS tunnel server and leaves every other server's map as it was") {
+      let root = directory.appendingPathComponent("xdns-snapshot")
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+      func stored(_ id: String, xdns: Bool?) -> [String: Any] {
+        var node: [String: Any] = ["id": id, "name": "Server \(id) with a long name that the rows have to wrap or cut",
+          "protocolName": "VLESS", "transport": "kcp", "security": "tls", "outboundRef": "synthetic-\(id)",
+          "format": "xrayOutbound", "probeKeys": [] as [String]]
+        node["xdns"] = xdns
+        return node
+      }
+      let record: [String: Any] = ["id": "s", "providerName": "Provider", "sourceRef": "synthetic", "status": "ready",
+        "nodes": [stored("dns", xdns: true), stored("plain", xdns: nil)]]
+      try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "subscriptions": [record]])
+        .write(to: root.appendingPathComponent("subscriptions-v1.json"))
+      let secrets = MemorySecrets()
+      let opened = try SubscriptionStore(directory: root,
+        routing: RoutingStore(directory: root.appendingPathComponent("routing")), secretAccess: secrets.access())
+      let nodes = ((opened.snapshot()["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]]) ?? []
+      try expect(nodes.count == 2 && nodes[0]["dnsTunnel"] as? Bool == true, "the snapshot did not name the DNS tunnel server")
+      try expect(nodes[1]["dnsTunnel"] == nil, "an ordinary server's map gained a dnsTunnel key")
+      try expect(Set(nodes[0].keys).subtracting(nodes[1].keys) == ["dnsTunnel"], "a DNS tunnel server's map differs by more than dnsTunnel")
+      try expect(opened.xdns(nodeID: "dns") && !opened.xdns(nodeID: "plain") && !opened.xdns(nodeID: "missing"),
+        "the store's xdns differs from the stored records")
+      try expect(secrets.reads == 0, "the DNS tunnel fact read \(secrets.reads) Keychain items")
+    }
+
     // Which server takes over from a selected one a refresh removed is the shared merge's rule (D-5), pinned by
     // subscription_merge.json ("the selected server is gone, recovery on: recovery list first, then this feed (D-5)",
     // "... recovery off: this feed only", "... nothing usable is left: clear"); refreshChecks checks the store's use of it.
@@ -2437,9 +2518,15 @@ struct SubscriptionChecks {
         return SubscriptionFeedFetcher.CoreRequest(method: request.method, payload: payload)
       })
     }
+    // Every server each publication would hand over to, in order, and what the user does before it.
+    var handovers: [[String]] = []
+    var beforePublication: (() throws -> Void)?
     store.publishRefresh = { [weak store] candidate in
       guard let store else { throw Failure(message: "reserve fixture store released") }
+      try beforePublication?()
+      beforePublication = nil
       _ = try store.beginPublication(candidate)
+      handovers.append(store.refreshCandidates(candidate))
       try store.finishPublication(candidate)
     }
     func mode(_ value: String) async throws {
@@ -2494,9 +2581,44 @@ struct SubscriptionChecks {
     try await refresh(id)
     try expect(store.providerGroup(nodeID: auto) == nil && store.providerGroup(nodeID: server("First")) == nil,
       "a feed without a policy kept a group")
+    // Without recovery, a removed automatic entry hands over to the provider's new one first, even when the feed lists
+    // the metered reserve before it. An XDNS server never takes over unlisted, so it does not lead either: example A of
+    // the XDNS corpus (Vendor/libXray/share/testdata/xdns_cases.json) as NL's stored item once the merge has run.
+    let xdnsProfile = Data(#"""
+      {"remarks":"Example DNS","outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"192.0.2.10",
+      "port":53,"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]},"streamSettings":{
+      "network":"kcp","security":"tls","tlsSettings":{"serverName":"vpn.example.com"},"kcpSettings":{"mtu":1350,"tti":200},
+      "finalmask":{"udp":[{"type":"xdns","settings":{"domains":[{"names":["t.example.com"],"types":[16],"edns0":1232}],
+      "resolvers":[{"addrs":["udp://192.0.2.53:53","udp://[2001:db8::53]:53"]}],"extraPoll":0}}]}}}]}
+      """#.utf8)
+    // Recovery on at the merge puts its list first; turned off before publication, the new automatic entry leads again.
+    for (xdns, recoveryAtMerge) in [(false, false), (true, false), (false, true)] {
+      try await mode("reserve_first")
+      try await refresh(id)
+      let entry = server("Auto"), newEntry = server("NL"), metered = server("Mobile")
+      try store.commitSelection(nodeID: entry)
+      try expect(store.providerGroup(nodeID: entry)?.reserve == [metered], "the reserve group did not come back")
+      let nlKey = "true:\(try store.outboundRef(nodeID: newEntry))"
+      let plain = secrets.values[nlKey]
+      if xdns { beforePublication = { secrets.values[nlKey] = xdnsProfile } }
+      if recoveryAtMerge {
+        store.recovery = { (true, [entry, metered]) }
+        beforePublication = { [weak store] in store?.recovery = { (false, []) } }
+      }
+      try await mode("reserve_removed")
+      try await refresh(id)
+      try expect(server("NL") == newEntry && server("Mobile") == metered && "true:\(try store.outboundRef(nodeID: newEntry))" == nlKey,
+        "the reserve_removed refresh did not keep NL, Mobile and NL's stored item")
+      let expected = xdns ? [metered] : [newEntry, metered]
+      try expect(store.selectedNodeID() == nil && handovers.last == expected,
+        "a removed automatic entry (NL XDNS: \(xdns), recovery at merge: \(recoveryAtMerge)) handed over to "
+          + "\(handovers.last ?? []), not \(expected)")
+      secrets.values[nlKey] = plain
+    }
     try await mode("baseline")
     print("PASS a provider's reserve policy is kept by server, its selected entry follows a new one, and hiding ends it")
-    return 1
+    print("PASS without recovery at publication a removed automatic entry hands over to the provider's new one first, never to XDNS unlisted")
+    return 2
   }
 
   static func subscriptionNameChecks(fixture: URL) async throws -> Int {
@@ -2842,6 +2964,8 @@ struct SubscriptionChecks {
     let handover = try SubscriptionStore(directory: directory.appendingPathComponent("handover"),
       routing: RoutingStore(directory: directory.appendingPathComponent("handover-routing")), secretAccess: secrets.access())
     var fallbacks: [String?] = []
+    // Every server each publication would hand over to, in order.
+    var handovers: [[String]] = []
     // What the user does while a prepared refresh waits for the command owner.
     var beforePublication: (() throws -> Void)?
     handover.publishRefresh = { [weak handover] candidate in
@@ -2849,7 +2973,8 @@ struct SubscriptionChecks {
       try beforePublication?()
       beforePublication = nil
       _ = try handover.beginPublication(candidate)
-      fallbacks.append(handover.refreshCandidates(candidate).first)
+      handovers.append(handover.refreshCandidates(candidate))
+      fallbacks.append(handovers.last?.first)
       try handover.finishPublication(candidate)
     }
     func servers(_ id: String) -> [String] {
@@ -2911,7 +3036,192 @@ struct SubscriptionChecks {
       fallbacks.last == duplicates[0] && handover.selectedNodeID() == nil,
       "selecting an identical duplicate before publication lost the published replacement server")
     print("PASS selecting an identical duplicate before publication hands over to the published node ID")
-    return 11
+    // The merge's consent rule for XDNS holds for a selection made between the merge and publication. While the app
+    // refuses XDNS at import, a stored server sends through XDNS by its Keychain item: example A of the XDNS corpus
+    // (Vendor/libXray/share/testdata/xdns_cases.json), VLESS with TLS over mKCP whose FinalMask asks two resolvers.
+    let xdnsProfile = Data(#"""
+      {"remarks":"Example DNS","outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"192.0.2.10",
+      "port":53,"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]},"streamSettings":{
+      "network":"kcp","security":"tls","tlsSettings":{"serverName":"vpn.example.com"},"kcpSettings":{"mtu":1350,"tti":200},
+      "finalmask":{"udp":[{"type":"xdns","settings":{"domains":[{"names":["t.example.com"],"types":[16],"edns0":1232}],
+      "resolvers":[{"addrs":["udp://192.0.2.53:53","udp://[2001:db8::53]:53"]}],"extraPoll":0}}]}}}]}
+      """#.utf8)
+    let elsewhere = servers(otherID)[0]
+    /// This feed's First, Second and Third, with another subscription's server selected while the next refresh merges.
+    func threeServers() async throws -> [String] {
+      try await mode("three_servers")
+      _ = try await handover.refresh(id: feedID)
+      try handover.commitSelection(nodeID: elsewhere)
+      return servers(feedID)
+    }
+    func secretKey(_ nodeID: String) throws -> String { "true:\(try handover.outboundRef(nodeID: nodeID))" }
+    // The user selects a stored XDNS server the refresh removes: no server of this feed takes over unlisted, only one
+    // recovery's list names, and with none listed the selection ends.
+    for listed in [[], [elsewhere]] {
+      handover.recovery = { (!listed.isEmpty, listed) }
+      let stored = try await threeServers()
+      let secondKey = try secretKey(stored[1])
+      secrets.values[secondKey] = xdnsProfile
+      try await mode("baseline")
+      beforePublication = { try handover.commitSelection(nodeID: stored[1]) }
+      let result = try await handover.refresh(id: feedID)
+      try expect(result.removedSelection && servers(feedID) == [stored[0]] && handovers.last == listed &&
+        handover.selectedNodeID() == nil,
+        "an XDNS server selected after the merge went to \(handovers.last ?? []) instead of the listed \(listed)")
+    }
+    print("PASS an XDNS server selected after the merge and then removed goes only to a server recovery lists")
+    // The other way: a plain server selected after the merge and then removed goes to this feed's plain servers, but
+    // to an XDNS one only where recovery lists it. First stays as it was, so its stored item stays the published one.
+    for (xdns, listed) in [(false, false), (true, false), (true, true)] {
+      let stored = try await threeServers()
+      handover.recovery = { (listed, listed ? [stored[0]] : []) }
+      let firstKey = try secretKey(stored[0])
+      let plain = secrets.values[firstKey]
+      try await mode("duplicate_servers")
+      beforePublication = {
+        try handover.commitSelection(nodeID: stored[1])
+        if xdns { secrets.values[firstKey] = xdnsProfile }
+      }
+      let result = try await handover.refresh(id: feedID)
+      let published = servers(feedID)
+      try expect(published.count == 2 && published[0] == stored[0] && secretKey(stored[0]) == firstKey,
+        "the duplicate_servers refresh did not keep First and its stored item")
+      let expected = xdns && !listed ? [published[1]] : published
+      try expect(result.removedSelection && handovers.last == expected && handover.selectedNodeID() == nil,
+        "a plain server selected after the merge (First XDNS: \(xdns), listed: \(listed)) went to \(handovers.last ?? []), not \(expected)")
+      secrets.values[firstKey] = plain
+    }
+    print("PASS a plain server selected after the merge and then removed reaches an XDNS server only through recovery's list")
+    // Recovery turned off or its list edited while the refresh waits, the selection the merge saw unchanged: the handover
+    // follows recovery as it is at publication. A removed XDNS server goes only to what it lists then, and a removed plain
+    // one, without recovery, to this feed's servers.
+    for (xdns, edited) in [(true, false), (true, true), (false, false)] {
+      handover.recovery = { (true, [elsewhere]) }
+      let stored = try await threeServers()
+      if xdns { secrets.values[try secretKey(stored[1])] = xdnsProfile }
+      try handover.commitSelection(nodeID: stored[1])
+      try await mode("baseline")
+      beforePublication = { handover.recovery = { (edited, [stored[0]]) } }
+      let result = try await handover.refresh(id: feedID)
+      let expected = xdns && !edited ? [] : [stored[0]]
+      try expect(result.removedSelection && servers(feedID) == [stored[0]] && handovers.last == expected &&
+        handover.selectedNodeID() == nil,
+        "recovery changed before publication (XDNS: \(xdns), edited: \(edited)) handed over to \(handovers.last ?? []), not \(expected)")
+    }
+    // A hidden server listed at publication never takes over; an eligible cross-subscription one behind it still does.
+    let withHidden = try await threeServers()
+    secrets.values[try secretKey(withHidden[1])] = xdnsProfile
+    try handover.commitSelection(nodeID: withHidden[1])
+    _ = try handover.deleteNode(id: withHidden[0])
+    handover.recovery = { (true, [withHidden[0]]) }
+    try await mode("baseline")
+    beforePublication = { handover.recovery = { (true, [withHidden[0], elsewhere]) } }
+    let hiddenResult = try await handover.refresh(id: feedID)
+    try expect(hiddenResult.removedSelection && servers(feedID).isEmpty && handovers.last == [elsewhere] &&
+      handover.selectedNodeID() == nil, "a hidden server took over or blocked a listed backup: \(handovers.last ?? [])")
+    _ = try handover.showNode(id: withHidden[0])
+    print("PASS a removed selection hands over by recovery as it is at publication")
+    // A server whose Keychain item is missing (a catalog restored on another device) does not stop the refresh, but
+    // nothing tells whether it sent through XDNS, so it goes only to a server recovery lists.
+    handover.recovery = { (false, []) }
+    let restoredServers = try await threeServers()
+    let lostKey = try secretKey(restoredServers[1])
+    secrets.values.removeValue(forKey: lostKey)
+    try await mode("baseline")
+    beforePublication = { try handover.commitSelection(nodeID: restoredServers[1]) }
+    let missing = try await handover.refresh(id: feedID)
+    try expect(missing.removedSelection && servers(feedID) == [restoredServers[0]] && handovers.last == [] &&
+      handover.selectedNodeID() == nil, "a removed server without its Keychain item went to \(handovers.last ?? [])")
+    print("PASS a server selected after the merge without its Keychain item goes only to a server recovery lists")
+    // A selected XDNS server and its listed conventional Trojan backup share a name: neither an unrelated VLESS WS
+    // nor a different Trojan server inherits the backup or its handover permission, with or without another listed
+    // backup behind it and across recovery edits at publication; rotating the backup's credential still does, and an
+    // ordinary-only feed still matches both weak stages.
+    func mixedBackupFeed() async throws -> (x: String, b: String, c: String) {
+      handover.recovery = { (false, []) }
+      try await mode("shared_xdns_backup")
+      _ = try await handover.refresh(id: feedID)
+      let ids = servers(feedID)
+      try expect(ids.count == 3, "shared_xdns_backup did not produce three servers")
+      secrets.values[try secretKey(ids[0])] = xdnsProfile
+      return (ids[0], ids[1], ids[2])
+    }
+    for replacement in ["backup_vless_ws", "backup_other_trojan"] {
+      for (edited, behind) in [(false, false), (false, true), (true, false), (true, true)] {
+        let ids = try await mixedBackupFeed()
+        let listed = behind ? [ids.b, ids.c, elsewhere] : [ids.b]
+        let arm = { try handover.commitSelection(nodeID: ids.x); handover.recovery = { (true, listed) } }
+        if edited { try handover.commitSelection(nodeID: elsewhere); beforePublication = arm } else { try arm() }
+        try await mode(replacement)
+        let result = try await handover.refresh(id: feedID)
+        let published = servers(feedID)
+        let expected = behind ? [ids.c, elsewhere] : []
+        try expect(result.removedSelection && published.count == 2 && published[0] != ids.b && published[1] == ids.c &&
+          handovers.last == expected && handover.selectedNodeID() == nil,
+          "\(replacement) (edited: \(edited), behind: \(behind)) took over as \(handovers.last ?? []), not \(expected)")
+      }
+    }
+    let rotated = try await mixedBackupFeed()
+    try handover.commitSelection(nodeID: elsewhere)
+    beforePublication = { try handover.commitSelection(nodeID: rotated.x); handover.recovery = { (true, [rotated.b, elsewhere]) } }
+    try await mode("backup_rotated_trojan")
+    let rotatedResult = try await handover.refresh(id: feedID)
+    try expect(rotatedResult.removedSelection && servers(feedID) == [rotated.b, rotated.c] &&
+      handovers.last == [rotated.b, elsewhere] && handover.selectedNodeID() == nil,
+      "rotated conventional backup did not keep its ID or take over: \(handovers.last ?? [])")
+    try handover.commitSelection(nodeID: rotated.c)
+    for replacement in ["backup_other_trojan", "backup_vless_ws"] {
+      try await mode(replacement)
+      _ = try await handover.refresh(id: feedID)
+      try expect(servers(feedID) == [rotated.b, rotated.c],
+        "ordinary-only \(replacement) did not keep backup ID \(rotated.b): \(servers(feedID))")
+    }
+    try await mode("baseline")
+    print("PASS a conventional backup for XDNS keeps its identity across weak stages and publication recovery edits")
+
+    // A restore brought the catalog back but not the Keychain item of the selected Second, which its stored fact says
+    // sent through XDNS. With the selection unchanged, the plain Second of the feed does not continue it: it hands
+    // over only to a server recovery lists.
+    func ids(_ store: SubscriptionStore) -> [String] {
+      ((store.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == feedID }!["nodes"] as! [[String: Any]])
+        .map { $0["id"] as! String }
+    }
+    var current = handover
+    for listed in [false, true] {
+      try await mode("three_servers")
+      _ = try await current.refresh(id: feedID)
+      let stored = ids(current)
+      try current.commitSelection(nodeID: stored[1])
+      secrets.values.removeValue(forKey: "true:\(try current.outboundRef(nodeID: stored[1]))")
+      let file = directory.appendingPathComponent("handover").appendingPathComponent("subscriptions-v1.json")
+      var catalog = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
+      var records = catalog["subscriptions"] as! [[String: Any]]
+      let at = records.firstIndex { $0["id"] as? String == feedID }!
+      var nodes = records[at]["nodes"] as! [[String: Any]]
+      nodes[1]["xdns"] = true
+      records[at]["nodes"] = nodes
+      catalog["subscriptions"] = records
+      try JSONSerialization.data(withJSONObject: catalog).write(to: file)
+      let restored = try SubscriptionStore(directory: directory.appendingPathComponent("handover"),
+        routing: RoutingStore(directory: directory.appendingPathComponent("handover-routing")), secretAccess: secrets.access())
+      restored.recovery = { (listed, listed ? [stored[0]] : []) }
+      var offered: [String]?
+      restored.publishRefresh = { [weak restored] candidate in
+        guard let restored else { throw Failure(message: "restored store released") }
+        _ = try restored.beginPublication(candidate)
+        offered = restored.refreshCandidates(candidate)
+        try restored.finishPublication(candidate)
+      }
+      let result = try await restored.refresh(id: feedID)
+      let published = ids(restored)
+      try expect(published.count == 3 && published[0] == stored[0] && published[2] == stored[2] && published[1] != stored[1] &&
+        result.removedSelection && offered == (listed ? [stored[0]] : []) && restored.selectedNodeID() == nil,
+        "a restored XDNS selection without its Keychain item (listed: \(listed)) went to \(published) / \(offered ?? [])")
+      current = restored
+    }
+    try await mode("baseline")
+    print("PASS a restored XDNS selection without its Keychain item goes to no namesake of another transport, only to a listed server")
+    return 17
   }
 
   /// Holds the first core batch of at least `minimum` requests until released, so a check can act while an

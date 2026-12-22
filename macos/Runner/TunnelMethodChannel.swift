@@ -320,11 +320,15 @@ final class TunnelMethodChannel {
           let allowsTeardown = Self.explicitTeardownMethods.contains(call.method)
           if explicitStop { self.explicitStopGeneration += 1 }
           let stopGeneration = self.explicitStopGeneration
-          try await self.reconcileInterruptedIfNeeded(stopping: stopping, allowProtectedTeardown: allowsTeardown)
+          // Refused under Strict before authorizing teardown or downloading lists; `admit` refuses again in turn before intent and recovery change.
+          if call.method == "connect" { try self.requireProtectionAllowsSelected() }
+          try await self.reconcileInterruptedIfNeeded(stopping: stopping, allowProtectedTeardown: allowsTeardown,
+                                                      admit: call.method == "connect" ? self.requireProtectionAllowsSelected : nil)
           if !explicitStop && !readOnly && self.explicitStopGeneration != stopGeneration {
             throw CancellationError()
           }
-          self.automationCommandReceived(call.method)
+          if call.method == "connect" { try self.requireProtectionAllowsSelected() }
+          else { self.automationCommandReceived(call.method) }
           if call.method == "setNodeIPPreference" {
             let arguments = try Self.arguments(call)
             guard let nodeID = arguments["nodeId"] as? String,
@@ -433,11 +437,13 @@ final class TunnelMethodChannel {
           if !explicitStop && !readOnly && self.explicitStopGeneration != stopGeneration {
             throw CancellationError()
           }
+          if call.method == "connect" { try self.requireProtectionAllowsSelected(); self.commands.invalidateAutomatic() }
           let intent: TunnelCommandCoordinator.Intent? = ["disconnect", "restoreCatalogBackup", "repairTunnel", "resetStorage"]
             .contains(call.method) ? .disconnected : (call.method == "connect" ? .connected : nil)
           let concurrentProbe = call.method == "pingNode" &&
             (call.arguments as? [String: Any])?["protocol"] as? String != "icmp"
-          try await self.commands.perform(intent: intent, concurrent: concurrentProbe, readOnly: readOnly) {
+          try await self.commands.perform(intent: intent, concurrent: concurrentProbe, readOnly: readOnly,
+                                          admit: call.method == "connect" ? self.requireProtectionAllowsSelected : nil) {
             if !["disconnect", "restoreCatalogBackup", "repairTunnel", "resetStorage"].contains(call.method) {
               try await self.reconcileDisconnectedIntent()
             }
@@ -837,6 +843,7 @@ final class TunnelMethodChannel {
               }
               result(selection)
             case "connect":
+              self.automationCommandReceived("connect")
               try await self.prepareSelectedConnection()
 #if DEBUG
               if let text = (call.arguments as? [String: Any])?["debugFaultID"] as? String {
@@ -971,6 +978,8 @@ final class TunnelMethodChannel {
           result(FlutterError(code: "per_app_target_chained", message: "An app in Per-app routing is routed through a server that connects through another server. Such a server cannot be an app's target. Choose another server for that app in Per-app routing.", details: rules))
         } catch RunnerTunnelError.perAppProxyOwnPort(let rules) {
           result(FlutterError(code: "per_app_proxy_own_port", message: "An app in Per-app routing uses a local proxy on that port. Choose another port, or change that app's target first.", details: rules))
+        } catch RunnerTunnelError.unsupportedProtection {
+          result(Self.flutterError("unsupported_protection"))
         } catch RunnerTunnelError.invalidRouteEnforcement {
           result(FlutterError(code: "invalid_route_enforcement", message: "Route enforcement requires specific included routes and Include all networks off. For a full tunnel, turn enforcement off and use Include all networks.", details: nil))
         } catch let failure as RunnerProbeFailure {
@@ -1079,7 +1088,7 @@ final class TunnelMethodChannel {
   }
 
   @MainActor
-  private func processDeepLinks(_ values: [String]) async {
+  func processDeepLinks(_ values: [String]) async {
     var failure: String?
     var notice: String?
     for value in values {
@@ -1107,6 +1116,9 @@ final class TunnelMethodChannel {
           notice = refreshNotices.removeValue(forKey: id) ?? notice
         }
       } catch RoutingStoreError.noSelectedSubscription { failure = failure ?? Self.noSelectionMessage }
+      catch RunnerTunnelError.unsupportedProtection {
+        failure = failure ?? String(localized: "This server cannot run while the Strict kill switch is on. The kill switch stays on; choose another server.")
+      }
       catch { failure = failure ?? "One or more client links could not be handled. Check the link and connection status." }
     }
     channel.invokeMethod("subscriptionsChanged", arguments: (failure ?? notice).map { ["error": $0] })
@@ -1130,21 +1142,28 @@ final class TunnelMethodChannel {
     }
     if stopping { explicitStopGeneration += 1 }
     let stopGeneration = explicitStopGeneration
-    try await reconcileInterruptedIfNeeded(stopping: stopping, allowProtectedTeardown: method != "status")
+    // As the window's Connect: refused under Strict before authorizing teardown or downloading lists, and in turn before intent and recovery change.
+    if method == "connect" { try requireProtectionAllowsSelected() }
+    try await reconcileInterruptedIfNeeded(stopping: stopping, allowProtectedTeardown: method != "status",
+                                           admit: method == "connect" ? requireProtectionAllowsSelected : nil)
     if !stopping && method != "status" && explicitStopGeneration != stopGeneration { throw CancellationError() }
     // The native control checks run no application, so NSApp is nil there.
     NSApp?.mainWindow?.deminiaturize(nil)
     NSApp?.activate(ignoringOtherApps: true)
     if method == "status" { return }
+    if !stopping { try requireProtectionAllowsSelected() }
     invalidateManagerCache()
-    automationCommandReceived(method)
+    if stopping { automationCommandReceived(method) }
     defer { scheduleAutomation(); scheduleMaintenance() }
     if !stopping { try await downloadMissingLists() }
     if !stopping && explicitStopGeneration != stopGeneration { throw CancellationError() }
-    try await commands.perform(intent: stopping ? .disconnected : .connected) {
+    if !stopping { try requireProtectionAllowsSelected(); commands.invalidateAutomatic() }
+    try await commands.perform(intent: stopping ? .disconnected : .connected,
+                               admit: stopping ? nil : requireProtectionAllowsSelected) {
       if stopping {
         try await self.disconnect()
       } else {
+        self.automationCommandReceived("connect")
         try await self.reconcileDisconnectedIntent()
         try await self.prepareSelectedConnection()
         try await self.connect(automatic: false)
@@ -1681,7 +1700,8 @@ final class TunnelMethodChannel {
   /// an interrupted publication if its mark remains. Concurrent callers share one reconciliation
   /// task so a waking read cannot cancel a Stop's in-flight reconciliation.
   @MainActor
-  func reconcileInterruptedIfNeeded(stopping: Bool, allowProtectedTeardown: Bool) async throws {
+  func reconcileInterruptedIfNeeded(stopping: Bool, allowProtectedTeardown: Bool,
+                                    admit: (@MainActor () throws -> Void)? = nil) async throws {
     let store = stopping ? try? subscriptionStore() : try subscriptionStore()
     while true {
       if !stopping { await publicationRestored() }
@@ -1694,6 +1714,13 @@ final class TunnelMethodChannel {
         }
         try? await active.task.value
         continue
+      }
+      if allowProtectedTeardown, let admit {
+        // Connect must pass admission in turn before reconciling can persist disconnected intent or drop On Demand.
+        try await self.commands.perform(admit: admit) {
+          try await self.reconcileInterruptedPublication(allowProtectedTeardown: true)
+        }
+        return
       }
       let id = UUID()
       let task = Task { @MainActor in
@@ -2439,6 +2466,9 @@ enum RunnerTunnelError: Error {
   case perAppProxyOwnPort([String])
   case invalidState
   case bridgeLost
+  /// The server is reached through XDNS resolvers, which the extension does not start under the Strict kill switch
+  /// (Include all networks; NativeAdapterError.unsupportedProtection). Strict stays on.
+  case unsupportedProtection
   /// Automatic non-live provider restart refused under failure protection (`retainsProtection`).
   case protectedRestartForbidden
   case notPrepared

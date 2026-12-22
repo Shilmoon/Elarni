@@ -32,6 +32,20 @@ extension TunnelMethodChannel {
     // A cancelled switch may have saved its candidate without committing selection.
     try await synchronizeSelectedPlan(store)
   }
+  /// A user's Connect or switch to a server the extension would refuse under the Strict kill switch (its stored `xdns`;
+  /// NativeAdapterError.unsupportedProtection) is refused here, so the user reads why. Automatic starts are left to the
+  /// extension's own refusal, which their recovery already treats as an invalid configuration.
+  func requireProtectionAllows(nodeID: String?) throws {
+    guard settingsStore.current.includeAllNetworks, let nodeID, try subscriptionStore().xdns(nodeID: nodeID) else { return }
+    throw RunnerTunnelError.unsupportedProtection
+  }
+
+  func requireProtectionAllowsSelected() throws {
+    // Under another level a Connect opens the catalog where it did before this check.
+    guard settingsStore.current.includeAllNetworks else { return }
+    try requireProtectionAllows(nodeID: try subscriptionStore().selectedNodeID())
+  }
+
   /// `automatic` says the app, not the user, asked for this start: under failure protection it never stops a failed
   /// provider that On Demand started meanwhile, so the provider keeps its routes and its Connect rule.
   @MainActor
@@ -359,11 +373,14 @@ extension TunnelMethodChannel {
     let store = try subscriptionStore()
     let requestedRef = try store.outboundRef(nodeID: id)
     let requestedSubscriptionID = try store.subscriptionID(nodeID: id)
-    let status: NEVPNStatus
-    do { status = try await loadManager().connection.status }
-    catch RunnerTunnelError.notPrepared { status = .disconnected }
-    switch status {
+    let existing: NETunnelProviderManager?
+    do { existing = try await loadManager() }
+    catch RunnerTunnelError.notPrepared { existing = nil }
+    switch existing?.connection.status ?? .disconnected {
     case .disconnected:
+      if commands.intent == .connected || untrustedWiFiArmed || existing?.isOnDemandEnabled == true {
+        try requireProtectionAllows(nodeID: id)
+      }
       try await store.routing.prepareAssets(subscriptionID: requestedSubscriptionID)
       try store.beginSelectionPublication()
       do {
@@ -380,6 +397,7 @@ extension TunnelMethodChannel {
       return ["state": "prepared", "subscriptions": store.snapshot()]
     case .connected, .reasserting:
       guard commands.intent == .connected else { throw RunnerTunnelError.connectionIntentRequired }
+      try requireProtectionAllows(nodeID: id)
       // Any other manual choice switches directly; the caller then makes it the primary. So does one
       // of a server the app cannot check (routing rules): the checked switch would refuse the user.
       if automationConfiguration.enabled, automationConfiguration.policy != .fixed,

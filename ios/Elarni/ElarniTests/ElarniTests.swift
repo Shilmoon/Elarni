@@ -963,6 +963,178 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(vpn.stateLabel, "Connected")
   }
 
+  // A connected tunnel the extension has no verdict on is unverified, which Home says for an XDNS server; any verdict,
+  // or a provider not ready yet, is not.
+  func testConnectedServerWithoutAVerdictIsUnverified() async throws {
+    let vpn = IOSVPNController()
+    let tunnel = FixtureTunnel(plan: Data())
+    vpn.manager = tunnel
+    try await vpn.refreshProvider()
+    XCTAssertTrue(vpn.unverified)
+    XCTAssertEqual(vpn.stateLabel, "Connected", "the VPN's own status changed")
+    for verdict in ["ok", "noTraffic", "stalled"] {
+      tunnel.session.liveness = verdict
+      try await vpn.refreshProvider()
+      XCTAssertFalse(vpn.unverified, verdict)
+    }
+    tunnel.session.liveness = nil
+    tunnel.session.providerState = "starting"
+    try await vpn.refreshProvider()
+    XCTAssertFalse(vpn.unverified, "a provider not ready yet was unverified")
+  }
+
+  // "DNS tunnel" follows the transport of a server the store found to reach its server through XDNS resolvers only.
+  func testXDNSServerTransportSaysDNSTunnel() {
+    let dns = ServerNode(raw: ["transport": "kcp", "security": "tls", "dnsTunnel": true], subscriptionID: "s")
+    XCTAssertEqual(dns.transportParts, ["kcp", "tls", String(localized: "DNS tunnel")])
+    XCTAssertEqual(dns.transportLabel, "kcp · " + String(localized: "DNS tunnel"))
+    // Ordinary mKCP, and a name that says DNS, are not.
+    for raw: [String: Any] in [["transport": "kcp", "security": "none"], ["name": "DNS tunnel", "transport": "kcp", "dnsTunnel": "true"]] {
+      let node = ServerNode(raw: raw, subscriptionID: "s")
+      XCTAssertEqual(node.transportParts, ["kcp"])
+      XCTAssertEqual(node.transportLabel, "kcp")
+    }
+    XCTAssertNotEqual(IOSAppError.unsupportedProtection.errorDescription, IOSAppError.invalidSettings.errorDescription)
+  }
+
+  // A Connect to an XDNS server under Strict is refused before it changes anything: disconnected intent with fixed
+  // recovery stays so through a retry interval, a failed connection keeps its state, and a concurrent Stop is not reversed.
+  func testStrictRefusedConnectKeepsIntentAndRecovery() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let seed = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults, watchesNetworkPath: false)
+    await seed.start()
+    let group = try await importLocal(seed, "socks://127.0.0.1:1081#Tunnel")
+    let node = try XCTUnwrap(group.nodes.first)
+    try await seed.select(node)
+    var strict = seed.settings; strict.killSwitch = .strict; try await seed.saveSettings(strict)
+    var recovery = seed.preferences
+    recovery.automation = AutomationConfiguration(enabled: true, policy: .fixed, subscriptionID: group.id, nodeIDs: [node.id],
+      targets: [.init(id: "a", url: "https://a.invalid/204", expectedStatus: 204, expectedBody: "")])
+    try seed.savePreferences(recovery)
+    // The app still refuses XDNS profiles at import, so the stored fact is written as an import would store it.
+    let catalogURL = fixture.dir.appendingPathComponent("subscriptions-v1.json")
+    var catalog = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: catalogURL)) as? [String: Any])
+    catalog["subscriptions"] = (catalog["subscriptions"] as? [[String: Any]] ?? []).map { record in
+      var r = record; r["nodes"] = (r["nodes"] as? [[String: Any]] ?? []).map { var n = $0; n["xdns"] = true; return n }; return r
+    }
+    try JSONSerialization.data(withJSONObject: catalog).write(to: catalogURL, options: .atomic)
+    for prior in [TunnelCommandCoordinator.Intent.disconnected, .connected] {
+      try TunnelCommandCoordinator(defaults: fixture.defaults).persist(prior)
+      let tunnel = FixtureTunnel(plan: Data())
+      tunnel.session.fixtureStatus = prior == .connected ? .reasserting : .disconnected
+      if prior == .connected { tunnel.session.providerState = "protectedFailure"; tunnel.isOnDemandEnabled = true; tunnel.onDemandRules = [NEOnDemandRuleConnect()] }
+      let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults, watchesNetworkPath: false)
+      model.vpn.loadPreferences = { [tunnel] }; await model.start(); model.vpn.manager = tunnel
+      try await model.vpn.refreshProvider()
+      XCTAssertTrue(model.settings.includeAllNetworks && model.store?.xdns(nodeID: node.id) == true && model.selectedID == node.id)
+      XCTAssertEqual(model.vpn.failed, prior == .connected)
+      var clock = 1_000.0; model.probeNow = { clock }; model.foreground = true
+      _ = model.recovery.pathChanged("fixture", available: true, now: clock)
+      if prior == .connected { _ = model.recovery.scheduleRetry(now: clock, jitter: 0) }
+      let intent = fixture.defaults.data(forKey: "ElarniConnectionIntentV1"), retry = model.recovery.retryAt, episode = model.recovery.episode
+      await model.connect()
+      XCTAssertEqual(model.errorMessage, IOSAppError.unsupportedProtection.errorDescription, "\(prior)")
+      XCTAssertEqual(fixture.defaults.data(forKey: "ElarniConnectionIntentV1"), intent, "a refused Connect from \(prior) saved its intent")
+      XCTAssertEqual(model.recovery.retryAt, retry, "a refused Connect from \(prior) rearmed recovery")
+      XCTAssertEqual([model.recovery.episode.attempts, model.recovery.episode.exhausted ? 1 : 0, model.recovery.episode.interrupted ? 1 : 0],
+        [episode.attempts, episode.exhausted ? 1 : 0, episode.interrupted ? 1 : 0], "a refused Connect from \(prior) changed recovery episode")
+      XCTAssertTrue(model.settings.includeAllNetworks && tunnel.isOnDemandEnabled == (prior == .connected), "\(prior)")
+      if prior == .disconnected {
+        for _ in 0..<2 { await model.recoverIfNeeded(); clock += 5 }
+        XCTAssertNil(model.recovery.retryAt, "recovery scheduled a retry after a refused Connect")
+        XCTAssertEqual(model.recovery.episode.attempts, 0, "recovery retried after a refused Connect")
+      }
+      XCTAssertEqual([tunnel.session.startAttempts, tunnel.session.stops, tunnel.session.switches], [0, 0, 0], "\(prior)")
+      XCTAssertEqual(model.vpn.status, prior == .connected ? .reasserting : .disconnected, "a refused Connect from \(prior) changed the tunnel")
+      if prior == .connected {
+        // A Connect refused under Strict while Stop is in flight never reverses Stop's disconnected intent.
+        tunnel.pauseSave = true
+        let stop = Task { await model.disconnect() }
+        while tunnel.pendingSave == nil { await Task.yield() }
+        let stoppedIntent = fixture.defaults.data(forKey: "ElarniConnectionIntentV1")
+        let raced = Task { await model.connect() }; await Task.yield()
+        tunnel.resumeSave(); await stop.value; await raced.value
+        XCTAssertEqual(TunnelCommandCoordinator(defaults: fixture.defaults).intent, .disconnected)
+        XCTAssertEqual(fixture.defaults.data(forKey: "ElarniConnectionIntentV1"), stoppedIntent)
+        XCTAssertEqual(model.errorMessage, IOSAppError.unsupportedProtection.errorDescription)
+        XCTAssertEqual(tunnel.session.startAttempts, 0)
+      }
+      model.foreground = false
+    }
+  }
+
+  // Manual Connect under Strict excludes incompatible XDNS backups before lowestLatency probing/scoring while
+  // keeping ordinary faster backups, Standard selection and explicit rejection of an incompatible selection.
+  func testStrictLowestLatencyExcludesXDNSBackups() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    let seed = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults, watchesNetworkPath: false)
+    await seed.start()
+    let group = try await importLocal(seed, "socks://127.0.0.1:1080#Slow\nsocks://127.0.0.1:1081#Tunnel\nsocks://127.0.0.1:1082#Fast")
+    let (slow, xdns, fast) = (group.nodes[0], group.nodes[1], group.nodes[2])
+    let catalogURL = fixture.dir.appendingPathComponent("subscriptions-v1.json")
+    var catalog = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: catalogURL)) as? [String: Any])
+    catalog["subscriptions"] = (catalog["subscriptions"] as? [[String: Any]] ?? []).map { record in
+      var r = record; r["nodes"] = (r["nodes"] as? [[String: Any]] ?? []).map { var n = $0; if n["id"] as? String == xdns.id { n["xdns"] = true }; return n }; return r
+    }
+    try JSONSerialization.data(withJSONObject: catalog).write(to: catalogURL, options: .atomic)
+    let targets: [AutomationConfiguration.Target] = [
+      .init(id: "a", url: "https://a.invalid/204", expectedStatus: 204, expectedBody: ""),
+      .init(id: "b", url: "https://b.invalid/204", expectedStatus: 204, expectedBody: ""),
+    ]
+    func runCase(strict: Bool, selected: ServerNode, order: [ServerNode], seedStaleXDNSScore: Bool = false) async throws
+      -> (model: IOSAppModel, tunnel: FixtureTunnel, probed: [String], savedRef: String?) {
+      try TunnelCommandCoordinator(defaults: fixture.defaults).persist(.disconnected)
+      let tunnel = FixtureTunnel(plan: Data()); tunnel.session.fixtureStatus = .disconnected
+      let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults, watchesNetworkPath: false)
+      model.vpn.loadPreferences = { [tunnel] }; await model.start(); model.vpn.manager = tunnel
+      try await model.select(selected)
+      var nextSettings = model.settings; nextSettings.killSwitch = strict ? .strict : .standard; try await model.saveSettings(nextSettings)
+      var nextPrefs = model.preferences
+      nextPrefs.automation = AutomationConfiguration(enabled: true, policy: .lowestLatency, subscriptionID: group.id, nodeIDs: order.map(\.id), targets: targets)
+      try model.savePreferences(nextPrefs)
+      var clock = 1_000.0, probed: [String] = []
+      model.probeNow = { clock }; model.probeSleep = { clock += $0 }; model.foreground = true
+      model.vpn.allowSimulatorConnect = true; defer { model.vpn.allowSimulatorConnect = false; model.foreground = false }
+      if seedStaleXDNSScore, let rev = try model.store?.configurationRevision(nodeID: xdns.id) {
+        model.recovery.record(node: xdns.id, reference: rev, samples: [5, 5, 5], now: ProcessInfo.processInfo.systemUptime)
+      }
+      model.probeReplyOverride = { [weak model] prepare in
+        if prepare["transfer"] as? Bool == true { return ["verdict": "ok"] }
+        guard let id = model?.testingIDs.first else { throw IOSAppError.nativeFailure }
+        probed.append(id)
+        let ms = id == xdns.id ? 10 : (id == fast.id ? 30 : 90)
+        return ["delay": ms, "delays": [ms, ms, ms].map(NSNumber.init(value:))]
+      }
+      await model.connect()
+      let savedRef = model.vpn.savedPlan.flatMap { try? JSONDecoder().decode(TunnelPlan.self, from: $0).secretRef }
+      return (model, tunnel, probed, savedRef)
+    }
+    // 1. Strict + ordinary selection with faster XDNS backup (and stale fast score) excludes XDNS before probing/scoring.
+    let kept = try await runCase(strict: true, selected: slow, order: [slow, xdns], seedStaleXDNSScore: true)
+    XCTAssertNil(kept.model.errorMessage); XCTAssertEqual(kept.probed, [slow.id]); XCTAssertNil(kept.model.probes[xdns.id])
+    XCTAssertEqual(kept.model.selectedID, slow.id); XCTAssertEqual(kept.tunnel.session.starts, 1)
+    XCTAssertEqual(kept.savedRef, try kept.model.store?.outboundRef(nodeID: slow.id))
+    // 2. Ordinary control under Strict: faster compatible ordinary backup still wins while faster XDNS is skipped.
+    let ordinary = try await runCase(strict: true, selected: slow, order: [slow, xdns, fast])
+    XCTAssertNil(ordinary.model.errorMessage); XCTAssertEqual(Set(ordinary.probed), [slow.id, fast.id]); XCTAssertFalse(ordinary.probed.contains(xdns.id))
+    XCTAssertEqual(ordinary.model.selectedID, fast.id); XCTAssertEqual(ordinary.tunnel.session.starts, 1)
+    XCTAssertEqual(ordinary.savedRef, try ordinary.model.store?.outboundRef(nodeID: fast.id))
+    // 3. Explicit selection of incompatible XDNS under Strict is still rejected before intent/recovery/probing.
+    let rejected = try await runCase(strict: true, selected: xdns, order: [xdns, slow])
+    XCTAssertEqual(rejected.model.errorMessage, IOSAppError.unsupportedProtection.errorDescription)
+    XCTAssertTrue(rejected.probed.isEmpty); XCTAssertEqual(rejected.tunnel.session.startAttempts, 0); XCTAssertEqual(rejected.model.selectedID, xdns.id)
+    XCTAssertEqual(TunnelCommandCoordinator(defaults: fixture.defaults).intent, .disconnected)
+    rejected.model.foreground = true; defer { rejected.model.foreground = false }
+    do { _ = try await rejected.model.chooseBeforeConnecting(current: xdns.id); XCTFail("expected unsupportedProtection") }
+    catch IOSAppError.unsupportedProtection {}
+    XCTAssertNil(rejected.model.probes[xdns.id])
+    // 4. Ordinary control under Standard: faster XDNS backup remains eligible and is selected.
+    let standard = try await runCase(strict: false, selected: slow, order: [slow, xdns])
+    XCTAssertNil(standard.model.errorMessage); XCTAssertEqual(Set(standard.probed), [slow.id, xdns.id])
+    XCTAssertEqual(standard.model.selectedID, xdns.id); XCTAssertEqual(standard.tunnel.session.starts, 1)
+    XCTAssertEqual(standard.savedRef, try standard.model.store?.outboundRef(nodeID: xdns.id))
+  }
+
   // Home's speed line: the bytes between two samples over the time between them, none across a restarted core.
   func testTrafficRateComesFromTwoSamplesAndStartsAgainAfterACounterReset() {
     var rate = TrafficRate()
@@ -3610,6 +3782,59 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(model.settings, fresh)
     XCTAssertFalse(model.preferences.automation.enabled)
     XCTAssertEqual(model.vpn.savedPlan, started)
+  }
+
+  // A provider group the core holds without its reserve (its Keychain item is gone) is still the group: the status
+  // names it, so the app shows the core's active member, an XDNS one unverified while no check has a verdict on it.
+  func testIncompleteProviderGroupShowsTheActiveXDNSMemberUnverified() async throws {
+    let fixture = try makeStorageFixture()
+    addTeardownBlock { fixture.cleanup() }
+    let first = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await first.start()
+    try await first.importInput("socks://127.0.0.1:1080#Auto\nsocks://127.0.0.1:1081#NL\nsocks://127.0.0.1:1082#Mobile")
+    let imported = try XCTUnwrap(first.subscriptions.first)
+    func id(_ name: String) throws -> String { try XCTUnwrap(imported.nodes.first { $0.name == name }).id }
+    let files = FileManager.default.enumerator(at: fixture.dir, includingPropertiesForKeys: nil)?.compactMap { $0 as? URL } ?? []
+    let catalog = try XCTUnwrap(files.first { $0.lastPathComponent == "subscriptions-v1.json" })
+    var saved = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: catalog)) as? [String: Any])
+    var sources = try XCTUnwrap(saved["subscriptions"] as? [[String: Any]])
+    let place = try XCTUnwrap(sources.firstIndex { $0["id"] as? String == imported.id })
+    sources[place]["reserve"] = ["primary": [try id("Auto"), try id("NL")], "reserve": [try id("Mobile")]]
+    // The app still refuses XDNS profiles at import, so NL's stored fact is written as an import would store it.
+    let nlID = try id("NL")
+    sources[place]["nodes"] = (sources[place]["nodes"] as? [[String: Any]] ?? []).map { node in
+      var node = node
+      if node["id"] as? String == nlID { node["xdns"] = true }
+      return node
+    }
+    saved["subscriptions"] = sources
+    try JSONSerialization.data(withJSONObject: saved).write(to: catalog, options: [.atomic])
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await model.start()
+    addTeardownBlock { @MainActor in
+      await model.disconnect()
+      model.vpn.manager = nil
+    }
+    let store = try XCTUnwrap(model.store)
+    let group = try XCTUnwrap(model.subscriptions.first { $0.id == imported.id })
+    let auto = try XCTUnwrap(group.nodes.first { $0.name == "Auto" }), nl = try XCTUnwrap(group.nodes.first { $0.id == nlID })
+    XCTAssertTrue(nl.xdns)
+    try await model.select(auto)
+    let started = try await model.makePlan(nodeID: auto.id)
+    let tunnel = FixtureTunnel(plan: started)
+    tunnel.session.running = Data(SHA256.hash(data: started)).base64EncodedString()
+    tunnel.session.fixtureStatus = .disconnected
+    model.vpn.manager = tunnel
+    await model.connect()
+    tunnel.session.fixtureStatus = .connected
+    // The core moved to NL; no reserve is left, and no check has a verdict yet.
+    tunnel.session.liveness = nil
+    tunnel.session.failover = ["active": try store.outboundRef(nodeID: nl.id), "switches": 1, "exhausted": false,
+                               "members": [] as [[String: Any]], "reserveGroup": true]
+    try await model.vpn.refreshProvider()
+    XCTAssertEqual(model.selectedID, auto.id, "the core's move changed the selection")
+    XCTAssertEqual(model.runningNode?.id, nl.id)
+    XCTAssertTrue(model.dnsTunnelUnverified)
   }
 
   // Under a routing profile with rules the app cannot check a server itself: its check would follow the rules.
