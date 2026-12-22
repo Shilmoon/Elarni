@@ -261,11 +261,14 @@ def clear_left_block():
     # network. While the crashed session's helper is still ending it owns the block, and clearing changes nothing.
     until = time.monotonic() + 60
     while True:
-        code = subprocess.run([str(core), '--clear-guard'], stdin=subprocess.DEVNULL, timeout=30).returncode
-        if code == 0 and dns_answers(physical_address) and not loopback_fallback():
-            return
+        try:
+            left = subprocess.run([str(core), '--clear-guard'], stdin=subprocess.DEVNULL, timeout=30).returncode
+            if not left and dns_answers(physical_address) and not loopback_fallback():
+                return
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+            left = error
         if time.monotonic() > until:
-            raise RuntimeError(f'The check left its block on this PC (--clear-guard: {code})')
+            raise RuntimeError(f'The check left its block on this PC (--clear-guard: {left})')
         time.sleep(0.5)
 
 
