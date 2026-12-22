@@ -11,6 +11,7 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/finalmask"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
 )
@@ -47,7 +48,10 @@ func fetchInput(_ context.Context, input io.Reader, reader PacketReader, conn *C
 // DialKCP dials a new KCP connections to the specific destination.
 func DialKCP(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (stat.Connection, error) {
 	dest.Network = net.Network_UDP
-	errors.LogInfo(ctx, "dialing mKCP to ", dest)
+	// Elarni: the server of an XDNS stream is logical, a name only its resolvers carry questions to
+	if fm := streamSettings.FinalMask; fm == nil || !finalmask.LogicalDestination(fm.UDPMasks()) {
+		errors.LogInfo(ctx, "dialing mKCP to ", dest)
+	}
 
 	var conn net.Conn
 	var err error

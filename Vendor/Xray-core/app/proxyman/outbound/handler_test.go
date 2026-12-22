@@ -2,11 +2,17 @@ package outbound
 
 import (
 	"context"
+	"crypto/x509"
+	goerrors "errors"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
@@ -18,6 +24,8 @@ import (
 	"github.com/xtls/xray-core/proxy/socks"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet/finalmask/xdns"
 	"github.com/xtls/xray-core/transport/pipe"
 )
 
@@ -185,5 +193,49 @@ func TestHandlerCancelCallsWriterCancelOnContextCanceled(t *testing.T) {
 	h.Dispatch(ctx, &transport.Link{Reader: reader2, Writer: wrapped})
 	if wrappedInner.canceled != 1 || wrappedInner.closed != 0 {
 		t.Fatalf("SizeStatWriter inner: canceled=%d closed=%d, want 1, 0", wrappedInner.canceled, wrappedInner.closed)
+	}
+}
+
+type fixedErrProxy struct{ err error }
+
+func (p fixedErrProxy) Process(context.Context, *transport.Link, internet.Dialer) error { return p.err }
+
+type capturedErrTracker struct{ err error }
+
+func (c *capturedErrTracker) SubmitError(err error) { c.err = err }
+
+// Elarni: a logical-destination outbound handler hides raw error text from logs and submitted errors while
+// keeping unwrapping and cancellation semantics; ordinary handlers log as before.
+func TestHandlerLogicalDestinationHidesErrorAndKeepsCancel(t *testing.T) {
+	var mu sync.Mutex
+	var lines []string
+	log.SetTap(func(m log.Message) { mu.Lock(); lines = append(lines, m.String()); mu.Unlock() }, func() log.Severity { return log.Severity_Debug })
+	t.Cleanup(func() { log.SetTap(nil, nil) })
+	takeLogs := func() string { mu.Lock(); defer mu.Unlock(); out := strings.Join(lines, "\n"); lines = nil; return out }
+
+	hostErr := x509.HostnameError{Host: "handler-sni.invalid", Certificate: &x509.Certificate{DNSNames: []string{"handler-cert.invalid"}}}
+	logicalStream := &internet.MemoryStreamConfig{FinalMask: finalmask.NewFinalMask(nil, []finalmask.UDPMask{(&xdns.Config{}).Owned()}, nil, nil, nil, nil)}
+	tracker := &capturedErrTracker{}
+	ctx := session.TrackedConnectionError(session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.TCPDestination(net.LocalHostIP, 80)}}), tracker)
+
+	r1, w1 := pipe.New()
+	(&Handler{proxy: fixedErrProxy{errors.New("connection ends").Base(hostErr)}, streamSettings: logicalStream}).Dispatch(ctx, &transport.Link{Reader: r1, Writer: w1})
+	var got x509.HostnameError
+	if logs := takeLogs(); !strings.Contains(logs, "failed to process outbound traffic") || strings.Contains(logs, "handler-sni.invalid") || strings.Contains(logs, "handler-cert.invalid") {
+		t.Fatalf("logical handler log leaked names or missed failure:\n%s", logs)
+	}
+	if tracker.err == nil || strings.Contains(tracker.err.Error(), "handler-sni.invalid") || strings.Contains(tracker.err.Error(), "handler-cert.invalid") || !goerrors.As(tracker.err, &got) {
+		t.Fatalf("tracked error leaked or lost cause: %v", tracker.err)
+	}
+	cw := &cancelTrackingWriter{}
+	r2, _ := pipe.New()
+	(&Handler{proxy: fixedErrProxy{errors.New("connection ends").Base(context.Canceled)}, streamSettings: logicalStream}).Dispatch(ctx, &transport.Link{Reader: r2, Writer: cw})
+	if cw.canceled != 1 || cw.closed != 0 || strings.Contains(takeLogs(), "failed to process outbound traffic") {
+		t.Fatalf("logical handler broke cancel handling: canceled=%d closed=%d", cw.canceled, cw.closed)
+	}
+	r3, w3 := pipe.New()
+	(&Handler{proxy: fixedErrProxy{errors.New("connection ends").Base(hostErr)}}).Dispatch(ctx, &transport.Link{Reader: r3, Writer: w3})
+	if logs := takeLogs(); !strings.Contains(logs, "handler-sni.invalid") || !strings.Contains(logs, "handler-cert.invalid") {
+		t.Fatalf("ordinary handler log lost TLS names:\n%s", logs)
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/xtls/xray-core/common/probe"
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/transport/internet/finalmask"
 )
 
 var (
@@ -146,7 +147,12 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 			flightrecorder.Record(flightrecorder.Event{Name: "socket_dial", Code: probe.Code(dialErr), Session: uint32(ctxid.IDFromContext(ctx)), Values: map[string]int64{"network": int64(dest.Network), "elapsed_ms": time.Since(started).Milliseconds(), "native_error": int64(native)}})
 		}()
 	}
-	errors.LogDebug(ctx, "dialing to "+dest.String())
+	// Elarni: a socket of a mask whose server is logical goes to a resolver, which is not named
+	if finalmask.Unnamed(ctx) {
+		errors.LogDebug(ctx, "dialing to an unnamed destination")
+	} else {
+		errors.LogDebug(ctx, "dialing to "+dest.String())
+	}
 
 	if dest.Network == net.Network_UDP {
 		destAddr, err := net.ResolveUDPAddr("udp", dest.NetAddr())

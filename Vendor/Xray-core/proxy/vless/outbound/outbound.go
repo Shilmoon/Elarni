@@ -35,6 +35,7 @@ import (
 	"github.com/xtls/xray-core/proxy/vless/encryption"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/finalmask"
 	"github.com/xtls/xray-core/transport/internet/reality"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
@@ -55,6 +56,29 @@ var (
 	preConnSuccessWait = 200 * time.Millisecond
 	reverseStartDelay  = 2 * time.Second
 )
+
+// logicalError hides the text of an error on a stream whose server is logical (such as a lazy TLS
+// handshake failure naming the requested and certificate hosts), while Unwrap keeps the cause for
+// errors.Is, errors.As and errors.Cause (Elarni).
+type logicalError struct {
+	msg string
+	err error
+}
+
+func (e logicalError) Error() string { return e.msg }
+func (e logicalError) Unwrap() error { return e.err }
+
+func wrapError(logical bool, msg string, err error) error {
+	if logical {
+		return logicalError{msg: "proxy/vless/outbound: " + msg, err: err}
+	}
+	return errors.New(msg).Base(err)
+}
+
+func isLogicalDialer(dialer internet.Dialer) bool {
+	d, ok := dialer.(interface{ UDPMasks() []finalmask.UDPMask })
+	return ok && finalmask.LogicalDestination(d.UDPMasks())
+}
 
 // Handler is an outbound connection handler for VLess protocol.
 type Handler struct {
@@ -235,7 +259,11 @@ func (h *Handler) preConnWorker(workerCtx context.Context, ch chan *ConnExpire, 
 			if workerCtx.Err() != nil {
 				return
 			}
-			errors.LogWarningInner(dialCtx, err, "pre-connect failed")
+			if isLogicalDialer(dialer) {
+				errors.LogWarning(dialCtx, "pre-connect failed")
+			} else {
+				errors.LogWarningInner(dialCtx, err, "pre-connect failed")
+			}
 			timer := time.NewTimer(backoff)
 			select {
 			case <-workerCtx.Done():
@@ -320,6 +348,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		}
 	}
 
+	logical := isLogicalDialer(dialer)
 	if conn == nil {
 		if err := retry.ExponentialBackoff(5, 200).OnContext(ctx, func() error {
 			var err error
@@ -329,19 +358,24 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			}
 			return nil
 		}); err != nil {
-			return errors.New("failed to find an available destination").Base(err)
+			return wrapError(logical, "failed to find an available destination", err)
 		}
 	}
 	defer conn.Close()
 
 	iConn := stat.TryUnwrapStatsConn(conn)
 	target := ob.Target
-	errors.LogInfo(ctx, "tunneling request to ", target, " via ", rec.Destination.NetAddr())
+	// Elarni: the server of an XDNS stream is logical, a name only its resolvers carry questions to
+	if logical {
+		errors.LogInfo(ctx, "tunneling request to ", target)
+	} else {
+		errors.LogInfo(ctx, "tunneling request to ", target, " via ", rec.Destination.NetAddr())
+	}
 
 	if h.encryption != nil {
 		var err error
 		if conn, err = h.encryption.Handshake(conn); err != nil {
-			return errors.New("ML-KEM-768 handshake failed").Base(err)
+			return wrapError(logical, "ML-KEM-768 handshake failed", err)
 		}
 	}
 
@@ -547,7 +581,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	}
 
 	if err := task.Run(ctx, postRequest, task.OnSuccess(getResponse, task.Close(clientWriter))); err != nil {
-		return errors.New("connection ends").Base(err)
+		return wrapError(logical, "connection ends", err)
 	}
 
 	return nil
