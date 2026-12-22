@@ -21,15 +21,23 @@ final class RoutingChangesContractTests: XCTestCase {
     switch target {
     case .server(let ref): "server \(ref.nodeId)"
     case .group(let id): "group \(id)"
-    default: "other"
+    case .block: "target block"
+    case .direct: "target direct"
+    case .proxy: "target proxy"
+    case .unavailable: "target unavailable"
     }
   }
 
-  /// The server or group a change names, or what the profile itself can say.
+  /// The target a change names, or what the profile itself can say.
   private func end(_ change: [String: Any], _ side: String) throws -> String {
     if let raw = change["\(side)Target"] as? [String: Any] {
-      if let server = raw["server"] as? [String: Any] { return "server \(try XCTUnwrap(server["nodeId"] as? String))" }
-      return "group \(try XCTUnwrap(raw["groupId"] as? String))"
+      let kind = try XCTUnwrap(raw["kind"] as? String)
+      switch kind {
+      case "server":
+        return "server \(try XCTUnwrap((raw["server"] as? [String: Any])?["nodeId"] as? String))"
+      case "group": return "group \(try XCTUnwrap(raw["groupId"] as? String))"
+      default: return "target \(kind)"
+      }
     }
     let value = try XCTUnwrap(change[side] as? String)
     return RuleAction(rawValue: value).map(RoutingWords.action) ?? String(localized: "Direct DNS")
