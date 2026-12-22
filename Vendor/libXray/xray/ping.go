@@ -165,44 +165,21 @@ func runningCoreProbeContext(rawURL string) (*core.Instance, *ProbeScheduler, ru
 	coreServerMu.Lock()
 	server := coreServer
 	sched := coreProbeScheduler
-	cfg := runningConfig
 	if server == nil || !server.IsHealthy() || sched == nil {
 		coreServerMu.Unlock()
 		return nil, nil, runningCoreRouteInfo{}, nil, nil, errors.New("not_connected")
 	}
-	if cfg != "" {
-		sched.UpdateConfigDescriptorsVersioned(cfg, coreConfigSeq)
-	}
 	routeInfo := resolveRunningCoreRouteWithFallback(server, sched, rawURL)
-	var (
-		staticKeys []string
-		desc       OutboundProbeDescriptor
-		hasDesc    bool
-	)
-	if routeInfo.outboundTag != "" {
-		staticKeys, desc, hasDesc = sched.OutboundDescriptorSnapshot(routeInfo.outboundTag)
-	} else if routeInfo.defaultHandler != nil {
-		staticKeys, desc, hasDesc = sched.defaultOutboundDescriptorSnapshot()
-	}
+	staticKeys, desc, _ := sched.OutboundDescriptorSnapshot(routeInfo.outboundTag)
 	coreServerMu.Unlock()
 
-	var keys []string
-	hasRemoteServerKeys := false
-	if hasDesc {
-		keys = slices.Clone(desc.Keys)
-		for _, k := range keys {
-			if !strings.HasPrefix(k, "outbound:") {
-				hasRemoteServerKeys = true
-				break
-			}
-		}
-	}
+	keys := desc.Keys
 	// When the routed outbound is direct/freedom (no remote server host/SNI/IP keys of its own),
 	// include the target URL's normalized hostname so direct probes still share spacing and caps.
-	if !hasRemoteServerKeys {
+	if !slices.ContainsFunc(keys, func(k string) bool { return !strings.HasPrefix(k, "outbound:") }) {
 		if parsed, err := url.Parse(rawURL); err == nil {
 			if normHost, ok := NormalizeProbeKey(parsed.Hostname()); ok {
-				keys = append(keys, normHost)
+				keys = append(slices.Clone(keys), normHost)
 			}
 		}
 	}
@@ -215,23 +192,9 @@ func verifyRunningCoreAdmittedRoute(server *core.Instance, sched *ProbeScheduler
 	if coreServer != server || server == nil || !server.IsHealthy() || coreProbeScheduler != sched {
 		return runningCoreRouteInfo{}, ErrPolicySessionChanged
 	}
-	if runningConfig != "" {
-		sched.UpdateConfigDescriptorsVersioned(runningConfig, coreConfigSeq)
-	}
 	curRoute := resolveRunningCoreRouteWithFallback(server, sched, rawURL)
-	if curRoute.outboundTag != expected.outboundTag || curRoute.defaultHandler != expected.defaultHandler || curRoute.owner != expected.owner {
+	if curRoute != expected || !slices.Equal(sched.staticDescriptorKeys(expected.outboundTag), expectedStaticKeys) {
 		return runningCoreRouteInfo{}, errRunningCoreRouteChanged
-	}
-	if expected.outboundTag != "" {
-		curStatic := sched.staticDescriptorKeys(expected.outboundTag)
-		if !slices.Equal(curStatic, expectedStaticKeys) {
-			return runningCoreRouteInfo{}, errRunningCoreRouteChanged
-		}
-	} else if expected.defaultHandler != nil {
-		curStatic := sched.defaultStaticDescriptorKeys()
-		if !slices.Equal(curStatic, expectedStaticKeys) {
-			return runningCoreRouteInfo{}, errRunningCoreRouteChanged
-		}
 	}
 	return curRoute, nil
 }

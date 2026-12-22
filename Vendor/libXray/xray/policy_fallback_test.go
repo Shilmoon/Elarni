@@ -1017,7 +1017,7 @@ func TestPolicyFallbackNonFailureProbeOutcomesSupplyNoFailureEvidence(t *testing
 	waitCondition(t, 3*time.Second, "queued fallback probe timed out", func() bool {
 		return sched.Stats().Queued == 0
 	})
-	_, _ = sched.ReleaseExternal(ProbeReleaseRequest{Session: initial.Session, PermitID: permit.PermitID})
+	sched.release(permit.PermitID)
 
 	afterQT, err := ReadPolicyGroups()
 	if err != nil {

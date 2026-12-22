@@ -55,6 +55,42 @@ func (c *fakeProbeClock) NewTimer(d time.Duration) ProbeTimer {
 	return t
 }
 
+// clockTimeoutContext enforces timeout cancellation via the fake clock without overriding Deadline()
+// with a synthetic virtual timestamp (which net.Dialer and net/http would compare against real OS
+// wall-clock time.Now()).
+type clockTimeoutContext struct {
+	context.Context
+	timedOut *atomic.Bool
+}
+
+func (c clockTimeoutContext) Err() error {
+	if c.timedOut.Load() {
+		return context.DeadlineExceeded
+	}
+	return c.Context.Err()
+}
+
+func (c *fakeProbeClock) WithTimeout(parent context.Context, d time.Duration, cause error) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancelCause(parent)
+	timedOut := &atomic.Bool{}
+	timer := c.NewTimer(d)
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		defer timer.Stop()
+		select {
+		case <-timer.C():
+			timedOut.Store(true)
+			cancel(cause)
+		case <-ctx.Done():
+		}
+	}()
+	return clockTimeoutContext{Context: ctx, timedOut: timedOut}, func() {
+		cancel(context.Canceled)
+		<-doneCh
+	}
+}
+
 func (c *fakeProbeClock) Advance(d time.Duration) time.Time {
 	c.mu.Lock()
 	c.now = c.now.Add(d)
@@ -158,22 +194,16 @@ func (s *ProbeScheduler) ReserveExternal(ctx context.Context, req ProbeReserveRe
 	if err != nil {
 		return ProbeReserveResponse{}, err
 	}
-	desc, _ := s.OutboundDescriptor(req.Target.OutboundTag)
-	return s.reserveExternalResolved(ctx, req, req.Target.OutboundTag, desc.Keys, extraKeys, priority, ttl, maxQueueWait)
+	tag := req.Target.OutboundTag
+	return s.reserve(ctx, tag, s.staticDescriptorKeys(tag), extraKeys, priority, ttl, maxQueueWait)
 }
 
 // RegisterTargetDescriptor installs one outbound descriptor without a core configuration.
 func (s *ProbeScheduler) RegisterTargetDescriptor(desc OutboundProbeDescriptor) {
-	desc.Keys, _ = normalizeInternalProbeKeys(desc.Keys)
+	desc.Keys = normalizeInternalProbeKeys(desc.Keys)
 	s.descMu.Lock()
 	defer s.descMu.Unlock()
-	if s.descriptors == nil {
-		s.descriptors = make(map[string]OutboundProbeDescriptor)
-	}
 	s.descriptors[desc.Tag] = desc
-	if s.primaryTag == "" && !s.hasDefaultDesc {
-		s.primaryTag = desc.Tag
-	}
 }
 
 // MarkDialStart reports a dial to resolvedAddr as Xray-core's system dialer does.
@@ -224,7 +254,7 @@ func assertNoSchedulerGoroutineLeak(t *testing.T, before int) {
 	}
 }
 
-func TestProbeSchedulerKeyNormalizationAndDeviceClasses(t *testing.T) {
+func TestProbeSchedulerKeyNormalizationAndGlobalConcurrency(t *testing.T) {
 	cases := map[string]struct {
 		want string
 		ok   bool
@@ -260,19 +290,10 @@ func TestProbeSchedulerKeyNormalizationAndDeviceClasses(t *testing.T) {
 		}
 	}
 
-	for class, want := range map[ProbeDeviceClass]int{
-		ProbeDeviceClassIOS:     2,
-		ProbeDeviceClassAndroid: 4,
-		ProbeDeviceClassDesktop: 8,
-		ProbeDeviceClassCLI:     8,
-	} {
-		got, err := ProbeGlobalConcurrencyForDeviceClass(class)
-		if err != nil || got != want {
-			t.Fatalf("ProbeGlobalConcurrencyForDeviceClass(%q) = (%d, %v), want (%d, nil)", class, got, err, want)
+	for goos, want := range map[string]int{"ios": 2, "android": 4, "darwin": 8, "linux": 8, "windows": 8} {
+		if got := probeGlobalConcurrency(goos); got != want {
+			t.Fatalf("probeGlobalConcurrency(%q) = %d, want %d", goos, got, want)
 		}
-	}
-	if _, err := ProbeGlobalConcurrencyForDeviceClass("unknown"); !errors.Is(err, ErrPolicyInvalid) {
-		t.Fatalf("unknown device class err = %v, want ErrPolicyInvalid", err)
 	}
 }
 
@@ -1075,13 +1096,6 @@ func TestProbeSchedulerExternalReservationsLifecycleAndSharedSpacing(t *testing.
 	sched.RegisterTargetDescriptor(OutboundProbeDescriptor{Tag: "expire-ob", Keys: []string{"expire.example"}})
 	sched.RegisterTargetDescriptor(OutboundProbeDescriptor{Tag: "stop-ob", Keys: []string{"stop.example"}})
 
-	// 1. Session rejection.
-	if _, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-		Session: "wrong-session", Target: &ProbeReserveTarget{OutboundTag: "ext-ob"},
-	}); !errors.Is(err, ErrPolicySessionChanged) {
-		t.Fatalf("wrong session err = %v, want ErrPolicySessionChanged", err)
-	}
-
 	// 2. Oversized requested TTL is capped to MaxExternalReservationTTL (30s).
 	bigTTL := int64(90_000)
 	p1, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
@@ -1118,13 +1132,11 @@ func TestProbeSchedulerExternalReservationsLifecycleAndSharedSpacing(t *testing.
 
 	// Release p1 at t=100ms (duplicate release must be idempotent and not corrupt counts!).
 	clock.Advance(100 * time.Millisecond)
-	rel1, err := sched.ReleaseExternal(ProbeReleaseRequest{Session: "sess-ext", PermitID: p1.PermitID})
-	if err != nil || !rel1.Released {
-		t.Fatalf("first ReleaseExternal = (%+v, %v), want Released=true", rel1, err)
+	if !sched.release(p1.PermitID) {
+		t.Fatal("first release found no permit")
 	}
-	rel2, err := sched.ReleaseExternal(ProbeReleaseRequest{Session: "sess-ext", PermitID: p1.PermitID})
-	if err != nil || rel2.Released {
-		t.Fatalf("duplicate ReleaseExternal = (%+v, %v), want Released=false", rel2, err)
+	if sched.release(p1.PermitID) {
+		t.Fatal("duplicate release found a permit")
 	}
 
 	// Still must wait until t=500ms (500ms spacing from p1's start at t=0)!
@@ -1165,8 +1177,8 @@ func TestProbeSchedulerExternalReservationsLifecycleAndSharedSpacing(t *testing.
 		t.Fatalf("unexpected p3 after p2 auto-expiry: %+v", p3)
 	}
 	// Releasing already-expired p2 is idempotent and leaves p3 intact!
-	if relExp, err := sched.ReleaseExternal(ProbeReleaseRequest{Session: "sess-ext", PermitID: p2.PermitID}); err != nil || relExp.Released {
-		t.Fatalf("expired ReleaseExternal = (%+v, %v), want Released=false", relExp, err)
+	if sched.release(p2.PermitID) {
+		t.Fatal("release of an expired permit found it")
 	}
 	if st := sched.Stats(); st.ActivePermits != 1 || st.InFlight != 1 {
 		t.Fatalf("expired release corrupted counts: %+v", st)
@@ -1410,7 +1422,15 @@ func TestRunningCorePingAndTransferShareSchedulerSpacingAndCaps(t *testing.T) {
 		t.Fatalf("TransferRunningCore bypassed 500ms spacing after PingRunningCore: elapsed=%v", elapsed)
 	}
 
-	// Arbitrary/uninstalled target rejected.
+	// Another session and an arbitrary/uninstalled target are rejected.
+	if _, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
+		Session: "wrong-session", Target: &ProbeReserveTarget{OutboundTag: "direct"},
+	}); !errors.Is(err, ErrPolicySessionChanged) {
+		t.Fatalf("wrong session err = %v, want ErrPolicySessionChanged", err)
+	}
+	if _, err := ReleaseProbeStart(ProbeReleaseRequest{Session: "wrong-session", PermitID: "abc"}); !errors.Is(err, ErrPolicySessionChanged) {
+		t.Fatalf("release in a wrong session err = %v, want ErrPolicySessionChanged", err)
+	}
 	if _, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
 		Session: sessID, Target: &ProbeReserveTarget{OutboundTag: "unknown-ob"},
 	}); !errors.Is(err, ErrPolicyInvalid) {
@@ -2092,7 +2112,7 @@ func TestProbeSchedulerExternalPermitTargetBindingAndSecretFreeErrors(t *testing
 	if res := <-coreDone; res.Outcome != ProbeOutcomeQueueTimeout {
 		t.Fatalf("core probe on real-sni.example bypassed installed-target permit: %+v", res)
 	}
-	_, _ = sched.ReleaseExternal(ProbeReleaseRequest{Session: "sess-target", PermitID: p.PermitID})
+	sched.release(p.PermitID)
 
 	// Secret/URL in priority or unknown field MUST NEVER be echoed in decode/validation errors.
 	const secret = "ultra-secret-cred-777"
@@ -2129,7 +2149,6 @@ func TestProbeSchedulerCoalescedSubscriberTimeoutNeverReceivesFailureEvidenceAnd
 			MaxGlobalConcurrency: 2,
 			MaxPerKeyConcurrency: 1,
 			MinKeySpacing:        DefaultProbeKeySpacing,
-			DisableSampleCache:   false,
 			Clock:                clock,
 		})
 		sched.RegisterTargetDescriptor(OutboundProbeDescriptor{Tag: "coal-ob", Keys: []string{"coal-race.example"}})
@@ -3002,10 +3021,9 @@ func TestReserveProbeStartRejectsAndReleasesQueuedPermitAfterReloadRemovesTarget
 	}
 }
 
-// Regression for Round 2 P1 Finding #6: a coalesced follower blocked inside OnAdmitted whose
-// context cancels while the leader completes with failure MUST strictly receive
-// ProbeOutcomeCancelled (IsFailureEvidence() == false) once OnAdmitted returns.
-func TestProbeSchedulerCancelledCoalescedFollowerInOnAdmittedNeverReceivesFailureEvidence(t *testing.T) {
+// Regression for Round 2 P1 Finding #6: a coalesced follower whose context cancels while the leader
+// completes with failure MUST strictly receive ProbeOutcomeCancelled (IsFailureEvidence() == false).
+func TestProbeSchedulerCancelledCoalescedFollowerNeverReceivesFailureEvidence(t *testing.T) {
 	beforeGoroutines := baselineGoroutines()
 	baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	clock := newFakeProbeClock(baseTime)
@@ -3041,8 +3059,6 @@ func TestProbeSchedulerCancelledCoalescedFollowerInOnAdmittedNeverReceivesFailur
 		}()
 		<-leaderStarted
 
-		inOnAdmitted := make(chan struct{})
-		releaseOnAdmitted := make(chan struct{})
 		followerCtx, followerCancel := context.WithCancel(context.Background())
 		followerDone := make(chan ProbeResult, 1)
 
@@ -3050,28 +3066,25 @@ func TestProbeSchedulerCancelledCoalescedFollowerInOnAdmittedNeverReceivesFailur
 			followerDone <- sched.Run(followerCtx, ProbeRequest{
 				Keys:   []string{"onadm.example"},
 				Compat: compat,
-				OnAdmitted: func(ProbeAdmission) {
-					close(inOnAdmitted)
-					<-releaseOnAdmitted
-				},
 			}, func(context.Context, ProbeAdmission) ProbeRunResult {
 				return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
 			})
 		}()
-		<-inOnAdmitted
+		waitCondition(t, 2*time.Second, "follower joined", func() bool {
+			sched.mu.Lock()
+			defer sched.mu.Unlock()
+			return sched.activeSubscribers == 1
+		})
 
-		// Cancel follower context, let leader finish with failure (closing sub.notifyCh),
-		// THEN let OnAdmitted return so both sub.notifyCh and followerCtx.Done() are ready!
+		// The follower gives up just as the leader fails, so both can be ready at once.
 		followerCancel()
 		close(releaseLeader)
 		if lRes := <-leaderDone; lRes.Outcome != ProbeOutcomeFailed {
 			t.Fatalf("iter %d leader = %+v, want Failed", iter, lRes)
 		}
-		close(releaseOnAdmitted)
-
 		fRes := <-followerDone
 		if fRes.Outcome != ProbeOutcomeCancelled || fRes.Outcome.IsFailureEvidence() || !errors.Is(fRes.Err, ErrProbeCancelled) {
-			t.Fatalf("iter %d cancelled follower after OnAdmitted received %+v (failure=%v), want ProbeOutcomeCancelled", iter, fRes, fRes.Outcome.IsFailureEvidence())
+			t.Fatalf("iter %d cancelled follower received %+v (failure=%v), want ProbeOutcomeCancelled", iter, fRes, fRes.Outcome.IsFailureEvidence())
 		}
 		sched.mu.Lock()
 		activeSubs := sched.activeSubscribers
@@ -3609,99 +3622,6 @@ func TestProbeSchedulerVersionedDescriptorsIgnoreStaleConfigAndReserveAtomically
 	}
 	_, _ = ReleaseProbeStart(ProbeReleaseRequest{Session: sessID, PermitID: p1.PermitID})
 	_, _ = ReleaseProbeStart(ProbeReleaseRequest{Session: sessID, PermitID: p2.PermitID})
-}
-
-// Regression for Verify Edge Case #5 (Item 7): when multiple queued coalesced subscribers are
-// admitted together and subscriber #2 is cancelled while subscriber #1's OnAdmitted callback is
-// blocking, subscriber #2's OnAdmitted callback MUST NOT execute.
-func TestProbeSchedulerCancelledQueuedFollowerOnAdmittedCallbackNeverRuns(t *testing.T) {
-	beforeGoroutines := baselineGoroutines()
-	baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
-	clock := newFakeProbeClock(baseTime)
-	sched := NewProbeScheduler(ProbeSchedulerOptions{
-		SessionID:            "sess-cancel-cb",
-		MaxGlobalConcurrency: 4,
-		MaxPerKeyConcurrency: 1,
-		MinKeySpacing:        DefaultProbeKeySpacing,
-		Clock:                clock,
-	})
-	sched.RegisterTargetDescriptor(OutboundProbeDescriptor{Tag: "cb-ob", Keys: []string{"coal-cb.example"}})
-
-	// Hold coal-cb.example busy so both coalesced subscribers wait in queue together.
-	ttl := int64(500)
-	if _, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-		Session: "sess-cancel-cb", Target: &ProbeReserveTarget{OutboundTag: "cb-ob"}, TTLMs: &ttl,
-	}); err != nil {
-		t.Fatalf("ReserveExternal: %v", err)
-	}
-
-	compat := ProbeCompatibility{
-		EffectiveServerIdentity: "id-cancel-cb",
-		DNSView:                 "dns",
-		Transport:               "vless|tcp|tls",
-		ProbeTarget:             "http://probe.test/",
-		ProbeType:               ProbeTypeOrdinary,
-	}
-
-	f1InOnAdmitted := make(chan struct{})
-	releaseF1OnAdmitted := make(chan struct{})
-	f1Done := make(chan ProbeResult, 1)
-	go func() {
-		f1Done <- sched.Run(context.Background(), ProbeRequest{
-			Keys:   []string{"coal-cb.example"},
-			Compat: compat,
-			OnAdmitted: func(ProbeAdmission) {
-				close(f1InOnAdmitted)
-				<-releaseF1OnAdmitted
-			},
-		}, func(context.Context, ProbeAdmission) ProbeRunResult {
-			return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
-		})
-	}()
-	waitCondition(t, 2*time.Second, "subscriber 1 queued", func() bool { return sched.Stats().Queued == 1 })
-
-	var f2OnAdmittedCalls atomic.Int32
-	ctx2, cancel2 := context.WithCancel(context.Background())
-	f2Done := make(chan ProbeResult, 1)
-	go func() {
-		f2Done <- sched.Run(ctx2, ProbeRequest{
-			Keys:   []string{"coal-cb.example"},
-			Compat: compat,
-			OnAdmitted: func(ProbeAdmission) {
-				f2OnAdmittedCalls.Add(1)
-			},
-		}, func(context.Context, ProbeAdmission) ProbeRunResult {
-			return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
-		})
-	}()
-	waitCondition(t, 2*time.Second, "subscriber 2 coalesced onto queued flight", func() bool {
-		sched.mu.Lock()
-		n := sched.activeSubscribers
-		sched.mu.Unlock()
-		return n == 1
-	})
-
-	// Expire permit -> flight is admitted and executes subscriber #1's OnAdmitted first.
-	clock.Advance(500 * time.Millisecond)
-	<-f1InOnAdmitted
-
-	// Cancel subscriber #2 while subscriber #1's OnAdmitted is still blocking!
-	cancel2()
-	if r2 := <-f2Done; r2.Outcome != ProbeOutcomeCancelled || r2.Outcome.IsFailureEvidence() {
-		t.Fatalf("cancelled subscriber 2 = %+v, want ProbeOutcomeCancelled", r2)
-	}
-
-	// Unblock subscriber #1's OnAdmitted -> executeFlight must skip subscriber #2's callback!
-	close(releaseF1OnAdmitted)
-	if r1 := <-f1Done; r1.Outcome != ProbeOutcomeSuccess {
-		t.Fatalf("subscriber 1 = %+v, want ProbeOutcomeSuccess", r1)
-	}
-	if got := f2OnAdmittedCalls.Load(); got != 0 {
-		t.Fatalf("cancelled subscriber 2 OnAdmitted ran %d times, want 0", got)
-	}
-
-	sched.Stop()
-	assertNoSchedulerGoroutineLeak(t, beforeGoroutines)
 }
 
 // Regression for Verify-2 Item #1: when the active core's default outbound handler is untagged

@@ -2,7 +2,6 @@ package xray
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -668,15 +667,13 @@ func (m PolicyManifest) clone() PolicyManifest {
 }
 
 func newPolicySession(manifest *PolicyManifest) *PolicySession {
-	id := make([]byte, 8)
-	_, _ = rand.Read(id)
 	manualChoices := make(map[string]string, len(manifest.Groups))
 	for _, g := range manifest.Groups {
 		if g.Strategy == PolicyStrategySelect && g.Selected != nil && *g.Selected >= 0 && *g.Selected < len(g.Members) {
 			manualChoices[g.Balancer] = g.Members[*g.Selected].Tag
 		}
 	}
-	return newPolicySessionWithID(hex.EncodeToString(id), manifest, newPolicyReplayCache(maxPolicyReplayEntries), manualChoices)
+	return newPolicySessionWithID(randomHex(8), manifest, newPolicyReplayCache(maxPolicyReplayEntries), manualChoices)
 }
 
 func newPolicySessionWithID(sessionID string, manifest *PolicyManifest, replay *policyReplayCache, manualChoices map[string]string) *PolicySession {
@@ -2091,7 +2088,6 @@ func probePolicyMember(ctx context.Context, schedOverride *ProbeScheduler, req P
 	if sched == nil {
 		sched = coreProbeScheduler
 	}
-	cfg := runningConfig
 	if server == nil || !server.IsHealthy() || pol == nil || sched == nil {
 		coreServerMu.Unlock()
 		return ProbeResult{}, fmt.Errorf("%w: no active policy session", ErrPolicySessionChanged)
@@ -2122,10 +2118,7 @@ func probePolicyMember(ctx context.Context, schedOverride *ProbeScheduler, req P
 	expectedBalancer := group.Balancer
 	expectedTag := member.Tag
 	authoritativeDNSView := activePolicyDNSViewLocked(server, pol, req.DNSView)
-	if cfg != "" {
-		sched.UpdateConfigDescriptorsVersioned(cfg, coreConfigSeq)
-	}
-	_, desc, _ := sched.OutboundDescriptorSnapshot(expectedTag)
+	desc, _ := sched.OutboundDescriptor(expectedTag)
 	coreServerMu.Unlock()
 
 	keys := desc.Keys

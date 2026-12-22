@@ -2,10 +2,8 @@ package xray
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -424,24 +422,17 @@ func startFailover(spec FailoverSpec, timings failoverTimings) (err error) {
 	ownsScheduler := false
 	if sched == nil {
 		if coreProbeScheduler != nil && timings.spacing == coreProbeScheduler.MinKeySpacing() {
-			if runningConfig != "" {
-				coreProbeScheduler.UpdateConfigDescriptorsVersioned(runningConfig, coreConfigSeq)
-			}
 			sched = coreProbeScheduler
 		} else {
-			opts := DefaultProbeSchedulerOptions(coreSessionID, internet.PathGeneration())
-			opts.MinKeySpacing = timings.spacing
-			opts.AllowZeroSpacing = timings.spacing == 0
-			if timings.probe > 0 {
-				opts.DefaultNetworkTimeout = timings.probe
-			}
-			if timings.maxQueueWait > 0 {
-				opts.DefaultMaxQueueWait = timings.maxQueueWait
-			}
-			sched = NewProbeScheduler(opts)
-			if runningConfig != "" {
-				sched.UpdateConfigDescriptorsVersioned(runningConfig, coreConfigSeq)
-			}
+			sched = NewProbeScheduler(ProbeSchedulerOptions{
+				SessionID:                coreSessionID,
+				MinKeySpacing:            timings.spacing,
+				AllowZeroSpacing:         timings.spacing == 0,
+				DefaultNetworkTimeout:    timings.probe,
+				DefaultMaxQueueWait:      timings.maxQueueWait,
+				InitialNetworkGeneration: internet.PathGeneration(),
+			})
+			sched.UpdateConfigDescriptorsVersioned(runningConfig, coreConfigSeq)
 			ownsScheduler = true
 		}
 	}
@@ -450,11 +441,9 @@ func startFailover(spec FailoverSpec, timings failoverTimings) (err error) {
 			sched.Stop()
 		}
 	}
-	identity := make([]byte, 8)
-	_, _ = rand.Read(identity)
 	f := &failover{spec: spec, timings: timings, server: coreServer, routes: routes, open: open, done: make(chan struct{}),
 		turn: make(chan struct{}), backFirst: -1, backs: make(chan failoverBack, 1),
-		restored: make(chan failoverRestored, failoverMembers), missingTags: missing, instance: hex.EncodeToString(identity),
+		restored: make(chan failoverRestored, failoverMembers), missingTags: missing, instance: randomHex(8),
 		scheduler: sched, ownsScheduler: ownsScheduler}
 	f.observeFromNow()
 	// A missing server's outbound is closed, and only a missing server's is: any other closed one
@@ -492,7 +481,7 @@ func startFailover(spec FailoverSpec, timings failoverTimings) (err error) {
 		desc, _ := sched.OutboundDescriptor(tag)
 		keys := desc.Keys
 		if override, ok := timings.memberKeys[tag]; ok && len(override) > 0 {
-			if norm, err := normalizeInternalProbeKeys(override); err == nil && len(norm) > 0 {
+			if norm := normalizeInternalProbeKeys(override); len(norm) > 0 {
 				keys = norm
 			}
 		}
@@ -1043,20 +1032,17 @@ func (f *failover) ask(parent context.Context, member *failoverMember, priority 
 				},
 				BypassCache:    true,
 				BypassCoalesce: true,
-				OnAdmitted: func(_ ProbeAdmission) {
-					select {
-					case admittedCh <- struct{}{}:
-					default:
-					}
-				},
 			}, func(dialCtx context.Context, adm ProbeAdmission) ProbeRunResult {
-				var dialObs session.ProbeDialObserver
+				admittedCh <- struct{}{}
+				dialObs := adm.DialObserver()
 				if f.timings.onDialStart != nil {
-					dialObs = adm.DialObserver(func(_ string) {
-						f.timings.onDialStart(member.tag, f.now(), adm.QueueWait)
-					})
-				} else {
-					dialObs = adm.DialObserver()
+					dialObs = func(ctx context.Context, network, address string) error {
+						err := adm.DialObserver()(ctx, network, address)
+						if err == nil {
+							f.timings.onDialStart(member.tag, f.now(), adm.QueueWait)
+						}
+						return err
+					}
 				}
 				return eval(dialCtx, dialObs)
 			})

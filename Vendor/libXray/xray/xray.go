@@ -217,9 +217,9 @@ func runXrayFromJSON(configJSON string, manifestRaw json.RawMessage, hasManifest
 	if policy != nil {
 		sessionID = policy.SessionID()
 	} else {
-		sessionID = newRandomSessionID()
+		sessionID = randomHex(8)
 	}
-	scheduler := NewProbeScheduler(DefaultProbeSchedulerOptions(sessionID, internet.PathGeneration()))
+	scheduler := NewProbeScheduler(ProbeSchedulerOptions{SessionID: sessionID, InitialNetworkGeneration: internet.PathGeneration()})
 	pathUnsub := internet.OnSocketPathChange(func() {
 		scheduler.NotifyNetworkChanged()
 		notifyPolicyFallbackNetworkChanged()

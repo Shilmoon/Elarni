@@ -1,8 +1,6 @@
 package xray
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -123,9 +121,7 @@ func readRuleSets(configJSON string) (*ruleSetsSection, error) {
 // installRuleSets gives a core that has not started yet the rule sets of its configuration and
 // the server it starts on.
 func installRuleSets(server *core.Instance, configJSON string, section *ruleSetsSection) *ruleSets {
-	identity := make([]byte, 8)
-	_, _ = rand.Read(identity)
-	sets := &ruleSets{core: hex.EncodeToString(identity), installed: []string{}, members: map[string]string{}, unheld: map[string]bool{}}
+	sets := &ruleSets{core: randomHex(8), installed: []string{}, members: map[string]string{}, unheld: map[string]bool{}}
 	if section == nil {
 		return sets
 	}
