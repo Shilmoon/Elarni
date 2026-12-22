@@ -40,7 +40,9 @@ func SwitchXrayFromJSON(configJSON string, started func()) error {
 		section *ruleSetsSection
 	)
 	err := share.ValidateClientFileAccess([]byte(configJSON))
-	if err == nil {
+	if err != nil {
+		err = coreFailure("xray_config_invalid", err)
+	} else {
 		err = WithAssetScope(nil, func() (err error) {
 			config, section, err = loadCore(configJSON)
 			return err

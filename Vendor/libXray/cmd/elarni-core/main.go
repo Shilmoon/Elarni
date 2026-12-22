@@ -18,6 +18,7 @@ import (
 	libdns "github.com/xtls/libxray/dns"
 	"github.com/xtls/libxray/xray"
 	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/finalmask/xdns"
 )
 
 const maxMessage = 16 * 1024 * 1024
@@ -525,7 +526,8 @@ type metricsGate struct {
 }
 
 func (gate *metricsGate) due(metrics xray.RuntimeMetrics, logs bool, now time.Time) bool {
-	metrics.HeapAllocBytes, metrics.HeapSysBytes = 0, 0
+	// XDNS polls move its counts on an idle tunnel: they ride along too
+	metrics.HeapAllocBytes, metrics.HeapSysBytes, metrics.XDNS = 0, 0, xdns.Counters{}
 	if gate.sent && !logs && metrics == gate.last && now.Sub(gate.at) < metricsHeartbeat {
 		return false
 	}

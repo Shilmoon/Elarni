@@ -490,6 +490,9 @@ func TestFailoverThroughInvoke(t *testing.T) {
 	if ok, _ := call("runXrayFromJson", map[string]any{"configJSON": config, "failover": spec("a", "b")}); !ok {
 		t.Fatal("the core did not start with its failover servers")
 	}
+	if ok, state := call("getXrayState", nil); !ok || state["running"] != true || state["supportsOutboundTag"] != true {
+		t.Fatalf("the running core did not advertise tagged checks: %v %v", ok, state)
+	}
 	ok, data := call("readFailover", nil)
 	status, _ := data["status"].(map[string]any)
 	members, _ := status["members"].([]any)
@@ -904,6 +907,56 @@ func freePort(t *testing.T) int {
 	}
 	t.Fatal("no free port below the ephemeral range")
 	return 0
+}
+
+// A probe may name the outbound it goes through only in the running core: any other probe has a
+// core or a path of its own, and a tag it would not follow is refused.
+func TestPingOutboundTagIsForTheRunningCore(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })}
+	go server.Serve(listener)
+	defer server.Close()
+	const freedom = `{"outbounds":[{"tag":"direct","protocol":"freedom","settings":{"finalRules":[{"action":"allow","ip":["127.0.0.1/32"]}]}}]}`
+	ping := func(extra map[string]any) string {
+		request := map[string]any{"outboundTag": "direct", "url": "http://" + listener.Addr().String() + "/", "timeout": 2,
+			"method": "GET", "expectedStatus": 204, "expectedBody": ""}
+		for key, value := range extra {
+			request[key] = value
+		}
+		payload, _ := json.Marshal(request)
+		var response struct {
+			Success bool   `json:"success"`
+			Error   string `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(invokePing(payload)), &response); err != nil {
+			t.Fatal(err)
+		}
+		if response.Success {
+			return "passed"
+		}
+		return response.Error
+	}
+	for name, extra := range map[string]map[string]any{"a temporary core": {"configJSON": freedom}, "the packet path": {"packetPath": true},
+		"a temporary core's transfer": {"configJSON": freedom, "transfer": true}, "the packet path's transfer": {"packetPath": true, "transfer": true}} {
+		if got := ping(extra); got != "invalid_running_core_probe" {
+			t.Errorf("a probe through %s that names an outbound: %s", name, got)
+		}
+	}
+	if err := xray.RunXrayFromJSON(freedom); err != nil {
+		t.Fatal(err)
+	}
+	defer xray.StopXray()
+	for tag, want := range map[string]string{"direct": "outbound_not_a_server", "missing": "unknown_outbound", "": "passed"} {
+		if got := ping(map[string]any{"runningCore": true, "outboundTag": tag}); got != want {
+			t.Errorf("a running-core probe through %q: %s, want %s", tag, got, want)
+		}
+		if got := ping(map[string]any{"runningCore": true, "outboundTag": tag, "transfer": true}); tag != "" && got != want {
+			t.Errorf("a running-core transfer check through %q: %s, want %s", tag, got, want)
+		}
+	}
 }
 
 // Replays the shared probe_schedule.json contract fixture against Go's probe

@@ -2,10 +2,12 @@ package xray
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
-	"fmt"
 	"runtime/debug"
 	"runtime/metrics"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,8 +17,11 @@ import (
 	"github.com/xtls/xray-core/common/flightrecorder"
 	"github.com/xtls/xray-core/common/probe"
 	"github.com/xtls/xray-core/core"
+	featureoutbound "github.com/xtls/xray-core/features/outbound"
 	featurestats "github.com/xtls/xray-core/features/stats"
 	_ "github.com/xtls/xray-core/main/distro/all"
+	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet/finalmask/xdns"
 )
 
 var (
@@ -24,6 +29,59 @@ var (
 	coreServer   *core.Instance
 	memoryLimit  atomic.Int64
 )
+
+// outboundFacts is what a check of the running core knows of an outbound: whether it carries XDNS,
+// and whether it leads to a server, which one that goes direct, drops, answers DNS or leads back
+// into the core does not.
+type outboundFacts struct{ xdns, server bool }
+
+// With coreServer, under coreServerMu. coreGeneration grows when a core is installed, stopped or
+// given new routing: an answer that began under another number says nothing about this core. It is
+// read without the lock too, by the selector's loop, which StopXray waits for while it holds it.
+// coreOutbounds holds the running configuration's outbounds by their tags, and is replaced whole.
+var (
+	coreGeneration atomic.Uint64
+	coreOutbounds  map[string]outboundFacts
+)
+
+// routingCommitMu orders what the selector makes of its checks with a routing reload, a short step of
+// each: ReloadRouting holds it from replacing the rules until coreGeneration has grown, and the
+// selector from the end of each check, where it validates the generation the check ran under, through
+// what it applies and publishes of it, a round's move included (settles). So that comes under the
+// rules the check ran under or sees the new generation. The selector's loop cannot take coreServerMu,
+// which StopXray holds while it waits for that loop. Neither holds it for a probe, a transfer, a round
+// or a wait for the selector. Lock order: coreServerMu, routingCommitMu, probeStartup (WithAssetScope),
+// the router's own lock, failover.mu.
+var routingCommitMu sync.Mutex
+
+// noteCoreFacts records a change of the running core, to configJSON or, with "", to none. The
+// caller holds coreServerMu.
+func noteCoreFacts(configJSON string) {
+	coreGeneration.Add(1)
+	coreOutbounds = nil
+	if configJSON == "" {
+		return
+	}
+	var config struct {
+		Outbounds []struct {
+			Tag      string `json:"tag"`
+			Protocol string `json:"protocol"`
+		} `json:"outbounds"`
+	}
+	_ = json.Unmarshal([]byte(configJSON), &config)
+	// A configuration whose carriers cannot be read is taken as all XDNS: its checks name a tag.
+	carriers, err := share.XDNSCarrierTags([]byte(configJSON))
+	coreOutbounds = map[string]outboundFacts{}
+	for _, outbound := range config.Outbounds {
+		local := false
+		// As Xray reads a protocol, with its two short names.
+		switch strings.ToLower(outbound.Protocol) {
+		case "freedom", "direct", "blackhole", "block", "dns", "loopback":
+			local = true
+		}
+		coreOutbounds[outbound.Tag] = outboundFacts{xdns: err != nil || carriers[outbound.Tag], server: !local}
+	}
+}
 
 var ErrAlreadyRunning = errors.New("xray is already running")
 
@@ -35,6 +93,8 @@ type RuntimeMetrics struct {
 	DownlinkBytes     int64  `json:"downlinkBytes"`
 	ActiveTCPSessions int64  `json:"activeTcpSessions"`
 	ActiveUDPSessions int64  `json:"activeUdpSessions"`
+	// XDNS adds up the transport counts of the running core's XDNS handlers, left out without one (Elarni)
+	XDNS xdns.Counters `json:"xdns,omitzero"`
 }
 
 func SetMemoryLimit(bytes int64) int64 {
@@ -53,7 +113,7 @@ func GetRuntimeMetrics() (RuntimeMetrics, error) {
 	heap := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}, {Name: "/memory/classes/heap/unused:bytes"},
 		{Name: "/memory/classes/heap/free:bytes"}, {Name: "/memory/classes/heap/released:bytes"}}
 	metrics.Read(heap)
-	result := RuntimeMetrics{MemoryLimitBytes: memoryLimit.Load()}
+	result := RuntimeMetrics{MemoryLimitBytes: memoryLimit.Load(), XDNS: xdnsCounters(coreServer)}
 	for i, sample := range heap {
 		if sample.Value.Kind() != metrics.KindUint64 {
 			continue
@@ -85,6 +145,21 @@ func GetRuntimeMetrics() (RuntimeMetrics, error) {
 	return result, nil
 }
 
+// xdnsCounters adds up the XDNS counts of the handlers the core has now: not those of a handler it no longer has
+// or of another core, as the account of the process would (Elarni).
+func xdnsCounters(server *core.Instance) (counters xdns.Counters) {
+	manager, ok := server.GetFeature(featureoutbound.ManagerType()).(featureoutbound.Manager)
+	if !ok {
+		return counters
+	}
+	for _, handler := range manager.ListHandlers(context.Background()) {
+		if owner, ok := handler.(interface{ UDPMasks() []finalmask.UDPMask }); ok {
+			xdns.AddCounters(&counters, owner.UDPMasks())
+		}
+	}
+	return counters
+}
+
 func StartXrayFromJSON(configJSON string) (*core.Instance, error) {
 	server, _, err := startCore(configJSON)
 	return server, err
@@ -93,7 +168,7 @@ func StartXrayFromJSON(configJSON string) (*core.Instance, error) {
 // startCore starts a core, with the rule sets its configuration holds for its backup servers.
 func startCore(configJSON string) (*core.Instance, *ruleSets, error) {
 	if err := share.ValidateClientFileAccess([]byte(configJSON)); err != nil {
-		return nil, nil, fmt.Errorf("xray_config_invalid: %w", err)
+		return nil, nil, coreFailure("xray_config_invalid", err)
 	}
 	return startLoaded(configJSON, nil, nil, nil)
 }
@@ -102,11 +177,11 @@ func startCore(configJSON string) (*core.Instance, *ruleSets, error) {
 func loadCore(configJSON string) (*core.Config, *ruleSetsSection, error) {
 	config, err := core.LoadConfig("json", bytes.NewReader([]byte(configJSON)))
 	if err != nil {
-		return nil, nil, fmt.Errorf("xray_config_invalid: %w", err)
+		return nil, nil, coreFailure("xray_config_invalid", err)
 	}
 	section, err := readRuleSets(configJSON)
 	if err != nil {
-		return nil, nil, fmt.Errorf("xray_config_invalid: %w", err)
+		return nil, nil, coreFailure("xray_config_invalid", err)
 	}
 	return config, section, nil
 }
@@ -135,7 +210,7 @@ func startLoaded(configJSON string, config *core.Config, section *ruleSetsSectio
 		var err error
 		server, err = core.New(config)
 		if err != nil {
-			return fmt.Errorf("xray_initialization_failed: %w", err)
+			return coreFailure("xray_initialization_failed", err)
 		}
 		// Before the listeners serve: the first connection is routed by the server the core starts on.
 		sets = installRuleSets(server, configJSON, section)
@@ -150,7 +225,7 @@ func startLoaded(configJSON string, config *core.Config, section *ruleSetsSectio
 		_ = server.Close()
 		// Elarni: it took the system dialer when it was made
 		server.ForgetSystemDialer()
-		return nil, nil, fmt.Errorf("xray_start_failed: %w", err)
+		return nil, nil, coreFailure("xray_start_failed", err)
 	}
 	if previous != nil {
 		takeOverQUICNames(server, previous)
@@ -181,6 +256,7 @@ func runCore(configJSON string, start func() (*core.Instance, *ruleSets, error))
 	// A tun that is gone ends the core for the apps: they are told rather than left to ask.
 	server.OnInboundFailure(coreChanged)
 	runningConfig = configJSON
+	noteCoreFacts(configJSON)
 	tunnelRules, tunnelRest = perAppGate(configJSON)
 	keptOpened = nil
 
@@ -216,6 +292,7 @@ func stopCore() error {
 		// system dialer held the core until the next one started.
 		coreServer.ForgetSystemDialer()
 		coreServer, coreRuleSets, tunnelRules, keptOpened, runningConfig, replacedGate = nil, nil, nil, nil, "", nil
+		noteCoreFacts("")
 		debug.FreeOSMemory()
 		if err != nil {
 			return err

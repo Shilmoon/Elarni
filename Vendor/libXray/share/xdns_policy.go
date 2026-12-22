@@ -157,6 +157,24 @@ func xdnsCarrier(outbound map[string]any) bool {
 	return xdnsMaskType(mask)
 }
 
+// XDNSCarrierTags reads a client configuration for its running core: for the tag of each outbound,
+// "" for one without a tag, whether an outbound under it is an XDNS carrier (xdnsCarrier).
+func XDNSCarrierTags(configJSON []byte) (map[string]bool, error) {
+	value, err := decodeStrictJSON(configJSON)
+	if err != nil {
+		return nil, err
+	}
+	root, _ := value.(map[string]any)
+	outbounds, _ := foldedValue(root, "outbounds").([]any)
+	tags := map[string]bool{}
+	for _, item := range outbounds {
+		outbound, _ := item.(map[string]any)
+		tag, _ := foldedString(outbound, "tag")
+		tags[tag] = tags[tag] || xdnsCarrier(outbound)
+	}
+	return tags, nil
+}
+
 func xdnsMaskType(mask map[string]any) bool {
 	udp, _ := foldedValue(mask, "udp").([]any)
 	for _, item := range udp {
