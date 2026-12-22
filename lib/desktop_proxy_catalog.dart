@@ -1485,28 +1485,25 @@ extension _ProxyCatalog on DesktopProxy {
     CatalogMap? manifest,
   ) {
     if (manifest == null) return (fallback: null, latency: null);
-    final manifestGroups = catalogList(manifest['groups']);
-    final hasFallback = manifestGroups.any((g) => g['strategy'] == 'fallback');
-    final hasLatency = manifestGroups.any((g) => g['strategy'] == 'url-test');
-    final autoTargets = catalogList(
+    final strategies = {
+      for (final group in catalogList(manifest['groups'])) group['strategy'],
+    };
+    final own = catalogList(
       catalogMap(catalog.data['automation'] ?? const {})['targets'],
     );
-    final probeTargets = autoTargets.isNotEmpty
-        ? autoTargets
-        : _livenessTargets;
+    // The core refuses a target with any key but its address.
+    List<CatalogMap> pages(List<CatalogMap> from) => [
+      for (final page in from.take(8)) {'url': page['url']},
+    ];
+    final targets = pages(own.isNotEmpty ? own : _livenessTargets);
+    if (targets.isEmpty) return (fallback: null, latency: null);
+    final spec = {
+      'targets': targets,
+      if (_transferTargets.isNotEmpty) 'transfers': pages(_transferTargets),
+    };
     return (
-      fallback: hasFallback && probeTargets.isNotEmpty
-          ? {
-              'targets': probeTargets,
-              if (_transferTargets.isNotEmpty) 'transfers': _transferTargets,
-            }
-          : null,
-      latency: hasLatency && probeTargets.isNotEmpty
-          ? {
-              'targets': probeTargets,
-              if (_transferTargets.isNotEmpty) 'transfers': _transferTargets,
-            }
-          : null,
+      fallback: strategies.contains('fallback') ? spec : null,
+      latency: strategies.contains('url-test') ? spec : null,
     );
   }
 

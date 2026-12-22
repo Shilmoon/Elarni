@@ -2245,6 +2245,9 @@ void main() {
         livenessTargets: const [
           {'id': 'probe1', 'url': 'https://probe.test/204', 'expectedStatus': 204, 'expectedBody': ''},
         ],
+        transferTargets: const [
+          {'id': 'page1', 'url': 'https://transfer.test/file'},
+        ],
         hostLookup: (host) async {
           if (host == 'member-b.example') {
             if (!memberBResolved) throw const SocketException('NXDOMAIN');
@@ -2303,8 +2306,17 @@ void main() {
 
       await proxy.request('connect');
       expect(coreStarts, 1);
-      expect(startPayloads[0]['policyFallback'], isA<Map>());
-      expect(startPayloads[0]['policyLatency'], isA<Map>());
+      // The core refuses a target with any key but `url`.
+      const spec = {
+        'targets': [
+          {'url': 'https://probe.test/204'},
+        ],
+        'transfers': [
+          {'url': 'https://transfer.test/file'},
+        ],
+      };
+      expect(startPayloads[0]['policyFallback'], spec);
+      expect(startPayloads[0]['policyLatency'], spec);
 
       memberBResolved = true;
       final deadline = DateTime.now().add(patience);
@@ -2312,10 +2324,8 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 40));
       }
       expect(coreStarts, 2);
-      expect(startPayloads[1]['policyFallback'], isA<Map>(), reason: 'F3 restart must preserve policyFallback spec');
-      expect(startPayloads[1]['policyLatency'], isA<Map>(), reason: 'F3 restart must preserve policyLatency spec');
-      expect(catalogList(catalogMap(startPayloads[1]['policyFallback'])['targets']), hasLength(1));
-      expect(catalogList(catalogMap(startPayloads[1]['policyLatency'])['targets']), hasLength(1));
+      expect(startPayloads[1]['policyFallback'], spec, reason: 'F3 restart must preserve policyFallback spec');
+      expect(startPayloads[1]['policyLatency'], spec, reason: 'F3 restart must preserve policyLatency spec');
       await proxy.request('checkPolicyGroup', {'id': 'g1'});
       expect(checkedGroups, contains(0));
     });
