@@ -2752,7 +2752,7 @@ fn export_source_exclusion(sub: &BackupExportSubscriptionV2) -> Option<BackupSha
 
 /// Sanitizes a typed pre-export backup v2 catalog graph matching Go `SanitizeCatalogBackupV2`.
 pub fn sanitize_backup_catalog_v2(
-    input: &BackupExportCatalogV2,
+    mut input: BackupExportCatalogV2,
     policy_group_import_version: u32,
 ) -> Result<BackupSanitizeReply, PolicyError> {
     check_backup_header(
@@ -2767,6 +2767,15 @@ pub fn sanitize_backup_catalog_v2(
     let (mut all_catalog_nodes, mut selectable_owner, mut excluded_subs) =
         (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());
     let mut counts = BackupExclusionCounts::default();
+    for sub in &mut input.subscriptions {
+        for node in sub.nodes.iter_mut().chain(&mut sub.hidden_nodes) {
+            drop_nulls(&mut node.config);
+        }
+    }
+    for route in &mut input.routes {
+        drop_nulls(&mut route.profile);
+        route.provider_profile.iter_mut().for_each(drop_nulls);
+    }
     for sub in &input.subscriptions {
         check_backup_id(&sub.id, "subscriptionId")?;
         if !all_subs.insert(sub.id.clone()) || sub.name.len() > MAX_BACKUP_NAME_BYTES {
@@ -3249,17 +3258,16 @@ fn is_ip_addr_with_optional_zone(s: &str) -> bool {
     false
 }
 
-/// A copy of [value] without the null members of its objects: the core writes an option an imported
-/// server does not set as null. A null in a list stays, and is refused.
-fn without_nulls(value: &Value) -> Value {
+/// Removes the null members of the objects in [value]: the core writes an option an imported server
+/// does not set as null. A null in a list stays, and is refused.
+fn drop_nulls(value: &mut Value) {
     match value {
-        Value::Object(fields) => fields
-            .iter()
-            .filter(|(_, field)| !field.is_null())
-            .map(|(key, field)| (key.clone(), without_nulls(field)))
-            .collect(),
-        Value::Array(items) => items.iter().map(without_nulls).collect(),
-        _ => value.clone(),
+        Value::Object(fields) => {
+            fields.retain(|_, field| !field.is_null());
+            fields.values_mut().for_each(drop_nulls);
+        }
+        Value::Array(items) => items.iter_mut().for_each(drop_nulls),
+        _ => {}
     }
 }
 
@@ -3270,7 +3278,6 @@ fn validate_and_project_happ_profile(
     if has_duplicate_folded_keys(profile) {
         return Err(err());
     }
-    let profile = without_nulls(profile);
     let obj = profile
         .as_object()
         .filter(|m| !m.is_empty())
@@ -3339,9 +3346,14 @@ fn validate_and_project_happ_profile(
                 }
                 Value::Array(proj)
             }
-            "Name" => check_str(val, &|s| {
-                !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control)
-            })?,
+            "Name" => {
+                if val.is_null() {
+                    continue;
+                }
+                check_str(val, &|s| {
+                    !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control)
+                })?
+            }
             "GlobalProxy" | "FakeDNS" | "UseChunkFiles" => {
                 Value::String(valid_happ_text_bool(val).ok_or_else(err)?.to_owned())
             }
@@ -3365,6 +3377,7 @@ fn validate_and_project_happ_profile(
                 check_str(val, &|s| s.is_empty() || valid_happ_url(s, false))?
             }
             "LastUpdated" => match val {
+                Value::Null => continue,
                 Value::String(s) if s.len() <= 128 && !s.chars().any(char::is_control) => {
                     Value::String(s.clone())
                 }
@@ -3799,10 +3812,12 @@ fn check_closed_outbound_settings(proto: &str, raw: Option<&Value>) -> bool {
 }
 
 fn validate_and_project_xray_config(raw: &Value, cap: u32) -> Result<Value, PolicyError> {
-    let mut wrapped = without_nulls(raw);
-    if wrapped.get("protocol").is_some() && wrapped.get("outbounds").is_none() {
-        wrapped = json!({ "outbounds": [wrapped] });
-    }
+    let orig_obj = raw.as_object().ok_or(PolicyError::InvalidField("config"))?;
+    let wrapped = if orig_obj.contains_key("protocol") && !orig_obj.contains_key("outbounds") {
+        json!({ "outbounds": [raw.clone()] })
+    } else {
+        raw.clone()
+    };
     validate_elarni_groups(&wrapped, cap).map_err(|_| PolicyError::InvalidField("elarniGroups"))?;
     crate::profile::validate_provider_policy_profile(&wrapped)
         .map_err(|_| PolicyError::InvalidField("config"))?;

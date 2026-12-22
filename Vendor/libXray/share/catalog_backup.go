@@ -157,6 +157,50 @@ func ValidateCatalogBackup(data json.RawMessage) (*CatalogBackup, error) {
 	return &backup, nil
 }
 
+// The config of a server as the core imports it; ok is false when the core refuses it.
+func importedBackupNode(node *BackupNode, options ClientImportOptions) (config json.RawMessage, ok bool) {
+	content, _ := node.Config["url"].(string)
+	switch node.Format {
+	case "xrayProfile":
+		// Escaped for HTML, a config within the import's limit could exceed it.
+		var encoded strings.Builder
+		encoder := json.NewEncoder(&encoded)
+		encoder.SetEscapeHTML(false)
+		if encoder.Encode(node.Config) != nil {
+			return nil, false
+		}
+		content = strings.TrimSuffix(encoded.String(), "\n") // Encode ends with one.
+	case "telegram":
+		if len(node.Config) != 1 || !strings.HasPrefix(content, "tg://proxy?") {
+			return nil, false
+		}
+	default:
+		return nil, false
+	}
+	imported, err := ImportClientProfilesWithOptions(content, options)
+	if err != nil || len(imported.Profiles) != 1 || imported.Profiles[0].Format != node.Format {
+		return nil, false
+	}
+	return imported.Profiles[0].Config, true
+}
+
+// Whether the core imports every server of a version 2 catalog, the hidden ones too. The domain library
+// checks the rest: it does not know what the core accepts.
+func backupServersImport(catalog json.RawMessage) bool {
+	var backup CatalogBackup
+	if json.Unmarshal(catalog, &backup) != nil {
+		return false
+	}
+	for _, source := range backup.Subscriptions {
+		for _, node := range slices.Concat(source.Nodes, source.HiddenNodes) {
+			if _, ok := importedBackupNode(&node, ClientImportOptions{PolicyGroupImportVersion: PolicyGroupImportV1}); !ok {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // Checks one server and normalizes its profile in place; seen collects every server ID.
 func validBackupNode(node *BackupNode, seen map[string]bool, validID *regexp.Regexp) bool {
 	if node.IPPreference != "" && (node.Format != "xrayProfile" ||
@@ -167,28 +211,15 @@ func validBackupNode(node *BackupNode, seen map[string]bool, validID *regexp.Reg
 		return false
 	}
 	seen[node.ID] = true
-	var content string
-	switch node.Format {
-	case "xrayProfile":
-		encoded, err := json.Marshal(node.Config)
-		if err != nil {
-			return false
-		}
-		content = string(encoded)
-	case "telegram":
-		content, _ = node.Config["url"].(string)
-		if len(node.Config) != 1 || !strings.HasPrefix(content, "tg://proxy?") {
-			return false
-		}
-	default:
+	config, ok := importedBackupNode(node, ClientImportOptions{})
+	if !ok {
 		return false
 	}
-	imported, err := ImportClientProfiles(content)
-	if err != nil || len(imported.Profiles) != 1 || imported.Profiles[0].Format != node.Format {
-		return false
-	}
-	if node.Format == "xrayProfile" && json.Unmarshal(imported.Profiles[0].Config, &node.Config) != nil {
-		return false
+	if node.Format == "xrayProfile" {
+		node.Config = nil // A map would keep what the import replaced.
+		if json.Unmarshal(config, &node.Config) != nil {
+			return false
+		}
 	}
 	if len(node.GroupOverrides) > 256 {
 		return false
@@ -252,11 +283,13 @@ func SealCatalogBackup(catalog json.RawMessage, password string) (string, error)
 	if !known || len(catalog) > maxBackupBytes || version == 2 && marked {
 		return "", errors.New("invalid_backup")
 	}
+	// A backup that restore would reject must fail now, not when it is needed.
 	if version == 1 {
-		// A backup that restore would reject must fail now, not when it is needed.
 		if _, err := ValidateCatalogBackup(catalog); err != nil {
 			return "", err
 		}
+	} else if !backupServersImport(catalog) {
+		return "", errors.New("invalid_backup")
 	}
 	envelope := backupEnvelope{Format: "elarni-backup", Version: version, Salt: make([]byte, 16)}
 	if _, err := rand.Read(envelope.Salt); err != nil {
@@ -280,9 +313,7 @@ func SealCatalogBackup(catalog json.RawMessage, password string) (string, error)
 func OpenCatalogBackup(text, password string) (json.RawMessage, error) {
 	invalid := errors.New("invalid_backup")
 	var envelope backupEnvelope
-	decoder := json.NewDecoder(strings.NewReader(text))
-	decoder.DisallowUnknownFields()
-	if len(text) > 12*1024*1024 || decoder.Decode(&envelope) != nil || decoder.More() ||
+	if len(text) > 12*1024*1024 || DecodeExactJSON([]byte(text), &envelope) != nil ||
 		envelope.Format != "elarni-backup" || len(envelope.Salt) != 16 ||
 		len(envelope.Nonce) != 12 || len(envelope.Data) < 16 || len(envelope.Data) > maxBackupBytes+16 {
 		return nil, invalid
@@ -299,7 +330,7 @@ func OpenCatalogBackup(text, password string) (json.RawMessage, error) {
 	if err != nil {
 		return nil, invalid
 	}
-	if version, _ := backupHeader(plain); version != envelope.Version {
+	if version, _ := backupHeader(plain); version != envelope.Version || version == 2 && !backupServersImport(plain) {
 		return nil, invalid
 	}
 	return json.RawMessage(plain), nil

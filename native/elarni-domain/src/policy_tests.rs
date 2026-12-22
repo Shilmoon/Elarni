@@ -10243,6 +10243,19 @@ mod backup_v2_tests {
             sealed["routes"][0]["profile"],
             json!({"RouteOrder": "block-proxy-direct", "DnsHosts": {"a.invalid": "192.0.2.1"}})
         );
+
+        // Only an export has them: a file to restore was written without.
+        assert!(validate(&serde_json::to_vec(&sealed).unwrap(), 0).is_ok());
+        for path in [
+            "/subscriptions/0/nodes/0/config",
+            "/subscriptions/0/nodes/0/config/outbounds/0/settings",
+            "/routes/0/profile",
+        ] {
+            let mut foreign = sealed.clone();
+            foreign.pointer_mut(path).unwrap()["foreign"] = Value::Null;
+            let raw = serde_json::to_vec(&foreign).unwrap();
+            assert!(validate(&raw, 0).is_err(), "{path}");
+        }
     }
 
     #[test]

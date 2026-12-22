@@ -734,6 +734,7 @@
         "Vendor/libXray/share/subscription_account.go",
         "Vendor/libXray/share/subscription_fetch.go",
         "Vendor/libXray/share/subscription_fetch_test.go",
+        "Vendor/libXray/share/testdata/backup_v2.sealed.json",
         "Vendor/libXray/share/testdata/client_input_cases.json",
         "Vendor/libXray/share/testdata/compiled_routing.json",
         "Vendor/libXray/share/testdata/compose_server_cases.json",

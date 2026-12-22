@@ -2005,3 +2005,45 @@ func TestInvokeRunXrayFromJSONQualifiesFailoverBeforePolicyControllers(t *testin
 		t.Fatalf("policy controllers emitted %d probe(s) despite failed reserve failover startup, want 0", got)
 	}
 }
+
+// The reply and the import of a server hold its config in its own characters: escaped for HTML, one of 3 MiB
+// of ampersands would exceed the limits of both.
+func TestCatalogBackupOpensAfterItWasSealed(t *testing.T) {
+	invoke := func(method string, payload map[string]any) map[string]json.RawMessage {
+		var request bytes.Buffer
+		encoder := json.NewEncoder(&request)
+		encoder.SetEscapeHTML(false)
+		if err := encoder.Encode(map[string]any{"apiVersion": 1, "method": method, "payload": payload}); err != nil {
+			t.Fatal(err)
+		}
+		var response struct {
+			Success bool
+			Error   string
+			Data    map[string]json.RawMessage
+		}
+		if err := json.Unmarshal([]byte(Invoke(request.String())), &response); err != nil || !response.Success {
+			t.Fatalf("%s: %v %s", method, err, response.Error)
+		}
+		return response.Data
+	}
+	config := func(path string) string {
+		return `{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"10.0.0.1","port":443,` +
+			`"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]},` +
+			`"streamSettings":{"network":"ws","wsSettings":{"path":"/` + path + `"}}}]}`
+	}
+	for name, server := range map[string]string{
+		"ampersands":                  config(strings.Repeat("&", 3<<20)),
+		"as long as an import may be": config(strings.Repeat("a", 4<<20-len(config("")))),
+	} {
+		catalog := `{"version":2,"subscriptions":[{"id":"s","name":"S","nodes":[{"id":"n","name":"N","format":"xrayProfile","config":` + server + `}]}]}`
+		var text string
+		sealed := invoke("sealCatalogBackup", map[string]any{"catalog": json.RawMessage(catalog), "password": "synthetic backup password"})
+		if err := json.Unmarshal(sealed["text"], &text); err != nil {
+			t.Fatal(name, err)
+		}
+		opened := invoke("openCatalogBackup", map[string]any{"text": text, "password": "synthetic backup password"})
+		if string(opened["catalog"]) != catalog {
+			t.Fatal(name + ": the catalog changed on the way")
+		}
+	}
+}
