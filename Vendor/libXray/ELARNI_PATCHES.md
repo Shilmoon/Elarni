@@ -161,6 +161,8 @@ and a path that ends with `/` for the whole folder.
   running core reaches it yet; every entry point still refuses the mask outside the bounded link
   form. elarni-domain returns the same refusal categories, pinned by a shared corpus. Test:
   `share/xdns_policy_test.go` with `share/testdata/{xdns_cases,xdns_capacity_cases}.json`.
+  Synthetic panel templates replay XDNS feeds through import and the provider reply while the app
+  still refuses them. Test: `share/xdns_panels_test.go` with `share/testdata/xdns_panels.json`.
 
 ## Config preparation and building
 
@@ -207,6 +209,19 @@ and a path that ends with `/` for the whole folder.
 - `xray/xray.go`: runtime metrics are bounded and read the heap from `runtime/metrics`, which does
   not stop the world as `ReadMemStats` did every second. Test: `xray/xray_test.go`,
   `cmd/elarni-core/metrics_test.go`.
+- `xray/xray.go`, `cmd/elarni-core/main.go`: the metrics add an `xdns` object of numbers, the counts of
+  the running core's XDNS handlers, and leave it out without one. The helper sends them along with
+  other changes, never in a frame of their own. Test: `xray/xdns_metrics_test.go`.
+- `xray/{logs,xray,reload,failover,switch}.go`: an error of a core that does not load, start or reload
+  starts with its code, and its cause goes through the redaction of the logs. Test:
+  `xray/logs_test.go`.
+- `xray/switch.go`, `xray/xray.go`: `SwitchXrayFromJSON` replaces the running core by a new one in the
+  same process over the TUN device it holds, so the desktop changes servers without a gap in which
+  apps' traffic leaves outside the tunnel. The new core takes over the FakeDNS tables and the QUIC
+  names. It refuses with `ErrRestartNeeded`, the running core untouched, when no healthy core runs, the
+  per-app gate differs or the configuration does not load, and ends the tunnel when the new core
+  fails. A core whose start fails forgets its system dialer. Test:
+  `xray/{switch,switch_tun,switch_tun_linux,switch_tun_windows}_test.go`.
 - `xray/procs.go`: macOS runs the core on two Ps and Windows on up to four unless `GOMAXPROCS` is
   set. On macOS this cut the CPU per GB of WireGuard and Hysteria2 by more than half, because idle
   Ps spun for each packet's handoff. On Windows two Ps limited TUN transfers over several streams,
@@ -237,6 +252,16 @@ and a path that ends with `/` for the whole folder.
   selector judges a server by its own traffic, confirms with a probe, and finds servers that freeze
   larger downloads with a transfer check. Test: `xray/failover_test.go`,
   `cmd/elarni-core/failover_test.go`.
+- `xray/failover.go`: while no server answers, a retry that has no other server to ask asks one backup
+  that only failed a probe, the one asked longest ago. A failed early request keeps the time of the
+  backup's failure, and so its next regular turn. Test: `xray/failover_test.go`.
+- `xray/failover.go`: the cleanup of a failed server the traffic left ends its unfinished dials past
+  the stall limit too. Test: `xray/failover_dials_test.go`.
+- `xray/{failover,reload,xray}.go`: the selector applies what a check found under
+  `routingCommitMu`, wholly before or after a routing reload. An XDNS member passes only on a 2xx answer
+  read to its end, its fetches are never hedged, and a check of it that a reload outlived says nothing.
+  A reload may not remove a running selector's XDNS member. Test: `xray/failover_test.go`,
+  `xray/reload_test.go`.
 - `xray/failover.go`: a provider's reserve (`FailoverSpec.reserve`) with strict targets: status 204,
   HTTPS, verified certificates, no redirects. The selector qualifies the first server at the start
   and the host waits for that verdict (`FailoverStartWorks`); the start fails when no server works.
@@ -287,11 +312,20 @@ and a path that ends with `/` for the whole folder.
   not close in time is kept in quarantine until it does. Results hold only a stage and a status,
   never an endpoint. DNS controls belong to one probe. On Android the readers of the running core
   are restored before the requests run. Test: `xray/probe_test.go`, `probe_assets_android_test.go`.
+- `probe_assets_android.go`, `android_data.go`, `invoke.go`: a probe holds the geofiles of its route
+  from before it waits for its start until 6 s after it ends, so a batch reads them and builds their
+  matchers once instead of once for each server while the timeouts run. Routes with equal geofiles
+  share them. Test: `probe_assets_android_test.go`.
 - `invoke.go`, `invoke_model.go`: probes are registered before they are dispatched, so a cancel
   cannot race a future start, and an enclosing deadline bounds each one. Test: `invoke_test.go`.
 - `xray/ping.go`, `nodep/measure.go`: probes go through the running core's routing or the active
   packet path, the way app traffic goes, and expect an exact HTTP response. A failed DNS lookup on
   the packet path is an error of its own. Test: `nodep/measure_test.go`, `invoke_test.go`.
+- `xray/ping.go`, `share/xdns_policy.go`, `invoke.go`: a check through the running core may name the
+  outbound it is forced through (`outboundTag`), and `getXrayState` says that the core supports it. A
+  core with an XDNS outbound refuses a check that names none. A check that outlives a reload, stop or
+  restart of the core is stale, and one with a tag reports a transport failure by its kind. Test:
+  `xray/ping_test.go`.
 - `nodep/measure.go`, `xray/{ping,probe}.go`, `invoke.go`: a probe may take 1 to 5 samples over one
   kept connection after a warm-up request, for probe cores, the packet path and the running core.
   The reply has the delays and their median, or only the samples the connection carried when the
@@ -423,6 +457,11 @@ or owns a tunnel through a privileged copy of itself.
 - `cmd/elarni-core/reload.go`: `reloadVPN` hands a new configuration to the running tunnel, and
   `vpn_reload_restart` tells the app when only a restart can apply it. Test:
   `cmd/elarni-core/main_test.go`, `cmd/elarni-core/vpn_ipc_test.go`.
+- `cmd/elarni-core/{switch,main,vpn_linux,vpn_windows}.go`: `switchVPN` runs another server's core in
+  the running Linux worker or Windows child, whose network, firewall, guard and path stay. It does so
+  only when nothing but the configuration and the failover servers differs, the kill switch is off and
+  no reserve policy needs the wait of a start. A switch that hangs ends the tunnel as a start would.
+  The reply reaches the app before the new core's first event. Test: `cmd/elarni-core/switch_test.go`.
 - `cmd/elarni-core/{main,vpn_linux,vpn_windows}.go`, `android_wrapper.go`: the user's limits on TCP
   and UDP sessions and on memory reach the core, through `tun.SetSessionLimits` and
   `xray.SetMemoryLimit`.

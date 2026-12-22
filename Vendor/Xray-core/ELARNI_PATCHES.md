@@ -68,7 +68,7 @@ and a path that ends with `/` for the whole folder.
 - `core/xray.go`: `Instance.ReportInboundFailure` lets an inbound that ended by itself say so, and
   `Instance.IsHealthy` is `IsRunning` without such a failure. `Instance.OnInboundFailure` sets a
   hook that the first report calls once, so the embedder is told instead of asking `IsHealthy` on a
-  timer. The system dialer forgets a core that closed.
+  timer. The system dialer forgets a core that closed, and one that `New` could not make.
 - `core/context.go`: the function that makes a detached context holds the core by a weak pointer.
   Transport dialers keep that function after the core closed (gRPC for up to 30 minutes) and must
   not keep the core alive.
@@ -115,6 +115,9 @@ and a path that ends with `/` for the whole folder.
 - `app/dispatcher/quic_names.go`: remembers the name of a QUIC flow by its pair of sockets, so a
   flow that goes on after an idle pause, when no ClientHello comes any more, is routed as before.
   Test: `app/dispatcher/quic_names_test.go`.
+- `app/dispatcher/{quic_names,default}.go`: `DefaultDispatcher.TakeQUICNames` copies these names from
+  the core that a switch replaces, after the new one started. A resumed QUIC flow also carries the
+  protocol `quic`, for the rules that ask for it. Test: `app/dispatcher/quic_switch_test.go`.
 - `app/dispatcher/open_connections.go`, `app/dispatcher/default.go`: the dispatcher keeps every open
   connection the router routed, by a copy of its first decision, until both ends of its link close
   or its session ends; an outbound such as Mux.Cool returns before that. It then cancels the context
@@ -243,6 +246,11 @@ and a path that ends with `/` for the whole folder.
   from its own traffic: dials that fail or hang, connections that sent bytes and wait for an answer,
   and the last time the server was heard. The failover selector in libXray reads it. It is kept only
   once somebody asked for it. Test: `app/proxyman/outbound/health_test.go`.
+- `app/proxyman/outbound/{health,handler}.go`, `common/retry/retry.go`: when the failover leaves a
+  failed server, its cleanup also ends that server's dials (not probes) in flight past the stall
+  limit, with an error that no retry repeats. A dial that connected first keeps its connection, and
+  its context until the connection closes. Test: `app/proxyman/outbound/health_test.go`,
+  `common/retry/retry_test.go`.
 - `app/proxyman/outbound/handler.go`: a server gets the sniffed name instead of the address, as its
   own path may not reach the address the app picked, but only when the DNS of the profile gave the
   app that address for the name. Direct outbounds and UDP keep the address.
@@ -295,6 +303,9 @@ and a path that ends with `/` for the whole folder.
 - `app/dns/fakedns/fake.go`: addresses keep the full width of their family for pools that begin with
   zero bytes, which `big.Int.Bytes` leaves out, and a cache size that is not positive is an error.
   Test: `app/dns/fakedns/fake_test.go`.
+- `app/dns/fakedns/fake.go`: `TakeOver` gives a new core's FakeDNS pool of the same range and size the
+  table and the lock of the old core's, which it keeps when it starts, so the addresses apps already
+  hold stay valid through a switch.
 - `proxy/dns/dns.go`: UDP answers keep the address records that fit 512 bytes, or the query's EDNS
   size within 512 to 1,232, instead of up to 8 KiB that the asker dropped. TCP answers larger than
   one 8 KiB buffer go out whole in several buffers, up to the 65,535 bytes TCP's length counts,
@@ -369,6 +380,13 @@ and a path that ends with `/` for the whole folder.
   when it is full, splits large batches and gives up when the context ends or the app's window stays
   at zero. `TCPWriter.Draining` tells the Mux client that a session's output is still being written.
   Test: `proxy/tun/perf_parts_test.go`.
+- `proxy/tun/hold.go`, `proxy/tun/{handler,stack,tun_linux,tun_windows}.go`: a switch of the tunnel's
+  core keeps the TUN device. While the hold of `HoldDevice` exists, the stopping core's handler gives
+  its device to the hold instead of closing it. Its reads end without a close: by a read deadline in
+  the past on Linux, by a flag and the read event of the Wintun session on Windows, which also flushes
+  the DNS cache as `Close` does. The stack's reader is joined within 2 s. The next core's handler of
+  the same configuration takes the device without setting it up again and reads it only after `Resume`.
+  `End` closes a device that no handler took, once. Test: `proxy/tun/hold{,_linux,_windows}_test.go`.
 
 ## TUN on Windows
 
@@ -575,9 +593,10 @@ code does the same, so nothing of them is left to carry over:
   did not read (after `Connection: close` or a clean close) are sent again. Idle and retired
   connections are closed, also one that a post returns after its client closed; they were left to
   the garbage collector. Test: `transport/internet/splithttp/h1_{conn,upload}_test.go`.
-- `transport/internet/splithttp/dialer.go`: the HTTP/2 client advertises 2 MiB stream windows
-  instead of Go's 4 MiB, because each stalled download kept its window full, and 1 MiB on iOS, where
-  the memory of the packet tunnel is limited. It keeps to the frame size of the specification. Test:
+- `transport/internet/splithttp/dialer.go`: the HTTP/2 client advertises 4 MiB stream windows on
+  computers, 2 MiB on Android, because each stalled download keeps its window full, and 1 MiB on iOS,
+  where the memory of the packet tunnel is limited. At 100 ms one stream reached 184 Mbit/s with 4 MiB
+  and 138 with 2. It keeps to the frame size of the specification. Test:
   `transport/internet/splithttp/{h2window,h2_frame_size,h2_ping}_test.go`.
 - `transport/internet/splithttp/dialer.go`: XHTTP/3 uses the address race of `udp_candidates.go`,
   path-MTU discovery on Android, and no more sessions per connection than the server's stream limit
@@ -668,6 +687,22 @@ code does the same, so nothing of them is left to carry over:
   fixtures of libXray allow for closing mKCP clients while the default query limits hold, and
   `Vendor/libXray/xray/xdns_limits_test.go` checks the defaults on phones and desktops. Test:
   `transport/internet/finalmask/xdns/provider_test.go`.
+- `transport/internet/finalmask/xdns/{counters,client,pending,resp,config,resolver_tcp,resolver_doh}.go`,
+  `transport/internet/memory_settings.go`, `app/proxyman/outbound/handler.go`: XDNS counts for each
+  outbound handler what became of its questions and replies, each once: refused, delayed, written,
+  handed to a worker, failed, unsent and expired questions, valid and empty answers, and the replies
+  it rejected by kind. `ToMemoryStreamConfig` gives the mask of each stream config an owner of the
+  counts (`Config.Owned`, which keeps `HandleDial`), and `Handler.UDPMasks` lists the masks. Test:
+  `transport/internet/finalmask/xdns/counters_test.go`,
+  `transport/internet/kcp/xdns_counters_test.go`.
+- `transport/internet/finalmask/xdns/{client,resolver_tcp,resolver_doh}.go`,
+  `transport/internet/kcp/dialer.go`, `transport/internet/system_dialer.go`,
+  `proxy/vless/outbound/outbound.go`, `app/proxyman/outbound/handler.go`: errors and logs of an XDNS
+  stream name neither its resolvers nor its logical server. The DoH resolver reports a refused query
+  by its status code, and an answer it could not read by its kind, without its URL or headers.
+  VLESS and the outbound handler hide the raw error text of such a stream and keep `Unwrap` and
+  `Cause`. Test: `proxy/vless/outbound/logical_server_test.go`,
+  `transport/internet/finalmask/xdns/resolver_doh_test.go`.
 - `transport/internet/finalmask/finalmask.go`: `UDPMasks` names the masks around the datagrams of a
   dial. The UDP transports check them before they try the addresses of a name in turn.
 - `transport/internet/finalmask/noise/{conn,lua}.go`, `transport/internet/finalmask/udphop/conn.go`:
@@ -712,6 +747,16 @@ code does the same, so nothing of them is left to carry over:
 - `transport/internet/hysteria/hub.go`, `infra/conf/transport_method.go`: as in official Hysteria,
   the rate that the client reports turns Brutal on, the server's own rate only caps it, and rates
   count in decimal units.
+- `transport/internet/hysteria/congestion/bbr/bbr_sender.go`,
+  `transport/internet/hysteria/congestion/brutal/brutal.go`: packets that only acknowledge are not
+  charged to the pacer (RFC 9002, section 7.7). A masked socket is read one datagram at a time, so the
+  client acknowledges far more often; the acknowledgements used up the budget, the flow control update
+  waited 115 to 140 ms and the server stood still. Test:
+  `transport/internet/hysteria/congestion/pacing_test.go`.
+- `transport/internet/{udp_buffers,udp_buffers_linux,udp_buffers_other,memory_settings}.go`: the dial
+  of a masked UDP socket asks for the large socket buffers itself, because quic-go cannot reach the
+  socket behind a mask and bursts overflowed the system default. WireGuard's bind uses the same code.
+  Test: `transport/internet/udp_buffers_test.go`.
 - `proxy/hysteria/{client,protocol}.go`: the address of a peer is parsed and written once per peer,
   each buffer gets a copy of its own, as later handlers rewrite it, and a datagram that would need
   more than 255 fragments is refused. Test: `proxy/hysteria/{client,protocol}_test.go`.
@@ -775,6 +820,11 @@ code does the same, so nothing of them is left to carry over:
 - `proxy/wireguard/netstack.go`: the cap is 1 MiB on iOS, whose packet tunnel is killed above about
   50 MB: 40 stalled downloads held 120 MB at 2 MiB. A stalled download holds about 1.1 times the
   cap.
+- `proxy/wireguard/netstack.go`: a fast download may grow past the cap into a room that all
+  connections of the tunnel share: 12 MiB, at most 6 MiB each, and 3 MiB in all on iOS. gVisor offers
+  half of the buffer as the window, so the cap alone stopped one stream at 84 Mbit/s at 100 ms. The
+  connection gives its part back when it closes. Growth and its accounting are one step under a lock,
+  so the room is a hard limit. The connections of a WireGuard server keep the cap.
 - `proxy/wireguard/netstack.go`: TCP source ports are taken in turn instead of at random, because a
   server's gVisor stack drops a SYN for a port it still holds in TIME_WAIT, which hung connections
   of a busy tunnel for up to 60 s.
@@ -785,7 +835,7 @@ code does the same, so nothing of them is left to carry over:
 - `proxy/wireguard/bind.go`: datagrams are read and written in batches with recvmmsg and sendmmsg on
   Linux, while AmneziaWG keeps batches of one, because its engine holds a 64 KiB buffer for each
   slot. Test: `proxy/wireguard/bind_test.go`.
-- `proxy/wireguard/bind.go`, `proxy/wireguard/sockbuf_{linux,other}.go`: the bind asks for 7 MiB UDP
+- `proxy/wireguard/bind.go`, `transport/internet/udp_buffers.go`: the bind asks for 7 MiB UDP
   socket buffers, as wireguard-go's own does, forced on Linux when permitted. The defaults
   overflowed under several streams, and 8 downloads at 40 ms round trip ran slower than one. Test:
   `proxy/wireguard/sockopt_{unix,windows}_test.go`.
