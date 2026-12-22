@@ -855,9 +855,9 @@ class Catalog(
         if (byUser) source.put("manualRouting", true)
     }
     /** [own] is the user's own profile (an editor's save, a copy, a backup): its System DNS names stay. An import or a
-     *  provider's profile cannot turn System DNS on: the decoder drops them. */
+     *  provider's profile cannot turn System DNS on: the decoder drops them. An [update] can bring its new [policy]. */
     fun importRouting(content: String, provider: String? = null, update: String? = null, forceNew: Boolean = false, own: Boolean = false,
-        domain: (String, JSONObject) -> JSONObject = Native::domain): String? {
+        policy: JSONObject? = null, domain: (String, JSONObject) -> JSONObject = Native::domain): String? {
         PolicyRouting.rejectUntrustedRoutingInput(content)
         val parsed = domain("decodeRouting", obj("content" to content, "keepSystemDns" to (own && provider == null))).getJSONObject("import")
         val target = provider ?: nodes.firstOrNull { it.string("id") == selected }?.let { sourceFor(selected).string("id") }
@@ -905,12 +905,11 @@ class Catalog(
             .put("profile", profile).put("original", if (provider != null) profile else previous?.optJSONObject("original") ?: profile)
             .put("lists", retained)
         if (retainedRevs.length() > 0) value.put("listRevisions", retainedRevs) else value.remove("listRevisions")
-        // An update keeps the policy: its rules follow the lists the profile has now.
-        if (update != null && value.has("policy") && !value.isNull("policy")) {
-            val policy = value.getJSONObject("policy").copy()
+        // An update without a policy keeps the one there: its rules follow the lists the profile has now.
+        val saved = policy ?: value.optJSONObject("policy")?.takeIf { update != null }?.copy()?.also { kept ->
             val routingManaged = profile.objects("ManagedSources").filter { it.string("destination") != "dns" }.associateBy { it.string("id") }
             val keptRules = JSONArray(); val seen = HashSet<String>()
-            policy.objects("rules").forEach { rule ->
+            kept.objects("rules").forEach { rule ->
                 if (rule.string("kind") != "managed") keptRules.put(rule)
                 else if (rule.string("sourceId") in routingManaged) { keptRules.put(rule); seen.add(rule.string("sourceId")) }
             }
@@ -920,8 +919,10 @@ class Catalog(
                     keptRules.put(obj("kind" to "managed", "sourceId" to sid, "target" to obj("kind" to dest)))
                 }
             }
-            policy.put("rules", keptRules)
-            profile = reconcilePolicy(savePolicyEdit(id, profile, policy), domain = domain).getJSONObject("profile")
+            kept.put("rules", keptRules)
+        }
+        if (saved != null) {
+            profile = reconcilePolicy(savePolicyEdit(id, profile, saved), domain = domain).getJSONObject("profile")
             value.put("profile", profile).put("policy", route(id).getJSONObject("policy"))
         }
         value.put("routeModel", domain("mergeManagedRouting", obj("profile" to profile, "lists" to retained)).getJSONObject("routeModel"))
@@ -1476,10 +1477,10 @@ class Catalog(
     private fun savePolicyEdit(routeId: String, profile: JSONObject, policy: JSONObject) =
         obj("kind" to "savePolicy", "profileId" to routeId, "profile" to profile, "policy" to policy)
 
-    /** The routing profiles with a rule for one of [servers] or [groups]. */
-    private fun routesNaming(groups: Set<String>, servers: Set<Pair<String, String>> = emptySet()): Set<String> = routes.filter { route ->
+    /** The routing profiles with a rule for one of the [groups] or [servers]. */
+    private fun routesNaming(groups: Set<String>, servers: (JSONObject) -> Boolean = { false }): Set<String> = routes.filter { route ->
         route.mapObject("policy").objects("rules").map { it.mapObject("target") }.any { target ->
-            target.string("groupId") in groups || target.mapObject("server").let { it.string("subscriptionId") to it.string("nodeId") } in servers
+            target.string("groupId") in groups || target.optJSONObject("server")?.let(servers) == true
         }
     }.mapTo(LinkedHashSet()) { it.getString("id") }
 
@@ -1552,13 +1553,14 @@ class Catalog(
         return reconcilePolicy(confirmations = listOf(confirmation), domain = domain)
     }
 
-    /** Takes [removedServers], about to be deleted or hidden, out of the policies. Rules and groups that lose their server
-     *  follow [resolution]: `block`, `replace` with [replacement], or `repair`, which keeps them until the server returns.
+    /** Takes [removedServers], about to be deleted or hidden, or every server of [removedSource] out of the policies. Rules and
+     *  groups that lose their server follow [resolution]: `block`, `replace` with [replacement], or `repair`, which keeps them until the server returns.
      *  Without one that is needed the deletion is refused (`policy_reference_missing`). */
     fun applyPolicyRemoval(
         removedServers: Set<Pair<String, String>>,
         resolution: String? = null,
         replacement: JSONObject? = null,
+        removedSource: String? = null,
         domain: (String, JSONObject) -> JSONObject = Native::domain,
     ) {
         if (!hasPolicyState) return
@@ -1569,11 +1571,11 @@ class Catalog(
             else -> throw AppFailure("invalid_input")
         }
         val servers = removedServers.map { (source, node) -> obj("subscriptionId" to source, "nodeId" to node) }
-        val touchedGroups = policyGroups.filter { group ->
-            group.objects("members").any { member -> member.getJSONObject("server").let { it.string("subscriptionId") to it.string("nodeId") } in removedServers }
-        }.mapTo(HashSet()) { it.getString("id") }
-        val touched = routesNaming(touchedGroups, removedServers)
-        reconcilePolicy(obj("kind" to "removeServers", "servers" to JSONArray(servers), "resolution" to decision), domain = domain)
+        fun removed(server: JSONObject) = server.string("subscriptionId").let { it == removedSource || it to server.string("nodeId") in removedServers }
+        val touchedGroups = policyGroups.filter { group -> group.objects("members").any { removed(it.getJSONObject("server")) } }
+        val touched = routesNaming(touchedGroups.mapTo(HashSet()) { it.getString("id") }, ::removed)
+        reconcilePolicy(obj("kind" to "removeServers", "servers" to JSONArray(servers), "subscriptionIds" to JSONArray(listOfNotNull(removedSource)),
+            "resolution" to decision), domain = domain)
         if (resolution == "replace") PolicyRouting.enforcePolicyBudget(this, touched, domain = domain)
     }
 

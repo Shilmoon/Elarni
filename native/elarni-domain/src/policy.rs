@@ -941,17 +941,23 @@ impl ManagedSourcesContext {
     }
 
     pub fn from_sources(sources: &[ManagedSource]) -> Result<Self, PolicyError> {
+        Self::from_destinations(sources.iter().map(|s| (s.id.as_str(), s.destination)))
+    }
+
+    pub(crate) fn from_destinations<'a>(
+        sources: impl IntoIterator<Item = (&'a str, ManagedDestination)>,
+    ) -> Result<Self, PolicyError> {
         let mut ctx = Self::default();
         let mut seen = BTreeSet::new();
-        for source in sources {
-            validate_managed_source_id(&source.id)?;
-            if !seen.insert(source.id.as_str()) {
+        for (id, destination) in sources {
+            validate_managed_source_id(id)?;
+            if !seen.insert(id) {
                 return Err(PolicyError::InvalidField("managedSources"));
             }
-            if source.destination == ManagedDestination::Dns {
-                ctx.dns_ids.insert(source.id.clone());
+            if destination == ManagedDestination::Dns {
+                ctx.dns_ids.insert(id.to_owned());
             } else {
-                ctx.routing_ids.insert(source.id.clone());
+                ctx.routing_ids.insert(id.to_owned());
             }
         }
         Ok(ctx)

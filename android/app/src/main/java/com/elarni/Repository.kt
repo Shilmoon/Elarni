@@ -691,13 +691,13 @@ class Repository(private val app: ElarniApplication) {
                 }
                 val prevKeys = managedSourceIdentityKey(existingProfile)
                 val prevRefreshAt = existing.opt("nextManagedRefreshAt")
-                val savedId = candidate.importRouting(text, update = id, forceNew = false, own = true, domain = domain)
+                val savedId = candidate.importRouting(text, update = id, forceNew = false, own = true, policy = policy, domain = domain)
                     ?: throw AppFailure("invalid_input")
                 val updated = candidate.route(savedId)
                 if (prevKeys.isNotEmpty() && prevKeys == managedSourceIdentityKey(updated.getJSONObject("profile")) && prevRefreshAt != null) {
                     updated.put("nextManagedRefreshAt", prevRefreshAt)
                 }
-                candidate.updateRoutingPolicy(savedId, policy, domain = domain)
+                PolicyRouting.enforcePolicyBudget(candidate, setOf(savedId), domain = domain)
                 return savedId
             }
             val savedId = candidate.importRouting(text, update = null, forceNew = true, own = true, domain = domain)
@@ -2308,8 +2308,7 @@ class Repository(private val app: ElarniApplication) {
             "deleteSource" -> {
                 val source = candidate.source(id)
                 val sourceRestricted = PolicyRouting.sourceSharingStatus(source) != "eligible"
-                val removedServers = (source.objects("nodes") + source.objects("hiddenNodes")).mapTo(LinkedHashSet()) { id to it.string("id") }
-                candidate.applyPolicyRemoval(removedServers, args.string("policyResolution").takeIf(String::isNotEmpty), args.optJSONObject("replacementServer"))
+                candidate.applyPolicyRemoval(emptySet(), args.string("policyResolution").takeIf(String::isNotEmpty), args.optJSONObject("replacementServer"), removedSource = id)
                 candidate.reconcileSelection(removedSourceId = id, applyPerAppTargets = true)
                 targetsMoved = true
                 candidate.data.put("subscriptions", JSONArray(candidate.sources.filter { it.string("id") != id }))

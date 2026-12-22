@@ -1002,8 +1002,12 @@ object PolicyRouting {
         if (version != CATALOG_VERSION_V2 || revision !is Int && revision !is Long || catalog.revision < 0) throw AppFailure("storage_corrupt")
         val stored = obj("revision" to catalog.revision, "policyGroups" to (catalog.data.opt("policyGroups") ?: JSONArray()),
             "policyBindings" to (catalog.data.opt("policyBindings") ?: JSONArray()),
-            "profiles" to JSONArray(catalog.routes.filter { it.has("policy") }
-                .map { JSONObject().put("id", it.getString("id")).put("enabled", true).put("policy", it.get("policy")) }))
+            "profiles" to JSONArray(catalog.routes.filter { it.has("policy") }.map { route ->
+                val profile = route.getJSONObject("profile")
+                obj("id" to route.getString("id"), "enabled" to true, "policy" to route.get("policy"), "managedSources" to JSONArray(
+                    profile.objects("ManagedSources").map { obj("id" to it.string("id"), "destination" to it.string("destination")) },
+                )).apply { profile.string("RouteOrder").takeIf(String::isNotEmpty)?.let { put("routeOrder", it) } }
+            }))
         // What removing nothing changes is told only of a sound catalog.
         try { policyImpact(stored, emptyList(), catalog.domain) }
         catch (e: AppFailure) { throw if (e.code == ERR_BUDGET_EXCEEDED) AppFailure("catalog_limit") else AppFailure("storage_corrupt", e) }
@@ -1064,7 +1068,7 @@ object PolicyRouting {
         val servers = plan.objects("servers").map { it.getString("subscriptionId") to it.getString("nodeId") }
         // Each server brings its own IP preference: without one the compiler gives it the tunnel's.
         val runtimeServers = servers.mapIndexed { slot, ref ->
-            val (node, _) = nodes[ref] ?: throw AppFailure(ERR_REFERENCE_MISSING)
+            val node = nodes[ref]?.takeUnless { (_, hidden) -> hidden }?.first ?: throw AppFailure(ERR_REFERENCE_MISSING)
             val preference = listOf(node.string("ipPreference"), settings.string("profilePreferredIP"), settings.string("preferredIP"))
                 .firstOrNull { it in setOf("automatic", "ipv4", "ipv6") } ?: "automatic"
             obj("slot" to slot, "server" to node.getJSONObject("config"), "preferredIp" to preference)

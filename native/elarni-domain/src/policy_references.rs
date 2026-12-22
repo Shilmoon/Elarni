@@ -24,7 +24,7 @@ use crate::policy::{
 use crate::policy_edit::{self, PolicyEdit};
 use crate::policy_manifest::has_duplicate_folded_keys;
 use crate::profile::{POLICY_GROUP_IMPORT_V1, validate_elarni_groups};
-use crate::routing::{MAX_MANAGED_SOURCES, RouteOrder};
+use crate::routing::{MAX_MANAGED_SOURCES, ManagedDestination, RouteOrder};
 use crate::subscription::MergeMatchQuality;
 
 const MAX_IMPACT_PROFILES: usize = 512;
@@ -114,6 +114,14 @@ fn validate_app_id(app_id: &str) -> Result<(), PolicyError> {
 // ---------------------------------------------------------------------------
 
 closed_struct! {
+    /// A routing or DNS list of a profile.
+    pub struct ManagedSourceRef (RawManagedSourceRef) {
+        pub id: String,
+        pub destination: ManagedDestination,
+    }
+}
+
+closed_struct! {
     /// One profile in a [`CatalogGraphSnapshot`], including disabled profiles and provider originals.
     pub struct CatalogProfileSnapshot (RawCatalogProfileSnapshot) {
         pub id: String,
@@ -124,6 +132,11 @@ closed_struct! {
         pub subscription_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
         pub policy: Option<RoutingPolicy>,
+        /// The lists and the order of the stored profile, when `policy` has to agree with them.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
+        pub managed_sources: Option<Vec<ManagedSourceRef>>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
+        pub route_order: Option<RouteOrder>,
     }
 }
 redacted_debug!(
@@ -641,7 +654,19 @@ fn validate_impact_snapshot(catalog: &CatalogGraphSnapshot) -> Result<(), Policy
             validate_id(sub, "subscriptionId")?;
         }
         if let Some(policy) = &profile.policy {
-            policy.validate_with(mode, Some(&groups), None)?;
+            let sources = profile
+                .managed_sources
+                .as_ref()
+                .map(|sources| {
+                    ensure_limit("managedSources", sources.len(), MAX_MANAGED_SOURCES)?;
+                    let sources = sources.iter().map(|s| (s.id.as_str(), s.destination));
+                    ManagedSourcesContext::from_destinations(sources)
+                })
+                .transpose()?;
+            policy.validate_with(mode, Some(&groups), sources.as_ref())?;
+            if profile.route_order.is_some() && profile.route_order != policy.route_order() {
+                return Err(PolicyError::InvalidField("routeOrder"));
+            }
         }
     }
     ensure_limit(

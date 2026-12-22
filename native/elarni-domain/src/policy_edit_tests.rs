@@ -525,11 +525,7 @@ fn a_group_in_use_is_deleted_with_a_new_target_for_its_rules() {
             replace_with(to_server("a/9")),
             "policy_reference_missing",
         ),
-        (
-            "g",
-            replace_with(json!({"kind": "direct"})),
-            "policy_invalid",
-        ),
+        ("g", replace_with(unavailable("missing")), "policy_invalid"),
     ] {
         assert_eq!(catalog.refused(delete(id, resolution)), code);
     }
@@ -538,6 +534,18 @@ fn a_group_in_use_is_deleted_with_a_new_target_for_its_rules() {
         (json!({"action": "repair"}), unavailable("missing")),
         (replace_with(to_server("a/2")), to_server("a/2")),
         (replace_with(to_group("other")), to_group("other")),
+        (
+            replace_with(json!({"kind": "direct"})),
+            json!({"kind": "direct"}),
+        ),
+        (
+            replace_with(json!({"kind": "proxy"})),
+            json!({"kind": "proxy"}),
+        ),
+        (
+            replace_with(json!({"kind": "block"})),
+            json!({"kind": "block"}),
+        ),
     ] {
         let mut catalog = Catalog::with(&groups, &rules);
         catalog.edit(delete("g", resolution));
@@ -671,6 +679,33 @@ fn removed_servers_leave_their_rules_and_groups_as_decided() {
         catalog.refused(remove(&["a/1"], replace_with(to_group("only")))),
         "policy_group_empty"
     );
+    assert_eq!(
+        catalog.refused(remove(&["a/1"], replace_with(json!({"kind": "direct"})))),
+        "policy_invalid"
+    );
+}
+
+// Two servers of a subscription may be the same but for their ids.
+#[test]
+fn a_removed_server_is_not_taken_for_its_twin() {
+    let mut catalog = Catalog::new();
+    for digest in ["identityDigest", "stableIdentityDigest"] {
+        catalog.node("a/2")[digest] = catalog.node("a/1")[digest].clone();
+    }
+    catalog.edit(json!({"kind": "saveGroup", "group": group("g", "select", &["a/1", "a/2"])}));
+    catalog.edit(json!({"kind": "selectMember", "groupId": "g", "memberId": "a-2"}));
+    catalog.save(&[rule("r", to_server("a/1"))]);
+    catalog.edit(remove(&["a/1"], json!({"action": "repair"})));
+    assert_eq!(catalog.members("g"), ["a-2=a/2"]);
+    assert_eq!(catalog.group("g")["selectedMemberId"], "a-2");
+    assert_eq!(catalog.group("g").get("blockedReason"), None);
+    assert_eq!(catalog.target("r"), unavailable("missing"));
+
+    catalog.node("a/1")["hidden"] = json!(false);
+    catalog.refresh();
+    assert_eq!(catalog.members("g"), ["a-1=a/1", "a-2=a/2"]);
+    assert_eq!(catalog.group("g")["selectedMemberId"], "a-2");
+    assert_eq!(catalog.target("r"), to_server("a/1"));
 }
 
 #[test]
@@ -716,7 +751,10 @@ fn a_loaded_catalog_is_checked_whole() {
         "revision": 7, "policyGroups": catalog.groups, "policyBindings": catalog.bindings,
         "profiles": [{
             "id": "work", "enabled": true, "isProviderOriginal": false,
-            "policy": catalog.profiles[0]["policy"],
+            "policy": catalog.profiles[0]["policy"], "routeOrder": "block-proxy-direct",
+            "managedSources": [
+                {"id": "corp", "destination": "direct"}, {"id": "names", "destination": "dns"},
+            ],
         }],
     });
     let load = |catalog: &Value| {
@@ -744,6 +782,22 @@ fn a_loaded_catalog_is_checked_whole() {
             .push(first);
     });
     assert_eq!(twice, "policy_invalid");
+
+    // The profile and its policy name the same lists, in the same order.
+    let lists =
+        |lists: Value| broken(&|catalog| catalog["profiles"][0]["managedSources"] = lists.clone());
+    let source = |id: &str, to: &str| json!({"id": id, "destination": to});
+    assert_eq!(lists(json!([])), "policy_reference_missing");
+    for wrong in [
+        json!([source("corp", "dns")]),
+        json!([source("corp", "direct"), source("other", "block")]),
+        json!([source("corp", "direct"), source("corp", "dns")]),
+    ] {
+        assert_eq!(lists(wrong), "policy_invalid");
+    }
+    let order =
+        broken(&|catalog| catalog["profiles"][0]["routeOrder"] = json!("direct-proxy-block"));
+    assert_eq!(order, "policy_invalid");
 }
 
 // A backup may have the list's destination from before its rule was given a server.

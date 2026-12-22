@@ -303,6 +303,31 @@ class PolicyEditingTest {
         assertEquals("unsafeRuleOrdering", refused.refusalReason)
     }
 
+    @Test fun aProfileAndItsFullPolicyAreSavedTogether() {
+        val builtIn = listOf("block", "proxy", "direct").map { obj("kind" to "builtin", "action" to it) }
+        val custom = List(125) { obj("kind" to "custom", "id" to "c$it", "domains" to JSONArray(listOf("full:c$it.example")), "target" to obj("kind" to "direct")) }
+        fun policy(rules: List<JSONObject>) = obj("version" to 1, "rules" to JSONArray(builtIn + rules))
+        val profile = storedProfile("Name" to "Full", "RouteOrder" to "block-proxy-direct")
+        val cat = sampleCatalog(sources = emptyList(), routes = listOf(obj("id" to "r1", "name" to "Full", "enabled" to true, "profile" to profile,
+            "original" to profile.copy(), "lists" to JSONObject(), "routeModel" to JSONObject())), version = 1, revision = 0L)
+        cat.updateRoutingPolicy("r1", policy(custom))
+        val withList = profile.copy().put("ManagedSources", JSONArray(listOf(
+            obj("id" to "ms1", "url" to "https://lists.example/a.txt", "destination" to "block", "matchMode" to "subdomains")))).toString()
+        val list = obj("kind" to "managed", "sourceId" to "ms1", "target" to obj("kind" to "block"))
+
+        val before = cat.data.toString()
+        val refused = assertThrows(AppFailure::class.java) { Repository.saveRoutingWithPolicy(cat, "r1", withList, policy(custom + list)) }
+        assertEquals(PolicyRouting.ERR_BUDGET_EXCEEDED, refused.code)
+        assertEquals(before, cat.data.toString())
+
+        // The list takes the place of a rule: there is never one too many.
+        Repository.saveRoutingWithPolicy(cat, "r1", withList, policy(custom.drop(1) + list))
+        val saved = cat.route("r1").getJSONObject("policy").objects("rules")
+        assertEquals(128, saved.size)
+        assertEquals("ms1", saved.last().getString("sourceId"))
+        PolicyRouting.validateCatalogV2(cat)
+    }
+
     @Test fun repositorySaveRoutingWithPolicyPreservesVerifiedManagedListsAndSafeExportQr() {
         val managed = obj("id" to "ms1", "url" to "https://lists.example/domains.txt", "destination" to "block", "matchMode" to "subdomains")
         val profile = Native.domain("decodeRouting", obj("content" to

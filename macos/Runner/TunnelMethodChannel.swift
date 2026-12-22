@@ -596,9 +596,11 @@ final class TunnelMethodChannel {
               let arguments = try Self.arguments(call)
               guard let id = arguments["nodeId"] as? String else { throw SubscriptionError.invalidState }
               let expectedRev = try Self.optionalStrictUInt64(arguments["expectedRevision"])
-              let approvedImpact = arguments["approvedImpact"] as? Bool ?? false
+              let policyResolution = try Self.policyResolution(arguments)
+              let approvedImpact = arguments["approvedImpact"] as? Bool ?? (policyResolution != nil)
               do {
-                result(try await self.deleteNodesAndCleanup(ids: [id], expectedRevision: expectedRev, approvedImpact: approvedImpact))
+                result(try await self.deleteNodesAndCleanup(ids: [id], expectedRevision: expectedRev, approvedImpact: approvedImpact,
+                                                              policyResolution: policyResolution))
               } catch RoutingStoreError.policy(let policyError) where policyError.reason == "impactApprovalRequired" {
                 let store = try self.subscriptionStore()
                 let impact = (try? store.subscriptionID(nodeID: id)).flatMap { subID in
@@ -613,8 +615,10 @@ final class TunnelMethodChannel {
               let arguments = try Self.arguments(call)
               guard let ids = arguments["nodeIds"] as? [String] else { throw SubscriptionError.invalidState }
               let expectedRev = try Self.optionalStrictUInt64(arguments["expectedRevision"])
-              let approvedImpact = arguments["approvedImpact"] as? Bool ?? false
-              result(try await self.deleteNodesAndCleanup(ids: ids, expectedRevision: expectedRev, approvedImpact: approvedImpact))
+              let policyResolution = try Self.policyResolution(arguments)
+              let approvedImpact = arguments["approvedImpact"] as? Bool ?? (policyResolution != nil)
+              result(try await self.deleteNodesAndCleanup(ids: ids, expectedRevision: expectedRev, approvedImpact: approvedImpact,
+                                                            policyResolution: policyResolution))
             case "showNode":
               let arguments = try Self.arguments(call)
               guard let id = arguments["nodeId"] as? String else { throw SubscriptionError.invalidState }
@@ -654,31 +658,8 @@ final class TunnelMethodChannel {
                 throw RoutingStoreError.invalidImport
               }
               result(try await self.importRoutingContent(content))
-            case "createRoutingProfile":
-              let arguments = try Self.arguments(call)
-              guard let content = arguments["content"] as? String else {
-                throw RoutingStoreError.invalidImport
-              }
-              let store = try self.subscriptionStore()
-              var created = ""
-              var snapshot = try await self.performRoutingMutation(store) {
-                created = try store.routing.create(content)
-                return store.routing.snapshot()
-              }
-              snapshot["createdId"] = created
-              result(snapshot)
-            case "updateRoutingProfile":
-              let arguments = try Self.arguments(call)
-              guard let id = arguments["id"] as? String,
-                    let content = arguments["content"] as? String else {
-                throw RoutingStoreError.invalidImport
-              }
-              let discardRemoved = arguments["discardRemovedPolicyRules"] as? Bool ?? false
-              let store = try self.subscriptionStore()
-              result(try await self.performRoutingMutation(store) {
-                try store.updateRoutingProfile(id: id, content: content, discardRemovedPolicyRules: discardRemoved)
-                return store.routing.snapshot()
-              })
+            case "createRoutingProfile", "updateRoutingProfile":
+              result(try await self.saveRoutingProfile(try Self.arguments(call), creates: call.method == "createRoutingProfile"))
             case "policyGroups":
               let store = try self.subscriptionStore()
               let args = (call.arguments as? [String: Any]) ?? [:]
@@ -749,15 +730,7 @@ final class TunnelMethodChannel {
                 throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
               }
               let expected = try Self.strictRequiredRevision(arguments["expectedRevision"])
-              let policyResolution: [String: Any]?
-              if let rawRes = arguments["policyResolution"], !(rawRes is NSNull) {
-                guard let map = rawRes as? [String: Any] else {
-                  throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
-                }
-                policyResolution = map
-              } else {
-                policyResolution = nil
-              }
+              let policyResolution = try Self.policyResolution(arguments)
               let impact = (try? store.policyImpact(mutations: [.deleteGroup(id)], perAppTargets: self.settingsStore.current.perAppTargets)) ?? [:]
               do {
                 var snapshot = try store.deletePolicyGroup(
@@ -809,12 +782,7 @@ final class TunnelMethodChannel {
                 throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
               }
               let expected = try Self.strictRequiredRevision(arguments["expectedRevision"])
-              let policy: RoutingPolicyDocument?
-              if let rawPolicy = arguments["policy"], !(rawPolicy is NSNull) {
-                policy = try RoutingDomainDecoder.decodeJSONObject(RoutingPolicyDocument.self, from: rawPolicy)
-              } else {
-                policy = nil
-              }
+              let policy = try Self.routingPolicy(arguments)
               var snapshot = try self.subscriptionStore().updateRoutingPolicy(profileID: id, policy: policy, expectedRevision: expected)
               snapshot["profileId"] = id
               snapshot["revision"] = try self.subscriptionStore().coordinatedRevision
@@ -1045,7 +1013,8 @@ final class TunnelMethodChannel {
                 throw SubscriptionError.notFound
               }
               let expectedRev = try Self.optionalStrictUInt64(arguments["expectedRevision"])
-              let approvedImpact = arguments["approvedImpact"] as? Bool ?? false
+              let policyResolution = try Self.policyResolution(arguments)
+              let approvedImpact = arguments["approvedImpact"] as? Bool ?? (policyResolution != nil)
               let store = try self.subscriptionStore()
               let previousRouting = try store.routing.checkpoint()
               let previousRevision = try store.routing.runtimeRevision(subscriptionID: store.selectedSubscriptionID())
@@ -1073,7 +1042,8 @@ final class TunnelMethodChannel {
               let deleted: (snapshot: [String: Any], removedSelection: Bool)
               do {
                 deleted = try await store.delete(id: id, perAppTargets: affectedTargets,
-                                                 expectedRevision: expectedRev, approvedImpact: approvedImpact) {
+                                                 expectedRevision: expectedRev, approvedImpact: approvedImpact,
+                                                 policyResolution: policyResolution) {
                   // The store has journaled and saved the deletion by now. One that fails earlier leaves
                   // the subscription, so the tunnel, its saved plan and the intent stay as they were.
                   if !affectedTargets.isEmpty {
@@ -2214,6 +2184,41 @@ final class TunnelMethodChannel {
     return build.isEmpty ? version : "\(version)+\(build)"
   }
 
+  /// A profile's save, with its rules when the editor has them: refused, neither is stored.
+  @MainActor
+  private func saveRoutingProfile(_ arguments: [String: Any], creates: Bool) async throws -> [String: Any] {
+    guard let content = arguments["content"] as? String,
+          let id = creates ? "" : arguments["id"] as? String else { throw RoutingStoreError.invalidImport }
+    let store = try subscriptionStore()
+    let expected = try Self.optionalStrictUInt64(arguments["expectedRevision"]) ?? store.coordinatedRevision
+    guard expected == store.coordinatedRevision else {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
+    }
+    let discardRemoved = arguments["discardRemovedPolicyRules"] as? Bool ?? false
+    var savedID = id
+    var snapshot: [String: Any]
+    if let policy = try Self.routingPolicy(arguments) {
+      let checkpoint = try store.routing.checkpoint()
+      let staged = try store.stageProfileSave(
+        profileID: creates ? nil : id, content: content, policy: policy, applyPolicyUpdate: true, jsonChanged: true,
+        expectedRevision: expected, discardRemovedPolicyRules: discardRemoved
+      )
+      savedID = staged.profileID
+      snapshot = try await performRoutingMutation(store, checkpoint: checkpoint) {
+        try store.routing.restore(staged.stagedRouting)
+        return store.routing.snapshot()
+      }
+    } else {
+      snapshot = try await performRoutingMutation(store) {
+        if creates { savedID = try store.routing.create(content) }
+        else { try store.updateRoutingProfile(id: id, content: content, discardRemovedPolicyRules: discardRemoved) }
+        return store.routing.snapshot()
+      }
+    }
+    if creates { snapshot["createdId"] = savedID }
+    return snapshot
+  }
+
   @MainActor
   private func importRoutingContent(_ content: String) async throws -> [String: Any] {
     let store = try subscriptionStore()
@@ -3173,7 +3178,8 @@ final class TunnelMethodChannel {
     throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
   }
 
-  private func deleteNodesAndCleanup(ids: [String], expectedRevision: UInt64? = nil, approvedImpact: Bool = false) async throws -> [String: Any] {
+  private func deleteNodesAndCleanup(ids: [String], expectedRevision: UInt64? = nil, approvedImpact: Bool = false,
+                                     policyResolution: [String: Any]? = nil) async throws -> [String: Any] {
     let store = try subscriptionStore(), deletedIDs = Set(ids), previousSettings = settingsStore.current
     let rewrittenSettings = previousSettings.routingPerAppServersInstead(deletedIDs)
     let affected = previousSettings.perAppTargets.filter { rewrittenSettings.perAppTargets[$0.key] != $0.value }
@@ -3182,7 +3188,8 @@ final class TunnelMethodChannel {
     let grouped = try await tunnelGroupHolds(deletedIDs, store: store)
     let snapshot: [String: Any]
     if affected.isEmpty && !grouped {
-      snapshot = try store.deleteNodes(ids: ids, expectedRevision: expectedRevision, approvedImpact: approvedImpact)
+      snapshot = try store.deleteNodes(ids: ids, expectedRevision: expectedRevision, approvedImpact: approvedImpact,
+                                       policyResolution: policyResolution)
       await reconcileCorePlanLater()
       return snapshot
     }
@@ -3191,7 +3198,8 @@ final class TunnelMethodChannel {
     var savedSettings = false
     do {
       snapshot = try await store.deleteNodes(ids: ids, perAppTargets: affected,
-                                             expectedRevision: expectedRevision, approvedImpact: approvedImpact) {
+                                             expectedRevision: expectedRevision, approvedImpact: approvedImpact,
+                                             policyResolution: policyResolution) {
         if !affected.isEmpty { try self.settingsStore.save(rewrittenSettings); savedSettings = true }
         try await self.reconcileDeleteCorePlan(store: store, requirePerAppTargetSync: requiresSync)
       }
@@ -3811,6 +3819,21 @@ final class TunnelMethodChannel {
       throw RunnerTunnelError.evidenceFailure
     }
     return ["table": text, "timestamp": Date().timeIntervalSince1970]
+  }
+
+  /// The rules in a call's `policy`.
+  private static func routingPolicy(_ arguments: [String: Any]) throws -> RoutingPolicyDocument? {
+    guard let raw = arguments["policy"], !(raw is NSNull) else { return nil }
+    return try RoutingDomainDecoder.decodeJSONObject(RoutingPolicyDocument.self, from: raw)
+  }
+
+  /// What the rules naming what a call deletes get.
+  private static func policyResolution(_ arguments: [String: Any]) throws -> [String: Any]? {
+    guard let raw = arguments["policyResolution"], !(raw is NSNull) else { return nil }
+    guard let resolution = raw as? [String: Any] else {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
+    }
+    return resolution
   }
 
   nonisolated private static func optionalStrictUInt64(_ raw: Any?) throws -> UInt64? {

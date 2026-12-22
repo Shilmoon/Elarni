@@ -4391,7 +4391,8 @@ final class SubscriptionStore {
     }
     let report = try policyImpact(mutations: mutations, perAppTargets: perAppTargets)
     let impacted = ["affectedGroups", "affectedProfiles"].contains { !(report[$0] as? [Any] ?? []).isEmpty }
-    if impacted && (!approvedImpact || expectedRevision == nil) {
+    // A caller that read this revision approves what leaves nothing to resolve: a group with fewer members.
+    if impacted && (expectedRevision == nil || !approvedImpact && report["requiresResolution"] as? Bool != false) {
       throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict", reason: "impactApprovalRequired"))
     }
   }
@@ -4530,7 +4531,8 @@ final class SubscriptionStore {
       if profileID == nil {
         savedID = try routing.create(content)
       } else if jsonChanged {
-        _ = try routing.update(id: savedID, content: content, discardRemovedPolicyRules: discardRemovedPolicyRules || policyChanged)
+        _ = try routing.update(id: savedID, content: content, discardRemovedPolicyRules: discardRemovedPolicyRules,
+                               keepsPolicy: policyChanged)
       }
       let saved = policyChanged ? policy : routing.profilePolicy(id: savedID)
       if policyChanged || saved != nil { try savePolicy(saved, profileID: savedID, revision: coordinatedRevision + 1) }
@@ -4565,6 +4567,12 @@ final class SubscriptionStore {
     let touched = routing.profileIDs(namingGroups: [id])
     return try stagedRouting {
       try reconcilePolicies(edit, revision: coordinatedRevision + 1)
+      // A managed list names Direct and Proxy in the profile too, where a group was Block.
+      if ["direct", "proxy"].contains((resolution?["target"] as? [String: Any])?["kind"] as? String) {
+        for id in touched {
+          try savePolicy(routing.profilePolicy(id: id), profileID: id, revision: coordinatedRevision + 1)
+        }
+      }
       if resolution?["target"] != nil { try enforcePolicyBudgets(profileIDs: touched) }
     }
   }

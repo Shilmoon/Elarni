@@ -2448,6 +2448,8 @@ mod policy_references_tests {
                         ),
                         managed_rule("list-media", grp_t("g-sel")),
                     ])),
+                    managed_sources: None,
+                    route_order: None,
                 },
                 CatalogProfileSnapshot {
                     id: "p-main".into(),
@@ -2460,6 +2462,8 @@ mod policy_references_tests {
                         &[],
                         grp_t("g-fb"),
                     )])),
+                    managed_sources: None,
+                    route_order: None,
                 },
                 CatalogProfileSnapshot {
                     id: "p-off".into(),
@@ -2475,6 +2479,8 @@ mod policy_references_tests {
                         ),
                         custom("r-fb", &["domain:fb.example.invalid"], &[], grp_t("g-fb")),
                     ])),
+                    managed_sources: None,
+                    route_order: None,
                 },
             ],
             per_app_targets: vec![
@@ -3802,6 +3808,8 @@ mod policy_references_tests {
                         &[],
                         srv_t("SENTINEL_SUB", "SENTINEL_NODE"),
                     )])),
+                    managed_sources: None,
+                    route_order: None,
                 }],
                 per_app_targets: vec![PerAppTargetRef {
                     app_id: "SENTINEL_APP".into(),

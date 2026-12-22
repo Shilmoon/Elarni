@@ -1348,7 +1348,9 @@ final class RoutingStore {
     }
   }
 
-  func update(id: String, content: String, discardRemovedPolicyRules: Bool = false) throws -> [String: Any] {
+  /// With `keepsPolicy` the stored policy stays as it is: the caller stores the one that goes with `content`.
+  func update(id: String, content: String, discardRemovedPolicyRules: Bool = false,
+              keepsPolicy: Bool = false) throws -> [String: Any] {
     guard let index = catalog.profiles.firstIndex(where: { $0.id == id }) else {
       throw RoutingStoreError.notFound
     }
@@ -1364,7 +1366,7 @@ final class RoutingStore {
     let previousCatalog = catalog
     let previousRevision = currentRevision
     do {
-      if var existingPolicy = catalog.profiles[index].policy {
+      if !keepsPolicy, var existingPolicy = catalog.profiles[index].policy {
         let rawSources = profile["ManagedSources"] as? [[String: Any]] ?? []
         let nonDNSSourceIDs = rawSources.compactMap { entry -> String? in
           guard entry["destination"] as? String != "dns" else { return nil }

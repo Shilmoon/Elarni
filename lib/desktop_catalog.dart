@@ -1574,7 +1574,17 @@ final class DesktopCatalog {
           profiles: [
             for (final route in routes)
               if (route['policy'] != null)
-                {'id': route['id'], 'enabled': true, 'policy': route['policy']},
+                {
+                  'id': route['id'],
+                  'enabled': true,
+                  'policy': route['policy'],
+                  'managedSources': [
+                    for (final list in catalogList(
+                      catalogMap(route['profile'])['ManagedSources'],
+                    ))
+                      {'id': list['id'], 'destination': list['destination']},
+                  ],
+                },
           ],
           policyBindings: policyBindings,
         );
@@ -2246,6 +2256,14 @@ final class DesktopCatalog {
         if (resolution != null) 'resolution': resolution,
       },
     );
+    // Only these leave a list elsewhere for a version that knows no policies.
+    if (catalogMap(resolution?['target'] ?? const {})['kind']
+        case 'direct' || 'proxy') {
+      for (final affected in catalogList(impact['affectedProfiles'])) {
+        final id = affected['profileId']! as String;
+        _savePolicy(id, catalogMap(route(id)['policy']));
+      }
+    }
     bumpRevision();
     return impact;
   }
@@ -4315,7 +4333,8 @@ final class DesktopCatalog {
           'keepSystemDns': true,
       })['import'],
     );
-    if (asNew && (parsed['action'] == 'off' || parsed['activate'] == true))
+    if (parsed['action'] == 'off' && (asNew || policy != null) ||
+        asNew && parsed['activate'] == true)
       throw desktopError('invalid_profile');
     final target =
         provider ??
@@ -4476,7 +4495,10 @@ final class DesktopCatalog {
     } else if (previous?['policy'] is Map) {
       reconcilePolicies();
     }
-    if (policy != null) _keepAssigned(id);
+    if (policy != null) {
+      _keepAssigned(id);
+      policyReport(id);
+    }
     return id;
   }
 

@@ -263,9 +263,20 @@ fn remove_servers(
     removed: impl Fn(&ServerRef) -> bool,
     resolution: Option<&Resolution>,
 ) -> Result<(), PolicyError> {
+    if let Some(Resolution::ReplaceWith { target }) = resolution
+        && !matches!(
+            target,
+            PolicyTarget::Server { .. } | PolicyTarget::Group { .. }
+        )
+    {
+        return Err(PolicyError::InvalidField("target"));
+    }
     let undecided = PolicyError::ReferenceMissing("server");
     nodes.retain(|server, _| !removed(server));
-    next.catalog_nodes.retain(|node| !removed(&node.server));
+    // Gone from the catalog, a server would be looked for among those that are the same as it.
+    for node in &mut next.catalog_nodes {
+        node.hidden |= removed(&node.server);
+    }
     let mut gone = BTreeSet::new();
     for group in &mut next.policy_groups {
         let selected = group.selected_member_id.as_deref();
@@ -329,12 +340,6 @@ fn retarget(
             reason: UnavailableReason::Missing,
         }),
         Some(Resolution::ReplaceWith { target }) => {
-            if !matches!(
-                target,
-                PolicyTarget::Server { .. } | PolicyTarget::Group { .. }
-            ) {
-                return Err(PolicyError::InvalidField("target"));
-            }
             check_new_target(target, &catalog(nodes, &next.policy_groups)?)?;
             Some(target.clone())
         }

@@ -5337,6 +5337,104 @@ void main() {
           expect(catalogMap(updatedRoute['lists'])['m1'], ['domain:corp.example']);
           expect(catalogMap(updatedRoute['managedRevisions'])['m1'], managedRev);
 
+          // Neither content that is no profile nor one that is too large with its rules is saved.
+          final tooLarge = {
+            ...validPolicy,
+            'rules': [
+              ...validPolicy['rules']! as List,
+              {
+                'kind': 'custom',
+                'id': 'bulk',
+                'domains': [for (var i = 0; i < 50001; i++) 'full:c$i.a'],
+                'target': {'kind': 'direct'},
+              },
+            ],
+          };
+          final half = jsonEncode({
+            ...catalogMap(jsonDecode(editedPortable)),
+            'DirectSites': [for (var i = 0; i < 50000; i++) 'full:b$i.a'],
+          });
+          final saved = jsonEncode(catalog.data);
+          for (final asNew in [false, true]) {
+            for (final (content, policy, code) in [
+              ('happ://routing/off', validPolicy, 'invalid_profile'),
+              (half, tooLarge, 'policy_budget_exceeded'),
+            ]) {
+              final candidate = catalog.copy();
+              expect(
+                () => candidate.importRouting(
+                  content,
+                  update: asNew ? null : 'r1',
+                  asNew: asNew,
+                  policy: policy,
+                ),
+                throwsA(
+                  isA<PlatformException>().having((e) => e.code, 'code', code),
+                ),
+              );
+              if (code == 'invalid_profile') {
+                expect(jsonEncode(candidate.data), saved);
+              }
+            }
+          }
+
+          // A list whose group is deleted goes where a version without policies can follow.
+          final deleting = catalog.copy();
+          final group = deleting.createPolicyGroup(
+            name: 'Edge',
+            members: const [
+              {
+                'id': 'edge',
+                'server': {'subscriptionId': 's1', 'nodeId': 'nA'},
+              },
+            ],
+          );
+          deleting.updateRoutingPolicy('r1', {
+            ...validPolicy,
+            'rules': [
+              for (final rule in catalogList(validPolicy['rules']))
+                if (rule['kind'] == 'managed')
+                  {
+                    ...rule,
+                    'target': {'kind': 'group', 'groupId': group['id']},
+                  }
+                else
+                  rule,
+            ],
+          });
+          String destination() =>
+              catalogList(
+                    catalogMap(deleting.route('r1')['profile'])['ManagedSources'],
+                  ).single['destination']!
+                  as String;
+          expect(destination(), 'block');
+          deleting.deletePolicyGroup(
+            group['id']! as String,
+            resolution: {
+              'action': 'replaceWith',
+              'target': {'kind': 'proxy'},
+            },
+          );
+          expect(destination(), 'proxy');
+          deleting.validate();
+
+          // A stored policy names the lists of its profile.
+          final profile = catalogMap(deleting.route('r1')['profile']);
+          deleting.putRoute({
+            ...deleting.route('r1'),
+            'profile': {...profile, 'ManagedSources': <Object?>[]},
+          });
+          expect(
+            deleting.validate,
+            throwsA(
+              isA<PlatformException>().having(
+                (e) => e.code,
+                'code',
+                'storage_corrupt',
+              ),
+            ),
+          );
+
           // DesktopProxy path: mixed update & new-profile-with-policy creation.
           Object? stored = {'version': 1, 'committed': copyCatalog(catalog.data)};
           var saveRev = 1;

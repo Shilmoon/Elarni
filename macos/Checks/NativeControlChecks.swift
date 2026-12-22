@@ -9488,6 +9488,155 @@ struct NativeControlChecks {
     print("PASS lost Xray TUN switch replies reconcile committed switches and fail closed on ambiguous mutation")
   }
 
+  /// What the routing editor and the deletion dialogs send: a profile saved with its rules in one call, and what the
+  /// rules naming a removed group, server or subscription get.
+  static func editorSaveAndDeletionChecks(store: SubscriptionStore, messenger: ControlMessenger) async throws {
+    let subID = try await store.registerProfiles((1...4).map {
+      "vless://11111111-1111-4000-8000-00000000005\($0)@198.51.100.\(110 + $0):443?encryption=none&security=tls&sni=e\($0).example.invalid&type=tcp#Editor\($0)"
+    }.joined(separator: "\n"))
+    _ = try await store.refresh(id: subID)
+    let nodes = ((store.snapshot()["subscriptions"] as? [[String: Any]])?
+      .first(where: { $0["id"] as? String == subID })?["nodes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+    // The selected server cannot be deleted: the import selected the first one.
+    try store.commitSelection(nodeID: nodes[3])
+    func server(_ index: Int) -> [String: Any] {
+      ["kind": "server", "server": ["subscriptionId": subID, "nodeId": nodes[index]]]
+    }
+    func content(_ name: String, list: String? = nil) -> String {
+      let sources = list.map { #"[{"id":"list","url":"https://lists.example.invalid/\#($0).txt","destination":"block","matchMode":"subdomains"}]"# } ?? "[]"
+      return #"{"Name":"\#(name)","GlobalProxy":"true","RouteOrder":"block-proxy-direct","RemoteDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSType":"DoU","DomesticDNSIP":"8.8.8.8","ManagedSources":\#(sources)}"#
+    }
+    func policy(_ rules: [[String: Any]]) -> [String: Any] {
+      ["version": 1, "rules": ["block", "proxy", "direct"].map { ["kind": "builtin", "action": $0] } + rules]
+    }
+    func custom(_ id: String, _ target: [String: Any]) -> [String: Any] {
+      ["kind": "custom", "id": id, "domains": ["domain:\(id).example.invalid"], "ips": [String](), "target": target]
+    }
+    func list(_ target: [String: Any]) -> [String: Any] { ["kind": "managed", "sourceId": "list", "target": target] }
+    func expect(_ condition: Bool, _ what: String) throws {
+      guard condition else {
+        throw Failure(message: "\(what): last error \(messenger.lastError?.code ?? "none") \(messenger.lastError?.message ?? "")")
+      }
+    }
+    func refused(_ code: String, _ method: String, _ arguments: [String: Any]) async throws {
+      let revision = store.coordinatedRevision
+      do {
+        _ = try await messenger.call(method, arguments: arguments)
+      } catch {
+        return try expect(messenger.lastError?.code == code && store.coordinatedRevision == revision, "\(method) was not refused with \(code)")
+      }
+      throw Failure(message: "\(method) was not refused with \(code)")
+    }
+    func rules(_ id: String) -> [PolicyRule] { store.routing.profilePolicy(id: id)?.rules ?? [] }
+    func target(_ rule: String, of id: String) -> PolicyTarget? {
+      rules(id).lazy.compactMap { if case .custom(rule, _, _, let target) = $0 { return target } else { return nil } }.first
+    }
+    func destination(_ id: String) throws -> String? {
+      let profile = try JSONSerialization.jsonObject(with: Data(store.routing.profileWorkingJSON(id: id).utf8)) as? [String: Any]
+      return (profile?["ManagedSources"] as? [[String: Any]])?.first?["destination"] as? String
+    }
+
+    // A new profile comes with its rules, or not at all.
+    let count = (store.routing.snapshot()["profiles"] as? [Any])?.count
+    try await refused("policy_reference_missing", "createRoutingProfile", [
+      "content": content("Editor"), "expectedRevision": store.coordinatedRevision,
+      "policy": policy([list(["kind": "block"])]),
+    ])
+    try expect((store.routing.snapshot()["profiles"] as? [Any])?.count == count, "a refused profile was stored")
+    let created = try await messenger.call("createRoutingProfile", arguments: [
+      "content": content("Editor", list: "a"), "expectedRevision": store.coordinatedRevision,
+      "policy": policy([custom("one", server(0)), list(server(0))]),
+    ])
+    guard let id = created["createdId"] as? String else { throw Failure(message: "no createdId: \(created)") }
+    try expect(rules(id).count == 5 && (created["revision"] as? NSNumber)?.uint64Value == store.coordinatedRevision,
+      "a new profile lost its rules or its revision")
+
+    // So does an edit, against the revision it was opened at: the list goes with its rule, although a server had it.
+    let opened = store.coordinatedRevision
+    let saved = try await messenger.call("updateRoutingProfile", arguments: [
+      "id": id, "content": content("Editor 2"), "expectedRevision": opened, "policy": policy([custom("two", server(1))]),
+    ])
+    let profile = (saved["profiles"] as? [[String: Any]])?.first { $0["id"] as? String == id }
+    try expect(profile?["name"] as? String == "Editor 2" && rules(id).count == 4 && target("two", of: id) != nil &&
+      (saved["revision"] as? NSNumber)?.uint64Value == store.coordinatedRevision && store.coordinatedRevision > opened,
+      "an edit did not store the profile with its rules")
+    try await refused("policy_revision_conflict", "updateRoutingProfile", [
+      "id": id, "content": content("Stale"), "expectedRevision": opened, "policy": policy([]),
+    ])
+    try await refused("policy_revision_conflict", "updateRoutingProfile", [
+      "id": id, "content": content("Stale"), "expectedRevision": opened,
+    ])
+
+    // 128 rules are the most: a list may take the place of one, not come on top.
+    let full = (0..<125).map { custom("c\($0)", ["kind": "direct"]) }
+    _ = try await messenger.call("updateRoutingProfile", arguments: [
+      "id": id, "content": content("Full"), "expectedRevision": store.coordinatedRevision, "policy": policy(full),
+    ])
+    try await refused("policy_budget_exceeded", "updateRoutingProfile", [
+      "id": id, "content": content("Full", list: "b"), "expectedRevision": store.coordinatedRevision,
+      "policy": policy(full + [list(["kind": "block"])]),
+    ])
+    _ = try await messenger.call("updateRoutingProfile", arguments: [
+      "id": id, "content": content("Full", list: "b"), "expectedRevision": store.coordinatedRevision,
+      "policy": policy(full.dropLast() + [list(["kind": "block"])]),
+    ])
+    try expect(rules(id).count == 128, "a list did not take the place of a rule")
+
+    // A group replaced by Direct, Proxy or Block: its list goes there in the profile that is shared, too.
+    func group(_ name: String, _ members: [Int]) async throws -> String {
+      let reply = try await messenger.call("createPolicyGroup", arguments: [
+        "name": name, "strategy": "select", "expectedRevision": store.coordinatedRevision,
+        "members": members.map { ["id": "m\($0)", "server": ["subscriptionId": subID, "nodeId": nodes[$0]]] },
+      ])
+      guard let id = (reply["group"] as? [String: Any])?["id"] as? String else { throw Failure(message: "no group: \(reply)") }
+      return id
+    }
+    func setRules(_ rules: [[String: Any]]) async throws {
+      _ = try await messenger.call("updateRoutingProfile", arguments: [
+        "id": id, "content": content("Targets", list: "b"), "expectedRevision": store.coordinatedRevision, "policy": policy(rules),
+      ])
+    }
+    for kind in ["direct", "proxy", "block"] {
+      let groupID = try await group("To \(kind)", [0, 1])
+      try await setRules([custom("by-group", ["kind": "group", "groupId": groupID]), list(["kind": "group", "groupId": groupID])])
+      try expect(try destination(id) == "block", "a list of a group is not Block in the profile")
+      _ = try await messenger.call("deletePolicyGroup", arguments: [
+        "id": groupID, "expectedRevision": store.coordinatedRevision,
+        "policyResolution": ["action": "replaceWith", "target": ["kind": kind]],
+      ])
+      try expect(try destination(id) == kind, "a list of a group replaced by \(kind) stayed \(try destination(id) ?? "nil")")
+    }
+
+    // Servers and subscriptions: a resolution approves the deletion and says what the rules get.
+    let pool = try await group("Pool", [0, 1, 2])
+    try await setRules([custom("one", server(0)), custom("two", server(1)), custom("three", server(2)), list(["kind": "block"])])
+    try await refused("policy_revision_conflict", "deleteNode", ["nodeId": nodes[0], "expectedRevision": store.coordinatedRevision])
+    try await refused("policy_invalid", "deleteNode", [
+      "nodeId": nodes[0], "expectedRevision": store.coordinatedRevision, "policyResolution": "block",
+    ])
+    _ = try await messenger.call("deleteNode", arguments: [
+      "nodeId": nodes[0], "expectedRevision": store.coordinatedRevision,
+      "policyResolution": ["action": "replaceWith", "target": server(3)],
+    ])
+    try expect(target("one", of: id) == .server(PolicyServerRef(subscriptionId: subID, nodeId: nodes[3])),
+      "a deleted server was not replaced by the chosen one")
+    _ = try await messenger.call("deleteNodes", arguments: [
+      "nodeIds": [nodes[1]], "expectedRevision": store.coordinatedRevision, "policyResolution": ["action": "block"],
+    ])
+    try expect(target("two", of: id) == .block, "a deleted server's rule was not blocked")
+    // A group that keeps a member asks for nothing.
+    try await setRules([list(["kind": "block"])])
+    _ = try await messenger.call("deleteNode", arguments: ["nodeId": nodes[2], "expectedRevision": store.coordinatedRevision])
+    let left = store.routing.policyGroupsSnapshot().first { $0.id == pool }?.members.map(\.server.nodeId)
+    try expect(left == [nodes[3]], "the pool kept \(String(describing: left))")
+    try await setRules([custom("one", server(3)), list(["kind": "block"])])
+    _ = try await messenger.call("deleteSubscription", arguments: [
+      "id": subID, "expectedRevision": store.coordinatedRevision, "policyResolution": ["action": "block"],
+    ])
+    try expect(target("one", of: id) == .block, "a deleted subscription's rule was not blocked")
+    _ = try await messenger.call("deleteRoutingProfile", arguments: ["id": id])
+  }
+
   /// PR 35E macOS channel parity check: flat & nested policyGroup CRUD, filtered show/list,
   /// in-use delete impact details, validateRoutingPolicy, catalog-resolved routingOverview/routingCheck
   /// with headless path rejection, profile & batch routingPolicyImpact, and safe exportRoutingProfile consent.
@@ -9834,6 +9983,8 @@ struct NativeControlChecks {
     }) else {
       throw Failure(message: "deletePolicyGroup block resolution did not rewrite profile rule to block")
     }
+
+    try await editorSaveAndDeletionChecks(store: store, messenger: messenger)
 
     // 12. Finding 4: Atomic confirmRoutingTarget batch leaves zero partial persistence on duplicate locator or mismatched digest.
     let (batchStore, batchKeychain) = try keychainStore(

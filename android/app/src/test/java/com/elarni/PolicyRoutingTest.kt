@@ -177,8 +177,38 @@ class PolicyRoutingTest {
             val broken = cat.copy().apply { data.put(key, value) }
             assertEquals(key, "storage_corrupt", assertThrows(AppFailure::class.java) { PolicyRouting.validateCatalogV2(broken) }.code)
         }
-        val brokenPolicy = cat.copy().apply { route("r1").put("policy", extraKey) }
-        assertEquals("storage_corrupt", assertThrows(AppFailure::class.java) { PolicyRouting.validateCatalogV2(brokenPolicy) }.code)
+        // So does a policy that names other lists than its profile, or another order.
+        val otherList = serverPolicy("sub-a", "n1").apply {
+            getJSONArray("rules").put(obj("kind" to "managed", "sourceId" to "gone", "target" to obj("kind" to "block")))
+        }
+        val otherOrder = serverPolicy("sub-a", "n1").apply {
+            getJSONArray("rules").put(0, obj("kind" to "builtin", "action" to "direct")).put(3, obj("kind" to "builtin", "action" to "block"))
+        }
+        PolicyRouting.validateCatalogV2(cat.copy().apply { route("r1").put("policy", serverPolicy("sub-a", "n1")) })
+        for (policy in listOf(extraKey, otherList, otherOrder)) {
+            val broken = cat.copy().apply { route("r1").put("policy", policy) }
+            assertEquals("storage_corrupt", assertThrows(AppFailure::class.java) { PolicyRouting.validateCatalogV2(broken) }.code)
+        }
+        // No tunnel uses a hidden server that a stored rule still names.
+        val hidden = cat.copy().apply { route("r1").put("policy", serverPolicy("sub-a", "h1")) }
+        val plan = PolicyRouting.policyPlan(hidden, listOf(hidden.route("r1")))
+        assertEquals(PolicyRouting.ERR_REFERENCE_MISSING, assertThrows(AppFailure::class.java) {
+            PolicyRouting.policyRouting(hidden, plan, 1L)
+        }.code)
+    }
+
+    @Test fun aDeletedSubscriptionTakesTheServersItLostBefore() {
+        val rules = serverPolicy("sub-a", "gone").apply {
+            getJSONArray("rules").put(obj("kind" to "custom", "id" to "by-group", "domains" to JSONArray(listOf("group.example")),
+                "target" to obj("kind" to "group", "groupId" to "g1")))
+        }
+        val cat = sampleCatalog(version = 2, revision = 1L, routes = listOf(sampleRoute("r1", policy = rules)),
+            policyGroups = listOf(selectGroup("g1", listOf(Triple("m1", "sub-a", "gone")))))
+        val b1 = obj("subscriptionId" to "sub-b", "nodeId" to "b1")
+        cat.applyPolicyRemoval(emptySet(), resolution = "replace", replacement = b1, removedSource = "sub-a")
+        val target = cat.route("r1").getJSONObject("policy").objects("rules").first { it.string("kind") == "custom" }.getJSONObject("target")
+        assertEquals("b1", target.getJSONObject("server").getString("nodeId"))
+        assertEquals("b1", cat.policyGroup("g1").objects("members").single().getJSONObject("server").getString("nodeId"))
     }
 
     // -----------------------------------------------------------------------
