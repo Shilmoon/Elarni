@@ -1437,6 +1437,7 @@ final class DesktopProxy {
             'failoverCandidates': DesktopAutomation.coreCandidates(
               catalog,
               backups,
+              own: own,
               routesV2: routesV2,
             ),
         },

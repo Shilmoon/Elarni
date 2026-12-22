@@ -538,18 +538,20 @@ final class DesktopAutomation {
   /// one for a list the link's file lacked, where a rule matches nothing and a
   /// negated one everything.
   ///
-  /// [routesV2] are the rules of the tunnel's own profile and of the ones
-  /// with a policy, by profile, when any has one.
+  /// [own] is the profile that is on for the tunnel's own server, which is no
+  /// longer the selected one once the core moved to a backup. [routesV2] are
+  /// the rules of [own] and of the profiles with a policy, by profile, when
+  /// any has one.
   static List<CatalogMap> coreCandidates(
     DesktopCatalog catalog,
     List<String> backups, {
+    required CatalogMap? own,
     Map<Object?, Object?> routesV2 = const {},
   }) {
     final runnable = _coreRunnable(catalog);
     final inherited = TunnelSettings.fromMap(
       catalogMap(catalog.data['settings'] ?? const <String, Object?>{}),
     ).profilePreferredIP;
-    final own = runnable[catalog.selected]?.route;
     final held = jsonEncode(geofileLinks(own));
     final ownDigests = geofileDigests(own);
     Set<Object?> empty(CatalogMap? route) => {
@@ -596,8 +598,8 @@ final class DesktopAutomation {
               'sameRoutes': true
             else if (routesV2[route?['id']] case final rules?)
               'routesV2': rules
-            else
-              'routes': route?['routeModel'],
+            else if (route?['routeModel'] case final model?)
+              'routes': model,
             if (node['ipPreference'] ?? inherited case final String preference
                 when preference != 'inherit')
               'preferredIp': preference,

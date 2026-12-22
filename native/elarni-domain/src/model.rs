@@ -1044,7 +1044,7 @@ impl fmt::Debug for RouteModelV2 {
 }
 
 impl RouteModelV2 {
-    /// The routes of a server without a routing profile.
+    /// The routes of a server without a routing profile: a provider's own rules keep their strategy.
     pub(crate) fn proxy_only() -> Self {
         Self {
             version: ROUTE_MODEL_V2_VERSION,
@@ -1052,7 +1052,7 @@ impl RouteModelV2 {
             dns_servers: Vec::new(),
             static_hosts: BTreeMap::new(),
             fallback_action: Some(RouteAction::Proxy),
-            domain_strategy: Some(RouteDomainStrategy::IpIfNonMatch),
+            domain_strategy: None,
             fake_dns: false,
             dns_policy: None,
         }

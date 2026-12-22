@@ -2513,8 +2513,8 @@ mod policy_references_tests {
         );
         assert_eq!(
             plan["routes"][1],
-            json!({"routesV2": {"version": 2, "rules": [], "fallbackAction": "proxy",
-                "domainStrategy": "IPIfNonMatch"}, "missingManagedSources": []})
+            json!({"routesV2": {"version": 2, "rules": [], "fallbackAction": "proxy"},
+                "missingManagedSources": []})
         );
         assert_eq!(targets(2), [json!(["managed:own", {"kind": "direct"}, 3])]);
         assert_eq!(plan["routes"][2]["routesV2"]["fallbackAction"], "direct");

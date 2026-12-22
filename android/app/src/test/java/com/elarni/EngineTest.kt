@@ -901,6 +901,8 @@ class EngineTest {
                 assertEquals("builtin:direct", v2.objects("rules").single().getString("id"))
             } else {
                 assertEquals(0, v2.objects("rules").size)
+                // The provider's own rules keep their strategy.
+                assertFalse(v2.has("domainStrategy"))
             }
             val candidates = req.getJSONObject("runtime").objects("failoverCandidates")
             assertEquals(1, candidates.size)

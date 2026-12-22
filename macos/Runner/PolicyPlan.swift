@@ -146,12 +146,24 @@ struct PolicyPlan {
     self.models = models
   }
 
-  /// The bytes the extension reads before the backups; throws when the plan is over the budget.
+  /// The bytes the extension reads before the backups; refuses a group without servers and a plan over the budget.
   func inputBytes() throws -> Int {
-    try routing.validate(primarySecretRef: secretRef, primaryRoutingDigest: routes.digest, failover: failover, budget: budget)
-    return try budget.validateCombinedInputBytes(
-      primarySecretKey: secretRef, primarySecretBytes: serverBytes, primaryRouteModelKey: routes.digest,
-      primaryRouteModelBytes: routes.data.count, extraPolicyServers: policyServerBytes)
+    guard !routing.groups.contains(where: \.members.isEmpty) else {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_group_empty"))
+    }
+    return try Self.withinBudget {
+      try routing.validate(primarySecretRef: secretRef, primaryRoutingDigest: routes.digest, failover: failover, budget: budget)
+      return try budget.validateCombinedInputBytes(
+        primarySecretKey: secretRef, primarySecretBytes: serverBytes, primaryRouteModelKey: routes.digest,
+        primaryRouteModelBytes: routes.data.count, extraPolicyServers: policyServerBytes)
+    }
+  }
+
+  /// The extension's own limits, refused with the code the apps show.
+  private static func withinBudget<T>(_ check: () throws -> T) throws -> T {
+    do { return try check() } catch TunnelPlanError.budgetExceeded {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_budget_exceeded"))
+    }
   }
 
   /// `request`, which compiles the server without policies, under this plan.
@@ -186,8 +198,10 @@ struct PolicyPlan {
       compiled["env"] = ["xray.location.asset": assets.path]
       bytes = try Self.canonical(compiled).count
     }
-    try budget.validateFinalConfig(configBytes: bytes, outboundsCount: (compiled["outbounds"] as? [Any])?.count ?? 0,
-                                   additionalPhysicalEndpoints: Set(policyEndpoints.compactMap { $0["addressPath"] as? String }).count)
+    try Self.withinBudget {
+      try budget.validateFinalConfig(configBytes: bytes, outboundsCount: (compiled["outbounds"] as? [Any])?.count ?? 0,
+                                     additionalPhysicalEndpoints: Set(policyEndpoints.compactMap { $0["addressPath"] as? String }).count)
+    }
   }
 
   /// Keeps the route models where the extension reads them.

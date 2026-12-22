@@ -10171,6 +10171,17 @@ final class ElarniTests: XCTestCase {
       ]),
       expectedRevision: store.coordinatedRevision
     )
+    // A plan over the extension's limits says so.
+    let limits = TunnelPolicyBudget.ios
+    let tight = TunnelPolicyBudget(
+      budgetClass: limits.budgetClass, maxInputBytes: limits.maxInputBytes, maxFinalConfigBytes: limits.maxFinalConfigBytes,
+      maxFinalOutbounds: limits.maxFinalOutbounds, maxEffectiveRouteModelBytes: limits.maxEffectiveRouteModelBytes,
+      maxAdditionalPolicyServers: limits.maxAdditionalPolicyServers, maxReachableGroups: 1,
+      maxMembersPerGroup: limits.maxMembersPerGroup, maxAdditionalPhysicalEndpoints: limits.maxAdditionalPhysicalEndpoints)
+    XCTAssertThrowsError(try PolicyPlan(store: store, nodeID: nodeA, failover: nil, budget: tight)?.inputBytes()) { error in
+      guard case RoutingStoreError.policy(let refusal) = error else { return XCTFail("\(error)") }
+      XCTAssertEqual(refusal.code, "policy_budget_exceeded")
+    }
     let planData = try await model.makePlan(nodeID: nodeA)
     let installedRev = store.coordinatedRevision
     let tunnel = FixtureTunnel(plan: planData)
@@ -11657,6 +11668,17 @@ final class ElarniTests: XCTestCase {
     try await model.deleteNodesWithResolution([n1, n2], expectedRevision: batchImp.revision, resolution: .block)
     XCTAssertTrue(model.policyGroupsList.first(where: { $0.id == "g-empty-1" })?.members.isEmpty == true)
     XCTAssertTrue(model.policyGroupsList.first(where: { $0.id == "g-empty-2" })?.members.isEmpty == true)
+
+    // A connect under those rules names what is wrong.
+    let store = try XCTUnwrap(model.store)
+    _ = try store.routing.assign(subscriptionID: ref3.subscriptionId, profileID: baseProf.id)
+    do {
+      _ = try await model.makePlan(nodeID: ref3.nodeId)
+      XCTFail("a tunnel was planned with an empty group")
+    } catch RoutingStoreError.policy(let err) {
+      XCTAssertEqual(err.code, "policy_group_empty")
+    }
+    _ = try store.routing.assign(subscriptionID: ref3.subscriptionId, profileID: nil)
 
     // Repair g-empty-1 while g-empty-2 is STILL empty (and both are referenced by baseProf) -> MUST SUCCEED!
     var repairG1 = PolicyGroupDraft(group: try XCTUnwrap(model.policyGroupsList.first { $0.id == "g-empty-1" }))

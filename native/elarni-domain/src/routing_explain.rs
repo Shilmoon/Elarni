@@ -4776,7 +4776,10 @@ impl PreparedPolicyExplain {
         } else {
             has_explicit_routes = false;
             (
-                RouteModelV2::proxy_only(),
+                RouteModelV2 {
+                    domain_strategy: Some(RouteDomainStrategy::IpIfNonMatch),
+                    ..RouteModelV2::proxy_only()
+                },
                 PolicySlotMap::new(),
                 Vec::new(),
                 None,
