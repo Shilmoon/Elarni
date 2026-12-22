@@ -22,6 +22,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
   only TCP passed there, on every platform.
 - Windows and Linux: picking another server, Connect or a settings change no longer waits up to 16 s for the background check that the server can carry downloads; the check stops and runs again shortly after.
 - Automatic server switching: when every server of a group stops answering, each new attempt also checks one backup that failed a check moments ago, so a recovered backup can take the traffic within the next few attempts.
+- Automatic server switching: when a server first refuses connections and then stops answering, calls and games that were still connecting to it move to the working server after about 3 seconds instead of 16.
 
 ## 0.7.1 - 2026-12-16
 

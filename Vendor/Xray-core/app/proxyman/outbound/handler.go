@@ -18,6 +18,7 @@ import (
 	"github.com/xtls/xray-core/common/mux"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/probe"
+	"github.com/xtls/xray-core/common/retry"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
@@ -380,15 +381,31 @@ func (h *Handler) Dial(ctx context.Context, dest net.Destination) (stat.Connecti
 	health := h.health.Load()
 	probe := session.IsProbe(ctx)
 	var dial uint64
+	dialCtx, release := ctx, context.CancelFunc(nil)
 	if health != nil {
-		dial = health.dialBegan(probe)
+		if !probe {
+			// The failover ends a dial that waits in vain on a server it left (health.go).
+			dialCtx, release = context.WithCancel(ctx)
+		}
+		dial = health.dialBegan(probe, release)
 	}
-	conn, err := internet.Dial(ctx, dest, h.streamSettings)
+	conn, err := internet.Dial(dialCtx, dest, h.streamSettings)
 	if health != nil {
 		// A dial that ended because its own connection did says nothing about the server.
-		health.dialEnded(dial, err == nil || ctx.Err() == nil, err == nil)
+		if !health.dialEnded(dial, err == nil || ctx.Err() == nil, err == nil) {
+			// The failover ended it, perhaps as it connected: the connection may hang on dialCtx.
+			if err == nil {
+				_ = conn.Close()
+			}
+			return nil, retry.ErrGivenUp
+		}
 		if err == nil {
-			return health.watch(ctx, conn, h.downlinkCounter, h.uplinkCounter, probe), nil
+			// A transport may keep using dialCtx for the connection (a gRPC stream, WebSocket
+			// early data): it is released with the connection.
+			return health.watch(ctx, conn, h.downlinkCounter, h.uplinkCounter, probe, release), nil
+		}
+		if release != nil {
+			release()
 		}
 	}
 	if err == nil && probe {

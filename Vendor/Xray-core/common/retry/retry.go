@@ -12,9 +12,14 @@ import (
 
 var ErrRetryFailed = errors.New("all retry attempts failed")
 
+// ErrGivenUp is the error of a dial the failover ended, because it left the server the dial waited
+// for (Elarni). No strategy repeats such a dial.
+var ErrGivenUp = errors.New("the failover left the server this dial waited for")
+
 // Strategy is a way to retry on a specific function.
 type Strategy interface {
-	// On performs a retry on a specific function, until it doesn't return any error.
+	// On performs a retry on a specific function, until it doesn't return any error or the failover
+	// gave the dial up (ErrGivenUp).
 	On(func() error) error
 	// OnContext is On for a dial: it gives up once ctx ends or an attempt fails in a way
 	// another attempt cannot fix (see Again), and does not sleep after the last attempt.
@@ -38,6 +43,9 @@ func (r *retryer) On(method func() error) error {
 		numErrors := len(accumulatedError)
 		if numErrors == 0 || err.Error() != accumulatedError[numErrors-1].Error() {
 			accumulatedError = append(accumulatedError, err)
+		}
+		if goerrors.Is(err, ErrGivenUp) {
+			break
 		}
 		delay := r.nextDelay()
 		time.Sleep(time.Duration(delay) * time.Millisecond)
@@ -84,8 +92,11 @@ func Again(err error) error {
 }
 
 // futile reports whether repeating the attempt cannot help: it timed out (each try
-// already waited its full budget) or the port refused the connection.
+// already waited its full budget), the port refused the connection or the failover gave it up.
 func futile(err error) bool {
+	if goerrors.Is(err, ErrGivenUp) {
+		return true
+	}
 	if goerrors.As(err, new(again)) {
 		return false
 	}
